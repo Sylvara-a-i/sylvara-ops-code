@@ -303,6 +303,13 @@ Remove the optional variable (do not set it blank) to undo the addition. Verify
 the resulting allowlist without displaying its contents before any send. Recompute
 both configured parts if the proof HMAC key is rotated.
 
+If adding a variable exceeds Catalyst's available space, a supporting artifact
+also accepts the existing allowlist setting in compact form: the `b64:` prefix
+followed by unpadded base64url of the concatenated full 32-byte digests.
+Two recipients use 90 characters. Compare the decoded list against the
+existing list plus the separately approved addition in private before saving.
+Restore the legacy JSON value before rolling back to code without this format.
+
 The utility refuses non-interactive or redirected input/output, extra arguments,
 unsupported Node major versions, and invalid/mismatched input. Empty input fails
 at its own prompt, rather than advancing through empty confirmations. Errors
