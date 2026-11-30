@@ -259,6 +259,68 @@ test("Development proof delivery requires a bounded private recipient digest all
   }
 });
 
+test("accepts a separately stored additional digest without replacing the original list", () => {
+  const original = "a".repeat(64);
+  const additional = "b".repeat(64);
+  const environment = baseEnvironment({
+    FORM2_PROOF_MODE: "send_development",
+    FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS: JSON.stringify([original]),
+    FORM2_PROOF_ADDITIONAL_RECIPIENT_DIGEST: additional,
+  });
+  const config = load(environment);
+  assert.deepEqual(config.form2ProofAllowedRecipientDigests, [original, additional]);
+  assert.ok(Object.isFrozen(config.form2ProofAllowedRecipientDigests));
+
+  for (const bad of ["", original, additional.toUpperCase(), ` ${additional}`, additional.slice(1), JSON.stringify([additional])]) {
+    assert.throws(() => load({ ...environment, FORM2_PROOF_ADDITIONAL_RECIPIENT_DIGEST: bad }), ConfigurationError);
+  }
+  for (const list of [
+    undefined,
+    "[]",
+    "invalid",
+    JSON.stringify(Array.from({ length: 16 }, (_, i) => i.toString(16).padStart(64, "0"))),
+  ]) {
+    assert.throws(() => load({ ...environment, FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS: list }), ConfigurationError);
+  }
+});
+
+test("the mail adapter sends only to the matched destination with a split allowlist", async () => {
+  const { createCatalystMailAdapter } = require("../lib/catalyst-mail");
+  const { proofDestinationDigest } = require("../lib/security");
+  const environment = baseEnvironment({ FORM2_PROOF_MODE: "send_development" });
+  const [first, second] = ["first@example.invalid", "second@example.invalid"];
+  const digest = (address) => proofDestinationDigest(address, environment.FORM2_PROOF_HMAC_SECRET);
+  environment.FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS = JSON.stringify([digest(first)]);
+  environment.FORM2_PROOF_ADDITIONAL_RECIPIENT_DIGEST = digest(second);
+  const dispatched = [];
+  const adapter = createCatalystMailAdapter({
+    email() {
+      return {
+        async sendMail(candidate) {
+          dispatched.push(candidate.to_email);
+          return {
+            isAsync: true,
+            from_email: candidate.from_email,
+            to_email: candidate.to_email,
+            project_details: { id: "synthetic-project" },
+          };
+        },
+      };
+    },
+  }, load(environment));
+  const send = (destination) => adapter.sendOtp({
+    destination,
+    otp: "12345678",
+    proofKey: "1".repeat(64),
+    expiresAt: "2026-08-14T18:10:00.000Z",
+  });
+  await assert.rejects(() => send("unlisted@example.invalid"), /not approved/);
+  assert.deepEqual(dispatched, []);
+  assert.equal((await send(first)).outcome, "accepted");
+  assert.equal((await send(second)).outcome, "accepted");
+  assert.deepEqual(dispatched, [[first], [second]]);
+});
+
 test("requires one private lowercase digest for the reviewed Catalyst project", () => {
   for (const value of ["", "A".repeat(64), "a".repeat(63), "not-a-digest"]) {
     assert.throws(

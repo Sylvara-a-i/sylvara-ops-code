@@ -294,6 +294,15 @@ utility. Preserve the intentional `SOURCE_REVISION` hold and every consumed clai
 4. Report only that the setting was saved. The separate approved configuration
    readback and bounded live acceptance still have to pass before reopening.
 
+To add one approved Development recipient without modifying the existing list,
+use the optional `FORM2_PROOF_ADDITIONAL_RECIPIENT_DIGEST` on a reviewed artifact
+that supports it. Set it to the new raw lowercase 64-character digest (no JSON
+brackets, quotes, or whitespace). Keep the original JSON list non-empty and
+unchanged. Both settings share the existing 16-recipient and no-duplicate rules.
+Remove the optional variable (do not set it blank) to undo the addition. Verify
+the resulting allowlist without displaying its contents before any send. Recompute
+both configured parts if the proof HMAC key is rotated.
+
 The utility refuses non-interactive or redirected input/output, extra arguments,
 unsupported Node major versions, and invalid/mismatched input. Empty input fails
 at its own prompt, rather than advancing through empty confirmations. Errors

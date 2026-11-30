@@ -379,6 +379,19 @@ function parseProofRecipientDigestAllowlist(environment) {
   if (parsed.some((entry) => typeof entry !== "string" || !/^[a-f0-9]{64}$/.test(entry))) {
     throw new ConfigurationError(`${name} contains an invalid digest`);
   }
+  // Keep the legacy setting intact when the console cannot fit two digests
+  // into one value. Both parts share the existing count and uniqueness limits.
+  const additionalName = "FORM2_PROOF_ADDITIONAL_RECIPIENT_DIGEST";
+  if (environment[additionalName] !== undefined) {
+    const additional = readRequired(environment, additionalName);
+    if (!/^[a-f0-9]{64}$/.test(additional)) {
+      throw new ConfigurationError(`${additionalName} contains an invalid digest`);
+    }
+    if (parsed.length === 0 || parsed.length >= MAX_PROOF_ALLOWED_RECIPIENT_DIGESTS) {
+      throw new ConfigurationError(`${additionalName} requires a non-empty base allowlist with room to append`);
+    }
+    parsed.push(additional);
+  }
   assertUnique(parsed, `${name} contains duplicate digests`);
   return Object.freeze(parsed);
 }
