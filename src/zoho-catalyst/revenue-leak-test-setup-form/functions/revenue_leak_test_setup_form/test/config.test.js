@@ -259,6 +259,26 @@ test("Development proof delivery requires a bounded private recipient digest all
   }
 });
 
+test("accepts compact full-width digests without truncating either recipient", () => {
+  const a = "a".repeat(64);
+  const b = "b".repeat(64);
+  const compact = (hex) => `b64:${Buffer.from(hex, "hex").toString("base64url")}`;
+  const read = (value) => load(baseEnvironment({
+    FORM2_PROOF_MODE: "send_development",
+    FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS: value,
+  })).form2ProofAllowedRecipientDigests;
+  assert.equal(compact(a + b).length, 90);
+  assert.deepEqual(read(compact(a + b)), [a, b]);
+  assert.deepEqual(read(compact(a)), [a]);
+  const encoded = compact(a + b);
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const noncanonical = encoded.slice(0, -1) + alphabet[alphabet.indexOf(encoded.at(-1)) + 1];
+  for (const value of ["b64:", encoded + "=", noncanonical, compact(a + b.slice(2)),
+    compact(a + a), compact(a.repeat(17)), JSON.stringify([a.slice(0, 32)])]) {
+    assert.throws(() => read(value), ConfigurationError);
+  }
+});
+
 test("accepts a separately stored additional digest without replacing the original list", () => {
   const original = "a".repeat(64);
   const additional = "b".repeat(64);
