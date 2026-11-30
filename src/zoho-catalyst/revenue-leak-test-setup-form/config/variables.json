@@ -34,6 +34,7 @@
     { "name": "FORM2_PROOF_MODE", "classification": "safe-enum", "required": true, "example_allowed": true },
     { "name": "FORM2_MAIL_FROM", "classification": "private-outbound-allowlist", "required": true, "example_allowed": false },
     { "name": "FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS", "classification": "private-outbound-allowlist", "required": false, "required_when": "FORM2_PROOF_MODE=send_development", "example_allowed": false, "safe_default": "[]" },
+    { "name": "FORM2_PROOF_ADDITIONAL_RECIPIENT_DIGEST", "classification": "private-outbound-allowlist", "required": false, "example_allowed": false },
     { "name": "FORM2_PROOF_TEMPLATE_VERSION", "classification": "business-contract", "required": false, "example_allowed": true, "safe_default": "email-otp-v1" },
     { "name": "FORM2_PREFILL_HANDLE_FIELD_ALIAS", "classification": "private-form-contract", "required": true, "example_allowed": false },
     { "name": "FORM2_FORM_VERSION", "classification": "business-contract", "required": true, "example_allowed": true },
