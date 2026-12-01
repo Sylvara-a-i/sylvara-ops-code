@@ -179,7 +179,8 @@ empty successful snapshot or clear its checkpoint to get a baseline.
    the staff and public booking surfaces without submitting a booking. If the
    chosen service is live and no isolation boundary exists, hold; do not change
    Bookings or create another service to make the test possible.
-5. Capture current duration, buffers, timezone, scheduling increments, lead-time
+5. Capture current duration, buffers, timezone, scheduling mode (Fixed or
+   Adjusted), scheduling increments, lead-time
    rules and complete offered slots for the same fixed UTC window on both
    surfaces. Keep that window sufficiently in the future that notice thresholds
    cannot cross it during the approved test. Approve the maximum propagation
@@ -188,7 +189,8 @@ empty successful snapshot or clear its checkpoint to get a baseline.
 ### Baseline -> block -> restore, once per source
 
 Let `B_staff` and `B_public` be each surface's baseline offered UTC starts. They
-must agree for the same staff/service and window; otherwise hold. Choose a shared
+must agree for the same staff/service and window; otherwise hold. Confirm the
+actual scheduling mode before selecting a fixture. Choose a shared
 offered start `s`, observed duration `d`, buffers `b_before`/`b_after`, and fixture
 interval `F = [s, s + d)`. For each surface calculate:
 
@@ -200,13 +202,25 @@ expected_restored(B) = B
 ```
 
 The affected set must be nonempty. Include neighboring starts in the readback
-window to detect excess blocking and buffer errors. Compute the entire expected
-set from observed rules; do not accept a single vanished slot as proof.
+window to detect excess blocking and buffer errors. The `expected_blocked(B)`
+set above applies only to a verified **Fixed slots** grid. In **Adjusted slots**
+mode Bookings may generate starts that were not offered at baseline. For example,
+with a 30-minute interval, a 10:00–10:15 conflict can re-anchor the grid to
+10:15, 10:45, and 11:15. Read the actual configuration rather than assuming
+which mode applies. For Adjusted mode, require an independently supported
+complete post-block grid for both surfaces before creating a fixture; if it
+cannot be established, hold without changing the service mode. In either mode,
+reject any offered start whose appointment interval including buffers overlaps
+the verified Busy projection. After cleanup, still require exact restoration
+of both baselines. Do not accept a single vanished slot as proof.
+
+Provider references: [Scheduling interval](https://help.zoho.com/portal/en/kb/bookings-2-0/event-types/event-type-settings/articles/scheduling-interval)
+and [Buffer time](https://help.zoho.com/portal/en/kb/bookings-2-0/event-types/event-type-settings/articles/buffer-time).
 
 | Phase | Exact action and readback | Acceptance |
 | --- | --- | --- |
 | Baseline | Fresh complete source, destination and checkpoint reads; then staff and public slot reads. Save the destination's existing IDs/version digests privately, including unrelated overlapping events. Run the planner without dispatching writes. | Baseline plan is `ready` with zero operations; no prior fixture/projection for this run; the chosen interval is offered on both surfaces. Existing source holds, repairs or unrelated conflicts stop admission. |
-| Block | After scoped approval, create one new private source fixture with zero attendees, no reminders/invitations and suppressed notifications. Use Free for the separate Google Family case and for a source whose Free visibility is unproved. Record the returned exact fixture identity privately. Read the direct source, collector snapshot, planned operation, destination projection, then both slot surfaces. | Before dispatch, the entire plan contains only one upsert for this fixture's derived owned projection, and its ID is absent from baseline. After dispatch, exactly that private Busy projection exists with zero attendees and no copied source details; each surface equals its own `expected_blocked(B)`. Every pre-existing source and unrelated destination event remains unchanged. |
+| Block | After scoped approval, create one new private source fixture with zero attendees, no reminders/invitations and suppressed notifications. Use Free for the separate Google Family case and for a source whose Free visibility is unproved. Record the returned exact fixture identity privately. Read the direct source, collector snapshot, planned operation, destination projection, then both slot surfaces. | Before dispatch, the entire plan contains only one upsert for this fixture's derived owned projection, and its ID is absent from baseline. After dispatch, exactly that private Busy projection exists with zero attendees and no copied source details; each surface equals its own mode-specific expected set and offers no overlapping start. Every pre-existing source and unrelated destination event remains unchanged. |
 | Restore | Remove only the fixture whose returned identity, version and ownership match the private receipt. Obtain a fresh complete source snapshot and plan without writes. Dispatch only after the entire plan is exactly one deletion of the recorded fixture-owned projection. Read the exact projection and both slot surfaces again. | Fixture and its projection are absent; each surface equals its own baseline. Every unrelated event and booking survives unchanged. A second reconciliation proposes zero operations. |
 
 Keep the plan binding and complete source set unchanged across all three phases.
