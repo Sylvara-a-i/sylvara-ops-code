@@ -2,8 +2,13 @@
 
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const fs = require('node:fs');
+const { createHash } = require('node:crypto');
 const { spawnSync, execFileSync } = require('node:child_process');
 const scenarios = require('./fixtures/scenarios.json');
+const draftContract = require('./fixtures/behavior-contract-v0.1.json');
+const draftMatrix = require('./fixtures/behavior-matrix-v0.1.json');
+const { assertDraftAuthority } = require('./draft-oracle');
 const root = path.resolve(__dirname, '../../../..');
 const gatewayTests = '../functions/revenue_desk_call_gateway/test/';
 
@@ -70,6 +75,15 @@ const groups = [
     ],
   },
 ];
+const draftGroup = {
+  id: 'draft-contract-oracle', scope: 'draft-oracle-validation', file: 'draft-contract.test.js',
+  names: [
+    'draft oracle: evidence and authority cannot be promoted',
+    'draft oracle: all six holds have decisions and independent positive and negative vectors',
+    ...scenarios.heldScenarios.map(({ id }) =>
+      `draft oracle: ${id} accepts proposals and rejects contradictions for both plans`),
+  ],
+};
 
 function escaped(value) { return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 function metric(tap, name) { return Number(tap.match(new RegExp(`^# ${name} (\\d+)$`, 'm'))?.[1] ?? NaN); }
@@ -85,6 +99,7 @@ function main() {
     assert.equal(scenario.expectedBehavior, null, 'Unapproved behavior must not acquire an invented oracle');
     assert.ok(scenario.missingRule && scenario.stimulus);
   }
+  assertDraftAuthority(draftContract);
 
   const report = {
     schemaVersion: 1, evidenceType: 'offline-synthetic',
@@ -93,8 +108,24 @@ function main() {
     nodeVersion: process.versions.node, paidReadiness: 'HOLD',
     nativeChecks: { status: 'NOT_RUN', providerCalls: 0, providerSimulations: 0 },
     offline: [], pendingPaidScenarios: scenarios.heldScenarios,
+    draftReview: {
+      contractVersion: draftContract.contractVersion, approvalStatus: draftContract.status,
+      evidenceSource: draftContract.evidenceSource, profiles: draftContract.profiles,
+      deferredProfiles: draftContract.deferredProfiles,
+      contractSha256: createHash('sha256').update(fs.readFileSync(path.join(__dirname,
+        'fixtures/behavior-contract-v0.1.json'))).digest('hex'),
+      matrixSha256: createHash('sha256').update(fs.readFileSync(path.join(__dirname,
+        'fixtures/behavior-matrix-v0.1.json'))).digest('hex'),
+      positiveObservations: draftMatrix.cases.length * draftContract.profiles.length,
+      negativeObservations: draftMatrix.cases.reduce((n, c) => n + c.negativeCases.length, 0)
+        * draftContract.profiles.length,
+      matrix: draftContract.rules.map((rule) => ({ holdId: rule.id, decisionId: rule.decisionId,
+        status: rule.status, proposedBehavior: rule.proposedBehavior,
+        caseIds: draftMatrix.cases.filter((c) => c.ruleId === rule.id).map((c) => c.id),
+        ownerDecision: rule.ownerDecision })),
+    },
   };
-  for (const group of groups) {
+  for (const group of [...groups, draftGroup]) {
     const result = spawnSync(process.execPath, [
       '--test', '--test-isolation=none', '--test-reporter=tap',
       '--require', path.join(__dirname, 'offline-guard.cjs'),
@@ -112,18 +143,21 @@ function main() {
     const passed = !result.error && result.status === 0 && exactTests
       && metric(tap, 'tests') === group.names.length && metric(tap, 'pass') === group.names.length
       && ['fail', 'cancelled', 'skipped', 'todo'].every((name) => metric(tap, name) === 0);
-    report.offline.push({ id: group.id, scope: group.scope, status: passed ? 'PASS' : 'FAIL',
+    const evidence = { id: group.id, scope: group.scope, status: passed ? 'PASS' : 'FAIL',
       tests: group.names.length, passed: metric(tap, 'pass'), exitCode: result.status,
       sourceFile: path.relative(root, path.resolve(__dirname, group.file)).split(path.sep).join('/'),
-      selectedTests: group.names });
+      selectedTests: group.names };
+    if (group === draftGroup) report.draftReview.checks = evidence;
+    else report.offline.push(evidence);
     if (!passed) {
       process.stderr.write(`Offline group failed: ${group.id}\n${result.error?.message || ''}\n${tap}${result.stderr || ''}`);
     }
   }
   report.offlineStatus = report.offline.every((g) => g.status === 'PASS') ? 'PASS' : 'FAIL';
   report.offlinePassedTests = report.offline.reduce((sum, g) => sum + (Number.isFinite(g.passed) ? g.passed : 0), 0);
+  report.harnessStatus = report.offlineStatus === 'PASS' && report.draftReview.checks.status === 'PASS' ? 'PASS' : 'FAIL';
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  process.exitCode = report.offlineStatus === 'PASS' ? 0 : 1;
+  process.exitCode = report.harnessStatus === 'PASS' ? 0 : 1;
 }
 
 try { main(); } catch (error) {
