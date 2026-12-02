@@ -1130,6 +1130,7 @@
     {"name": "FORM2_PROOF_HMAC_SECRET", "consumer": "revenue_leak_test_setup_form", "secret": true},
     {"name": "FORM2_PROOF_MODE", "consumer": "revenue_leak_test_setup_form", "secret": false},
     {"name": "FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS", "consumer": "revenue_leak_test_setup_form", "secret": true},
+    {"name": "FORM2_PROOF_ADDITIONAL_RECIPIENT_DIGEST", "consumer": "revenue_leak_test_setup_form", "secret": true},
     {"name": "FORM2_PROOF_TTL_SECONDS", "consumer": "revenue_leak_test_setup_form", "secret": false},
     {"name": "FORM2_PROOF_MAX_ATTEMPTS", "consumer": "revenue_leak_test_setup_form", "secret": false},
     {"name": "FORM2_PROOF_SEND_LEASE_SECONDS", "consumer": "revenue_leak_test_setup_form", "secret": false},
