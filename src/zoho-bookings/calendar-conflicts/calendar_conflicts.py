@@ -256,8 +256,9 @@ class _SafeArgumentParser(argparse.ArgumentParser):
         raise _Hold("invalid_arguments")
 
 
-def main():
-    parser = _SafeArgumentParser(prog="calendar-conflicts", description=__doc__, allow_abbrev=False)
+def comparison_cli(prog, description, evaluate, success_status):
+    """Run a two-document offline check with bounded reads and redacted errors."""
+    parser = _SafeArgumentParser(prog=prog, description=description, allow_abbrev=False)
     parser.add_argument("plan")
     parser.add_argument("evidence")
     parser.add_argument("--now", required=True, help="UTC timestamp, ending in Z")
@@ -269,13 +270,18 @@ def main():
                 raw = file.read(MAX_BYTES + 1)
             _require(len(raw) <= MAX_BYTES, "input_limit")
             documents.append(json.loads(raw, object_pairs_hook=_object))
-        result = evaluate_calendar_conflicts(*documents, now=args.now)
+        result = evaluate(*documents, now=args.now)
     except _Hold as error:
         result = _result("held", str(error))
     except (OSError, ValueError, UnicodeError, RecursionError):
         result = _result("held", "unreadable_input")
     print(json.dumps(result, sort_keys=True))
-    return 0 if result["status"] == "consistent_snapshot" else 2
+    return 0 if result["status"] == success_status else 2
+
+
+def main():
+    return comparison_cli("calendar-conflicts", __doc__, evaluate_calendar_conflicts,
+                          "consistent_snapshot")
 
 
 if __name__ == "__main__":
