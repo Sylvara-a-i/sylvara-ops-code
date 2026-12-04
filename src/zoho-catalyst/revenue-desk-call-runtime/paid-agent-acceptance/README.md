@@ -1,6 +1,6 @@
 # Paid Revenue Desk offline acceptance
 
-**Paid readiness is HOLD for all six scenario groups.** Draft contract `0.1.0` proposes a common answer and handoff policy for owner review for Launch and Growth. The retained architecture approval covers a shared backend and a separate paid agent per company. Company-specific behavior, plan entitlements and native execution still require approval. Scale is deferred. The registry keeps all three paid profiles disabled, with billing disabled and no traffic environments. [Capability profiles](../functions/revenue_desk_call_gateway/contracts/capability-profiles.json)
+**Launch Catch & Handoff has an executable offline build; paid readiness remains HOLD.** The bounded build instruction covers capturing and routing one eligible intake, no booking, estimate or response-time promise, and no blind retry after ambiguity. It does not approve the wider draft `0.1.0` contract or customer-facing wording. The retained architecture approval covers a shared backend and a separate paid agent per company. The registry keeps all three paid profiles disabled, with billing disabled and no traffic environments. Growth and Scale receive no implementation in this extension. [Capability profiles](../functions/revenue_desk_call_gateway/contracts/capability-profiles.json)
 
 ## Run offline
 
@@ -16,9 +16,10 @@ The runner writes JSON to stdout and exits nonzero if a selected group fails, a 
 | Report field | What to read |
 | --- | --- |
 | `offline`, `offlinePassedTests` | 11 containment tests exercise disabled paid profiles, immutable deployment binding and caller attempts to enable actions. 17 selected shared runtime regressions exercise area resolution, tenant isolation, replay and ambiguous handoffs. A passing group supports only its listed assertions. |
+| `launchBuild.checks` | 16 tests execute the actual Launch component from normalized synthetic input through the shared store implementation to a local mock destination. An on-disk SQLite fixture supplies unique constraints, separate connections, restart and storage fault injection. The report records the component SHA-256. |
 | `draftReview.checks` | Eight checks cover draft authority, case coverage and the six proposed rules across both profiles. Version 0.1.0 supplies 38 conforming and 92 contradictory synthetic observations across Launch and Growth. The report identifies each rule, its case IDs and its owner decision. |
 | `pendingPaidScenarios`, `paidReadiness`, `nativeChecks` | Six HOLDs, paid readiness `HOLD`, native acceptance `NOT_RUN`, zero provider calls and zero provider simulations. |
-| `harnessStatus` | A PASS requires both the containment/shared groups and the draft checks to pass. For review, retain the exit code, Node version, source revision, working-tree dirty state, draft version and SHA-256 digests of both JSON fixtures. |
+| `harnessStatus` | A PASS requires containment/shared tests, Launch build tests and draft checks to pass separately. Retain the exit code, Node version, source revision, working-tree dirty state and reported SHA-256 digests. Draft observations are not executions of the Launch component. |
 
 Run the canonical repository verifier separately and record its result against the same revision:
 
@@ -26,7 +27,28 @@ Run the canonical repository verifier separately and record its result against t
 pwsh -NoProfile -File ./tools/verify.ps1
 ```
 
-The updated local Quick attempt used PowerShell 7.5.4: exit 1, 58/58 webhook tests passed, safety scan and workflow policy passed, then the Python suite ran 393 tests with 11 failures and 15 errors in existing approval-ledger filesystem checks. `/tmp` is unsupported `tmpfs` and has a `.git` marker; `/workspace` has Git ancestry. Later local stages did not run. Do not remove markers or weaken the verifier. Hosted verification passed for the earlier PR head `2b05b43`; that observation does not verify this extension. Keep current-head hosted results separate from the local limitation.
+The local Quick attempt for this extension used PowerShell 7.5.4: exit 1, 58/58 webhook tests passed, safety scan and workflow policy passed, then the Python suite ran 393 tests with 11 failures and 15 errors in existing approval-ledger filesystem checks. The Cloud temporary filesystem is unsupported by that ledger's policy. Later local stages did not run. Do not weaken the verifier. Record exact-head hosted results separately in the PR; hosted repository checks do not invoke this standalone harness. The offline harness passed all 28 containment/shared tests, 16 Launch build tests and eight draft-checker tests.
+
+## Launch build boundary and evidence matrix
+
+[Implementation](../launch-catch-handoff.js) · [Executable scenarios](launch-catch-handoff.test.js) · [Local persistence fixture](helpers/launch-store.cjs)
+
+`createLaunchCatchHandoff` accepts a server-owned Development Launch binding, stable key secret, isolated store/table, eligibility resolver and handoff adapter. `process` accepts only a logical request ID, matching observed binding, the `capture_and_handoff` action and bounded service/locality/contact references. These reference already minimized facts; they are not a Retell analysis schema or caller utterances. The default resolver holds every request. The synthetic resolver explicitly qualifies the exact operation, binding and payload digest; implementing real notice, safety, coverage, service and contact rules remains HOLD.
+
+The component reuses the gateway's keyed digests and production Catalyst store methods. It does not use the Free Test worker, counters, reporting, email template or retry scanner. No entrypoint imports it, and its location outside `functions/` excludes it from the existing deployable archive. The synthetic table is isolated: native storage partitioning, source-to-agent binding and adapter wiring require a separate reviewed implementation. No live caller can reach the build path through the shipped gateway.
+
+One key identifies a company and logical request, independently of destination, configuration, intake or rule version. Those mutable values are bound immutably inside the record; a changed replay conflicts. A unique insert persists the invocation token before any effect. Only an exact readback of that claim may invoke the destination. Tests prove that duplicates, concurrent requests through separate SQLite connections in one process, and a fresh runtime with a reopened store never obtain another attempt. A lost reply, expired claim or unverifiable acknowledgment remains uncertain. A crash after claim but before invocation can therefore leave **zero** effects; this intentionally sacrifices automatic recovery rather than risk a duplicate. Keep the secret and logical-request identity stable across restarts; rotation and upstream request-ID derivation have no approved native implementation here.
+
+| Behavior | Offline evidence | Native/customer-facing status |
+| --- | --- | --- |
+| Capture eligible normalized intake and route once | PASS when the Launch group passes: one durable row, one observed invocation and one mock effect; exact bound destination; accepted replay and independent connection/restart checks | HOLD: approved intake/notice rules, extraction, binding, storage partition and adapter absent |
+| No booking, estimate or response-time promise | PASS: only the intake action is executable; unrelated actions and extra input fields hold before capture; result commitments and `callerMessage` are null | HOLD: actual agent speech and prompt enforcement are not exercised |
+| Tenant and operation isolation | PASS: mixed/missing bindings hold; two synthetic companies and distinct requests stay separate; changed destination/configuration/intake/rule conflicts | HOLD: private native ownership readback required |
+| Ambiguous handoff | PASS: lost acknowledgment, late acceptance, uncertain storage and restart do not resend. Malformed initial claims prevent invocation; invalid receipts withhold confirmed acceptance even if an effect occurred | HOLD: native reconciliation owner and independently verified receipt semantics |
+| Service-area decisions, escalation, fallback, transfer, unsupported-request wording | Existing shared regressions and draft observations only; unresolved Launch eligibility produces HOLD with no invocation | HOLD: D1–D6 decisions below, with no invented caller wording |
+| Delivery or human response | No such evidence is produced. Adapter acceptance confirms only the exact adapter acknowledgment and durable settlement | NOT RUN / HOLD |
+
+`intakeCaptureConfirmed` and `handoffAcceptanceConfirmed` are evidence flags. A false flag does not prove the absence of a write or external effect after an uncertain operation. `Sending` after restart is permanently held for reconciliation, never a retry queue. An accepted adapter receipt can be recognized on later readback after a lost settlement response; no new invocation occurs. There is no manual resend, alternate destination or independent delivery-receipt ingestion in this build.
 
 ## Review the draft
 
@@ -52,10 +74,19 @@ The source guard requires `expectedBehavior: null` in every retained HOLD. The d
 - **D3. Uncertain coverage.** Approve the one-cycle clarification limit, fields and coverage-unverified close. Supply a versioned coverage source, freshness rules and the mapping from native lookup results to eligible, excluded, uncertain or error.
 - **D4. Escalation and safety.** Approve routine urgency triggers, staffed hours, company-owned destinations, unavailable-destination handling and immediate-danger wording. Supply the reviewed routing map, jurisdiction review and native evidence that transfer and fallback enforce the binding.
 - **D5. Company isolation.** Approve the immutable binding fields and neutral response to missing, mixed, stale or caller-supplied bindings. Supply private, independent ownership readback for both companies' agent, configuration, profile and environment mappings, and native negative evidence for missing, stale and cross-company bindings.
-- **D6. Handoff reconciliation.** Approve one channel, a stable per-logical-request key, tenant/configuration/destination binding, the rule against resending after ambiguity, the reconciliation owner and caller-facing uncertainty language. Supply the recovery procedure, exact-operation receipt semantics and fault-injection evidence for lost acknowledgment, replay, conflicting identity and separate requests.
+- **D6. Handoff reconciliation.** The bounded build implements no blind resend after ambiguity. Native channel, request-key derivation, tenant/configuration/destination binding, reconciliation owner and caller-facing uncertainty language still need approval. Supply the recovery procedure, exact-operation receipt semantics and native fault-injection evidence for lost acknowledgment, replay, conflicting identity and separate requests.
 
-## Evidence required before native acceptance
+## Smallest future internal acceptance batch — HOLD
 
-A later internal batch requires an approved versioned behavior contract and a separately authorized test mode, environment, agent/flow revisions, cases and maximum attempts. Verify the two synthetic company mappings privately, bind each expected outcome to an approved rule, and record initial state, mock effect counts, independent readback and rollback. Verify isolation from real contacts, messaging, CRM, calendar, billing and payment destinations. A phone test also requires an isolated non-public number, authorized testers, applicable notice and assent, media and retention controls, and route rollback/readback. [Product authority](../../../../docs/product/README.md) · [Legal and privacy gates](../../../../docs/legal-compliance/README.md)
+Use five synthetic logical requests: (1) company A normal intake plus exact replay, (2) company B normal intake, (3) A lost acknowledgment plus replay after restart, (4) A with B's binding, and (5) unsupported booking. The first three permit at most one invocation each to an isolated internal sink; the last two permit zero. Replays reuse the original logical IDs. Record durable claims, actual invocations and actual effects separately. Expected caller language is not part of this batch until its rule is approved.
 
-Keep real identities, prompts, recordings, transcripts, credentials and private mappings out of fixtures and output. Stop a run on unexpected outbound access or an ambiguous destination and retain a sanitized failure. To roll back this draft, revert its harness changes. Shared runtime, routes and providers require no rollback.
+Exact preconditions before that batch can be scheduled:
+
+1. Approve a versioned Launch normal-intake rule covering notice, minimized facts, safety, service/area eligibility and contact disposition, plus D5 binding and D6 uncertainty/receipt handling. Pin the source commit, fixture hashes, resolver version and agent/flow revision. Do not infer approval from the draft oracle.
+2. Review and implement native composition: authenticated server-owned request IDs and company/agent/configuration/destination mapping, an isolated durable table with unique insert/readback/CAS, stable key identity, a bounded adapter and no shared Free Test scanner access. Read back two synthetic company mappings privately. Keep paid profiles disabled until a separate authorized activation change.
+3. Obtain an explicit internal-only test authorization naming mode, environment, five cases, maximum three sink invocations, operator, reconciliation owner and rollback. Verify that the target sink cannot reach customer contacts, messaging, CRM, calendar, billing or payment destinations. Native provider calls or simulations are not authorized by this runbook.
+4. Re-run this offline harness and the repository verifier for the exact candidate; resolve current failures or record the platform limitation with equivalent hosted verification. Prepare empty isolated state and independent effect readback, and prove the route-disable/rollback procedure before any authorized native batch.
+
+A phone test additionally requires an isolated non-public number, authorized testers, applicable notice and assent, media and retention controls, and route rollback/readback. [Product authority](../../../../docs/product/README.md) · [Legal and privacy gates](../../../../docs/legal-compliance/README.md)
+
+Keep real identities, prompts, recordings, transcripts, credentials and private mappings out of fixtures and output. Stop on unexpected outbound access or ambiguity and retain a sanitized failure. Rollback removes the dormant Launch module and its harness extension; no deployed source, route, provider, native schema or paid profile was changed.

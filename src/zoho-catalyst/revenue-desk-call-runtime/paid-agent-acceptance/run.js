@@ -84,6 +84,27 @@ const draftGroup = {
       `draft oracle: ${id} accepts proposals and rejects contradictions for both plans`),
   ],
 };
+const launchGroup = {
+  id: 'launch-catch-handoff', scope: 'launch-normalized-intake-build', file: 'launch-catch-handoff.test.js',
+  names: [
+    'captures minimal intake and sends only to the bound destination',
+    'replays an accepted request after closing and reopening the store',
+    'concurrent requests across connections share a single invocation',
+    'changed destination configuration intake or rule conflicts with the original request',
+    'companies and distinct logical requests have independent operations',
+    'missing or wrong bindings and caller overrides hold before capture',
+    'unresolved or mismatched eligibility holds before capture',
+    'unsupported actions and arbitrary intake instructions hold before capture',
+    'lost acknowledgment after an effect stays ambiguous across restart',
+    'a late acceptance cannot settle a timed out invocation',
+    'malformed or mismatched receipts stay ambiguous',
+    'an expired claim cannot start a handoff',
+    'uncertain claim readback holds across restart without invocation',
+    'lost insert acknowledgment with exact ownership permits one invocation',
+    'lost settlement acknowledgment or readback holds until accepted state is reread',
+    'malformed durable claim or acceptance evidence cannot authorize an effect or success',
+  ].map((name) => `launch build: ${name}`),
+};
 
 function escaped(value) { return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 function metric(tap, name) { return Number(tap.match(new RegExp(`^# ${name} (\\d+)$`, 'm'))?.[1] ?? NaN); }
@@ -108,6 +129,16 @@ function main() {
     nodeVersion: process.versions.node, paidReadiness: 'HOLD',
     nativeChecks: { status: 'NOT_RUN', providerCalls: 0, providerSimulations: 0 },
     offline: [], pendingPaidScenarios: scenarios.heldScenarios,
+    launchBuild: {
+      profile: 'launch_v1', contractVersion: 'launch-catch-handoff/1',
+      boundary: 'normalized-intake-to-durable-claim-to-local-mock-destination',
+      runtimeAuthority: false, nativeWiring: 'HOLD',
+      implementationSha256: createHash('sha256').update(fs.readFileSync(path.resolve(__dirname,
+        '../launch-catch-handoff.js'))).digest('hex'),
+      pending: ['caller language and notice', 'qualification and contact rules',
+        'service-area and unsupported-request wording', 'escalation and transfer',
+        'native binding, isolated persistence and adapter', 'delivery and human-response evidence'],
+    },
     draftReview: {
       contractVersion: draftContract.contractVersion, approvalStatus: draftContract.status,
       evidenceSource: draftContract.evidenceSource, profiles: draftContract.profiles,
@@ -125,7 +156,7 @@ function main() {
         ownerDecision: rule.ownerDecision })),
     },
   };
-  for (const group of [...groups, draftGroup]) {
+  for (const group of [...groups, draftGroup, launchGroup]) {
     const result = spawnSync(process.execPath, [
       '--test', '--test-isolation=none', '--test-reporter=tap',
       '--require', path.join(__dirname, 'offline-guard.cjs'),
@@ -147,7 +178,8 @@ function main() {
       tests: group.names.length, passed: metric(tap, 'pass'), exitCode: result.status,
       sourceFile: path.relative(root, path.resolve(__dirname, group.file)).split(path.sep).join('/'),
       selectedTests: group.names };
-    if (group === draftGroup) report.draftReview.checks = evidence;
+    if (group === launchGroup) report.launchBuild.checks = evidence;
+    else if (group === draftGroup) report.draftReview.checks = evidence;
     else report.offline.push(evidence);
     if (!passed) {
       process.stderr.write(`Offline group failed: ${group.id}\n${result.error?.message || ''}\n${tap}${result.stderr || ''}`);
@@ -155,7 +187,8 @@ function main() {
   }
   report.offlineStatus = report.offline.every((g) => g.status === 'PASS') ? 'PASS' : 'FAIL';
   report.offlinePassedTests = report.offline.reduce((sum, g) => sum + (Number.isFinite(g.passed) ? g.passed : 0), 0);
-  report.harnessStatus = report.offlineStatus === 'PASS' && report.draftReview.checks.status === 'PASS' ? 'PASS' : 'FAIL';
+  report.harnessStatus = report.offlineStatus === 'PASS' && report.draftReview.checks.status === 'PASS'
+    && report.launchBuild.checks.status === 'PASS' ? 'PASS' : 'FAIL';
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   process.exitCode = report.harnessStatus === 'PASS' ? 0 : 1;
 }
