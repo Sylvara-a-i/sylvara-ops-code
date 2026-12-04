@@ -1,0 +1,513 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const { createLaunchCatchHandoff } = require('../launch-catch-handoff');
+const { openLaunchStore } = require('./helpers/launch-store.cjs');
+
+const bindingA = Object.freeze({
+  companyId: 'synthetic-company-a', agentId: 'synthetic-agent-a',
+  configurationVersion: 'synthetic-config-1', destinationId: 'synthetic-office-a',
+  environment: 'development', profile: 'launch_v1',
+});
+const bindingB = Object.freeze({
+  ...bindingA, companyId: 'synthetic-company-b', agentId: 'synthetic-agent-b',
+  destinationId: 'synthetic-office-b',
+});
+const intake = Object.freeze({ serviceRef: 'service-a', localityRef: 'area-a' });
+const epoch = Date.UTC(2026, 0, 1);
+
+function input(overrides = {}) {
+  return { logicalRequestId: 'request-one', binding: bindingA,
+    action: 'capture_and_handoff', intake, ...overrides };
+}
+
+function eligible({ operationKey, binding, payloadDigest }) {
+  return { status: 'eligible_normal_intake', operationKey, binding, payloadDigest,
+    ruleVersion: 'synthetic-rule-1' };
+}
+
+function receipt({ operationKey, binding, payloadDigest }) {
+  return { status: 'accepted', operationKey, binding, payloadDigest,
+    receiptRef: 'synthetic-receipt-' + operationKey };
+}
+
+function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'synthetic-launch-'));
+  const dbPath = path.join(dir, 'operations.sqlite');
+  const observed = path.join(dir, 'adapter.jsonl');
+  fs.writeFileSync(observed, '');
+  const open = new Set();
+  t.after(() => {
+    for (const connection of open) connection.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function connect() {
+    const connection = openLaunchStore(dbPath);
+    open.add(connection);
+    return connection;
+  }
+  function close(connection) {
+    connection.close();
+    open.delete(connection);
+  }
+  // Each invocation and office-queue append is recorded independently of the
+  // runtime store. The sink accepts duplicates so a retry would be observable.
+  function record(entry) {
+    fs.appendFileSync(observed, JSON.stringify(entry) + '\n');
+  }
+  function entries(kind) {
+    return fs.readFileSync(observed, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
+      .filter((entry) => entry.kind === kind);
+  }
+  function runtime(connection, { acknowledge = receipt, ...options } = {}) {
+    return createLaunchCatchHandoff({
+      store: connection.store, table: connection.table, binding: bindingA,
+      keySecret: 'synthetic-launch-only-stable-key-for-tests', now: () => epoch,
+      resolveEligibility: eligible,
+      handoff(request) {
+        record({ kind: 'invocation', request });
+        record({ kind: 'effect', operationKey: request.operationKey,
+          destinationId: request.binding.destinationId, intake: request.intake });
+        return acknowledge(request);
+      },
+      ...options,
+    });
+  }
+  function counts(expectedInvocations, expectedEffects) {
+    assert.equal(entries('invocation').length, expectedInvocations, 'adapter invocations');
+    assert.equal(entries('effect').length, expectedEffects, 'local office-queue appends');
+  }
+  return { connect, close, entries, runtime, counts };
+}
+
+function assertAccepted(result) {
+  assert.equal(result.outcome, 'adapter_accepted');
+  assert.equal(result.intakeCaptureConfirmed, true);
+  assert.equal(result.handoffAcceptanceConfirmed, true);
+  assert.equal(result.deliveryConfirmed, false);
+  assert.equal(result.humanResponseConfirmed, false);
+  assert.equal(result.runtimeAuthority, false);
+  for (const field of ['booking', 'estimate', 'responseTime', 'callerMessage']) {
+    assert.equal(result[field], null, field);
+  }
+}
+
+function assertHeld(result, outcome) {
+  assert.equal(result.outcome, outcome);
+  assert.equal(result.handoffAcceptanceConfirmed, false);
+  assert.equal(result.deliveryConfirmed, false);
+  assert.equal(result.humanResponseConfirmed, false);
+}
+
+test('launch build: captures minimal intake and sends only to the bound destination', async (t) => {
+  const f = fixture(t);
+  const writer = f.connect();
+  const observer = f.connect();
+  let seenAtHandoff;
+  const result = await f.runtime(writer, { acknowledge(request) {
+    seenAtHandoff = observer.rows();
+    return receipt(request);
+  } }).process(input());
+  assertAccepted(result);
+  f.counts(1, 1);
+  const [{ request }] = f.entries('invocation');
+  const minimalIntake = { ...intake, contactRef: null };
+  assert.deepEqual(request, { operationKey: result.operationKey, binding: bindingA,
+    intake: minimalIntake, payloadDigest: request.payloadDigest });
+  assert.match(request.payloadDigest, /^[a-f0-9]{64}$/);
+  assert.deepEqual(f.entries('effect'), [{ kind: 'effect', operationKey: result.operationKey,
+    destinationId: bindingA.destinationId, intake: minimalIntake }]);
+  assert.equal(seenAtHandoff.length, 1);
+  const [claim] = seenAtHandoff;
+  assert.equal(claim.STATUS, 'Sending');
+  assert.equal(claim.CLIENT_ID, bindingA.companyId);
+  assert.equal(claim.OPERATION_KEY, result.operationKey);
+  assert.equal(claim.OPERATION_VERSION, 1);
+  assert.equal(claim.PAYLOAD_DIGEST, request.payloadDigest);
+  assert.deepEqual(JSON.parse(claim.BINDING_JSON), bindingA);
+  assert.deepEqual(JSON.parse(claim.PAYLOAD_JSON), minimalIntake);
+  assert.equal(claim.QUALIFICATION_VERSION, eligible(request).ruleVersion);
+  const [settled] = observer.rows();
+  assert.equal(settled.STATUS, 'Accepted');
+  assert.equal(settled.OPERATION_VERSION, 2);
+  assert.equal(settled.SEND_TOKEN, null);
+  assert.deepEqual(JSON.parse(settled.ACCEPTANCE_JSON), receipt(request));
+  assert.equal(settled.PROVIDER_RESULT_REFERENCE, receipt(request).receiptRef);
+});
+
+test('launch build: replays an accepted request after closing and reopening the store', async (t) => {
+  const f = fixture(t);
+  const first = f.connect();
+  const worker = f.runtime(first);
+  const accepted = await worker.process(input());
+  assertAccepted(accepted);
+  const original = first.rows();
+  assert.deepEqual(await worker.process(input()), accepted);
+  f.close(first);
+  const reopened = f.connect();
+  assert.deepEqual(await f.runtime(reopened).process(input()), accepted);
+  assert.deepEqual(reopened.rows(), original);
+  f.counts(1, 1);
+});
+
+test('launch build: concurrent requests across connections share a single invocation', async (t) => {
+  const f = fixture(t);
+  const left = f.connect();
+  const right = f.connect();
+  const waiting = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const acknowledge = async (request) => {
+    started.resolve();
+    await waiting.promise;
+    return receipt(request);
+  };
+  const runs = [left, right].map((connection) => f.runtime(connection, { acknowledge }).process(input()));
+  const [loser, inFlight] = await Promise.all([Promise.race(runs), started.promise.then(() => left.rows())]);
+  waiting.resolve();
+  assertHeld(loser, 'handoff_uncertain');
+  assert.equal(inFlight.length, 1);
+  assert.equal(inFlight[0].STATUS, 'Sending');
+  const settled = await Promise.all(runs);
+  const winner = settled.find((result) => result.handoffAcceptanceConfirmed);
+  assertAccepted(winner);
+  assert.equal(loser.operationKey, winner.operationKey);
+  assert.deepEqual(await f.runtime(right).process(input()), winner);
+  f.counts(1, 1);
+});
+
+test('launch build: changed destination configuration intake or rule conflicts with the original request', async (t) => {
+  const f = fixture(t);
+  const writer = f.connect();
+  const other = f.connect();
+  const accepted = await f.runtime(writer).process(input());
+  assertAccepted(accepted);
+  const original = writer.rows();
+  for (const [binding, facts, resolver] of [
+    [{ ...bindingA, destinationId: 'office-other' }, intake, eligible],
+    [{ ...bindingA, configurationVersion: 'config-other' }, intake, eligible],
+    [{ ...bindingA, agentId: 'agent-other' }, intake, eligible],
+    [bindingA, { ...intake, serviceRef: 'service-other' }, eligible],
+    [bindingA, { ...intake, contactRef: 'contact-added' }, eligible],
+    [bindingA, intake, (request) => ({ ...eligible(request), ruleVersion: 'new-rule' })],
+  ]) {
+    const result = await f.runtime(other, { binding, resolveEligibility: resolver })
+      .process(input({ binding, intake: facts }));
+    assertHeld(result, 'identity_conflict');
+    assert.equal(result.operationKey, accepted.operationKey);
+  }
+  assert.deepEqual(other.rows(), original);
+  f.counts(1, 1);
+});
+
+test('launch build: companies and distinct logical requests have independent operations', async (t) => {
+  const f = fixture(t);
+  const connection = f.connect();
+  const requests = [
+    input({ intake: { ...intake, contactRef: 'contact-a' } }),
+    input({ binding: bindingB, intake: { serviceRef: 'service-b', localityRef: 'area-b', contactRef: 'contact-b' } }),
+    input({ logicalRequestId: 'request-two', intake: { ...intake, contactRef: 'contact-two' } }),
+  ];
+  const keys = new Set();
+  for (const request of requests) {
+    const worker = f.runtime(connection, { binding: request.binding });
+    const accepted = await worker.process(request);
+    assertAccepted(accepted);
+    keys.add(accepted.operationKey);
+    const row = connection.rows().find((candidate) => candidate.OPERATION_KEY === accepted.operationKey);
+    assert.equal(row.CLIENT_ID, request.binding.companyId);
+    assert.deepEqual(JSON.parse(row.BINDING_JSON), request.binding);
+    assert.deepEqual(JSON.parse(row.PAYLOAD_JSON), request.intake);
+    assert.deepEqual(f.entries('effect').at(-1), { kind: 'effect', operationKey: accepted.operationKey,
+      destinationId: request.binding.destinationId, intake: request.intake });
+    assert.deepEqual(await worker.process(request), accepted);
+  }
+  assert.equal(keys.size, 3);
+  assert.equal(connection.rows().length, 3);
+  f.counts(3, 3);
+});
+
+test('launch build: missing or wrong bindings and caller overrides hold before capture', async (t) => {
+  const f = fixture(t);
+  const connection = f.connect();
+  let resolutions = 0;
+  const worker = f.runtime(connection, { resolveEligibility(request) { resolutions++; return eligible(request); } });
+  for (const field of Object.keys(bindingA)) {
+    const incomplete = { ...bindingA };
+    delete incomplete[field];
+    assertHeld(await worker.process(input({ binding: incomplete })), 'input_hold');
+    assert.throws(() => f.runtime(connection, { binding: incomplete }));
+    const alternative = { ...bindingA, [field]: 'synthetic-other' };
+    const invalid = field === 'profile' || field === 'environment';
+    assertHeld(await worker.process(input({ binding: alternative })), invalid ? 'input_hold' : 'binding_hold');
+    if (invalid) assert.throws(() => f.runtime(connection, { binding: alternative }));
+  }
+  for (const override of [{ binding: null }, { destinationId: bindingB.destinationId },
+    { eligibility: 'eligible_normal_intake' }, { intake: { ...intake, destinationId: bindingB.destinationId } }]) {
+    assertHeld(await worker.process(input(override)), 'input_hold');
+  }
+  assert.equal(resolutions, 0);
+  assert.deepEqual(connection.rows(), []);
+  f.counts(0, 0);
+});
+
+test('launch build: unresolved or mismatched eligibility holds before capture', async (t) => {
+  const f = fixture(t);
+  const connection = f.connect();
+  const resolvers = [
+    undefined, () => null, () => { throw new Error('synthetic unresolved rules'); },
+    (r) => ({ ...eligible(r), status: 'hold' }),
+    (r) => ({ ...eligible(r), operationKey: 'other-request' }),
+    (r) => ({ ...eligible(r), binding: bindingB }),
+    (r) => ({ ...eligible(r), payloadDigest: 'other-intake' }),
+    (r) => ({ ...eligible(r), ruleVersion: 'x'.repeat(97) }),
+    (r) => ({ ...eligible(r), destinationId: bindingB.destinationId }),
+  ];
+  for (const resolveEligibility of resolvers) {
+    const result = await f.runtime(connection, { resolveEligibility }).process(input());
+    assertHeld(result, 'eligibility_hold');
+    assert.equal(result.intakeCaptureConfirmed, false);
+  }
+  assert.deepEqual(connection.rows(), []);
+  f.counts(0, 0);
+});
+
+test('launch build: unsupported actions and arbitrary intake instructions hold before capture', async (t) => {
+  const f = fixture(t);
+  const connection = f.connect();
+  let resolutions = 0;
+  const worker = f.runtime(connection, { resolveEligibility(r) { resolutions++; return eligible(r); } });
+  for (const action of ['booking', 'estimate', 'transfer', 'payment', 'schedule']) {
+    assertHeld(await worker.process(input({ action })), 'unsupported_action_hold');
+  }
+  for (const invalid of [
+    { ...intake, instructions: 'synthetic-instruction' }, { ...intake, callerMessage: 'synthetic-message' },
+    { ...intake, serviceRef: 'arbitrary instruction text' }, { ...intake, contactRef: 'x'.repeat(97) },
+    { localityRef: 'area-only' }, { serviceRef: 'service-only' },
+  ]) assertHeld(await worker.process(input({ intake: invalid })), 'input_hold');
+  assert.equal(resolutions, 0);
+  assert.deepEqual(connection.rows(), []);
+  f.counts(0, 0);
+});
+
+test('launch build: lost acknowledgment after an effect stays ambiguous across restart', async (t) => {
+  const f = fixture(t);
+  const writer = f.connect();
+  const result = await f.runtime(writer, { acknowledge() { throw new Error('synthetic lost reply'); } }).process(input());
+  assertHeld(result, 'handoff_uncertain');
+  assert.equal(result.intakeCaptureConfirmed, true);
+  f.counts(1, 1);
+  f.close(writer);
+  const reopened = f.connect();
+  const [row] = reopened.rows();
+  assert.equal(row.STATUS, 'Ambiguous');
+  assert.equal(row.ACCEPTANCE_JSON, null);
+  assert.equal(row.PROVIDER_RESULT_REFERENCE, null);
+  assert.deepEqual(await f.runtime(reopened).process(input()), result);
+  f.counts(1, 1);
+});
+
+test('launch build: a late acceptance cannot settle a timed out invocation', async (t) => {
+  const f = fixture(t);
+  const writer = f.connect();
+  const reply = Promise.withResolvers();
+  const worker = f.runtime(writer, { acknowledge: () => reply.promise, timeoutMs: 25 });
+  const timedOut = await worker.process(input());
+  assertHeld(timedOut, 'handoff_uncertain');
+  f.counts(1, 1);
+  const before = writer.rows();
+  assert.equal(before[0].STATUS, 'Ambiguous');
+  reply.resolve(receipt(f.entries('invocation')[0].request));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(writer.rows(), before);
+  f.close(writer);
+  assert.deepEqual(await f.runtime(f.connect()).process(input()), timedOut);
+  f.counts(1, 1);
+});
+
+test('launch build: malformed or mismatched receipts stay ambiguous', async (t) => {
+  const f = fixture(t);
+  const connection = f.connect();
+  const receipts = [
+    () => null,
+    (r) => ({ ...receipt(r), status: 'delivered' }),
+    (r) => ({ ...receipt(r), operationKey: 'other-request' }),
+    (r) => ({ ...receipt(r), payloadDigest: 'other-intake' }),
+    (r) => ({ ...receipt(r), binding: { ...bindingA, destinationId: bindingB.destinationId } }),
+    (r) => ({ ...receipt(r), binding: { ...bindingA, companyId: bindingB.companyId } }),
+    (r) => ({ ...receipt(r), receiptRef: '' }),
+    (r) => ({ ...receipt(r), booking: 'unsupported' }),
+  ];
+  for (const [index, acknowledge] of receipts.entries()) {
+    const request = input({ logicalRequestId: 'receipt-' + index });
+    const worker = f.runtime(connection, { acknowledge });
+    const held = await worker.process(request);
+    assertHeld(held, 'handoff_uncertain');
+    const row = connection.rows().find((candidate) => candidate.OPERATION_KEY === held.operationKey);
+    assert.equal(row.STATUS, 'Ambiguous');
+    assert.equal(row.ACCEPTANCE_JSON, null);
+    assert.deepEqual(await worker.process(request), held);
+    f.counts(index + 1, index + 1);
+  }
+});
+
+test('launch build: an expired claim cannot start a handoff', async (t) => {
+  for (const expiresAt of ['readback', 'invocation']) {
+    const f = fixture(t);
+    const writer = f.connect();
+    let instant = epoch;
+    let readbackComplete = false;
+    writer.faults.afterRead = () => {
+      readbackComplete = true;
+      if (expiresAt === 'readback') instant = epoch + 500;
+    };
+    function now() {
+      if (readbackComplete && expiresAt === 'invocation') {
+        // The first clock sample after readback still has time to send.
+        // Advance to the deadline before the adapter's queued call can start.
+        readbackComplete = false;
+        queueMicrotask(() => { instant = epoch + 500; });
+      }
+      return instant;
+    }
+    const result = await f.runtime(writer, { now, timeoutMs: 500 }).process(input());
+    assertHeld(result, 'handoff_uncertain');
+    assert.equal(writer.rows()[0].STATUS, 'Ambiguous');
+    f.close(writer);
+    assert.deepEqual(await f.runtime(f.connect(), { now: () => instant }).process(input()), result);
+    f.counts(0, 0);
+  }
+});
+
+test('launch build: uncertain claim readback holds across restart without invocation', async (t) => {
+  const f = fixture(t);
+  const writer = f.connect();
+  writer.faults.afterRead = () => { throw new Error('synthetic claim readback interrupted'); };
+  const first = await f.runtime(writer).process(input());
+  assertHeld(first, 'storage_hold');
+  assert.equal(first.intakeCaptureConfirmed, false);
+  f.close(writer);
+  const reopened = f.connect();
+  const original = reopened.rows();
+  assert.equal(original.length, 1);
+  assert.equal(original[0].STATUS, 'Sending');
+  // Simulate a restarted worker after the recorded claim has expired.
+  const later = await f.runtime(reopened, { now: () => epoch + 60_000 }).process(input());
+  assertHeld(later, 'handoff_uncertain');
+  assert.equal(later.operationKey, first.operationKey);
+  assert.deepEqual(reopened.rows(), original);
+  f.counts(0, 0);
+});
+
+test('launch build: lost insert acknowledgment with exact ownership permits one invocation', async (t) => {
+  const f = fixture(t);
+  const writer = f.connect();
+  let committed = false;
+  writer.faults.afterInsert = () => { committed = true; throw new Error('synthetic insert reply lost'); };
+  const accepted = await f.runtime(writer).process(input());
+  assert.equal(committed, true);
+  assertAccepted(accepted);
+  f.close(writer);
+  assert.deepEqual(await f.runtime(f.connect()).process(input()), accepted);
+  f.counts(1, 1);
+});
+
+test('launch build: lost settlement acknowledgment or readback holds until accepted state is reread', async (t) => {
+  for (const fault of ['update-reply', 'readback']) {
+    const f = fixture(t);
+    const writer = f.connect();
+    let committed = false;
+    writer.faults.afterUpdate = () => {
+      committed = true;
+      if (fault === 'update-reply') throw new Error('synthetic update reply lost');
+    };
+    writer.faults.beforeRead = () => {
+      if (committed && fault === 'readback') throw new Error('synthetic settlement read unavailable');
+    };
+    const held = await f.runtime(writer).process(input());
+    assert.equal(committed, true);
+    assertHeld(held, 'storage_hold');
+    assert.equal(held.intakeCaptureConfirmed, true);
+    f.close(writer);
+    const reopened = f.connect();
+    const [row] = reopened.rows();
+    assert.equal(row.STATUS, 'Accepted');
+    assert.deepEqual(JSON.parse(row.ACCEPTANCE_JSON), receipt(f.entries('invocation')[0].request));
+    const recovered = await f.runtime(reopened).process(input());
+    assertAccepted(recovered);
+    assert.equal(recovered.operationKey, held.operationKey);
+    f.counts(1, 1);
+  }
+});
+
+test('launch build: malformed durable claim or acceptance evidence cannot authorize an effect or success', async (t) => {
+  for (const patch of [
+    { OPERATION_VERSION: 2 }, { STATUS: 'Accepted' }, { ACCEPTANCE_JSON: '{}' },
+    { PROVIDER_RESULT_REFERENCE: 'stale-receipt' }, { CLAIM_EXPIRES_AT: new Date(epoch + 3000).toISOString() },
+  ]) {
+    const f = fixture(t);
+    const connection = f.connect();
+    connection.faults.beforeInsert = (row) => Object.assign(row, patch);
+    const result = await f.runtime(connection).process(input());
+    assert.equal(result.handoffAcceptanceConfirmed, false);
+    assert.equal(connection.rows().length, 1);
+    for (const [key, value] of Object.entries(patch)) assert.equal(connection.rows()[0][key], value);
+    f.counts(0, 0);
+  }
+  // A driver can return a malformed value which a STRICT integer column
+  // would normalize or reject. Corrupt only the projection after a real insert.
+  for (const version of [true, '01', [1]]) {
+    const f = fixture(t);
+    const connection = f.connect();
+    const store = { ...connection.store, async insertUnique(...args) {
+      const readback = await connection.store.insertUnique(...args);
+      return { ...readback, row: { ...readback.row, OPERATION_VERSION: version } };
+    } };
+    const held = await f.runtime(connection, { store }).process(input());
+    assertHeld(held, 'storage_hold');
+    assert.equal(connection.rows()[0].STATUS, 'Sending');
+    f.close(connection);
+    assertHeld(await f.runtime(f.connect()).process(input()), 'handoff_uncertain');
+    f.counts(0, 0);
+  }
+  for (const patch of [
+    { ACCEPTANCE_JSON: '{}' }, { CLAIM_EXPIRES_AT: new Date(epoch + 4000).toISOString() },
+  ]) {
+    const f = fixture(t);
+    const writer = f.connect();
+    const other = f.connect();
+    async function acknowledge(request) {
+      const [row] = other.rows();
+      await other.store.conditionalUpdate(other.table, row.ROWID, patch, { OPERATION_VERSION: 1 });
+      return receipt(request);
+    }
+    const held = await f.runtime(writer, { acknowledge }).process(input());
+    assertHeld(held, 'handoff_uncertain');
+    const [changed] = other.rows();
+    assert.equal(changed.STATUS, 'Sending');
+    assert.equal(changed.OPERATION_VERSION, 1);
+    for (const [key, value] of Object.entries(patch)) assert.equal(changed[key], value);
+    assertHeld(await f.runtime(other).process(input()), 'handoff_uncertain');
+    f.counts(1, 1);
+  }
+  for (const patch of [
+    { OPERATION_VERSION: 3 },
+    { UPDATED_AT: new Date(epoch - 1).toISOString() },
+    { UPDATED_AT: new Date(epoch + 1).toISOString() },
+  ]) {
+    const f = fixture(t);
+    const writer = f.connect();
+    const original = await f.runtime(writer).process(input());
+    assertAccepted(original);
+    await writer.store.conditionalUpdate(writer.table, writer.rows()[0].ROWID, patch, { OPERATION_VERSION: 2 });
+    f.close(writer);
+    const replay = await f.runtime(f.connect()).process(input());
+    assert.equal(replay.handoffAcceptanceConfirmed, false);
+    assert.equal(replay.operationKey, original.operationKey);
+    f.counts(1, 1);
+  }
+});
