@@ -17,7 +17,9 @@ const bindingB = Object.freeze({
   ...bindingA, companyId: 'synthetic-company-b', agentId: 'synthetic-agent-b',
   destinationId: 'synthetic-office-b',
 });
-const intake = Object.freeze({ serviceRef: 'service-a', localityRef: 'area-a' });
+const companyName = 'Synthetic Fixture Plumbing';
+const intake = Object.freeze({ issue: 'Synthetic leaking sink', serviceAddress: '17 Example Fixture Lane',
+  callbackNumber: '+12025550107' });
 const epoch = Date.UTC(2026, 0, 1);
 
 function input(overrides = {}) {
@@ -25,9 +27,9 @@ function input(overrides = {}) {
     action: 'capture_and_handoff', intake, ...overrides };
 }
 
-function eligible({ operationKey, binding, payloadDigest }) {
+function eligible({ operationKey, binding, payloadDigest, intake: facts }) {
   return { status: 'eligible_normal_intake', operationKey, binding, payloadDigest,
-    ruleVersion: 'synthetic-rule-1' };
+    confirmedCallbackNumber: facts.callbackNumber, ruleVersion: 'synthetic-rule-1' };
 }
 
 function receipt({ operationKey, binding, payloadDigest }) {
@@ -89,6 +91,8 @@ function assertAccepted(result) {
   assert.equal(result.outcome, 'adapter_accepted');
   assert.equal(result.intakeCaptureConfirmed, true);
   assert.equal(result.handoffAcceptanceConfirmed, true);
+  assert.equal(result.handoffStatus, 'sent');
+  assert.equal(result.officeAcknowledged, false);
   assert.equal(result.deliveryConfirmed, false);
   assert.equal(result.humanResponseConfirmed, false);
   assert.equal(result.runtimeAuthority, false);
@@ -116,7 +120,7 @@ test('launch build: captures minimal intake and sends only to the bound destinat
   assertAccepted(result);
   f.counts(1, 1);
   const [{ request }] = f.entries('invocation');
-  const minimalIntake = { ...intake, contactRef: null };
+  const minimalIntake = intake;
   assert.deepEqual(request, { operationKey: result.operationKey, binding: bindingA,
     intake: minimalIntake, payloadDigest: request.payloadDigest });
   assert.match(request.payloadDigest, /^[a-f0-9]{64}$/);
@@ -191,8 +195,8 @@ test('launch build: changed destination configuration intake or rule conflicts w
     [{ ...bindingA, destinationId: 'office-other' }, intake, eligible],
     [{ ...bindingA, configurationVersion: 'config-other' }, intake, eligible],
     [{ ...bindingA, agentId: 'agent-other' }, intake, eligible],
-    [bindingA, { ...intake, serviceRef: 'service-other' }, eligible],
-    [bindingA, { ...intake, contactRef: 'contact-added' }, eligible],
+    [bindingA, { ...intake, issue: 'Synthetic second leak' }, eligible],
+    [bindingA, { ...intake, callbackNumber: '+12025550108' }, eligible],
     [bindingA, intake, (request) => ({ ...eligible(request), ruleVersion: 'new-rule' })],
   ]) {
     const result = await f.runtime(other, { binding, resolveEligibility: resolver })
@@ -208,9 +212,9 @@ test('launch build: companies and distinct logical requests have independent ope
   const f = fixture(t);
   const connection = f.connect();
   const requests = [
-    input({ intake: { ...intake, contactRef: 'contact-a' } }),
-    input({ binding: bindingB, intake: { serviceRef: 'service-b', localityRef: 'area-b', contactRef: 'contact-b' } }),
-    input({ logicalRequestId: 'request-two', intake: { ...intake, contactRef: 'contact-two' } }),
+    input(),
+    input({ binding: bindingB, intake: { ...intake, serviceAddress: '19 Example Fixture Lane' } }),
+    input({ logicalRequestId: 'request-two', intake: { ...intake, callbackNumber: '+12025550109' } }),
   ];
   const keys = new Set();
   for (const request of requests) {
@@ -286,7 +290,7 @@ test('launch build: unsupported actions and arbitrary intake instructions hold b
   }
   for (const invalid of [
     { ...intake, instructions: 'synthetic-instruction' }, { ...intake, callerMessage: 'synthetic-message' },
-    { ...intake, serviceRef: 'arbitrary instruction text' }, { ...intake, contactRef: 'x'.repeat(97) },
+    { ...intake, issue: '  ' }, { ...intake, serviceAddress: '  ' }, { ...intake, callbackNumber: 'invalid' },
     { localityRef: 'area-only' }, { serviceRef: 'service-only' },
   ]) assertHeld(await worker.process(input({ intake: invalid })), 'input_hold');
   assert.equal(resolutions, 0);
@@ -510,4 +514,103 @@ test('launch build: malformed durable claim or acceptance evidence cannot author
     assert.equal(replay.operationKey, original.operationKey);
     f.counts(1, 1);
   }
+});
+
+test('launch build: reads the current greeting for each call and preserves disclosure when named', async (t) => {
+  const f = fixture(t);
+  let config = { binding: bindingA, companyName };
+  const worker = f.runtime(f.connect(), { readGreetingConfig(binding) {
+    assert.deepEqual(binding, bindingA);
+    return config;
+  } });
+  const unnamed = 'Thank you for calling Synthetic Fixture Plumbing. I’m the team’s virtual assistant. How can I help you today?';
+  for (const value of [{}, { assistantName: '' }, { assistantName: ' \t ' }, { assistantName: null }]) {
+    config = { binding: bindingA, companyName, ...value };
+    assert.equal(await worker.startCall(), unnamed);
+  }
+  config.assistantName = '  Rowan  ';
+  assert.equal(await worker.startCall(), 'Thank you for calling Synthetic Fixture Plumbing. I’m Rowan, the team’s virtual assistant. How can I help you today?');
+  config.assistantName = '';
+  assert.equal(await worker.startCall(), unnamed);
+  for (config of [null, { binding: bindingB, companyName }, { binding: bindingA, companyName: ' ' },
+    { binding: bindingA, companyName, assistantName: 1 }]) {
+    await assert.rejects(worker.startCall());
+  }
+  f.counts(0, 0);
+});
+
+test('launch build: requires complete final intake and independent callback confirmation before sending', async (t) => {
+  const f = fixture(t);
+  const connection = f.connect();
+  const worker = f.runtime(connection);
+  for (const field of Object.keys(intake)) {
+    const partial = { ...intake };
+    delete partial[field];
+    assertHeld(await worker.process(input({ intake: partial })), 'input_hold');
+  }
+  for (const confirmedCallbackNumber of [undefined, null, true, '+12025550108']) {
+    const unverified = f.runtime(connection, { resolveEligibility(r) {
+      return { ...eligible(r), confirmedCallbackNumber };
+    } });
+    assertHeld(await unverified.process(input()), 'eligibility_hold');
+  }
+  assertHeld(await worker.process(input({ intake: { ...intake, confirmedCallbackNumber: intake.callbackNumber } })), 'input_hold');
+  assert.deepEqual(connection.rows(), []);
+  f.counts(0, 0);
+  // Model a correction: the eligibility source still holds the previously
+  // confirmed number until the caller confirms the corrected one.
+  let confirmedCallbackNumber = intake.callbackNumber;
+  const corrected = { ...intake, callbackNumber: '+12025550108' };
+  const finalIntake = f.runtime(connection, { resolveEligibility(r) {
+    return { ...eligible(r), confirmedCallbackNumber };
+  } });
+  assertHeld(await finalIntake.process(input({ intake: corrected })), 'eligibility_hold');
+  f.counts(0, 0);
+  confirmedCallbackNumber = corrected.callbackNumber;
+  assertAccepted(await finalIntake.process(input({ intake: { ...corrected, issue: '  ' + intake.issue + ' ' } })));
+  assert.deepEqual(f.entries('effect')[0].intake, corrected);
+  f.counts(1, 1);
+});
+
+test('launch build: only an exact office acknowledgment advances a sent handoff without resending', async (t) => {
+  const f = fixture(t);
+  const writer = f.connect();
+  assertAccepted(await f.runtime(writer).process(input()));
+  const { request } = f.entries('invocation')[0];
+  const office = { ...receipt(request), status: 'office_acknowledged' };
+  f.close(writer);
+  const connection = f.connect();
+  let response;
+  const worker = f.runtime(connection, { readOfficeAcknowledgment(query) {
+    assert.deepEqual(query, { binding: bindingA, operationKey: request.operationKey,
+      payloadDigest: request.payloadDigest, receiptRef: office.receiptRef });
+    return response;
+  } });
+  for (response of [null, receipt(request), { ...office, binding: bindingB },
+    { ...office, operationKey: 'wrong' }, { ...office, receiptRef: 'wrong' },
+    { ...office, payloadDigest: 'wrong' }]) {
+    assertAccepted(await worker.process(input()));
+  }
+  response = office;
+  const acknowledged = await worker.process(input());
+  assert.equal(acknowledged.handoffStatus, 'acknowledged');
+  assert.equal(acknowledged.officeAcknowledged, true);
+  assert.equal(acknowledged.deliveryConfirmed, true);
+  assert.equal(acknowledged.humanResponseConfirmed, false);
+  for (const key of ['booking', 'estimate', 'responseTime', 'callerMessage']) assert.equal(acknowledged[key], null);
+  f.counts(1, 1);
+});
+
+test('launch build: unavailable urgent escalation ends unresolved without a second destination', async (t) => {
+  const f = fixture(t);
+  const connection = f.connect();
+  const worker = f.runtime(connection, { resolveEligibility(r) {
+    return { ...eligible(r), status: 'urgent_destination_unavailable' };
+  } });
+  const unresolved = await worker.process(input());
+  assertHeld(unresolved, 'urgent_unresolved');
+  assert.equal(unresolved.handoffStatus, 'unconfirmed');
+  for (const key of ['booking', 'estimate', 'responseTime', 'callerMessage']) assert.equal(unresolved[key], null);
+  assert.deepEqual(connection.rows(), []);
+  f.counts(0, 0);
 });

@@ -87,6 +87,10 @@ const draftGroup = {
 const launchGroup = {
   id: 'launch-catch-handoff', scope: 'launch-normalized-intake-build', file: 'launch-catch-handoff.test.js',
   names: [
+    'reads the current greeting for each call and preserves disclosure when named',
+    'requires complete final intake and independent callback confirmation before sending',
+    'only an exact office acknowledgment advances a sent handoff without resending',
+    'unavailable urgent escalation ends unresolved without a second destination',
     'captures minimal intake and sends only to the bound destination',
     'replays an accepted request after closing and reopening the store',
     'concurrent requests across connections share a single invocation',
@@ -130,8 +134,8 @@ function main() {
     nativeChecks: { status: 'NOT_RUN', providerCalls: 0, providerSimulations: 0 },
     offline: [], pendingPaidScenarios: scenarios.heldScenarios,
     launchBuild: {
-      profile: 'launch_v1', contractVersion: 'launch-catch-handoff/1',
-      boundary: 'normalized-intake-to-durable-claim-to-local-mock-destination',
+      profile: 'launch_v1', contractVersion: require('../launch-catch-handoff').CONTRACT_VERSION,
+      boundary: 'post-notice-greeting-and-verified-intake-to-local-office-readback',
       runtimeAuthority: false, nativeWiring: 'HOLD',
       implementationSha256: createHash('sha256').update(fs.readFileSync(path.resolve(__dirname,
         '../launch-catch-handoff.js'))).digest('hex'),

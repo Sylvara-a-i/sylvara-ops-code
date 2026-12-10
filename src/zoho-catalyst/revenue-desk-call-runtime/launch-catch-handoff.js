@@ -2,13 +2,13 @@
 
 const { randomBytes } = require('node:crypto');
 const { keyedDigest } = require('./functions/revenue_desk_call_gateway/lib/security');
+const { e164, string } = require('./functions/revenue_desk_call_gateway/lib/validation');
 const { invariant } = require('./functions/revenue_desk_call_gateway/lib/errors');
 
 // Dormant build component: no route, provider adapter, deployment schema or paid
 // activation. The existing Free Test worker must not consume these records.
-// Eligibility and caller wording remain separate, unresolved contracts. The
-// default resolver holds everything; a caller cannot supply its own eligibility.
-const CONTRACT_VERSION = 'launch-catch-handoff/1';
+// Eligibility is server-owned. The default resolver holds every request.
+const CONTRACT_VERSION = 'launch-catch-handoff/2';
 const BINDING_FIELDS = ['companyId', 'agentId', 'configurationVersion',
   'destinationId', 'environment', 'profile'];
 const IMMUTABLE = ['OPERATION_KEY', 'CONTRACT_VERSION', 'CLIENT_ID', 'BINDING_JSON',
@@ -35,12 +35,26 @@ function snapshotBinding(value) {
   return Object.freeze(binding);
 }
 
-function result(outcome, operationKey = null, intakeCaptureConfirmed = false) {
+function singleLine(value, field, maximum) {
+  const normalized = string(value, field, { maximum });
+  invariant(!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(normalized),
+    'LAUNCH_INPUT_INVALID', 'Launch requires single-line text.');
+  return normalized;
+}
+
+function displayName(value, field) {
+  const name = singleLine(value, field, 96);
+  invariant(/^[\p{L}\p{N}][\p{L}\p{M}\p{N} '&’.\-]*$/u.test(name),
+    'LAUNCH_CONFIGURATION_INVALID', 'Launch requires a valid display name.');
+  return name;
+}
+
+function result(outcome, operationKey = null, intakeCaptureConfirmed = false, officeAcknowledged = false) {
   return Object.freeze({ outcome, operationKey, intakeCaptureConfirmed,
     handoffAcceptanceConfirmed: outcome === 'adapter_accepted',
-    // Adapter acceptance is neither delivery nor a human response. There is no
-    // caller-language generator or booking/estimate/time commitment capability.
-    deliveryConfirmed: false, humanResponseConfirmed: false,
+    // Only a separately read office receipt can advance the handoff beyond sent.
+    handoffStatus: officeAcknowledged ? 'acknowledged' : outcome === 'adapter_accepted' ? 'sent' : 'unconfirmed',
+    officeAcknowledged, deliveryConfirmed: officeAcknowledged, humanResponseConfirmed: false,
     booking: null, estimate: null, responseTime: null, callerMessage: null,
     runtimeAuthority: false });
 }
@@ -63,10 +77,10 @@ function validChronology(row) {
     && values[2] > values[0] && values[2] - values[0] <= 60_000;
 }
 
-function validAcceptance(receipt, request) {
+function validReceipt(receipt, request, status) {
   try {
     exactObject(receipt, ['status', 'operationKey', 'binding', 'payloadDigest', 'receiptRef']);
-    return receipt.status === 'accepted' && receipt.operationKey === request.operationKey
+    return receipt.status === status && receipt.operationKey === request.operationKey
       && JSON.stringify(snapshotBinding(receipt.binding)) === JSON.stringify(request.binding)
       && receipt.payloadDigest === request.payloadDigest && Boolean(reference(receipt.receiptRef));
   } catch { return false; }
@@ -88,19 +102,21 @@ async function bounded(operation, timeoutMs) {
  * implement the shared Catalyst store's unique insert + readback and versioned
  * CAS semantics. Native table partitioning and adapter wiring remain HOLD.
  *
- * Intake contains references to already minimized facts, never transcripts or
- * arbitrary instructions. The resolver must verify notice, safety, service,
- * geography, contact disposition and destination for this exact request; absent
- * approved rules it returns HOLD. Synthetic acceptance supplies a local resolver.
+ * Only the three bounded intake facts reach the office adapter. The trusted
+ * eligibility source must independently verify permission and the caller's
+ * confirmation of the final callback number for this exact request and digest.
+ * Only synthetic data are authorized in this build.
  */
 function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keySecret,
-  resolveEligibility = async () => null, handoff, now = Date.now, timeoutMs = 5000 }) {
+  resolveEligibility = async () => null, readGreetingConfig = async () => null,
+  readOfficeAcknowledgment = async () => null, handoff, now = Date.now, timeoutMs = 5000 }) {
   const binding = snapshotBinding(suppliedBinding);
   const bindingJson = JSON.stringify(binding);
   invariant(store && ['unique', 'insertUnique', 'mutate'].every((name) => typeof store[name] === 'function')
     && typeof table === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(table)
     && typeof keySecret === 'string' && keySecret.length >= 32 && keySecret.length <= 256
     && typeof resolveEligibility === 'function' && typeof handoff === 'function'
+    && typeof readGreetingConfig === 'function' && typeof readOfficeAcknowledgment === 'function'
     && typeof now === 'function' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 60_000,
   'LAUNCH_CONFIGURATION_INVALID', 'Launch build dependencies are invalid.');
 
@@ -111,7 +127,22 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
     return value;
   }
 
-  function readResult(row, expected, request) {
+  // Resolve the server-owned configuration at every post-notice call start.
+  // A failed lookup cannot silently reuse a previous name or tenant.
+  async function startCall() {
+    const config = await bounded(() => readGreetingConfig(binding), timeoutMs);
+    exactObject(config, ['binding', 'companyName', 'assistantName'], ['binding', 'companyName']);
+    invariant(JSON.stringify(snapshotBinding(config.binding)) === bindingJson,
+      'LAUNCH_BINDING_INVALID', 'Greeting configuration binding differs.');
+    const company = displayName(config.companyName, 'companyName');
+    const name = config.assistantName == null
+      || (typeof config.assistantName === 'string' && !config.assistantName.trim())
+      ? '' : displayName(config.assistantName, 'assistantName');
+    const identity = name ? `I’m ${name}, the team’s virtual assistant.` : 'I’m the team’s virtual assistant.';
+    return `Thank you for calling ${company}. ${identity} How can I help you today?`;
+  }
+
+  async function readResult(row, expected, request) {
     if (!matches(row, expected)) return result('identity_conflict', request.operationKey);
     if (!validChronology(row) || Date.parse(row.UPDATED_AT) > clock()
       || ![1, '1', 2, '2'].includes(row.OPERATION_VERSION)) {
@@ -120,9 +151,18 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
     if (row.STATUS === 'Accepted' && [2, '2'].includes(row.OPERATION_VERSION)) {
       let receipt;
       try { receipt = JSON.parse(row.ACCEPTANCE_JSON); } catch { /* Hold corrupt evidence. */ }
-      if (null === row.SEND_TOKEN && validAcceptance(receipt, request)
+      if (null === row.SEND_TOKEN && validReceipt(receipt, request, 'accepted')
         && row.PROVIDER_RESULT_REFERENCE === receipt.receiptRef) {
-        return result('adapter_accepted', request.operationKey, true);
+        let acknowledged = false;
+        try {
+          const office = await bounded(() => readOfficeAcknowledgment(Object.freeze({
+            operationKey: request.operationKey, binding, payloadDigest: request.payloadDigest,
+            receiptRef: receipt.receiptRef,
+          })), timeoutMs);
+          acknowledged = validReceipt(office, request, 'office_acknowledged')
+            && office.receiptRef === receipt.receiptRef;
+        } catch { /* Missing office evidence leaves the durable send intact. */ }
+        return result('adapter_accepted', request.operationKey, true, acknowledged);
       }
     }
     // Sending also covers a crash between claim and invocation. Zero or one
@@ -138,10 +178,10 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
       logicalRequestId = reference(input.logicalRequestId);
       if (JSON.stringify(snapshotBinding(input.binding)) !== bindingJson) return result('binding_hold');
       if (input.action !== 'capture_and_handoff') return result('unsupported_action_hold');
-      exactObject(input.intake, ['serviceRef', 'localityRef', 'contactRef'], ['serviceRef', 'localityRef']);
-      intake = Object.freeze({ serviceRef: reference(input.intake.serviceRef),
-        localityRef: reference(input.intake.localityRef),
-        contactRef: input.intake.contactRef == null ? null : reference(input.intake.contactRef) });
+      exactObject(input.intake, ['issue', 'serviceAddress', 'callbackNumber']);
+      intake = Object.freeze({ issue: singleLine(input.intake.issue, 'issue', 240),
+        serviceAddress: singleLine(input.intake.serviceAddress, 'serviceAddress', 200),
+        callbackNumber: e164(input.intake.callbackNumber, 'callbackNumber') });
     } catch { return result('input_hold'); }
 
     // The request key excludes mutable facts/configuration/destination. Changing
@@ -154,11 +194,16 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
     let eligibility;
     try {
       eligibility = await bounded(() => resolveEligibility(request), timeoutMs);
-      exactObject(eligibility, ['status', 'operationKey', 'binding', 'payloadDigest', 'ruleVersion']);
-      if (eligibility.status !== 'eligible_normal_intake'
-        || eligibility.operationKey !== operationKey || eligibility.payloadDigest !== payloadDigest
+      const evidenceFields = ['status', 'operationKey', 'binding', 'payloadDigest', 'ruleVersion'];
+      exactObject(eligibility, [...evidenceFields, 'confirmedCallbackNumber'], evidenceFields);
+      if (eligibility.operationKey !== operationKey || eligibility.payloadDigest !== payloadDigest
         || JSON.stringify(snapshotBinding(eligibility.binding)) !== bindingJson) return result('eligibility_hold', operationKey);
       reference(eligibility.ruleVersion);
+      // The reviewed eligibility source owns urgency and destination availability.
+      // An unavailable urgent route cannot fall through to an ordinary send.
+      if (eligibility.status === 'urgent_destination_unavailable') return result('urgent_unresolved', operationKey);
+      if (eligibility.status !== 'eligible_normal_intake'
+        || eligibility.confirmedCallbackNumber !== intake.callbackNumber) return result('eligibility_hold', operationKey);
     } catch { return result('eligibility_hold', operationKey); }
 
     const token = randomBytes(16).toString('hex');
@@ -204,7 +249,7 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
           'LAUNCH_CLAIM_EXPIRED', 'Launch claim expired before invocation.');
         return handoff(request);
       }, remaining);
-      if (clock() < Date.parse(claim.CLAIM_EXPIRES_AT) && validAcceptance(receipt, request)) {
+      if (clock() < Date.parse(claim.CLAIM_EXPIRES_AT) && validReceipt(receipt, request, 'accepted')) {
         // Snapshot the exact validated echo; mutable adapter objects cannot alter
         // the evidence later while durable settlement awaits readback.
         acceptance = Object.freeze({ status: 'accepted', operationKey, binding,
@@ -214,7 +259,7 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
     return settle(acceptance);
   }
 
-  return Object.freeze({ process });
+  return Object.freeze({ startCall, process });
 }
 
 module.exports = { createLaunchCatchHandoff, CONTRACT_VERSION };
