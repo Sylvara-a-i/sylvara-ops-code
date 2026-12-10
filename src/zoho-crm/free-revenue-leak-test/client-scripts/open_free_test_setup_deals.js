@@ -4,7 +4,7 @@
  * Security: The server-side CRM function performs the authoritative Deal reads,
  * guarded initialization, Catalyst request, and response checks. This browser
  * boundary independently validates its result before external navigation.
- * Failure: No navigation, retry, response logging, or sensitive error output.
+ * Recovery: Only an operator can reopen a validated link in this invocation.
  */
 
 const expectedModule = "Deals";
@@ -12,29 +12,8 @@ const functionApiName = "issue_revenue_leak_test_setup_zdk";
 const accessUrlPrefix = "{{FORM2_ACCESS_PUBLIC_URL}}#setupToken=";
 const recordIdPattern = /^[1-9][0-9]{9,29}$/;
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
-let loaderVisible = false;
-let acceptedAccessUrl = "";
 
-try {
-  const moduleApiName = typeof $Page.module === "string" ? $Page.module.trim() : "";
-  const recordId = typeof $Page.record_id === "string" ? $Page.record_id.trim() : "";
-  if (moduleApiName !== expectedModule || !recordIdPattern.test(recordId)) {
-    throw new Error("invalid_page_context");
-  }
-
-  // ZDK requires a JSON object here. An ES Map serializes as an empty object
-  // at the provider boundary, so the CRM function never receives its inputs.
-  const parameters = {
-    deal_id: recordId,
-  };
-  ZDK.Client.showLoader({
-    type: "page",
-    template: "spinner",
-    message: "Preparing secure Free-Test Setup access...",
-  });
-  loaderVisible = true;
-
-  const response = ZDK.Apps.CRM.Functions.execute(functionApiName, parameters);
+function validatedAccessUrl(response, recordId) {
   if (
     response === null ||
     typeof response !== "object" ||
@@ -51,12 +30,11 @@ try {
   }
 
   const envelope = JSON.parse(response.details.output);
-  const envelopeKeys = Object.keys(envelope).sort();
   if (
     envelope === null ||
     typeof envelope !== "object" ||
     Array.isArray(envelope) ||
-    JSON.stringify(envelopeKeys) !==
+    JSON.stringify(Object.keys(envelope).sort()) !==
       JSON.stringify(["accessUrl", "ok", "schemaVersion"]) ||
     envelope.schemaVersion !== "crm-launch-v1" ||
     envelope.ok !== true ||
@@ -79,31 +57,54 @@ try {
     throw new Error("invalid_access_url");
   }
 
-  acceptedAccessUrl = accessUrl;
-} catch (error) {
-  acceptedAccessUrl = "";
-} finally {
-  if (loaderVisible) {
-    try {
-      ZDK.Client.hideLoader();
-    } catch (error) {
-      acceptedAccessUrl = "";
-    }
-  }
+  return accessUrl;
 }
 
-if (acceptedAccessUrl !== "") {
-  try {
-    $Client.openURL(acceptedAccessUrl);
-  } catch (error) {
-    ZDK.Client.showMessage(
-      "Free-Test Setup could not be opened. No automatic retry was attempted.",
-      { type: "error" },
-    );
+let recoveryMessage =
+  "No link was requested. Reopen the intended Deal in CRM, then tap Open Free-Test Setup.";
+try {
+  const moduleApiName = typeof $Page.module === "string" ? $Page.module.trim() : "";
+  const recordId = typeof $Page.record_id === "string" ? $Page.record_id.trim() : "";
+  if (moduleApiName !== expectedModule || !recordIdPattern.test(recordId)) {
+    throw new Error("invalid_page_context");
   }
-} else {
-  ZDK.Client.showMessage(
-    "Free-Test Setup could not be opened. No automatic retry was attempted.",
-    { type: "error" },
-  );
+  if (typeof $Client.openURL !== "function" || typeof ZDK.Apps.CRM.Functions.execute !== "function") {
+    throw new Error("launcher_unavailable");
+  }
+
+  // ZDK requires a plain JSON object to pass the Deal ID to the CRM function.
+  const parameters = {
+    deal_id: recordId,
+  };
+  ZDK.Client.showLoader({
+    type: "page",
+    template: "spinner",
+    message: "Preparing secure Free-Test Setup access...",
+  });
+  let issuedUrl;
+  try {
+    // A thrown call or unusable reply cannot rule out an already-issued link.
+    recoveryMessage =
+      "Link issuance is unconfirmed. Stay on this Deal and ask an admin to check Setup Access Status and Setup Access Issued At before retrying.";
+    const response = ZDK.Apps.CRM.Functions.execute(functionApiName, parameters);
+    issuedUrl = validatedAccessUrl(response, recordId);
+    recoveryMessage =
+      "A link was issued. Check your open tabs for Free-Test Setup. If it is missing, ask an admin for help with this Deal. Do not request another link.";
+  } finally {
+    ZDK.Client.hideLoader();
+  }
+
+  const openIssuedLink = () => $Client.openURL(issuedUrl);
+  try {
+    openIssuedLink();
+  } catch (error) {
+    const reopen = ZDK.Client.showConfirmation(
+      "A link was issued for this Deal. Use the Free-Test Setup tab if it opened, or open the same link here.",
+      "Open same link",
+      "Stay on Deal",
+    );
+    if (reopen === true) openIssuedLink();
+  }
+} catch (error) {
+  ZDK.Client.showMessage(recoveryMessage, { type: "error" });
 }
