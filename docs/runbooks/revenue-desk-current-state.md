@@ -1,11 +1,22 @@
 # Revenue Desk Current Delivery State
 
-- Reviewed: **2026-12-05 UTC** (earlier dated evidence retained)
+- Reviewed: **2026-12-10 UTC** (earlier dated evidence retained)
 - Scope: sanitized repository decisions, completed source work, and remaining qualification
 - Overall classification: **v0.5 completion and live acceptance remain open**
 - This record grants no deployment, activation, spending, charging, customer-delivery, or launch authority.
 
 Use this record for the current delivery checkpoint. The [release contract](../product/free-revenue-leak-test-release-contract.md) defines required target behavior, not installed state. Dated deployment records remain evidence only for their recorded revision, environment, observation, and limits. A source merge, offline test, or green CI run does not prove native deployment or acceptance.
+
+## December 10, 2026 UTC: Release Checkpoint
+
+**Verified milestones: v0.5 6/10; v1.0 3/7.** No additional milestone passed. This checkpoint supersedes the December 5 next steps where noted below; the prior observations remain historical evidence.
+
+| Workstream | Progress to keep | Next acceptance evidence |
+| --- | --- | --- |
+| Form 2 | Dropdown comparison completed. Prior native QA submission proved transport only; source checks for safe iPad launcher recovery passed in [draft PR #234](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/234). | Verify receiver authentication and isolation from CRM and customer delivery. Then make one approved native synthetic submission, independently read back exactly one matching durable receipt, and disarm test ingress. Investigate an ambiguous outcome before retrying. Native iPad launch, full setup authorization and signature are separate evidence. |
+| Foundation | Keep the passed hosted single write, lost SQL acknowledgment recovery and restored artifact. Do not repeat them. The paired run produced one durable row but did not prove overlap. Four projected meters fit in the reviewed cycle. | Before requesting separate run authorization, verify SQL Data Store storage headroom including unposted usage and bound total incremental cost. The omitted storage line and zero net usage do not establish headroom; a support inquiry is open. No new hosted jobs are cleared. |
+| Voice and Reporting | Internal synthetic rehearsal covered duplicate, spam and staff exclusions, limits and fallback. It is not native routing, delivery, or report evidence. WorkDrive's versioned synthetic canary is not a Journey report. | Carry one internal Journey through setup and authorization, actual routing, private transcript, monitored-inbox handoff, and independently verified stop/restoration. Reconcile the same cohort to CRM and Analytics and read back the exact stored private report and its internal delivery. Full release still needs both public booking and CRM/iPad intake paths. No pilot outreach before the working internal workflow. |
+| v1 Billing | The live-connected receiver still uses Node 18 despite its Development label. The Node 24 candidate passed offline checks; no isolated Billing QA receiver was verified. | Verify a separate receiver and bound all reachable costs, then qualify signed synthetic ingress without production egress. Keep live routing unchanged until the replacement and recovery path are verified and the cutover is authorized. Do not assume Node 18 is a dependable rollback. |
 
 ## December 5, 2026 UTC: Current-State Reconciliation
 
