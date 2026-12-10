@@ -37,12 +37,13 @@ module.exports = async function receiveSyntheticEvent(req, res) {
   const canonical = buildStringToSign(req.url, 'application/json', text);
   if (!verifyHmacAnySecret([key], signature, canonical).verified) return finish(401);
 
-  // Bind exact bytes to one synthetic fixture. Never log caller-controlled fields.
-  if (text !== JSON.stringify({ event: 'receiver_qa', event_id: eventId })) return finish(422);
+  // Bind exact bytes to one synthetic fixture. Extract only the validated synthetic reference for the receipt.
+  const fixture = /^\{"event":"receiver_qa","event_id":"(qa-[a-f0-9]{32})"\}$/.exec(text);
+  if (!fixture || fixture[0] !== text || fixture[1] !== eventId) return finish(422);
   if (!withinWindow()) return finish(503);
   if (acceptedEvent === eventId) return finish(409);
   acceptedEvent = eventId;
-  console.info(JSON.stringify({ kind: 'billing_receiver_qa', event_id: eventId,
+  console.info(JSON.stringify({ kind: 'billing_receiver_qa', event_id: fixture[1],
     signature_accepted: true, node: process.versions.node }));
   return finish(204);
 };

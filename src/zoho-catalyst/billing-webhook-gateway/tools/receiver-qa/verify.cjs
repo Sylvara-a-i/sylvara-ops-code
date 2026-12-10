@@ -52,6 +52,8 @@ async function verify() {
   await check('changedBytes', 401, { data: body + ' ', signature: sign(body) });
   await check('wrongType', 415, { headers: { 'content-type': 'text/plain' } });
   await check('signedDifferentEvent', 422, { data: '{}' });
+  await check('otherSyntheticId', 422, { data: body.replace(eventId, 'qa-' + (eventId[3] === '0' ? '1' : '0').repeat(32)) });
+  await check('signedTrailingNewline', 422, { data: body + '\n' });
   await check('oversize', 400, { data: 'X'.repeat(513) });
   await check('malformedUtf8', 400, { data: Buffer.from([255]) });
   await check('bom', 400, { data: '\uFEFF' + body, signature: sign(body) });
