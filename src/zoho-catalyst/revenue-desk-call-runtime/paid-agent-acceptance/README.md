@@ -78,6 +78,14 @@ The source guard requires `expectedBehavior: null` in every retained HOLD. The d
 - **D5. Company isolation.** Approve the immutable binding fields and neutral response to missing, mixed, stale or caller-supplied bindings. Supply private, independent ownership readback for both companies' agent, configuration, profile and environment mappings, and native negative evidence for missing, stale and cross-company bindings.
 - **D6. Handoff reconciliation.** The bounded build implements no blind resend after ambiguity. Native channel, request-key derivation, tenant/configuration/destination binding, reconciliation owner and caller-facing uncertainty language still need approval. Supply the recovery procedure, exact-operation receipt semantics and native fault-injection evidence for lost acknowledgment, replay, conflicting identity and separate requests.
 
+### Development mail submission
+
+The dormant [QA sender](../launch-qa-mail.js) uses the [Catalyst Send Email API](https://docs.catalyst.zoho.com/en/api/code-reference/cloud-scale/mail/send-email/). Its only entry point runs the existing Launch claim and eligibility checks. The private enrollment must bind the approved sender and sole internal QA alias to the destination pin. The bootstrap must independently verify the US Development project, mailbox forwarding state, and scoped service identity before supplying a short-lived token. Keep the sender unassigned pending that readback and exact native test approval.
+
+A matching response records provider submission. The internal mailbox owner must independently verify receipt and acknowledge the same handoff ID. A timeout, redirect or unexpected response leaves the durable operation pending reconciliation. Replay reads that operation without sending again. The deployed table-read job has no dependency on this module.
+
+Run `node --test src/zoho-catalyst/revenue-desk-call-runtime/paid-agent-acceptance/launch-qa-mail.test.js` from the repository root to check the sender using synthetic responses and a local durable store.
+
 ## Goal 2 native acceptance checklist • HOLD
 
 The source fixtures bind **Synthetic Fixture Plumbing** to `synthetic-company-a`, `synthetic-agent-a`, `synthetic-config-1`, and the internal-only `synthetic-office-a` sink in Development. The configured name is Rowan. These labels identify offline fixtures. Actual provider, internal destination and isolated storage bindings require private independent readback.

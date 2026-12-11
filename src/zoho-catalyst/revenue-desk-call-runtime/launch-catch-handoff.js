@@ -286,7 +286,7 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
       const receipt = await bounded(() => {
         invariant(clock() < Date.parse(claim.CLAIM_EXPIRES_AT),
           'LAUNCH_CLAIM_EXPIRED', 'Launch claim expired before invocation.');
-        return handoff(request);
+        return handoff(request, { signal: AbortSignal.timeout(remaining) });
       }, remaining);
       if (clock() < Date.parse(claim.CLAIM_EXPIRES_AT) && validReceipt(receipt, request, 'accepted')) {
         // Snapshot the exact validated echo; mutable adapter objects cannot alter
