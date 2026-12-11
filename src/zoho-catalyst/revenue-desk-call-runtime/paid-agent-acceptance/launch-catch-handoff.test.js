@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { createLaunchCatchHandoff } = require('../launch-catch-handoff');
+const { createLaunchCatchHandoff, createLaunchQaMailEnvelope } = require('../launch-catch-handoff');
+const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { openLaunchStore } = require('./helpers/launch-store.cjs');
 
 const bindingA = Object.freeze({
@@ -144,6 +145,42 @@ test('launch build: captures minimal intake and sends only to the bound destinat
   assert.equal(settled.PROVIDER_RESULT_REFERENCE, receipt(request).receiptRef);
 });
 
+test('launch build: prepares only the enrolled QA envelope under one durable handoff ID', async (t) => {
+  const f = fixture(t);
+  const keySecret = 'synthetic-launch-only-stable-key-for-tests';
+  const mailFrom = 'sender@example.invalid';
+  const qaMailbox = 'qa@example.invalid';
+  const pin = keyedDigest(keySecret, 'launch-qa-mail-destination/1', ['development', 'launch_v1',
+    bindingA.companyId, bindingA.agentId, bindingA.configurationVersion, mailFrom, qaMailbox]);
+  const binding = { ...bindingA, destinationId: 'qa_' + pin };
+  const config = { binding, keySecret, mailFrom, qaMailbox };
+  const prepare = createLaunchQaMailEnvelope(config);
+  for (const drift of [{ qaMailbox: 'elsewhere@example.invalid' }, { mailFrom: qaMailbox },
+    { qaMailbox: qaMailbox + '\n' }, { qaMailbox: qaMailbox + ',' + mailFrom },
+    { binding: { ...binding, configurationVersion: 'another-version' } },
+    { cc_email: [qaMailbox] }, { bcc_email: [qaMailbox] }]) {
+    assert.throws(() => createLaunchQaMailEnvelope({ ...config, ...drift }));
+  }
+  let prepared;
+  const worker = f.runtime(f.connect(), { binding, acknowledge(request) {
+    prepared = prepare(request);
+    for (const override of [{ to_email: [mailFrom] }, { cc: [mailFrom] }, { bcc: [mailFrom] },
+      { binding: bindingB }, { operationKey: 'wrong' }, { intake: { ...intake, issue: 'changed' } }]) {
+      assert.throws(() => prepare({ ...request, ...override }));
+    }
+    return receipt(request);
+  } });
+  const accepted = await worker.process(input({ binding }));
+  assertAccepted(accepted);
+  assert.deepEqual(prepared, { from_email: mailFrom, to_email: [qaMailbox], html_mode: false,
+    subject: 'Launch internal QA handoff ' + accepted.operationKey,
+    content: 'Issue: ' + intake.issue + '\nService address: ' + intake.serviceAddress
+      + '\nConfirmed callback: ' + intake.callbackNumber });
+  assert.ok(Object.isFrozen(prepared) && Object.isFrozen(prepared.to_email));
+  assert.deepEqual(await worker.process(input({ binding })), accepted);
+  f.counts(1, 1);
+});
+
 test('launch build: replays an accepted request after closing and reopening the store', async (t) => {
   const f = fixture(t);
   const first = f.connect();
@@ -253,6 +290,14 @@ test('launch build: missing or wrong bindings and caller overrides hold before c
   for (const override of [{ binding: null }, { destinationId: bindingB.destinationId },
     { eligibility: 'eligible_normal_intake' }, { intake: { ...intake, destinationId: bindingB.destinationId } }]) {
     assertHeld(await worker.process(input(override)), 'input_hold');
+  }
+  // Addressing belongs to private server configuration at every input boundary.
+  for (const field of ['to', 'cc', 'bcc', 'to_email', 'cc_email', 'bcc_email', 'recipient']) {
+    const injected = { [field]: 'other@example.invalid' };
+    for (const override of [injected, { binding: { ...bindingA, ...injected } },
+      { intake: { ...intake, ...injected } }]) {
+      assertHeld(await worker.process(input(override)), 'input_hold');
+    }
   }
   assert.equal(resolutions, 0);
   assert.deepEqual(connection.rows(), []);
@@ -586,7 +631,8 @@ test('launch build: only an exact office acknowledgment advances a sent handoff 
       payloadDigest: request.payloadDigest, receiptRef: office.receiptRef });
     return response;
   } });
-  for (response of [null, receipt(request), { ...office, binding: bindingB },
+  for (response of [null, receipt(request), { ...office, status: 'inbox_received' },
+    { ...office, binding: bindingB },
     { ...office, operationKey: 'wrong' }, { ...office, receiptRef: 'wrong' },
     { ...office, payloadDigest: 'wrong' }]) {
     assertAccepted(await worker.process(input()));

@@ -42,6 +42,48 @@ function singleLine(value, field, maximum) {
   return normalized;
 }
 
+function normalizedIntake(value) {
+  exactObject(value, ['issue', 'serviceAddress', 'callbackNumber']);
+  return Object.freeze({ issue: singleLine(value.issue, 'issue', 240),
+    serviceAddress: singleLine(value.serviceAddress, 'serviceAddress', 200),
+    callbackNumber: e164(value.callbackNumber, 'callbackNumber') });
+}
+
+/**
+ * Prepare the Catalyst Mail fields after the Launch claim. The private binding's
+ * destinationId must be enrolled independently for the approved sender and sole
+ * QA mailbox. This function cannot enroll a destination, send, or issue a receipt.
+ */
+function createLaunchQaMailEnvelope(config) {
+  exactObject(config, ['binding', 'keySecret', 'mailFrom', 'qaMailbox']);
+  const binding = snapshotBinding(config.binding);
+  const { keySecret, mailFrom, qaMailbox } = config;
+  // This QA profile accepts simple ASCII mailboxes only. Reject address lists,
+  // display names and control characters, including trailing line breaks.
+  const mailbox = /^[A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)*@[A-Za-z0-9-]+(?:[.][A-Za-z0-9-]+)+$/;
+  invariant([mailFrom, qaMailbox].every(value => typeof value === 'string'
+    && value.length <= 254 && value === value.trim() && mailbox.test(value)), 'LAUNCH_BINDING_INVALID', 'Invalid QA mail address.');
+  const pin = keyedDigest(keySecret, 'launch-qa-mail-destination/1', [binding.environment,
+    binding.profile, binding.companyId, binding.agentId, binding.configurationVersion, mailFrom, qaMailbox]);
+  invariant(binding.destinationId === 'qa_' + pin, 'LAUNCH_BINDING_INVALID', 'QA mail binding differs.');
+
+  return function prepare(request) {
+    exactObject(request, ['operationKey', 'binding', 'intake', 'payloadDigest']);
+    const bound = snapshotBinding(request.binding);
+    invariant(BINDING_FIELDS.every(field => bound[field] === binding[field])
+      && typeof request.operationKey === 'string' && request.operationKey.length === 71
+      && /^launch_[a-f0-9]{64}$/.test(request.operationKey),
+    'LAUNCH_BINDING_INVALID', 'QA handoff identity differs.');
+    const intake = normalizedIntake(request.intake);
+    invariant(request.payloadDigest === keyedDigest(keySecret, 'launch-intake/1', [JSON.stringify(intake)]),
+      'LAUNCH_INPUT_INVALID', 'QA intake digest differs.');
+    return Object.freeze({ from_email: mailFrom, to_email: Object.freeze([qaMailbox]),
+      subject: 'Launch internal QA handoff ' + request.operationKey,
+      content: ['Issue: ' + intake.issue, 'Service address: ' + intake.serviceAddress,
+        'Confirmed callback: ' + intake.callbackNumber].join('\n'), html_mode: false });
+  };
+}
+
 function displayName(value, field) {
   const name = singleLine(value, field, 96);
   invariant(/^[\p{L}\p{N}][\p{L}\p{M}\p{N} '&’.\-]*$/u.test(name),
@@ -178,10 +220,7 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
       logicalRequestId = reference(input.logicalRequestId);
       if (JSON.stringify(snapshotBinding(input.binding)) !== bindingJson) return result('binding_hold');
       if (input.action !== 'capture_and_handoff') return result('unsupported_action_hold');
-      exactObject(input.intake, ['issue', 'serviceAddress', 'callbackNumber']);
-      intake = Object.freeze({ issue: singleLine(input.intake.issue, 'issue', 240),
-        serviceAddress: singleLine(input.intake.serviceAddress, 'serviceAddress', 200),
-        callbackNumber: e164(input.intake.callbackNumber, 'callbackNumber') });
+      intake = normalizedIntake(input.intake);
     } catch { return result('input_hold'); }
 
     // The request key excludes mutable facts/configuration/destination. Changing
@@ -262,4 +301,4 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
   return Object.freeze({ startCall, process });
 }
 
-module.exports = { createLaunchCatchHandoff, CONTRACT_VERSION };
+module.exports = { createLaunchCatchHandoff, createLaunchQaMailEnvelope, CONTRACT_VERSION };
