@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { Readable, Writable } = require('node:stream');
 const test = require('node:test');
-const { createLaunchQaMailRuntime } = require('../launch-qa-mail');
+const { createLaunchQaMailRuntime, createLaunchQaZohoMailRuntime } = require('../launch-qa-mail');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { openLaunchStore } = require('./helpers/launch-store.cjs');
 
@@ -42,10 +42,13 @@ function setup(t, reply) {
     req.on('finish', async () => {
       try {
         const { options, bytes } = calls.at(-1);
-        const form = await new Response(bytes, { headers: { 'content-type': options.headers['Content-Type'] } }).formData();
-        const fields = Object.fromEntries(form);
-        const data = { ...fields, html_mode: false, to_email: [fields.to_email],
-          project_details: { id: 123 }, isAsync: false };
+        const contentType = options.headers['Content-Type'];
+        const json = contentType === 'application/json';
+        const fields = json ? JSON.parse(bytes.toString('utf8')) : Object.fromEntries(
+          await new Response(bytes, { headers: { 'content-type': contentType } }).formData());
+        const data = json ? { fromAddress: fields.fromAddress, toAddress: fields.toAddress,
+          subject: fields.subject, content: fields.content, messageId: '1234567890123456789' }
+          : { ...fields, html_mode: false, to_email: [fields.to_email], project_details: { id: 123 }, isAsync: false };
         const result = reply(data, fields);
         if (!result) { req.destroy(new Error('synthetic lost response')); return; }
         const res = Readable.from([Buffer.from(JSON.stringify(result.body))]);
@@ -120,6 +123,70 @@ test('Launch QA mail rejects configuration drift and caller-supplied routing bef
   const runtime = createLaunchQaMailRuntime(config);
   for (const key of ['to_email', 'cc', 'bcc', 'reply_to']) {
     assert.equal((await runtime.process({ ...input, [key]: mailFrom })).outcome, 'input_hold');
+  }
+  assert.equal(calls.length, 0);
+  assert.equal(db.rows().length, 0);
+});
+
+const mailAccount = { id: '456', address: mailFrom, dataCenter: 'US' };
+const acceptedMail = data => ({ status: 200, body: { status: { code: 200, description: 'success' }, data } });
+
+test('Zoho Mail submits only the pinned plain-text envelope and reconciles an independent acknowledgment', async t => {
+  const { config, calls, db } = setup(t, acceptedMail);
+  const options = { ...config, mailAccount };
+  const result = await createLaunchQaZohoMailRuntime(options).process(input);
+  assert.equal(result.handoffStatus, 'sent');
+  assert.equal(result.officeAcknowledged, false);
+  const [call] = calls;
+  assert.equal(call.options.hostname, 'mail.zoho.com');
+  assert.equal(call.options.path, '/api/accounts/456/messages');
+  assert.equal(call.options.method, 'POST');
+  assert.equal(call.options.agent, false);
+  assert.ok(call.options.signal instanceof AbortSignal);
+  assert.deepEqual(JSON.parse(call.bytes), { fromAddress: mailFrom, toAddress: qaMailbox,
+    subject: 'Launch internal QA handoff ' + result.operationKey, mailFormat: 'plaintext',
+    content: 'Issue: Synthetic issue\nService address: 1 Example Lane\nConfirmed callback: +12025550107' });
+  const recorded = JSON.parse(db.rows()[0].ACCEPTANCE_JSON);
+  assert.equal(recorded.receiptRef, 'mail_' + keyedDigest(keySecret, 'launch-qa-zoho-mail-acceptance/1',
+    [config.projectId, result.operationKey, binding.destinationId, recorded.payloadDigest,
+      mailAccount.id, '1234567890123456789']));
+  const replay = await createLaunchQaZohoMailRuntime({ ...options,
+    readOfficeAcknowledgment: async () => ({ ...recorded, status: 'office_acknowledged' }) }).process(input);
+  assert.equal(replay.handoffStatus, 'acknowledged');
+  assert.equal(calls.length, 1);
+});
+
+for (const [name, reply] of [
+  ['lost response', () => null],
+  ['redirect', data => ({ ...acceptedMail(data), status: 307 })],
+  ['provider rejection', data => ({ status: 200, body: { status: { code: 500 }, data } })],
+  ...Object.entries({ messageId: '', toAddress: qaMailbox + ',' + mailFrom, fromAddress: qaMailbox,
+    subject: 'other handoff', content: 'other intake', ccAddress: mailFrom, bccAddress: qaMailbox,
+    replyToAddress: qaMailbox }).map(([key, value]) => [key, data => acceptedMail({ ...data, [key]: value })]),
+]) {
+  test('Zoho Mail holds an uncertain submission without replay after ' + name, async t => {
+    const { config, calls, db } = setup(t, reply);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await createLaunchQaZohoMailRuntime({ ...config, mailAccount }).process(input);
+      assert.equal(result.outcome, 'handoff_uncertain');
+      assert.equal(result.officeAcknowledged, false);
+    }
+    assert.equal(db.rows().length, 1);
+    assert.equal(calls.length, 1);
+  });
+}
+
+test('Zoho Mail refuses account drift and recipient injection before a claim or POST', async t => {
+  const { config, calls, db } = setup(t, acceptedMail);
+  for (const change of [{ mailAccount: undefined }, { mailAccount: { ...mailAccount, id: '1/messages' } },
+    { mailAccount: { ...mailAccount, address: qaMailbox } }, { mailAccount: { ...mailAccount, dataCenter: 'EU' } },
+    { qaMailbox: mailFrom }, { jobIdentity: { ...config.jobIdentity, environment: 'Production' } }]) {
+    assert.throws(() => createLaunchQaZohoMailRuntime({ ...config, mailAccount, ...change }));
+  }
+  const runtime = createLaunchQaZohoMailRuntime({ ...config, mailAccount });
+  for (const key of ['fromAddress', 'toAddress', 'ccAddress', 'bccAddress', 'replyToAddress', 'mailAccount']) {
+    assert.equal((await runtime.process({ ...input, [key]: mailFrom })).outcome, 'input_hold');
+    assert.equal((await runtime.process({ ...input, intake: { ...input.intake, [key]: mailFrom } })).outcome, 'input_hold');
   }
   assert.equal(calls.length, 0);
   assert.equal(db.rows().length, 0);
