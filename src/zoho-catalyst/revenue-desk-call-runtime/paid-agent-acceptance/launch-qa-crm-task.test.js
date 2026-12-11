@@ -95,3 +95,39 @@ for (const [label, httpStatus, rows] of [
     assert.equal(calls.length, 1);
   });
 }
+
+test('Development job runs a single fixture twice only in its enrolled window and pool', async t => {
+  const { createTaskJob } = require('./launch-qa-job/task-job');
+  const { config, calls, db } = setup(t);
+  const now = Date.now();
+  const runKey = 'a'.repeat(64);
+  const target = { projectId: '100', poolId: '600', sandboxOrgId: '200', ownerId: '300',
+    connectionName: 'fixture', runKey, until: new Date(now + 300_000).toISOString() };
+  target.destinationId = 'qa_' + keyedDigest(runKey, 'launch-qa-crm-task-destination/1', [
+    'development', 'launch_v1', 'internal-qa', 'synthetic-task-job', 'task-test-v1', '100', '200', '300',
+  ]);
+  const job = { getAllJobParams: () => ({mode: 'synthetic_task_replay'}),
+    getProjectDetails: () => ({id: '100'}), getJobpoolDetails: () => ({type:'Function', id:'600'}) };
+  let reads = 0;
+  const app = { ...db.app, connections: () => ({ async getConnectionCredentials(name) {
+    reads++;
+    assert.equal(name, 'fixture');
+    return { headers: { Authorization: 'Zoho-oauthtoken ' + config.credential.accessToken }, parameters: {} };
+  } }) };
+  const results = [];
+  const ctx = { closeWithFailure: () => results.push(false), closeWithSuccess: () => results.push(true) };
+  async function execute(enrollment, j = job) {
+    await createTaskJob({ X_ZOHO_CATALYST_ENVIRONMENT: 'Development',
+      LAUNCH_QA_TASK_ENROLLMENT: JSON.stringify(enrollment) }, () => app, () => now)(j, ctx);
+  }
+  await execute(undefined);
+  await execute({ ...target, until: new Date(now - 1).toISOString() });
+  await execute({ ...target, poolId: '601' });
+  await execute(target, { ...job, getAllJobParams: () => ({ ...job.getAllJobParams(), ownerId: '301' }) });
+  assert.deepEqual(results, [false, false, false, false]);
+  assert.equal(reads, 0);
+  await execute(target);
+  assert.equal(results.at(-1), true);
+  assert.equal(calls.length, 1);
+  assert.equal(db.rows().length, 1);
+});

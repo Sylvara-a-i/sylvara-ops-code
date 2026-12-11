@@ -78,6 +78,7 @@ function openLaunchStore(databasePath) {
     zcql: () => ({ executeZCQLQuery }),
   };
   return {
+    app,
     store: createLaunchQaOperationStore(app, { environment: 'development', table, platformTimeoutMs: 5000 }),
     table,
     close: () => db.close(),

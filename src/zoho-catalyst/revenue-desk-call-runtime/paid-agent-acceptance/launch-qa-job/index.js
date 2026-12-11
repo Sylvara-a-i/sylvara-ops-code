@@ -1,6 +1,12 @@
 'use strict';
 
 const { createReadJob } = require('./read-job');
+const { createTaskJob } = require('./task-job');
 
-// Loading the SDK is deferred until all server-owned runtime checks pass.
-module.exports = createReadJob(process.env, context => require('zcatalyst-sdk-node').initialize(context));
+const initialize = context => require('zcatalyst-sdk-node').initialize(context);
+const readJob = createReadJob(process.env, initialize);
+const taskJob = createTaskJob(process.env, initialize);
+
+module.exports = function launchQaJob(job, context) {
+  return job.getAllJobParams()?.mode === 'synthetic_task_replay' ? taskJob(job, context) : readJob(job, context);
+};

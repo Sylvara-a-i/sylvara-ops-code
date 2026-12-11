@@ -14,7 +14,7 @@ function zohoId(value) {
 /**
  * Construct only from independently verified Development job and OAuth enrollment
  * metadata. Caller input cannot select the project, CRM organization or task owner.
- * The read-only job does not import this runtime.
+ * Only the separate synthetic task mode uses this runtime.
  */
 function createLaunchQaTaskRuntime({ projectId, sandboxOrgId, ownerId, jobIdentity, credential,
   binding, keySecret, store, resolveEligibility, readGreetingConfig, readOfficeAcknowledgment, timeoutMs }) {
@@ -33,6 +33,7 @@ function createLaunchQaTaskRuntime({ projectId, sandboxOrgId, ownerId, jobIdenti
   ]);
   if (binding.destinationId !== 'qa_' + pin) throw new Error('Launch QA task destination differs.');
   const accessToken = credential.accessToken;
+  let submitted = false;
   return createLaunchCatchHandoff({ store, table: 'LaunchQaHandoffs', binding, keySecret,
     resolveEligibility, readGreetingConfig, readOfficeAcknowledgment, timeoutMs,
     async handoff(request, { signal }) {
@@ -42,6 +43,9 @@ function createLaunchQaTaskRuntime({ projectId, sandboxOrgId, ownerId, jobIdenti
           'Confirmed callback: ' + callbackNumber].join('\n'),
         Status: 'Not Started', Send_Notification_Email: false };
       const body = Buffer.from(JSON.stringify({ data: [task], trigger: [] }));
+      // This QA runtime has a single POST budget even if durable state disappears on replay.
+      if (submitted) throw new Error('Task submission budget consumed.');
+      submitted = true;
       const response = await postOnce(HOST, '/crm/v8/Tasks', {
         Authorization: 'Zoho-oauthtoken ' + accessToken, 'Content-Type': 'application/json',
         Accept: 'application/json',
