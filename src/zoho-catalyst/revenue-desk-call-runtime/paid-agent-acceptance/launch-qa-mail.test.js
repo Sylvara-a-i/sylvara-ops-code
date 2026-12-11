@@ -47,7 +47,7 @@ function setup(t, reply) {
         const fields = json ? JSON.parse(bytes.toString('utf8')) : Object.fromEntries(
           await new Response(bytes, { headers: { 'content-type': contentType } }).formData());
         const data = json ? { fromAddress: fields.fromAddress, toAddress: fields.toAddress,
-          subject: fields.subject, content: fields.content, messageId: '1234567890123456789' }
+          subject: fields.subject, content: fields.content, messageId: '789' }
           : { ...fields, html_mode: false, to_email: [fields.to_email], project_details: { id: 123 }, isAsync: false };
         const result = reply(data, fields);
         if (!result) { req.destroy(new Error('synthetic lost response')); return; }
@@ -149,7 +149,7 @@ test('Zoho Mail submits only the pinned plain-text envelope and reconciles an in
   const recorded = JSON.parse(db.rows()[0].ACCEPTANCE_JSON);
   assert.equal(recorded.receiptRef, 'mail_' + keyedDigest(keySecret, 'launch-qa-zoho-mail-acceptance/1',
     [config.projectId, result.operationKey, binding.destinationId, recorded.payloadDigest,
-      mailAccount.id, '1234567890123456789']));
+      mailAccount.id, '789']));
   const replay = await createLaunchQaZohoMailRuntime({ ...options,
     readOfficeAcknowledgment: async () => ({ ...recorded, status: 'office_acknowledged' }) }).process(input);
   assert.equal(replay.handoffStatus, 'acknowledged');
