@@ -91,6 +91,7 @@ const launchGroup = {
     'requires complete final intake and independent callback confirmation before sending',
     'only an exact office acknowledgment advances a sent handoff without resending',
     'unavailable urgent escalation ends unresolved without a second destination',
+    'restricts the QA store to one Development handoff table',
     'prepares only the enrolled QA envelope under one durable handoff ID',
     'captures minimal intake and sends only to the bound destination',
     'replays an accepted request after closing and reopening the store',

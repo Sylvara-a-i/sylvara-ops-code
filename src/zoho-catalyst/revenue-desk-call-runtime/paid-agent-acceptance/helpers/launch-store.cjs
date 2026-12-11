@@ -4,20 +4,11 @@ const assert = require('node:assert/strict');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
-const { createCatalystStore } = require('../../functions/revenue_desk_call_gateway/lib/catalyst-store');
+const { createLaunchQaOperationStore } = require('../../functions/revenue_desk_call_gateway/lib/catalyst-store');
 
-// The gateway store requires seven distinct table names. Only the synthetic
-// operation table exists in this local database.
-const tables = {
-  DEPLOYMENT_TABLE: 'SyntheticDeployments',
-  CONFIGURATION_VERSION_TABLE: 'SyntheticConfigurationVersions',
-  EVENT_RECEIPT_TABLE: 'SyntheticEventReceipts',
-  CANONICAL_CALL_TABLE: 'SyntheticCalls',
-  NOTIFICATION_TABLE: 'SyntheticNotifications',
-  ANALYTICS_OUTBOX_TABLE: 'SyntheticOutbox',
-  OPERATION_TABLE: 'SyntheticLaunchHandoffs',
-};
-const table = tables.OPERATION_TABLE;
+// The physical table name follows the QA schema. All rows and SDK calls below
+// are local to the temporary SQLite fixture.
+const table = 'LaunchQaHandoffs';
 
 function withRowId(row) {
   return { ...row, ROWID: String(row.ROWID) };
@@ -36,7 +27,6 @@ function openLaunchStore(databasePath) {
     OPERATION_VERSION INTEGER NOT NULL,
     CONTRACT_VERSION TEXT,
     CLIENT_ID TEXT,
-    DEPLOYMENT_ID TEXT,
     BINDING_JSON TEXT,
     PAYLOAD_JSON TEXT,
     PAYLOAD_DIGEST TEXT,
@@ -53,7 +43,7 @@ function openLaunchStore(databasePath) {
   const faults = {};
   async function insertRow(row) {
     await faults.beforeInsert?.(row);
-    // createCatalystStore validates column names before calling insertRow.
+    // The store validates column names before calling insertRow.
     const columns = Object.keys(row);
     const placeholders = columns.map(() => '?').join(', ');
     const inserted = db.prepare(`INSERT INTO ${table} (${columns.join(', ')}) VALUES (${placeholders})`)
@@ -88,10 +78,21 @@ function openLaunchStore(databasePath) {
     zcql: () => ({ executeZCQLQuery }),
   };
   return {
-    store: createCatalystStore(app, { environment: 'development', tables, platformTimeoutMs: 5000 }),
+    store: createLaunchQaOperationStore(app, { environment: 'development', table, platformTimeoutMs: 5000 }),
     table,
     close: () => db.close(),
     rows: () => db.prepare(`SELECT * FROM ${table} ORDER BY ROWID`).all().map(withRowId),
+    // Simulate an independent writer corrupting a row. Keep this fixture-only
+    // access outside the worker's table-store interface.
+    corruptRow(rowId, version, patch) {
+      const fields = Object.keys(patch);
+      assert.ok(fields.length && fields.every(field => ['ACCEPTANCE_JSON', 'CLAIM_EXPIRES_AT',
+        'OPERATION_VERSION', 'UPDATED_AT'].includes(field)));
+      const assignments = fields.map(field => field + ' = ?').join(', ');
+      const result = db.prepare(`UPDATE ${table} SET ${assignments} WHERE ROWID = ? AND OPERATION_VERSION = ?`)
+        .run(...fields.map(field => patch[field]), rowId, version);
+      assert.equal(result.changes, 1);
+    },
     faults,
   };
 }

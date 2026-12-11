@@ -7,6 +7,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { createLaunchCatchHandoff, createLaunchQaMailEnvelope } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
+const { createLaunchQaOperationStore, createCatalystStore } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { openLaunchStore } = require('./helpers/launch-store.cjs');
 
 const bindingA = Object.freeze({
@@ -143,6 +144,27 @@ test('launch build: captures minimal intake and sends only to the bound destinat
   assert.equal(settled.SEND_TOKEN, null);
   assert.deepEqual(JSON.parse(settled.ACCEPTANCE_JSON), receipt(request));
   assert.equal(settled.PROVIDER_RESULT_REFERENCE, receipt(request).receiptRef);
+});
+
+test('launch build: restricts the QA store to one Development handoff table', async () => {
+  let sdkCalls = 0;
+  function unexpectedSdkCall() { sdkCalls++; throw new Error('Unexpected SDK call'); }
+  const app = { datastore: unexpectedSdkCall, zcql: unexpectedSdkCall };
+  const config = { environment: 'development', table: 'LaunchQaHandoffs', platformTimeoutMs: 5000 };
+  const store = createLaunchQaOperationStore(app, config);
+  const foreign = 'SyntheticFreeTestOperations';
+  const invalidConfiguration = { code: 'INVALID_RUNTIME_CONFIGURATION' };
+  assert.deepEqual(Object.keys(store).sort(), ['insertUnique', 'mutate', 'unique']);
+  for (const drift of [{ environment: 'production' }, { table: foreign }, { platformTimeoutMs: 0 }]) {
+    assert.throws(() => createLaunchQaOperationStore(app, { ...config, ...drift }), invalidConfiguration);
+  }
+  assert.throws(() => createCatalystStore(app, { ...config, tables: { OPERATION_TABLE: config.table } }),
+    invalidConfiguration);
+  const denied = { code: 'INVALID_DATASTORE_QUERY' };
+  await assert.rejects(store.unique(foreign, 'OPERATION_KEY', 'test'), denied);
+  await assert.rejects(store.insertUnique(foreign, 'OPERATION_KEY', { OPERATION_KEY: 'test' }, []), denied);
+  await assert.rejects(store.mutate(foreign, 'OPERATION_KEY', 'test', 'OPERATION_VERSION', () => null), denied);
+  assert.equal(sdkCalls, 0);
 });
 
 test('launch build: prepares only the enrolled QA envelope under one durable handoff ID', async (t) => {
@@ -531,7 +553,7 @@ test('launch build: malformed durable claim or acceptance evidence cannot author
     const other = f.connect();
     async function acknowledge(request) {
       const [row] = other.rows();
-      await other.store.conditionalUpdate(other.table, row.ROWID, patch, { OPERATION_VERSION: 1 });
+      other.corruptRow(row.ROWID, 1, patch);
       return receipt(request);
     }
     const held = await f.runtime(writer, { acknowledge }).process(input());
@@ -552,7 +574,7 @@ test('launch build: malformed durable claim or acceptance evidence cannot author
     const writer = f.connect();
     const original = await f.runtime(writer).process(input());
     assertAccepted(original);
-    await writer.store.conditionalUpdate(writer.table, writer.rows()[0].ROWID, patch, { OPERATION_VERSION: 2 });
+    writer.corruptRow(writer.rows()[0].ROWID, 2, patch);
     f.close(writer);
     const replay = await f.runtime(f.connect()).process(input());
     assert.equal(replay.handoffAcceptanceConfirmed, false);
