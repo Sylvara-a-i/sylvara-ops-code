@@ -1,0 +1,13 @@
+{
+  "name": "launch_qa_handoff_worker",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.js",
+  "type": "commonjs",
+  "engines": {
+    "node": "24.x"
+  },
+  "dependencies": {
+    "zcatalyst-sdk-node": "3.4.0"
+  }
+}
