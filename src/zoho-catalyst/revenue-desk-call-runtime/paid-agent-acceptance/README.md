@@ -84,6 +84,8 @@ The dormant [QA sender](../launch-qa-mail.js) uses the [Catalyst Send Email API]
 
 A matching response records provider submission. The internal mailbox owner must independently verify receipt and acknowledge the same handoff ID. A timeout, redirect or unexpected response leaves the durable operation pending reconciliation. Replay reads that operation without sending again. The deployed table-read job has no dependency on this module.
 
+The dormant [CRM task adapter](../launch-qa-crm-task.js) uses the same durable claim and never falls back to mail. Enroll the private US Development project, CRM sandbox organization and licensed task owner in the destination pin. The bootstrap must obtain the access token from a verified sandbox-specific grant with exactly `ZohoCRM.modules.tasks.CREATE`. This adapter accepts only a single successful task creation response for that owner. Reconcile uncertain results by searching the sandbox Tasks module for the exact handoff ID without resubmitting. For an accepted create, match the task ID, subject, owner and synthetic intake independently. Record the owner's explicit acknowledgment separately against the same operation, destination, digest and task receipt. Keep the adapter unassigned until the internal test is authorized.
+
 Run `node --test src/zoho-catalyst/revenue-desk-call-runtime/paid-agent-acceptance/launch-qa-mail.test.js` from the repository root to check the sender using synthetic responses and a local durable store.
 
 ## Goal 2 native acceptance checklist • HOLD

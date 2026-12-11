@@ -1,6 +1,6 @@
 'use strict';
 
-const https = require('node:https');
+const { postOnce } = require('./launch-qa-post');
 const { randomUUID } = require('node:crypto');
 const { createLaunchCatchHandoff, createLaunchQaMailEnvelope } = require('./launch-catch-handoff');
 const { keyedDigest } = require('./functions/revenue_desk_call_gateway/lib/security');
@@ -15,42 +15,6 @@ function catalystBody(message, boundary) {
   const parts = Object.entries(fields).map(([name, value]) =>
     `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`);
   return Buffer.from(parts.join('') + `--${boundary}--\r\n`);
-}
-
-// Both providers use one fresh socket, a bounded response and the Launch deadline.
-// No redirect or retry may replay a POST whose effect is unknown.
-function postOnce(hostname, path, headers, body, signal, allowedStatuses) {
-  return new Promise((resolve, reject) => {
-    const req = https.request({
-      hostname, path, method: 'POST', agent: false, signal,
-      headers: { ...headers, 'Content-Length': body.length },
-    }, res => {
-      res.once('error', () => reject(unconfirmed()));
-      res.once('aborted', () => reject(unconfirmed()));
-      if (!allowedStatuses.includes(res.statusCode) || !/^application\/json\b/i.test(res.headers['content-type'] || '')) {
-        res.destroy();
-        reject(unconfirmed());
-        return;
-      }
-      const chunks = [];
-      let size = 0;
-      res.on('data', chunk => {
-        size += chunk.length;
-        if (size > 16384) {
-          res.destroy();
-          reject(unconfirmed());
-          return;
-        }
-        chunks.push(chunk);
-      });
-      res.once('end', () => {
-        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-        catch { reject(unconfirmed()); }
-      });
-    });
-    req.once('error', () => reject(unconfirmed()));
-    req.end(body);
-  });
 }
 
 function verifiedResponse(response, message, projectId) {
