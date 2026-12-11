@@ -39,7 +39,7 @@ def build(candidate, receipt, output):
     members = {
         "index.js": "\n\n".join([*helpers, handler]),
         "catalyst-config.json": json.dumps(config),
-        "package.json": json.dumps({"name": "billing-receiver-qa", "version": "1.0.0",
+        "package.json": json.dumps({"name": deployment["name"], "version": "1.0.0",
                                     "private": True, "main": "index.js", "engines": {"node": "24.x"}}),
     }
     data = io.BytesIO()

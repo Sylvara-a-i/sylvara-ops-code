@@ -9,7 +9,7 @@ Run from this directory using Python 3 and Node 24. Supply the original private 
 ```powershell
 python build.py $candidateZip $archiveReceipt $outputZip
 if ($LASTEXITCODE -ne 0) { throw 'QA build failed' }
-python -c "import sys,zipfile,subprocess; z=zipfile.ZipFile(sys.argv[1]); subprocess.run(['node','verify.cjs'],input=z.read('index.js'),check=True)" $outputZip
+python verify_zip.py $outputZip
 ```
 
 The builder copies the bounded body reader, strict decoding, canonicalization and signature comparison from the hash-matched input. The three-member ZIP omits every dependency and all forwarding and storage code. Keep both ZIP hashes, the archive and the sanitized local result in private evidence.
