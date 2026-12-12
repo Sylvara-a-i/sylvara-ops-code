@@ -1,0 +1,10 @@
+{
+  "deployment": {
+    "name": "launch_qa_handoff_worker",
+    "stack": "node24",
+    "type": "job"
+  },
+  "execution": {
+    "main": "index.js"
+  }
+}

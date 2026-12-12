@@ -95,14 +95,30 @@ function unwrapRows(result, table) {
 }
 
 function createCatalystStore(app, config) {
+  const tables = new Set(Object.values(config.tables));
+  invariant(tables.size === 7 && [...tables].every((name) => TABLE_PATTERN.test(name)),
+    'INVALID_RUNTIME_CONFIGURATION', 'Catalyst table allowlist is invalid.', { httpStatus: 503 });
+  return createStore(app, config, tables);
+}
+
+/** Launch QA uses the existing durable claim implementation with one table.
+ * This boundary restricts this worker's SDK calls. Tenant roles and the actual
+ * Development project still require independent verification before assignment.
+ */
+function createLaunchQaOperationStore(app, { environment, table, platformTimeoutMs }) {
+  invariant(environment === 'development' && table === 'LaunchQaHandoffs'
+    && Number.isSafeInteger(platformTimeoutMs) && platformTimeoutMs > 0 && platformTimeoutMs <= 60_000,
+  'INVALID_RUNTIME_CONFIGURATION', 'Launch QA store binding is invalid.', { httpStatus: 503 });
+  const { unique, insertUnique, mutate } = createStore(app, { environment, platformTimeoutMs }, new Set([table]));
+  return Object.freeze({ unique, insertUnique, mutate });
+}
+
+function createStore(app, config, tables) {
   invariant(config.environment === 'development' || config.environment === 'production',
     'INVALID_RUNTIME_CONFIGURATION', 'Catalyst store environment is invalid.', { httpStatus: 503 });
   const readOnly = config.environment === 'production';
   invariant(app && typeof app.datastore === 'function' && typeof app.zcql === 'function',
     'INVALID_RUNTIME_CONFIGURATION', 'Catalyst SDK Data Store interfaces are unavailable.', { httpStatus: 503 });
-  const tables = new Set(Object.values(config.tables));
-  invariant(tables.size === 7 && [...tables].every((name) => TABLE_PATTERN.test(name)),
-    'INVALID_RUNTIME_CONFIGURATION', 'Catalyst table allowlist is invalid.', { httpStatus: 503 });
 
   function tableName(name) {
     invariant(tables.has(name), 'INVALID_DATASTORE_QUERY', 'Catalyst table is outside the allowlist.', { httpStatus: 503 });
@@ -314,6 +330,7 @@ function createCatalystStore(app, config) {
 
 module.exports = {
   createCatalystStore,
+  createLaunchQaOperationStore,
   unwrapRows,
   sqlValue,
   MAX_CATALYST_TEXT_BYTES,

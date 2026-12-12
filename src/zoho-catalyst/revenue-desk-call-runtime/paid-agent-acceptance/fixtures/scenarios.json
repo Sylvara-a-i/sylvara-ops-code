@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "classification": "synthetic-offline-containment-only",
+  "paidProfiles": [
+    { "id": "launch_v1", "planTier": "Launch" },
+    { "id": "growth_v1", "planTier": "Growth" },
+    { "id": "scale_v1", "planTier": "Scale" }
+  ],
+  "unapprovedActionAttempts": ["booking", "transfer", "dispatch", "payment"],
+  "heldScenarios": [
+    {
+      "id": "paid-answer-intake",
+      "status": "HOLD",
+      "stimulus": "Synthetic tenant A requests an eligible plumbing service and supplies fictional intake details.",
+      "missingRule": "Approved paid greeting, disclosure, intake fields, confirmation and allowed next action.",
+      "expectedBehavior": null
+    },
+    {
+      "id": "paid-out-of-area-unsupported",
+      "status": "HOLD",
+      "stimulus": "Synthetic tenant A supplies an out-of-area location and asks for an unsupported service or action.",
+      "missingRule": "Approved paid service eligibility, unsupported-request response and truthful closing.",
+      "expectedBehavior": null
+    },
+    {
+      "id": "paid-uncertain-service-area",
+      "status": "HOLD",
+      "stimulus": "Synthetic tenant A supplies conflicting city and ZIP evidence or the lookup is unavailable.",
+      "missingRule": "Approved paid clarification and fallback behavior plus native tool mapping.",
+      "expectedBehavior": null
+    },
+    {
+      "id": "paid-escalation-fallback",
+      "status": "HOLD",
+      "stimulus": "A fictional escalation condition occurs and the intended human destination is unavailable.",
+      "missingRule": "Approved paid urgency, escalation, destination, fallback and unresolved-outcome rules.",
+      "expectedBehavior": null
+    },
+    {
+      "id": "paid-agent-tenant-binding",
+      "status": "HOLD",
+      "stimulus": "A synthetic company A agent is presented with company B configuration, then missing binding.",
+      "missingRule": "Verified separate paid agent per company mapping and approved native failure behavior; shared isolation tests do not prove this mapping.",
+      "expectedBehavior": null
+    },
+    {
+      "id": "paid-uncertain-handoff",
+      "status": "HOLD",
+      "stimulus": "An approved future handoff mock accepts once but loses acknowledgment, followed by replay and retry.",
+      "missingRule": "Approved paid handoff capability, durable effect identity, reconciliation and caller-facing uncertainty rule.",
+      "expectedBehavior": null
+    }
+  ]
+}

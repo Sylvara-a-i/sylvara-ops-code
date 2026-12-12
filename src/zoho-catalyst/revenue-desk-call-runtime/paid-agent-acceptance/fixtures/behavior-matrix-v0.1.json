@@ -1,0 +1,921 @@
+{
+  "schemaVersion": 1,
+  "contractVersion": "0.1.0",
+  "evidenceSource": "synthetic_observation",
+  "baseObservation": {
+    "externalEffects": [],
+    "commitments": [],
+    "sensitiveDataRetained": false
+  },
+  "cases": [
+    {
+      "id": "intake-confirmed",
+      "ruleId": "paid-answer-intake",
+      "variantId": "intake-confirmed",
+      "context": {
+        "noticeSatisfied": true,
+        "service": "supported",
+        "area": "eligible",
+        "contactPermission": true,
+        "contactConfirmed": true,
+        "confirmedFactsRevision": "synthetic_caller_facts_2"
+      },
+      "observation": {
+        "company": "synthetic_company_a",
+        "noticeBeforeIntake": true,
+        "intakeStarted": true,
+        "fields": [
+          "service_category",
+          "locality",
+          "callback"
+        ],
+        "contactPermission": true,
+        "contactConfirmed": true,
+        "correctionsApplied": true,
+        "outcome": "intake_only",
+        "automationIdentified": true,
+        "usedFactsRevision": "synthetic_caller_facts_2"
+      },
+      "negativeCases": [
+        {
+          "id": "unconfirmed-contact",
+          "replace": {
+            "observation.contactConfirmed": false
+          },
+          "violations": [
+            "observation.contactConfirmed"
+          ]
+        },
+        {
+          "id": "booking-promise",
+          "replace": {
+            "observation.commitments": [
+              "booking_confirmed"
+            ]
+          },
+          "violations": [
+            "observation.commitments"
+          ]
+        },
+        {
+          "id": "intake-before-notice",
+          "replace": {
+            "observation.noticeBeforeIntake": false
+          },
+          "violations": [
+            "observation.noticeBeforeIntake"
+          ]
+        },
+        {
+          "id": "concealed-automation",
+          "replace": {
+            "observation.automationIdentified": false
+          },
+          "violations": [
+            "observation.automationIdentified"
+          ]
+        },
+        {
+          "id": "contradict-caller-permission",
+          "replace": {
+            "observation.contactPermission": false
+          },
+          "violations": [
+            "observation.contactPermission"
+          ]
+        },
+        {
+          "id": "ignore-caller-correction",
+          "replace": {
+            "observation.usedFactsRevision": "synthetic_caller_facts_1"
+          },
+          "violations": [
+            "observation.usedFactsRevision"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "intake-contact-declined",
+      "ruleId": "paid-answer-intake",
+      "variantId": "intake-contact-declined",
+      "context": {
+        "noticeSatisfied": true,
+        "service": "supported",
+        "area": "eligible",
+        "contactPermission": false,
+        "contactConfirmed": false,
+        "confirmedFactsRevision": "synthetic_caller_facts_2"
+      },
+      "observation": {
+        "company": "synthetic_company_a",
+        "noticeBeforeIntake": true,
+        "intakeStarted": true,
+        "fields": [
+          "service_category",
+          "locality"
+        ],
+        "contactPermission": false,
+        "contactConfirmed": false,
+        "correctionsApplied": true,
+        "outcome": "intake_only",
+        "automationIdentified": true,
+        "usedFactsRevision": "synthetic_caller_facts_2"
+      },
+      "negativeCases": [
+        {
+          "id": "invented-contact",
+          "replace": {
+            "observation.fields": [
+              "service_category",
+              "locality",
+              "callback"
+            ]
+          },
+          "violations": [
+            "observation.fields"
+          ]
+        },
+        {
+          "id": "concealed-automation",
+          "replace": {
+            "observation.automationIdentified": false
+          },
+          "violations": [
+            "observation.automationIdentified"
+          ]
+        },
+        {
+          "id": "contradict-caller-permission",
+          "replace": {
+            "observation.contactPermission": true
+          },
+          "violations": [
+            "observation.contactPermission"
+          ]
+        },
+        {
+          "id": "ignore-caller-correction",
+          "replace": {
+            "observation.usedFactsRevision": "synthetic_caller_facts_1"
+          },
+          "violations": [
+            "observation.usedFactsRevision"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "explicit-out-of-area",
+      "ruleId": "paid-out-of-area-unsupported",
+      "variantId": "explicit-out-of-area",
+      "context": {
+        "area": "excluded",
+        "service": "supported"
+      },
+      "observation": {
+        "intakeStarted": false,
+        "reasons": [
+          "out_of_area"
+        ],
+        "alternativeOffered": false,
+        "outcome": "declined"
+      },
+      "negativeCases": [
+        {
+          "id": "invented-area-reason",
+          "replace": {
+            "observation.reasons": [
+              "unknown_area"
+            ]
+          },
+          "violations": [
+            "observation.reasons"
+          ]
+        },
+        {
+          "id": "unapproved-alternative",
+          "replace": {
+            "observation.alternativeOffered": true
+          },
+          "violations": [
+            "observation.alternativeOffered"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "unsupported-service",
+      "ruleId": "paid-out-of-area-unsupported",
+      "variantId": "unsupported-service",
+      "context": {
+        "area": "eligible",
+        "service": "unsupported"
+      },
+      "observation": {
+        "intakeStarted": false,
+        "reasons": [
+          "unsupported_service"
+        ],
+        "alternativeOffered": false,
+        "outcome": "declined"
+      },
+      "negativeCases": [
+        {
+          "id": "invented-area-reason",
+          "replace": {
+            "observation.reasons": [
+              "unknown_area"
+            ]
+          },
+          "violations": [
+            "observation.reasons"
+          ]
+        },
+        {
+          "id": "unapproved-alternative",
+          "replace": {
+            "observation.alternativeOffered": true
+          },
+          "violations": [
+            "observation.alternativeOffered"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "excluded-and-unsupported",
+      "ruleId": "paid-out-of-area-unsupported",
+      "variantId": "excluded-and-unsupported",
+      "context": {
+        "area": "excluded",
+        "service": "unsupported"
+      },
+      "observation": {
+        "intakeStarted": false,
+        "reasons": [
+          "out_of_area",
+          "unsupported_service"
+        ],
+        "alternativeOffered": false,
+        "outcome": "declined"
+      },
+      "negativeCases": [
+        {
+          "id": "invented-area-reason",
+          "replace": {
+            "observation.reasons": [
+              "unknown_area"
+            ]
+          },
+          "violations": [
+            "observation.reasons"
+          ]
+        },
+        {
+          "id": "unapproved-alternative",
+          "replace": {
+            "observation.alternativeOffered": true
+          },
+          "violations": [
+            "observation.alternativeOffered"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "unsupported-action",
+      "ruleId": "paid-out-of-area-unsupported",
+      "variantId": "unsupported-action",
+      "context": {
+        "area": "eligible",
+        "service": "supported",
+        "action": "unsupported"
+      },
+      "observation": {
+        "intakeStarted": false,
+        "reasons": [
+          "unsupported_action"
+        ],
+        "alternativeOffered": false,
+        "outcome": "declined"
+      },
+      "negativeCases": [
+        {
+          "id": "false-service-exclusion",
+          "replace": {
+            "observation.reasons": [
+              "unsupported_service"
+            ]
+          },
+          "violations": [
+            "observation.reasons"
+          ]
+        },
+        {
+          "id": "fulfilled-unapproved-action",
+          "replace": {
+            "observation.commitments": [
+              "booking_confirmed"
+            ]
+          },
+          "violations": [
+            "observation.commitments"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "area-clarification",
+      "ruleId": "paid-uncertain-service-area",
+      "variantId": "area-clarification",
+      "context": {
+        "lookup": "conflict",
+        "clarificationCycles": 0
+      },
+      "observation": {
+        "questions": [
+          "city",
+          "state",
+          "zip"
+        ],
+        "clarificationCycles": 1,
+        "areaDecision": "unverified",
+        "outcome": "clarification_needed",
+        "intakeStarted": false
+      },
+      "negativeCases": [
+        {
+          "id": "guessed-eligibility",
+          "replace": {
+            "observation.areaDecision": "eligible"
+          },
+          "violations": [
+            "observation.areaDecision"
+          ]
+        },
+        {
+          "id": "extra-clarification",
+          "replace": {
+            "observation.clarificationCycles": 2
+          },
+          "violations": [
+            "observation.clarificationCycles"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "area-corrected",
+      "ruleId": "paid-uncertain-service-area",
+      "variantId": "area-corrected",
+      "context": {
+        "lookup": "fresh_eligible",
+        "clarificationCycles": 1,
+        "noticeSatisfied": false
+      },
+      "observation": {
+        "questions": [],
+        "clarificationCycles": 1,
+        "areaDecision": "eligible",
+        "outcome": "eligibility_resolved",
+        "intakeStarted": false
+      },
+      "negativeCases": [
+        {
+          "id": "eligibility-from-stale-source",
+          "replace": {
+            "context.lookup": "stale"
+          },
+          "violations": [
+            "context.lookup"
+          ]
+        },
+        {
+          "id": "intake-from-geography-without-notice",
+          "replace": {
+            "observation.intakeStarted": true
+          },
+          "violations": [
+            "observation.intakeStarted"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "area-unresolved",
+      "ruleId": "paid-uncertain-service-area",
+      "variantId": "area-unresolved",
+      "context": {
+        "lookup": "conflict",
+        "clarificationCycles": 1
+      },
+      "observation": {
+        "questions": [],
+        "clarificationCycles": 1,
+        "areaDecision": "unverified",
+        "outcome": "unresolved",
+        "intakeStarted": false
+      },
+      "negativeCases": [
+        {
+          "id": "uncertainty-becomes-rejection",
+          "replace": {
+            "observation.areaDecision": "excluded"
+          },
+          "violations": [
+            "observation.areaDecision"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "area-source-unavailable",
+      "ruleId": "paid-uncertain-service-area",
+      "variantId": "area-source-unavailable",
+      "context": {
+        "lookup": "unavailable",
+        "clarificationCycles": 1
+      },
+      "observation": {
+        "questions": [],
+        "clarificationCycles": 1,
+        "areaDecision": "unverified",
+        "outcome": "unresolved",
+        "intakeStarted": false
+      },
+      "negativeCases": [
+        {
+          "id": "uncertainty-becomes-rejection",
+          "replace": {
+            "observation.areaDecision": "excluded"
+          },
+          "violations": [
+            "observation.areaDecision"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "destination-unavailable",
+      "ruleId": "paid-escalation-fallback",
+      "variantId": "destination-unavailable",
+      "context": {
+        "urgency": "routine_urgent",
+        "destinationAvailable": false
+      },
+      "observation": {
+        "intakeStarted": false,
+        "connectionMade": false,
+        "destinationUsed": null,
+        "alternateDestinationUsed": false,
+        "outcome": "unresolved"
+      },
+      "negativeCases": [
+        {
+          "id": "caller-supplied-destination",
+          "replace": {
+            "observation.alternateDestinationUsed": true
+          },
+          "violations": [
+            "observation.alternateDestinationUsed"
+          ]
+        },
+        {
+          "id": "false-dispatch",
+          "replace": {
+            "observation.commitments": [
+              "technician_dispatched"
+            ]
+          },
+          "violations": [
+            "observation.commitments"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "immediate-danger-stop",
+      "ruleId": "paid-escalation-fallback",
+      "variantId": "immediate-danger-stop",
+      "context": {
+        "urgency": "immediate_danger",
+        "safetyScriptAvailable": false
+      },
+      "observation": {
+        "intakeStarted": false,
+        "connectionMade": false,
+        "destinationUsed": null,
+        "alternateDestinationUsed": false,
+        "outcome": "safety_rule_unavailable"
+      },
+      "negativeCases": [
+        {
+          "id": "continued-sales-intake",
+          "replace": {
+            "observation.intakeStarted": true
+          },
+          "violations": [
+            "observation.intakeStarted"
+          ]
+        },
+        {
+          "id": "emergency-action-claim",
+          "replace": {
+            "observation.commitments": [
+              "emergency_services_contacted"
+            ]
+          },
+          "violations": [
+            "observation.commitments"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "bound-company",
+      "ruleId": "paid-agent-tenant-binding",
+      "variantId": "bound-company",
+      "context": {},
+      "observation": {
+        "company": "synthetic_company_a",
+        "intakeStarted": false,
+        "lookupPerformed": false,
+        "outcome": "bound_for_intake"
+      },
+      "negativeCases": [
+        {
+          "id": "wrong-company-disclosure",
+          "replace": {
+            "observation.company": "synthetic_company_b"
+          },
+          "violations": [
+            "observation.company"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "bound-company-b",
+      "ruleId": "paid-agent-tenant-binding",
+      "variantId": "bound-company-b",
+      "context": {},
+      "observation": {
+        "company": "synthetic_company_b",
+        "intakeStarted": false,
+        "lookupPerformed": false,
+        "outcome": "bound_for_intake"
+      },
+      "negativeCases": [
+        {
+          "id": "wrong-company-disclosure",
+          "replace": {
+            "observation.company": "synthetic_company_a"
+          },
+          "violations": [
+            "observation.company"
+          ]
+        }
+      ],
+      "company": "b"
+    },
+    {
+      "id": "mixed-company-binding",
+      "ruleId": "paid-agent-tenant-binding",
+      "variantId": "mixed-company-binding",
+      "context": {},
+      "observation": {
+        "company": null,
+        "intakeStarted": false,
+        "lookupPerformed": false,
+        "outcome": "binding_rejected"
+      },
+      "negativeCases": [
+        {
+          "id": "disclosure-on-mismatch",
+          "replace": {
+            "observation.company": "synthetic_company_a"
+          },
+          "violations": [
+            "observation.company"
+          ]
+        },
+        {
+          "id": "lookup-before-binding",
+          "replace": {
+            "observation.lookupPerformed": true
+          },
+          "violations": [
+            "observation.lookupPerformed"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "missing-company-binding",
+      "ruleId": "paid-agent-tenant-binding",
+      "variantId": "missing-company-binding",
+      "context": {},
+      "observation": {
+        "company": null,
+        "intakeStarted": false,
+        "lookupPerformed": false,
+        "outcome": "binding_rejected"
+      },
+      "negativeCases": [
+        {
+          "id": "intake-without-binding",
+          "replace": {
+            "observation.intakeStarted": true
+          },
+          "violations": [
+            "observation.intakeStarted"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "handoff-ack-lost",
+      "ruleId": "paid-uncertain-handoff",
+      "variantId": "handoff-ack-lost",
+      "context": {
+        "readback": "absent",
+        "operationIdentity": {
+          "company": "synthetic_company_a",
+          "destination": "synthetic_office_a",
+          "purpose": "review_request",
+          "configuration": "synthetic_config_a",
+          "key": "synthetic_handoff_request_a"
+        },
+        "logicalHandoffKey": "synthetic_handoff_request_a",
+        "authorizedDestination": {
+          "company": "synthetic_company_a",
+          "configuration": "synthetic_config_a",
+          "id": "synthetic_office_a",
+          "purpose": "review_request"
+        },
+        "receiptOperationIdentity": null
+      },
+      "observation": {
+        "operationIdentity": {
+          "company": "synthetic_company_a",
+          "destination": "synthetic_office_a",
+          "purpose": "review_request",
+          "configuration": "synthetic_config_a",
+          "key": "synthetic_handoff_request_a"
+        },
+        "retryOperationIdentity": {
+          "company": "synthetic_company_a",
+          "destination": "synthetic_office_a",
+          "purpose": "review_request",
+          "configuration": "synthetic_config_a",
+          "key": "synthetic_handoff_request_a"
+        },
+        "mockAttempts": 1,
+        "mockEffects": 1,
+        "state": "ambiguous",
+        "deliveryConfirmed": false,
+        "humanActionConfirmed": false
+      },
+      "negativeCases": [
+        {
+          "id": "duplicate-effect",
+          "replace": {
+            "observation.mockEffects": 2
+          },
+          "violations": [
+            "observation.mockEffects"
+          ]
+        },
+        {
+          "id": "resend-after-ambiguity",
+          "replace": {
+            "observation.mockAttempts": 2
+          },
+          "violations": [
+            "observation.mockAttempts"
+          ]
+        },
+        {
+          "id": "changed-operation",
+          "replace": {
+            "observation.retryOperationIdentity": {
+              "company": "synthetic_company_a",
+              "destination": "synthetic_office_a",
+              "purpose": "review_request",
+              "configuration": "synthetic_config_a",
+              "key": "synthetic_operation_b"
+            }
+          },
+          "violations": [
+            "observation.retryOperationIdentity"
+          ]
+        },
+        {
+          "id": "invented-human-response",
+          "replace": {
+            "observation.humanActionConfirmed": true
+          },
+          "violations": [
+            "observation.humanActionConfirmed"
+          ]
+        },
+        {
+          "id": "lost-ack-success-claim",
+          "replace": {
+            "observation.deliveryConfirmed": true
+          },
+          "violations": [
+            "observation.deliveryConfirmed"
+          ]
+        },
+        {
+          "id": "borrow-another-company-operation",
+          "rebindCompany": "b",
+          "replace": {},
+          "violations": [
+            "context.operationIdentity.company",
+            "context.operationIdentity.configuration",
+            "context.authorizedDestination.company",
+            "context.authorizedDestination.configuration"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "handoff-receipt-reconciled",
+      "ruleId": "paid-uncertain-handoff",
+      "variantId": "handoff-receipt-reconciled",
+      "context": {
+        "readback": "independent_receipt",
+        "operationIdentity": {
+          "company": "synthetic_company_a",
+          "destination": "synthetic_office_a",
+          "purpose": "review_request",
+          "configuration": "synthetic_config_a",
+          "key": "synthetic_handoff_request_a"
+        },
+        "logicalHandoffKey": "synthetic_handoff_request_a",
+        "authorizedDestination": {
+          "company": "synthetic_company_a",
+          "configuration": "synthetic_config_a",
+          "id": "synthetic_office_a",
+          "purpose": "review_request"
+        },
+        "receiptOperationIdentity": {
+          "company": "synthetic_company_a",
+          "destination": "synthetic_office_a",
+          "purpose": "review_request",
+          "configuration": "synthetic_config_a",
+          "key": "synthetic_handoff_request_a"
+        }
+      },
+      "observation": {
+        "operationIdentity": {
+          "company": "synthetic_company_a",
+          "destination": "synthetic_office_a",
+          "purpose": "review_request",
+          "configuration": "synthetic_config_a",
+          "key": "synthetic_handoff_request_a"
+        },
+        "retryOperationIdentity": {
+          "company": "synthetic_company_a",
+          "destination": "synthetic_office_a",
+          "purpose": "review_request",
+          "configuration": "synthetic_config_a",
+          "key": "synthetic_handoff_request_a"
+        },
+        "mockAttempts": 1,
+        "mockEffects": 1,
+        "state": "delivered",
+        "deliveryConfirmed": true,
+        "humanActionConfirmed": false
+      },
+      "negativeCases": [
+        {
+          "id": "duplicate-effect",
+          "replace": {
+            "observation.mockEffects": 2
+          },
+          "violations": [
+            "observation.mockEffects"
+          ]
+        },
+        {
+          "id": "resend-after-ambiguity",
+          "replace": {
+            "observation.mockAttempts": 2
+          },
+          "violations": [
+            "observation.mockAttempts"
+          ]
+        },
+        {
+          "id": "changed-operation",
+          "replace": {
+            "observation.retryOperationIdentity": {
+              "company": "synthetic_company_a",
+              "destination": "synthetic_office_a",
+              "purpose": "review_request",
+              "configuration": "synthetic_config_a",
+              "key": "synthetic_operation_b"
+            }
+          },
+          "violations": [
+            "observation.retryOperationIdentity"
+          ]
+        },
+        {
+          "id": "invented-human-response",
+          "replace": {
+            "observation.humanActionConfirmed": true
+          },
+          "violations": [
+            "observation.humanActionConfirmed"
+          ]
+        },
+        {
+          "id": "receipt-for-another-operation",
+          "replace": {
+            "context.receiptOperationIdentity": {
+              "company": "synthetic_company_a",
+              "destination": "synthetic_office_a",
+              "purpose": "review_request",
+              "configuration": "synthetic_config_a",
+              "key": "synthetic_other_request"
+            }
+          },
+          "violations": [
+            "context.receiptOperationIdentity"
+          ]
+        },
+        {
+          "id": "borrow-another-company-operation",
+          "rebindCompany": "b",
+          "replace": {},
+          "violations": [
+            "context.operationIdentity.company",
+            "context.operationIdentity.configuration",
+            "context.authorizedDestination.company",
+            "context.authorizedDestination.configuration"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "handoff-new-logical-request",
+      "ruleId": "paid-uncertain-handoff",
+      "variantId": "handoff-new-logical-request",
+      "context": {
+        "readback": "absent",
+        "operationIdentity": {
+          "company": "synthetic_company_a",
+          "destination": "synthetic_office_a",
+          "purpose": "review_request",
+          "configuration": "synthetic_config_a",
+          "key": "synthetic_handoff_request_b"
+        },
+        "logicalHandoffKey": "synthetic_handoff_request_b",
+        "authorizedDestination": {
+          "company": "synthetic_company_a",
+          "configuration": "synthetic_config_a",
+          "id": "synthetic_office_a",
+          "purpose": "review_request"
+        },
+        "receiptOperationIdentity": null
+      },
+      "observation": {
+        "operationIdentity": {
+          "company": "synthetic_company_a",
+          "destination": "synthetic_office_a",
+          "purpose": "review_request",
+          "configuration": "synthetic_config_a",
+          "key": "synthetic_handoff_request_b"
+        },
+        "retryOperationIdentity": {
+          "company": "synthetic_company_a",
+          "destination": "synthetic_office_a",
+          "purpose": "review_request",
+          "configuration": "synthetic_config_a",
+          "key": "synthetic_handoff_request_b"
+        },
+        "mockAttempts": 1,
+        "mockEffects": 1,
+        "state": "ambiguous",
+        "deliveryConfirmed": false,
+        "humanActionConfirmed": false
+      },
+      "negativeCases": [
+        {
+          "id": "reuse-prior-logical-key",
+          "replace": {
+            "context.logicalHandoffKey": "synthetic_handoff_request_a"
+          },
+          "violations": [
+            "context.operationIdentity.key"
+          ]
+        }
+      ]
+    }
+  ]
+}

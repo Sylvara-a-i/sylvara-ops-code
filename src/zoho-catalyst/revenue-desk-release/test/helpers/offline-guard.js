@@ -2,6 +2,7 @@
 
 const Module = require('node:module');
 const path = require('node:path');
+const { fileURLToPath } = require('node:url');
 const fs = require('node:fs');
 
 // Defense in depth for this finite, in-process demo. It is not a sandbox for
@@ -53,7 +54,8 @@ function installOfflineGuard() {
     return load.call(this, request, parent, isMain);
   });
   const sensitivePath = (value) => {
-    const absolute = path.resolve(String(value));
+    // Node's module loader supplies file URLs, including percent-encoded paths.
+    const absolute = path.resolve(value instanceof URL ? fileURLToPath(value) : String(value));
     const sourceRoot = path.resolve(__dirname, '../../../../..');
     const relative = path.relative(sourceRoot, absolute);
     // Managed checkouts may themselves live under .codex/worktrees. Inspect
@@ -71,7 +73,7 @@ function installOfflineGuard() {
     // populated env files and every other credential path remain denied.
     approvedExamples.push(path.resolve(__dirname,
       '../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/.env.example'));
-    if (approvedExamples.includes(path.resolve(String(value)))) return false;
+    if (approvedExamples.includes(absolute)) return false;
     return /(?:^|\/)(?:\.env(?:\.[^/]*)?|credentials?|secrets?|tokens?|\.ssh|\.aws|\.azure|\.catalyst|\.codex)(?:\/|$)/i.test(name);
   };
   for (const [selected, names] of [[fs, ['readFile', 'readFileSync', 'open', 'openSync', 'createReadStream']],
