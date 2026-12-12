@@ -185,6 +185,9 @@ authorized by this code. Do not wire it into a live booking decision as-is.
 
 ## Sources and current access boundary
 
+For the six staff/public observations used in a single-day restoration check,
+see [Compare Bookings slot sets](compare-bookings-slots.md).
+
 Official product documentation was checked November 10, 2026. It describes
 capability, not effective account access:
 
