@@ -1,5 +1,7 @@
 # Revenue Desk Current Delivery State
 
+> **Latest native evidence:** [December 11, 2026 CT checkpoint](./revenue-desk-native-evidence-2026-12-11.md). Read its newer evidence and restart conditions alongside the baseline below.
+
 - Reviewed: **2026-12-10 UTC** (earlier dated evidence retained)
 - Scope: sanitized repository decisions, completed source work, and remaining qualification
 - Overall classification: **v0.5 and v1.0 acceptance remain open**
