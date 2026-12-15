@@ -1,0 +1,173 @@
+'use strict';
+
+const { isDeepStrictEqual } = require('node:util');
+const { bounded } = require('../launch-catch-handoff');
+const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
+const { notification, submissionEvidence } = require('./notifications');
+const { findLink, linkFor } = require('./tablet-binding');
+const { current } = require('./development-operator');
+const { check } = require('./ledger');
+
+const TABLE = 'DemoOperatorEventsV1';
+
+// This is a private preparation step. Successful readback conveys no right
+// to issue a provider command. On ambiguity inspect both keys, never reclaim.
+async function persistLink({ scope, plan, secret, writer, auditor, timeoutMs }) {
+  check(writer && auditor && writer !== auditor && typeof writer.datastore === 'function'
+    && Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
+  const row = linkFor(scope, plan, secret);
+  const prior = await findLink(auditor, scope, timeoutMs);
+  if (!prior) {
+    check(writer.config?.projectId === scope.projectId && writer.config.environment?.toLowerCase() === 'development');
+    try { await bounded(() => writer.datastore().table(TABLE).insertRow(row), timeoutMs); }
+    catch { /* A lost acknowledgment needs an independent read, not another write. */ }
+  }
+  const observed = prior || await findLink(auditor, scope, timeoutMs);
+  check(observed && JSON.stringify(observed) === row.CONTENT);
+  return observed;
+}
+
+// Recheck the original envelope and each independently stored observation.
+// An HTTP success, a claim, and an unreadable response are different states.
+async function delivery(plan, row, config, accepted) {
+  const { keySecret, now, telnyx: { effects } } = config;
+  const { operationKey, messageKey, claimed, inboxRef, receivedAt, officeRef, acknowledgedAt } = row;
+  if (row.status === null) return { status: 'not_sent' };
+  check(notification(plan, row, config).messageKey === messageKey
+    && Number.isSafeInteger(claimed) && claimed >= plan.route.opensAt && claimed <= now());
+  await effects.verify('notification', operationKey, messageKey);
+  if (row.status !== 'pending') await submissionEvidence(row, config, true);
+  const result = { status: row.status };
+  if (row.status === 'accepted') {
+    check(row.providerRef && !row.rejectionRef && accepted?.messageKey === messageKey
+      && Number.isSafeInteger(accepted.at) && accepted.at >= claimed && accepted.at <= now());
+    result.providerAcceptedAt = accepted.at;
+  } else {
+    check(['failed', 'pending', 'uncertain'].includes(row.status) && !row.providerRef
+      && (row.status === 'failed') === Boolean(row.rejectionRef));
+  }
+  if (inboxRef) {
+    check(row.status !== 'failed' && Number.isSafeInteger(receivedAt) && receivedAt >= claimed && receivedAt <= now());
+    await effects.verify('inbox', operationKey,
+      keyedDigest(keySecret, 'demo-inbox/1', [messageKey, inboxRef, receivedAt]));
+    result.receivedAt = receivedAt;
+  }
+  if (officeRef) {
+    check(inboxRef && Number.isSafeInteger(acknowledgedAt) && acknowledgedAt >= receivedAt && acknowledgedAt <= now());
+    await effects.verify('office', operationKey,
+      keyedDigest(keySecret, 'demo-office/1', [messageKey, inboxRef, officeRef, acknowledgedAt]));
+    result.acknowledgedAt = acknowledgedAt;
+  }
+  return result;
+}
+
+/**
+ * Server composition only. The host nominates one exact visit through its
+ * independent approval reader. Never infer a permit from name, recent use,
+ * caller number, or an operator's editable setup fields.
+ */
+function tabletReader({ config, ledger, restore, verifyRoute, verifyConversation, step, refreshReceipt }) {
+  const { now, keySecret, timeoutMs, telnyx: { tablet, effects } } = config;
+  const { operator, projectId } = tablet;
+  check(typeof tablet.readApproval === 'function' && typeof refreshReceipt === 'function'
+    && typeof operator === 'string' && /^[a-f0-9]{64}$/.test(operator)
+    && typeof projectId === 'string' && /^[1-9]\d{0,29}$/.test(projectId));
+  async function approved(scope, visitKey) {
+    check(scope.projectId === projectId && scope.operator === operator);
+    const saved = ledger.byVisit(visitKey);
+    check(saved);
+    const plan = restore(saved);
+    ledger.active(plan);
+    const expected = { projectId: scope.projectId, operator: scope.operator, revision: scope.revision, visitKey,
+      owner: plan.owner, authorizationId: plan.route.authorizationId, journeyId: plan.route.journeyId,
+      expiresAt: plan.route.expiresAt, status: 'verified_active' };
+    const records = await bounded(() => tablet.readApproval(Object.freeze({ projectId: scope.projectId, operator: scope.operator,
+      revision: scope.revision, visitKey })), timeoutMs);
+    check(Array.isArray(records) && records.length === 1 && isDeepStrictEqual(records[0], expected));
+    ledger.active(plan);
+    return plan;
+  }
+
+  // The current setup is a revocation check only. It can never choose the
+  // business for a call. Require its sealed link to the exact original plan.
+  async function requireAssignment(plan) {
+    const head = await current(tablet.auditor, operator, now);
+    check(head.visit);
+    const scope = { operator, projectId, ...head };
+    const link = await findLink(tablet.auditor, scope, timeoutMs);
+    check(link && linkFor(scope, plan, keySecret).CONTENT === JSON.stringify(link));
+    await approved(scope, link.visitKey);
+    const fresh = await current(tablet.auditor, operator, now);
+    check(fresh.visit && fresh.revision === head.revision);
+  }
+
+  async function bind(input, visitKey) {
+    const scope = structuredClone(input);
+    const confirmVisit = async () => {
+      check(tablet.auditor.config?.projectId === scope.projectId
+        && tablet.auditor.config.environment?.toLowerCase() === 'development');
+      const head = await current(tablet.auditor, scope.operator, now);
+      check(head.revision === scope.revision && isDeepStrictEqual(head.visit, scope.visit));
+    };
+    const plan = await approved(scope, visitKey);
+    check(!ledger.current(plan));
+    await verifyRoute(plan);
+    await confirmVisit();
+    ledger.active(plan);
+    const link = await persistLink({ scope, plan, secret: keySecret, writer: tablet.writer,
+      auditor: tablet.auditor, timeoutMs });
+    await approved(scope, visitKey);
+    await confirmVisit();
+    return link;
+  }
+
+  async function readResult(scope, link) {
+    const plan = await approved(scope, link.visitKey);
+    check(linkFor(scope, plan, keySecret).CONTENT === JSON.stringify(link));
+    const confirmLink = async () => {
+      const actual = await findLink(tablet.auditor, scope, timeoutMs);
+      check(isDeepStrictEqual(actual, link));
+    };
+    await confirmLink();
+    const row = ledger.current(plan);
+    if (!row || (!row.conflict && !row.report)) return null;
+    const key = row.callKey;
+    const created = step(key, 'call.conversation.created');
+    const ended = step(key, 'call.conversation.ended');
+    const hangup = step(key, 'call.hangup');
+    const usage = step(key, 'usage');
+    check(row.conflict === 0 && !step(key, 'blocked') && row.events === 2 && hangup?.normal
+      && created && ended && created.conversation === ended.conversation
+      && step(key, 'started')?.conversation === created.conversation
+      && step(key, 'request_claimed') === row.payloadDigest);
+    await verifyRoute(plan);
+    await effects.verify('request', row.operationKey, row.payloadDigest, row.report);
+    const accepted = step(key, 'mail_accepted');
+    let status = await delivery(plan, row, config, accepted);
+    // The protected index rechecks admission, the paired reservation and
+    // revocable consent. Never accept the unindexed conversation fallback.
+    const observation = await verifyConversation(key, created.conversation, true);
+    check(usage && observation.aiDurationMs === usage.aiDurationMs);
+    let observed = row;
+    if (row.status && !row.inboxRef && row.status !== 'failed') {
+      await requireAssignment(plan);
+      await refreshReceipt(plan, row);
+      observed = ledger.current(plan);
+      check(isDeepStrictEqual({ ...row, inboxRef: observed.inboxRef, receivedAt: observed.receivedAt }, { ...observed }));
+      if (observed.inboxRef) status = await delivery(plan, observed, config, accepted);
+      const latest = await verifyConversation(key, created.conversation, true);
+      check(latest.aiDurationMs === usage.aiDurationMs);
+    }
+    await confirmLink();
+    await approved(scope, link.visitKey);
+    check(!step(key, 'blocked') && isDeepStrictEqual(ledger.current(plan), observed));
+    const request = JSON.parse(row.report);
+    check(request.callbackConfirmed === true && request.confirmedAt >= created.at
+      && request.confirmedAt <= Math.min(ended.at, hangup.at) && request.confirmedAt <= now());
+    return Object.freeze({ revision: scope.revision, request: Object.freeze(request), delivery: Object.freeze(status) });
+  }
+
+  return Object.freeze({ bind, readResult, requireAssignment });
+}
+
+module.exports = { tabletReader };

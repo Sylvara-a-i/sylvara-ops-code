@@ -118,7 +118,7 @@ async function setup(t, useMail = false, watchdog) {
       return [{ admissionKey: mapping.admissionKey, callbackNumber: state.confirmed, confirmedAt: record.start + 8300,
         status: 'final_confirmed' }];
     }, ...(useMail ? mailbox(f) : {}) };
-  const app = f.start(overrides);
+  let app = f.start(overrides);
   const visit = await f.post('prepare', 0, 'operations', app);
   assert.equal(visit.status, 303);
   const result = visit.headers.get('location');
@@ -167,9 +167,190 @@ async function setup(t, useMail = false, watchdog) {
   const ended = () => packet('conversation.ended', 9000, { assistant_id: assistantId,
     conversation_id: record.conversation, messages: [{ text: 'private fixture never stored' }] });
   const hangup = () => packet('hangup', 9100, { hangup_cause: 'normal_clearing' });
-  return { ...f, app, provider, pin, record, commands, packet, send, start, notice, gathered, playback, telnyx,
+  function useTablet(tablet) {
+    overrides.telnyx = { ...telnyx, tablet };
+    app = f.start(overrides);
+    return app.telnyx.tablet;
+  }
+  return { ...f, get app() { return app; }, useTablet, provider, pin, record, commands, packet, send, start, notice, gathered, playback, telnyx,
     admit, tool, initial, ended, hangup, consent, result, restart: (edits = {}) => f.start({ ...overrides, ...edits }) };
 }
+
+async function linkedTablet(f) {
+  const { createHash } = require('node:crypto');
+  const { handle } = require('./development-operator');
+  const email = 'owner@example.invalid';
+  const digest = v => createHash('sha256').update(v).digest('hex');
+  const operator = digest(email);
+  const source = company('a');
+  const visit = { companyName: source.companyName, hours: source.hours, preset: 'drain',
+    services: source.services, serviceArea: source.serviceArea, expiresAt: NOW + 899999 };
+  const initial = digest('visit-v1:' + operator);
+  const content = JSON.stringify({ operator, at: NOW - 1, id: 'fixture', visit });
+  const revision = digest(JSON.stringify(['visit', initial, content]));
+  const scope = { projectId: '101', operator, revision, visit };
+  const prepared = { EVENT_KIND: 'visit', ROWID: '1', CONTENT: content,
+    OPERATION_KEY: initial, REVISION_KEY: revision };
+  const { visitKey } = f.rows('DemoVisits')[0];
+  const authority = { projectId: scope.projectId, operator, revision, visitKey, owner: source.owner, expiresAt: source.route.expiresAt,
+    authorizationId: source.route.authorizationId, journeyId: source.route.journeyId, status: 'verified_active' };
+  const journal = [prepared];
+  const state = { authority, journal, inserts: 0 };
+  const writer = { config: { projectId: scope.projectId, environment: 'Development' },
+    datastore: () => ({ table: name => ({ insertRow(row) {
+    assert.equal(name, 'DemoOperatorEventsV1');
+    state.inserts++;
+    if (journal.some(v => v.OPERATION_KEY === row.OPERATION_KEY || v.REVISION_KEY === row.REVISION_KEY)) throw Error();
+    journal.push({ ...row, ROWID: String(journal.length + 1) });
+    throw Error('insert committed, acknowledgment lost');
+  } }) }) };
+  const config = { projectId: '101', environment: 'Development' };
+  const auditor = { config, zcql: () => ({ executeZCQLQuery(sql) {
+    assert.ok(sql.startsWith('SELECT * FROM DemoOperatorEventsV1 WHERE '));
+    const key = /WHERE OPERATION_KEY = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
+    const rows = key ? journal.filter(r => r.OPERATION_KEY === key[1])
+      : journal.filter(r => r.EVENT_KIND === 'visit').slice(-1);
+    return rows.map(r => ({ DemoOperatorEventsV1: r }));
+  } }) };
+  const session = { config, userManagement: () => ({ getCurrentUser: () => ({ status: 'ACTIVE',
+    user_id: '11', email_id: email, role_details: { role_name: 'App User' }, is_confirmed: true }) }) };
+  const tablet = f.useTablet({ writer, auditor, operator, projectId: scope.projectId,
+    readApproval: () => [state.authority] });
+  const restart = () => f.restart().telnyx.tablet;
+  function stop() {
+    const content = JSON.stringify({ operator, at: f.state.at, id: 'stopped', visit: null });
+    journal.push({ EVENT_KIND: 'visit', ROWID: String(journal.length + 1), OPERATION_KEY: revision,
+      REVISION_KEY: digest(JSON.stringify(['visit', revision, content])), CONTENT: content });
+  }
+  const page = async (url, readResult = tablet.readResult) => {
+    const res = { setHeader() {}, end(v) { this.body = v; } };
+    await handle({ method: 'GET', url, headers: { cookie: '__Host-sylvara-visit=' + '5'.repeat(64) } },
+      res, { initialize: (_, opts) => opts.scope === 'user' ? session : auditor,
+        env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' }, now: f.config.now, readResult,
+        binding: { job: { projectId: '101' }, operatorDigest: operator,
+          origin: 'https://demo.development.catalystserverless.com' } });
+    return res;
+  };
+  return { state, tablet, page, restart, scope, visitKey, writer, stop };
+}
+
+test('server-bound visit joins the exact Telnyx request and reconciles Mail independently after restart', async t => {
+  const f = await setup(t, true);
+  const { state, tablet, page, restart, scope, visitKey } = await linkedTablet(f);
+  assert.match((await page('/request')).body, /No telephone assignment/);
+  await assert.rejects(tablet.bind({ ...scope, visit: { ...scope.visit, serviceArea: ['00011'] } }, visitKey));
+  assert.equal(state.inserts, 0);
+  const link = await tablet.bind(scope, visitKey);
+  assert.deepEqual(await tablet.bind(scope, visitKey), link);
+  assert.equal(state.inserts, 1);
+  assert.doesNotMatch(state.journal[1].CONTENT, /Harbor|Alex|555-0109|session-a|approved-a/);
+  await f.admit();
+  await f.app.telnyx.tool(f.tool());
+  await f.app.telnyx.receive(f.ended());
+  assert.match((await page('/request')).body, /Waiting for a verified request/);
+  assert.equal(await f.app.telnyx.receive(f.hangup()), 'created');
+  const recovered = await restart().readResult(scope, link);
+  assert.equal(recovered.request.issue, 'Fictional slow drain');
+  const request = (await page('/request', restart().readResult)).body;
+  assert.match(request, /Fictional slow drain/);
+  assert.match(request, /Accepted ·/);
+  assert.match(request, /Inbox receipt<\/dt><dd>Unverified/);
+  const displayPath = /href="(\/server\/demo_operator\/display\/[a-f0-9]{64})"/.exec(request)[1];
+  f.state.arrived = f.state.at;
+  f.state.at += 5000;
+  const clean = (await page(displayPath)).body;
+  assert.match(clean, /Verified ·/);
+  assert.match(clean, /Unconfirmed/);
+  assert.ok(clean.includes(finalNumber));
+  assert.doesNotMatch(clean, /0107|session-a|inbox_|<nav|<form|<button/);
+  assert.equal(clean.includes(visitKey), false);
+  assert.equal(f.state.submitted.length, 1);
+  state.authority = { ...state.authority, status: 'revoked' };
+  assert.doesNotMatch((await page(displayPath)).body, /Harbor|Alex|5550109/);
+  assert.match((await page('/operations')).body, /verification on hold/);
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('a stale or cross-project visit cannot claim the telephone assignment', async t => {
+  const f = await setup(t);
+  const { state, tablet, writer, scope, visitKey, page } = await linkedTablet(f);
+  for (const change of [{ projectId: '202' }, { environment: 'Production' }]) {
+    writer.config = { projectId: scope.projectId, environment: 'Development', ...change };
+    await assert.rejects(tablet.bind(scope, visitKey));
+  }
+  writer.config = { projectId: scope.projectId, environment: 'Development' };
+  const revision = 'b'.repeat(64);
+  const original = state.authority;
+  state.authority = { ...original, revision };
+  await assert.rejects(tablet.bind({ ...scope, revision }, visitKey));
+  assert.equal(state.inserts, 0);
+  state.authority = original;
+  const [first, second] = await Promise.all([tablet.bind(scope, visitKey), tablet.bind(scope, visitKey)]);
+  assert.deepEqual(first, second);
+  assert.equal(state.journal.filter(row => row.EVENT_KIND === 'telephone_visit').length, 1);
+  assert.equal(f.commands.length, 0);
+  state.journal[1].CONTENT = JSON.stringify({ ...first, seal: 'c'.repeat(64) });
+  await assert.rejects(tablet.bind(scope, visitKey));
+  assert.match((await page('/operations')).body, /verification on hold/);
+});
+
+test('an operator stop prevents a new call and confines an admitted call to private settlement', async t => {
+  for (const duringCall of [false, true]) {
+    const f = await setup(t, true);
+    const { tablet, scope, visitKey, stop } = await linkedTablet(f);
+    await tablet.bind(scope, visitKey);
+    if (duringCall) {
+      await f.admit();
+      await f.app.telnyx.tool(f.tool());
+      stop();
+      await f.app.telnyx.receive(f.ended());
+      assert.equal(await f.restart().telnyx.receive(f.hangup()), 'private_settlement');
+      assert.equal(f.rows('DemoRequests').length, 1);
+      assert.equal(f.rows('DemoNotifications').length, 0);
+    } else {
+      stop();
+      assert.equal(await f.send('initiated', 10, f.initial), 'hold');
+      assert.equal(f.commands.length, 0);
+    }
+    assert.equal(f.state.submitted.length, 0);
+  }
+});
+
+test('withdrawn consent, missing storage, drift and stop during read cannot expose a stale result', async t => {
+  const f = await setup(t, true);
+  const { tablet, page, scope, visitKey, stop } = await linkedTablet(f);
+  await tablet.bind(scope, visitKey);
+  await f.admit();
+  f.state.lost = true;
+  await f.app.telnyx.tool(f.tool());
+  await f.app.telnyx.receive(f.ended());
+  await f.app.telnyx.receive(f.hangup());
+  assert.match((await page('/request')).body, /Uncertain/);
+  for (const kind of ['admission', 'reservation', 'request', 'notification', 'submission']) {
+    f.provider.state.hideKind = kind;
+    const held = (await page('/request')).body;
+    assert.match(held, /verification on hold/);
+    assert.doesNotMatch(held, /Alex|5550109/);
+  }
+  f.provider.state.hideKind = undefined;
+  f.state.conversationPatch = { consentStatus: 'withdrawn' };
+  assert.doesNotMatch((await page('/request')).body, /Alex|5550109/);
+  f.state.conversationPatch = {};
+  f.state.arrived = f.state.at;
+  f.state.at += 5000;
+  const reconciled = (await page('/request')).body;
+  assert.match(reconciled, /Uncertain/);
+  assert.match(reconciled, /Verified ·/);
+  assert.match(reconciled, /Unconfirmed/);
+  const stopped = await page('/request', async (...args) => {
+    const result = await tablet.readResult(...args);
+    stop();
+    return result;
+  });
+  assert.equal(stopped.statusCode, 409);
+  assert.doesNotMatch(stopped.body, /Harbor|Alex|5550109/);
+  assert.equal(f.state.submitted.length, 1);
+});
 
 function monitor() {
   const leg = { record_type: 'call', call_control_id: 'v3:synthetic-leg-a',
@@ -819,12 +1000,17 @@ test('a delayed second digit outside the authenticated press blocks the handoff'
 test('a delayed Catalyst read after request or submission can recover without a second insert or email', async t => {
   for (const hideKind of ['request', 'submission']) {
     const f = await setup(t, true);
+    const { tablet, scope, visitKey, page, restart } = await linkedTablet(f);
+    const link = await tablet.bind(scope, visitKey);
     await f.admit();
     await f.app.telnyx.tool(f.tool());
     await f.app.telnyx.receive(f.ended());
     f.provider.state.hideKind = hideKind;
     assert.equal(await f.app.telnyx.receive(f.hangup()), 'hold');
     assert.equal(f.state.submitted.length, hideKind === 'request' ? 0 : 1);
+    assert.match((await page('/operations')).body, /verification on hold/);
+    const firstAttemptAt = f.state.at;
+    f.state.at += 100;
     f.provider.state.hideKind = null;
     const peer = f.restart();
     assert.equal(await peer.telnyx.receive(f.hangup()), 'replay');
@@ -834,6 +1020,10 @@ test('a delayed Catalyst read after request or submission can recover without a 
     assert.equal(f.state.submitted.length, 1);
     assert.ok(f.rows('DemoNotifications')[0].inboxRef);
     assert.equal(f.provider.rows.size, 14);
+    const recovered = await restart().readResult(scope, link);
+    assert.equal(recovered.delivery.providerAcceptedAt, hideKind === 'submission' ? firstAttemptAt : f.state.at);
+    assert.equal(recovered.delivery.receivedAt, f.state.at);
+    assert.equal(f.state.submitted.length, 1);
   }
 });
 

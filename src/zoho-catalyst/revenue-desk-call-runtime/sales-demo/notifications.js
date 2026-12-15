@@ -23,7 +23,7 @@ function notification(plan, row, config) {
   return Object.freeze({ operationKey, messageKey, message });
 }
 
-async function notifyOnce(plan, row, ledger, config) {
+async function notifyOnce(plan, row, ledger, config, { beforeSend, recordAcceptance } = {}) {
   const { timeoutMs, now, submit } = config;
   const packet = notification(plan, row, config);
   const { operationKey, messageKey } = packet;
@@ -36,6 +36,7 @@ async function notifyOnce(plan, row, ledger, config) {
   try {
     const effects = config.telnyx?.effects;
     if (effects) check(await effects.commit('notification', operationKey, messageKey));
+    if (beforeSend) await beforeSend();
     const claimed = ledger.current(plan);
     const until = Math.min(claimed.claimed + timeoutMs, plan.route.expiresAt);
     const left = until - now();
@@ -54,7 +55,12 @@ async function notifyOnce(plan, row, ledger, config) {
     if (response.status === 'rejected') rejection = identifier(response.receiptRef, 'rejection reference');
     if (response.status === 'accepted') receipt = identifier(response.receiptRef, 'submission reference');
   } catch { /* Reconcile by subject and full envelope. Never issue a second send. */ }
-  ledger.settle(operationKey, token, receipt, rejection);
+  // Record when the correlated provider response was observed. An audit
+  // write may finish later, and neither time is the inbox receipt time.
+  ledger.voice.transition(() => {
+    ledger.settle(operationKey, token, receipt, rejection);
+    if (receipt && recordAcceptance) recordAcceptance({ messageKey, at: now() });
+  });
   if (config.telnyx?.effects) await submissionEvidence(ledger.current(plan), config, false);
 }
 
@@ -108,4 +114,4 @@ async function reconcile(plan, row, ledger, config) {
   ledger.reconcile(plan, prior, inboxRef, receivedAt, officeRef, ack.at);
 }
 
-module.exports = { notifyOnce, reconcile, submissionEvidence };
+module.exports = { notification, notifyOnce, reconcile, submissionEvidence };

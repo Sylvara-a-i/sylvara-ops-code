@@ -24,6 +24,8 @@ function list(values, pattern, limit, maximum = 48) {
   return Object.freeze([...values]);
 }
 
+const companyPattern = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} '&’.-]*$/u;
+const hoursPattern = /^[\p{L}0-9 .,:–-]+$/u;
 const servicePattern = /^[A-Za-z][A-Za-z &'’-]{1,47}$/;
 const zipPattern = /^[0-9]{5}$/;
 const lineKey = (secret, number) => keyedDigest(secret, 'demo-line/1', [number]);
@@ -43,8 +45,8 @@ function preparePlan(source, secret, selected) {
   exact(alternatives, ['names', 'hours']);
   check(Array.isArray(alternatives.names) && Array.isArray(alternatives.hours));
   const choices = Object.freeze({
-    names: list([companyName, ...alternatives.names], /^[\p{L}\p{N}][\p{L}\p{M}\p{N} '&’.-]*$/u, 8, 96),
-    hours: list([hours, ...alternatives.hours], /^[\p{L}0-9 .,:–-]+$/u, 8, 120),
+    names: list([companyName, ...alternatives.names], companyPattern, 8, 96),
+    hours: list([hours, ...alternatives.hours], hoursPattern, 8, 120),
     services: list(services, servicePattern, 16), serviceArea: list(serviceArea, zipPattern, 32),
   });
   const fields = selected ?? { companyName, hours, services, serviceArea };
@@ -191,4 +193,4 @@ function assemble(secret, mapping, ended, analyzed) {
 }
 
 module.exports = { preparePlan, selectProfile, fromForm, variables, lineKey, observation, assemble, exact,
-  evidenceDigest, line, withoutNumbers, servicePattern, zipPattern, screenText };
+  evidenceDigest, line, withoutNumbers, companyPattern, hoursPattern, servicePattern, zipPattern, screenText };

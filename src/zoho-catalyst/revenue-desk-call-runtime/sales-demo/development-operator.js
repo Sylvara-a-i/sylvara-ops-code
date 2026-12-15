@@ -5,6 +5,8 @@ const { bounded } = require('../launch-catch-handoff');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { verifyDevelopmentRequest } = require('./development-mail-proof');
 const { renderTablet, tabletHeaders } = require('./development-tablet');
+const { findLink } = require('./tablet-binding');
+const { companyPattern, hoursPattern } = require('./evidence');
 
 const BASE = '/server/demo_operator';
 const EVENTS = 'DemoOperatorEventsV1';
@@ -148,7 +150,7 @@ async function transportNotice(app, row, operator, now) {
   return 'Separate mail check · One test email reached the sender’s own inbox. Request notification remains on hold.';
 }
 
-async function handle(req, res, { initialize, binding, env, now = Date.now }) {
+async function handle(req, res, { initialize, binding, env, now = Date.now, readResult }) {
   for (const [key, value] of Object.entries(tabletHeaders)) res.setHeader(key, value);
   try {
     requireState(env.ZC_SECURE?.toLowerCase() !== 'override' && ID.test(binding.job.projectId)
@@ -184,13 +186,18 @@ async function handle(req, res, { initialize, binding, env, now = Date.now }) {
       requireState(key && values.proof === challenge(key, user.user_id, state)
         && (page === 'start') === !state.visit, 409);
       const at = now();
+      // Keep old revisions readable and stoppable. New visits must also
+      // pass the exact telephone projection before taking the slot.
+      if (page === 'start') requireState(values.companyName === values.companyName.trim()
+        && values.hours === values.hours.trim() && companyPattern.test(values.companyName)
+        && hoursPattern.test(values.hours), 400);
       const visit = page === 'start' ? { ...configuration(values), expiresAt: at + TTL } : null;
       await save(app, binding.operatorDigest, state, visit, at, now);
       res.statusCode = 303;
       res.setHeader('Location', BASE + (visit ? '/request' : '/prepare'));
       return res.end();
     }
-    let request, notice;
+    let request, notice, assignment;
     if (page === 'proof') {
       requireState(ID.test(binding.requestId));
       const row = await io(() => app.datastore().table('DemoVoiceEffectsV1').getRow(binding.requestId));
@@ -203,11 +210,48 @@ async function handle(req, res, { initialize, binding, env, now = Date.now }) {
     const ref = state?.visit && displayRef(nonce, user.user_id, state.revision);
     // A legacy bare URL, missing cookie or changed visit always returns a
     // neutral view. A stale screen may never select the latest business.
-    const show = page !== 'display' || Boolean(key && ref && display?.[1] === ref);
+    let show = page !== 'display' || Boolean(key && ref && display?.[1] === ref);
+    let delivery = { status: 'held' };
+    if (show && state?.visit && ['request', 'operations', 'display'].includes(page)) {
+      const scope = Object.freeze({ projectId: binding.job.projectId, operator: binding.operatorDigest, revision: state.revision,
+        visit: Object.freeze({ ...state.visit, services: Object.freeze([...state.visit.services]),
+          serviceArea: Object.freeze([...state.visit.serviceArea]) }) });
+      try {
+        const link = await findLink(app, scope, 3500);
+        if (!link) assignment = 'unassigned';
+        else {
+          // Only a private server composition can supply a fresh, authorized
+          // result. Installing the tablet does not enable the telephone host.
+          requireState(typeof readResult === 'function');
+          const result = await io(() => readResult(scope, link));
+          assignment = 'waiting';
+          if (result !== null) {
+            requireState(result?.revision === scope.revision && result.request?.callbackConfirmed === true
+              && result.delivery && Number.isSafeInteger(result.request.confirmedAt)
+              && result.request.confirmedAt <= now() && result.request.confirmedAt >= state.visit.expiresAt - TTL);
+            request = result.request;
+            delivery = result.delivery;
+          }
+        }
+      } catch {
+        // Preserve the operator's Stop action even if a linked record is
+        // unreadable. A clean display never shows a partial result.
+        if (page === 'display') show = false;
+        else {
+          assignment = 'held';
+          notice = 'Request verification on hold. Check the original visit before taking further action.';
+        }
+      }
+      const after = await current(app, binding.operatorDigest, now);
+      if (after.revision !== state.revision || !after.visit) {
+        show = false;
+        if (page !== 'display') throw new Refusal('409');
+      }
+    }
     const html = renderTablet({ page, basePath: BASE, now: now(), visit: show ? state?.visit : null,
       displayRef: page === 'request' ? ref : undefined,
       proof: state && challenge(nonce, user.user_id, state), request: show ? request : null, notice,
-      delivery: { status: 'held' } });
+      delivery, assignment });
     res.statusCode = 200;
     return res.end(html);
   } catch (error) {
@@ -218,4 +262,4 @@ async function handle(req, res, { initialize, binding, env, now = Date.now }) {
   }
 }
 
-module.exports = { handle };
+module.exports = { handle, current };

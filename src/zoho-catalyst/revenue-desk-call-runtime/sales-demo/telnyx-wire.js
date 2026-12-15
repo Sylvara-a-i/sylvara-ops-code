@@ -3,7 +3,7 @@
 const { createPublicKey, KeyObject, verify: verifySignature } = require('node:crypto');
 const { check } = require('./ledger');
 const { createWatchdog } = require('./telnyx-watchdog');
-const { exact, line, servicePattern, zipPattern } = require('./evidence');
+const { exact, line, companyPattern, hoursPattern, servicePattern, zipPattern } = require('./evidence');
 
 const eventFields = {
   'call.initiated': ['direction', 'state'],
@@ -82,8 +82,8 @@ function assistantVariables(input) {
   // The visit projection joins selected services and ZIP codes with ", ".
   const services = line(values.services, 16 * 48 + 15 * 2).split(', ');
   const area = line(values.service_area, 32 * 5 + 31 * 2).split(', ');
-  check(/^[\p{L}\p{N}][\p{L}\p{M}\p{N} '&’.-]*$/u.test(line(values.company_name, 96))
-    && /^[\p{L}0-9 .,:–-]+$/u.test(line(values.business_hours, 120))
+  check(companyPattern.test(line(values.company_name, 96))
+    && hoursPattern.test(line(values.business_hours, 120))
     && services.length <= 16 && services.every(s => servicePattern.test(s))
     && area.length <= 32 && area.every(s => zipPattern.test(s))
     && ['plumbing', 'hvac', 'garage_door'].includes(values.trade)

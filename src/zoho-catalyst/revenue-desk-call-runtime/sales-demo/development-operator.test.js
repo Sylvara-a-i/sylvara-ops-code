@@ -150,6 +150,8 @@ test('malformed, foreign, stale and double-submitted forms cannot mutate setup',
   const s = setup();
   const good = { ...sample, proof: (await s.visit('/')).token };
   for (const patch of [{ recipient: 'elsewhere' }, { companyName: '<div>' }, { hours: 'x\n' },
+    { companyName: 'Harbor Plumbing, LLC' }, { companyName: 'Harbor Plumbing ' }, { hours: 'Daily 8-5 (CT)' },
+    { hours: 'Mon/Wed' }, { hours: 'Daily ' },
     { serviceArea: '00010, 00010' }, { services: 'Unknown' }, { preset: 'dispatch' }]) {
     assert.equal((await s.visit('/start', { ...good, ...patch })).statusCode, 400);
   }
