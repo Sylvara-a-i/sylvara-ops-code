@@ -1,0 +1,84 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { createHash, randomBytes } = require('node:crypto');
+const test = require('node:test');
+const { receptionistTemplate } = require('./telnyx-template');
+const { authenticateTool, fields, intake } = require('./telnyx-intake');
+
+const primary = 'openai/gpt-5.4-mini';
+const comparison = 'moonshotai/Kimi-K2.6';
+const plan = { serviceArea: ['00010'], services: ['Drains'] };
+const facts = { caller_name: 'Alex Example', customer_type: 'existing', callback_number: '+12025550109',
+  callback_confirmed: true, service_address: '12 Example Road 00010', zip: '00010', service: 'Drains',
+  issue: 'Fictional slow drain', urgency: 'routine', summary: 'Corrected from (202) 555-0107',
+  requested_action: 'callback', sensitive_data_detected: false };
+
+test('explicit model choice pins an immutable review contract without enabling fallback', () => {
+  for (const model of [undefined, null, 'default', 'openai/gpt-5.4-mini ', 'moonshotai/kimi-k2.6', { model: primary }]) {
+    assert.throws(() => receptionistTemplate(model));
+  }
+  const { digest, ...source } = receptionistTemplate(primary);
+  assert.equal(digest, createHash('sha256').update(JSON.stringify(source)).digest('hex'));
+  assert.equal(digest, receptionistTemplate(primary).digest);
+  assert.notEqual(digest, receptionistTemplate(comparison).digest);
+  for (const model of [primary, comparison]) {
+    const template = receptionistTemplate(model);
+    assert.equal(template.model, model);
+    assert.equal(template.enabled, false);
+    assert.equal(template.mode, 'offline_synthetic_v04');
+    assert.equal(template.modelFallback, false);
+    assert.throws(() => { template.enabled = true; }, TypeError);
+    assert.throws(() => { template.finalTool.webhook.body_parameters.properties.issue.maxLength = 999; }, TypeError);
+    assert.throws(() => template.allowedTools.push('transfer'), TypeError);
+  }
+});
+
+test('the preset call reference is separate from the exact model schema and reaches authenticated intake', () => {
+  const { finalTool, identity } = receptionistTemplate(primary);
+  const { webhook } = finalTool;
+  const schema = webhook.body_parameters;
+  assert.equal(finalTool.type, 'webhook');
+  assert.equal(webhook.method, 'POST');
+  assert.deepEqual(webhook.preset_body_fields, { visit_ref: '{{visit_ref}}' });
+  assert.deepEqual(Object.keys(schema.properties), fields);
+  assert.deepEqual(schema.required, fields);
+  assert.equal(schema.additionalProperties, false);
+  assert.ok(!identity.businessVariables.includes('visit_ref'));
+  for (const name of fields) {
+    const rule = schema.properties[name];
+    const value = facts[name];
+    assert.equal(typeof value, rule.type);
+    if (rule.enum) assert.ok(rule.enum.includes(value));
+    if (rule.pattern) assert.match(value, new RegExp(rule.pattern));
+    if (rule.maxLength) assert.ok(value.length >= rule.minLength && value.length <= rule.maxLength);
+  }
+  const secret = randomBytes(32).toString('hex');
+  const visit_ref = randomBytes(32).toString('hex');
+  const headers = new Headers({ 'content-type': 'application/json', authorization: 'Bearer ' + secret });
+  const body = Buffer.from(JSON.stringify({ ...facts, visit_ref }));
+  const payload = authenticateTool({ body, headers }, secret);
+  assert.equal(payload.visit_ref, visit_ref);
+  const result = intake(plan, payload);
+  assert.equal(result.callbackNumber, facts.callback_number);
+  assert.doesNotMatch(JSON.stringify(result), /0107|visit_ref/);
+  assert.equal(result.action, 'internal_review');
+});
+
+test('policy forbids unreviewed effects and preserves withdrawal, safety and correction controls', () => {
+  const review = receptionistTemplate(primary);
+  assert.deepEqual(review.allowedTools, [review.finalTool.webhook.name, 'hangup']);
+  assert.ok(Object.values(review.permissions).every(value => value === false));
+  assert.equal(review.entry.autoAnswer || review.entry.directNumber || review.entry.fallbackAgent, false);
+  assert.equal(review.entry.start, 'same_leg_after_verified_keypad_consent');
+  assert.equal(review.intake.withdrawal, 'stop_revoke_consent_and_hang_up');
+  assert.equal(review.intake.immediateDanger, 'stop_intake_use_separately_approved_safety_procedure');
+  assert.equal(review.intake.correction, 'discard_prior_number_and_reconfirm');
+  assert.equal(review.privacy.crossCallMemory || review.privacy.recording || review.privacy.transcriptRetention, false);
+  assert.equal(review.privacy.postConversationProcessing, false);
+  for (const patch of [{ callback_confirmed: false }, { sensitive_data_detected: true }]) {
+    assert.throws(() => intake(plan, { ...facts, ...patch }));
+  }
+  assert.equal(intake(plan, { ...facts, urgency: 'urgent' }).action, review.intake.urgent);
+  assert.equal(intake(plan, { ...facts, requested_action: 'none' }).action, 'no_callback');
+});
