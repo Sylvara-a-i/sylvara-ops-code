@@ -1,0 +1,205 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+
+const css = readFileSync(join(__dirname, 'development-tablet.css'), 'utf8').replaceAll('\r\n', '\n');
+const presets = [
+  ['drain', 'Slow drain', 'Harbor Plumbing', 'Drains, Fixtures'],
+  ['heater', 'Water heater leak', 'Harbor Plumbing', 'Water heaters, Fixtures'],
+  ['cooling', 'No cooling', 'Meadow Heating & Air', 'Cooling, Heating'],
+  ['garage', 'Stuck garage door', 'Grove Garage Doors', 'Garage doors, Springs'],
+];
+
+// The script contains no request data. It can change form defaults and clear an
+// expired screen, never grant access, submit an action or fetch a newer visit.
+const script = `'use strict';
+const form = document.querySelector('form[data-setup]');
+if (form) {
+  form.addEventListener('change', event => {
+    if (event.target.name !== 'preset') return;
+    const company = form.elements.companyName;
+    if (company.value === company.defaultValue) {
+      company.value = company.defaultValue = event.target.dataset.company;
+    }
+    form.elements.services.value = event.target.dataset.services;
+  });
+}
+const lifetime = Number(document.body.dataset.lifetime);
+if (lifetime > 0) {
+  const end = Date.now() + lifetime;
+  const clearVisit = () => {
+    const heading = document.createElement('h1');
+    heading.textContent = 'Visit closed';
+    document.body.replaceChildren(heading);
+    document.body.className = 'closed';
+  };
+  window.addEventListener('pagehide', clearVisit);
+  document.addEventListener('visibilitychange', () => { if (Date.now() >= end) clearVisit(); });
+  setTimeout(clearVisit, lifetime);
+}`;
+
+const digest = value => createHash('sha256').update(value).digest('base64');
+const tabletHeaders = Object.freeze({
+  'Content-Type': 'text/html; charset=utf-8',
+  'Cache-Control': 'private, no-store',
+  // A same-origin form navigation must retain its Origin for the POST check.
+  'Referrer-Policy': 'same-origin',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  'Content-Security-Policy': `default-src 'none'; style-src 'sha256-${digest(css)}'; script-src 'sha256-${digest(script)}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+});
+
+const escape = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
+  .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+const choice = (options, value) => Object.hasOwn(options, value) ? options[value] : 'Unverified';
+const date = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Chicago', month: 'short', day: 'numeric',
+  hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short' });
+const time = value => date.format(value);
+const instant = value => Number.isSafeInteger(value) && value > 0 && Number.isFinite(new Date(value).getTime());
+const pages = { prepare: 'Visit', request: 'Request', proof: 'Storage proof', operations: 'Operations', sample: 'Sample report' };
+
+function facts(entries) {
+  return '<dl>' + entries.map(([label, value]) =>
+    `<div><dt>${label}</dt><dd>${escape(value || 'Unverified')}</dd></div>`).join('') + '</dl>';
+}
+
+function proofField(value) {
+  if (typeof value !== 'string' || !value) throw new Error('Action proof unavailable.');
+  return `<input type="hidden" name="proof" value="${escape(value)}">`;
+}
+
+function introduction(label, title, description) {
+  return `<div class="intro"><div class="eyebrow">${label}</div><h1>${escape(title)}</h1>
+    <p>${escape(description)}</p></div>`;
+}
+
+function prepare(base, proof) {
+  const scenarios = presets.map(([id, label, company, services], i) =>
+    `<label><input name="preset" type="radio" value="${id}" data-company="${escape(company)}"
+      data-services="${escape(services)}"${i ? '' : ' checked'}><span>${label}</span></label>`).join('');
+  return `${introduction('Visit setup', 'Prepare a visit', 'Choose a fictional scenario and adjust the business details.')}
+    <form method="post" action="${base}/start" autocomplete="off" data-setup class="card setup">
+      ${proofField(proof)}
+      <fieldset><legend>Practice scenario</legend><div class="scenarios">${scenarios}</div></fieldset>
+      <div class="fields">
+        <label>Company name<input required name="companyName" maxlength="96" value="${presets[0][2]}">
+          <small>Start with a letter or number. Use fictional details only.</small></label>
+        <label>Business hours<input required name="hours" maxlength="120" value="Mon-Fri 8 AM-5 PM CT">
+          <small>Include the time zone. Separate daily schedules with commas.</small></label>
+        <label>Services<input required name="services" value="${presets[0][3]}">
+          <small>Separate services with commas. Choose Drains, Fixtures, Water heaters, Heating, Cooling, Garage doors or Springs.</small></label>
+        <label>Service ZIP codes<input required name="serviceArea" value="00010, 00011">
+          <small>Enter up to 32 five-digit codes separated by commas.</small></label>
+      </div>
+      <div class="bar"><div><strong>Telephone routing is off</strong>
+        <p>Starting saves this setup for one visit. No calls or messages are sent.</p></div>
+        <button type="submit">Start visit</button></div>
+    </form>`;
+}
+
+function configuration(visit, base, proof, end) {
+  return `<section class="card"><div class="heading"><h2>Visit details</h2>
+    <span class="tag">Ends ${escape(time(end))}</span></div>
+    ${facts([['Business', visit.companyName], ['Hours', visit.hours], ['Services', visit.services.join(', ')],
+      ['Service ZIP codes', visit.serviceArea.join(', ')]])}
+    <div class="actions"><a class="button" href="${base}/request">View request</a>
+      <form method="post" action="${base}/stop">${proofField(proof)}<button class="stop" type="submit">Stop visit</button></form>
+    </div></section>`;
+}
+
+function deliveryPanel(delivery, now) {
+  const { status, providerAcceptedAt, receivedAt, acknowledgedAt } = delivery || {};
+  const observed = t => instant(t) && t <= now;
+  const sent = choice({ not_sent: 'Not sent', held: 'On hold', pending: 'Pending reconciliation',
+    uncertain: 'Uncertain', failed: 'Failed', accepted: 'Accepted', sent: 'Accepted' }, status);
+  const received = observed(receivedAt);
+  const acknowledged = observed(acknowledgedAt);
+  const accepted = ['accepted', 'sent'].includes(status) && observed(providerAcceptedAt);
+  const needsReview = ['uncertain', 'pending', 'held'].includes(status) && !received;
+  return `<section class="card delivery"><h2>Notification</h2>
+    ${facts([['Mail submission', accepted ? 'Accepted · ' + time(providerAcceptedAt) : sent],
+      ['Inbox receipt', received ? 'Verified · ' + time(receivedAt) : 'Unverified'],
+      ['Office acknowledgment', acknowledged ? 'Acknowledged · ' + time(acknowledgedAt) : 'Unconfirmed'],
+      ['Human follow-up', 'Unverified']])}
+    ${needsReview ? '<p class="warning">Check the original message before any further action. Do not resend.</p>' : ''}
+    ${status === 'failed' ? '<p class="warning">Review the delivery failure before attempting recovery.</p>' : ''}
+    </section>`;
+}
+
+function requestPanel(report, delivery, now) {
+  if (!report) return '<section class="card empty"><h2>No verified request</h2><p>There is no service request to show here.</p></section>';
+  const fit = choice({ in_area: 'In service area', unsupported_service: 'Service unavailable',
+    out_of_area: 'Outside service area' }, report.fit);
+  const action = choice({ callback: 'Call back', information: 'Provide information', none: 'No action requested' }, report.requestedAction);
+  const next = choice({ urgent_unresolved: 'Urgent review needed', internal_review: 'Office review needed',
+    outside_scope: 'Outside coverage', no_callback: 'No callback requested' }, report.action);
+  return `<div class="split"><section class="card"><div class="heading">
+      <div class="eyebrow">Service request</div><span class="tag">${choice({ urgent: 'Urgent', routine: 'Routine' }, report.urgency)}</span>
+    </div><h2>${escape(report.issue)}</h2><p>${escape(report.summary)}</p>
+    ${facts([['Caller', report.callerName], ['Confirmed callback', report.callbackNumber],
+      ['Service address', report.serviceAddress], ['Service', report.service], ['Service fit', fit], ['Caller request', action]])}
+    <aside><strong>${next}</strong><p>No callback, booking or dispatch has been arranged.</p></aside></section>
+    ${deliveryPanel(delivery, now)}</div>`;
+}
+
+// Keep this illustrative breakdown independent of every request and visit.
+function sample() {
+  const days = [['Mon', 'New inquiry'], ['Tue', '—'], ['Wed', 'Existing customer'], ['Thu', '—'],
+    ['Fri', 'New inquiry'], ['Sat', 'Outside service area'], ['Sun', '—']];
+  return `${introduction('Fictional example', 'Sample Seven-Day Report', 'Illustrative figures only. No visit or customer data is included.')}
+    <section class="card"><h2>Monday through Sunday</h2>
+    <div class="metrics"><div><strong>4</strong>Captured calls</div><div><strong>2</strong>New inquiries</div>
+      <div><strong>1</strong>Existing customer</div><div><strong>1</strong>Outside service area</div></div>
+    <ol class="week">${days.map(([day, reason]) => `<li><strong>${day}</strong>${reason}</li>`).join('')}</ol>
+    <aside><strong>What happened next?</strong><p>This example shows why people called. It includes no confirmed callbacks, jobs or revenue.</p></aside></section>`;
+}
+
+// Authentication, record ownership and receipt verification belong to the
+// host. Never fall back from an empty visit to a standalone synthetic record.
+function renderTablet({ page, basePath = '', proof, visit, request, delivery, notice, now = Date.now() }) {
+  if (typeof basePath !== 'string' || !/^(?:\/[A-Za-z0-9_-]+)*\/?$/.test(basePath)
+    || (!Object.hasOwn(pages, page) && page !== 'display') || !instant(now)) throw new Error('Tablet view unavailable.');
+  const base = basePath.replace(/\/$/, '');
+  const display = page === 'display';
+  const end = visit?.expiresAt ?? visit?.activeUntil;
+  const active = instant(end) && end > now && !['proof', 'sample'].includes(page);
+  let body;
+  if (page === 'sample') {
+    body = sample();
+  } else if (page === 'proof') {
+    body = introduction('Synthetic data', 'Storage proof', 'This separate Development check uses a fictional request. It did not come from a telephone call.')
+      + requestPanel(request, delivery, now);
+  } else if (page === 'operations') {
+    body = introduction('Internal only', 'Operations', 'Telephone routing is off. Only the current visit is shown.')
+      + (active ? `<div class="split">${configuration(visit, base, proof, end)}
+          ${request ? deliveryPanel(delivery, now) : '<section class="card"><h2>No current request</h2><p>No notification to reconcile.</p></section>'}</div>`
+        : `<section class="card"><h2>No active visit</h2><a href="${base}/prepare">Prepare a visit</a></section>`);
+  } else if (page === 'prepare') {
+    body = active ? introduction('Active setup', visit.companyName, 'Telephone routing is off. Stop this visit before changing its details.')
+      + configuration(visit, base, proof, end) : prepare(base, proof);
+  } else if (active) {
+    body = introduction('Current visit', visit.companyName, 'Fictional details only. Telephone routing is off.')
+      + requestPanel(request, delivery, now)
+      + (display ? '' : `<div class="actions"><a class="button" href="${base}/display">Clean display</a>
+        <a href="${base}/prepare">Manage visit</a></div>`);
+  } else {
+    body = introduction('Visit closed', 'No active visit', 'There is no current request to display.');
+  }
+  const nav = display ? '' : '<nav aria-label="Revenue Desk">' + Object.entries(pages).map(([path, label]) =>
+    `<a href="${base}/${path}"${page === path ? ' aria-current="page"' : ''}>${label}</a>`).join('') + '</nav>';
+  const status = notice && !display && page !== 'sample' ? `<p role="status" class="warning">${escape(notice)}</p>` : '';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <meta name="format-detection" content="telephone=no,address=no,email=no">
+    <title>${display ? 'Current visit' : pages[page]} · Sylvara Revenue Desk</title>
+    <style>${css}</style></head><body${active ? ' data-lifetime="' + Math.min(end - now, 2147483647) + '"' : ''}>
+    <header><div class="wrap"><div class="brand">Sylvara<span>Revenue Desk</span></div>
+      <span class="tag">Development</span>${nav}</div></header>
+    <main class="wrap">${status}${body}</main>
+    ${active || page === 'prepare' ? '<script>' + script + '</script>' : ''}</body></html>`;
+}
+
+module.exports = { renderTablet, tabletHeaders };

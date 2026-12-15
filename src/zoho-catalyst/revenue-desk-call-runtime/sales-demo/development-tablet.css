@@ -1,0 +1,120 @@
+* { box-sizing: border-box }
+:root {
+  font-family: -apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif;
+  color: #122f44; background: #f2f6f6; line-height: 1.42;
+  --ink: #122f44; --muted: #466073; --accent: #08685e; --line: #d6e4e5;
+}
+body, h1, h2, p, dl, dd, fieldset, legend, ol { margin: 0; padding: 0 }
+body { overflow-wrap: anywhere; min-height: 100vh; font-size: 17px }
+a { color: var(--accent); text-underline-offset: 4px }
+a, button, .scenarios label { touch-action: manipulation; cursor: pointer }
+button, input { font: inherit; color: inherit }
+:focus-visible, .scenarios input:focus-visible + span { outline: 3px solid #a74c07; outline-offset: 4px }
+.wrap { width: min(1080px, 92%); margin: auto }
+header { background: #fff; border-bottom: 1px solid var(--line) }
+header .wrap, nav, .brand, .actions, .bar, .heading { display: flex; align-items: center; flex-wrap: wrap }
+header .wrap { min-height: 78px; column-gap: 20px }
+.brand { font-weight: 750; font-size: 24px; letter-spacing: -.055em; margin-right: auto; padding: 14px 0 }
+.brand span { color: var(--muted); font-size: 15px; font-weight: 550; letter-spacing: -.02em;
+  margin-left: 14px; padding-left: 14px; border-left: 1px solid var(--line) }
+.tag { background: #e3f4ef; color: #135f5b; font-weight: 650; font-size: 14px; padding: 6px 12px; border-radius: 24px }
+nav { gap: 4px; order: 1 }
+nav a, .actions a, .card > a { display: inline-flex; align-items: center; justify-content: center; min-height: 48px; font-weight: 650 }
+nav a { padding: 0 12px; font-size: 15px; color: var(--muted); text-decoration: none; border-radius: 12px }
+nav a[aria-current] { color: #fff; background: var(--ink) }
+nav a:hover:not([aria-current]) { background: #edf5f5 }
+main { padding-block: clamp(24px, 4.7vh, 56px) calc(36px + env(safe-area-inset-bottom)) }
+.eyebrow { color: var(--accent); font-size: 13px; font-weight: 750; letter-spacing: .12em; text-transform: uppercase }
+h1, h2 { line-height: 1.13; letter-spacing: -.038em }
+h1 { font-size: clamp(32px, 4.6vw, 48px); margin: 6px 0 10px }
+h2 { font-size: clamp(24px, 3.4vw, 30px); margin-bottom: 10px }
+p, dt, small { color: var(--muted) }
+.intro { margin-bottom: 24px; max-width: 900px }
+.card { min-width: 0; background: white; border-radius: 20px; border: 1px solid var(--line);
+  padding: clamp(22px, 3.4vw, 34px); box-shadow: 0 5px 20px #122f4407 }
+fieldset { border: 0; min-width: 0 }
+legend, label { font-weight: 650; font-size: 16px }
+.scenarios, .fields, .split, .metrics, .week { display: grid; gap: 14px }
+.scenarios, .metrics { grid-template-columns: repeat(4, minmax(0, 1fr)) }
+.scenarios { margin-top: 9px; gap: 10px }
+.scenarios label { position: relative }
+.scenarios input { position: absolute; opacity: 0; width: 1px; height: 1px }
+.scenarios span { display: flex; align-items: center; height: 100%; min-height: 54px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 12px; background: #f7fafa; font-size: 15px }
+.scenarios span::before { content: ""; width: 14px; height: 14px; border: 1px solid #77909b;
+  background: white; border-radius: 50%; margin-right: 9px; flex-shrink: 0 }
+.scenarios input:checked + span { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent);
+  background: #e9f8f2; color: #05564f }
+.scenarios input:checked + span::before { border-color: var(--accent); background: var(--accent);
+  box-shadow: inset 0 0 0 3px white }
+.fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 24px; margin: 24px 0 }
+.fields input { width: 100%; display: block; padding: 12px; margin: 7px 0; min-height: 52px; border-radius: 10px;
+  background: #fff; border: 1px solid #8ea6b3; color: var(--ink); font-size: 17px; font-weight: 500 }
+small { display: block; font-size: 14px; font-weight: 450 }
+.bar, .heading { justify-content: space-between; gap: 12px }
+.bar { border-top: 1px solid var(--line); padding-top: 20px }
+.bar div { flex: 1 1 360px }
+.bar p, aside p { font-size: 15px; margin-top: 4px }
+.button, button { background: var(--accent); color: #fff; display: inline-flex; align-items: center;
+  justify-content: center; border: 0; padding: 12px 24px; min-height: 50px; border-radius: 12px;
+  text-decoration: none; font-weight: 650 }
+.button:hover, button:hover { background: #07544c }
+.stop { background: #fbeeea; color: #973a28 }
+.stop:hover { background: #f9dfd6 }
+.actions { gap: 20px; margin-top: 20px }
+.split { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); align-items: start; gap: 18px }
+.heading { margin-bottom: 16px }
+.heading h2 { margin-bottom: 0 }
+dl { margin-top: 19px }
+dl div { padding: 12px 0; border-top: 1px solid var(--line); display: grid; grid-template-columns: 36% 1fr; gap: 14px }
+dd { font-weight: 650; font-variant-numeric: tabular-nums }
+.delivery dl div { display: block }
+.delivery dt { font-size: 15px; margin-bottom: 3px }
+aside, .warning { padding: 16px 18px; border-left: 4px solid #177e71; background: #eff9f5;
+  border-radius: 4px 12px 12px 4px; margin-top: 16px }
+.warning { background: #fff3d9; color: #65390e; border-color: #aa5707; margin: 0 0 16px }
+.card .warning { margin: 14px 0 0 }
+.metrics { background: var(--ink); border-radius: 16px; padding: 22px; margin: 18px 0 24px; color: #e3f4ef;
+  font-size: 15px; font-weight: 550 }
+.metrics strong { display: block; color: #fff; font-size: 34px }
+.week { list-style: none; grid-template-columns: repeat(7, 1fr); margin-bottom: 20px; font-size: 15px }
+.week li { border-top: 2px solid var(--line); padding-top: 9px }
+.week strong { display: block; color: var(--accent); margin-bottom: 5px }
+.closed { display: grid; place-items: center }
+@media (min-width: 951px) and (max-height: 900px) {
+  header .wrap { min-height: 68px }
+  main { padding-block: 20px calc(20px + env(safe-area-inset-bottom)) }
+  h1 { font-size: 38px }
+  .intro { margin-bottom: 18px }
+  .card { padding: 22px }
+  .fields { margin: 18px 0; row-gap: 14px }
+  dl div { padding: 8px 0 }
+}
+@media (min-width: 951px) and (max-width: 1080px) {
+  nav a { padding: 0 7px }
+  .scenarios span { padding-inline: 8px }
+}
+@media (max-width: 950px) {
+  nav { width: 100%; padding-bottom: 10px; border-top: 1px solid var(--line); padding-top: 10px }
+  nav a { flex-grow: 1; min-height: 44px }
+  .scenarios { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  header .wrap { min-height: 0 }
+  .split { grid-template-columns: 1fr }
+  .delivery dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 16px }
+  .week { display: block }
+  .week li { display: grid; grid-template-columns: 25% 1fr; padding: 9px 0; border-top-width: 1px }
+}
+@media (max-width: 680px) {
+  .fields, .delivery dl { grid-template-columns: 1fr }
+  .metrics { grid-template-columns: 1fr 1fr }
+  .brand span { display: none }
+  .bar button { width: 100% }
+  nav a { font-size: 14px; padding: 0 8px }
+  dl div { grid-template-columns: 1fr; gap: 4px }
+  dt { font-size: 15px }
+}
+@media (max-width: 470px) {
+  .scenarios { grid-template-columns: 1fr }
+  .actions { gap: 12px }
+  .actions > *, .actions button { width: 100% }
+}

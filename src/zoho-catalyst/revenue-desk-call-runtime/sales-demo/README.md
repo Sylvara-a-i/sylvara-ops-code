@@ -2,6 +2,32 @@
 
 The local composition has a disabled Telnyx candidate and separate historical Retell fixtures. All transports require explicit injection. The [isolated Catalyst job](development-job/README.md) exercises synthetic intake and storage only. It provides no listener, telephone route, login service, outbound delivery or paid or Free Test enrollment. An offline pass supplies no authority to contact a provider or prospect.
 
+## Private Development tablet
+
+[The operator function](development-operator.js) serves the [tablet views](development-tablet.js) separately from the local rehearsal. Sign in through the project's private Catalyst Hosted Authentication page. Open `/server/demo_operator/prepare` in the same browser. Public signup must remain off. Only the confirmed, active, bound App User can load a screen. Require Catalyst authentication on GET and POST for this function and retain the independent application check. A console administrator session alone gives no operator access.
+
+Use fictional details only. Visit setup expires after 15 minutes. Each start or stop consumes the prior revision. A second tab with an old form must reload. Check Operations after any unconfirmed result before taking another action. The clean display is an operator view in the same session. Keep the tablet under operator control. The sample report, historical storage proof and current visit are separate. No call can enter this function, no recipient can be supplied, and a saved setup never assigns a business to a caller.
+
+### Install and recover
+
+1. Verify the isolated Development project, runtime, project domain and the exact historical request. Keep the original proof job closed. Restrict both tables to administrator select and insert with no direct App User rights. On `DemoOperatorEventsV1` require unique varchar(64) columns `OPERATION_KEY` and `REVISION_KEY`, varchar(64) `EVENT_KIND`, and encrypted text `CONTENT` up to 10,000 characters. Require each field and disable search indexing.
+2. Build from the runtime with Node 24.22.1 or newer patched 24.x, the pinned offline npm cache and `python -B scripts/build-demo-job.py --operator --binding <private-json> --output <unused-private-zip>`. Store the files in the ignored repository-local private directory. Bind only `origin`, `operatorDigest` (SHA-256 of the lowercase owner email), `requestId`, `requestOwner` and the original `job` binding. The job timestamp identifies previously stored evidence. It never renews the job. Review the manifest and deploy only the operator Advanced I/O function to Development.
+3. Verify signed-out denial, then use a confirmed App User on the iPad. Prepare A, refresh, inspect the historical proof, return to the empty current request, stop A, prepare B, submit a stale form from A and check expiry. Read back the winning revisions independently. Record three setup times on the device. Check the signed-out and expired cases again before any supervised demo.
+4. For containment, restrict the operator function and suspend operator access. Preserve the journal and both proofs. Restore only a reviewed Development artifact, recheck permissions, and verify signed-out denial before resuming. Never replay a submission to resolve uncertainty.
+
+### Mail and evidence
+
+The [private Mail worker](development-mail.js) is excluded from the tablet package. It requires an independently approved envelope, distinct managed accounts, a dedicated inbox, an exclusive stored claim and independent readback. Only reconciliation may follow an uncertain submission. Provider acceptance, inbox arrival, human acknowledgment and completed follow-up remain separate.
+
+| Check | Observed scope | Remaining acceptance |
+| --- | --- | --- |
+| Storage | Isolated Development request proof available for exact readback | Genuine consented telephone intake |
+| Tablet | Development function installed, signed-out access denied, synthetic viewport tests passed | Confirmed sign-in, device actions, timing and recovery |
+| Transport | A separate owner mailbox check produced one matching inbox copy and one Sent copy. Its reservation and receipt are stored as `mail_self_check` | Request-triggered delivery to another controlled inbox and independent acknowledgment |
+| Release | Routing, business exports and customer effects disabled | Native call, failure recovery, isolation and approval |
+
+Run `python -B scripts/test_build_demo_job.py` and `node --test --test-isolation=none "sales-demo/*.test.js"` from the runtime. These checks do not send mail. Never repeat the owner mailbox check as part of an installation or regression run.
+
 ## Telnyx candidate
 
 The trusted host chooses the provider once at construction. With `telnyx` configured, the old Retell methods reject. Without it, the new POST routes are unavailable. Both paths use the same visit, vetted service catalog, normalized request, mail-envelope digest, independent inbox check and locked tablet view.

@@ -1,9 +1,8 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
 const { bounded } = require('../../launch-catch-handoff');
-const { intake } = require('../telnyx-intake');
-const { createEffectRows, TABLE } = require('../catalyst-effects');
+const { requestRow } = require('../development-mail-proof');
+const { TABLE } = require('../catalyst-effects');
 const { check } = require('../ledger');
 
 const MAX_WINDOW_MS = 2 * 60 * 60 * 1000;
@@ -22,22 +21,6 @@ function remaining(until, now) {
   const at = now();
   check(Number.isSafeInteger(at) && at < until && until - at <= MAX_WINDOW_MS);
   return Math.min(5000, until - at);
-}
-
-// The package pins a public synthetic namespace, never a secret or proof of
-// consent. No admission, conversation, confirmed-at or delivery event exists.
-function requestRow({ projectId, poolId, expiresAt }) {
-  const report = JSON.stringify(intake({ services: ['Drains'], serviceArea: ['00010'] }, {
-    caller_name: 'Alex Sample', customer_type: 'new', callback_number: '+12025550109',
-    callback_confirmed: true, issue: 'Fictional slow drain', summary: 'Corrected from (202) 555-0107',
-    service_address: '12 Example Lane 00010', zip: '00010', service: 'Drains', urgency: 'routine',
-    requested_action: 'callback', sensitive_data_detected: false,
-  }));
-  const namespace = createHash('sha256').update(JSON.stringify([
-    'synthetic-request-proof-v1', projectId, poolId, expiresAt,
-  ])).digest('hex');
-  const { effect, digest } = createEffectRows(namespace);
-  return effect('request', digest('synthetic-request'), digest('synthetic-content', report), report);
 }
 
 function createProofJob({ binding, env, initialize, now = Date.now, nodeVersion = process.versions.node }) {

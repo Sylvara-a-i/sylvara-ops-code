@@ -1,0 +1,189 @@
+'use strict';
+
+const { createHash, createHmac, randomBytes, randomUUID } = require('node:crypto');
+const { bounded } = require('../launch-catch-handoff');
+const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
+const { verifyDevelopmentRequest } = require('./development-mail-proof');
+const { renderTablet, tabletHeaders } = require('./development-tablet');
+
+const BASE = '/server/demo_operator';
+const EVENTS = 'DemoOperatorEventsV1';
+const HEAD = "SELECT * FROM DemoOperatorEventsV1 WHERE EVENT_KIND = 'visit' ORDER BY ROWID DESC LIMIT 1";
+const TTL = 15 * 60 * 1000;
+const COOKIE = '__Host-sylvara-visit';
+const HEX = /^[a-f0-9]{64}$/;
+const ID = /^[1-9]\d{0,29}$/;
+const hash = value => createHash('sha256').update(value).digest('hex');
+const io = operation => bounded(operation, 4500);
+
+class Refusal extends Error {}
+function requireState(condition, code = 503) {
+  if (!condition) throw new Refusal(String(code));
+}
+
+function configuration({ companyName, hours, preset, services, serviceArea }) {
+  const list = (value, pattern, max) => {
+    const items = value.split(',').map(x => x.trim());
+    requireState(items.length <= max && items.every(x => pattern.test(x))
+      && new Set(items).size === items.length, 400);
+    return items;
+  };
+  requireState(/^[\p{L}\d][\p{L}\p{M}\d .,&'’()-]{0,95}$/u.test(companyName)
+    && /^[\p{L}\d][\p{L}\d .,:/()–-]{0,119}$/u.test(hours)
+    && ['drain', 'heater', 'cooling', 'garage'].includes(preset), 400);
+  return { companyName, hours, preset,
+    services: list(services, /^(Drains|Water heaters|Fixtures|Cooling|Heating|Garage doors|Springs)$/, 7),
+    serviceArea: list(serviceArea, /^\d{5}$/, 32) };
+}
+
+async function form(req, action) {
+  requireState(/^application\/x-www-form-urlencoded(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'])
+    && !req.headers['content-encoding'], 400);
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += Buffer.byteLength(chunk);
+    requireState(size <= 4096, 413);
+    chunks.push(Buffer.from(chunk));
+  }
+  const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+  const names = action === 'stop' ? ['proof'] : ['proof', 'companyName', 'hours', 'preset', 'services', 'serviceArea'];
+  requireState(params.size === names.length && names.every(key => params.has(key)), 400);
+  const values = Object.fromEntries(params);
+  requireState(Object.values(values).every(value => !/[\x00-\x1f\x7f\ufffd]/.test(value)), 400);
+  return values;
+}
+
+// Only an explicit operator action may append a successor. The predecessor is
+// unique at the database, so concurrent starts and stale stops cannot both win.
+function event(previous, operator, visit, at) {
+  const content = JSON.stringify({ operator, at, id: randomUUID(), visit });
+  return { OPERATION_KEY: previous, REVISION_KEY: hash(JSON.stringify(['visit', previous, content])),
+    EVENT_KIND: 'visit', CONTENT: content };
+}
+
+async function current(app, operator, now) {
+  const rows = unwrapRows(await io(() => app.zcql().executeZCQLQuery(HEAD)), EVENTS);
+  if (!rows.length) return { revision: hash('visit-v1:' + operator), visit: null };
+  const [row] = rows;
+  requireState(rows.length === 1 && ID.test(row.ROWID) && row.EVENT_KIND === 'visit'
+    && HEX.test(row.OPERATION_KEY) && row.REVISION_KEY === hash(JSON.stringify(['visit', row.OPERATION_KEY, row.CONTENT])));
+  const { operator: owner, at, visit } = JSON.parse(row.CONTENT);
+  requireState(operator === owner && Number.isSafeInteger(at) && at > 0 && at <= now());
+  if (visit !== null) {
+    const checked = configuration({ ...visit, services: visit.services.join(','), serviceArea: visit.serviceArea.join(',') });
+    requireState(JSON.stringify({ ...checked, expiresAt: at + TTL }) === JSON.stringify(visit));
+  }
+  return { revision: row.REVISION_KEY, visit: visit?.expiresAt > now() ? visit : null };
+}
+
+function cookie(req) {
+  const matches = (req.headers.cookie || '').split(/;\s*/).filter(x => x.startsWith(COOKIE + '='));
+  const value = matches[0]?.slice(COOKIE.length + 1);
+  return matches.length === 1 && HEX.test(value) ? value : null;
+}
+
+function challenge(key, subject, state) {
+  return createHmac('sha256', key).update(JSON.stringify([subject, state.revision, state.visit ? 'stop' : 'start'])).digest('hex');
+}
+
+async function save(app, operator, state, visit, at, now) {
+  const row = event(state.revision, operator, visit, at);
+  // A lost response may mean the write succeeded. Never dispatch a second insert.
+  const result = await io(() => app.datastore().table(EVENTS).insertRow(row));
+  requireState(ID.test(result?.ROWID));
+  const head = await current(app, operator, now);
+  requireState(head.revision === row.REVISION_KEY);
+}
+
+function checkProject(app, binding) {
+  requireState(app.config.projectId === binding.job.projectId
+    && app.config.environment?.toLowerCase() === 'development');
+}
+
+// This separately operated self-test has no authority over the request's
+// notification status. Only the verified diagnostic pair can show its notice.
+async function transportNotice(app, row, operator, now) {
+  const key = hash('development-owner-transport-v1:' + row.OPERATION_KEY + ':' + operator);
+  const sql = "SELECT * FROM DemoOperatorEventsV1 WHERE EVENT_KIND = 'mail_self_check' LIMIT 3";
+  const rows = unwrapRows(await io(() => app.zcql().executeZCQLQuery(sql)), EVENTS);
+  if (!rows.length) return undefined;
+  const claim = rows.find(r => r.OPERATION_KEY === key);
+  const receipt = rows.find(r => r.OPERATION_KEY === claim?.REVISION_KEY);
+  requireState(rows.length === 2 && HEX.test(claim?.REVISION_KEY) && receipt);
+  const reservation = JSON.parse(claim.CONTENT);
+  const check = JSON.parse(receipt.CONTENT);
+  requireState(reservation.action === 'reserved' && reservation.test === 'synthetic_transport_only'
+    && reservation.correlation === claim.REVISION_KEY.slice(0, 20)
+    && check.correlation === reservation.correlation && check.test === reservation.test
+    && check.action === 'one_inbox_copy_verified' && check.accepted === true
+    && check.distinctMailbox === false && check.humanAcknowledgment === false
+    && Number.isSafeInteger(check.receivedAt) && check.receivedAt > 0 && check.receivedAt <= now()
+    && receipt.REVISION_KEY === hash('receipt:' + claim.REVISION_KEY + ':' + check.receivedAt));
+  return 'Separate mail check · One test email reached the sender’s own inbox. Request notification remains on hold.';
+}
+
+async function handle(req, res, { initialize, binding, env, now = Date.now }) {
+  for (const [key, value] of Object.entries(tabletHeaders)) res.setHeader(key, value);
+  try {
+    requireState(env.ZC_SECURE?.toLowerCase() !== 'override' && ID.test(binding.job.projectId)
+      && /^https:\/\/[a-z0-9-]+\.development\.catalystserverless\.com$/.test(binding.origin)
+      && HEX.test(binding.operatorDigest)
+      // The SDK defaults a missing environment to Development.
+      && env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development');
+    const path = req.url.replace(/^\/server\/demo_operator(?=\/|$)/, '') || '/';
+    const page = path === '/' ? 'prepare' : path.slice(1);
+    const post = req.method === 'POST';
+    requireState(path.startsWith('/') && (post ? ['start', 'stop']
+      : ['prepare', 'request', 'display', 'operations', 'proof', 'sample']).includes(page)
+      && (post || req.method === 'GET'), 404);
+    if (post) requireState(req.headers.origin === binding.origin, 403);
+
+    // Never substitute the administrator for a missing Catalyst application user.
+    let user;
+    try {
+      const session = initialize(req, { scope: 'user' });
+      checkProject(session, binding);
+      user = await io(() => session.userManagement().getCurrentUser());
+    } catch { throw new Refusal('403'); }
+    requireState(user?.status === 'ACTIVE' && user.is_confirmed === true
+      && user.role_details?.role_name === 'App User' && typeof user.email_id === 'string'
+      && hash(user.email_id.toLowerCase()) === binding.operatorDigest && ID.test(user.user_id), 403);
+    const app = initialize(req, { scope: 'admin' });
+    checkProject(app, binding);
+    const state = ['proof', 'sample'].includes(page) ? null : await current(app, binding.operatorDigest, now);
+    const key = cookie(req);
+    if (post) {
+      const values = await bounded(() => form(req, page), 3500);
+      requireState(key && values.proof === challenge(key, user.user_id, state)
+        && (page === 'start') === !state.visit, 409);
+      const at = now();
+      const visit = page === 'start' ? { ...configuration(values), expiresAt: at + TTL } : null;
+      await save(app, binding.operatorDigest, state, visit, at, now);
+      res.statusCode = 303;
+      res.setHeader('Location', BASE + (visit ? '/request' : '/prepare'));
+      return res.end();
+    }
+    let request, notice;
+    if (page === 'proof') {
+      requireState(ID.test(binding.requestId));
+      const row = await io(() => app.datastore().table('DemoVoiceEffectsV1').getRow(binding.requestId));
+      requireState(row?.ROWID === binding.requestId && row.OWNER === binding.requestOwner);
+      request = verifyDevelopmentRequest(row, binding.job);
+      notice = await transportNotice(app, row, binding.operatorDigest, now);
+    }
+    const nonce = key || randomBytes(32).toString('hex');
+    if (!key && state) res.setHeader('Set-Cookie', COOKIE + '=' + nonce + '; Path=/; Secure; HttpOnly; SameSite=Strict');
+    const html = renderTablet({ page, basePath: BASE, now: now(), visit: state?.visit,
+      proof: state && challenge(nonce, user.user_id, state), request, notice, delivery: { status: 'held' } });
+    res.statusCode = 200;
+    return res.end(html);
+  } catch (error) {
+    res.statusCode = error instanceof Refusal ? Number(error.message) : 503;
+    return res.end(({ 403: 'Private sign-in required.', 404: 'Unavailable.', 400: 'Check the visit details.',
+      413: 'Visit details too long.', 409: 'Visit changed. Reload before continuing.' })[res.statusCode]
+      || 'State unconfirmed. Check Operations before taking another action.');
+  }
+}
+
+module.exports = { handle };

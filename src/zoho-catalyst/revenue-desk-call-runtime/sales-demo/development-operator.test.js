@@ -1,0 +1,173 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const { Readable } = require('node:stream');
+const { handle } = require('./development-operator');
+const { requestRow } = require('./development-mail-proof');
+
+const origin = 'https://sample.development.catalystserverless.com';
+const sample = { companyName: 'Harbor Plumbing', hours: 'Mon-Fri 8 AM-5 PM CT', preset: 'drain',
+  services: 'Drains, Fixtures', serviceArea: '00010, 00011' };
+function setup() {
+  const user = { user_id: '10', role_details: { role_name: 'App User' }, email_id: 'owner@example.invalid',
+    status: 'ACTIVE', is_confirmed: true };
+  const job = { projectId: '101', poolId: '202', expiresAt: '2026-01-01T00:00:00Z' };
+  const proof = { ...requestRow(job), ROWID: '303' };
+  const binding = { origin, job, operatorDigest: createHash('sha256').update(user.email_id).digest('hex'),
+    requestId: proof.ROWID, requestOwner: proof.OWNER };
+  const rows = [];
+  const state = { time: Date.parse('2026-03-10T00:00:00Z'), scopes: [], writes: 0, rows, proof, binding, user,
+    env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' }, config: { projectId: '101', environment: 'Development' } };
+  const initialize = (_, { scope }) => {
+    state.scopes.push(scope);
+    if (scope === 'user') return { config: state.config, userManagement: () => ({ getCurrentUser: () => state.user }) };
+    return { config: state.config, zcql: () => ({ executeZCQLQuery(sql) {
+      if (sql.endsWith("EVENT_KIND = 'mail_self_check' LIMIT 3")) return state.diagnostic || [];
+      assert.match(sql, /EVENT_KIND = 'visit' ORDER BY ROWID DESC LIMIT 1/);
+      return rows.length ? [{ DemoOperatorEventsV1: rows.at(-1) }] : [];
+    } }), datastore: () => ({ table: name => {
+      if (name === 'DemoVoiceEffectsV1') return { getRow(id) { assert.equal(id, '303'); return proof; } };
+      assert.equal(name, 'DemoOperatorEventsV1');
+      return { insertRow(row) {
+        state.writes++;
+        if (rows.some(r => r.OPERATION_KEY === row.OPERATION_KEY)) throw Error('conflict');
+        rows.push({ ...row, ROWID: String(rows.length + 1) });
+        if (state.lost) throw Error('lost');
+        return rows.at(-1);
+      } };
+    } }) };
+  };
+  state.visit = async (url, values, headers) => {
+    const body = typeof values === 'string' ? values : new URLSearchParams(values).toString();
+    const req = Object.assign(Readable.from([Buffer.from(body)]), { url, method: values ? 'POST' : 'GET',
+      headers: { origin, 'content-type': 'application/x-www-form-urlencoded', cookie: state.cookie, ...headers } });
+    const output = { headers: {}, setHeader(key, value) { this.headers[key] = value; },
+      end(value = '') { this.body = value; this.token = /name="proof" value="([0-9a-f]+)"/.exec(value)?.[1]; } };
+    await handle(req, output, { initialize, binding, env: state.env, now: () => state.time });
+    if (output.headers['Set-Cookie']) state.cookie = output.headers['Set-Cookie'].split(';')[0];
+    return output;
+  };
+  return state;
+}
+
+test('private Development only, no administrator data access for invalid identities', async () => {
+  for (const patch of [null, { is_confirmed: false }, { status: 'PENDING' }, { user_id: undefined },
+    { email_id: 'other@example.invalid' }, { role_details: { role_name: 'App Administrator' } }]) {
+    const s = setup();
+    s.user = patch && { ...s.user, ...patch };
+    const res = await s.visit('/proof');
+    assert.equal(res.statusCode, 403);
+    assert.deepEqual(s.scopes, ['user']);
+    assert.doesNotMatch(res.body, /Sample|request/);
+  }
+  for (const patch of [{ projectId: '102' }, { environment: 'Production' }]) {
+    const s = setup();
+    Object.assign(s.config, patch);
+    assert.equal((await s.visit('/')).statusCode, 403);
+    assert.deepEqual(s.scopes, ['user']);
+  }
+  const s = setup();
+  delete s.env.X_ZOHO_CATALYST_ENVIRONMENT;
+  assert.equal((await s.visit('/')).statusCode, 503);
+  s.env.X_ZOHO_CATALYST_ENVIRONMENT = 'Development';
+  s.env.ZC_SECURE = 'override';
+  assert.equal((await s.visit('/')).statusCode, 503);
+  assert.deepEqual(s.scopes, []);
+});
+
+test('native visit transitions survive restart, reject old controls and isolate two companies', async () => {
+  const s = setup();
+  const form = await s.visit('/server/demo_operator/prepare');
+  assert.match(form.headers['Set-Cookie'], /Secure; HttpOnly; SameSite=Strict/);
+  assert.match(form.headers['Cache-Control'], /no-store/);
+  assert.equal(form.headers['Referrer-Policy'], 'same-origin');
+  const a = { ...sample, companyName: 'Seabird Plumbing', proof: form.token };
+  const start = await s.visit('/server/demo_operator/start', a);
+  assert.equal(start.statusCode, 303);
+  assert.equal(start.headers.Location, '/server/demo_operator/request');
+  assert.equal((await s.visit('/start', a)).statusCode, 409);
+  const ops = await s.visit('/operations');
+  assert.match(ops.body, /Seabird/);
+  assert.equal((await s.visit('/stop', { proof: ops.token })).statusCode, 303);
+  const next = await s.visit('/prepare');
+  assert.doesNotMatch(next.body, /Seabird/);
+  assert.equal((await s.visit('/start', { ...sample, companyName: 'Beacon Garage', preset: 'garage',
+    services: 'Garage doors, Springs', proof: next.token })).statusCode, 303);
+  assert.equal((await s.visit('/stop', { proof: ops.token })).statusCode, 409);
+  const display = await s.visit('/display');
+  assert.match(display.body, /Beacon Garage/);
+  assert.doesNotMatch(display.body, /Seabird|Fictional slow drain|<form/);
+  s.time += 900000;
+  assert.doesNotMatch((await s.visit('/display')).body, /Seabird|Beacon Garage/);
+  assert.equal(s.writes, 3);
+});
+
+test('malformed, foreign, stale and double-submitted forms cannot mutate setup', async () => {
+  const s = setup();
+  const good = { ...sample, proof: (await s.visit('/')).token };
+  for (const patch of [{ recipient: 'elsewhere' }, { companyName: '<div>' }, { hours: 'x\n' },
+    { serviceArea: '00010, 00010' }, { services: 'Unknown' }, { preset: 'dispatch' }]) {
+    assert.equal((await s.visit('/start', { ...good, ...patch })).statusCode, 400);
+  }
+  assert.equal((await s.visit('/start', new URLSearchParams(good) + '&proof=again')).statusCode, 400);
+  assert.equal((await s.visit('/start', 'x'.repeat(4097))).statusCode, 413);
+  assert.equal((await s.visit('/start', good, { origin: 'https://other.invalid' })).statusCode, 403);
+  assert.equal((await s.visit('/start', good, { cookie: '' })).statusCode, 409);
+  assert.equal((await s.visit('/request?business=recent')).statusCode, 404);
+  assert.equal(s.writes, 0);
+  const both = await Promise.all([s.visit('/start', good), s.visit('/start', good)]);
+  assert.equal(both.filter(r => r.statusCode === 303).length, 1);
+  assert.equal(s.rows.length, 1);
+});
+
+test('unconfirmed insert requires readback, no replay, corrupt journal fails closed', async () => {
+  const s = setup();
+  s.lost = true;
+  const visit = { ...sample, proof: (await s.visit('/')).token };
+  assert.equal((await s.visit('/start', visit)).statusCode, 503);
+  assert.match((await s.visit('/request')).body, /Harbor Plumbing/);
+  assert.equal((await s.visit('/start', visit)).statusCode, 409);
+  assert.equal(s.writes, 1);
+  s.rows[0].CONTENT += ' ';
+  assert.equal((await s.visit('/operations')).statusCode, 503);
+});
+
+test('separate proof requires the exact historical request and never claims receipt or acknowledgment', async () => {
+  const s = setup();
+  const proof = await s.visit('/proof');
+  assert.equal(proof.statusCode, 200);
+  assert.match(proof.body, /Fictional slow drain/);
+  assert.match(proof.body, /Unconfirmed/);
+  assert.doesNotMatch(proof.body, /Verified ·|Acknowledged ·|555-0107/);
+  for (const page of ['sample', 'display', 'request', 'operations']) {
+    assert.doesNotMatch((await s.visit('/' + page)).body, /Fictional slow drain/);
+  }
+  s.binding.requestOwner = 'other';
+  assert.equal((await s.visit('/proof')).statusCode, 503);
+  s.binding.requestOwner = s.proof.OWNER;
+  s.proof.CONTENT += ' ';
+  assert.equal((await s.visit('/proof')).statusCode, 503);
+  assert.equal(s.writes, 0);
+});
+
+test('same-account diagnostic is scoped to its historical proof and cannot mark notification received', async () => {
+  const s = setup();
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const operation = hash('development-owner-transport-v1:' + s.proof.OPERATION_KEY + ':' + s.binding.operatorDigest);
+  const claim = hash('sample-claim');
+  const shared = { test: 'synthetic_transport_only', correlation: claim.slice(0, 20) };
+  s.diagnostic = [
+    { OPERATION_KEY: operation, REVISION_KEY: claim, CONTENT: JSON.stringify({ action: 'reserved', ...shared }) },
+    { OPERATION_KEY: claim, REVISION_KEY: hash('receipt:' + claim + ':' + s.time),
+      CONTENT: JSON.stringify({ ...shared, action: 'one_inbox_copy_verified', receivedAt: s.time,
+        accepted: true, distinctMailbox: false, humanAcknowledgment: false }) },
+  ];
+  const result = await s.visit('/proof');
+  assert.match(result.body, /Separate mail check/);
+  assert.doesNotMatch(result.body, /Verified ·|Acknowledged ·/);
+  assert.doesNotMatch((await s.visit('/request')).body, /Separate mail check/);
+  s.diagnostic[1].REVISION_KEY = hash('other');
+  assert.equal((await s.visit('/proof')).statusCode, 503);
+});
