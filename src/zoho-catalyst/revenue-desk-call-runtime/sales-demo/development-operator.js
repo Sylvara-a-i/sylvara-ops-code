@@ -106,6 +106,12 @@ function challenge(key, subject, state) {
   return createHmac('sha256', key).update(JSON.stringify([subject, state.revision, state.visit ? 'stop' : 'start'])).digest('hex');
 }
 
+// A display link selects one revision in this browser. It grants no access
+// and cannot be used as a start/stop proof or as a link to the next visit.
+function displayRef(key, subject, revision) {
+  return createHmac('sha256', key).update(JSON.stringify(['display-v1', subject, revision])).digest('hex');
+}
+
 async function save(app, operator, state, visit, at, now) {
   const row = event(state.revision, operator, visit, at);
   // A lost response may mean the write succeeded. Never dispatch a second insert.
@@ -151,7 +157,8 @@ async function handle(req, res, { initialize, binding, env, now = Date.now }) {
       // The SDK defaults a missing environment to Development.
       && env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development');
     const path = req.url.replace(/^\/server\/demo_operator(?=\/|$)/, '') || '/';
-    const page = path === '/' ? 'prepare' : path.slice(1);
+    const display = /^\/display\/([a-f0-9]{64})$/.exec(path);
+    const page = display ? 'display' : path === '/' ? 'prepare' : path.slice(1);
     const post = req.method === 'POST';
     requireState(path.startsWith('/') && (post ? ['start', 'stop']
       : ['prepare', 'request', 'display', 'operations', 'proof', 'sample']).includes(page)
@@ -193,8 +200,14 @@ async function handle(req, res, { initialize, binding, env, now = Date.now }) {
     }
     const nonce = key || randomBytes(32).toString('hex');
     if (!key && state) res.setHeader('Set-Cookie', COOKIE + '=' + nonce + '; Path=/; Secure; HttpOnly; SameSite=Strict');
-    const html = renderTablet({ page, basePath: BASE, now: now(), visit: state?.visit,
-      proof: state && challenge(nonce, user.user_id, state), request, notice, delivery: { status: 'held' } });
+    const ref = state?.visit && displayRef(nonce, user.user_id, state.revision);
+    // A legacy bare URL, missing cookie or changed visit always returns a
+    // neutral view. A stale screen may never select the latest business.
+    const show = page !== 'display' || Boolean(key && ref && display?.[1] === ref);
+    const html = renderTablet({ page, basePath: BASE, now: now(), visit: show ? state?.visit : null,
+      displayRef: page === 'request' ? ref : undefined,
+      proof: state && challenge(nonce, user.user_id, state), request: show ? request : null, notice,
+      delivery: { status: 'held' } });
     res.statusCode = 200;
     return res.end(html);
   } catch (error) {

@@ -104,6 +104,11 @@ aside, .warning { padding: 16px 18px; border-left: 4px solid #177e71; background
   .week { display: block }
   .week li { display: grid; grid-template-columns: 25% 1fr; padding: 9px 0; border-top-width: 1px }
 }
+@media (min-width: 681px) and (max-width: 950px) {
+  /* Keep the receipt and follow-up rows visible on a portrait tablet. */
+  [data-display] main { padding-block: 24px calc(20px + env(safe-area-inset-bottom)) }
+  [data-display] dl div { padding-block: 9px }
+}
 @media (max-width: 680px) {
   .fields, .delivery dl { grid-template-columns: 1fr }
   .metrics { grid-template-columns: 1fr 1fr }

@@ -79,6 +79,13 @@ test('private Development only, no administrator data access for invalid identit
   assert.deepEqual(s.scopes, []);
 });
 
+async function cleanLink(s) {
+  const { body } = await s.visit('/request');
+  const link = /href="(\/server\/demo_operator\/display\/[a-f0-9]{64})"/.exec(body);
+  assert.ok(link);
+  return link[1];
+}
+
 test('native visit transitions survive restart, reject old controls and isolate two companies', async () => {
   const s = setup();
   const form = await s.visit('/server/demo_operator/prepare');
@@ -90,20 +97,53 @@ test('native visit transitions survive restart, reject old controls and isolate 
   assert.equal(start.statusCode, 303);
   assert.equal(start.headers.Location, '/server/demo_operator/request');
   assert.equal((await s.visit('/start', a)).statusCode, 409);
+  const first = await cleanLink(s);
+  assert.match((await s.visit(first)).body, /Seabird Plumbing/);
   const ops = await s.visit('/operations');
   assert.match(ops.body, /Seabird/);
   assert.equal((await s.visit('/stop', { proof: ops.token })).statusCode, 303);
+  assert.match((await s.visit(first)).body, /No active visit/);
   const next = await s.visit('/prepare');
   assert.doesNotMatch(next.body, /Seabird/);
   assert.equal((await s.visit('/start', { ...sample, companyName: 'Beacon Garage', preset: 'garage',
     services: 'Garage doors, Springs', proof: next.token })).statusCode, 303);
   assert.equal((await s.visit('/stop', { proof: ops.token })).statusCode, 409);
-  const display = await s.visit('/display');
+  const second = await cleanLink(s);
+  assert.notEqual(first, second);
+  for (const stale of [first, '/display']) {
+    const closed = await s.visit(stale);
+    assert.match(closed.body, /No active visit/);
+    assert.doesNotMatch(closed.body, /Seabird|Beacon Garage|<form|<nav|href=|data-lifetime/);
+  }
+  const display = await s.visit(second);
   assert.match(display.body, /Beacon Garage/);
   assert.doesNotMatch(display.body, /Seabird|Fictional slow drain|<form/);
   s.time += 900000;
-  assert.doesNotMatch((await s.visit('/display')).body, /Seabird|Beacon Garage/);
+  assert.doesNotMatch((await s.visit(second)).body, /Seabird|Beacon Garage/);
   assert.equal(s.writes, 3);
+});
+
+test('a display reference grants no login or form access and cannot move between browsers or operators', async () => {
+  const s = setup();
+  await s.visit('/start', { ...sample, proof: (await s.visit('/')).token });
+  const path = await cleanLink(s);
+  const tag = path.split('/').at(-1);
+  assert.ok(!path.includes(s.rows[0].REVISION_KEY) && !path.includes(s.cookie.split('=')[1]));
+  assert.equal((await s.visit('/stop', { proof: tag })).statusCode, 409);
+  assert.equal((await s.visit(path, { proof: tag })).statusCode, 404);
+  assert.equal((await s.visit(path + '?show=latest')).statusCode, 404);
+  const cookie = s.cookie;
+  for (const header of ['', '__Host-sylvara-visit=' + 'a'.repeat(64), cookie + '; ' + cookie]) {
+    const closed = await s.visit(path, null, { cookie: header });
+    assert.match(closed.body, /No active visit/);
+    assert.doesNotMatch(closed.body, /Harbor Plumbing/);
+  }
+  s.cookie = cookie;
+  s.user.user_id = '20';
+  assert.match((await s.visit(path)).body, /No active visit/);
+  s.user = null;
+  assert.equal((await s.visit(path)).statusCode, 403);
+  assert.equal(s.writes, 1);
 });
 
 test('malformed, foreign, stale and double-submitted forms cannot mutate setup', async () => {
@@ -146,7 +186,7 @@ test('decreasing row identifiers and tied timestamps cannot hide the next busine
     proof: (await s.visit('/prepare')).token };
   assert.equal((await s.visit('/start', b)).statusCode, 303);
   assert.ok(Number(s.rows[2].ROWID) < Number(s.rows[1].ROWID));
-  const screen = await s.visit('/display');
+  const screen = await s.visit(await cleanLink(s));
   assert.match(screen.body, /Meadow Heating &amp; Air/);
   assert.doesNotMatch(screen.body, /Harbor Plumbing/);
   assert.equal((await s.visit('/stop', { proof: (await s.visit('/operations')).token })).statusCode, 303);

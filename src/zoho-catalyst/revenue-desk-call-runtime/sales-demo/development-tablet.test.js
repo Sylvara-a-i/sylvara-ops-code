@@ -49,6 +49,17 @@ test('display only exposes projected request fields and expires without navigati
   }
 });
 
+test('request offers only a host-bound clean display and reminds the operator to keep control', () => {
+  const ref = 'b'.repeat(64);
+  const html = render('request', { displayRef: ref });
+  assert.ok(html.includes('href="' + basePath + '/display/' + ref + '"'));
+  assert.match(html, /Keep the iPad with you/);
+  assert.match(render('display'), /<body data-display data-lifetime=/);
+  for (const bad of [undefined, '', 'latest', ref + '/next', ref + '"']) {
+    assert.ok(!render('request', { displayRef: bad }).includes('/display'));
+  }
+});
+
 test('standalone proof and sample never get substituted for missing visit evidence', () => {
   const proof = render('proof');
   assert.match(proof, /Synthetic data[\s\S]*Storage proof[\s\S]*Alex Sample/);
