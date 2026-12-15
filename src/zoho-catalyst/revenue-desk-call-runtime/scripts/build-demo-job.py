@@ -1,4 +1,4 @@
-"""Build the private Catalyst Development request proof from a cached, pinned SDK."""
+"""Build either the private Development request proof or the operator with a pinned SDK."""
 
 import argparse
 import hashlib
@@ -20,9 +20,14 @@ LOCK = RUNTIME / "paid-agent-acceptance/launch-qa-job/package-lock.json"
 LOCK_SHA256 = "817cfbc29ab65f6b1d9d92199b9cfe6db816a729f1688c212d7063357d506d8a"
 JOB = "demo_request_proof"
 ENTRY = "sales-demo/development-job/index.js"
+OPERATOR = "demo_operator"
+OPERATOR_ENTRY = "sales-demo/development-operator-entry.js"
+TABLET = "sales-demo/development-tablet.js"
+STYLESHEET = "sales-demo/development-tablet.css"
 GATEWAY = "functions/revenue_desk_call_gateway"
 SOURCES = {
     ENTRY, "sales-demo/telnyx-intake.js", "sales-demo/ledger.js",
+    "sales-demo/development-mail-proof.js",
     "sales-demo/evidence.js", "sales-demo/catalyst-effects.js",
     "launch-catch-handoff.js", "launch-phone-admission.js",
     f"{GATEWAY}/contracts/revenue-desk-call-contract.json",
@@ -31,6 +36,9 @@ SOURCES = {
         "security", "errors", "validation", "contracts", "report-baseline",
         "service-area-configuration", "offline-postal-index", "analysis", "catalyst-store",
     )),
+}
+OPERATOR_SOURCES = (SOURCES - {ENTRY}) | {
+    OPERATOR_ENTRY, "sales-demo/development-operator.js", TABLET, STYLESHEET,
 }
 
 
@@ -57,55 +65,85 @@ def unique(pairs):
     return dict(pairs)
 
 
-def validate_binding(data):
+def validate_binding(data, operator=False):
+    if operator:
+        check(isinstance(data, dict)
+              and set(data) == {"job", "origin", "operatorDigest", "requestId", "requestOwner"}
+              and all(isinstance(data[k], str) for k in data if k != "job")
+              and re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+                               r"\.development\.catalystserverless\.com", data["origin"])
+              and re.fullmatch(r"[0-9a-f]{64}", data["operatorDigest"])
+              and re.fullmatch(r"[1-9][0-9]{0,29}", data["requestId"])
+              and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                               data["requestOwner"]), "Invalid operator binding.")
+        data = data["job"]
     check(isinstance(data, dict) and set(data) == {"projectId", "poolId", "expiresAt"}
           and all(isinstance(v, str) for v in data.values())
           and all(re.fullmatch(r"[1-9][0-9]{0,29}", data[k]) for k in ("projectId", "poolId"))
           and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{3})?Z",
                            data["expiresAt"]), "Invalid binding.")
     until = datetime.fromisoformat(data["expiresAt"][:-1] + "+00:00")
-    check(timedelta(0) < until - datetime.now(timezone.utc) <= timedelta(hours=2),
-          "Binding must expire within the next two hours.")
+    # The operator authenticates an existing row. The original timestamp is a
+    # namespace component and confers no authority to run the Job again.
+    if not operator:
+        check(timedelta(0) < until - datetime.now(timezone.utc) <= timedelta(hours=2),
+              "Binding must expire within the next two hours.")
 
 
-def source_files():
+def source_files(operator=False):
     """Fail on dependency drift instead of automatically expanding the deployment."""
-    files, pending = {}, [ENTRY]
+    entry = OPERATOR_ENTRY if operator else ENTRY
+    sources = OPERATOR_SOURCES if operator else SOURCES
+    binding = "./operator-binding.json" if operator else "./binding.json"
+    files, pending = {}, [entry]
     while pending:
         name = pending.pop()
         if name in files:
             continue
-        check(name in SOURCES, "Unreviewed job dependency.")
+        check(name in sources, "Unreviewed Development dependency.")
         files[name] = safe(RUNTIME / name).read_bytes().replace(b"\r\n", b"\n")
         if name.endswith(".js"):
             js = files[name].decode()
             imports = re.findall(r"""\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)""", js)
             check(len(imports) == len(re.findall(r"\brequire\s*\(", js)), "Dynamic import refused.")
+            if name == entry:
+                check(imports.count(binding) == 1, "Missing or duplicate private binding.")
+            if name == TABLET:
+                check("join(__dirname, 'development-tablet.css')" in js, "Stale stylesheet dependency.")
+                pending.append(STYLESHEET)
             for dep in imports:
                 if dep.startswith("node:") or dep == "zcatalyst-sdk-node":
                     continue
-                if name == ENTRY and dep == "./binding.json":
+                if name == entry and dep == binding:
                     continue
                 check(dep.startswith(("./", "../")), "Unknown external dependency.")
                 target = posixpath.normpath(posixpath.join(posixpath.dirname(name), dep))
                 pending.append(target if target.endswith((".js", ".json")) else target + ".js")
-    check(files.keys() == SOURCES, "Stale source allowlist.")
+    check(files.keys() == sources, "Stale source allowlist.")
     return files
 
 
-def package(files, stage):
+def add_manifest(files, operator=False):
+    name = OPERATOR if operator else JOB
+    kind = "advancedio" if operator else "job"
+    entry = OPERATOR_ENTRY if operator else "sales-demo/development-job"
     raw = safe(LOCK).read_bytes().replace(b"\r\n", b"\n")
     check(hashlib.sha256(raw).hexdigest() == LOCK_SHA256, "SDK lock changed. Review required.")
     lock = json.loads(raw)
     root = lock["packages"][""]
-    lock["name"] = root["name"] = JOB  # Only the job name differs from the audited lock.
+    lock["name"] = root["name"] = name  # Only the function name differs from the audited lock.
     files["package-lock.json"] = encode(lock)
     files["package.json"] = encode(dict(root, private=True, type="commonjs", main="index.js"))
     files["catalyst-config.json"] = encode({
-        "deployment": {"name": JOB, "stack": "node24", "type": "job"},
+        "deployment": {"name": name, "stack": "node24", "type": kind},
         "execution": {"main": "index.js"},
     })
-    files["index.js"] = b"'use strict';\nmodule.exports = require('./sales-demo/development-job');\n"
+    files["index.js"] = f"'use strict';\nmodule.exports = require('./{entry}');\n".encode()
+    return lock
+
+
+def package(files, stage, operator=False):
+    lock = add_manifest(files, operator)
     for name, content in files.items():
         path = stage / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -149,6 +187,7 @@ def package(files, stage):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--operator", action="store_true", help="Build demo_operator instead of the request Job.")
     parser.add_argument("--binding", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
@@ -159,11 +198,12 @@ def main():
     binding = safe(args.binding)
     check(binding.is_file() and binding.stat().st_size <= 1024, "Invalid binding file.")
     data = json.loads(binding.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
-    validate_binding(data)
-    files = source_files()
+    validate_binding(data, args.operator)
+    files = source_files(args.operator)
     with tempfile.TemporaryDirectory() as folder:
-        package(files, safe(Path(folder)))
-    files["sales-demo/development-job/binding.json"] = encode(data)
+        package(files, safe(Path(folder)), args.operator)
+    target = "sales-demo/operator-binding.json" if args.operator else "sales-demo/development-job/binding.json"
+    files[target] = encode(data)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         for name in sorted(files):
@@ -171,7 +211,7 @@ def main():
             info.create_system = 3
             info.external_attr = 0o100644 << 16
             archive.writestr(info, files[name], compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-    validate_binding(data)
+    validate_binding(data, args.operator)
     with safe(output).open("xb") as out:
         out.write(buffer.getvalue())
     print(f"Built {len(files)} files. SHA256 {hashlib.sha256(buffer.getvalue()).hexdigest()}")

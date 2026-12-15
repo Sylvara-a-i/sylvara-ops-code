@@ -1,0 +1,102 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const { renderTablet, tabletHeaders } = require('./development-tablet');
+const { intake } = require('./telnyx-intake');
+
+const now = Date.parse('2030-01-01T18:00:00Z');
+const basePath = '/server/demo';
+const visit = { companyName: 'Pine & Vale', hours: 'Mon-Fri 8 AM-5 PM CT',
+  services: ['Drains', 'Fixtures'], serviceArea: ['00010', '00011'], expiresAt: now + 72000 };
+const request = intake(visit, { caller_name: 'Alex Sample', customer_type: 'new', callback_number: '+12025550109',
+  callback_confirmed: true, issue: 'Slow drain', summary: 'Corrected from (202) 555-0107',
+  service_address: '12 Example Lane 00010', zip: '00010', service: 'Drains', urgency: 'routine',
+  requested_action: 'callback', sensitive_data_detected: false });
+const render = (page, args = {}) => renderTablet({ now, page, basePath, visit, request, proof: 'private-proof', ...args });
+
+test('Development setup uses a scoped POST, editable fixture presets and an expiring frozen visit', () => {
+  const html = render('prepare', { visit: null, request: null });
+  assert.match(html, /method="post" action="\/server\/demo\/start"/);
+  for (const name of ['companyName', 'hours', 'services', 'serviceArea', 'proof']) {
+    assert.equal(html.split('name="' + name + '"').length, 2);
+  }
+  for (const id of ['drain', 'heater', 'cooling', 'garage']) assert.ok(html.includes('value="' + id + '"'));
+  assert.match(html, /Telephone routing is off/);
+  assert.doesNotMatch(html, /name="recipient"|action="[^"]+\/stop"/);
+  for (const page of ['operations', 'prepare']) {
+    const active = render(page);
+    assert.match(active, /Pine &amp; Vale/);
+    assert.ok(active.includes(visit.hours) && active.includes('Drains, Fixtures') && active.includes('00010, 00011'));
+    assert.match(active, /method="post" action="\/server\/demo\/stop"/);
+    assert.doesNotMatch(active, /action="[^"]+\/start"|private-proof\?/);
+  }
+  assert.throws(() => render('prepare', { proof: undefined }));
+});
+
+test('display only exposes projected request fields and expires without navigating to another visit', () => {
+  const html = render('display', { request: { ...request, rawEvent: 'arbitrary provider evidence' },
+    delivery: { status: 'not_sent', officeRef: 'private reference' }, notice: 'private notice' });
+  for (const text of ['Pine &amp; Vale', 'Alex Sample', 'Slow drain', '+12025550109', '12 Example Lane 00010',
+    'Routine', 'In service area', 'Call back', 'Office review needed', 'Not sent']) assert.ok(html.includes(text));
+  assert.doesNotMatch(html, /private|arbitrary provider|0107|<nav|<form|<button|href=|tel:|mailto:|Operations/);
+  assert.match(html, /data-lifetime="72000"/);
+  for (const expiresAt of [now, now - 1, null, 'not-an-instant']) {
+    const closed = render('display', { visit: { ...visit, expiresAt } });
+    assert.match(closed, /No active visit/);
+    assert.doesNotMatch(closed, /Pine|Alex|0109|Slow drain|<script>/);
+  }
+});
+
+test('standalone proof and sample never get substituted for missing visit evidence', () => {
+  const proof = render('proof');
+  assert.match(proof, /Synthetic data[\s\S]*Storage proof[\s\S]*Alex Sample/);
+  assert.doesNotMatch(proof, /private-proof|Pine|data-lifetime|<form/);
+  const sample = render('sample', { notice: 'private notice' });
+  assert.match(sample, /Sample Seven-Day Report[\s\S]*Illustrative figures only/);
+  assert.doesNotMatch(sample, /Pine|Alex|private|0109|data-lifetime|<script>|<form/);
+  assert.match(render('request', { request: null }), /No verified request/);
+  for (const page of ['request', 'display', 'operations']) {
+    assert.doesNotMatch(render(page, { visit: null }), /Pine|Alex|0109|Slow drain/);
+  }
+});
+
+test('provider acceptance, inbox receipt, acknowledgment and follow-up remain separate', () => {
+  const accepted = { status: 'accepted', providerAcceptedAt: now - 2000 };
+  const first = render('proof', { delivery: accepted });
+  assert.match(first, /Accepted · Jan 1, 11:59:58 AM CST/);
+  assert.match(first, /Inbox receipt<\/dt><dd>Unverified/);
+  assert.match(first, /Office acknowledgment<\/dt><dd>Unconfirmed/);
+  const received = { ...accepted, receivedAt: now - 1000 };
+  const second = render('request', { delivery: received });
+  assert.match(second, /Verified · Jan 1, 11:59:59 AM CST/);
+  assert.doesNotMatch(second, /Acknowledged ·/);
+  const third = render('operations', { delivery: { ...received, acknowledgedAt: now } });
+  assert.match(third, /Acknowledged · Jan 1, 12:00:00 PM CST/);
+  assert.match(third, /Human follow-up<\/dt><dd>Unverified/);
+  for (const status of ['uncertain', 'pending', 'held']) {
+    const uncertain = render('operations', { delivery: { status, receivedAt: now + 1 } });
+    assert.match(uncertain, /Do not resend/);
+    assert.doesNotMatch(uncertain, /Verified ·|action="[^"]*send"/);
+  }
+  assert.match(render('request', { delivery: { status: 'failed' } }), /Review the delivery failure/);
+});
+
+test('tablet content is escaped and inline assets match restrictive response headers', () => {
+  const attack = '<img src=x onerror="go()">';
+  const html = render('prepare', { proof: attack, notice: attack, visit: { ...visit, companyName: attack } });
+  assert.doesNotMatch(html, /<img|<link |<script src=|https?:/);
+  assert.ok(html.includes('&lt;img src=x onerror=&quot;go()&quot;&gt;'));
+  for (const tag of ['style', 'script']) {
+    const bytes = html.split('<' + tag + '>')[1].split('</' + tag + '>')[0];
+    const hash = createHash('sha256').update(bytes).digest('base64');
+    assert.ok(tabletHeaders['Content-Security-Policy'].includes(tag + "-src 'sha256-" + hash + "'"));
+  }
+  assert.match(tabletHeaders['Cache-Control'], /no-store/);
+  assert.match(tabletHeaders['Content-Security-Policy'], /form-action 'self'; frame-ancestors 'none'/);
+  for (const path of ['//wrong', '/server/../x', '/server?x', 'auth://x', '/s\\evil']) {
+    assert.throws(() => render('prepare', { basePath: path }));
+  }
+  assert.throws(() => render('toString'));
+});
