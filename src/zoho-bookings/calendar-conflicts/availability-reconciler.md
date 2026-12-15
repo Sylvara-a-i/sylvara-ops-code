@@ -120,6 +120,99 @@ Duplicate JSON keys, non-JSON values and malformed CLI arguments fail closed.
 `freshness_seconds` is an explicit synthetic parameter (1–86,400), not a chosen
 operating threshold or permission for a day of stale availability.
 
+## Release coverage
+
+Run `check_release_coverage.py` for each exact staff and service binding before
+release and on every refresh. A [single-day availability comparison](compare-bookings-slots.md)
+cannot establish coverage as new dates open. From this directory, use private
+JSON paths and the actual UTC decision time.
+
+```powershell
+$now = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ')
+python -B check_release_coverage.py $planPath $evidencePath --now $now
+python -B -m unittest discover -s tests -p test_check_release_coverage.py -v
+```
+
+Exit 0 (`covered`) passes only the supplied horizon at that instant. Exit 2
+(`held`) or any execution failure blocks release. The check is read-only.
+It emits a fixed reason, authority flags and, on success, an open-day count.
+It cannot authenticate evidence, prove Free-event access, authorize a booking
+or make live availability safe. Keep all real inputs outside the repository.
+See [packet()](tests/test_check_release_coverage.py) for synthetic documents.
+
+### Independent plan and current evidence
+
+- **Plan** contains `projection` (the exact v1 plan above), `scope` (the
+  [slot comparator scope](compare-bookings-slots.md#normalized-inputs) without
+  `day`) and `notice` (one rule below). Pin the full approved account/calendar
+  list independently of the readable subset. Never drop an inaccessible source.
+- **Evidence** contains the committed `checkpoint`, latest complete `snapshot`,
+  full destination `target` readback and `bookings`. Use the v1 shapes above.
+  Supply the latest attempt even on failure. A previous successful packet
+  cannot stand in for a failed refresh.
+- **Bookings** contains `status: "ok"`, `complete: true`, UTC `observed_at`,
+  `scope` with the service-local capture `day`, `notice`, saved
+  `selected_calendar_refs` and `days`. Read back effective settings and saved
+  conflict selections after the destination read. The plan and readback must
+  agree and the projection destination must be selected.
+- **Rolling notice** uses `kind: "rolling_days"`, integer `minimum_days` and
+  positive integer `maximum_days`. Include every local date from today plus
+  minimum through today plus maximum, inclusive. Recompute at the service's
+  local midnight. A previous day's receipt expires even inside its age budget.
+- **Fixed dates** use `kind: "fixed_dates"`, `first_day` and `last_day` from
+  a verified native date range. Cover today or the first day, whichever is
+  later, through the inclusive last day. A scan cutoff or last visible slot
+  cannot establish a fixed end. Use YYYY-MM-DD and a verified time zone.
+
+Verify [booking notice](https://help.zoho.com/portal/en/kb/bookings-2-0/event-types/event-type-settings/articles/booking-notice)
+and [available dates](https://help.zoho.com/portal/en/kb/bookings-2-0/event-types/event-type-settings/articles/event-type-availability)
+separately. Hold on an unbounded or ambiguous end, a zero rolling maximum,
+unsupported intraday notice semantics or missing time-zone data. Never round
+a rule inward or substitute UTC for the service's local zone.
+
+On Windows, if Python lacks regional time zones, supply an existing trusted
+IANA database to the checking process via `PYTHONTZPATH`. Use the absolute
+directory containing `America/Chicago` and other region files. Verify that
+Python can resolve the actual service zone before evaluating the packet.
+
+Supply one `days` row per date in order. Each row contains `day` and UTC
+`first_start` and `last_start` bounding **all possible** starts that day.
+Use the effective schedule including overrides, both booking views and any
+Adjusted starts that could appear when a conflict clears. Conservative outer
+bounds suffice. A sample, empty grid or temporarily busy day cannot prove a
+closure. Only an independently verified closed date can use the alternative
+shape `{"day":"2030-01-01","closed_by_schedule":true}`. At least one day must
+have start bounds. With a single contiguous checkpoint and constant settings,
+every protected interval fits exactly when every open day satisfies
+
+```text
+checkpoint.start <= first_start - pre_buffer
+last_start + duration + post_buffer <= checkpoint.end
+```
+
+The check reuses `reconcile` with the committed state and requires zero pending
+operations. Source digests must match that checkpoint. Its age and every
+upstream, collector, destination and Bookings read must meet the plan budget.
+On incomplete input, keep existing blockers and watermarks, withhold release,
+and obtain a complete refresh. Preserving old blockers cannot cover unseen events.
+
+### Maintaining coverage
+
+1. **Reviewed rollover.** Before a newly eligible interval or either buffer
+   could cross the boundary, review a successor window within the 31-day UTC
+   limit. Require overlap, exact ownership, complete fresh reads, preservation
+   of all still-needed blockers and independent readback before switching.
+   Recheck the full horizon against the successor. Keep the prior state on
+   failure. v1 has no automatic migration. Never edit or discard the checkpoint,
+   stitch partial passes together or retire old projections to force a pass.
+2. **Genuinely fixed end.** Independently confirm the last permitted date and
+   its final protected end fit the committed window. Continue refreshing until
+   expiry. Any extension requires another review. No settings change is implied.
+
+Expire the verdict on any failed refresh, settings or source change, freshness
+expiry or service-local date change, whichever comes first. If the full horizon
+cannot fit a single verified window, release stays held.
+
 ## Short native proof note: Family, iCloud and freshness
 
 Still unproven: each exact provider/account/calendar object, its owner, sharing

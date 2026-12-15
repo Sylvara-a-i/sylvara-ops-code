@@ -14,6 +14,11 @@ simulation. It preserves originals and keeps Apple as the daily interface,
 Google as proposed transport, and Bookings as appointment authority. It does not
 qualify a bridge or change this checker's provider-access boundary.
 
+Before release, [check the full Bookings offer horizon](availability-reconciler.md#release-coverage)
+against the committed projection and fresh readback. Repeat at every rollover.
+The [one-day slot comparison](compare-bookings-slots.md) supplies separate
+evidence for the isolated block and restore test.
+
 The practical question is whether every calendar in the supplied complete source
 inventory contributes to a selected conflict calendar and whether any offered
 Bookings slot overlaps source busy time, including service duration and buffers.
