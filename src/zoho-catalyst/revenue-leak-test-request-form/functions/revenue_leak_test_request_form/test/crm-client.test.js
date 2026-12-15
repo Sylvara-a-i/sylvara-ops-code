@@ -36,7 +36,7 @@ function record(journeyId, modified = MODIFIED) {
 function fixture(fetchImpl, options = {}) {
   const token = `Zoho-oauthtoken ${"a".repeat(32)}`;
   return createCrmClient({
-    crmApiBaseUrl: "https://www.zohoapis.com/crm/v8",
+    crmApiBaseUrl: "https://sandbox.zohoapis.com/crm/v8",
     crmOrganizationHash: crypto.createHash("sha256").update(ZGID).digest("hex"),
     outboundTimeoutMs: 1_000,
     outboundMaxBytes: 32_768,
@@ -48,11 +48,47 @@ function fixture(fetchImpl, options = {}) {
   });
 }
 
+test("the reader requires exactly one pinned sandbox before accessing a Lead", async () => {
+  const expected = { type: "sandbox", zgid: ZGID };
+  for (const org of [
+    [{ zgid: ZGID }], [{ ...expected, type: "production" }], [{ ...expected, type: "developer" }],
+    [{ ...expected, zgid: "987654321" }], [expected, expected],
+  ]) {
+    const requests = [];
+    const crm = fixture(async (url, { method }) => {
+      requests.push([method, url]);
+      return response(200, { org });
+    });
+    await assert.rejects(crm.getRecord("Leads", RECORD_ID), { publicCode: "connection_organization_mismatch" });
+    assert.deepEqual(requests, [["GET", "https://sandbox.zohoapis.com/crm/v8/org"]]);
+  }
+});
+
+test("replacing the writer after preflight requires a new sandbox check before PUT", async () => {
+  let resolutions = 0;
+  const methods = [];
+  const crm = fixture(async (url, { method }) => {
+    methods.push(method);
+    assert.ok(url.endsWith("/org"));
+    const type = methods.length === 1 ? "sandbox" : "production";
+    return response(200, { org: [{ type, zgid: ZGID }] });
+  }, {
+    writeAuthorizationProvider: async () => `Zoho-oauthtoken ${(++resolutions === 1 ? "a" : "b").repeat(32)}`,
+  });
+  await crm.preflightAssistedWrite();
+  const update = { Intake_Submission_ID: EXISTING_JOURNEY, First_Name: "Example" };
+  await assert.rejects(
+    crm.completeAssistedSubmission("Leads", record(EXISTING_JOURNEY).data[0], update, MODIFIED),
+    { publicCode: "connection_organization_mismatch" },
+  );
+  assert.deepEqual(methods, ["GET", "GET"]);
+});
+
 test("existing CRM journey is authoritative and is never rewritten", async () => {
   const requests = [];
   const crm = fixture(async (url, options) => {
     requests.push({ url, options });
-    if (url.endsWith("/org")) return response(200, { org: [{ zgid: ZGID }] });
+    if (url.endsWith("/org")) return response(200, { org: [{ type: "sandbox", zgid: ZGID }] });
     return response(200, record(EXISTING_JOURNEY));
   });
   const result = await crm.getOrInitializeJourney("Leads", RECORD_ID);
@@ -66,7 +102,7 @@ test("blank CRM journey is initialized once with a version-fenced write and exac
   let journey = "";
   const crm = fixture(async (url, options) => {
     requests.push({ url, options });
-    if (url.endsWith("/org")) return response(200, { org: [{ zgid: ZGID }] });
+    if (url.endsWith("/org")) return response(200, { org: [{ type: "sandbox", zgid: ZGID }] });
     if (options.method === "PUT") {
       const payload = JSON.parse(options.body);
       assert.equal(options.headers["If-Unmodified-Since"], MODIFIED);
@@ -88,7 +124,7 @@ test("a concurrent canonical journey wins a 412 race without a second write", as
   let reads = 0;
   const crm = fixture(async (url, options) => {
     requests.push({ url, options });
-    if (url.endsWith("/org")) return response(200, { org: [{ zgid: ZGID }] });
+    if (url.endsWith("/org")) return response(200, { org: [{ type: "sandbox", zgid: ZGID }] });
     if (options.method === "PUT") return response(412, { data: [] });
     reads += 1;
     return response(200, record(reads === 1 ? "" : RACE_WINNER,
@@ -102,7 +138,7 @@ test("a concurrent canonical journey wins a 412 race without a second write", as
 
 test("a stale blank record fails closed when no canonical winner is readable", async () => {
   const crm = fixture(async (url, options) => {
-    if (url.endsWith("/org")) return response(200, { org: [{ zgid: ZGID }] });
+    if (url.endsWith("/org")) return response(200, { org: [{ type: "sandbox", zgid: ZGID }] });
     if (options.method === "PUT") return response(412, { data: [] });
     return response(200, record(""));
   });
@@ -149,7 +185,7 @@ test("a successful CRM update reconciles normalized receipt offsets without anot
     Free_Test_Request_Submitted_At: "2026-08-29T12:00:00+00:00",
   };
   const crm = fixture(async (url, options) => {
-    if (url.endsWith("/org")) return response(200, { org: [{ zgid: ZGID }] });
+    if (url.endsWith("/org")) return response(200, { org: [{ type: "sandbox", zgid: ZGID }] });
     if (options.method === "PUT") {
       puts += 1;
       assert.equal(options.headers["If-Unmodified-Since"], MODIFIED);
@@ -187,9 +223,9 @@ test("writer preflight performs only an organization GET and ignores callback re
   const methods = [];
   let writerCredentials = 0;
   const crm = fixture(async (url, options) => {
-    assert.equal(url, "https://www.zohoapis.com/crm/v8/org");
+    assert.equal(url, "https://sandbox.zohoapis.com/crm/v8/org");
     methods.push(options.method);
-    return response(200, { org: [{ zgid: ZGID }] });
+    return response(200, { org: [{ type: "sandbox", zgid: ZGID }] });
   }, {
     readAuthorizationProvider: async () => assert.fail("preflight must use the writer"),
     writeAuthorizationProvider: async () => {
@@ -201,7 +237,7 @@ test("writer preflight performs only an organization GET and ignores callback re
   assert.deepEqual(await crm.preflightAssistedWrite(), { ok: true });
   assert.deepEqual(await crm.preflightAssistedWrite(), { ok: true });
   assert.deepEqual(methods, ["GET"]);
-  assert.equal(writerCredentials, 1);
+  assert.equal(writerCredentials, 2);
 });
 
 test("writer credential failures retain only safe SDK code and numeric HTTP status", async () => {
@@ -303,7 +339,7 @@ test("CRM write rejection keeps safe diagnostics without retrying or leaking its
     let puts = 0;
     const diagnostics = [];
     const crm = fixture(async (url, options) => {
-      if (url.endsWith("/org")) return response(200, { org: [{ zgid: ZGID }] });
+      if (url.endsWith("/org")) return response(200, { org: [{ type: "sandbox", zgid: ZGID }] });
       if (options.method === "PUT") {
         puts += 1;
         return response(400, { data: [{ code, message: privateText,

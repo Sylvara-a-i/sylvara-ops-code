@@ -64,8 +64,9 @@ test('actual SDK ledger factory composes protected readers and private view with
  const runs=require('../lib/report-successor-store').createReportSuccessorStore({app,environment:'development'});
  for(const r of x.d.rows.values())await runs.insert(r.key,r.state);
  const now=x.f.now(),binding={environment:'development',sourceRevision:x.f.runtime.config.sourceRevision,projectId:app.config.projectId,
+  readers:{crm:{crmOrganizationId:'606',crmOrganizationSha256:sha('606')}},
   verifiedAt:now-1000,expiresAt:now+3600000,...Object.fromEntries(['schemaDigest','nativeLineageDigest','recipientContractDigest','authorizationContractDigest','storageContractDigest'].map(k=>[k,sha(k)])),
-  systemActor:x.worker,crmEmail:{environment:'development',provider:'crm_native',apiOrigin:'https://www.zohoapis.com',fromName:'Sylvara',maxReconciliationPages:3,senderQualificationDigest:sha('sender'),
+  systemActor:x.worker,crmEmail:{environment:'development',provider:'crm_native',apiOrigin:'https://sandbox.zohoapis.com',crmOrganizationSha256:sha('606'),fromName:'Sylvara',maxReconciliationPages:3,senderQualificationDigest:sha('sender'),
    fromAddress:'sender@example.invalid',
    contractQualificationDigest:sha('crm email'),verifiedAt:now-1000,expiresAt:now+3600000,timeoutMs:1000,connectionReference:'synthetic_crm_email'}};
  const handler=createReportDeliveryFactory({binding,now:x.f.now,fetchImpl:async()=>{network++;assert.fail('No provider dispatch');},
@@ -77,9 +78,17 @@ test('actual SDK ledger factory composes protected readers and private view with
  x.records.deal.Modified_Time='2026-08-27T12:00:00+00:00';
  delete x.records.deal.Test_Report_Revision;delete x.records.deal.Test_Report_Recipient_Email;
  delete x.records.deal.Test_Report_Recipient_Verified_At;
- binding.crmProjection={environment:'development',apiOrigin:'https://www.zohoapis.com',
+ binding.crmProjection={environment:'development',apiOrigin:'https://sandbox.zohoapis.com',crmOrganizationSha256:sha('606'),
   principalQualificationDigest:sha('principal'),schemaDigest:sha('fields'),verifiedAt:now-1000,expiresAt:now+3600000,
   timeoutMs:5000,connectionReference:'synthetic_projection'};
+ for(const role of ['crmProjection','crmEmail']){
+  for(const pin of [undefined,sha('607')]){
+   const wrong=structuredClone(binding);wrong[role].crmOrganizationSha256=pin;
+   assert.throws(()=>createReportDeliveryFactory({binding:wrong,projectionEnabled:true,now:x.f.now}),
+    {code:'REPORT_DELIVERY_BINDING_REQUIRED'});
+  }
+ }
+ assert.equal(credentials,0);assert.equal(network,0);
  app.connections=()=>({getConnectionCredentials:async name=>{credentials++;assert.equal(name,'synthetic_projection');
   return {headers:{Authorization:`Zoho-oauthtoken ${'x'.repeat(30)}`}};}});
  const projecting=createReportDeliveryFactory({binding,projectionEnabled:true,now:x.f.now,
@@ -106,10 +115,25 @@ test('default managed SDK reader composition constructs without credentials, pro
   sourceRevision:runtimeConfig.sourceRevision,expectedProjectId:app.config.projectId,tables:{outbox:'AnalyticsSyncOutbox',checkpoint:'AnalyticsSyncCheckpoints'},
   provider:{apiBaseUrl:'https://analyticsapi.zoho.com',readConnection:'synthetic_analytics_read',
    targets:Object.fromEntries(Object.entries(TARGET_TABLE_NAMES).map(([kind,table],i)=>[kind,{table,viewId:String(1000+i)}]))}},
-  crm:{environment:'development',crmApiBaseUrl:'https://www.zohoapis.com/crm/v8',crmOrganizationId:'123456789',readConnection:'synthetic_crm_read',
-   crmOrganizationSha256:sha('org'),form1DestinationSha256:sha('form'),platformTimeoutMs:1000}};
+  crm:{environment:'development',crmApiBaseUrl:'https://sandbox.zohoapis.com/crm/v8',crmOrganizationId:'123456789',readConnection:'synthetic_crm_read',
+   crmOrganizationSha256:sha('123456789'),form1DestinationSha256:sha('form'),platformTimeoutMs:1000}};
  const readers=createManagedReportDeliveryReaders({app,runtimeConfig,runtimeStore:{},reportRunStore:{get:blocked},binding,readDestinationBinding:blocked,fetchImpl:blocked});
+ for(const change of [{environment:'production'},{crmApiBaseUrl:'https://www.zohoapis.com/crm/v8'},
+  {crmOrganizationSha256:sha('other')},{crmOrganizationId:123456789}]){
+  assert.throws(()=>createManagedReportDeliveryReaders({app,runtimeConfig,runtimeStore:{},reportRunStore:{get:blocked},
+   binding:{...binding,crm:{...binding.crm,...change}},readDestinationBinding:blocked,fetchImpl:blocked}),
+  {code:'REPORT_DELIVERY_SELECTION_HELD'});
+ }
  assert.equal(typeof readers.readSnapshot,'function');assert.equal(typeof readers.readRecords,'function');assert.equal(effects,0);
+});
+
+test('CRM report selection stops before reading a record outside the pinned sandbox',async()=>{
+ for(const org of [{type:'production',zgid:'606'},{type:'sandbox',zgid:'607'},{zgid:'606'}]){
+  const x=await fixture(),transport=await createCrmReportDeliveryTransport(x,{org});
+  await assert.rejects(transport.crm.getReportRecords(x.b.dealId),{code:'CRM_ORGANIZATION_MISMATCH'});
+  assert.deepEqual(transport.calls,[{path:'/crm/v8/org',query:'',method:'GET'}]);
+  assert.equal(transport.uploads,0);assert.equal(transport.sends,0);
+ }
 });
 
 // Join production readers and orchestration; only provider transport and sending
@@ -158,7 +182,7 @@ async function deliveryIntegration({unknownSend=false,unknownProjection=false,tr
   readRecords:x.options.crm.getReportRecords,authorize:readers.authorize,now:x.f.now,
   async readProjection(request){const selected=await readers.readProjection(request);await readSummary({snapshot:selected.snapshot});return selected;},
   authorizationProvider:async()=> 'Zoho-oauthtoken '+ 's'.repeat(30),
-  binding:{environment:'development',apiOrigin:'https://www.zohoapis.com',principalQualificationDigest:sha('principal'),
+  binding:{environment:'development',apiOrigin:'https://sandbox.zohoapis.com',crmOrganizationSha256:sha('606'),principalQualificationDigest:sha('principal'),
    schemaDigest:sha('schema'),verifiedAt:x.f.now()-1000,expiresAt:x.f.now()+3600000,timeoutMs:5000},
   async fetchImpl(url,request){puts++;assert.equal(request.method,'PUT');assert.ok(url.endsWith('/Deals/'+x.b.dealId));
    const body=JSON.parse(request.body);assert.deepEqual(body.trigger,[]);

@@ -484,8 +484,8 @@
       "consumer": "route_control",
       "secret": true,
       "required": true,
-      "format": "exact private numeric CRM organization ID",
-      "boundary": "Binds the hashed operator identity and approved CRM Connection to one organization."
+      "format": "exact private string of digits returned as zgid by the approved CRM sandbox",
+      "boundary": "Both roles must see the same sandbox. The SHA-256 of this zgid must equal both assisted Forms pins."
     },
     {
       "name": "FORM2_WORKFLOW_HMAC_SECRET",
@@ -532,8 +532,8 @@
       "consumer": "route_control",
       "secret": false,
       "required": true,
-      "format": "exact regional Zoho CRM v8 API root",
-      "boundary": "No alternate host, query, fragment, credentials, or non-default port."
+      "format": "exact https://sandbox.zohoapis.com/crm/v8",
+      "boundary": "Route control requires the approved US sandbox. No production or alternate endpoint."
     },
     {
       "name": "CRM_READ_CONNECTION_LINK_NAME",
@@ -541,7 +541,7 @@
       "secret": true,
       "required": true,
       "format": "private Catalyst Connection link name",
-      "boundary": "Connection must return only one Zoho OAuth Authorization header."
+      "boundary": "Read-only Connection with ZohoCRM.org.READ on the same sandbox. Return only one Zoho OAuth Authorization header."
     },
     {
       "name": "CRM_WRITE_CONNECTION_LINK_NAME",
@@ -549,7 +549,7 @@
       "secret": true,
       "required": true,
       "format": "private Catalyst Connection link name",
-      "boundary": "Used only after fresh precondition reads for bounded Deal and Blueprint mutations."
+      "boundary": "Separate writer with ZohoCRM.org.READ on the same sandbox. Require fresh preconditions before bounded Deal and Blueprint mutations."
     },
     {
       "name": "RETELL_API_BASE_URL",

@@ -32,7 +32,8 @@ function createReportCrmProjectionWriter({store,readRecords,readProjection,autho
  const b=structuredClone(binding);
  if(!store||!['get','insert','compareAndSwap'].every(k=>typeof store[k]==='function')
   ||![readRecords,readProjection,authorizationProvider,authorize,fetchImpl,now].every(x=>typeof x==='function')
-  ||b?.apiOrigin!=='https://www.zohoapis.com'||b.environment!=='development'
+  ||b?.apiOrigin!=='https://sandbox.zohoapis.com'||b.environment!=='development'
+  ||typeof b.crmOrganizationSha256!=='string'||!HASH.test(b.crmOrganizationSha256)
   ||!HASH.test(b.principalQualificationDigest||'')||!HASH.test(b.schemaDigest||'')
   ||!Number.isSafeInteger(b.verifiedAt)||!Number.isSafeInteger(b.expiresAt)||b.expiresAt<=b.verifiedAt
   ||!Number.isSafeInteger(b.timeoutMs)||b.timeoutMs<1||b.timeoutMs>15000)throw held();

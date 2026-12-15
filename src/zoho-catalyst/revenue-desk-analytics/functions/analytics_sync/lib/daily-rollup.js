@@ -25,19 +25,20 @@ function sameOwnership(left, right) {
 function deduplicateCalls(candidates) {
   invariant(Array.isArray(candidates), 'ROLLUP_INVALID', 'Daily rollup calls must be an array.');
   const byCall = new Map();
+  const versions = new Map();
   for (const candidate of candidates) {
     const call = minimizeFact('call', candidate);
     const existing = byCall.get(call.CALL_KEY);
-    if (!existing) {
-      byCall.set(call.CALL_KEY, call);
-      continue;
-    }
-    invariant(sameOwnership(existing, call), 'ROLLUP_OWNERSHIP_CONFLICT',
+    invariant(!existing || sameOwnership(existing, call), 'ROLLUP_OWNERSHIP_CONFLICT',
       'Corrected call fact crosses its immutable partition.');
-    const order = call.SOURCE_MODIFIED_AT.localeCompare(existing.SOURCE_MODIFIED_AT);
-    if (order > 0) byCall.set(call.CALL_KEY, call);
-    else if (order === 0) invariant(canonicalJson(call) === canonicalJson(existing),
+    // Compare every replay to its own version. A newer fact may have arrived
+    // first, but cannot reconcile two conflicting copies of an older version.
+    const key = call.CALL_KEY + ':' + call.SOURCE_MODIFIED_AT;
+    const previous = versions.get(key);
+    if (previous) invariant(canonicalJson(call) === canonicalJson(previous),
       'ROLLUP_CORRECTION_CONFLICT', 'Call facts conflict at the same source watermark.');
+    else versions.set(key, call);
+    if (!existing || call.SOURCE_MODIFIED_AT > existing.SOURCE_MODIFIED_AT) byCall.set(call.CALL_KEY, call);
   }
   return [...byCall.values()].sort((left, right) => left.CALL_KEY.localeCompare(right.CALL_KEY));
 }

@@ -35,7 +35,7 @@ const PROTECTED_DEAL_FIELDS = Object.freeze({
 
 function config(overrides = {}) {
   return {
-    crmApiBaseUrl: "https://www.zohoapis.com/crm/v8",
+    crmApiBaseUrl: "https://sandbox.zohoapis.com/crm/v8",
     outboundTimeoutMs: 5000,
     outboundMaxBytes: 131072,
     crmOrganizationHash: CRM_ORGANIZATION_HASH,
@@ -232,12 +232,69 @@ function clientWithFetch(fetchImpl) {
     writeAuthorizationProvider: async () => WRITE_AUTHORIZATION,
     fetchImpl: async (url, options) => {
       if (new URL(url).pathname === "/crm/v8/org") {
-        return jsonResponse({ org: [{ zgid: SYNTHETIC_ORG_REFERENCE }] });
+        return jsonResponse({ org: [{ type: "sandbox", zgid: SYNTHETIC_ORG_REFERENCE }] });
       }
       return fetchImpl(url, options);
     },
   });
 }
+
+test("a writer outside the pinned sandbox stops before reservation and dispatch", async () => {
+  const expected = { type: "sandbox", zgid: SYNTHETIC_ORG_REFERENCE };
+  for (const org of [
+    [{ zgid: SYNTHETIC_ORG_REFERENCE }], [{ ...expected, type: "production" }],
+    [{ ...expected, type: "developer" }], [{ ...expected, zgid: "987654321" }], [expected, expected],
+  ]) {
+    const requests = [];
+    let reservations = 0;
+    const crm = createCrmClient(config(), {
+      authorizationProvider: async () => WRITE_AUTHORIZATION,
+      beforeConditionalDispatch: async () => { reservations += 1; },
+      fetchImpl: async (url, { method }) => {
+        requests.push([method, url]);
+        return jsonResponse({ org });
+      },
+    });
+    await assert.rejects(crm.updateRecord("Contacts", IDS.contact, { First_Name: "Example" },
+      { ifUnmodifiedSince: OLD_TIME }), { publicCode: "connection_organization_mismatch" });
+    assert.deepEqual(requests, [["GET", "https://sandbox.zohoapis.com/crm/v8/org"]]);
+    assert.equal(reservations, 0);
+  }
+});
+
+test("a rotated reader must independently prove the pinned sandbox before its first record read", async () => {
+  let resolutions = 0;
+  const requests = [];
+  const crm = createCrmClient(config(), {
+    authorizationProvider: async () => ++resolutions <= 2 ? READ_AUTHORIZATION : WRITE_AUTHORIZATION,
+    fetchImpl: async (url, { headers }) => {
+      const original = headers.Authorization === READ_AUTHORIZATION;
+      const orgLookup = url.endsWith("/org");
+      requests.push([orgLookup, original]);
+      return orgLookup
+        ? jsonResponse({ org: [{ type: "sandbox", zgid: original ? SYNTHETIC_ORG_REFERENCE : "987654321" }] })
+        : jsonResponse({ data: [existingRecords().contact] });
+    },
+  });
+  await crm.getRecord("Contacts", IDS.contact);
+  await assert.rejects(crm.getRecord("Contacts", IDS.contact), { publicCode: "connection_organization_mismatch" });
+  assert.deepEqual(requests, [[true, true], [false, true], [true, false]]);
+});
+
+test("a credential change during the organization read cannot inherit its result", async () => {
+  let changed = false;
+  const requests = [];
+  const crm = createCrmClient(config(), {
+    authorizationProvider: async () => changed ? WRITE_AUTHORIZATION : READ_AUTHORIZATION,
+    fetchImpl: async (url) => {
+      requests.push(new URL(url).pathname);
+      changed = true;
+      return jsonResponse({ org: [{ type: "sandbox", zgid: SYNTHETIC_ORG_REFERENCE }] });
+    },
+  });
+  await assert.rejects(crm.getRecord("Contacts", IDS.contact), { publicCode: "connection_organization_mismatch" });
+  assert.deepEqual(requests, ["/crm/v8/org"]);
+});
 
 test("GET is restricted to one approved record endpoint and a fixed field projection", async () => {
   let captured;
@@ -882,6 +939,8 @@ test("authorization failure occurs before fetch and never exposes authorization 
 test("rejects non-V8 bases, unapproved modules, and non-allowlisted update fields", async () => {
   for (const crmApiBaseUrl of [
     "https://example.invalid/crm/v8",
+    "https://www.zohoapis.com/crm/v8",
+    "https://sandbox.zohoapis.com:443/crm/v8",
     "https://zohoapis.evil.com/crm/v8",
     "https://www.zohoapis.evil.com/crm/v8",
     "https://www.zohoapis.eu/crm/v8",

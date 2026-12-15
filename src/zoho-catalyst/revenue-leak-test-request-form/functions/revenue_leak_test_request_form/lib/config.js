@@ -6,7 +6,7 @@ const { normalizeApprovedCatalystDevelopmentGatewayUrl } = require("./destinatio
 const { validateOperatorHash, validateSecret } = require("./security");
 
 const FORM1_SESSION_TABLE_NAME = "RevenueLeakTestRequestFormSessions";
-const CRM_API_BASE_URL = "https://www.zohoapis.com/crm/v8";
+const CRM_API_BASE_URL = "https://sandbox.zohoapis.com/crm/v8";
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 const RECOVERY_MARKER_PATTERN = /^r1_[a-f0-9]{40}_[a-f0-9]{12}4[a-f0-9]{3}[89ab][a-f0-9]{15}$/;
 const NUMERIC_LIMITS = Object.freeze({
@@ -237,7 +237,7 @@ function loadConfig(environment = process.env, artifactRevision) {
     throw new ConfigurationError(`SESSION_TABLE_NAME must be ${FORM1_SESSION_TABLE_NAME}`);
   }
   if (reviewedDefault(environment, "CRM_API_BASE_URL", CRM_API_BASE_URL) !== CRM_API_BASE_URL) {
-    throw new ConfigurationError("CRM_API_BASE_URL must be the exact reviewed Zoho CRM v8 base");
+    throw new ConfigurationError("CRM_API_BASE_URL must be the exact reviewed US CRM sandbox v8 base");
   }
   const prefillHandleAlias = identifier(
     required(environment, "FORM1_PREFILL_HANDLE_FIELD_ALIAS"),

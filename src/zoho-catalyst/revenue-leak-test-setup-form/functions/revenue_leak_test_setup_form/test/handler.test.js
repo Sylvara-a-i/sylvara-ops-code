@@ -1423,7 +1423,7 @@ function fixtureWithCrmTransport({ now = () => NOW_MS, onRead = () => {} } = {})
   }
   selected.dependencies.crmClient = createCrmClient({
     ...selected.dependencies.config,
-    crmApiBaseUrl: "https://www.zohoapis.com/crm/v8",
+    crmApiBaseUrl: "https://sandbox.zohoapis.com/crm/v8",
     outboundTimeoutMs: 5000,
     outboundMaxBytes: 131072,
   }, {
@@ -1432,12 +1432,12 @@ function fixtureWithCrmTransport({ now = () => NOW_MS, onRead = () => {} } = {})
     fetchImpl: async (input, options) => {
       try {
         const url = new URL(input);
-        assert.equal(url.origin, "https://www.zohoapis.com");
+        assert.equal(url.origin, "https://sandbox.zohoapis.com");
         const call = { method: options.method, path: url.pathname };
         calls.push(call);
         if (url.pathname === "/crm/v8/org") {
           assert.equal(options.method, "GET");
-          return json({ org: [{ zgid: organizationId }] });
+          return json({ org: [{ type: "sandbox", zgid: organizationId }] });
         }
         if (url.pathname === "/crm/v8/__composite_requests") {
           assert.equal(options.method, "POST");

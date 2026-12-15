@@ -264,8 +264,29 @@ for automated report delivery; https://www.zoho.com/mail/help/usage-policy.html
 excludes automated/transactional usage. Historical Mail binding instructions
 above are superseded and must not be installed.
 
-The protected delivery binding now requires crmEmail (not mail): provider
-crm_native, Development environment, fixed US apiOrigin https://www.zohoapis.com,
+#### Development sandbox requirements
+
+Before enabling report delivery, verify the CRM read Connection against
+[GET /org](https://www.zoho.com/crm/developer/docs/api/v8/get-org-data.html)
+on the [US CRM sandbox](https://www.zoho.com/crm/developer/docs/api/v8/access-refresh.html).
+The managed reader requires a single `type=sandbox` result and the exact
+approved `zgid`. Set `readers.crm.crmApiBaseUrl` to
+`https://sandbox.zohoapis.com/crm/v8` and bind the lowercase SHA-256 of
+that exact string identifier as `readers.crm.crmOrganizationSha256`.
+
+Independently verify the organization and effective principal of each
+narrow Connection. Pin that evidence to its existing qualification and set
+`crmEmail.crmOrganizationSha256` and, when projecting,
+`crmProjection.crmOrganizationSha256` from those independent results.
+The factory requires both to match the reader. Copying the reader digest
+cannot qualify a Connection. The writer and sender do not gain org.READ.
+Keep dispatch disabled if either qualification is missing, stale or has
+changed. Preserve claimed effects and reconcile before any further action.
+WorkDrive retains its existing separate origin and destination requirements.
+
+Both CRM roles require the fixed US `apiOrigin` of `https://sandbox.zohoapis.com`.
+The protected delivery binding requires crmEmail with provider
+crm_native, Development environment,
 existing managed connectionReference, qualified organization fromAddress/fromName,
 contractQualificationDigest, senderQualificationDigest, verifiedAt/expiresAt,
 timeoutMs (1–15000), maxReconciliationPages (1–20). No populated binding or grant
@@ -323,16 +344,22 @@ its existing host, Development, project and shared-header authentication. It
 constructs no Data Store, CRM writer, report factory or Retell provider. There is
 no new public route or arbitrary URL/record/sender input.
 
-Default is disabled: REPORT_SENDER_QUALIFICATION_JSON and its byte-exact
-REPORT_SENDER_QUALIFICATION_SHA256 pin must be privately installed. The exact
-binding keys are schemaVersion (1), enabled (true for separately authorized proof),
+The diagnostic stays disabled until separate approval and private installation
+of REPORT_SENDER_QUALIFICATION_JSON and its byte-exact
+REPORT_SENDER_QUALIFICATION_SHA256 pin. The exact
+binding keys are schemaVersion (2), enabled (true for separately authorized proof),
 environment (development), sourceRevision, projectId, controlHost,
-connectionReference, fromAddress, fromName, verifiedAt, expiresAt, timeoutMs and
-costQualificationDigest. Maximum validity is 15 minutes; timeout is at most 10
-seconds. Pinning a digest is not cost evidence. Missing usage data or a Connected
-grant does not establish no-cost operation; installation/invocation stay held.
+crmOrganizationSha256, connectionReference, fromAddress, fromName, verifiedAt,
+expiresAt, timeoutMs and costQualificationDigest. Maximum validity is 15 minutes.
+Timeout is at most 10 seconds. Require independent cost and grant evidence before
+installation or invocation.
 
-One fixed GET to the US CRM v8 settings/emails/actions/from_addresses endpoint
+The diagnostic keeps its original single-read limit. Independently qualify the
+exact managed Connection and bind its sandbox organization digest to the route
+controller. A prior production diagnostic or a version 1 binding is ineligible.
+The settings response cannot independently identify the organization.
+
+One fixed GET to the US CRM sandbox v8 settings/emails/actions/from_addresses endpoint
 uses server-only SDK-managed authentication. Responses are capped at 64 KiB, 128
 chunks and 1,000 entries; redirects, compression, retries and token/raw-body output
 are prohibited. A unique exact organization sender must match the protected

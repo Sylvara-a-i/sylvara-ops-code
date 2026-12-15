@@ -7,6 +7,8 @@ const { loadTestNumberAssignments } = require('revenue_desk_call_gateway/lib/tes
 const { ARTIFACT_SOURCE_REVISION, assertArtifactSourceRevision }
   = require('revenue_desk_call_gateway/lib/source-revision');
 
+const { CRM_API_BASE_URL } = require('./crm-client');
+
 const TABLES = Object.freeze({
   DEPLOYMENT_TABLE: 'RevenueDeskDeployments',
   CONFIGURATION_VERSION_TABLE: 'RevenueDeskConfigurationVersions',
@@ -101,6 +103,8 @@ function loadConfig(env = process.env, artifactSourceRevision = ARTIFACT_SOURCE_
     'INVALID_RUNTIME_CONFIGURATION', 'Catalyst project digest is invalid.',
     { httpStatus: 503 });
   const crmOrganizationId = required(env, 'CRM_ORGANIZATION_ID', 1, 30);
+  invariant(env.CRM_API_BASE_URL === CRM_API_BASE_URL, 'INVALID_RUNTIME_CONFIGURATION',
+    'Route control requires the reviewed US CRM sandbox API.', { httpStatus: 503 });
   invariant(/^[1-9][0-9]{0,29}$/.test(crmOrganizationId),
     'INVALID_RUNTIME_CONFIGURATION', 'CRM organization identity is invalid.',
     { httpStatus: 503 });
@@ -185,11 +189,7 @@ function loadConfig(env = process.env, artifactSourceRevision = ARTIFACT_SOURCE_
     })(),
     stagingAgentVersion: sharedAgentVersionRaw && /^(?:0|[1-9][0-9]{0,5})$/.test(sharedAgentVersionRaw)
       ? Number(sharedAgentVersionRaw) : null,
-    crmApiBaseUrl: exactUrl(env, 'CRM_API_BASE_URL', (url) => (
-      new Set(['www.zohoapis.com', 'www.zohoapis.eu', 'www.zohoapis.in',
-        'www.zohoapis.com.au', 'www.zohoapis.ca']).has(url.hostname)
-        && url.pathname === '/crm/v8'
-    )),
+    crmApiBaseUrl: CRM_API_BASE_URL,
     crmReadConnectionLinkName: required(env, 'CRM_READ_CONNECTION_LINK_NAME', 1, 100),
     crmWriteConnectionLinkName: required(env, 'CRM_WRITE_CONNECTION_LINK_NAME', 1, 100),
     retellApiBaseUrl: exactUrl(env, 'RETELL_API_BASE_URL', (url) => (
@@ -203,4 +203,4 @@ function loadConfig(env = process.env, artifactSourceRevision = ARTIFACT_SOURCE_
   });
 }
 
-module.exports = Object.freeze({ TABLES, loadConfig });
+module.exports = Object.freeze({ CRM_API_BASE_URL, TABLES, loadConfig });

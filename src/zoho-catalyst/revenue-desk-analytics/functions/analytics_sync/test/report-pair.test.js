@@ -34,6 +34,48 @@ test('summary suppresses chart below five and uses only existing labeled counts 
  assert.match(html,/Potential new-job inquiries/);assert.match(html,/>4<\/strong>/);assert.match(html,/>1<\/strong>/);
  assert.match(html,/Call counts are not unique jobs/);assert.doesNotMatch(html,/pie|svg|canvas/);
 });
+test('summary examples exclude non-opportunities and collapse repeat calls while the ledger stays complete', async () => {
+  const outcomes = ['spam', 'out_of_area', 'unsupported_service', 'other_general_inquiry',
+    'existing_customer', 'unresolved', 'potential_job', 'potential_job', 'potential_job'];
+  const f = await createReconciledReportFixture({ analyses: outcomes.map((outcome, index) => ({
+    outcome, bookable_opportunity: outcome === 'potential_job', issue_summary: 'Synthetic inquiry ' + index,
+  })) });
+  const { input, callDetails } = await f.readInput(f.identity);
+  const grouped = callDetails.rows.filter((r) => r.fact.OUTCOME === 'potential_job'
+    && ['Synthetic inquiry 6', 'Synthetic inquiry 7'].includes(r.issueSummary));
+  assert.equal(grouped.length, 2);
+  const opportunityReview = {
+    schemaVersion: 1, methodId: METHOD_ID, methodVersion: METHOD_VERSION,
+    scope: Object.fromEntries(SCOPE_FIELDS.map((k) => [k, input.deployment[k]])),
+    callRowsetDigest: factRowsetDigest('call', input.calls),
+    review: { status: 'reviewed', reviewedAt: new Date(f.now()).toISOString(),
+      reviewerReference: hash('synthetic reviewer') },
+    groups: [{ groupKey: hash('synthetic repeat inquiry'), callKeys: grouped.map((r) => r.fact.CALL_KEY),
+      reviewStatus: 'qualified', knownJobValue: null, averageJobValue: null }],
+  };
+  const options = { now: f.now(), synthetic: true, callDetails, opportunityReview };
+  const packet = (packetRole) => prepareFreeTestDocument(input, { ...options, packetRole }).document.toString();
+  const summary = packet('summary');
+  assert.equal((summary.match(/class="example"/g) || []).length, 2);
+  assert.doesNotMatch(summary, /Synthetic inquiry [0-5]/);
+  assert.equal((summary.match(/Synthetic inquiry [67]/g) || []).length, 1);
+  assert.match(summary, /Synthetic inquiry 8/);
+  const supporting = packet('supporting');
+  assert.equal((supporting.match(/class="call-detail"/g) || []).length, outcomes.length);
+  for (const index of outcomes.keys()) assert.ok(supporting.includes('Synthetic inquiry ' + index));
+});
+test('a connected spam-only test shows no request examples and makes no recovery claim', async () => {
+  const f = await createReconciledReportFixture({ analyses: [{
+    outcome: 'spam', bookable_opportunity: false, issue_summary: 'Synthetic unwanted call',
+  }] });
+  const { input, callDetails } = await f.readInput(f.identity);
+  const html = prepareFreeTestDocument(input, {
+    now: f.now(), synthetic: true, callDetails, packetRole: 'summary',
+  }).document.toString();
+  assert.match(html, /No eligible new-job call summaries are available/);
+  assert.match(html, /Bookings and revenue remain unverified/);
+  assert.doesNotMatch(html, /class="example"|Synthetic unwanted call|observed requests on the approved test route/);
+});
 test('one snapshot produces distinct role identities and full supporting call evidence',async()=>{
  const x=await fixture(25), before=structuredClone(x.data.input);
  const options={now:x.f.now(),synthetic:true,callDetails:x.data.callDetails};

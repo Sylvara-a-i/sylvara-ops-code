@@ -14,15 +14,19 @@ const SYNTHETIC_ORGANIZATION_ID = '606';
 const PUBLIC_JOURNEY = 'synthetic_public_journey';
 
 test('successor CRM pointer uses conditional automation-suppressed PUT and reconciles ambiguity without retry', async () => {
-  for (const outcome of ['success', 'lost-after-commit', 'lost-before-commit', 'stale', 'false-success', 'partial-success']) {
+  for (const outcome of ['success', 'lost-after-commit', 'lost-before-commit', 'stale', 'false-success', 'partial-success', 'production-writer']) {
     const state = { ...scheduledDeal(), Go_Live_Approved_At: CORE_APPROVED_AT };
     const before = structuredClone(state); const writes = [];
-    const client = createCrmControlClient({ crmApiBaseUrl: 'https://www.zohoapis.com/crm/v8',
+    const client = createCrmControlClient({ crmApiBaseUrl: 'https://sandbox.zohoapis.com/crm/v8',
       crmOrganizationId: SYNTHETIC_ORGANIZATION_ID, platformTimeoutMs: 500 }, {
       readAuthorization: async () => 'Zoho-oauthtoken synthetic-read',
       writeAuthorization: async () => 'Zoho-oauthtoken synthetic-write',
       fetchImpl: async (url, options) => {
-        if (url.endsWith('/org')) return response(200, { org: [{ zgid: SYNTHETIC_ORGANIZATION_ID }] });
+        if (url.endsWith('/org')) {
+          const writer = options.headers.Authorization === 'Zoho-oauthtoken synthetic-write';
+          const type = writer && outcome === 'production-writer' ? 'production' : 'sandbox';
+          return response(200, { org: [{ type, zgid: SYNTHETIC_ORGANIZATION_ID }] });
+        }
         if (options.method === 'GET') return response(200, { data: [state] });
         assert.equal(options.method, 'PUT'); assert.equal(options.headers['If-Unmodified-Since'], before.Modified_Time);
         const body = JSON.parse(options.body); writes.push(body);
@@ -47,7 +51,7 @@ test('successor CRM pointer uses conditional automation-suppressed PUT and recon
       await assert.rejects(pending);
       if (outcome !== 'partial-success') assert.deepEqual(state, before);
     }
-    assert.equal(writes.length, 1);
+    assert.equal(writes.length, outcome === 'production-writer' ? 0 : 1);
   }
 });
 
@@ -63,7 +67,7 @@ function publicLead(overrides = {}) {
 
 function publicLineageFixture({ channel = 'Synthetic Public Form', searchResponse } = {}) {
   const requests = [];
-  const client = createCrmControlClient({ crmApiBaseUrl: 'https://www.zohoapis.com/crm/v8',
+  const client = createCrmControlClient({ crmApiBaseUrl: 'https://sandbox.zohoapis.com/crm/v8',
     crmOrganizationId: SYNTHETIC_ORGANIZATION_ID, platformTimeoutMs: 500,
     form1PublicSubmissionChannel: channel }, {
     readAuthorization: async () => 'Zoho-oauthtoken synthetic-read',
@@ -72,7 +76,7 @@ function publicLineageFixture({ channel = 'Synthetic Public Form', searchRespons
       const parsed = new URL(url); requests.push({ parsed, options });
       assert.equal(options.method, 'GET');
       if (parsed.pathname.endsWith('/org')) {
-        return response(200, { org: [{ zgid: SYNTHETIC_ORGANIZATION_ID }] });
+        return response(200, { org: [{ type: 'sandbox', zgid: SYNTHETIC_ORGANIZATION_ID }] });
       }
       assert.equal(parsed.pathname, '/crm/v8/Leads/search');
       return response(200, searchResponse || { data: [publicLead()],
@@ -115,7 +119,7 @@ function fixture(transitionOutcome, organizationId = SYNTHETIC_ORGANIZATION_ID) 
     requests.push({ method: options.method, pathname: parsed.pathname,
       fields: parsed.searchParams.get('fields') });
     if (options.method === 'GET' && parsed.pathname.endsWith('/org')) {
-      return response(200, { org: [{ zgid: organizationId }] });
+      return response(200, { org: [{ type: 'sandbox', zgid: organizationId }] });
     }
     if (options.method === 'GET' && parsed.pathname.endsWith(`/Deals/${DEAL_ID}`)) {
       return response(200, { data: [{ ...state }] });
@@ -172,7 +176,7 @@ function fixture(transitionOutcome, organizationId = SYNTHETIC_ORGANIZATION_ID) 
     throw new Error(`Unexpected CRM request ${options.method} ${parsed.pathname}`);
   };
   const client = createCrmControlClient({
-    crmApiBaseUrl: 'https://www.zohoapis.com/crm/v8', platformTimeoutMs: 3000,
+    crmApiBaseUrl: 'https://sandbox.zohoapis.com/crm/v8', platformTimeoutMs: 3000,
     crmOrganizationId: SYNTHETIC_ORGANIZATION_ID,
   }, {
     readAuthorization: async () => 'Zoho-oauthtoken synthetic-read',
@@ -240,6 +244,46 @@ test('unknown CRM poststate requires reconciliation and is never called inactive
     expectedDeal: structuredClone(selected.state),
   }), { code: 'CRM_ACTIVATION_RECONCILIATION_REQUIRED' });
   assert.equal(selected.state.Stage, 'Test Authorized');
+});
+
+test('a single exact sandbox organization is mandatory even when the organization ID matches', async () => {
+  const expected = { type: 'sandbox', zgid: SYNTHETIC_ORGANIZATION_ID };
+  for (const org of [[{ zgid: expected.zgid }], [{ ...expected, type: 'production' }],
+    [{ ...expected, zgid: Number(expected.zgid) }], [expected, expected]]) {
+    const reads = [];
+    const client = createCrmControlClient({ crmApiBaseUrl: 'https://sandbox.zohoapis.com/crm/v8',
+      crmOrganizationId: expected.zgid, platformTimeoutMs: 500 }, {
+      readAuthorization: async () => 'Zoho-oauthtoken synthetic-read',
+      writeAuthorization: async () => assert.fail('writer prohibited'),
+      fetchImpl: async (url) => { reads.push(url); return response(200, { org }); },
+    });
+    await assert.rejects(client.getDeal(DEAL_ID), { code: 'CRM_ORGANIZATION_MISMATCH' });
+    assert.deepEqual(reads, ['https://sandbox.zohoapis.com/crm/v8/org']);
+  }
+});
+
+test('a credential change during or after verification cannot inherit an earlier sandbox check', async () => {
+  for (const duringCheck of [true, false]) {
+    let rotated = false;
+    const paths = [];
+    const client = createCrmControlClient({ crmApiBaseUrl: 'https://sandbox.zohoapis.com/crm/v8',
+      crmOrganizationId: SYNTHETIC_ORGANIZATION_ID, platformTimeoutMs: 500 }, {
+      readAuthorization: async () => rotated ? 'Zoho-oauthtoken replacement' : 'Zoho-oauthtoken initial',
+      writeAuthorization: async () => assert.fail('writer prohibited'),
+      fetchImpl: async (url, options) => {
+        paths.push(new URL(url).pathname);
+        assert.equal(options.redirect, 'error');
+        if (!url.endsWith('/org')) return response(200, { data: [scheduledDeal()] });
+        const type = rotated ? 'production' : 'sandbox';
+        if (duringCheck) rotated = true;
+        return response(200, { org: [{ type, zgid: SYNTHETIC_ORGANIZATION_ID }] });
+      },
+    });
+    if (!duringCheck) { await client.getDeal(DEAL_ID); rotated = true; }
+    await assert.rejects(client.getDeal(DEAL_ID), { code: 'CRM_ORGANIZATION_MISMATCH' });
+    assert.deepEqual(paths, duringCheck ? ['/crm/v8/org']
+      : ['/crm/v8/org', `/crm/v8/Deals/${DEAL_ID}`, '/crm/v8/org']);
+  }
 });
 
 test('a misbound CRM Connection fails before Deal read or write', async () => {
@@ -568,7 +612,7 @@ function supersessionFixture({ outcome = 'committed', afterCommit = () => {} } =
     Approved_Deployment_Record_ID: null, Go_Live_Approved_At: '2026-08-29T12:05:00+00:00' };
   const writes = [];
   const requests = [];
-  const client = createCrmControlClient({ crmApiBaseUrl: 'https://synthetic-crm.invalid/crm/v8',
+  const client = createCrmControlClient({ crmApiBaseUrl: 'https://sandbox.zohoapis.com/crm/v8',
     crmOrganizationId: SYNTHETIC_ORGANIZATION_ID, platformTimeoutMs: 500 }, {
     readAuthorization: async () => 'Zoho-oauthtoken synthetic-read',
     writeAuthorization: async () => 'Zoho-oauthtoken synthetic-write',
@@ -576,7 +620,7 @@ function supersessionFixture({ outcome = 'committed', afterCommit = () => {} } =
       const pathname = new URL(url).pathname;
       requests.push({ method: options.method, pathname });
       assert.equal(pathname.includes('blueprint'), false);
-      if (pathname.endsWith('/org')) return response(200, { org: [{ zgid: SYNTHETIC_ORGANIZATION_ID }] });
+      if (pathname.endsWith('/org')) return response(200, { org: [{ type: 'sandbox', zgid: SYNTHETIC_ORGANIZATION_ID }] });
       assert.equal(pathname, `/crm/v8/Deals/${DEAL_ID}`);
       if (options.method === 'GET') {
         if (outcome === 'readback-unknown' && writes.length) throw new Error('synthetic private readback');
@@ -678,13 +722,13 @@ test('core supersession rejects source drift before commit and unrelated drift a
 test('preparation projects only approved source fields and canonical lookup IDs across bounded reads', async () => {
   const deal = scheduledDeal(); deal.$editable = true; deal.private_unselected = 'must-not-return';
   const requests = [];
-  const client = createCrmControlClient({ crmApiBaseUrl: 'https://www.zohoapis.com/crm/v8',
+  const client = createCrmControlClient({ crmApiBaseUrl: 'https://sandbox.zohoapis.com/crm/v8',
     platformTimeoutMs: 3000, crmOrganizationId: SYNTHETIC_ORGANIZATION_ID }, {
     readAuthorization: async () => 'Zoho-oauthtoken synthetic-read',
     writeAuthorization: async () => { throw new Error('No write credential may be used'); },
     fetchImpl: async (url, options) => {
       assert.equal(options.method, 'GET'); const parsed = new URL(url); requests.push(parsed);
-      if (parsed.pathname.endsWith('/org')) return response(200, { org: [{ zgid: SYNTHETIC_ORGANIZATION_ID }] });
+      if (parsed.pathname.endsWith('/org')) return response(200, { org: [{ type: 'sandbox', zgid: SYNTHETIC_ORGANIZATION_ID }] });
       const fields = parsed.searchParams.get('fields').split(','); assert.ok(fields.length <= 50);
       if (parsed.pathname.endsWith(`/Deals/${DEAL_ID}`)) return response(200, { data: [deal] });
       if (parsed.pathname.endsWith('/Accounts/400000002')) return response(200, { data: [{
@@ -867,14 +911,14 @@ test('public Form 1 fallback requires explicit safe server configuration and val
 
 test('public Form 1 search body timeout is bounded, sanitized, and never retried', async () => {
   let searches = 0;
-  const client = createCrmControlClient({ crmApiBaseUrl: 'https://www.zohoapis.com/crm/v8',
+  const client = createCrmControlClient({ crmApiBaseUrl: 'https://sandbox.zohoapis.com/crm/v8',
     crmOrganizationId: SYNTHETIC_ORGANIZATION_ID, platformTimeoutMs: 250,
     form1PublicSubmissionChannel: 'Synthetic Public Form' }, {
     readAuthorization: async () => 'Zoho-oauthtoken synthetic-read',
     writeAuthorization: async () => { throw new Error('write credential prohibited'); },
     fetchImpl: async (url) => {
       if (new URL(url).pathname.endsWith('/org')) {
-        return response(200, { org: [{ zgid: SYNTHETIC_ORGANIZATION_ID }] });
+        return response(200, { org: [{ type: 'sandbox', zgid: SYNTHETIC_ORGANIZATION_ID }] });
       }
       searches += 1;
       return { status: 200, async json() { return new Promise(() => {}); } };
@@ -892,10 +936,10 @@ test('public Form 1 search body timeout is bounded, sanitized, and never retried
 
 test('report record reader selects installed APIs and native Contact only, with no write credentials',async()=>{
  const requests=[];
- const client=createCrmControlClient({crmApiBaseUrl:'https://www.zohoapis.com/crm/v8',crmOrganizationId:SYNTHETIC_ORGANIZATION_ID,platformTimeoutMs:500},{
+ const client=createCrmControlClient({crmApiBaseUrl:'https://sandbox.zohoapis.com/crm/v8',crmOrganizationId:SYNTHETIC_ORGANIZATION_ID,platformTimeoutMs:500},{
   readAuthorization:async()=> 'Zoho-oauthtoken synthetic-read',writeAuthorization:async()=>{throw Error('write prohibited');},
   fetchImpl:async(url,options)=>{requests.push({url:new URL(url),options});assert.equal(options.method,'GET');
-   if(url.endsWith('/org'))return response(200,{org:[{zgid:SYNTHETIC_ORGANIZATION_ID}]});
+   if(url.endsWith('/org'))return response(200,{org:[{type:'sandbox',zgid:SYNTHETIC_ORGANIZATION_ID}]});
    if(url.includes('/Deals/'))return response(200,{data:[{id:DEAL_ID,Contact_Name:{id:'500000001'},Account_Name:{id:'600000001'},Test_Report_Recipient_Email:'owner@example.com'}]});
    return response(200,{data:[{id:'500000001',Account_Name:{id:'600000001'},Email:'owner@example.com'}]});}});
  const records=await client.getReportRecords(DEAL_ID);assert.equal(records.contact.Email,'owner@example.com');
@@ -905,9 +949,9 @@ test('report record reader selects installed APIs and native Contact only, with 
 });
 test('cancelled report record read cannot issue a later Contact request',async()=>{
  const controller=new AbortController(),requests=[];
- const client=createCrmControlClient({crmApiBaseUrl:'https://www.zohoapis.com/crm/v8',crmOrganizationId:SYNTHETIC_ORGANIZATION_ID,platformTimeoutMs:500},{
+ const client=createCrmControlClient({crmApiBaseUrl:'https://sandbox.zohoapis.com/crm/v8',crmOrganizationId:SYNTHETIC_ORGANIZATION_ID,platformTimeoutMs:500},{
   readAuthorization:async()=> 'Zoho-oauthtoken synthetic-read',writeAuthorization:async()=>{throw Error('write prohibited');},
-  fetchImpl:async(url,options)=>{requests.push(url);if(url.endsWith('/org'))return response(200,{org:[{zgid:SYNTHETIC_ORGANIZATION_ID}]});
+  fetchImpl:async(url,options)=>{requests.push(url);if(url.endsWith('/org'))return response(200,{org:[{type:'sandbox',zgid:SYNTHETIC_ORGANIZATION_ID}]});
    controller.abort();return response(200,{data:[{id:DEAL_ID,Contact_Name:{id:'500000001'}}]});}});
  await assert.rejects(client.getReportRecords(DEAL_ID,{signal:controller.signal}));assert.equal(requests.length,2);
 });
@@ -915,10 +959,10 @@ test('cancelled report record read cannot issue a later Contact request',async()
 
 test('report consent reader selects exactly one converted original Lead and consent fields read-only',async()=>{
  const originalLeadId='19000000004',requests=[];
- const client=createCrmControlClient({crmApiBaseUrl:'https://www.zohoapis.com/crm/v8',crmOrganizationId:SYNTHETIC_ORGANIZATION_ID,platformTimeoutMs:500},{
+ const client=createCrmControlClient({crmApiBaseUrl:'https://sandbox.zohoapis.com/crm/v8',crmOrganizationId:SYNTHETIC_ORGANIZATION_ID,platformTimeoutMs:500},{
   readAuthorization:async()=> 'Zoho-oauthtoken synthetic-read',writeAuthorization:async()=>{throw Error('write prohibited');},
   fetchImpl:async(url,options)=>{requests.push({url:new URL(url),options});assert.equal(options.method,'GET');
-   if(url.endsWith('/org'))return response(200,{org:[{zgid:SYNTHETIC_ORGANIZATION_ID}]});
+   if(url.endsWith('/org'))return response(200,{org:[{type:'sandbox',zgid:SYNTHETIC_ORGANIZATION_ID}]});
    return response(200,{data:[{id:originalLeadId,Email:'owner@example.invalid',Free_Test_Contact_Consent:true,
     Converted_Contact:{id:'19000000003',name:'not selected'}}],info:{count:1,more_records:false}});}});
  const proof=await client.getReportRequestEvidence(originalLeadId);assert.equal(proof.id,originalLeadId);

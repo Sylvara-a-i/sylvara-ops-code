@@ -108,6 +108,12 @@ CRM record IDs, the issuance-request digest, token HMAC, Deal issuance digest, a
 
 ## CRM Contract
 
+This Development source pins `CRM_API_BASE_URL` to the [US CRM sandbox API](https://www.zoho.com/crm/developer/docs/api/v8/access-refresh.html) at `https://sandbox.zohoapis.com/crm/v8`. Older production URL overrides fail configuration. Historical deployment evidence below does not establish a sandbox binding.
+
+Before any approved sandbox issue, OTP or submission, keep callers disabled and independently verify both managed Connections using [GET /org](https://www.zoho.com/crm/developer/docs/api/v8/get-org-data.html). Require one `type=sandbox` result whose `zgid` matches the approved Form 1 sandbox. Privately pin the lowercase SHA-256 of that exact string as `CRM_ORGANIZATION_ID_SHA256`. Each changed authorization must pass the check again before record access or a private writer reservation.
+
+Use only an approved synthetic Deal and Journey in that sandbox. Keep the original production Deal and prior sessions untouched. Any production operation requires its own reviewed path and authority. On a mismatch hold the gateway and all callers, preserve evidence and reconcile before resuming. No deployment, credential changes or writes are authorized by these instructions.
+
 The read Connection needs only:
 
 - `ZohoCRM.modules.contacts.READ`
@@ -115,7 +121,9 @@ The read Connection needs only:
 - `ZohoCRM.modules.deals.READ`
 - `ZohoCRM.org.READ`
 
-The separate write Connection needs only:
+For the [single-use private reviewer](tools/single-use-review.md), the preferred separate writer has only `ZohoCRM.org.READ` and `ZohoCRM.modules.deals.UPDATE`. Verify effective reach independently. Any broader reach requires a separate, authenticated review and explicit acceptance of the exact operation. Never automatically substitute the Composite connection.
+
+The older Composite submission path has a separate write Connection with these scopes:
 
 - `ZohoCRM.modules.contacts.UPDATE`
 - `ZohoCRM.modules.accounts.UPDATE`

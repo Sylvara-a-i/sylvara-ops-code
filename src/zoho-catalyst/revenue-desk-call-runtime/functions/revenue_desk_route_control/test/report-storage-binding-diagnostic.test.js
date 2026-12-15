@@ -62,7 +62,7 @@ function environment() {
     ROUTE_CONTROL_OPERATOR_HMAC_SECRET: 'o'.repeat(32), ROUTE_CONTROL_EVENT_HMAC_SECRET: 'e'.repeat(32),
     ROUTE_CONTROL_MAX_BODY_BYTES: '4096', PLATFORM_OPERATION_TIMEOUT_MS: '3000', CRM_ORGANIZATION_ID: '6'.repeat(3),
     FORM2_WORKFLOW_HMAC_SECRET: 'w'.repeat(32), FORM2_DESTINATION_SHA256: 'f'.repeat(64), FORM2_FORM_VERSION: 'form2-v1',
-    CRM_API_BASE_URL: 'https://www.zohoapis.com/crm/v8',
+    CRM_API_BASE_URL: 'https://sandbox.zohoapis.com/crm/v8',
     CRM_READ_CONNECTION_LINK_NAME: 'syntheticfixturevalue123456789',
     CRM_WRITE_CONNECTION_LINK_NAME: 'syntheticbillingsecret1234',
     RETELL_API_BASE_URL: 'https://api.retellai.com', RETELL_ROUTE_MODE: 'disabled',

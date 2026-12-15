@@ -15,14 +15,15 @@ const REQUEST_FIELDS=['id','Intake_Submission_ID','Modified_Time','Converted__s'
  'Converted_Account','Converted_Contact','Converted_Deal','Email','Email_Opt_Out','Unsubscribed_Mode','Unsubscribed_Time',
  'Entry_Offer','Submission_Channel','Free_Test_Contact_Consent','Free_Test_Contact_Consent_At',
  'Free_Test_Contact_Consent_Version','Free_Test_Request_Submitted_At','Intake_Form_Version'];
-const API='https://www.zohoapis.com/crm/v8',NAME='7-Day Revenue Leak Test.pdf';
+const API='https://sandbox.zohoapis.com/crm/v8',NAME='7-Day Revenue Leak Test.pdf';
 const json=(value,status=200)=>new Response(JSON.stringify(value),{status,headers:{'content-type':'application/json'}});
 
 /** Provider-shaped local transport, never native fetch. Envelopes follow:
  * /get-records.html, /get-email-rel-list.html, /view-email.html and /send-mail.html
  * under https://www.zoho.com/crm/developer/docs/api/v8/ . Attachment ID/body
  * equivalence here is synthetic; this does not qualify live ZFS semantics. */
-async function createCrmReportDeliveryTransport(x,{outcome='accepted',scan='exact',timeoutMs=1000,readFault=null}={}){
+async function createCrmReportDeliveryTransport(x,{outcome='accepted',scan='exact',timeoutMs=1000,readFault=null,
+ org={type:'sandbox',zgid:'606'}}={}){
  const requestEvidence=await x.options.crm.getReportRequestEvidence();
  let uploadCount=0,sendCount=0,detailReads=0,listReads=0,sent=null,file=null,lateReaderCancelled=false;
  const calls=[],connections=[],readSignals=[],state={requestInfo:{count:1,more_records:false,next_page_token:null},readFault};
@@ -41,7 +42,7 @@ async function createCrmReportDeliveryTransport(x,{outcome='accepted',scan='exac
   const reader=init.headers.Authorization===tokens.synthetic_report_read;
   assert.ok(reader||init.headers.Authorization===tokens.synthetic_report_mail);
   if(reader){assert.equal(init.method,'GET');readSignals.push(init.signal);
-   if(u.pathname==='/crm/v8/org'){assert.equal(u.searchParams.size,0);return json({org:[{zgid:'606'}]});}
+   if(u.pathname==='/crm/v8/org'){assert.equal(u.searchParams.size,0);return json({org:[org]});}
    if(u.pathname===`/crm/v8/Deals/${x.b.dealId}`){fields(u,DEAL_FIELDS);assert.equal(u.searchParams.size,1);
     return json({data:[record(x.records.deal)]});}
    if(u.pathname===`/crm/v8/Contacts/${x.b.contactId}`){fields(u,CONTACT_FIELDS);assert.equal(u.searchParams.size,1);
@@ -101,7 +102,7 @@ async function createCrmReportDeliveryTransport(x,{outcome='accepted',scan='exac
   {readAuthorization:createConnectionAuthorizationProvider(app,'synthetic_report_read',1000),
    writeAuthorization:async()=>assert.fail('CRM reader requested write authorization'),fetchImpl});
  const sender=createManagedReportCrmSender({app,store:x.d.runs,now:x.f.now,fetchImpl,
-  binding:{environment:'development',provider:'crm_native',apiOrigin:'https://www.zohoapis.com',
+  binding:{environment:'development',provider:'crm_native',apiOrigin:'https://sandbox.zohoapis.com',crmOrganizationSha256:require('node:crypto').createHash('sha256').update('606').digest('hex'),
    fromAddress:'reports@example.invalid',fromName:'Sylvara',connectionReference:'synthetic_report_mail',
    contractQualificationDigest:'c'.repeat(64),senderQualificationDigest:'d'.repeat(64),
    verifiedAt:x.f.now()-1000,expiresAt:x.f.now()+3600000,timeoutMs,maxReconciliationPages:scan==='truncated'?2:3}});

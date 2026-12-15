@@ -42,7 +42,7 @@ function environment(overrides = {}) {
     CRM_ORGANIZATION_ID: SYNTHETIC_ORGANIZATION_ID,
     FORM2_WORKFLOW_HMAC_SECRET: 'w'.repeat(32),
     FORM2_DESTINATION_SHA256: 'f'.repeat(64), FORM2_FORM_VERSION: 'form2-v1',
-    CRM_API_BASE_URL: 'https://www.zohoapis.com/crm/v8',
+    CRM_API_BASE_URL: 'https://sandbox.zohoapis.com/crm/v8',
     CRM_READ_CONNECTION_LINK_NAME: SYNTHETIC_CRM_READ_LINK,
     CRM_WRITE_CONNECTION_LINK_NAME: SYNTHETIC_CRM_WRITE_LINK,
     RETELL_API_BASE_URL: 'https://api.retellai.com', RETELL_ROUTE_MODE: 'disabled',
@@ -58,6 +58,14 @@ function environment(overrides = {}) {
     ...overrides,
   };
 }
+
+test('Development route control rejects production and alternate CRM destinations', () => {
+  for (const CRM_API_BASE_URL of ['https://www.zohoapis.com/crm/v8', 'https://www.zohoapis.eu/crm/v8',
+    'https://sandbox.zohoapis.com:443/crm/v8', 'https://sandbox.zohoapis.com/crm/v8?']) {
+    assert.throws(() => loadConfig(environment({ CRM_API_BASE_URL }), REVISION),
+      { code: 'INVALID_RUNTIME_CONFIGURATION' });
+  }
+});
 
 function response() {
   return {
@@ -665,7 +673,8 @@ test('report delivery profile is authenticated and uses existing controller prin
 test('sender qualification reuses authenticated controller without any storage or writer/provider construction',async()=>{
  const {createProtectedSenderQualification}=require('../lib/report-sender-qualification');
  const env=environment(),config=loadConfig(env,REVISION);let credentials=0,gets=0;
- const at=1800000000000,b={schemaVersion:1,enabled:true,environment:'development',sourceRevision:REVISION,projectId:PROJECT_ID,
+ const at=1800000000000,b={schemaVersion:2,enabled:true,environment:'development',sourceRevision:REVISION,projectId:PROJECT_ID,
+  crmOrganizationSha256:crypto.createHash('sha256').update(config.crmOrganizationId).digest('hex'),
   controlHost:config.controlHost,connectionReference:'synthetic_sender',fromAddress:'reports@example.invalid',fromName:'Synthetic',verifiedAt:at-1,expiresAt:at+60000,timeoutMs:1000,costQualificationDigest:'b'.repeat(64)};
  env.REPORT_SENDER_QUALIFICATION_JSON=JSON.stringify(b);env.REPORT_SENDER_QUALIFICATION_SHA256=crypto.createHash('sha256').update(env.REPORT_SENDER_QUALIFICATION_JSON).digest('hex');
  const blocked=()=>{assert.fail('No stores/writers/provider/other factory allowed');};

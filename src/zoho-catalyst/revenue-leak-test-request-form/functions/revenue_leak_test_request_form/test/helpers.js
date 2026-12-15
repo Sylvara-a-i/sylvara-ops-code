@@ -40,7 +40,7 @@ function environment(overrides = {}) {
     CRM_READ_CONNECTION_LINK_NAME: SYNTHETIC_CRM_READ_LINK,
     CRM_WRITE_CONNECTION_LINK_NAME: SYNTHETIC_CRM_WRITE_LINK,
     SESSION_TABLE_NAME: "RevenueLeakTestRequestFormSessions",
-    CRM_API_BASE_URL: "https://www.zohoapis.com/crm/v8",
+    CRM_API_BASE_URL: "https://sandbox.zohoapis.com/crm/v8",
     FORM1_ENTRY_OFFER_VALUE: "Free 7-Day Missed-Call",
     FORM1_INTAKE_FORM_VERSION: "revenue-leak-test-request-v1",
     FORM1_LEAD_STATUS_VALUE: "Free Test Requested",

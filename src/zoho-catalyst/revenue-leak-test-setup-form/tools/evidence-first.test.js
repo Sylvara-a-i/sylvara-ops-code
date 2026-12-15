@@ -100,7 +100,7 @@ function fixture(t, project = row => row, reviewer, canonical = false) {
     const { READ_FIELDS } = require("../functions/revenue_leak_test_setup_form/lib/crm-client");
     for (const field of READ_FIELDS.Deals) existing.deal[field] ??= null;
     existing.deal.Test_Status = "Not Started";
-    Object.assign(config, { crmApiBaseUrl: "https://www.zohoapis.com/crm/v8",
+    Object.assign(config, { crmApiBaseUrl: "https://sandbox.zohoapis.com/crm/v8",
       outboundTimeoutMs: 5000, outboundMaxBytes: 131072,
       crmOrganizationHash: createHash("sha256").update("200000000000001").digest("hex") });
   }
@@ -601,7 +601,7 @@ async function privateFixture(t, ledger, isolated) {
         if (options.method === "GET") state.gets++;
         if (path[3] === "org") {
           if (options.headers.Authorization.includes("SyntheticWrite")) state.onWriteOrg?.();
-          return Response.json({ org: [{ zgid: "200000000000001" }] });
+          return Response.json({ org: [{ type: "sandbox", zgid: "200000000000001" }] });
         }
         if (options.method === "GET") {
           const record = structuredClone(records[path[3]]);

@@ -85,7 +85,7 @@ function baseEnvironment(overrides = {}) {
     FORM2_ACCESS_STATUS_VERIFIED_VALUE: "Synthetic Verified",
     FORM2_ACCESS_STATUS_SUBMITTED_VALUE: "Synthetic Submitted",
     FORM2_ACCESS_STATUS_EXPIRED_VALUE: "Synthetic Expired",
-    CRM_API_BASE_URL: "https://www.zohoapis.com/crm/v8",
+    CRM_API_BASE_URL: "https://sandbox.zohoapis.com/crm/v8",
     CRM_ORGANIZATION_ID_SHA256: SYNTHETIC_CRM_ORGANIZATION_ID_SHA256,
     CRM_READ_CONNECTION_LINK_NAME: SYNTHETIC_CRM_READ_LINK,
     CRM_WRITE_CONNECTION_LINK_NAME: SYNTHETIC_CRM_WRITE_LINK,
@@ -223,7 +223,7 @@ test("uses reviewed public defaults when Catalyst map limits require omission", 
   assert.equal(config.proofTableName, FORM2_PROOF_TABLE_NAME);
   assert.deepEqual(config.form2ProofAllowedRecipientDigests, []);
   assert.equal(config.form2ProofTemplateVersion, "email-otp-v1");
-  assert.equal(config.crmApiBaseUrl, "https://www.zohoapis.com/crm/v8");
+  assert.equal(config.crmApiBaseUrl, "https://sandbox.zohoapis.com/crm/v8");
 
   assert.throws(() => load({
     ...environment,
@@ -505,15 +505,16 @@ test("accepts only exact HTTPS form and regional Zoho CRM API URLs", () => {
     { FORM2_PUBLIC_URL: "https://forms.example.invalid/synthetic/form" },
     { FORM2_PUBLIC_URL: "https://forms.zohopublic.com/other/form/perma/synthetic" },
     { CRM_API_BASE_URL: "https://example.invalid/crm/v8" },
+    { CRM_API_BASE_URL: "https://www.zohoapis.com/crm/v8" },
     { CRM_API_BASE_URL: "https://zohoapis.evil.com/crm/v8" },
     { CRM_API_BASE_URL: "https://www.zohoapis.evil.com/crm/v8" },
     { CRM_API_BASE_URL: "https://www.zohoapis.eu/crm/v8" },
-    { CRM_API_BASE_URL: "https://www.zohoapis.com/crm/v8/Leads" },
-    { CRM_API_BASE_URL: "https://www.zohoapis.com:444/crm/v8" },
-    { CRM_API_BASE_URL: "https://WWW.ZOHOAPIS.COM/crm/v8" },
-    { CRM_API_BASE_URL: "https://www.zohoapis.com:443/crm/v8" },
-    { CRM_API_BASE_URL: "https://www.zohoapis.com/crm/v8?" },
-    { CRM_API_BASE_URL: "https://www.zohoapis.com/crm/v8#" },
+    { CRM_API_BASE_URL: "https://sandbox.zohoapis.com/crm/v8/Leads" },
+    { CRM_API_BASE_URL: "https://sandbox.zohoapis.com:444/crm/v8" },
+    { CRM_API_BASE_URL: "https://SANDBOX.ZOHOAPIS.COM/crm/v8" },
+    { CRM_API_BASE_URL: "https://sandbox.zohoapis.com:443/crm/v8" },
+    { CRM_API_BASE_URL: "https://sandbox.zohoapis.com/crm/v8?" },
+    { CRM_API_BASE_URL: "https://sandbox.zohoapis.com/crm/v8#" },
   ]) {
     assert.throws(() => load(baseEnvironment(overrides)), ConfigurationError);
   }

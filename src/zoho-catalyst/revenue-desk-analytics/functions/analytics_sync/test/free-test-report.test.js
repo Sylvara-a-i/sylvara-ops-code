@@ -127,6 +127,22 @@ test('duplicates reconcile once and stale corrected copies cannot inflate counts
   assert.throws(() => buildFreeTestReport(f, NOW), { code: 'ROLLUP_CORRECTION_CONFLICT' });
 });
 
+test('an accepted correction never hides conflicting older evidence in any input order', () => {
+  const f = fixture();
+  const [latest, ...others] = f.calls;
+  const old = { ...latest, SOURCE_MODIFIED_AT: '2026-08-24T12:05:00.000Z' };
+  const conflict = { ...old, OUTCOME: 'spam' };
+  for (const copies of [
+    [latest, old, conflict], [old, latest, conflict], [old, conflict, latest],
+    [latest, conflict, old], [conflict, latest, old], [conflict, old, latest],
+  ]) {
+    assert.throws(() => buildFreeTestReport({ ...f, calls: [...others, ...copies] }, NOW),
+      { code: 'ROLLUP_CORRECTION_CONFLICT' });
+  }
+  assert.deepEqual(buildFreeTestReport({ ...f, calls: [old, ...f.calls, { ...old }] }, NOW),
+    buildFreeTestReport(f, NOW));
+});
+
 test('wrong business, stale evidence, unexplained counts and unknown categories block', () => {
   for (const mutate of [
     (f) => { f.calls[0].CLIENT_KEY = 'e'.repeat(64); },

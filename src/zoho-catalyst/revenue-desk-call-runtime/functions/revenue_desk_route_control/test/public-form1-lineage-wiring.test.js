@@ -26,7 +26,7 @@ function publicWiringFixture(t) {
   }
   const f = createStagingFixture(0, { publicNative: true, preparationInput: transportIds(input) });
   t.mock.method(Date, 'now', f.now);
-  const config = { ...f.config, crmApiBaseUrl: 'https://www.zohoapis.com/crm/v8',
+  const config = { ...f.config, crmApiBaseUrl: 'https://sandbox.zohoapis.com/crm/v8',
     crmOrganizationId: '606', platformTimeoutMs: 250, form1DestinationSha256: 'd'.repeat(64),
     form1PublicSubmissionChannel: 'Synthetic Public Form' };
   const publicRow = { id: f.lineage.originalLeadId, Intake_Submission_ID: f.request.journeyId,
@@ -54,7 +54,7 @@ function publicWiringFixture(t) {
       const query = Object.fromEntries(parsed.searchParams);
       reads.push({ path: parsed.pathname, query });
       if (parsed.pathname === '/crm/v8/org') return { status: 200,
-        json: async () => ({ org: [{ zgid: config.crmOrganizationId }] }) };
+        json: async () => ({ org: [{ type: 'sandbox', zgid: config.crmOrganizationId }] }) };
       const fields = query.fields.split(',');
       const project = (row) => Object.fromEntries(Object.entries(row).filter(([key]) => fields.includes(key)));
       if (parsed.pathname === '/crm/v8/Leads/search') {

@@ -3,6 +3,7 @@
 const { brotliDecompressSync } = require("node:zlib");
 
 const {
+  CRM_API_BASE_URL,
   isApprovedCrmApiHostname,
   isArtifactBoundFormUrl,
   normalizeApprovedCatalystDevelopmentGatewayUrl,
@@ -37,7 +38,6 @@ const FORM2_SESSION_TABLE_NAME = "Form2SessionsV3Runtime";
 const FORM2_PREFILL_TABLE_NAME = "Form2PrefillsV3";
 const FORM2_SUBMISSION_TABLE_NAME = "Form2SubmissionsV3";
 const FORM2_PROOF_TABLE_NAME = "Form2VerificationProofsV3";
-const CRM_API_BASE_URL = "https://www.zohoapis.com/crm/v8";
 const FORM2_PROOF_TEMPLATE_VERSION = "email-otp-v1";
 const MAX_PROOF_ALLOWED_RECIPIENT_DIGESTS = 16;
 
@@ -221,12 +221,9 @@ function validatePublicFormUrl(value, artifactFormDestinationSha256) {
 
 function validateCrmApiBaseUrl(value) {
   const parsed = parseHttpsUrl(value, "CRM_API_BASE_URL");
-  if (
-    !isApprovedCrmApiHostname(parsed.hostname) ||
-    parsed.pathname !== "/crm/v8"
-  ) {
+  if (!isApprovedCrmApiHostname(parsed.hostname) || parsed.pathname !== "/crm/v8") {
     throw new ConfigurationError(
-      "CRM_API_BASE_URL must be the exact approved US Zoho CRM V8 base URL",
+      "CRM_API_BASE_URL must be the exact approved US CRM sandbox V8 base URL",
     );
   }
   return value;
