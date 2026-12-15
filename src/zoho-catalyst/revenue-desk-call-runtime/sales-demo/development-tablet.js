@@ -12,8 +12,8 @@ const presets = [
   ['garage', 'Stuck garage door', 'Grove Garage Doors', 'Garage doors, Springs'],
 ];
 
-// The script contains no request data. It can change form defaults and clear an
-// expired screen, never grant access, submit an action or fetch a newer visit.
+// No request data or action submission. A backgrounded display stays blank
+// until its original visit is checked again with a fresh authenticated GET.
 const script = `'use strict';
 const form = document.querySelector('form[data-setup]');
 if (form) {
@@ -29,14 +29,25 @@ if (form) {
 const lifetime = Number(document.body.dataset.lifetime);
 if (lifetime > 0) {
   const end = Date.now() + lifetime;
-  const clearVisit = () => {
+  const display = document.body.hasAttribute('data-display');
+  const clearVisit = (message = 'Visit closed') => {
     const heading = document.createElement('h1');
-    heading.textContent = 'Visit closed';
+    heading.textContent = message;
     document.body.replaceChildren(heading);
     document.body.className = 'closed';
   };
-  window.addEventListener('pagehide', clearVisit);
-  document.addEventListener('visibilitychange', () => { if (Date.now() >= end) clearVisit(); });
+  const checkVisibility = () => {
+    if (Date.now() >= end) clearVisit();
+    else if (display && document.hidden) clearVisit('Display hidden. Refresh to check this visit.');
+  };
+  window.addEventListener('pagehide', () => clearVisit());
+  // The operator returns from the clean display via Back. Restore a GET
+  // from the server instead of leaving a cleared history snapshot on screen.
+  window.addEventListener('pageshow', event => {
+    if (event.persisted && !display) window.location.reload();
+  });
+  document.addEventListener('visibilitychange', checkVisibility);
+  checkVisibility();
   setTimeout(clearVisit, lifetime);
 }`;
 
@@ -80,7 +91,7 @@ function prepare(base, proof) {
   const scenarios = presets.map(([id, label, company, services], i) =>
     `<label><input name="preset" type="radio" value="${id}" data-company="${escape(company)}"
       data-services="${escape(services)}"${i ? '' : ' checked'}><span>${label}</span></label>`).join('');
-  return `${introduction('Visit setup', 'Prepare a visit', 'Choose a fictional scenario and adjust the business details.')}
+  return `${introduction('Operator only', 'Prepare a visit', 'Sign in before you arrive. Start the 15-minute visit when you’re ready to practice.')}
     <form method="post" action="${base}/start" autocomplete="off" data-setup class="card setup">
       ${proofField(proof)}
       <fieldset><legend>Practice scenario</legend><div class="scenarios">${scenarios}</div></fieldset>
@@ -159,7 +170,7 @@ function sample() {
 
 // Authentication, record ownership and receipt verification belong to the
 // host. Never fall back from an empty visit to a standalone synthetic record.
-function renderTablet({ page, basePath = '', proof, visit, request, delivery, notice, now = Date.now() }) {
+function renderTablet({ page, basePath = '', proof, displayRef, visit, request, delivery, notice, now = Date.now() }) {
   if (typeof basePath !== 'string' || !/^(?:\/[A-Za-z0-9_-]+)*\/?$/.test(basePath)
     || (!Object.hasOwn(pages, page) && page !== 'display') || !instant(now)) throw new Error('Tablet view unavailable.');
   const base = basePath.replace(/\/$/, '');
@@ -181,9 +192,12 @@ function renderTablet({ page, basePath = '', proof, visit, request, delivery, no
     body = active ? introduction('Active setup', visit.companyName, 'Telephone routing is off. Stop this visit before changing its details.')
       + configuration(visit, base, proof, end) : prepare(base, proof);
   } else if (active) {
-    body = introduction('Current visit', visit.companyName, 'Fictional details only. Telephone routing is off.')
+    const link = typeof displayRef === 'string' && /^[0-9a-f]{64}$/.test(displayRef)
+      ? `<a class="button" href="${base}/display/${displayRef}">Clean display</a>` : '';
+    body = introduction('Current visit', visit.companyName, display ? 'Fictional details only. Telephone routing is off.'
+      : 'Keep the iPad with you. Clean display hides controls while you stay signed in. Telephone routing is off.')
       + requestPanel(request, delivery, now)
-      + (display ? '' : `<div class="actions"><a class="button" href="${base}/display">Clean display</a>
+      + (display ? '' : `<div class="actions">${link}
         <a href="${base}/prepare">Manage visit</a></div>`);
   } else {
     body = introduction('Visit closed', 'No active visit', 'There is no current request to display.');
@@ -195,7 +209,7 @@ function renderTablet({ page, basePath = '', proof, visit, request, delivery, no
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="format-detection" content="telephone=no,address=no,email=no">
     <title>${display ? 'Current visit' : pages[page]} · Sylvara Revenue Desk</title>
-    <style>${css}</style></head><body${active ? ' data-lifetime="' + Math.min(end - now, 2147483647) + '"' : ''}>
+    <style>${css}</style></head><body${display ? ' data-display' : ''}${active ? ' data-lifetime="' + Math.min(end - now, 2147483647) + '"' : ''}>
     <header><div class="wrap"><div class="brand">Sylvara<span>Revenue Desk</span></div>
       <span class="tag">Development</span>${nav}</div></header>
     <main class="wrap">${status}${body}</main>
