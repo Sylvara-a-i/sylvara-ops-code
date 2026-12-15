@@ -1,7 +1,30 @@
 # Free-test preparation and operator walkthrough
 
-Owner: Sylvara operator (Gabriel). Updated: 2026-09-23. Status: pre-call preparation;
+Owner: Sylvara operator (Gabriel). Updated: 2026-12-15. Status: pre-call preparation;
 not a customer launch, provider change, or spending authorization.
+
+## Initial assisted release
+
+Follow the [first release criteria](../../../docs/product/free-revenue-leak-test-release-contract.md#first-release-acceptance).
+For v0.5 use Route A only. Keep public Route B closed. The two-route G1 ledger,
+old execution packets and consumption records below retain their original scope.
+No approval or attempt carries forward. For the original synthetic Journey,
+resume at its converted Deal after reconciling prior effects.
+
+On the actual iPad, test a normal open, a synchronous navigation failure,
+cancel, a silently blocked tab and an already exchanged link. Reuse the same
+validated link only inside the original successful issuance and only when
+navigation definitely failed. An uncertain open requires a fresh read of
+issuance, exchange and delivery state before any retry. Verify that racing
+tabs cannot consume a second exchange or cause a second OTP delivery.
+
+Before setup, reconcile the representative's authority, legal business name,
+telephony provider, territory, hours, team size and services against the
+approved related records. Resolve unsupported handling choices before signing.
+Stop if these records change. Verify creation-time signature evidence and
+consumed proof against the same native entry. Require one successful canonical
+receipt and independent CRM comparison before inactive staging. Keep submission
+separate from any later manual transition and activation.
 
 ## Current execution boundary
 
@@ -120,7 +143,8 @@ Analytics or carrier acceptance.
 
 ## First-client operating checklist
 
-1. **Join the correct relationship.** A public Form 1 request has exactly one
+1. **Join the correct relationship.** Begin with Route A. For the deferred public
+   flow, a public Form 1 request has exactly one
    native CRM writer. An existing Lead uses CRM-assisted Form 1, whose sole writer
    is Catalyst. Preserve the exact original conversion lineage; do not create a
    second Lead or Deal to evade duplicates. Route A bypasses scheduling entirely.

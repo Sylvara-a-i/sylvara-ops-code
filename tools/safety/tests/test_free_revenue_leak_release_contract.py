@@ -1806,6 +1806,32 @@ class FreeRevenueLeakReleaseContractTests(unittest.TestCase):
             },
         )
 
+    def test_report_history_is_protected_even_when_legacy_rows_require_quarantine(self):
+        schema_path = ANALYTICS_CONTRACT_PATH.with_name("report-run-schema.json")
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        self.assertEqual(schema["table"], "ReportRuns")
+        protected = [
+            entry for entry in self.table_disposition["observed_tables"]
+            if entry["action"] == "retain_protected_dependency"
+        ]
+        self.assertEqual([entry["api_name"] for entry in protected], [schema["table"]])
+        report = protected[0]
+        self.assertEqual(
+            report["ownership_evidence"],
+            schema_path.relative_to(TABLE_DISPOSITION_PATH.parent).as_posix(),
+        )
+        self.assertEqual(report["gate_profile"], "protect_report_history")
+        self.assertIn(schema["table"], report["semantic_successors"])
+        self.assertFalse(report["active_promotion_allowed"])
+        self.assertFalse(report["active_bindings_verified"])
+        # Preserve the original evidence count without inferring any live row count.
+        self.assertEqual(report["observed_rows"], 1)
+        for key in ("IdempotencyKey", "ReportRunId"):
+            self.assertTrue(any(
+                column["api_name"] == key and column.get("unique") is True
+                for column in schema["existing_required_columns"]
+            ))
+
     def test_all_development_tables_have_lossless_fail_closed_dispositions(self):
         plan = self.table_disposition
         self.assertEqual(plan["schema_version"], 1)
@@ -1921,13 +1947,15 @@ class FreeRevenueLeakReleaseContractTests(unittest.TestCase):
         self.assertEqual(len(by_action.get("retain_additive", [])), 0)
         self.assertEqual(len(by_action["retain_bind_canonical"]), 13)
         self.assertEqual(len(by_action.get("retain_unbound_evidence", [])), 0)
-        self.assertEqual(len(by_action["quarantine_then_delete"]), 14)
+        self.assertEqual(len(by_action["retain_protected_dependency"]), 1)
+        self.assertEqual(len(by_action["quarantine_then_delete"]), 13)
         self.assertEqual(len(by_action["delete_after_dependency_absence"]), 8)
         self.assertEqual(plan["disposition_counts"], {
             "retain_additive": 0,
             "retain_bind_canonical": 13,
             "retain_unbound_evidence": 0,
-            "quarantine_then_delete": 14,
+            "retain_protected_dependency": 1,
+            "quarantine_then_delete": 13,
             "delete_after_dependency_absence": 8,
             "create_additive_canonical": 0,
             "final_canonical_tables": 13,
@@ -6012,6 +6040,23 @@ class FreeRevenueLeakReleaseContractTests(unittest.TestCase):
         )
         self.assertTrue(
             cleanup["delete_retell_bound_legacy_assets_before_retell_testing_or_traffic"]
+        )
+        inventory_cleanup = self.inventory["staged_cleanup"]
+        self.assertIs(
+            inventory_cleanup["legacy_call_tables_removed_before_first_Production_deployment"],
+            cleanup["delete_superseded_call_tables_before_first_production_deployment"],
+        )
+        self.assertIs(
+            inventory_cleanup["delete_retell_bound_legacy_assets_before_retell_testing_or_traffic"],
+            cleanup["delete_retell_bound_legacy_assets_before_retell_testing_or_traffic"],
+        )
+        self.assertEqual(
+            inventory_cleanup["dark_production_quarantine_requirements"],
+            CONTRACT_PATH.relative_to(ROOT).as_posix()
+            + "#/staged_cleanup/retell_bound_legacy_assets_may_remain_only_for_dark_production_if",
+        )
+        self.assertTrue(
+            inventory_cleanup["duplicate_probe_and_v2_form_tables_removed_before_first_Production_deployment"]
         )
         quarantine = " ".join(
             cleanup["retell_bound_legacy_assets_may_remain_only_for_dark_production_if"]
