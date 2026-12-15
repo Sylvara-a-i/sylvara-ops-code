@@ -9,7 +9,7 @@ const { fixture, complete, NOW, keySecret, qaMailbox, mailFrom } = require('./de
 const operationKey = 'demo_' + 'a'.repeat(64);
 const payloadDigest = 'b'.repeat(64);
 const subject = 'Demo internal QA request ' + operationKey;
-const content = 'Synthetic & internal · QA\nSecond line';
+const content = 'Synthetic & internal · QA\nSecond line\nThird line';
 const message = { from_email: mailFrom, to_email: [qaMailbox], subject, content, html_mode: false };
 const messageKey = keyedDigest(keySecret, 'demo-envelope/1', [operationKey, payloadDigest, JSON.stringify(message)]);
 const packet = { operationKey, messageKey, message };
@@ -36,7 +36,7 @@ function clients() {
   const state = {
     send: body => success({ ...body, messageId: sentId }),
     list: () => success([hit]),
-    content: () => raw(JSON.stringify({ status, data: { messageId: inboxId, content: content.replace('\n', '\r\n') } })
+    content: () => raw(JSON.stringify({ status, data: { messageId: inboxId, content: content.replaceAll('\n', '\r\n') } })
       .replace('"' + inboxId + '"', inboxId)),
   };
   const outbound = { ...identity, connectionId: 'send', accountId: '100', address: mailFrom,

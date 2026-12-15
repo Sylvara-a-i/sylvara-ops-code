@@ -206,19 +206,24 @@ test('a visit closed while the inbox is being read never renders stale details',
   assert.doesNotMatch(await view.text(), /Harbor|Slow drain|0109/);
 });
 
+function sampleCalculator(html) {
+  assert.equal([...html.matchAll(/<script\b/gi)].length, 1);
+  const match = html.match(/<script>([\s\S]*?)<\/script>/i);
+  assert.ok(match, 'Expected one inline calculator with no script attributes');
+  return match[1];
+}
+
 test('the sample permits just its local calculator and cannot submit amounts or request data', async t => {
   const f = fixture(t);
   const page = await f.get('/sample');
   const html = await page.text();
-  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
-  assert.equal(scripts.length, 1);
-  const script = scripts[0][1];
+  const script = sampleCalculator(html);
   const digest = createHash('sha256').update(script).digest('base64');
   const csp = page.headers.get('content-security-policy');
   assert.ok(csp.includes(`script-src 'sha256-${digest}'; connect-src 'none'; form-action 'none'`));
   assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval/);
   assert.doesNotMatch((await f.get('/')).headers.get('content-security-policy'), /script-src/);
-  assert.doesNotMatch(html, /<form|<script src|<input[^>]*\b(?:name|value|placeholder)=/);
+  assert.doesNotMatch(html, /<form|<input[^>]*\b(?:name|value|placeholder)\s*=/i);
   assert.equal((html.match(/inputmode="decimal" autocomplete="off"/g) ?? []).length, 2);
   assert.doesNotMatch(script, /fetch|XMLHttpRequest|sendBeacon|cookie|Storage|indexedDB|console|location/);
   assert.equal((await f.get('/sample?cost=1')).status, 409);
@@ -228,7 +233,7 @@ test('the sample permits just its local calculator and cannot submit amounts or 
 test('break-even uses exact cents, rejects ambiguous amounts and clears on reset, hide or return', async t => {
   const f = fixture(t);
   const html = await (await f.get('/sample')).text();
-  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const script = sampleCalculator(html);
   const elements = new Map([...html.matchAll(/ id="([a-z-]+)"/g)].map(([, id]) => [id, new EventTarget()]));
   const document = new EventTarget();
   document.getElementById = id => elements.get(id);
