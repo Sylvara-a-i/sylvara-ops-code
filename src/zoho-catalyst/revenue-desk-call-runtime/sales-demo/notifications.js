@@ -1,0 +1,89 @@
+'use strict';
+
+const { check } = require('./ledger');
+const { exact } = require('./evidence');
+const { identifier, unixMillis } = require('../functions/revenue_desk_call_gateway/lib/validation');
+const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
+const { createDemoMailEnvelope, bounded } = require('../launch-catch-handoff');
+
+function notification(plan, row, config) {
+  const { keySecret, qaMailbox, mailFrom } = config;
+  const { binding } = plan.route;
+  const { operationKey, payloadDigest, evidenceKey } = row;
+  const report = JSON.parse(row.report);
+  check(report.action === 'internal_review' && report.urgency === 'routine'
+    && report.callbackConfirmed && report.fit === 'in_area');
+  const { issue, serviceAddress, callbackNumber } = report;
+  const prepare = createDemoMailEnvelope({ keySecret, qaMailbox, mailFrom, binding }, evidenceKey);
+  const base = prepare({ operationKey, binding, payloadDigest, intake: { issue, serviceAddress, callbackNumber } });
+  const message = Object.freeze({ ...base, content: [plan.companyName, report.callerName, report.summary, base.content,
+    report.service + ' · Routine · In service area', 'Internal review only. No callback or dispatch.'].join('\n') });
+  const messageKey = keyedDigest(keySecret, 'demo-envelope/1', [operationKey, payloadDigest, JSON.stringify(message)]);
+  return Object.freeze({ operationKey, messageKey, message });
+}
+
+async function notifyOnce(plan, row, ledger, config) {
+  const { timeoutMs, now, submit } = config;
+  const packet = notification(plan, row, config);
+  const { operationKey, messageKey } = packet;
+  const token = ledger.claim(plan, row, messageKey);
+  if (!token) return;
+  // The insert has committed before control leaves this process. Losing either
+  // response leaves no path to take ownership again, including after restart.
+  let receipt = null;
+  let rejection = null;
+  try {
+    const claimed = ledger.current(plan);
+    const until = Math.min(claimed.claimed + timeoutMs, plan.route.expiresAt);
+    const left = until - now();
+    check(claimed.status === 'pending' && claimed.messageKey === messageKey && left > 0 && left <= timeoutMs);
+    const response = await bounded(() => {
+      ledger.active(plan);
+      check(ledger.current(plan).conflict === 0 && now() < until);
+      return submit(packet, { signal: AbortSignal.timeout(left) });
+    }, left);
+    exact(response, ['status', 'operationKey', 'messageKey', 'receiptRef']);
+    check(now() < until && response.operationKey === operationKey
+      && response.messageKey === messageKey);
+    // A transport error is not a refusal. Require a correlated, definitive
+    // provider rejection with its own receipt before presenting failure.
+    if (response.status === 'rejected') rejection = identifier(response.receiptRef, 'rejection reference');
+    if (response.status === 'accepted') receipt = identifier(response.receiptRef, 'submission reference');
+  } catch { /* Reconcile by subject and full envelope. Never issue a second send. */ }
+  ledger.settle(operationKey, token, receipt, rejection);
+}
+
+async function reconcile(plan, row, ledger, config) {
+  const { readInbox, readOffice, timeoutMs, now } = config;
+  const { operationKey, messageKey, message } = notification(plan, row, config);
+  check(row.conflict === 0 && row.messageKey === messageKey && row.status && row.status !== 'failed');
+  const matches = await bounded(() => readInbox(message.subject), timeoutMs);
+  check(Array.isArray(matches) && matches.length === 1);
+  const hit = matches[0];
+  exact(hit, ['inboxRef', 'receivedAt', 'from', 'to', 'cc', 'bcc', 'subject', 'content']);
+  const inboxRef = identifier(hit.inboxRef, 'inbox reference');
+  const receivedAt = unixMillis(hit.receivedAt, 'receipt time');
+  check(receivedAt >= row.claimed && receivedAt <= now()
+    && (!row.inboxRef || (inboxRef === row.inboxRef && receivedAt === row.receivedAt))
+    && hit.from === message.from_email && Array.isArray(hit.to) && hit.to.length === 1
+    && hit.to[0] === message.to_email[0] && Array.isArray(hit.cc) && !hit.cc.length
+    && Array.isArray(hit.bcc) && !hit.bcc.length && hit.subject === message.subject
+    && hit.content === message.content);
+  if (!row.inboxRef) ledger.reconcile(plan, row, inboxRef, receivedAt);
+  if (row.officeRef || !readOffice) return;
+
+  // Persist the independent inbox observation even if the separate human
+  // acknowledgment service is offline or returns ambiguous evidence.
+  const prior = ledger.current(plan);
+  const records = await bounded(() => readOffice(operationKey), timeoutMs);
+  check(Array.isArray(records) && records.length <= 1);
+  if (!records.length) return;
+  const ack = records[0];
+  exact(ack, ['operationKey', 'inboxRef', 'status', 'officeRef', 'at']);
+  check(ack.operationKey === operationKey && ack.inboxRef === inboxRef && ack.status === 'office_acknowledged'
+    && unixMillis(ack.at, 'office time') >= receivedAt && ack.at <= now()
+    && ack.officeRef !== inboxRef && ack.officeRef !== prior.providerRef);
+  ledger.reconcile(plan, prior, inboxRef, receivedAt, identifier(ack.officeRef, 'office reference'), ack.at);
+}
+
+module.exports = { notifyOnce, reconcile };

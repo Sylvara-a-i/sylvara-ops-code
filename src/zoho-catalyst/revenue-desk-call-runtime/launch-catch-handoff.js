@@ -27,17 +27,24 @@ function reference(value) {
   return value;
 }
 
-function snapshotBinding(value) {
+function bindingFor(value, profile) {
   exactObject(value, BINDING_FIELDS);
   const binding = Object.fromEntries(BINDING_FIELDS.map((key) => [key, reference(value[key])]));
-  invariant(binding.profile === 'launch_v1' && binding.environment === 'development',
+  invariant(binding.profile === profile && binding.environment === 'development',
     'LAUNCH_BINDING_INVALID', 'Launch build requires its exact Development binding.');
   return Object.freeze(binding);
 }
 
+const snapshotBinding = value => bindingFor(value, 'launch_v1');
+const snapshotDemoBinding = value => bindingFor(value, 'sales_demo_v04');
+
 // Stable across corrections, delivery retries and changes of call leg. Both
 // the private admission record and the office receipt use this same key.
 function launchOperationKey(keySecret, binding, logicalRequestId) {
+  if (binding.profile === 'sales_demo_v04') {
+    return 'demo_' + keyedDigest(keySecret, 'demo-request/1',
+      [binding.environment, binding.companyId, reference(logicalRequestId)]);
+  }
   return `launch_${keyedDigest(keySecret, 'launch-logical-request/1',
     [binding.environment, binding.companyId, reference(logicalRequestId)])}`;
 }
@@ -56,14 +63,30 @@ function normalizedIntake(value) {
     callbackNumber: e164(value.callbackNumber, 'callbackNumber') });
 }
 
-/**
- * Prepare the Catalyst Mail fields after the Launch claim. The private binding's
- * destinationId must be enrolled independently for the approved sender and sole
- * QA mailbox. This function cannot enroll a destination, send, or issue a receipt.
- */
-function createLaunchQaMailEnvelope(config) {
+// The mail formatter and durable claim must use the same evidence domain.
+// A phone digest may never fall back to a plain intake comparison.
+function intakeDigest(keySecret, intake, phoneEvidenceKey = null) {
+  const payload = JSON.stringify(normalizedIntake(intake));
+  if (phoneEvidenceKey === null) return keyedDigest(keySecret, 'launch-intake/1', [payload]);
+  invariant(typeof phoneEvidenceKey === 'string' && /^[a-f0-9]{64}$/.test(phoneEvidenceKey),
+    'LAUNCH_INPUT_INVALID', 'Phone evidence key is invalid.');
+  return keyedDigest(keySecret, 'launch-phone-intake/1', [phoneEvidenceKey, payload]);
+}
+
+/** Prepare fields for one independently pinned QA mailbox. No transport or receipt authority. */
+function createLaunchQaMailEnvelope(config, phoneEvidenceKey = null) {
+  return mailEnvelope(config, phoneEvidenceKey, false);
+}
+
+function createDemoMailEnvelope(config, phoneEvidenceKey) {
+  invariant(typeof phoneEvidenceKey === 'string', 'LAUNCH_INPUT_INVALID', 'Demo requires phone evidence.');
+  return mailEnvelope(config, phoneEvidenceKey, true);
+}
+
+function mailEnvelope(config, phoneEvidenceKey, demo) {
   exactObject(config, ['binding', 'keySecret', 'mailFrom', 'qaMailbox']);
-  const binding = snapshotBinding(config.binding);
+  const snapshot = demo ? snapshotDemoBinding : snapshotBinding;
+  const binding = snapshot(config.binding);
   const { keySecret, mailFrom, qaMailbox } = config;
   // This QA profile accepts simple ASCII mailboxes only. Reject address lists,
   // display names and control characters, including trailing line breaks.
@@ -76,16 +99,16 @@ function createLaunchQaMailEnvelope(config) {
 
   return function prepare(request) {
     exactObject(request, ['operationKey', 'binding', 'intake', 'payloadDigest']);
-    const bound = snapshotBinding(request.binding);
+    const bound = snapshot(request.binding);
     invariant(BINDING_FIELDS.every(field => bound[field] === binding[field])
-      && typeof request.operationKey === 'string' && request.operationKey.length === 71
-      && /^launch_[a-f0-9]{64}$/.test(request.operationKey),
+      && typeof request.operationKey === 'string'
+      && (demo ? /^demo_[a-f0-9]{64}$/ : /^launch_[a-f0-9]{64}$/).test(request.operationKey),
     'LAUNCH_BINDING_INVALID', 'QA handoff identity differs.');
     const intake = normalizedIntake(request.intake);
-    invariant(request.payloadDigest === keyedDigest(keySecret, 'launch-intake/1', [JSON.stringify(intake)]),
+    invariant(request.payloadDigest === intakeDigest(keySecret, intake, phoneEvidenceKey),
       'LAUNCH_INPUT_INVALID', 'QA intake digest differs.');
     return Object.freeze({ from_email: mailFrom, to_email: Object.freeze([qaMailbox]),
-      subject: 'Launch internal QA handoff ' + request.operationKey,
+      subject: (demo ? 'Demo internal QA request ' : 'Launch internal QA handoff ') + request.operationKey,
       content: ['Issue: ' + intake.issue, 'Service address: ' + intake.serviceAddress,
         'Confirmed callback: ' + intake.callbackNumber].join('\n'), html_mode: false });
   };
@@ -238,9 +261,7 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
     const payloadJson = JSON.stringify(intake);
     // Keep the idempotency key stable. A historical non-phone receipt or a
     // different bridge cannot satisfy this attempt, even for identical facts.
-    const payloadDigest = phoneEvidenceKey === null
-      ? keyedDigest(keySecret, 'launch-intake/1', [payloadJson])
-      : keyedDigest(keySecret, 'launch-phone-intake/1', [phoneEvidenceKey, payloadJson]);
+    const payloadDigest = intakeDigest(keySecret, intake, phoneEvidenceKey);
     const request = Object.freeze({ operationKey, binding, intake, payloadDigest });
     let eligibility;
     try {
@@ -306,7 +327,10 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
       const receipt = await bounded(() => {
         invariant(clock() < Date.parse(claim.CLAIM_EXPIRES_AT),
           'LAUNCH_CLAIM_EXPIRED', 'Launch claim expired before invocation.');
-        return handoff(request, { signal: AbortSignal.timeout(remaining) });
+        // Only the trusted adapter receives the verification context, never
+        // the office payload, agent metadata or caller-facing response.
+        return handoff(request, { signal: AbortSignal.timeout(remaining),
+          ...(phoneEvidenceKey === null ? {} : { phoneEvidenceKey }) });
       }, remaining);
       if (clock() < Date.parse(claim.CLAIM_EXPIRES_AT) && validReceipt(receipt, request, 'accepted')) {
         // Snapshot the exact validated echo; mutable adapter objects cannot alter
@@ -322,4 +346,5 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
 }
 
 module.exports = { createLaunchCatchHandoff, createLaunchQaMailEnvelope, CONTRACT_VERSION,
-  snapshotBinding, launchOperationKey, bounded };
+  snapshotBinding, snapshotDemoBinding, createDemoMailEnvelope, launchOperationKey, intakeDigest,
+  normalizedIntake, displayName, bounded };

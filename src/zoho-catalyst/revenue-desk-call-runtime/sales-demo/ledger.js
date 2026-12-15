@@ -1,0 +1,203 @@
+'use strict';
+
+const { DatabaseSync } = require('node:sqlite');
+const { readFileSync } = require('node:fs');
+const { isAbsolute, join } = require('node:path');
+const { randomUUID } = require('node:crypto');
+
+function check(ok) {
+  if (!ok) throw new Error('Demo evidence unavailable.');
+}
+
+// The local provider is deliberately file-backed. No memory-only fallback or
+// implicit table access on the existing Launch or Free Test storage accounts.
+function openLedger(filename, now, verifyPair) {
+  check(typeof filename === 'string' && isAbsolute(filename) && filename.endsWith('.demo.sqlite'));
+  const db = new DatabaseSync(filename);
+  db.exec(readFileSync(join(__dirname, 'schema.sql'), 'utf8'));
+  const get = (sql, ...params) => db.prepare(sql).get(...params);
+  const run = (sql, ...params) => db.prepare(sql).run(...params).changes;
+  function transaction(fn) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const value = fn();
+      db.exec('COMMIT');
+      return value;
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  function prepare(plan) {
+    transaction(() => {
+      const { visitKey, authorizationId, journeyId, opensAt, expiresAt } = plan.route;
+      const at = now();
+      check(opensAt <= at && at < expiresAt);
+      run('UPDATE DemoVisits SET closed=? WHERE expires<=? AND closed IS NULL', at, at);
+      check(run('INSERT INTO DemoVisits VALUES (?,?,?,?,?,?,?,?,NULL)', visitKey, plan.owner,
+        plan.lineKey, authorizationId, journeyId, JSON.stringify(plan), at, expiresAt) === 1);
+      active(plan);
+    });
+  }
+
+  function visit(plan) {
+    const row = get('SELECT * FROM DemoVisits WHERE visitKey=?', plan.route.visitKey);
+    const at = now();
+    check(row && row.owner === plan.owner && row.lineKey === plan.lineKey && row.prepared <= at
+      && row.expires === plan.route.expiresAt && row.snapshot === JSON.stringify(plan));
+    return row;
+  }
+
+  function active(plan) {
+    const row = visit(plan);
+    check(row.closed === null && now() < row.expires);
+    return row.prepared;
+  }
+
+  function isClosed(plan) {
+    const row = visit(plan);
+    return row.closed !== null || now() >= row.expires;
+  }
+
+  function closeVisit(plan) {
+    transaction(() => {
+      active(plan);
+      check(run('UPDATE DemoVisits SET closed=? WHERE visitKey=? AND closed IS NULL', now(), plan.route.visitKey) === 1);
+    });
+  }
+
+  function admissions(plan) {
+    const { visitKey } = plan.route;
+    return {
+      isClosed: () => isClosed(plan),
+      claim(mapping) {
+        return transaction(() => {
+          active(plan);
+          const { callKey, admissionKey, operationKey, carrierCallRef, carrierLegRef, consentReceiptRef } = mapping;
+          return run(`INSERT INTO DemoCalls
+            (visitKey,callKey,admissionKey,operationKey,parent,bridge,receipt,mapping)
+            VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`, visitKey, callKey, admissionKey, operationKey,
+          carrierCallRef, carrierLegRef, consentReceiptRef, JSON.stringify(mapping)) === 1;
+        });
+      },
+      find(callKey) {
+        visit(plan);
+        const row = get('SELECT * FROM DemoCalls WHERE visitKey=? AND callKey=? AND conflict=0', visitKey, callKey);
+        if (!row) return null;
+        const m = JSON.parse(row.mapping);
+        check(row.callKey === m.callKey && row.operationKey === m.operationKey && row.admissionKey === m.admissionKey
+          && row.parent === m.carrierCallRef && row.bridge === m.carrierLegRef && row.receipt === m.consentReceiptRef);
+        return { mapping: m, terminalKey: null, legRef: null };
+      },
+    };
+  }
+
+  // An authenticated contradiction poisons the join. A later exact replay
+  // cannot silently choose which version of the event to use.
+  function observe(plan, mapping, event) {
+    return transaction(() => {
+      const { callKey, operationKey } = mapping;
+      const saved = admissions(plan).find(callKey);
+      check(saved && JSON.stringify(saved.mapping) === JSON.stringify(mapping));
+      const { kind, common, digest, facts } = event;
+      run('INSERT INTO DemoEvents VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING',
+        callKey, kind, common, digest, facts);
+      const records = db.prepare('SELECT * FROM DemoEvents WHERE callKey=?').all(callKey);
+      const thisEvent = records.find(r => r.kind === kind);
+      if (!thisEvent || thisEvent.digest !== digest || thisEvent.facts !== facts
+        || records.some(r => r.common !== common) || event.invalid) {
+        run('UPDATE DemoCalls SET conflict=1 WHERE callKey=?', callKey);
+        return 'conflict';
+      }
+      if (records.length !== 2) return 'waiting';
+      const request = verifyPair(plan, mapping, records.find(r => r.kind === 'call_ended'),
+        records.find(r => r.kind === 'call_analyzed'));
+      const { evidenceKey, payloadDigest, report } = request;
+      const first = run('INSERT INTO DemoRequests VALUES (?,?,?,?) ON CONFLICT DO NOTHING',
+        operationKey, evidenceKey, payloadDigest, report);
+      const row = get('SELECT * FROM DemoRequests WHERE operationKey=?', operationKey);
+      check(row?.report === report && row.evidenceKey === evidenceKey && row.payloadDigest === payloadDigest);
+      return first ? 'created' : 'replay';
+    });
+  }
+
+  function current(plan) {
+    visit(plan);
+    const row = get(`SELECT c.operationKey, c.callKey, c.conflict, c.admissionKey,
+      (SELECT COUNT(*) FROM DemoEvents e WHERE e.callKey=c.callKey) AS events,
+      r.report, r.evidenceKey, r.payloadDigest, n.messageKey, n.status, n.claimed, n.providerRef,
+      n.inboxRef, n.receivedAt, n.officeRef, n.acknowledgedAt FROM DemoCalls c LEFT JOIN DemoRequests r USING(operationKey)
+      LEFT JOIN DemoNotifications n USING(operationKey) WHERE c.visitKey=?`, plan.route.visitKey);
+    // Reconstruct from the two independently signed observations every time.
+    // A partial or altered stored report may neither render nor trigger mail.
+    if (row && !row.conflict && row.report !== null) {
+      check(row.events === 2);
+      const { mapping } = admissions(plan).find(row.callKey);
+      const read = kind => get('SELECT * FROM DemoEvents WHERE callKey=? AND kind=?', row.callKey, kind);
+      const verified = verifyPair(plan, mapping, read('call_ended'), read('call_analyzed'));
+      check(row.report === verified.report && row.evidenceKey === verified.evidenceKey
+        && row.payloadDigest === verified.payloadDigest);
+    }
+    return row;
+  }
+
+  function claim(plan, request, messageKey) {
+    return transaction(() => {
+      active(plan);
+      const row = current(plan);
+      check(row?.conflict === 0 && row.events === 2 && row.report === request.report
+        && row.operationKey === request.operationKey && row.evidenceKey === request.evidenceKey
+        && row.payloadDigest === request.payloadDigest);
+      const token = randomUUID();
+      const claimed = now();
+      if (!run(`INSERT INTO DemoNotifications (operationKey,messageKey,ownerToken,claimed,status)
+        VALUES (?,?,?,?,'pending') ON CONFLICT DO NOTHING`, row.operationKey, messageKey, token, claimed)) return null;
+      const owner = get('SELECT * FROM DemoNotifications WHERE operationKey=?', row.operationKey);
+      check(owner?.ownerToken === token && owner.status === 'pending' && owner.messageKey === messageKey
+        && owner.claimed === claimed && owner.providerRef === null && owner.inboxRef === null);
+      return token;
+    });
+  }
+
+  // A lost response never reopens the claim. An inbox observation is allowed
+  // to stand independently even if the submission result was never recorded.
+  function settle(operationKey, token, receipt, rejection) {
+    const status = receipt ? 'accepted' : rejection ? 'failed' : 'uncertain';
+    check(run(`UPDATE DemoNotifications SET status=?,providerRef=?,rejectionRef=?
+      WHERE operationKey=? AND ownerToken=? AND status='pending'`,
+    status, receipt, rejection, operationKey, token) === 1);
+    const row = get('SELECT * FROM DemoNotifications WHERE operationKey=?', operationKey);
+    check(row?.status === status && row.providerRef === receipt && row.ownerToken === token
+      && row.rejectionRef === rejection);
+  }
+
+  function reconcile(plan, prior, inboxRef, receivedAt, officeRef = null, acknowledgedAt = null) {
+    transaction(() => {
+      const row = current(plan);
+      check(row?.operationKey === prior.operationKey && row.conflict === 0 && row.messageKey === prior.messageKey
+        && row.status === prior.status && row.inboxRef === prior.inboxRef && row.officeRef === prior.officeRef);
+      check(run(`UPDATE DemoNotifications SET inboxRef=?,receivedAt=?,officeRef=?,acknowledgedAt=?
+        WHERE operationKey=? AND messageKey=? AND inboxRef IS ? AND officeRef IS ?`,
+      inboxRef, receivedAt, officeRef, acknowledgedAt, row.operationKey, row.messageKey, row.inboxRef, row.officeRef) === 1);
+      const result = current(plan);
+      check(result.inboxRef === inboxRef && result.officeRef === officeRef
+        && result.receivedAt === receivedAt && result.acknowledgedAt === acknowledgedAt);
+    });
+  }
+
+  return Object.freeze({ prepare, active, visit, isClosed, closeVisit, admissions, observe, current, claim, settle, reconcile,
+    admitted: key => get(`SELECT v.snapshot FROM DemoVisits v JOIN DemoCalls c USING(visitKey)
+      WHERE c.callKey=?`, key),
+    unresolved: owner => db.prepare(`SELECT v.snapshot FROM DemoVisits v JOIN DemoCalls c USING(visitKey)
+      JOIN DemoNotifications n USING(operationKey) WHERE v.owner=? AND c.conflict=0 AND n.officeRef IS NULL
+      AND n.status <> 'failed'
+      AND (v.closed IS NOT NULL OR v.expires<=?) ORDER BY v.prepared DESC LIMIT 20`).all(owner, now()),
+    consumed: plan => Boolean(get('SELECT 1 FROM DemoVisits WHERE permit=? OR journey=?',
+      plan.route.authorizationId, plan.route.journeyId)),
+    ownerVisit: owner => get('SELECT snapshot FROM DemoVisits WHERE owner=? AND closed IS NULL AND expires>?', owner, now()),
+    lineVisit: key => get('SELECT snapshot FROM DemoVisits WHERE lineKey=? AND closed IS NULL AND expires>?', key, now()),
+    close: () => db.close() });
+}
+
+module.exports = { openLedger, check };
