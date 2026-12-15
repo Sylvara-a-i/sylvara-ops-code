@@ -1,0 +1,198 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { generateKeyPairSync, sign } = require('node:crypto');
+const { createTelnyxRouteReader, routeConfigurationDigest } = require('./telnyx-route');
+const { receptionistTemplate } = require('./telnyx-template');
+const { preparePlan } = require('./evidence');
+const { company, fixture, NOW, keySecret, origin } = require('./demo-fixture');
+
+const template = receptionistTemplate('openai/gpt-5.4-mini');
+const route = preparePlan(company('a'), keySecret).route;
+const ref = { routeId: route.routeId, visitKey: route.visitKey };
+const accountRef = 'demo-synthetic';
+const updated_at = new Date(route.routeModifiedAt).toISOString();
+
+function setup() {
+  const agent = {
+    id: 'agent', version_id: 'release-7', model: template.model, instructions: 'synthetic fixture',
+    enabled_features: ['telephony'], telephony_settings: { supports_unauthenticated_web_calls: false,
+      time_limit_secs: 60, recording_settings: { enabled: false }, send_message_history_updates: false,
+      send_conversation_message_events: false, conversation_ended_full_history: false },
+    post_conversation_settings: { enabled: false }, privacy_settings: { data_retention: false },
+    observability_settings: { status: 'disabled' },
+    tools: [{ type: 'hangup', shared: false }, { type: 'webhook', shared: false, webhook: {
+      ...structuredClone(template.finalTool.webhook), url: origin + '/final-intake',
+      headers: [{ name: 'Authorization', value: 'Bearer {{#integration_secret}}fixture{{/integration_secret}}' }],
+    } }],
+  };
+  const resources = {
+    number: { record_type: 'phone_number', id: 'number', status: 'active', phone_number: route.receivingLine,
+      country_iso_alpha2: 'US', phone_number_type: 'local', connection_id: 'app', updated_at,
+      call_forwarding_enabled: false, call_recording_enabled: false, inbound_call_screening: 'disabled' },
+    voice: { record_type: 'voice_settings', id: 'number', connection_id: 'app', inbound_call_screening: 'disabled',
+      call_forwarding: { call_forwarding_enabled: false }, call_recording: { inbound_call_recording_enabled: false } },
+    voicemail: { enabled: false },
+    application: { record_type: 'call_control_application', id: 'app', active: true, updated_at,
+      webhook_event_url: route.inboundWebhookUrl, webhook_api_version: '2', webhook_event_failover_url: null,
+      first_command_timeout: true, first_command_timeout_secs: 5, redact_dtmf_debug_logging: true },
+    media: { media_name: 'notice.wav', updated_at, content_type: 'audio/wav', expires_at: null },
+    assistant: agent, version: structuredClone(agent),
+  };
+  const approval = { ...ref, accountRef, mode: 'offline_synthetic_v04', status: 'verified_active',
+    observedAt: NOW - 10, expiresAt: route.expiresAt, modifiedAt: route.routeModifiedAt,
+    assistantId: agent.id, assistantVersionId: agent.version_id, model: agent.model,
+    noticeVersion: route.noticeVersion, noticeMediaName: resources.media.media_name, noticeSha256: 'e'.repeat(64),
+    noticeBytesVerified: true, testCallerVerified: true, immutableRelease: true, canaryDisabled: true,
+    toolAuthVerified: true, withdrawalVerified: true, preConsentMediaIsolated: true,
+    crossCallMemory: false, autoAnswerAgent: false, fallback: false, maxCallSeconds: 90,
+    numberId: 'number', connectionId: 'app', receivingLine: route.receivingLine, testCaller: route.testCaller,
+    webhookUrl: route.inboundWebhookUrl, templateDigest: template.digest,
+    configurationDigest: routeConfigurationDigest(keySecret, resources) };
+  const meta = { page_number: 1, total_pages: 1, total_results: 1 };
+  const calls = [];
+  const observations = [];
+  const state = { at: NOW, status: 200, accountRef, rows: [approval] };
+  const paths = {
+    '/v2/phone_numbers?filter%5Bconnection_id%5D=app': { data: [resources.number], meta },
+    '/v2/phone_numbers/number/voice': { data: resources.voice },
+    '/v2/phone_numbers/number/voicemail': { data: resources.voicemail },
+    '/v2/call_control_applications/app': { data: resources.application },
+    '/v2/media/notice.wav': { data: resources.media },
+    '/v2/ai/assistants/agent?fetch_dynamic_variables_from_webhook=false': resources.assistant,
+    '/v2/ai/assistants/agent/versions/release-7?include_mcp_servers=true': resources.version,
+  };
+  const options = { accountRef, keySecret, now: () => state.at, timeoutMs: 300,
+    async readApproval(input) {
+      observations.push(input);
+      return state.rows;
+    },
+    async request(input) {
+      calls.push(input);
+      if (state.intercept) await state.intercept(input);
+      return { accountRef: state.accountRef, status: state.status, body: paths[input.path] };
+    } };
+  return { resources, paths, approval, calls, observations, options, state, meta,
+    read: createTelnyxRouteReader(options) };
+}
+
+test('reads one application and dedicated line by GET, verifies approval twice and exposes only the runtime fields', async () => {
+  const f = setup();
+  assert.deepEqual(await f.read(ref), [{ visitKey: ref.visitKey, connectionId: 'app', status: 'verified_active',
+    receivingLine: route.receivingLine, testCaller: route.testCaller, modifiedAt: route.routeModifiedAt,
+    webhookUrl: route.inboundWebhookUrl, noticeVersion: route.noticeVersion, noticeMediaName: 'notice.wav',
+    assistantId: 'agent', assistantVersionId: 'release-7', model: template.model, templateDigest: template.digest,
+    autoAnswerAgent: false, fallback: false, immutableRelease: true, crossCallMemory: false,
+    recording: false, retention: false, preConsentMediaIsolated: true }]);
+  assert.deepEqual(f.observations, [ref, ref]);
+  assert.deepEqual(f.calls.map(c => c.path).sort(), Object.keys(f.paths).sort());
+  assert.ok(f.calls.every(c => c.method === 'GET' && c.signal.aborted && !c.body));
+  const reversed = Object.fromEntries(Object.entries(f.resources).reverse());
+  assert.equal(routeConfigurationDigest(keySecret, reversed), f.approval.configurationDigest);
+});
+
+test('no endpoint is queried on unknown, stale, unbound or unsupported permission', async () => {
+  for (const patch of [{ accountRef: 'other' }, { visitKey: 'f'.repeat(64) }, { routeId: 'elsewhere' },
+    { mode: 'production' }, { observedAt: NOW + 1 }, { expiresAt: NOW }, { status: 'revoked' },
+    { numberId: '../wrong' }, { noticeMediaName: '../notice' }, { connectionId: 'other?bad' },
+    { canaryDisabled: false }, { immutableRelease: false }, { preConsentMediaIsolated: undefined },
+    { autoAnswerAgent: true }, { fallback: true }, { testCallerVerified: false }, { crossCallMemory: true },
+    { noticeBytesVerified: false }, { toolAuthVerified: false }, { withdrawalVerified: false },
+    { model: 'default' }, { templateDigest: '0'.repeat(64) }]) {
+    const f = setup();
+    Object.assign(f.approval, patch);
+    assert.deepEqual(await f.read(ref), []);
+    assert.equal(f.calls.length, 0);
+  }
+  const f = setup();
+  assert.deepEqual(await f.read({ ...ref, connectionId: 'other' }), []);
+  f.state.rows.push(f.approval);
+  assert.deepEqual(await f.read(ref), []);
+  assert.equal(f.calls.length, 0);
+});
+
+test('unsafe route, tool or privacy settings cannot be accepted even when included in a review digest', async () => {
+  for (const change of [
+    r => r.number.status = 'pending', r => r.number.phone_number = route.testCaller,
+    r => r.number.call_recording_enabled = true, r => r.number.connection_id = 'elsewhere',
+    r => r.voice.call_recording.inbound_call_recording_enabled = true,
+    r => r.voice.call_forwarding.forwards_to = route.testCaller, r => r.voicemail.enabled = true,
+    r => r.application.first_command_timeout = false, r => r.application.webhook_api_version = '1',
+    r => r.application.webhook_event_failover_url = origin, r => r.application.active = false,
+    r => r.application.outbound = { outbound_voice_profile_id: 'profile' },
+    r => r.media.expires_at = new Date(NOW + 1).toISOString(), r => r.media.media_name = 'other.wav',
+    r => r.assistant.version_id = 'other', r => delete r.version.version_id, r => r.version.model = 'other',
+    r => r.assistant.telephony_settings.recording_settings.enabled = true,
+    r => r.assistant.telephony_settings.send_message_history_updates = true,
+    r => r.assistant.telephony_settings.time_limit_secs = 300, r => delete r.version.privacy_settings,
+    r => r.version.mcp_servers = [{}], r => r.assistant.conversation_flow = {},
+    r => r.assistant.external_llm = {}, r => r.version.fallback_config = {},
+    r => r.assistant.tools[0].shared = true, r => r.version.tools[1].webhook.url = origin,
+    r => r.assistant.dynamic_variables = { company_name: 'Other' },
+    r => r.version.tools[1].webhook.preset_query_params = { destination: 'elsewhere' },
+    r => r.assistant.tools[1].webhook.headers = [], r => r.version.tools[1].webhook.preset_body_fields = {},
+    r => r.assistant.tools[1].webhook.body_parameters.additionalProperties = true,
+  ]) {
+    const f = setup();
+    change(f.resources);
+    f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+    assert.deepEqual(await f.read(ref), []);
+  }
+});
+
+test('configuration drift, pagination, mixed accounts, ambiguous reads or revocation leave no usable route', async () => {
+  for (const change of [
+    f => f.resources.assistant.instructions = 'changed', f => f.resources.application.dtmf_type = 'Inband',
+    f => f.meta.total_results = 2, f => f.meta.total_pages = 2, f => f.state.status = 429,
+    f => f.state.accountRef = 'other', f => f.state.intercept = () => { throw new Error('private'); },
+    f => f.state.intercept = () => { f.state.at = f.approval.expiresAt; },
+    f => f.state.intercept = () => { f.approval.status = 'revoked'; },
+    f => f.state.intercept = () => { f.approval.noticeSha256 = 'd'.repeat(64); },
+    f => delete f.paths['/v2/media/notice.wav'],
+    f => f.paths['/v2/phone_numbers/number/voice'].errors = [{}],
+  ]) {
+    const f = setup();
+    change(f);
+    assert.deepEqual(await f.read(ref), []);
+  }
+});
+
+test('one deadline aborts stalled reads without retries or any late approval', async () => {
+  const f = setup();
+  const release = Promise.withResolvers();
+  f.state.intercept = () => release.promise;
+  const read = createTelnyxRouteReader({ ...f.options, timeoutMs: 20 });
+  assert.deepEqual(await read(ref), []);
+  assert.equal(f.calls.length, 7);
+  assert.ok(f.calls.every(c => c.signal.aborted));
+  release.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.observations.length, 1);
+});
+
+test('the actual admission handler answers only when its independent route reader matches the live visit', async t => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  for (const valid of [false, true]) {
+    const f = setup();
+    const commands = [];
+    const desk = fixture(t);
+    if (!valid) f.resources.application.webhook_event_url = origin + '/wrong';
+    const app = desk.start({ telnyx: { publicKey, assistantId: 'agent', assistantVersionId: 'release-7',
+      toolSecret: 'synthetic-offline-only-tool-access-token', model: template.model, connectionId: 'app',
+      noticeVersion: route.noticeVersion, noticeMediaName: 'notice.wav', templateRevision: 7,
+      readRoute: f.read, readConsent: () => [], readConversation: () => [],
+      effects: { commit: () => false, verify: () => false },
+      request({ path }) { commands.push(path); return { status: 200, body: { data: { result: 'ok' } } }; } } });
+    assert.equal((await desk.post('prepare', 0, 'operations', app)).status, 303);
+    const body = Buffer.from(JSON.stringify({ data: { id: 'event-1', record_type: 'event', event_type: 'call.initiated',
+      occurred_at: new Date(NOW).toISOString(), payload: { connection_id: 'app', call_session_id: 'session-a',
+        call_leg_id: 'leg-a', call_control_id: 'v3:synthetic', direction: 'incoming',
+        to: route.receivingLine, from: route.testCaller } } }));
+    const timestamp = String(Math.floor(NOW / 1000));
+    const signature = sign(null, Buffer.concat([Buffer.from(timestamp + '|'), body]), privateKey);
+    const headers = new Headers({ 'telnyx-timestamp': timestamp, 'telnyx-signature-ed25519': signature.toString('base64') });
+    assert.equal(await app.telnyx.receive({ body, headers }), valid ? 'observed' : 'hold');
+    assert.deepEqual(commands, valid ? ['/v2/calls/v3%3Asynthetic/actions/answer'] : []);
+  }
+});

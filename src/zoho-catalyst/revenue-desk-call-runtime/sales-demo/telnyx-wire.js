@@ -2,6 +2,7 @@
 
 const { createPublicKey, KeyObject, verify: verifySignature } = require('node:crypto');
 const { check } = require('./ledger');
+const { createWatchdog } = require('./telnyx-watchdog');
 const { exact, line, servicePattern, zipPattern } = require('./evidence');
 
 const eventFields = {
@@ -122,8 +123,20 @@ function createTelnyxWire(options) {
     }
   }
 
+  // A monitor receives a short-lived leg reference only after the dedicated
+  // connection, current call status and prior signed identity all agree.
+  // This entry cannot issue any command except hangup.
+  function monitoredHangup(leg, commandId, signal) {
+    check(typeof leg.controlId === 'string' && /^[A-Za-z0-9:_-]{1,512}$/.test(leg.controlId));
+    return dispatch(leg, 'hangup', commandId, { signal });
+  }
+
   async function command(event, action, commandId, params = {}) {
     check(authenticated.has(event));
+    return dispatch(event, action, commandId, params);
+  }
+
+  async function dispatch(event, action, commandId, params) {
     const { signal, client_state: state, ...args } = params;
     check(signal === undefined || (signal instanceof AbortSignal && !signal.aborted));
     const body = { command_id: token(commandId) };
@@ -181,7 +194,10 @@ function createTelnyxWire(options) {
     }
   }
 
-  return Object.freeze({ verify, command });
+  function watchdog(options) {
+    return createWatchdog({ ...options, stop: leg => options.stop(leg, monitoredHangup) });
+  }
+  return Object.freeze({ verify, command, watchdog });
 }
 
 module.exports = { createTelnyxWire };

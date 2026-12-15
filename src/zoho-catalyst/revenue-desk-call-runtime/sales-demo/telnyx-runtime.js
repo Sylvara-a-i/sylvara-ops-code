@@ -31,6 +31,7 @@ function createTelnyxRuntime({ config, ledger, restore }) {
   identifier(noticeVersion, 'notice');
   const wire = createTelnyxWire({ publicKey, now, request, assistantId, assistantVersionId, noticeMediaName });
   const { voice } = ledger;
+  const watchdog = t.watchdog && Object.freeze({ ...t.watchdog });
   const seal = (...parts) => keyedDigest(keySecret, 'telnyx-demo-v1', parts);
   const identity = event => seal('identity', connectionId, event.sessionId, event.legId, event.controlId);
   const callKey = event => 'call_' + keyedDigest(eventSecret, 'telnyx-session/1', [event.sessionId]);
@@ -62,6 +63,8 @@ function createTelnyxRuntime({ config, ledger, restore }) {
   function usable(key, plan) {
     ledger.active(plan);
     check(!step(key, 'blocked') && !step(key, 'call.hangup') && !step(key, 'hangup'));
+    const init = step(key, 'call.initiated');
+    if (init && watchdog) check(now() < init.at + watchdog.maxCallMs);
   }
 
   function restoreCall(key) {
@@ -138,7 +141,7 @@ function createTelnyxRuntime({ config, ledger, restore }) {
     check(ledger.admissions(plan).claim(mapping));
     check(ledger.admissions(plan).find(key)?.mapping.admissionKey === admissionKey);
     check(await effects.commit('admission', r.visitKey, admissionKey, null, mapping));
-    voice.keypadTransition(() => {
+    voice.transition(() => {
       usable(key, plan);
       const latest = step(key, 'call.dtmf.received');
       check(!latest || (latest.at >= press.at && latest.at <= press.releasedAt));
@@ -262,6 +265,7 @@ function createTelnyxRuntime({ config, ledger, restore }) {
         check(candidate.route.testCaller === payload.from && candidate.route.receivingLine === payload.to
           && at >= ledger.active(candidate));
         await verifyRoute(candidate);
+        if (watchdog) check(now() < at + watchdog.maxStepMs);
         voice.bind(candidate, key, identity(event));
         plan = candidate;
       } else {
@@ -285,7 +289,7 @@ function createTelnyxRuntime({ config, ledger, restore }) {
       }
       check(!step(key, 'blocked') || type === 'call.hangup');
       if (type === 'call.dtmf.received') {
-        voice.keypadTransition(() => {
+        voice.transition(() => {
           check(payload.digit === '1');
           const starting = step(key, 'starting');
           if (starting) check(at >= starting.pressedAt && at <= starting.releasedAt);
@@ -353,7 +357,71 @@ function createTelnyxRuntime({ config, ledger, restore }) {
     }
   }
 
-  return Object.freeze({ receive, tool });
+  // This host-only reader requires the identity of the original signed leg,
+  // even when a worker restarts or a newer visit has taken the line.
+  function owned(leg) {
+    const key = callKey(leg);
+    const row = voice.find(key);
+    check(row?.identity === identity(leg));
+    // The saved, signed identity authorizes containment of the original leg
+    // after a catalog change. Current approval is still required to continue.
+    const plan = restore(row, true);
+    const init = step(key, 'call.initiated');
+    check(init?.identity === row.identity && init.visit === plan.route.visitKey);
+    return { key, plan, row, init };
+  }
+
+  function deadline(key, plan, { maxCallMs, maxStepMs }) {
+    if (step(key, 'call.hangup')) return null;
+    if (ledger.isClosed(plan) || step(key, 'blocked') || step(key, 'hangup')) return 0;
+    const init = step(key, 'call.initiated');
+    const end = Math.min(plan.route.expiresAt, init.at + maxCallMs);
+    if (step(key, 'call.conversation.created')) return end;
+    const starting = step(key, 'starting');
+    if (starting) return Math.min(end, starting.at + maxStepMs);
+    const played = step(key, 'call.playback.ended');
+    if (played) return Math.min(end, played.at + plan.route.keypadWindowMs);
+    const playing = step(key, 'call.playback.started');
+    if (playing) return Math.min(end, playing.at + plan.route.noticeDurationMs + maxStepMs);
+    const answered = step(key, 'call.answered');
+    return Math.min(end, (answered || init).at + maxStepMs);
+  }
+
+  function evaluate(leg) {
+    const { key, plan, row, init } = owned(leg);
+    return async bounds => {
+      const until = deadline(key, plan, bounds);
+      if (until === null || now() >= until) return until;
+      try {
+        check(init.release === release);
+        restore(row);
+        await verifyRoute(plan);
+        const created = step(key, 'call.conversation.created');
+        if (created) await verifyConversation(key, created.conversation, false);
+      } catch { return 0; }
+      return deadline(key, plan, bounds);
+    };
+  }
+
+  async function stop(leg, hangup) {
+    const { key } = owned(leg);
+    const won = voice.transition(() => {
+      if (step(key, 'call.hangup') || step(key, 'hangup')) return false;
+      put(key, 'blocked', true);
+      voice.block(key);
+      return put(key, 'hangup', true);
+    });
+    if (!won) return;
+    try {
+      const signal = AbortSignal.timeout(timeoutMs);
+      await bounded(() => hangup(leg, randomUUID(), signal), timeoutMs);
+    } catch { put(key, 'hangup_pending', true); }
+  }
+
+  const inspect = t.watchdog === undefined ? undefined : wire.watchdog({
+    settings: watchdog, connectionId, timeoutMs, now, evaluate, stop, unresolved: voice.unresolved,
+  });
+  return Object.freeze({ receive, tool, ...(inspect ? { inspect } : {}) });
 }
 
 module.exports = { createTelnyxRuntime };

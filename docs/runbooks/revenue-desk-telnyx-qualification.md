@@ -1,0 +1,135 @@
+# Revenue Desk · Telnyx and Zoho qualification sequence
+
+**Scope as of December 15, 2026.** This is an engineering candidate. The
+[release contract](../product/free-revenue-leak-test-release-contract.md)
+controls release acceptance. No resource removal, provider action, customer
+traffic or financial effect is enabled by this document.
+
+## v0.4 · Independent demonstration
+
+Use a dedicated inbound Call Control application and one isolated demo
+assistant derived from the shared receptionist template. Pass the approved
+business details at the start of each conversation. Keep demo identities,
+storage, routing, recipients and evidence separate from free and paid service.
+The historical provider implementation is available for independent review.
+Automatic provider fallback is disabled.
+
+| Step | Required observation | Stop or recovery |
+| --- | --- | --- |
+| Prepare | Authenticated operator, approved caller and line, one expiring visit and frozen company selection | Reject stale or competing assignments. Revoke the prior tablet session on handoff. |
+| Answer | Independent route and version readback, no default agent, complete static notice, fresh positive keypad input, media isolation and current consent | Refuse early, repeated, ambiguous or absent consent. End the call and verify the physical leg closed. |
+| Converse | One session, leg, control identity and approved conversation. The tool records only reviewed fields after a final readback. | Stop on drift or withdrawal. Suppress incomplete or conflicting requests. |
+| Settle | Independently confirmed callback, normal terminal evidence, measured duration and one durable service request | Join delayed evidence to the original visit. Hold unknown results for reconciliation. |
+| Notify | One exclusive claim for an eligible request, controlled submission and matching independent inbox evidence | Never automatically resend. Keep acceptance, delivery, office acknowledgment and follow-up separate. |
+| Present | One protected tablet result and separate illustrative report | No prior visits, provider references or administrative actions in the viewer. Expire access. |
+
+Before installation, resolve account eligibility, direct inbound use, conditional
+forwarding and transfer terms separately. Obtain written answers on media
+handling, press history, release locking, independent callback evidence,
+model access, retention, costs and hard limits. Keep commercial and provider
+records outside Git. Direct demonstration approval covers only the approved
+tester and route.
+
+The [demo source](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md)
+accepts injected clients and uses a local journal. A hosted implementation
+must provide managed operator authentication, raw webhook ingress, shared
+durable visit and event state, revocation, an independent call index, an
+authorized confirmation path and a scheduled disconnect monitor. Qualify
+the unique inserts with independent contenders, readback and one observed
+business effect. Exercise a lost reply, worker restart, delayed callbacks,
+missed webhooks and immediate containment on the actual host. Do not promote
+the local SQLite journal or sample clients.
+
+Run the repository verifier and the paid-agent acceptance harness separately.
+For device acceptance, time preparation, hang-up to visible request and
+hang-up to inbox arrival. Repeat with distinct fictional companies on the
+same deployment. Verify all negative cases and restore prestate. A separate
+review must cover the actual prospect setting before any prospect call.
+
+## v0.5 · One continuous assisted journey
+
+Continue the existing CRM and Forms flow. Resolve the original converted
+Deal directly and reconcile prior link issuance before any new effect.
+Bind the signed entry, signer, approved scope, consumed OTP and native audit
+to a revocable authorization. Require separate approval of the residual CRM
+permissions for the private single-use writer. Verify the frozen preimage,
+exact allowed changes, conditional update, automation suppression and full
+readback. Keep staging inactive until the separate activation decision.
+
+Start with After Hours Only. Verify the originating provider and immediate
+restoration independently. Enforce the existing test clock and connected-call
+cutoff, settle in-flight calls and reconcile any overshoot. Verify each
+additional forwarding mode independently. A test may close without a paid
+subscription.
+
+### Catalyst to Analytics
+
+Catalyst is the operational source. CRM supplies relationship, lifecycle and
+verified business outcomes. The [reporting model](../../src/zoho-catalyst/revenue-desk-analytics/config/analytics-model-contract.json)
+and [validated fact fields](../../src/zoho-catalyst/revenue-desk-analytics/functions/analytics_sync/lib/facts.js)
+govern the reporting copy.
+
+1. Keep synthetic demo snapshots local to the operator. Never map a demo to
+   a commercial engagement or count it toward a contractor's results.
+2. Before a customer sync, pin the environment, exact workspace, tables,
+   matching keys, approved schema revision and access. Compare every field
+   and type with the contract. Reconcile each query, report, filter, dashboard,
+   shared audience and refresh owner. A matching display title is insufficient.
+3. For a separately authorized commercial journey, reuse the existing outbox,
+   checkpoint and reconciliation code. Validate sanitized deployment, call,
+   daily metric, final test result and conversion records. Trace each fact to
+   its own environment, company, configuration revision, deployment and
+   immutable record key. A test transition never implies a conversion.
+4. Compare settled call identities and terminal states across Catalyst, CRM
+   and Analytics. Check event time, coverage, deduplication, delivery exceptions,
+   excluded inquiries and independently confirmed outcomes. Quarantine stale
+   watermarks, missing revisions and mismatched totals. Never convert missing
+   data to a zero or turn estimated opportunity value into confirmed revenue.
+5. Require a successful import and independent target readback before
+   rendering. Reuse the reviewed renderer. Separate the customer summary
+   from private evidence. Verify WorkDrive version and audience, delivery
+   and the correct CRM results transition. Preserve the original report
+   claim through a lost acknowledgment. Reconcile before further effects.
+
+Production requires its own model and readback. Preserve any earlier
+operational dashboards and scheduled imports until their replacement has
+been reconciled and each consumer has migrated. Do not redirect Development
+writers into Production.
+
+## v1.0 · Paid Launch
+
+Use a shared deployed version and company-specific configuration, receiving
+identity, authorized destination, service period, subscription and usage
+partition. Prove concurrent two-company isolation, support recovery, pause,
+cancellation and offboarding. Independently verify eligibility for direct
+paid launch or a reviewed completed test. Keep service changes under operator
+control. Contain the legacy Billing webhook before any matching subscription
+event. Verify entitlements, customer usage rules, first invoice, renewals,
+credits, corrections and Books reconciliation. A carrier cost event never
+creates an invoice. Creator access, public booking and calendars remain
+separately gated.
+
+## Catalyst retirement review
+
+Keep each live inventory and the exact candidate list private. A project
+named for a former provider can still host shared business services. A
+table can protect a single earlier effect for its entire lifetime.
+
+| Resource family | Treatment before deletion |
+| --- | --- |
+| Shared intake, routing and call storage | Keep the common runtime. Prove the individual legacy route, job, webhook, internal caller and external origin have been retired. |
+| Standalone form projects and probes | Verify the exact successor, signed-entry evidence, migration, remaining sessions, rollback and the applicable cutover sequence. Same names and equal columns do not establish equal data. |
+| Reporting and delivery | Protect report roots and successors, source call identities, outcome links, outbox, checkpoints, report artifacts and access evidence. Preserve approved retention controls. |
+| Qualification jobs, tables and temporary storage | Check active and queued jobs, schedules, evidence holds, downstream readers and whether a replacement acceptance still depends on the resource. |
+| Billing and portal gateway | Keep any live ingress until the replacement is contained, verified and explicitly cut over, even if the customer portal is deferred. |
+
+Follow the [function inventory](../../src/zoho-catalyst/development-function-inventory.json),
+[table disposition](../../src/zoho-catalyst/development-table-disposition.json)
+and the release contract's staged cleanup gates. Recorded historical counts
+are evidence for their original dates only. The
+[report successor protocol](../../src/zoho-catalyst/revenue-desk-analytics/REPORT-SUCCESSOR-STORAGE-V1.md)
+requires the retained report table. Verify readers, writers, recent activity,
+retention authority, export integrity and restoration before proposing an
+exact removal. Remove approved leaf dependencies first. Independently verify
+absence and rerun the affected workflow and Analytics reconciliation after
+each bounded change. Stop on any drift or uncertain provider response.

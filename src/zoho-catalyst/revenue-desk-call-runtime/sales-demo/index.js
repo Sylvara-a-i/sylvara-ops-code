@@ -187,6 +187,17 @@ function createDemo(options = {}) {
         ledger.active(plan);
       }
       if (viewer && plan?.route.visitKey !== session.visitKey) return response(404);
+      // Keep rehearsal metrics separate from the CRM / Analytics customer
+      // outbox. The operations session may inspect only its current visit.
+      if (pathname === '/operations/analytics') {
+        if (request.method !== 'GET' || !operations || !plan) return response(404);
+        const { projectDemoAnalytics } = require('./analytics-projection');
+        const metrics = projectDemoAnalytics({ ledger, plan, keySecret, now });
+        check(metrics.billable === false && metrics.customerSyncAllowed === false);
+        ledger.active(plan);
+        return Response.json(metrics, { headers: { 'Cache-Control': 'private, no-store',
+          'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' } });
+      }
       // Previously closed notifications are accessible for reconciliation
       // only to their own operator, with no other visit on screen.
       if (paged && (!operations || plan || archivePage === 1)) return response(404);

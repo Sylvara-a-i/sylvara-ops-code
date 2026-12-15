@@ -1,0 +1,188 @@
+'use strict';
+
+const { isDeepStrictEqual } = require('node:util');
+const { bounded } = require('../launch-catch-handoff');
+const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
+const { e164, identifier, integer, isPlainObject, unixMillis } =
+  require('../functions/revenue_desk_call_gateway/lib/validation');
+const { check } = require('./ledger');
+const { exact } = require('./evidence');
+const { receptionistTemplate } = require('./telnyx-template');
+
+const digest = s => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
+const segment = s => typeof s === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(s);
+const empty = s => s == null || s === '';
+const noItems = list => list == null || (Array.isArray(list) && list.length === 0);
+const noFields = fields => fields == null || (isPlainObject(fields) && Object.keys(fields).length === 0);
+
+function time(value) {
+  check(typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value));
+  const ms = Date.parse(value);
+  check(new Date(ms).toISOString() === value.replace(/(\d\d:\d\d:\d\d)Z$/, '$1.000Z'));
+  return ms;
+}
+
+// Produce a private review pin from independently obtained resource bodies.
+// Fingerprint the entire configuration, including nested tools and private
+// instructions, without returning it or retaining the number or voicemail PIN.
+function routeConfigurationDigest(keySecret, resources) {
+  exact(resources, ['number', 'voice', 'voicemail', 'application', 'media', 'assistant', 'version']);
+  const { external_pin, ...number } = resources.number;
+  const ordered = JSON.stringify({ ...resources, number, voicemail: { enabled: resources.voicemail.enabled } },
+    (_, value) => isPlainObject(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value);
+  return keyedDigest(keySecret, 'telnyx-demo-route-config/1', [ordered]);
+}
+
+function validateApproval(a, ref, accountRef, now) {
+  check(isPlainObject(a) && a.mode === 'offline_synthetic_v04' && a.status === 'verified_active'
+    && a.accountRef === accountRef && a.routeId === ref.routeId && a.visitKey === ref.visitKey
+    && unixMillis(a.observedAt, 'observation') <= now && unixMillis(a.expiresAt, 'expiry') > now
+    && a.expiresAt - a.observedAt <= 15 * 60_000 && unixMillis(a.modifiedAt, 'revision') <= a.observedAt
+    && segment(a.numberId) && segment(a.connectionId) && segment(a.assistantId) && segment(a.assistantVersionId)
+    && typeof a.noticeMediaName === 'string' && /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/.test(a.noticeMediaName)
+    && digest(a.configurationDigest) && digest(a.noticeSha256) && a.noticeBytesVerified === true
+    && a.immutableRelease === true && a.canaryDisabled === true && a.preConsentMediaIsolated === true
+    && a.autoAnswerAgent === false && a.fallback === false && a.crossCallMemory === false
+    && a.toolAuthVerified === true && a.withdrawalVerified === true && a.testCallerVerified === true
+    && a.templateDigest === receptionistTemplate(a.model).digest);
+  integer(a.maxCallSeconds, 'duration', 1, 3600);
+  identifier(a.noticeVersion, 'notice');
+  check(e164(a.testCaller, 'tester') !== e164(a.receivingLine, 'line') && /^\+1\d{10}$/.test(a.receivingLine));
+  const url = new URL(a.webhookUrl);
+  check(url.protocol === 'https:' && a.webhookUrl === url.origin + '/admit');
+}
+
+function validateAssistant(row, a) {
+  const t = row.telephony_settings;
+  check(row.id === a.assistantId && row.version_id === a.assistantVersionId && row.model === a.model
+    && typeof row.instructions === 'string' && row.instructions.trim()
+    && isDeepStrictEqual(row.enabled_features, ['telephony'])
+    && row.external_llm == null && row.fallback_config == null && row.conversation_flow == null
+    && noItems(row.transcription?.fallback_models) && row.transcription?.challenger == null
+    && empty(row.dynamic_variables_webhook_url) && noFields(row.dynamic_variables)
+    && empty(row.messaging_settings?.default_messaging_profile_id)
+    && noItems(row.mcp_servers) && noItems(row.a2a_agents) && noItems(row.integrations)
+    && noItems(row.related_mission_ids) && empty(row.insight_settings?.insight_group_id)
+    && (row.websocket_settings == null || row.websocket_settings.enabled === false)
+    && (row.delegation_settings == null || row.delegation_settings.enabled === false)
+    && row.privacy_settings?.data_retention === false && row.post_conversation_settings?.enabled === false
+    && row.observability_settings?.status === 'disabled' && t?.recording_settings?.enabled === false
+    && t.supports_unauthenticated_web_calls === false && empty(t.default_texml_app_id)
+    && empty(t.fallback_destination) && t.send_message_history_updates === false
+    && t.send_conversation_message_events === false && t.conversation_ended_full_history === false);
+  integer(t.time_limit_secs, 'assistant duration', 1, a.maxCallSeconds);
+
+  // A library tool can change independently of the reviewed assistant.
+  check(Array.isArray(row.tools) && row.tools.length === 2 && row.tools.every(tool => tool.shared === false)
+    && row.tools.some(tool => tool.type === 'hangup'));
+  const hook = row.tools.find(tool => tool.type === 'webhook')?.webhook;
+  const expected = receptionistTemplate(a.model).finalTool.webhook;
+  check(hook?.name === expected.name && hook.method === expected.method
+    && hook.url === new URL(a.webhookUrl).origin + '/final-intake'
+    && noFields(hook.query_parameters) && noFields(hook.path_parameters) && noFields(hook.preset_query_params)
+    && isDeepStrictEqual(hook.preset_body_fields, expected.preset_body_fields)
+    && isDeepStrictEqual(hook.body_parameters, expected.body_parameters)
+    && Array.isArray(hook.headers) && hook.headers.length === 1
+    && hook.headers[0].name === 'Authorization' && typeof hook.headers[0].value === 'string'
+    && /^Bearer \{\{#integration_secret\}\}[a-zA-Z0-9_-]{1,128}\{\{\/integration_secret\}\}$/.test(hook.headers[0].value));
+}
+
+function validateResources(resources, a, keySecret) {
+  const { number, voice, voicemail, application, media, assistant, version } = resources;
+  check(number.record_type === 'phone_number' && number.id === a.numberId && number.status === 'active'
+    && number.phone_number === a.receivingLine && number.phone_number_type === 'local'
+    && number.country_iso_alpha2 === 'US' && number.connection_id === a.connectionId
+    && number.call_forwarding_enabled === false && number.call_recording_enabled === false
+    && number.inbound_call_screening === 'disabled' && empty(number.messaging_profile_id)
+    && time(number.updated_at) <= a.observedAt);
+  check(voice.record_type === 'voice_settings' && voice.id === a.numberId && voice.connection_id === a.connectionId
+    && voice.call_forwarding?.call_forwarding_enabled === false && empty(voice.call_forwarding.forwards_to)
+    && voice.call_recording?.inbound_call_recording_enabled === false && voice.inbound_call_screening === 'disabled'
+    && empty(voice.translated_number) && voicemail.enabled === false);
+  check(application.record_type === 'call_control_application' && application.id === a.connectionId
+    && application.active === true && time(application.updated_at) === a.modifiedAt
+    && application.webhook_event_url === a.webhookUrl && application.webhook_api_version === '2'
+    && empty(application.webhook_event_failover_url) && empty(application.inbound?.sip_subdomain)
+    && empty(application.outbound?.outbound_voice_profile_id)
+    && application.redact_dtmf_debug_logging === true && application.first_command_timeout === true);
+  integer(application.first_command_timeout_secs, 'initial timeout', 1, a.maxCallSeconds);
+  check(media.media_name === a.noticeMediaName && typeof media.content_type === 'string'
+    && media.content_type.startsWith('audio/') && time(media.updated_at) <= a.observedAt
+    && (media.expires_at === null || time(media.expires_at) > a.expiresAt));
+  validateAssistant(assistant, a);
+  validateAssistant(version, a);
+  check(routeConfigurationDigest(keySecret, resources) === a.configurationDigest);
+  return Object.freeze({ status: a.status, visitKey: a.visitKey, connectionId: application.id,
+    receivingLine: number.phone_number, testCaller: a.testCaller, webhookUrl: application.webhook_event_url,
+    modifiedAt: time(application.updated_at), noticeMediaName: media.media_name, noticeVersion: a.noticeVersion,
+    assistantId: assistant.id, assistantVersionId: assistant.version_id, model: assistant.model,
+    templateDigest: a.templateDigest, immutableRelease: a.immutableRelease, autoAnswerAgent: a.autoAnswerAgent,
+    fallback: a.fallback, recording: assistant.telephony_settings.recording_settings.enabled,
+    retention: assistant.privacy_settings.data_retention, crossCallMemory: a.crossCallMemory,
+    preConsentMediaIsolated: a.preConsentMediaIsolated });
+}
+
+/**
+ * Host supplies a private GET-only client restricted to one Telnyx account,
+ * with bounded JSON replies, no redirects and no retries. readApproval must
+ * authenticate one independent, revocable visit grant. GETs cannot establish
+ * a pre-start version lock, media isolation, a notice hash or a caller's assent.
+ */
+function createTelnyxRouteReader({ accountRef, keySecret, request, readApproval, now, timeoutMs }) {
+  identifier(accountRef, 'account reference');
+  integer(timeoutMs, 'timeout', 1, 5000);
+  check(typeof keySecret === 'string' && keySecret.length >= 32 && typeof now === 'function'
+    && typeof request === 'function' && typeof readApproval === 'function' && request !== readApproval);
+
+  async function inspect(input, signal) {
+    exact(input, ['routeId', 'visitKey']);
+    check(digest(input.visitKey));
+    const ref = Object.freeze({ routeId: identifier(input.routeId, 'route'), visitKey: input.visitKey });
+    async function approval() {
+      signal.throwIfAborted();
+      const rows = await readApproval(ref, signal);
+      signal.throwIfAborted();
+      check(Array.isArray(rows) && rows.length === 1);
+      const a = structuredClone(rows[0]);
+      validateApproval(a, ref, accountRef, unixMillis(now(), 'time'));
+      return a;
+    }
+    const a = await approval();
+    async function get(path) {
+      signal.throwIfAborted();
+      const response = await request({ method: 'GET', path: '/v2/' + path, signal });
+      signal.throwIfAborted();
+      const body = response?.body;
+      check(response?.accountRef === accountRef && response.status === 200 && isPlainObject(body)
+        && noItems(body.errors) && body.error == null);
+      return structuredClone(body);
+    }
+    const numberPath = 'phone_numbers/' + a.numberId;
+    const assistantPath = 'ai/assistants/' + a.assistantId;
+    // Filter by the application alone. A filter on the desired number would
+    // hide a second number connected to this dedicated demo application.
+    const query = new URLSearchParams({ 'filter[connection_id]': a.connectionId });
+    const [numbers, voice, voicemail, application, media, assistant, version] = await Promise.all([
+      get('phone_numbers?' + query), get(numberPath + '/voice'), get(numberPath + '/voicemail'),
+      get('call_control_applications/' + a.connectionId), get('media/' + a.noticeMediaName),
+      get(assistantPath + '?fetch_dynamic_variables_from_webhook=false'),
+      get(assistantPath + '/versions/' + a.assistantVersionId + '?include_mcp_servers=true'),
+    ]);
+    check(numbers.meta?.page_number === 1 && numbers.meta.total_pages === 1 && numbers.meta.total_results === 1
+      && Array.isArray(numbers.data) && numbers.data.length === 1);
+    const result = validateResources({ number: numbers.data[0], voice: voice.data, voicemail: voicemail.data,
+      application: application.data, media: media.data, assistant, version }, a, keySecret);
+    check(isDeepStrictEqual(a, await approval()));
+    return [result];
+  }
+
+  return async function readRoute(input) {
+    const controller = new AbortController();
+    try { return await bounded(() => inspect(input, controller.signal), timeoutMs); }
+    catch { return []; }
+    finally { controller.abort(); }
+  };
+}
+
+module.exports = { createTelnyxRouteReader, routeConfigurationDigest };

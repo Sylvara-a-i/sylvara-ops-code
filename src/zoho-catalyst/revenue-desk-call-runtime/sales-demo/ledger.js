@@ -199,7 +199,9 @@ function openLedger(filename, now, verifyPair) {
   const voice = Object.freeze({
     // Serialize the final keypad read and start claim with any in-flight
     // digit observation on another connection. Never await a provider here.
-    keypadTransition: transaction,
+    transition: transaction,
+    unresolved: () => Boolean(get(`SELECT 1 FROM DemoVoiceCalls c WHERE NOT EXISTS
+      (SELECT 1 FROM DemoVoiceSteps s WHERE s.callKey=c.callKey AND s.stage='call.hangup') LIMIT 1`)),
     bind(plan, callKey, identity) {
       transaction(() => {
         active(plan);

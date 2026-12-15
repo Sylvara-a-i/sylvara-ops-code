@@ -2,6 +2,12 @@
 
 ## December 15, 2026 — first-release scope
 
+Follow the [Telnyx and Zoho qualification sequence](revenue-desk-telnyx-qualification.md)
+for the disabled demo, Analytics reconciliation and Catalyst retirement review.
+The [offline runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md)
+uses an isolated Telnyx assistant on the authorized inbound leg. The older
+Retell and Zoho Voice documents remain evidence for separate paths.
+
 The [first release criteria](../product/free-revenue-leak-test-release-contract.md#first-release-acceptance)
 supersede the sequencing and product scope in the dated checkpoints below.
 The historical counts remain v0.5 6/10 and v1.0 3/7. No new native pass,

@@ -64,7 +64,7 @@ function mailbox(f) {
     senderAccountId: '100', inboxAccountId: '200', inboxFolderId: '500', now: f.config.now });
 }
 
-async function setup(t, useMail = false) {
+async function setup(t, useMail = false, watchdog) {
   const f = fixture(t);
   const { state } = f;
   const provider = cloud();
@@ -81,7 +81,7 @@ async function setup(t, useMail = false) {
     model, templateDigest: receptionistTemplate(model).digest,
     autoAnswerAgent: false, preConsentMediaIsolated: true, recording: false, retention: false, crossCallMemory: false };
   const telnyx = { assistantId, assistantVersionId, noticeMediaName, noticeVersion: 'notice-1', templateRevision: 7, toolSecret, publicKey,
-    connectionId, model, effects: provider.store, readRoute: ({ visitKey }) => [{ ...pin, visitKey }],
+    connectionId, model, effects: provider.store, readRoute: ({ visitKey }) => [{ ...pin, visitKey }], watchdog,
     async readConsent(details) {
       await state.pauseConsent?.();
       return [{ ...details, ...consent }];
@@ -161,8 +161,110 @@ async function setup(t, useMail = false) {
     conversation_id: record.conversation, messages: [{ text: 'private fixture never stored' }] });
   const hangup = () => packet('hangup', 9100, { hangup_cause: 'normal_clearing' });
   return { ...f, app, provider, pin, record, commands, packet, send, start, notice, gathered, playback,
-    admit, tool, initial, ended, hangup, consent, result, restart: () => f.start(overrides) };
+    admit, tool, initial, ended, hangup, consent, result, restart: (edits = {}) => f.start({ ...overrides, ...edits }) };
 }
+
+function monitor() {
+  const leg = { record_type: 'call', call_control_id: 'v3:synthetic-leg-a',
+    call_session_id: 'session-a', call_leg_id: 'leg-a' };
+  const state = { data: [leg], alive: true, lookups: 0 };
+  const settings = { maxCallMs: 30000, maxStepMs: 3000, get({ method, path, signal }) {
+    assert.equal(method, 'GET');
+    assert.equal(signal.aborted, false);
+    if (path === '/v2/connections/demo-app/active_calls') {
+      const { data } = state;
+      return { status: 200, body: { data, meta: { total_items: data.length, cursors: {},
+        next: null, previous: null, ...state.meta } } };
+    }
+    assert.equal(path, '/v2/calls/v3%3Asynthetic-leg-a');
+    state.lookups++;
+    return { status: state.status || 200, body: { data: { ...leg, is_alive: state.alive, ...state.patch } } };
+  } };
+  return { settings, state, leg };
+}
+
+test('monitor requires the original signed identity and rejects partial lists or contradictory call status', async t => {
+  const { settings, state, leg } = monitor();
+  const f = await setup(t, false, settings);
+  const inspect = f.app.telnyx.inspect;
+  state.data = [];
+  assert.equal(await inspect(), 'idle');
+  state.data = [leg];
+  assert.equal(await inspect(), 'hold');
+  assert.equal(state.lookups, 0);
+  await f.send('initiated', 10, f.initial);
+  assert.equal(await inspect(), 'watching');
+  f.state.at = NOW + 5000;
+  for (const data of [[], [leg, leg], [{ ...leg, call_session_id: 'another' }],
+    [{ ...leg, call_leg_id: 'other' }], [{ ...leg, call_control_id: 'wrong' }]]) {
+    state.data = data;
+    assert.equal(await inspect(), 'hold');
+  }
+  state.data = [leg];
+  for (const meta of [{ next: '/more' }, { previous: '/previous' }, { total_items: 2 }, { total_pages: 2 }]) {
+    state.meta = meta;
+    assert.equal(await inspect(), 'hold');
+  }
+  state.meta = {};
+  state.patch = { call_leg_id: 'wrong' };
+  assert.equal(await inspect(), 'hold');
+  state.patch = {};
+  state.status = 503;
+  assert.equal(await inspect(), 'hold');
+  assert.deepEqual(f.commands.map(x => x.action), ['answer']);
+  empty(f);
+});
+
+test('monitor contains stale pre-agent stages and shares the one hangup claim across restarts', async t => {
+  const { settings, state } = monitor();
+  const f = await setup(t, false, settings);
+  await f.notice();
+  f.state.at = NOW + 10400;
+  f.state.loseCommand = 'hangup';
+  const peer = f.restart();
+  await Promise.all([peer.telnyx.inspect(), f.app.telnyx.inspect()]);
+  assert.equal(await f.restart().telnyx.inspect(), 'hold');
+  assert.equal(f.commands.filter(c => c.action === 'hangup').length, 1);
+  assert.equal(await f.send('gather.ended', 6700, f.gathered()), 'hold');
+  state.data = [];
+  assert.equal(await peer.telnyx.inspect(), 'hold');
+  assert.equal(await f.send('hangup', 10500, { hangup_cause: 'normal_clearing' }), 'stopped');
+  assert.equal(await peer.telnyx.inspect(), 'idle');
+  assert.ok(!f.commands.some(c => c.action === 'ai_assistant_start'));
+  empty(f);
+});
+
+test('a removed visit can still be contained on the original verified leg after restart', async t => {
+  const { settings } = monitor();
+  const f = await setup(t, false, settings);
+  await f.admit();
+  const peer = f.restart({ plans: [company('b')] });
+  assert.equal(await peer.telnyx.inspect(), 'hold');
+  assert.equal(await peer.telnyx.inspect(), 'hold');
+  assert.equal(f.commands.filter(c => c.action === 'hangup').length, 1);
+  assert.equal(await f.app.telnyx.tool(f.tool()), 'hold');
+  empty(f);
+});
+
+test('monitor stops an overdue, withdrawn or closed call and needs separate physical readback', async t => {
+  for (const fault of ['withdraw', 'duration', 'close', 'route']) {
+    const { settings, state } = monitor();
+    const f = await setup(t, false, settings);
+    await f.admit();
+    assert.equal(await f.app.telnyx.inspect(), 'watching');
+    if (fault === 'withdraw') f.state.conversationPatch = { consentStatus: 'withdrawn' };
+    if (fault === 'duration') f.state.at = NOW + 30010;
+    if (fault === 'close') await f.post('close', 0, 'operations', f.app);
+    if (fault === 'route') f.pin.fallback = true;
+    Object.defineProperty(state, 'alive', { get: () => !f.commands.some(c => c.action === 'hangup') });
+    assert.equal(await f.app.telnyx.inspect(), 'disconnect_observed');
+    assert.equal(await f.app.telnyx.inspect(), 'hold');
+    assert.equal(f.commands.filter(c => c.action === 'hangup').length, 1);
+    assert.equal(await f.app.telnyx.tool(f.tool()), 'hold');
+    assert.doesNotMatch(JSON.stringify(f.rows('DemoVoiceSteps')), /v3:synthetic/);
+    empty(f);
+  }
+});
 
 test('signed Telnyx call to shared intake, Catalyst claims, Zoho dispatch and independent tablet receipt', async t => {
   const f = await setup(t, true);
@@ -185,6 +287,21 @@ test('signed Telnyx call to shared intake, Catalyst claims, Zoho dispatch and in
   assert.ok(html.includes(finalNumber));
   assert.ok(f.rows('DemoNotifications')[0].inboxRef);
   assert.equal(f.rows('DemoNotifications')[0].officeRef, null);
+  const metricsUrl = '/operations/analytics';
+  const response = await f.get(metricsUrl, 'operations', f.app);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  const metrics = await response.json();
+  assert.equal(metrics.aiDurationMs, 1900);
+  assert.equal(metrics.connectedCalls, 1);
+  assert.equal(metrics.serviceRequests, 1);
+  assert.equal(metrics.inboxVerified, true);
+  assert.equal(metrics.officeAcknowledged, false);
+  assert.equal(metrics.billable, false);
+  assert.equal(metrics.customerSyncAllowed, false);
+  assert.doesNotMatch(JSON.stringify(metrics), /5550109|Alex|Harbor|00010|visitKey|callKey|inboxRef/);
+  for (const role of ['other', 'operator']) assert.equal((await f.get(metricsUrl, role, f.app)).status, 404);
+  assert.equal(f.state.submitted.length, 1);
   assert.deepEqual([...f.provider.rows.values()].map(r => r.KIND), ['admission', 'request', 'notification', 'submission', 'inbox']);
   assert.doesNotMatch(JSON.stringify(['DemoVoiceSteps', 'DemoEvents', 'DemoRequests'].map(f.rows)),
     /202\) 555-0107|private fixture|v3:synthetic|Bearer /);

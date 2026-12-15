@@ -59,7 +59,7 @@ test('approved visit guides the operator, then locks the tablet to one scenario 
   assert.match(sample, /Private calculation/);
   assert.doesNotMatch(sample, /Harbor|Pine|0109|<form|<nav|Operations|Request ID|Arrange a setup visit|Save for follow-up/);
   assert.doesNotMatch(sample, /http-equiv="refresh" content="5"/);
-  for (const path of ['/', '/sample', '/scenario', '/operations', f.state.result, '/next']) {
+  for (const path of ['/', '/sample', '/scenario', '/operations', '/operations/analytics', f.state.result, '/next']) {
     assert.equal((await tablet(peer, cookie, path)).status, 404);
   }
   for (const path of ['/prepare', '/close', '/reconcile', '/present']) {

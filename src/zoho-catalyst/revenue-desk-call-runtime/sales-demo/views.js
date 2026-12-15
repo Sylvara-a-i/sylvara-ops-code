@@ -201,6 +201,7 @@ function render({ page, plan, row, operations, viewer, eligible, archive, archiv
     const action = archivePage === 1 ? 'reconcile' : 'reconcile/' + archivePage;
     body = plan ? `<section><h2>${escape(plan.companyName)}</h2>${describe(plan)}${statusView(row)}
       ${row?.status && row.status !== 'failed' && !row.conflict && !row.officeRef ? form('reconcile', proof('reconcile', plan), 'Check receipt') : ''}
+      <p><a href="/operations/analytics">View private demo metrics (JSON)</a></p>
       <a href="/">Manage or close visit</a></section>` : '<section>No active visit.</section>'
       + archive.map(({ plan: p, prepared, awaitingInbox }) =>
         `<section><h2>${escape(p.companyName)}</h2><p>Closed visit · ${new Date(prepared).toISOString()}</p>
