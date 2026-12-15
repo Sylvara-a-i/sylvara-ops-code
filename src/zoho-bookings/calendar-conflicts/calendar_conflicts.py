@@ -256,12 +256,13 @@ class _SafeArgumentParser(argparse.ArgumentParser):
         raise _Hold("invalid_arguments")
 
 
-def comparison_cli(prog, description, evaluate, success_status):
+def comparison_cli(prog, description, evaluate, success_status, *, allow_replay=True):
     """Run a two-document offline check with bounded reads and redacted errors."""
     parser = _SafeArgumentParser(prog=prog, description=description, allow_abbrev=False)
     parser.add_argument("plan")
     parser.add_argument("evidence")
-    parser.add_argument("--now", required=True, help="UTC timestamp, ending in Z")
+    if allow_replay:
+        parser.add_argument("--now", required=True, help="UTC timestamp, ending in Z")
     try:
         args = parser.parse_args()
         documents = []
@@ -270,7 +271,7 @@ def comparison_cli(prog, description, evaluate, success_status):
                 raw = file.read(MAX_BYTES + 1)
             _require(len(raw) <= MAX_BYTES, "input_limit")
             documents.append(json.loads(raw, object_pairs_hook=_object))
-        result = evaluate(*documents, now=args.now)
+        result = evaluate(*documents, now=args.now) if allow_replay else evaluate(*documents)
     except _Hold as error:
         result = _result("held", str(error))
     except (OSError, ValueError, UnicodeError, RecursionError):

@@ -1,9 +1,9 @@
 """Check a complete Bookings offer horizon against a committed Busy projection."""
 
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfoNotFoundError
 
-from availability_reconciler import reconcile
+from availability_reconciler import _stamp, reconcile
 from calendar_conflicts import (
     MAX_CALENDARS, _Hold, _bounded, _exact, _fresh, _integer, _ref,
     _require, _result, _time, _unique_refs, _window, comparison_cli,
@@ -76,21 +76,23 @@ def _check_offers(plan, bookings, clock, target_read, coverage):
     return open_days
 
 
-def check_release_coverage(plan, evidence, *, now):
-    """Read-only coverage decision. Never apply a repair or advance a checkpoint."""
+def check_release_coverage(plan, evidence, *, now=None):
+    """Read-only coverage decision. Explicit clocks are for offline replay only."""
     try:
         _bounded(plan)
         _bounded(evidence)
         _exact(plan, {"scope", "notice", "projection"})
         _exact(evidence, {"bookings", "snapshot", "target", "checkpoint"})
-        clock = _time(now)
+        # Sample UTC after loading both documents. Reusing a capture timestamp
+        # as the decision clock could hide an expired checkpoint or a new day.
+        clock = datetime.now(UTC) if now is None else _time(now)
         state = evidence["checkpoint"]
         _require(state is not None, "missing_checkpoint")
         projection = plan["projection"]
         target = evidence["target"]
         # Reuse the reconciler's exact source, binding, recurrence, coverage,
         # freshness and ownership checks. A proposal is never proof of apply.
-        result = reconcile(projection, evidence["snapshot"], target, state, now=now)
+        result = reconcile(projection, evidence["snapshot"], target, state, now=_stamp(clock))
         _require(result["status"] == "ready", result["reason"])
         _require(not result["operations"], "projection_changes_pending")
 
@@ -112,5 +114,10 @@ def check_release_coverage(plan, evidence, *, now):
         return _result("held", "invalid_day_or_timezone")
 
 
+def main():
+    return comparison_cli("check-release-coverage", __doc__, check_release_coverage, "covered",
+                          allow_replay=False)
+
+
 if __name__ == "__main__":
-    raise SystemExit(comparison_cli("check-release-coverage", __doc__, check_release_coverage, "covered"))
+    raise SystemExit(main())

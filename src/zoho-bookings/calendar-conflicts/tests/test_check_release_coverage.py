@@ -1,15 +1,20 @@
 """Release checks using the existing synthetic reconciler inputs and readback."""
 
 from copy import deepcopy
+from datetime import UTC, datetime
+from io import StringIO
+import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from test_availability_reconciler import apply_plan, at, fixture, shifted
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from availability_reconciler import reconcile
-from check_release_coverage import check_release_coverage
+from check_release_coverage import check_release_coverage, main
 
 
 NOW = at(23, 23, 59)
@@ -63,6 +68,25 @@ class ReleaseCoverageTests(unittest.TestCase):
                 day[key] = shifted(original, seconds)
                 self.check("outside_projection_window")
                 day[key] = original
+
+    def test_release_command_cannot_replay_an_expired_pass(self):
+        with TemporaryDirectory() as folder, patch("check_release_coverage.datetime") as clock:
+            args = ["check-release-coverage"]
+            for name, data in (("plan", self.plan), ("evidence", self.evidence)):
+                path = Path(folder) / (name + ".json")
+                path.write_text(json.dumps(data), encoding="utf-8")
+                args.append(str(path))
+
+            def run(*extra):
+                with patch.object(sys, "argv", [*args, *extra]), patch.object(sys, "stdout", StringIO()) as out:
+                    return main(), json.loads(out.getvalue())["reason"]
+
+            clock.now.return_value = datetime.fromisoformat(NOW)
+            self.assertEqual(run(), (0, "complete_offer_horizon"))
+            clock.now.assert_called_once_with(UTC)
+            clock.now.return_value = datetime.fromisoformat(shifted(NOW, 301))
+            self.assertEqual(run(), (2, "stale_or_future_read"))
+            self.assertEqual(run("--now", NOW), (2, "invalid_arguments"))
 
     def test_midnight_moves_maximum_notice_while_checkpoint_is_still_fresh(self):
         midnight = at(24, 0)

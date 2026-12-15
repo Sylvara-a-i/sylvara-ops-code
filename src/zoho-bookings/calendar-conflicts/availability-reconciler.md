@@ -125,11 +125,12 @@ operating threshold or permission for a day of stale availability.
 Run `check_release_coverage.py` for each exact staff and service binding before
 release and on every refresh. A [single-day availability comparison](compare-bookings-slots.md)
 cannot establish coverage as new dates open. From this directory, use private
-JSON paths and the actual UTC decision time.
+JSON paths on a host with a verified clock. The release command reads UTC after
+loading both files and rejects `--now`. An explicit clock passed to the Python
+function is for offline replay only and cannot qualify a current release.
 
 ```powershell
-$now = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ')
-python -B check_release_coverage.py $planPath $evidencePath --now $now
+python -B check_release_coverage.py $planPath $evidencePath
 python -B -m unittest discover -s tests -p test_check_release_coverage.py -v
 ```
 
