@@ -45,7 +45,7 @@ test('display only exposes projected request fields and expires without navigati
   for (const expiresAt of [now, now - 1, null, 'not-an-instant']) {
     const closed = render('display', { visit: { ...visit, expiresAt } });
     assert.match(closed, /No active visit/);
-    assert.doesNotMatch(closed, /Pine|Alex|0109|Slow drain|<script>/);
+    assert.doesNotMatch(closed, /Pine|Alex|0109|Slow drain|<script\b/i);
   }
 });
 
@@ -55,7 +55,7 @@ test('standalone proof and sample never get substituted for missing visit eviden
   assert.doesNotMatch(proof, /private-proof|Pine|data-lifetime|<form/);
   const sample = render('sample', { notice: 'private notice' });
   assert.match(sample, /Sample Seven-Day Report[\s\S]*Illustrative figures only/);
-  assert.doesNotMatch(sample, /Pine|Alex|private|0109|data-lifetime|<script>|<form/);
+  assert.doesNotMatch(sample, /Pine|Alex|private|0109|data-lifetime|<script\b|<form/i);
   assert.match(render('request', { request: null }), /No verified request/);
   for (const page of ['request', 'display', 'operations']) {
     assert.doesNotMatch(render(page, { visit: null }), /Pine|Alex|0109|Slow drain/);
@@ -86,7 +86,7 @@ test('provider acceptance, inbox receipt, acknowledgment and follow-up remain se
 test('tablet content is escaped and inline assets match restrictive response headers', () => {
   const attack = '<img src=x onerror="go()">';
   const html = render('prepare', { proof: attack, notice: attack, visit: { ...visit, companyName: attack } });
-  assert.doesNotMatch(html, /<img|<link |<script src=|https?:/);
+  assert.doesNotMatch(html, /<img\b|<link\b|<script\b[^>]*\bsrc\s*=|https?:/i);
   assert.ok(html.includes('&lt;img src=x onerror=&quot;go()&quot;&gt;'));
   for (const tag of ['style', 'script']) {
     const bytes = html.split('<' + tag + '>')[1].split('</' + tag + '>')[0];
