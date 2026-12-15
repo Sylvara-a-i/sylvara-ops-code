@@ -111,6 +111,16 @@ separately gated.
 
 ## Catalyst retirement review
 
+Use Revenue Desk as the operational name for the shared project. Keep its
+native ID, endpoints and installations intact. Scope demo resources separately
+from free and paid operation. Do not recreate a project to change its display
+name. Review each vendor adapter independently of the shared data stores.
+
+Billing HMAC checks and Telnyx webhook verification have different trust
+boundaries. Keep the Billing receiver isolated and verify its sender, event
+selection and Creator effects before cutover. An idle usage panel cannot
+establish that a webhook has been disconnected.
+
 Keep each live inventory and the exact candidate list private. A project
 named for a former provider can still host shared business services. A
 table can protect a single earlier effect for its entire lifetime.

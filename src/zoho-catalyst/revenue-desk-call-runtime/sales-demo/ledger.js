@@ -214,6 +214,7 @@ function openLedger(filename, now, verifyPair) {
     find: key => get(`SELECT v.snapshot,c.identity FROM DemoVoiceCalls c JOIN DemoVisits v USING(visitKey)
       WHERE c.callKey=?`, key),
     step: (key, stage) => get('SELECT observation,seal FROM DemoVoiceSteps WHERE callKey=? AND stage=?', key, stage),
+    stepOwner: seal => get('SELECT callKey,stage FROM DemoVoiceSteps WHERE seal=?', seal),
     append(key, stage, observation, seal) {
       return run('INSERT INTO DemoVoiceSteps VALUES (?,?,?,?) ON CONFLICT DO NOTHING',
         key, stage, observation, seal) === 1;

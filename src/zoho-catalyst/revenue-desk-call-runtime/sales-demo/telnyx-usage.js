@@ -22,7 +22,7 @@ function requireTiming({ callKey, aiDurationMs, connectedWindowMs }) {
 }
 
 /**
- * Project the terminal conversation quality record's duration_ms. The host
+ * Project the independently measured terminal conversation duration. The host
  * verifies the conversation and release and seals all provider identifiers.
  * The connected window bounds this observation. It cannot supply missing AI
  * time, and neither can the carrier's billed seconds.

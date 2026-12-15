@@ -92,6 +92,62 @@ test('reads one application and dedicated line by GET, verifies approval twice a
   assert.equal(routeConfigurationDigest(keySecret, reversed), f.approval.configurationDigest);
 });
 
+function managed(f, transform = response => response) {
+  const { request, ...options } = f.options;
+  const connection = { enabled: true, readOnly: true, retries: 0, environment: 'Development',
+    connectionId: 'audit', accountRef, expiresAt: NOW + 60000,
+    async fetch(url, init) {
+      const path = url.slice('https://api.telnyx.com'.length);
+      assert.equal(url, 'https://api.telnyx.com' + path);
+      assert.equal(init.method, 'GET');
+      assert.equal(init.redirect, 'error');
+      assert.equal(init.cache, 'no-store');
+      assert.deepEqual(init.headers, { accept: 'application/json' });
+      const result = await request({ path, signal: init.signal });
+      const response = Response.json(result.body);
+      return path.includes('/media/') ? transform(response) : response;
+    } };
+  return { ...options, connection };
+}
+
+test('a managed route connection reads only the approved resources and never accepts broader access', async () => {
+  const f = setup();
+  const config = managed(f);
+  for (const patch of [{ enabled: false }, { accountRef: 'other' }, { environment: 'Production' },
+    { readOnly: false }, { retries: 1 }, { fetch: globalThis.fetch }, { expiresAt: NOW }]) {
+    assert.throws(() => createTelnyxRouteReader({ ...config, connection: { ...config.connection, ...patch } }));
+  }
+  assert.throws(() => createTelnyxRouteReader({ ...config, request: f.options.request }));
+  assert.equal(f.calls.length, 0);
+  const read = createTelnyxRouteReader(config);
+  assert.equal((await read(ref)).length, 1);
+  assert.deepEqual(f.calls.map(x => x.path).sort(), Object.keys(f.paths).sort());
+  config.connection.connectionId = 'changed';
+  assert.deepEqual(await read(ref), []);
+  assert.equal(f.calls.length, 7);
+});
+
+test('route inspection holds on body ambiguity, rate limits, redirects or lost connection identity', async () => {
+  const json = { headers: { 'content-type': 'application/json' } };
+  for (const transform of [
+    () => Response.redirect('https://example.invalid/'),
+    () => Response.json({}, { status: 429 }),
+    () => new Response('<html/>'),
+    () => new Response(Buffer.from([0xff]), json),
+    async r => new Response('{"data":null,' + (await r.text()).slice(1), json),
+    async r => new Response(' '.repeat(256 * 1024) + await r.text(), json),
+    () => { throw new Error('private transport failure'); },
+  ]) {
+    const f = setup();
+    const read = createTelnyxRouteReader(managed(f, transform));
+    assert.deepEqual(await read(ref), []);
+    assert.equal(f.calls.length, 7);
+  }
+  const f = setup();
+  const config = managed(f, r => { config.connection.readOnly = false; return r; });
+  assert.deepEqual(await createTelnyxRouteReader(config)(ref), []);
+});
+
 test('no endpoint is queried on unknown, stale, unbound or unsupported permission', async () => {
   for (const patch of [{ accountRef: 'other' }, { visitKey: 'f'.repeat(64) }, { routeId: 'elsewhere' },
     { mode: 'production' }, { observedAt: NOW + 1 }, { expiresAt: NOW }, { status: 'revoked' },
@@ -182,7 +238,8 @@ test('the actual admission handler answers only when its independent route reade
       toolSecret: 'synthetic-offline-only-tool-access-token', model: template.model, connectionId: 'app',
       noticeVersion: route.noticeVersion, noticeMediaName: 'notice.wav', templateRevision: 7,
       readRoute: f.read, readConsent: () => [], readConversation: () => [],
-      effects: { commit: () => false, verify: () => false },
+      effects: { commit: () => false, verify: () => false,
+        claimCommand: () => '00000000-0000-4000-8000-000000000001' },
       request({ path }) { commands.push(path); return { status: 200, body: { data: { result: 'ok' } } }; } } });
     assert.equal((await desk.post('prepare', 0, 'operations', app)).status, 303);
     const body = Buffer.from(JSON.stringify({ data: { id: 'event-1', record_type: 'event', event_type: 'call.initiated',

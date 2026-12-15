@@ -1,10 +1,12 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { check } = require('./ledger');
 const { lineKey, variables, evidenceDigest, exact } = require('./evidence');
 const { authenticateTool, intake } = require('./telnyx-intake');
 const { createTelnyxWire } = require('./telnyx-wire');
+const { createTelnyxCallIndex } = require('./telnyx-call-index');
 const { receptionistTemplate } = require('./telnyx-template');
 const { projectTelnyxUsage } = require('./telnyx-usage');
 const { bounded, launchOperationKey } = require('../launch-catch-handoff');
@@ -14,6 +16,7 @@ const { notifyOnce, submissionEvidence } = require('./notifications');
 const { EffectPending } = require('./catalyst-effects');
 
 class PendingRead extends Error {}
+class CommandTaken extends Error {}
 
 // No default gateway, paid or customer profile. The host must supply independent
 // readers. A provider webhook or a model assertion cannot certify its own route,
@@ -24,8 +27,10 @@ function createTelnyxRuntime({ config, ledger, restore }) {
     noticeVersion, templateRevision, toolSecret, effects } = t;
   check(config.mode === 'offline_synthetic_v04' && typeof toolSecret === 'string'
     && /^[A-Za-z0-9_.-]{32,256}$/.test(toolSecret) && ![keySecret, eventSecret].includes(toolSecret)
-    && ['readRoute', 'readConsent', 'readConversation'].every(name => typeof t[name] === 'function')
-    && typeof effects?.commit === 'function' && typeof effects.verify === 'function');
+    && ['readRoute', 'readConsent'].every(name => typeof t[name] === 'function')
+    && (Object.hasOwn(t, 'callIndex') ? !Object.hasOwn(t, 'readConversation') : typeof t.readConversation === 'function')
+    && typeof effects?.commit === 'function' && typeof effects.verify === 'function'
+    && typeof effects.claimCommand === 'function');
   const template = receptionistTemplate(t.model);
   identifier(connectionId, 'connection');
   identifier(noticeVersion, 'notice');
@@ -37,6 +42,13 @@ function createTelnyxRuntime({ config, ledger, restore }) {
   const callKey = event => 'call_' + keyedDigest(eventSecret, 'telnyx-session/1', [event.sessionId]);
   const release = seal('release', connectionId, assistantId, assistantVersionId, templateRevision,
     noticeVersion, noticeMediaName, template.digest);
+  let index;
+  if (Object.hasOwn(t, 'callIndex')) {
+    check(Buffer.isBuffer(t.callIndex?.key)
+      && [keySecret, eventSecret, toolSecret].every(secret => !t.callIndex.key.equals(Buffer.from(secret))));
+    index = createTelnyxCallIndex({ settings: t.callIndex, voice, seal, step, callKey,
+      authorize: verifyAdmission, timeoutMs });
+  }
   const read = async (reader, ref) => {
     let rows;
     try { rows = await bounded(() => reader(Object.freeze(ref)), timeoutMs); }
@@ -93,8 +105,10 @@ function createTelnyxRuntime({ config, ledger, restore }) {
 
   async function disconnect(event, key) {
     if (step(key, 'call.hangup') || step(key, 'hangup')) return;
-    if (put(key, 'hangup', true)) {
-      try { await command(event, 'hangup'); }
+    // A Catalyst outage must never prevent containment of an owned leg.
+    const id = randomUUID();
+    if (put(key, 'hangup', { id })) {
+      try { await dispatch(event, 'hangup', id); }
       catch {
         // The caller may already have hung up. Only the independent signed
         // terminal event can resolve the leg. Never take a second claim.
@@ -103,20 +117,48 @@ function createTelnyxRuntime({ config, ledger, restore }) {
     }
   }
 
-  async function command(event, action, params = {}) {
+  async function dispatch(event, action, id, params = {}) {
     const signal = AbortSignal.timeout(timeoutMs);
-    return bounded(() => wire.command(event, action, randomUUID(), { ...params, signal }), timeoutMs);
+    return bounded(() => wire.command(event, action, id, { ...params, signal }), timeoutMs);
   }
 
-  async function grant(event, key, plan) {
-    const { payload, at } = event;
+  async function command(event, action, params = {}) {
+    const key = callKey(event);
+    const plan = restoreCall(key);
+    const binding = seal('command', action, key, identity(event), plan.route.visitKey, release,
+      event.id, event.at, JSON.stringify(params));
+    const id = await effects.claimCommand({ action, visitKey: plan.route.visitKey, callKey: key,
+      legRef: seal('leg', event.legId), binding });
+    if (id === null) throw new CommandTaken();
+    check(typeof id === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id));
+    // Admission or route ownership can be withdrawn while a claim is pending.
+    // Consuming that claim without dispatch is safer than reopening it.
+    await verifyRoute(plan);
+    if (action === 'ai_assistant_start') {
+      const { mapping } = await currentConsent(event, key, plan);
+      check(isDeepStrictEqual(mapping, ledger.admissions(plan).find(key)?.mapping));
+    }
+    voice.transition(() => {
+      usable(key, plan);
+      if (watchdog) check(now() < event.at + watchdog.maxStepMs);
+      if (action === 'gather' || action === 'ai_assistant_start') {
+        check(now() - step(key, 'call.playback.ended').at <= plan.route.keypadWindowMs);
+      }
+      check(put(key, 'command.' + action, { id, binding, at: now() }));
+    });
+    return dispatch(event, action, id, params);
+  }
+
+  async function currentConsent(event, key, plan, signal = AbortSignal.timeout(timeoutMs)) {
+    const { at, id } = step(key, 'call.gather.ended');
     const r = plan.route;
     const start = step(key, 'call.playback.started');
     const end = step(key, 'call.playback.ended');
-    check(start && end && payload.gather_id === end.gatherId && payload.status === 'valid'
-      && payload.digits === '1' && at > end.at && at - end.at <= r.keypadWindowMs);
-    const consent = await read(t.readConsent, { callKey: key, visitKey: r.visitKey, sessionId: event.sessionId,
+    const requestedAt = now();
+    const consent = await read(ref => t.readConsent(ref, signal), { callKey: key, visitKey: r.visitKey, sessionId: event.sessionId,
       legId: event.legId, gatherId: end.gatherId });
+    if (index) check(!signal.aborted && consent.callKey === key
+      && unixMillis(consent.observedAt, 'observation') >= requestedAt && consent.observedAt <= now());
     const press = consent.digits?.[0];
     const dtmf = step(key, 'call.dtmf.received');
     check(consent.status === 'verified_active' && consent.visitKey === r.visitKey
@@ -126,16 +168,47 @@ function createTelnyxRuntime({ config, ledger, restore }) {
       && consent.preConsentAudio === 'discarded' && consent.fullHistory === true
       && Array.isArray(consent.digits) && consent.digits.length === 1
       && press.digit === '1' && press.buffered === false && press.held === false
-      && unixMillis(consent.gatherOpenedAt, 'keypad start') >= end.sentAt
+      && unixMillis(consent.gatherOpenedAt, 'keypad start') >= step(key, 'command.gather').at
       && unixMillis(press.at, 'press') > consent.gatherOpenedAt && unixMillis(press.releasedAt, 'release') > press.at
       && press.releasedAt <= at && (!dtmf || (dtmf.at >= press.at && dtmf.at <= press.releasedAt)));
     const receipt = identifier(consent.receiptRef, 'consent receipt');
-    const admissionKey = seal('admission', key, r.visitKey, release, start.id, end.id, event.id, receipt,
+    const admissionKey = seal('admission', key, r.visitKey, release, start.id, end.id, id, receipt,
       start.at, end.at, press.at, press.releasedAt, at);
     const mapping = { callKey: key, admissionKey, provider: 'telnyx', journeyId: r.journeyId,
       authorizationId: r.authorizationId, operationKey: launchOperationKey(keySecret, r.binding, r.journeyId),
       carrierCallRef: seal('session', event.sessionId), carrierLegRef: seal('leg', event.legId),
       consentReceiptRef: seal('receipt', receipt) };
+    return { mapping, press, status: consent.status };
+  }
+
+  // A saved conversation establishes identity only. Re-read the sole hosted
+  // admission and the complete revocable consent history on every lookup.
+  async function verifyAdmission(key, refs, signal) {
+    try {
+      const plan = restoreCall(key);
+      const saved = () => ledger.admissions(plan).find(key)?.mapping;
+      const mapping = saved();
+      check(mapping?.provider === 'telnyx' && mapping.admissionKey === step(key, 'starting').admissionKey
+        && mapping.carrierCallRef === seal('session', refs.sessionId) && mapping.carrierLegRef === seal('leg', refs.legId));
+      await effects.verify('admission', plan.route.visitKey, mapping.admissionKey, null, mapping);
+      check(!signal.aborted);
+      const current = await currentConsent(refs, key, plan, signal);
+      check(isDeepStrictEqual(mapping, current.mapping) && isDeepStrictEqual(saved(), mapping));
+      return current.status;
+    } catch (error) {
+      if (error instanceof PendingRead || error instanceof EffectPending) throw error;
+      return null;
+    }
+  }
+
+  async function grant(event, key, plan) {
+    const { payload, at } = event;
+    const r = plan.route;
+    const end = step(key, 'call.playback.ended');
+    check(step(key, 'call.playback.started') && end && payload.gather_id === end.gatherId && payload.status === 'valid'
+      && payload.digits === '1' && at > end.at && at - end.at <= r.keypadWindowMs);
+    const { mapping, press } = await currentConsent(event, key, plan);
+    const { admissionKey } = mapping;
     await verifyRoute(plan);
     usable(key, plan);
     check(ledger.admissions(plan).claim(mapping));
@@ -158,10 +231,10 @@ function createTelnyxRuntime({ config, ledger, restore }) {
     return 'started';
   }
 
-  async function verifyConversation(key, conversation, terminal) {
+  async function verifyConversation(key, conversation, terminal, creation) {
     // Read by the host's authenticated call index. A post-start version
     // observation supplements the independent pre-start release lock.
-    const info = await read(t.readConversation, { callKey: key, terminal });
+    const info = await read(index ? ref => index.read(ref, creation) : t.readConversation, { callKey: key, terminal });
     check(info?.callKey === key && info.assistantId === assistantId && info.assistantVersionId === assistantVersionId
       && seal('conversation', info.conversationId) === conversation && info.consentStatus === 'verified_active'
       && (!terminal || info.status === 'ended'));
@@ -296,7 +369,7 @@ function createTelnyxRuntime({ config, ledger, restore }) {
           else {
             usable(key, plan);
             const end = step(key, 'call.playback.ended');
-            check(end && at > end.at && at - end.at <= plan.route.keypadWindowMs);
+            check(end && at > step(key, 'command.gather').at && at - end.at <= plan.route.keypadWindowMs);
           }
           put(key, type, stamp);
         });
@@ -309,7 +382,7 @@ function createTelnyxRuntime({ config, ledger, restore }) {
         return await settle(key, plan);
       }
       if (type === 'call.conversation.ended' || type === 'call.conversation.created') {
-        check(at >= step(key, 'starting').at && (!payload.assistant_id || payload.assistant_id === assistantId));
+        check(at >= step(key, 'command.ai_assistant_start').at && (!payload.assistant_id || payload.assistant_id === assistantId));
         const conversation = seal('conversation', identifier(payload.conversation_id, 'conversation'));
         const start = step(key, 'started');
         check(!start || start.conversation === conversation);
@@ -317,8 +390,12 @@ function createTelnyxRuntime({ config, ledger, restore }) {
           put(key, type, { ...stamp, conversation });
           await disconnect(event, key);
         } else {
-          await verifyConversation(key, conversation, false);
-          put(key, type, { ...stamp, conversation });
+          await verifyConversation(key, conversation, false, event);
+          voice.transition(() => {
+            check(!step(key, 'blocked'));
+            put(key, type, { ...stamp, conversation });
+            index?.save(key, event);
+          });
         }
         return await settle(key, plan);
       }
@@ -328,21 +405,23 @@ function createTelnyxRuntime({ config, ledger, restore }) {
           await command(event, 'answer');
         }
       } else if (type === 'call.answered') {
-        check(at >= step(key, 'call.initiated').at);
+        check(at >= step(key, 'command.answer').at);
         if (put(key, type, stamp)) await command(event, 'playback_start');
       } else if (type === 'call.playback.started') {
-        check(at >= step(key, 'call.answered').at && (!payload.media_name || payload.media_name === noticeMediaName));
+        check(at >= step(key, 'command.playback_start').at && (!payload.media_name || payload.media_name === noticeMediaName));
         put(key, type, stamp);
       } else if (type === 'call.playback.ended') {
         check(payload.status === 'completed' && payload.media_name === noticeMediaName && payload.overlay === false
           && at - step(key, 'call.playback.started').at >= plan.route.noticeDurationMs);
         const gatherId = randomUUID();
-        if (put(key, type, { ...stamp, gatherId, sentAt: now() })) await command(event, 'gather', { gather_id: gatherId });
+        if (put(key, type, { ...stamp, gatherId })) await command(event, 'gather', { gather_id: gatherId });
       } else if (type === 'call.gather.ended') {
         if (put(key, type, stamp)) return await grant(event, key, plan);
       } else throw new Error('Unexpected call transition.');
       return 'observed';
     } catch (error) {
+      // A duplicate owner must not interrupt the winner's physical call.
+      if (error instanceof CommandTaken) return 'hold';
       // A short-lived lookup outage after disconnect is recoverable by exact
       // authenticated redelivery. It must never restart or resend a command.
       if ((error instanceof PendingRead || error instanceof EffectPending) && plan && step(key, 'call.hangup')) return 'hold';
@@ -376,7 +455,9 @@ function createTelnyxRuntime({ config, ledger, restore }) {
     if (ledger.isClosed(plan) || step(key, 'blocked') || step(key, 'hangup')) return 0;
     const init = step(key, 'call.initiated');
     const end = Math.min(plan.route.expiresAt, init.at + maxCallMs);
-    if (step(key, 'call.conversation.created')) return end;
+    // A creation callback can precede the command reply. A worker lost
+    // between them must remain subject to the shorter start deadline.
+    if (step(key, 'call.conversation.created') && step(key, 'started')) return end;
     const starting = step(key, 'starting');
     if (starting) return Math.min(end, starting.at + maxStepMs);
     const played = step(key, 'call.playback.ended');
@@ -405,16 +486,17 @@ function createTelnyxRuntime({ config, ledger, restore }) {
 
   async function stop(leg, hangup) {
     const { key } = owned(leg);
+    const id = randomUUID();
     const won = voice.transition(() => {
       if (step(key, 'call.hangup') || step(key, 'hangup')) return false;
       put(key, 'blocked', true);
       voice.block(key);
-      return put(key, 'hangup', true);
+      return put(key, 'hangup', { id });
     });
     if (!won) return;
     try {
       const signal = AbortSignal.timeout(timeoutMs);
-      await bounded(() => hangup(leg, randomUUID(), signal), timeoutMs);
+      await bounded(() => hangup(leg, id, signal), timeoutMs);
     } catch { put(key, 'hangup_pending', true); }
   }
 

@@ -40,16 +40,21 @@ function verificationKey(key) {
     base64(key, 32)]), format: 'der', type: 'spki' });
 }
 
-function readEvent(raw) {
+function parseTelnyxJson(raw) {
   const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw);
   let members = 0;
-  const { data } = JSON.parse(text, function count(key, value) {
+  const parsed = JSON.parse(text, function count(key, value) {
     if (!Array.isArray(this)) members++;
     return value;
   });
   // Count includes JSON.parse's synthetic root. Duplicate names, including
   // escaped equivalents, would have disappeared before the reviver ran.
   check(members === text.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length);
+  return parsed;
+}
+
+function readEvent(raw) {
+  const { data } = parseTelnyxJson(raw);
   const { id, event_type: type, occurred_at: occurredAt, payload: source } = data;
   check(data.record_type === 'event' && typeof type === 'string' && Object.hasOwn(eventFields, type));
   check(typeof occurredAt === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(occurredAt));
@@ -200,4 +205,4 @@ function createTelnyxWire(options) {
   return Object.freeze({ verify, command, watchdog });
 }
 
-module.exports = { createTelnyxWire };
+module.exports = { createTelnyxWire, parseTelnyxJson };

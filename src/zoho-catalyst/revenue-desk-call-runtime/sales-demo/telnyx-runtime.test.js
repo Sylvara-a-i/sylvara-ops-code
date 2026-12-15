@@ -2,12 +2,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { generateKeyPairSync, sign } = require('node:crypto');
+const { generateKeyPairSync, randomBytes, sign } = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
 const { fixture, company, keySecret, mailFrom, qaMailbox, NOW, finalNumber, empty, origin } = require('./demo-fixture');
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { createCatalystEffects } = require('./catalyst-effects');
 const { receptionistTemplate } = require('./telnyx-template');
-const { createConversationReader } = require('./telnyx-conversation');
 
 const { publicKey, privateKey } = generateKeyPairSync('ed25519');
 const toolSecret = 'offline-synthetic-tool-access-only';
@@ -28,6 +28,7 @@ function cloud() {
       rows.set(row.OPERATION_KEY, { ...row, ROWID: String(rows.size + 1) });
       if (state.lose) throw new Error('reply lost');
       if (row.KIND === 'admission') return state.pauseAdmission?.();
+      if (row.KIND === state.pauseAction) return state.pauseCommand();
     } };
   } }) };
   const auditor = { zcql: () => ({ executeZCQLQuery(q) {
@@ -84,23 +85,28 @@ async function setup(t, useMail = false, watchdog) {
     connectionId, model, effects: provider.store, readRoute: ({ visitKey }) => [{ ...pin, visitKey }], watchdog,
     async readConsent(details) {
       await state.pauseConsent?.();
-      return [{ ...details, ...consent }];
+      return [{ ...details, observedAt: state.at, ...consent,
+        status: state.conversationPatch?.consentStatus ?? consent.status }];
     },
-    readConversation: createConversationReader({ timeoutMs: 300,
-      lookup: callKey => [{ callKey, conversationId: record.conversation,
-        consentStatus: state.conversationPatch?.consentStatus ?? 'verified_active' }],
-      request: ({ method, path }) => {
+    callIndex: { key: randomBytes(32),
+      get: ({ method, path }) => {
         assert.equal(method, 'GET');
-        const metadata = { assistant_id: assistantId,
-          assistant_version_id: state.conversationPatch?.assistantVersionId ?? assistantVersionId };
-        return { status: 200, body: { data: path.endsWith('/quality')
-          ? { ...metadata, duration_ms: 1900, ended_at: new Date(record.start + 9000).toISOString(),
-            conversation_id: state.conversationPatch?.conversationId ?? record.conversation }
-          : { id: record.conversation, metadata } } };
-      } }),
-    request({ path, body }) {
+        (state.conversationReads ??= []).push(path);
+        assert.equal(path, '/v2/ai/conversations/' + record.conversation);
+        const metadata = { assistant_id: assistantId, ...state.metadataPatch };
+        return { status: 200, body: { data: { id: record.conversation, metadata } } };
+      },
+      readEvidence({ callKey, terminal }) {
+        if (state.missingProof) return [];
+        const row = { callKey, conversationId: record.conversation, assistantId, assistantVersionId,
+          ...(terminal ? { status: 'ended', aiDurationMs: 1900 } : { status: 'observed' }),
+          ...state.conversationPatch };
+        return state.doubleProof ? [row, row] : [row];
+      } },
+    async request({ path, body }) {
       const action = path.split('/').at(-1);
       commands.push({ action, body });
+      if (action === 'ai_assistant_start') await state.pauseStart?.();
       if (action === state.loseCommand) throw new Error('ambiguous');
       return { status: 200, body: { data: { result: 'ok', conversation_id: record.conversation } } };
     } };
@@ -160,7 +166,7 @@ async function setup(t, useMail = false, watchdog) {
   const ended = () => packet('conversation.ended', 9000, { assistant_id: assistantId,
     conversation_id: record.conversation, messages: [{ text: 'private fixture never stored' }] });
   const hangup = () => packet('hangup', 9100, { hangup_cause: 'normal_clearing' });
-  return { ...f, app, provider, pin, record, commands, packet, send, start, notice, gathered, playback,
+  return { ...f, app, provider, pin, record, commands, packet, send, start, notice, gathered, playback, telnyx,
     admit, tool, initial, ended, hangup, consent, result, restart: (edits = {}) => f.start({ ...overrides, ...edits }) };
 }
 
@@ -182,6 +188,104 @@ function monitor() {
   } };
   return { settings, state, leg };
 }
+
+async function pauseAssistantStart(f) {
+  const worker = f.restart({ timeoutMs: 3000 });
+  const start = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  f.state.pauseStart = () => { start.resolve(); return reply.promise; };
+  const pending = worker.telnyx.receive(f.packet('gather.ended', 6700, f.gathered()));
+  await start.promise;
+  return async () => {
+    reply.resolve();
+    const result = await pending;
+    f.stop(worker);
+    return result;
+  };
+}
+
+test('signed creation racing the start response binds one private index across workers and restarts', async t => {
+  const f = await setup(t, false, monitor().settings);
+  await f.notice();
+  const peer = f.restart();
+  const resume = await pauseAssistantStart(f);
+  const packet = f.packet('conversation.created', 6800, { conversation_id: f.record.conversation,
+    messages: [{ text: 'never index this' }] });
+  const results = await Promise.all([f.app.telnyx.receive(packet), peer.telnyx.receive(packet)]);
+  assert.equal(await resume(), 'started');
+  assert.deepEqual(results, ['waiting', 'waiting']);
+  const rows = f.rows('DemoVoiceSteps').filter(r => r.stage === 'conversation_lookup');
+  assert.equal(rows.length, 1);
+  for (const value of [f.record.session, f.record.leg, f.record.conversation, 'never index this',
+    f.telnyx.callIndex.key.toString('base64url')]) assert.equal(JSON.stringify(rows).includes(value), false);
+  f.stop(f.app);
+  f.stop(peer);
+  const restarted = f.restart();
+  assert.equal(await restarted.telnyx.inspect(), 'watching');
+  assert.equal(f.state.conversationReads.at(-1), '/v2/ai/conversations/conversation-a');
+  assert.equal(f.commands.filter(c => c.action === 'ai_assistant_start').length, 1);
+});
+
+test('signed creation alone cannot extend the watchdog when the start acknowledgment stalls', async t => {
+  const f = await setup(t, false, monitor().settings);
+  await f.notice();
+  const resume = await pauseAssistantStart(f);
+  assert.equal(await f.send('conversation.created', 6800, { conversation_id: f.record.conversation }), 'waiting');
+  f.state.at = NOW + 9800;
+  const peer = f.restart();
+  assert.equal(await peer.telnyx.inspect(), 'hold');
+  assert.equal(await resume(), 'hold');
+  assert.equal(f.commands.filter(c => c.action === 'hangup').length, 1);
+  assert.equal(f.commands.filter(c => c.action === 'ai_assistant_start').length, 1);
+  empty(f);
+});
+
+test('a changed key, altered index, missing hosted admission or changed consent prevents a conversation GET', async t => {
+  for (const fault of ['key', 'ciphertext', 'admission', 'receipt', 'stale', 'call']) {
+    const f = await setup(t, false, monitor().settings);
+    await f.admit();
+    if (fault === 'key') f.telnyx.callIndex.key = randomBytes(32);
+    if (fault === 'ciphertext') {
+      const db = new DatabaseSync(f.database);
+      try {
+        const old = f.rows('DemoVoiceSteps').find(row => row.stage === 'conversation_lookup').observation;
+        const bytes = Buffer.from(old, 'base64url');
+        bytes[bytes.length - 1] ^= 1;
+        db.prepare("UPDATE DemoVoiceSteps SET observation=? WHERE stage='conversation_lookup'").run(bytes.toString('base64url'));
+      } finally { db.close(); }
+    }
+    if (fault === 'admission') f.provider.state.hideKind = 'admission';
+    if (fault === 'receipt') f.consent.receiptRef = 'different';
+    if (fault === 'stale') f.consent.observedAt = NOW;
+    if (fault === 'call') f.consent.callKey = 'call_' + 'f'.repeat(64);
+    const peer = f.restart();
+    assert.equal(await peer.telnyx.inspect(), 'hold', fault);
+    assert.equal(f.state.conversationReads.length, 1, fault);
+    assert.equal(f.commands.filter(c => c.action === 'hangup').length, 1, fault);
+    empty(f);
+  }
+});
+
+test('a conversation claimed by A cannot be looked up or committed for B', async t => {
+  const f = await setup(t);
+  await f.admit();
+  await f.app.telnyx.receive(f.hangup());
+  assert.equal((await f.post('close', 0, 'operations', f.app)).status, 303);
+  assert.equal((await f.post('prepare', 0, 'operations', f.app)).status, 303);
+  Object.assign(f.record, { session: 'session-b', leg: 'leg-b', start: NOW + 10000 });
+  f.consent.receiptRef = 'receipt-b';
+  for (const name of ['playbackStartedAt', 'playbackCompletedAt', 'gatherOpenedAt']) f.consent[name] += 10000;
+  f.consent.digits[0].at += 10000;
+  f.consent.digits[0].releasedAt += 10000;
+  await f.notice();
+  assert.equal(await f.send('gather.ended', 6700, f.gathered()), 'started');
+  assert.equal(await f.send('conversation.created', 6800, { conversation_id: f.record.conversation }), 'hold');
+  assert.equal(f.state.conversationReads.length, 1);
+  for (const stage of ['conversation_lookup', 'call.conversation.created']) {
+    assert.equal(f.rows('DemoVoiceSteps').filter(r => r.stage === stage).length, 1);
+  }
+  empty(f);
+});
 
 test('monitor requires the original signed identity and rejects partial lists or contradictory call status', async t => {
   const { settings, state, leg } = monitor();
@@ -302,7 +406,8 @@ test('signed Telnyx call to shared intake, Catalyst claims, Zoho dispatch and in
   assert.doesNotMatch(JSON.stringify(metrics), /5550109|Alex|Harbor|00010|visitKey|callKey|inboxRef/);
   for (const role of ['other', 'operator']) assert.equal((await f.get(metricsUrl, role, f.app)).status, 404);
   assert.equal(f.state.submitted.length, 1);
-  assert.deepEqual([...f.provider.rows.values()].map(r => r.KIND), ['admission', 'request', 'notification', 'submission', 'inbox']);
+  assert.deepEqual([...f.provider.rows.values()].map(r => r.KIND), ['answer', 'playback_start', 'gather',
+    'admission', 'ai_assistant_start', 'request', 'notification', 'submission', 'inbox']);
   assert.doesNotMatch(JSON.stringify(['DemoVoiceSteps', 'DemoEvents', 'DemoRequests'].map(f.rows)),
     /202\) 555-0107|private fixture|v3:synthetic|Bearer /);
 });
@@ -500,6 +605,21 @@ test('a conflicting final confirmation stays held even when the tool is the last
   empty(f);
 });
 
+test('metadata cannot certify the per-call version, ownership or measured AI usage', async t => {
+  for (const patch of [{ missingProof: true }, { doubleProof: true },
+    { metadataPatch: { assistant_version_id: 'other' } }, { conversationPatch: { aiDurationMs: 0 } },
+    { conversationPatch: { callKey: 'call_' + 'f'.repeat(64) } }]) {
+    const f = await setup(t);
+    await f.admit();
+    await f.app.telnyx.tool(f.tool());
+    await f.app.telnyx.receive(f.ended());
+    Object.assign(f.state, { metadataPatch: { assistant_version_id: assistantVersionId, duration_ms: 1900 } }, patch);
+    assert.equal(await f.app.telnyx.receive(f.hangup()), 'hold');
+    assert.ok(f.state.conversationReads.every(path => path === '/v2/ai/conversations/conversation-a'));
+    empty(f);
+  }
+});
+
 test('a second press before gather completion contradicts the independent receipt', async t => {
   const f = await setup(t);
   await f.notice();
@@ -521,12 +641,80 @@ test('Catalyst sole winner and independent readback survive lost insert replies 
   const grant = { provider: 'telnyx', callKey: 'call_' + '1'.repeat(64), admissionKey: binding,
     carrierLegRef: '2'.repeat(64), consentReceiptRef: '3'.repeat(64) };
   assert.equal(await c.store.commit('admission', key, binding, null, grant), true);
+  const before = c.rows.size;
+  await c.store.verify('admission', key, binding, null, grant);
+  await assert.rejects(c.store.verify('admission', key, binding, null, { ...grant, carrierLegRef: key }));
+  assert.equal(c.rows.size, before);
   await assert.rejects(c.store.commit('admission', 'f'.repeat(64), binding, null, grant));
   await assert.rejects(c.store.commit('notification', key, 'c'.repeat(64)));
   c.state.mismatch = true;
   await assert.rejects(claim());
   c.state.hide = true;
   await assert.rejects(claim());
+});
+
+test('two command writers share one durable winner per visit, physical leg and call across restarts', async () => {
+  const c = cloud();
+  c.state.lose = true;
+  const claim = { action: 'answer', visitKey: '1'.repeat(64), callKey: 'call_' + '2'.repeat(64),
+    legRef: '3'.repeat(64), binding: '4'.repeat(64) };
+  const retry = patch => createCatalystEffects(c.options).claimCommand({ ...claim, ...patch });
+  const winners = await Promise.all([c.store.claimCommand(claim), retry()]);
+  assert.equal(winners.filter(Boolean).length, 1);
+  assert.equal(winners.find(Boolean), [...c.rows.values()][0].OWNER);
+  assert.equal(await retry(), null);
+  await assert.rejects(retry({ binding: '5'.repeat(64) }));
+  await assert.rejects(retry({ visitKey: '6'.repeat(64), callKey: 'call_' + '7'.repeat(64) }));
+  await assert.rejects(retry({ visitKey: '6'.repeat(64), legRef: '7'.repeat(64) }));
+  await assert.rejects(retry({ action: 'transfer' }));
+  assert.equal(c.rows.size, 1);
+});
+
+test('provider command IDs match the independently verified claims even after every insert reply is lost', async t => {
+  const f = await setup(t);
+  f.provider.state.lose = true;
+  await f.admit();
+  for (const { action, body } of f.commands) {
+    const entries = [...f.provider.rows.values()].filter(row => row.KIND === action);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].OWNER, body.command_id);
+    assert.equal(entries[0].CONTENT, entries[0].BINDING);
+    assert.doesNotMatch(JSON.stringify(entries), /Harbor|synthetic-leg|session-a|notice-1/);
+  }
+  assert.equal(f.commands.length, 4);
+});
+
+test('an unreadable command reservation consumes the attempt without dispatch or redelivery', async t => {
+  const f = await setup(t);
+  f.provider.state.hideKind = 'answer';
+  const packet = f.packet('initiated', 10, f.initial);
+  assert.equal(await f.app.telnyx.receive(packet), 'hold');
+  f.provider.state.hideKind = null;
+  assert.equal(await f.restart().telnyx.receive(packet), 'replay');
+  assert.deepEqual(f.commands.map(c => c.action), ['hangup']);
+  assert.equal(f.provider.rows.size, 1);
+  empty(f);
+});
+
+test('expiry, route drift or consent withdrawal during command ownership prevent AI dispatch', async t => {
+  for (const change of ['expired', 'drift', 'revoked']) {
+    const f = await setup(t);
+    await f.notice();
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    f.provider.state.pauseAction = 'ai_assistant_start';
+    f.provider.state.pauseCommand = () => { entered.resolve(); return resume.promise; };
+    const pending = f.send('gather.ended', 6700, f.gathered());
+    await entered.promise;
+    if (change === 'expired') f.state.at = NOW + 120000;
+    if (change === 'drift') f.pin.recording = true;
+    if (change === 'revoked') f.consent.status = 'revoked';
+    resume.resolve();
+    assert.equal(await pending, 'hold');
+    assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'gather', 'hangup']);
+    assert.equal([...f.provider.rows.values()].filter(r => r.KIND === 'ai_assistant_start').length, 1);
+    empty(f);
+  }
 });
 
 test('terminal redelivery closes a pending read after restart without a second provider action', async t => {
@@ -609,7 +797,7 @@ test('a delayed Catalyst read after request or submission can recover without a 
     assert.equal(f.rows('DemoCalls')[0].conflict, 0);
     assert.equal(f.state.submitted.length, 1);
     assert.ok(f.rows('DemoNotifications')[0].inboxRef);
-    assert.equal(f.provider.rows.size, 5);
+    assert.equal(f.provider.rows.size, 9);
   }
 });
 

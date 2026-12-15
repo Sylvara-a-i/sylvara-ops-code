@@ -8,6 +8,7 @@ const { e164, identifier, integer, isPlainObject, unixMillis } =
 const { check } = require('./ledger');
 const { exact } = require('./evidence');
 const { receptionistTemplate } = require('./telnyx-template');
+const { parseTelnyxJson } = require('./telnyx-wire');
 
 const digest = s => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
 const segment = s => typeof s === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(s);
@@ -123,15 +124,63 @@ function validateResources(resources, a, keySecret) {
     preConsentMediaIsolated: a.preConsentMediaIsolated });
 }
 
+// Only inspect() constructs paths. Keep this transport private so a caller
+// cannot turn the host's managed connection into an arbitrary Telnyx client.
+function managedReader(connection, accountRef, now) {
+  const { connectionId, fetch, expiresAt } = connection;
+  check(segment(connectionId) && typeof fetch === 'function' && fetch !== globalThis.fetch);
+  function current() {
+    check(connection.enabled === true && connection.environment === 'Development'
+      && connection.accountRef === accountRef && connection.connectionId === connectionId
+      && connection.fetch === fetch && connection.expiresAt === expiresAt
+      && connection.readOnly === true && connection.retries === 0
+      && unixMillis(now(), 'time') < unixMillis(expiresAt, 'expiry'));
+  }
+  current();
+  return async ({ method, path, signal }) => {
+    current();
+    signal.throwIfAborted();
+    check(method === 'GET');
+    const url = 'https://api.telnyx.com' + path;
+    const response = await connection.fetch(url, { method: 'GET', redirect: 'error',
+      headers: { accept: 'application/json' }, cache: 'no-store', signal });
+    const reader = response?.body?.getReader();
+    try {
+      check(reader && response.status === 200 && !response.redirected
+        && (!response.url || response.url === url)
+        && /^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? ''));
+      const chunks = [];
+      let size = 0;
+      for (;;) {
+        signal.throwIfAborted();
+        const { done, value } = await reader.read();
+        if (done) break;
+        check(value instanceof Uint8Array && value.byteLength > 0);
+        size += value.byteLength;
+        check(size <= 256 * 1024);
+        chunks.push(value);
+      }
+      current();
+      return { accountRef, status: 200, body: parseTelnyxJson(Buffer.concat(chunks)) };
+    } finally {
+      if (reader) void reader.cancel().catch(() => {});
+    }
+  };
+}
+
 /**
  * Host supplies a private GET-only client restricted to one Telnyx account,
  * with bounded JSON replies, no redirects and no retries. readApproval must
  * authenticate one independent, revocable visit grant. GETs cannot establish
  * a pre-start version lock, media isolation, a notice hash or a caller's assent.
  */
-function createTelnyxRouteReader({ accountRef, keySecret, request, readApproval, now, timeoutMs }) {
+function createTelnyxRouteReader({ accountRef, keySecret, request, connection, readApproval, now, timeoutMs }) {
   identifier(accountRef, 'account reference');
   integer(timeoutMs, 'timeout', 1, 5000);
+  if (connection !== undefined) {
+    check(connection && request === undefined && typeof now === 'function');
+    request = managedReader(connection, accountRef, now);
+  }
   check(typeof keySecret === 'string' && keySecret.length >= 32 && typeof now === 'function'
     && typeof request === 'function' && typeof readApproval === 'function' && request !== readApproval);
 

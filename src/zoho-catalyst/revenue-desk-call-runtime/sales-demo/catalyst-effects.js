@@ -12,6 +12,7 @@ const { check } = require('./ledger');
 const TABLE = 'DemoVoiceEffectsV1';
 const KEY = /^[a-f0-9]{64}$/;
 const TYPES = new Set(['admission', 'request', 'notification', 'submission', 'inbox', 'office']);
+const COMMANDS = new Set(['answer', 'playback_start', 'gather', 'ai_assistant_start']);
 class EffectPending extends Error {}
 
 function createCatalystEffects({ environment, table, writer, auditor, keySecret, timeoutMs }) {
@@ -60,6 +61,23 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     const call = admission?.callKey.slice(5) ?? digest('other-call', operation);
     const leg = admission?.carrierLegRef ?? digest('other-leg', operation);
     const receipt = admission?.consentReceiptRef ?? digest('other-receipt', operation);
+    return persist({ operation, kind, binding, content, owner, call, leg, receipt }, readOnly);
+  }
+
+  // The immutable winner's UUID is the provider command_id. A fresh process
+  // must never recover a dispatch right just by observing an existing row.
+  async function claimCommand({ action, visitKey, callKey, legRef, binding }) {
+    check(COMMANDS.has(action) && typeof callKey === 'string' && /^call_[a-f0-9]{64}$/.test(callKey)
+      && [visitKey, legRef, binding].every(value => typeof value === 'string' && KEY.test(value)));
+    const owner = randomUUID();
+    const operation = digest('command', action, visitKey);
+    const won = await persist({ operation, kind: action, binding, content: binding, owner,
+      call: digest('command-call', action, callKey), leg: digest('command-leg', action, legRef),
+      receipt: digest('command-receipt', operation) }, false);
+    return won ? owner : null;
+  }
+
+  async function persist({ operation, kind, binding, content, owner, call, leg, receipt }, readOnly) {
     const row = { OPERATION_KEY: operation, KIND: kind, BINDING: binding, CONTENT: content, OWNER: owner,
       CALL_KEY: call, LEG_KEY: leg, RECEIPT_KEY: receipt,
       SEAL: digest('seal', operation, kind, binding, content, owner, call, leg, receipt) };
@@ -76,8 +94,8 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
       && actual.CALL_KEY === call && actual.LEG_KEY === leg && actual.RECEIPT_KEY === receipt);
     return !readOnly && actual.OWNER === owner;
   }
-  return Object.freeze({ commit, verify: (kind, key, binding, report = null) =>
-    commit(kind, key, binding, report, null, true) });
+  return Object.freeze({ commit, claimCommand, verify: (kind, key, binding, report = null, admission = null) =>
+    commit(kind, key, binding, report, admission, true) });
 }
 
 module.exports = { createCatalystEffects, EffectPending };
