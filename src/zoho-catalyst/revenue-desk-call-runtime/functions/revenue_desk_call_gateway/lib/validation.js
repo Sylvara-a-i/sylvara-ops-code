@@ -348,9 +348,8 @@ function validateInboundPayload(input) {
   invariant(value.event === 'call_inbound', 'INVALID_EVENT', 'Unsupported inbound event.');
   const inbound = object(value.call_inbound, 'inbound webhook.call_inbound');
   exactKeys(inbound, ['call_id', 'agent_id', 'agent_version', 'from_number', 'to_number', 'custom_sip_headers'], 'inbound webhook.call_inbound');
-  // Retell may supply a preallocated call ID before the call exists. Validate
-  // and discard it here: it is not admission, call completion, or ownership
-  // evidence, and does not replace the existing signed receipt/metadata path.
+  // The shared Free Test projection deliberately excludes provider identifiers.
+  // The separate Launch projection below requires both identifiers at ingress.
   if (inbound.call_id !== undefined) identifier(inbound.call_id, 'inbound webhook.call_inbound.call_id');
   if (inbound.custom_sip_headers !== undefined) {
     const headers = object(inbound.custom_sip_headers, 'inbound webhook.call_inbound.custom_sip_headers');
@@ -369,6 +368,20 @@ function validateInboundPayload(input) {
     fromNumber: e164(value.call_inbound.from_number, 'inbound webhook.call_inbound.from_number'),
     toNumber: e164(value.call_inbound.to_number, 'inbound webhook.call_inbound.to_number'),
   });
+}
+
+// Only a lookup reference crosses the SIP boundary. Neither the header nor
+// Retell's preallocated ID establishes consent or ownership on its own.
+function validateLaunchInboundPayload(input) {
+  const inbound = validateInboundPayload(input);
+  const { call_id: callId, custom_sip_headers: headers } = input.call_inbound;
+  const uui = headers?.['user-to-user'];
+  invariant(inbound.agentId === null && inbound.agentVersion === null
+    && typeof uui === 'string' && Object.keys(headers).length === 1
+    && /^[0-9a-f]{64};encoding=hex$/.test(uui),
+  'INVALID_SCHEMA', 'Launch requires an unassigned inbound route and one transfer reference.');
+  return Object.freeze({ ...inbound, callId: identifier(callId, 'Launch call ID'),
+    transferRef: uui.slice(0, 64) });
 }
 
 function validateEventEnvelope(input) {
@@ -423,6 +436,7 @@ module.exports = {
   assertNotificationHandoffReady,
   assertExecutionTimingSupported,
   validateInboundPayload,
+  validateLaunchInboundPayload,
   validateEventEnvelope,
   validateOutcome,
   validateSourceRevision,

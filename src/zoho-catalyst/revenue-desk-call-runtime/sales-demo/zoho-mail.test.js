@@ -1,0 +1,222 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
+const { createZohoMailAdapter } = require('./zoho-mail');
+const { fixture, complete, NOW, keySecret, qaMailbox, mailFrom } = require('./demo-fixture');
+
+const operationKey = 'demo_' + 'a'.repeat(64);
+const payloadDigest = 'b'.repeat(64);
+const subject = 'Demo internal QA request ' + operationKey;
+const content = 'Synthetic & internal · QA\nSecond line\nThird line';
+const message = { from_email: mailFrom, to_email: [qaMailbox], subject, content, html_mode: false };
+const messageKey = keyedDigest(keySecret, 'demo-envelope/1', [operationKey, payloadDigest, JSON.stringify(message)]);
+const packet = { operationKey, messageKey, message };
+const context = { operationKey, messageKey, payloadDigest, claimed: NOW };
+const options = { signal: new AbortController().signal, payloadDigest };
+const held = { message: 'Demo mail evidence unconfirmed.' };
+// Intentionally exceed Number.MAX_SAFE_INTEGER to exercise lossless JSON IDs.
+const inboxId = '1'.padStart(19, '7');
+const sentId = '2'.padStart(19, '7');
+const status = { code: 200, description: 'success' };
+const success = data => Response.json({ status, data });
+const raw = body => new Response(body, { headers: { 'Content-Type': 'application/json;charset=UTF-8' } });
+const base = 'https://mail.zoho.com/api/accounts/';
+const hit = { messageId: inboxId, subject, folderId: '300', fromAddress: mailFrom,
+  toAddress: '&quot;Internal QA&quot;&lt;' + qaMailbox + '&gt;', ccAddress: 'Not Provided',
+  receivedTime: String(NOW + 12000), hasAttachment: '0', hasInline: 'false' };
+const row = n => ({ messageId: String(n), folderId: '300', subject: 'Unrelated' });
+
+// Mock only the managed HTTP boundary. Provision the audit response independently
+// even when testing a lost send response, without treating a POST as delivery.
+function clients() {
+  const calls = [];
+  const identity = { environment: 'Development', dataCenter: 'US', expiresAt: NOW + 120000 };
+  const state = {
+    send: body => success({ ...body, messageId: sentId }),
+    list: () => success([hit]),
+    content: () => raw(JSON.stringify({ status, data: { messageId: inboxId, content: content.replaceAll('\n', '\r\n') } })
+      .replace('"' + inboxId + '"', inboxId)),
+  };
+  const outbound = { ...identity, connectionId: 'send', accountId: '100', address: mailFrom,
+    scope: 'ZohoMail.messages.CREATE', soleRecipient: qaMailbox, fetch(url, init) {
+      calls.push({ url, ...init });
+      return state.send(JSON.parse(init.body));
+    } };
+  const audit = { ...identity, connectionId: 'audit', accountId: '200', address: qaMailbox,
+    scope: 'ZohoMail.messages.READ', dedicated: true, inboxFolderId: '300', forwardingDisabled: true,
+    fetch(url, init) {
+      calls.push({ url, ...init });
+      return url.endsWith('/content') ? state.content() : state.list(Number(new URL(url).searchParams.get('start')));
+    } };
+  const config = { enabled: true, environment: 'Development', dataCenter: 'US', keySecret, mailFrom, qaMailbox,
+    senderAccountId: '100', inboxAccountId: '200', inboxFolderId: '300', now: () => NOW + 12000, outbound, audit };
+  return { calls, state, config, outbound, audit, adapter: () => createZohoMailAdapter(config) };
+}
+
+test('defaults off and refuses unpinned, expired, shared or unrestricted identities', async () => {
+  const { config, outbound, audit, calls } = clients();
+  for (const disabled of [createZohoMailAdapter(), createZohoMailAdapter({ ...config, enabled: 'true' })]) {
+    await assert.rejects(disabled.submit(packet, options), held);
+    await assert.rejects(disabled.readInbox(subject, context), held);
+  }
+  for (const change of [{ environment: 'Production' }, { dataCenter: 'EU' }, { keySecret: '' },
+    { timeoutMs: 0 }, { timeoutMs: 6000 }, { inboxFolderId: '../300' }, { senderAccountId: '200' },
+    { qaMailbox: mailFrom }, { mailFrom: mailFrom + '\r\nBcc: ' + qaMailbox },
+    { qaMailbox: qaMailbox + ',' + mailFrom }, { outbound: audit },
+    ...[{ scope: 'ZohoMail.messages.ALL' }, { connectionId: audit.connectionId }, { fetch: audit.fetch },
+      { fetch: globalThis.fetch }, { soleRecipient: mailFrom }, { address: qaMailbox },
+      { expiresAt: NOW }].map(p => ({ outbound: { ...outbound, ...p } })),
+    ...[{ accountId: '100' }, { inboxFolderId: '301' }, { scope: outbound.scope }, { forwardingDisabled: false },
+      { dedicated: false }, { environment: 'Production' }].map(p => ({ audit: { ...audit, ...p } }))]) {
+    assert.throws(() => createZohoMailAdapter({ ...config, ...change }), held);
+  }
+  const adapter = createZohoMailAdapter(config);
+  audit.address = mailFrom;
+  await assert.rejects(adapter.submit(packet, options), held);
+  await assert.rejects(adapter.readInbox(subject, context), held);
+  assert.equal(calls.length, 0);
+});
+
+test('one pinned plaintext send returns only opaque correlated acceptance', async () => {
+  const { adapter, calls } = clients();
+  const result = await adapter().submit(packet, options);
+  assert.deepEqual(result, { operationKey, messageKey, status: 'accepted',
+    receiptRef: 'mail_' + keyedDigest(keySecret, 'demo-mail-sent/1', ['100', sentId]) });
+  assert.equal(calls.length, 1);
+  const [post] = calls;
+  assert.equal(post.url, base + '100/messages');
+  assert.equal(post.method, 'POST');
+  assert.equal(post.redirect, 'error');
+  assert.deepEqual(post.headers, { Accept: 'application/json', 'Content-Type': 'application/json' });
+  assert.deepEqual(JSON.parse(post.body), { fromAddress: mailFrom, toAddress: qaMailbox,
+    subject, content, mailFormat: 'plaintext' });
+});
+
+test('invalid envelopes stop before any mailbox request', async () => {
+  const { adapter, calls } = clients();
+  const a = adapter();
+  for (const change of [{ messageKey: payloadDigest }, { operationKey: 'launch_' + 'a'.repeat(64) },
+    { extra: true }, ...[{ to_email: [qaMailbox, mailFrom] }, { from_email: qaMailbox }, { html_mode: true },
+      { cc: [] }, { subject: subject + '\n' }, { content: content + '!' }].map(p => ({ message: { ...message, ...p } }))]) {
+    await assert.rejects(a.submit({ ...packet, ...change }, options), held);
+  }
+  for (const opts of [{}, { ...options, payloadDigest: messageKey }, { ...options, signal: AbortSignal.abort() }]) {
+    await assert.rejects(a.submit(packet, opts), held);
+  }
+  await assert.rejects(a.readInbox(subject, { ...context, claimed: NOW + 12001 }), held);
+  await assert.rejects(a.readInbox(subject + '!', context), held);
+  assert.equal(calls.length, 0);
+});
+
+test('ambiguous submissions abort without leaked errors, retries or positive receipts', async () => {
+  for (const send of [() => { throw new Error('provider body ' + qaMailbox); }, () => new Promise(() => {}),
+    () => new Response('busy', { status: 429 }), () => new Response('moved', { status: 302 }),
+    () => success({ messageId: sentId }), () => success('x'.repeat(16384)), () => raw('{'),
+    body => Response.json({ status: { code: 400, description: 'failure' }, data: { ...body, messageId: sentId } }),
+    body => raw(JSON.stringify({ status, data: { ...body, messageId: sentId } }).replace('"code":', '"code":500,"code":')),
+    ...[{ bccAddress: mailFrom }, { mailFormat: 'html' }, { toAddress: mailFrom }, { subject: 'wrong' }, { content: 'wrong' },
+      { messageId: '123/abc' }].map(p => body => success({ ...body, messageId: sentId, ...p }))]) {
+    const { adapter, calls, config, state } = clients();
+    state.send = send;
+    config.timeoutMs = 30;
+    await assert.rejects(adapter().submit(packet, options), held);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].signal.aborted, true);
+  }
+});
+
+test('folder scans are complete, stable and bound to independent content with a lossless numeric ID', async () => {
+  const { adapter, calls, state } = clients();
+  state.list = start => success(start === 1 ? Array.from({ length: 50 }, (_, i) => row(i + 1)) : [hit]);
+  assert.deepEqual(await adapter().readInbox(subject, context), [{
+    inboxRef: 'inbox_' + keyedDigest(keySecret, 'demo-mail-inbox/1', ['200', '300', inboxId]),
+    receivedAt: NOW + 12000, from: mailFrom, to: [qaMailbox], cc: [], bcc: [], subject, content }]);
+  for (const call of calls) {
+    assert.equal(call.method, 'GET');
+    assert.equal(call.redirect, 'error');
+    assert.equal(call.cache, 'no-store');
+    assert.ok(!call.body);
+  }
+  const page = start => base + '200/messages/view?folderId=300&start=' + start
+    + '&limit=50&sortBy=messageId&sortorder=false&includeto=true&includesent=false&status=all';
+  assert.deepEqual(calls.map(r => r.url), [page(1), page(51), base + '200/folders/300/messages/' + inboxId
+    + '/content', page(1), page(51)]);
+});
+
+test('rejects bad delivery metadata, stale or ambiguous matches and changing scans', async () => {
+  const page = [hit, ...Array.from({ length: 49 }, (_, i) => row(i + 1))];
+  let reads = 0;
+  for (const list of [() => success([]), () => success([hit, row(5), row(5)]),
+    start => success(start === 1 ? page : [{ ...hit, messageId: sentId }]), () => success(page),
+    () => success(++reads === 1 ? [hit] : [row(7), hit]), () => success([...page, row(50)]),
+    ...[{ toAddress: qaMailbox + ',' + mailFrom }, { toAddress: hit.toAddress + hit.toAddress },
+      { fromAddress: qaMailbox }, { folderId: '301' }, { ccAddress: undefined }, { ccAddress: mailFrom },
+      { bccAddress: mailFrom }, { hasAttachment: '1' }, { hasInline: 'true' },
+      { receivedTime: String(NOW - 1) }, { receivedTime: String(NOW + 12001) },
+      { messageId: '../wrong' }].map(p => () => success([{ ...hit, ...p }]))]) {
+    const { adapter, state, calls } = clients();
+    state.list = list;
+    await assert.rejects(adapter().readInbox(subject, context), held);
+    assert.ok(calls.length > 0 && calls.every(c => c.method === 'GET'));
+  }
+});
+
+test('an unexhausted folder or a changed managed role stops further reads', async () => {
+  const f = clients();
+  f.state.list = start => success(Array.from({ length: 50 }, (_, i) => start + i === 1 ? hit : row(start + i)));
+  await assert.rejects(f.adapter().readInbox(subject, context), held);
+  assert.equal(f.calls.length, 4);
+  const g = clients();
+  g.state.list = () => { g.audit.forwardingDisabled = false; return success([hit]); };
+  await assert.rejects(g.adapter().readInbox(subject, context), held);
+  assert.equal(g.calls.length, 1);
+});
+
+test('aborted, rate-limited or timed out folder reads cannot continue to content or send', async () => {
+  const controller = new AbortController();
+  for (const list of [() => new Response('busy', { status: 429 }), () => new Promise(() => {}),
+    () => { controller.abort(); return success([hit]); }]) {
+    const f = clients();
+    f.state.list = list;
+    f.config.timeoutMs = 30;
+    await assert.rejects(f.adapter().readInbox(subject, { ...context, signal: controller.signal }), held);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.calls[0].method, 'GET');
+    assert.equal(f.calls[0].signal.aborted, true);
+  }
+});
+
+test('list summaries and matching subjects cannot substitute for exact content and identity', async () => {
+  for (const data of [{ messageId: sentId, content }, { messageId: inboxId, content: '<div>' + content + '</div>' },
+    { messageId: inboxId, content: content + '\n' }, { messageId: inboxId, summary: content }]) {
+    const f = clients();
+    f.state.content = () => success(data);
+    await assert.rejects(f.adapter().readInbox(subject, context), held);
+    assert.equal(f.calls.length, 2);
+  }
+});
+
+test('demo ledger survives send response loss and restart, then records inbox proof without human acknowledgment', async t => {
+  for (const lost of [false, true]) {
+    const { state, calls, adapter } = clients();
+    if (lost) state.send = () => { throw new Error('response lost'); };
+    const demo = fixture(t, adapter());
+    await complete(demo);
+    const claim = () => demo.rows('DemoNotifications')[0];
+    assert.equal(claim().status, lost ? 'uncertain' : 'accepted');
+    assert.equal(claim().inboxRef, null);
+    assert.equal(await demo.start().receive(demo.ended()), 'replay');
+    assert.equal(calls.length, 1);
+    const body = JSON.parse(calls[0].body);
+    state.list = () => success([{ ...hit, subject: body.subject, toAddress: qaMailbox }]);
+    state.content = () => success({ messageId: inboxId, content: body.content });
+    assert.equal((await demo.post('reconcile')).status, 303);
+    assert.match(claim().inboxRef, /^inbox_[a-f0-9]{64}$/);
+    assert.equal(claim().receivedAt, NOW + 12000);
+    assert.equal(claim().officeRef, null);
+    assert.equal(claim().status, lost ? 'uncertain' : 'accepted');
+    assert.equal(calls.filter(c => c.method === 'POST').length, 1);
+  }
+});

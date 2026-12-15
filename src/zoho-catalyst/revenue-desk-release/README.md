@@ -1,5 +1,50 @@
 # Revenue Desk Release Boundary
 
+### First paid Launch office decisions
+
+[The Development policy](lib/launch-office-policy.js) implements the private
+`resolveEligibility` callback for Launch Catch & Handoff. Keep it outside
+the deployed gateway. It grants no entitlement and has no network client.
+The [tests](test/launch-office-policy.test.js) use two synthetic companies.
+
+Pin the binding and reviewed rule at construction. Supply a bounded, authenticated
+reader that joins current service permission, consent, qualification, the last
+confirmed number and office status for the exact operation and payload. The
+reader owns the freshness window and must invalidate revoked authority.
+Use only the handoff's validated and digested request. Never use caller or
+model output as that review. Missing evidence keeps the operation on hold.
+
+Only a routine callback with a monitored queue may enter ordinary handoff.
+An unanswered transfer attempt requires reconciliation. A definitive
+unavailable result requires separate callback fallback permission. Escalation
+and transfer decisions from `review` are for operator handling only. They
+create no side effect and cannot establish office acknowledgment. Recheck
+the service before any later effect. For suspension or cancellation, stop
+admission separately, verify the original carrier route, reconcile pending
+requests and usage, preserve restricted report access and revoke obsolete
+access. A Billing change alone proves none of these actions.
+
+### Duplicate prevention on an actual operation
+
+Use [assessExclusiveEffect](lib/exclusive-effect-proof.js) on minimized evidence
+from an independently approved, bounded test. The [synthetic cases](test/first-release.test.js)
+define the input shape. This is a consistency check only. There is no provider
+client or permission to run a test here.
+
+Pin the deployment, revision, environment, principal, effect type and destination
+in the expected scope digest. Bind one opaque operation key, independently
+identified reader, expected effect and pre-test baseline. Verify the provider
+constraint and authenticate the evidence before reducing it. Use distinct
+worker-instance digests across the two contenders and the restart. Preserve
+one coordinator's monotonic clock through restoration. A coarse timestamp,
+an ambiguous duplicate response or an incomplete destination read is a hold.
+
+For the lost-acknowledgment case, require an exact claim read before dispatch,
+a fresh restart with no second effect, an independent durable and destination
+read, and a final comparison to the original inert state. Preserve the claim.
+Do not infer engine overlap, inbox receipt from a send response, or a release
+pass from a consistent projection. Keep all actual receipts private.
+
 ### Offline raw usage and Billing link reconciliation
 
 [`lib/noncharging-usage-reconciliation.js`](lib/noncharging-usage-reconciliation.js)
