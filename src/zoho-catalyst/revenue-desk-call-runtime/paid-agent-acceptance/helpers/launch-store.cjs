@@ -14,6 +14,43 @@ function withRowId(row) {
   return { ...row, ROWID: String(row.ROWID) };
 }
 
+// Separate from the existing Catalyst handoff table. A single SQL insert
+// reserves *all* inbound identities, including across independent connections.
+// This tests the required transaction semantics without assuming hosted parity.
+function openAdmissions(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS LaunchAdmissions (
+    authorizationId TEXT NOT NULL UNIQUE, journeyId TEXT NOT NULL UNIQUE,
+    routeId TEXT NOT NULL, routeKey TEXT NOT NULL,
+    carrierCallRef TEXT NOT NULL UNIQUE, consentReceiptRef TEXT NOT NULL UNIQUE,
+    transferRef TEXT NOT NULL UNIQUE, callKey TEXT NOT NULL PRIMARY KEY,
+    signedAt INTEGER NOT NULL, admissionKey TEXT NOT NULL UNIQUE,
+    operationKey TEXT NOT NULL UNIQUE, legRef TEXT UNIQUE, terminalKey TEXT UNIQUE
+  ) STRICT`);
+  const reserve = db.prepare(`INSERT INTO LaunchAdmissions
+    (authorizationId, journeyId, routeId, routeKey, carrierCallRef, consentReceiptRef,
+     transferRef, callKey, signedAt, admissionKey, operationKey)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`);
+  const bind = db.prepare(`UPDATE LaunchAdmissions SET legRef = ?, terminalKey = ?
+    WHERE callKey = ? AND legRef IS NULL AND terminalKey IS NULL`);
+  const lookup = db.prepare('SELECT * FROM LaunchAdmissions WHERE callKey = ?');
+  return {
+    claim(m) {
+      return reserve.run(m.authorizationId, m.journeyId, m.routeId, m.routeKey,
+        m.carrierCallRef, m.consentReceiptRef, m.transferRef, m.callKey, m.signedAt,
+        m.admissionKey, m.operationKey).changes === 1;
+    },
+    find(key) {
+      const row = lookup.get(key);
+      if (!row) return null;
+      const { legRef, terminalKey, ...mapping } = row;
+      return { mapping, legRef, terminalKey };
+    },
+    attach(key, legRef, terminalKey) {
+      return bind.run(legRef, terminalKey, key).changes === 1;
+    },
+  };
+}
+
 // Open the same temporary file again for an independent connection or a
 // restart. SQLite owns the unique index, commits and compare-and-swap writes.
 function openLaunchStore(databasePath) {
@@ -79,6 +116,7 @@ function openLaunchStore(databasePath) {
   };
   return {
     app,
+    admissions: openAdmissions(db),
     store: createLaunchQaOperationStore(app, { environment: 'development', table, platformTimeoutMs: 5000 }),
     table,
     close: () => db.close(),

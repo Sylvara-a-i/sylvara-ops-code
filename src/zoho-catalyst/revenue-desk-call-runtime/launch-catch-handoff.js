@@ -35,6 +35,13 @@ function snapshotBinding(value) {
   return Object.freeze(binding);
 }
 
+// Stable across corrections, delivery retries and changes of call leg. Both
+// the private admission record and the office receipt use this same key.
+function launchOperationKey(keySecret, binding, logicalRequestId) {
+  return `launch_${keyedDigest(keySecret, 'launch-logical-request/1',
+    [binding.environment, binding.companyId, reference(logicalRequestId)])}`;
+}
+
 function singleLine(value, field, maximum) {
   const normalized = string(value, field, { maximum });
   invariant(!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(normalized),
@@ -151,12 +158,14 @@ async function bounded(operation, timeoutMs) {
  */
 function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keySecret,
   resolveEligibility = async () => null, readGreetingConfig = async () => null,
-  readOfficeAcknowledgment = async () => null, handoff, now = Date.now, timeoutMs = 5000 }) {
+  readOfficeAcknowledgment = async () => null, handoff, now = Date.now, timeoutMs = 5000,
+  phoneEvidenceKey = null }) {
   const binding = snapshotBinding(suppliedBinding);
   const bindingJson = JSON.stringify(binding);
   invariant(store && ['unique', 'insertUnique', 'mutate'].every((name) => typeof store[name] === 'function')
     && typeof table === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(table)
     && typeof keySecret === 'string' && keySecret.length >= 32 && keySecret.length <= 256
+    && (phoneEvidenceKey === null || (typeof phoneEvidenceKey === 'string' && /^[a-f0-9]{64}$/.test(phoneEvidenceKey)))
     && typeof resolveEligibility === 'function' && typeof handoff === 'function'
     && typeof readGreetingConfig === 'function' && typeof readOfficeAcknowledgment === 'function'
     && typeof now === 'function' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 60_000,
@@ -212,7 +221,7 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
     return result('handoff_uncertain', request.operationKey, true);
   }
 
-  async function process(input) {
+  async function handle(input, readOnly) {
     let logicalRequestId;
     let intake;
     try {
@@ -225,10 +234,13 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
 
     // The request key excludes mutable facts/configuration/destination. Changing
     // any of those must conflict with this operation, never create a second send.
-    const operationKey = `launch_${keyedDigest(keySecret, 'launch-logical-request/1',
-      [binding.environment, binding.companyId, logicalRequestId])}`;
+    const operationKey = launchOperationKey(keySecret, binding, logicalRequestId);
     const payloadJson = JSON.stringify(intake);
-    const payloadDigest = keyedDigest(keySecret, 'launch-intake/1', [payloadJson]);
+    // Keep the idempotency key stable. A historical non-phone receipt or a
+    // different bridge cannot satisfy this attempt, even for identical facts.
+    const payloadDigest = phoneEvidenceKey === null
+      ? keyedDigest(keySecret, 'launch-intake/1', [payloadJson])
+      : keyedDigest(keySecret, 'launch-phone-intake/1', [phoneEvidenceKey, payloadJson]);
     const request = Object.freeze({ operationKey, binding, intake, payloadDigest });
     let eligibility;
     try {
@@ -250,6 +262,14 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
     const expected = { OPERATION_KEY: operationKey, CONTRACT_VERSION, CLIENT_ID: binding.companyId,
       BINDING_JSON: bindingJson, PAYLOAD_JSON: payloadJson, PAYLOAD_DIGEST: payloadDigest,
       QUALIFICATION_VERSION: eligibility.ruleVersion };
+    // A repeated terminal event can reconcile an office acknowledgment but
+    // cannot recreate a lost operation or start a previously interrupted send.
+    if (readOnly) {
+      try {
+        const row = await bounded(() => store.unique(table, 'OPERATION_KEY', operationKey), timeoutMs);
+        return row ? readResult(row, expected, request) : result('storage_hold', operationKey);
+      } catch { return result('storage_hold', operationKey); }
+    }
     const proposed = { ...expected, OPERATION_VERSION: 1, STATUS: 'Sending', SEND_TOKEN: token,
       PROVIDER_RESULT_REFERENCE: null, ACCEPTANCE_JSON: null,
       CLAIM_EXPIRES_AT: new Date(at + timeoutMs).toISOString(),
@@ -298,7 +318,8 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
     return settle(acceptance);
   }
 
-  return Object.freeze({ startCall, process });
+  return Object.freeze({ startCall, process: input => handle(input, false), read: input => handle(input, true) });
 }
 
-module.exports = { createLaunchCatchHandoff, createLaunchQaMailEnvelope, CONTRACT_VERSION };
+module.exports = { createLaunchCatchHandoff, createLaunchQaMailEnvelope, CONTRACT_VERSION,
+  snapshotBinding, launchOperationKey, bounded };

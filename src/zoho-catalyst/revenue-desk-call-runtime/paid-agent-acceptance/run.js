@@ -111,6 +111,25 @@ const launchGroup = {
     'malformed durable claim or acceptance evidence cannot authorize an effect or success',
   ].map((name) => `launch build: ${name}`),
 };
+const phoneGroup = {
+  id: 'launch-phone-admission', scope: 'synthetic-signed-input-no-media', file: 'launch-phone-admission.test.js',
+  names: [
+    'binds one signed inbound through one office claim and an independent acknowledgment',
+    'rejects unauthenticated ambiguous and unassigned input without a default agent',
+    'requires one active approval and matching carrier evidence',
+    'requires complete playback then exactly one later keypad assent',
+    'reserves all identities once across concurrent calls and changed signatures',
+    'rejects reuse of any one identity under a different Journey or approval',
+    'cannot infer admission from terminal metadata or the called number',
+    'requires the same active evidence and one answered transfer at completion',
+    'holds on uncertain admission or terminal writes even across restart',
+    'preserves the single send after an ambiguous provider outcome',
+    'keeps urgent unavailability and unconfirmed corrections out of the office queue',
+    'rejects missing stale and default routes on both admission and completion',
+    'bounds a stalled lookup and rejects an uncertain claim readback',
+    'holds an old normalized receipt that lacks this admission and bridge',
+  ].map(name => `phone: ${name}`),
+};
 
 function escaped(value) { return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 function metric(tap, name) { return Number(tap.match(new RegExp(`^# ${name} (\\d+)$`, 'm'))?.[1] ?? NaN); }
@@ -141,6 +160,11 @@ function main() {
       runtimeAuthority: false, nativeWiring: 'HOLD',
       implementationSha256: createHash('sha256').update(fs.readFileSync(path.resolve(__dirname,
         '../launch-catch-handoff.js'))).digest('hex'),
+      phoneAdmission: {
+        nativeRoute: 'NOT_VERIFIED', mediaTest: 'NOT_RUN',
+        implementationSha256: createHash('sha256').update(fs.readFileSync(path.resolve(__dirname,
+          '../launch-phone-admission.js'))).digest('hex'),
+      },
       pending: ['caller language and notice', 'qualification and contact rules',
         'service-area and unsupported-request wording', 'escalation and transfer',
         'native binding, isolated persistence and adapter', 'delivery and human-response evidence'],
@@ -162,7 +186,7 @@ function main() {
         ownerDecision: rule.ownerDecision })),
     },
   };
-  for (const group of [...groups, draftGroup, launchGroup]) {
+  for (const group of [...groups, draftGroup, launchGroup, phoneGroup]) {
     const result = spawnSync(process.execPath, [
       '--test', '--test-isolation=none', '--test-reporter=tap',
       '--require', path.join(__dirname, 'offline-guard.cjs'),
@@ -185,6 +209,7 @@ function main() {
       sourceFile: path.relative(root, path.resolve(__dirname, group.file)).split(path.sep).join('/'),
       selectedTests: group.names };
     if (group === launchGroup) report.launchBuild.checks = evidence;
+    else if (group === phoneGroup) report.launchBuild.phoneAdmission.checks = evidence;
     else if (group === draftGroup) report.draftReview.checks = evidence;
     else report.offline.push(evidence);
     if (!passed) {
@@ -194,7 +219,8 @@ function main() {
   report.offlineStatus = report.offline.every((g) => g.status === 'PASS') ? 'PASS' : 'FAIL';
   report.offlinePassedTests = report.offline.reduce((sum, g) => sum + (Number.isFinite(g.passed) ? g.passed : 0), 0);
   report.harnessStatus = report.offlineStatus === 'PASS' && report.draftReview.checks.status === 'PASS'
-    && report.launchBuild.checks.status === 'PASS' ? 'PASS' : 'FAIL';
+    && report.launchBuild.checks.status === 'PASS'
+    && report.launchBuild.phoneAdmission.checks.status === 'PASS' ? 'PASS' : 'FAIL';
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   process.exitCode = report.harnessStatus === 'PASS' ? 0 : 1;
 }
