@@ -66,12 +66,12 @@ async function coldFixture(outcome){
    binding:{environment:'development',sourceRevision:f.runtime.config.sourceRevision,projectId:'123456789',verifiedAt:at-1000,expiresAt:until,
     schemaDigest:sha('schema'),nativeLineageDigest:sha('native'),recipientContractDigest:sha('recipient'),authorizationContractDigest:sha('authorization'),
     storageContractDigest:storage.contractQualificationDigest,storage,
-    readers:{analytics,authorityDigest,crm:{environment:'development',crmApiBaseUrl:'https://www.zohoapis.com/crm/v8',crmOrganizationId:'606',
-     readConnection:'synthetic_report_read',crmOrganizationSha256:sha('org'),form1DestinationSha256:sha('form'),form1PublicSubmissionChannel:request.Submission_Channel,platformTimeoutMs:1000},
+    readers:{analytics,authorityDigest,crm:{environment:'development',crmApiBaseUrl:'https://sandbox.zohoapis.com/crm/v8',crmOrganizationId:'606',
+     readConnection:'synthetic_report_read',crmOrganizationSha256:sha('606'),form1DestinationSha256:sha('form'),form1PublicSubmissionChannel:request.Submission_Channel,platformTimeoutMs:1000},
      privateView:{template:'https://workdrive.zoho.com/file/{resourceId}?version={versionNumber}',qualificationDigest:sha('private URL'),expiresAt:until}},
-    crmProjection:{environment:'development',apiOrigin:'https://www.zohoapis.com',principalQualificationDigest:sha('principal'),schemaDigest:sha('fields'),
+    crmProjection:{environment:'development',apiOrigin:'https://sandbox.zohoapis.com',crmOrganizationSha256:sha('606'),principalQualificationDigest:sha('principal'),schemaDigest:sha('fields'),
      verifiedAt:at-1000,expiresAt:until,timeoutMs:1000,connectionReference:'synthetic_projection'},
-    crmEmail:{environment:'development',provider:'crm_native',apiOrigin:'https://www.zohoapis.com',
+    crmEmail:{environment:'development',provider:'crm_native',apiOrigin:'https://sandbox.zohoapis.com',crmOrganizationSha256:sha('606'),
      fromAddress:'reports@example.invalid',fromName:'Sylvara',
      connectionReference:'synthetic_report_mail',contractQualificationDigest:sha('mail'),senderQualificationDigest:sha('sender'),verifiedAt:at-1000,
      expiresAt:until,timeoutMs:1000,maxReconciliationPages:3}}}};
@@ -133,6 +133,7 @@ async function coldFixture(outcome){
    assert.equal(init.method,'GET');assert.equal(u.searchParams.get('version'),'1');return new Response(wd.resources.get(u.pathname.split('/').at(-1)).bytes,{headers:{'content-type':'application/pdf'}});
   }
   if(u.pathname.startsWith('/workdrive/')){
+   assert.equal(u.origin,'https://www.zohoapis.com');
    assert.equal(init.headers.Authorization,'Zoho-oauthtoken '+'synthetic_workdrive'.padEnd(30,'x'));
    if(u.pathname.endsWith('/upload')){
     assert.equal(init.method,'POST');assert.equal(init.body.get('override-name-exist'),'false');
@@ -143,6 +144,7 @@ async function coldFixture(outcome){
    if(id==='versions')return json({data:wd.resources.get(resource).versions.map(v=>({id:v.versionId,type:'versions',attributes:{resource_id:resource,version_id:v.versionId,version_number:v.versionNumber,file_size:v.sizeBytes}}))});
    return json({data:metadata(id===wd.parent.id?wd.parent:wd.resources.get(id).metadata)});
   }
+  assert.equal(u.origin,'https://sandbox.zohoapis.com');
   if(u.pathname==='/crm/v8/Leads/search'){
    assert.equal(init.headers.Authorization,mail.tokens.synthetic_report_read);
    assert.equal(init.method,'GET');assert.equal(u.searchParams.get('criteria'),`(Intake_Submission_ID:equals:${b.intakeSubmissionId})`);

@@ -1,8 +1,12 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const { RevenueDeskError, invariant } = require('revenue_desk_call_gateway/lib/errors');
 const { NATIVE_CONVERSION_FIELDS } = require('./configuration-conversion-reader');
 
+// The isolated Analytics reader bundles this client without the route-control
+// runtime configuration. Both callers share this exact sandbox destination.
+const CRM_API_BASE_URL = 'https://sandbox.zohoapis.com/crm/v8';
 const PUBLIC_LINEAGE_FIELDS = Object.freeze([
   'id', 'Intake_Submission_ID', 'Submission_Channel', 'Free_Test_Request_Submitted_At',
   'Entry_Offer', 'Free_Test_Contact_Consent', 'Free_Test_Contact_Consent_At',
@@ -155,13 +159,16 @@ function parseTransitionId(json, name) {
 function createCrmControlClient(config, {
   readAuthorization, writeAuthorization, fetchImpl = globalThis.fetch,
 } = {}) {
+  const organizationId = config?.crmOrganizationId;
   invariant(typeof readAuthorization === 'function' && typeof writeAuthorization === 'function'
     && typeof fetchImpl === 'function'
-    && /^[1-9][0-9]{0,29}$/.test(config?.crmOrganizationId || ''),
+    && config?.crmApiBaseUrl === CRM_API_BASE_URL
+    && typeof organizationId === 'string' && /^[1-9][0-9]{0,29}$/.test(organizationId),
   'INVALID_RUNTIME_CONFIGURATION',
   'CRM control dependencies are unavailable.', { httpStatus: 503 });
-  let readOrganizationVerified = false;
-  let writeOrganizationVerified = false;
+  // Bind each role to its exact current credential. A replacement Connection
+  // must prove the same sandbox before any record or metadata access.
+  const verified = new Map();
 
   async function request(path, options, write = false, parentSignal) {
     const controller = new AbortController();
@@ -174,10 +181,12 @@ function createCrmControlClient(config, {
       invariant(!controller.signal.aborted, 'CRM_REQUEST_FAILED', 'CRM request was cancelled.', {httpStatus:503});
       const authorization = await (write ? writeAuthorization() : readAuthorization());
       invariant(!controller.signal.aborted, 'CRM_REQUEST_FAILED', 'CRM request was cancelled.', {httpStatus:503});
+      await verifySandbox(authorization, write, controller.signal);
+      invariant(!controller.signal.aborted, 'CRM_REQUEST_FAILED', 'CRM request was cancelled.', {httpStatus:503});
       dispatched=true;
-      const response = await fetchImpl(`${config.crmApiBaseUrl}${path}`, {
+      const response = await fetchImpl(`${CRM_API_BASE_URL}${path}`, {
         ...options, headers: { Accept:'application/json', ...options.headers, Authorization:authorization },
-        signal:controller.signal,
+        signal:controller.signal, redirect:'error',
       });
       let json;try{json=await response.json();}catch{json=null;}
       invariant(!controller.signal.aborted, 'CRM_REQUEST_FAILED', 'CRM request was cancelled.',
@@ -195,27 +204,32 @@ function createCrmControlClient(config, {
     }finally{clearTimeout(timer);parentSignal?.removeEventListener('abort',cancel);controller.abort();}
   }
 
-  async function assertOrganization(write = false, signal) {
-    if ((write && writeOrganizationVerified) || (!write && readOrganizationVerified)) return;
-    const json = await request('/org', { method: 'GET' }, write, signal);
-    const organizations = json?.org;
+  async function verifySandbox(authorization, write, signal) {
+    invariant(typeof authorization === 'string' && /^Zoho-oauthtoken \S+$/.test(authorization),
+      'CONNECTION_INVALID', 'CRM authorization is invalid.', { httpStatus: 503 });
+    const digest = crypto.createHash('sha256').update(authorization).digest('hex');
+    if (verified.get(write) === digest) return;
+    const response = await fetchImpl(`${CRM_API_BASE_URL}/org`, {
+      method: 'GET', signal, redirect: 'error',
+      headers: { Accept: 'application/json', Authorization: authorization },
+    });
+    const organizations = response.status === 200 ? (await response.json())?.org : null;
     invariant(Array.isArray(organizations) && organizations.length === 1
-      && plain(organizations[0])
-      && String(organizations[0].zgid || '') === config.crmOrganizationId,
+      && plain(organizations[0]) && organizations[0].type === 'sandbox'
+      && organizations[0].zgid === organizationId,
     'CRM_ORGANIZATION_MISMATCH', 'CRM Connection organization does not match.',
     { httpStatus: 503 });
-    if (write) writeOrganizationVerified = true;
-    else readOrganizationVerified = true;
+    invariant(!signal.aborted && await (write ? writeAuthorization() : readAuthorization()) === authorization,
+      'CRM_ORGANIZATION_MISMATCH', 'CRM authorization changed during verification.', { httpStatus: 503 });
+    verified.set(write, digest);
   }
 
   async function getDeal(dealId) {
-    await assertOrganization(false);
     const query = new URLSearchParams({ fields: DEAL_FIELDS.join(',') }).toString();
     return parseRecord(await request(`/Deals/${dealId}?${query}`, { method: 'GET' }), dealId);
   }
 
   async function getPreparationFieldMetadata() {
-    await assertOrganization(false);
     // CRM v8 documents one module-wide used-fields read, not a field-name
     // filter or pagination contract. The metadata reader projects ten fields
     // in memory; no raw provider metadata reaches a route response or log.
@@ -225,7 +239,6 @@ function createCrmControlClient(config, {
   async function getNativeConversion(originalLeadId) {
     invariant(typeof originalLeadId === 'string' && /^[1-9][0-9]{9,29}$/.test(originalLeadId),
       'CONFIGURATION_CONVERSION_INVALID', 'Original Lead identity is invalid.', { httpStatus: 409 });
-    await assertOrganization(false);
     const query = new URLSearchParams({ ids: originalLeadId, converted: 'true',
       fields: NATIVE_CONVERSION_FIELDS.join(','), per_page: '2' });
     // Exactly one historical Lead, never a broad search or record conversion.
@@ -256,10 +269,7 @@ function createCrmControlClient(config, {
     let timer;
     try {
       response = await Promise.race([
-        (async () => {
-          await assertOrganization(false);
-          return request(`/Leads/search?${query}`, { method: 'GET' });
-        })(),
+        request(`/Leads/search?${query}`, { method: 'GET' }),
         new Promise((_, reject) => {
           timer = setTimeout(() => reject(new Error('public lineage timeout')), config.platformTimeoutMs);
         }),
@@ -300,7 +310,6 @@ function createCrmControlClient(config, {
   async function getReportRequestEvidence(originalLeadId, {signal} = {}) {
     invariant(/^[1-9][0-9]{9,29}$/.test(originalLeadId || ''), 'CRM_READ_REJECTED',
       'Report consent identity is invalid.', {httpStatus:409});
-    await assertOrganization(false,signal);
     const fields = [...NATIVE_CONVERSION_FIELDS,'Email','Email_Opt_Out','Unsubscribed_Mode','Unsubscribed_Time',
       'Entry_Offer','Submission_Channel','Free_Test_Contact_Consent','Free_Test_Contact_Consent_At',
       'Free_Test_Contact_Consent_Version','Free_Test_Request_Submitted_At','Intake_Form_Version'];
@@ -321,7 +330,7 @@ function createCrmControlClient(config, {
     invariant(/^[1-9][0-9]{7,29}$/.test(dealId || ''), 'CRM_READ_REJECTED',
       'Report relationship identity is invalid.', { httpStatus: 409 });
     const active=()=>invariant(!signal?.aborted,'CRM_READ_REJECTED','Report read was cancelled.',{httpStatus:503});
-    active();await assertOrganization(false,signal);active();
+    active();
     const fields = ['id','Modified_Time','Intake_Submission_ID','Account_Name','Contact_Name',
       'Deployment_Record_ID','Configuration_Version','Test_Status','Test_Report_PDF_URL',
       'Test_Report_Revision','Test_Report_Recipient_Email','Test_Report_Recipient_Verified_At',
@@ -414,7 +423,6 @@ function createCrmControlClient(config, {
   async function updateDeal(dealId, patch, modifiedTime) {
     invariant(plain(patch) && Object.keys(patch).length > 0,
       'CRM_WRITE_INVALID', 'CRM control patch is invalid.', { httpStatus: 503 });
-    await assertOrganization(true);
     const headers = { 'Content-Type': 'application/json' };
     if (modifiedTime) headers['If-Unmodified-Since'] = modifiedTime;
     const json = await request(`/Deals/${dealId}`, {
@@ -437,7 +445,6 @@ function createCrmControlClient(config, {
     invariant(plain(patch) && Object.keys(patch).length > 0
       && typeof modifiedTime === 'string' && Number.isFinite(Date.parse(modifiedTime)),
     'CRM_WRITE_INVALID', 'CRM Journey-core patch is invalid.', { httpStatus: 503 });
-    await assertOrganization(true);
     const json = await request(`/Deals/${dealId}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', 'If-Unmodified-Since': modifiedTime },
@@ -460,10 +467,8 @@ function createCrmControlClient(config, {
   }
 
   async function transition(dealId, name, data = {}) {
-    await assertOrganization(false);
     const blueprint = await request(`/Deals/${dealId}/actions/blueprint`, { method: 'GET' });
     const transitionId = parseTransitionId(blueprint, name);
-    await assertOrganization(true);
     const json = await request(`/Deals/${dealId}/actions/blueprint`, {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ blueprint: [{ transition_id: transitionId, data }] }),
@@ -953,5 +958,5 @@ function createCrmControlClient(config, {
     recordConfigurationStaging, recordConfigurationSuccessor });
 }
 
-module.exports = Object.freeze({ DEAL_FIELDS, PUBLIC_LINEAGE_FIELDS, TRANSITIONS, createCrmControlClient,
+module.exports = Object.freeze({ CRM_API_BASE_URL, DEAL_FIELDS, PUBLIC_LINEAGE_FIELDS, TRANSITIONS, createCrmControlClient,
   parseTransitionId });

@@ -68,6 +68,16 @@ not change installed Forms or Catalyst behavior or authorize restoring wider lim
 
 ## Development setup
 
+### CRM sandbox migration
+
+This Development source accepts only the [US CRM sandbox API](https://www.zoho.com/crm/developer/docs/api/v8/access-refresh.html) at `https://sandbox.zohoapis.com/crm/v8`. Earlier production URL overrides will fail configuration. The public Form 1 integration is outside this controller and remains on hold.
+
+1. Keep callers disabled. Independently verify the intended sandbox and its synthetic records. After approval, check [GET /org](https://www.zoho.com/crm/developer/docs/api/v8/get-org-data.html) through each managed Connection before issuing a link. Require a single `type=sandbox` result and the same approved `zgid` for the reader and writer. Both require `ZohoCRM.org.READ`. For enabled Lead or Deal paths only, the reader needs `ZohoCRM.modules.leads.READ` or `ZohoCRM.modules.deals.READ` respectively. The separate writer needs the corresponding `ZohoCRM.modules.leads.UPDATE` or `ZohoCRM.modules.deals.UPDATE`.
+2. Bind `CRM_ORGANIZATION_ID_SHA256` privately to the lowercase SHA-256 of the exact sandbox `zgid` string. The controller checks each role and rechecks a changed credential before using it. A successful writer preflight verifies organization access only.
+3. Verify the separate Form 2 Connections against that same sandbox before exercising the assisted Journey. On mismatch keep the launcher and webhooks disabled, preserve existing sessions and reconcile any prior issue attempts. Never redirect a failed sandbox flow to production.
+
+### Installation
+
 Install only from the final immutable release. The complete variable-name and classification registry is [`config/variables.json`](config/variables.json); values remain private Catalyst configuration.
 
 - Deployment/source: `DEPLOYMENT_ENVIRONMENT`, `DEPLOYMENT_MODE`, `EXPECTED_CATALYST_PROJECT_ID_SHA256`, `CRM_ORGANIZATION_ID_SHA256`, `SOURCE_REVISION`, and the exact `ZOHO_CATALYST_ZCQL_PARSER=V2` provider binding required for conditional ZCQL transitions.

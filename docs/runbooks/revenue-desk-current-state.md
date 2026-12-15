@@ -1,6 +1,56 @@
 # Revenue Desk Current Delivery State
 
-## December 15, 2026 — first-release scope
+## December 15, 2026 — engineering roadmap and release checklist
+
+**Neither release is accepted.** Use this register for handoff. The integration
+owner coordinates changes, reviews the combined diff and reconciles GitHub.
+Each row has one implementation owner. Only that owner changes its targets.
+A merge establishes source history. Installation requires target readback,
+verification requires observed behavior, and acceptance requires the complete
+business workflow on the approved deployment. Keep private receipts outside Git.
+
+| Priority and owner | Source and boundary | Observed outside tests | Next proof |
+| --- | --- | --- | --- |
+| v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery with injected clients | No qualified receiving line or released assistant | Confirm media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
+| v0.4 · Operator | Private tablet, expiring setup and exact assignment reader | Development sign-in, visit controls, display isolation and storage proof observed in a desktop browser | Bind one approved telephone visit to a real request on shared storage, then measure the physical iPad |
+| v0.4 · Delivery | Request-specific envelope and independent Mail verification | Separate owner mailbox diagnostic only | Qualify distinct managed sender and reader, destination, independent inbox receipt, failure and human acknowledgment |
+| v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) clients require a pinned CRM sandbox | Shared Forms webhooks exist. No verified connection from these clients to the intended sandbox | Independently check the four grants and organization readbacks, isolate the Forms senders and verify synthetic prefill before any submission |
+| v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
+| v0.5 · Reports | [Reporting](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md) reconciles corrections and preserves every supporting call | Development health query and five source tables matched. Freshness and settled identities remain open | Reconcile the exact cohort, private versions, authenticated delivery, receipt and CRM results |
+| Later · Commercial operations | [Billing reconciliation](../../src/zoho-catalyst/billing-webhook-gateway/README.md) checks account and subscription evidence offline | Test catalog visible. Legacy receiver isolation, metering and Books test access unverified | Contain the legacy sender before matching events. Verify no provisioning, invitations or duplicate accounting effects |
+
+### Release decisions
+
+- [ ] **v0.4 internal.** Demonstrate three consecutive successful consented calls with the approved test participants. Verify corrected callback, qualification, exactly one request, one notification, timed independent inbox delivery and the iPad result. Exercise refusal, duplicate and delayed events, withdrawal, failure, lost responses, expiry, operator stop and two-company isolation. Record missed targets and their resolution.
+- [ ] **v0.4 prospect.** Review the actual participant, disclosure, retention, data handling, approved effects and cost ceiling. Obtain explicit prospect-use approval after internal acceptance.
+- [ ] **v0.5 authorization.** Resolve all prior issuance and session outcomes. Preserve the original conversion. A sandbox copy cannot authorize a production Deal. Require the reviewed single-use writer decision, exact preimage and projection, signer, native entry, audit, one consumed OTP, independent unchanged related records and revocable readback.
+- [ ] **v0.5 continuous Journey.** Use one authorized Journey and one configuration throughout. Start the 168-hour clock at confirmed route activation. Close admission at the earlier of expiry or 25 distinct connected calls. Exercise the 24th-call race, duplicate and late events, settle in-flight calls, disclose overshoot and prove repeated stop plus restoration.
+- [ ] **v0.5 delivery.** Reconcile Catalyst, CRM and Analytics independently. Verify customer summary and restricted supporting packet, WorkDrive version, private access, receipt and CRM transition. Require separate contractor approval and tested restoration. No automatic paid enrollment.
+
+For each proof, record the reviewed revision, target environment, observed
+result, remaining gap and recovery owner. Preserve consumed checks and the
+original private evidence. Never rerun an uncertain external effect.
+
+### Retained Development observations and sequencing
+
+**Private operator.** The source from [PR #245](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/245)
+was rebuilt after merge. The reviewed and rebuilt packages matched. Only the
+operator function changed on Development readback. The private request job
+was unchanged. An unsigned request returned 401 with no visit content. In a
+signed-in desktop browser two Prepare tabs started from the same revision.
+One Start succeeded and the stale tab was rejected. The original visit had
+no telephone assignment or current request. Clean display hid the controls.
+One Stop closed the old display. Independent storage readback showed exactly
+the linked Start and Stop, no extra events and an unchanged request proof.
+This tests stale controls. Simultaneous provider claims, real inbox delivery,
+physical iPad behavior and end-to-end telephone acceptance remain open.
+
+**CRM boundary.** Both assisted forms, the route controller and the reporting
+reader must agree on the same CRM sandbox. The sender and report writer require
+separate organization qualification. A connected grant with organization
+read scope does not identify the destination. Keep the [report sender check](../../src/zoho-catalyst/revenue-desk-analytics/REPORT-DELIVERY-V1.md#disabled-read-only-sender-qualification)
+disabled. Missing evidence holds the affected action. Never switch to a
+production endpoint as a recovery step.
 
 **Development checkpoint.** The [request proof](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-job/README.md)
 ran once as a private Node 24 Catalyst Job. Independent readback verified one
@@ -10,8 +60,11 @@ original row remained unchanged. The resulting two-row reservation protocol
 still requires hosted contention and recovery tests before dispatch.
 
 The [internal health query](../../src/zoho-catalyst/revenue-desk-analytics/tools/development-fact-health.sql)
-was installed and read back in Analytics Development. Empty feeds establish a
-baseline only. Shared Forms have enabled webhooks. Verify the downstream CRM
+was installed and read back in Analytics Development. The saved result showed
+`0.00K` for all three metrics across five datasets, with no visible refresh
+timestamp. A rounded display cannot establish exact counts, freshness or zero
+binding exceptions. Verify the full-precision aggregates before using a feed.
+Shared Forms have enabled webhooks. Verify the downstream CRM
 sandbox identity before submitting anything. Calendar, public scheduling and
 portal activation remain deferred. No prospect or paid service is enabled.
 
@@ -41,7 +94,7 @@ concurrency check at each affected provider claim and its downstream effect.
 Keep source checks, installation readback, observed behavior and release
 decisions separate.
 
-> **Latest native evidence:** [December 11, 2026 CT checkpoint](./revenue-desk-native-evidence-2026-12-11.md). Read its newer evidence and restart conditions alongside the baseline below.
+> **Earlier native evidence** is preserved in the [December 11, 2026 CT checkpoint](./revenue-desk-native-evidence-2026-12-11.md). Retain its restart conditions alongside the baseline below. Earlier branch statuses are historical.
 
 - Reviewed: **2026-12-10 UTC** (earlier dated evidence retained)
 - Scope: sanitized repository decisions, completed source work, and remaining qualification

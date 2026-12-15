@@ -29,7 +29,8 @@ function projection(s){
  * Provider acceptance is never inbox delivery/read/follow-up evidence. */
 function createReportCrmSender({binding,store,authorizationProvider,fetchImpl=globalThis.fetch,now=Date.now}={}){
  const b=structuredClone(binding);
- if(!b||b.environment!=='development'||b.provider!=='crm_native'||b.apiOrigin!=='https://www.zohoapis.com'
+ if(!b||b.environment!=='development'||b.provider!=='crm_native'||b.apiOrigin!=='https://sandbox.zohoapis.com'
+  ||typeof b.crmOrganizationSha256!=='string'||!HASH.test(b.crmOrganizationSha256)
   ||!ADDRESS.test(b.fromAddress||'')||b.fromAddress.length>100||typeof b.fromName!=='string'||b.fromName.length>100||/[\r\n\x00]/.test(b.fromName)
   ||!['contractQualificationDigest','senderQualificationDigest'].every(k=>HASH.test(b[k]||''))
   ||!Number.isSafeInteger(b.verifiedAt)||!Number.isSafeInteger(b.expiresAt)||b.expiresAt<=b.verifiedAt

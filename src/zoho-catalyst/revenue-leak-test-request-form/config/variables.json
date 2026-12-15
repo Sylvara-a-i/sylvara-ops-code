@@ -35,7 +35,7 @@
     {"name":"CRM_READ_CONNECTION_LINK_NAME","classification":"private-connection-identity","required":true},
     {"name":"CRM_WRITE_CONNECTION_LINK_NAME","classification":"private-connection-identity","required":true},
     {"name":"SESSION_TABLE_NAME","classification":"verified-platform-contract","required":true,"safe_default":"RevenueLeakTestRequestFormSessions"},
-    {"name":"CRM_API_BASE_URL","classification":"public-protocol-setting","required":true,"safe_default":"https://www.zohoapis.com/crm/v8"},
+    {"name":"CRM_API_BASE_URL","classification":"public-protocol-setting","required":true,"safe_default":"https://sandbox.zohoapis.com/crm/v8"},
     {"name":"FORM1_ENTRY_OFFER_VALUE","classification":"business-contract","required":true},
     {"name":"FORM1_INTAKE_FORM_VERSION","classification":"business-contract","required":true},
     {"name":"FORM1_LEAD_STATUS_VALUE","classification":"business-contract","required":true},

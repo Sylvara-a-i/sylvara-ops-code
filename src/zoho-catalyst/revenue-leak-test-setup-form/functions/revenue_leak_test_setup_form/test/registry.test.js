@@ -93,7 +93,7 @@ test("the public variable registry and placeholder environment file stay in lock
     },
     {
       required: false,
-      safeDefault: "https://www.zohoapis.com/crm/v8",
+      safeDefault: "https://sandbox.zohoapis.com/crm/v8",
     },
   );
   assert.deepEqual(

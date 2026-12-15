@@ -21,7 +21,13 @@ function held(){throw Object.assign(new Error('REPORT_DELIVERY_BINDING_REQUIRED'
 function createReportDeliveryFactory({binding,createReaders,fetchImpl=globalThis.fetch,now=Date.now,
   autoDeliveryEnabled=false,deliveryEnabled=false,projectionEnabled=false,readDestinationBinding,readOpportunityReview=null,synthetic=false}={}) {
   const b=structuredClone(binding);
+  // Organization READ belongs to the reader. Each narrower Connection needs
+  // its own independently qualified sandbox pin in the protected binding.
+  const org=b?.readers?.crm?.crmOrganizationSha256;
   if(!b||b.environment!=='development'||!/^[a-f0-9]{40}$/.test(b.sourceRevision||'')
+    ||typeof org!=='string'||!/^[a-f0-9]{64}$/.test(org)
+    ||b.crmEmail?.crmOrganizationSha256!==org
+    ||(projectionEnabled&&b.crmProjection?.crmOrganizationSha256!==org)
     ||!/^[1-9][0-9]{2,29}$/.test(b.projectId||'')
     ||!Number.isSafeInteger(b.verifiedAt)||!Number.isSafeInteger(b.expiresAt)||b.expiresAt<=b.verifiedAt
     ||!['schemaDigest','nativeLineageDigest','recipientContractDigest','authorizationContractDigest','storageContractDigest'].every(k=>

@@ -32,7 +32,17 @@ scope/revision and exact equality with every attested minimized Analytics call.
 It refuses partial or mismatched cohorts. This is an application trust boundary,
 not authentication of an arbitrary adapter supplied by a caller.
 
-Each client draft retains every underlying call, including unhandled attempts,
+Every copy of a call at a given source timestamp must agree, even when a
+later correction arrives first. The daily rollup and free-test report both
+hold on conflicting versions. After reconciliation the latest version of
+each call contributes to counts exactly once when connected.
+
+The summary packet selects up to three connected potential new-job calls
+with shareable issue summaries, in ledger order. It includes at most one
+example per explicit opportunity group. Ungrouped examples illustrate calls
+only. Review determines whether they represent distinct opportunities.
+
+The supporting packet retains every underlying call, including unhandled attempts,
 with document-local references, UTC time, supported route and observed trigger,
 caller request, issue summary, outcome, urgency and known alert state. Trigger is
 not inferred from approved route. Sensitive-content withholding is preserved.

@@ -115,17 +115,20 @@ function createReportDeliveryReaders({runtimeStore,runtimeConfig,analyticsStore,
  */
 function createManagedReportDeliveryReaders({app,runtimeConfig,runtimeStore,reportRunStore,binding,
  readDestinationBinding,readOpportunityReview=null,fetchImpl=globalThis.fetch,now=Date.now,synthetic=false}={}){
+ const {createCrmControlClient,CRM_API_BASE_URL}=require('../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/crm-client');
  const a=binding?.analytics,c=binding?.crm;
  if(!a||!c||a.environment!=='development'||a.catalystEnvironment!=='Development'
   ||a.sourceRevision!==runtimeConfig.sourceRevision||a.expectedProjectId!==String(app?.config?.projectId)
   ||!HASH.test(binding.authorityDigest||'')||typeof readDestinationBinding!=='function'
-  ||c.crmApiBaseUrl!=='https://www.zohoapis.com/crm/v8'||!/^\d{3,30}$/.test(c.crmOrganizationId||'')
-  ||!HASH.test(c.crmOrganizationSha256||'')||!HASH.test(c.form1DestinationSha256||''))held();
+  ||c.environment!=='development'||c.crmApiBaseUrl!==CRM_API_BASE_URL
+  ||typeof c.crmOrganizationId!=='string'||!/^[1-9]\d{2,29}$/.test(c.crmOrganizationId)
+  ||c.crmOrganizationSha256!==sha(c.crmOrganizationId)||!HASH.test(c.form1DestinationSha256||'')
+  ||(runtimeConfig.crmOrganizationId!==undefined&&runtimeConfig.crmOrganizationId!==c.crmOrganizationId)
+  ||(runtimeConfig.crmOrganizationSha256!==undefined&&runtimeConfig.crmOrganizationSha256!==c.crmOrganizationSha256))held();
  const {createConnectionAuthorizationProvider}=require('../functions/analytics_sync/lib/connection-boundary');
  const {createCatalystStore}=require('../functions/analytics_sync/lib/catalyst-store');
  const {createAnalyticsClient}=require('../functions/analytics_sync/lib/analytics-client');
  const {analyticsHost,parseTargets}=require('../functions/analytics_sync/lib/config');
- const {createCrmControlClient}=require('../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/crm-client');
  const {createConfigurationSourceReader}=require('../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-source-reader');
  const {createConfigurationConversionReader}=require('../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-conversion-reader');
  const config=structuredClone(a);config.provider.apiBaseUrl=analyticsHost(config.provider.apiBaseUrl);

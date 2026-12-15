@@ -156,6 +156,10 @@ test("paths, credentials, organization identity, and Connections remain exact an
     /lowercase SHA-256/,
   );
   assert.throws(
+    () => loadConfig(environment({ CRM_API_BASE_URL: "https://www.zohoapis.com/crm/v8" }), REVISION),
+    /exact reviewed/,
+  );
+  assert.throws(
     () => loadConfig(environment({ CRM_API_BASE_URL: "https://example.invalid/crm/v8" }), REVISION),
     /exact reviewed/,
   );

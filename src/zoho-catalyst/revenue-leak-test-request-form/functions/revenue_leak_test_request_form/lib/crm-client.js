@@ -1,6 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const { CRM_API_BASE_URL } = require("./config");
 const { requestJson, HttpBoundaryError } = require("./http");
 const { parseCrmReceiptTime } = require("./form-contract");
 const { sanitizeProviderDiagnostic } = require("./connection-boundary");
@@ -86,18 +87,22 @@ function journeyFromRecord(record) {
   }
 }
 
-function createCrmClient(config, { readAuthorizationProvider, writeAuthorizationProvider,
+function createCrmClient(settings, { readAuthorizationProvider, writeAuthorizationProvider,
   fetchImpl = globalThis.fetch, onDiagnostic } = {}) {
-  if (config?.crmApiBaseUrl !== "https://www.zohoapis.com/crm/v8" ||
-      !/^[a-f0-9]{64}$/.test(config?.crmOrganizationHash ?? "") ||
-      !Number.isSafeInteger(config?.outboundTimeoutMs) ||
-      !Number.isSafeInteger(config?.outboundMaxBytes) ||
+  const { crmApiBaseUrl, crmOrganizationHash, outboundTimeoutMs, outboundMaxBytes } = settings ?? {};
+  const config = Object.freeze({ crmApiBaseUrl, crmOrganizationHash, outboundTimeoutMs, outboundMaxBytes });
+  if (config.crmApiBaseUrl !== CRM_API_BASE_URL ||
+      typeof config.crmOrganizationHash !== "string" || !/^[a-f0-9]{64}$/.test(config.crmOrganizationHash) ||
+      !Number.isSafeInteger(config.outboundTimeoutMs) ||
+      !Number.isSafeInteger(config.outboundMaxBytes) ||
       typeof readAuthorizationProvider !== "function" ||
       typeof writeAuthorizationProvider !== "function") {
     fail("CRM client configuration is invalid", { publicCode: "configuration_invalid" });
   }
-  let readOrganizationVerified = false;
-  let writeOrganizationVerified = false;
+  // Connection credentials can rotate during one invocation. Only reuse an
+  // organization check for the same role and exact authorization, never a
+  // newly resolved header. Keep no bearer in the cache.
+  const verified = new Map();
 
   function report(stage, provider) {
     const event = diagnosticEvent(stage, provider);
@@ -108,12 +113,9 @@ function createCrmClient(config, { readAuthorizationProvider, writeAuthorization
     return event;
   }
 
-  async function request(url, options, {
-    write = false, sideEffecting = false, diagnosticStage = null,
-  } = {}) {
-    let credential;
+  async function resolveAuthorization(write, diagnosticStage) {
     try {
-      credential = authorization(await (write
+      return authorization(await (write
         ? writeAuthorizationProvider()
         : readAuthorizationProvider()));
     } catch (error) {
@@ -126,6 +128,31 @@ function createCrmClient(config, { readAuthorizationProvider, writeAuthorization
         publicCode: "connection_unavailable", diagnostic,
       });
     }
+  }
+
+  async function verifiedAuthorization(write, diagnosticStage, preflight = false) {
+    const credential = await resolveAuthorization(write, diagnosticStage);
+    const digest = crypto.createHash("sha256").update(credential).digest("hex");
+    if (verified.get(write) !== digest) {
+      await assertOrganization(credential, write ? "writer_organization" : diagnosticStage);
+      if (!preflight && await resolveAuthorization(write, diagnosticStage) !== credential) {
+        fail("CRM authorization changed during verification", {
+          publicCode: "connection_organization_mismatch", status: 503,
+        });
+      }
+      verified.set(write, digest);
+    }
+    return credential;
+  }
+
+  async function request(url, options, {
+    write = false, sideEffecting = false, diagnosticStage = null,
+  } = {}) {
+    const credential = await verifiedAuthorization(write, diagnosticStage);
+    return send(url, options, credential, sideEffecting, diagnosticStage);
+  }
+
+  async function send(url, options, credential, sideEffecting, diagnosticStage) {
     try {
       const result = await requestJson(url, {
         ...options,
@@ -154,14 +181,13 @@ function createCrmClient(config, { readAuthorizationProvider, writeAuthorization
     }
   }
 
-  async function assertOrganization(write = false, diagnosticStage = write ? "writer_organization" : null) {
-    if ((write && writeOrganizationVerified) || (!write && readOrganizationVerified)) return;
-    const result = await request(`${config.crmApiBaseUrl}/org`, {
+  async function assertOrganization(credential, diagnosticStage) {
+    const result = await send(`${config.crmApiBaseUrl}/org`, {
       method: "GET",
       headers: { Accept: "application/json" },
-    }, { write, diagnosticStage });
+    }, credential, false, diagnosticStage);
     const organizations = result.json?.org;
-    const zgid = Array.isArray(organizations) && organizations.length === 1
+    const zgid = Array.isArray(organizations) && organizations.length === 1 && organizations[0]?.type === "sandbox"
       ? organizations[0]?.zgid : null;
     const observed = typeof zgid === "string" && /^[1-9][0-9]{0,29}$/.test(zgid)
       ? crypto.createHash("sha256").update(zgid, "utf8").digest("hex") : null;
@@ -175,12 +201,9 @@ function createCrmClient(config, { readAuthorizationProvider, writeAuthorization
         diagnostic: result.diagnostic,
       });
     }
-    if (write) writeOrganizationVerified = true;
-    else readOrganizationVerified = true;
   }
 
   async function getRecord(module, recordId, { diagnosticStage = null } = {}) {
-    await assertOrganization(false, diagnosticStage);
     const selectedModule = normalizeCrmModule(module);
     const selectedId = normalizeCrmRecordId(recordId);
     const url = new URL(`${config.crmApiBaseUrl}/${selectedModule}/${selectedId}`);
@@ -205,7 +228,7 @@ function createCrmClient(config, { readAuthorizationProvider, writeAuthorization
   async function preflightAssistedWrite() {
     // Verify only the existing writer's credentials and organization. This
     // method cannot establish record-update acceptance and never sends PUT.
-    await assertOrganization(true);
+    await verifiedAuthorization(true, "writer_organization", true);
     return Object.freeze({ ok: true });
   }
 
@@ -229,7 +252,6 @@ function createCrmClient(config, { readAuthorizationProvider, writeAuthorization
       .update(selectedId, "utf8")
       .digest("hex").slice(0, 40)}`;
     const selectedVersion = recordVersion(record);
-    await assertOrganization(true);
     let result;
     try {
       result = await request(`${config.crmApiBaseUrl}/${selectedModule}/${selectedId}`, {
@@ -315,7 +337,6 @@ function createCrmClient(config, { readAuthorizationProvider, writeAuthorization
       });
     }
     if (recordMatches(record, patch)) return Object.freeze({ record, replayed: true });
-    await assertOrganization(true);
     let result;
     try {
       result = await request(`${config.crmApiBaseUrl}/${selectedModule}/${selectedId}`, {

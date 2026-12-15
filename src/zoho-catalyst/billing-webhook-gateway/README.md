@@ -84,6 +84,18 @@ The required companion Creator Custom API is not included in this repository and
 
 A timeout, malformed acknowledgment, source mismatch, stale event, conflicting duplicate, or state-update failure becomes `reconciliation_required`; the gateway does not blindly replay an uncertain side effect.
 
+## Local verification of subscription sync
+
+Run `node --test test/reconcile-sync-only.test.js` from this package or use `npm run ci`. The [read-only verifier](tools/reconcile-sync-only.js) runs outside the deployed gateway. It compares one step of the isolated exercise, starting with a seeded account and progressing through Trial, Live, Unpaid and Canceled. It has no provider connections or write path.
+
+Pass `reconcileSyncOnly(approved, observations)` a previously pinned event and expected fields, source alias, Creator account ID and prior subscription row ID (null on insert). Bind the scope privately to the exact Billing TEST organization, Creator Development application, journal and observation window. The [synthetic tests](test/reconcile-sync-only.test.js) define the normalized inputs.
+
+- Collect complete before and after snapshots, looking up each business key independently across the bound source. Keep every match. Omit the cancellation field only when verified empty.
+- Read the confirmed journal record separately. Its plan, event, projection digest and final row identities must match.
+- Cover the entire window with independent mutation and invitation evidence, including reversed changes. Require one exact subscription write and zero access, service or invitation changes. Missing coverage must remain incomplete.
+
+`matched` means the supplied projections agree. The verifier cannot authenticate their origin, establish that a hosted reader exists, accept a live webhook or authorize a retry. Any discrepancy returns `reconciliation_required`. Keep native evidence private.
+
 ## Runtime Budget
 
 Catalyst Advanced I/O functions currently have a 30-second maximum execution time. Configuration caps the composite inbound, Catalyst platform-operation, Connection, and Creator request budget at 25 seconds. Data Store, ZCQL, and Connection calls receive bounded operation timers; a timed-out insert or update remains ambiguous and is resolved only through the unique key and exact readback.

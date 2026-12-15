@@ -6,7 +6,8 @@ const crypto = require("node:crypto");
 // destinations. Expanding either list requires a source review; accepting a
 // hostname suffix or a runtime-provided custom domain would turn configuration
 // into an authorization or bearer-token exfiltration primitive.
-const APPROVED_CRM_API_HOSTS = Object.freeze(["www.zohoapis.com"]);
+const CRM_API_BASE_URL = "https://sandbox.zohoapis.com/crm/v8";
+const APPROVED_CRM_API_HOSTS = Object.freeze([new URL(CRM_API_BASE_URL).hostname]);
 const APPROVED_FORMS_PUBLIC_HOSTS = Object.freeze(["forms.zohopublic.com"]);
 const CATALYST_DEVELOPMENT_HOST_PATTERN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+development\.(?:catalystserverless|zohocatalyst)\.(?:com|in|eu|ca|com\.au)$/;
 const CATALYST_GATEWAY_SOURCE_PATH_PATTERN = /^\/[a-z][a-z0-9-]{2,31}\/[A-Za-z0-9_-]{32,64}$/;
@@ -96,6 +97,7 @@ function isArtifactBoundFormUrl(raw, approvedDigest) {
 }
 
 module.exports = {
+  CRM_API_BASE_URL,
   APPROVED_CRM_API_HOSTS,
   APPROVED_FORMS_PUBLIC_HOSTS,
   isApprovedCatalystDevelopmentHostname,

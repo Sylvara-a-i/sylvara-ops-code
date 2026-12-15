@@ -22,7 +22,7 @@ function fixture(){
    projection(state);const fresh={key:row.key,version:row.version+1,state:clone(state)};rows.set(row.key,fresh);return clone(fresh);}};
  const options={store,readRecords:async()=>clone(records),readProjection:async()=>clone({snapshot,link}),
   authorize:async()=>true,authorizationProvider:async()=>`Zoho-oauthtoken ${'x'.repeat(30)}`,now:()=>at,
-  binding:{apiOrigin:'https://www.zohoapis.com',environment:'development',principalQualificationDigest:hash('principal'),
+  binding:{apiOrigin:'https://sandbox.zohoapis.com',crmOrganizationSha256:hash('606'),environment:'development',principalQualificationDigest:hash('principal'),
    schemaDigest:hash('schema'),verifiedAt:at-1000,expiresAt:at+60000,timeoutMs:1000},
   fetchImpl:async(url,request)=>{puts++;calls.push({url,request});const body=JSON.parse(request.body);
    Object.assign(records.deal,Object.fromEntries(FIELDS.map(k=>[k,body.data[0][k]])));
@@ -30,9 +30,16 @@ function fixture(){
     {status:200,headers:{'content-type':'application/json'}});}};
  return {options,records,snapshot,link,rows,calls,get puts(){return puts;},write:()=>createReportCrmProjectionWriter(options)({dealId:binding.dealId})};
 }
+test('a production CRM origin or missing sandbox qualification cannot start a projection',()=>{
+ for(const change of [{apiOrigin:'https://www.zohoapis.com'},{crmOrganizationSha256:undefined}]){
+  const f=fixture();Object.assign(f.options.binding,change);
+  assert.throws(()=>createReportCrmProjectionWriter(f.options),{code:'REPORT_CRM_PROJECTION_HELD'});
+  assert.equal(f.puts,0);assert.equal(f.rows.size,0);
+ }
+});
 test('five-field conditional PUT suppresses workflows/cadences, verifies and never repeats',async()=>{
  const f=fixture();assert.deepEqual(await f.write(),{status:'verified'});assert.deepEqual(await f.write(),{status:'verified'});
- assert.equal(f.puts,1);const {url,request}=f.calls[0];assert.equal(url,'https://www.zohoapis.com/crm/v8/Deals/19000001');
+ assert.equal(f.puts,1);const {url,request}=f.calls[0];assert.equal(url,'https://sandbox.zohoapis.com/crm/v8/Deals/19000001');
  assert.equal(request.method,'PUT');assert.equal(request.redirect,'error');assert.equal(request.headers['If-Unmodified-Since'],'2026-09-08T00:00:00+00:00');
  const body=JSON.parse(request.body);assert.deepEqual(body.trigger,[]);assert.deepEqual(body.data[0].skip_feature_execution,[{name:'cadences'}]);
  assert.deepEqual(Object.keys(body.data[0]).filter(k=>k!=='skip_feature_execution').sort(),[...FIELDS].sort());

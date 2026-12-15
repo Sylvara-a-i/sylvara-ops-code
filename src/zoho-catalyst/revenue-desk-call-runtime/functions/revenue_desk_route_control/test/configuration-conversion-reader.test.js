@@ -32,7 +32,7 @@ function fixture({ response = providerEvidence(), organizationId = '606', status
   const requests = [];
   let readAuthCount = 0;
   let writeAuthCount = 0;
-  const crm = createCrmControlClient({ crmApiBaseUrl: 'https://www.zohoapis.com/crm/v8',
+  const crm = createCrmControlClient({ crmApiBaseUrl: 'https://sandbox.zohoapis.com/crm/v8',
     platformTimeoutMs: 250, crmOrganizationId: '606' }, {
     readAuthorization: async () => { readAuthCount += 1; return 'Zoho-oauthtoken synthetic-read'; },
     writeAuthorization: async () => { writeAuthCount += 1; throw new Error(SENTINEL); },
@@ -42,7 +42,7 @@ function fixture({ response = providerEvidence(), organizationId = '606', status
         query: Object.fromEntries(parsed.searchParams.entries()) });
       assert.equal(options.body, undefined);
       if (parsed.pathname === '/crm/v8/org') return {
-        status: 200, json: async () => ({ org: [{ zgid: organizationId }] }),
+        status: 200, json: async () => ({ org: [{ type: 'sandbox', zgid: organizationId }] }),
       };
       assert.equal(parsed.pathname, '/crm/v8/Leads');
       if (failure) throw new Error(SENTINEL);

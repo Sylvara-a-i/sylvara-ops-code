@@ -1,7 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
-const { isApprovedCrmApiHostname } = require("./destinations");
+const { CRM_API_BASE_URL } = require("./destinations");
 const { HttpBoundaryError, requestJson } = require("./http");
 const { verifyRecordRelationships } = require("./form-contract");
 
@@ -202,27 +202,12 @@ function fail(message, options) {
 }
 
 function validateBaseUrl(value) {
-  let parsed;
-  try {
-    parsed = new URL(value);
-  } catch {
-    fail("CRM API base URL is invalid", { publicCode: "configuration_invalid" });
-  }
-  if (
-    parsed.protocol !== "https:" ||
-    parsed.username ||
-    parsed.password ||
-    parsed.port ||
-    parsed.search ||
-    parsed.hash ||
-    parsed.pathname !== "/crm/v8" ||
-    !isApprovedCrmApiHostname(parsed.hostname)
-  ) {
-    fail("CRM API base URL is not an approved Zoho CRM V8 base", {
+  if (value !== CRM_API_BASE_URL) {
+    fail("CRM API base URL is not the approved US CRM sandbox V8 base", {
       publicCode: "configuration_invalid",
     });
   }
-  return parsed.origin + parsed.pathname;
+  return value;
 }
 
 function validateConfig(config) {
@@ -237,12 +222,13 @@ function validateConfig(config) {
   if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 1024 || maximumBytes > 524288) {
     fail("CRM response limit is invalid", { publicCode: "configuration_invalid" });
   }
-  if (!/^[a-f0-9]{64}$/.test(config.crmOrganizationHash ?? "")) {
+  const crmOrganizationHash = config.crmOrganizationHash;
+  if (typeof crmOrganizationHash !== "string" || !/^[a-f0-9]{64}$/.test(crmOrganizationHash)) {
     fail("CRM organization binding is invalid", { publicCode: "configuration_invalid" });
   }
   return Object.freeze({
     apiBaseUrl: validateBaseUrl(config.crmApiBaseUrl),
-    crmOrganizationHash: config.crmOrganizationHash,
+    crmOrganizationHash,
     timeoutMs,
     maximumBytes,
   });
@@ -534,25 +520,45 @@ function createCrmClient(
   ) {
     fail("CRM authorization providers are unavailable", { publicCode: "configuration_invalid" });
   }
-  let readOrganizationVerified = false;
-  let writeOrganizationVerified = false;
+  // Both managed Connections must prove their own sandbox binding. A new
+  // authorization cannot inherit an earlier header's organization check.
+  const verified = new Map();
 
-  async function authorizedRequest(url, options, { sideEffecting, write }) {
-    let authorization;
+  async function resolveAuthorization(write) {
     try {
       const provider = write ? writeAuthorizationProvider : readAuthorizationProvider;
-      authorization = validateAuthorization(await provider());
+      return validateAuthorization(await provider());
     } catch (error) {
       if (error instanceof CrmClientError) throw error;
       fail("CRM Connection authorization is unavailable", {
         publicCode: "connection_unavailable",
       });
     }
+  }
+
+  async function authorizedRequest(url, options, { sideEffecting, write }) {
+    const authorization = await resolveAuthorization(write);
+    const digest = crypto.createHash("sha256").update(authorization).digest("hex");
+    if (verified.get(write) !== digest) {
+      await assertOrganization(authorization);
+      // The private reviewer also checks principal, scope and version at
+      // resolution time. Recheck those bindings after awaiting the org read.
+      if (await resolveAuthorization(write) !== authorization) {
+        fail("CRM authorization changed during verification", {
+          publicCode: "connection_organization_mismatch", status: 503,
+        });
+      }
+      verified.set(write, digest);
+    }
     // The private reviewer must finish its bounded reservation and evidence
     // reads before the HTTP abort timer starts. No headers leave this client.
     if (sideEffecting && options.method === "PUT" && beforeConditionalDispatch !== undefined) {
       await beforeConditionalDispatch();
     }
+    return send(url, options, authorization, sideEffecting);
+  }
+
+  async function send(url, options, authorization, sideEffecting) {
     try {
       return await requestJson(
         url,
@@ -572,15 +578,14 @@ function createCrmClient(
     }
   }
 
-  async function assertOrganization(write) {
-    if ((write && writeOrganizationVerified) || (!write && readOrganizationVerified)) return;
-    const response = await authorizedRequest(
+  async function assertOrganization(authorization) {
+    const response = await send(
       `${boundary.apiBaseUrl}/org`,
       { method: "GET", headers: { Accept: "application/json" } },
-      { sideEffecting: false, write },
+      authorization, false,
     );
     const organizations = response.json?.org;
-    const id = Array.isArray(organizations) && organizations.length === 1
+    const id = Array.isArray(organizations) && organizations.length === 1 && organizations[0]?.type === "sandbox"
       ? organizations[0]?.zgid
       : null;
     const observed = typeof id === "string" && /^[1-9][0-9]{0,29}$/.test(id)
@@ -594,12 +599,9 @@ function createCrmClient(
         status: 503,
       });
     }
-    if (write) writeOrganizationVerified = true;
-    else readOrganizationVerified = true;
   }
 
   async function getRecord(module, recordId) {
-    await assertOrganization(false);
     const projections = recordFieldProjections(module);
     const merged = { id: recordId };
     for (const fields of projections) {
@@ -629,7 +631,6 @@ function createCrmClient(
   }
 
   async function updateRecord(module, recordId, update, { ifUnmodifiedSince } = {}) {
-    await assertOrganization(true);
     const serializedUpdate = serializeUpdate(module, update);
     validateModifiedTime(ifUnmodifiedSince);
     const response = await authorizedRequest(
@@ -660,7 +661,6 @@ function createCrmClient(
   }
 
   async function updateForm2Composite(existing, updates) {
-    await assertOrganization(true);
     verifyRecordRelationships(existing);
     if (!isPlainObject(updates)) {
       fail("Form 2 update bundle is invalid", { publicCode: "configuration_invalid" });

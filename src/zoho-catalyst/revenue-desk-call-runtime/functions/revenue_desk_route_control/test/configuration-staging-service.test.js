@@ -56,7 +56,7 @@ function connectedNativeFixture({ publicNative = false } = {}) {
     Converted_Deal: { id: f.records.deal.id, name: 'SYNTHETIC PRIVATE NAME' },
     $converted_detail: { convert_date: '2026-09-09T04:42:00.000Z' } };
   const requests = []; let writeAuthorizationReads = 0;
-  const crm = createCrmControlClient({ crmApiBaseUrl: 'https://www.zohoapis.com/crm/v8',
+  const crm = createCrmControlClient({ crmApiBaseUrl: 'https://sandbox.zohoapis.com/crm/v8',
     platformTimeoutMs: 250, crmOrganizationId: '606' }, {
     readAuthorization: async () => 'Zoho-oauthtoken synthetic-read-only',
     writeAuthorization: async () => { writeAuthorizationReads += 1; throw new Error('No real writes'); },
@@ -66,7 +66,7 @@ function connectedNativeFixture({ publicNative = false } = {}) {
         query: Object.fromEntries(parsed.searchParams.entries()) });
       assert.equal(options.method, 'GET'); assert.equal(options.body, undefined);
       if (parsed.pathname === '/crm/v8/org') return { status: 200,
-        json: async () => ({ org: [{ zgid: '606' }] }) };
+        json: async () => ({ org: [{ type: 'sandbox', zgid: '606' }] }) };
       assert.equal(parsed.pathname, '/crm/v8/Leads');
       assert.equal(parsed.searchParams.get('ids'), f.lineage.originalLeadId);
       assert.equal(parsed.searchParams.get('converted'), 'true');

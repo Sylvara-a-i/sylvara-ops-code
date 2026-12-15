@@ -4,7 +4,8 @@ const {createAuthorizationProvider}=require('./connection');
 const HASH=/^[a-f0-9]{64}$/;
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex');
 const PROFILE='report_sender_qualification_v1';
-const URL='https://www.zohoapis.com/crm/v8/settings/emails/actions/from_addresses';
+const {CRM_API_BASE_URL}=require('./crm-client');
+const URL=CRM_API_BASE_URL+'/settings/emails/actions/from_addresses';
 function held(){throw Object.assign(new Error('REPORT_SENDER_QUALIFICATION_HELD'),{code:'REPORT_SENDER_QUALIFICATION_HELD'});}
 const exact=(x,keys)=>x&&typeof x==='object'&&!Array.isArray(x)&&Object.keys(x).sort().join(',')===keys.sort().join(',');
 /** Private, independently enabled diagnostic. No caller controls sender, link,
@@ -18,7 +19,11 @@ function createProtectedSenderQualification({environment=process.env,now=Date.no
   if(typeof raw!=='string'||Buffer.byteLength(raw)>4096||!HASH.test(pin||'')||sha(raw)!==pin)held();
   let b;try{b=JSON.parse(raw);}catch{held();}
   const keys=['schemaVersion','enabled','environment','sourceRevision','projectId','controlHost','connectionReference','fromAddress','fromName','verifiedAt','expiresAt','timeoutMs','costQualificationDigest'];
-  if(!exact(b,keys)||b.schemaVersion!==1||b.enabled!==true||b.environment!=='development'
+  // This single-read diagnostic cannot establish the Connection's organization.
+  // Bind separate sandbox qualification to the reviewed manifest before the GET.
+  if(!exact(b,[...keys,'crmOrganizationSha256'])||b.schemaVersion!==2||b.enabled!==true||b.environment!=='development'
+   ||config?.crmApiBaseUrl!==CRM_API_BASE_URL||typeof config.crmOrganizationId!=='string'
+   ||!/^[1-9][0-9]{0,29}$/.test(config.crmOrganizationId)||b.crmOrganizationSha256!==sha(config.crmOrganizationId)
    ||config?.environment!==b.environment||environment.DEPLOYMENT_ENVIRONMENT!==b.environment
    ||b.sourceRevision!==config.sourceRevision||environment.SOURCE_REVISION!==b.sourceRevision||!/^[a-f0-9]{40}$/.test(b.sourceRevision||'')
    ||!/^[1-9][0-9]{2,29}$/.test(b.projectId||'')||sha(b.projectId)!==config.expectedProjectIdSha256

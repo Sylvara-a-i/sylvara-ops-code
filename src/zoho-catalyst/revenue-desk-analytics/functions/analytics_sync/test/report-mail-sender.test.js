@@ -8,7 +8,7 @@ function fixture(){
   report:{summary:{role:'summary',documentSha256:sha(bytes)}},recipient:{contactId:'19000003',address:'owner@example.invalid',verificationDigest:sha('recipient')}};
  const contact={id:snapshot.binding.contactId,Email:snapshot.recipient.address,Email_Opt_Out:false};
  const history={Emails:[],info:{more_records:false}};
- const binding={environment:'development',provider:'crm_native',apiOrigin:'https://www.zohoapis.com',
+ const binding={environment:'development',provider:'crm_native',apiOrigin:'https://sandbox.zohoapis.com',crmOrganizationSha256:sha('606'),
   fromAddress:'reports@example.invalid',fromName:'Sylvara',
   contractQualificationDigest:sha('contract'),senderQualificationDigest:sha('sender'),verifiedAt:at-1000,expiresAt:at+60000,timeoutMs:1000,maxReconciliationPages:3};
  const replies=[{data:[{code:'SUCCESS',status:'success',details:{name:'7-Day Revenue Leak Test.pdf',id:'synthetic_zfs'}}]},
@@ -25,7 +25,7 @@ function fixture(){
 }
 test('CRM native transport preserves upload receipt and one Contact/org sender',async()=>{
  const f=fixture(),proof=await createReportCrmSender(f.options).sendSummary(f.request);
- assert.equal(f.requests.filter(x=>x.init.method==='POST').length,2);assert.equal(f.requests[2].url,'https://www.zohoapis.com/crm/v8/files');
+ assert.equal(f.requests.filter(x=>x.init.method==='POST').length,2);assert.equal(f.requests[2].url,'https://sandbox.zohoapis.com/crm/v8/files');
  const file=f.requests[2].init.body.get('file');assert.equal(file.type,'application/pdf');assert.deepEqual(Buffer.from(await file.arrayBuffer()),f.request.bytes);
  const send=f.requests[3];assert.ok(send.url.endsWith('/Contacts/19000003/actions/send_mail'));
  const data=JSON.parse(send.init.body).data[0];assert.deepEqual(data.to,[{email:'owner@example.invalid'}]);assert.equal(data.org_email,true);
@@ -41,6 +41,7 @@ test('concurrent repeats dispatch upload/send once',async()=>{
 });
 test('invalid binding or artifact never dispatches',async()=>{
  for(const mutate of [f=>f.options.binding.provider='mail',f=>f.options.binding.apiOrigin='https://mail.zoho.com',
+  f=>f.options.binding.apiOrigin='https://www.zohoapis.com',f=>delete f.options.binding.crmOrganizationSha256,
   f=>f.request.snapshot.binding.contactId='unknown',f=>f.request.bytes[10]=0,f=>f.request.snapshot.report.summary.role='supporting',
   f=>f.request.snapshot.recipient.address='a@example.invalid,b@example.invalid',f=>f.options.binding.expiresAt=1800000000000]){
   const f=fixture();mutate(f);await assert.rejects(async()=>createReportCrmSender(f.options).sendSummary(f.request));assert.equal(f.requests.length,0);}
