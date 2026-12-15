@@ -127,3 +127,10 @@ lifecycle replay and drift. They cannot prove tenant behavior, authentication,
 native customer-write containment or durable idempotence. Source rollback removes
 this unused offline validator and its tests/documentation; no deployed behavior
 changes.
+
+## Isolated native QA preparation
+
+The [Form 1 to Bookings QA setup and acceptance sequence](native-form1-bookings-qa.md)
+records the retained field map, separate-organization plan requirements, proposed
+native booking-ID carrier and exact original-Lead/Meeting readback gates. It is
+unexecuted preparation, not a provider adapter or a relaxation of this contract.
