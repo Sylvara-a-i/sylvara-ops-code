@@ -2,9 +2,12 @@
 
 ## Status and ownership
 
+The [Google Busy bridge](google-busy-bridge.md) adapts Google Calendar v3
+reads and conditional writes to the existing planner. Its executable evidence
+uses synthetic provider resources. Native authorization and release are pending.
+
 Implemented as a dependency-free offline qualification aid on November 10, 2026.
-No provider adapter, authentication, runtime integration, deployment, or live
-calendar verification is included. Bookings remains the appointment and offered
+The comparison itself runs offline. Bookings remains the appointment and offered
 availability owner. Source providers remain the owners of personal busy time.
 This tool neither copies nor changes those records.
 
@@ -13,6 +16,11 @@ adds synthetic-only private Busy projection planning and a local destination
 simulation. It preserves originals and keeps Apple as the daily interface,
 Google as proposed transport, and Bookings as appointment authority. It does not
 qualify a bridge or change this checker's provider-access boundary.
+
+Before release, [check the full Bookings offer horizon](availability-reconciler.md#release-coverage)
+against the committed projection and fresh readback. Repeat at every rollover.
+The [one-day slot comparison](compare-bookings-slots.md) supplies separate
+evidence for the isolated block and restore test.
 
 The practical question is whether every calendar in the supplied complete source
 inventory contributes to a selected conflict calendar and whether any offered
@@ -184,6 +192,9 @@ sharing, provider migration, subscription, test invitation, or publication is
 authorized by this code. Do not wire it into a live booking decision as-is.
 
 ## Sources and current access boundary
+
+For the six staff/public observations used in a single-day restoration check,
+see [Compare Bookings slot sets](compare-bookings-slots.md).
 
 Official product documentation was checked November 10, 2026. It describes
 capability, not effective account access:
