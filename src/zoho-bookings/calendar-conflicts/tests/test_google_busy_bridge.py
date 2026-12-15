@@ -157,6 +157,11 @@ class GoogleBridge(unittest.TestCase):
         self.assertEqual(self.tick(), "held:expired_window")
         self.assertFalse(self.d.writes)
 
+    def test_literal_utc_works_without_an_iana_database(self):
+        with patch.object(bridge, "ZoneInfo", side_effect=ZoneInfoNotFoundError) as lookup:
+            self.assertEqual(self.tick(), "converged")
+            lookup.assert_not_called()
+
     def test_all_day_boundaries_follow_calendar_timezone(self):
         try:
             zone = ZoneInfo("America/Chicago")
@@ -189,6 +194,15 @@ class GoogleBridge(unittest.TestCase):
                 return bridge.review_coverage(self.s, self.d, self.db, release, bookings,
                                               self.ids, self.d.calendar)
             self.assertEqual(review(), "covered:complete_offer_horizon")
+            def intervening_write():
+                self.db.execute("UPDATE google_busy SET pending='synthetic-pending'")
+                return bookings()
+
+            try:
+                self.assertEqual(bridge.review_coverage(self.s, self.d, self.db, release, intervening_write,
+                                                        self.ids, self.d.calendar), "held:checkpoint_changed")
+            finally:
+                self.db.rollback()
             offer["last_start"] = stamp("23:59")
             self.assertEqual(review(), "held:outside_projection_window")
             now += timedelta(seconds=self.plan["freshness_seconds"] + 1)

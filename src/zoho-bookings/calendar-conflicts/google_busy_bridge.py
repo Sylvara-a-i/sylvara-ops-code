@@ -48,7 +48,9 @@ def _pages(api, calendar, fields, *, target=False, **params):
         token = page.get("nextPageToken")
         if not token:
             _require(bool(page.get("nextSyncToken")), "incomplete_pages")
-            return rows, ZoneInfo(metadata[1])
+            # Windows can lack the optional IANA database. Only literal UTC
+            # has a built-in fixed offset. Never substitute it for a region.
+            return rows, UTC if metadata[1] == "UTC" else ZoneInfo(metadata[1])
         _require(token not in tokens and len(tokens) < MAX_EVENTS, "incomplete_pages")
         tokens.add(token)
         params["pageToken"] = token
@@ -137,12 +139,17 @@ def review_coverage(reader, writer, db, release_plan, bookings, source_ids, dest
     """Compare fresh provider reads and an independently supplied Bookings receipt, without dispatch."""
     try:
         plan = release_plan["projection"]
-        stored = db.execute("SELECT state,pending FROM google_busy WHERE binding=?", (_digest(plan),)).fetchone()
+        query = "SELECT state,pending FROM google_busy WHERE binding=?"
+        binding = (_digest(plan),)
+        stored = db.execute(query, binding).fetchone()
         _require(stored and stored[0] and stored[1] is None, "checkpoint_unqualified")
         snapshot, target, _, _ = _capture(reader, writer, plan, source_ids, destination_id, lambda: datetime.now(UTC))
         # Obtain the Bookings receipt after the destination read, as PR #229 requires.
         result = check_release_coverage(release_plan, dict(bookings=bookings(), snapshot=snapshot,
                                         target=target, checkpoint=json.loads(stored[0])))
+        # The host still serializes both operations. Fail closed if the
+        # checkpoint changed while the external reads were in progress.
+        _require(db.execute(query, binding).fetchone() == stored, "checkpoint_changed")
         return result["status"] + ":" + result["reason"]
     except _Hold as exc:
         return "held:" + str(exc)
