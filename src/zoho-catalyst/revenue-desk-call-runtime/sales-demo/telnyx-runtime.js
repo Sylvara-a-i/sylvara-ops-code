@@ -14,6 +14,7 @@ const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/secu
 const { identifier, unixMillis } = require('../functions/revenue_desk_call_gateway/lib/validation');
 const { notifyOnce, submissionEvidence } = require('./notifications');
 const { EffectPending } = require('./catalyst-effects');
+const { tabletReader } = require('./telnyx-tablet');
 
 class PendingRead extends Error {}
 class CommandTaken extends Error {}
@@ -21,7 +22,7 @@ class CommandTaken extends Error {}
 // No default gateway, paid or customer profile. The host must supply independent
 // readers. A provider webhook or a model assertion cannot certify its own route,
 // immutable release, complete keypad history, or final callback confirmation.
-function createTelnyxRuntime({ config, ledger, restore }) {
+function createTelnyxRuntime({ config, ledger, restore, refreshReceipt }) {
   const { keySecret, eventSecret, now, timeoutMs, telnyx: t } = config;
   const { assistantId, assistantVersionId, noticeMediaName, publicKey, request, connectionId,
     noticeVersion, templateRevision, toolSecret, effects } = t;
@@ -89,6 +90,11 @@ function createTelnyxRuntime({ config, ledger, restore }) {
   }
 
   async function verifyRoute(plan) {
+    await verifyCarrier(plan);
+    if (tablet) await tablet.requireAssignment(plan);
+  }
+
+  async function verifyCarrier(plan) {
     const r = plan.route;
     check(r.binding.agentId === assistantId && r.agentVersion === templateRevision && r.noticeVersion === noticeVersion);
     const current = await read(t.readRoute, { routeId: r.routeId, visitKey: r.visitKey });
@@ -284,10 +290,22 @@ function createTelnyxRuntime({ config, ledger, restore }) {
       await effects.commit('request', mapping.operationKey, row.payloadDigest, row.report);
     } else await effects.verify('request', mapping.operationKey, row.payloadDigest, row.report);
     if (ledger.isClosed(plan)) return 'private_settlement';
+    if (tablet) {
+      try { await tablet.requireAssignment(plan); }
+      catch {
+        // A stopped or unprovable visit may settle its admitted request
+        // privately. No later retry may turn that request into a send.
+        if (!ledger.isClosed(plan)) ledger.closeVisit(plan);
+        return 'private_settlement';
+      }
+    }
     if (row.status === null && fields.action === 'internal_review') {
-      await verifyRoute(plan);
+      await verifyCarrier(plan);
       check(!step(key, 'blocked'));
-      await notifyOnce(plan, row, ledger, config);
+      await notifyOnce(plan, row, ledger, config, {
+        beforeSend: tablet && (() => tablet.requireAssignment(plan)),
+        recordAcceptance: accepted => put(key, 'mail_accepted', accepted),
+      });
     }
     return state;
   }
@@ -503,7 +521,12 @@ function createTelnyxRuntime({ config, ledger, restore }) {
   const inspect = t.watchdog === undefined ? undefined : wire.watchdog({
     settings: watchdog, connectionId, timeoutMs, now, evaluate, stop, unresolved: voice.unresolved,
   });
-  return Object.freeze({ receive, tool, ...(inspect ? { inspect } : {}) });
+  let tablet;
+  if (t.tablet) {
+    check(index);
+    tablet = tabletReader({ config, ledger, restore, verifyRoute: verifyCarrier, verifyConversation, step, refreshReceipt });
+  }
+  return Object.freeze({ receive, tool, ...(inspect ? { inspect } : {}), ...(tablet ? { tablet } : {}) });
 }
 
 module.exports = { createTelnyxRuntime };

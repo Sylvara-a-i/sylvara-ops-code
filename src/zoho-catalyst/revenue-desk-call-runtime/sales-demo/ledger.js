@@ -225,6 +225,7 @@ function openLedger(filename, now, verifyPair) {
   });
 
   return Object.freeze({ prepare, active, visit, isClosed, closeVisit, admissions, observe, current, claim, settle, reconcile, voice,
+    byVisit: key => get('SELECT snapshot FROM DemoVisits WHERE visitKey=?', key),
     admitted: key => get(`SELECT v.snapshot FROM DemoVisits v JOIN DemoCalls c USING(visitKey)
       WHERE c.callKey=?`, key),
     unresolved(owner, page) {

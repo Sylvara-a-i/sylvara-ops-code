@@ -38,7 +38,7 @@ SOURCES = {
     )),
 }
 OPERATOR_SOURCES = (SOURCES - {ENTRY}) | {
-    OPERATOR_ENTRY, "sales-demo/development-operator.js", TABLET, STYLESHEET,
+    OPERATOR_ENTRY, "sales-demo/development-operator.js", "sales-demo/tablet-binding.js", TABLET, STYLESHEET,
 }
 
 

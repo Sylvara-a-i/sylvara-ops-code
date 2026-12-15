@@ -97,9 +97,9 @@ function prepare(base, proof) {
       <fieldset><legend>Practice scenario</legend><div class="scenarios">${scenarios}</div></fieldset>
       <div class="fields">
         <label>Company name<input required name="companyName" maxlength="96" value="${presets[0][2]}">
-          <small>Start with a letter or number. Use fictional details only.</small></label>
+          <small>Use a fictional name without commas or parentheses. Start with a letter or number.</small></label>
         <label>Business hours<input required name="hours" maxlength="120" value="Mon-Fri 8 AM-5 PM CT">
-          <small>Include the time zone. Separate daily schedules with commas.</small></label>
+          <small>Include the time zone. Use commas between schedules and omit parentheses and slashes.</small></label>
         <label>Services<input required name="services" value="${presets[0][3]}">
           <small>Separate services with commas. Choose Drains, Fixtures, Water heaters, Heating, Cooling, Garage doors or Springs.</small></label>
         <label>Service ZIP codes<input required name="serviceArea" value="00010, 00011">
@@ -140,8 +140,19 @@ function deliveryPanel(delivery, now) {
     </section>`;
 }
 
-function requestPanel(report, delivery, now) {
-  if (!report) return '<section class="card empty"><h2>No verified request</h2><p>There is no service request to show here.</p></section>';
+function emptyRequest(assignment, operations = false) {
+  const messages = {
+    unassigned: 'No telephone assignment for this visit. You can review the setup or stop the visit.',
+    waiting: 'Waiting for a verified request. Refresh this visit to check again.',
+    held: 'Review the original records. Do not repeat the call or resend a notification.',
+  };
+  const detail = Object.hasOwn(messages, assignment) ? messages[assignment]
+    : operations ? 'No notification to reconcile.' : 'There is no service request to show here.';
+  return `<section class="card empty"><h2>${operations ? 'No current request' : 'No verified request'}</h2><p>${detail}</p></section>`;
+}
+
+function requestPanel(report, delivery, now, assignment) {
+  if (!report) return emptyRequest(assignment);
   const fit = choice({ in_area: 'In service area', unsupported_service: 'Service unavailable',
     out_of_area: 'Outside service area' }, report.fit);
   const action = choice({ callback: 'Call back', information: 'Provide information', none: 'No action requested' }, report.requestedAction);
@@ -170,7 +181,7 @@ function sample() {
 
 // Authentication, record ownership and receipt verification belong to the
 // host. Never fall back from an empty visit to a standalone synthetic record.
-function renderTablet({ page, basePath = '', proof, displayRef, visit, request, delivery, notice, now = Date.now() }) {
+function renderTablet({ page, basePath = '', proof, displayRef, visit, request, delivery, notice, assignment, now = Date.now() }) {
   if (typeof basePath !== 'string' || !/^(?:\/[A-Za-z0-9_-]+)*\/?$/.test(basePath)
     || (!Object.hasOwn(pages, page) && page !== 'display') || !instant(now)) throw new Error('Tablet view unavailable.');
   const base = basePath.replace(/\/$/, '');
@@ -186,7 +197,7 @@ function renderTablet({ page, basePath = '', proof, displayRef, visit, request, 
   } else if (page === 'operations') {
     body = introduction('Internal only', 'Operations', 'Telephone routing is off. Only the current visit is shown.')
       + (active ? `<div class="split">${configuration(visit, base, proof, end)}
-          ${request ? deliveryPanel(delivery, now) : '<section class="card"><h2>No current request</h2><p>No notification to reconcile.</p></section>'}</div>`
+          ${request ? deliveryPanel(delivery, now) : emptyRequest(assignment, true)}</div>`
         : `<section class="card"><h2>No active visit</h2><a href="${base}/prepare">Prepare a visit</a></section>`);
   } else if (page === 'prepare') {
     body = active ? introduction('Active setup', visit.companyName, 'Telephone routing is off. Stop this visit before changing its details.')
@@ -196,7 +207,7 @@ function renderTablet({ page, basePath = '', proof, displayRef, visit, request, 
       ? `<a class="button" href="${base}/display/${displayRef}">Clean display</a>` : '';
     body = introduction('Current visit', visit.companyName, display ? 'Fictional details only. Telephone routing is off.'
       : 'Keep the iPad with you. Clean display hides controls while you stay signed in. Telephone routing is off.')
-      + requestPanel(request, delivery, now)
+      + requestPanel(request, delivery, now, display ? undefined : assignment)
       + (display ? '' : `<div class="actions">${link}
         <a href="${base}/prepare">Manage visit</a></div>`);
   } else {

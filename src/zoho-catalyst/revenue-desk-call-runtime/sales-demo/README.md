@@ -13,6 +13,42 @@ The local composition has a disabled Telnyx candidate and separate historical Re
 3. **To present** open Request and choose Clean display. It hides the controls while the operator stays signed in. Keep the device in your hands. The display link requires both the original browser cookie and the same active visit. A hidden display clears its details. Refresh it to recheck that visit. After stopping A and starting B, reopening A's old display must show a closed screen. A generic display bookmark cannot select a company.
 4. **To finish** return to the operator screen, stop the visit, then confirm Operations shows no active visit. A stale form must reload. After an unconfirmed action check Operations and the stored revisions before doing anything else. Storage proof and the sample report are separate examples and never stand in for a current request.
 
+### Assign one telephone result
+
+The [assignment reader](tablet-binding.js) looks up one exact project, operator
+and visit revision. It never searches for the newest call. An unassigned visit
+has no phone result. A pending call stays empty. Missing or conflicting evidence
+leaves the operator a Stop control and blanks the clean display.
+
+In the [private composition](telnyx-tablet.js), supply separate Development
+writer and auditor clients and a current, independent `readApproval` through
+`telnyx.tablet`. Bind the approved visit before admission. Check the actual
+operator revision on both sides of the insert. Two unique columns protect
+both directions of the assignment. Reconcile ambiguous inserts by readback.
+Never bind from a browser action or derive authority from the setup form.
+
+The coupled runtime checks the approved assignment before answering, before
+assistant admission, on watchdog reviews and before mail dispatch. Stop before
+answer prevents the call. Stop after admission permits private settlement of
+an existing request without a new send. This requires a coupled host. A browser
+cannot terminate a physical call by itself.
+
+The authenticated operator can consume the private `readResult` function.
+It rechecks approval, the call index, consent, terminal facts, the persisted
+request and available Mail evidence, then checks the operator revision again.
+Its inbox refresh shares the bounded read budget with the existing operations
+view. It cannot send or acknowledge. The original send observation and time
+commit together before independent audit so delayed readback cannot reset them.
+The standalone Development entry deliberately has no telephone reader. The
+integrated path is exercised with synthetic fixtures until a qualified shared
+telephone journal, approval source and provider route exist.
+
+For a hosted check, open two authenticated Prepare tabs on the same inactive
+revision. Start a fictional visit in one. The other must refuse its old form.
+Verify one stored successor and an unassigned Request, then stop once and
+check the original display closes. This checks stale actions only. Test
+simultaneous claims separately on the actual business operation.
+
 ### Where onboarding begins
 
 The tablet has no authority to create a CRM record, issue a form, sign a customer up or activate service. For a contractor who chooses to proceed, follow [assisted Route A](../../../zoho-crm/free-revenue-leak-test/entry-routes.md). An operator signs in to the tablet. An authorized representative verifies their own contact and signs Form 2. A future [customer portal](../../../zoho-creator/client-portal/NATIVE-INTEGRATION.md) must independently qualify the external identity and company permissions. Never invite prospects to the operator app.
