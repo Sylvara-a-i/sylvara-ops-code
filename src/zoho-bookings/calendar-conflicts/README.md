@@ -2,9 +2,12 @@
 
 ## Status and ownership
 
+The [Google Busy bridge](google-busy-bridge.md) adapts Google Calendar v3
+reads and conditional writes to the existing planner. Its executable evidence
+uses synthetic provider resources. Native authorization and release are pending.
+
 Implemented as a dependency-free offline qualification aid on November 10, 2026.
-No provider adapter, authentication, runtime integration, deployment, or live
-calendar verification is included. Bookings remains the appointment and offered
+The comparison itself runs offline. Bookings remains the appointment and offered
 availability owner. Source providers remain the owners of personal busy time.
 This tool neither copies nor changes those records.
 
