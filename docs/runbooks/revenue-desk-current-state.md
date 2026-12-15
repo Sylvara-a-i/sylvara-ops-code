@@ -1,5 +1,27 @@
 # Revenue Desk Current Delivery State
 
+## December 15, 2026 — first-release scope
+
+The [first release criteria](../product/free-revenue-leak-test-release-contract.md#first-release-acceptance)
+supersede the sequencing and product scope in the dated checkpoints below.
+The historical counts remain v0.5 6/10 and v1.0 3/7. No new native pass,
+publication, account change or activation follows from this scope revision.
+
+1. Qualify a separate v0.4 sales demo with carrier consent, verified handoff,
+   real inbox receipt, visit isolation and iPad acceptance. Keep the rehearsal
+   offline. Prospect participation needs a separate decision after internal QA.
+2. In parallel, prepare the original signed Journey through assisted Route A.
+   Preserve public Route B under historical G1. Require the full telephone,
+   stop, restoration and private reporting path for v0.5.
+3. Qualify first paid Launch with controlled intake, private reporting,
+   billing reconciliation, service recovery and a second independent company.
+   Preserve calendar, public booking and portal work for later qualification.
+
+The original timing experiment remains unresolved. Direct the next authorized
+concurrency check at each affected provider claim and its downstream effect.
+Keep source checks, installation readback, observed behavior and release
+decisions separate.
+
 > **Latest native evidence:** [December 11, 2026 CT checkpoint](./revenue-desk-native-evidence-2026-12-11.md). Read its newer evidence and restart conditions alongside the baseline below.
 
 - Reviewed: **2026-12-10 UTC** (earlier dated evidence retained)

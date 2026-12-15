@@ -4,9 +4,58 @@ This document summarizes the machine-readable [release contract](free-revenue-le
 
 ## Purpose
 
-The Free Revenue Leak Test covers one business number and one primary location for seven calendar days or 25 unique connected calls, whichever happens first. It measures an actual inbound call gap. It does not book, dispatch, send SMS, collect payment, or automatically create paid service.
+The Free Revenue Leak Test covers one business number and one primary location. Stop admitting calls at 168 elapsed hours after activation or when the 25th distinct connected call is recorded, whichever comes first. Settle calls already admitted and report any overshoot. Local daylight-saving changes do not move the deadline. The test does not book, dispatch, send SMS, collect payment, or automatically create paid service.
 
-Approval alone never activates the route or starts the clock. The clock begins only after an authoritative route-activation readback, a chained activation receipt, and the final conditional deployment update. Billing begins only after the test is completed, Results Review occurs, and a separate paid-service acceptance is recorded.
+Approval alone never activates the route or starts the clock. The clock begins only after an authoritative route-activation readback, a chained activation receipt, and the final conditional deployment update. A test-origin conversion requires completion, Results Review and separate paid acceptance. Direct-paid onboarding requires its own eligibility and acceptance evidence.
+
+## First release acceptance
+
+Use `release_acceptance` in the JSON contract for the three product checkpoints.
+The installation profile covers a smaller, inactive Development installation.
+Both profiles retain the old physical surfaces. Regenerate the manifest from
+the reviewed revision and compare the installed artifact independently before
+using it. Prior installation receipts describe only the old scope.
+
+- **v0.4** uses a separate, disabled sales-demo admission policy. Require an
+  operator-bound visit, isolated storage and a controlled recipient. A visit
+  cannot select either commercial profile, create a Deal or authorize traffic.
+  Verify carrier permission before the first agent audio and independently join
+  the bridge to the correct terminal and analysis events. Test expiry while a
+  previously admitted call settles. Show only the current visit on the iPad.
+- **v0.5** accepts assisted Route A. Preserve public Route B under historical G1
+  and keep public sharing closed. Reuse the original conversion for the
+  internal Journey. Require the native signed submission, independent V3
+  verification, inactive staging, configuration approval and fresh activation
+  readback in order. Qualify After Hours Only first. Test originating-provider
+  timing, staff-answer suppression and restoration before adding overflow.
+- **v1.0** accepts a reviewed test or independently verified direct-paid
+  onboarding. Only the first origin requires a completed test and results
+  review. Both require separate paid acceptance. Qualify a second company on
+  the same release. Reconcile usage manually against the pending invoice when
+  that workflow is proven. Qualify the initial invoice and existing webhook
+  effects before any subscription action. Calendar, portal, booking and
+  automated usage posting remain outside this first Launch.
+
+The single-Deal setup variant replaces the ordered Composite write only when
+the related records already match the approved prefill. The normal path stays
+unchanged. Disclose the managed connection's effective reach, review residual
+access separately, exclude competing writers and pin the exact setup fields.
+Consume a single durable claim before the conditional write. Hold any unknown
+outcome for independent reconciliation. Native signing, OTP, manual authorization
+and go-live are distinct decisions. No CRM status or draft Blueprint substitutes
+for the controller receipt.
+
+The initial release requires duplicate prevention on the actual effect. Prove
+an exclusive provider claim with two overlapping independent attempts, exact
+winner and loser readbacks, one effect and reconciliation across restart and
+lost acknowledgment. This does not establish storage-engine overlap. Preserve
+the legacy experiment's unresolved result. Repeat qualification if the storage
+primitive, execution identity, operation or destination changes.
+
+Each production transition needs separate authority for its target and effects.
+Keep the existing dark-production profile closed. An isolated canary requires a
+separately reviewed runtime and route change, verified rollback and a spending
+limit. Stop on drift, incomplete evidence or an ambiguous effect.
 
 ## Approved Form function names
 
@@ -45,6 +94,10 @@ The gateway verifies and durably records an event, submits a `process_event` Job
 `RevenueDeskAnalyticsJobs` accepts an empty Job-parameter object only. No caller-controlled action can select its behavior. Private environment configuration allows `disabled`, `readiness`, or `active` in Development and only `disabled` or `readiness` in dark Production; the Production path returns before SDK initialization or data access.
 
 ## Terminal CRM report handoff
+
+The subscription and automated Usage Billing provisions below apply to the
+existing automated terms-v1 path. First Launch can use separately qualified
+manual reconciliation. Neither method may bill from preview data.
 
 Terminal settlement creates an encrypted, sanitized `sync_report_summary` row in `CRMBillingOperations`. New rows use schema/domain `sylvara.crm-report-summary.v2`, which explicitly represents incomplete workflow-failure evidence as null. The consumer preserves v1 read compatibility only for legacy rows with a non-null workflow-failure count. Each versioned identity binds environment, Deal, deployment, configuration, report schema, canonical call-set digest, the full canonical report-revision digest, and action. A legitimate late event therefore creates a new immutable report revision; it cannot overwrite or collide with the completed prior row. Deploy and read back the v1/v2-capable consumer before the v2 producer; keep call ingress dark until isolated synthetic compatibility evidence passes.
 
