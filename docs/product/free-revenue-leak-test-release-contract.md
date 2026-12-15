@@ -20,7 +20,10 @@ using it. Prior installation receipts describe only the old scope.
   operator-bound visit, isolated storage and a controlled recipient. A visit
   cannot select either commercial profile, create a Deal or authorize traffic.
   Verify carrier permission before the first agent audio and independently join
-  the bridge to the correct terminal and analysis events. Test expiry while a
+  the session, leg, controller and conversation to terminal and intake evidence.
+  A transfer also requires independent proof of the bridge and other leg.
+  The disabled Telnyx candidate attaches the assistant only after consent.
+  Preserve historical Retell verification separately. Test expiry while a
   previously admitted call settles. Show only the current visit on the iPad.
 - **v0.5** accepts assisted Route A. Preserve public Route B under historical G1
   and keep public sharing closed. Reuse the original conversion for the

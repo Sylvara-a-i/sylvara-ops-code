@@ -1,0 +1,86 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { E164_PATTERN } = require('../functions/revenue_desk_call_gateway/lib/validation');
+const { check } = require('./ledger');
+const { exact, servicePattern, zipPattern } = require('./evidence');
+const { fields } = require('./telnyx-intake');
+
+const primary = 'openai/gpt-5.4-mini';
+const comparison = 'moonshotai/Kimi-K2.6';
+const text = maxLength => ({ type: 'string', minLength: 1, maxLength });
+const properties = {
+  caller_name: text(96),
+  customer_type: { type: 'string', enum: ['new', 'existing'] },
+  callback_number: { ...text(16), pattern: E164_PATTERN.source },
+  callback_confirmed: { type: 'boolean' },
+  service_address: text(200),
+  zip: { type: 'string', pattern: zipPattern.source },
+  service: { ...text(48), pattern: servicePattern.source },
+  issue: text(240),
+  urgency: { type: 'string', enum: ['routine', 'urgent'] },
+  summary: text(160),
+  requested_action: { type: 'string', enum: ['callback', 'information', 'none'] },
+  sensitive_data_detected: { type: 'boolean' },
+};
+exact(properties, fields);
+
+function freezeTree(value) {
+  for (const item of Object.values(value)) {
+    if (item && typeof item === 'object') freezeTree(item);
+  }
+  return Object.freeze(value);
+}
+
+// Review material only. The private destination, managed authorization,
+// safety wording, voice and instructions need a separate installation review.
+const contract = freezeTree({
+  revision: 'sales_demo_v04_telnyx_1',
+  enabled: false,
+  mode: 'offline_synthetic_v04',
+  modelFallback: false,
+  requiredReadback: ['account_model_access', 'approved_cost_ceiling', 'immutable_assistant_version',
+    'approved_private_instructions', 'tool_destination_and_auth', 'media_isolation', 'consent_revocation'],
+  entry: { autoAnswer: false, directNumber: false, fallbackAgent: false,
+    start: 'same_leg_after_verified_keypad_consent', maxCallsPerVisit: 1 },
+  identity: { introduction: 'company_virtual_assistant',
+    businessVariables: ['company_name', 'services', 'business_hours', 'service_area', 'trade'],
+    missingConfiguration: 'stop' },
+  privacy: { recording: false, transcriptRetention: false, crossCallMemory: false, messageHistoryUpdates: false,
+    conversationMessageEvents: false, postConversationProcessing: false, sensitiveData: 'stop_without_submission' },
+  intake: { timing: 'once_after_final_readback', callback: 'independent_final_confirmation',
+    correction: 'discard_prior_number_and_reconfirm', conflictingSubmission: 'hold',
+    incomplete: 'hold_without_guessing', qualification: 'server_checks_service_and_zip',
+    urgent: 'urgent_unresolved', immediateDanger: 'stop_intake_use_separately_approved_safety_procedure',
+    withdrawal: 'stop_revoke_consent_and_hang_up', notification: 'server_review_only' },
+  permissions: { transfer: false, automaticCallback: false, messaging: false, booking: false, pricing: false,
+    dispatch: false, promisedResponseTime: false, troubleshooting: false },
+  allowedTools: ['submit_final_intake', 'hangup'],
+  finalTool: {
+    type: 'webhook',
+    webhook: {
+      name: 'submit_final_intake',
+      method: 'POST',
+      // Telnyx injects presets separately. The model cannot select a visit,
+      // company, destination or route. The server still authenticates the call.
+      preset_body_fields: { visit_ref: '{{visit_ref}}' },
+      // Preserve negative answers. The server rejects unsafe submissions
+      // instead of forcing the model to assert a confirmation it never heard.
+      body_parameters: { type: 'object', additionalProperties: false, properties, required: fields },
+    },
+  },
+});
+
+/**
+ * Pin an explicit review candidate to a deterministic SHA-256 over this
+ * ordered, public contract. Matching the digest cannot establish which
+ * assistant, private settings or model the provider actually used.
+ */
+function receptionistTemplate(model) {
+  check(model === primary || model === comparison);
+  const template = { ...contract, model, candidate: model === primary ? 'primary' : 'comparison' };
+  const digest = createHash('sha256').update(JSON.stringify(template)).digest('hex');
+  return Object.freeze({ ...template, digest });
+}
+
+module.exports = { receptionistTemplate };

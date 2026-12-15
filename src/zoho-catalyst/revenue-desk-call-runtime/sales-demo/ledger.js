@@ -126,9 +126,17 @@ function openLedger(filename, now, verifyPair) {
     visit(plan);
     const row = get(`SELECT c.operationKey, c.callKey, c.conflict, c.admissionKey,
       (SELECT COUNT(*) FROM DemoEvents e WHERE e.callKey=c.callKey) AS events,
-      r.report, r.evidenceKey, r.payloadDigest, n.messageKey, n.status, n.claimed, n.providerRef,
+      r.report, r.evidenceKey, r.payloadDigest, n.messageKey, n.status, n.claimed, n.providerRef, n.rejectionRef,
       n.inboxRef, n.receivedAt, n.officeRef, n.acknowledgedAt FROM DemoCalls c LEFT JOIN DemoRequests r USING(operationKey)
       LEFT JOIN DemoNotifications n USING(operationKey) WHERE c.visitKey=?`, plan.route.visitKey);
+    // A refusal consumes the visit. Avoid showing a new dial invitation
+    // when the only authorized attempt has already ended before admission.
+    if (!row) {
+      const voiceState = get(`SELECT c.callKey, EXISTS(SELECT 1 FROM DemoVoiceSteps s
+        WHERE s.callKey=c.callKey AND s.stage IN ('blocked','call.hangup')) AS conflict
+        FROM DemoVoiceCalls c WHERE c.visitKey=?`, plan.route.visitKey);
+      if (voiceState) return { ...voiceState, events: 0 };
+    }
     // Reconstruct from the two independently signed observations every time.
     // A partial or altered stored report may neither render nor trigger mail.
     if (row && !row.conflict && row.report !== null) {
@@ -186,13 +194,47 @@ function openLedger(filename, now, verifyPair) {
     });
   }
 
-  return Object.freeze({ prepare, active, visit, isClosed, closeVisit, admissions, observe, current, claim, settle, reconcile,
+  // The signature and stage-specific authorization are checked by the
+  // provider adapter. Only one contender can own a command-bearing step.
+  const voice = Object.freeze({
+    // Serialize the final keypad read and start claim with any in-flight
+    // digit observation on another connection. Never await a provider here.
+    keypadTransition: transaction,
+    bind(plan, callKey, identity) {
+      transaction(() => {
+        active(plan);
+        run('INSERT INTO DemoVoiceCalls VALUES (?,?,?) ON CONFLICT DO NOTHING',
+          plan.route.visitKey, callKey, identity);
+        const row = get('SELECT * FROM DemoVoiceCalls WHERE callKey=?', callKey);
+        check(row?.visitKey === plan.route.visitKey && row.identity === identity);
+      });
+    },
+    find: key => get(`SELECT v.snapshot,c.identity FROM DemoVoiceCalls c JOIN DemoVisits v USING(visitKey)
+      WHERE c.callKey=?`, key),
+    step: (key, stage) => get('SELECT observation,seal FROM DemoVoiceSteps WHERE callKey=? AND stage=?', key, stage),
+    append(key, stage, observation, seal) {
+      return run('INSERT INTO DemoVoiceSteps VALUES (?,?,?,?) ON CONFLICT DO NOTHING',
+        key, stage, observation, seal) === 1;
+    },
+    block(key) {
+      run('UPDATE DemoCalls SET conflict=1 WHERE callKey=?', key);
+    },
+  });
+
+  return Object.freeze({ prepare, active, visit, isClosed, closeVisit, admissions, observe, current, claim, settle, reconcile, voice,
     admitted: key => get(`SELECT v.snapshot FROM DemoVisits v JOIN DemoCalls c USING(visitKey)
       WHERE c.callKey=?`, key),
-    unresolved: owner => db.prepare(`SELECT v.snapshot FROM DemoVisits v JOIN DemoCalls c USING(visitKey)
-      JOIN DemoNotifications n USING(operationKey) WHERE v.owner=? AND c.conflict=0 AND n.officeRef IS NULL
-      AND n.status <> 'failed'
-      AND (v.closed IS NOT NULL OR v.expires<=?) ORDER BY v.prepared DESC LIMIT 20`).all(owner, now()),
+    unresolved(owner, page) {
+      check(Number.isSafeInteger(page) && page >= 1 && page <= 999999);
+      // Prioritize unverified deliveries over missing human acknowledgments.
+      // The extra row determines whether another page exists.
+      const rows = db.prepare(`SELECT v.snapshot, v.prepared, n.inboxRef IS NULL AS awaitingInbox
+        FROM DemoVisits v JOIN DemoCalls c USING(visitKey) JOIN DemoNotifications n USING(operationKey)
+        WHERE v.owner=? AND c.conflict=0 AND n.officeRef IS NULL AND n.status <> 'failed'
+        AND (v.closed IS NOT NULL OR v.expires<=?)
+        ORDER BY awaitingInbox DESC, v.prepared, v.visitKey LIMIT 21 OFFSET ?`).all(owner, now(), (page - 1) * 20);
+      return { rows: rows.slice(0, 20), more: rows.length > 20 };
+    },
     consumed: plan => Boolean(get('SELECT 1 FROM DemoVisits WHERE permit=? OR journey=?',
       plan.route.authorizationId, plan.route.journeyId)),
     ownerVisit: owner => get('SELECT snapshot FROM DemoVisits WHERE owner=? AND closed IS NULL AND expires>?', owner, now()),

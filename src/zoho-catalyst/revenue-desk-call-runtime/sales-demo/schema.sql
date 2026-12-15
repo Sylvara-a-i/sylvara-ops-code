@@ -12,6 +12,18 @@ CREATE TABLE IF NOT EXISTS DemoVisits (
 CREATE UNIQUE INDEX IF NOT EXISTS oneOperator ON DemoVisits(owner) WHERE closed IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS oneLine ON DemoVisits(lineKey) WHERE closed IS NULL;
 
+-- One server-selected physical call per visit, even across restarts. The
+-- provider's opaque call-control handle and the raw webhook never go on disk.
+CREATE TABLE IF NOT EXISTS DemoVoiceCalls (
+  visitKey TEXT PRIMARY KEY REFERENCES DemoVisits,
+  callKey TEXT NOT NULL UNIQUE, identity TEXT NOT NULL UNIQUE
+) STRICT;
+CREATE TABLE IF NOT EXISTS DemoVoiceSteps (
+  callKey TEXT NOT NULL REFERENCES DemoVoiceCalls(callKey),
+  stage TEXT NOT NULL, observation TEXT NOT NULL, seal TEXT NOT NULL UNIQUE,
+  PRIMARY KEY (callKey,stage)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS DemoCalls (
   visitKey TEXT PRIMARY KEY REFERENCES DemoVisits,
   callKey TEXT NOT NULL UNIQUE, admissionKey TEXT NOT NULL UNIQUE, operationKey TEXT NOT NULL UNIQUE,

@@ -32,6 +32,10 @@ const lineKey = (secret, number) => keyedDigest(secret, 'demo-line/1', [number])
 // the complete business snapshot, operator and permit, not just a company ID.
 function preparePlan(source, secret, selected) {
   const names = ['owner', 'companyName', 'services', 'serviceArea', 'hours', 'route'];
+  if (Object.hasOwn(source, 'trade')) {
+    names.push('trade');
+    check(['plumbing', 'hvac', 'garage_door'].includes(source.trade));
+  }
   exact(source, Object.hasOwn(source, 'alternatives') ? [...names, 'alternatives'] : names);
   const { owner, companyName, services, serviceArea, hours, route,
     alternatives = { names: [], hours: [] } } = source;
@@ -50,7 +54,9 @@ function preparePlan(source, secret, selected) {
     check(Array.isArray(fields[key]) && values.length && values.length === fields[key].length);
     return Object.freeze(values);
   }
+  // Preserve the original fingerprint when reading older plumbing snapshots.
   const profile = Object.freeze({ owner: identifier(owner, 'operator'), companyName: fields.companyName,
+    ...(source.trade ? { trade: source.trade } : {}),
     services: subset('services'), serviceArea: subset('serviceArea'), hours: fields.hours, choices });
   const canonical = approvedDemoRoute({ ...route, visitKey: 'unbound' });
   const visitKey = keyedDigest(secret, 'demo-visit/1', [JSON.stringify(profile), JSON.stringify(canonical)]);
@@ -64,6 +70,7 @@ function selectProfile(plan, secret, fields) {
   const { owner, choices } = plan;
   const { visitKey, ...route } = plan.route;
   return preparePlan({ owner, route, companyName: choices.names[0], hours: choices.hours[0],
+    ...(plan.trade ? { trade: plan.trade } : {}),
     services: choices.services, serviceArea: choices.serviceArea,
     alternatives: { names: choices.names.slice(1), hours: choices.hours.slice(1) } }, secret, fields);
 }
@@ -88,6 +95,13 @@ function withoutNumbers(text) {
   return text.normalize('NFKC').replace(/\+?\(?\p{Nd}(?:[\p{Zs}()./–—-]*\p{Nd}){6,}/gu, '[number removed]');
 }
 
+// Reuse the gateway's existing minimizer for each text field in isolation.
+// The output is a privacy decision only and never supplies provider evidence.
+function screenText(text) {
+  const screen = extractAnalysis({ call_analysis: { custom_analysis_data: { issue_summary: text } } });
+  check(!screen.sensitiveDataMinimized);
+}
+
 async function analysis({ event, mapping, bridgedAt }, plan, readConfirmation, timeoutMs) {
   const { call } = event;
   // Retell sends a full post-call object. Project only the reviewed fields.
@@ -101,10 +115,7 @@ async function analysis({ event, mapping, bridgedAt }, plan, readConfirmation, t
   // minimizer. Do not retain a transcript or trust the model to authorize a send.
   // Screen each field separately so unrelated digits across field boundaries
   // cannot concatenate into a false payment-card match.
-  for (const text of [summary, address]) {
-    const screen = extractAnalysis({ call_analysis: { custom_analysis_data: { issue_summary: text } } });
-    check(!screen.sensitiveDataMinimized);
-  }
+  for (const text of [summary, address]) screenText(text);
   const report = extractAnalysis(call);
   check(report.configuredAnalysisComplete && !report.sensitiveDataMinimized && report.callbackNumberConfirmed
     && report.callbackNumber && data.sensitive_data_detected === false
@@ -179,4 +190,5 @@ function assemble(secret, mapping, ended, analyzed) {
     payloadDigest: intakeDigest(secret, { issue, serviceAddress, callbackNumber }, evidenceKey) };
 }
 
-module.exports = { preparePlan, selectProfile, fromForm, variables, lineKey, observation, assemble, exact };
+module.exports = { preparePlan, selectProfile, fromForm, variables, lineKey, observation, assemble, exact,
+  evidenceDigest, line, withoutNumbers, servicePattern, zipPattern, screenText };

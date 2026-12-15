@@ -37,6 +37,12 @@ test('demo and paid criteria cannot enable traffic or promote a visit to a subsc
   assert.equal(gates['v0.4'].enabled_by_default, false);
   assert.equal(gates['v0.4'].isolated_profile, 'sales_demo_v04');
   assert.equal(gates['v0.4'].requires_deal_or_subscription, false);
+  const candidate = gates['v0.4'].native_candidate;
+  assert.equal(candidate.carrier, 'telnyx');
+  assert.equal(candidate.enabled, false);
+  assert.equal(candidate.auto_start_at_answer, false);
+  assert.equal(candidate.automatic_provider_fallback, false);
+  assert.ok(candidate.evidence.includes('independent_final_callback_and_normal_hangup'));
   assert.ok(gates['v0.4'].required.includes('separate_prospect_participation_approval'));
   assert.deepEqual(product.shared_call_runtime.engagement_types, ['free_test', 'paid_service']);
   assert.equal(product.production_scope.traffic_activation_allowed, false);

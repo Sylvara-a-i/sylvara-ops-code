@@ -17,6 +17,7 @@ function notification(plan, row, config) {
   const prepare = createDemoMailEnvelope({ keySecret, qaMailbox, mailFrom, binding }, evidenceKey);
   const base = prepare({ operationKey, binding, payloadDigest, intake: { issue, serviceAddress, callbackNumber } });
   const message = Object.freeze({ ...base, content: [plan.companyName, report.callerName, report.summary, base.content,
+    ...(report.requestedAction ? ['Requested next action: ' + report.requestedAction] : []),
     report.service + ' · Routine · In service area', 'Internal review only. No callback or dispatch.'].join('\n') });
   const messageKey = keyedDigest(keySecret, 'demo-envelope/1', [operationKey, payloadDigest, JSON.stringify(message)]);
   return Object.freeze({ operationKey, messageKey, message });
@@ -33,14 +34,17 @@ async function notifyOnce(plan, row, ledger, config) {
   let receipt = null;
   let rejection = null;
   try {
+    const effects = config.telnyx?.effects;
+    if (effects) check(await effects.commit('notification', operationKey, messageKey));
     const claimed = ledger.current(plan);
     const until = Math.min(claimed.claimed + timeoutMs, plan.route.expiresAt);
     const left = until - now();
     check(claimed.status === 'pending' && claimed.messageKey === messageKey && left > 0 && left <= timeoutMs);
     const response = await bounded(() => {
       ledger.active(plan);
-      check(ledger.current(plan).conflict === 0 && now() < until);
-      return submit(packet, { signal: AbortSignal.timeout(left) });
+      const live = ledger.current(plan);
+      check(live.conflict === 0 && live.status === 'pending' && live.messageKey === messageKey && now() < until);
+      return submit(packet, { signal: AbortSignal.timeout(left), payloadDigest: row.payloadDigest });
     }, left);
     exact(response, ['status', 'operationKey', 'messageKey', 'receiptRef']);
     check(now() < until && response.operationKey === operationKey
@@ -51,13 +55,24 @@ async function notifyOnce(plan, row, ledger, config) {
     if (response.status === 'accepted') receipt = identifier(response.receiptRef, 'submission reference');
   } catch { /* Reconcile by subject and full envelope. Never issue a second send. */ }
   ledger.settle(operationKey, token, receipt, rejection);
+  if (config.telnyx?.effects) await submissionEvidence(ledger.current(plan), config, false);
+}
+
+async function submissionEvidence(row, config, readOnly) {
+  const evidence = keyedDigest(config.keySecret, 'demo-mail-result/1',
+    [row.messageKey, row.providerRef, row.rejectionRef]);
+  const store = config.telnyx.effects;
+  if (readOnly) await store.verify('submission', row.operationKey, evidence);
+  else await store.commit('submission', row.operationKey, evidence);
 }
 
 async function reconcile(plan, row, ledger, config) {
   const { readInbox, readOffice, timeoutMs, now } = config;
   const { operationKey, messageKey, message } = notification(plan, row, config);
   check(row.conflict === 0 && row.messageKey === messageKey && row.status && row.status !== 'failed');
-  const matches = await bounded(() => readInbox(message.subject), timeoutMs);
+  const matches = await bounded(() => readInbox(message.subject, {
+    claimed: row.claimed, operationKey, messageKey, payloadDigest: row.payloadDigest, signal: AbortSignal.timeout(timeoutMs),
+  }), timeoutMs);
   check(Array.isArray(matches) && matches.length === 1);
   const hit = matches[0];
   exact(hit, ['inboxRef', 'receivedAt', 'from', 'to', 'cc', 'bcc', 'subject', 'content']);
@@ -69,7 +84,11 @@ async function reconcile(plan, row, ledger, config) {
     && hit.to[0] === message.to_email[0] && Array.isArray(hit.cc) && !hit.cc.length
     && Array.isArray(hit.bcc) && !hit.bcc.length && hit.subject === message.subject
     && hit.content === message.content);
-  if (!row.inboxRef) ledger.reconcile(plan, row, inboxRef, receivedAt);
+  if (!row.inboxRef) {
+    if (config.telnyx?.effects) await config.telnyx.effects.commit('inbox', operationKey,
+      keyedDigest(config.keySecret, 'demo-inbox/1', [messageKey, inboxRef, receivedAt]));
+    ledger.reconcile(plan, row, inboxRef, receivedAt);
+  }
   if (row.officeRef || !readOffice) return;
 
   // Persist the independent inbox observation even if the separate human
@@ -83,7 +102,10 @@ async function reconcile(plan, row, ledger, config) {
   check(ack.operationKey === operationKey && ack.inboxRef === inboxRef && ack.status === 'office_acknowledged'
     && unixMillis(ack.at, 'office time') >= receivedAt && ack.at <= now()
     && ack.officeRef !== inboxRef && ack.officeRef !== prior.providerRef);
-  ledger.reconcile(plan, prior, inboxRef, receivedAt, identifier(ack.officeRef, 'office reference'), ack.at);
+  const officeRef = identifier(ack.officeRef, 'office reference');
+  if (config.telnyx?.effects) await config.telnyx.effects.commit('office', operationKey,
+    keyedDigest(config.keySecret, 'demo-office/1', [messageKey, inboxRef, officeRef, ack.at]));
+  ledger.reconcile(plan, prior, inboxRef, receivedAt, officeRef, ack.at);
 }
 
-module.exports = { notifyOnce, reconcile };
+module.exports = { notifyOnce, reconcile, submissionEvidence };

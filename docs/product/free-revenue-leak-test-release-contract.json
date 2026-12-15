@@ -11,7 +11,7 @@
       "verified_source_and_offline_tests",
       "isolated_installation_and_independent_readback",
       "pre_agent_consent_and_refusal",
-      "authenticated_route_and_bridge",
+      "authenticated_route_and_conversation_with_bridge_proof_for_transfers",
       "confirmed_intake_and_private_delivery",
       "concurrent_single_effect_and_lost_ack_recovery",
       "company_isolation_and_revocation",
@@ -22,6 +22,20 @@
       "isolated_profile": "sales_demo_v04",
       "enabled_by_default": false,
       "requires_deal_or_subscription": false,
+      "native_candidate": {
+        "carrier": "telnyx",
+        "agent": "telnyx_ai_assistant",
+        "enabled": false,
+        "auto_start_at_answer": false,
+        "automatic_provider_fallback": false,
+        "evidence": [
+          "authenticated_same_session_leg_control_and_conversation",
+          "verified_complete_notice_and_fresh_released_digit",
+          "pre_media_release_lock_and_resolved_assistant_version",
+          "independent_final_callback_and_normal_hangup",
+          "independently_verified_mailbox_receipt"
+        ]
+      },
       "required": [
         "operator_bound_single_call_visit",
         "three_timed_demonstrations_on_device",

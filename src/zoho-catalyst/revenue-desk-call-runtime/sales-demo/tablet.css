@@ -25,11 +25,24 @@ a, button { display: inline-flex; align-items: center; min-height: 48px; color: 
 button, .button { background: #08685e; color: white; padding: 12px 24px; text-decoration: none;
   border: none; border-radius: 12px; font: inherit; font-weight: 640; cursor: pointer }
 .actions button { background: #eaf1f2; color: #17384a }
-a:focus-visible, button:focus-visible { outline: 3px solid #b75a07; outline-offset: 4px }
+.handover { margin: 18px 0 8px }
+.handover button { background: #08685e; color: #fff }
+.hint { margin: 8px 0 18px; font-size: 16px; color: #466073 }
+.hint strong { color: #122f44; white-space: nowrap; font-variant-numeric: tabular-nums }
+.eyebrow + h2 { margin-top: 8px }
+details { border-top: 1px solid #dce7e8; margin: 15px 0 }
+summary { padding: 14px 0; font-weight: 650; color: #05685f; cursor: pointer }
+details p { padding-bottom: 10px }
+.math { margin-top: 18px }
+:focus-visible { outline: 3px solid #b75a07; outline-offset: 4px }
 .options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px }
 label, legend { font-size: 16px; font-weight: 630 }
-select { display: block; margin-top: 7px; width: 100%; min-height: 50px; padding: 8px; font: inherit;
+select, #estimate input { display: block; margin-top: 7px; width: 100%; min-height: 50px; padding: 8px; font: inherit;
   border-radius: 10px; color: inherit; border: 1px solid #a1b8c2; background: #fff }
+#estimate .options { margin-top: 20px; align-items: end }
+#estimate input { font-size: 19px; font-variant-numeric: tabular-nums }
+#estimate output { display: block; margin: 18px 0; padding: 16px; background: #eff9f5; color: #135f5b;
+  border-radius: 12px; font-size: 20px; font-weight: 650 }
 fieldset, legend { border: 0; padding: 0; margin: 0; min-width: 0 }
 fieldset { margin: 20px 0 }
 .choices { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px }
