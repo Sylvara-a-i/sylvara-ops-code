@@ -326,16 +326,19 @@ test('escaped presentation and no raw operational evidence on the result screen'
 
 test('timeout, receipt mismatch and failure after commit never grant another submission', async t => {
   for (const mode of ['timeout', 'bad', 'lost']) {
-    const f = fixture(t, { timeoutMs: 80, submit(packet) {
+    // Admission has its own wall-clock deadline. A busy CI host must not
+    // turn a delivery timeout test into a failed admission.
+    const f = fixture(t, { timeoutMs: 2000 });
+    await f.admit();
+    const worker = f.start({ timeoutMs: mode === 'timeout' ? 500 : 2000, submit(packet) {
       f.state.submitted.push(packet);
       if (mode === 'timeout') return new Promise(() => {});
       if (mode === 'bad') return { status: 'accepted', receiptRef: 'x', operationKey: 'wrong', messageKey: packet.messageKey };
-      f.stop(f.app);
+      f.stop(worker);
       throw new Error('connection lost');
     } });
-    await f.admit();
-    await f.app.receive(f.ended());
-    await f.app.receive(f.analyzed());
+    await worker.receive(f.ended());
+    await worker.receive(f.analyzed());
     assert.equal(f.rows('DemoNotifications')[0].status, mode === 'lost' ? 'pending' : 'uncertain');
     assert.equal(await f.start().receive(f.ended()), 'replay');
     assert.equal(f.state.submitted.length, 1);

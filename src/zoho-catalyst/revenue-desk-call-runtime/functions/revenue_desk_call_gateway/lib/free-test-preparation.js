@@ -113,7 +113,7 @@ function reviewedHours(account, review) {
   return { compiled, zone, exceptions, weeklyHours, sourceText: hours };
 }
 
-function validateSubmittedContext(input, now, preservedCoreApproval) {
+function validateSubmittedContext(input, now, preservedCoreApproval, singleUse) {
   const evidence = record(input.evidence);
   const { account, contact, deal } = record(input.crm);
   [account, contact, deal].forEach(record);
@@ -183,9 +183,14 @@ function validateSubmittedContext(input, now, preservedCoreApproval) {
     && crmSecond(times.verified) <= crmSecond(times.crmSubmitted)
     && times.verified <= times.succeeded
     && times.crmSubmitted === times.authority && times.crmSubmitted === times.scope
-    && times.crmSubmitted <= times.succeeded && times.succeeded <= times.sessionSubmitted
-    && times.sessionSubmitted <= capturedAt, 'SUBMISSION_EVIDENCE_INCOMPLETE');
-  requireValue([account, contact, deal].every((value) =>
+    && (singleUse
+      ? times.crmSubmitted <= times.sessionSubmitted && times.verified <= times.sessionSubmitted
+        && times.sessionSubmitted <= times.succeeded && times.succeeded <= capturedAt
+      : times.crmSubmitted <= times.succeeded && times.succeeded <= times.sessionSubmitted
+        && times.sessionSubmitted <= capturedAt), 'SUBMISSION_EVIDENCE_INCOMPLETE');
+  // Composite changes three versions. Only the separately verified Deal PUT
+  // leaves both related versions intact and finalizes the session first.
+  requireValue((singleUse ? [deal] : [account, contact, deal]).every((value) =>
     crmSecond(Date.parse(value.Modified_Time)) >= crmSecond(times.crmSubmitted)),
   'RECORD_VERSION_MISMATCH');
   requireValue(deal.Configuration_Version
@@ -238,9 +243,32 @@ function prepareReportBaseline(input, deal, review, now) {
  * This is not an authenticated evidence reader or a deployment artifact builder.
  * Callers must not print private candidates or use this result as live authority.
  */
-function prepareFreeTestConfiguration(input, {
+function prepareFreeTestConfiguration(input, options) {
+  return prepareConfiguration(input, options, false);
+}
+
+// Unregistered, local preparation only. The private host binds readVerified
+// to the signed Form 2 verifier. A serialized review cannot supply CRM, V3,
+// a prior approval or an option to relax the ordinary Composite checks.
+async function prepareSingleUseForm2Configuration(review, readVerified) {
+  const interpretation = structuredClone(review);
+  const { crm, bundle, nativeConversion, observedAt } = await readVerified();
+  const { submission, session, proof } = bundle;
+  const { deal } = crm;
+  requireValue(deal.Stage === 'Setup and Authorization' && deal.Test_Status === 'Not Started'
+    && deal.Go_Live_Approval_Status === 'Not Ready'
+    && deal.Urgent_Call_Handling === 'Alert + Capture Callback'
+    && deal.Existing_Customer_Call_Handling === 'Alert + Capture Callback'
+    && !Object.hasOwn(interpretation, 'reportBaseline'), 'FREE_TEST_PREPARATION_STATE_REQUIRED');
+  return prepareConfiguration({ classification: 'private-preparation', review: interpretation, crm,
+    evidence: { capturedAt: new Date(observedAt).toISOString(), nativeConversion,
+      recordVersions: Object.fromEntries(Object.entries(crm).map(([key, row]) => [key, row.Modified_Time])),
+      submission, session, proof } }, { now: observedAt }, true);
+}
+
+function prepareConfiguration(input, {
   now = Date.now(), preservedCoreApproval,
-} = {}) {
+} = {}, singleUse) {
   const boundary = {
     deploymentAuthorized: false, providerVerified: false,
     evidenceStatus: 'locally_consistent_not_authenticated',
@@ -251,7 +279,7 @@ function prepareFreeTestConfiguration(input, {
       'PREPARATION_CLASSIFICATION_REQUIRED');
     // Only the controller can authenticate the optional old inactive approval.
     // The pure local result remains unapproved even when this source shape fits.
-    const { account, deal } = validateSubmittedContext(input, now, preservedCoreApproval);
+    const { account, deal } = validateSubmittedContext(input, now, preservedCoreApproval, singleUse);
     const review = record(input.review);
     const label = decodeCrmApprovedTestRoute(deal.Approved_Test_Route);
     requireValue(label !== undefined, 'APPROVED_ROUTE_UNRESOLVED');
@@ -386,4 +414,4 @@ function prepareFreeTestConfiguration(input, {
   }
 }
 
-module.exports = { MAX_READBACK_AGE_MS, prepareFreeTestConfiguration };
+module.exports = { MAX_READBACK_AGE_MS, prepareFreeTestConfiguration, prepareSingleUseForm2Configuration };

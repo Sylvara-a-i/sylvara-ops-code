@@ -1,0 +1,2239 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { createHash, createHmac } = require("node:crypto");
+const test = require("node:test");
+const { createEvidenceStage } = require("./evidence-first");
+const { SETUP_FIELDS, screenDealWriter } = require("./crm-writer-permissions");
+const singleUse = require("./single-use-policy");
+const { createCatalystSessionStore } = require("../functions/revenue_leak_test_setup_form/lib/session-store");
+const { createWorkflowStore } = require("../functions/revenue_leak_test_setup_form/lib/workflow-store");
+const { createVerificationProofStore } = require("../functions/revenue_leak_test_setup_form/lib/verification-proof-store");
+const { createVerificationService } = require("../functions/revenue_leak_test_setup_form/lib/verification-service");
+const { CLIENT_KEYS } = require("../functions/revenue_leak_test_setup_form/lib/form-contract");
+const { fingerprintSnapshot, fingerprintSubmission } = require("../functions/revenue_leak_test_setup_form/lib/snapshot");
+const {
+  deriveIssueRequestKey, generatePrefillHandle, hashPrefillHandle, prefillBindingDigest,
+  proofBindingDigest, proofDestinationDigest, proofKey,
+} = require("../functions/revenue_leak_test_setup_form/lib/security");
+
+const START = Date.parse("2026-08-14T18:00:00.000Z");
+const issueRequestId = "10000000-0000-4000-8000-000000000001";
+const contactId = "9".repeat(15) + "1";
+const accountId = "9".repeat(15) + "2";
+const dealId = "9".repeat(15) + "3";
+const modified = "2026-08-14T12:00:00-05:00";
+const held = /^Error: Form 2 held at \w+\. Reconcile before proceeding\.$/;
+const aliases = Object.fromEntries(CLIENT_KEYS.map((key, index) => [key, "Control" + index]));
+Object.assign(aliases, { submissionId: "UniqueId", prefillId: "SingleLine2", configurationRevision: "SingleLine3" });
+
+// Emulate only the existing conditional/unique store interface. No SDK or IO.
+function memory() {
+  const rows = { Sessions: [], Prefills: [], Receipts: [], Proofs: [] };
+  const find = field => async (table, key) => rows[table].filter(r => r[field] === key).map(r => ({ ...r }));
+  const adapter = {
+    findRowsByDealIssuanceKey: find("DEAL_ISSUANCE_KEY"), findRowsByIssueRequestKey: find("ISSUE_REQUEST_KEY"),
+    findRowsByTokenHash: find("ACCESS_TOKEN_HASH"), findRowsByRowId: find("ROWID"),
+    findRowsByPrefillKey: find("PREFILL_KEY"), findRowsByPrefillHandleHash: find("PREFILL_HANDLE_HASH"),
+    findRowsBySubmissionKey: find("SUBMISSION_KEY"), findRowsByProofKey: find("PROOF_KEY"),
+    async insertRow(table, row) {
+      const unique = { Sessions: ["ISSUE_REQUEST_KEY", "DEAL_ISSUANCE_KEY"],
+        Prefills: ["PREFILL_KEY"], Receipts: ["SUBMISSION_KEY"], Proofs: ["PROOF_KEY"] };
+      if (rows[table].some(r => unique[table].some(k => row[k] === r[k]))) throw new Error("duplicate");
+      rows[table].push({ ...row, ROWID: String(rows[table].length + 1) });
+    },
+    async updateRow(table, patch, expected) {
+      const row = rows[table].find(r => r.ROWID === patch.ROWID);
+      if (!row || Object.keys(expected).some(k => row[k] !== expected[k])) throw new Error("conflict");
+      Object.assign(row, patch);
+    },
+  };
+  return { adapter, rows };
+}
+
+function post(url, body, secret) {
+  return { method: "POST", url, headers: { "content-type": "application/json", "x-test-source": secret },
+    rawBody: Buffer.from(JSON.stringify(body)) };
+}
+
+function fixture(t, project = row => row, reviewer, canonical = false) {
+  const { adapter, rows } = memory();
+  const current = { ms: START };
+  const now = () => current.ms;
+  const existing = {
+    contact: { id: contactId, Account_Name: { id: accountId }, Modified_Time: modified,
+      Email: "casey@example.invalid", First_Name: "Casey", Last_Name: "Tester", Mobile: "+1 (202) 555-0109",
+      Decision_Maker_Role: "Owner / Founder", Title: "Owner", Decision_Authority: "Authorized Signer" },
+    account: { id: accountId, Modified_Time: modified, Primary_Contact: { id: contactId },
+      Account_Name: "Synthetic Plumbing", Legal_Business_Name: "Synthetic Plumbing LLC",
+      Phone: "+1 (202) 555-0110", Phone_System_Provider: "Synthetic PBX", Primary_Service_Area: "Synthetic County",
+      Normal_Business_Hours: "Monday-Friday 08:00-17:00", Field_Team_Size_Band: "Synthetic Approved Band",
+      Services_Handled: ["Drain Cleaning"], Other_Service_Details: null },
+    deal: { id: dealId, Modified_Time: modified, Pipeline: "Revenue Desk Sales", Stage: "Setup and Authorization",
+      Intake_Submission_ID: "synthetic-intake-0001", Contact_Name: { id: contactId }, Account_Name: { id: accountId },
+      Entry_Offer: "Free 7-Day Missed-Call", Current_Call_Handling: "Office Staff / Dispatcher",
+      Requested_Test_Route: "After Hours Only", Approved_Test_Route: "After-Hours", Setup_Access_Status: "Not Issued",
+      Setup_Access_Issue_Request_ID: issueRequestId, Setup_Access_Issued_At: null, Setup_Access_Verified_At: null,
+      Setup_Form_Submission_ID: null, Setup_Form_Submitted_At: null, Configuration_Version: null,
+      Free_Test_Authorization_Status: "Not Sent", Authorization_Signed_At: null, Go_Live_Approved_At: null,
+      Go_Live_Approval_Status: "Not Ready",
+      Approved_Deployment_Record_ID: null, Deployment_Record_ID: null },
+  };
+  const config = {
+    sessionTableName: "Sessions", prefillTableName: "Prefills", submissionTableName: "Receipts",
+    sessionTtlSeconds: 3600, verifiedSessionTtlSeconds: 1800, prefillHandleTtlSeconds: 600,
+    maxVerificationAttempts: 3, maxSubmissionAttempts: 3, platformOperationTimeoutMs: 5000,
+    deploymentEnvironment: "development", sourceRevision: "a".repeat(40),
+    workflowKeyMaterial: "W".repeat(43), proofHmacSecret: "H".repeat(43), tokenPepper: "P".repeat(43),
+    issueHeaderName: "x-test-source", formsHeaderName: "x-test-source",
+    issueHeaderSecret: "I".repeat(43), submissionHeaderSecret: "S".repeat(43), prefillHeaderSecret: "F".repeat(43),
+    issuePath: "/issue", prefillPath: "/prefill", submissionPath: "/submit",
+    crmOrganizationHash: "c".repeat(64), formIdentityHash: "d".repeat(64), form2DestinationSha256: "d".repeat(64),
+    form2FormVersion: "form2-v1", form2PhoneSystemProviders: ["Synthetic PBX"],
+    form2FieldTeamSizeBands: ["Synthetic Approved Band"],
+    form2AccessStatuses: { initial: "Not Issued", submitted: "Submitted" },
+    proofMode: "send_development", form2ProofMaxSends: 1, oneDealSubmissionEnabled: true,
+    proofTableName: "Proofs", form2ProofTtlSeconds: 300, form2ProofMaxAttempts: 3,
+    form2ProofResendCooldownSeconds: 60, form2ProofSendLeaseSeconds: 30,
+  };
+  if (reviewer) {
+    const { READ_FIELDS } = require("../functions/revenue_leak_test_setup_form/lib/crm-client");
+    for (const field of READ_FIELDS.Deals) existing.deal[field] ??= null;
+    existing.deal.Test_Status = "Not Started";
+    Object.assign(config, { crmApiBaseUrl: "https://www.zohoapis.com/crm/v8",
+      outboundTimeoutMs: 5000, outboundMaxBytes: 131072,
+      crmOrganizationHash: createHash("sha256").update("200000000000001").digest("hex") });
+  }
+  if (canonical) {
+    // Use the canonical names and a private in-memory adapter only.
+    existing.account.Phone = "+12025550110";
+    const tables = new Map(Object.entries(singleUse.TABLES).map(([key, name]) => [name, config[key]]));
+    for (const [key, operation] of Object.entries(adapter)) {
+      adapter[key] = (table, ...args) => {
+        assert.ok(tables.has(table));
+        return operation(tables.get(table), ...args);
+      };
+    }
+    Object.assign(config, singleUse.TABLES);
+  }
+  const digest = proofDestinationDigest(existing.contact.Email, config.proofHmacSecret);
+  config.form2ProofAllowedRecipientDigests = [digest];
+  config.oneDealProbe = { start: START, end: START + 300000, contactId, accountId, dealId, digest };
+  const pins = {
+    signatureField: "SyntheticSignature",
+    nativeForm: { id: "21001", signatureId: "21002", modifiedTime: "2026-08-14T17:59:00Z",
+      formIdentityHash: config.formIdentityHash, version: config.form2FormVersion, apiNames: { ...aliases } },
+    issueRequestKey: deriveIssueRequestKey(issueRequestId),
+    preimageDigest: fingerprintSnapshot(existing, config.workflowKeyMaterial),
+    journeyBindingDigest: prefillBindingDigest({
+      crmContactId: contactId, crmAccountId: accountId, crmDealId: dealId,
+      journeyId: existing.deal.Intake_Submission_ID, expectedStage: "form2", formVersion: config.form2FormVersion,
+      formIdentityHash: config.formIdentityHash, crmOrganizationHash: config.crmOrganizationHash,
+      configurationRevision: config.sourceRevision,
+    }, config.workflowKeyMaterial),
+  };
+  const sessions = createCatalystSessionStore(adapter, config, { now });
+  const workflow = createWorkflowStore(adapter, config, { now });
+  const record = { uniqueId: "00012" };
+  const signature = { api_name: pins.signatureField, id: "21002", type: "signature", mandatory: true };
+  const form = { id: "21001", modified_time: pins.nativeForm.modifiedTime, skip_validation: false,
+    pages: [{ fields: Object.values(aliases).map(api_name => ({ api_name })) }, { fields: [signature] }] };
+  const entry = { id: "987654", SyntheticSignature: "/synthetic/attachment.png",
+    ADDED_TIME: "2026-08-14T18:00:00Z", MODIFIED_TIME: "2026-08-14T18:00:00Z" };
+  const audit = { complete: true, events: [{ id: "987654", uniqueId: "00012", action: "created", atMs: START,
+    formId: "21001", signatureId: "21002", formIdentityHash: config.formIdentityHash,
+    formVersion: config.form2FormVersion, signatureField: pins.signatureField,
+    signatureRefDigest: createHmac("sha256", config.workflowKeyMaterial)
+      .update("sylvara.form2.native-reference.v1\0")
+      .update(JSON.stringify(["21001", "987654", "21002", "/synthetic/attachment.png"])).digest("hex"),
+  }] };
+  const results = { status: "success", code: "SUCCESS",
+    data: { info: { page: 1, limit: 2, has_more: false }, records: [entry] } };
+  let ownerReads = 0, effects = 0;
+  const forbidden = () => { effects++; throw new Error("Forbidden effect"); };
+  const proofStore = createVerificationProofStore(adapter, config, { now });
+  const service = createVerificationService({ config, crmClient: { getRecord: forbidden },
+    mailAdapter: { sendOtp: forbidden }, proofStore, sessionStore: sessions, now });
+  const verificationService = {
+    requestEmailOtp: forbidden, exchangeSetupToken: forbidden, verifyEmailOtp: forbidden,
+    consumeVerifiedProof: service.consumeVerifiedProof,
+  };
+  const metadata = {};
+  const proofReads = [];
+  async function readProofMetadata({ table, columns, proofKey: key, limit }) {
+    assert.equal(table, config.proofTableName);
+    assert.equal(limit, 2);
+    assert.equal(columns.length, 25);
+    assert.ok(!columns.includes("OTP_DIGEST") && !columns.includes("PROVIDER_RESULT_REFERENCE"));
+    assert.equal(key, proofKey(rows.Sessions[0].ROWID, config.proofHmacSecret));
+    proofReads.push(metadata.STATUS);
+    return rows.Proofs.filter(row => row.PROOF_KEY === key).slice(0, limit).map(row =>
+      project(Object.fromEntries(columns.filter(name => Object.hasOwn(row, name)).map(name => [name, row[name]]))));
+  }
+  const nativeReader = {
+    async getForm(id) {
+      ownerReads++;
+      assert.equal(id, "21001");
+      return { status: "success", code: "SUCCESS", data: { form } };
+    },
+    async searchRecords(id, query) {
+      ownerReads++;
+      assert.equal(id, "21001");
+      assert.deepEqual(query, {
+        search: { conditions: [{ api_name: "SingleLine2", operator: "equals", value: projectionId }] },
+        fields: ["UniqueId", "SingleLine2", "SingleLine3", ...CLIENT_KEYS.map(key => aliases[key]),
+          "SyntheticSignature", "ADDED_TIME", "MODIFIED_TIME"],
+        page: 1, limit: 2,
+      });
+      return results;
+    },
+    async readCreation(query) {
+      ownerReads++;
+      assert.deepEqual(query, { formId: "21001", id: "987654", signatureId: "21002" });
+      return audit;
+    },
+  };
+  const deps = { config, pins, sessionStore: sessions, workflowStore: workflow, verificationService, now,
+    ownerFormDetails: { status: "success", code: "SUCCESS", data: { form: structuredClone(form) } },
+    readProofMetadata,
+    nativeReader, crmClient: { getRecord: forbidden, updateRecord: forbidden, updateForm2Composite: forbidden },
+    send: forbidden, authorize: forbidden };
+  t.after(() => {
+    assert.equal(effects, 0);
+    if (!reviewer) {
+      assert.ok(!rows.Receipts.some(r => r.STATUS === "succeeded") && !rows.Sessions.some(r => r.STATUS === "submitted"));
+    }
+    assert.ok(!JSON.stringify(rows).includes("casey@example.invalid"));
+    assert.ok(!JSON.stringify(rows).includes("attachment.png"));
+  });
+  const stage = reviewer ? reviewer({ deps, existing, adapter, rows }) : createEvidenceStage(deps);
+  const issue = () => stage.issue(post("/issue", { dealId, issueRequestId }, config.issueHeaderSecret), existing);
+  const handle = generatePrefillHandle();
+  const verify = async (change = () => {}) => {
+    const row = rows.Sessions[0];
+    await sessions.exchangeSetupToken(row.ACCESS_TOKEN_HASH, "exchange_" + "f".repeat(64));
+    // Start from a synthetic verified row, without code generation or delivery.
+    // The real proof store and service perform the conditional consumption.
+    const locator = { proofRowId: "70", verificationId: proofKey(row.ROWID, config.proofHmacSecret) };
+    const binding = { sessionRowId: row.ROWID, issueRequestKey: pins.issueRequestKey, tokenHash: row.ACCESS_TOKEN_HASH,
+      crmDealId: dealId, crmContactId: contactId, crmAccountId: accountId, journeyBindingDigest: pins.journeyBindingDigest };
+    const stamp = new Date(now()).toISOString();
+    Object.assign(metadata, {
+      ROWID: locator.proofRowId, PROOF_KEY: locator.verificationId, SESSION_ROW_ID: row.ROWID,
+      BINDING_DIGEST: proofBindingDigest(binding, digest, config.proofHmacSecret), DESTINATION_DIGEST: digest,
+      OTP_DIGEST: "0".repeat(64), OTP_GENERATION: 1, STATUS: "verified", ATTEMPT_COUNT: 0, MAX_ATTEMPTS: 3,
+      SEND_COUNT: 1, MAX_SENDS: 1, ISSUED_AT: stamp, EXPIRES_AT: new Date(now() + 300000).toISOString(),
+      LAST_ATTEMPT_AT: "", VERIFICATION_OWNER: "", VERIFICATION_LEASE_EXPIRES_AT: "",
+      VERIFIED_AT: stamp, CONSUMED_AT: "", PROVIDER_STATE: "accepted", PROVIDER_ATTEMPT_COUNT: 1,
+      PROVIDER_INVOKED_AT: stamp, PROVIDER_RESULT_REFERENCE: "mail_" + "0".repeat(64),
+      SOURCE_REVISION: config.sourceRevision, SOURCE_ENVIRONMENT: "development",
+      LAST_OUTCOME: "email_otp_verified", UPDATED_AT: stamp,
+    });
+    rows.Proofs.push(metadata);
+    change(metadata, locator);
+    return stage.verify(existing, hashPrefillHandle(handle, config.workflowKeyMaterial), locator);
+  };
+  let projectionId;
+  const prepare = async () => {
+    assert.equal(await issue(), "staged");
+    assert.equal(await verify(), "verified");
+    const projection = await stage.prefill(post("/prefill", { prefillHandle: handle }, config.prefillHeaderSecret), existing);
+    projectionId = projection.prefillId;
+    record.body = { ...Object.fromEntries(CLIENT_KEYS.map(key => [key, projection[key]])),
+      configurationRevision: projection.configurationRevision, prefillId: projection.prefillId, submissionId: record.uniqueId,
+      requestedStartDate: "2026-08-20", noAnswerDelay: null,
+      forwardingAdministratorName: "Synthetic Administrator", forwardingAdministratorMobile: "2025550111",
+      approvedFallbackDestination: "On-Call Mobile", approvedFallbackNumber: "2025550112",
+      rollbackContactName: "Synthetic Rollback Contact", rollbackContactMobile: "2025550113",
+      urgentCallHandling: "Alert + Capture Callback", existingCustomerCallHandling: "Capture Callback Only",
+      alertRecipientName: "Synthetic Alert Recipient", alertRecipientEmail: "alerts@example.invalid",
+      authorizedRepresentativeConfirmed: "true", testScopeAccepted: "true" };
+    assert.equal(Object.keys(record.body).length, 36);
+    for (const [key, value] of Object.entries(record.body)) entry[aliases[key]] = structuredClone(value);
+  };
+  const receive = (secret = config.submissionHeaderSecret) => stage.quarantine(post("/submit", record.body, secret));
+  return { adapter, rows, current, existing, deps, record, results, form, signature, entry, audit, metadata, proofReads,
+    stage, issue, verify, prepare, receive,
+    inspect: () => stage.inspect(existing), reads: () => ownerReads };
+}
+
+test("same Journey matches only for review with a non-success receipt and unchanged CRM preimage", async t => {
+  const f = fixture(t);
+  const before = structuredClone(f.existing);
+  await f.prepare();
+  assert.equal(await f.receive(), "quarantined");
+  assert.equal(f.reads(), 0);
+  assert.deepEqual(f.proofReads, ["verified", "consumed"]);
+  assert.equal(f.rows.Receipts[0].STATUS, "reconciliation_required");
+  assert.equal(f.rows.Prefills[0].STATUS, "ready");
+  assert.equal(f.rows.Sessions[0].STATUS, "submitting");
+  const { reviewDigest, ...outcome } = await f.inspect();
+  assert.ok(/^[a-f0-9]{64}$/.test(reviewDigest));
+  assert.deepEqual(outcome, { result: "matched_for_review", commitEnabled: false, authorized: false });
+  assert.deepEqual(f.existing, before);
+  await assert.rejects(f.inspect, held);
+  assert.equal(f.reads(), 3);
+  assert.deepEqual(f.proofReads, ["verified", "consumed", "consumed"]);
+});
+
+test("owner decision boxes and second-precision timestamps bind to the exact independent creation event", async t => {
+  const f = fixture(t);
+  await f.prepare();
+  f.entry[aliases.authorizedRepresentativeConfirmed] = true;
+  f.entry[aliases.testScopeAccepted] = true;
+  f.audit.events[0].atMs += 750;
+  f.current.ms += 1250;
+  await f.receive();
+  assert.equal((await f.inspect()).result, "matched_for_review");
+});
+
+for (const [name, change] of Object.entries({
+  "missing preflight": d => delete d.ownerFormDetails,
+  "missing owner access method": d => delete d.nativeReader.getForm,
+  "missing record search": d => delete d.nativeReader.searchRecords,
+  "missing independent creation reader": d => delete d.nativeReader.readCreation,
+  "missing proof reader": d => delete d.readProofMetadata,
+  "proof store aliases sessions": d => d.config.proofTableName = d.config.sessionTableName,
+  "absent proof lifetime": d => delete d.config.form2ProofTtlSeconds,
+  "invalid attempt limit": d => d.config.form2ProofMaxAttempts = 0,
+  "changed revision": d => d.ownerFormDetails.data.form.modified_time = "2026-08-14T17:59:01Z",
+  "missing mapped field": d => d.ownerFormDetails.data.form.pages[0].fields.pop(),
+  "ambiguous mapping": d => d.pins.nativeForm.apiNames.prefillId = "UniqueId",
+  "optional signature": d => d.ownerFormDetails.data.form.pages[1].fields[0].mandatory = false,
+  "unapproved recipient": d => d.config.form2ProofAllowedRecipientDigests = [],
+})) {
+  test(name + " fails preflight before any claim", t => {
+    const f = fixture(t);
+    change(f.deps);
+    assert.throws(() => createEvidenceStage(f.deps));
+    assert.equal(f.rows.Sessions.length, 0);
+    assert.equal(f.reads(), 0);
+  });
+}
+
+test("concurrent and later deliveries cannot win a second claim or start the reader", async t => {
+  const f = fixture(t);
+  await f.prepare();
+  const pair = await Promise.allSettled([f.receive(), f.receive()]);
+  assert.equal(pair.filter(result => result.status === "fulfilled").length, 1);
+  f.record.body.submissionId = "00013";
+  await assert.rejects(f.receive, held);
+  assert.equal(f.rows.Receipts.length, 1);
+  assert.equal(f.reads(), 0);
+});
+
+test("no unrestricted, Production or extended-window operation", t => {
+  const { deps } = fixture(t);
+  for (const override of [{ oneDealProbe: null }, { deploymentEnvironment: "production" },
+    { oneDealSubmissionEnabled: false }, { form2ProofMaxSends: 2 },
+    { oneDealProbe: { ...deps.config.oneDealProbe, end: START + 300001 } }]) {
+    assert.throws(() => createEvidenceStage({ ...deps, config: { ...deps.config, ...override } }));
+  }
+});
+
+test("a different route's credential cannot stage Issue", async t => {
+  const f = fixture(t);
+  await assert.rejects(f.stage.issue(post("/issue", { dealId, issueRequestId },
+    f.deps.config.submissionHeaderSecret), f.existing), held);
+  assert.equal(f.rows.Sessions.length, 0);
+});
+
+test("a fresh local instance cannot reacquire an existing Deal or reissue", async t => {
+  const f = fixture(t);
+  await f.issue();
+  const other = createEvidenceStage(f.deps);
+  await assert.rejects(other.issue(post("/issue", { dealId, issueRequestId },
+    f.deps.config.issueHeaderSecret), f.existing), held);
+  assert.equal(f.rows.Sessions.length, 1);
+});
+
+test("an issued session alone cannot substitute for a completed exchange", async t => {
+  const f = fixture(t);
+  await f.issue();
+  await assert.rejects(f.stage.verify(f.existing, "a".repeat(64), {
+    proofRowId: "70", verificationId: proofKey(f.rows.Sessions[0].ROWID, f.deps.config.proofHmacSecret),
+  }), held);
+  assert.equal(f.rows.Prefills.length, 0);
+});
+
+test("the Submit source cannot redeem a Prefill handle", async t => {
+  const f = fixture(t);
+  await f.issue();
+  await f.verify();
+  await assert.rejects(f.stage.prefill(post("/prefill", {}, f.deps.config.submissionHeaderSecret), f.existing), held);
+  assert.equal(f.rows.Prefills[0].STATUS, "handle_issued");
+});
+
+test("wrong Journey or CRM preimage fails before any staging", async t => {
+  const f = fixture(t);
+  f.existing.deal.Intake_Submission_ID += "-other";
+  await assert.rejects(f.issue, held);
+  assert.equal(f.rows.Sessions.length, 0);
+});
+
+test("wrong consumed proof binding cannot mint a prefill", async t => {
+  const f = fixture(t);
+  const original = f.deps.verificationService.consumeVerifiedProof;
+  f.deps.verificationService.consumeVerifiedProof = async binding => ({ ...await original(binding), bindingDigest: "0".repeat(64) });
+  await f.issue();
+  await assert.rejects(f.verify, held);
+  assert.equal(f.rows.Prefills.length, 0);
+});
+
+for (const [name, change] of Object.entries({
+  "recovered proof": row => Object.assign(row, {
+    STATUS: "consumed", LAST_OUTCOME: "proof_consumed", CONSUMED_AT: row.VERIFIED_AT,
+  }),
+  "different issuance row": (_, receipt) => receipt.proofRowId = "71",
+  "different verification ID": (_, receipt) => receipt.verificationId = "0".repeat(64),
+  "missing provider invocation": row => delete row.PROVIDER_INVOKED_AT,
+  "delivery before issue": row => row.PROVIDER_INVOKED_AT = new Date(START - 1).toISOString(),
+  "wrong acceptance generation": row => row.OTP_GENERATION = 2,
+  "exhausted failed attempts": row => row.ATTEMPT_COUNT = row.MAX_ATTEMPTS,
+  "stale verification owner": row => row.VERIFICATION_OWNER = "unexpected",
+  "ambiguous proof matches": (row, _, f) => f.rows.Proofs.push({ ...row, ROWID: "71" }),
+})) {
+  test(name + " stops before proof consumption", async t => {
+    const f = fixture(t);
+    await f.issue();
+    let consumed = false;
+    f.deps.verificationService.consumeVerifiedProof = () => { consumed = true; throw new Error("unexpected"); };
+    await assert.rejects(f.verify((row, locator) => change(row, locator, f)), held);
+    assert.equal(consumed, false);
+    assert.equal(f.rows.Prefills.length, 0);
+    assert.equal(f.reads(), 0);
+  });
+}
+
+test("a projection returning an unrequested column cannot consume the proof", async t => {
+  const f = fixture(t, row => ({ ...row, UNREQUESTED: true }));
+  await f.issue();
+  await assert.rejects(f.verify, held);
+  assert.equal(f.metadata.STATUS, "verified");
+  assert.equal(f.rows.Prefills.length, 0);
+});
+
+test("a different valid-looking counter after consumption cannot mint a handle", async t => {
+  const f = fixture(t, row => row.STATUS === "consumed"
+    ? { ...row, ATTEMPT_COUNT: 1, LAST_ATTEMPT_AT: row.ISSUED_AT } : row);
+  await f.issue();
+  await assert.rejects(f.verify, held);
+  assert.equal(f.metadata.STATUS, "consumed");
+  assert.equal(f.rows.Prefills.length, 0);
+});
+
+test("failed code attempts are separate from the single provider send", async t => {
+  const f = fixture(t);
+  await f.issue();
+  assert.equal(await f.verify(row => Object.assign(row, {
+    ATTEMPT_COUNT: "1", PROVIDER_ATTEMPT_COUNT: "1", LAST_ATTEMPT_AT: row.ISSUED_AT,
+  })), "verified");
+  assert.equal(f.metadata.STATUS, "consumed");
+});
+
+test("a lost acknowledgement and unavailable proof readback never retry consumption or mint a handle", async t => {
+  const f = fixture(t);
+  await f.issue();
+  const update = f.adapter.updateRow;
+  const find = f.adapter.findRowsByRowId;
+  let writes = 0;
+  f.adapter.updateRow = async (table, patch, expected) => {
+    await update(table, patch, expected);
+    if (table === "Proofs") {
+      writes++;
+      f.adapter.findRowsByRowId = async (target, key) => {
+        if (target === "Proofs") throw new Error("private read failure");
+        return find(target, key);
+      };
+      throw new Error("lost reply");
+    }
+  };
+  await assert.rejects(f.verify, held);
+  await assert.rejects(f.stage.verify(f.existing, "a".repeat(64)), held);
+  assert.equal(f.metadata.STATUS, "consumed");
+  assert.equal(writes, 1);
+  assert.equal(f.rows.Prefills.length, 0);
+  assert.deepEqual(f.proofReads, ["verified"]);
+});
+
+test("matching entry and audit cannot override a locked identity change", async t => {
+  const f = fixture(t);
+  await f.prepare();
+  f.record.body.businessEmail = "different@example.invalid";
+  f.entry[aliases.businessEmail] = "different@example.invalid";
+  await f.receive();
+  await assert.rejects(f.inspect, held);
+  assert.equal(f.reads(), 3);
+});
+
+for (const [name, change] of Object.entries({
+  "wrong header": f => f.deps.config.submissionHeaderSecret = f.deps.config.issueHeaderSecret,
+  "self-attested signature": f => f.record.body.signature = true,
+  "wrong revision": f => f.record.body.configurationRevision = "f".repeat(40),
+  "wrong prefill": f => f.record.body.prefillId = issueRequestId,
+  "different verification attempt": f => f.rows.Prefills[0].SESSION_ATTEMPT_COUNT++,
+  "stale modified time": f => f.rows.Prefills[0].DEAL_MODIFIED_TIME = "2026-08-14T12:00:01-05:00",
+  "expired at the exact deadline": f => f.current.ms += 300000,
+  "backwards clock": f => f.current.ms--,
+})) {
+  test(name + " denies intake before a claim", async t => {
+    const f = fixture(t);
+    await f.prepare();
+    change(f);
+    await assert.rejects(f.receive, held);
+    assert.equal(f.rows.Receipts.length, 0);
+    assert.equal(f.reads(), 0);
+  });
+}
+
+for (const [name, change] of Object.entries({
+  "missing independent reader": f => f.deps.nativeReader.searchRecords = undefined,
+  "incomplete search": f => f.results.data.info.has_more = true,
+  "missing page markers": f => delete f.results.data.info,
+  "wrong response page": f => f.results.data.info.page = 2,
+  "truncated page size": f => f.results.data.info.limit = 1,
+  "provider rejection with stale data": f => f.results.code = "UNAUTHORIZED",
+  "zero entries": f => f.results.data.records = [],
+  "multiple native entries": f => f.results.data.records.push(f.entry),
+  "wrong native ID": f => f.audit.events[0].id += "9",
+  "stripped leading zeros": f => f.entry.UniqueId = "12",
+  "different native form": f => f.form.id = "21003",
+  "different native version": f => f.audit.events[0].formVersion = "form2-v2",
+  "different form in audit": f => f.audit.events[0].formId = "21003",
+  "changed form revision": f => f.form.modified_time = "2026-08-14T18:01:00Z",
+  "disabled validation": f => f.form.skip_validation = true,
+  "field replaced under same name": f => f.signature.id = "21004",
+  "optional signature": f => f.signature.mandatory = false,
+  "ordinary field named Signature": f => f.signature.type = "single_line",
+  "signature on another field": f => f.audit.events[0].signatureField = "Other",
+  "different prefill on the owner record": f => f.entry.SingleLine2 = issueRequestId,
+  "different source on owner record": f => f.entry.SingleLine3 = "b".repeat(40),
+  "wrong proof revision": f => f.metadata.SOURCE_REVISION = "b".repeat(40),
+  "stub proof": f => f.metadata.PROVIDER_STATE = "stubbed",
+  "second email": f => f.metadata.SEND_COUNT = 2,
+  "different proof row": f => f.metadata.ROWID = "71",
+  "extra provider attempt": f => f.metadata.PROVIDER_ATTEMPT_COUNT = 2,
+  "uncleared verification lease": f => f.metadata.VERIFICATION_LEASE_EXPIRES_AT = new Date(START + 10000).toISOString(),
+  "changed field": f => f.entry[aliases.jobTitle] = "Changed",
+  "missing owner field": f => delete f.entry[aliases.noAnswerDelay],
+  "missing signature": f => delete f.entry.SyntheticSignature,
+  "empty signature": f => f.entry.SyntheticSignature = "",
+  "different signature reference": f => f.entry.SyntheticSignature = "/synthetic/edited.png",
+  "external URL": f => f.entry.SyntheticSignature = "https://example.invalid/attachment.png",
+  "edited timestamp": f => f.entry.MODIFIED_TIME = "2026-08-14T18:00:01Z",
+  "different native creation time": f => f.entry.ADDED_TIME = f.entry.MODIFIED_TIME = "2026-08-14T18:00:02Z",
+  "current signature only": f => delete f.audit.events[0].signatureRefDigest,
+  "different original signature": f => f.audit.events[0].signatureRefDigest = "f".repeat(64),
+  "edited entry": f => f.audit.events.push({ action: "edited" }),
+  "incomplete creation history": f => f.audit.complete = false,
+  "creation before prefill": f => f.audit.events[0].atMs--,
+  "creation after receipt": f => f.audit.events[0].atMs++,
+  "time only": f => f.audit.events[0].action = "timestamp",
+  "missing native receipt linkage": f => f.rows.Receipts[0].SUBMISSION_KEY = "f".repeat(64),
+  "changed Journey": f => f.rows.Sessions[0].JOURNEY_BINDING_DIGEST = "b".repeat(64),
+  "changed source": f => f.rows.Receipts[0].SOURCE_REVISION = "b".repeat(40),
+  "changed CRM preimage": f => f.existing.contact.Modified_Time = "2026-08-14T12:30:00-05:00",
+  "claim changes during native read": f => {
+    f.deps.nativeReader.readCreation = async () => { f.rows.Receipts[0].STATUS = "failed"; return f.audit; };
+  },
+  "session expiry changes during native read": f => {
+    f.deps.nativeReader.readCreation = async () => {
+      f.rows.Sessions[0].EXPIRES_AT = new Date(START + 1900000).toISOString();
+      return f.audit;
+    };
+  },
+  "window closes during independent read": f => {
+    f.deps.nativeReader.readCreation = async () => { f.current.ms += 300000; return f.audit; };
+  },
+})) {
+  test(name + " cannot produce review evidence", async t => {
+    const f = fixture(t);
+    await f.prepare();
+    await f.receive();
+    change(f);
+    await assert.rejects(f.inspect, held);
+    assert.equal(f.rows.Receipts.length, 1);
+  });
+}
+
+test("an ambiguous insert and unavailable readback latch the hold without replay or error leakage", async t => {
+  const f = fixture(t);
+  await f.prepare();
+  const insert = f.adapter.insertRow;
+  f.adapter.insertRow = async (table, row) => {
+    await insert(table, row);
+    if (table === "Receipts") {
+      f.adapter.findRowsBySubmissionKey = async () => { throw new Error("sensitive adapter detail"); };
+      throw new Error("ambiguous response");
+    }
+  };
+  await assert.rejects(f.receive, held);
+  await assert.rejects(f.receive, held);
+  await assert.rejects(f.inspect, held);
+  assert.equal(f.rows.Receipts.length, 1);
+  assert.equal(f.reads(), 0);
+});
+
+const commitHeld = /^Error: Private commit held\. Reconcile before proceeding\.$/;
+
+async function privateFixture(t, ledger, isolated) {
+  const { createPrivateReviewer, prepareDealReview, createDealReviewer, createIsolatedReviewer, createSingleUseReviewer } =
+    require("./private-reviewer");
+  const qa = memory();
+  const state = { writes: [], reads: [], holds: [], intent: null, gets: 0 };
+  const count = name => {
+    if (state.meter) state.meter[name] = (state.meter[name] || 0) + 1;
+  };
+  const reviewerPrincipalHash = "b".repeat(64), projectHash = "e".repeat(64);
+  const f = fixture(t, undefined, ({ deps, existing, adapter, rows }) => {
+    const { config, pins, now } = deps;
+    const live = state.live = structuredClone(existing);
+    const records = { Contacts: live.contact, Accounts: live.account, Deals: live.deal };
+    state.closure = { environment: "development", sourceRevision: config.sourceRevision,
+      issueRequestKey: pins.issueRequestKey, windowEnd: config.oneDealProbe.end, projectHash, sessionRowId: "1",
+      oldReceiverDenied: true, issueDenied: true, prefillDenied: true, submitDenied: true,
+      inFlight: 0, crmWritesDisabled: true };
+    const crmTransport = {
+      readAuthorizationProvider: async () => "Zoho-oauthtoken SyntheticReadToken123456789",
+      writeAuthorizationProvider: async () => "Zoho-oauthtoken SyntheticWriteToken12345678",
+      async fetchImpl(url, options) {
+        const path = new URL(url).pathname.split("/");
+        if (options.method === "GET") state.gets++;
+        if (path[3] === "org") {
+          if (options.headers.Authorization.includes("SyntheticWrite")) state.onWriteOrg?.();
+          return Response.json({ org: [{ zgid: "200000000000001" }] });
+        }
+        if (options.method === "GET") {
+          const record = structuredClone(records[path[3]]);
+          assert.equal(record.id, path[4]);
+          if (state.writes.length) {
+            state.reads.push(path[3]);
+            state.onReadback?.();
+            if (state.failure === "read" && path[3] === "Contacts") throw new Error("private provider error");
+            if (state.failure === "partial" && path[3] === "Accounts") delete record.Phone;
+            if (state.failure === "protected" && path[3] === "Deals") record.Authorization_Signed_At = modified;
+          }
+          return Response.json({ data: [record] });
+        }
+        state.writes.push(JSON.parse(options.body));
+        if (ledger) {
+          state.request = { path: new URL(url).pathname, method: options.method,
+            version: options.headers["If-Unmodified-Since"] };
+          assert.equal(ledger.events.length, 1);
+          if (isolated) {
+            assert.equal(rows.Receipts[0].STATUS, "processing");
+            assert.equal(rows.Sessions[0].STATUS, "submitting");
+            assert.equal(live.deal.Setup_Form_Submission_ID, null);
+          }
+          if (state.failure === "stale") return Response.json({ code: "ALREADY_MODIFIED" }, { status: 412 });
+          Object.assign(live.deal, state.writes[0].data[0]);
+          live.deal.Modified_Time = new Date(now()).toISOString();
+          if (state.failure === "same-second") live.deal.Modified_Time = "2026-08-14T12:00:00.999-05:00";
+          if (state.failure === "predates approval") live.deal.Modified_Time = new Date(now() - 1000).toISOString();
+          if (state.failure === "future") live.deal.Modified_Time = new Date(now() + 1000).toISOString();
+          state.afterPut?.();
+          if (state.failure === "abort") {
+            if (!options.signal.aborted) {
+              await new Promise(resolve => options.signal.addEventListener("abort", resolve, { once: true }));
+            }
+            state.putAborted = true;
+            throw new Error("synthetic response timeout");
+          }
+          if (state.failure === "ambiguous") throw new Error("lost response after write");
+          return Response.json({ data: [{ status: "success", code: "SUCCESS", details: { id: dealId } }] });
+        }
+        assert.equal(options.method, "POST");
+        assert.equal(path[3], "__composite_requests");
+        assert.equal(rows.Receipts[0].STATUS, "processing");
+        assert.equal(rows.Sessions[0].STATUS, "submitting");
+        assert.equal(rows.Prefills[0].STATUS, "submitted");
+        const responses = state.writes[0].__composite_requests.map(request => {
+          const { id, ...changes } = request.body.data[0];
+          const target = records[request.uri.split("/")[3]];
+          assert.equal(target.id, id);
+          Object.assign(target, changes, { Modified_Time: "2026-08-14T12:05:01-05:00" });
+          const body = { data: [{ status: "success", code: "SUCCESS", details: { id } }] };
+          return { status: "success", code: "SUCCESS", details: { response: { body, status_code: 200 } } };
+        });
+        if (state.failure === "ambiguous") throw new Error("private provider error");
+        return Response.json({ __composite_requests: responses });
+      },
+    };
+    const options = {
+      reviewerPrincipalHash, projectHash, crmTransport,
+      readClosure: async () => {
+        count("closure");
+        return { ...state.closure, observedAt: now() };
+      },
+      readAuthenticatedIntent: async () => {
+        count("intent");
+        state.onDecisionRead?.();
+        return { principalHash: state.subject, intent: state.intent };
+      },
+      readQuarantine: async query => {
+        count("quarantine");
+        assert.deepEqual(query, { sessionRowId: "1", limit: 2 });
+        return state.holds;
+      },
+    };
+    if (ledger) {
+      state.isolation = { environment: "development", organizationHash: config.crmOrganizationHash,
+        projectHash, dealId, journeyId: existing.deal.Intake_Submission_ID, issueRequestKey: pins.issueRequestKey,
+        exclusiveWriter: "form2-deal-entry-v1", exclusiveThrough: config.oneDealProbe.end + 60_000,
+        writerPrincipalHash: "2".repeat(64), heldUntilReconciled: true, updatableFields: ["Setup_Form_Submission_ID"],
+        field: { type: "text", length: 100, unique: "case_insensitive", activeLayout: true },
+        otherWriters: 0, activeAutomation: 0, pendingActions: 0, cadences: 0, outboundSubscriptions: 0,
+        reviewDispatch: false, canonicalWritesDisabled: true, transportAttempts: 1, epoch: "f".repeat(64) };
+      const backend = {
+        journal: ledger, writerPrincipalHash: "2".repeat(64), receiptKey: "x".repeat(43),
+        readIsolation: async () => {
+          count("isolation");
+          return { ...state.isolation, reviewDigest: state.intent.reviewDigest, observedAt: now() };
+        },
+      };
+      if (isolated) {
+        Object.assign(state.isolation, isolated.isolation);
+        const signingBackend = {
+          ...backend, publicKey: isolated.publicKey, signEvidence: async bytes => {
+            assert.equal(rows.Receipts[0].STATUS, "succeeded");
+            assert.ok(["Deals", "Contacts", "Accounts"].every(name => state.reads.includes(name)));
+            assert.equal(ledger.events.length, 1);
+            return isolated.sign(bytes);
+          },
+        };
+        if (isolated.single) {
+          if (isolated.single.httpBudget) config.outboundTimeoutMs = isolated.single.httpBudget;
+          const { crmTransport: transport, ...review } = options;
+          const singleUseBackend = singleUseFixtureBackend(deps, existing, rows, state, signingBackend, transport,
+            isolated.single.grantMode);
+          state.operator = createSingleUseReviewer(deps, { ...review, canonicalAdapter: adapter, singleUseBackend });
+        } else {
+          state.operator = createIsolatedReviewer(deps, { ...options, isolatedAdapter: adapter,
+            isolatedBackend: signingBackend });
+        }
+        return state.operator.preparation;
+      }
+      state.reviewer = ticket => createDealReviewer(ticket, { ...options, dealBackend: backend });
+      return prepareDealReview(deps, options.readQuarantine);
+    }
+    state.operator = createPrivateReviewer(deps, { ...options, canonicalAdapter: adapter });
+    return state.operator.preparation;
+  }, Boolean(isolated?.single));
+  await f.prepare();
+  if (isolated?.single && !isolated.unsupportedHandling) {
+    f.record.body.existingCustomerCallHandling = "Alert + Capture Callback";
+    f.entry[aliases.existingCustomerCallHandling] = "Alert + Capture Callback";
+  }
+  if (isolated?.changeContact) {
+    f.record.body.firstName = "Updated";
+    f.entry[aliases.firstName] = "Updated";
+  }
+  const { config, pins, now } = f.deps;
+  // Separate, synthetic quarantine. Give it a deliberately different row ID.
+  const quarantine = createWorkflowStore(qa.adapter, { ...config,
+    submissionTableName: "Receipts", prefillTableName: "Prefills" }, { now });
+  const { submissionId: uniqueId, prefillId, configurationRevision, ...values } = f.record.body;
+  const submissionId = config.form2FormVersion + ":" + uniqueId;
+  const binding = { submissionId, prefillId, sessionRowId: "1", submissionFingerprint: fingerprintSubmission(
+    { submissionId, prefillId, configurationRevision, values }, config.workflowKeyMaterial) };
+  const { receipt } = await quarantine.claimSubmission(binding);
+  const hold = await quarantine.markSubmissionReconciliationRequired(
+    { rowId: receipt.rowId, leaseOwner: receipt.leaseOwner }, "awaiting_native_evidence");
+  state.holds.push({ ...hold, rowId: "91" });
+  const ticket = await f.stage.capture();
+  if (ledger && !isolated) state.operator = state.reviewer(ticket);
+  f.current.ms = config.oneDealProbe.end;
+  const review = await state.operator.inspect();
+  if (isolated?.single) state.disclosure = review.disclosure;
+  assert.equal(review.authorized, false);
+  assert.equal(review.commitEnabled, false);
+  assert.equal(state.writes.length, 0);
+  assert.equal(f.rows.Receipts.length, 0);
+  assert.equal(f.rows.Sessions[0].STATUS, "verified");
+  state.subject = reviewerPrincipalHash;
+  state.intent = {
+    action: isolated?.single ? singleUse.ACTION : isolated ? "commit-isolated-form2-v1" :
+      ledger ? "record-form2-entry-only-v1" : "commit-reviewed-form2-v1",
+    ...(isolated?.single && { residualApproval: { ...state.approval } }),
+    reviewerPrincipalHash, projectHash, environment: "development",
+    issueRequestKey: pins.issueRequestKey, journeyBindingDigest: pins.journeyBindingDigest,
+    sourceRevision: config.sourceRevision, dealId, journeyId: f.existing.deal.Intake_Submission_ID,
+    entryId: f.entry.id, uniqueId, sessionRowId: "1", reviewDigest: review.reviewDigest,
+    issuedAt: now(), expiresAt: now() + 60_000,
+  };
+  return { ...f, state, binding, commit: state.operator.commit };
+}
+
+test("private reviewer commits once, preserves quarantine, and passes the bound Voice staging reader", async t => {
+  const f = await privateFixture(t);
+  const { writes, reads, live, holds } = f.state;
+  const [first, second] = await Promise.allSettled([f.commit(), f.commit()]);
+  assert.equal(first.status, "fulfilled");
+  assert.deepEqual(first.value, { result: "submitted_verified", authorized: false });
+  assert.equal(second.status, "rejected");
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].rollback_on_fail, true);
+  assert.equal(writes[0].parallel_execution, false);
+  assert.deepEqual(writes[0].__composite_requests.map(r => r.uri),
+    ["/crm/v8/Contacts/" + contactId, "/crm/v8/Accounts/" + accountId, "/crm/v8/Deals/" + dealId]);
+  for (const request of writes[0].__composite_requests) {
+    assert.equal(request.headers["If-Unmodified-Since"], modified);
+    assert.deepEqual(request.body.trigger, []);
+  }
+  assert.deepEqual(new Set(reads), new Set(["Contacts", "Accounts", "Deals"]));
+  assert.equal(live.deal.Free_Test_Authorization_Status, "Not Sent");
+  assert.equal(live.deal.Authorization_Signed_At, null);
+  assert.equal(live.deal.Setup_Form_Submission_ID, "form2-v1:00012");
+  assert.equal(holds[0].status, "reconciliation_required");
+  const { reader, command } = stagingReader(f);
+  const source = await reader.readStagingSource(command);
+  assert.match(source.evidenceFingerprint, /^[a-f0-9]{64}$/);
+  assert.equal(source.priorApproval, null);
+  live.deal.Setup_Form_Submission_ID = "form2-v1:12";
+  await assert.rejects(reader.readStagingSource(command), { code: "FORM2_EVIDENCE_INVALID" });
+});
+
+function stagingSettings(f) {
+  const { deterministicIdempotencyKey } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/journey-core-service");
+  const { config } = f.deps;
+  const journeyId = f.existing.deal.Intake_Submission_ID;
+  const configurationVersionId = "form2cfgv1:1:" + config.sourceRevision;
+  const command = { dealId, journeyId, configurationVersionId,
+    idempotencyKey: deterministicIdempotencyKey("approve", dealId, journeyId, configurationVersionId) };
+  return { command, config: { environment: "development", deploymentMode: "active",
+    tables: { EVENT_RECEIPT_TABLE: "SyntheticControl" },
+    crmOrganizationSha256: config.crmOrganizationHash, form2DestinationSha256: config.formIdentityHash,
+    form2FormVersion: config.form2FormVersion, form2WorkflowHmacMaterial: config.workflowKeyMaterial,
+    eventChainSecret: "v".repeat(32) } };
+}
+
+function canonicalReader(rows) {
+  const { createForm2EvidenceStore } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/form2-evidence-store");
+  // Run Voice's actual lookups as well as its validator. Only the four
+  // exact synthetic selects are available to the reader.
+  const queries = new Map([
+    ["SELECT * FROM Form2SubmissionsV3 WHERE ROWID = 1 LIMIT 2", rows.Receipts],
+    ["SELECT * FROM Form2PrefillsV3 WHERE PREFILL_KEY = '" + rows.Prefills[0].PREFILL_KEY + "' LIMIT 2",
+      rows.Prefills],
+    ["SELECT * FROM Form2SessionsV3Runtime WHERE ROWID = 1 LIMIT 2", rows.Sessions],
+    ["SELECT * FROM Form2VerificationProofsV3 WHERE SESSION_ROW_ID = '1' LIMIT 2", rows.Proofs],
+  ]);
+  return createForm2EvidenceStore({
+    zcql: () => ({ executeZCQLQuery: async statement => queries.get(statement) }),
+  }, { timeoutMs: 500 });
+}
+
+function stagingReader(f) {
+  const { live } = f.state;
+  const { createJourneyCoreControlService } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/journey-core-service");
+  const { config, command } = stagingSettings(f);
+  const reader = createJourneyCoreControlService({
+    config,
+    store: { queryBounded: async () => [] }, crm: { getDeal: async () => live.deal },
+    evidenceStore: canonicalReader(f.rows),
+  });
+  return { reader, command };
+}
+
+for (const [name, change] of Object.entries({
+  "different Deal": f => f.state.intent.dealId = accountId,
+  "different Journey": f => f.state.intent.journeyId += "2",
+  "different entry": f => f.state.intent.entryId = "987655",
+  "different native Unique ID": f => f.state.intent.uniqueId = "12",
+  "different review digest": f => f.state.intent.reviewDigest = "f".repeat(64),
+  "different authenticated principal": f => f.state.subject = "a".repeat(64),
+  "missing intent": f => f.state.intent = null,
+  "missing consumed proof": f => f.rows.Proofs.pop(),
+  "no creation signature": f => delete f.audit.events[0].signatureRefDigest,
+  "changed payload": f => f.entry[aliases.alertRecipientName] = "Changed",
+  "different prefill": f => f.entry.SingleLine2 = issueRequestId,
+  "different revision": f => f.entry.SingleLine3 = "c".repeat(40),
+  "second receipt": f => f.state.holds.push(f.state.holds[0]),
+  "changed preimage": f => f.state.live.deal.Modified_Time = "2026-08-14T12:01:00-05:00",
+  "reopened ingress": f => f.state.closure.issueDenied = false,
+  "expired authority": f => f.current.ms += 60_000,
+})) {
+  test("private reviewer rejects " + name + " before claim", async t => {
+    const f = await privateFixture(t);
+    change(f);
+    await assert.rejects(f.commit, commitHeld);
+    assert.equal(f.state.writes.length, 0);
+    assert.equal(f.rows.Receipts.length, 0);
+    assert.equal(f.rows.Sessions[0].STATUS, "verified");
+    assert.equal(f.rows.Prefills[0].STATUS, "ready");
+  });
+}
+
+test("private reviewer cannot reclaim a prior canonical submission", async t => {
+  const f = await privateFixture(t);
+  const { receipt } = await f.deps.workflowStore.claimSubmission(f.binding);
+  await f.deps.workflowStore.markSubmissionFailed({ rowId: receipt.rowId, leaseOwner: receipt.leaseOwner },
+    "retryable_precommit");
+  const before = structuredClone(f.rows);
+  await assert.rejects(f.commit, commitHeld);
+  assert.deepEqual(f.rows, before);
+  assert.equal(f.state.writes.length, 0);
+});
+
+test("private reviewer loses authority while the write organization resolves", async t => {
+  const f = await privateFixture(t);
+  f.state.onWriteOrg = () => { f.state.subject = null; };
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(f.state.writes.length, 0);
+  assert.equal(f.rows.Receipts[0].STATUS, "reconciliation_required");
+});
+
+test("private reviewer stops on a competing canonical claim after the empty read", async t => {
+  const f = await privateFixture(t);
+  const insert = f.adapter.insertRow;
+  f.adapter.insertRow = async (table, row) => {
+    assert.equal(table, "Receipts");
+    await insert(table, { ...row, LEASE_OWNER: issueRequestId });
+    throw new Error("duplicate");
+  };
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(f.state.writes.length, 0);
+  assert.equal(f.rows.Receipts[0].STATUS, "processing");
+  assert.equal(f.rows.Receipts[0].LEASE_OWNER, issueRequestId);
+  assert.equal(f.rows.Prefills[0].STATUS, "ready");
+});
+
+test("private reviewer leaves a possibly successful final receipt untouched on lost readback", async t => {
+  const f = await privateFixture(t);
+  const update = f.adapter.updateRow;
+  const transitions = [];
+  f.adapter.updateRow = async (table, patch, expected) => {
+    await update(table, patch, expected);
+    if (table === "Receipts") {
+      transitions.push(patch.STATUS);
+      f.adapter.findRowsByRowId = async () => { throw new Error("private read error"); };
+      throw new Error("private write error");
+    }
+  };
+  await assert.rejects(f.commit, commitHeld);
+  await assert.rejects(f.commit, commitHeld);
+  assert.deepEqual(transitions, ["succeeded"]);
+  assert.equal(f.state.writes.length, 1);
+  assert.equal(f.rows.Receipts[0].STATUS, "succeeded");
+  assert.equal(f.rows.Sessions[0].STATUS, "submitted");
+});
+
+for (const failure of ["ambiguous", "read", "partial", "protected"]) {
+  test("private reviewer holds " + failure + " CRM result without replay", async t => {
+    const f = await privateFixture(t);
+    f.state.failure = failure;
+    await assert.rejects(f.commit, commitHeld);
+    await assert.rejects(f.commit, commitHeld);
+    assert.equal(f.state.writes.length, 1);
+    assert.equal(f.rows.Receipts[0].STATUS, "reconciliation_required");
+    assert.equal(f.rows.Receipts[0].SUCCEEDED_AT, "");
+    assert.equal(f.rows.Sessions[0].STATUS, "submitting");
+    assert.equal(f.rows.Prefills[0].STATUS, "submitted");
+  });
+}
+
+// Simulate one durable, atomic backend shared by independent operator instances.
+// Its history survives the loss of either process. No real project or disk IO.
+function fakeJournal() {
+  const reservations = new Set();
+  return {
+    events: [],
+    async read(key) { return reservations.has(key) ? structuredClone(this.events) : []; },
+    async reserveOnce(keys, event) {
+      if (keys.some(key => reservations.has(key))) return false;
+      keys.forEach(key => reservations.add(key));
+      this.events.push(structuredClone(event));
+      this.afterReserve?.();
+      return true;
+    },
+    async appendOnce(key, previous, receipt) {
+      if (!reservations.has(key) || this.events.length !== 1) return false;
+      assert.deepEqual(previous, this.events[0]);
+      this.events.push(structuredClone(receipt));
+      this.afterReceipt?.();
+      return true;
+    },
+  };
+}
+
+const markerHeld = /^Error: Deal receipt held\. Reconcile without replay\.$/;
+test("Deal receipt preparation rejects canonical stores and probe tables", t => {
+  const { prepareDealReview } = require("./private-reviewer");
+  const f = fixture(t);
+  for (const name of ["Form2SessionsV3Runtime", "Form2SessionsV3", "Form2PrefillsV3",
+    "Form2SubmissionsV3", "Form2VerificationProofsV3", "ZZZ_Quarantined_Form2SessionsV3_TypeProbe"]) {
+    const config = { ...f.deps.config, sessionTableName: name };
+    assert.throws(() => prepareDealReview({ ...f.deps, config }, async () => []), /Reviewer evidence unavailable/);
+  }
+  assert.equal(f.rows.Sessions.length, 0);
+});
+
+test("Deal receipt sends one conditional marker only and never produces Voice authority", async t => {
+  const journal = fakeJournal();
+  const f = await privateFixture(t, journal);
+  const before = structuredClone(f.rows);
+  const { state } = f;
+  assert.deepEqual(Object.keys(state.operator), ["inspect", "record"]);
+  const result = await state.operator.record();
+  assert.deepEqual(result, { result: "entry_recorded_for_review", authorized: false, voiceReady: false });
+  await assert.rejects(state.operator.record, markerHeld);
+  assert.deepEqual(state.request, { method: "PUT", path: "/crm/v8/Deals/" + dealId, version: modified });
+  assert.deepEqual(state.writes, [{ data: [{ id: dealId, Setup_Form_Submission_ID: "form2-v1:00012" }],
+    trigger: [], skip_feature_execution: [{ name: "cadences" }] }]);
+  assert.ok(state.reads.filter(module => module === "Deals").length >= 2);
+  assert.equal(state.gets, 36);
+  assert.equal(f.reads(), 6);
+  assert.equal(state.live.deal.Configuration_Version, null);
+  assert.equal(state.live.deal.Setup_Access_Status, "Not Issued");
+  assert.equal(state.live.deal.Free_Test_Authorization_Status, "Not Sent");
+  assert.deepEqual(before, f.rows);
+  assert.equal(journal.events.length, 2);
+  for (const forbidden of [dealId, f.entry.id, "attachment.png", "example.invalid", state.intent.journeyId]) {
+    assert.ok(!JSON.stringify(journal.events).includes(forbidden));
+  }
+});
+
+for (const [label, reject] of Object.entries({
+  "no creation reference": f => delete f.audit.events[0].signatureRefDigest,
+  "different provider entry": f => f.audit.events[0].id += "0",
+  "different Unique ID": f => f.state.intent.uniqueId = "12",
+  "different Journey": f => f.state.intent.journeyId += "2",
+  "different Deal": f => f.state.intent.dealId = accountId,
+  "V3 commit intent": f => f.state.intent.action = "commit-reviewed-form2-v1",
+  "editable status only": f => f.state.live.deal.Setup_Access_Status = "Submitted",
+  "no exclusive writer": f => delete f.state.isolation.epoch,
+  "reviewer as writer": f => f.state.isolation.writerPrincipalHash = f.state.subject,
+  "unbounded writer": f => f.state.isolation.updatableFields.push("Test_Status"),
+  "field permission drift": f => f.state.isolation.field.unique = "not_unique",
+  "active workflow": f => f.state.isolation.activeAutomation++,
+  "active Cadence": f => f.state.isolation.cadences++,
+  "unknown outbound subscriptions": f => delete f.state.isolation.outboundSubscriptions,
+  "canonical writer still enabled": f => f.state.isolation.canonicalWritesDisabled = false,
+})) {
+  test("Deal receipt refuses " + label, async t => {
+    const journal = fakeJournal();
+    const f = await privateFixture(t, journal);
+    reject(f);
+    await assert.rejects(f.state.operator.record, markerHeld);
+    assert.equal(f.state.writes.length, 0);
+    assert.equal(journal.events.length, 0);
+  });
+}
+
+test("Deal receipt competing processes share one immutable dispatch reservation", async t => {
+  const journal = fakeJournal();
+  const f = await privateFixture(t, journal);
+  const other = await privateFixture(t, journal);
+  const results = await Promise.allSettled([f.state.operator.record(), other.state.operator.record()]);
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+  assert.equal(f.state.writes.length + other.state.writes.length, 1);
+  assert.equal(journal.events.length, 2);
+});
+
+test("Deal receipt cannot become a Voice approval through editable CRM fields", async t => {
+  const f = await privateFixture(t, fakeJournal());
+  await f.state.operator.record();
+  const { reader, command } = stagingReader(f);
+  // Even a syntactically valid pointer cannot supply the missing V3 receipt.
+  Object.assign(f.state.live.deal, { Setup_Access_Status: "Submitted",
+    Configuration_Version: command.configurationVersionId, Authorized_Representative_Confirmed: true,
+    Test_Scope_Accepted: true, Authorization_Signed_At: modified });
+  await assert.rejects(reader.readStagingSource(command), { code: "FORM2_EVIDENCE_INVALID" });
+});
+
+test("Deal receipt lost final append response cannot dispatch again", async t => {
+  const journal = fakeJournal();
+  const f = await privateFixture(t, journal);
+  journal.afterReceipt = () => { throw new Error("lost receipt response"); };
+  await assert.rejects(f.state.operator.record, markerHeld);
+  const other = await privateFixture(t, journal);
+  await assert.rejects(other.state.operator.record, markerHeld);
+  assert.equal(journal.events.length, 2);
+  assert.equal(f.state.writes.length + other.state.writes.length, 1);
+});
+
+for (const failure of ["stale", "ambiguous", "same-second", "protected", "partial", "read"]) {
+  test("Deal receipt holds " + failure + " after dispatch, even after restart", async t => {
+    const journal = fakeJournal();
+    const f = await privateFixture(t, journal);
+    f.state.failure = failure;
+    await assert.rejects(f.state.operator.record, markerHeld);
+    assert.equal(f.state.writes.length, 1);
+    assert.ok(f.state.reads.includes("Deals"));
+    assert.equal(journal.events.length, 1);
+    const restarted = await privateFixture(t, journal);
+    await assert.rejects(restarted.state.operator.record, markerHeld);
+    assert.equal(restarted.state.writes.length, 0);
+  });
+}
+
+for (const failure of ["lost claim", "same timestamp edit", "writer changed"]) {
+  test("Deal receipt stops before dispatch on " + failure, async t => {
+    const journal = fakeJournal();
+    const f = await privateFixture(t, journal);
+    journal.afterReserve = () => {
+      if (failure === "lost claim") throw new Error("unavailable");
+      if (failure === "same timestamp edit") f.state.live.deal.Test_Call_Limit = 99;
+      if (failure === "writer changed") f.state.isolation.epoch = "1".repeat(64);
+    };
+    await assert.rejects(f.state.operator.record, markerHeld);
+    assert.equal(journal.events.length, 1);
+    assert.equal(f.state.writes.length, 0);
+    const restarted = await privateFixture(t, journal);
+    await assert.rejects(restarted.state.operator.record, markerHeld);
+    assert.equal(restarted.state.writes.length, 0);
+  });
+}
+
+test("Deal receipt refuses a changed durable seal even with an exact CRM marker", async t => {
+  const journal = fakeJournal();
+  const f = await privateFixture(t, journal);
+  journal.afterReceipt = () => { journal.events[1].seal = "0".repeat(64); };
+  await assert.rejects(f.state.operator.record, markerHeld);
+  assert.equal(f.state.writes.length, 1);
+  assert.equal(f.state.live.deal.Setup_Form_Submission_ID, "form2-v1:00012");
+});
+
+test("Deal receipt independent reader rejects an editable marker, a wrong decision, or a corrupted MAC", async t => {
+  const { readDealReceipt } = require("./deal-entry-receipt");
+  const journal = fakeJournal();
+  const f = await privateFixture(t, journal);
+  const { state } = f;
+  const reread = () => readDealReceipt({
+    config: f.deps.config, receiptKey: "x".repeat(43), readHistory: key => journal.read(key),
+    readDecision: async () => ({ principalHash: state.subject, intent: state.intent }),
+    readContext: async () => structuredClone(state.live),
+  });
+  const held = /Deal receipt unavailable/;
+  state.live.deal.Setup_Form_Submission_ID = "form2-v1:00012";
+  await assert.rejects(reread, held);
+  state.live.deal.Setup_Form_Submission_ID = null;
+  await state.operator.record();
+  assert.equal((await reread()).authorized, false);
+  state.live.deal.Setup_Access_Status = "Submitted";
+  await assert.rejects(reread, held);
+  state.live.deal.Setup_Access_Status = "Not Issued";
+  const saved = state.intent.reviewDigest;
+  state.intent.reviewDigest = "1".repeat(64);
+  await assert.rejects(reread, held);
+  state.intent.reviewDigest = saved;
+  journal.events[1].seal = "0".repeat(64);
+  await assert.rejects(reread, held);
+  assert.equal(state.writes.length, 1);
+});
+
+function writerSnapshot() {
+  return {
+    execution: "connection", module: "Deals",
+    profile: { id: "writer", administrator: false, editDeals: true, editAllDeals: false },
+    fields: SETUP_FIELDS.map(api_name => ({
+      api_name, operation_type: { api_update: true }, field_read_only: false,
+      profiles: [{ id: "other", permission_type: "read_only" }, { id: "writer", permission_type: "read_write" }],
+    })),
+  };
+}
+
+test("writer permissions cannot authorize a Deal even with an exact field match", () => {
+  const snapshot = writerSnapshot();
+  assert.equal(SETUP_FIELDS.length, 23);
+  assert.deepEqual(screenDealWriter(snapshot),
+    { authorized: false, reason: "field_match_only", missing: [], outsideCount: 0 });
+  assert.equal(screenDealWriter({ ...snapshot, execution: "direct-function" }).reason, "ambient_admin");
+  for (const flags of [{ administrator: true }, { editAllDeals: true }, { editDeals: false }, { administrator: null }]) {
+    assert.equal(screenDealWriter({ ...snapshot, profile: { ...snapshot.profile, ...flags } }).reason, "profile_ineligible");
+  }
+});
+
+test("writer permissions distinguish the authorizer's field limits from reader and customization flags", () => {
+  const snapshot = writerSnapshot();
+  const [a, b, c, d, e] = snapshot.fields;
+  a.profiles[1].permission_type = "read_only";
+  a.allowed_permissions_to_update = { read_write: true };
+  a.read_only = false;
+  b.profiles[1].permission_type = "hidden";
+  c.operation_type.api_update = false;
+  d.field_read_only = true;
+  snapshot.fields.push({ ...e, api_name: "OutsideSetup", read_only: true });
+  assert.deepEqual(screenDealWriter(snapshot), {
+    authorized: false, reason: "field_mismatch", missing: SETUP_FIELDS.slice(0, 4), outsideCount: 1,
+  });
+  snapshot.fields.pop();
+  assert.equal(screenDealWriter(snapshot).reason, "field_mismatch");
+  const extra = writerSnapshot();
+  extra.fields.push({ ...e, api_name: "OutsideSetup" });
+  assert.equal(screenDealWriter(extra).reason, "field_mismatch");
+});
+
+test("writer permissions reject ambiguous, incomplete or unrelated field metadata", () => {
+  for (const change of [
+    s => s.module = "Accounts", s => s.fields.push(s.fields[0]), s => s.fields[0].profiles.pop(),
+    s => s.fields[0].profiles.push(s.fields[0].profiles[1]), s => delete s.fields[0].operation_type,
+    s => s.fields[0].profiles[1].permission_type = "unknown",
+  ]) {
+    const snapshot = writerSnapshot();
+    change(snapshot);
+    assert.deepEqual(screenDealWriter(snapshot), { authorized: false, reason: "unknown_metadata" });
+  }
+  const missing = writerSnapshot();
+  const removed = missing.fields.pop();
+  assert.deepEqual(screenDealWriter(missing).missing, [removed.api_name]);
+});
+
+// An ephemeral fixture key never leaves this test process. Voice receives
+// only its public half. No external signing, profile, database or routing.
+async function isolatedFixture(t, journal = fakeJournal(), changeContact = false, single = false) {
+  const { generateKeyPairSync, sign } = require("node:crypto");
+  const { readPrivateStaging } = require("./private-voice-evidence");
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const updatableFields = [...SETUP_FIELDS];
+  const isolated = {
+    publicKey, changeContact, signatures: 0, single, unsupportedHandling: single?.unsupportedHandling,
+    sign(bytes) {
+      isolated.signatures++;
+      return sign(null, bytes, privateKey).toString("hex");
+    },
+    isolation: {
+      authority: "form2-isolated-staging-v1", exclusiveWriter: "form2-isolated-setup-v1", updatableFields,
+      configurationVersionId: "form2cfgv1:1:" + "a".repeat(40),
+      verifierKeyHash: createHash("sha256").update(publicKey.export({ format: "der", type: "spki" })).digest("hex"),
+      verifierReady: true, canonicalReadsDisabled: true, canonicalWritesDisabled: true, canonicalReferenceAbsent: true,
+      privateStoresOnly: true, relatedRecordsFrozen: true,
+      noBillingOrPriorApproval: true,
+    },
+  };
+  const f = await privateFixture(t, journal, isolated);
+  const { state, deps } = f;
+  const { config, command } = stagingSettings(f);
+  const authority = { ...isolated.isolation, environment: "development", active: true, epoch: "f".repeat(64),
+    writerPrincipalHash: "2".repeat(64), projectHash: "e".repeat(64), reviewDigest: state.intent.reviewDigest,
+    closedAt: deps.config.oneDealProbe.end };
+  const options = {
+    config, command, publicKey, writerPrincipalHash: authority.writerPrincipalHash, now: deps.now,
+    readHistory: key => journal.read(key),
+    readDecision: async () => ({ principalHash: state.subject, intent: structuredClone(state.intent) }),
+    readAuthority: async () => ({ ...authority, observedAt: deps.now() }),
+    readContext: async () => structuredClone(state.live),
+    crm: { async getDeal(id) {
+      assert.equal(id, dealId);
+      state.voiceGets = (state.voiceGets || 0) + 1;
+      return { ...structuredClone(state.live.deal), Billing_Subscription_ID: null, Reason_For_Loss__s: null };
+    } },
+    store: { async queryBounded(...args) {
+      assert.deepEqual(args, ["SyntheticControl", "CONFIGURATION_VERSION_ID", command.configurationVersionId,
+        "RECEIVED_AT", 100, { RECEIPT_KIND: "journey_core_control" }]);
+      return [];
+    } },
+  };
+  return { ...f, journal, isolated, options, authority, readSource: () => readPrivateStaging(options) };
+}
+
+const unavailable = /^Error: Private staging evidence unavailable$/;
+
+function singleUseFixtureBackend({ config, pins, now }, existing, rows, state, signing, transport, grantMode) {
+  // The independent inventory deliberately includes broader access outside
+  // the code boundary. A bare statement that 23 writes are allowed is invalid.
+  const hash = value => createHash("sha256").update(value).digest("hex");
+  const binding = principalHash => ({ principalHash, organizationHash: config.crmOrganizationHash,
+    connectionHash: hash("connection/" + principalHash), versionHash: hash("version/" + principalHash) });
+  const writer = binding(signing.writerPrincipalHash), reader = binding(hash("read-only"));
+  const reach = (name, targetId, fields) => ({ inventoryDigest: hash("membership/" + name),
+    recordCount: 4, fields: [...fields].sort(), allWritableFields: [...fields].sort(), targetId, targetIncluded: true });
+  state.grant = { binding: writer, scopes: ["ZohoCRM.composite_requests.CUSTOM", "ZohoCRM.modules.accounts.UPDATE",
+    "ZohoCRM.modules.contacts.UPDATE", "ZohoCRM.modules.deals.UPDATE", "ZohoCRM.org.READ"],
+    effective: { Accounts: reach("Accounts", accountId, ["Phone"]), Contacts: reach("Contacts", contactId, ["Title"]),
+      Deals: reach("Deals", dealId, [...SETUP_FIELDS, "Stage", "Pipeline"]) },
+    complete: true, administrative: false, shared: false, otherPrivileges: [] };
+  if (grantMode === "minimum") {
+    state.grant.scopes = ["ZohoCRM.modules.deals.UPDATE", "ZohoCRM.org.READ"];
+    const { Accounts, Contacts, Deals } = state.grant.effective;
+    for (const reach of [Accounts, Contacts]) {
+      Object.assign(reach, { recordCount: 0, targetIncluded: false, fields: [], allWritableFields: [] });
+    }
+    Object.assign(Deals, { recordCount: 1, fields: [...SETUP_FIELDS], allWritableFields: [...SETUP_FIELDS] });
+  }
+  const { start, end } = config.oneDealProbe;
+  const pinned = { action: singleUse.ACTION, environment: "development", projectHash: state.closure.projectHash,
+    organizationHash: config.crmOrganizationHash, sourceRevision: config.sourceRevision, artifactHash: hash("artifact"),
+    leadId: "100000001", contactId, accountId, dealId, journeyId: existing.deal.Intake_Submission_ID,
+    issueRequestKey: pins.issueRequestKey,
+    journeyBindingDigest: pins.journeyBindingDigest, preimageDigest: pins.preimageDigest,
+    formIdentityHash: config.formIdentityHash, formVersion: config.form2FormVersion, reviewerPrincipalHash: "b".repeat(64),
+    reader, writer, auditorPrincipalHash: hash("grant audit"),
+    grantMode, grantDigest: singleUse.grantDigest(state.grant, config.workflowKeyMaterial),
+    storageDigest: hash("four canonical identities"), verifierKeyHash: state.isolation.verifierKeyHash,
+    epoch: state.isolation.epoch, start, end, expiresAt: end + 60_000 };
+  state.auditor = pinned.auditorPrincipalHash;
+  const independent = state.independent = {
+    pinned: structuredClone(pinned),
+    readAuthority: async () => ({ ...state.authority, observedAt: now() }),
+    readGrant: async () => ({ grant: structuredClone(state.grant), reader: state.readerBinding,
+      readerReadOnly: true, readerAdministrative: false, readerShared: false,
+      principalHash: state.auditor, observedAt: now() }),
+    readCanonical: id => canonicalReader(rows).readBundle(id),
+  };
+  const { approval } = singleUse.createPolicy({ ...independent, now, material: config.workflowKeyMaterial });
+  state.approval = approval;
+  state.authority = { authorityDigest: approval.authorityDigest, epoch: pinned.epoch, kind: singleUse.KIND,
+    artifactHash: pinned.artifactHash, storageDigest: pinned.storageDigest,
+    expiresAt: pinned.expiresAt, active: true, revoked: false, routeInactive: true,
+    legacyWriterDenied: true, unsignedV3ConsumptionDenied: true, manualTransitionPending: true };
+  for (const name of ["canonicalReferenceAbsent", "canonicalReadsDisabled", "canonicalWritesDisabled",
+    "privateStoresOnly", "updatableFields"]) delete state.isolation[name];
+  Object.assign(state.isolation, { authority: singleUse.KIND, exclusiveWriter: singleUse.WRITER,
+    enforcedFields: [...SETUP_FIELDS], grantDigest: pinned.grantDigest, authorityDigest: approval.authorityDigest,
+    storageDigest: pinned.storageDigest, canonicalReviewerOnly: true, privateRuntimeOnly: true,
+    noAlternateConsumer: true, callbackDeliveryDenied: true });
+  state.writerBinding = structuredClone(writer);
+  state.readerBinding = structuredClone(reader);
+  return { ...signing, ...independent, fetchImpl: transport.fetchImpl,
+    resolveReader: async () => ({ binding: state.readerBinding, authorization: await transport.readAuthorizationProvider() }),
+    resolveWriter: async () => ({ binding: state.writerBinding, authorization: await transport.writeAuthorizationProvider() }),
+  };
+}
+
+async function singleFixture(t, { journal = fakeJournal(), changeContact, unsupportedHandling,
+  grantMode = "residual", httpBudget } = {}) {
+  const f = await isolatedFixture(t, journal, changeContact, { unsupportedHandling, grantMode, httpBudget });
+  const { readSingleUseStaging } = require("./private-voice-evidence");
+  const { state, options, current, commit } = f;
+  const { pinned, readCanonical } = state.independent;
+  const archive = structuredClone(state.grant);
+  delete options.readAuthority;
+  delete options.readContext;
+  Object.assign(options, { pinned: structuredClone(pinned), readCanonical,
+    readStagingAuthority: async challenge => ({ ...state.staging, challenge, observedAt: current.ms }),
+    readCurrentContext: async challenge => ({ reader: state.readerBinding, observedAt: current.ms,
+      challenge, context: structuredClone(state.live) }),
+  });
+  // Independently model the read-only audit after write capability removal.
+  // No later read consults an active writer, its resolver or its live grant.
+  f.commit = async (...args) => {
+    try { return await commit(...args); }
+    finally {
+      const receipt = journal.events[1];
+      if (receipt && !state.staging) {
+        state.authority.active = false;
+        state.staging = { kind: singleUse.STAGING, principalHash: pinned.auditorPrincipalHash, reader: pinned.reader,
+          authorityDigest: state.approval.authorityDigest, epoch: pinned.epoch, storageDigest: pinned.storageDigest,
+          sealDigest: createHash("sha256").update(Buffer.from(receipt.signature, "hex")).digest("hex"),
+          issuedAt: current.ms, expiresAt: current.ms + 60_000, committedAt: current.ms, closedAt: current.ms,
+          active: true, revoked: false, readOnly: true, writerDisabled: true, routeInactive: true,
+          unsignedV3ConsumptionDenied: true, manualTransitionPending: true, archivedGrant: archive };
+      }
+    }
+  };
+  f.readSource = () => readSingleUseStaging(f.options);
+  return f;
+}
+
+test("single-use binds one disclosed 23-field PUT to signed authorization and fresh Voice V3 staging", async t => {
+  const f = await singleFixture(t, { journal: diskJournal(t) });
+  const { journal, state, isolated, rows } = f;
+  assert.equal(state.disclosure.mode, "residual");
+  assert.equal(state.intent.residualApproval.acceptBroaderGrant, true);
+  assert.ok(state.disclosure.scopes.includes("ZohoCRM.composite_requests.CUSTOM"));
+  assert.ok(state.disclosure.effective.Deals.allWritableFields.includes("Stage"));
+  assert.equal(state.disclosure.effective.Accounts.recordCount, 4);
+  assert.ok(!Object.hasOwn(state.disclosure.effective.Deals, "targetId"));
+  await assert.rejects(f.readSource, unavailable);
+  const result = await f.commit();
+  assert.equal(result.authorized, false);
+  assert.equal(result.voiceReady, false);
+  assert.equal(state.writes.length, 1);
+  assert.deepEqual(state.request, { method: "PUT", path: "/crm/v8/Deals/" + dealId, version: modified });
+  const [{ data: [{ id, ...patch }] }] = state.writes;
+  assert.deepEqual(state.writes[0], { data: [{ id: dealId, ...patch }], trigger: [],
+    skip_feature_execution: [{ name: "cadences" }] });
+  assert.equal(id, dealId);
+  assert.deepEqual(Object.keys(patch).sort(), SETUP_FIELDS);
+  assert.equal(patch.Setup_Form_Submission_ID, "form2-v1:00012");
+  assert.equal(patch.Configuration_Version, f.options.command.configurationVersionId);
+  assert.equal(state.live.deal.Stage, "Setup and Authorization");
+  assert.equal(state.live.deal.Test_Status, "Not Started");
+  assert.equal(state.live.deal.Free_Test_Authorization_Status, "Not Sent");
+  assert.equal(state.live.deal.Authorization_Signed_At, null);
+  assert.deepEqual(state.live.account, f.existing.account);
+  assert.deepEqual(state.live.contact, f.existing.contact);
+  assert.equal(rows.Receipts[0].STATUS, "succeeded");
+  assert.equal(rows.Proofs[0].STATUS, "consumed");
+  assert.equal(isolated.signatures, 1);
+  assert.equal(journal.events.length, 2);
+  assert.equal(journal.events[1].body.kind, singleUse.KIND);
+  assert.equal(journal.events[1].body.expiresAt, state.intent.issuedAt + 30_000);
+  const verified = await f.readSource();
+  assert.equal(verified.signedAuthorizationVerified, true);
+  assert.equal(verified.authorized, false);
+  assert.equal(verified.voiceReady, false);
+  assert.equal(verified.result, "signed_form2_verified_for_inactive_staging");
+  assert.match(verified.evidenceFingerprint, /^[a-f0-9]{64}$/);
+  assert.equal(state.voiceGets, 1);
+  await assert.rejects(f.commit, commitHeld);
+  await assert.rejects(() => require("./private-voice-evidence").readPrivateStaging(f.options), unavailable);
+  assert.equal(state.writes.length, 1);
+  for (const forbidden of ["OTP_DIGEST", "PROVIDER_RESULT_REFERENCE", "ACCESS_TOKEN_HASH", "PREFILL_HANDLE_HASH",
+    "attachment.png", "example.invalid", "SyntheticWrite", "ZohoCRM."]) {
+    assert.ok(!JSON.stringify(journal.events).includes(forbidden));
+  }
+});
+
+test("single-use refuses every missing linked answer and unsupported handling before claiming", async t => {
+  const { requireReadyPreimage } = singleUse;
+  const f = await singleFixture(t, { unsupportedHandling: true });
+  const scope = f.state.independent.pinned;
+  for (const key of ["Decision_Authority", "Legal_Business_Name", "Phone_System_Provider",
+    "Primary_Service_Area", "Normal_Business_Hours", "Field_Team_Size_Band", "Services_Handled"]) {
+    const image = structuredClone(f.existing);
+    image[key === "Decision_Authority" ? "contact" : "account"][key] = null;
+    assert.throws(() => requireReadyPreimage(image, scope), /authorization unavailable/);
+  }
+  for (const candidate of [f, await singleFixture(t, { changeContact: true })]) {
+    await assert.rejects(candidate.commit, commitHeld);
+    assert.equal(candidate.state.writes.length + candidate.rows.Receipts.length + candidate.journal.events.length, 0);
+  }
+});
+
+test("single-use rejects an incomplete or privileged grant even when a matching seal is requested", async t => {
+  const f = await singleFixture(t);
+  const { grant } = f.state;
+  const seal = value => singleUse.grantDigest(value, f.deps.config.workflowKeyMaterial);
+  for (const change of [
+    value => { value.shared = true; },
+    value => { value.administrative = true; },
+    value => { value.complete = false; },
+    value => { value.scopes.push("ZohoCRM.modules.ALL"); },
+    value => { value.scopes.pop(); },
+    value => { value.otherPrivileges.push("Blueprint"); },
+    value => { delete value.effective.Contacts; },
+    value => { value.effective.Deals.fields.splice(value.effective.Deals.fields.indexOf("Setup_Form_Version"), 1); },
+    value => { value.effective.Deals.targetIncluded = false; },
+  ]) {
+    const copy = structuredClone(grant);
+    change(copy);
+    assert.throws(() => seal(copy), /authorization unavailable/);
+  }
+  await assert.rejects(f.commit({ dealId, fields: SETUP_FIELDS }), commitHeld);
+  assert.equal(f.state.writes.length, 0);
+});
+
+for (const [reason, change] of Object.entries({
+  "approval omitted": f => delete f.state.intent.residualApproval,
+  "residual scope declined": f => f.state.intent.residualApproval.acceptBroaderGrant = false,
+  "other action": f => f.state.intent.action = "commit-reviewed-form2-v1",
+  "other reviewer": f => f.state.subject = "c".repeat(64),
+  "other Deal": f => f.state.intent.dealId = accountId,
+  "other Journey": f => f.state.intent.journeyId += "2",
+  "other native entry": f => f.state.intent.entryId += "1",
+  "other Unique ID": f => f.state.intent.uniqueId = "12",
+  "expired writer": f => f.current.ms += 60_000,
+  "extended approval": f => f.state.intent.expiresAt++,
+  "revoked before claim": f => f.state.authority.revoked = true,
+  "unsigned consumer enabled": f => f.state.authority.unsignedV3ConsumptionDenied = false,
+  "earlier manual transition": f => f.state.authority.manualTransitionPending = false,
+  "permission inventory drift": f => f.state.grant.effective.Deals.recordCount++,
+  "undisclosed extra field reach": f => f.state.grant.effective.Accounts.allWritableFields.push("Title"),
+  "effective grant for another Deal": f => f.state.grant.effective.Deals.targetId = accountId,
+  "self-reported grant": f => f.state.auditor = f.state.writerBinding.principalHash,
+  "different build": f => f.state.authority.artifactHash = "8".repeat(64),
+  "broader grant hidden": f => f.state.grant.effective.Deals.fields = [...SETUP_FIELDS],
+  "reader switched": f => f.state.readerBinding.principalHash = "a".repeat(64),
+  "missing signature at creation": f => delete f.audit.events[0].signatureRefDigest,
+  "native edit": f => f.audit.events.push({ action: "edit" }),
+  "unconsumed OTP": f => f.rows.Proofs[0].STATUS = "verified",
+  "different prefill": f => f.entry.SingleLine2 = issueRequestId,
+  "prior submission": f => f.rows.Receipts.push({ SUBMISSION_KEY: f.state.holds[0].submissionKey }),
+  "drift without timestamp change": f => f.state.live.deal.Current_Call_Handling = "Changed",
+})) {
+  test("single-use pre-claim denial on " + reason, async t => {
+    const f = await singleFixture(t);
+    change(f);
+    const before = structuredClone(f.rows);
+    await assert.rejects(f.commit, commitHeld);
+    assert.deepEqual(f.rows, before);
+    assert.equal(f.state.writes.length + f.journal.events.length + f.isolated.signatures, 0);
+  });
+}
+
+for (const [reason, change] of Object.entries({
+  "writer binding changed": f => { f.state.onWriteOrg = () => { f.state.writerBinding.versionHash = "8".repeat(64); }; },
+  "wrong storage": f => f.state.isolation.storageDigest = "9".repeat(64),
+  "arbitrary field": f => f.state.isolation.enforcedFields.push("Stage"),
+  "callback still open": f => f.state.isolation.callbackDeliveryDenied = false,
+  "competing writer": f => f.state.isolation.otherWriters++,
+  "pending effect": f => f.state.isolation.pendingActions++,
+  "unisolated outbound subscription": f => f.state.isolation.outboundSubscriptions++,
+  "Cadence": f => f.state.isolation.cadences++,
+  "automatic review": f => f.state.isolation.reviewDispatch = true,
+  "expired lease": f => { f.journal.afterReserve = () => { f.current.ms += 30_000; }; },
+  "revoked during reservation": f => { f.journal.afterReserve = () => { f.state.authority.revoked = true; }; },
+  "grant change during reservation": f => { f.journal.afterReserve = () => { f.state.grant.complete = false; }; },
+  "signature removed during reservation": f => {
+    f.journal.afterReserve = () => { delete f.audit.events[0].signatureRefDigest; };
+  },
+})) {
+  test("single-use refuses dispatch on " + reason, async t => {
+    const f = await singleFixture(t);
+    change(f);
+    await assert.rejects(f.commit, commitHeld);
+    await assert.rejects(f.commit, commitHeld);
+    assert.equal(f.state.writes.length + f.isolated.signatures, 0);
+    assert.equal(f.rows.Receipts[0].STATUS, "reconciliation_required");
+    await assert.rejects(f.readSource, unavailable);
+  });
+}
+
+for (const failure of ["stale", "ambiguous", "same-second", "partial", "protected", "read"]) {
+  test("single-use spends the four-key claim after " + failure, async t => {
+    const journal = diskJournal(t);
+    const f = await singleFixture(t, { journal });
+    f.state.failure = failure;
+    await assert.rejects(f.commit, commitHeld);
+    assert.equal(f.state.writes.length, 1);
+    assert.equal(journal.events.length, 1);
+    assert.equal(f.isolated.signatures, 0);
+    assert.equal(f.rows.Receipts[0].STATUS, "reconciliation_required");
+    await assert.rejects(f.readSource, unavailable);
+    const otherProcess = await singleFixture(t, { journal });
+    await assert.rejects(otherProcess.commit, commitHeld);
+    assert.equal(otherProcess.state.writes.length, 0);
+  });
+}
+
+test("single-use independent attempts share one durable winner", async t => {
+  const journal = diskJournal(t);
+  const attempts = await Promise.all([singleFixture(t, { journal }), singleFixture(t, { journal })]);
+  const results = await Promise.allSettled(attempts.map(f => f.commit()));
+  assert.equal(results.filter(result => result.status === "fulfilled").length, 1);
+  assert.equal(attempts.reduce((count, f) => count + f.state.writes.length, 0), 1);
+  assert.equal(journal.events.length, 2);
+});
+
+test("single-use lost reservation and lost receipt acknowledgments are never replayable", async t => {
+  for (const hook of ["afterReserve", "afterReceipt"]) {
+    const journal = diskJournal(t);
+    const f = await singleFixture(t, { journal });
+    journal[hook] = () => { throw new Error("unknown"); };
+    await assert.rejects(f.commit, commitHeld);
+    await assert.rejects(f.commit, commitHeld);
+    assert.equal(f.state.writes.length, hook === "afterReserve" ? 0 : 1);
+    if (hook === "afterReserve") await assert.rejects(f.readSource, unavailable);
+    else assert.equal((await f.readSource()).signedAuthorizationVerified, true);
+    const restarted = await singleFixture(t, { journal });
+    await assert.rejects(restarted.commit, commitHeld);
+    assert.equal(restarted.state.writes.length, 0);
+  }
+});
+
+test("single-use partial finalization cannot promote a successful canonical row by itself", async t => {
+  const f = await singleFixture(t);
+  f.isolated.sign = () => "0".repeat(128);
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(f.rows.Receipts[0].STATUS, "succeeded");
+  assert.equal(f.journal.events.length, 1);
+  await assert.rejects(f.readSource, unavailable);
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(f.state.writes.length, 1);
+});
+
+for (const [reason, change] of Object.entries({
+  "claim tampered": f => f.journal.events[0].attempt += "x",
+  "altered native creation decision": f => f.state.intent.reviewDigest = "0".repeat(64),
+  "different archived grant": f => f.state.staging.archivedGrant.effective.Accounts.recordCount++,
+  "altered seal": f => f.journal.events[1].signature = "0".repeat(128),
+  "duplicate event": f => f.journal.events.push(f.journal.events[1]),
+  "partial canonical read": f => delete f.rows.Prefills[0].SNAPSHOT_FINGERPRINT,
+  "other session": f => f.rows.Sessions[0].JOURNEY_BINDING_DIGEST = "1".repeat(64),
+  "other receipt": f => f.rows.Receipts[0].SUBMISSION_KEY = "1".repeat(64),
+  "revoked OTP": f => f.rows.Proofs[0].STATUS = "revoked",
+  "read approval expired": f => f.current.ms += 60_000,
+  "revoked approval": f => f.state.staging.revoked = true,
+  "already transitioned": f => f.state.live.deal.Stage = "Test Authorized",
+  "route active": f => f.state.staging.routeInactive = false,
+  "manual transition pending no longer": f => f.state.staging.manualTransitionPending = false,
+  "lost revocation reader": f => f.options.readStagingAuthority = async () => { throw new Error("unavailable"); },
+  "revoked while verifying": f => { f.options.store.queryBounded = async () => {
+    f.state.staging.revoked = true;
+    return [];
+  }; },
+})) {
+  test("single-use Voice refusal on " + reason, async t => {
+    const f = await singleFixture(t);
+    await f.commit();
+    change(f);
+    await assert.rejects(f.readSource, unavailable);
+    assert.equal(f.state.writes.length, 1);
+  });
+}
+
+test("single-use private staging interface returns the bound initial Voice source only before transition", async t => {
+  const { createSingleUseStagingReader } = require("./private-voice-evidence");
+  const f = await singleFixture(t);
+  const { command } = f.options;
+  const reader = createSingleUseStagingReader(f.options);
+  assert.deepEqual(Object.keys(reader), ["readStagingSource"]);
+  await assert.rejects(() => reader.readStagingSource(command), unavailable);
+  await f.commit();
+  const verified = await reader.readStagingSource(structuredClone(command), { expectedDeploymentId: undefined });
+  assert.equal(verified.deal.Modified_Time, f.state.live.deal.Modified_Time);
+  assert.equal(verified.priorApproval, null);
+  assert.equal(verified.bundle.session.VERIFIED_AT, f.rows.Sessions[0].VERIFIED_AT);
+  assert.equal(verified.bundle.submission.STATUS, "succeeded");
+  assert.equal(verified.bundle.proof.STATUS, "consumed");
+  assert.equal(verified.evidenceFingerprint, (await f.readSource()).evidenceFingerprint);
+  await assert.rejects(() => reader.readStagingSource({ ...command, journeyId: "other" }), unavailable);
+  await assert.rejects(() => reader.readStagingSource(command, { expectedDeploymentId: "other" }), unavailable);
+  f.state.staging.manualTransitionPending = false;
+  await assert.rejects(() => reader.readStagingSource(command), unavailable);
+  assert.equal(f.state.writes.length, 1);
+});
+
+test("single-use rejects a late signing decision or lost independent CRM read before final append", async t => {
+  for (const expire of [true, false]) {
+    const f = await singleFixture(t);
+    const sign = f.isolated.sign;
+    f.isolated.sign = bytes => {
+      if (expire) f.current.ms += 30_000;
+      else f.state.failure = "partial";
+      return sign(bytes);
+    };
+    await assert.rejects(f.commit, commitHeld);
+    assert.equal(f.journal.events.length, 1);
+    assert.equal(f.state.writes.length, 1);
+    await assert.rejects(f.readSource, unavailable);
+  }
+});
+
+test("single-use requires a unique canonical reread at signing and rejects stale or duplicate evidence", async t => {
+  const f = await singleFixture(t);
+  const sign = f.isolated.sign;
+  f.isolated.sign = bytes => {
+    f.rows.Receipts.push({ ...f.rows.Receipts[0] });
+    return sign(bytes);
+  };
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(f.journal.events.length, 1);
+  assert.equal(f.state.writes.length, 1);
+  await assert.rejects(f.readSource, unavailable);
+});
+
+
+function inactivePreparation(f) {
+  const { prepareSingleUseInactive } = require("./private-voice-evidence");
+  const { syntheticPreparationInputs } = require("../../revenue-desk-release/test/fixtures/free-test-preparation");
+  const [{ review }] = syntheticPreparationInputs();
+  review.notificationHandoff.acknowledgedAt = new Date(START).toISOString();
+  review.serviceAreaSourceText = f.existing.account.Primary_Service_Area;
+  review.serviceArea = { cities: ["Synthetic County"], zips: [] };
+  const conversion = { originalLeadId: f.options.pinned.leadId, accountId, contactId, dealId,
+    journeyId: f.options.command.journeyId, convertedAt: modified };
+  f.options.conversionReader = { async readConversion(id) {
+    assert.equal(id, f.options.pinned.leadId);
+    return { ...conversion, observedAt: new Date(f.current.ms).toISOString() };
+  } };
+  return { review, conversion, run: () => prepareSingleUseInactive(f.options, review) };
+}
+
+test("single-use only prepares inactive Voice from the actual unchanged related records and V3 write order", async t => {
+  const { prepareFreeTestConfiguration } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/free-test-preparation");
+  const f = await singleFixture(t);
+  const { run, review, conversion } = inactivePreparation(f);
+  await assert.rejects(run, unavailable);
+  f.state.onDecisionRead = () => {
+    if (f.rows.Sessions[0].STATUS === "submitted" && f.rows.Receipts[0].STATUS === "processing") {
+      f.current.ms += 15;
+    }
+  };
+  await f.commit();
+  const result = await run();
+  assert.equal(result.status, "prepared_local_only", result.unresolved?.join(","));
+  assert.deepEqual(result.unresolved, []);
+  assert.equal(result.deploymentAuthorized, false);
+  assert.equal(result.providerVerified, false);
+  assert.equal(result.candidate.approved, false);
+  assert.equal(result.candidate.notificationRecipient.approved, false);
+  assert.equal(result.candidate.crmDealId, dealId);
+  assert.equal(result.candidate.setupFormSubmissionId, f.state.live.deal.Setup_Form_Submission_ID);
+  assert.equal(f.state.writes.length, 1);
+  const { bundle } = f.journal.events[1].body;
+  assert.ok(Date.parse(bundle.submission.SUCCEEDED_AT) > Date.parse(bundle.session.SUBMITTED_AT));
+  // Neither an extra argument nor a serialized flag can change ordinary preparation.
+  const crm = structuredClone(f.state.live);
+  const input = { classification: "private-preparation", crm, review, singleUse: true, evidence: {
+    ...structuredClone(bundle), capturedAt: new Date(f.current.ms).toISOString(),
+    nativeConversion: { leadId: conversion.originalLeadId, accountId, contactId, dealId,
+      intakeSubmissionId: conversion.journeyId },
+    recordVersions: { contact: modified, account: modified, deal: crm.deal.Modified_Time } } };
+  const ordinary = () => prepareFreeTestConfiguration(input, { now: f.current.ms, singleUse: true }, true);
+  assert.deepEqual(ordinary().unresolved, ["SUBMISSION_EVIDENCE_INCOMPLETE"]);
+  input.evidence.session.SUBMITTED_AT = input.evidence.submission.SUCCEEDED_AT;
+  assert.deepEqual(ordinary().unresolved, ["RECORD_VERSION_MISMATCH"]);
+});
+
+test("single-use inactive preparation denies foreign conversion, revocation or manual transition during read", async t => {
+  for (const drift of ["conversion", "revocation", "transition", "linked answer", "changed read ticket"]) {
+    const f = await singleFixture(t);
+    await f.commit();
+    const { run, conversion } = inactivePreparation(f);
+    const read = f.options.conversionReader.readConversion;
+    f.options.conversionReader.readConversion = async id => {
+      if (drift === "conversion") conversion.dealId = contactId;
+      if (drift === "revocation") f.state.staging.revoked = true;
+      if (drift === "transition") f.state.live.deal.Stage = "Test Authorized";
+      if (drift === "linked answer") f.state.live.contact.Decision_Authority = "Changed";
+      if (drift === "changed read ticket") f.state.staging.expiresAt++;
+      return read(id);
+    };
+    await assert.rejects(run, unavailable);
+    assert.equal(f.state.writes.length, 1);
+  }
+});
+
+test("single-use native creation evidence drift during signing prevents the final append", async t => {
+  const f = await singleFixture(t);
+  const sign = f.isolated.sign;
+  f.isolated.sign = bytes => {
+    f.audit.events.push({ action: "edit" });
+    return sign(bytes);
+  };
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(f.journal.events.length, 1);
+  assert.equal(f.state.writes.length, 1);
+  await assert.rejects(f.readSource, unavailable);
+});
+
+
+test("single-use minimum writer needs only one Deal and no residual or Composite approval", async t => {
+  const f = await singleFixture(t, { grantMode: "minimum", journal: diskJournal(t) });
+  const { grant, intent } = f.state;
+  assert.deepEqual(grant.scopes, ["ZohoCRM.modules.deals.UPDATE", "ZohoCRM.org.READ"]);
+  assert.deepEqual(grant.effective.Deals.fields, SETUP_FIELDS);
+  assert.equal(grant.effective.Deals.recordCount, 1);
+  assert.equal(grant.effective.Contacts.recordCount + grant.effective.Accounts.recordCount, 0);
+  assert.equal(intent.residualApproval.acceptBroaderGrant, false);
+  assert.equal(intent.residualApproval.grantMode, "minimum");
+  await f.commit();
+  assert.equal(f.state.writes.length, 1);
+  assert.equal((await f.readSource()).signedAuthorizationVerified, true);
+});
+
+test("single-use minimum grant cannot expand or silently switch to a residual decision", async t => {
+  for (const change of [
+    f => { f.state.grant.effective.Deals.recordCount++; },
+    f => { f.state.grant.effective.Deals.fields = [...SETUP_FIELDS, "Stage"].sort(); },
+    f => { f.state.grant.scopes.unshift("ZohoCRM.composite_requests.CUSTOM"); },
+    f => { f.state.intent.residualApproval.acceptBroaderGrant = true; },
+    f => { f.state.intent.residualApproval.grantMode = "residual"; },
+  ]) {
+    const f = await singleFixture(t, { grantMode: "minimum" });
+    change(f);
+    await assert.rejects(f.commit, commitHeld);
+    assert.equal(f.state.writes.length + f.rows.Receipts.length, 0);
+  }
+});
+
+test("single-use delayed staging requires independent current read authority and never renews writing", async t => {
+  const f = await singleFixture(t, { grantMode: "minimum", journal: diskJournal(t) });
+  await f.commit();
+  const { state, current } = f;
+  current.ms += 86_400_000;
+  state.grant = null;
+  state.authority.revoked = true;
+  assert.ok(current.ms > state.intent.expiresAt);
+  assert.equal(state.authority.active, false);
+  await assert.rejects(f.readSource, unavailable);
+  // A separate read-only ticket after shutdown, bound to the archived receipt.
+  Object.assign(state.staging, { issuedAt: current.ms, expiresAt: current.ms + 30_000 });
+  const fingerprint = (await f.readSource()).evidenceFingerprint;
+  assert.equal((await inactivePreparation(f).run()).status, "prepared_local_only");
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal((await f.readSource()).evidenceFingerprint, fingerprint);
+  state.staging.revoked = true;
+  await assert.rejects(f.readSource, unavailable);
+  assert.equal(state.writes.length, 1);
+  assert.equal(f.journal.events.length, 2);
+});
+
+for (const [name, drift] of Object.entries({
+  "writer still armed": f => { f.state.staging.writerDisabled = false; },
+  "unscoped review": f => { f.state.staging.readOnly = false; },
+  "stale CRM response": f => {
+    const read = f.options.readCurrentContext;
+    f.options.readCurrentContext = async challenge => ({ ...await read(challenge), observedAt: f.current.ms - 1 });
+  },
+  "replayed CRM observation": f => {
+    const read = f.options.readCurrentContext;
+    f.options.readCurrentContext = () => read("earlier");
+  },
+  "changed CRM version": f => { f.state.live.deal.Modified_Time = new Date(f.current.ms).toISOString(); },
+  "changed linked field without version change": f => { f.state.live.account.Phone = "+12025550199"; },
+  "unknown observer": f => { f.state.staging.principalHash = f.state.writerBinding.principalHash; },
+  "different sealed receipt": f => { f.state.staging.sealDigest = "0".repeat(64); },
+  "late receipt commit": f => { f.state.staging.committedAt = f.state.staging.closedAt = f.state.intent.expiresAt; },
+  "stale revocation read": f => {
+    const read = f.options.readStagingAuthority;
+    f.options.readStagingAuthority = async challenge => ({ ...await read(challenge), observedAt: f.current.ms - 1 });
+  },
+  "ticket replaced mid-read": f => { f.options.store.queryBounded = async () => {
+    f.state.staging.expiresAt++;
+    return [];
+  }; },
+})) {
+  test("single-use delayed Voice verification holds on " + name, async t => {
+    const f = await singleFixture(t);
+    await f.commit();
+    f.current.ms += 86_400_000;
+    Object.assign(f.state.staging, { issuedAt: f.current.ms, expiresAt: f.current.ms + 30_000 });
+    drift(f);
+    await assert.rejects(f.readSource, unavailable);
+    assert.equal(f.state.writes.length, 1);
+  });
+}
+
+test("single-use reservation can outlast the HTTP budget without using any of the PUT timer", async t => {
+  const journal = fakeJournal();
+  const reserve = journal.reserveOnce;
+  journal.reserveOnce = async function (...args) {
+    await new Promise(resolve => setTimeout(resolve, 350));
+    return reserve.call(this, ...args);
+  };
+  const f = await singleFixture(t, { journal, httpBudget: 250 });
+  await f.commit();
+  assert.equal(f.state.writes.length, 1);
+  assert.equal(f.journal.events.length, 2);
+});
+
+test("single-use cannot dispatch with insufficient time for the bounded PUT after reservation", async t => {
+  const f = await singleFixture(t, { journal: diskJournal(t) });
+  f.journal.afterReserve = () => { f.current.ms += 25_000; }; // 5s left on a 30s lease
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(f.state.writes.length, 0);
+  assert.equal(f.journal.events.length, 1);
+  assert.equal(f.rows.Receipts[0].STATUS, "reconciliation_required");
+});
+
+
+test("single-use HTTP abort after a matching mutation stays spent through a database reopen", async t => {
+  const journal = diskJournal(t);
+  const f = await singleFixture(t, { journal, httpBudget: 250 });
+  f.state.failure = "abort";
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(f.state.putAborted, true);
+  assert.equal(f.state.writes.length, 1);
+  assert.ok(f.state.live.deal.Setup_Form_Submission_ID);
+  assert.equal(journal.events.length, 1);
+  await assert.rejects(f.readSource, unavailable);
+  const next = await singleFixture(t, { journal });
+  await assert.rejects(next.commit, commitHeld);
+  assert.equal(next.state.writes.length, 0);
+});
+
+test("single-use measures closed review and lease reads independently of later staging", async t => {
+  const f = await singleFixture(t, { grantMode: "minimum" });
+  const trace = [];
+  const mark = phase => trace.push([phase, f.state.gets, f.reads(), f.state.writes.length]);
+  mark("inspected");
+  const insert = f.adapter.insertRow;
+  f.adapter.insertRow = (table, row) => {
+    assert.equal(table, singleUse.TABLES.submissionTableName);
+    assert.equal(Date.parse(row.LEASE_EXPIRES_AT) - Date.parse(row.CLAIMED_AT), 30_000);
+    mark("lease");
+    return insert(table, row);
+  };
+  f.journal.afterReserve = () => mark("reserved");
+  f.state.afterPut = () => mark("dispatched");
+  f.journal.afterReceipt = () => mark("sealed");
+  await f.commit();
+  mark("finished");
+  assert.deepEqual(trace, [
+    ["inspected", 9, 3, 0], ["lease", 17, 6, 0], ["reserved", 22, 6, 0],
+    ["dispatched", 26, 9, 1], ["sealed", 40, 15, 1], ["finished", 44, 15, 1],
+  ]);
+});
+
+
+test("single-use inactive preparation withholds the candidate without confirmed alert monitoring", async t => {
+  const f = await singleFixture(t);
+  await f.commit();
+  const { run, review } = inactivePreparation(f);
+  delete review.notificationHandoff;
+  const prepared = await run();
+  assert.equal(prepared.status, "blocked");
+  assert.equal(prepared.candidate, null);
+  assert.deepEqual(prepared.unresolved, ["NOTIFICATION_HANDOFF_ACKNOWLEDGMENT_REQUIRED"]);
+});
+
+// Exercise the backend contract across real database closes. Only synthetic
+// fixtures use this temporary file. It is never a hosted storage fallback.
+function diskJournal(t) {
+  const { DatabaseSync } = require("node:sqlite");
+  const { mkdtempDisposableSync } = require("node:fs");
+  const { join } = require("node:path");
+  const dir = mkdtempDisposableSync(join(require("node:os").tmpdir(), "form2-test-"));
+  t.after(() => dir.remove());
+  function transaction(operation) {
+    const db = new DatabaseSync(join(dir.path, "attempt.sqlite"));
+    try {
+      db.exec("PRAGMA synchronous = FULL");
+      return operation(db);
+    } finally {
+      db.close();
+    }
+  }
+  transaction(db => db.exec(
+    "CREATE TABLE dispatch (deal TEXT PRIMARY KEY, journey TEXT UNIQUE NOT NULL, entry TEXT UNIQUE NOT NULL," +
+    " submission TEXT UNIQUE NOT NULL, claim TEXT NOT NULL) STRICT;" +
+    "CREATE TABLE evidence (deal TEXT PRIMARY KEY REFERENCES dispatch(deal), receipt TEXT NOT NULL) STRICT;"
+  ));
+  function history(key) {
+    const row = transaction(db => db.prepare("SELECT claim, receipt FROM dispatch LEFT JOIN evidence USING(deal)" +
+      " WHERE deal = ?").get(key));
+    return row ? [JSON.parse(row.claim), ...(row.receipt ? [JSON.parse(row.receipt)] : [])] : [];
+  }
+  return {
+    // Test transport assertion only. The producer always reads by exact Deal.
+    get events() {
+      const row = transaction(db => db.prepare("SELECT deal FROM dispatch").get());
+      return row ? history(row.deal) : [];
+    },
+    read: history,
+    reserveOnce(keys, claim) {
+      const result = transaction(db => db.prepare("INSERT INTO dispatch VALUES (?, ?, ?, ?, ?)" +
+        " ON CONFLICT DO NOTHING").run(...keys, JSON.stringify(claim)));
+      this.afterReserve?.();
+      return result.changes === 1;
+    },
+    appendOnce(key, claim, receipt) {
+      const result = transaction(db => db.prepare("INSERT INTO evidence SELECT deal, ? FROM dispatch" +
+        " WHERE deal = ? AND claim = ? ON CONFLICT DO NOTHING").run(
+        JSON.stringify(receipt), key, JSON.stringify(claim)));
+      this.afterReceipt?.();
+      return result.changes === 1;
+    },
+  };
+}
+
+test("isolated staging reserves all four identities atomically and appends against the exact claim once", t => {
+  const journal = diskJournal(t);
+  const keys = ["deal", "journey", "entry", "submission"];
+  const claim = { attempt: "one" };
+  assert.equal(journal.reserveOnce(keys, claim), true);
+  const other = keys.map(key => "other-" + key);
+  for (let i = 0; i < keys.length; i++) {
+    assert.equal(journal.reserveOnce(other.with(i, keys[i]), claim), false);
+  }
+  assert.equal(journal.reserveOnce(other, claim), true);
+  assert.equal(journal.appendOnce(keys[0], { attempt: "other" }, {}), false);
+  assert.equal(journal.appendOnce(keys[0], claim, { receipt: 1 }), true);
+  assert.equal(journal.appendOnce(keys[0], claim, { receipt: 2 }), false);
+  assert.deepEqual(journal.read(keys[0]), [claim, { receipt: 1 }]);
+});
+
+test("isolated staging lost durable reservation cannot be reclaimed after reopening", async t => {
+  const journal = diskJournal(t);
+  journal.afterReserve = () => { throw new Error("lost response"); };
+  const first = await isolatedFixture(t, journal);
+  await assert.rejects(first.commit, commitHeld);
+  assert.equal(journal.events.length, 1);
+  journal.afterReserve = undefined;
+  const restarted = await isolatedFixture(t, journal);
+  await assert.rejects(restarted.commit, commitHeld);
+  assert.equal(first.state.writes.length + restarted.state.writes.length, 0);
+  assert.equal(journal.events.length, 1);
+});
+
+test("isolated staging bounds CRM and native calls on each side of the lease and dispatch", async t => {
+  const f = await isolatedFixture(t);
+  const { state, adapter, journal } = f;
+  const trace = [];
+  const mark = phase => trace.push([phase, state.gets, f.reads(), state.writes.length]);
+  mark("inspected");
+  // Count adapter operations separately from provider HTTP. Record only
+  // method categories. The hosted cost per adapter operation is unknown.
+  const meter = {};
+  let proofReads;
+  function observe(target, method, category) {
+    const original = target[method];
+    target[method] = function (...args) {
+      if (state.meter) meter[category] = (meter[category] || 0) + 1;
+      return original.apply(this, args);
+    };
+  }
+  for (const name of Object.keys(adapter)) observe(adapter, name, name.startsWith("find") ? "storeRead" : "storeWrite");
+  for (const name of ["read", "reserveOnce", "appendOnce"]) observe(journal, name, name);
+  const insert = adapter.insertRow;
+  adapter.insertRow = async (table, row) => {
+    assert.equal(table, "Receipts");
+    assert.equal(Date.parse(row.LEASE_EXPIRES_AT) - Date.parse(row.CLAIMED_AT), 30_000);
+    mark("lease");
+    state.meter = meter;
+    proofReads = f.proofReads.length;
+    return insert(table, row);
+  };
+  state.onWriteOrg = () => mark("writer org");
+  journal.afterReserve = () => mark("reserved");
+  state.afterPut = () => mark("dispatched");
+  journal.afterReceipt = () => mark("sealed");
+  await f.commit();
+  mark("finished");
+  assert.equal(f.proofReads.length - proofReads, 11);
+  assert.equal(f.isolated.signatures, 1);
+  assert.deepEqual(meter, { storeRead: 44, storeWrite: 4, quarantine: 9, closure: 9, intent: 9, isolation: 7,
+    read: 5, reserveOnce: 1, appendOnce: 1 });
+  assert.deepEqual(trace, [
+    ["inspected", 9, 3, 0], ["lease", 17, 6, 0], ["writer org", 18, 6, 0],
+    ["reserved", 22, 6, 0], ["dispatched", 26, 9, 1], ["sealed", 36, 12, 1], ["finished", 40, 12, 1],
+  ]);
+});
+
+// Advance the actual request timers and the reviewer's synthetic clock
+// together. The signer stops before producing any evidence.
+for (const [nested, elapsed, writes, reachesSigner] of [
+  [5000, 5000, 0, false],
+  [4999, 29999, 1, true],
+  [4999, 30000, 1, false],
+]) {
+  test(`isolated staging deadline at ${nested} ms guarded PUT and ${elapsed} ms lease`, async t => {
+    const f = await isolatedFixture(t);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const start = f.current.ms;
+    const advance = ms => {
+      f.current.ms += ms;
+      t.mock.timers.tick(ms);
+    };
+    // The writer org read (GET 18) precedes the guarded PUT. Two shorter
+    // operations share the PUT timer across the reservation.
+    f.state.onDecisionRead = () => {
+      if (f.state.gets === 18) advance(2500);
+      if (f.state.writes.length) advance(1250);
+    };
+    f.journal.afterReserve = () => advance(nested - 2500);
+    // Ten post-write GETs and four decision reads precede the signer.
+    // Spend the last millisecond inside the final journal comparison.
+    f.state.onReadback = () => advance(2000);
+    const history = f.journal.read;
+    f.journal.read = async key => {
+      const events = await history.call(f.journal, key);
+      if (f.state.reads.length === 10 && elapsed === 30000) advance(1);
+      return events;
+    };
+    let reached = false;
+    f.isolated.sign = () => { reached = true; throw new Error("No signing in timing fixture"); };
+    await assert.rejects(f.commit, commitHeld);
+    assert.equal(f.current.ms - start, elapsed);
+    assert.equal(reached, reachesSigner);
+    assert.equal(f.state.reads.length, writes ? 10 : 0);
+    assert.equal(f.isolated.signatures, 0);
+    assert.equal(f.journal.events.length, 1);
+    f.journal.read = history;
+    await assert.rejects(f.readSource, unavailable);
+    await assert.rejects(f.commit, commitHeld);
+    assert.equal(f.state.writes.length, writes);
+  });
+}
+
+test("isolated staging catches same-second CRM drift during decision lookup before any private transition", async t => {
+  const f = await isolatedFixture(t);
+  const before = structuredClone(f.rows);
+  f.state.onDecisionRead = () => { f.state.live.account.Phone = "+12025550123"; };
+  await assert.rejects(f.commit, commitHeld);
+  assert.deepEqual(f.rows, before);
+  assert.equal(f.journal.events.length, 0);
+  assert.equal(f.state.writes.length, 0);
+});
+
+for (const boundary of ["writer organization check", "reservation"]) {
+  test("isolated staging catches same-second CRM drift during " + boundary, async t => {
+    const f = await isolatedFixture(t);
+    const change = () => { f.state.live.deal.Test_Call_Limit = 99; };
+    if (boundary === "reservation") f.journal.afterReserve = change;
+    else f.state.onWriteOrg = change;
+    await assert.rejects(f.commit, commitHeld);
+    assert.equal(f.journal.events.length, boundary === "reservation" ? 1 : 0);
+    assert.equal(f.rows.Receipts[0].STATUS, "reconciliation_required");
+    assert.equal(f.state.writes.length, 0);
+    await assert.rejects(f.commit, commitHeld);
+  });
+}
+
+test("isolated staging binds one final Deal PUT and one authenticated record to the actual Voice reader", async t => {
+  const f = await isolatedFixture(t, diskJournal(t));
+  const { journal, state, isolated, rows } = f;
+  await assert.rejects(f.readSource, unavailable);
+  assert.deepEqual(await f.commit(), { result: "private_evidence_recorded", authorized: false, voiceReady: false });
+  assert.equal(state.writes.length, 1);
+  assert.deepEqual(state.request, { method: "PUT", path: "/crm/v8/Deals/" + dealId, version: modified });
+  const [{ data: [{ id, ...patch }], trigger, skip_feature_execution }] = state.writes;
+  assert.equal(id, dealId);
+  assert.deepEqual(Object.keys(patch).sort(), isolated.isolation.updatableFields);
+  assert.deepEqual(trigger, []);
+  assert.deepEqual(skip_feature_execution, [{ name: "cadences" }]);
+  assert.equal(patch.Setup_Form_Submission_ID, "form2-v1:00012");
+  assert.equal(patch.Configuration_Version, f.options.command.configurationVersionId);
+  assert.equal(state.live.deal.Free_Test_Authorization_Status, "Not Sent");
+  assert.equal(state.live.deal.Authorization_Signed_At, null);
+  assert.deepEqual(state.live.account, f.existing.account);
+  assert.deepEqual(state.live.contact, f.existing.contact);
+  assert.equal(isolated.signatures, 1);
+  assert.equal(journal.events.length, 2);
+  assert.equal(f.reads(), 12);
+  assert.equal(state.gets, 40); // Two org checks, nine full contexts, one split Deal readback.
+  const bundle = journal.events[1].body.bundle;
+  for (const [part, table] of Object.entries({ submission: "Receipts", session: "Sessions",
+    proof: "Proofs", prefill: "Prefills" })) {
+    for (const [field, value] of Object.entries(bundle[part])) assert.deepEqual(value, rows[table][0][field]);
+  }
+  for (const forbidden of ["OTP_DIGEST", "PROVIDER_RESULT_REFERENCE", "ACCESS_TOKEN_HASH", "PREFILL_HANDLE_HASH",
+    "attachment.png", "example.invalid"]) assert.ok(!JSON.stringify(journal.events).includes(forbidden));
+  const result = await f.readSource();
+  assert.equal(result.result, "private_staging_verified");
+  assert.equal(result.authorized, false);
+  assert.equal(result.voiceReady, false);
+  assert.match(result.evidenceFingerprint, /^[0-9a-f]{64}$/);
+  assert.equal(state.voiceGets, 1);
+  await assert.rejects(f.commit, commitHeld);
+  assert.deepEqual(await f.readSource(), result);
+  assert.equal(state.writes.length, 1);
+});
+
+for (const [reason, change] of Object.entries({
+  "missing signature at creation": f => delete f.audit.events[0].signatureRefDigest,
+  "post-creation edit": f => f.audit.events.push({ action: "edited" }),
+  "wrong native record": f => f.state.intent.entryId += "1",
+  "wrong Unique ID": f => f.state.intent.uniqueId = "12",
+  "wrong Deal": f => f.state.intent.dealId = accountId,
+  "wrong Journey": f => f.state.intent.journeyId += "2",
+  "earlier marker decision": f => f.state.intent.action = "record-form2-entry-only-v1",
+  "earlier V3 decision": f => f.state.intent.action = "commit-reviewed-form2-v1",
+  "unsigned CRM approval": f => f.state.live.deal.Authorization_Signed_At = modified,
+  "expired decision": f => f.current.ms += 60_000,
+  "private verifier unavailable": f => delete f.state.isolation.verifierReady,
+  "canonical source enabled": f => f.state.isolation.canonicalReadsDisabled = false,
+  "ambiguous submission reference": f => delete f.state.isolation.canonicalReferenceAbsent,
+  "writer field scope drift": f => f.state.isolation.updatableFields.push("Authorization_Signed_At"),
+  "workflow enabled": f => f.state.isolation.activeAutomation++,
+  "signature disappeared during reservation": f => {
+    f.journal.afterReserve = () => delete f.audit.events[0].signatureRefDigest;
+  },
+  "submission lease expired during reservation": f => {
+    f.journal.afterReserve = () => { f.current.ms += 30_000; };
+  },
+})) {
+  test("isolated staging stops before CRM on " + reason, async t => {
+    const f = await isolatedFixture(t);
+    change(f);
+    await assert.rejects(f.commit, commitHeld);
+    assert.equal(f.state.writes.length, 0);
+    assert.equal(f.isolated.signatures, 0);
+    assert.equal(f.state.live.deal.Setup_Form_Submission_ID, null);
+    await assert.rejects(f.readSource, unavailable);
+  });
+}
+
+test("isolated staging refuses an otherwise valid entry needing related record edits", async t => {
+  const f = await isolatedFixture(t, fakeJournal(), true);
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(f.state.writes.length, 0);
+  assert.equal(f.journal.events.length, 0);
+});
+
+test("isolated staging competing backends have one winner across separate preparations", async t => {
+  const journal = diskJournal(t);
+  const first = await isolatedFixture(t, journal);
+  const second = await isolatedFixture(t, journal);
+  const results = await Promise.allSettled([first.commit(), second.commit()]);
+  assert.equal(results.filter(x => x.status === "fulfilled").length, 1);
+  assert.equal(first.state.writes.length + second.state.writes.length, 1);
+  assert.equal(first.isolated.signatures + second.isolated.signatures, 1);
+  assert.equal(journal.events.length, 2);
+  const reads = await Promise.allSettled([first.readSource(), second.readSource()]);
+  assert.equal(reads.filter(x => x.status === "fulfilled").length, 1);
+});
+
+for (const failure of ["stale", "ambiguous", "same-second", "predates approval", "future", "protected", "partial", "read"]) {
+  test("isolated staging holds " + failure + " without replay or successful evidence", async t => {
+    const f = await isolatedFixture(t, diskJournal(t));
+    f.state.failure = failure;
+    await assert.rejects(f.commit, commitHeld);
+    assert.equal(f.state.writes.length, 1);
+    assert.equal(f.isolated.signatures, 0);
+    assert.equal(f.journal.events.length, 1);
+    assert.equal(f.rows.Receipts[0].STATUS, "reconciliation_required");
+    await assert.rejects(f.readSource, unavailable);
+    const restart = await isolatedFixture(t, f.journal);
+    await assert.rejects(restart.commit, commitHeld);
+    assert.equal(restart.state.writes.length, 0);
+  });
+}
+
+test("isolated staging cannot promote successful private rows after a failed seal", async t => {
+  const f = await isolatedFixture(t);
+  f.isolated.sign = () => "0".repeat(128);
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(f.state.writes.length, 1);
+  assert.equal(f.rows.Receipts[0].STATUS, "succeeded");
+  assert.equal(f.journal.events.length, 1);
+  // The live reader is never selected, even when all four local rows match.
+  await assert.rejects(f.readSource, unavailable);
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(f.state.writes.length, 1);
+});
+
+test("isolated staging rechecks creation after CRM and withholds evidence on a later edit", async t => {
+  const f = await isolatedFixture(t);
+  f.state.afterPut = () => f.audit.events.push({ action: "edited" });
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(f.state.writes.length, 1);
+  assert.equal(f.isolated.signatures, 0);
+  assert.equal(f.journal.events.length, 1);
+  await assert.rejects(f.readSource, unavailable);
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(f.state.writes.length, 1);
+});
+
+test("isolated staging lost receipt acknowledgment requires independent readback and never a second write", async t => {
+  const f = await isolatedFixture(t, diskJournal(t));
+  f.journal.afterReceipt = () => { throw new Error("unknown"); };
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal((await f.readSource()).result, "private_staging_verified");
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(f.state.writes.length, 1);
+  assert.equal(f.journal.events.length, 2);
+});
+
+for (const [reason, change] of Object.entries({
+  "private signature missing": f => delete f.journal.events[1].signature,
+  "public key missing": f => delete f.options.publicKey,
+  "unavailable trust service": f => f.options.readAuthority = async () => { throw new Error("unavailable"); },
+  "prior control history": f => f.options.store.queryBounded = async () => [{}],
+  "canonical fallback enabled": f => f.authority.canonicalReadsDisabled = false,
+  "expired proof": f => f.current.ms += 60_000,
+  "revoked authority": f => f.authority.active = false,
+  "alternate writer": f => f.options.writerPrincipalHash = "a".repeat(64),
+  "different native entry": f => f.state.intent.entryId += "0",
+  "changed decision digest": f => f.state.intent.reviewDigest = "4".repeat(64),
+  "different Journey binding": f => f.journal.events[1].body.bundle.session.JOURNEY_BINDING_DIGEST = "0".repeat(64),
+  "edited CRM status": f => f.state.live.deal.Free_Test_Authorization_Status = "Signed",
+  "edited CRM phone": f => f.state.live.account.Phone = "+12025550123",
+  "missing billing readback": f => f.options.crm.getDeal = async () => f.state.live.deal,
+  "different form version": f => f.options.config.form2FormVersion = "form2-other",
+  "destination rejected by Voice despite a valid seal": f => f.options.config.form2DestinationSha256 = "1".repeat(64),
+  "wrong submission row": f => f.journal.events[1].body.bundle.submission.ROWID = "91",
+  "duplicate proof": f => f.journal.events.push(f.journal.events[1]),
+  "unmatched reservation": f => f.journal.events[0].attempt = issueRequestId,
+  "revocation during control read": f => f.options.store.queryBounded = async () => {
+    f.authority.active = false;
+    return [];
+  },
+})) {
+  test("isolated staging reader rejects " + reason, async t => {
+    const f = await isolatedFixture(t);
+    await f.commit();
+    change(f);
+    await assert.rejects(f.readSource, unavailable);
+    assert.equal(f.state.writes.length, 1);
+  });
+}

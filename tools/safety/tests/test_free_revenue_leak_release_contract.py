@@ -933,6 +933,15 @@ class FreeRevenueLeakReleaseContractTests(unittest.TestCase):
         )
         self.assertIn("Do not infer", privacy["rule"])
 
+        signature = form2["native_authorization_signature"]
+        self.assertEqual(signature["field_type"], "Signature")
+        self.assertIs(signature["mandatory"], True)
+        self.assertEqual(signature["page"], "Review And Confirm")
+        terms = " ".join(form2["required_copy"])
+        self.assertIn("168 hours after verified activation", terms)
+        self.assertIn("25 distinct connected calls", terms)
+        self.assertIn("above 25", terms)
+
         matrix = form2["field_contract"]
         unconditional = [
             "firstName",

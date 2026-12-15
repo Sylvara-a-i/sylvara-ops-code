@@ -46,7 +46,7 @@ function syntheticPreparationInputs() {
           Stage: 'Setup and Authorization', Test_Status: 'Not Started', Go_Live_Approval_Status: 'Not Ready',
           Configuration_Version: `form2cfgv1:${row}:${SOURCE}`,
           Intake_Submission_ID: `synthetic_journey_${letter}`, Setup_Access_Status: 'Submitted',
-          Setup_Form_Submission_ID: `synthetic_form2_${letter}`, Setup_Form_Version: 'synthetic_v1',
+          Setup_Form_Submission_ID: `synthetic_v1:${index + 1}`, Setup_Form_Version: 'synthetic_v1',
           Setup_Access_Verified_At: VERIFIED, Setup_Form_Submitted_At: SUBMITTED,
           Authorized_Representative_Confirmed: true, Test_Scope_Accepted: true,
           Authority_Confirmed_At: SUBMITTED, Test_Scope_Accepted_At: SUBMITTED,
