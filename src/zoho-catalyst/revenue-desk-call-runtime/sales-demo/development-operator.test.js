@@ -25,8 +25,10 @@ function setup() {
     if (scope === 'user') return { config: state.config, userManagement: () => ({ getCurrentUser: () => state.user }) };
     return { config: state.config, zcql: () => ({ executeZCQLQuery(sql) {
       if (sql.endsWith("EVENT_KIND = 'mail_self_check' LIMIT 3")) return state.diagnostic || [];
-      assert.match(sql, /EVENT_KIND = 'visit' ORDER BY ROWID DESC LIMIT 1/);
-      return rows.length ? [{ DemoOperatorEventsV1: rows.at(-1) }] : [];
+      const match = /WHERE OPERATION_KEY = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
+      if (match) return rows.filter(r => r.OPERATION_KEY === match[1]).map(r => ({ DemoOperatorEventsV1: r }));
+      assert.match(sql, /EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1/);
+      return rows.length ? [{ DemoOperatorEventsV1: rows.at(state.seed ?? -1) }] : [];
     } }), datastore: () => ({ table: name => {
       if (name === 'DemoVoiceEffectsV1') return { getRow(id) { assert.equal(id, '303'); return proof; } };
       assert.equal(name, 'DemoOperatorEventsV1');
@@ -132,6 +134,24 @@ test('unconfirmed insert requires readback, no replay, corrupt journal fails clo
   assert.equal(s.writes, 1);
   s.rows[0].CONTENT += ' ';
   assert.equal((await s.visit('/operations')).statusCode, 503);
+});
+
+test('decreasing row identifiers and tied timestamps cannot hide the next business or revive a stopped visit', async () => {
+  const s = setup();
+  await s.visit('/start', { ...sample, proof: (await s.visit('/')).token });
+  await s.visit('/stop', { proof: (await s.visit('/operations')).token });
+  s.rows[1].ROWID = '900';
+  s.seed = 1;
+  const b = { ...sample, preset: 'cooling', services: 'Cooling, Heating', companyName: 'Meadow Heating & Air',
+    proof: (await s.visit('/prepare')).token };
+  assert.equal((await s.visit('/start', b)).statusCode, 303);
+  assert.ok(Number(s.rows[2].ROWID) < Number(s.rows[1].ROWID));
+  const screen = await s.visit('/display');
+  assert.match(screen.body, /Meadow Heating &amp; Air/);
+  assert.doesNotMatch(screen.body, /Harbor Plumbing/);
+  assert.equal((await s.visit('/stop', { proof: (await s.visit('/operations')).token })).statusCode, 303);
+  assert.match((await s.visit('/operations')).body, /No active visit/);
+  assert.equal(s.writes, 4);
 });
 
 test('separate proof requires the exact historical request and never claims receipt or acknowledgment', async () => {

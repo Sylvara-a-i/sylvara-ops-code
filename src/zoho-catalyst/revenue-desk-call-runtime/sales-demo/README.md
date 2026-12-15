@@ -8,6 +8,8 @@ The local composition has a disabled Telnyx candidate and separate historical Re
 
 Use fictional details only. Visit setup expires after 15 minutes. Each start or stop consumes the prior revision. A second tab with an old form must reload. Check Operations after any unconfirmed result before taking another action. The clean display is an operator view in the same session. Keep the tablet under operator control. The sample report, historical storage proof and current visit are separate. No call can enter this function, no recipient can be supplied, and a saved setup never assigns a business to a caller.
 
+During Development acceptance, an acknowledged Stop received a larger row identifier than the next Start. The second visit was stored even though the first readback reported an unconfirmed action. Never sort visits by identifier or submit again on that basis. The operator seeds its lookup by creation time and follows the unique predecessor links. A conflict or an incomplete lookup leaves the result on hold. Independently reconcile the original revision before further action.
+
 ### Install and recover
 
 1. Verify the isolated Development project, runtime, project domain and the exact historical request. Keep the original proof job closed. Restrict both tables to administrator select and insert with no direct App User rights. On `DemoOperatorEventsV1` require unique varchar(64) columns `OPERATION_KEY` and `REVISION_KEY`, varchar(64) `EVENT_KIND`, and encrypted text `CONTENT` up to 10,000 characters. Require each field and disable search indexing.
@@ -22,7 +24,7 @@ The [private Mail worker](development-mail.js) is excluded from the tablet packa
 | Check | Observed scope | Remaining acceptance |
 | --- | --- | --- |
 | Storage | Isolated Development request proof available for exact readback | Genuine consented telephone intake |
-| Tablet | Development function installed, signed-out access denied, synthetic viewport tests passed | Confirmed sign-in, device actions, timing and recovery |
+| Tablet | Development function installed, signed-out access denied, confirmed operator sign-in and synthetic visit controls observed in Chrome | Physical iPad actions, timing and full telephone demonstration |
 | Transport | A separate owner mailbox check produced one matching inbox copy and one Sent copy. Its reservation and receipt are stored as `mail_self_check` | Request-triggered delivery to another controlled inbox and independent acknowledgment |
 | Release | Routing, business exports and customer effects disabled | Native call, failure recovery, isolation and approval |
 

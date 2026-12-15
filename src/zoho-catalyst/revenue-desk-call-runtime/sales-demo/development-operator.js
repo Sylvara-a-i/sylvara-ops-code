@@ -8,7 +8,7 @@ const { renderTablet, tabletHeaders } = require('./development-tablet');
 
 const BASE = '/server/demo_operator';
 const EVENTS = 'DemoOperatorEventsV1';
-const HEAD = "SELECT * FROM DemoOperatorEventsV1 WHERE EVENT_KIND = 'visit' ORDER BY ROWID DESC LIMIT 1";
+const HEAD = "SELECT * FROM DemoOperatorEventsV1 WHERE EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1";
 const TTL = 15 * 60 * 1000;
 const COOKIE = '__Host-sylvara-visit';
 const HEX = /^[a-f0-9]{64}$/;
@@ -62,11 +62,8 @@ function event(previous, operator, visit, at) {
     EVENT_KIND: 'visit', CONTENT: content };
 }
 
-async function current(app, operator, now) {
-  const rows = unwrapRows(await io(() => app.zcql().executeZCQLQuery(HEAD)), EVENTS);
-  if (!rows.length) return { revision: hash('visit-v1:' + operator), visit: null };
-  const [row] = rows;
-  requireState(rows.length === 1 && ID.test(row.ROWID) && row.EVENT_KIND === 'visit'
+function decodeVisit(row, operator, now) {
+  requireState(ID.test(row.ROWID) && row.EVENT_KIND === 'visit'
     && HEX.test(row.OPERATION_KEY) && row.REVISION_KEY === hash(JSON.stringify(['visit', row.OPERATION_KEY, row.CONTENT])));
   const { operator: owner, at, visit } = JSON.parse(row.CONTENT);
   requireState(operator === owner && Number.isSafeInteger(at) && at > 0 && at <= now());
@@ -75,6 +72,28 @@ async function current(app, operator, now) {
     requireState(JSON.stringify({ ...checked, expiresAt: at + TTL }) === JSON.stringify(visit));
   }
   return { revision: row.REVISION_KEY, visit: visit?.expiresAt > now() ? visit : null };
+}
+
+async function current(app, operator, now) {
+  async function one(sql) {
+    const rows = unwrapRows(await io(() => app.zcql().executeZCQLQuery(sql)), EVENTS);
+    requireState(rows.length <= 1);
+    return rows[0];
+  }
+  // Real Catalyst ROWIDs can decrease between inserts. Creation time gives
+  // a starting point only. The unique predecessor decides the actual order,
+  // including ties and an insert racing the first query.
+  const row = await one(HEAD);
+  let state = row ? decodeVisit(row, operator, now) : { revision: hash('visit-v1:' + operator), visit: null };
+  for (let step = 0; step < 4; step++) {
+    requireState(HEX.test(state.revision));
+    const successor = await one("SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '" + state.revision + "' LIMIT 2");
+    if (!successor) return state;
+    requireState(successor.OPERATION_KEY === state.revision);
+    state = decodeVisit(successor, operator, now);
+  }
+  // Never display an older business when the latest revision cannot be proven.
+  throw new Refusal('503');
 }
 
 function cookie(req) {
