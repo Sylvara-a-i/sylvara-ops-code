@@ -11,6 +11,7 @@ const UUID_V4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9
 const HASH = /^[a-f0-9]{64}$/;
 const ROW_ID = /^[1-9][0-9]{0,29}$/;
 const CONFIGURATION_REFERENCE = /^form2cfgv1:([1-9][0-9]{0,29}):([a-f0-9]{40})$/;
+const FORM2_ENTRY_REFERENCE = /^([A-Za-z0-9][A-Za-z0-9._-]{0,31}):[0-9]{1,30}$/;
 const RECEIPT_KIND = 'journey_core_control';
 const ROLLBACK_REASONS = new Map(ROLLBACK_CONTROL_REASON_TO_CRM);
 const RECEIPT_IMMUTABLE_FIELDS = Object.freeze([
@@ -98,7 +99,7 @@ function sameCrmInstant(left, right) {
 }
 
 function constantTimeHashEqual(left, right) {
-  return HASH.test(left || '') && HASH.test(right || '')
+  return typeof left === 'string' && HASH.test(left) && typeof right === 'string' && HASH.test(right)
     && crypto.timingSafeEqual(Buffer.from(left, 'hex'), Buffer.from(right, 'hex'));
 }
 
@@ -108,6 +109,11 @@ function lookupId(value) {
 
 function nullable(value) {
   return value === null || value === undefined || value === '';
+}
+
+function verificationAttempt(value) {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  return /^(?:[1-9]|10)$/.test(String(value)) ? Number(value) : null;
 }
 
 function validateEvidence(bundle, command, deal, config, expectedDeploymentId) {
@@ -121,6 +127,7 @@ function validateEvidence(bundle, command, deal, config, expectedDeploymentId) {
   invariant(sourceBound
     && String(submission.ROWID || '') === command.submissionRowId
     && submission.STATUS === 'succeeded' && submission.LAST_OUTCOME === 'succeeded'
+    && typeof submission.SUBMISSION_FINGERPRINT === 'string' && HASH.test(submission.SUBMISSION_FINGERPRINT)
     && catalystTimestamp(submission.SUCCEEDED_AT)
     && nullable(submission.FAILED_AT) && nullable(submission.RECONCILIATION_REQUIRED_AT)
     && HASH.test(submission.PREFILL_KEY || '') && ROW_ID.test(String(submission.SESSION_ROW_ID || '')),
@@ -131,6 +138,7 @@ function validateEvidence(bundle, command, deal, config, expectedDeploymentId) {
     && prefill.STATUS === 'submitted' && prefill.LAST_OUTCOME === 'submitted'
     && catalystTimestamp(prefill.SUBMITTED_AT)
     && catalystTimestamp(prefill.HANDLE_CONSUMED_AT)
+    && typeof prefill.SNAPSHOT_FINGERPRINT === 'string' && HASH.test(prefill.SNAPSHOT_FINGERPRINT)
     && nullable(prefill.RECONCILIATION_REQUIRED_AT)
     && HASH.test(prefill.CRM_ORGANIZATION_HASH || '')
     && HASH.test(prefill.JOURNEY_BINDING_DIGEST || '')
@@ -139,7 +147,9 @@ function validateEvidence(bundle, command, deal, config, expectedDeploymentId) {
     // Deal Stage label.
     && prefill.EXPECTED_STAGE === 'form2',
   'FORM2_EVIDENCE_INVALID', 'Form 2 prefill evidence is invalid.', { httpStatus: 409 });
+  const attempt = verificationAttempt(session.ATTEMPT_COUNT);
   invariant(String(session.ROWID || '') === String(submission.SESSION_ROW_ID)
+    && attempt !== null && attempt === verificationAttempt(prefill.SESSION_ATTEMPT_COUNT)
     && session.STATUS === 'submitted' && session.LAST_OUTCOME === 'submitted'
     && catalystTimestamp(session.VERIFIED_AT) && catalystTimestamp(session.SUBMITTED_AT)
     && nullable(session.EXPIRED_AT) && nullable(session.REVOKED_AT) && nullable(session.FAILED_AT)
@@ -172,7 +182,6 @@ function validateEvidence(bundle, command, deal, config, expectedDeploymentId) {
     && deal.Intake_Submission_ID === command.journeyId
     && deal.Setup_Access_Status === 'Submitted'
     && crmTimestamp(deal.Setup_Access_Verified_At)
-    && text(deal.Setup_Form_Submission_ID)
     && deal.Setup_Form_Version === config.form2FormVersion
     && crmTimestamp(deal.Setup_Form_Submitted_At)
     && deal.Authorized_Representative_Confirmed === true
@@ -189,6 +198,13 @@ function validateEvidence(bundle, command, deal, config, expectedDeploymentId) {
     && nullable(deal.Billing_Subscription_ID),
   'CONTROL_PRECONDITION_FAILED', 'CRM Deal does not match completed Form 2 evidence.',
   { httpStatus: 409 });
+  // The setup-form writer keys the receipt on the entire namespaced native Unique ID.
+  // Keep leading zeros. A match establishes entry identity only.
+  const entry = deal.Setup_Form_Submission_ID;
+  invariant(typeof entry === 'string' && FORM2_ENTRY_REFERENCE.exec(entry)?.[1] === config.form2FormVersion
+    && constantTimeHashEqual(submission.SUBMISSION_KEY, keyedDigest(config.form2WorkflowHmacMaterial,
+      'sylvara.form2.workflow-key.v1', [submission.SOURCE_ENVIRONMENT, 'submission', entry])),
+  'FORM2_EVIDENCE_INVALID', 'Form 2 receipt does not match the native entry.', { httpStatus: 409 });
   return keyedDigest(config.eventChainSecret, 'revenue-desk-journey-core-form2-evidence-v1', [
     command.dealId, command.journeyId, command.configurationVersionId,
     submission.SUBMISSION_KEY, submission.SUBMISSION_FINGERPRINT,

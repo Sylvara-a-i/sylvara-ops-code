@@ -68,12 +68,14 @@ function createStagingFixture(index = 0, { store = new SyntheticStore(), publicN
     [config.crmOrganizationSha256, records.contact.id, records.account.id, records.deal.id,
       records.deal.Intake_Submission_ID, config.form2DestinationSha256, 'form2', config.form2FormVersion,
       evidence.submission.SOURCE_REVISION]);
-  const bundle = { submission: { ...evidence.submission, SUBMISSION_KEY: '4'.repeat(64),
+  const submissionKey = keyedDigest(config.form2WorkflowHmacMaterial, 'sylvara.form2.workflow-key.v1',
+    ['development', 'submission', records.deal.Setup_Form_Submission_ID]);
+  const bundle = { submission: { ...evidence.submission, SUBMISSION_KEY: submissionKey,
     SUBMISSION_FINGERPRINT: '5'.repeat(64), PREFILL_KEY: '6'.repeat(64) },
-  session: { ...evidence.session, LAST_OUTCOME: 'submitted', JOURNEY_BINDING_DIGEST: binding },
+  session: { ...evidence.session, ATTEMPT_COUNT: 1, LAST_OUTCOME: 'submitted', JOURNEY_BINDING_DIGEST: binding },
   proof: { ...evidence.proof, LAST_OUTCOME: 'proof_consumed', PROOF_KEY: '7'.repeat(64),
     BINDING_DIGEST: '8'.repeat(64), DESTINATION_DIGEST: '9'.repeat(64) },
-  prefill: { PREFILL_KEY: '6'.repeat(64), SESSION_ROW_ID: evidence.session.ROWID,
+  prefill: { PREFILL_KEY: '6'.repeat(64), SESSION_ROW_ID: evidence.session.ROWID, SESSION_ATTEMPT_COUNT: 1,
     STATUS: 'submitted', LAST_OUTCOME: 'submitted', SUBMITTED_AT: evidence.submission.SUCCEEDED_AT,
     HANDLE_CONSUMED_AT: evidence.submission.SUCCEEDED_AT, CRM_DEAL_ID: records.deal.id,
     CRM_ACCOUNT_ID: records.account.id, CRM_CONTACT_ID: records.contact.id,

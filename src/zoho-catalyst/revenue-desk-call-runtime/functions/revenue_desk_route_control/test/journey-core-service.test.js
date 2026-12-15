@@ -23,6 +23,14 @@ const CRM_ORGANIZATION_SHA256 = crypto.createHash('sha256')
 const FORM2_DESTINATION_SHA256 = '6'.repeat(64);
 const FORM2_FORM_VERSION = 'free-test-setup-v1';
 const SYNTHETIC_FORM2_WORKFLOW_HMAC_MATERIAL = 'w'.repeat(32);
+const ENTRY_REFERENCE = `${FORM2_FORM_VERSION}:000123456789012345678901234567`;
+
+// Encode the receipt exactly as the independent setup-form writer does.
+function submissionKey(reference) {
+  return crypto.createHmac('sha256', SYNTHETIC_FORM2_WORKFLOW_HMAC_MATERIAL)
+    .update('sylvara.form2.workflow-key.v1\0development\0submission\0')
+    .update(reference).digest('hex');
+}
 
 function bindingDigest() {
   return keyedDigest(SYNTHETIC_FORM2_WORKFLOW_HMAC_MATERIAL,
@@ -40,13 +48,13 @@ function bundle(overrides = {}) {
   const source = EVIDENCE_REVISION;
   const selected = {
     submission: {
-      ROWID: SUBMISSION_ROW_ID, SUBMISSION_KEY: '2'.repeat(64), PREFILL_KEY: prefillKey,
+      ROWID: SUBMISSION_ROW_ID, SUBMISSION_KEY: submissionKey(ENTRY_REFERENCE), PREFILL_KEY: prefillKey,
       SESSION_ROW_ID: sessionRowId, SUBMISSION_FINGERPRINT: '3'.repeat(64),
       STATUS: 'succeeded', SUCCEEDED_AT: AT, FAILED_AT: '', RECONCILIATION_REQUIRED_AT: '',
       LAST_OUTCOME: 'succeeded', SOURCE_REVISION: source, SOURCE_ENVIRONMENT: 'development',
     },
     prefill: {
-      PREFILL_KEY: prefillKey, SESSION_ROW_ID: sessionRowId, CRM_DEAL_ID: DEAL_ID,
+      PREFILL_KEY: prefillKey, SESSION_ROW_ID: sessionRowId, SESSION_ATTEMPT_COUNT: '1', CRM_DEAL_ID: DEAL_ID,
       CRM_ACCOUNT_ID: ACCOUNT_ID, CRM_CONTACT_ID: CONTACT_ID, STATUS: 'submitted',
       LAST_OUTCOME: 'submitted', SUBMITTED_AT: AT, HANDLE_CONSUMED_AT: AT,
       RECONCILIATION_REQUIRED_AT: '', SNAPSHOT_FINGERPRINT: '4'.repeat(64),
@@ -55,7 +63,7 @@ function bundle(overrides = {}) {
       EXPECTED_STAGE: 'form2', SOURCE_REVISION: source, SOURCE_ENVIRONMENT: 'development',
     },
     session: {
-      ROWID: sessionRowId, CRM_DEAL_ID: DEAL_ID, CRM_ACCOUNT_ID: ACCOUNT_ID,
+      ROWID: sessionRowId, ATTEMPT_COUNT: 1, CRM_DEAL_ID: DEAL_ID, CRM_ACCOUNT_ID: ACCOUNT_ID,
       CRM_CONTACT_ID: CONTACT_ID, JOURNEY_BINDING_DIGEST: bindingDigest(),
       STATUS: 'submitted', LAST_OUTCOME: 'submitted', VERIFIED_AT: AT, SUBMITTED_AT: AT,
       EXPIRED_AT: '', REVOKED_AT: '', FAILED_AT: '',
@@ -79,7 +87,7 @@ function initialDeal(overrides = {}) {
     Intake_Submission_ID: JOURNEY_ID,
     Account_Name: { id: ACCOUNT_ID }, Contact_Name: { id: CONTACT_ID },
     Setup_Access_Status: 'Submitted', Setup_Access_Verified_At: CRM_AT,
-    Setup_Form_Submission_ID: 'form2_synthetic_submission',
+    Setup_Form_Submission_ID: ENTRY_REFERENCE,
     Setup_Form_Version: FORM2_FORM_VERSION, Setup_Form_Submitted_At: CRM_AT,
     Authorized_Representative_Confirmed: true, Test_Scope_Accepted: true,
     Authority_Confirmed_At: CRM_AT, Test_Scope_Accepted_At: CRM_AT,
@@ -476,6 +484,36 @@ test('journey binding is recomputed from trusted Form 2 and live CRM identity', 
   await assert.rejects(billingBound.service.approve(command('approve')),
     { code: 'CONTROL_PRECONDITION_FAILED' });
   assert.equal(billingBound.approvalWrites, 0);
+});
+
+test('staging requires the exact native entry, accepted receipt and prefill attempt', async () => {
+  const mismatches = [
+    { deal: initialDeal({ Setup_Form_Submission_ID: `${FORM2_FORM_VERSION}:2` }) },
+    { evidence: bundle({ submission: { SUBMISSION_KEY: null } }) },
+    { evidence: bundle({ submission: { SUBMISSION_FINGERPRINT: '' } }) },
+    { evidence: bundle({ submission: { STATUS: 'processing' } }) },
+    { evidence: bundle({ prefill: { PREFILL_KEY: '0'.repeat(64) } }) },
+    { evidence: bundle({ prefill: { SESSION_ATTEMPT_COUNT: 2 } }) },
+    { evidence: bundle({ prefill: { SESSION_ATTEMPT_COUNT: [1] } }) },
+    { evidence: bundle({ prefill: { SESSION_ATTEMPT_COUNT: 0 }, session: { ATTEMPT_COUNT: 0 } }) },
+    { evidence: bundle({ prefill: { SOURCE_REVISION: CONTROL_REVISION } }) },
+    { evidence: bundle({ session: { CRM_DEAL_ID: ACCOUNT_ID } }) },
+    { deal: initialDeal({ Intake_Submission_ID: 'other_synthetic_journey' }) },
+  ];
+  for (const reference of ['1', 'old-version:1', `${FORM2_FORM_VERSION}:01:2`,
+    `${FORM2_FORM_VERSION}:1e2`, `${FORM2_FORM_VERSION}:${'1'.repeat(31)}`]) {
+    mismatches.push({
+      deal: initialDeal({ Setup_Form_Submission_ID: reference }),
+      evidence: bundle({ submission: { SUBMISSION_KEY: submissionKey(reference) } }),
+    });
+  }
+  for (const mismatch of mismatches) {
+    const selected = fixture(mismatch);
+    await assert.rejects(selected.service.readStagingSource(command('approve')),
+      (error) => ['FORM2_EVIDENCE_INVALID', 'CONTROL_PRECONDITION_FAILED'].includes(error.code));
+    assert.equal(selected.approvalWrites, 0);
+    assert.equal(selected.store.rows.length, 0);
+  }
 });
 
 test('deterministic action identity rejects alternate authenticated UUIDs', async () => {

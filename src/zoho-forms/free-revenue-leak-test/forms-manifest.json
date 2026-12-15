@@ -820,6 +820,15 @@
         "not_present_in_zoho_forms": true,
         "retention": "raw code is not retained in Zoho Forms, CRM, or Catalyst"
       },
+      "native_authorization_signature": {
+        "field_type": "Signature",
+        "label": "Authorized Representative Signature",
+        "page": "Review And Confirm",
+        "mandatory": true,
+        "instructions": "By signing, I confirm that I am authorized to act for the company named on this form and authorize the Free Revenue Leak Test under the scope I reviewed above.",
+        "decision_authority_instructions": "Select your role in the company. An authorized representative must sign the test authorization on the final page.",
+        "evidence": "Read the signature on the submitted Forms entry for the same form version and Setup Submission ID. Keep signature content out of the controller payload."
+      },
       "prefill_webhook": {
         "method": "POST",
         "route_reference": "PREFILL_PATH",
@@ -1056,8 +1065,8 @@
         "status": "blocked_private_revalidation_required"
       },
       "required_copy": [
-        "The representative authorizes the bounded Free Revenue Leak Test.",
-        "The test lasts seven calendar days or 25 connected calls, whichever occurs first.",
+        "By signing below, you authorize Sylvara to run the Free Revenue Leak Test for the company named on this form under the scope you selected.",
+        "We stop accepting new calls 168 hours after verified activation or when we record 25 distinct connected calls, whichever comes first. Calls already accepted may finish and bring the final total above 25.",
         "Coverage is After Hours, No Answer / Overflow, or both as selected.",
         "Submitting this form does not approve phone-routing go-live.",
         "Sylvara separately completes setup, QA, and version-specific go-live approval.",

@@ -22,6 +22,9 @@ def verify(path):
             raise ValueError("Both manifests must specify Node 24")
         if deployment["type"] != "advancedio":
             raise ValueError("Expected a Catalyst Advanced I/O function")
+        # Check the delivered archive independently of the builder's input.
+        if deployment.get("env_variables") != {}:
+            raise ValueError("QA deployment must declare an empty environment")
         if not (config["execution"]["main"] == package["main"] == "index.js"):
             raise ValueError("Both manifests must select index.js")
         entry = archive.read(package["main"])

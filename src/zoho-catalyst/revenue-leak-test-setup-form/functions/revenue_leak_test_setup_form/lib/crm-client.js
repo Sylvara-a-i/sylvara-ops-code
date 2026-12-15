@@ -523,6 +523,7 @@ function createCrmClient(
     authorizationProvider,
     readAuthorizationProvider = authorizationProvider,
     writeAuthorizationProvider = authorizationProvider,
+    beforeConditionalDispatch,
     fetchImpl = globalThis.fetch,
   } = {},
 ) {
@@ -546,6 +547,11 @@ function createCrmClient(
       fail("CRM Connection authorization is unavailable", {
         publicCode: "connection_unavailable",
       });
+    }
+    // The private reviewer must finish its bounded reservation and evidence
+    // reads before the HTTP abort timer starts. No headers leave this client.
+    if (sideEffecting && options.method === "PUT" && beforeConditionalDispatch !== undefined) {
+      await beforeConditionalDispatch();
     }
     try {
       return await requestJson(
