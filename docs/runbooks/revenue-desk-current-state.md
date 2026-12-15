@@ -2,10 +2,23 @@
 
 ## December 15, 2026 — first-release scope
 
+**Development checkpoint.** The [request proof](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-job/README.md)
+ran once as a private Node 24 Catalyst Job. Independent readback verified one
+synthetic request, the corrected callback and the sealed binding. Two separate
+duplicate insert attempts were rejected on the operation and call keys. The
+original row remained unchanged. The resulting two-row reservation protocol
+still requires hosted contention and recovery tests before dispatch.
+
+The [internal health query](../../src/zoho-catalyst/revenue-desk-analytics/tools/development-fact-health.sql)
+was installed and read back in Analytics Development. Empty feeds establish a
+baseline only. Shared Forms have enabled webhooks. Verify the downstream CRM
+sandbox identity before submitting anything. Calendar, public scheduling and
+portal activation remain deferred. No prospect or paid service is enabled.
+
 Follow the [Telnyx and Zoho qualification sequence](revenue-desk-telnyx-qualification.md)
 for the disabled demo, Analytics reconciliation and Catalyst retirement review.
-The [offline runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md)
-uses an isolated Telnyx assistant on the authorized inbound leg. The older
+The [demo runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md)
+targets an isolated Telnyx assistant on the authorized inbound leg. The older
 Retell and Zoho Voice documents remain evidence for separate paths.
 
 The [first release criteria](../product/free-revenue-leak-test-release-contract.md#first-release-acceptance)

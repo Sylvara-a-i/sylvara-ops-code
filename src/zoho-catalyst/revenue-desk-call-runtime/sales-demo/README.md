@@ -1,6 +1,6 @@
-# Sales demo runtime · offline v0.4
+# Sales demo runtime · v0.4
 
-This local Development composition has a disabled Telnyx candidate and separate historical Retell fixtures. All transports require explicit injection. There is no network listener, login service, installed table, telephone line or deployment entry point. No paid or Free Test profile consumes it. An offline pass supplies no authority to contact a provider or prospect.
+The local composition has a disabled Telnyx candidate and separate historical Retell fixtures. All transports require explicit injection. The [isolated Catalyst job](development-job/README.md) exercises synthetic intake and storage only. It provides no listener, telephone route, login service, outbound delivery or paid or Free Test enrollment. An offline pass supplies no authority to contact a provider or prospect.
 
 ## Telnyx candidate
 
@@ -29,7 +29,7 @@ An empty connection with no unresolved journal entry yields `idle`. A current ve
 
 ### Storage and hosting boundary
 
-[Catalyst effects](catalyst-effects.js) requires separate Development writer and audit SDK clients. The proposed isolated Data Store table is `DemoVoiceEffectsV1`. Require individual non-null, unique 64-character `OPERATION_KEY`, `CALL_KEY`, `LEG_KEY` and `RECEIPT_KEY` columns. Store `KIND`, `OWNER`, `BINDING`, `SEAL` and restricted encrypted Text `CONTENT`. Insert all ownership keys at once. Resolve ambiguous insert responses only by independent readback of the exact owner and seal. Never grant a second dispatch via an update, timeout or expired claim.
+[Catalyst effects](catalyst-effects.js) requires separate Development writer and audit SDK clients. The verified Development limit is two unique varchar columns. On `DemoVoiceEffectsV1` enforce uniqueness on `OPERATION_KEY` and `CALL_KEY`. For admission and provider commands reserve the visit and call first, then use a companion row with domain-separated leg and receipt digests in those same two unique columns. The second row binds the first row's seal and owner. Each insert requires independent readback. A missing or mismatched half blocks dispatch and consumes the primary claim pending review. Never complete a partial pair on replay. Requests and notification claims need one row each. Requalify both operations under contention before routing a call.
 
 Reserve answer, playback, gather and assistant start independently by visit, call and leg. The winning row's UUID is the provider command ID. Verify ownership before dispatch, recheck visit and route eligibility and refresh consent before starting AI. A dead worker may leave a claimed but unsent command. Reconcile without retry. The event handler and monitor use a shared local one-shot hangup claim so an unavailable external effect store cannot disable containment.
 

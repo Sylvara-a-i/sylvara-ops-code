@@ -23,7 +23,8 @@ function cloud() {
   const writer = { datastore: () => ({ table(table) {
     assert.equal(table, 'DemoVoiceEffectsV1');
     return { insertRow(row) {
-      if ([...rows.values()].some(prior => ['OPERATION_KEY', 'CALL_KEY', 'LEG_KEY', 'RECEIPT_KEY']
+      if (row.KIND === state.rejectKind) throw new Error('rejected');
+      if ([...rows.values()].some(prior => ['OPERATION_KEY', 'CALL_KEY']
         .some(name => prior[name] === row[name]))) throw new Error('unique');
       rows.set(row.OPERATION_KEY, { ...row, ROWID: String(rows.size + 1) });
       if (state.lose) throw new Error('reply lost');
@@ -406,8 +407,9 @@ test('signed Telnyx call to shared intake, Catalyst claims, Zoho dispatch and in
   assert.doesNotMatch(JSON.stringify(metrics), /5550109|Alex|Harbor|00010|visitKey|callKey|inboxRef/);
   for (const role of ['other', 'operator']) assert.equal((await f.get(metricsUrl, role, f.app)).status, 404);
   assert.equal(f.state.submitted.length, 1);
-  assert.deepEqual([...f.provider.rows.values()].map(r => r.KIND), ['answer', 'playback_start', 'gather',
-    'admission', 'ai_assistant_start', 'request', 'notification', 'submission', 'inbox']);
+  assert.deepEqual([...f.provider.rows.values()].map(r => r.KIND), ['answer', 'reservation',
+    'playback_start', 'reservation', 'gather', 'reservation', 'admission', 'reservation',
+    'ai_assistant_start', 'reservation', 'request', 'notification', 'submission', 'inbox']);
   assert.doesNotMatch(JSON.stringify(['DemoVoiceSteps', 'DemoEvents', 'DemoRequests'].map(f.rows)),
     /202\) 555-0107|private fixture|v3:synthetic|Bearer /);
 });
@@ -667,7 +669,41 @@ test('two command writers share one durable winner per visit, physical leg and c
   await assert.rejects(retry({ visitKey: '6'.repeat(64), callKey: 'call_' + '7'.repeat(64) }));
   await assert.rejects(retry({ visitKey: '6'.repeat(64), legRef: '7'.repeat(64) }));
   await assert.rejects(retry({ action: 'transfer' }));
+  // One complete pair and a permanently held primary from the reused leg.
+  assert.equal(c.rows.size, 3);
+});
+
+test('a partial admission is spent, and a restart cannot fill in a missing reservation', async () => {
+  const c = cloud();
+  const binding = 'b'.repeat(64);
+  const args = ['admission', 'a'.repeat(64), binding, null, { provider: 'telnyx',
+    callKey: 'call_' + '1'.repeat(64), admissionKey: binding, carrierLegRef: '2'.repeat(64),
+    consentReceiptRef: '3'.repeat(64) }];
+  c.state.rejectKind = 'reservation';
+  await assert.rejects(c.store.commit(...args));
+  c.state.rejectKind = null;
+  const restarted = createCatalystEffects(c.options);
+  assert.equal(await restarted.commit(...args), false);
+  await assert.rejects(restarted.verify(...args));
   assert.equal(c.rows.size, 1);
+});
+
+test('distinct visits cannot reuse either a leg or a consent receipt across owners', async () => {
+  for (const field of ['carrierLegRef', 'consentReceiptRef']) {
+    const c = cloud();
+    const binding = 'b'.repeat(64);
+    const claim = (key, digit) => ['admission', key.repeat(64), binding, null, { provider: 'telnyx',
+      callKey: 'call_' + digit.repeat(64), admissionKey: binding, carrierLegRef: digit.repeat(64),
+      consentReceiptRef: digit.repeat(64), [field]: 'e'.repeat(64) }];
+    const a = claim('a', '1');
+    const b = claim('c', '2');
+    const outcomes = await Promise.allSettled([c.store.commit(...a), createCatalystEffects(c.options).commit(...b)]);
+    assert.equal(outcomes.filter(r => r.value === true).length, 1);
+    const [winner, held] = outcomes[0].value ? [a, b] : [b, a];
+    await c.store.verify(...winner);
+    await assert.rejects(c.store.verify(...held));
+    assert.equal(c.rows.size, 3);
+  }
 });
 
 test('provider command IDs match the independently verified claims even after every insert reply is lost', async t => {
@@ -797,7 +833,7 @@ test('a delayed Catalyst read after request or submission can recover without a 
     assert.equal(f.rows('DemoCalls')[0].conflict, 0);
     assert.equal(f.state.submitted.length, 1);
     assert.ok(f.rows('DemoNotifications')[0].inboxRef);
-    assert.equal(f.provider.rows.size, 9);
+    assert.equal(f.provider.rows.size, 14);
   }
 });
 
