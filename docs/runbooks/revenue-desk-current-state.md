@@ -60,8 +60,11 @@ original row remained unchanged. The resulting two-row reservation protocol
 still requires hosted contention and recovery tests before dispatch.
 
 The [internal health query](../../src/zoho-catalyst/revenue-desk-analytics/tools/development-fact-health.sql)
-was installed and read back in Analytics Development. Empty feeds establish a
-baseline only. Shared Forms have enabled webhooks. Verify the downstream CRM
+was installed and read back in Analytics Development. The saved result showed
+`0.00K` for all three metrics across five datasets, with no visible refresh
+timestamp. A rounded display cannot establish exact counts, freshness or zero
+binding exceptions. Verify the full-precision aggregates before using a feed.
+Shared Forms have enabled webhooks. Verify the downstream CRM
 sandbox identity before submitting anything. Calendar, public scheduling and
 portal activation remain deferred. No prospect or paid service is enabled.
 
