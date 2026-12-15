@@ -4,6 +4,92 @@
   "status": "bounded-source-candidate-development-installation-pending",
   "environments": ["development", "dark_production"],
   "customer_facing_name": "Free Revenue Leak Test",
+  "release_acceptance": {
+    "revision": 1,
+    "grants_execution_authority": false,
+    "common": [
+      "verified_source_and_offline_tests",
+      "isolated_installation_and_independent_readback",
+      "pre_agent_consent_and_refusal",
+      "authenticated_route_and_conversation_with_bridge_proof_for_transfers",
+      "confirmed_intake_and_private_delivery",
+      "concurrent_single_effect_and_lost_ack_recovery",
+      "company_isolation_and_revocation",
+      "failure_containment_and_route_restoration"
+    ],
+    "v0.4": {
+      "purpose": "sales_demo",
+      "isolated_profile": "sales_demo_v04",
+      "enabled_by_default": false,
+      "requires_deal_or_subscription": false,
+      "native_candidate": {
+        "carrier": "telnyx",
+        "agent": "telnyx_ai_assistant",
+        "enabled": false,
+        "auto_start_at_answer": false,
+        "automatic_provider_fallback": false,
+        "evidence": [
+          "authenticated_same_session_leg_control_and_conversation",
+          "verified_complete_notice_and_fresh_released_digit",
+          "pre_media_release_lock_and_resolved_assistant_version",
+          "independent_final_callback_and_normal_hangup",
+          "independently_verified_mailbox_receipt"
+        ]
+      },
+      "required": [
+        "operator_bound_single_call_visit",
+        "three_timed_demonstrations_on_device",
+        "corrected_callback_and_real_inbox_receipt",
+        "expired_visit_and_late_event_isolation",
+        "separate_prospect_participation_approval"
+      ]
+    },
+    "v0.5": {
+      "purpose": "free_test",
+      "entry": "assisted Form 1",
+      "initial_coverage": "AfterHoursOnly",
+      "additional_coverage_requires_provider_timing_and_restoration": true,
+      "required": [
+        "ipad_assisted_entry_and_recovery",
+        "same_journey_native_signature_and_consumed_otp",
+        "one_verified_setup_update_and_v3_authority",
+        "inactive_staging_and_separate_activation_approval",
+        "originating_route_and_confirmed_private_capture",
+        "admission_cutoff_and_late_settlement",
+        "exact_crm_analytics_cohort_and_private_pdf_pair",
+        "approved_customer_configuration_and_recovery"
+      ]
+    },
+    "v1.0": {
+      "purpose": "paid_launch",
+      "eligible_origins": ["reviewed_free_test", "direct_paid"],
+      "required": [
+        "both_paid_origins_and_explicit_terms_acceptance",
+        "independent_company_configuration_without_redeployment",
+        "transfer_fallback_and_office_acknowledgment",
+        "billing_webhook_contained_or_verified_sync_only",
+        "subscription_usage_invoice_and_books_reconciliation",
+        "private_reporting_and_support_cost_review",
+        "cancellation_offboarding_and_service_restoration",
+        "separate_paid_customer_activation"
+      ]
+    },
+    "deferred": ["public Form 1", "public Bookings", "calendar synchronization", "client portal"],
+    "proof_stages": ["source", "installed", "native_verified", "release_review"],
+    "production_transition": ["verified_immutable_source", "isolated_development_acceptance", "dark_production_readback", "separately_authorized_controlled_canary", "independent_acceptance_and_rollback_review"],
+    "exclusive_effect": {
+      "requires": ["provider_enforced_claim", "overlapping_independent_contenders", "one_identified_winner", "definitive_loser", "exact_independent_readback", "one_business_effect", "restart_without_replay", "lost_ack_reconciliation", "verified_restoration"],
+      "conditional_zcql_is_sufficient": false,
+      "claims_storage_engine_overlap": false
+    },
+    "assisted_setup_write": {
+      "scope": "isolated_single_deal",
+      "default_enabled": false,
+      "requires": ["separate_residual_grant_approval", "fixed_organization_and_preimage", "unchanged_related_records", "exact_setup_projection", "atomic_deal_journey_entry_submission_claim", "one_conditional_update", "triggers_and_cadences_suppressed", "independent_full_readback", "revocable_v3_authority_before_transition"],
+      "ambiguous_outcome": "hold_without_replay",
+      "may_activate_route": false
+    }
+  },
   "compatibility_values": {
     "engagement_type": "free_test",
     "capability_profile": "call_gap_monitor_v1",
@@ -34,7 +120,7 @@
         "crm_blueprint_is_security_authority": false
       },
       "mandatory_journey": [
-        "public and assisted Form 1",
+        "assisted Form 1",
         "manual native CRM Lead conversion",
         "idempotent Deal and Journey initialization",
         "controlled Form 2 access",
@@ -114,13 +200,13 @@
       "installation_order": [
         "build and verify immutable Journey-core artifacts from final main",
         "deploy and read back the three Journey-core execution functions in Catalyst Development",
-        "configure and read back Form 1 public and assisted protections",
+        "verify public Form 1 stays closed and read back assisted Form 1 protections",
         "configure and read back controlled Form 2 access, OTP, prefill, protected headers, and submission",
         "enable the exact preserved Development Gateway only after all server protections pass",
         "disable both Open Free-Test Setup controls and read back no direct Function binding before creating or publishing either distinct Standalone CRM Function",
         "publish and read back the exact Standalone Functions and module-specific Client Scripts while the replacement controls remain disabled and both Button-category rollback Functions remain unchanged",
         "bind the disabled Open controls only to their exact Client Scripts, pass separate Lead and Deal ZZZ SYNTHETIC Development ZDK execution canaries, then enable each Open control only after its own exact readback; do not recreate the retired local-only Form 1 predecessor",
-        "run ZZZ SYNTHETIC Form 1, Form 2, approval, expected fail-closed activation, resume, and rollback canaries"
+        "run ZZZ SYNTHETIC assisted Form 1, Form 2, approval, expected fail-closed activation, resume, and rollback canaries"
       ],
       "rollback_order": [
         "disable the replacement CRM controls before restoring any prior verified active function revision, then read back no direct URL-returning Function binding",
@@ -131,6 +217,7 @@
         "preserve every journey, Form 2 configuration reference, approval, receipt, and rollback record"
       ],
       "excluded_from_current_acceptance": [
+        "public Form 1",
         "Form 2 CRM workflow activation",
         "setup initialization CRM workflows",
         "full CRM Blueprint",
@@ -160,6 +247,7 @@
   },
   "commercial_boundary": {
     "duration_calendar_days": 7,
+    "elapsed_hours_from_activation": 168,
     "connected_call_limit": 25,
     "ends_on_first_limit": true,
     "starts_at": "authoritative route activation readback followed by a chained activation receipt and ACTUAL_START_AT",

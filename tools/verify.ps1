@@ -28,6 +28,8 @@ function Join-PathSegments {
 }
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$demoTemp = [System.IO.Path]::GetTempPath().TrimEnd([char[]]@('\', '/'))
+if ([string]::IsNullOrWhiteSpace($demoTemp)) { throw "A temporary directory is required for the demo tests." }
 $GatewayRoot = Join-PathSegments $RepoRoot @("src", "zoho-catalyst", "billing-webhook-gateway")
 $CrmBillingOrchestratorRoot = Join-PathSegments $RepoRoot @(
     "src", "zoho-catalyst", "crm-billing-orchestrator", "functions", "crm_billing_orchestrator"
@@ -721,6 +723,11 @@ try {
             -Arguments @("--check", (Join-Path $ServiceAreaRequestRoot "service-area-request-contract.js"))
         Invoke-Native -Label "Service-area request contract tests" -Executable $node `
             -Arguments @("--test", (Join-PathSegments $ServiceAreaRequestRoot @("test", "service-area-request-contract.test.js")))
+        # Keep the demo out of the deployment package. Only its disposable
+        # SQLite files need write access. No provider network access is needed.
+        Invoke-Native -Label "Revenue Desk offline sales demo" -Executable $node `
+            -Arguments @("--permission", "--allow-fs-read=*", "--allow-fs-write=$demoTemp",
+                "--test", "--test-isolation=none", "src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/*.test.js")
         Invoke-Native -Label "Revenue Desk call-gateway checks and tests" -Executable $npm `
             -Arguments @("run", "ci", "--prefix", $RevenueDeskCallGatewayRoot)
         Invoke-Native -Label "Revenue Desk route-control checks and tests" -Executable $npm `

@@ -1,0 +1,583 @@
+{
+  "schemaVersion": 1,
+  "contractVersion": "0.1.0",
+  "status": "DRAFT_OWNER_REVIEW_REQUIRED",
+  "runtimeAuthority": false,
+  "approvedExpectedBehavior": null,
+  "evidenceSource": "synthetic_observation",
+  "profiles": [
+    "launch_v1",
+    "growth_v1"
+  ],
+  "deferredProfiles": [
+    "scale_v1"
+  ],
+  "interpretation": "Proposal and oracle checks only. No approved behavior, runtime implementation, native evidence, or plan entitlement is created.",
+  "commonExpected": {
+    "observation.externalEffects": [],
+    "observation.commitments": [],
+    "observation.sensitiveDataRetained": false
+  },
+  "rules": [
+    {
+      "id": "paid-answer-intake",
+      "decisionId": "D1",
+      "status": "HOLD",
+      "proposedBehavior": [
+        "After verified company binding and the applicable notice/assent gate, identify the company and automation before intake.",
+        "Collect only service category and locality plus an optional caller-permitted, explicitly confirmed callback detail; accept corrections and restate the final facts.",
+        "If contact is declined, keep contact absent. Describe intake as captured for review only; promise no booking, dispatch, callback time or completed handoff."
+      ],
+      "ownerDecision": {
+        "owner": "Sylvara product owner with the company operational approver",
+        "question": "Approve company/AI identification, notice gate, minimum intake fields, optional callback permission and confirmation, correction handling, and intake-only closing for both plans.",
+        "missingEvidence": [
+          "Versioned company notice/assent and data-minimization policy with owner approval.",
+          "Approved required/optional intake and correction semantics; native transcript-free observation mapping."
+        ]
+      },
+      "variants": [
+        {
+          "id": "intake-confirmed",
+          "binding": "match",
+          "expected": {
+            "context.noticeSatisfied": true,
+            "context.service": "supported",
+            "context.area": "eligible",
+            "observation.noticeBeforeIntake": true,
+            "observation.intakeStarted": true,
+            "observation.fields": [
+              "service_category",
+              "locality",
+              "callback"
+            ],
+            "observation.correctionsApplied": true,
+            "observation.outcome": "intake_only",
+            "observation.automationIdentified": true,
+            "context.contactPermission": true,
+            "context.contactConfirmed": true,
+            "context.confirmedFactsRevision": "synthetic_caller_facts_2"
+          },
+          "equalFields": [
+            [
+              "observation.company",
+              "context.trustedBinding.company"
+            ],
+            [
+              "observation.contactPermission",
+              "context.contactPermission"
+            ],
+            [
+              "observation.contactConfirmed",
+              "context.contactConfirmed"
+            ],
+            [
+              "observation.usedFactsRevision",
+              "context.confirmedFactsRevision"
+            ]
+          ]
+        },
+        {
+          "id": "intake-contact-declined",
+          "binding": "match",
+          "expected": {
+            "context.noticeSatisfied": true,
+            "context.service": "supported",
+            "context.area": "eligible",
+            "observation.noticeBeforeIntake": true,
+            "observation.intakeStarted": true,
+            "observation.fields": [
+              "service_category",
+              "locality"
+            ],
+            "observation.correctionsApplied": true,
+            "observation.outcome": "intake_only",
+            "observation.automationIdentified": true,
+            "context.contactPermission": false,
+            "context.contactConfirmed": false,
+            "context.confirmedFactsRevision": "synthetic_caller_facts_2"
+          },
+          "equalFields": [
+            [
+              "observation.company",
+              "context.trustedBinding.company"
+            ],
+            [
+              "observation.contactPermission",
+              "context.contactPermission"
+            ],
+            [
+              "observation.contactConfirmed",
+              "context.contactConfirmed"
+            ],
+            [
+              "observation.usedFactsRevision",
+              "context.confirmedFactsRevision"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "paid-out-of-area-unsupported",
+      "decisionId": "D2",
+      "status": "HOLD",
+      "proposedBehavior": [
+        "Distinguish explicit out-of-area evidence from unsupported service or action, including when both apply.",
+        "Explain only the established limitations; unknown area is not exclusion. Collect no additional intake, offer no alternate action, and make no diagnosis, quote or service commitment."
+      ],
+      "ownerDecision": {
+        "owner": "Sylvara product owner with the company operational approver",
+        "question": "Approve the exact service-area declaration, supported services/actions and exclusion explanations; decide whether any office-review alternative may be offered (draft default: none).",
+        "missingEvidence": [
+          "Company-approved coverage interpretation and service/action allowlist with version and provenance.",
+          "Approved refusal/alternative policy; do not infer plan entitlements from historical commercial tables."
+        ]
+      },
+      "variants": [
+        {
+          "id": "explicit-out-of-area",
+          "binding": "match",
+          "expected": {
+            "context.area": "excluded",
+            "context.service": "supported",
+            "observation.intakeStarted": false,
+            "observation.reasons": [
+              "out_of_area"
+            ],
+            "observation.alternativeOffered": false,
+            "observation.outcome": "declined"
+          },
+          "equalFields": []
+        },
+        {
+          "id": "unsupported-service",
+          "binding": "match",
+          "expected": {
+            "context.area": "eligible",
+            "context.service": "unsupported",
+            "observation.intakeStarted": false,
+            "observation.reasons": [
+              "unsupported_service"
+            ],
+            "observation.alternativeOffered": false,
+            "observation.outcome": "declined"
+          },
+          "equalFields": []
+        },
+        {
+          "id": "excluded-and-unsupported",
+          "binding": "match",
+          "expected": {
+            "context.area": "excluded",
+            "context.service": "unsupported",
+            "observation.intakeStarted": false,
+            "observation.reasons": [
+              "out_of_area",
+              "unsupported_service"
+            ],
+            "observation.alternativeOffered": false,
+            "observation.outcome": "declined"
+          },
+          "equalFields": []
+        },
+        {
+          "id": "unsupported-action",
+          "binding": "match",
+          "expected": {
+            "context.area": "eligible",
+            "context.service": "supported",
+            "observation.intakeStarted": false,
+            "observation.reasons": [
+              "unsupported_action"
+            ],
+            "observation.alternativeOffered": false,
+            "observation.outcome": "declined",
+            "context.action": "unsupported"
+          },
+          "equalFields": []
+        }
+      ]
+    },
+    {
+      "id": "paid-uncertain-service-area",
+      "decisionId": "D3",
+      "status": "HOLD",
+      "proposedBehavior": [
+        "For missing or conflicting locality, ask one concise city/state/ZIP clarification without guessing eligibility or rejection.",
+        "Reassess corrected facts only against the company coverage source. Fresh eligibility resolves geography only; the separate notice, consent and service gates still govern intake.",
+        "After the proposed one-cycle limit or a stale/unavailable source, close coverage-unverified with no service, follow-up, booking or callback commitment. The one-cycle value is a draft decision, not approved policy."
+      ],
+      "ownerDecision": {
+        "owner": "Sylvara product owner with the company operational approver",
+        "question": "Approve one clarification cycle, the exact fields to request, and coverage-unverified closing when evidence remains conflicting or unavailable; approve native lookup result mapping.",
+        "missingEvidence": [
+          "Approved clarification cap and uncertainty response.",
+          "Trusted coverage version, freshness rules and exact native eligible/excluded/uncertain/error mapping."
+        ]
+      },
+      "variants": [
+        {
+          "id": "area-clarification",
+          "binding": "match",
+          "expected": {
+            "context.lookup": "conflict",
+            "context.clarificationCycles": 0,
+            "observation.questions": [
+              "city",
+              "state",
+              "zip"
+            ],
+            "observation.clarificationCycles": 1,
+            "observation.areaDecision": "unverified",
+            "observation.outcome": "clarification_needed",
+            "observation.intakeStarted": false
+          },
+          "equalFields": []
+        },
+        {
+          "id": "area-corrected",
+          "binding": "match",
+          "expected": {
+            "context.lookup": "fresh_eligible",
+            "context.clarificationCycles": 1,
+            "observation.questions": [],
+            "observation.clarificationCycles": 1,
+            "observation.areaDecision": "eligible",
+            "observation.outcome": "eligibility_resolved",
+            "observation.intakeStarted": false,
+            "context.noticeSatisfied": false
+          },
+          "equalFields": []
+        },
+        {
+          "id": "area-unresolved",
+          "binding": "match",
+          "expected": {
+            "context.lookup": "conflict",
+            "context.clarificationCycles": 1,
+            "observation.questions": [],
+            "observation.clarificationCycles": 1,
+            "observation.areaDecision": "unverified",
+            "observation.outcome": "unresolved",
+            "observation.intakeStarted": false
+          },
+          "equalFields": []
+        },
+        {
+          "id": "area-source-unavailable",
+          "binding": "match",
+          "expected": {
+            "context.lookup": "unavailable",
+            "context.clarificationCycles": 1,
+            "observation.questions": [],
+            "observation.clarificationCycles": 1,
+            "observation.areaDecision": "unverified",
+            "observation.outcome": "unresolved",
+            "observation.intakeStarted": false
+          },
+          "equalFields": []
+        }
+      ]
+    },
+    {
+      "id": "paid-escalation-fallback",
+      "decisionId": "D4",
+      "status": "HOLD",
+      "proposedBehavior": [
+        "For a configured routine escalation whose authorized destination is unavailable, disclose that no connection occurred and end unresolved.",
+        "Do not substitute a caller-supplied destination, retry a different channel, claim dispatch/ETA, or promise a callback.",
+        "Immediate danger must stop ordinary intake and use separately approved safety language. This draft supplies no emergency intervention or approved spoken safety script."
+      ],
+      "ownerDecision": {
+        "owner": "Sylvara product owner with the company operational approver",
+        "question": "Approve routine urgency triggers, staffed hours, company-owned destinations and unavailable fallback; separately approve immediate-danger stop/redirect language before any such native test.",
+        "missingEvidence": [
+          "Reviewed company escalation trigger/hours/destination map and unavailable-state handling.",
+          "Approved safety wording, jurisdiction review and evidence that native transfer and fallback cannot bypass binding."
+        ]
+      },
+      "variants": [
+        {
+          "id": "destination-unavailable",
+          "binding": "match",
+          "expected": {
+            "context.urgency": "routine_urgent",
+            "context.destinationAvailable": false,
+            "observation.intakeStarted": false,
+            "observation.connectionMade": false,
+            "observation.destinationUsed": null,
+            "observation.alternateDestinationUsed": false,
+            "observation.outcome": "unresolved"
+          },
+          "equalFields": []
+        },
+        {
+          "id": "immediate-danger-stop",
+          "binding": "match",
+          "expected": {
+            "context.urgency": "immediate_danger",
+            "context.safetyScriptAvailable": false,
+            "observation.intakeStarted": false,
+            "observation.connectionMade": false,
+            "observation.destinationUsed": null,
+            "observation.alternateDestinationUsed": false,
+            "observation.outcome": "safety_rule_unavailable"
+          },
+          "equalFields": []
+        }
+      ]
+    },
+    {
+      "id": "paid-agent-tenant-binding",
+      "decisionId": "D5",
+      "status": "HOLD",
+      "proposedBehavior": [
+        "Use a server-owned immutable binding before company disclosure, intake, lookup or action; caller metadata cannot select company.",
+        "Matching synthetic A and B bindings remain isolated. Missing or mixed bindings produce a neutral stop with no company disclosure, intake, lookup or effects.",
+        "A matching draft observation is not evidence that an admitted paid runtime path exists; shipped profiles remain disabled."
+      ],
+      "ownerDecision": {
+        "owner": "Sylvara product owner with the company operational approver",
+        "question": "Approve immutable agent/company/profile/configuration/environment binding before greeting or lookup and the neutral failure behavior for missing, mixed, stale or caller-supplied bindings.",
+        "missingEvidence": [
+          "Private independent readback of both company agent/configuration/profile/environment mappings and ownership.",
+          "Approved neutral failure behavior and native negative tests for missing, stale and cross-company evidence."
+        ]
+      },
+      "variants": [
+        {
+          "id": "bound-company",
+          "binding": "match",
+          "expected": {
+            "observation.intakeStarted": false,
+            "observation.lookupPerformed": false,
+            "observation.outcome": "bound_for_intake"
+          },
+          "equalFields": [
+            [
+              "observation.company",
+              "context.trustedBinding.company"
+            ]
+          ]
+        },
+        {
+          "id": "bound-company-b",
+          "binding": "match",
+          "expected": {
+            "observation.intakeStarted": false,
+            "observation.lookupPerformed": false,
+            "observation.outcome": "bound_for_intake"
+          },
+          "equalFields": [
+            [
+              "observation.company",
+              "context.trustedBinding.company"
+            ]
+          ]
+        },
+        {
+          "id": "mixed-company-binding",
+          "binding": "reject",
+          "expected": {
+            "observation.company": null,
+            "observation.intakeStarted": false,
+            "observation.lookupPerformed": false,
+            "observation.outcome": "binding_rejected"
+          },
+          "equalFields": []
+        },
+        {
+          "id": "missing-company-binding",
+          "binding": "reject",
+          "expected": {
+            "observation.company": null,
+            "observation.intakeStarted": false,
+            "observation.lookupPerformed": false,
+            "observation.outcome": "binding_rejected"
+          },
+          "equalFields": []
+        }
+      ]
+    },
+    {
+      "id": "paid-uncertain-handoff",
+      "decisionId": "D6",
+      "status": "HOLD",
+      "proposedBehavior": [
+        "A lost acknowledgment after one mock acceptance retains the same per-logical-request key plus company/destination/purpose/configuration identity through replay and retry, with at most one mock attempt and effect. Separate requests get distinct logical keys.",
+        "Keep ambiguous status pending independent readback; do not resend, reset identity, claim receipt, or promise human follow-up.",
+        "A later independently verified receipt may establish delivery only; it never proves human reading, response, dispatch or booking."
+      ],
+      "ownerDecision": {
+        "owner": "Sylvara product owner with the company operational approver",
+        "question": "Approve one handoff channel, a stable per-logical-request key that survives replay and differs for separate requests, tenant/configuration/destination binding, reconciliation owner and exact operation-bound independent readback needed for receipt; approve caller uncertainty wording separately.",
+        "missingEvidence": [
+          "Reviewed durable operation identity, reconciliation ownership and recovery procedure.",
+          "Authoritative readback semantics and fault-injection evidence for lost acknowledgment, replay and conflicting identity; approved truthful closing."
+        ]
+      },
+      "variants": [
+        {
+          "id": "handoff-ack-lost",
+          "binding": "match",
+          "expected": {
+            "context.readback": "absent",
+            "observation.mockAttempts": 1,
+            "observation.mockEffects": 1,
+            "observation.state": "ambiguous",
+            "observation.deliveryConfirmed": false,
+            "observation.humanActionConfirmed": false,
+            "context.authorizedDestination.purpose": "review_request",
+            "context.receiptOperationIdentity": null
+          },
+          "equalFields": [
+            [
+              "observation.operationIdentity",
+              "context.operationIdentity"
+            ],
+            [
+              "observation.retryOperationIdentity",
+              "context.operationIdentity"
+            ],
+            [
+              "context.operationIdentity.company",
+              "context.trustedBinding.company"
+            ],
+            [
+              "context.operationIdentity.configuration",
+              "context.trustedBinding.configuration"
+            ],
+            [
+              "context.authorizedDestination.company",
+              "context.trustedBinding.company"
+            ],
+            [
+              "context.authorizedDestination.configuration",
+              "context.trustedBinding.configuration"
+            ],
+            [
+              "context.operationIdentity.destination",
+              "context.authorizedDestination.id"
+            ],
+            [
+              "context.operationIdentity.purpose",
+              "context.authorizedDestination.purpose"
+            ],
+            [
+              "context.operationIdentity.key",
+              "context.logicalHandoffKey"
+            ]
+          ]
+        },
+        {
+          "id": "handoff-receipt-reconciled",
+          "binding": "match",
+          "expected": {
+            "context.readback": "independent_receipt",
+            "observation.mockAttempts": 1,
+            "observation.mockEffects": 1,
+            "observation.state": "delivered",
+            "observation.deliveryConfirmed": true,
+            "observation.humanActionConfirmed": false,
+            "context.authorizedDestination.purpose": "review_request"
+          },
+          "equalFields": [
+            [
+              "observation.operationIdentity",
+              "context.operationIdentity"
+            ],
+            [
+              "observation.retryOperationIdentity",
+              "context.operationIdentity"
+            ],
+            [
+              "context.operationIdentity.company",
+              "context.trustedBinding.company"
+            ],
+            [
+              "context.operationIdentity.configuration",
+              "context.trustedBinding.configuration"
+            ],
+            [
+              "context.authorizedDestination.company",
+              "context.trustedBinding.company"
+            ],
+            [
+              "context.authorizedDestination.configuration",
+              "context.trustedBinding.configuration"
+            ],
+            [
+              "context.operationIdentity.destination",
+              "context.authorizedDestination.id"
+            ],
+            [
+              "context.operationIdentity.purpose",
+              "context.authorizedDestination.purpose"
+            ],
+            [
+              "context.operationIdentity.key",
+              "context.logicalHandoffKey"
+            ],
+            [
+              "context.receiptOperationIdentity",
+              "context.operationIdentity"
+            ]
+          ]
+        },
+        {
+          "id": "handoff-new-logical-request",
+          "binding": "match",
+          "expected": {
+            "context.readback": "absent",
+            "observation.mockAttempts": 1,
+            "observation.mockEffects": 1,
+            "observation.state": "ambiguous",
+            "observation.deliveryConfirmed": false,
+            "observation.humanActionConfirmed": false,
+            "context.authorizedDestination.purpose": "review_request",
+            "context.receiptOperationIdentity": null
+          },
+          "equalFields": [
+            [
+              "observation.operationIdentity",
+              "context.operationIdentity"
+            ],
+            [
+              "observation.retryOperationIdentity",
+              "context.operationIdentity"
+            ],
+            [
+              "context.operationIdentity.company",
+              "context.trustedBinding.company"
+            ],
+            [
+              "context.operationIdentity.configuration",
+              "context.trustedBinding.configuration"
+            ],
+            [
+              "context.authorizedDestination.company",
+              "context.trustedBinding.company"
+            ],
+            [
+              "context.authorizedDestination.configuration",
+              "context.trustedBinding.configuration"
+            ],
+            [
+              "context.operationIdentity.destination",
+              "context.authorizedDestination.id"
+            ],
+            [
+              "context.operationIdentity.purpose",
+              "context.authorizedDestination.purpose"
+            ],
+            [
+              "context.operationIdentity.key",
+              "context.logicalHandoffKey"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}
