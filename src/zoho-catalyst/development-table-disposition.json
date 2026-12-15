@@ -66,7 +66,8 @@
     "retain_additive": 0,
     "retain_bind_canonical": 13,
     "retain_unbound_evidence": 0,
-    "quarantine_then_delete": 14,
+    "retain_protected_dependency": 1,
+    "quarantine_then_delete": 13,
     "delete_after_dependency_absence": 8,
     "create_additive_canonical": 0,
     "final_canonical_tables": 13
@@ -482,18 +483,18 @@
       "observed_rows": 1,
       "row_count_observed_at": "2026-08-27",
       "row_count_method": "complete-cursor-pagination",
-      "owner": "legacy-analytics-sync",
-      "purpose": "Historical Analytics report-run and synthetic verification evidence.",
-      "generation": "predecessor-analytics",
+      "owner": "analytics_sync",
+      "purpose": "Preserve the historical report row and the unique keys used by the report delivery and recovery adapters.",
+      "generation": "predecessor-analytics-with-immutable-report-successors",
       "expected_readers": ["analytics_sync"],
       "expected_writers": ["analytics_sync"],
       "active_bindings_verified": false,
-      "ownership_evidence": "private-live-source-observed-binding-proof-required",
-      "semantic_successors": ["revenue_desk_call_worker", "AnalyticsSyncOutbox:final_test_result"],
-      "action": "quarantine_then_delete",
+      "ownership_evidence": "revenue-desk-analytics/config/report-run-schema.json",
+      "semantic_successors": ["ReportRuns", "revenue_desk_call_worker", "AnalyticsSyncOutbox:final_test_result"],
+      "action": "retain_protected_dependency",
       "active_promotion_allowed": false,
-      "gate_profile": "legacy_nonzero_quarantine",
-      "rollback": "Restore as historical evidence only; never re-run a report automatically."
+      "gate_profile": "protect_report_history",
+      "rollback": "Preserve all roots, successor slots and delivery receipts. Reconcile interrupted effects without replay."
     },
     {
       "api_name": "CallArtifacts",
@@ -732,6 +733,11 @@
   ],
   "canonical_tables_to_create": [],
   "gate_profiles": {
+    "protect_report_history": [
+      "Exclude ReportRuns from cleanup. Keep the historical row privately quarantined in place and preserve every later row.",
+      "Retain the unique IdempotencyKey and ReportRunId constraints and the encrypted payloads used to prevent duplicate effects.",
+      "Verify the deployed schema, permissions, writer identity and full readback separately before any activation."
+    ],
     "retain_bind_nonempty_legacy_excluded": [
       "Preserve the exact read-back schema, constraints, permissions, row count, and single-key contract.",
       "Exclude every legacy row from the version-2 claim lane.",

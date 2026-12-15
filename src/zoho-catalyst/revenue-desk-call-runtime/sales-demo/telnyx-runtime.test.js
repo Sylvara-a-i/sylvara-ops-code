@@ -1,0 +1,856 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { generateKeyPairSync, randomBytes, sign } = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
+const { fixture, company, keySecret, mailFrom, qaMailbox, NOW, finalNumber, empty, origin } = require('./demo-fixture');
+const { createZohoMailAdapter } = require('./zoho-mail');
+const { createCatalystEffects } = require('./catalyst-effects');
+const { receptionistTemplate } = require('./telnyx-template');
+
+const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+const toolSecret = 'offline-synthetic-tool-access-only';
+const assistantId = 'agent';
+const assistantVersionId = 'release-7';
+const noticeMediaName = 'notice-1.wav';
+const connectionId = 'demo-app';
+const model = 'openai/gpt-5.4-mini';
+
+function cloud() {
+  const rows = new Map();
+  const state = { lose: false, mismatch: false, hide: false };
+  const writer = { datastore: () => ({ table(table) {
+    assert.equal(table, 'DemoVoiceEffectsV1');
+    return { insertRow(row) {
+      if ([...rows.values()].some(prior => ['OPERATION_KEY', 'CALL_KEY', 'LEG_KEY', 'RECEIPT_KEY']
+        .some(name => prior[name] === row[name]))) throw new Error('unique');
+      rows.set(row.OPERATION_KEY, { ...row, ROWID: String(rows.size + 1) });
+      if (state.lose) throw new Error('reply lost');
+      if (row.KIND === 'admission') return state.pauseAdmission?.();
+      if (row.KIND === state.pauseAction) return state.pauseCommand();
+    } };
+  } }) };
+  const auditor = { zcql: () => ({ executeZCQLQuery(q) {
+    const key = /WHERE OPERATION_KEY = '([0-9a-f]{64})' LIMIT 2$/.exec(q)[1];
+    const row = rows.get(key);
+    return !row || state.hide || state.hideKind === row.KIND ? []
+      : [{ DemoVoiceEffectsV1: state.mismatch ? { ...row, CONTENT: 'changed' } : row }];
+  } }) };
+  const options = { environment: 'development', writer, auditor, table: 'DemoVoiceEffectsV1', keySecret, timeoutMs: 300 };
+  return { options, store: createCatalystEffects(options), state, rows };
+}
+
+function mailbox(f) {
+  const shared = { environment: 'Development', dataCenter: 'US', expiresAt: NOW + 150000 };
+  const ok = data => Response.json({ status: { code: 200, description: 'success' }, data });
+  const outbound = { ...shared, connectionId: 'sender', accountId: '100', address: mailFrom,
+    scope: 'ZohoMail.messages.CREATE', soleRecipient: qaMailbox, fetch(url, init) {
+      assert.equal(init.method, 'POST');
+      const data = JSON.parse(init.body);
+      f.state.submitted.push(data);
+      if (f.state.lost) throw new Error('no acknowledgment');
+      return ok({ ...data, messageId: '300' });
+    } };
+  const audit = { ...shared, connectionId: 'auditor', accountId: '200', address: qaMailbox,
+    scope: 'ZohoMail.messages.READ', inboxFolderId: '500', forwardingDisabled: true, dedicated: true,
+    fetch(url, init) {
+      assert.equal(init.method, 'GET');
+      const message = f.state.submitted[0];
+      if (url.endsWith('/content')) return ok({ messageId: '400', content: message.content });
+      return ok(f.state.arrived ? [{ ...message, messageId: '400', folderId: '500', hasAttachment: '0',
+        hasInline: 'false', ccAddress: '', receivedTime: String(f.state.arrived) }] : []);
+    } };
+  return createZohoMailAdapter({ enabled: true, ...shared, keySecret, mailFrom, qaMailbox, outbound, audit,
+    senderAccountId: '100', inboxAccountId: '200', inboxFolderId: '500', now: f.config.now });
+}
+
+async function setup(t, useMail = false, watchdog) {
+  const f = fixture(t);
+  const { state } = f;
+  const provider = cloud();
+  const commands = [];
+  const record = { session: 'session-a', leg: 'leg-a', conversation: 'conversation-a', start: NOW };
+  const route = company('a').route;
+  const consent = { status: 'verified_active', noticeVersion: 'notice-1', receiptRef: 'receipt-a',
+    preConsentAudio: 'discarded', fullHistory: true, playbackStartedAt: NOW + 200,
+    playbackCompletedAt: NOW + 5300, gatherOpenedAt: NOW + 5350, digits: [{ at: NOW + 5500, releasedAt: NOW + 5600,
+      digit: '1', held: false, buffered: false }] };
+  const pin = { receivingLine: route.receivingLine, testCaller: route.testCaller, modifiedAt: route.routeModifiedAt,
+    webhookUrl: route.inboundWebhookUrl, assistantId, assistantVersionId, connectionId, noticeMediaName,
+    noticeVersion: 'notice-1', status: 'verified_active', immutableRelease: true, fallback: false,
+    model, templateDigest: receptionistTemplate(model).digest,
+    autoAnswerAgent: false, preConsentMediaIsolated: true, recording: false, retention: false, crossCallMemory: false };
+  const telnyx = { assistantId, assistantVersionId, noticeMediaName, noticeVersion: 'notice-1', templateRevision: 7, toolSecret, publicKey,
+    connectionId, model, effects: provider.store, readRoute: ({ visitKey }) => [{ ...pin, visitKey }], watchdog,
+    async readConsent(details) {
+      await state.pauseConsent?.();
+      return [{ ...details, observedAt: state.at, ...consent,
+        status: state.conversationPatch?.consentStatus ?? consent.status }];
+    },
+    callIndex: { key: randomBytes(32),
+      get: ({ method, path }) => {
+        assert.equal(method, 'GET');
+        (state.conversationReads ??= []).push(path);
+        assert.equal(path, '/v2/ai/conversations/' + record.conversation);
+        const metadata = { assistant_id: assistantId, ...state.metadataPatch };
+        return { status: 200, body: { data: { id: record.conversation, metadata } } };
+      },
+      readEvidence({ callKey, terminal }) {
+        if (state.missingProof) return [];
+        const row = { callKey, conversationId: record.conversation, assistantId, assistantVersionId,
+          ...(terminal ? { status: 'ended', aiDurationMs: 1900 } : { status: 'observed' }),
+          ...state.conversationPatch };
+        return state.doubleProof ? [row, row] : [row];
+      } },
+    async request({ path, body }) {
+      const action = path.split('/').at(-1);
+      commands.push({ action, body });
+      if (action === 'ai_assistant_start') await state.pauseStart?.();
+      if (action === state.loseCommand) throw new Error('ambiguous');
+      return { status: 200, body: { data: { result: 'ok', conversation_id: record.conversation } } };
+    } };
+  const overrides = { telnyx, verificationKey: undefined, readCarrierEvidence: undefined, readRoute: undefined,
+    readConfirmation(callKey) {
+      if (state.confirmationPending) return [];
+      const mapping = f.rows('DemoCalls').find(c => c.callKey === callKey);
+      return [{ admissionKey: mapping.admissionKey, callbackNumber: state.confirmed, confirmedAt: record.start + 8300,
+        status: 'final_confirmed' }];
+    }, ...(useMail ? mailbox(f) : {}) };
+  const app = f.start(overrides);
+  const visit = await f.post('prepare', 0, 'operations', app);
+  assert.equal(visit.status, 303);
+  const result = visit.headers.get('location');
+
+  function packet(type, ms, fields = {}) {
+    const at = record.start + ms;
+    state.at = Math.max(state.at, at);
+    const payload = { call_session_id: record.session, call_leg_id: record.leg, call_control_id: 'v3:synthetic-' + record.leg,
+      connection_id: connectionId, ...fields };
+    const body = Buffer.from(JSON.stringify({ data: { id: record.leg + '-' + type.replaceAll('.', '-') + '-' + ms,
+      record_type: 'event', event_type: 'call.' + type, occurred_at: new Date(at).toISOString(), payload } }));
+    const timestamp = String(Math.floor(state.at / 1000));
+    const signature = sign(null, Buffer.concat([Buffer.from(timestamp + '|'), body]), privateKey);
+    return { body, headers: new Headers({ 'telnyx-timestamp': timestamp,
+      'telnyx-signature-ed25519': signature.toString('base64') }) };
+  }
+  const send = (...args) => app.telnyx.receive(packet(...args));
+  const initial = { direction: 'incoming', from: route.testCaller, to: route.receivingLine };
+  async function start() {
+    assert.equal(await send('initiated', 10, initial), 'observed');
+    assert.equal(await send('answered', 100), 'observed');
+    assert.equal(await send('playback.started', 200), 'observed');
+  }
+  const playback = { media_name: noticeMediaName, overlay: false, status: 'completed' };
+  async function notice() {
+    await start();
+    assert.equal(await send('playback.ended', 5300, playback), 'observed');
+  }
+  const gathered = () => ({ digits: '1', status: 'valid',
+    gather_id: commands.findLast(c => c.action === 'gather').body.gather_id });
+  async function admit() {
+    await notice();
+    assert.equal(await send('dtmf.received', 5500, { digit: '1' }), 'observed');
+    assert.equal(await send('gather.ended', 6700, gathered()), 'started');
+    assert.equal(await send('conversation.created', 6800, { conversation_id: record.conversation }), 'waiting');
+  }
+  function tool(patch, secret = toolSecret) {
+    const ref = commands.findLast(c => c.action === 'ai_assistant_start').body.assistant.dynamic_variables.visit_ref;
+    const data = { visit_ref: ref, caller_name: 'Alex Sample', customer_type: 'new', callback_number: finalNumber,
+      callback_confirmed: true, issue: 'Fictional slow drain', summary: 'Corrected from (202) 555-0107',
+      service_address: '12 Example Lane 00010', zip: '00010', service: 'Drains', urgency: 'routine',
+      requested_action: 'callback', sensitive_data_detected: false, ...patch };
+    return { body: Buffer.from(JSON.stringify(data)), headers: new Headers({ authorization: 'Bearer ' + secret,
+      'content-type': 'application/json' }) };
+  }
+  const ended = () => packet('conversation.ended', 9000, { assistant_id: assistantId,
+    conversation_id: record.conversation, messages: [{ text: 'private fixture never stored' }] });
+  const hangup = () => packet('hangup', 9100, { hangup_cause: 'normal_clearing' });
+  return { ...f, app, provider, pin, record, commands, packet, send, start, notice, gathered, playback, telnyx,
+    admit, tool, initial, ended, hangup, consent, result, restart: (edits = {}) => f.start({ ...overrides, ...edits }) };
+}
+
+function monitor() {
+  const leg = { record_type: 'call', call_control_id: 'v3:synthetic-leg-a',
+    call_session_id: 'session-a', call_leg_id: 'leg-a' };
+  const state = { data: [leg], alive: true, lookups: 0 };
+  const settings = { maxCallMs: 30000, maxStepMs: 3000, get({ method, path, signal }) {
+    assert.equal(method, 'GET');
+    assert.equal(signal.aborted, false);
+    if (path === '/v2/connections/demo-app/active_calls') {
+      const { data } = state;
+      return { status: 200, body: { data, meta: { total_items: data.length, cursors: {},
+        next: null, previous: null, ...state.meta } } };
+    }
+    assert.equal(path, '/v2/calls/v3%3Asynthetic-leg-a');
+    state.lookups++;
+    return { status: state.status || 200, body: { data: { ...leg, is_alive: state.alive, ...state.patch } } };
+  } };
+  return { settings, state, leg };
+}
+
+async function pauseAssistantStart(f) {
+  const worker = f.restart({ timeoutMs: 3000 });
+  const start = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  f.state.pauseStart = () => { start.resolve(); return reply.promise; };
+  const pending = worker.telnyx.receive(f.packet('gather.ended', 6700, f.gathered()));
+  await start.promise;
+  return async () => {
+    reply.resolve();
+    const result = await pending;
+    f.stop(worker);
+    return result;
+  };
+}
+
+test('signed creation racing the start response binds one private index across workers and restarts', async t => {
+  const f = await setup(t, false, monitor().settings);
+  await f.notice();
+  const peer = f.restart();
+  const resume = await pauseAssistantStart(f);
+  const packet = f.packet('conversation.created', 6800, { conversation_id: f.record.conversation,
+    messages: [{ text: 'never index this' }] });
+  const results = await Promise.all([f.app.telnyx.receive(packet), peer.telnyx.receive(packet)]);
+  assert.equal(await resume(), 'started');
+  assert.deepEqual(results, ['waiting', 'waiting']);
+  const rows = f.rows('DemoVoiceSteps').filter(r => r.stage === 'conversation_lookup');
+  assert.equal(rows.length, 1);
+  for (const value of [f.record.session, f.record.leg, f.record.conversation, 'never index this',
+    f.telnyx.callIndex.key.toString('base64url')]) assert.equal(JSON.stringify(rows).includes(value), false);
+  f.stop(f.app);
+  f.stop(peer);
+  const restarted = f.restart();
+  assert.equal(await restarted.telnyx.inspect(), 'watching');
+  assert.equal(f.state.conversationReads.at(-1), '/v2/ai/conversations/conversation-a');
+  assert.equal(f.commands.filter(c => c.action === 'ai_assistant_start').length, 1);
+});
+
+test('signed creation alone cannot extend the watchdog when the start acknowledgment stalls', async t => {
+  const f = await setup(t, false, monitor().settings);
+  await f.notice();
+  const resume = await pauseAssistantStart(f);
+  assert.equal(await f.send('conversation.created', 6800, { conversation_id: f.record.conversation }), 'waiting');
+  f.state.at = NOW + 9800;
+  const peer = f.restart();
+  assert.equal(await peer.telnyx.inspect(), 'hold');
+  assert.equal(await resume(), 'hold');
+  assert.equal(f.commands.filter(c => c.action === 'hangup').length, 1);
+  assert.equal(f.commands.filter(c => c.action === 'ai_assistant_start').length, 1);
+  empty(f);
+});
+
+test('a changed key, altered index, missing hosted admission or changed consent prevents a conversation GET', async t => {
+  for (const fault of ['key', 'ciphertext', 'admission', 'receipt', 'stale', 'call']) {
+    const f = await setup(t, false, monitor().settings);
+    await f.admit();
+    if (fault === 'key') f.telnyx.callIndex.key = randomBytes(32);
+    if (fault === 'ciphertext') {
+      const db = new DatabaseSync(f.database);
+      try {
+        const old = f.rows('DemoVoiceSteps').find(row => row.stage === 'conversation_lookup').observation;
+        const bytes = Buffer.from(old, 'base64url');
+        bytes[bytes.length - 1] ^= 1;
+        db.prepare("UPDATE DemoVoiceSteps SET observation=? WHERE stage='conversation_lookup'").run(bytes.toString('base64url'));
+      } finally { db.close(); }
+    }
+    if (fault === 'admission') f.provider.state.hideKind = 'admission';
+    if (fault === 'receipt') f.consent.receiptRef = 'different';
+    if (fault === 'stale') f.consent.observedAt = NOW;
+    if (fault === 'call') f.consent.callKey = 'call_' + 'f'.repeat(64);
+    const peer = f.restart();
+    assert.equal(await peer.telnyx.inspect(), 'hold', fault);
+    assert.equal(f.state.conversationReads.length, 1, fault);
+    assert.equal(f.commands.filter(c => c.action === 'hangup').length, 1, fault);
+    empty(f);
+  }
+});
+
+test('a conversation claimed by A cannot be looked up or committed for B', async t => {
+  const f = await setup(t);
+  await f.admit();
+  await f.app.telnyx.receive(f.hangup());
+  assert.equal((await f.post('close', 0, 'operations', f.app)).status, 303);
+  assert.equal((await f.post('prepare', 0, 'operations', f.app)).status, 303);
+  Object.assign(f.record, { session: 'session-b', leg: 'leg-b', start: NOW + 10000 });
+  f.consent.receiptRef = 'receipt-b';
+  for (const name of ['playbackStartedAt', 'playbackCompletedAt', 'gatherOpenedAt']) f.consent[name] += 10000;
+  f.consent.digits[0].at += 10000;
+  f.consent.digits[0].releasedAt += 10000;
+  await f.notice();
+  assert.equal(await f.send('gather.ended', 6700, f.gathered()), 'started');
+  assert.equal(await f.send('conversation.created', 6800, { conversation_id: f.record.conversation }), 'hold');
+  assert.equal(f.state.conversationReads.length, 1);
+  for (const stage of ['conversation_lookup', 'call.conversation.created']) {
+    assert.equal(f.rows('DemoVoiceSteps').filter(r => r.stage === stage).length, 1);
+  }
+  empty(f);
+});
+
+test('monitor requires the original signed identity and rejects partial lists or contradictory call status', async t => {
+  const { settings, state, leg } = monitor();
+  const f = await setup(t, false, settings);
+  const inspect = f.app.telnyx.inspect;
+  state.data = [];
+  assert.equal(await inspect(), 'idle');
+  state.data = [leg];
+  assert.equal(await inspect(), 'hold');
+  assert.equal(state.lookups, 0);
+  await f.send('initiated', 10, f.initial);
+  assert.equal(await inspect(), 'watching');
+  f.state.at = NOW + 5000;
+  for (const data of [[], [leg, leg], [{ ...leg, call_session_id: 'another' }],
+    [{ ...leg, call_leg_id: 'other' }], [{ ...leg, call_control_id: 'wrong' }]]) {
+    state.data = data;
+    assert.equal(await inspect(), 'hold');
+  }
+  state.data = [leg];
+  for (const meta of [{ next: '/more' }, { previous: '/previous' }, { total_items: 2 }, { total_pages: 2 }]) {
+    state.meta = meta;
+    assert.equal(await inspect(), 'hold');
+  }
+  state.meta = {};
+  state.patch = { call_leg_id: 'wrong' };
+  assert.equal(await inspect(), 'hold');
+  state.patch = {};
+  state.status = 503;
+  assert.equal(await inspect(), 'hold');
+  assert.deepEqual(f.commands.map(x => x.action), ['answer']);
+  empty(f);
+});
+
+test('monitor contains stale pre-agent stages and shares the one hangup claim across restarts', async t => {
+  const { settings, state } = monitor();
+  const f = await setup(t, false, settings);
+  await f.notice();
+  f.state.at = NOW + 10400;
+  f.state.loseCommand = 'hangup';
+  const peer = f.restart();
+  await Promise.all([peer.telnyx.inspect(), f.app.telnyx.inspect()]);
+  assert.equal(await f.restart().telnyx.inspect(), 'hold');
+  assert.equal(f.commands.filter(c => c.action === 'hangup').length, 1);
+  assert.equal(await f.send('gather.ended', 6700, f.gathered()), 'hold');
+  state.data = [];
+  assert.equal(await peer.telnyx.inspect(), 'hold');
+  assert.equal(await f.send('hangup', 10500, { hangup_cause: 'normal_clearing' }), 'stopped');
+  assert.equal(await peer.telnyx.inspect(), 'idle');
+  assert.ok(!f.commands.some(c => c.action === 'ai_assistant_start'));
+  empty(f);
+});
+
+test('a removed visit can still be contained on the original verified leg after restart', async t => {
+  const { settings } = monitor();
+  const f = await setup(t, false, settings);
+  await f.admit();
+  const peer = f.restart({ plans: [company('b')] });
+  assert.equal(await peer.telnyx.inspect(), 'hold');
+  assert.equal(await peer.telnyx.inspect(), 'hold');
+  assert.equal(f.commands.filter(c => c.action === 'hangup').length, 1);
+  assert.equal(await f.app.telnyx.tool(f.tool()), 'hold');
+  empty(f);
+});
+
+test('monitor stops an overdue, withdrawn or closed call and needs separate physical readback', async t => {
+  for (const fault of ['withdraw', 'duration', 'close', 'route']) {
+    const { settings, state } = monitor();
+    const f = await setup(t, false, settings);
+    await f.admit();
+    assert.equal(await f.app.telnyx.inspect(), 'watching');
+    if (fault === 'withdraw') f.state.conversationPatch = { consentStatus: 'withdrawn' };
+    if (fault === 'duration') f.state.at = NOW + 30010;
+    if (fault === 'close') await f.post('close', 0, 'operations', f.app);
+    if (fault === 'route') f.pin.fallback = true;
+    Object.defineProperty(state, 'alive', { get: () => !f.commands.some(c => c.action === 'hangup') });
+    assert.equal(await f.app.telnyx.inspect(), 'disconnect_observed');
+    assert.equal(await f.app.telnyx.inspect(), 'hold');
+    assert.equal(f.commands.filter(c => c.action === 'hangup').length, 1);
+    assert.equal(await f.app.telnyx.tool(f.tool()), 'hold');
+    assert.doesNotMatch(JSON.stringify(f.rows('DemoVoiceSteps')), /v3:synthetic/);
+    empty(f);
+  }
+});
+
+test('signed Telnyx call to shared intake, Catalyst claims, Zoho dispatch and independent tablet receipt', async t => {
+  const f = await setup(t, true);
+  assert.equal(await f.app.receive({}), 'hold');
+  await f.admit();
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'gather', 'ai_assistant_start']);
+  assert.equal(f.commands[3].body.assistant.dynamic_variables.company_name, 'Harbor Plumbing');
+  assert.equal(await f.app.telnyx.tool(f.tool()), 'waiting');
+  assert.equal(await f.app.telnyx.receive(f.ended()), 'waiting');
+  assert.equal(f.commands.at(-1).action, 'hangup');
+  empty(f);
+  assert.equal(await f.app.telnyx.receive(f.hangup()), 'created');
+  assert.equal(f.state.submitted.length, 1);
+  assert.ok(f.state.submitted[0].content.includes(finalNumber));
+  assert.equal(f.rows('DemoNotifications')[0].status, 'accepted');
+  assert.equal(f.rows('DemoNotifications')[0].inboxRef, null);
+  f.state.arrived = f.state.at;
+  const html = await (await f.get(f.result, 'operations', f.app)).text();
+  assert.match(html, /Verified/);
+  assert.ok(html.includes(finalNumber));
+  assert.ok(f.rows('DemoNotifications')[0].inboxRef);
+  assert.equal(f.rows('DemoNotifications')[0].officeRef, null);
+  const metricsUrl = '/operations/analytics';
+  const response = await f.get(metricsUrl, 'operations', f.app);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  const metrics = await response.json();
+  assert.equal(metrics.aiDurationMs, 1900);
+  assert.equal(metrics.connectedCalls, 1);
+  assert.equal(metrics.serviceRequests, 1);
+  assert.equal(metrics.inboxVerified, true);
+  assert.equal(metrics.officeAcknowledged, false);
+  assert.equal(metrics.billable, false);
+  assert.equal(metrics.customerSyncAllowed, false);
+  assert.doesNotMatch(JSON.stringify(metrics), /5550109|Alex|Harbor|00010|visitKey|callKey|inboxRef/);
+  for (const role of ['other', 'operator']) assert.equal((await f.get(metricsUrl, role, f.app)).status, 404);
+  assert.equal(f.state.submitted.length, 1);
+  assert.deepEqual([...f.provider.rows.values()].map(r => r.KIND), ['answer', 'playback_start', 'gather',
+    'admission', 'ai_assistant_start', 'request', 'notification', 'submission', 'inbox']);
+  assert.doesNotMatch(JSON.stringify(['DemoVoiceSteps', 'DemoEvents', 'DemoRequests'].map(f.rows)),
+    /202\) 555-0107|private fixture|v3:synthetic|Bearer /);
+});
+
+test('no active line or fallback for bad caller, connection, stale route, wrong release or changed line', async t => {
+  const f = await setup(t);
+  for (const change of [{ from: '+12025550107' }, { to: '+12025550106' }, { direction: 'outgoing' },
+    { connection_id: 'elsewhere' }]) assert.equal(await f.send('initiated', 10, { ...f.initial, ...change }), 'hold');
+  for (const name of ['fallback', 'retention', 'autoAnswerAgent', 'crossCallMemory', 'recording', 'immutableRelease']) {
+    f.pin[name] = !f.pin[name];
+    assert.equal(await f.send('initiated', 10, f.initial), 'hold');
+    f.pin[name] = !f.pin[name];
+  }
+  assert.equal(f.commands.length, 0);
+  empty(f);
+});
+
+test('raw Fetch ingress separates operator, carrier and intake credentials and only acknowledges validated events', async t => {
+  const f = await setup(t, true);
+  function post(path, packet, extra = {}) {
+    const headers = new Headers(packet.headers);
+    headers.set('content-type', 'application/json');
+    for (const [key, value] of Object.entries(extra)) headers.set(key, value);
+    return f.app.handle(new Request(origin + path, { method: 'POST', headers, body: packet.body }));
+  }
+  const init = f.packet('initiated', 10, f.initial);
+  assert.equal((await post('/admit', init, { cookie: '__Host-demo=' + f.tokens.operations })).status, 409);
+  assert.equal((await post('/admit', { ...init, body: Buffer.concat([init.body, Buffer.from(' ')]) })).status, 409);
+  assert.equal((await post('/final-intake', init)).status, 409);
+  assert.equal((await post('/admit', { body: Buffer.alloc(256 * 1024 + 1) })).status, 409);
+  assert.equal(f.commands.length, 0);
+  await f.admit();
+  assert.equal((await post('/admit', init)).status, 200);
+  assert.equal(f.commands.filter(c => c.action === 'answer').length, 1);
+  assert.equal((await post('/final-intake', f.tool())).status, 200);
+  assert.equal((await post('/admit', f.ended())).status, 200);
+  const response = await post('/admit', f.hangup());
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { accepted: true });
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('mismatched template and a changed release after consent cannot deliver', async t => {
+  const f = await setup(t);
+  f.pin.templateDigest = 'f'.repeat(64);
+  assert.equal(await f.send('initiated', 10, f.initial), 'hold');
+  assert.equal(f.commands.length, 0);
+  const g = await setup(t);
+  await g.admit();
+  await g.app.telnyx.tool(g.tool());
+  await g.app.telnyx.receive(g.ended());
+  g.pin.model = 'moonshotai/Kimi-K2.6';
+  assert.equal(await g.app.telnyx.receive(g.hangup()), 'hold');
+  assert.equal(g.state.submitted.length, 0);
+});
+
+test('early digits and incomplete playback close the owned call before AI', async t => {
+  for (const invalid of [['dtmf.received', 210, { digit: '1' }],
+    ['playback.ended', 5199, { media_name: noticeMediaName, status: 'completed', overlay: false }],
+    ['playback.ended', 5300, { media_name: 'other', status: 'completed', overlay: false }]]) {
+    const f = await setup(t);
+    await f.start();
+    assert.equal(await f.send(...invalid), 'hold');
+    assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'hangup']);
+    empty(f);
+  }
+});
+
+test('wrong, missing, repeated, held and buffered keys and expired authority never start AI', async t => {
+  for (const patch of [{ digits: '2' }, { digits: '11' }, { digits: '' }, { gather_id: 'wrong' },
+    { proof: { buffered: true } }, { proof: { held: true } }, { proof: { at: NOW + 5300 } },
+    { expired: true }, { revoked: true }]) {
+    const f = await setup(t);
+    await f.notice();
+    const { proof, expired, revoked, ...fields } = patch;
+    if (proof) Object.assign(f.consent.digits[0], proof);
+    if (expired) f.state.at = NOW + 120000;
+    if (revoked) f.pin.status = 'withdrawn';
+    assert.equal(await f.send('gather.ended', 6700, { ...f.gathered(), ...fields }), 'hold');
+    assert.ok(!f.commands.some(c => c.action === 'ai_assistant_start'));
+    empty(f);
+  }
+});
+
+test('two workers, hangup first, late intake, ambiguous mail and restart never duplicate the effect', async t => {
+  const f = await setup(t, true);
+  await f.notice();
+  const other = f.restart();
+  const gather = f.packet('gather.ended', 6700, f.gathered());
+  await Promise.all([f.app.telnyx.receive(gather), other.telnyx.receive(gather)]);
+  assert.equal(f.commands.filter(c => c.action === 'ai_assistant_start').length, 1);
+  await f.send('conversation.created', 6800, { conversation_id: f.record.conversation });
+  assert.equal(await other.telnyx.receive(f.hangup()), 'waiting');
+  assert.equal(await f.app.telnyx.receive(f.ended()), 'waiting');
+  f.state.lost = true;
+  await Promise.all([f.app.telnyx.tool(f.tool()), other.telnyx.tool(f.tool())]);
+  assert.equal(f.rows('DemoNotifications')[0].status, 'uncertain');
+  const peer = f.restart();
+  f.state.arrived = f.state.at;
+  await peer.telnyx.receive(f.hangup());
+  await peer.telnyx.tool(f.tool());
+  await f.get(f.result, 'operations', peer);
+  assert.equal(f.rows('DemoRequests').length, 1);
+  assert.equal(f.state.submitted.length, 1);
+  assert.ok(f.rows('DemoNotifications')[0].inboxRef);
+});
+
+test('reject untrusted intake, wrong callback, mismatched conversation and template drift', async t => {
+  const f = await setup(t);
+  await f.admit();
+  for (const tool of [f.tool({}, 'wrong'), f.tool({ visit_ref: '0'.repeat(64) }),
+    f.tool({ transcript: 'never save this' }), f.tool({ sensitive_data_detected: true }),
+    f.tool({ callback_confirmed: false }), f.tool({ requested_action: 'dispatch' }), f.tool({ zip: '00012' })]) {
+    assert.equal(await f.app.telnyx.tool(tool), 'hold');
+  }
+  assert.equal(await f.app.telnyx.tool(f.tool({ callback_number: '+12025550107' })), 'waiting');
+  await f.app.telnyx.receive(f.hangup());
+  assert.equal(await f.app.telnyx.receive(f.ended()), 'hold');
+  empty(f);
+  for (const patch of [{ assistantVersionId: 'other' }, { conversationId: 'other' }, { consentStatus: 'withdrawn' }]) {
+    const g = await setup(t);
+    await g.admit();
+    g.state.conversationPatch = patch;
+    await g.app.telnyx.tool(g.tool());
+    await g.app.telnyx.receive(g.ended());
+    assert.equal(await g.app.telnyx.receive(g.hangup()), 'hold');
+    empty(g);
+  }
+});
+
+test('A settles privately while B owns the line, with no exposure or send to B', async t => {
+  const f = await setup(t);
+  await f.admit();
+  await f.app.telnyx.receive(f.hangup());
+  assert.equal((await f.post('close', 0, 'operations', f.app)).status, 303);
+  const b = await f.post('prepare', 0, 'operations', f.app);
+  assert.equal(b.status, 303);
+  await f.app.telnyx.receive(f.ended());
+  assert.equal(await f.app.telnyx.tool(f.tool()), 'private_settlement');
+  const html = await (await f.get(b.headers.get('location'), 'operations', f.app)).text();
+  assert.match(html, /Pine &amp; Vale/);
+  assert.doesNotMatch(html, /Harbor|Alex Sample/);
+  assert.equal(f.state.submitted.length, 0);
+});
+
+test('two completed visits reuse the assistant and line with isolated facts, claims and views', async t => {
+  const f = await setup(t);
+  const { telnyx } = f.app;
+  await f.admit();
+  await telnyx.tool(f.tool());
+  await telnyx.receive(f.ended());
+  const late = f.hangup();
+  assert.equal(await telnyx.receive(late), 'created');
+  assert.equal((await f.post('close', 0, 'operations', f.app)).status, 303);
+  const b = await f.post('prepare', 0, 'operations', f.app);
+  assert.equal(b.status, 303);
+  Object.assign(f.record, { session: 'session-b', leg: 'leg-b', conversation: 'conversation-b', start: NOW + 10000 });
+  f.consent.receiptRef = 'receipt-b';
+  for (const name of ['playbackStartedAt', 'playbackCompletedAt', 'gatherOpenedAt']) f.consent[name] += 10000;
+  f.consent.digits[0].at += 10000;
+  f.consent.digits[0].releasedAt += 10000;
+  f.state.confirmed = '+12025550106';
+  await f.admit();
+  assert.equal(await telnyx.receive(late), 'replay');
+  const agents = f.commands.filter(c => c.action === 'ai_assistant_start').map(c => c.body.assistant);
+  assert.deepEqual(agents.map(a => a.id), [assistantId, assistantId]);
+  assert.equal(agents[1].dynamic_variables.company_name, 'Pine & Vale');
+  assert.notEqual(agents[1].dynamic_variables.visit_ref, agents[0].dynamic_variables.visit_ref);
+  assert.equal(await telnyx.tool(f.tool({ caller_name: 'Casey Example', callback_number: f.state.confirmed,
+    service: 'Water heaters', service_address: '10 Fiction Lane 00012', zip: '00012',
+    issue: 'Small drip', summary: 'Water heater is dripping' })), 'waiting');
+  await telnyx.receive(f.ended());
+  assert.equal(await telnyx.receive(f.hangup()), 'created');
+  assert.equal(f.rows('DemoRequests').length, 2);
+  assert.equal(f.state.submitted.length, 2);
+  assert.notEqual(f.state.submitted[0].operationKey, f.state.submitted[1].operationKey);
+  const html = await (await f.get(b.headers.get('location'), 'operations', f.app)).text();
+  for (const view of [html, f.state.submitted[1].message.content]) {
+    assert.match(view, /Casey Example/);
+    assert.ok(view.includes(f.state.confirmed));
+    assert.doesNotMatch(view, /Harbor|Alex Sample|Drains|5550109/);
+  }
+  assert.notEqual((await f.get(f.result, 'operations', f.app)).status, 200);
+});
+
+test('a conflicting final confirmation stays held even when the tool is the last input', async t => {
+  const f = await setup(t);
+  await f.admit();
+  await f.app.telnyx.receive(f.ended());
+  await f.app.telnyx.receive(f.hangup());
+  f.state.confirmed = '+12025550106';
+  assert.equal(await f.app.telnyx.tool(f.tool()), 'hold');
+  f.state.confirmed = finalNumber;
+  assert.equal(await f.restart().telnyx.tool(f.tool()), 'hold');
+  empty(f);
+});
+
+test('metadata cannot certify the per-call version, ownership or measured AI usage', async t => {
+  for (const patch of [{ missingProof: true }, { doubleProof: true },
+    { metadataPatch: { assistant_version_id: 'other' } }, { conversationPatch: { aiDurationMs: 0 } },
+    { conversationPatch: { callKey: 'call_' + 'f'.repeat(64) } }]) {
+    const f = await setup(t);
+    await f.admit();
+    await f.app.telnyx.tool(f.tool());
+    await f.app.telnyx.receive(f.ended());
+    Object.assign(f.state, { metadataPatch: { assistant_version_id: assistantVersionId, duration_ms: 1900 } }, patch);
+    assert.equal(await f.app.telnyx.receive(f.hangup()), 'hold');
+    assert.ok(f.state.conversationReads.every(path => path === '/v2/ai/conversations/conversation-a'));
+    empty(f);
+  }
+});
+
+test('a second press before gather completion contradicts the independent receipt', async t => {
+  const f = await setup(t);
+  await f.notice();
+  await f.send('dtmf.received', 5700, { digit: '1' });
+  assert.equal(await f.send('gather.ended', 6700, f.gathered()), 'hold');
+  assert.ok(!f.commands.some(c => c.action === 'ai_assistant_start'));
+  empty(f);
+});
+
+test('Catalyst sole winner and independent readback survive lost insert replies and reject conflicts', async () => {
+  const c = cloud();
+  const key = 'a'.repeat(64);
+  const binding = 'b'.repeat(64);
+  assert.throws(() => createCatalystEffects({ ...c.options, environment: 'production' }));
+  c.state.lose = true;
+  const claim = () => c.store.commit('notification', key, binding);
+  const winners = await Promise.all([claim(), claim()]);
+  assert.deepEqual(winners.sort(), [false, true]);
+  const grant = { provider: 'telnyx', callKey: 'call_' + '1'.repeat(64), admissionKey: binding,
+    carrierLegRef: '2'.repeat(64), consentReceiptRef: '3'.repeat(64) };
+  assert.equal(await c.store.commit('admission', key, binding, null, grant), true);
+  const before = c.rows.size;
+  await c.store.verify('admission', key, binding, null, grant);
+  await assert.rejects(c.store.verify('admission', key, binding, null, { ...grant, carrierLegRef: key }));
+  assert.equal(c.rows.size, before);
+  await assert.rejects(c.store.commit('admission', 'f'.repeat(64), binding, null, grant));
+  await assert.rejects(c.store.commit('notification', key, 'c'.repeat(64)));
+  c.state.mismatch = true;
+  await assert.rejects(claim());
+  c.state.hide = true;
+  await assert.rejects(claim());
+});
+
+test('two command writers share one durable winner per visit, physical leg and call across restarts', async () => {
+  const c = cloud();
+  c.state.lose = true;
+  const claim = { action: 'answer', visitKey: '1'.repeat(64), callKey: 'call_' + '2'.repeat(64),
+    legRef: '3'.repeat(64), binding: '4'.repeat(64) };
+  const retry = patch => createCatalystEffects(c.options).claimCommand({ ...claim, ...patch });
+  const winners = await Promise.all([c.store.claimCommand(claim), retry()]);
+  assert.equal(winners.filter(Boolean).length, 1);
+  assert.equal(winners.find(Boolean), [...c.rows.values()][0].OWNER);
+  assert.equal(await retry(), null);
+  await assert.rejects(retry({ binding: '5'.repeat(64) }));
+  await assert.rejects(retry({ visitKey: '6'.repeat(64), callKey: 'call_' + '7'.repeat(64) }));
+  await assert.rejects(retry({ visitKey: '6'.repeat(64), legRef: '7'.repeat(64) }));
+  await assert.rejects(retry({ action: 'transfer' }));
+  assert.equal(c.rows.size, 1);
+});
+
+test('provider command IDs match the independently verified claims even after every insert reply is lost', async t => {
+  const f = await setup(t);
+  f.provider.state.lose = true;
+  await f.admit();
+  for (const { action, body } of f.commands) {
+    const entries = [...f.provider.rows.values()].filter(row => row.KIND === action);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].OWNER, body.command_id);
+    assert.equal(entries[0].CONTENT, entries[0].BINDING);
+    assert.doesNotMatch(JSON.stringify(entries), /Harbor|synthetic-leg|session-a|notice-1/);
+  }
+  assert.equal(f.commands.length, 4);
+});
+
+test('an unreadable command reservation consumes the attempt without dispatch or redelivery', async t => {
+  const f = await setup(t);
+  f.provider.state.hideKind = 'answer';
+  const packet = f.packet('initiated', 10, f.initial);
+  assert.equal(await f.app.telnyx.receive(packet), 'hold');
+  f.provider.state.hideKind = null;
+  assert.equal(await f.restart().telnyx.receive(packet), 'replay');
+  assert.deepEqual(f.commands.map(c => c.action), ['hangup']);
+  assert.equal(f.provider.rows.size, 1);
+  empty(f);
+});
+
+test('expiry, route drift or consent withdrawal during command ownership prevent AI dispatch', async t => {
+  for (const change of ['expired', 'drift', 'revoked']) {
+    const f = await setup(t);
+    await f.notice();
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    f.provider.state.pauseAction = 'ai_assistant_start';
+    f.provider.state.pauseCommand = () => { entered.resolve(); return resume.promise; };
+    const pending = f.send('gather.ended', 6700, f.gathered());
+    await entered.promise;
+    if (change === 'expired') f.state.at = NOW + 120000;
+    if (change === 'drift') f.pin.recording = true;
+    if (change === 'revoked') f.consent.status = 'revoked';
+    resume.resolve();
+    assert.equal(await pending, 'hold');
+    assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'gather', 'hangup']);
+    assert.equal([...f.provider.rows.values()].filter(r => r.KIND === 'ai_assistant_start').length, 1);
+    empty(f);
+  }
+});
+
+test('terminal redelivery closes a pending read after restart without a second provider action', async t => {
+  const f = await setup(t);
+  await f.admit();
+  await f.app.telnyx.tool(f.tool());
+  await f.app.telnyx.receive(f.ended());
+  f.state.confirmationPending = true;
+  assert.equal(await f.app.telnyx.receive(f.hangup()), 'hold');
+  empty(f);
+  f.state.confirmationPending = false;
+  const peer = f.restart();
+  assert.equal(await peer.telnyx.receive(f.hangup()), 'created');
+  assert.equal(await peer.telnyx.receive(f.ended()), 'replay');
+  assert.equal(f.commands.filter(c => c.action === 'hangup').length, 1);
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('lost hangup acknowledgment and a delayed observation of the one verified press still settle once', async t => {
+  const f = await setup(t);
+  await f.notice();
+  assert.equal(await f.send('gather.ended', 6700, f.gathered()), 'started');
+  await f.send('conversation.created', 6800, { conversation_id: f.record.conversation });
+  f.state.loseCommand = 'hangup';
+  await f.app.telnyx.tool(f.tool());
+  assert.equal(await f.app.telnyx.receive(f.ended()), 'waiting');
+  assert.equal(await f.restart().telnyx.receive(f.hangup()), 'created');
+  assert.equal(await f.send('dtmf.received', 5500, { digit: '1' }), 'observed');
+  assert.equal(await f.app.telnyx.receive(f.ended()), 'replay');
+  assert.equal(f.commands.filter(c => c.action === 'hangup').length, 1);
+  assert.equal(f.rows('DemoCalls')[0].conflict, 0);
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('a digit racing the consent read or admission insert must match the single verified press', async t => {
+  for (const pause of ['pauseConsent', 'pauseAdmission']) {
+    for (const time of [5500, 5700]) {
+      const f = await setup(t);
+      const other = f.restart();
+      const state = pause === 'pauseConsent' ? f.state : f.provider.state;
+      const entered = Promise.withResolvers();
+      const resume = Promise.withResolvers();
+      state[pause] = () => { entered.resolve(); return resume.promise; };
+      await f.notice();
+      const decision = f.send('gather.ended', 6700, f.gathered());
+      await entered.promise;
+      const digit = f.packet('dtmf.received', time, { digit: '1' });
+      assert.equal(await other.telnyx.receive(digit), 'observed');
+      resume.resolve();
+      assert.equal(await decision, time === 5500 ? 'started' : 'hold');
+      assert.equal(f.commands.filter(c => c.action === 'ai_assistant_start').length, time === 5500 ? 1 : 0);
+      empty(f);
+    }
+  }
+});
+
+test('a delayed second digit outside the authenticated press blocks the handoff', async t => {
+  const f = await setup(t);
+  await f.notice();
+  await f.send('gather.ended', 6700, f.gathered());
+  assert.equal(await f.send('dtmf.received', 5700, { digit: '1' }), 'hold');
+  assert.equal(f.commands.at(-1).action, 'hangup');
+  empty(f);
+});
+
+test('a delayed Catalyst read after request or submission can recover without a second insert or email', async t => {
+  for (const hideKind of ['request', 'submission']) {
+    const f = await setup(t, true);
+    await f.admit();
+    await f.app.telnyx.tool(f.tool());
+    await f.app.telnyx.receive(f.ended());
+    f.provider.state.hideKind = hideKind;
+    assert.equal(await f.app.telnyx.receive(f.hangup()), 'hold');
+    assert.equal(f.state.submitted.length, hideKind === 'request' ? 0 : 1);
+    f.provider.state.hideKind = null;
+    const peer = f.restart();
+    assert.equal(await peer.telnyx.receive(f.hangup()), 'replay');
+    f.state.arrived = f.state.at;
+    await f.get(f.result, 'operations', peer);
+    assert.equal(f.rows('DemoCalls')[0].conflict, 0);
+    assert.equal(f.state.submitted.length, 1);
+    assert.ok(f.rows('DemoNotifications')[0].inboxRef);
+    assert.equal(f.provider.rows.size, 9);
+  }
+});
+
+test('uncertain AI start, pre-start conversation or abnormal release cannot create a request', async t => {
+  const f = await setup(t);
+  await f.notice();
+  f.state.loseCommand = 'ai_assistant_start';
+  assert.equal(await f.send('gather.ended', 6700, f.gathered()), 'hold');
+  await f.restart().telnyx.receive(f.packet('gather.ended', 6700, f.gathered()));
+  assert.equal(f.commands.filter(c => c.action === 'ai_assistant_start').length, 1);
+  assert.equal(f.commands.at(-1).action, 'hangup');
+  empty(f);
+  const g = await setup(t);
+  await g.notice();
+  assert.equal(await g.send('conversation.created', 6000, { conversation_id: g.record.conversation }), 'hold');
+  assert.equal(g.commands.at(-1).action, 'hangup');
+  empty(g);
+  const h = await setup(t);
+  await h.admit();
+  await h.app.telnyx.tool(h.tool());
+  await h.app.telnyx.receive(h.ended());
+  assert.equal(await h.send('hangup', 9100, { hangup_cause: 'call_rejected' }), 'hold');
+  empty(h);
+});
+
+test('expiry allows private settlement only. Unverified cloud ownership cannot start an assistant', async t => {
+  const f = await setup(t);
+  await f.admit();
+  await f.app.telnyx.tool(f.tool());
+  await f.app.telnyx.receive(f.hangup());
+  f.state.at = NOW + 120000;
+  assert.equal(await f.app.telnyx.receive(f.ended()), 'private_settlement');
+  assert.equal(f.rows('DemoRequests').length, 1);
+  assert.equal(f.state.submitted.length, 0);
+  const g = await setup(t);
+  await g.notice();
+  g.provider.state.hide = true;
+  assert.equal(await g.send('gather.ended', 6700, g.gathered()), 'hold');
+  assert.equal(g.commands.at(-1).action, 'hangup');
+  assert.ok(!g.commands.some(c => c.action === 'ai_assistant_start'));
+  empty(g);
+});
+
+test('uncertain or absent intake never sends and unsupported, informational and urgent cases stay separate', async t => {
+  for (const [patch, disposition] of [[{ urgency: 'urgent' }, 'urgent_unresolved'],
+    [{ requested_action: 'information' }, 'no_callback'], [{ service: 'Other' }, 'outside_scope']]) {
+    const f = await setup(t);
+    await f.admit();
+    await f.app.telnyx.receive(f.ended());
+    assert.equal(await f.app.telnyx.receive(f.hangup()), 'waiting');
+    empty(f);
+    assert.equal(await f.app.telnyx.tool(f.tool(patch)), 'created');
+    assert.equal(JSON.parse(f.rows('DemoRequests')[0].report).action, disposition);
+    assert.equal(f.state.submitted.length, 0);
+  }
+});

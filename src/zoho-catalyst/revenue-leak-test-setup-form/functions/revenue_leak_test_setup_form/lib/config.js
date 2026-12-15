@@ -362,14 +362,32 @@ function parsePrivateChoiceList(
 
 function parseProofRecipientDigestAllowlist(environment) {
   const name = "FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS";
+  // Stub mode remains the default; the send-mode check below requires recipients.
+  const raw = readReviewedDefault(environment, name, "[]");
   let parsed;
-  try {
-    // Stub mode is the Development containment default. Send mode still fails
-    // closed below unless an explicit non-empty digest allowlist is configured.
-    parsed = JSON.parse(readReviewedDefault(environment, name, "[]"));
-  } catch (error) {
-    if (error instanceof ConfigurationError) throw error;
-    throw new ConfigurationError(`${name} must be a JSON array`);
+  if (raw.startsWith("b64:")) {
+    const encoded = raw.slice(4);
+    // Bound input before decoding, require the canonical encoding, and retain
+    // every bit of each 32-byte HMAC. No partial or duplicate entries.
+    const maxEncodedLength = Math.ceil(MAX_PROOF_ALLOWED_RECIPIENT_DIGESTS * 32 * 4 / 3);
+    if (encoded.length > maxEncodedLength || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
+      throw new ConfigurationError(`${name} contains an invalid compact allowlist`);
+    }
+    const bytes = Buffer.from(encoded, "base64url");
+    if (bytes.length === 0 || bytes.length % 32 !== 0 ||
+        bytes.toString("base64url") !== encoded) {
+      throw new ConfigurationError(`${name} contains an invalid compact allowlist`);
+    }
+    parsed = [];
+    for (let index = 0; index < bytes.length; index += 32) {
+      parsed.push(bytes.subarray(index, index + 32).toString("hex"));
+    }
+  } else {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new ConfigurationError(`${name} must be a JSON array or compact allowlist`);
+    }
   }
   if (!Array.isArray(parsed) || parsed.length > MAX_PROOF_ALLOWED_RECIPIENT_DIGESTS) {
     throw new ConfigurationError(
@@ -378,6 +396,19 @@ function parseProofRecipientDigestAllowlist(environment) {
   }
   if (parsed.some((entry) => typeof entry !== "string" || !/^[a-f0-9]{64}$/.test(entry))) {
     throw new ConfigurationError(`${name} contains an invalid digest`);
+  }
+  // Keep the legacy setting intact when the console cannot fit two digests
+  // into one value. Both parts share the existing count and uniqueness limits.
+  const additionalName = "FORM2_PROOF_ADDITIONAL_RECIPIENT_DIGEST";
+  if (environment[additionalName] !== undefined) {
+    const additional = readRequired(environment, additionalName);
+    if (!/^[a-f0-9]{64}$/.test(additional)) {
+      throw new ConfigurationError(`${additionalName} contains an invalid digest`);
+    }
+    if (parsed.length === 0 || parsed.length >= MAX_PROOF_ALLOWED_RECIPIENT_DIGESTS) {
+      throw new ConfigurationError(`${additionalName} requires a non-empty base allowlist with room to append`);
+    }
+    parsed.push(additional);
   }
   assertUnique(parsed, `${name} contains duplicate digests`);
   return Object.freeze(parsed);

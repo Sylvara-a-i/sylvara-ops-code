@@ -112,7 +112,8 @@
         "Form2VerificationProofsV3.BINDING_DIGEST",
         "Form2VerificationProofsV3.OTP_DIGEST",
         "Form2VerificationProofsV3.PROVIDER_RESULT_REFERENCE",
-        "FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS"
+        "FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS",
+        "FORM2_PROOF_ADDITIONAL_RECIPIENT_DIGEST"
       ],
       "rotation_gate": "No pending_send, sending, issued, verifying, verified, retry_required, ambiguous, or reconciliation_required proof; recompute the recipient allowlist under the new key before any Development send.",
       "previous_key_policy": "No final overlap; unresolved provider-send evidence blocks rotation."

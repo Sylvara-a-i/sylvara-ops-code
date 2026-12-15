@@ -196,7 +196,8 @@
       ],
       "form1": {
         "mandatory": true,
-        "required_paths": ["public", "assisted"],
+        "required_paths": ["assisted"],
+        "retained_closed_paths": ["public"],
         "assisted_identity": "opaque digest-backed record-bound handle",
         "raw_crm_id_or_pii_in_url": false,
         "approved_public_access_and_accessibility_source": "src/zoho-forms/free-revenue-leak-test/forms-manifest.json"
@@ -291,9 +292,9 @@
       "production_gateway_activation_authorized": false
     },
     "acceptance": {
+      "deferred_paths": ["public Form 1"],
       "mandatory_paths": [
         "assisted Form 1",
-        "public Form 1",
         "manual native Lead conversion",
         "Deal initialization without CRM workflows",
         "controlled Form 2 access and OTP proof",

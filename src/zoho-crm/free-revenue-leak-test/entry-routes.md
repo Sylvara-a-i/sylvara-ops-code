@@ -1,6 +1,7 @@
 # Free-Test Entry Routes
 
-Both routes are required subchecks of G1. Exactly three Zoho Forms are retained:
+The initial v0.5 release uses Route A only. Keep Route B closed and preserve
+both routes as required subchecks of the historical G1 ledger. Exactly three Zoho Forms are retained:
 two physical Form 1 entry surfaces and one shared Form 2 setup/authorization form.
 The assisted entry originates in CRM; only the website entry includes Bookings.
 Both converge on the same protected Form 2 and setup contract.
@@ -43,7 +44,8 @@ Validate operation, Upsert, match order and blank policy explicitly; hidden,
 missing or unknown controls cannot pass public acceptance. Preserve the public
 hold until a supported writer design, exact saved-state readback and controlled
 acceptance establish these safeguards. Accepted assisted lineage remains accepted;
-G1 remains partial and still requires both routes.
+Historical G1 remains partial and still requires both routes. An assisted
+release cannot be used as evidence for a public launch.
 
 ## Relationship And Retry Rules
 
