@@ -31,14 +31,18 @@ records outside Git. Direct demonstration approval covers only the approved
 tester and route.
 
 The [demo source](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md)
-accepts injected clients and uses a local journal. A hosted implementation
-must provide managed operator authentication, raw webhook ingress, shared
-durable visit and event state, revocation, an independent call index, an
+accepts injected clients and uses a local telephone journal. The Development
+tablet has private Hosted Authentication and durable operator visits.
+The telephone host still needs raw webhook ingress, shared durable call and
+event state, revocation, an independent call index, an
 authorized confirmation path and a scheduled disconnect monitor. Qualify
 the unique inserts with independent contenders, readback and one observed
 business effect. Exercise a lost reply, worker restart, delayed callbacks,
 missed webhooks and immediate containment on the actual host. Do not promote
-the local SQLite journal or sample clients.
+the local SQLite journal or sample clients. A sealed association selects one
+approved telephone visit for the exact operator revision. The installed
+operator alone cannot grant permission, process webhooks or send a message.
+Keep the [release register](revenue-desk-current-state.md) current after each verified change.
 
 Run the repository verifier and the paid-agent acceptance harness separately.
 For device acceptance, time preparation, hang-up to visible request and
