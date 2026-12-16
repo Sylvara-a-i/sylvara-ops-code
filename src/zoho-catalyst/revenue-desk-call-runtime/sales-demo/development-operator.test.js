@@ -37,7 +37,8 @@ function setup() {
         return state.onLookup ? state.onLookup(match[2], results) : results;
       }
       assert.match(sql, /EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1/);
-      return rows.length ? [{ DemoOperatorEventsV1: rows.at(state.seed ?? -1) }] : [];
+      const visits = rows.filter(row => row.EVENT_KIND === 'visit');
+      return visits.length ? [{ DemoOperatorEventsV1: visits.at(state.seed ?? -1) }] : [];
     } }) };
   };
   const insertVisit = (target, row) => {
@@ -428,6 +429,97 @@ test('continuation holds on a changed Lead, withdrawal, closed visit, misplaced 
     assert.equal(opened.length, ['lostIssue', 'wrongUrl'].includes(fault) ? 1 : 0);
   }
 });
+
+test('durable Lead actions survive a lost insert and a fresh operator worker at every step', async () => {
+  const { s, service, row, submit, writes, opened, target } = await leadFixture();
+  const { createLeadVisit } = require('./lead-visit');
+  const projectId = service.launch.projectId;
+  const app = () => ({
+    config: Object.freeze({ projectId, environment: 'Development' }),
+    credential: { strictScope: true, getCurrentUser: () => 'admin' },
+    zcql: () => ({ executeZCQLQuery(sql) {
+      const match = /WHERE OPERATION_KEY = '([a-f0-9]{64})' OR REVISION_KEY = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
+      assert.ok(match);
+      return s.rows.filter(r => r.OPERATION_KEY === match[1] || r.REVISION_KEY === match[2])
+        .map(r => ({ DemoOperatorEventsV1: structuredClone(r) }));
+    } }),
+  });
+  const store = { enabled: true, env: s.env, projectId, keySecret: 'a'.repeat(64), timeoutMs: 1500 };
+  const transport = { ready: () => true, async insert(_, item) {
+    if (s.rows.some(r => r.OPERATION_KEY === item.OPERATION_KEY || r.REVISION_KEY === item.REVISION_KEY)) {
+      return 'duplicate';
+    }
+    s.rows.push({ ...item, ROWID: String(s.rows.length + 1) });
+    throw Error('lost response');
+  } };
+  const { reserve, receipt, ...settings } = service;
+  const restart = change => {
+    const claims = { ...store, writer: app(), auditor: app(), ...change };
+    s.leadVisit = createLeadVisit({ ...settings, claims }, transport);
+  };
+  assert.throws(() => restart({ projectId: '102' }));
+  assert.throws(() => restart({ keySecret: settings.keySecret }));
+  assert.throws(() => restart({ enabled: false }));
+  assert.throws(() => createLeadVisit({ ...service, claims: { ...store, writer: app(), auditor: app() } }, transport));
+  restart();
+  const ready = await submit({ hours: sample.hours });
+  assert.equal(ready.statusCode, 200);
+  restart();
+  const restored = await s.visit('/lead-review');
+  assert.equal(restored.statusCode, 303);
+  assert.equal((await s.visit(restored.headers.Location)).token, ready.token);
+  const start = { ...sample, proof: ready.token, companyName: row.fields.Company };
+  assert.equal((await s.visit('/start', start)).statusCode, 303);
+  restart();
+  const proof = nextProof(await s.visit('/request'));
+  assert.ok(proof);
+  assert.equal((await s.visit('/lead-continue', { proof })).statusCode, 200);
+  restart();
+  assert.equal((await s.visit('/lead-continue', { proof })).statusCode, 409);
+  assert.equal(nextProof(await s.visit('/request')), undefined);
+  assert.deepEqual([writes.length, opened.length, s.writes], [1, 1, 1]);
+  const claims = s.rows.filter(r => r.EVENT_KIND === 'lead_claim');
+  assert.equal(claims.length, 4);
+  for (const forbidden of [target.leadId, row.fields.Company, sample.hours, 'journeyToken', service.accessPage]) {
+    assert.ok(!JSON.stringify(claims).includes(forbidden));
+  }
+});
+
+test('replacing the reviewer seal after an uncertain CRM update cannot reopen the same launch', async () => {
+  const { s, service, submit, restart, writes } = await leadFixture();
+  s.lostUpdate = true;
+  assert.equal((await submit({ hours: sample.hours })).statusCode, 409);
+  service.keySecret = 'd'.repeat(64);
+  restart();
+  assert.equal((await s.visit('/lead-review')).statusCode, 409);
+  assert.equal(writes.length, 1);
+});
+
+for (const fault of ['withdrawal', 'changed claim']) {
+  test(`Form 1 ${fault} during issuance suppresses the URL and leaves the original action spent`, async () => {
+    const { s, service, restart, start, opened, claims } = await leadFixture();
+    const proof = nextProof(await start());
+    const issue = service.issueOrResume;
+    service.issueOrResume = async (...params) => {
+      const result = await issue(...params);
+      if (fault === 'withdrawal') s.revoked = true;
+      else {
+        const form = [...claims.values()].at(-1);
+        claims.set(form.key, { ...form, content: 'f'.repeat(64) });
+      }
+      return result;
+    };
+    restart();
+    const response = await s.visit('/lead-continue', { proof });
+    assert.equal(response.statusCode, 409);
+    assert.equal(response.headers.Location, undefined);
+    assert.doesNotMatch(response.body, /journeyToken|href=/);
+    s.revoked = false;
+    restart();
+    assert.equal((await s.visit('/lead-continue', { proof })).statusCode, 409);
+    assert.equal(opened.length, 1);
+  });
+}
 
 async function cleanLink(s) {
   const { body } = await s.visit('/request');
