@@ -28,6 +28,26 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
     return row === null ? null : open(callKey, stage, row);
   }
 
+  function observation(callKey, rows, stage) {
+    // Only an explicit null from a completed query means no observation.
+    const row = rows[stage];
+    if (row === null) return null;
+    check(row?.command === null);
+    const value = open(callKey, stage, row);
+    check(value !== null);
+    return value;
+  }
+
+  async function loadMail(callKey) {
+    const rows = await effects.readProgressBatch({ callKey, group: 'mail' });
+    return {
+      claim: observation(callKey, rows, 'mail_claim'),
+      result: observation(callKey, rows, 'mail_result'),
+      inbox: observation(callKey, rows, 'mail_inbox'),
+      office: observation(callKey, rows, 'mail_office'),
+    };
+  }
+
   async function save(callKey, stage, value, command) {
     const nonce = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', key, nonce);
@@ -60,7 +80,7 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
   }
 
   function verifyCommand(call, plan, answer, legRef, stage, record) {
-    if (!record) return null;
+    if (record === null) return null;
     const facts = open(call, stage, record);
     const { event, command, acknowledgedAt } = facts;
     const [, action] = stages[stage];
@@ -79,15 +99,15 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
   }
 
   async function hydrate(call, plan, answer, legRef, closedAt) {
-    const readCommand = async stage => verifyCommand(call, plan, answer, legRef, stage,
-      await effects.readProgress({ callKey: call, stage }));
-    // A command is single-use even when the response is lost. Missing
-    // evidence never licenses rebuilding a later phase from the callback.
-    const [playback, playing, gather, digit, start, created, ended, hangup, intake] = await Promise.all([
-      readCommand('playback'), load(call, 'playing'), readCommand('gather'), load(call, 'digit'),
-      readCommand('started'), load(call, 'created'), load(call, 'ended'), load(call, 'hangup'),
-      load(call, 'intake'), requireClear(call),
+    // Group only immutable observations. A concurrent Stop must still be
+    // visible to the independent checks before restoring or acting on them.
+    const [rows] = await Promise.all([
+      effects.readProgressBatch({ callKey: call, group: 'call' }), requireClear(call),
     ]);
+    const command = stage => verifyCommand(call, plan, answer, legRef, stage, rows[stage]);
+    const [playback, gather, start] = ['playback', 'gather', 'started'].map(command);
+    const [playing, digit, created, ended, hangup, intake] = ['playing', 'digit', 'created', 'ended', 'hangup', 'intake']
+      .map(stage => observation(call, rows, stage));
     check(!playing || (playback && playing.at >= playback.command.at));
     check(!gather || (playing && gather.event.at - playing.at >= plan.route.noticeDurationMs));
     check(!digit || (gather && digit.at > gather.command.at));
@@ -151,7 +171,7 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
     return { playback, playing, gather, start, created, ended, hangup, intake };
   }
 
-  return Object.freeze({ address, load, save, requireClear, accepted, hydrate });
+  return Object.freeze({ address, load, loadMail, save, requireClear, accepted, hydrate });
 }
 
 module.exports = { createProgress };

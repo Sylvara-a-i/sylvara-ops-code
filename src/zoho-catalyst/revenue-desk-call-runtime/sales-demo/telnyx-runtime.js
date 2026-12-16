@@ -51,7 +51,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   const watchdog = t.watchdog && Object.freeze({ ...t.watchdog });
   const handoff = t.tablet && watchdog && createLegReader({ get: watchdog.get, connectionId, timeoutMs });
   if (handoff || receiptOnly) check(effects.projectId === t.tablet.projectId
-    && ['readAnsweredCall', 'recordProgress', 'readProgress']
+    && ['readAnsweredCall', 'recordProgress', 'readProgress', 'readProgressBatch']
       .every(name => typeof effects[name] === 'function'));
   if (handoff) check(['recordAnswer', 'readAnswer', 'stopCall', 'stopReservedLeg', 'requireOpen', 'requireMonitor']
       .every(name => typeof effects[name] === 'function'));
@@ -70,7 +70,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   }
   const progress = (handoff || receiptOnly) && createProgress({ effects, seal, release, step, put, voice, ledger,
     index, now, startParameters });
-  const mail = progress && createMailProgress({ config, ledger, save: progress.save, load: progress.load, step, put });
+  const mail = progress && createMailProgress({ config, ledger, progress, step, put });
   const read = async (reader, ref) => {
     let rows;
     try { rows = await bounded(() => reader(Object.freeze(ref)), timeoutMs); }

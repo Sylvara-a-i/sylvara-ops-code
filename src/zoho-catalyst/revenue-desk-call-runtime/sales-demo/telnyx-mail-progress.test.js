@@ -27,7 +27,7 @@ function fixture(t, response = 'accepted') {
   const facts = JSON.stringify({ action: 'internal_review', urgency: 'routine', callbackConfirmed: true,
     fit: 'in_area', issue: 'Slow drain', serviceAddress: '12 Fiction Lane', callbackNumber: '+12025550109',
     callerName: 'Alex Sample', summary: 'Fictional fixture', service: 'Drains', requestedAction: 'callback' });
-  const state = { at: NOW, sends: 0, writes: 0, winner: seal('owner') };
+  const state = { at: NOW, sends: 0, writes: 0, batches: 0, winner: seal('owner') };
   const records = new Map(), proofs = new Map();
   const now = () => state.at;
   const effects = {
@@ -59,6 +59,13 @@ function fixture(t, response = 'accepted') {
     async readProgress({ callKey: key, stage }) {
       check(key === callKey);
       return records.get(stage) ?? null;
+    },
+    async readProgressBatch({ callKey: key, group }) {
+      check(key === callKey && group === 'mail');
+      state.batches++;
+      if (state.offline) throw new Error('Mail evidence unavailable');
+      return Object.freeze(Object.fromEntries(['mail_claim', 'mail_result', 'mail_inbox', 'mail_office']
+        .map(stage => [stage, records.has(stage) ? records.get(stage) : null])));
     },
   };
   const config = { now, keySecret, qaMailbox, mailFrom, timeoutMs: 300, telnyx: { effects },
@@ -101,10 +108,10 @@ function fixture(t, response = 'accepted') {
       const text = JSON.stringify(value);
       return ledger.voice.append(key, stage, text, seal(key, stage, text));
     }
-    const { save, load } = createProgress({ effects, seal, release: 'synthetic' });
-    const mail = createMailProgress({ config, ledger, save, load, step, put, ...change });
+    const progress = createProgress({ effects, seal, release: 'synthetic' });
+    const mail = createMailProgress({ config, ledger, progress, step, put, ...change });
     const current = () => ledger.current(plan);
-    return { current, mail, load, step, ledger,
+    return { current, mail, progress, step, ledger,
       restore: () => mail.restore(plan, current()),
       send: () => notifyOnce(plan, current(), ledger, config, {
         beforeSend: winner => mail.beforeSend(plan, current(), winner),
@@ -118,6 +125,27 @@ function fixture(t, response = 'accepted') {
   }
   return { state, records, proofs, callKey, plan, host };
 }
+
+test('each recovery reads a fresh mail group and holds on unavailable or incomplete results', async t => {
+  const { host, state, records } = fixture(t);
+  const reader = host();
+  assert.equal((await reader.restore()).status, null);
+  assert.equal(state.batches, 1);
+  await host().send();
+  state.offline = true;
+  await assert.rejects(reader.restore, /Mail evidence unavailable/);
+  state.offline = false;
+  records.set('mail_office', undefined);
+  await assert.rejects(reader.restore);
+  const result = records.get('mail_result');
+  records.set('mail_office', { ...result, command: {} });
+  await assert.rejects(reader.restore);
+  assert.equal(reader.current().status, null);
+  records.delete('mail_office');
+  assert.equal((await reader.restore()).status, 'accepted');
+  assert.equal(state.batches, 5);
+  assert.equal(state.sends, 1);
+});
 
 test('fresh and warm ledgers recover the winning claim time, acceptance and independent inbox without sending', async t => {
   const { host, callKey, records, state } = fixture(t);
@@ -149,7 +177,7 @@ test('fresh and warm ledgers recover the winning claim time, acceptance and inde
   assert.equal(state.writes, writes);
   assert.equal(records.size, 3);
   for (const { content } of records.values()) assert.doesNotMatch(content, /Alex|Slow drain|provider-result|verified-inbox/);
-  const claim = await initial.load(callKey, 'mail_claim');
+  const claim = await initial.progress.load(callKey, 'mail_claim');
   assert.deepEqual(Object.keys(claim), ['winner', 'messageKey', 'claimed']);
 });
 
@@ -197,10 +225,10 @@ test('office evidence survives lost confirmation and cannot regress or substitut
   }
   for (const patch of [{ winner: 'a'.repeat(64) }, { messageKey: 'other' }, { inboxRef: 'other' },
     { officeRef: 'other' }, { acknowledgedAt: inbox.receivedAt }, { extra: true }]) {
-    const reader = host({ load: async (key, stage) => {
-      const value = await worker.load(key, stage);
-      return stage === 'mail_office' ? { ...value, ...patch } : value;
-    } });
+    const reader = host({ progress: { ...worker.progress, async loadMail(key) {
+      const value = await worker.progress.loadMail(key);
+      return { ...value, office: { ...value.office, ...patch } };
+    } } });
     await assert.rejects(reader.restore);
     assert.equal(reader.current().status, null);
   }
@@ -323,10 +351,11 @@ test('recovery holds contradictory or incomplete evidence before changing the lo
     ['mail_inbox', { receivedAt: NOW - 1 }], ['mail_inbox', { messageKey: 'other' }],
     ['mail_inbox', { officeRef: 'not-authorized' }],
   ]) {
-    const reader = host({ load: async (key, name) => {
-      const value = await first.load(key, name);
-      return name === stage ? { ...value, ...patch } : value;
-    } });
+    const reader = host({ progress: { ...first.progress, async loadMail(key) {
+      const value = await first.progress.loadMail(key);
+      const name = stage.slice('mail_'.length);
+      return { ...value, [name]: { ...value[name], ...patch } };
+    } } });
     await held(reader);
   }
   const saved = records.get('mail_claim');

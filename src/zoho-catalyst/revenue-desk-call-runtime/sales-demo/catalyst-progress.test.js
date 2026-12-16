@@ -26,6 +26,17 @@ function fixture() {
   const config = Object.freeze({ projectId: '101', environment: 'Development' });
   const writer = { app: { config }, projectId: config.projectId };
   const auditor = { config, zcql: () => ({ executeZCQLQuery(sql) {
+    if (sql.includes(' OR ')) {
+      const operations = [...sql.matchAll(/OPERATION_KEY = '([0-9a-f]{64})'/g)].map(match => match[1]);
+      reads.push(operations);
+      assert.ok([4, 5].includes(operations.length));
+      assert.equal(new Set(operations).size, operations.length);
+      const where = operations.map(key => "OPERATION_KEY = '" + key + "'").join(' OR ');
+      assert.equal(sql, 'SELECT * FROM DemoVoiceEffectsV1 WHERE ' + where + ' LIMIT ' + (operations.length + 1));
+      if (state.offline) throw new Error('Unavailable');
+      const matches = operations.filter(key => rows.has(key)).reverse().map(key => ({ ...rows.get(key) }));
+      return state.batch ? state.batch(matches, operations) : matches.map(row => ({ [TABLE]: row }));
+    }
     const [, operation] = /^SELECT \* FROM DemoVoiceEffectsV1 WHERE OPERATION_KEY = '([0-9a-f]{64})' LIMIT 2$/.exec(sql);
     reads.push(operation);
     if (state.offline) throw new Error('Unavailable');
@@ -69,6 +80,122 @@ test('each observation is isolated by call and stage, including blind assignment
   assert.equal(new Set([...f.rows.values()].map(row => row.CALL_KEY)).size, 14);
 });
 
+test('one fresh batch per group restores unordered observations and rechecks all command pairs', async () => {
+  const f = fixture();
+  const peer = f.open();
+  const groups = {
+    call: ['playback', 'playing', 'gather', 'digit', 'started', 'created', 'ended', 'hangup', 'intake'],
+    mail: ['mail_claim', 'mail_result', 'mail_inbox', 'mail_office'],
+  };
+  for (const stage of ['prepared', 'assigned', 'blocked', 'disconnect']) {
+    await f.effects.recordProgress({ callKey, stage, content: encrypt() });
+  }
+  for (const [group, stages] of Object.entries(groups)) {
+    const read = () => peer.readProgressBatch({ callKey, group });
+    const expected = Object.fromEntries(stages.map(stage => [stage, null]));
+    const keys = [];
+    for (const stage of stages) {
+      assert.equal(await peer.readProgress({ callKey, stage }), null);
+      keys.push(f.reads.at(-1));
+    }
+    const chunks = group === 'call' ? [keys.slice(0, 5), keys.slice(5)] : [keys];
+    const before = f.reads.length;
+    assert.deepEqual(await read(), expected);
+    assert.deepEqual(f.reads.slice(before), chunks);
+    for (const stage of stages) {
+      const command = Object.hasOwn(actions, stage) ? await f.claim(stage) : null;
+      expected[stage] = await f.effects.recordProgress({ callKey, stage, content: encrypt(), command });
+      if (stage === stages[0]) assert.deepEqual(await read(), expected);
+    }
+    const writes = f.attempts.length;
+    const start = f.reads.length;
+    const result = await read();
+    assert.deepEqual(result, expected);
+    assert.deepEqual(f.reads.slice(start, start + chunks.length), chunks);
+    assert.equal(f.reads.length - start, group === 'call' ? 8 : 1);
+    assert.ok(Object.isFrozen(result) && Object.values(result).every(value =>
+      Object.isFrozen(value) && (!value.command || Object.isFrozen(value.command))));
+    assert.deepEqual(await peer.readProgressBatch({ callKey: 'call_' + hex('f'), group }),
+      Object.fromEntries(stages.map(stage => [stage, null])));
+    assert.equal(f.attempts.length, writes);
+  }
+});
+
+test('call chunks run in parallel and a missing, misdirected or conflicting response holds all progress', async () => {
+  const f = fixture();
+  const read = () => f.effects.readProgressBatch({ callKey, group: 'call' });
+  const playing = await f.effects.recordProgress({ callKey, stage: 'playing', content: encrypt() });
+  const ended = await f.effects.recordProgress({ callKey, stage: 'ended', content: encrypt() });
+  const [first, second] = f.rows.values();
+  const writes = f.attempts.length;
+  const gate = Promise.withResolvers();
+  f.state.batch = (rows, keys) => {
+    if (keys.length === 5) return gate.promise.then(() => rows);
+    gate.resolve();
+    return rows;
+  };
+  const result = await read();
+  assert.deepEqual(result.playing, playing);
+  assert.deepEqual(result.ended, ended);
+  for (const fault of ['unavailable', 'invalid', 'wrong chunk', 'duplicate row', 'invalid seal']) {
+    const before = f.reads.length;
+    f.state.batch = (rows, keys) => {
+      if (fault === 'wrong chunk') return keys.length === 5 ? [second] : [first];
+      if (keys.length === 5) return rows;
+      if (fault === 'unavailable') throw new Error('Unavailable');
+      if (fault === 'invalid') return null;
+      if (fault === 'duplicate row') return [{ ...second, ROWID: first.ROWID }];
+      return [{ ...second, SEAL: hex('0') }];
+    };
+    await assert.rejects(read(), fault === 'unavailable' ? EffectPending : undefined, fault);
+    assert.deepEqual(f.reads.slice(before).map(keys => keys.length), [5, 4]);
+  }
+  assert.equal(f.attempts.length, writes);
+});
+
+test('a batch rejects unknown groups and bad call keys before accessing the journal', async () => {
+  const f = fixture();
+  for (const group of [undefined, 'blocked', 'disconnect', 'constructor', 'CALL', ['call'], {}]) {
+    await assert.rejects(f.effects.readProgressBatch({ callKey, group }));
+  }
+  for (const invalid of [undefined, [callKey], hex('a'), 'call_' + hex('A'), callKey + 'x']) {
+    await assert.rejects(f.effects.readProgressBatch({ callKey: invalid, group: 'mail' }));
+  }
+  assert.equal(f.attempts.length + f.reads.length, 0);
+});
+
+test('ambiguous, foreign or unreadable progress holds the entire batch without a fallback query', async () => {
+  const f = fixture();
+  const read = () => f.effects.readProgressBatch({ callKey, group: 'mail' });
+  for (const stage of ['mail_claim', 'mail_result', 'blocked']) {
+    await f.effects.recordProgress({ callKey, stage, content: encrypt() });
+  }
+  const foreign = [...f.rows.values()].at(-1);
+  const writes = f.attempts.length;
+  f.state.offline = true;
+  await assert.rejects(read(), EffectPending);
+  f.state.offline = false;
+  for (const fault of [
+    () => null, () => [null], rows => [rows[0], { ...rows[0], ROWID: '99' }],
+    rows => [...rows, foreign], rows => [rows[0], { ...rows[1], ROWID: rows[0].ROWID }],
+    rows => [...rows, ...rows, ...rows],
+    ...[{ ROWID: 9 }, { ROWID: '01' }, { ROWID: '' }, { OPERATION_KEY: hex('f') }, { KIND: 'submission' },
+      { CONTENT: '****' }, { CONTENT: null }, { SEAL: hex('f') }, { CALL_KEY: hex('e') }, { OWNER: 'other' }]
+      .map(patch => rows => [rows[0], { ...rows[1], ...patch }]),
+  ]) {
+    const before = f.reads.length;
+    f.state.batch = fault;
+    await assert.rejects(read());
+    assert.equal(f.reads.length - before, 1);
+  }
+  f.state.batch = rows => {
+    f.auditor.config = Object.freeze({ projectId: '999', environment: 'Development' });
+    return rows;
+  };
+  await assert.rejects(read());
+  assert.equal(f.attempts.length, writes);
+});
+
 test('two independent ciphertexts for identical observations resolve to the single stored winner', async () => {
   const f = fixture();
   f.state.lose = true;
@@ -100,16 +227,21 @@ test('every command stage requires a live local winner and both physical command
     assert.equal(f.reads.length - reads, 3);
     assert.deepEqual(restored, { content: input.content, command });
     assert.ok(Object.isFrozen(restored) && Object.isFrozen(restored.command));
+    const peer = f.open();
+    const batch = () => peer.readProgressBatch({ callKey, group: 'call' });
+    assert.deepEqual((await batch())[stage], restored);
     for (const kind of [actions[stage], 'reservation']) {
       const row = f.row(kind);
       const original = { ...row };
       for (const field of ['ROWID', 'OWNER', 'SEAL', 'BINDING', 'LEG_KEY']) {
         row[field] = field === 'ROWID' ? '99' : hex('0');
         await assert.rejects(f.open().readProgress(ref));
+        await assert.rejects(batch());
         Object.assign(row, original);
       }
       f.rows.delete(row.OPERATION_KEY);
       await assert.rejects(f.open().readProgress(ref));
+      await assert.rejects(batch());
       f.rows.set(row.OPERATION_KEY, row);
     }
     // Recovery after a partial restore cannot recreate the dispatch right.

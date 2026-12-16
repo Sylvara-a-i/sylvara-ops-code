@@ -10,11 +10,13 @@ const { createEffectReader, createEffectRows, EffectPending, TABLE } = require('
 const { insertEffectOnce } = require('./catalyst-effect-insert');
 
 const KEY = /^[a-f0-9]{64}$/;
+const MAX_WHERE_CONDITIONS = 5;
 const COMMANDS = new Set(['answer', 'playback_start', 'gather', 'ai_assistant_start']);
 const ACTION = new Map([['playback', 'playback_start'], ['gather', 'gather'], ['started', 'ai_assistant_start']]);
 const STAGE = new Map([...ACTION].map(([stage, action]) => [action, stage]));
-const PROGRESS = new Set([...ACTION.keys(), 'prepared', 'assigned', 'playing', 'digit', 'created', 'ended', 'hangup',
-  'intake', 'blocked', 'disconnect', 'mail_claim', 'mail_result', 'mail_inbox', 'mail_office']);
+const CALL_PROGRESS = ['playback', 'playing', 'gather', 'digit', 'started', 'created', 'ended', 'hangup', 'intake'];
+const MAIL_PROGRESS = ['mail_claim', 'mail_result', 'mail_inbox', 'mail_office'];
+const PROGRESS = new Set([...CALL_PROGRESS, ...MAIL_PROGRESS, 'prepared', 'assigned', 'blocked', 'disconnect']);
 const COMMAND_FIELDS = ['visitKey', 'legRef', 'binding', 'owner'];
 const ANSWER_KEYS = ['visit', 'identity', 'release', 'revision', 'eventId', 'eventDigest', 'binding'];
 const TIMES = ['prepared', 'initiatedAt', 'commandAt', 'acknowledgedAt'];
@@ -285,6 +287,43 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     return restoreProgress(callKey, stage, operation, rows[0]);
   }
 
+  // Read only one phase of one call. Keep revocation, assignment and
+  // disconnect checks separate and fresh at each decision boundary.
+  async function readProgressBatch({ callKey, group }) {
+    check(isCall(callKey) && (group === 'call' || group === 'mail'));
+    const stages = group === 'call' ? CALL_PROGRESS : MAIL_PROGRESS;
+    const operations = stages.map(stage => callOperation('progress/' + stage, callKey));
+    // ZCQL allows five WHERE conditions. Require every bounded read to
+    // succeed and match its own keys before restoring any command.
+    const chunks = [];
+    for (let i = 0; i < operations.length; i += MAX_WHERE_CONDITIONS) {
+      chunks.push(operations.slice(i, i + MAX_WHERE_CONDITIONS));
+    }
+    const batches = await Promise.all(chunks.map(async keys => {
+      const where = keys.map(operation => 'OPERATION_KEY = ' + sqlValue(operation)).join(' OR ');
+      const rows = await queryRows('SELECT * FROM ' + TABLE + ' WHERE ' + where + ' LIMIT ' + (keys.length + 1));
+      check(rows.length <= keys.length);
+      for (const row of rows) check(keys.includes(row.OPERATION_KEY));
+      return rows;
+    }));
+    const found = new Map();
+    const ids = new Set();
+    for (const row of batches.flat()) {
+      check(!found.has(row.OPERATION_KEY) && !ids.has(row.ROWID));
+      found.set(row.OPERATION_KEY, row);
+      ids.add(row.ROWID);
+    }
+    // Catalyst may reorder rows. Verify every present stage using the
+    // original seal and command pair before returning even a partial set.
+    const entries = await Promise.all(stages.map(async (stage, i) => {
+      const operation = operations[i];
+      const row = found.get(operation);
+      return [stage, row ? await restoreProgress(callKey, stage, operation, row) : null];
+    }));
+    requireTarget();
+    return Object.freeze(Object.fromEntries(entries));
+  }
+
   async function recordProgress({ callKey, stage, content, command = null }) {
     const value = checkedProgress(stage, content, command);
     const operation = callOperation('progress/' + stage, callKey);
@@ -379,7 +418,7 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     return actual;
   }
   return Object.freeze({ projectId, commit, claimCommand, claimNotification, verifyNotification,
-    recordAnswer, readAnswer, readAnsweredCall, recordProgress, readProgress,
+    recordAnswer, readAnswer, readAnsweredCall, recordProgress, readProgress, readProgressBatch,
     stopCall, stopReservedLeg, requireOpen, requireMonitor,
     verify: (kind, key, binding, report = null, evidence = null) =>
     commit(kind, key, binding, report, evidence, true) });
