@@ -8,6 +8,36 @@ setup-appointment flow. Both continue the original relationship into Form 2.
 Source checks and retained intake acceptance do not establish iPad or booking
 acceptance, and neither path authorizes a second intake or competing CRM writer.
 
+## Prepare demo in CRM
+
+The [Lead review button](client-scripts/prepare_demo_leads.js) checks four
+business facts before a demonstration. It does not launch a call, issue
+Form 1 or transfer any details to Catalyst. Keep the existing assisted
+request button and converted Deal setup action unchanged. The protected
+cross-application handoff requires separate verification.
+
+1. Check live organization, Standard layout, unconverted fictional Lead,
+   service choices and workflow containment. Keep contact details, offer
+   and submission identity empty and consent unset. Pin only the approved
+   record in the private installation by replacing `{{DEMO_LEAD_ID}}`.
+   Never commit the rendered script. The published source refuses to run
+   without the pin. The fixture surname is a second guard.
+2. Restrict **Prepare demo** to Administrator on the Leads detail page.
+   Use [ZRC](https://developer.zoho.com/crm/explore/client-libraries/zdk/zrc)
+   for same-organization requests with the current user's own permissions.
+   The script limits its operations. The administrator retains normal CRM
+   access. No persistent external update grant is needed for this review.
+3. Verify the saved script, button scope and exact target. Test Cancel,
+   unchanged selections and changed details. Only explicitly confirmed
+   corrections may reach the [conditional update](https://www.zoho.com/crm/developer/docs/api/v8/update-records.html).
+   Preserve picklist values and legal spelling. Limit demo hours to a single
+   line of up to 120 characters. Hold longer CRM schedules for review.
+4. Compare the exact record, timeline and automated actions independently.
+   On a lost response, conflict or unexplained difference, stop and reconcile
+   before any further save. For containment disable only this button and
+   preserve the synthetic record and prior action evidence. Repeat on iPad
+   before relying on the native action during a visit.
+
 ## Current Journey-Core Profile
 
 `free-test-journey-core-v1` keeps Catalyst as the authoritative security and state controller while CRM remains the operator surface and operational record. The Deal-side `Open Free-Test Setup` function accepts only the current Deal ID, fresh-reads the exact eligible Free-Test Deal, initializes only missing approved defaults plus the deterministic setup-issue identity, suppresses CRM automation triggers, and requires exact post-write readback before issuing Form 2 access. Conflicting nonblank state fails closed without overwrite. Form 2 is mandatory and its authenticated Catalyst controller persists the canonical `Submitted` state directly with exact CRM readback.
