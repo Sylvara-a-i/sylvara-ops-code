@@ -340,11 +340,25 @@ function checkPath(page, label) {
   return match[1];
 }
 
-test('one manual GET follows a linked visit from waiting through receipt without an office action', async () => {
+function receiptProof(page) {
+  assert.equal(page.statusCode, 200);
+  const proof = /method="post" action="\/server\/demo_operator\/check-inbox">\s*<input type="hidden" name="proof" value="([a-f0-9]{64})"/.exec(page.body)?.[1];
+  assert.ok(proof);
+  assert.doesNotMatch(page.body, /href="[^"]*check-inbox/);
+  return proof;
+}
+
+test('only a separate receipt POST can request an inbox lookup within the same linked visit', async () => {
   const s = await officeVisit();
   let result = s.waiting;
   const reads = [];
-  s.readResult = (scope, link) => { reads.push([scope, link]); return structuredClone(result); };
+  s.readResult = (scope, link, signal, checkInbox) => {
+    assert.deepEqual(scope, s.scope);
+    assert.deepEqual(link, s.link);
+    assert.equal(signal.aborted, false);
+    reads.push(checkInbox);
+    return structuredClone(result);
+  };
   const page = await s.visit('/request');
   const path = checkPath(page, 'Check for request');
   const tag = path.split('/').at(-1);
@@ -353,29 +367,64 @@ test('one manual GET follows a linked visit from waiting through receipt without
   }
   assert.doesNotMatch(page.body, /routing is|Practice script/);
   result = structuredClone(s.result);
+  let receipt;
   for (const status of ['pending', 'uncertain', 'accepted']) {
     result.delivery = { status };
     const captured = await s.visit(path);
-    assert.equal(checkPath(captured, 'Check inbox receipt'), path);
+    const action = receiptProof(captured);
+    receipt ??= action;
+    assert.equal(action, receipt);
+    assert.notEqual(action, tag);
+    assert.ok(captured.body.includes('data-return-to="' + path + '"'));
     assert.match(captured.body, /Slow drain[\s\S]*Inbox receipt<\/dt><dd>Unverified/);
     assert.doesNotMatch(captured.body, /Verified ·|Acknowledged ·|routing is/);
   }
+  const display = await cleanLink(s);
+  await s.visit(display);
+  await s.visit('/operations');
+  assert.ok(reads.every(value => value === false));
+  const post = await s.visit('/check-inbox', { proof: receipt });
+  assert.equal(post.statusCode, 303);
+  assert.equal(post.headers.Location, path);
+  assert.equal(post.body, '');
+  assert.equal(reads.at(-1), true);
+  const missing = await s.visit(post.headers.Location);
+  assert.equal(receiptProof(missing), receipt);
+  assert.match(missing.body, /Unverified/);
+  s.time += 6000;
+  assert.equal(receiptProof(await s.visit(post.headers.Location)), receipt);
   result = s.result;
   const received = await s.visit(path);
   assert.match(received.body, /Inbox receipt<\/dt><dd>Verified ·[\s\S]*Unconfirmed/);
   assert.doesNotMatch(received.body, /check-request|check-office|data-return-to/);
-  assert.deepEqual(reads, Array(5).fill([s.scope, s.link]));
-  assert.equal((await s.visit('/stop', { proof: tag })).statusCode, 409);
-  assert.equal((await s.visit('/check-office', { proof: tag })).statusCode, 409);
-  assert.equal(reads.length, 5);
+  assert.equal(reads.filter(Boolean).length, 1);
+  const count = reads.length;
+  for (const proof of [tag, receipt]) {
+    assert.equal((await s.visit('/stop', { proof })).statusCode, 409);
+    assert.equal((await s.visit('/check-office', { proof })).statusCode, 409);
+  }
+  assert.equal(reads.length, count);
   assert.equal(s.writes, 1);
   assert.deepEqual(s.calls, []);
 });
 
-test('a manual GET cannot select another browser, operator, assignment or generic path', async () => {
+test('office confirmation uses stored receipt evidence only', async () => {
+  const s = await officeVisit();
+  const checks = [];
+  s.readResult = (_scope, _link, _signal, checkInbox) => { checks.push(checkInbox); return s.result; };
+  const { proof } = await s.operations();
+  assert.equal((await s.visit('/check-office', { proof })).statusCode, 303);
+  assert.deepEqual(checks, [false, false]);
+  assert.equal(s.calls.length, 1);
+});
+
+test('the stored GET and inbox POST cannot select another browser, operator, assignment or generic path', async () => {
   const s = await officeVisit();
   delete s.result.delivery.receivedAt;
-  const path = checkPath(await s.visit('/request'), 'Check inbox receipt');
+  const page = await s.visit('/request');
+  const proof = receiptProof(page);
+  const path = /data-return-to="([^"]+)"/.exec(page.body)[1];
+  const submit = headers => s.visit('/check-inbox', { proof }, headers);
   const display = await cleanLink(s);
   const stop = (await s.visit('/prepare')).token;
   const cookie = s.cookie;
@@ -386,23 +435,38 @@ test('a manual GET cannot select another browser, operator, assignment or generi
     assert.equal((await s.visit(invalid)).statusCode, 404);
   }
   assert.equal((await s.visit(path, { proof: stop })).statusCode, 404);
+  assert.equal((await s.visit('/check-inbox')).statusCode, 404);
+  assert.equal((await s.visit('/check-request/' + proof)).statusCode, 409);
+  for (const origin of [undefined, 'https://other.example.invalid']) {
+    assert.equal((await submit({ origin })).statusCode, 403);
+  }
+  for (const extra of ['&proof=' + proof, '&checkInbox=1']) {
+    assert.equal((await s.visit('/check-inbox', 'proof=' + proof + extra)).statusCode, 400);
+  }
+  assert.equal((await s.visit('/check-inbox', { proof: path.split('/').at(-1) })).statusCode, 409);
   for (const tag of [stop, display.split('/').at(-1), '0'.repeat(64)]) {
     assert.equal((await s.visit('/check-request/' + tag)).statusCode, 409);
+    assert.equal((await s.visit('/check-inbox', { proof: tag })).statusCode, 409);
   }
   for (const header of ['', '__Host-sylvara-visit=' + 'a'.repeat(64), cookie + '; ' + cookie]) {
+    assert.equal((await submit({ cookie: header })).statusCode, 409);
     const response = await s.visit(path, null, { cookie: header });
     assert.equal(response.statusCode, 409);
     assert.equal(response.headers['Set-Cookie'], undefined);
     assert.doesNotMatch(response.body, /Harbor|Slow drain|0109|href=/);
   }
   s.user.user_id = '20';
+  assert.equal((await submit()).statusCode, 409);
   assert.equal((await s.visit(path)).statusCode, 409);
   s.user.user_id = '10';
   s.rows[0].CONTENT = JSON.stringify({ ...s.link, seal: '3'.repeat(64) });
+  assert.equal((await submit()).statusCode, 409);
   assert.equal((await s.visit(path)).statusCode, 409);
   s.rows.shift();
+  assert.equal((await submit()).statusCode, 409);
   assert.equal((await s.visit(path)).statusCode, 409);
   s.user = null;
+  assert.equal((await submit()).statusCode, 403);
   assert.equal((await s.visit(path)).statusCode, 403);
   assert.equal(reads, 0);
   assert.equal(s.writes, 1);

@@ -13,7 +13,7 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | --- | --- | --- | --- |
 | v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery with injected clients | No qualified receiving line or released assistant | Confirm media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
 | v0.4 · Operator | Private tablet, expiring setup and exact assignment reader | Owner exercised Start, Stop and Clean display on iPad. Verified login redirect on desktop | Confirm fresh sign-in on iPad. Bind one approved call and measure setup, receipt and visible result |
-| v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with independent receipt recovery | Demo Development retained verified domain and sender status after reload. The separate owner diagnostic is closed | Qualify the dedicated send grant and separate restricted inbox. Verify one request delivery, lost response, failure and human acknowledgment |
+| v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with independent receipt recovery | Demo Development retained verified domain and sender status. One send-only Connection is connected in the console. The separate owner diagnostic is closed | Qualify the runtime grant and separate restricted inbox. Verify one request delivery, lost response, failure and human acknowledgment |
 | v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) support separate sandbox readers | Both read-only Connections reached the intended sandbox in one Development Job. Only Modules and Fields were selected for sandbox population | Establish each grant revision and an approved synthetic fixture. Keep writers, launchers and shared Forms webhooks held pending isolated record checks and approved prefill |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
 | v0.5 · Reports | [Reporting](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md) reconciles corrections and preserves every supporting call | Five saved Development queries matched the reviewed definitions and source references. Freshness and settled identities remain open | Reconcile the exact cohort, private versions, authenticated delivery, receipt and CRM results |
@@ -66,6 +66,14 @@ that code, a fresh read showed both domain and address verified. The original
 delivery gap remains unexplained. This completed sender enrollment only.
 No request notification or Form 2 code was sent in that check.
 
+The same Development project lists one saved Catalyst by Zoho Connection
+after a fresh console read. Its sole displayed scope is
+`ZohoCatalyst.email.CREATE`. The default Zoho Mail service separately
+offers `ZohoMail.messages.READ`. No reader was connected. The consent
+screen did not establish a restriction to a particular project or recipient.
+Before dispatch, verify the effective grant, approved principal, runtime
+binding and destination independently. No grant was exercised in this check.
+
 The [Form 2 sender](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md#development-email-verification)
 has a separate project, permission and proof lifecycle. Its one-attempt
 transport is source only. Keep it disabled pending isolated qualification.
@@ -95,9 +103,12 @@ effects and preserves already issued reservations. Measure cold and
 repeat reads on the actual hosted worker before connecting the tablet.
 
 The [operator](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-operator.js)
-now checks an office form against the browser and visit assignment before
-the linked inbox lookup. It verifies the receipt again before checking the
-office record. The separate historical Storage proof uses one query for the
+shows a verified request independently of a fresh inbox scan. Only a separate
+same-origin receipt form for the original browser, operator and assignment
+can spend a Mail check. Its redirect is read-only. Reload, Clean display,
+Operations and the office form use stored evidence. The office action
+verifies the receipt again before checking the office record. The separate
+historical Storage proof uses one query for the
 original request and four possible delivery events. Source tests reject
 changed assignments, repeated keys and unrelated rows. After
 [PR #266](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/266),

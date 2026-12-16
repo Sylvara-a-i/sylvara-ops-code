@@ -106,8 +106,8 @@ function challenge(key, subject, state, issuedAt) {
   return state.visit ? digest : issuedAt.toString(16).padStart(14, '0') + digest;
 }
 
-// A linked lookup can spend an inbox reservation. Authenticate the entire
-// form against the current assignment before that lookup. The two 128-bit
+// Authenticate the entire form against the current assignment before
+// reading the stored receipt for this office action. The two 128-bit
 // tags keep the existing form shape and hide the receipt time and link.
 function officeRef(key, subject, scope, link, receipt) {
   const tag = createHmac('sha256', key).update(JSON.stringify(['office-lookup-v1', subject, scope.projectId,
@@ -126,10 +126,12 @@ function officeChallenge(key, subject, { scope, link, request, delivery }, now) 
   return officeRef(key, subject, scope, link, receipt);
 }
 
-// A manual lookup is valid only for the original browser, operator and
-// sealed assignment. It cannot select the next visit or authorize a POST.
-function requestRef(key, subject, scope, link) {
-  return createHmac('sha256', key).update(JSON.stringify(['request-check-v1', subject, scope.projectId,
+// A stored-result link and an inbox form bind the same browser, operator
+// and sealed assignment. A GET reference cannot authorize a POST.
+function requestRef(key, subject, scope, link, inbox = false) {
+  // A saved waiting link must never become a mailbox check when a call ends.
+  const purpose = inbox ? 'receipt-post-v1' : 'request-check-v1';
+  return createHmac('sha256', key).update(JSON.stringify([purpose, subject, scope.projectId,
     scope.operator, scope.revision, link.visitKey, link.seal])).digest('hex');
 }
 
@@ -140,16 +142,17 @@ async function linkedRequest(app, binding, state, readResult, now, check) {
   const link = await findLink(app, scope, 3500);
   if (!link && !check) return { assignment: 'unassigned' };
   requireState(link && state.visit.expiresAt > now(), 409);
+  const checkInbox = check?.inbox === true;
   if (check) {
     const { key, subject, ref } = check;
     const expected = check.office ? officeRef(key, subject, scope, link, ref.slice(0, 32))
-      : requestRef(key, subject, scope, link);
+      : requestRef(key, subject, scope, link, checkInbox);
     requireState(ref === expected, 409);
   }
   // Installing the tablet does not enable the telephone host.
   requireState(typeof readResult === 'function');
   const result = await linkedIo(async signal => {
-    const observed = await readResult(scope, link, signal);
+    const observed = await readResult(scope, link, signal, checkInbox);
     signal.throwIfAborted();
     // A waiting result also issues a visit-specific action. Verify the
     // assignment inside the same deadline, then recheck the active visit
@@ -240,6 +243,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const post = req.method === 'POST';
     const canCheckOffice = typeof reconcileOffice === 'function' && typeof readResult === 'function';
     requireState(path.startsWith('/') && (post ? ['start', 'stop'].includes(page) || (page === 'check-office' && canCheckOffice)
+      || (page === 'check-inbox' && typeof readResult === 'function')
       : req.method === 'GET' && ['prepare', 'request', 'display', 'operations', 'proof', 'sample'].includes(page)), 404);
     if (post) requireState(req.headers.origin === binding.origin, 403);
 
@@ -261,20 +265,26 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const key = cookie(req);
     if (post) {
       const values = await bounded(() => form(req, page), 3500);
-      if (page === 'check-office') {
+      if (page === 'check-office' || page === 'check-inbox') {
         requireState(key && state.visit && HEX.test(values.proof), 409);
+        const office = page === 'check-office';
         const linked = await linkedRequest(app, binding, state, readResult, now,
-          { key, subject: user.user_id, ref: values.proof, office: true });
-        requireState(values.proof === officeChallenge(key, user.user_id, linked, now), 409);
-        const { scope, link, delivery: { receivedAt } } = linked;
+          { key, subject: user.user_id, ref: values.proof, office, inbox: !office });
+        requireState(linked.request, 409);
+        if (office) requireState(values.proof === officeChallenge(key, user.user_id, linked, now), 409);
+        const { scope, link } = linked;
         const after = await current(app, binding.operatorDigest, now);
         const at = now();
         requireState(after.revision === scope.revision && after.visit?.expiresAt > at && linked.linkedUntil > at, 409);
-        const confirmed = await linkedIo(signal => reconcileOffice(scope, link, receivedAt, signal), linked.linkedUntil - at);
-        requireState(typeof confirmed === 'boolean');
-        // Both outcomes require a fresh view of the stored evidence.
+        if (office) {
+          const { receivedAt } = linked.delivery;
+          const confirmed = await linkedIo(signal => reconcileOffice(scope, link, receivedAt, signal), linked.linkedUntil - at);
+          requireState(typeof confirmed === 'boolean');
+        }
+        // Reloading the result after a missing receipt cannot spend another check.
         res.statusCode = 303;
-        res.setHeader('Location', BASE + '/operations');
+        res.setHeader('Location', BASE + (office ? '/operations'
+          : '/check-request/' + requestRef(key, user.user_id, scope, link)));
         return res.end();
       }
       const at = now();
@@ -296,7 +306,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       return res.end();
     }
     if (refresh) requireState(key && state.visit && typeof readResult === 'function', 409);
-    let request, notice, assignment, officeProof, hangupAt, checkRef, linkedUntil;
+    let request, notice, assignment, officeProof, hangupAt, checkRef, receiptRef, linkedUntil;
     let delivery = { status: 'held' };
     if (page === 'proof') {
       const proof = await readDevelopmentProof(app, binding, now);
@@ -314,7 +324,10 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       try {
         const linked = await linkedRequest(app, binding, state, readResult, now,
           refresh && { key, subject: user.user_id, ref: refresh[1] });
-        if (page === 'request' && linked.link) checkRef = requestRef(nonce, user.user_id, linked.scope, linked.link);
+        if (page === 'request' && linked.link) {
+          checkRef = requestRef(nonce, user.user_id, linked.scope, linked.link);
+          if (linked.request) receiptRef = requestRef(nonce, user.user_id, linked.scope, linked.link, true);
+        }
         if (page === 'operations') {
           hangupAt = linked.hangupAt;
           if (canCheckOffice) officeProof = officeChallenge(nonce, user.user_id, linked, now);
@@ -354,7 +367,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       displayRef: page === 'request' ? ref : undefined,
       proof: state && challenge(nonce, user.user_id, state, renderedAt), request: show ? request : null, notice,
       setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt,
-      delivery, assignment, linkedUntil, officeProof, checkRef, hasReader: typeof readResult === 'function' });
+      delivery, assignment, linkedUntil, officeProof, checkRef, receiptRef, hasReader: typeof readResult === 'function' });
     res.statusCode = 200;
     return res.end(html);
   } catch (error) {

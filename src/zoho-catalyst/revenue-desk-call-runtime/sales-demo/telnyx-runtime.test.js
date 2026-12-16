@@ -353,7 +353,7 @@ async function linkedTablet(f, readOffice, selection) {
   }
   const stop = () => changeVisit(null);
   const page = async (url, readResult = tablet.readResult, reconcileOffice, proof) => {
-    const res = { setHeader() {}, end(v) { this.body = v; } };
+    const res = { headers: {}, setHeader(key, value) { this.headers[key] = value; }, end(v) { this.body = v; } };
     const origin = 'https://demo.development.catalystserverless.com';
     const req = Object.assign(Readable.from(proof ? ['proof=' + proof] : []), {
       method: proof ? 'POST' : 'GET', url, headers: { origin, 'content-type': 'application/x-www-form-urlencoded',
@@ -365,6 +365,19 @@ async function linkedTablet(f, readOffice, selection) {
   };
   const selector = { projectId: scope.projectId, operator, revision: scope.revision };
   return { state, tablet, page, restart, selector, scope, visitKey, writer, auditor, stop, changeVisit };
+}
+
+function receiptProof(html) {
+  const proof = /method="post" action="\/server\/demo_operator\/check-inbox">\s*<input type="hidden" name="proof" value="([a-f0-9]{64})"/.exec(html)?.[1];
+  assert.ok(proof);
+  return proof;
+}
+
+async function checkReceipt(page, html, reader) {
+  const posted = await page('/check-inbox', reader, undefined, receiptProof(html));
+  assert.equal(posted.statusCode, 303);
+  assert.equal(posted.headers.Location, /data-return-to="([^"]+)"/.exec(html)[1]);
+  return page(posted.headers.Location, reader);
 }
 
 test('server-bound visit joins the exact Telnyx request and reconciles Mail independently after restart', async t => {
@@ -391,6 +404,9 @@ test('server-bound visit joins the exact Telnyx request and reconciles Mail inde
   const displayPath = /href="(\/server\/demo_operator\/display\/[a-f0-9]{64})"/.exec(request)[1];
   f.state.arrived = f.state.at;
   f.state.at += 5300;
+  assert.match((await page(displayPath)).body, /Inbox receipt<\/dt><dd>Unverified/);
+  assert.equal(f.state.inboxReads || 0, 0);
+  assert.match((await checkReceipt(page, request)).body, /Verified ·/);
   const clean = (await page(displayPath)).body;
   assert.match(clean, /Verified ·/);
   assert.match(clean, /Unconfirmed/);
@@ -471,7 +487,7 @@ test('withdrawn consent, missing storage, drift and stop during read cannot expo
   f.state.conversationPatch = {};
   f.state.arrived = f.state.at;
   f.state.at += 5300;
-  const reconciled = (await page('/request')).body;
+  const reconciled = (await checkReceipt(page, (await page('/request')).body)).body;
   assert.match(reconciled, /Uncertain/);
   assert.match(reconciled, /Verified ·/);
   assert.match(reconciled, /Unconfirmed/);
@@ -669,17 +685,75 @@ test('Advanced I/O callbacks preserve signed bytes across fresh workers through 
   f.state.arrived = f.state.at;
   const before = new Set(f.provider.rows.keys());
   const commands = f.commands.length;
-  const reader = createDevelopmentReceiptReader(receiptHost(fixture));
-  const page = await device.page('/request', reader);
+  const host = receiptHost(fixture);
+  const fetch = host.mail.audit.fetch;
+  let scans = 0;
+  host.mail.audit.fetch = (...args) => { scans++; return fetch(...args); };
+  const reader = createDevelopmentReceiptReader(host);
+  const pending = await device.page('/request', reader);
+  const display = /href="(\/server\/demo_operator\/display\/[a-f0-9]{64})"/.exec(pending.body)[1];
+  const returnTo = /data-return-to="([^"]+)"/.exec(pending.body)[1];
+  assert.ok(!returnTo.includes(receiptProof(pending.body)));
+  for (const view of [pending, await device.page(display, reader), await device.page(returnTo, reader),
+    await device.page('/operations', reader)]) {
+    assert.match(view.body, /Inbox receipt<\/dt><dd>Unverified/);
+  }
+  assert.match(pending.body, /Fictional slow drain/);
+  assert.equal(scans, 0);
+  assert.deepEqual(new Set(f.provider.rows.keys()), before);
+  const page = await checkReceipt(device.page, pending.body, reader);
   assert.match(page.body, /Fictional slow drain/);
   assert.match(page.body, /Verified ·/);
   assert.doesNotMatch(page.body, /5550107|private fixture|Acknowledged ·/);
   const repeated = await device.page('/operations', createDevelopmentReceiptReader(receiptHost(fixture)));
   assert.match(repeated.body, /Verified ·/);
   assert.doesNotMatch(repeated.body, /Check office acknowledgment|Acknowledged ·/);
+  assert.match((await device.page(display, reader)).body, /Verified ·/);
+  assert.match((await device.page(returnTo, reader)).body, /Verified ·/);
+  assert.equal(scans, 3); // Folder, original message, folder again.
   assert.deepEqual([...f.provider.rows.values()].filter(r => !before.has(r.OPERATION_KEY)).map(r => r.KIND),
     ['inbox_check', 'inbox', 'call_progress']);
   assert.equal(f.commands.length, commands);
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('reloading a missing receipt cannot spend another check or reopen the final slot', async t => {
+  const fixture = await callbackRequest(t);
+  const { f, device } = fixture;
+  let scans = 0;
+  const reader = () => {
+    const host = receiptHost(fixture);
+    const fetch = host.mail.audit.fetch;
+    host.mail.audit.fetch = (...args) => { scans++; return fetch(...args); };
+    return createDevelopmentReceiptReader(host);
+  };
+  const claimed = f.state.at;
+  const pending = await device.page('/request', reader());
+  const path = /data-return-to="([^"]+)"/.exec(pending.body)[1];
+  const missing = await checkReceipt(device.page, pending.body, reader());
+  const after = scans;
+  assert.ok(after > 0);
+  const checks = () => [...f.provider.rows.values()].filter(r => r.KIND === 'inbox_check').length;
+  assert.equal(checks(), 1);
+  f.state.at = claimed + 56000;
+  for (const url of [path, '/request', path]) {
+    const reload = await device.page(url, reader());
+    assert.equal(receiptProof(reload.body), receiptProof(missing.body));
+  }
+  assert.equal(scans, after);
+  assert.equal(checks(), 1);
+  const final = await checkReceipt(device.page, missing.body, reader());
+  assert.match(final.body, /Inbox check window closed/);
+  assert.equal(checks(), 2);
+  const last = scans;
+  assert.ok(last > after);
+  f.state.at = claimed + 57000;
+  const reload = await device.page(path, reader());
+  assert.match(reload.body, /Fictional slow drain/);
+  assert.match(reload.body, /Inbox check window closed/);
+  assert.doesNotMatch(reload.body, /check-inbox|Check inbox receipt|Verified ·/);
+  assert.equal(checks(), 2);
+  assert.equal(scans, last);
   assert.equal(f.state.submitted.length, 1);
 });
 
@@ -702,7 +776,8 @@ test('a fresh receipt reader recovers the exact personalized visit and rejects a
   const changed = { ...device.scope, visit: { ...device.scope.visit, services: defaults.services } };
   await assert.rejects(reader(changed, link, new AbortController().signal));
   assert.equal(f.provider.state.reads, before);
-  const page = await device.page('/request', reader);
+  const pending = await device.page('/request', reader);
+  const page = await checkReceipt(device.page, pending.body, reader);
   assert.match(page.body, /Harbor West Plumbing/);
   assert.match(page.body, /Verified ·/);
   assert.ok(page.body.includes('data-lifetime="' + (device.state.authority.expiresAt - f.state.at) + '"'));
@@ -747,7 +822,7 @@ test('private receipt reads check cancellation and current Mail authority before
   const { f, device, link } = fixture;
   const before = structuredClone(f.provider.rows);
   const controller = new AbortController();
-  const read = reader => reader(device.scope, link, controller.signal);
+  const read = reader => reader(device.scope, link, controller.signal, true);
   for (const change of [
     m => { m.audit.dedicated = false; }, m => { m.audit.forwardingDisabled = false; },
     m => { m.audit.expiresAt = f.state.at; }, m => { m.audit = { ...m.audit }; },
@@ -784,7 +859,7 @@ test('withdrawal or earlier telephone expiry during the first inbox GET stops fu
       if (stop === 'expiry') f.state.at = device.state.authority.expiresAt;
       return fetch(...args);
     };
-    await assert.rejects(createDevelopmentReceiptReader(host)(device.scope, link, new AbortController().signal));
+    await assert.rejects(createDevelopmentReceiptReader(host)(device.scope, link, new AbortController().signal, true));
     assert.ok(f.state.at < device.scope.visit.expiresAt);
     assert.equal(reads, 1);
     assert.deepEqual([...f.provider.rows.values()].filter(r => !before.has(r.OPERATION_KEY)).map(r => r.KIND),
@@ -869,7 +944,7 @@ test('a cold worker verifies the acknowledged answer before playback and complet
   await peer.receive(f.ended());
   assert.equal(await peer.receive(f.hangup()), 'created');
   f.state.arrived = f.state.at;
-  const result = await peer.tablet.readResult(device.scope, link);
+  const result = await peer.tablet.readResult(device.scope, link, undefined, true);
   assert.equal(result.request.callbackNumber, finalNumber);
   assert.equal(result.delivery.receivedAt, f.state.at);
   assert.equal(f.state.submitted.length, 1);
@@ -1136,7 +1211,7 @@ test('fresh receipt-only workers share one check and never advance a competing o
   await f.cold().tool(f.tool());
   await next(f.ended(), 'waiting');
   await next(f.hangup(), 'created');
-  const view = () => f.cold({ submit: undefined, ...mailbox(f, true) }).tablet.readResult(device.scope, link);
+  const view = () => f.cold({ submit: undefined, ...mailbox(f, true) }).tablet.readResult(device.scope, link, undefined, true);
   const history = () => [...f.provider.rows.values()].filter(row => row.KIND === 'inbox_check');
   const state = f.provider.state;
   state.lose = true;
@@ -1180,7 +1255,7 @@ test('Stop, withdrawal, route drift or a delayed reservation reply consumes the 
       else if (change === 'route') f.pin.immutableRelease = false;
       else f.state.at += 301;
     };
-    const view = () => f.cold().tablet.readResult(device.scope, link);
+    const view = () => f.cold().tablet.readResult(device.scope, link, undefined, true);
     if (change === 'stop' || change === 'withdrawn') await assert.rejects(view());
     else if (change === 'route') assert.equal((await view()).delivery.receivedAt, undefined);
     else {
@@ -1200,7 +1275,7 @@ test('fresh tablet workers share the original inbox deadline and still recover v
     assert.equal(await f.cold().tool(f.tool()), 'waiting');
     await next(f.ended(), 'waiting');
     await next(f.hangup(), 'created');
-    const view = () => f.cold().tablet.readResult(device.scope, link);
+    const view = () => f.cold().tablet.readResult(device.scope, link, undefined, true);
     f.state.at += delay;
     f.state.arrived = f.state.at;
     const reads = f.state.inboxReads || 0;
@@ -1237,7 +1312,7 @@ test('fresh workers reconstruct every event through the protected tablet with on
   assert.equal(initial.delivery.receivedAt, undefined);
   f.state.at += 5300;
   f.state.arrived = f.state.at;
-  const received = await view();
+  const received = await f.cold().tablet.readResult(device.scope, link, undefined, true);
   assert.equal(received.delivery.receivedAt, f.state.at);
   f.state.arrived = null;
   assert.deepEqual(await view(), received);
@@ -1261,7 +1336,7 @@ test('cold receipt readers batch call and mail progress but recheck authority af
   await next(f.hangup(), 'created');
   f.state.arrived = f.state.at;
   const effects = f.provider.state;
-  const view = () => f.cold({ submit: undefined, ...mailbox(f, true) }).tablet.readResult(device.scope, link);
+  const view = () => f.cold({ submit: undefined, ...mailbox(f, true) }).tablet.readResult(device.scope, link, undefined, true);
   // The first lookup also reserves a shared check, reads back its owner
   // and verifies the visit again. A persisted receipt needs no reservation.
   // Count both stores so moving a lookup cannot disguise a regression.
@@ -1313,7 +1388,7 @@ async function officeVisit(t) {
   await assert.rejects(peer.tablet.reconcileOffice(...args, f.state.at));
   f.state.arrived = f.state.at;
   f.state.at += 5300; // Respect the last permitted start plus the check interval.
-  await peer.tablet.readResult(...args);
+  await peer.tablet.readResult(...args, undefined, true);
   const [{ operationKey, inboxRef }] = peer.rows('DemoNotifications');
   assert.ok(inboxRef);
   f.state.at += 100;
@@ -1419,7 +1494,7 @@ test('separate workers can settle a late tool after hangup and recover an uncert
   const peer = f.cold({ submit: undefined, ...reader });
   assert.deepEqual(Object.keys(peer).sort(), ['rows', 'tablet']);
   assert.deepEqual(Object.keys(peer.tablet), ['readResult']);
-  const result = await peer.tablet.readResult(device.scope, link);
+  const result = await peer.tablet.readResult(device.scope, link, undefined, true);
   assert.equal(result.delivery.status, 'uncertain');
   assert.equal(result.delivery.receivedAt, f.state.arrived);
   assert.equal(f.state.submitted.length, 1);
@@ -1430,7 +1505,8 @@ test('a project mismatch or missing send role cannot consume a fresh notificatio
   const { f, device, link } = await separateWorkers(t);
   assert.throws(() => f.cold({ mailProjectId: '202' }));
   const options = { submit: undefined, ...mailbox(f, true) };
-  for (const method of ['readAnsweredCall', 'readProgress', 'readProgressBatch', 'recordProgress', 'reserveInboxCheck']) {
+  for (const method of ['readAnsweredCall', 'readProgress', 'readProgressBatch', 'recordProgress',
+    'reserveInboxCheck', 'readInboxClosed']) {
     assert.throws(() => f.cold(options, { [method]: undefined }), method);
   }
   const peer = f.cold(options);
@@ -2180,7 +2256,11 @@ test('one notification permits at most twelve spaced reservations across restart
   const winner = await authorize();
   let at = NOW;
   const attempt = (input = row, ref = winner) => c.open().reserveInboxCheck(input, ref, () => at);
+  const closed = () => c.open().readInboxClosed(row, winner, () => at);
   const history = () => [...c.rows.values()].filter(record => record.KIND === 'inbox_check');
+  let edge = NOW + 60_000;
+  assert.equal(await c.open().readInboxClosed(row, winner, () => edge++), true);
+  assert.equal(history().length, 0);
   for (let i = 0; i < 12; i++) {
     const slot = await attempt();
     assert.deepEqual(slot, { at, until: at + 300, closed: i === 11 });
@@ -2192,6 +2272,7 @@ test('one notification permits at most twelve spaced reservations across restart
     }
   }
   at = NOW + 60_000;
+  assert.equal(await closed(), true);
   assert.deepEqual(await attempt(), { closed: true });
   assert.equal(history().length, 12);
   await assert.rejects(attempt({ ...row, claimed: NOW + 1 }));
@@ -2202,6 +2283,7 @@ test('one notification permits at most twelve spaced reservations across restart
     [{ ...first, CONTENT: '{}' }], [{ ...first, SEAL: '0'.repeat(64) }],
     [{ ...first, ROWID: '999' }, second], [...history(), first]]) {
     c.state.history = invalid;
+    await assert.rejects(closed());
     await assert.rejects(attempt());
   }
   c.state.history = [];
@@ -2474,6 +2556,9 @@ test('a delayed Catalyst read after request or submission can recover without a 
     await f.get(f.result, 'operations', peer);
     assert.equal(f.state.inboxReads || 0, 0);
     await page('/operations', peer.telnyx.tablet.readResult);
+    assert.equal(f.state.inboxReads || 0, 0);
+    const pending = await page('/request', peer.telnyx.tablet.readResult);
+    await checkReceipt(page, pending.body, peer.telnyx.tablet.readResult);
     assert.equal(f.rows('DemoCalls')[0].conflict, 0);
     assert.equal(f.state.submitted.length, 1);
     assert.ok(f.rows('DemoNotifications')[0].inboxRef);
@@ -2580,18 +2665,22 @@ test('the linked GET deadline stops new reservations, preserves spent slots and 
   f.state.arrived = f.state.at;
   const options = { submit: undefined, ...mailbox(f, true) };
   const count = kind => [...f.provider.rows.values()].filter(row => row.KIND === kind).length;
+  const pending = await device.page('/request', f.cold(options).tablet.readResult);
+  const proof = receiptProof(pending.body);
   const open = reserveInboxCheck =>
-    device.page('/request', f.cold(options, { reserveInboxCheck }).tablet.readResult);
+    device.page('/check-inbox', f.cold(options, { reserveInboxCheck }).tablet.readResult, undefined, proof);
   const result = await afterOperatorDeadline(t, open, f.provider.store.reserveInboxCheck);
-  assert.equal(result.statusCode, 200);
-  assert.match(result.body, /verification on hold/);
+  assert.equal(result.statusCode, 503);
   assert.doesNotMatch(result.body, /Alex|5550109/);
+  const revisited = await device.page('/request', f.cold(options).tablet.readResult);
+  assert.match(revisited.body, /Fictional slow drain/);
+  assert.equal(receiptProof(revisited.body), proof);
   assert.equal(count('inbox_check'), 0);
 
   const reserved = new AbortController();
   f.provider.state.pauseAction = 'inbox_check';
   f.provider.state.pauseCommand = () => reserved.abort();
-  const read = signal => f.cold(options).tablet.readResult(device.scope, link, signal);
+  const read = signal => f.cold(options).tablet.readResult(device.scope, link, signal, true);
   await assert.rejects(read(reserved.signal), { name: 'AbortError' });
   delete f.provider.state.pauseAction;
   await read();
@@ -2607,7 +2696,7 @@ test('the linked GET deadline stops new reservations, preserves spent slots and 
     inFlight.abort();
     return found;
   } });
-  await assert.rejects(slow.tablet.readResult(device.scope, link, inFlight.signal), { name: 'AbortError' });
+  await assert.rejects(slow.tablet.readResult(device.scope, link, inFlight.signal, true), { name: 'AbortError' });
   assert.ok(transport.aborted);
   assert.equal(count('inbox_check'), 2);
   assert.equal(f.state.inboxReads, 1);

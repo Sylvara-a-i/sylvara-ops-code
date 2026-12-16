@@ -242,13 +242,17 @@ function emptyRequest(assignment, operations = false) {
   return `<section class="card empty"><h2>${operations ? 'No current request' : 'No verified request'}</h2><p>${detail}</p></section>`;
 }
 
-function manualCheck(base, ref, assignment, request, delivery) {
+function manualCheck(base, ref, receiptRef, assignment, request, delivery) {
   if (typeof ref !== 'string' || !/^[a-f0-9]{64}$/.test(ref)) return null;
   const waiting = !request && assignment === 'waiting';
   const pending = request && assignment === 'linked' && ['accepted', 'pending', 'uncertain'].includes(delivery?.status)
     && delivery.receiptCheckClosed !== true && delivery.receivedAt === undefined && delivery.acknowledgedAt === undefined;
   if (!waiting && !pending) return null;
-  return { path: base + '/check-request/' + ref, label: waiting ? 'Check for request' : 'Check inbox receipt' };
+  if (pending && (typeof receiptRef !== 'string' || !/^[a-f0-9]{64}$/.test(receiptRef) || receiptRef === ref)) return null;
+  const returnTo = base + '/check-request/' + ref;
+  const control = waiting ? `<a class="button" href="${returnTo}">Check for request</a>`
+    : `<form method="post" action="${base}/check-inbox">${proofField(receiptRef)}<button type="submit">Check inbox receipt</button></form>`;
+  return { returnTo, control };
 }
 
 function requestPanel(report, delivery, now, callbackLabel, assignment) {
@@ -289,7 +293,7 @@ function channelAttribute(name, revision) {
 
 // Authentication, record ownership and receipt verification belong to the
 // host. Never fall back from an empty visit to a standalone synthetic record.
-function renderTablet({ page, basePath = '', proof, officeProof, displayRef, checkRef, hasReader, visit, closed, request,
+function renderTablet({ page, basePath = '', proof, officeProof, displayRef, checkRef, receiptRef, hasReader, visit, closed, request,
   delivery, notice, setupMs, hangupAt, assignment, linkedUntil, visitRevision, previousRevision, now = Date.now() }) {
   if (typeof basePath !== 'string' || !/^(?:\/[A-Za-z0-9_-]+)*\/?$/.test(basePath)
     || (!Object.hasOwn(pages, page) && page !== 'display') || !instant(now)) throw new Error('Tablet view unavailable.');
@@ -304,11 +308,11 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   // An assignment verifies a visit association, never the current carrier route.
   const routing = assignment === 'unassigned' || (!hasReader && !assignment && !request)
     ? ' Telephone routing is off.' : '';
-  const recheck = active && page === 'request' ? manualCheck(base, checkRef, assignment, request, delivery) : null;
-  // A hidden linked page can reopen only its original lookup. Once the
-  // receipt is final there is no further action, even after a tab restore.
+  const recheck = active && page === 'request' ? manualCheck(base, checkRef, receiptRef, assignment, request, delivery) : null;
+  // Returning to a hidden view may reopen its stored result but cannot
+  // spend a mailbox check. A final receipt needs no further action.
   const linkedPage = page === 'request' && linked;
-  const returnTo = linkedPage ? recheck?.path : base + '/prepare';
+  const returnTo = linkedPage ? recheck?.returnTo : base + '/prepare';
   const interactive = active || page === 'prepare';
   const watch = interactive ? channelAttribute('watch', visitRevision) : '';
   const clear = watch && !display && (active || closed === 'stopped') && previousRevision !== visitRevision
@@ -331,7 +335,6 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   } else if (active) {
     const link = typeof displayRef === 'string' && /^[0-9a-f]{64}$/.test(displayRef)
       ? `<a class="button" href="${base}/display/${displayRef}">Clean display</a>` : '';
-    const checkLink = recheck ? `<a class="button" href="${recheck.path}">${recheck.label}</a>` : '';
     const practice = display && !request && assignment === 'unassigned';
     body = introduction('Current visit', visit.companyName, (display ? 'Fictional details only.'
       : 'Keep the iPad with you. Clean display hides controls while you stay signed in.') + routing)
@@ -339,7 +342,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
           <p>This visit shows the business setup. A service request appears only after a verified call.</p></section>`
         : requestPanel(request, delivery, now, 'Confirmed callback', display && assignment === 'held' ? undefined : assignment))
       + (!display && !request && assignment === 'unassigned' ? practiceGuide(visit) : '')
-      + (display ? '' : `<div class="actions">${checkLink}${link}
+      + (display ? '' : `<div class="actions">${recheck?.control ?? ''}${link}
         <a href="${base}/prepare">Manage visit</a></div>`);
   } else {
     body = introduction('Visit closed', 'No active visit', 'There is no current request to display.');

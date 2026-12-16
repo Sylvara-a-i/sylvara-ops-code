@@ -31,7 +31,7 @@ async function persistLink({ scope, plan, secret, writer, auditor, timeoutMs, in
 
 // Recheck the original envelope and each independently stored observation.
 // An HTTP success, a claim, and an unreadable response are different states.
-async function delivery(plan, row, config, accepted) {
+async function delivery(plan, row, config, accepted, signal, checkInbox) {
   const { keySecret, now, telnyx: { effects } } = config;
   const { operationKey, messageKey, claimed, inboxRef, receivedAt, officeRef, acknowledgedAt } = row;
   if (row.status === null) return { status: 'not_sent' };
@@ -53,6 +53,8 @@ async function delivery(plan, row, config, accepted) {
     await effects.verify('inbox', operationKey,
       keyedDigest(keySecret, 'demo-inbox/2', [winner, messageKey, inboxRef, receivedAt]));
     result.receivedAt = receivedAt;
+  } else if (!checkInbox && row.status !== 'failed' && await effects.readInboxClosed(row, winner, now, signal)) {
+    result.receiptCheckClosed = true;
   }
   if (officeRef) {
     check(inboxRef && Number.isSafeInteger(acknowledgedAt) && acknowledgedAt >= receivedAt && acknowledgedAt <= now());
@@ -244,7 +246,8 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     return link;
   }
 
-  async function readResult(scope, link, signal) {
+  async function readResult(scope, link, signal, checkInbox = false) {
+    check(typeof checkInbox === 'boolean');
     signal?.throwIfAborted();
     // The assignment seals a shorter lifetime than the operator setup.
     // Waiting views can issue a refresh link, so they need the same bound.
@@ -295,7 +298,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     await effects.verify('request', row.operationKey, row.payloadDigest, row.report);
     const accepted = step(key, 'mail_accepted');
     let status = mail && row.status === null && JSON.parse(row.report).action === 'internal_review'
-      ? { status: 'held' } : await delivery(plan, row, config, accepted);
+      ? { status: 'held' } : await delivery(plan, row, config, accepted, signal, checkInbox);
     // The protected index rechecks admission, the paired reservation and
     // revocable consent. Never accept the unindexed conversation fallback.
     signal?.throwIfAborted();
@@ -303,7 +306,9 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     check(usage && observation.aiDurationMs === usage.aiDurationMs);
     let observed = row;
     let checksClosed = false;
-    if (row.status && !row.inboxRef && row.status !== 'failed') {
+    // Ordinary views verify the stored request and any durable receipt.
+    // Only a separate authenticated action may reserve a live inbox scan.
+    if (checkInbox && row.status && !row.inboxRef && row.status !== 'failed') {
       await confirmVisit();
       checksClosed = await refreshReceipt(plan, row, async () => {
         await verifyRoute(plan);
@@ -317,7 +322,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
       signal?.throwIfAborted();
       observed = ledger.current(plan);
       check(isDeepStrictEqual({ ...row, inboxRef: observed.inboxRef, receivedAt: observed.receivedAt }, { ...observed }));
-      if (observed.inboxRef) status = await delivery(plan, observed, config, accepted);
+      if (observed.inboxRef) status = await delivery(plan, observed, config, accepted, signal, checkInbox);
       if (mail && observed.inboxRef) await mail.saveInbox(plan, observed, signal);
       signal?.throwIfAborted();
       const latest = await verifyConversation(key, created.conversation, true);
