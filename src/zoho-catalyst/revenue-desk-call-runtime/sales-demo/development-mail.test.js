@@ -6,7 +6,7 @@ const { readFileSync } = require('node:fs');
 const { compileFunction } = require('node:vm');
 const { catalystSender, originalMail, mailTarget, keySecret, qaMailbox, mailFrom, NOW } = require('./demo-fixture');
 const { requestRow } = require('./development-mail-proof');
-const { readDeliveryProof } = require('./development-delivery-proof');
+const { readDevelopmentProof } = require('./development-delivery-proof');
 const { developmentMailKeys, developmentMailIntent, readDevelopmentDelivery,
   pinDevelopmentDelivery } = require('./development-mail');
 
@@ -117,10 +117,12 @@ test('one sterile notification, independently read inbox and separately observed
     deliveryDigest: pinDevelopmentDelivery({ row, binding, rows: state.rows, mail, now }) };
   const reader = { config: Object.freeze({ projectId: binding.projectId, environment: 'Development' }),
     zcql: () => ({ executeZCQLQuery(sql) {
-      assert.ok(Object.values(keys).every(key => sql.includes(key)));
-      return state.rows.toReversed().map(effect => ({ DemoVoiceEffectsV1: { ...effect } }));
+      assert.equal(sql, state.queries[0]);
+      return [row, ...state.rows].reverse().map(effect => ({ DemoVoiceEffectsV1: { ...effect } }));
     } }) };
-  assert.deepEqual(await readDeliveryProof(reader, tablet, row.OPERATION_KEY, now), acknowledged);
+  const proof = await readDevelopmentProof(reader, tablet, now);
+  assert.deepEqual(proof.delivery, acknowledged);
+  assert.deepEqual(proof.request, JSON.parse(row.CONTENT));
   assert.equal(state.posts.length, 1);
 });
 

@@ -315,14 +315,14 @@ its identity, period and status contract, including `ReportRunId`, `ClientId`,
 `DeploymentId`, `ReportType`, `PeriodStart`, `PeriodEnd`, `ReportVersion`,
 `GenerationStatus`, `ApprovalStatus`, `DeliveryStatus` and reconciliation/control
 projections. Durable state uses the existing unique `IdempotencyKey` and encrypted
-`ReportPayloadJson`. The held [ReportRuns schema proposal](config/report-run-schema.json)
-adds only nullable, nonunique INT `RD_REPORT_VERSION`, bounded from 1 through
-2147483647 for newly owned rows. Legacy rows remain unchanged with no backfill.
-Namespaced records keep them outside the new reader/writer. Fresh schema,
-encryption, uniqueness, conditional-update and
-readback acceptance are required before binding; the proposal has not been
-installed. Attempt records explicitly represent verification attempts, not
-completed reports, and every draft remains owner-review-required and not sent.
+`ReportPayloadJson`. Development metadata on December 16 matched the
+[ReportRuns contract](config/report-run-schema.json), including nullable,
+nonunique INT `RD_REPORT_VERSION` without a default. Newly owned rows use
+versions 1 through 2147483647. Keep legacy rows outside the new namespace.
+Do not recreate the column or backfill old rows. Recheck the target and
+grants before binding. Prove exclusive ownership, recovery from ambiguous
+writes and independent readback on the selected storage path. An attempt
+records verification work. Drafts remain unsent and require owner review.
 
 First-import checkpoint insertion also preserves existing schema coexistence.
 Some retained `AnalyticsSyncCheckpoints` tables require legacy identity and target

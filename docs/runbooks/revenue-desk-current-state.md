@@ -83,14 +83,34 @@ source tests, a linked lookup timeout prevents new receipt or office
 effects and preserves already issued reservations. Measure cold and
 repeat reads on the actual hosted worker before connecting the tablet.
 
+The [operator](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-operator.js)
+now checks an office form against the browser and visit assignment before
+the linked inbox lookup. It verifies the receipt again before checking the
+office record. The separate historical Storage proof uses one query for the
+original request and four possible delivery events. Source tests reject
+changed assignments, repeated keys and unrelated rows. Verify both reads
+in Development without reissuing the historical test.
+
+**Assisted authorization.** The [private review path](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md)
+checks the original consumed Form 1 and converted Lead before issuing a
+setup link and again before spending the single Deal write. Pin the original
+conversion time. A new read may have a later observation time. Verify the
+sandbox module readers, native entry and fresh authority independently
+before any external effect. Keep the original Journey inactive.
+
 **Reporting.** The five Development fact tables matched all 141 modeled
 column names, types and positions. Metadata cannot establish row freshness
 or completed imports. In the earlier Catalyst Development project the
 39 modeled outbox columns and 23 checkpoint columns matched the expected
 names, types, declared lengths, required flags and uniqueness. The separate
 verification digest column was also present. Keep that project and both
-tables through reconciliation and any approved migration. Verify the older
-mandatory fields on new inserts without rewriting prior records.
+tables through reconciliation and any approved migration. The outbox has
+11 required older fields without defaults. Verify their source mapping and
+how earlier consumers treat a new row before any insert. The existing
+[ReportRuns](../../src/zoho-catalyst/revenue-desk-analytics/config/report-run-schema.json)
+metadata also matched all 29 application columns and the four system names.
+Keep the existing nullable version column. Hosted ownership and recovery
+remain open.
 The private source check now reads all outbox versions
 before and after comparing the provider partition. Even a matching provider
 row cannot settle an ambiguous import. The private callback-request count

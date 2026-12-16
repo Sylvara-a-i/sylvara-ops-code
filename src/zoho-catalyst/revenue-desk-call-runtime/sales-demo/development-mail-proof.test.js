@@ -2,7 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { requestRow, verifyDevelopmentRequest, readDevelopmentRequest } = require('./development-mail-proof');
+const { requestRow, verifyDevelopmentRequest } = require('./development-mail-proof');
+const { keysFor, readDevelopmentProof } = require('./development-delivery-proof');
 const { finalNumber } = require('./demo-fixture');
 
 const binding = { projectId: '101', poolId: '202', expiresAt: '2026-01-01T00:00:00Z' };
@@ -16,15 +17,33 @@ test('the proof reader needs only a project-bound Development query and the orig
   };
   const pins = { job: binding, requestId: row.ROWID, requestOwner: row.OWNER };
   for (const config of [{}, { ...auditor.config, projectId: '999' }, { ...auditor.config, environment: 'Production' }]) {
-    await assert.rejects(readDevelopmentRequest({ ...auditor, config }, pins));
+    await assert.rejects(readDevelopmentProof({ ...auditor, config }, pins));
   }
   for (const drift of [{ requestId: 301 }, { requestOwner: 'unbound' }, { job: { ...binding, extra: true } }]) {
-    await assert.rejects(readDevelopmentRequest(auditor, { ...pins, ...drift }));
+    await assert.rejects(readDevelopmentProof(auditor, { ...pins, ...drift }));
   }
   assert.deepEqual(queries, []);
-  const proof = await readDevelopmentRequest(auditor, pins);
-  assert.deepEqual(queries, ["SELECT * FROM DemoVoiceEffectsV1 WHERE OPERATION_KEY = '" + row.OPERATION_KEY + "' LIMIT 2"]);
-  assert.deepEqual(proof, { operationKey: row.OPERATION_KEY, request: JSON.parse(row.CONTENT) });
+  const proof = await readDevelopmentProof(auditor, pins);
+  assert.deepEqual(queries, ['SELECT * FROM DemoVoiceEffectsV1 WHERE ' + [row.OPERATION_KEY, ...Object.values(keysFor(row))]
+    .map(key => "OPERATION_KEY = '" + key + "'").join(' OR ') + ' LIMIT 6']);
+  assert.deepEqual(proof, { operationKey: row.OPERATION_KEY, request: JSON.parse(row.CONTENT),
+    delivery: { status: 'unclaimed' } });
+});
+
+test('an unpinned delivery cannot conceal an unrelated, repeated or overflow record', async () => {
+  const pins = { job: binding, requestId: row.ROWID, requestOwner: row.OWNER };
+  const children = Object.entries(keysFor(row)).map(([KIND, OPERATION_KEY], i) =>
+    ({ KIND, OPERATION_KEY, ROWID: String(302 + i) }));
+  const [claim] = children;
+  for (const rows of [[claim], [row, { ...claim, ROWID: row.ROWID }], [row, { ...claim, ROWID: 302 }],
+    [row, { ...claim, OPERATION_KEY: 'b'.repeat(64) }], [row, { ...claim, KIND: 'submission' }],
+    [row, claim, { ...claim, ROWID: '400' }], [...children, row, row]]) {
+    let count = 0;
+    const auditor = { config: { projectId: binding.projectId, environment: 'Development' },
+      zcql: () => ({ executeZCQLQuery() { count++; return rows; } }) };
+    await assert.rejects(readDevelopmentProof(auditor, pins));
+    assert.equal(count, 1);
+  }
 });
 
 test('a historical request retains its exact synthetic report and grants no call or Mail evidence', () => {

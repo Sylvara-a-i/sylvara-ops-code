@@ -28,11 +28,7 @@ function setup() {
       state.queries.push(sql);
       if (sql.startsWith('SELECT * FROM DemoVoiceEffectsV1 ')) {
         if (state.readFailure) throw Error('private query failure');
-        if (sql.includes(' OR ')) {
-          if (state.mailFailure) throw Error('private receipt unavailable');
-          return (state.effects ?? []).map(r => ({ DemoVoiceEffectsV1: r }));
-        }
-        return (state.proofs ?? [proof]).map(r => ({ DemoVoiceEffectsV1: r }));
+        return [...(state.effects ?? []), ...(state.proofs ?? [proof])].map(r => ({ DemoVoiceEffectsV1: r }));
       }
       if (sql.endsWith("EVENT_KIND = 'mail_self_check' LIMIT 3")) return state.diagnostic || [];
       const match = /WHERE (OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
@@ -366,6 +362,7 @@ test('one manual GET follows a linked visit from waiting through receipt without
   assert.deepEqual(reads, Array(5).fill([s.scope, s.link]));
   assert.equal((await s.visit('/stop', { proof: tag })).statusCode, 409);
   assert.equal((await s.visit('/check-office', { proof: tag })).statusCode, 409);
+  assert.equal(reads.length, 5);
   assert.equal(s.writes, 1);
   assert.deepEqual(s.calls, []);
 });
@@ -495,6 +492,62 @@ test('only Operations can ask the independent office source about a confirmed re
   assert.equal((await s.visit('/check-office', { proof })).statusCode, 409);
   assert.equal(s.calls.length, 1);
   assert.equal(s.writes, 1);
+});
+
+test('a rejected office form cannot start a linked inbox lookup', async () => {
+  const s = await officeVisit();
+  const { page, proof } = await s.operations();
+  const cookie = s.cookie;
+  let reads = 0;
+  s.readResult = () => { reads++; return s.result; };
+  const reject = async candidate => {
+    assert.equal((await s.visit('/check-office', { proof: candidate })).statusCode, 409);
+    assert.equal(reads, 0);
+    assert.deepEqual(s.calls, []);
+  };
+  for (const i of [0, 31, 32, 63]) {
+    await reject(proof.slice(0, i) + (proof[i] === 'a' ? 'b' : 'a') + proof.slice(i + 1));
+  }
+  for (const invalid of [page.token, proof.slice(1), proof + 'a', 'z'.repeat(64)]) await reject(invalid);
+  s.cookie = '__Host-sylvara-visit=' + 'b'.repeat(64);
+  await reject(proof);
+  s.cookie = cookie;
+  s.user.user_id = '44';
+  await reject(proof);
+  s.user.user_id = '10';
+  s.rows[0].CONTENT = JSON.stringify({ ...s.link, seal: '3'.repeat(64) });
+  await reject(proof);
+  s.rows.shift();
+  await reject(proof);
+  assert.equal(s.writes, 1);
+});
+
+test('an old office form cannot spend the next linked company’s inbox budget', async () => {
+  const { company, keySecret } = require('./demo-fixture');
+  const { linkFor } = require('./tablet-binding');
+  const { preparePlan } = require('./evidence');
+  const s = await officeVisit();
+  const { proof } = await s.operations();
+  assert.equal((await s.visit('/stop', { proof: (await s.visit('/prepare')).token })).statusCode, 303);
+  const next = company('b');
+  next.route.opensAt = s.time;
+  assert.equal((await s.visit('/start', { companyName: next.companyName, hours: next.hours, preset: 'heater',
+    services: next.services.join(', '), serviceArea: next.serviceArea.join(', '),
+    proof: (await s.visit('/prepare')).token })).statusCode, 303);
+  const row = s.rows.at(-1);
+  const scope = { ...s.scope, revision: row.REVISION_KEY, visit: JSON.parse(row.CONTENT).visit };
+  const link = linkFor(scope, preparePlan(next, keySecret), keySecret);
+  s.rows.unshift({ ...link, ROWID: '11' });
+  let reads = 0;
+  s.readResult = () => { reads++; return null; };
+  const rejected = await s.visit('/check-office', { proof });
+  assert.equal(rejected.statusCode, 409);
+  assert.doesNotMatch(rejected.body, /Harbor|Pine|Slow drain/);
+  assert.equal(reads, 0);
+  assert.deepEqual(s.calls, []);
+  assert.equal(s.writes, 3);
+  checkPath(await s.visit('/request'), 'Check for request');
+  assert.equal(reads, 1);
 });
 
 test('a missing, stale or changed binding never reaches the office source', async () => {
@@ -666,10 +719,9 @@ test('separate proof requires the exact historical request and never claims rece
   assert.equal(proof.statusCode, 200);
   assert.deepEqual(s.scopes, ['user', 'admin']);
   assert.deepEqual(s.queries, [
-    "SELECT * FROM DemoVoiceEffectsV1 WHERE OPERATION_KEY = '" + s.proof.OPERATION_KEY + "' LIMIT 2",
+    'SELECT * FROM DemoVoiceEffectsV1 WHERE ' + [s.proof.OPERATION_KEY, ...Object.values(keysFor(s.proof))]
+      .map(key => "OPERATION_KEY = '" + key + "'").join(' OR ') + ' LIMIT 6',
     "SELECT * FROM DemoOperatorEventsV1 WHERE EVENT_KIND = 'mail_self_check' LIMIT 3",
-    'SELECT * FROM DemoVoiceEffectsV1 WHERE ' + Object.values(keysFor(s.proof))
-      .map(key => "OPERATION_KEY = '" + key + "'").join(' OR ') + ' LIMIT 5',
   ]);
   assert.match(proof.body, /No claim found/);
   assert.match(proof.body, /Fictional slow drain/);
@@ -716,7 +768,7 @@ test('a caller cannot select a historical proof or attach it to the current visi
   await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
   assert.match((await s.visit('/proof')).body, /Fictional slow drain/);
   assert.doesNotMatch((await s.visit('/request')).body, /Fictional slow drain/);
-  assert.equal(s.queries.filter(sql => sql.includes('DemoVoiceEffectsV1')).length, 2);
+  assert.equal(s.queries.filter(sql => sql.includes('DemoVoiceEffectsV1')).length, 1);
   assert.equal(s.writes, 1);
 });
 
@@ -790,7 +842,7 @@ test('a reviewed inbox after response loss does not establish send acceptance or
 
 test('an incomplete, future, changed or unreadable receipt fails closed without sending or falling back', async () => {
   for (const change of [
-    s => { s.mailFailure = true; },
+    s => { s.readFailure = true; },
     s => { s.effects = []; },
     s => { s.effects.pop(); },
     s => { s.effects[1] = s.effects[0]; },

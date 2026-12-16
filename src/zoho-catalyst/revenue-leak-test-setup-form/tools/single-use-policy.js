@@ -105,7 +105,7 @@ function bindPins({ pinned, material }) {
   const scope = structuredClone(pinned);
   exact(scope, ["action", "environment", "projectHash", "organizationHash", "sourceRevision", "artifactHash",
     "leadId", "dealId", "contactId", "accountId", "journeyId", "journeyBindingDigest", "issueRequestKey", "preimageDigest",
-    "form1ReceiptDigest", "formIdentityHash", "formVersion", "reviewerPrincipalHash", "auditorPrincipalHash",
+    "form1ReceiptDigest", "convertedAt", "formIdentityHash", "formVersion", "reviewerPrincipalHash", "auditorPrincipalHash",
     "reader", "writer", "grantDigest",
     "grantMode", "storageDigest", "verifierKeyHash", "epoch", "start", "end", "expiresAt"]);
   check(scope.action === ACTION && scope.environment === "development" &&
@@ -115,7 +115,8 @@ function bindPins({ pinned, material }) {
     typeof scope.sourceRevision === "string" && /^[0-9a-f]{40}$/.test(scope.sourceRevision) &&
     [scope.leadId, scope.dealId, scope.contactId, scope.accountId].every(crmId) &&
     new Set([scope.leadId, scope.dealId, scope.contactId, scope.accountId]).size === 4 &&
-    journeyId(scope.journeyId) &&
+    journeyId(scope.journeyId) && typeof scope.convertedAt === "string" &&
+    Number.isFinite(Date.parse(scope.convertedAt)) && new Date(scope.convertedAt).toISOString() === scope.convertedAt &&
     typeof scope.formVersion === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(scope.formVersion) &&
     [scope.start, scope.end, scope.expiresAt].every(Number.isSafeInteger) &&
     scope.start < scope.end && scope.end - scope.start <= 300_000 &&

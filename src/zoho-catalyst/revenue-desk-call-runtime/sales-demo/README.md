@@ -273,6 +273,15 @@ owner self-check and this synthetic request have different keys. With no
 reviewed delivery evidence, Storage proof shows either **No claim found** or
 **On hold**. Neither status authorizes another attempt.
 
+The tablet and private worker look up the historical request and four
+possible delivery events in one statement. Only the original job and
+winning owner select the request. Reject a repeated row, unexpected key
+or more than five records, regardless of order. Check the separate owner
+diagnostic only after the stored request verifies. To qualify the hosted
+read, open Storage proof twice after sign-in. Compare the example and
+delivery label with independent storage readback, confirm the journal
+and effects are unchanged and check that Request still excludes the example.
+
 1. After a separately authorized test, independently read the pinned original
    request and all four operation keys from `developmentMailKeys`. Reject
    partial pages. Keep the original request separate from the effect rows.
@@ -321,7 +330,10 @@ The rehearsal reconciliation route is unavailable for linked visits.
    Verify one matching office effect and its encrypted checkpoint. Repeat
    the read on a fresh worker. The original submission and inbox times must
    remain intact. The acknowledgment cannot establish a completed callback.
-3. Exercise Stop during lookup, a stale form, duplicate evidence, a missing
+3. Submit an old office form after changing visits. Verify rejection before
+   any linked inbox read, reservation or office check. For a current form,
+   confirm the stored receipt time again before contacting the office source.
+4. Exercise Stop during lookup, a stale form, duplicate evidence, a missing
    checkpoint and a lost reply. Hold contradictory results. Reconcile the
    original records without sending again. For containment remove the
    injected office reader and action, retain all claims and recheck access.

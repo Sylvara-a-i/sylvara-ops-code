@@ -1273,6 +1273,7 @@ function singleUseFixtureBackend({ config, pins, now }, existing, rows, state, s
   const pinned = { action: singleUse.ACTION, environment: "development", projectHash: state.closure.projectHash,
     organizationHash: config.crmOrganizationHash, sourceRevision: config.sourceRevision, artifactHash: hash("artifact"),
     leadId: "1000000001", contactId, accountId, dealId, journeyId: existing.deal.Intake_Submission_ID,
+    convertedAt: new Date(modified).toISOString(),
     issueRequestKey: pins.issueRequestKey,
     journeyBindingDigest: pins.journeyBindingDigest, preimageDigest: pins.preimageDigest,
     formIdentityHash: config.formIdentityHash, formVersion: config.form2FormVersion, reviewerPrincipalHash: "b".repeat(64),
@@ -1304,7 +1305,9 @@ function singleUseFixtureBackend({ config, pins, now }, existing, rows, state, s
     noAlternateConsumer: true, callbackDeliveryDenied: true });
   state.writerBinding = structuredClone(writer);
   state.readerBinding = structuredClone(reader);
-  return { ...signing, ...independent, fetchImpl: transport.fetchImpl,
+  const { form1, conversion, ...readers } = assistedReaders(pinned, now);
+  Object.assign(state, { form1, conversion });
+  return { ...signing, ...independent, ...readers, fetchImpl: transport.fetchImpl,
     resolveReader: async () => ({ binding: state.readerBinding, authorization: await transport.readAuthorizationProvider() }),
     resolveWriter: async () => ({ binding: state.writerBinding, authorization: await transport.writeAuthorizationProvider() }),
   };
@@ -1428,6 +1431,9 @@ test("single-use rejects incompatible native conversion pins before Issue", asyn
     }
   }
   assert.throws(() => bind({ leadId: dealId }), invalid);
+  for (const convertedAt of [undefined, modified, "invalid", START]) assert.throws(() => bind({ convertedAt }), invalid);
+  assert.notEqual(bind({ convertedAt: new Date(START).toISOString() }).approval.authorityDigest,
+    bind({}).approval.authorityDigest);
   assert.throws(() => bind({ form1ReceiptDigest: "unknown" }), invalid);
   const { form1ReceiptDigest, ...legacy } = independent.pinned;
   assert.throws(() => singleUse.createPolicy({ ...independent, now: f.deps.now,
@@ -1446,6 +1452,7 @@ test("single-use authenticates Issue before reading either sandbox Connection", 
   const f = await preIssueFixture(t);
   await assert.rejects(f.stage.issue(post("/issue", { dealId, issueRequestId },
     f.deps.config.submissionHeaderSecret), f.existing), issueHeld);
+  assert.equal(f.state.form1.reads, 0);
   assert.equal(f.state.gets + f.state.writes.length + f.rows.Sessions.length, 0);
 });
 
@@ -1459,8 +1466,46 @@ test("single-use verifies both Connections and every live record before spending
   assert.equal(await f.issue(), "staged");
   assert.deepEqual(reads, ["Contacts", "Accounts", "Deals", "Deals"]);
   assert.equal(f.state.gets, 6);
+  assert.equal(f.state.form1.reads, 2);
   assert.equal(f.rows.Sessions.length, 1);
   assert.equal(f.state.writes.length + f.rows.Proofs.length + f.journal.events.length, 0);
+});
+
+test("single-use checks the pinned assisted session around native conversion before Issue", async t => {
+  for (const change of [
+    s => s.form1.rows.pop(),
+    s => s.form1.rows.push(structuredClone(s.form1.rows[0])),
+    s => { s.form1.rows[0].REVOKED_AT = modified; },
+    s => { s.form1.onConversionRead = () => { s.form1.rows[0].ROWID = "72"; }; },
+    s => { s.conversion.originalLeadId = "1000000002"; },
+    s => { s.conversion.journeyId += "-other"; },
+    s => { s.conversion.accountId = "1000000002"; },
+    s => { s.conversion.contactId = "1000000002"; },
+    s => { s.conversion.dealId = "1000000002"; },
+    s => { s.conversion.convertedAt = new Date(START - 1000).toISOString(); },
+    s => { s.form1.observedAt = START - 1; },
+    s => { s.form1.observedAt = START + 1; },
+  ]) {
+    const f = await preIssueFixture(t);
+    change(f.state);
+    await assert.rejects(f.issue, issueHeld);
+    assert.ok(f.state.form1.reads > 0);
+    assert.deepEqual(f.rows, { Sessions: [], Prefills: [], Receipts: [], Proofs: [] });
+    assert.equal(f.state.writes.length + f.journal.events.length, 0);
+  }
+});
+
+test("single-use refreshes native observations after Issue while preserving the original conversion", async t => {
+  const f = await singleFixture(t);
+  assert.equal(f.state.form1.reads, 2);
+  const observations = [];
+  f.state.form1.onConversionRead = () => observations.push(f.current.ms);
+  f.journal.afterReserve = () => { f.current.ms++; };
+  await f.commit();
+  assert.equal(f.state.form1.reads, 6);
+  assert.equal(observations.length, 2);
+  assert.ok(Date.parse(f.rows.Sessions[0].ISSUED_AT) < observations[0] && observations[0] < observations[1]);
+  assert.equal(f.state.writes.length, 1);
 });
 
 for (const [name, beforePin] of Object.entries({
@@ -1604,6 +1649,9 @@ test("single-use rejects an incomplete or privileged grant even when a matching 
 });
 
 for (const [reason, change] of Object.entries({
+  "replaced Form 1": f => { f.state.form1.rows[0].ROWID = "72"; },
+  "stale conversion observation": f => { f.state.form1.observedAt = START; },
+  "conversion after Issue": f => { f.state.conversion.convertedAt = new Date(START + 1000).toISOString(); },
   "approval omitted": f => delete f.state.intent.residualApproval,
   "residual scope declined": f => f.state.intent.residualApproval.acceptBroaderGrant = false,
   "other action": f => f.state.intent.action = "commit-reviewed-form2-v1",
@@ -1652,6 +1700,17 @@ for (const [reason, change] of Object.entries({
   "Cadence": f => f.state.isolation.cadences++,
   "automatic review": f => f.state.isolation.reviewDispatch = true,
   "expired lease": f => { f.journal.afterReserve = () => { f.current.ms += 30_000; }; },
+  "Form 1 revoked after reservation": f => {
+    f.journal.afterReserve = () => { f.state.form1.rows[0].REVOKED_AT = modified; };
+  },
+  "conversion changed after reservation": f => {
+    f.journal.afterReserve = () => { f.state.conversion.convertedAt = new Date(START - 1000).toISOString(); };
+  },
+  "Form 1 changed during the final conversion read": f => {
+    f.journal.afterReserve = () => {
+      f.state.form1.onConversionRead = () => { f.state.form1.rows[0].ROWID = "72"; };
+    };
+  },
   "revoked during reservation": f => { f.journal.afterReserve = () => { f.state.authority.revoked = true; }; },
   "grant change during reservation": f => { f.journal.afterReserve = () => { f.state.grant.complete = false; }; },
   "signature removed during reservation": f => {
@@ -1823,46 +1882,48 @@ function assistedForm1Row(pinned) {
   };
 }
 
-function assistedForm1(f) {
+function assistedReaders(pinned, now, onConversionRead) {
   const { FIELDS, TABLE } =
     require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-source-reader");
-  const { config, pinned } = f.options;
+  const { createConfigurationConversionReader } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-conversion-reader");
   const row = assistedForm1Row(pinned);
-  Object.assign(config, { form1DestinationSha256: row.FORM_IDENTITY_HASH, platformTimeoutMs: 500 });
   const form1 = { rows: [row], reads: 0 };
-  f.options.queryAssistedForm1 = async statement => {
+  async function queryAssistedForm1(statement) {
     assert.equal(statement, "SELECT " + FIELDS.join(", ") + " FROM " + TABLE +
       " WHERE INTAKE_SUBMISSION_ID = '" + pinned.journeyId + "' LIMIT 2");
     form1.reads++;
     return form1.rows.map(record => ({ [TABLE]: structuredClone(record) }));
-  };
-  return form1;
-}
-
-function inactivePreparation(f, onConversionRead) {
-  const { prepareSingleUseInactive } = require("./private-voice-evidence");
-  const { createConfigurationConversionReader } =
-    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-conversion-reader");
-  const { syntheticPreparationInputs } = require("../../revenue-desk-release/test/fixtures/free-test-preparation");
-  const [{ review }] = syntheticPreparationInputs();
-  review.notificationHandoff.acknowledgedAt = new Date(START).toISOString();
-  review.serviceAreaSourceText = f.existing.account.Primary_Service_Area;
-  review.serviceArea = { cities: ["Synthetic County"], zips: [] };
-  const conversion = { originalLeadId: f.options.pinned.leadId, accountId, contactId, dealId,
-    journeyId: f.options.command.journeyId, convertedAt: modified };
-  const form1 = assistedForm1(f);
+  }
+  const conversion = { originalLeadId: pinned.leadId, accountId, contactId, dealId,
+    journeyId: pinned.journeyId, convertedAt: modified };
   async function getNativeConversion(id) {
-    assert.equal(id, f.options.pinned.leadId);
-    onConversionRead?.(conversion, form1);
+    assert.equal(id, pinned.leadId);
+    (onConversionRead ?? form1.onConversionRead)?.(conversion, form1);
     return {
-      data: [{ id, Converted__s: true, Intake_Submission_ID: conversion.journeyId,
+      data: [{ id: conversion.originalLeadId, Converted__s: true, Intake_Submission_ID: conversion.journeyId,
         Converted_Account: { id: conversion.accountId }, Converted_Contact: { id: conversion.contactId },
         Converted_Deal: { id: conversion.dealId }, Converted_Date_Time: conversion.convertedAt,
         Modified_Time: conversion.convertedAt }],
       info: { count: 1, more_records: false },
     };
   }
-  f.options.conversionReader = createConfigurationConversionReader({ now: f.deps.now, crm: { getNativeConversion } });
+  const conversionReader = createConfigurationConversionReader({ now: () => form1.observedAt ?? now(),
+    crm: { getNativeConversion } });
+  return { conversion, form1, form1DestinationSha256: row.FORM_IDENTITY_HASH, queryAssistedForm1, conversionReader };
+}
+
+function inactivePreparation(f, onConversionRead) {
+  const { prepareSingleUseInactive } = require("./private-voice-evidence");
+  const { syntheticPreparationInputs } = require("../../revenue-desk-release/test/fixtures/free-test-preparation");
+  const [{ review }] = syntheticPreparationInputs();
+  review.notificationHandoff.acknowledgedAt = new Date(START).toISOString();
+  review.serviceAreaSourceText = f.existing.account.Primary_Service_Area;
+  review.serviceArea = { cities: ["Synthetic County"], zips: [] };
+  const { form1, conversion, form1DestinationSha256, ...readers } =
+    assistedReaders(f.options.pinned, f.deps.now, onConversionRead);
+  Object.assign(f.options.config, { form1DestinationSha256, platformTimeoutMs: 500 });
+  Object.assign(f.options, readers);
   return { review, conversion, form1, run: () => prepareSingleUseInactive(f.options, review) };
 }
 
@@ -2135,7 +2196,7 @@ test("single-use HTTP abort after a matching mutation stays spent through a data
 test("single-use measures closed review and lease reads independently of later staging", async t => {
   const f = await singleFixture(t, { grantMode: "minimum" });
   const trace = [];
-  const mark = phase => trace.push([phase, f.state.gets, f.reads(), f.state.writes.length]);
+  const mark = phase => trace.push([phase, f.state.gets, f.reads(), f.state.form1.reads, f.state.writes.length]);
   mark("inspected");
   const insert = f.adapter.insertRow;
   f.adapter.insertRow = (table, row) => {
@@ -2150,8 +2211,8 @@ test("single-use measures closed review and lease reads independently of later s
   await f.commit();
   mark("finished");
   assert.deepEqual(trace, [
-    ["inspected", 15, 3, 0], ["lease", 23, 6, 0], ["reserved", 28, 6, 0],
-    ["dispatched", 32, 9, 1], ["sealed", 46, 15, 1], ["finished", 50, 15, 1],
+    ["inspected", 15, 3, 2, 0], ["lease", 23, 6, 4, 0], ["reserved", 28, 6, 4, 0],
+    ["dispatched", 32, 9, 6, 1], ["sealed", 46, 15, 6, 1], ["finished", 50, 15, 6, 1],
   ]);
 });
 

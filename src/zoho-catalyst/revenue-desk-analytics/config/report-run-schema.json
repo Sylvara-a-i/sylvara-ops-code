@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "status": "held-local-proposal-not-installed",
+  "status": "development-column-observed-runtime-held",
   "table": "ReportRuns",
-  "observed_requirements_date": "2026-09-29",
+  "observed_requirements_date": "2026-12-16",
   "existing_system_columns": [
     "ROWID",
     "CREATORID",
@@ -194,5 +194,5 @@
   "state": "Use existing encrypted ReportPayloadJson for canonical state, bounded to 9500 UTF-8 bytes, with mandatory identity, actual terminal period and status projections independently checked on readback. A verified draft stores its exact resource/version/hash receipt in existing encrypted ReportObjectKey. Verification attempts are explicitly not generated reports.",
   "delivery_boundary": "Generated drafts remain NotSent and owner review is a separate state. A separately protected, initially disabled report_delivery_v1 workflow may send the completed/fresh/validated summary once to the explicitly verified per-test Contact recipient under standing initial-delivery authority. Manual resend requires exact revision/recipient confirmation. Provider acceptance is not inbox receipt, read or follow-up. No live delivery binding is installed.",
   "legacy_rows": "Preserve every existing row and column. RD_REPORT_VERSION remains null for legacy rows; no default, backfill, reset, migration or deletion is proposed.",
-  "activation": "Only the nullable RD_REPORT_VERSION column is an additive proposal. Existing-column entries record observed requirements, not requested additions. Fresh authorized Development identity/schema readback, exact type/encryption/unique constraints, conditional-update and ambiguous-write qualification, private destination binding and trusted factory composition remain prerequisites. No new table, queue, cron or environment toggle is proposed. This file authorizes no live schema or data write."
+  "activation": "Development metadata matched the modeled columns including nullable RD_REPORT_VERSION. Do not recreate the column or backfill legacy rows. Recheck the exact project, table, grants and constraints before use. Qualify durable ownership, ambiguous writes, independent readback, private destination binding and the trusted host separately. This file authorizes no schema change, row write or activation."
 }
