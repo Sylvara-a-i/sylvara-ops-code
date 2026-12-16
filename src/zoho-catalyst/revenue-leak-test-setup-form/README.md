@@ -155,9 +155,49 @@ It deliberately does not update `Pipeline`, `Stage`, `Setup_Access_Issue_Request
 
 ### Independent sandbox check
 
-[verifySandboxConnection](tools/verify-sandbox-connection.js) is an unregistered private helper for one reviewed Form 1 or Form 2 Connection. A trusted Development host supplies the owning Catalyst SDK app, private pins and a bounded HTTP transport. Never use request fields for these inputs. Verify the grant’s principal and scopes separately. Exclude linked-record writers from the single-Deal path.
+[The private Job](tools/sandbox-connection-job.js) runs [verifySandboxConnection](tools/verify-sandbox-connection.js) for one reviewed Form 1 or Form 2 Connection. It has no registered target, HTTP endpoint, scheduler or route. The separate package excludes both controllers, record clients, Data Store operations and mail. It shares the Setup client's exact sandbox response check. Verify the grant’s principal and scopes separately. Exclude linked-record writers from the single-Deal path.
 
 Pin `deploymentEnvironment` to `development`, `expectedCatalystProjectIdSha256` to the approved project, `connectionLinkName` to the reviewed grant and `crmOrganizationHash` to the independently verified sandbox `zgid` digest. The check permits one organization GET and checks the same credential before and after it. Keep only the role and pass or hold outcome in the restricted review record. Any failure holds that role. A match proves only organization binding at observation time. It grants no record access or issuance approval.
+
+#### Private Job smoke check
+
+1. Run `npm run ci` inside the Setup function. From the component root run
+   `python -B tools/test_build_sandbox_connection_job.py` with a patched Node 24
+   runtime (24.22.1 or newer), Python 3.12+ and the locked offline npm cache.
+   The tests exercise both SDK context shapes, changed credentials, expired
+   approvals, malformed replies, project drift and the extracted synthetic ZIP.
+2. Before any native check, independently confirm the owning Development
+   project, Function pool, grant and sandbox identity. Never substitute a
+   sandbox resource ID for the CRM organization identifier. Review the exact
+   principal, access, target, cost and rollback. Do not reuse a consumed run.
+3. In the repository's ignored `.codex-tmp` directory, create a private JSON
+   file with the four pins above, `expectedPoolIdSha256`, `role`, `runId` and
+   `expiresAt`. Use lowercase SHA-256 of each exact decimal ID string.
+   Choose one of `form1_reader`, `form1_writer`, `form2_reader` and
+   `form2_deal_writer`. The role records the reviewed grant and cannot
+   establish its privileges. Use a fresh random 32-character lowercase hex
+   run ID and a UTC ISO timestamp with milliseconds within 15 minutes.
+   Keep credentials and personal data out of this file.
+4. From a clean, approved revision, run
+   `python -B tools/build-sandbox-connection-job.py --binding <private-json> --output <unused-private-zip>`.
+   Both paths must be directly under `.codex-tmp`. Compare the reviewed ZIP
+   digest before any separately authorized installation of only the
+   `forms_sandbox_check` Job. Keep shared manifests and callers unchanged.
+5. With separate execution approval, submit one [Function Job](https://docs.catalyst.zoho.com/en/serverless/help/functions/job-functions/)
+   with zero retries. Pass only `mode` set to `verify_sandbox` and the matching
+   `runId`. The run ID correlates the request to the package. It never selects
+   a Connection. Require explicit Development metadata before SDK access.
+   Verify the pinned US Catalyst API origin and remote execution. Keep
+   SDK and Node debugging off so request details stay out of Job logs.
+   Read back the exact Job, one execution, status, unchanged targets and no
+   downstream effects. Each lookup and GET requires more than five seconds
+   of approval remaining. The SDK may retry or continue grant resolution
+   after a local timeout. Do not assume cancellation. A warm-process
+   guard does not exclude a fresh worker, so retain the submission record.
+   An uncertain or duplicate run stays held. Never resubmit to infer success.
+6. Close the execution window and restore the prior target state under the
+   reviewed rollback. Verify containment independently. Recheck every changed
+   grant before use. No package, test or Job success activates a launcher.
 
 ## Manual Development Setup
 

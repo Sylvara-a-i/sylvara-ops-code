@@ -184,11 +184,15 @@ function practiceGuide(visit) {
     <p>Confirm the corrected number when you hear it. This script creates no request.</p></details>`;
 }
 
-function configuration(visit, base, proof, end) {
+function elapsed(label, ms) {
+  return Number.isSafeInteger(ms) && ms >= 0 ? [[label, (ms / 1000).toFixed(3) + ' s']] : [];
+}
+
+function configuration(visit, base, proof, end, setupMs) {
   return `<section class="card"><div class="heading"><h2>Visit details</h2>
     <span class="tag">Ends ${escape(time(end))}</span></div>
     ${facts([['Business', visit.companyName], ['Hours', visit.hours], ['Services', visit.services.join(', ')],
-      ['Service ZIP codes', visit.serviceArea.join(', ')]])}
+      ['Service ZIP codes', visit.serviceArea.join(', ')], ...elapsed('Prepare to Start · server', setupMs)])}
     <div class="actions"><a class="button" href="${base}/request">View request</a>
       <form method="post" action="${base}/stop">${proofField(proof)}<button class="stop" type="submit">Stop visit</button></form>
     </div></section>`;
@@ -197,7 +201,7 @@ function configuration(visit, base, proof, end) {
 function deliveryPanel(delivery, now, office) {
   const { status, providerAcceptedAt, receivedAt, acknowledgedAt } = delivery || {};
   const observed = t => instant(t) && t <= now;
-  const sent = choice({ not_sent: 'Not sent', held: 'On hold', pending: 'Pending reconciliation',
+  const sent = choice({ unclaimed: 'No claim found', not_sent: 'Not sent', held: 'On hold', pending: 'Pending reconciliation',
     uncertain: 'Uncertain', failed: 'Failed', accepted: 'Accepted', sent: 'Accepted' }, status);
   const received = observed(receivedAt);
   const acknowledged = observed(acknowledgedAt);
@@ -209,7 +213,9 @@ function deliveryPanel(delivery, now, office) {
     ${facts([['Mail submission', accepted ? 'Accepted · ' + time(providerAcceptedAt) : sent],
       ['Inbox receipt', received ? 'Verified · ' + time(receivedAt) : 'Unverified'],
       ['Office acknowledgment', acknowledged ? 'Acknowledged · ' + time(acknowledgedAt) : 'Unconfirmed'],
-      ['Human follow-up', 'Unverified']])}
+      ['Human follow-up', 'Unverified'],
+      ...(received && observed(office?.hangupAt) ? elapsed('Hang-up to inbox', receivedAt - office.hangupAt) : [])])}
+    ${status === 'unclaimed' ? '<p>No notification claim was found for this test request. Sending remains off.</p>' : ''}
     ${needsReview ? '<p class="warning">Check the original message before any further action. Do not resend.</p>' : ''}
     ${status === 'failed' ? '<p class="warning">Review the delivery failure before attempting recovery.</p>' : ''}
     ${checkOffice ? `<form class="actions" method="post" action="${office.base}/check-office">
@@ -266,7 +272,7 @@ function channelAttribute(name, revision) {
 
 // Authentication, record ownership and receipt verification belong to the
 // host. Never fall back from an empty visit to a standalone synthetic record.
-function renderTablet({ page, basePath = '', proof, officeProof, displayRef, visit, closed, request, delivery, notice,
+function renderTablet({ page, basePath = '', proof, officeProof, displayRef, visit, closed, request, delivery, notice, setupMs, hangupAt,
   assignment, visitRevision, previousRevision, now = Date.now() }) {
   if (typeof basePath !== 'string' || !/^(?:\/[A-Za-z0-9_-]+)*\/?$/.test(basePath)
     || (!Object.hasOwn(pages, page) && page !== 'display') || !instant(now)) throw new Error('Tablet view unavailable.');
@@ -286,8 +292,8 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, vis
       + requestPanel(request, delivery, now, 'Example callback');
   } else if (page === 'operations') {
     body = introduction('Internal only', 'Operations', 'Telephone routing is off. Only the current visit is shown.')
-      + (active ? `<div class="split">${configuration(visit, base, proof, end)}
-          ${request ? deliveryPanel(delivery, now, { base, proof: officeProof }) : emptyRequest(assignment, true)}</div>`
+      + (active ? `<div class="split">${configuration(visit, base, proof, end, setupMs)}
+          ${request ? deliveryPanel(delivery, now, { base, proof: officeProof, hangupAt }) : emptyRequest(assignment, true)}</div>`
         : `<section class="card"><h2>No active visit</h2><a href="${base}/prepare">Prepare a visit</a></section>`)
       + `<div class="actions"><a href="${base}/proof">Storage proof</a>Historical test only</div>`;
   } else if (page === 'prepare') {

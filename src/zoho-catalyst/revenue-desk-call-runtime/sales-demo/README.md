@@ -21,6 +21,20 @@ operator can expand a fictional practice script for an unassigned visit.
 It must disappear on Clean display, on a held or linked visit and on expiry.
 The caller example grants no permission and supplies no request evidence.
 
+**Timing a visit.** Open Prepare again just before each trial. Start a
+fictional visit and open Operations. **Prepare to Start · server** measures
+from issuing that form to handling its valid Start. It includes time spent
+on the form. It excludes login, the final insert, redirect and device render.
+The duration belongs to the Start event and cannot change the configuration
+or extend the visit. An older visit can have no measurement. Record the
+actual iPad time from opening Prepare to seeing the correct Request screen
+for three separate trials. Do not substitute server or desktop timings.
+
+For a linked telephone request, **Hang-up to inbox** measures the interval
+from the verified normal disconnect to independent receipt. Hold inconsistent
+timestamps. A provider response or later refresh cannot start or stop this
+clock. Both durations belong only in Operations.
+
 **Binding and recovery.** Service and ZIP order can differ from the approved
 catalog. Require exactly the selected values and seal the original order and
 revision. Earlier incompatible setups remain stoppable. On a lost Start or
@@ -161,6 +175,36 @@ identifier as a personal account ID or expose an operator inbox to the app.
    receipt evidence. It cannot send or acknowledge. Prove one exact inbox copy,
    independently confirm its time, then verify that human acknowledgment and
    follow-up remain separate. Repeat after a lost POST response without a resend.
+
+### Reading the historical request notification
+
+The separate [Development worker](development-mail.js) uses the same pinned
+[single-attempt transport](catalyst-effect-insert.js) for claims and observations
+as the call runtime. Freeze both SDK configurations. Verify the Development
+project, distinct principals and exact approved envelope independently. Leave
+SDK diagnostics, local overrides and custom retries off. A lost insert
+response requires the full matching winner on readback. A definitive duplicate
+never dispatches. Reconcile an ambiguous send without another POST.
+
+The [tablet reader](development-delivery-proof.js) is query-only. The old
+owner self-check and this synthetic request have different keys. With no
+reviewed delivery evidence, Storage proof shows either **No claim found** or
+**On hold**. Neither status authorizes another attempt.
+
+1. After a separately authorized test, independently read the pinned original
+   request and all four operation keys from `developmentMailKeys`. Reject
+   partial pages. Keep the original request separate from the effect rows.
+2. In the private reviewer, run `pinDevelopmentDelivery({ row, binding, rows,
+   mail, now })` against the complete result and approved configuration.
+   Add only the returned `deliveryDigest` to the private operator binding.
+   Do not supply the signing key, receipt bodies, addresses or Mail clients.
+3. Rebuild and review the operator package. Check the exact matching receipts,
+   then change or omit one in isolated tests. A mismatch must hold the page.
+   A later observation requires a fresh independent review of this one-time
+   proof. Removing the optional pin restores the unverified view.
+
+Keep this procedure out of the live call path. Linked visits use the active
+telephone reader and verify current evidence on each read.
 
 ### Checking an office acknowledgment
 

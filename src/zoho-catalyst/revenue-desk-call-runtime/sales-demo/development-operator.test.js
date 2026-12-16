@@ -6,6 +6,7 @@ const { createHash } = require('node:crypto');
 const { Readable } = require('node:stream');
 const { handle } = require('./development-operator');
 const { requestRow } = require('./development-mail-proof');
+const { keysFor, deliveryDigest } = require('./development-delivery-proof');
 
 const origin = 'https://sample.development.catalystserverless.com';
 const sample = { companyName: 'Harbor Plumbing', hours: 'Mon-Fri 8 AM-5 PM CT', preset: 'drain',
@@ -27,6 +28,10 @@ function setup() {
       state.queries.push(sql);
       if (sql.startsWith('SELECT * FROM DemoVoiceEffectsV1 ')) {
         if (state.readFailure) throw Error('private query failure');
+        if (sql.includes(' OR ')) {
+          if (state.mailFailure) throw Error('private receipt unavailable');
+          return (state.effects ?? []).map(r => ({ DemoVoiceEffectsV1: r }));
+        }
         return (state.proofs ?? [proof]).map(r => ({ DemoVoiceEffectsV1: r }));
       }
       if (sql.endsWith("EVENT_KIND = 'mail_self_check' LIMIT 3")) return state.diagnostic || [];
@@ -128,6 +133,30 @@ test('an authenticated revision clears only its predecessor, never a later visit
     }
   }
   assert.equal(s.writes, 3);
+});
+
+test('Prepare timing belongs to the submitted tab and survives lost Start readback without entering the profile', async () => {
+  const s = setup();
+  const first = await s.visit('/prepare');
+  s.time += 1200;
+  const second = await s.visit('/prepare');
+  const spliced = first.token.slice(0, 14) + second.token.slice(14);
+  assert.equal((await s.visit('/start', { ...sample, proof: spliced })).statusCode, 409);
+  s.time += 35678;
+  s.lost = true;
+  assert.equal((await s.visit('/start', { ...sample, proof: first.token })).statusCode, 303);
+  const record = JSON.parse(s.rows[0].CONTENT);
+  assert.equal(record.setupMs, 36878);
+  assert.equal(record.visit.setupMs, undefined);
+  s.time += 800;
+  const ops = await s.visit('/operations');
+  assert.match(ops.body, /Prepare to Start · server<\/dt><dd>36\.878 s/);
+  for (const url of ['/request', '/prepare', '/sample', '/proof', await cleanLink(s)]) {
+    assert.doesNotMatch((await s.visit(url)).body, /Prepare to Start|36\.878 s/);
+  }
+  assert.equal((await s.visit('/stop', { proof: ops.token })).statusCode, 303);
+  assert.doesNotMatch((await s.visit('/operations')).body, /36\.878 s/);
+  assert.equal(s.writes, 2);
 });
 
 test('native visit transitions survive restart, reject old controls and isolate two companies', async () => {
@@ -300,6 +329,26 @@ async function officeVisit() {
   };
   return s;
 }
+
+test('Operations separates telephone hang-up to inbox latency from acceptance and later page views', async () => {
+  const s = await officeVisit();
+  assert.doesNotMatch((await s.visit('/operations')).body, /Hang-up to inbox/);
+  s.result.hangupAt = s.result.delivery.receivedAt - 5250;
+  const verified = structuredClone(s.result);
+  s.time += 30000;
+  assert.match((await s.visit('/operations')).body, /Hang-up to inbox<\/dt><dd>5\.250 s/);
+  for (const url of ['/request', '/proof', await cleanLink(s)]) {
+    assert.doesNotMatch((await s.visit(url)).body, /Hang-up to inbox|5\.250 s/);
+  }
+  delete s.result.delivery.receivedAt;
+  assert.doesNotMatch((await s.visit('/operations')).body, /Hang-up to inbox/);
+  for (const at of [s.time + 1, verified.delivery.receivedAt + 1, verified.request.confirmedAt - 1]) {
+    s.result = { ...verified, hangupAt: at };
+    const result = await s.visit('/operations');
+    assert.match(result.body, /verification on hold/);
+    assert.doesNotMatch(result.body, /Hang-up to inbox|Verified ·|Check office acknowledgment/);
+  }
+});
 
 test('only Operations can ask the independent office source about a confirmed receipt', async () => {
   const s = await officeVisit();
@@ -496,7 +545,10 @@ test('separate proof requires the exact historical request and never claims rece
   assert.deepEqual(s.queries, [
     "SELECT * FROM DemoVoiceEffectsV1 WHERE OPERATION_KEY = '" + s.proof.OPERATION_KEY + "' LIMIT 2",
     "SELECT * FROM DemoOperatorEventsV1 WHERE EVENT_KIND = 'mail_self_check' LIMIT 3",
+    'SELECT * FROM DemoVoiceEffectsV1 WHERE ' + Object.values(keysFor(s.proof))
+      .map(key => "OPERATION_KEY = '" + key + "'").join(' OR ') + ' LIMIT 5',
   ]);
+  assert.match(proof.body, /No claim found/);
   assert.match(proof.body, /Fictional slow drain/);
   assert.match(proof.body, /Example callback<\/dt><dd>\+12025550109/);
   assert.match(proof.body, /Unconfirmed/);
@@ -541,7 +593,7 @@ test('a caller cannot select a historical proof or attach it to the current visi
   await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
   assert.match((await s.visit('/proof')).body, /Fictional slow drain/);
   assert.doesNotMatch((await s.visit('/request')).body, /Fictional slow drain/);
-  assert.equal(s.queries.filter(sql => sql.includes('DemoVoiceEffectsV1')).length, 1);
+  assert.equal(s.queries.filter(sql => sql.includes('DemoVoiceEffectsV1')).length, 2);
   assert.equal(s.writes, 1);
 });
 
@@ -563,4 +615,74 @@ test('same-account diagnostic is scoped to its historical proof and cannot mark 
   assert.doesNotMatch((await s.visit('/request')).body, /Separate mail check/);
   s.diagnostic[1].REVISION_KEY = hash('other');
   assert.equal((await s.visit('/proof')).statusCode, 503);
+});
+
+// Only the operator side is exercised here. The worker suite mints a pin
+// from authenticated records and reads it through this same query adapter.
+function proofWithMail() {
+  const s = setup();
+  s.effects = Object.entries(keysFor(s.proof)).map(([kind, key], i) => ({
+    ...s.proof, OPERATION_KEY: key, KIND: kind, ROWID: String(304 + i),
+    CONTENT: JSON.stringify([s.time - 4000 + i * 1000, 'private-' + kind]),
+  }));
+  s.pin = () => {
+    s.binding.deliveryDigest = deliveryDigest(s.proof.OPERATION_KEY, s.proof.ROWID, s.proof.OWNER, s.effects);
+  };
+  return s;
+}
+
+test('storage proof reads only its reviewed receipt and never lends it to a current visit', async () => {
+  const s = proofWithMail();
+  const held = await s.visit('/proof');
+  assert.match(held.body, /On hold/);
+  assert.doesNotMatch(held.body, /Verified ·|Acknowledged ·|No claim found/);
+  s.pin();
+  s.effects.reverse();
+  const receipt = await s.visit('/proof');
+  assert.equal(receipt.statusCode, 200);
+  for (const label of ['Accepted ·', 'Verified ·', 'Acknowledged ·', 'Human follow-up</dt><dd>Unverified']) {
+    assert.ok(receipt.body.includes(label));
+  }
+  assert.doesNotMatch(receipt.body, /private-inbox|Confirmed callback|Check office acknowledgment/);
+  assert.ok(!receipt.body.includes(s.binding.deliveryDigest));
+  assert.equal(s.writes, 0);
+  await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
+  for (const page of ['/request', '/operations', '/sample']) {
+    assert.doesNotMatch((await s.visit(page)).body, /Verified ·|Acknowledged ·|Accepted ·/);
+  }
+  assert.equal(s.queries.filter(sql => sql.includes(' OR ')).length, 2);
+  assert.equal(s.writes, 1);
+});
+
+test('a reviewed inbox after response loss does not establish send acceptance or human acknowledgment', async () => {
+  const s = proofWithMail();
+  s.effects = [s.effects[0], s.effects[2]];
+  s.pin();
+  const response = await s.visit('/proof');
+  assert.match(response.body, /Uncertain/);
+  assert.match(response.body, /Verified ·/);
+  assert.doesNotMatch(response.body, /Accepted ·|Acknowledged ·/);
+  assert.equal(s.writes, 0);
+});
+
+test('an incomplete, future, changed or unreadable receipt fails closed without sending or falling back', async () => {
+  for (const change of [
+    s => { s.mailFailure = true; },
+    s => { s.effects = []; },
+    s => { s.effects.pop(); },
+    s => { s.effects[1] = s.effects[0]; },
+    s => { s.effects[1].CONTENT += ' '; },
+    s => { s.effects[1].ROWID = '900'; },
+    s => { s.effects[2].SEAL = '0'.repeat(64); },
+    s => { s.binding.deliveryDigest = 'a'.repeat(64); },
+    s => { s.time -= 2000; },
+  ]) {
+    const s = proofWithMail();
+    s.pin();
+    change(s);
+    const result = await s.visit('/proof');
+    assert.equal(result.statusCode, 503);
+    assert.doesNotMatch(result.body, /Verified ·|Acknowledged ·|private|No claim found/);
+    assert.equal(s.writes, 0);
+  }
 });

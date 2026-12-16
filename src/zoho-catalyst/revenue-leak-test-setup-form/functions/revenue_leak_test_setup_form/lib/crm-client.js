@@ -1,7 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
-const { CRM_API_BASE_URL } = require("./destinations");
+const { CRM_API_BASE_URL, matchesSandboxOrganization } = require("./destinations");
 const { HttpBoundaryError, requestJson } = require("./http");
 const { verifyRecordRelationships } = require("./form-contract");
 
@@ -601,16 +601,7 @@ function createCrmClient(
       { method: "GET", headers: { Accept: "application/json" } },
       authorization, false,
     );
-    const organizations = response.json?.org;
-    const id = Array.isArray(organizations) && organizations.length === 1 && organizations[0]?.type === "sandbox"
-      ? organizations[0]?.zgid
-      : null;
-    const observed = typeof id === "string" && /^[1-9][0-9]{0,29}$/.test(id)
-      ? crypto.createHash("sha256").update(id, "utf8").digest("hex")
-      : null;
-    const expected = boundary.crmOrganizationHash;
-    if (response.status !== 200 || !observed ||
-        !crypto.timingSafeEqual(Buffer.from(observed, "hex"), Buffer.from(expected, "hex"))) {
+    if (!matchesSandboxOrganization(response, boundary.crmOrganizationHash)) {
       fail("CRM Connection organization does not match", {
         publicCode: "connection_organization_mismatch",
         status: 503,

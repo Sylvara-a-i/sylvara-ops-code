@@ -33,7 +33,9 @@ class DevelopmentBuildTests(unittest.TestCase):
             builder.validate_binding(JOB, operator=True)
 
     def test_operator_requires_exact_development_binding(self):
+        builder.validate_binding(dict(OPERATOR, deliveryDigest="b" * 64), operator=True)
         for change in [
+            {"deliveryDigest": "z" * 64}, {"deliveryDigest": None}, {"deliveryDigest": "a" * 65},
             {"extra": True}, {"job": dict(JOB, extra=True)}, {"requestId": 33},
             {"requestId": "033"}, {"requestOwner": "not-a-row-owner"}, {"operatorDigest": "A" * 64},
             {"origin": "https://synthetic.catalystserverless.com"},
@@ -87,6 +89,9 @@ class DevelopmentBuildTests(unittest.TestCase):
                     self.assertIn("sales-demo/catalyst-effect-records.js", names)
                     self.assertNotIn("sales-demo/catalyst-effects.js", names)
                     self.assertNotIn("sales-demo/catalyst-effect-insert.js", names)
+                    self.assertNotIn("sales-demo/development-mail.js", names)
+                    self.assertNotIn("sales-demo/zoho-mail.js", names)
+                    self.assertEqual("sales-demo/development-delivery-proof.js" in names, operator)
                     for key in (builder.OPERATOR_ENTRY, builder.TABLET, builder.STYLESHEET):
                         self.assertEqual(key in names, operator)
                     self.assertEqual(b"operator-entry" in archive.read("index.js"), operator)

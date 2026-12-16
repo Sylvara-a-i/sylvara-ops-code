@@ -4,6 +4,7 @@ const { createHash, createHmac, randomBytes, randomUUID } = require('node:crypto
 const { bounded } = require('../launch-catch-handoff');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { readDevelopmentRequest } = require('./development-mail-proof');
+const { readDeliveryProof } = require('./development-delivery-proof');
 const { renderTablet, tabletHeaders } = require('./development-tablet');
 const { findLink } = require('./tablet-binding');
 const { companyPattern, hoursPattern } = require('./evidence');
@@ -59,8 +60,10 @@ async function form(req, action) {
 
 // Only an explicit operator action may append a successor. The predecessor is
 // unique at the database, so concurrent starts and stale stops cannot both win.
-function event(previous, operator, visit, at) {
-  const content = JSON.stringify({ operator, at, id: randomUUID(), visit });
+function event(previous, operator, visit, at, setupMs) {
+  // Keep the diagnostic outside the immutable business configuration. Old
+  // records without timings stay readable and can still be stopped.
+  const content = JSON.stringify({ operator, at, id: randomUUID(), visit, setupMs });
   return { OPERATION_KEY: previous, REVISION_KEY: hash(JSON.stringify(['visit', previous, content])),
     EVENT_KIND: 'visit', CONTENT: content };
 }
@@ -68,13 +71,14 @@ function event(previous, operator, visit, at) {
 function visitRecord(row, operator, now) {
   requireState(ID.test(row.ROWID) && row.EVENT_KIND === 'visit'
     && HEX.test(row.OPERATION_KEY) && row.REVISION_KEY === hash(JSON.stringify(['visit', row.OPERATION_KEY, row.CONTENT])));
-  const { operator: owner, at, visit } = JSON.parse(row.CONTENT);
+  const { operator: owner, at, visit, setupMs } = JSON.parse(row.CONTENT);
   requireState(operator === owner && Number.isSafeInteger(at) && at > 0 && at <= now());
+  requireState(setupMs === undefined || (visit && Number.isSafeInteger(setupMs) && setupMs >= 0 && setupMs < at));
   if (visit !== null) {
     const checked = configuration({ ...visit, services: visit.services.join(','), serviceArea: visit.serviceArea.join(',') });
     requireState(JSON.stringify({ ...checked, expiresAt: at + TTL }) === JSON.stringify(visit));
   }
-  return { revision: row.REVISION_KEY, at, visit };
+  return { revision: row.REVISION_KEY, at, visit, setupMs };
 }
 
 // The two unique columns identify both sides of one transition. Reading
@@ -96,11 +100,12 @@ async function visitTransition(app, operator, revision, now, timeoutMs) {
 }
 
 function decodeVisit(row, operator, now) {
-  const { visit } = visitRecord(row, operator, now);
+  const { visit, setupMs } = visitRecord(row, operator, now);
   // Only the authenticated journal can confirm closure. A redirect, a
   // browser parameter or a timed-out Stop response is not a receipt.
   const active = visit?.expiresAt > now();
   return { revision: row.REVISION_KEY, previousRevision: row.OPERATION_KEY, visit: active ? visit : null,
+    setupMs: active ? setupMs : undefined,
     closed: active ? undefined : visit === null ? 'stopped' : 'expired' };
 }
 
@@ -139,8 +144,12 @@ function cookie(req) {
   return matches.length === 1 && HEX.test(value) ? value : null;
 }
 
-function challenge(key, subject, state) {
-  return createHmac('sha256', key).update(JSON.stringify([subject, state.revision, state.visit ? 'stop' : 'start'])).digest('hex');
+function challenge(key, subject, state, issuedAt) {
+  const action = state.visit ? ['stop'] : ['start', issuedAt];
+  const digest = createHmac('sha256', key).update(JSON.stringify([subject, state.revision, ...action])).digest('hex');
+  // This measures a server interval, not a device render time or a grant.
+  // Bind the form issue time to this browser and the same predecessor.
+  return state.visit ? digest : issuedAt.toString(16).padStart(14, '0') + digest;
 }
 
 // The operator can request a check of an existing receipt. The office source
@@ -166,7 +175,12 @@ async function linkedRequest(app, binding, state, readResult, now) {
   requireState(result?.revision === scope.revision && result.request?.callbackConfirmed === true
     && result.delivery && Number.isSafeInteger(result.request.confirmedAt)
     && result.request.confirmedAt <= now() && result.request.confirmedAt >= state.visit.expiresAt - TTL);
-  return { scope, link, request: result.request, delivery: result.delivery };
+  if (result.hangupAt !== undefined) {
+    requireState(Number.isSafeInteger(result.hangupAt) && result.hangupAt >= result.request.confirmedAt
+      && result.hangupAt <= now() && (result.delivery.receivedAt === undefined
+        || (Number.isSafeInteger(result.delivery.receivedAt) && result.delivery.receivedAt >= result.hangupAt)));
+  }
+  return { scope, link, request: result.request, delivery: result.delivery, hangupAt: result.hangupAt };
 }
 
 // A display link selects one revision in this browser. It grants no access
@@ -175,8 +189,8 @@ function displayRef(key, subject, revision) {
   return createHmac('sha256', key).update(JSON.stringify(['display-v1', subject, revision])).digest('hex');
 }
 
-async function save(app, operator, state, visit, at, now) {
-  const row = event(state.revision, operator, visit, at);
+async function save(app, operator, state, visit, at, now, setupMs) {
+  const row = event(state.revision, operator, visit, at, setupMs);
   // Each attempt has a unique event ID, even when two tabs submit identical
   // details. Pin its revision before handing the row to the SDK.
   const expected = row.REVISION_KEY;
@@ -210,7 +224,7 @@ async function transportNotice(app, operationKey, operator, now) {
     && check.distinctMailbox === false && check.humanAcknowledgment === false
     && Number.isSafeInteger(check.receivedAt) && check.receivedAt > 0 && check.receivedAt <= now()
     && receipt.REVISION_KEY === hash('receipt:' + claim.REVISION_KEY + ':' + check.receivedAt));
-  return 'Separate mail check · One test email reached the sender’s own inbox. Request notification remains on hold.';
+  return 'Separate mail check · One test email reached the sender’s own inbox. It was independent of this request.';
 }
 
 async function handle(req, res, { initialize, binding, env, now = Date.now, readResult, reconcileOffice }) {
@@ -262,9 +276,11 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         res.setHeader('Location', BASE + '/operations');
         return res.end();
       }
-      requireState(key && values.proof === challenge(key, user.user_id, state)
-        && (page === 'start') === !state.visit, 409);
       const at = now();
+      const issuedAt = page === 'start' ? Number.parseInt(values.proof.slice(0, 14), 16) : undefined;
+      requireState(key && (page === 'start') === !state.visit
+        && (state.visit || (Number.isSafeInteger(issuedAt) && issuedAt > 0 && issuedAt <= at))
+        && values.proof === challenge(key, user.user_id, state, issuedAt), 409);
       // Keep old revisions readable and stoppable. New visits must also
       // pass the exact telephone projection before taking the slot.
       if (page === 'start') requireState(values.companyName === values.companyName.trim()
@@ -272,16 +288,20 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         && hoursPattern.test(values.hours), 400);
       const visit = page === 'start' ? { ...configuration(values), expiresAt: at + TTL } : null;
       if (visit) requireState(validateScenario(visit), 400);
-      await save(app, binding.operatorDigest, state, visit, at, now);
+      await save(app, binding.operatorDigest, state, visit, at, now, visit ? at - issuedAt : undefined);
       res.statusCode = 303;
       res.setHeader('Location', BASE + (visit ? '/request' : '/prepare'));
       return res.end();
     }
-    let request, notice, assignment, officeProof;
+    let request, notice, assignment, officeProof, hangupAt;
+    let delivery = { status: 'held' };
     if (page === 'proof') {
       const proof = await readDevelopmentRequest(app, binding);
       request = proof.request;
-      notice = await transportNotice(app, proof.operationKey, binding.operatorDigest, now);
+      [notice, delivery] = await Promise.all([
+        transportNotice(app, proof.operationKey, binding.operatorDigest, now),
+        readDeliveryProof(app, binding, proof.operationKey, now),
+      ]);
     }
     const nonce = key || randomBytes(32).toString('hex');
     if (!key && state) res.setHeader('Set-Cookie', COOKIE + '=' + nonce + '; Path=/; Secure; HttpOnly; SameSite=Strict');
@@ -289,11 +309,13 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     // A legacy bare URL, missing cookie or changed visit always returns a
     // neutral view. A stale screen may never select the latest business.
     let show = page !== 'display' || Boolean(key && ref && display?.[1] === ref);
-    let delivery = { status: 'held' };
     if (show && state?.visit && ['request', 'operations', 'display'].includes(page)) {
       try {
         const linked = await linkedRequest(app, binding, state, readResult, now);
-        if (page === 'operations' && canCheckOffice) officeProof = officeChallenge(nonce, user.user_id, linked, now);
+        if (page === 'operations') {
+          hangupAt = linked.hangupAt;
+          if (canCheckOffice) officeProof = officeChallenge(nonce, user.user_id, linked, now);
+        }
         assignment = linked.assignment;
         request = linked.request;
         delivery = linked.delivery;
@@ -312,11 +334,13 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         if (page !== 'display') throw new Refusal('409');
       }
     }
-    const html = renderTablet({ page, basePath: BASE, now: now(), visit: show ? state?.visit : null,
+    const renderedAt = now();
+    const html = renderTablet({ page, basePath: BASE, now: renderedAt, visit: show ? state?.visit : null,
       visitRevision: show ? state?.revision : undefined, previousRevision: show ? state?.previousRevision : undefined,
       closed: page === 'prepare' ? state.closed : undefined,
       displayRef: page === 'request' ? ref : undefined,
-      proof: state && challenge(nonce, user.user_id, state), request: show ? request : null, notice,
+      proof: state && challenge(nonce, user.user_id, state, renderedAt), request: show ? request : null, notice,
+      setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt,
       delivery, assignment, officeProof });
     res.statusCode = 200;
     return res.end(html);
