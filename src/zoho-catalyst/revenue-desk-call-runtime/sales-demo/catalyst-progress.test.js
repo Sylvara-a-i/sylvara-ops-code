@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const { createCipheriv, randomBytes, randomUUID } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
 const test = require('node:test');
-const { createCatalystEffects, EffectPending, TABLE } = require('./catalyst-effects');
+const { createCatalystEffects, createAliasEffects, createAssignmentEffects, isAssignmentEffects,
+  EffectPending, TABLE } = require('./catalyst-effects');
 
 const hex = digit => digit.repeat(64);
 const callKey = 'call_' + hex('a');
@@ -46,8 +47,8 @@ function fixture() {
     const result = { [TABLE]: { ...row } };
     return state.duplicate ? [result, result] : [result];
   } }) };
-  const open = () => createCatalystEffects({ environment: 'development', table: TABLE, writer, auditor,
-    keySecret: hex('e'), timeoutMs: 500 }, async (target, row) => {
+  const options = { environment: 'development', table: TABLE, writer, auditor, keySecret: hex('e'), timeoutMs: 500 };
+  const insert = async (target, row) => {
     attempts.push(row.KIND);
     assert.equal(target.app, writer.app);
     if (state.reject) throw new Error('No acknowledgment');
@@ -55,15 +56,94 @@ function fixture() {
     rows.set(row.OPERATION_KEY, { ...row, ROWID: String(rows.size + 1) });
     if (state.lose) throw new Error('Lost acknowledgment');
     return 'success';
-  });
+  };
+  const open = () => createCatalystEffects(options, insert);
   const effects = open();
   const claim = async (stage, progress = true) => {
     const owner = await effects.claimCommand({ callKey, ...details, action: actions[stage], progress });
     return { ...details, owner };
   };
-  return { effects, open, state, rows, auditor, attempts, reads, claim,
+  return { effects, open, options, insert, state, rows, auditor, attempts, reads, claim,
     row: kind => [...rows.values()].find(row => row.KIND === kind) };
 }
+
+test('a private assignment worker is pinned to one project, visit address and secret', async () => {
+  const f = fixture();
+  const options = { ...f.options, callKey };
+  const { writer, ...readOnly } = f.options;
+  const other = 'call_' + hex('b');
+  const store = createAssignmentEffects(options, f.insert);
+  assert.ok(Object.isFrozen(store));
+  assert.deepEqual(Reflect.ownKeys(store), ['projectId', 'readProgress', 'recordProgress']);
+  const bound = value => isAssignmentEffects(value, writer.projectId, callKey, options.keySecret);
+  assert.ok(bound(store));
+  for (const value of [{ ...store }, f.effects, createAliasEffects(readOnly), createAliasEffects(f.options, f.insert),
+    new Proxy(store, {})]) assert.equal(bound(value), false);
+  assert.equal(isAssignmentEffects(store, '102', callKey, options.keySecret), false);
+  assert.equal(isAssignmentEffects(store, writer.projectId, other, options.keySecret), false);
+  assert.equal(isAssignmentEffects(store, writer.projectId, callKey, hex('f')), false);
+  for (const patch of [{ writer: undefined }, { writer: { ...writer, app: f.auditor } },
+    { writer: { ...writer, projectId: '102' } }, { environment: 'production' }, { callKey: hex('a') },
+    { writer: { ...writer, app: { config: { ...writer.app.config } } } }, { submit() {} }]) {
+    assert.throws(() => createAssignmentEffects({ ...options, ...patch }, f.insert));
+  }
+  const input = { callKey, stage: 'prepared', content: encrypt() };
+  for (const stage of ['mail_claim', 'blocked', 'playing', 'intake']) {
+    await assert.rejects(store.readProgress({ callKey, stage }));
+  }
+  await assert.rejects(store.readProgress({ callKey: other, stage: 'assigned' }));
+  await assert.rejects(store.recordProgress(input));
+  for (const patch of [{ callKey: other }, { stage: 'assigned' }, { stage: 'mail_result' }, { command: null }]) {
+    await assert.rejects(store.recordProgress({ ...input, ...patch }, undefined, async () => true));
+  }
+  assert.deepEqual([f.reads.length, f.attempts.length], [0, 0]);
+});
+
+test('assignment rechecks after the prior read and verifies a lost preparation acknowledgment independently', async () => {
+  const f = fixture();
+  const create = () => createAssignmentEffects({ ...f.options, callKey }, f.insert);
+  const store = create();
+  const prepared = { callKey, stage: 'prepared' };
+  const assigned = { callKey, stage: 'assigned' };
+  const input = { ...prepared, content: encrypt() };
+  const controller = new AbortController();
+  await assert.rejects(store.recordProgress(input, undefined, async () => false));
+  await assert.rejects(store.recordProgress(input, controller.signal, async () => controller.abort()),
+    { name: 'AbortError' });
+  assert.equal(f.attempts.length, 0);
+  f.state.lose = true;
+  const priorReads = f.reads.length;
+  const saved = await store.recordProgress(input, undefined, async () => {
+    assert.equal(f.reads.length, priorReads + 1);
+    assert.equal(f.attempts.length, 0);
+  });
+  assert.deepEqual(saved, { content: input.content, command: null });
+  assert.equal(f.reads.length, priorReads + 2);
+  assert.deepEqual(await create().readProgress(prepared), saved);
+  assert.deepEqual(await create().recordProgress(input, undefined, assert.fail), saved);
+  assert.deepEqual(f.attempts, ['call_progress']);
+  assert.equal(await store.readProgress(assigned), null);
+  const linked = await f.effects.recordProgress({ ...assigned, content: encrypt() });
+  assert.deepEqual(await store.readProgress(assigned), linked);
+  f.auditor.config = Object.freeze({ ...f.auditor.config });
+  await assert.rejects(store.readProgress(prepared));
+});
+
+test('assignment expiration or writer drift during approval cannot schedule a delayed insert', async () => {
+  const f = fixture();
+  const store = createAssignmentEffects({ ...f.options, callKey, timeoutMs: 50 }, f.insert);
+  const input = { callKey, stage: 'prepared', content: encrypt() };
+  let finish;
+  await assert.rejects(store.recordProgress(input, undefined,
+    () => new Promise(resolve => { finish = resolve; })));
+  finish(true);
+  await new Promise(resolve => setImmediate(resolve));
+  await assert.rejects(store.recordProgress(input, undefined, async () => {
+    const { app } = f.options.writer;
+    app.config = Object.freeze({ ...app.config });
+  }));
+  assert.deepEqual([f.reads.length, f.attempts.length], [2, 0]);
+});
 
 test('each observation is isolated by call and stage, including blind assignment and mail receipt stages', async () => {
   const f = fixture();

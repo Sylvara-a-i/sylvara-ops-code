@@ -1,11 +1,13 @@
 'use strict';
 
 const { isDeepStrictEqual } = require('node:util');
-const { bounded } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { notification, submissionEvidence } = require('./notifications');
 const { findLink, linkFor } = require('./tablet-binding');
 const { insertOperatorOnce } = require('./catalyst-insert');
+const { bounded } = require('../launch-catch-handoff');
+const { identifier } = require('../functions/revenue_desk_call_gateway/lib/validation');
+const { receptionistTemplate } = require('./telnyx-template');
 const { current, visitTransition } = require('./development-operator');
 const { check } = require('./ledger');
 const { exact, selectLinkedPlan } = require('./evidence');
@@ -13,16 +15,26 @@ const { receiptWindowClosed } = require('./receipt-budget');
 
 // This is a private preparation step. Successful readback conveys no right
 // to issue a provider command. On ambiguity inspect both keys, never reclaim.
-async function persistLink({ scope, plan, secret, writer, auditor, timeoutMs, insertAssignment = insertOperatorOnce }) {
+async function persistLink({ scope, plan, secret, writer, auditor, timeoutMs, insertAssignment = insertOperatorOnce,
+  beforeInsert }) {
   check(writer && auditor && writer !== auditor && typeof writer.datastore === 'function'
     && Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
   const row = linkFor(scope, plan, secret);
   const prior = await findLink(auditor, scope, timeoutMs);
+  // An earlier empty read cannot authorize repairing another host's
+  // partial reservation. Reopen with fresh evidence of both records.
+  if (beforeInsert) check(!prior);
   if (!prior) {
+    // A lookup can outlive the permit. A failed guard is not a lost insert.
+    if (beforeInsert) await beforeInsert();
     check(writer.config?.projectId === scope.projectId && writer.config.environment?.toLowerCase() === 'development');
     const target = Object.freeze({ app: writer, projectId: scope.projectId });
-    try { await bounded(() => insertAssignment(target, row), timeoutMs); }
+    let outcome;
+    try { outcome = await bounded(() => insertAssignment(target, row), timeoutMs); }
     catch { /* A lost acknowledgment needs an independent read, not another write. */ }
+    // A definitive loser may see the winner's identical link before its
+    // preparation time is stored. Only the winner may finish that pair.
+    if (beforeInsert) check(outcome !== 'duplicate');
   }
   const observed = prior || await findLink(auditor, scope, timeoutMs);
   check(observed && JSON.stringify(observed) === row.CONTENT);
@@ -79,16 +91,43 @@ async function delivery(plan, row, config, accepted, signal, checkInbox) {
   return result;
 }
 
-/**
- * Server composition only. The host nominates one exact visit through its
- * independent approval reader. Never infer a permit from name, recent use,
- * caller number, or an operator's editable setup fields.
- */
-function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConversation, step, refreshReceipt,
-  recoverResult, progress, mail }) {
+// Preparation, the answering worker and receipt-only replay must all pin
+// the same assistant, notice, template, route and mail policy.
+function assignmentRelease(config, read) {
+  const { keySecret, telnyx: t } = config;
+  const { assistantId, assistantVersionId, connectionId, templateRevision, noticeVersion, noticeMediaName } = t;
+  const seal = (...parts) => keyedDigest(keySecret, 'telnyx-demo-v1', parts);
+  const template = receptionistTemplate(t.model);
+  identifier(connectionId, 'connection');
+  identifier(noticeVersion, 'notice');
+  // Bind the mail policy before preparation. A restarted worker must never
+  // reinterpret an alias visit as permission to inspect an inbox or vice versa.
+  const release = seal(config.mailAliasOnly ? 'release/alias-only/1' : 'release',
+    connectionId, assistantId, assistantVersionId, templateRevision,
+    noticeVersion, noticeMediaName, template.digest);
+
+  async function verifyCarrier(plan) {
+    const r = plan.route;
+    check(r.binding.agentId === assistantId && r.agentVersion === templateRevision && r.noticeVersion === noticeVersion);
+    const current = await read(t.readRoute, { routeId: r.routeId, visitKey: r.visitKey });
+    check(current.status === 'verified_active' && current.visitKey === r.visitKey
+      && current.connectionId === connectionId && current.receivingLine === r.receivingLine
+      && current.testCaller === r.testCaller && current.webhookUrl === r.inboundWebhookUrl
+      && current.modifiedAt === r.routeModifiedAt && current.noticeMediaName === noticeMediaName
+      && current.noticeVersion === r.noticeVersion && current.assistantId === assistantId
+      && current.assistantVersionId === assistantVersionId && current.immutableRelease === true
+      && current.templateDigest === template.digest && current.model === template.model
+      && current.autoAnswerAgent === false && current.fallback === false && current.recording === false
+      && current.retention === false && current.crossCallMemory === false && current.preConsentMediaIsolated === true);
+  }
+
+  return { seal, release, verifyCarrier };
+}
+
+function assignmentControls({ config, plans, progress, verifyRoute, requireHost, publish }) {
   const { now, keySecret, timeoutMs, telnyx: { tablet, effects } } = config;
   const { operator, projectId } = tablet;
-  check(typeof tablet.readApproval === 'function' && typeof refreshReceipt === 'function'
+  check(typeof tablet.readApproval === 'function'
     && typeof operator === 'string' && /^[a-f0-9]{64}$/.test(operator)
     && typeof projectId === 'string' && /^[1-9]\d{0,29}$/.test(projectId));
   async function verifyApproval(scope, plan, settlement) {
@@ -101,6 +140,84 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
       revision: scope.revision, visitKey, ...settlement })), timeoutMs);
     check(Array.isArray(records) && records.length === 1 && isDeepStrictEqual(records[0], expected));
   }
+
+  // A Catalyst worker has no local /prepare route. Only the private host
+  // supplies this selector, and the business comes from the pinned journal.
+  // Publish the preparation time *after* independent link readback. A link
+  // alone cannot admit a call or authorize filling a partial write on replay.
+  async function bindHosted(input, visitKey) {
+    exact(input, ['projectId', 'operator', 'revision']);
+    const { revision } = input;
+    const { writer, auditor, insertAssignment } = tablet;
+    const { env } = config.telnyx.catalyst;
+    check(progress && input.operator === operator && input.projectId === projectId
+      && effects.projectId === projectId && writer && auditor && writer !== auditor
+      && typeof revision === 'string' && /^[a-f0-9]{64}$/.test(revision)
+      && typeof visitKey === 'string' && /^[a-f0-9]{64}$/.test(visitKey));
+    const targets = [writer.config, auditor.config];
+    function confirmTargets() {
+      requireHost?.();
+      check(env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development' && env.ZC_SECURE?.toLowerCase() !== 'override'
+        && [writer, auditor].every((app, i) => app.config === targets[i] && Object.isFrozen(app.config)
+          && app.config.projectId === projectId && app.config.environment?.toLowerCase() === 'development'));
+    }
+    confirmTargets();
+    const head = await current(auditor, operator, now);
+    check(head.visit && head.revision === revision);
+    const scope = { projectId, operator, revision, visit: head.visit };
+    const plan = selectLinkedPlan(plans, keySecret, scope.visit, visitKey);
+    const expected = linkFor(scope, plan, keySecret).CONTENT;
+    const address = progress.address(visitKey, revision);
+    const checkActive = async () => {
+      confirmTargets();
+      await verifyApproval(scope, plan);
+      const fresh = await current(auditor, operator, now);
+      const at = now();
+      check(fresh.revision === revision && isDeepStrictEqual(fresh.visit, scope.visit)
+        && Number.isSafeInteger(at) && at >= plan.route.opensAt && at < plan.route.expiresAt);
+      confirmTargets();
+      return at;
+    };
+    await checkActive();
+    await verifyRoute(plan);
+    const existing = await findLink(auditor, scope, timeoutMs);
+    const prior = await progress.load(address, 'prepared');
+    check(await progress.load(address, 'assigned') === null);
+    if (existing) {
+      check(JSON.stringify(existing) === expected && Number.isSafeInteger(prior) && prior >= plan.route.opensAt);
+      check(prior <= await checkActive());
+      return existing;
+    }
+    check(prior === null);
+    const link = await persistLink({ scope, plan, secret: keySecret, writer, auditor, timeoutMs, insertAssignment,
+      beforeInsert: checkActive });
+    const prepared = await checkActive();
+    if (publish) {
+      await publish(address, prepared, async () => {
+        check(JSON.stringify(await findLink(auditor, scope, timeoutMs)) === expected
+          && await progress.load(address, 'assigned') === null);
+        await verifyRoute(plan);
+        check(await checkActive() >= prepared);
+      });
+    } else await progress.save(address, 'prepared', prepared);
+    await checkActive();
+    return link;
+  }
+
+  return { bindHosted, verifyApproval };
+}
+
+/**
+ * Server composition only. The host nominates one exact visit through its
+ * independent approval reader. Never infer a permit from name, recent use,
+ * caller number, or an operator's editable setup fields.
+ */
+function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConversation, step, refreshReceipt,
+  recoverResult, progress, mail }) {
+  const { now, keySecret, timeoutMs, telnyx: { tablet, effects } } = config;
+  const { operator, projectId } = tablet;
+  check(typeof refreshReceipt === 'function');
+  const { bindHosted, verifyApproval } = assignmentControls({ config, plans, progress, verifyRoute });
 
   async function approved(scope, visitKey) {
     const saved = ledger.byVisit(visitKey);
@@ -179,61 +296,6 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     // An active setup can outlast its telephone assignment.
     ledger.active(plan);
     return head.revision;
-  }
-
-  // A Catalyst worker has no local /prepare route. Only the private host
-  // supplies this selector, and the business comes from the pinned journal.
-  // Publish the preparation time *after* independent link readback. A link
-  // alone cannot admit a call or authorize filling a partial write on replay.
-  async function bindHosted(input, visitKey) {
-    exact(input, ['projectId', 'operator', 'revision']);
-    const { revision } = input;
-    const { writer, auditor, insertAssignment } = tablet;
-    const { env } = config.telnyx.catalyst;
-    check(progress && input.operator === operator && input.projectId === projectId
-      && effects.projectId === projectId && writer && auditor && writer !== auditor
-      && typeof revision === 'string' && /^[a-f0-9]{64}$/.test(revision)
-      && typeof visitKey === 'string' && /^[a-f0-9]{64}$/.test(visitKey));
-    const targets = [writer.config, auditor.config];
-    function confirmTargets() {
-      check(env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development' && env.ZC_SECURE?.toLowerCase() !== 'override'
-        && [writer, auditor].every((app, i) => app.config === targets[i] && Object.isFrozen(app.config)
-          && app.config.projectId === projectId && app.config.environment?.toLowerCase() === 'development'));
-    }
-    confirmTargets();
-    const head = await current(auditor, operator, now);
-    check(head.visit && head.revision === revision);
-    const scope = { projectId, operator, revision, visit: head.visit };
-    const plan = selectLinkedPlan(plans, keySecret, scope.visit, visitKey);
-    const expected = linkFor(scope, plan, keySecret).CONTENT;
-    const address = progress.address(visitKey, revision);
-    const checkActive = async () => {
-      confirmTargets();
-      await verifyApproval(scope, plan);
-      const fresh = await current(auditor, operator, now);
-      const at = now();
-      check(fresh.revision === revision && isDeepStrictEqual(fresh.visit, scope.visit)
-        && Number.isSafeInteger(at) && at >= plan.route.opensAt && at < plan.route.expiresAt);
-      confirmTargets();
-      return at;
-    };
-    await checkActive();
-    await verifyRoute(plan);
-    const existing = await findLink(auditor, scope, timeoutMs);
-    const prior = await progress.load(address, 'prepared');
-    check(await progress.load(address, 'assigned') === null);
-    if (existing) {
-      check(JSON.stringify(existing) === expected && Number.isSafeInteger(prior) && prior >= plan.route.opensAt);
-      check(prior <= await checkActive());
-      return existing;
-    }
-    check(prior === null);
-    await checkActive();
-    const link = await persistLink({ scope, plan, secret: keySecret, writer, auditor, timeoutMs, insertAssignment });
-    const prepared = await checkActive();
-    await progress.save(address, 'prepared', prepared);
-    await checkActive();
-    return link;
   }
 
   async function bind(input, visitKey) {
@@ -393,4 +455,4 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     ...(mail && !config.mailReaderOnly && typeof readOffice === 'function' ? { reconcileOffice } : {}) });
 }
 
-module.exports = { tabletReader };
+module.exports = { tabletReader, assignmentRelease, assignmentControls };
