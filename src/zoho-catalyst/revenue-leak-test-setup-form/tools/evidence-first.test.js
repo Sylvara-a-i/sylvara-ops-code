@@ -56,7 +56,7 @@ function post(url, body, secret) {
     rawBody: Buffer.from(JSON.stringify(body)) };
 }
 
-function fixture(t, project = row => row, reviewer, canonical = false) {
+function fixture(t, project = row => row, reviewer, singleUseOptions) {
   const { adapter, rows } = memory();
   const current = { ms: START };
   const now = () => current.ms;
@@ -104,9 +104,12 @@ function fixture(t, project = row => row, reviewer, canonical = false) {
       outboundTimeoutMs: 5000, outboundMaxBytes: 131072,
       crmOrganizationHash: createHash("sha256").update("200000000000001").digest("hex") });
   }
-  if (canonical) {
+  if (singleUseOptions) {
     // Use the canonical names and a private in-memory adapter only.
     existing.account.Phone = "+12025550110";
+    // Pin the actual source values so an unusable record cannot be rejected
+    // merely because the CRM image drifted after review.
+    singleUseOptions.beforePin?.(existing);
     const tables = new Map(Object.entries(singleUse.TABLES).map(([key, name]) => [name, config[key]]));
     for (const [key, operation] of Object.entries(adapter)) {
       adapter[key] = (table, ...args) => {
@@ -722,12 +725,16 @@ async function privateFixture(t, ledger, isolated) {
     }
     state.operator = createPrivateReviewer(deps, { ...options, canonicalAdapter: adapter });
     return state.operator.preparation;
-  }, Boolean(isolated?.single));
+  }, isolated?.single);
   if (isolated?.single?.beforeIssue) return { ...f, state };
   await f.prepare();
   if (isolated?.single && !isolated.unsupportedHandling) {
     f.record.body.existingCustomerCallHandling = "Alert + Capture Callback";
     f.entry[aliases.existingCustomerCallHandling] = "Alert + Capture Callback";
+    for (const [key, value] of Object.entries(isolated.single.submittedNames ?? {})) {
+      f.record.body[key] = value;
+      f.entry[aliases[key]] = value;
+    }
   }
   if (isolated?.changeContact) {
     f.record.body.firstName = "Updated";
@@ -1302,8 +1309,10 @@ function singleUseFixtureBackend({ config, pins, now }, existing, rows, state, s
 }
 
 async function singleFixture(t, { journal = fakeJournal(), changeContact, unsupportedHandling,
-  grantMode = "residual", httpBudget } = {}) {
-  const f = await isolatedFixture(t, journal, changeContact, { unsupportedHandling, grantMode, httpBudget });
+  grantMode = "residual", httpBudget, submittedNames } = {}) {
+  const f = await isolatedFixture(t, journal, changeContact, {
+    unsupportedHandling, grantMode, httpBudget, submittedNames,
+  });
   const { readSingleUseStaging } = require("./private-voice-evidence");
   const { state, options, current, commit } = f;
   const { pinned, readCanonical } = state.independent;
@@ -1401,8 +1410,8 @@ test("single-use binds one disclosed 23-field PUT to signed authorization and fr
 });
 
 const issueHeld = /^Error: Single-use preparation held\. Reconcile before proceeding\.$/;
-function preIssueFixture(t) {
-  return isolatedFixture(t, fakeJournal(), false, { beforeIssue: true, grantMode: "minimum" });
+function preIssueFixture(t, beforePin) {
+  return isolatedFixture(t, fakeJournal(), false, { beforeIssue: true, grantMode: "minimum", beforePin });
 }
 
 test("single-use authenticates Issue before reading either sandbox Connection", async t => {
@@ -1422,6 +1431,42 @@ test("single-use verifies both Connections and every live record before spending
   assert.equal(await f.issue(), "staged");
   assert.deepEqual(reads, ["Contacts", "Accounts", "Deals", "Deals"]);
   assert.equal(f.state.gets, 6);
+  assert.equal(f.rows.Sessions.length, 1);
+  assert.equal(f.state.writes.length + f.rows.Proofs.length + f.journal.events.length, 0);
+});
+
+for (const [name, beforePin] of Object.entries({
+  "missing first name": x => x.contact.First_Name = null,
+  "missing last name": x => x.contact.Last_Name = "",
+  "missing decision maker role": x => x.contact.Decision_Maker_Role = null,
+  "trimmed legal name": x => x.account.Legal_Business_Name += " ",
+  "missing company name": x => x.account.Account_Name = null,
+  "long Voice company name": x => x.account.Account_Name = "A".repeat(121),
+  "missing main number": x => x.account.Phone = null,
+  "unreconciled main number": x => x.account.Phone = "+1 (202) 555-0110",
+  "multiline service area": x => x.account.Primary_Service_Area = "North\nSouth",
+  "long Voice hours": x => x.account.Normal_Business_Hours = "A".repeat(501),
+  "team size outside approved choices": x => x.account.Field_Team_Size_Band = "Synthetic Other Band",
+  "stale Other service details": x => x.account.Other_Service_Details = "Legacy detail",
+})) {
+  test("single-use blocks pinned " + name + " before Issue without spending any effect", async t => {
+    const f = await preIssueFixture(t, beforePin);
+    const before = structuredClone(f.rows);
+    await assert.rejects(f.issue, issueHeld);
+    assert.deepEqual(f.state.live, f.existing);
+    assert.deepEqual(f.rows, before);
+    assert.equal(f.state.writes.length + f.journal.events.length + f.reads(), 0);
+  });
+}
+
+test("single-use accepts frozen values at the Voice limits with a formatted contact mobile", async t => {
+  const f = await preIssueFixture(t, x => {
+    x.account.Account_Name = "A".repeat(120);
+    x.account.Normal_Business_Hours = "A".repeat(500);
+    x.account.Primary_Service_Area = "A".repeat(2000);
+    x.contact.Title = null;
+  });
+  assert.equal(await f.issue(), "staged");
   assert.equal(f.rows.Sessions.length, 1);
   assert.equal(f.state.writes.length + f.rows.Proofs.length + f.journal.events.length, 0);
 });
@@ -1471,16 +1516,40 @@ test("single-use refuses every missing linked answer and unsupported handling be
   const { requireReadyPreimage } = singleUse;
   const f = await singleFixture(t, { unsupportedHandling: true });
   const scope = f.state.independent.pinned;
+  const bands = f.deps.config.form2FieldTeamSizeBands;
+  assert.doesNotThrow(() => requireReadyPreimage(f.existing, scope, bands));
   for (const key of ["Decision_Authority", "Legal_Business_Name", "Phone_System_Provider",
     "Primary_Service_Area", "Normal_Business_Hours", "Field_Team_Size_Band", "Services_Handled"]) {
     const image = structuredClone(f.existing);
     image[key === "Decision_Authority" ? "contact" : "account"][key] = null;
-    assert.throws(() => requireReadyPreimage(image, scope), /authorization unavailable/);
+    assert.throws(() => requireReadyPreimage(image, scope, bands), /authorization unavailable/);
   }
   for (const candidate of [f, await singleFixture(t, { changeContact: true })]) {
     await assert.rejects(candidate.commit, commitHeld);
     assert.equal(candidate.state.writes.length + candidate.rows.Receipts.length + candidate.journal.events.length, 0);
   }
+});
+
+const voiceNames = ["alertRecipientName", "forwardingAdministratorName", "rollbackContactName"];
+for (const field of voiceNames) {
+  test("single-use holds an overlong signed " + field + " before consuming the submission", async t => {
+    const f = await singleFixture(t, { submittedNames: { [field]: "A".repeat(121) } });
+    const before = structuredClone(f.rows);
+    await assert.rejects(f.commit, commitHeld);
+    assert.deepEqual(f.rows, before);
+    assert.equal(f.state.writes.length + f.journal.events.length, 0);
+  });
+}
+
+test("single-use preserves signed names at the Voice limit through inactive preparation", async t => {
+  const submittedNames = Object.fromEntries(voiceNames.map((field, i) => [field, String(i).repeat(120)]));
+  const f = await singleFixture(t, { submittedNames });
+  await f.commit();
+  const { candidate } = await inactivePreparation(f).run();
+  assert.equal(candidate.notificationRecipient.name, submittedNames.alertRecipientName);
+  assert.equal(candidate.forwardingAdministratorName, submittedNames.forwardingAdministratorName);
+  assert.equal(candidate.rollbackContactName, submittedNames.rollbackContactName);
+  assert.equal(candidate.approved, false);
 });
 
 test("single-use rejects an incomplete or privileged grant even when a matching seal is requested", async t => {

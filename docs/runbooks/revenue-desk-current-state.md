@@ -88,12 +88,28 @@ unsaved setup in desktop Chrome and a fresh read confirmed the stopped
 visit. No visit or proof records changed. Tab switching did not demonstrate
 backgrounding. Verify that separately on the iPad.
 
-**Operator setup in source.** A [scenario](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/visit-scenarios.js)
+**Operator setup in Development.** The [reviewed build](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/253)
+matched the rebuilt package. Signed-out access remained restricted. On a
+signed-in desktop, switching trades retained a fictional company and updated
+the service choices. Duplicate ZIP codes blocked Start. The corrected setup
+created one visit, the script stayed off Clean display and Stop restored the
+inactive screen. Independent storage reads confirmed exactly one linked
+Start and Stop with all earlier events and proof records unchanged.
+
+A [scenario](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/visit-scenarios.js)
 requires matching services before Start. An unassigned operator can read a
 fictional script. Keep it separate from Clean display and real requests.
 Start and Stop check their unique journal revision even after a lost reply.
 Qualify the service picker, invalid entries, stopped state and private display
 on the physical iPad.
+
+**Late telephone results in source.** The operator now checks each Stop
+against its original visit. Synthetic workers recover an already admitted
+call through independent approval for private settlement only. Test both
+terminal event orders after expiry and replacement on the qualified host.
+Require a fresh eight-resource route review including the provider's
+traffic rules before any admission. No native assistant, route, historical
+settlement authority or delivery worker is active in the operator package.
 
 **Notification ownership in source.** The private telephone runtime binds
 the envelope to the stored request and all delivery observations to the
@@ -131,6 +147,10 @@ The [private sandbox check](../../src/zoho-catalyst/revenue-leak-test-setup-form
 can read one pinned Connection's organization without running either
 controller. The grant's principal and effective permissions require separate
 review. No Connection was activated by this source change.
+The private Deal-only reviewer checks frozen related records against the
+downstream setup requirements before issuing a session. It also checks
+the three signed contact names against Voice limits before claiming a
+submission. Qualify these checks in the isolated sandbox before native use.
 The inspected Setup writers also permit linked-record updates. Keep them
 out of the single-Deal path. Require a dedicated grant limited to organization
 readback and Deal updates, then verify its sandbox identity and disclose

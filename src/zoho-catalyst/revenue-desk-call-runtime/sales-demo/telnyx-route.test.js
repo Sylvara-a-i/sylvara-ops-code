@@ -13,6 +13,7 @@ const route = preparePlan(company('a'), keySecret).route;
 const ref = { routeId: route.routeId, visitKey: route.visitKey };
 const accountRef = 'demo-synthetic';
 const updated_at = new Date(route.routeModifiedAt).toISOString();
+const canaryPath = '/v2/ai/assistants/agent/canary-deploys';
 
 function setup() {
   const agent = {
@@ -40,6 +41,7 @@ function setup() {
       redact_dtmf_debug_logging: true },
     media: { media_name: 'notice.wav', updated_at, content_type: 'audio/wav', expires_at: null },
     assistant: agent, version: structuredClone(agent),
+    canary: { assistant_id: agent.id, rules: [], created_at: updated_at, updated_at },
   };
   const approval = { ...ref, accountRef, mode: 'offline_synthetic_v04', status: 'verified_active',
     observedAt: NOW - 10, expiresAt: route.expiresAt, modifiedAt: route.routeModifiedAt,
@@ -63,6 +65,7 @@ function setup() {
     '/v2/media/notice.wav': { data: resources.media },
     '/v2/ai/assistants/agent?fetch_dynamic_variables_from_webhook=false': resources.assistant,
     '/v2/ai/assistants/agent/versions/release-7?include_mcp_servers=true': resources.version,
+    [canaryPath]: resources.canary,
   };
   const options = { accountRef, keySecret, now: () => state.at, timeoutMs: 300,
     async readApproval(input) {
@@ -125,7 +128,7 @@ test('a managed route connection reads only the approved resources and never acc
   assert.deepEqual(f.calls.map(x => x.path).sort(), Object.keys(f.paths).sort());
   config.connection.connectionId = 'changed';
   assert.deepEqual(await read(ref), []);
-  assert.equal(f.calls.length, 7);
+  assert.equal(f.calls.length, 8);
 });
 
 test('route inspection holds on body ambiguity, rate limits, redirects or lost connection identity', async () => {
@@ -142,7 +145,7 @@ test('route inspection holds on body ambiguity, rate limits, redirects or lost c
     const f = setup();
     const read = createTelnyxRouteReader(managed(f, transform));
     assert.deepEqual(await read(ref), []);
-    assert.equal(f.calls.length, 7);
+    assert.equal(f.calls.length, 8);
   }
   const f = setup();
   const config = managed(f, r => { config.connection.readOnly = false; return r; });
@@ -167,6 +170,43 @@ test('no endpoint is queried on unknown, stale, unbound or unsupported permissio
   f.state.rows.push(f.approval);
   assert.deepEqual(await f.read(ref), []);
   assert.equal(f.calls.length, 0);
+});
+
+test('approved route requires an explicit empty rule list for the same assistant, even after re-pinning', async () => {
+  for (const change of [
+    c => c.assistant_id = 'different',
+    c => delete c.rules,
+    c => c.rules = null,
+    c => c.rules = {},
+    c => c.rules.push({ match: [], serve: { rollout: [{ version_id: 'other', weight: 25 }] } }),
+    c => c.default_version = 'other',
+    c => delete c.updated_at,
+    c => c.created_at = new Date(route.routeModifiedAt + 1).toISOString(),
+    c => c.updated_at = new Date(NOW).toISOString(),
+  ]) {
+    const f = setup();
+    change(f.resources.canary);
+    f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+    assert.deepEqual(await f.read(ref), []);
+  }
+});
+
+test('routing readback cannot be omitted, change since approval or interpret a 404 as disabled', async () => {
+  const f = setup();
+  const { canary, ...previous } = f.resources;
+  assert.throws(() => routeConfigurationDigest(keySecret, previous));
+  canary.created_at = new Date(route.routeModifiedAt - 1000).toISOString();
+  assert.notEqual(routeConfigurationDigest(keySecret, f.resources), f.approval.configurationDigest);
+  assert.deepEqual(await f.read(ref), []);
+  canary.created_at = updated_at;
+  const read = createTelnyxRouteReader({ ...f.options, async request(input) {
+    const response = await f.options.request(input);
+    if (input.path === canaryPath) response.status = 404;
+    return response;
+  } });
+  assert.deepEqual(await read(ref), []);
+  delete f.paths[canaryPath];
+  assert.deepEqual(await f.read(ref), []);
 });
 
 test('unsafe route, tool or privacy settings cannot be accepted even when included in a review digest', async () => {
@@ -224,7 +264,7 @@ test('one deadline aborts stalled reads without retries or any late approval', a
   f.state.intercept = () => release.promise;
   const read = createTelnyxRouteReader({ ...f.options, timeoutMs: 20 });
   assert.deepEqual(await read(ref), []);
-  assert.equal(f.calls.length, 7);
+  assert.equal(f.calls.length, 8);
   assert.ok(f.calls.every(c => c.signal.aborted));
   release.resolve();
   await new Promise(resolve => setImmediate(resolve));
@@ -233,11 +273,17 @@ test('one deadline aborts stalled reads without retries or any late approval', a
 
 test('the actual admission handler answers only when its independent route reader matches the live visit', async t => {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-  for (const valid of [false, true]) {
+  for (const scenario of ['wrong webhook', 'alternate version', 'approved']) {
     const f = setup();
     const commands = [];
     const desk = fixture(t);
-    if (!valid) f.resources.application.webhook_event_url = origin + '/wrong';
+    const valid = scenario === 'approved';
+    if (scenario === 'wrong webhook') f.resources.application.webhook_event_url = origin + '/wrong';
+    if (scenario === 'alternate version') {
+      f.resources.canary.rules.push({ match: [{ attribute: 'from', operator: 'in', values: [route.testCaller] }],
+        serve: { version_id: 'other' } });
+      f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+    }
     const app = desk.start({ telnyx: { publicKey, assistantId: 'agent', assistantVersionId: 'release-7',
       toolSecret: 'synthetic-offline-only-tool-access-token', model: template.model, connectionId: 'app',
       noticeVersion: route.noticeVersion, noticeMediaName: 'notice.wav', templateRevision: 7,

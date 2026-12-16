@@ -6,6 +6,7 @@
 const { isDeepStrictEqual: same } = require("node:util");
 const { createHash, randomUUID } = require("node:crypto");
 const { fingerprintSnapshot } = require("../functions/revenue_leak_test_setup_form/lib/snapshot");
+const { normalizeUsPhone } = require("../functions/revenue_leak_test_setup_form/lib/us-phone-policy");
 const { withOperationTimeout } = require("../functions/revenue_leak_test_setup_form/lib/operation-timeout");
 const { SETUP_FIELDS } = require("./crm-writer-permissions");
 
@@ -33,16 +34,25 @@ function exact(object, keys) {
     same(Reflect.ownKeys(object).sort(), [...keys].sort()));
 }
 
-// A Deal-only writer cannot fill missing answers on the linked records.
-// Refuse an unusable snapshot before creating even a preparation session.
-function requireReadyPreimage({ contact, account, deal }, scope) {
-  const filled = value => typeof value === "string" && value.trim().length > 0;
+// The ordinary prefill accepts incomplete linked records. The Deal-only writer
+// cannot fill a missing field or persist even a trim performed during Submit.
+// Voice also requires single-line source text and a reconciled business phone.
+function requireReadyPreimage({ contact, account, deal }, scope, approvedBands) {
+  const frozen = value => typeof value === "string" && value.length > 0 && value === value.trim()
+    && !/[\x00-\x1f\x7f]/.test(value);
   check(contact.id === scope.contactId && account.id === scope.accountId && deal.id === scope.dealId &&
     deal.Intake_Submission_ID === scope.journeyId &&
-    [contact.Decision_Authority, account.Legal_Business_Name, account.Phone_System_Provider,
-      account.Primary_Service_Area, account.Normal_Business_Hours, account.Field_Team_Size_Band].every(filled) &&
+    [contact.First_Name, contact.Last_Name, contact.Decision_Maker_Role, contact.Decision_Authority,
+      account.Account_Name, account.Legal_Business_Name, account.Phone_System_Provider,
+      account.Primary_Service_Area, account.Normal_Business_Hours, account.Field_Team_Size_Band].every(frozen) &&
+    (contact.Title === null || frozen(contact.Title)) &&
+    Array.isArray(approvedBands) && approvedBands.includes(account.Field_Team_Size_Band) &&
+    account.Account_Name.length <= 120 && account.Normal_Business_Hours.length <= 500 &&
+    account.Primary_Service_Area.length <= 2000 &&
+    account.Phone === normalizeUsPhone(account.Phone, { countryCode: "US", required: true }) &&
     Array.isArray(account.Services_Handled) && account.Services_Handled.length > 0 &&
-    account.Services_Handled.every(filled) && !account.Services_Handled.includes("Other") &&
+    account.Services_Handled.every(frozen) && !account.Services_Handled.includes("Other") &&
+    account.Other_Service_Details === null &&
     deal.Test_Status === "Not Started" &&
     [deal.Test_Start_At, deal.Test_End_At, deal.Test_End_Reason, deal.Rollback_Completed_At,
       deal.Approved_Configuration_Version, deal.Alert_Recipient_Mobile,

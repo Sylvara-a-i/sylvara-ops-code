@@ -27,12 +27,12 @@ function time(value) {
 // Fingerprint the entire configuration, including nested tools and private
 // instructions, without returning it or retaining the number or voicemail PIN.
 function routeConfigurationDigest(keySecret, resources) {
-  exact(resources, ['number', 'voice', 'voicemail', 'application', 'media', 'assistant', 'version']);
+  exact(resources, ['number', 'voice', 'voicemail', 'application', 'media', 'assistant', 'version', 'canary']);
   const { external_pin, ...number } = resources.number;
   const ordered = JSON.stringify({ ...resources, number, voicemail: { enabled: resources.voicemail.enabled } },
     (_, value) => isPlainObject(value)
       ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value);
-  return keyedDigest(keySecret, 'telnyx-demo-route-config/1', [ordered]);
+  return keyedDigest(keySecret, 'telnyx-demo-route-config/2', [ordered]);
 }
 
 function validateApproval(a, ref, accountRef, now) {
@@ -92,7 +92,7 @@ function validateAssistant(row, a) {
 }
 
 function validateResources(resources, a, keySecret) {
-  const { number, voice, voicemail, application, media, assistant, version } = resources;
+  const { number, voice, voicemail, application, media, assistant, version, canary } = resources;
   check(number.record_type === 'phone_number' && number.id === a.numberId && number.status === 'active'
     && number.phone_number === a.receivingLine && number.phone_number_type === 'local'
     && number.country_iso_alpha2 === 'US' && number.connection_id === a.connectionId
@@ -116,6 +116,12 @@ function validateResources(resources, a, keySecret) {
     && (media.expires_at === null || time(media.expires_at) > a.expiresAt));
   validateAssistant(assistant, a);
   validateAssistant(version, a);
+  // Caller-specific or default rules can override the main version even
+  // when both assistant reads match. Only an explicit empty list qualifies.
+  exact(canary, ['assistant_id', 'rules', 'created_at', 'updated_at']);
+  check(canary.assistant_id === a.assistantId && Array.isArray(canary.rules) && canary.rules.length === 0);
+  const updatedAt = time(canary.updated_at);
+  check(time(canary.created_at) <= updatedAt && updatedAt <= a.observedAt);
   check(routeConfigurationDigest(keySecret, resources) === a.configurationDigest);
   return Object.freeze({ status: a.status, visitKey: a.visitKey, connectionId: application.id,
     receivingLine: number.phone_number, testCaller: a.testCaller, webhookUrl: application.webhook_event_url,
@@ -215,16 +221,17 @@ function createTelnyxRouteReader({ accountRef, keySecret, request, connection, r
     // Filter by the application alone. A filter on the desired number would
     // hide a second number connected to this dedicated demo application.
     const query = new URLSearchParams({ 'filter[connection_id]': a.connectionId });
-    const [numbers, voice, voicemail, application, media, assistant, version] = await Promise.all([
+    const [numbers, voice, voicemail, application, media, assistant, version, canary] = await Promise.all([
       get('phone_numbers?' + query), get(numberPath + '/voice'), get(numberPath + '/voicemail'),
       get('call_control_applications/' + a.connectionId), get('media/' + a.noticeMediaName),
       get(assistantPath + '?fetch_dynamic_variables_from_webhook=false'),
       get(assistantPath + '/versions/' + a.assistantVersionId + '?include_mcp_servers=true'),
+      get(assistantPath + '/canary-deploys'),
     ]);
     check(numbers.meta?.page_number === 1 && numbers.meta.total_pages === 1 && numbers.meta.total_results === 1
       && Array.isArray(numbers.data) && numbers.data.length === 1);
     const result = validateResources({ number: numbers.data[0], voice: voice.data, voicemail: voicemail.data,
-      application: application.data, media: media.data, assistant, version }, a, keySecret);
+      application: application.data, media: media.data, assistant, version, canary }, a, keySecret);
     check(isDeepStrictEqual(a, await approval()));
     return [result];
   }

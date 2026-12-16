@@ -5,7 +5,7 @@ const { bounded } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { notification, submissionEvidence } = require('./notifications');
 const { findLink, linkFor } = require('./tablet-binding');
-const { current } = require('./development-operator');
+const { current, visitTransition } = require('./development-operator');
 const { check } = require('./ledger');
 const { selectProfile } = require('./evidence');
 
@@ -74,14 +74,14 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
   check(typeof tablet.readApproval === 'function' && typeof refreshReceipt === 'function'
     && typeof operator === 'string' && /^[a-f0-9]{64}$/.test(operator)
     && typeof projectId === 'string' && /^[1-9]\d{0,29}$/.test(projectId));
-  async function verifyApproval(scope, plan) {
+  async function verifyApproval(scope, plan, settlement) {
     check(scope.projectId === projectId && scope.operator === operator);
     const { visitKey } = plan.route;
     const expected = { projectId: scope.projectId, operator: scope.operator, revision: scope.revision, visitKey,
       owner: plan.owner, authorizationId: plan.route.authorizationId, journeyId: plan.route.journeyId,
-      expiresAt: plan.route.expiresAt, status: 'verified_active' };
+      expiresAt: plan.route.expiresAt, status: settlement ? 'verified_settlement' : 'verified_active', ...settlement };
     const records = await bounded(() => tablet.readApproval(Object.freeze({ projectId: scope.projectId, operator: scope.operator,
-      revision: scope.revision, visitKey })), timeoutMs);
+      revision: scope.revision, visitKey, ...settlement })), timeoutMs);
     check(Array.isArray(records) && records.length === 1 && isDeepStrictEqual(records[0], expected));
   }
 
@@ -95,28 +95,50 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     return plan;
   }
 
-  // Recover only the catalog entry committed by the original private link.
-  // A current tablet visit alone never authorizes an incoming call.
-  async function recoverAssignment({ visit, revision }) {
-    const head = await current(tablet.auditor, operator, now);
-    check(head.visit && head.revision === revision && effects.projectId === projectId);
-    const scope = { operator, projectId, ...head };
+  async function linkedPlan(scope, visit) {
+    check(effects.projectId === projectId);
     const link = await findLink(tablet.auditor, scope, timeoutMs);
     check(link?.visitKey === visit);
     const matches = [];
     for (const source of plans) {
       let candidate;
-      try { candidate = selectProfile(source, keySecret, head.visit); }
+      try { candidate = selectProfile(source, keySecret, scope.visit); }
       catch { continue; } // The selected services may be outside this catalog entry.
       if (candidate.route.visitKey === visit) matches.push(candidate);
     }
     const [plan] = matches;
     check(matches.length === 1 && linkFor(scope, plan, keySecret).CONTENT === JSON.stringify(link));
+    return plan;
+  }
+
+  // Recover only the catalog entry committed by the original private link.
+  // A current tablet visit alone never authorizes an incoming call.
+  async function recoverAssignment({ visit, revision }) {
+    const head = await current(tablet.auditor, operator, now);
+    check(head.visit && head.revision === revision);
+    const scope = { operator, projectId, ...head };
+    const plan = await linkedPlan(scope, visit);
+    check(now() < plan.route.expiresAt);
     await verifyRoute(plan);
     await verifyApproval(scope, plan);
     const fresh = await current(tablet.auditor, operator, now);
     check(fresh.visit && fresh.revision === revision);
     return plan;
+  }
+
+  // A replacement visit, a failed route lookup or a missing approval cannot
+  // prove closure. Read the specific predecessor and its unique successor.
+  // Historical authority is a separate decision confined to one admitted call.
+  async function terminalAssignment({ visit, revision }, callKey) {
+    const { auditor } = tablet;
+    check(auditor.config?.projectId === projectId);
+    const { original, next } = await visitTransition(auditor, operator, revision, now, timeoutMs);
+    const scope = { operator, projectId, revision, visit: original.visit };
+    const plan = await linkedPlan(scope, visit);
+    const closedAt = Math.min(next?.at ?? Infinity, plan.route.expiresAt);
+    if (now() < closedAt) return { plan: await recoverAssignment({ visit, revision }) };
+    await verifyApproval(scope, plan, { callKey, closedAt });
+    return { plan, closedAt };
   }
 
   async function recoverIncoming(caller, line, at) {
@@ -224,7 +246,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     return Object.freeze({ revision: scope.revision, request: Object.freeze(request), delivery: Object.freeze(status) });
   }
 
-  return Object.freeze({ bind, readResult, requireAssignment, recoverAssignment, ...(progress ? { recoverIncoming } : {}) });
+  return Object.freeze({ bind, readResult, requireAssignment, recoverAssignment, ...(progress ? { recoverIncoming, terminalAssignment } : {}) });
 }
 
 module.exports = { tabletReader };

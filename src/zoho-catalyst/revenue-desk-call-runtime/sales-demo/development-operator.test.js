@@ -30,8 +30,8 @@ function setup() {
         return (state.proofs ?? [proof]).map(r => ({ DemoVoiceEffectsV1: r }));
       }
       if (sql.endsWith("EVENT_KIND = 'mail_self_check' LIMIT 3")) return state.diagnostic || [];
-      const match = /WHERE OPERATION_KEY = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
-      if (match) return rows.filter(r => r.OPERATION_KEY === match[1]).map(r => ({ DemoOperatorEventsV1: r }));
+      const match = /WHERE (OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
+      if (match) return rows.filter(r => r[match[1]] === match[2]).map(r => ({ DemoOperatorEventsV1: r }));
       assert.match(sql, /EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1/);
       return rows.length ? [{ DemoOperatorEventsV1: rows.at(state.seed ?? -1) }] : [];
     } }), datastore: () => ({ table: name => {
@@ -320,6 +320,25 @@ test('missing, damaged and competing readbacks cannot confirm an insert even wit
       assert.match(result.body, /State unconfirmed/);
       assert.equal(s.writes, 1);
     }
+  }
+});
+
+test('a Stop cannot certify closure without the exact intact predecessor and one successor', async () => {
+  for (const fault of ['missing', 'changed', 'duplicate', 'competing stop']) {
+    const s = setup();
+    await s.visit('/start', { ...sample, proof: (await s.visit('/')).token });
+    const proof = (await s.visit('/prepare')).token;
+    s.afterInsert = () => {
+      if (fault === 'missing') s.rows.shift();
+      if (fault === 'changed') s.rows[0].CONTENT += ' ';
+      if (fault === 'duplicate') s.rows.unshift({ ...s.rows[0], ROWID: '43' });
+      if (fault === 'competing stop') s.rows.push({ ...s.rows[1], ROWID: '44' });
+    };
+    assert.equal((await s.visit('/stop', { proof })).statusCode, 503, fault);
+    const fresh = await s.visit('/prepare');
+    assert.equal(fresh.statusCode, 503, fault);
+    assert.doesNotMatch(fresh.body, /Visit stopped|Harbor Plumbing/);
+    assert.equal(s.writes, 2);
   }
 });
 
