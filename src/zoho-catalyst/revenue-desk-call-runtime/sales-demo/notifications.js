@@ -23,15 +23,17 @@ function notification(plan, row, config) {
   return Object.freeze({ operationKey, messageKey, message });
 }
 
-async function notifyOnce(plan, row, ledger, config, { beforeSend, recordAcceptance } = {}) {
+async function notifyOnce(plan, row, ledger, config, { beforeSend, afterSend, recordAcceptance } = {}) {
   const { timeoutMs, now, submit } = config;
   const packet = notification(plan, row, config);
   const { operationKey, messageKey } = packet;
-  const token = ledger.claim(plan, row, messageKey);
-  if (!token) return;
-  // An independent host can win the shared claim even after our local
-  // insert. A loser must never publish an uncertain result over its winner.
   const effects = config.telnyx?.effects;
+  // A recovering worker must never create its own pending timestamp before
+  // shared ownership. A loser keeps its cache empty for the winner's facts.
+  const sharedFirst = effects && typeof beforeSend === 'function' && typeof afterSend === 'function';
+  if (sharedFirst && !ledger.voice.mailAvailable(plan, row)) return;
+  let token = sharedFirst ? null : ledger.claim(plan, row, messageKey);
+  if (!sharedFirst && !token) return;
   let authorize;
   if (effects) {
     authorize = await effects.claimNotification({ operationKey, messageKey,
@@ -41,8 +43,12 @@ async function notifyOnce(plan, row, ledger, config, { beforeSend, recordAccepta
   }
   const winner = authorize && await authorize();
   if (effects) check(typeof winner === 'string' && /^[a-f0-9]{64}$/.test(winner));
+  if (sharedFirst) {
+    token = ledger.claim(plan, row, messageKey);
+    if (!token) return;
+  }
   // Check for a tablet stop after the final storage round trip.
-  if (beforeSend) await beforeSend();
+  if (beforeSend) await beforeSend(winner);
   let receipt = null;
   let rejection = null;
   try {
@@ -70,7 +76,10 @@ async function notifyOnce(plan, row, ledger, config, { beforeSend, recordAccepta
     ledger.settle(operationKey, token, receipt, rejection);
     if (receipt && recordAcceptance) recordAcceptance({ messageKey, at: now() });
   });
-  if (effects) await submissionEvidence(ledger.current(plan), config, winner, false);
+  if (effects) {
+    await submissionEvidence(ledger.current(plan), config, winner, false);
+    if (afterSend) await afterSend(winner);
+  }
 }
 
 async function submissionEvidence(row, config, winner, readOnly) {

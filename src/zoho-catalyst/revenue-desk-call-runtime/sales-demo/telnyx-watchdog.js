@@ -60,7 +60,7 @@ function createWatchdog({ settings, connectionId, timeoutMs, now, evaluate, stop
       if (!leg) return unresolved() ? 'hold' : 'idle';
       // Check ownership before querying a specific call, then refresh status
       // and state after asynchronous checks to avoid stale disconnects.
-      const checkCall = evaluate(leg);
+      const checkCall = await evaluate(leg);
       if (!await reader.alive(leg)) return 'hold';
       const deadline = await checkCall({ maxCallMs, maxStepMs });
       if (deadline === null) return 'hold';

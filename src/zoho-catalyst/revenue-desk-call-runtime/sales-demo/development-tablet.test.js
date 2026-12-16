@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { readFileSync, readdirSync } = require('node:fs');
 const { join } = require('node:path');
+const { runInNewContext } = require('node:vm');
 const { renderTablet, tabletHeaders } = require('./development-tablet');
 const { intake } = require('./telnyx-intake');
 
@@ -71,6 +72,125 @@ test('request offers only a host-bound clean display and reminds the operator to
   assert.match(render('display'), /<body data-display data-lifetime=/);
   for (const bad of [undefined, '', 'latest', ref + '/next', ref + '"']) {
     assert.ok(!render('request', { displayRef: bad }).includes('/display'));
+  }
+});
+
+// Run the exact CSP-pinned script. No network, location, cookie or storage
+// capability is provided. Delivery is queued so old tabs can arrive late.
+function browser() {
+  const channels = new Set();
+  const messages = [];
+  class Channel {
+    constructor(name) { this.name = name; channels.add(this); }
+    close() { channels.delete(this); }
+    postMessage(data) { messages.push({ name: this.name, data }); }
+  }
+  function deliver({ name, data }) {
+    for (const channel of channels) if (channel.name === name) channel.onmessage({ data });
+  }
+  function open(page, options, api = Channel) {
+    const html = render(page, options);
+    const attributes = html.match(/<body([^>]*)>/)[1];
+    const dataset = Object.fromEntries([...attributes.matchAll(/data-([a-z-]+)="([^"]+)"/g)]
+      .map(([, key, value]) => [key.replace(/-([a-z])/g, (_, c) => c.toUpperCase()), value]));
+    const body = { dataset, children: [{ textContent: 'Visible visit' }],
+      hasAttribute: name => attributes.includes(' ' + name),
+      replaceChildren(...items) { this.children = items; }, append(item) { this.children.push(item); } };
+    const window = new EventTarget();
+    const document = Object.assign(new EventTarget(), { hidden: false, body, createElement: tag => ({ tag }),
+      querySelector: () => html.includes(' data-setup ') ? new EventTarget() : null });
+    const timers = [];
+    runInNewContext(html.split('<script>')[1].split('</script>')[0], {
+      document, window, BroadcastChannel: api,
+      setTimeout: (fn, delay) => timers.push({ fn, delay }), Date: { now: () => now },
+    }, { timeout: 1000 });
+    return { html, body, timers, hide(hidden = true) {
+      document.hidden = hidden;
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, leave: () => window.dispatchEvent(new Event('pagehide')),
+    restore: () => window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true })) };
+  }
+  return { open, messages, deliver, channels };
+}
+
+test('a confirmed stop clears visible tabs for that visit only, including Clean display', () => {
+  const { open, messages, deliver, channels } = browser();
+  const a = 'a'.repeat(64), stop = 'b'.repeat(64), b = 'c'.repeat(64);
+  const old = ['prepare', 'request', 'operations', 'display'].map(page => open(page, { visitRevision: a }));
+  const setup = open('prepare', { visit: null, closed: 'stopped', visitRevision: stop, previousRevision: a });
+  const next = open('request', { visitRevision: b, previousRevision: stop });
+  const clean = open('display', { visitRevision: b, previousRevision: stop });
+  assert.equal(messages.length, 2);
+  for (const message of messages) {
+    assert.equal(message.data, 'clear');
+    assert.match(message.name, /^sylvara-visit-[a-f0-9]{64}$/);
+    assert.ok(![a, b, stop, 'private-proof', 'Pine', 'Alex'].some(value => message.name.includes(value)));
+  }
+  assert.ok(old.every(tab => !tab.html.includes(a)));
+  assert.doesNotMatch(clean.html, /data-return-to|data-clear=|<nav|href=/);
+  deliver({ ...messages[0], data: { clear: true, action: 'start' } });
+  assert.ok(old.every(tab => tab.body.children[0].textContent === 'Visible visit'));
+  deliver(messages[1]); // the replacement reaches the stale setup first
+  assert.equal(setup.body.children[0].textContent, 'Visit changed.');
+  deliver(messages[0]);
+  for (const tab of old) {
+    assert.equal(tab.body.className, 'closed');
+    assert.match(tab.body.children[0].textContent, /^Visit changed/);
+  }
+  assert.equal(old.at(-1).body.children.length, 1);
+  assert.equal(old[0].body.children[1].href, basePath + '/prepare');
+  assert.equal(next.body.children[0].textContent, 'Visible visit');
+  assert.equal(clean.body.children[0].textContent, 'Visible visit');
+  assert.equal(channels.size, 2);
+  assert.equal(messages.length, 2);
+});
+
+test('replacement, same-visit refresh and an unconfirmed closure have distinct effects', () => {
+  const { open, messages, deliver } = browser();
+  const a = 'a'.repeat(64), b = 'b'.repeat(64);
+  const active = open('display', { visitRevision: a });
+  open('prepare', { visit: null, previousRevision: a, visitRevision: b });
+  open('request', { previousRevision: a, visitRevision: a });
+  assert.equal(messages.length, 0);
+  const replacement = open('request', { previousRevision: a, visitRevision: b });
+  deliver(messages[0]);
+  assert.equal(active.body.className, 'closed');
+  assert.equal(replacement.body.children[0].textContent, 'Visible visit');
+});
+
+test('hidden, restored and expired screens stay cleared without messaging APIs or background reads', () => {
+  for (const api of [null, class Disabled { constructor() { throw new Error('unavailable'); } }]) {
+    const { open } = browser();
+    for (const page of ['prepare', 'operations', 'request', 'display']) {
+      const options = { visitRevision: 'a'.repeat(64) };
+      const tab = open(page, options, api);
+      tab.hide();
+      tab.hide(false);
+      tab.restore();
+      assert.equal(tab.body.className, 'closed');
+      assert.equal(tab.body.children.length, page === 'display' ? 1 : 2);
+      if (page !== 'display') assert.equal(tab.body.children[1].href, basePath + '/prepare');
+      const cached = open(page, options, api);
+      cached.leave();
+      cached.restore();
+      assert.equal(cached.body.className, 'closed');
+      const expired = open(page, options, api);
+      assert.deepEqual(expired.timers.map(t => t.delay), [72000]);
+      expired.timers[0].fn();
+      assert.match(expired.body.children[0].textContent, /^Visit expired/);
+    }
+    const form = open('prepare', { visit: null, visitRevision: 'a'.repeat(64) }, api);
+    form.restore();
+    assert.equal(form.body.className, 'closed');
+  }
+});
+
+test('only a linked waiting Request offers a manual GET recheck', () => {
+  const waiting = { assignment: 'waiting', request: null };
+  assert.ok(render('request', waiting).includes('href="' + basePath + '/request">Check for request</a>'));
+  for (const html of [render('display', waiting), render('request', { assignment: 'waiting' }),
+    render('request', { ...waiting, assignment: 'held' }), render('request', { ...waiting, assignment: 'unassigned' })]) {
+    assert.doesNotMatch(html, /Check for request/);
   }
 });
 

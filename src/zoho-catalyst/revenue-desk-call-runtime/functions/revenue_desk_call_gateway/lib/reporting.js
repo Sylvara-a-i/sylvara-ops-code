@@ -6,7 +6,7 @@ const {
   OUTCOMES, COVERAGE_TRIGGERS,
   MVP_REPORT_VALUE_EVIDENCE_CLASSES, MVP_REPORT_VALUE_EVIDENCE_SOURCES,
 } = require('./contracts');
-const { loadDeployment, assertCanonicalCallIntegrity } = require('./runtime-service');
+const { loadDeployment, assertCanonicalCallIntegrity, isTelnyxDeployment } = require('./runtime-service');
 const { assertOutcomeUrgencyConsistency } = require('./analysis');
 const { isPlainObject, E164_PATTERN, MAX_RETELL_CALL_DURATION_MS } = require('./validation');
 const { validateSourceVersions } = require('./crm-report-outbox');
@@ -195,6 +195,9 @@ async function queryClientReportSnapshot(store, config, clientId, deploymentId, 
   const callRows = structuredClone(await store.query(
     config.tables.CANONICAL_CALL_TABLE, 'DEPLOYMENT_ID', deploymentId,
   ));
+  // No empty or legacy-only projection, even if a reservation row was lost.
+  invariant(!isTelnyxDeployment(deployment.deploymentId), callRows.length
+    ? 'REPORT_OWNERSHIP_CONFLICT' : 'REPORT_RECONCILIATION_REQUIRED', 'Call admission awaits reconciliation.');
   if (includePortalCallCandidates) invariant(Array.isArray(callRows) && callRows.length <= 1000,
     'REPORT_DATA_INVALID', 'Portal call candidate population exceeds its bound.');
   const notificationRows = structuredClone(await store.query(

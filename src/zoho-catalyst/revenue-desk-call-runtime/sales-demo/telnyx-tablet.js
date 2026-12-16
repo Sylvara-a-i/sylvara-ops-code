@@ -67,7 +67,8 @@ async function delivery(plan, row, config, accepted) {
  * independent approval reader. Never infer a permit from name, recent use,
  * caller number, or an operator's editable setup fields.
  */
-function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConversation, step, refreshReceipt }) {
+function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConversation, step, refreshReceipt,
+  recoverResult, progress, mail }) {
   const { now, keySecret, timeoutMs, telnyx: { tablet, effects } } = config;
   const { operator, projectId } = tablet;
   check(typeof tablet.readApproval === 'function' && typeof refreshReceipt === 'function'
@@ -94,8 +95,8 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     return plan;
   }
 
-  // Recover only the catalog entry committed by the original answer. The
-  // current tablet supplies the selection, never an alternative visit key.
+  // Recover only the catalog entry committed by the original private link.
+  // A current tablet visit alone never authorizes an incoming call.
   async function recoverAssignment({ visit, revision }) {
     const head = await current(tablet.auditor, operator, now);
     check(head.visit && head.revision === revision && effects.projectId === projectId);
@@ -116,6 +117,20 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     const fresh = await current(tablet.auditor, operator, now);
     check(fresh.visit && fresh.revision === revision);
     return plan;
+  }
+
+  async function recoverIncoming(caller, line, at) {
+    const head = await current(tablet.auditor, operator, now);
+    check(head.visit);
+    const link = await findLink(tablet.auditor, { operator, projectId, ...head }, timeoutMs);
+    check(link);
+    const visit = link.visitKey;
+    const plan = await recoverAssignment({ visit, revision: head.revision });
+    check(plan.route.testCaller === caller && plan.route.receivingLine === line);
+    const address = progress.address(visit, head.revision);
+    const prepared = await progress.load(address, 'prepared');
+    check(Number.isSafeInteger(prepared) && prepared <= at && !await progress.load(address, 'assigned'));
+    return { plan, visit, prepared };
   }
 
   // The current setup is a revocation check only. It can never choose the
@@ -145,6 +160,9 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     await verifyRoute(plan);
     await confirmVisit();
     ledger.active(plan);
+    // Save only the original preparation time before publishing the link.
+    // A partial write without the independent link grants no authority.
+    if (progress) await progress.save(progress.address(visitKey, scope.revision), 'prepared', ledger.visit(plan).prepared);
     const link = await persistLink({ scope, plan, secret: keySecret, writer: tablet.writer,
       auditor: tablet.auditor, timeoutMs });
     await approved(scope, visitKey);
@@ -153,6 +171,11 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
   }
 
   async function readResult(scope, link) {
+    if (recoverResult) {
+      const original = await recoverAssignment({ visit: link.visitKey, revision: scope.revision });
+      check(linkFor(scope, original, keySecret).CONTENT === JSON.stringify(link));
+      if (!await recoverResult(scope, link)) return null;
+    }
     const plan = await approved(scope, link.visitKey);
     check(linkFor(scope, plan, keySecret).CONTENT === JSON.stringify(link));
     const confirmLink = async () => {
@@ -174,7 +197,8 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     await verifyRoute(plan);
     await effects.verify('request', row.operationKey, row.payloadDigest, row.report);
     const accepted = step(key, 'mail_accepted');
-    let status = await delivery(plan, row, config, accepted);
+    let status = mail && row.status === null && JSON.parse(row.report).action === 'internal_review'
+      ? { status: 'held' } : await delivery(plan, row, config, accepted);
     // The protected index rechecks admission, the paired reservation and
     // revocable consent. Never accept the unindexed conversation fallback.
     const observation = await verifyConversation(key, created.conversation, true);
@@ -186,11 +210,13 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
       observed = ledger.current(plan);
       check(isDeepStrictEqual({ ...row, inboxRef: observed.inboxRef, receivedAt: observed.receivedAt }, { ...observed }));
       if (observed.inboxRef) status = await delivery(plan, observed, config, accepted);
+      if (mail && observed.inboxRef) await mail.saveInbox(plan, observed);
       const latest = await verifyConversation(key, created.conversation, true);
       check(latest.aiDurationMs === usage.aiDurationMs);
     }
     await confirmLink();
     await approved(scope, link.visitKey);
+    if (progress) await progress.requireClear(key);
     check(!step(key, 'blocked') && isDeepStrictEqual(ledger.current(plan), observed));
     const request = JSON.parse(row.report);
     check(request.callbackConfirmed === true && request.confirmedAt >= created.at
@@ -198,7 +224,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     return Object.freeze({ revision: scope.revision, request: Object.freeze(request), delivery: Object.freeze(status) });
   }
 
-  return Object.freeze({ bind, readResult, requireAssignment, recoverAssignment });
+  return Object.freeze({ bind, readResult, requireAssignment, recoverAssignment, ...(progress ? { recoverIncoming } : {}) });
 }
 
 module.exports = { tabletReader };

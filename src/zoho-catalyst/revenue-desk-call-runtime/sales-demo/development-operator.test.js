@@ -91,6 +91,43 @@ async function cleanLink(s) {
   return link[1];
 }
 
+test('an authenticated revision clears only its predecessor, never a later visit or an unrelated display', async () => {
+  const s = setup();
+  const watch = page => /data-watch="([a-f0-9]{64})"/.exec(page.body)?.[1];
+  const clear = page => /data-clear="([a-f0-9]{64})"/.exec(page.body)?.[1];
+  const prepare = await s.visit('/prepare');
+  assert.ok(watch(prepare));
+  assert.equal(clear(prepare), undefined);
+  await s.visit('/start', { ...sample, proof: prepare.token });
+  const request = await s.visit('/request');
+  const previous = await cleanLink(s);
+  const display = await s.visit(previous);
+  assert.equal(clear(request), watch(prepare));
+  assert.ok(watch(request));
+  assert.equal(watch(display), watch(request));
+  assert.equal(clear(display), undefined);
+  const ops = await s.visit('/operations');
+  assert.equal(watch(ops), watch(request));
+  assert.equal((await s.visit('/stop', { proof: watch(ops) })).statusCode, 409);
+  await s.visit('/stop', { proof: ops.token });
+  const stopped = await s.visit('/prepare');
+  assert.equal(clear(stopped), watch(display));
+  assert.notEqual(watch(stopped), watch(display));
+  await s.visit('/start', { ...sample, proof: stopped.token });
+  const next = await s.visit('/request');
+  assert.equal(clear(next), watch(stopped));
+  assert.notEqual(watch(next), clear(stopped));
+  const stale = await s.visit(previous);
+  assert.equal(watch(stale), undefined);
+  assert.equal(clear(stale), undefined);
+  for (const row of s.rows) {
+    for (const page of [request, display, stopped, next]) {
+      assert.ok(!page.body.includes(row.OPERATION_KEY) && !page.body.includes(row.REVISION_KEY));
+    }
+  }
+  assert.equal(s.writes, 3);
+});
+
 test('native visit transitions survive restart, reject old controls and isolate two companies', async () => {
   const s = setup();
   const form = await s.visit('/server/demo_operator/prepare');

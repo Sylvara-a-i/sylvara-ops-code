@@ -35,6 +35,7 @@ function cloud() {
     return state.outcome ?? 'success';
   }
   const auditor = { config, zcql: () => ({ executeZCQLQuery(q) {
+    if (state.unavailable) throw new Error('audit unavailable');
     if (q.startsWith('SELECT OPERATION_KEY FROM DemoVoiceEffectsV1 WHERE ')) {
       const keys = [...q.matchAll(/OPERATION_KEY = '([0-9a-f]{64})'/g)].map(match => match[1]);
       assert.equal(new Set(keys).size, 3);
@@ -172,8 +173,11 @@ async function setup(t, useMail = false, watchdog) {
       callback_confirmed: true, issue: 'Fictional slow drain', summary: 'Corrected from (202) 555-0107',
       service_address: '12 Example Lane 00010', zip: '00010', service: 'Drains', urgency: 'routine',
       requested_action: 'callback', sensitive_data_detected: false, ...patch };
-    return { body: Buffer.from(JSON.stringify(data)), headers: new Headers({ authorization: 'Bearer ' + secret,
-      'content-type': 'application/json' }) };
+    const body = Buffer.from(JSON.stringify(data));
+    const timestamp = String(Math.floor(state.at / 1000));
+    const signature = sign(null, Buffer.concat([Buffer.from(timestamp + '|'), body]), privateKey);
+    return { body, headers: new Headers({ authorization: 'Bearer ' + secret, 'content-type': 'application/json',
+      'telnyx-timestamp': timestamp, 'telnyx-signature-ed25519': signature.toString('base64') }) };
   }
   const ended = () => packet('conversation.ended', 9000, { assistant_id: assistantId,
     conversation_id: record.conversation, messages: [{ text: 'private fixture never stored' }] });
@@ -455,15 +459,182 @@ test('two new workers receiving one signed answer never repeat answer or interru
   const winner = workers.find(worker => worker.rows('DemoVoiceSteps').some(row => row.stage === 'command.playback_start'));
   const other = workers.find(worker => worker !== winner);
   const playing = f.packet('playback.started', 200);
-  assert.equal(await f.app.telnyx.receive(playing), 'hold');
-  assert.equal(await other.receive(playing), 'hold');
   assert.equal(await winner.receive(playing), 'observed');
   f.state.at = NOW + 3300;
-  assert.equal(await f.app.telnyx.inspect(), 'hold');
-  assert.equal(await other.inspect(), 'hold');
-  assert.equal(await f.cold().inspect(), 'hold');
+  assert.equal(await f.app.telnyx.inspect(), 'watching');
+  assert.equal(await other.inspect(), 'watching');
+  assert.equal(await f.cold().inspect(), 'watching');
   assert.equal(await winner.inspect(), 'watching');
+  assert.equal(await f.app.telnyx.receive(playing), 'replay');
+  assert.equal(await other.receive(playing), 'replay');
   assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start']);
+});
+
+async function separateWorkers(t) {
+  const fixture = await beginHandoff(t);
+  const { f, init } = fixture;
+  const next = async (packet, status) => {
+    const worker = f.cold();
+    assert.equal(worker.rows('DemoVoiceSteps').length, 0);
+    assert.equal(await worker.receive(packet), status);
+  };
+  f.stop(f.app);
+  await next(init, 'observed');
+  await next(f.packet('answered', 100), 'observed');
+  await next(f.packet('playback.started', 200), 'observed');
+  await next(f.packet('playback.ended', 5300, f.playback), 'observed');
+  await next(f.packet('dtmf.received', 5500, { digit: '1' }), 'observed');
+  await next(f.packet('gather.ended', 6700, f.gathered()), 'started');
+  await next(f.packet('conversation.created', 6800, { conversation_id: f.record.conversation }), 'waiting');
+  return { ...fixture, next };
+}
+
+test('a cold worker requires the original private link and preparation for the exact incoming caller', async t => {
+  for (const fault of ['caller', 'line', 'unlinked', 'revoked', 'stopped', 'missing', 'damaged', 'stale']) {
+    const { f, device } = await beginHandoff(t);
+    const input = { ...f.initial };
+    if (fault === 'caller') input.from = '+12025550188';
+    if (fault === 'line') input.to = '+12025550189';
+    if (fault === 'revoked') device.state.authority.status = 'revoked';
+    if (fault === 'unlinked') device.state.journal.pop();
+    if (fault === 'stopped') device.stop();
+    if (fault === 'missing') f.provider.state.hideKind = 'call_progress';
+    if (fault === 'damaged') [...f.provider.rows.values()].find(r => r.KIND === 'call_progress').CONTENT += 'x';
+    const peer = f.cold();
+    assert.equal(await peer.receive(f.packet('initiated', fault === 'stale' ? -1 : 10, input)), 'hold', fault);
+    assert.equal(peer.rows('DemoVisits').length, 0, fault);
+    assert.equal(f.commands.length, 0, fault);
+  }
+});
+
+test('two new workers race through notice and consent without conflicting commands or a spurious stop', async t => {
+  const { f, init } = await beginHandoff(t);
+  async function race(packet, expected) {
+    const replies = await Promise.all([f.cold().receive(packet), f.cold().receive(packet)]);
+    assert.deepEqual(replies.sort(), ['hold', expected]);
+  }
+  await race(init, 'observed');
+  assert.equal(await f.cold().receive(f.packet('answered', 100)), 'observed');
+  assert.equal(await f.cold().receive(f.packet('playback.started', 200)), 'observed');
+  await race(f.packet('playback.ended', 5300, f.playback), 'observed');
+  await race(f.packet('gather.ended', 6700, f.gathered()), 'started');
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'gather', 'ai_assistant_start']);
+  assert.equal([...f.provider.rows.values()].filter(r => r.KIND === 'admission').length, 1);
+});
+
+test('two new workers contain a revoked or overdue leg once, even on lost hangup response', async t => {
+  for (const fault of ['timeout', 'stop', 'foreign']) {
+    const { f, device, init, watch } = await beginHandoff(t);
+    assert.equal(await f.cold().receive(init), 'observed');
+    if (fault === 'stop') device.stop();
+    else f.state.at = NOW + 3010;
+    if (fault === 'foreign') watch.leg.call_session_id = 'another-call';
+    f.state.loseCommand = 'hangup';
+    assert.deepEqual(await Promise.all([f.cold().inspect(), f.cold().inspect()]), ['hold', 'hold']);
+    assert.equal(await f.cold().inspect(), 'hold');
+    assert.deepEqual(f.commands.map(c => c.action), fault === 'foreign' ? ['answer'] : ['answer', 'hangup']);
+    if (fault === 'foreign') assert.equal(watch.state.lookups, 0);
+  }
+});
+
+test('a cold worker losing storage before handoff can contain only its own independently live answer', async t => {
+  for (const matching of [true, false]) {
+    const { f, init, watch } = await beginHandoff(t);
+    f.state.pauseAnswer = () => {
+      f.provider.state.unavailable = true;
+      if (!matching) watch.leg.call_session_id = 'different';
+    };
+    f.state.loseCommand = 'hangup';
+    assert.equal(await f.cold().receive(init), 'hold');
+    f.provider.state.unavailable = false;
+    assert.equal(await f.cold().receive(init), 'hold');
+    assert.equal(await f.cold().inspect(), 'hold');
+    assert.deepEqual(f.commands.map(c => c.action), matching ? ['answer', 'hangup'] : ['answer']);
+  }
+});
+
+test('a cold worker inhibits a premature key while the answer receipt is in flight', async t => {
+  const { f, init } = await beginHandoff(t);
+  f.state.pauseAnswer = async () => {
+    assert.equal(await f.cold().receive(f.packet('dtmf.received', 20, { digit: '1' })), 'hold');
+  };
+  assert.equal(await f.cold().receive(init), 'hold');
+  assert.equal(await f.cold().receive(f.packet('answered', 100)), 'hold');
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'hangup']);
+});
+
+test('a cold tablet read before request storage never consumes a future request or mail claim', async t => {
+  const { f, link, device, next } = await separateWorkers(t);
+  assert.equal(await f.cold().tool(f.tool()), 'waiting');
+  await next(f.ended(), 'waiting');
+  const terminal = f.hangup();
+  f.provider.state.rejectKind = 'request';
+  await next(terminal, 'hold');
+  const peer = f.cold();
+  await assert.rejects(peer.tablet.readResult(device.scope, link));
+  assert.equal(peer.rows('DemoVoiceSteps').some(row => row.stage === 'request_claimed'), false);
+  assert.equal(f.state.submitted.length, 0);
+  delete f.provider.state.rejectKind;
+  assert.equal(await peer.receive(terminal), 'replay');
+  assert.equal(f.state.submitted.length, 1);
+  assert.equal([...f.provider.rows.values()].filter(r => r.KIND === 'request').length, 1);
+});
+
+test('fresh workers reconstruct every event through the protected tablet with one request and one send', async t => {
+  const { f, link, device, next } = await separateWorkers(t);
+  assert.equal(await f.cold().tool(f.tool()), 'waiting');
+  await next(f.ended(), 'waiting');
+  const terminal = f.hangup();
+  await next(terminal, 'created');
+  await next(terminal, 'replay');
+  const view = () => f.cold().tablet.readResult(device.scope, link);
+  const initial = await view();
+  assert.equal(initial.request.callbackNumber, finalNumber);
+  assert.equal(initial.delivery.status, 'accepted');
+  assert.equal(initial.delivery.receivedAt, undefined);
+  f.state.arrived = f.state.at;
+  const received = await view();
+  assert.equal(received.delivery.receivedAt, f.state.at);
+  f.state.arrived = null;
+  assert.deepEqual(await view(), received);
+  assert.equal(received.delivery.acknowledgedAt, undefined);
+  assert.equal(f.state.submitted.length, 1);
+  assert.deepEqual(f.commands.map(v => v.action), ['answer', 'playback_start', 'gather', 'ai_assistant_start', 'hangup']);
+  const rows = Array.from(f.provider.rows.values());
+  for (const kind of ['request', 'notification', 'submission', 'inbox']) {
+    assert.equal(rows.filter(r => r.KIND === kind).length, 1, kind);
+  }
+  assert.doesNotMatch(JSON.stringify(rows.filter(r => r.KIND !== 'request')),
+    /Alex Sample|Example Lane|555010|Harbor|synthetic-leg|session-a|leg-a|turn history|private fixture/);
+  device.stop();
+  await assert.rejects(view());
+});
+
+test('separate workers can settle a late tool after hangup and recover an uncertain send without resending', async t => {
+  const { f, link, device, next } = await separateWorkers(t);
+  f.state.lost = true;
+  await next(f.hangup(), 'waiting');
+  await next(f.ended(), 'waiting');
+  const worker = f.cold();
+  assert.equal(await worker.tool(f.tool()), 'created');
+  assert.equal(await f.cold().tool(f.tool()), 'replay');
+  f.state.arrived = f.state.at;
+  const result = await f.cold().tablet.readResult(device.scope, link);
+  assert.equal(result.delivery.status, 'uncertain');
+  assert.equal(result.delivery.receivedAt, f.state.arrived);
+  assert.equal(f.state.submitted.length, 1);
+  assert.equal(f.commands.filter(c => c.action === 'hangup').length, 0);
+});
+
+test('a cold tablet never sends or publishes details after a competing intake or damaged progress', async t => {
+  const { f, device, link } = await separateWorkers(t);
+  await f.cold().tool(f.tool());
+  assert.equal(await f.cold().tool(f.tool({ issue: 'Another fictional issue' })), 'conflict');
+  assert.equal(await f.cold().receive(f.ended()), 'hold');
+  assert.equal(await f.cold().receive(f.hangup()), 'hold');
+  await assert.rejects(f.cold().tablet.readResult(device.scope, link));
+  assert.equal(f.state.submitted.length, 0);
+  assert.equal([...f.provider.rows.values()].some(r => r.KIND === 'request'), false);
 });
 
 test('a cold worker needs exact answer redelivery after a delayed POST and cannot reopen an early hangup', async t => {
@@ -832,6 +1003,20 @@ test('raw Fetch ingress separates operator, carrier and intake credentials and o
   await f.admit();
   assert.equal((await post('/admit', init)).status, 200);
   assert.equal(f.commands.filter(c => c.action === 'answer').length, 1);
+  const unsigned = f.tool();
+  unsigned.headers.delete('telnyx-signature-ed25519');
+  assert.equal((await post('/final-intake', unsigned)).status, 409);
+  const changed = f.tool();
+  changed.body = Buffer.concat([changed.body, Buffer.from(' ')]);
+  assert.equal((await post('/final-intake', changed)).status, 409);
+  const stale = f.tool();
+  const timestamp = String(Math.floor(f.state.at / 1000) - 301);
+  stale.headers.set('telnyx-timestamp', timestamp);
+  stale.headers.set('telnyx-signature-ed25519',
+    sign(null, Buffer.concat([Buffer.from(timestamp + '|'), stale.body]), privateKey).toString('base64'));
+  assert.equal((await post('/final-intake', stale)).status, 409);
+  assert.equal((await post('/final-intake', f.tool({}, 'wrong'))).status, 409);
+  assert.equal(f.rows('DemoVoiceSteps').some(row => row.stage === 'intake'), false);
   assert.equal((await post('/final-intake', f.tool())).status, 200);
   assert.equal((await post('/admit', f.ended())).status, 200);
   const response = await post('/admit', f.hangup());

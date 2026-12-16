@@ -76,7 +76,7 @@ function decodeVisit(row, operator, now) {
   // Only the authenticated journal can confirm closure. A redirect, a
   // browser parameter or a timed-out Stop response is not a receipt.
   const active = visit?.expiresAt > now();
-  return { revision: row.REVISION_KEY, visit: active ? visit : null,
+  return { revision: row.REVISION_KEY, previousRevision: row.OPERATION_KEY, visit: active ? visit : null,
     closed: active ? undefined : visit === null ? 'stopped' : 'expired' };
 }
 
@@ -251,6 +251,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       }
     }
     const html = renderTablet({ page, basePath: BASE, now: now(), visit: show ? state?.visit : null,
+      visitRevision: show ? state?.revision : undefined, previousRevision: show ? state?.previousRevision : undefined,
       closed: page === 'prepare' ? state.closed : undefined,
       displayRef: page === 'request' ? ref : undefined,
       proof: state && challenge(nonce, user.user_id, state), request: show ? request : null, notice,

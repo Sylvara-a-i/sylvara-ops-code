@@ -67,7 +67,9 @@ function validateAssistant(row, a) {
     && noItems(row.related_mission_ids) && empty(row.insight_settings?.insight_group_id)
     && (row.websocket_settings == null || row.websocket_settings.enabled === false)
     && (row.delegation_settings == null || row.delegation_settings.enabled === false)
-    && row.privacy_settings?.data_retention === false && row.post_conversation_settings?.enabled === false
+    // Tool response logs have a separate lifetime from conversation history.
+    && row.privacy_settings?.data_retention === false && row.privacy_settings.pii_redaction === 'redact'
+    && row.post_conversation_settings?.enabled === false
     && row.observability_settings?.status === 'disabled' && t?.recording_settings?.enabled === false
     && t.supports_unauthenticated_web_calls === false && empty(t.default_texml_app_id)
     && empty(t.fallback_destination) && t.send_message_history_updates === false
@@ -104,7 +106,8 @@ function validateResources(resources, a, keySecret) {
   check(application.record_type === 'call_control_application' && application.id === a.connectionId
     && application.active === true && time(application.updated_at) === a.modifiedAt
     && application.webhook_event_url === a.webhookUrl && application.webhook_api_version === '2'
-    && empty(application.webhook_event_failover_url) && empty(application.inbound?.sip_subdomain)
+    && empty(application.webhook_event_failover_url) && application.inbound?.channel_limit === 1
+    && empty(application.inbound.sip_subdomain)
     && empty(application.outbound?.outbound_voice_profile_id)
     && application.redact_dtmf_debug_logging === true && application.first_command_timeout === true);
   integer(application.first_command_timeout_secs, 'initial timeout', 1, a.maxCallSeconds);

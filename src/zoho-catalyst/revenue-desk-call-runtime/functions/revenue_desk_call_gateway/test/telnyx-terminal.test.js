@@ -4,11 +4,12 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { generateKeyPairSync, sign } = require('node:crypto');
 const { canonicalJson, sha256 } = require('../lib/analytics-outbox');
-const { createRuntimeService } = require('../lib/runtime-service');
+const { createRuntimeService, loadDeployment, resolverMetadata } = require('../lib/runtime-service');
 const { queryClientReport } = require('../lib/reporting');
 const { projectRawUsageEvidence } = require('../lib/raw-usage-evidence');
 const { createCatalystStore } = require('../lib/catalyst-store');
-const { runtimeFixture, authorizationRows, NOW } = require('./runtime-fixture');
+const { contract } = require('../lib/service-area-tool');
+const { runtimeFixture, authorizationRows, payloadInbound, eventPayload, NOW } = require('./runtime-fixture');
 
 const purpose = 'telnyx_free_test_development_v1';
 const admission = generateKeyPairSync('ed25519');
@@ -20,8 +21,20 @@ function signed(kind, facts, key) {
     key.privateKey).toString('hex') }];
 }
 
-function setup({ historical = false } = {}) {
+function setup({ historical = false, legacyId = false } = {}) {
   const { config, store, clock } = runtimeFixture();
+  clock.value = NOW - 5000;
+  const entries = new Map();
+  const seals = new Map();
+  function snapshot(index = 1, company = 'A') {
+    const identity = company + index;
+    if (!entries.has(identity)) {
+      const current = rows('DEPLOYMENT_TABLE').find(row => row.CLIENT_ID === 'client_' + company);
+      entries.set(identity, { consentedAt: clock.value - 1000, admittedAt: clock.value,
+        handledCount: current.HANDLED_COUNT });
+    }
+    return entries.get(identity);
+  }
   const rows = name => store.rows.get(config.tables[name]);
   const [deployment] = rows('DEPLOYMENT_TABLE');
   function candidate(index = 1, changes = {}) {
@@ -40,16 +53,26 @@ function setup({ historical = false } = {}) {
       scope: id(canonicalJson(binding)), admissionRef, sessionRef: id('session' + index),
       decision: 'after_hours_admitted', preConsentMedia: 'isolated', consent: 'full_notice_single_fresh_affirmative',
       legRef: id('leg' + index), consentRef: id('consent' + index),
-      consentedAt: NOW - 6000, admittedAt: NOW - 5000, handledCount: 0, ...admitted,
+      ...snapshot(index, company), ...admitted,
     };
     const connection = {
-      admissionDigest: id(canonicalJson(entry)), sessionRef: entry.sessionRef, legRef: entry.legRef,
-      conversationRef: id('conversation' + index), status: 'connected_ended', connectedAt: NOW - 4000,
-      conversationEndedAt: NOW - 2000, disconnectedAt: NOW - 1000, aiDurationMs: 1901, ...ended,
+      admissionSeal: seals.get(company + index), admissionDigest: id(canonicalJson(entry)), sessionRef: entry.sessionRef, legRef: entry.legRef,
+      conversationRef: id('conversation' + index), status: 'connected_ended', connectedAt: entry.admittedAt + 1000,
+      conversationEndedAt: entry.admittedAt + 3000, disconnectedAt: entry.admittedAt + 4000, aiDurationMs: 1901, ...ended,
     };
     return { binding, admissionRef, admissionKey: admission.publicKey, terminalKey: terminal.publicKey,
       readAdmission: async () => signed('admission', entry, admission),
       readTerminal: async () => signed('terminal', connection, terminal), ...changes.sources };
+  }
+  if (!legacyId) {
+    store.authorizationRows = rows('DEPLOYMENT_TABLE').flatMap((row, index) => {
+      const version = rows('CONFIGURATION_VERSION_TABLE')[index];
+      row.DEPLOYMENT_ID = 'telnyx_dev_v1_' + row.DEPLOYMENT_ID;
+      version.DEPLOYMENT_ID = row.DEPLOYMENT_ID;
+      version.CONFIGURATION_JSON = JSON.stringify({ ...JSON.parse(version.CONFIGURATION_JSON),
+        deploymentId: row.DEPLOYMENT_ID });
+      return authorizationRows(row, version, index === 0 ? 'A' : 'B', config.authorizationEventSecret);
+    });
   }
   if (!historical) {
     const signers = [admission, terminal].map(key => sha256(key.publicKey.export({ format: 'der', type: 'spki' })));
@@ -62,21 +85,94 @@ function setup({ historical = false } = {}) {
         config.authorizationEventSecret, readback);
     });
   }
+  entries.clear();
   const host = { config, store, now: () => clock.value };
-  const run = (i, changes) => createRuntimeService({ ...host, telnyxTerminal: candidate(i, changes) }).settle();
-  return { host, run, candidate, rows, clock, deployment, calls: rows('CANONICAL_CALL_TABLE'),
+  const reader = (i, changes) => createRuntimeService({ ...host, telnyxTerminal: candidate(i, changes) });
+  async function admit(i = 1, changes) {
+    const result = await reader(i, changes).admit();
+    seals.set((changes?.company || 'A') + i, result.admissionSeal);
+    return result;
+  }
+  async function run(i = 1, changes) {
+    clock.value = Math.max(clock.value, snapshot(i, changes?.company).admittedAt + 5000);
+    return reader(i, changes).settle();
+  }
+  async function connected(i, changes) {
+    await admit(i, changes);
+    return run(i, changes);
+  }
+  return { host, run, admit, connected, candidate, rows, clock, deployment, calls: rows('CANONICAL_CALL_TABLE'),
     receipts: rows('EVENT_RECEIPT_TABLE') };
 }
+
+test('Retell cannot claim a signed Telnyx deployment before or after its first admission', async () => {
+  await assert.rejects(setup({ legacyId: true }).admit(), { code: 'TELNYX_EVIDENCE_HELD' });
+  for (const admitted of [false, true]) {
+    const f = setup();
+    if (admitted) await f.admit();
+    const worker = createRuntimeService({ ...f.host, jobAdapter: {
+      enqueueProcessEvent: async () => ({ jobId: 'synthetic' }),
+    } });
+    const inbound = await worker.resolveInbound(payloadInbound('A', f.clock.value), {
+      signatureTimestamp: f.clock.value, requestFingerprint: id('synthetic-inbound'),
+    });
+    assert.deepEqual(inbound.response, { call_inbound: { reject: true } });
+    const deployment = await loadDeployment(f.host.store, f.deployment, f.host.config);
+    const metadata = resolverMetadata(f.host.config, deployment, 'corr_' + 'a'.repeat(32),
+      new Date(f.clock.value).toISOString());
+    for (const [index, binding] of [undefined, metadata].entries()) {
+      const payload = eventPayload('call_ended', 'synthetic_' + index, binding);
+      await worker.acceptEvent(payload, Buffer.from(JSON.stringify(payload)));
+      await assert.rejects(worker.processEventReceipt(f.receipts.at(-1).EVENT_KEY),
+        { code: 'CALL_OWNERSHIP_UNRESOLVED' });
+    }
+    await assert.rejects(worker.resolveServiceAreaForCall({ name: contract.name, args: {},
+      call: { ...eventPayload('call_ended', 'synthetic_tool', metadata).call, start_timestamp: f.clock.value,
+        call_type: 'phone_call', direction: 'inbound', call_status: 'ongoing' },
+    }), { code: 'CALL_OWNERSHIP_UNRESOLVED' });
+    assert.equal(f.calls.length + f.deployment.HANDLED_COUNT, 0);
+    if (!admitted) await f.admit();
+    await f.run();
+    assert.equal(f.deployment.HANDLED_COUNT, 1);
+  }
+});
+
+test('direct reporting and expiry never project zero calls from orphaned Telnyx reservations', async () => {
+  for (const removed of ['telnyx_session', 'telnyx_leg', 'telnyx_consent', 'telnyx_admission']) {
+    const f = setup();
+    await f.admit();
+    f.receipts.splice(f.receipts.findIndex(row => row.RECEIPT_KIND === removed), 1);
+    const id = f.deployment.DEPLOYMENT_ID;
+    const worker = createRuntimeService(f.host);
+    const report = () => queryClientReport(f.host.store, f.host.config, 'client_A', id, f.clock.value);
+    await assert.rejects(report(), { code: 'REPORT_RECONCILIATION_REQUIRED' });
+    f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+    await assert.rejects(worker.reconcileDeployment(id), { code: 'REPORT_RECONCILIATION_REQUIRED' });
+    await assert.rejects(report(), { code: 'REPORT_RECONCILIATION_REQUIRED' });
+    assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
+    assert.equal(f.rows('OPERATION_TABLE').length + f.rows('ANALYTICS_OUTBOX_TABLE').length, 0);
+  }
+});
 
 test('a connected Telnyx hangup consumes one call without inventing intake, duration or dispatch', async () => {
   const f = setup();
   const service = createRuntimeService({ ...f.host, telnyxTerminal: f.candidate() });
-  assert.deepEqual(Object.keys(service), ['settle']);
+  assert.deepEqual(Object.keys(service), ['admit', 'settle']);
   assert.equal(createRuntimeService(f.host).settle, undefined);
-  assert.deepEqual(await service.settle(), { status: 'ConnectedIntakeHeld', duplicate: false });
+  assert.equal(createRuntimeService(f.host).admit, undefined);
+  const admitted = await f.admit();
+  assert.equal(admitted.status, 'AdmissionRecorded');
+  assert.equal(admitted.duplicate, false);
+  assert.match(admitted.admissionSeal, /^[a-f0-9]{64}$/);
+  assert.deepEqual(await f.admit(), { ...admitted, duplicate: true });
+  assert.equal(f.receipts.length, 4);
+  assert.equal(f.calls.length + f.deployment.HANDLED_COUNT, 0);
+  await assert.rejects(queryClientReport(f.host.store, f.host.config, 'client_A', f.deployment.DEPLOYMENT_ID, NOW),
+    { code: 'REPORT_RECONCILIATION_REQUIRED' });
+  assert.deepEqual(await f.run(), { status: 'ConnectedIntakeHeld', duplicate: false });
   assert.deepEqual(await f.run(), { status: 'ConnectedIntakeHeld', duplicate: true });
   assert.equal(f.deployment.HANDLED_COUNT, 1);
-  assert.equal(f.receipts.length, 4);
+  assert.equal(f.receipts.length, 6);
   assert.equal(f.calls.length, 1);
   assert.equal(f.calls[0].PROCESSING_STATE, 'AwaitingAnalysis');
   const fact = JSON.parse(f.calls[0].CANONICAL_CALL_JSON);
@@ -86,9 +182,9 @@ test('a connected Telnyx hangup consumes one call without inventing intake, dura
   for (const key of ['durationMs', 'callbackNumber', 'value', 'callerName', 'transcript', 'sessionRef']) {
     assert.equal(Object.hasOwn(fact, key), false);
   }
-  await f.run(2, { ended: { aiDurationMs: null } });
+  await f.connected(2, { ended: { aiDurationMs: null } });
   assert.equal(JSON.parse(f.calls[1].CANONICAL_CALL_JSON).aiDurationMs, null);
-  await assert.rejects(queryClientReport(f.host.store, f.host.config, 'client_A', 'deployment_A', NOW),
+  await assert.rejects(queryClientReport(f.host.store, f.host.config, 'client_A', f.deployment.DEPLOYMENT_ID, NOW),
     { code: 'REPORT_OWNERSHIP_CONFLICT' });
   const usage = projectRawUsageEvidence({ rows: f.calls, complete: true, scope: {
     environment: 'development', clientId: fact.clientId, deploymentId: fact.deploymentId,
@@ -109,6 +205,7 @@ test('only two independent signed readbacks for one pinned Development admission
   assert.throws(() => make({ config: { ...f.host.config, environment: 'production' } }));
   assert.throws(() => make({ mailAdapter: {} }));
   assert.throws(() => make({ telnyxTerminal: { ...f.candidate(), terminalKey: admission.publicKey } }));
+  await assert.rejects(make().admit({ deploymentId: 'deployment_B' }));
   await assert.rejects(make().settle({ deploymentId: 'deployment_B' }));
   const altered = async () => {
     const response = await f.candidate().readTerminal();
@@ -119,9 +216,8 @@ test('only two independent signed readbacks for one pinned Development admission
   const resign = async () => signed('terminal', (await f.candidate().readTerminal())[0].facts, other);
   for (const changes of [
     { sources: { readTerminal: resign, terminalKey: other.publicKey } },
-    { sources: { readTerminal: altered } }, { sources: { readAdmission: () => [] } },
+    { sources: { readAdmission: () => [] } },
     { sources: { readAdmission: () => f.candidate(2).readAdmission() } },
-    { sources: { readTerminal: () => f.candidate(2).readTerminal() } },
     { pin: { clientId: 'client_B' } }, { pin: { purpose: 'synthetic_demo_qa' } },
     { pin: { journeyId: 'journey_b' } }, { pin: { sourceRevision: 'b'.repeat(40) } },
     { pin: { routeEvidenceRef: id('other') } }, { pin: { accountRef: id('other') } },
@@ -129,29 +225,37 @@ test('only two independent signed readbacks for one pinned Development admission
     { admitted: { decision: 'refused' } }, { admitted: { consent: 'early_digit' } },
     { admitted: { preConsentMedia: 'shared' } },
     { admitted: { admittedAt: Date.parse(f.deployment.EXPIRES_AT) } },
-    { admitted: { handledCount: 25 } }, { ended: { status: 'not_connected' } },
+    { admitted: { handledCount: 25 } }, { admitted: { handledCount: 1 } },
+  ]) await assert.rejects(f.admit(1, changes), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.equal(f.receipts.length, 0);
+  await f.admit();
+  for (const changes of [
+    { sources: { readTerminal: altered } }, { sources: { readTerminal: () => f.candidate(2).readTerminal() } },
+    { sources: { readAdmission: () => [] } }, { admitted: { consentRef: id('changed') } },
+    { ended: { admissionSeal: id('other') } }, { ended: { status: 'not_connected' } },
     { ended: { sessionRef: id('other') } }, { ended: { legRef: id('other') } },
     { ended: { disconnectedAt: NOW + 1 } }, { ended: { aiDurationMs: 2001 } },
     { ended: { aiDurationMs: '1901' } }, { ended: { transcript: 'unexpected' } },
   ]) await assert.rejects(async () => f.run(1, changes), { code: 'TELNYX_EVIDENCE_HELD' });
-  assert.equal(f.receipts.length + f.calls.length + f.deployment.HANDLED_COUNT, 0);
+  assert.equal(f.receipts.length, 4);
+  assert.equal(f.calls.length + f.deployment.HANDLED_COUNT, 0);
 });
 
 test('reused session, admission or earlier customer evidence cannot change a settled count', async () => {
   const f = setup();
-  await f.run();
+  await f.connected();
   const original = structuredClone(f.calls);
-  await assert.rejects(f.run(1, { company: 'B' }));
+  await assert.rejects(f.admit(1, { company: 'B' }));
   await assert.rejects(f.run(1, { ended: { aiDurationMs: 1700 } }));
-  await assert.rejects(f.run(2, { admitted: { sessionRef: id('session1') } }));
-  await assert.rejects(f.run(1, { admitted: { sessionRef: id('new-session') } }));
+  await assert.rejects(f.admit(2, { admitted: { sessionRef: id('session1') } }));
+  await assert.rejects(f.admit(1, { admitted: { sessionRef: id('new-session') } }));
   assert.deepEqual(f.calls, original);
-  assert.equal(f.receipts.length, 4);
+  assert.equal(f.receipts.length, 6);
   assert.deepEqual(f.rows('DEPLOYMENT_TABLE').map(row => row.HANDLED_COUNT), [1, 0]);
-  await f.run(2, { company: 'B' });
+  await f.connected(2, { company: 'B' });
   assert.deepEqual(f.rows('DEPLOYMENT_TABLE').map(row => row.HANDLED_COUNT), [1, 1]);
   f.calls[0].CANONICAL_CALL_JSON = JSON.stringify({ schemaVersion: 2 });
-  await assert.rejects(f.run(3));
+  await assert.rejects(f.admit(3));
   assert.equal(f.deployment.HANDLED_COUNT, 1);
 });
 
@@ -167,6 +271,7 @@ test('a lost count acknowledgment recovers from the same receipt without a secon
     }
     return result;
   };
+  await f.admit();
   await assert.rejects(f.run(), /lost response/);
   assert.equal(f.deployment.HANDLED_COUNT, 1);
   assert.equal((await f.run()).status, 'Processing');
@@ -176,7 +281,7 @@ test('a lost count acknowledgment recovers from the same receipt without a secon
   assert.equal((await f.run()).status, 'ConnectedIntakeHeld');
   assert.equal(f.calls[0].HANDLED_RECORDED, true);
   assert.equal(f.deployment.HANDLED_COUNT, 1);
-  assert.equal(f.receipts.length, 4);
+  assert.equal(f.receipts.length, 6);
 });
 
 test('leg, consent and conversation ownership survive fresh sessions and simultaneous claimants', async () => {
@@ -185,11 +290,11 @@ test('leg, consent and conversation ownership survive fresh sessions and simulta
     { ended: { conversationRef: id('conversation1') } },
   ]) {
     const f = setup();
-    const results = await Promise.allSettled([f.run(1), f.run(2, shared)]);
+    const results = await Promise.allSettled([f.connected(1), f.connected(2, shared)]);
     assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
     assert.equal(f.deployment.HANDLED_COUNT, 1);
     assert.equal(f.calls.length, 1);
-    await assert.rejects(f.run(3, { ...shared, company: 'B' }), { code: 'TELNYX_EVIDENCE_HELD' });
+    await assert.rejects(f.connected(3, { ...shared, company: 'B' }), { code: 'TELNYX_EVIDENCE_HELD' });
     assert.equal(f.rows('DEPLOYMENT_TABLE')[1].HANDLED_COUNT, 0);
   }
 });
@@ -199,14 +304,14 @@ test('lost reservation replies require the exact owner and missing evidence cann
   const insert = f.host.store.insertUnique.bind(f.host.store);
   f.host.store.insertUnique = async (...args) => {
     const result = await insert(...args);
-    if (args[2].EVENT_TYPE?.endsWith('_owner')) throw new Error('lost confirmation');
+    if (args[2].EVENT_TYPE?.endsWith('_owner') || args[2].EVENT_TYPE === 'admitted') throw new Error('lost confirmation');
     return result;
   };
-  await f.run();
+  await f.connected();
   assert.equal(f.deployment.HANDLED_COUNT, 1);
   f.receipts.splice(f.receipts.findIndex(row => row.RECEIPT_KIND === 'telnyx_consent'), 1);
   await assert.rejects(f.run(), { code: 'TELNYX_EVIDENCE_HELD' });
-  assert.equal(f.receipts.length, 3);
+  assert.equal(f.receipts.length, 5);
   assert.equal(f.deployment.HANDLED_COUNT, 1);
 });
 
@@ -217,9 +322,13 @@ test('a partial reservation holds the report before canonical insertion or count
     if (args[2].RECEIPT_KIND === 'telnyx_consent') throw new Error('no durable owner');
     return insert(...args);
   };
+  await assert.rejects(f.admit(), { code: 'TELNYX_EVIDENCE_HELD' });
+  f.host.store.insertUnique = insert;
+  await assert.rejects(f.admit(), { code: 'TELNYX_EVIDENCE_HELD' });
   await assert.rejects(f.run(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.equal(f.receipts.length, 2);
   f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
-  await assert.rejects(createRuntimeService(f.host).reconcileDeployment('deployment_A'),
+  await assert.rejects(createRuntimeService(f.host).reconcileDeployment(f.deployment.DEPLOYMENT_ID),
     { code: 'REPORT_RECONCILIATION_REQUIRED' });
   assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
   assert.equal(f.calls.length + f.deployment.HANDLED_COUNT + f.rows('OPERATION_TABLE').length, 0);
@@ -228,6 +337,7 @@ test('a partial reservation holds the report before canonical insertion or count
 test('a stop during readback preserves earlier admissions and rejects admissions at the cutoff', async () => {
   for (const offset of [-5000, -4000]) {
     const f = setup();
+    await f.admit();
     const stoppedAt = new Date(NOW + offset).toISOString();
     const sources = { readTerminal: async () => {
       Object.assign(f.deployment, { TEST_STATUS: 'Stopped', STOP_REASON: 'operator_requested', STOPPED_AT: stoppedAt });
@@ -235,11 +345,13 @@ test('a stop during readback preserves earlier admissions and rejects admissions
     } };
     if (offset === -5000) {
       await assert.rejects(f.run(1, { sources }), { code: 'TELNYX_EVIDENCE_HELD' });
-      assert.equal(f.receipts.length + f.calls.length + f.deployment.HANDLED_COUNT, 0);
+      assert.equal(f.receipts.length, 4);
+      assert.equal(f.calls.length + f.deployment.HANDLED_COUNT, 0);
     } else {
       await f.run(1, { sources });
       assert.equal(f.deployment.HANDLED_COUNT, 1);
     }
+    await assert.rejects(f.admit(2));
     assert.equal(f.deployment.STOP_REASON, 'operator_requested');
     assert.equal(f.deployment.STOPPED_AT, stoppedAt);
   }
@@ -247,17 +359,131 @@ test('a stop during readback preserves earlier admissions and rejects admissions
 
 test('closed report history and existing Retell ownership never acquire new calls', async () => {
   const old = setup({ historical: true });
-  await assert.rejects(old.run(), { code: 'TELNYX_EVIDENCE_HELD' });
+  await assert.rejects(old.admit(), { code: 'TELNYX_EVIDENCE_HELD' });
   assert.equal(old.receipts.length + old.calls.length + old.deployment.HANDLED_COUNT, 0);
   const f = setup();
-  f.receipts.push({ DEPLOYMENT_ID: 'deployment_A', RECEIPT_KIND: 'inbound_resolution' });
-  await assert.rejects(f.run(), { code: 'TELNYX_EVIDENCE_HELD' });
+  f.receipts.push({ DEPLOYMENT_ID: f.deployment.DEPLOYMENT_ID, RECEIPT_KIND: 'inbound_resolution' });
+  await assert.rejects(f.admit(), { code: 'TELNYX_EVIDENCE_HELD' });
   f.receipts.pop();
   Object.assign(f.deployment, { TEST_STATUS: 'Completed', STOP_REASON: 'seven_day_limit_reached',
     STOPPED_AT: f.deployment.EXPIRES_AT, REPORT_RECONCILIATION_STATUS: 'Completed', REPORT_RECONCILIATION_VERSION: 1 });
   f.clock.value = Date.parse(f.deployment.EXPIRES_AT) + 1;
-  await assert.rejects(f.run(), { code: 'TELNYX_EVIDENCE_HELD' });
+  await assert.rejects(f.admit(), { code: 'TELNYX_EVIDENCE_HELD' });
   assert.equal(f.receipts.length + f.calls.length + f.deployment.HANDLED_COUNT, 0);
+});
+
+test('hangup cannot backfill admission or predate its final receipt, even with a valid earlier signature', async () => {
+  const f = setup();
+  let terminalReads = 0;
+  await assert.rejects(f.run(1, { sources: { readTerminal() { terminalReads += 1; } } }),
+    { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.equal(terminalReads + f.receipts.length + f.calls.length, 0);
+  // A late decision cannot retroactively admit the already ended call.
+  await f.admit();
+  await assert.rejects(f.run(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.equal(f.receipts.length, 4);
+  assert.equal(f.deployment.HANDLED_COUNT, 0);
+
+  const onTime = setup();
+  await onTime.admit();
+  await onTime.run(1, { ended: { connectedAt: NOW - 5000 }, sources: {
+    async readTerminal(reference) {
+      assert.equal(Object.hasOwn(reference, 'admissionSeal'), false);
+      return onTime.candidate(1, { ended: { connectedAt: NOW - 5000 } }).readTerminal();
+    },
+  } });
+  assert.equal(onTime.deployment.HANDLED_COUNT, 1);
+});
+
+test('a first delayed terminal survives the expiry scanner with no empty report or further admission', async () => {
+  const f = setup();
+  await f.admit();
+  const worker = createRuntimeService(f.host);
+  f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+  await assert.rejects(worker.reconcileDeployment(f.deployment.DEPLOYMENT_ID),
+    { code: 'REPORT_RECONCILIATION_REQUIRED' });
+  assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
+  assert.equal(f.deployment.STOP_REASON, 'seven_day_limit_reached');
+  assert.equal(f.rows('OPERATION_TABLE').length + f.rows('ANALYTICS_OUTBOX_TABLE').length, 0);
+  assert.equal(f.deployment.HANDLED_COUNT + f.calls.length, 0);
+  await assert.rejects(f.admit(2));
+  await f.run();
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  assert.equal(f.deployment.STOP_REASON, 'seven_day_limit_reached');
+  assert.equal(f.deployment.STOPPED_AT, f.deployment.EXPIRES_AT);
+});
+
+test('a competing admission or changed signer cannot take over the first reservation', async () => {
+  const f = setup();
+  const results = await Promise.allSettled([f.admit(), f.admit()]);
+  assert.equal(results.filter(r => r.status === 'fulfilled' && !r.value.duplicate).length, 1);
+  assert.equal(f.receipts.length, 4);
+  await f.run();
+  await assert.rejects(f.admit(2, { admitted: { handledCount: 0 } }), { code: 'TELNYX_EVIDENCE_HELD' });
+  const second = f.candidate(2);
+  let reads = 0;
+  await assert.rejects(f.admit(2, { sources: { readAdmission: () => {
+    reads += 1;
+    return reads === 1 ? second.readAdmission() : f.candidate(2, { admitted: { legRef: id('changed') } }).readAdmission();
+  } } }), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.equal(f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_admission').length, 1);
+  await assert.rejects(f.run(2));
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+});
+
+test('stop or expiry during reservation leaves no usable admission or connection', async () => {
+  for (const reason of ['stop', 'expiry']) {
+    const f = setup();
+    const insert = f.host.store.insertUnique.bind(f.host.store);
+    f.host.store.insertUnique = async (...args) => {
+      const result = await insert(...args);
+      if (args[2].RECEIPT_KIND === 'telnyx_consent') {
+        if (reason === 'expiry') f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+        else Object.assign(f.deployment, { TEST_STATUS: 'Stopped', STOP_REASON: 'operator_requested',
+          STOPPED_AT: new Date(++f.clock.value).toISOString() });
+      }
+      return result;
+    };
+    await assert.rejects(f.admit());
+    assert.equal(f.receipts.length, 3);
+    await assert.rejects(f.run());
+    assert.equal(f.calls.length + f.deployment.HANDLED_COUNT, 0);
+  }
+});
+
+test('missing, replaced, or mixed-source owner evidence cannot settle or become a new admission', async () => {
+  for (const change of ['missing', 'replaced', 'timestamp', 'revision']) {
+    const f = setup();
+    await f.admit();
+    const proof = f.receipts.find(row => row.RECEIPT_KIND === 'telnyx_admission');
+    if (change === 'missing') f.receipts.splice(f.receipts.indexOf(proof), 1);
+    if (change === 'replaced') f.receipts[0].ROWID = '999';
+    if (change === 'timestamp') proof.PROCESSED_AT = new Date(f.clock.value - 1).toISOString();
+    if (change === 'revision') f.receipts[1].SOURCE_REVISION = 'a'.repeat(40);
+    const saved = structuredClone(f.receipts);
+    await assert.rejects(f.admit(), { code: 'TELNYX_EVIDENCE_HELD' });
+    await assert.rejects(f.run(), { code: 'TELNYX_EVIDENCE_HELD' });
+    assert.deepEqual(f.receipts, saved);
+    assert.equal(f.calls.length + f.deployment.HANDLED_COUNT, 0);
+  }
+});
+
+test('a conflicting source arriving during the terminal write holds the count and the report', async () => {
+  const f = setup();
+  await f.admit();
+  const insert = f.host.store.insertUnique.bind(f.host.store);
+  f.host.store.insertUnique = async (...args) => {
+    const result = await insert(...args);
+    if (args[0] === f.host.config.tables.CANONICAL_CALL_TABLE) {
+      f.receipts.push({ DEPLOYMENT_ID: f.deployment.DEPLOYMENT_ID, RECEIPT_KIND: 'provider_event', STATUS: 'Completed' });
+    }
+    return result;
+  };
+  await assert.rejects(f.run(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.equal(f.deployment.HANDLED_COUNT, 0);
+  assert.equal(f.calls[0].HANDLED_RECORDED, false);
+  await assert.rejects(queryClientReport(f.host.store, f.host.config, 'client_A', f.deployment.DEPLOYMENT_ID, NOW),
+    { code: 'REPORT_OWNERSHIP_CONFLICT' });
 });
 
 test('the same counter closes at 25 or expiry and holds incomplete intake during terminal settlement', async () => {
@@ -271,23 +497,25 @@ test('the same counter closes at 25 or expiry and holds incomplete intake during
       await checked.queryBounded(...args);
       return local(...args);
     };
-    for (let i = 1; i <= 24; i += 1) await f.run(i);
+    for (let i = 1; i <= 24; i += 1) await f.connected(i);
+    await Promise.all([f.admit(25), f.admit(26)]);
     const end = Date.parse(f.deployment.EXPIRES_AT);
     f.clock.value = end + (expired ? 1 : -1);
     await Promise.all([f.run(25), f.run(25), f.run(26)]);
     assert.equal(f.deployment.HANDLED_COUNT, 26);
     assert.equal(f.deployment.STOP_REASON, expired ? 'seven_day_limit_reached' : 'call_limit_reached');
     assert.equal(f.deployment.STOPPED_AT, new Date(expired ? end : end - 1).toISOString());
-    assert.equal(f.receipts.length, 104);
+    assert.equal(f.receipts.length, 156);
+    await assert.rejects(f.admit(27));
     assert.equal(f.calls.length, 26);
     assert.equal((await f.run(26)).duplicate, true);
     const owner = f.receipts.at(-1);
     const fingerprint = owner.PAYLOAD_FINGERPRINT;
     owner.PAYLOAD_FINGERPRINT = id('wrong owner');
-    await assert.rejects(f.run(27), { code: 'TELNYX_EVIDENCE_HELD' });
+    await assert.rejects(f.run(26), { code: 'TELNYX_EVIDENCE_HELD' });
     owner.PAYLOAD_FINGERPRINT = fingerprint;
-    f.receipts.push({ DEPLOYMENT_ID: 'deployment_A', RECEIPT_KIND: 'provider_event' });
-    await assert.rejects(f.run(27), { code: 'TELNYX_EVIDENCE_HELD' });
+    f.receipts.push({ DEPLOYMENT_ID: f.deployment.DEPLOYMENT_ID, RECEIPT_KIND: 'provider_event' });
+    await assert.rejects(f.run(26), { code: 'TELNYX_EVIDENCE_HELD' });
     f.receipts.pop();
     const worker = createRuntimeService(f.host);
     await assert.rejects(worker.reconcileDeployment(f.deployment.DEPLOYMENT_ID),
