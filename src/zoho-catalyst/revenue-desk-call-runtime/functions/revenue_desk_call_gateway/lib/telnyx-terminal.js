@@ -479,12 +479,12 @@ function createTerminalReader(input, runtime) {
     const [initial, settled, conversation, prior] = await Promise.all([
       readCall(), find(pair.event.EVENT_KEY), find(pair.conversation.EVENT_KEY), find(key),
     ]);
-    const duplicate = Number(initial?.CALL_VERSION) === 3;
+    const alreadyAnalyzed = Number(initial?.CALL_VERSION) === 3;
     immutable(conversation, pair.conversation);
     requireEvidence(deployment.countedCallKeys.includes(callKey));
     const priorRequest = await originalRequest(prior);
-    countedWindow(entry, terminal, pair, settled, initial, duplicate ? prior : null, now(), priorRequest);
-    const countedAt = duplicate ? stored(prior.EVENT_DATA_JSON).countedAt : initial.UPDATED_AT;
+    countedWindow(entry, terminal, pair, settled, initial, alreadyAnalyzed ? prior : null, now(), priorRequest);
+    const countedAt = alreadyAnalyzed ? stored(prior.EVENT_DATA_JSON).countedAt : initial.UPDATED_AT;
     const started = now();
     const facts = await verifiedIntake({
       input: intakeReaders, reference: { scope, admissionDigest, challenge: sha256(randomUUID()) },
@@ -533,18 +533,22 @@ function createTerminalReader(input, runtime) {
       intakeData(entry, pair, settled, initial, countedAt, facts, at, requestOwner), at);
     // Only the unique receipt selects a projection. A second worker may
     // recover that exact winner, never substitute its own time or payload.
+    let acknowledgment;
     if (!prior) {
       const candidate = expected(new Date(now()).toISOString());
-      try { await store.insertUnique(receipts, 'EVENT_KEY', candidate, RECEIPT_FIELDS); }
+      try { acknowledgment = await store.insertUnique(receipts, 'EVENT_KEY', candidate, RECEIPT_FIELDS); }
       catch { /* Reconcile the original key below. Do not resubmit. */ }
     }
     const winner = await find(key);
     requireEvidence(winner && isDeepStrictEqual(await originalRequest(winner), requestOwner));
     immutable(winner, expected(winner?.RECEIVED_AT));
+    // Two workers can observe the same unprocessed call. Only the confirmed
+    // unique insert can claim a new receipt. A lost reply is recovery only.
+    if (acknowledgment) requireEvidence(isDeepStrictEqual(acknowledgment.row, winner));
     const at = timestamp(winner.RECEIVED_AT);
     requireEvidence(at >= timestamp(settled.PROCESSED_AT) && at <= now());
     await recheck();
-    if (!duplicate) {
+    if (!alreadyAnalyzed) {
       const canonical = { ...pair.canonical, ...projection(facts), intakeEvidenceDigest: winner.PAYLOAD_FINGERPRINT };
       try {
         await store.mutate(calls, 'CALL_KEY', callKey, 'CALL_VERSION', row => {
@@ -558,7 +562,7 @@ function createTerminalReader(input, runtime) {
     const observed = await readCall();
     requireEvidence(observed?.ROWID === initial.ROWID && isDeepStrictEqual(await find(key), winner));
     countedWindow(entry, terminal, pair, settled, observed, winner, now(), await originalRequest(winner));
-    return Object.freeze({ status: 'IntakeVerifiedReportHeld', duplicate });
+    return Object.freeze({ status: 'IntakeVerifiedReportHeld', duplicate: acknowledgment?.inserted !== true });
   }
 
   async function settle(...args) {
@@ -584,16 +588,21 @@ function createTerminalReader(input, runtime) {
     async function verifyConversation() {
       immutable(await find(conversation.EVENT_KEY), conversation);
     }
+    async function settledResult(row, receipt, duplicate) {
+      // A late intake may promote the call immediately after terminal
+      // completion. Verify the observed revision against its own evidence.
+      const intake = Number(row?.CALL_VERSION) === 3 ? await find(keyFor('intake', admissionRef)) : null;
+      countedWindow(entry, terminal, pair, receipt, row, intake, now(), await originalRequest(intake));
+      requireEvidence((await verifyAdmission()).countedCallKeys.includes(callKey));
+      return Object.freeze({ status: intake ? 'IntakeVerifiedReportHeld' : 'ConnectedIntakeHeld', duplicate });
+    }
     await isolated(await verifyAdmission());
     const existing = await store.unique(calls, 'CALL_KEY', callKey);
     const prior = await find(eventKey);
     const owner = await find(conversation.EVENT_KEY);
     if (Number(existing?.CALL_VERSION) === 3) {
       immutable(owner, conversation);
-      const intake = await find(keyFor('intake', admissionRef));
-      countedWindow(entry, terminal, pair, prior, existing, intake, now(), await originalRequest(intake));
-      requireEvidence((await verifyAdmission()).countedCallKeys.includes(callKey));
-      return Object.freeze({ status: 'IntakeVerifiedReportHeld', duplicate: true });
+      return settledResult(existing, prior, true);
     }
     if (existing) checkCall(existing);
     requireEvidence(!prior || matches(prior, event));
@@ -635,12 +644,8 @@ function createTerminalReader(input, runtime) {
       });
     }
     const actual = await store.unique(calls, 'CALL_KEY', callKey);
-    checkCall(actual);
     await verifyConversation();
-    const current = await find(eventKey);
-    requireEvidence(matches(current, event) && current.STATUS === 'Completed' && actual.HANDLED_RECORDED
-      && (await verifyAdmission()).countedCallKeys.includes(callKey));
-    return Object.freeze({ status: 'ConnectedIntakeHeld', duplicate: Boolean(claim.terminal) });
+    return settledResult(actual, await find(eventKey), Boolean(claim.terminal));
   }
 
   async function closedDeployment() {
