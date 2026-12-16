@@ -116,7 +116,7 @@ function dispatchSingleUseSetup(options, updates, times) {
 }
 
 async function dispatchOnce({ config, evidence, intent, verify, clock, read, preimage, crm, backend, arm,
-  readDecision, requireDispatchBudget, leaseDeadline, journalWrite }, setup, policy) {
+  readDecision, requireDispatchBudget, leaseDeadline, journalWrite, verifyLineage }, setup, policy) {
   const { ACTION, WRITER } = require("./single-use-policy");
   const { journal, receiptKey, readIsolation, writerPrincipalHash } = backend;
   check(typeof writerPrincipalHash === "string" && /^[a-f0-9]{64}$/.test(writerPrincipalHash) &&
@@ -195,6 +195,7 @@ async function dispatchOnce({ config, evidence, intent, verify, clock, read, pre
       : await read(() => journal.reserveOnce(keys, claim));
     check(acquired === true && same(await history(), [claim]));
     if (setup) await evidence.reconfirmNative();
+    if (policy) await verifyLineage();
     evidence.context(await preimage());
     await fenced();
     reserved = true;

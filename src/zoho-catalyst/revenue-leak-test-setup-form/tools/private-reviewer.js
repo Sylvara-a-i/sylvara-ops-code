@@ -124,6 +124,17 @@ function buildReviewer(dependencies, {
   const source = capturedComparison ? { compare: capturedComparison } :
     createReviewSource({ ...dependencies, sessionStore: sessions, workflowStore: workflow },
       readQuarantine, policy ? readIssuePreimage : undefined);
+  // These read-only dependencies belong to the assisted host. Never give
+  // the Deal writer a Leads grant or a general-purpose Form 1 adapter.
+  const assisted = policy && {
+    queryAssistedForm1: setupBackend.queryAssistedForm1,
+    conversionReader: setupBackend.conversionReader,
+    config: { environment: config.deploymentEnvironment, crmOrganizationSha256: config.crmOrganizationHash,
+      form1DestinationSha256: setupBackend.form1DestinationSha256, form2WorkflowHmacMaterial: config.workflowKeyMaterial,
+      platformTimeoutMs: Math.min(config.platformOperationTimeoutMs, 5000) },
+  };
+  const verifyLineage = (boundedRead, cutoff) =>
+    require("./private-voice-evidence").verifyAssistedConversion(assisted, policy, boundedRead, cutoff);
   // The write connection may take time to resolve and attest its org. Burn
   // the only dispatch capability and recheck authority at the actual send.
   let beforeWrite, prepareDispatch;
@@ -191,6 +202,7 @@ function buildReviewer(dependencies, {
     await issueRead(reader.preflightWriterOrganization);
     const existing = await preimage(reader, issueRead);
     requireReadyPreimage(existing, policy.scope, config.form2FieldTeamSizeBands);
+    await verifyLineage(issueRead, policy.current());
     // Another request may have claimed the Deal while CRM was read. Repeat
     // both checks, then revalidate the grant and authority before issuance.
     requireMatch(!await issueRead(() => sessions.readByIssueRequestKey(issueRequestKey)) &&
@@ -224,6 +236,7 @@ function buildReviewer(dependencies, {
     // either read must fail before changing the session or taking a lease.
     if (includeDecision) {
       requireMatch(setupBackend && evidence.reviewDigest === reviewed);
+      if (policy) await verifyLineage(read, Date.parse(evidence.session.issuedAt));
       evidence.intent = await authorize(evidence);
     }
     evidence.context(await preimage());
@@ -388,6 +401,7 @@ function buildReviewer(dependencies, {
         const dispatch = policy ? dispatchSingleUseSetup : dispatchIsolatedSetup;
         finalize = await dispatch({ config, evidence, intent, clock, read: withinLease, preimage, crm,
           backend: setupBackend, policy, journalWrite, leaseDeadline: expires(), verify: () => fence(submitting),
+          verifyLineage: () => verifyLineage(withinLease, Date.parse(session.issuedAt)),
           requireDispatchBudget: () => current(config.outboundTimeoutMs),
           arm(check, prepare) { beforeWrite = check; prepareDispatch = prepare; } },
         updates, times);

@@ -170,49 +170,54 @@ function assistedForm1Digest(row, material) {
   return fingerprintSnapshot({ domain: "form2-assisted-receipt-v1", table: TABLE, receipt }, material);
 }
 
+// Use the same restricted readers at Issue, before dispatch and during inactive
+// preparation. The conversion is historical. Its observation must be fresh.
+async function verifyAssistedConversion({ queryAssistedForm1, conversionReader, config }, policy, read, cutoff) {
+  const { createConfigurationSourceReader, TABLE } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-source-reader");
+  const { leadId, accountId, contactId, dealId, journeyId, form1ReceiptDigest, convertedAt } = policy.scope;
+  check(typeof queryAssistedForm1 === "function" && typeof conversionReader?.readConversion === "function" &&
+    Number.isSafeInteger(cutoff) && Date.parse(convertedAt) <= cutoff);
+  async function executeZCQLQuery(statement) {
+    const rows = await queryAssistedForm1(statement);
+    check(Array.isArray(rows) && rows.length === 1);
+    const row = structuredClone(Object.hasOwn(rows[0], TABLE) ? rows[0][TABLE] : rows[0]);
+    check(assistedForm1Digest(row, config.form2WorkflowHmacMaterial) === form1ReceiptDigest);
+    return [{ [TABLE]: row }];
+  }
+  const reader = createConfigurationSourceReader({ zcql: () => ({ executeZCQLQuery }) },
+    config, { now: policy.current });
+  const readLineage = () => read(() => reader.readAssistedLineage(journeyId));
+  const lineage = await readLineage();
+  check(lineage.originalLeadId === leadId && lineage.journeyId === journeyId &&
+    Date.parse(lineage.consumedAt) <= Date.parse(convertedAt));
+  const before = policy.current();
+  const converted = structuredClone(await read(() => conversionReader.readConversion(leadId)));
+  const observed = Date.parse(converted.observedAt);
+  check(converted.originalLeadId === leadId && converted.journeyId === journeyId &&
+    converted.accountId === accountId && converted.contactId === contactId && converted.dealId === dealId &&
+    converted.convertedAt === convertedAt && Date.parse(convertedAt) <= before &&
+    before <= observed && observed <= policy.current() && new Date(observed).toISOString() === converted.observedAt);
+  check(same(lineage, await readLineage()));
+  return { leadId, accountId, contactId, dealId, intakeSubmissionId: journeyId };
+}
+
 // Local-only consistency pass before a separate manual authorization. Never
 // call the ordinary staging writer, which can also transition the CRM Deal.
-// The conversion reader is the private Voice reader, not the CRM writer.
 async function prepareSingleUseInactive(options, review) {
   const { prepareSingleUseForm2Configuration } =
     require("../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/free-test-preparation");
-  const { createConfigurationSourceReader, TABLE } =
-    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-source-reader");
   try {
     const bound = { ...options, command: structuredClone(options.command),
       pinned: structuredClone(options.pinned), config: structuredClone(options.config) };
     const prepared = await prepareSingleUseForm2Configuration(review, async () => {
       const { source, context, policy } = await verifiedSource(bound);
-      const { leadId, accountId, contactId, dealId, journeyId } = policy.scope;
-      // The private host supplies only the assisted Form 1 select. Never fall
-      // back to a public Lead lookup when the consumed session is missing.
-      check(typeof bound.queryAssistedForm1 === "function");
-      async function executeZCQLQuery(statement) {
-        const rows = await bound.queryAssistedForm1(statement);
-        check(Array.isArray(rows) && rows.length === 1);
-        const row = structuredClone(Object.hasOwn(rows[0], TABLE) ? rows[0][TABLE] : rows[0]);
-        check(assistedForm1Digest(row, bound.config.form2WorkflowHmacMaterial) === policy.scope.form1ReceiptDigest);
-        return [{ [TABLE]: row }];
-      }
-      const reader = createConfigurationSourceReader({ zcql: () => ({ executeZCQLQuery }) },
-        bound.config, { now: policy.current });
-      const readLineage = () => policy.read(() => reader.readAssistedLineage(journeyId));
-      const lineage = await readLineage();
-      check(lineage.originalLeadId === leadId && lineage.journeyId === journeyId);
-      const before = policy.current();
-      const converted = structuredClone(await policy.read(() => bound.conversionReader.readConversion(leadId)));
-      check(converted.originalLeadId === leadId && converted.journeyId === journeyId &&
-        converted.accountId === accountId && converted.contactId === contactId && converted.dealId === dealId &&
-        Date.parse(lineage.consumedAt) <= Date.parse(converted.convertedAt) &&
-        Date.parse(converted.convertedAt) <= Date.parse(source.bundle.session.VERIFIED_AT) &&
-        before <= Date.parse(converted.observedAt) && Date.parse(converted.observedAt) <= policy.current());
-      // Recheck the same consumed row, fingerprint and revision after CRM,
-      // then close with the signed Form 2 and current read authority.
-      check(same(lineage, await readLineage()));
+      const nativeConversion = await verifyAssistedConversion(bound, policy, policy.read,
+        Date.parse(source.bundle.session.VERIFIED_AT));
       const fresh = await readStaging(bound, policy);
       check(same(source, fresh.source) && same(context, fresh.context));
       return { crm: { ...context, deal: source.deal }, bundle: source.bundle, observedAt: policy.current(),
-        nativeConversion: { leadId, accountId, contactId, dealId, intakeSubmissionId: journeyId } };
+        nativeConversion };
     });
     if (prepared.unresolved.length) {
       return Object.freeze({ ...prepared, status: "blocked", candidate: null, reviewContext: null });
@@ -354,4 +359,4 @@ async function readStaging({ config, command, publicKey, writerPrincipalHash, re
 }
 
 module.exports = { createProducer, readPrivateStaging, readSingleUseStaging, createSingleUseStagingReader, assistedForm1Digest,
-  prepareSingleUseInactive, keyId };
+  verifyAssistedConversion, prepareSingleUseInactive, keyId };

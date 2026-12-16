@@ -3,13 +3,12 @@
 const { randomUUID } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
-const { sqlValue, unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { check } = require('./ledger');
 const { exact } = require('./evidence');
-const { createEffectRows, officeReference, TABLE } = require('./catalyst-effect-records');
+const { createEffectRows, officeReference } = require('./catalyst-effect-records');
 const { insertEffectOnce } = require('./catalyst-effect-insert');
 const { verifyDevelopmentRequest } = require('./development-mail-proof');
-const { keysFor, kinds, deliveryDigest } = require('./development-delivery-proof');
+const { keysFor, kinds, deliveryDigest, developmentSnapshot } = require('./development-delivery-proof');
 const { createZohoMailAdapter } = require('./zoho-mail');
 
 const held = Object.freeze({ status: 'held' });
@@ -78,7 +77,7 @@ function plan(row, binding, mail) {
     if (office) delivery.acknowledgedAt = office.at;
     return { delivery: Object.freeze(delivery), claim, sent, inbox, office };
   }
-  return { packet: { operationKey, messageKey, message }, payloadDigest, keys, event, inspect };
+  return { packet: { operationKey, messageKey, message }, payloadDigest, event, inspect };
 }
 
 // Private preflight only. Approval must pin this exact reviewed envelope and
@@ -116,7 +115,7 @@ async function runDevelopmentMail({ row, binding, mail, writer, auditor, authori
   try {
     row = { ...row };
     binding = { ...binding };
-    const { packet, payloadDigest, keys, event, inspect } = plan(row, binding, mail);
+    const { packet, payloadDigest, event, inspect } = plan(row, binding, mail);
     const { operationKey, messageKey, message } = packet;
     const { keySecret, timeoutMs = 2000 } = mail;
     const { mode, notBefore, expiresAt } = authority;
@@ -153,19 +152,14 @@ async function runDevelopmentMail({ row, binding, mail, writer, auditor, authori
     check(mail.readerOnly === undefined);
     const adapter = createZohoMailAdapter(mode === 'submit' ? { ...mail, now: checkedNow }
       : { ...mail, outbound: undefined, readerOnly: true, now: checkedNow });
-    const where = [row.OPERATION_KEY, ...Object.values(keys)].map(key => 'OPERATION_KEY = ' + sqlValue(key));
-    const query = 'SELECT * FROM ' + TABLE + ' WHERE ' + where.join(' OR ') + ' LIMIT 6';
+    const lookup = developmentSnapshot({ job: binding, requestId: row.ROWID, requestOwner: row.OWNER });
 
     async function snapshot() {
       const results = await bounded(() => {
         checkedNow();
-        return auditor.zcql().executeZCQLQuery(query);
+        return auditor.zcql().executeZCQLQuery(lookup.query);
       }, remaining());
-      const rows = unwrapRows(results, TABLE);
-      const proof = rows.filter(item => item.OPERATION_KEY === row.OPERATION_KEY);
-      check(proof.length === 1 && proof[0].ROWID === row.ROWID && proof[0].SEAL === row.SEAL);
-      verifyDevelopmentRequest(proof[0], binding);
-      return inspect(rows.filter(item => item.OPERATION_KEY !== row.OPERATION_KEY), checkedNow());
+      return inspect(lookup.verify(results).effects, checkedNow());
     }
 
     async function persist(candidate) {

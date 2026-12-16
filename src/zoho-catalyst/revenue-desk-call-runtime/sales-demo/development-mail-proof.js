@@ -2,7 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { intake } = require('./telnyx-intake');
-const { createEffectReader, createEffectRows } = require('./catalyst-effect-records');
+const { createEffectRows } = require('./catalyst-effect-records');
 const { check } = require('./ledger');
 
 const id = value => typeof value === 'string' && /^[1-9][0-9]{0,29}$/.test(value);
@@ -32,11 +32,11 @@ function build(binding, owner) {
   const expected = owner === undefined ? row : seal({
     operation: row.OPERATION_KEY, kind: row.KIND, binding: row.BINDING, content: report,
     owner, call: row.CALL_KEY, leg: row.LEG_KEY, receipt: row.RECEIPT_KEY });
-  return { expected, namespace };
+  return expected;
 }
 
 function requestRow(binding) {
-  return build(binding).expected;
+  return build(binding);
 }
 
 function verifiedReport(row, expected) {
@@ -51,19 +51,21 @@ function verifiedReport(row, expected) {
  */
 function verifyDevelopmentRequest(row, binding) {
   check(id(row?.ROWID) && ownerId(row.OWNER));
-  return verifiedReport(row, build(binding, row.OWNER).expected);
+  return verifiedReport(row, build(binding, row.OWNER));
 }
 
 // The original job determines the lookup key. Neither a visit nor a request
 // parameter can nominate a row. Keep the pinned historical winner mandatory.
-async function readDevelopmentRequest(auditor, { job, requestId, requestOwner }) {
-  check(id(requestId) && ownerId(requestOwner) && auditor?.config?.projectId === job?.projectId
-    && auditor.config.environment?.toLowerCase() === 'development');
-  const { expected, namespace } = build(job, requestOwner);
-  const read = createEffectReader({ auditor, keySecret: namespace, timeoutMs: 4500 });
-  const row = await read(expected.OPERATION_KEY);
-  check(row.ROWID === requestId);
-  return Object.freeze({ operationKey: expected.OPERATION_KEY, request: verifiedReport(row, expected) });
+function pinnedRequest({ job, requestId, requestOwner }) {
+  check(id(requestId) && ownerId(requestOwner));
+  const expected = build(job, requestOwner);
+  return Object.freeze({
+    operationKey: expected.OPERATION_KEY,
+    verify(row) {
+      check(row?.ROWID === requestId);
+      return verifiedReport(row, expected);
+    },
+  });
 }
 
-module.exports = { requestRow, verifyDevelopmentRequest, readDevelopmentRequest };
+module.exports = { requestRow, verifyDevelopmentRequest, pinnedRequest };

@@ -3,8 +3,7 @@
 const { createHmac, randomBytes, randomUUID } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
-const { readDevelopmentRequest } = require('./development-mail-proof');
-const { readDeliveryProof } = require('./development-delivery-proof');
+const { readDevelopmentProof } = require('./development-delivery-proof');
 const { renderTablet, tabletHeaders } = require('./development-tablet');
 const { findLink } = require('./tablet-binding');
 const { insertOperatorOnce } = require('./catalyst-insert');
@@ -107,14 +106,24 @@ function challenge(key, subject, state, issuedAt) {
   return state.visit ? digest : issuedAt.toString(16).padStart(14, '0') + digest;
 }
 
-// The operator can request a check of an existing receipt. The office source
-// alone can confirm acknowledgment. Keep the link and time out of form fields.
+// A linked lookup can spend an inbox reservation. Authenticate the entire
+// form against the current assignment before that lookup. The two 128-bit
+// tags keep the existing form shape and hide the receipt time and link.
+function officeRef(key, subject, scope, link, receipt) {
+  const tag = createHmac('sha256', key).update(JSON.stringify(['office-lookup-v1', subject, scope.projectId,
+    scope.operator, scope.revision, link.visitKey, link.seal, receipt])).digest('hex').slice(0, 32);
+  return receipt + tag;
+}
+
+// Recompute the receipt commitment from independent readback before asking
+// the office source. The form alone can never confirm acknowledgment.
 function officeChallenge(key, subject, { scope, link, request, delivery }, now) {
   if (!request || !['accepted', 'pending', 'uncertain'].includes(delivery.status)
     || !Number.isSafeInteger(delivery.receivedAt) || delivery.receivedAt < request.confirmedAt
     || delivery.receivedAt > now() || delivery.acknowledgedAt !== undefined) return null;
-  return createHmac('sha256', key).update(JSON.stringify(['office-check-v1', subject, scope.projectId,
-    scope.operator, scope.revision, link.visitKey, link.seal, delivery.receivedAt])).digest('hex');
+  const receipt = createHmac('sha256', key).update(JSON.stringify(['office-receipt-v1', subject, scope.projectId,
+    scope.operator, scope.revision, link.visitKey, link.seal, delivery.receivedAt])).digest('hex').slice(0, 32);
+  return officeRef(key, subject, scope, link, receipt);
 }
 
 // A manual lookup is valid only for the original browser, operator and
@@ -129,7 +138,13 @@ async function linkedRequest(app, binding, state, readResult, now, check) {
     visit: Object.freeze({ ...state.visit, services: Object.freeze([...state.visit.services]),
       serviceArea: Object.freeze([...state.visit.serviceArea]) }) });
   const link = await findLink(app, scope, 3500);
-  if (check) requireState(link && check.ref === requestRef(check.key, check.subject, scope, link), 409);
+  if (check) {
+    requireState(link && state.visit.expiresAt > now(), 409);
+    const { key, subject, ref } = check;
+    const expected = check.office ? officeRef(key, subject, scope, link, ref.slice(0, 32))
+      : requestRef(key, subject, scope, link);
+    requireState(ref === expected, 409);
+  }
   if (!link) return { assignment: 'unassigned' };
   // Installing the tablet does not enable the telephone host.
   requireState(typeof readResult === 'function');
@@ -235,11 +250,10 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       const values = await bounded(() => form(req, page), 3500);
       if (page === 'check-office') {
         requireState(key && state.visit && HEX.test(values.proof), 409);
-        const linked = await linkedRequest(app, binding, state, readResult, now);
+        const linked = await linkedRequest(app, binding, state, readResult, now,
+          { key, subject: user.user_id, ref: values.proof, office: true });
         requireState(values.proof === officeChallenge(key, user.user_id, linked, now), 409);
         const { scope, link, delivery: { receivedAt } } = linked;
-        const fresh = await findLink(app, scope, 3500);
-        requireState(fresh?.visitKey === link.visitKey && fresh.seal === link.seal, 409);
         const after = await current(app, binding.operatorDigest, now);
         requireState(after.revision === scope.revision && after.visit, 409);
         const confirmed = await linkedIo(signal => reconcileOffice(scope, link, receivedAt, signal));
@@ -271,12 +285,10 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     let request, notice, assignment, officeProof, hangupAt, checkRef;
     let delivery = { status: 'held' };
     if (page === 'proof') {
-      const proof = await readDevelopmentRequest(app, binding);
+      const proof = await readDevelopmentProof(app, binding, now);
       request = proof.request;
-      [notice, delivery] = await Promise.all([
-        transportNotice(app, proof.operationKey, binding.operatorDigest, now),
-        readDeliveryProof(app, binding, proof.operationKey, now),
-      ]);
+      delivery = proof.delivery;
+      notice = await transportNotice(app, proof.operationKey, binding.operatorDigest, now);
     }
     const nonce = key || randomBytes(32).toString('hex');
     if (!key && state) res.setHeader('Set-Cookie', COOKIE + '=' + nonce + '; Path=/; Secure; HttpOnly; SameSite=Strict');
