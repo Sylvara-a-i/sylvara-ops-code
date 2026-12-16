@@ -3,12 +3,13 @@
 const { createHash } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
-const { scenarios, validateScenario } = require('./visit-scenarios');
+const { scenarios, validateScenario, demoCompany, demoHours, demoArea } = require('./visit-scenarios');
 
 const css = readFileSync(join(__dirname, 'development-tablet.css'), 'utf8').replaceAll('\r\n', '\n');
 // Enhance the existing single-field POST without adding any browser storage
 // or network access. The host validates the entire selection independently.
 const script = `'use strict';
+${[demoCompany, demoHours, demoArea].map(fn => fn.toString().replaceAll('\r\n', '\n')).join('\n')}
 let form = document.querySelector('form[data-setup]');
 const review = document.body.dataset.businessReview;
 const fromLead = document.body.hasAttribute('data-business-setup');
@@ -59,19 +60,28 @@ if (form) {
   form.addEventListener('change', event => {
     if (event.target.name === 'preset') selectScenario(event.target);
   });
-  form.addEventListener('input', event => event.target.setCustomValidity(''));
+  function preview() {
+    const name = demoCompany(company.value);
+    const schedule = demoHours(hours.value);
+    const changes = [];
+    if (name && name !== company.value) changes.push(name);
+    if (schedule && schedule !== hours.value) changes.push(schedule);
+    form.querySelector('[data-preview]').textContent = changes.length ? 'Demo wording · ' + changes.join(' · ') : '';
+  }
+  form.addEventListener('input', event => {
+    event.target.setCustomValidity('');
+    preview();
+  });
   form.addEventListener('submit', event => {
-    const codes = serviceArea.value.split(',').map(code => code.trim());
     if (fromLead) {
       const allowed = form.querySelector('input[name=preset]:checked')?.dataset.services.split(', ') || [];
       const chosen = services.value.split(',').map(value => value.trim());
       services.setCustomValidity(chosen.includes(allowed[0]) && new Set(chosen).size === chosen.length
         && chosen.every(value => allowed.includes(value)) ? '' : 'Use the services listed for this scenario.');
     }
-    company.setCustomValidity(company.value === company.value.trim() ? '' : 'Remove spaces at the beginning or end.');
-    hours.setCustomValidity(hours.value === hours.value.trim() ? '' : 'Remove spaces at the beginning or end.');
-    serviceArea.setCustomValidity(codes.length <= 32 && codes.every(code => /^[0-9]{5}$/.test(code))
-      && new Set(codes).size === codes.length ? '' : 'Enter 1 to 32 different five-digit ZIP codes, separated by commas.');
+    company.setCustomValidity(demoCompany(company.value) ? '' : 'Use a short name starting with a letter or number. Check spaces, commas and parentheses.');
+    hours.setCustomValidity(demoHours(hours.value) ? '' : 'Use 24/7 or enter a schedule with the time zone.');
+    serviceArea.setCustomValidity(demoArea(serviceArea.value) ? '' : 'Enter 1 to 32 different five-digit ZIP codes.');
     if (!form.reportValidity()) event.preventDefault();
   });
 }
@@ -89,18 +99,18 @@ if (lifetime > 0 || form || review) {
   let listener;
   let cleared = false;
   const clearVisit = (message, expired = false) => {
-    if (cleared && !(linked && expired)) return;
+    if (cleared && !((linked || fromLead) && expired)) return;
     cleared = true;
     const heading = document.createElement('h1');
     heading.textContent = review || (display ? message + ' Use Back to return.' : message);
     document.body.replaceChildren(heading);
     document.body.className = 'closed';
     form = null;
-    if (!display && returnTo && (!linked || !expired || returnTo.endsWith('/prepare'))) {
+    if (!display && returnTo && !(fromLead && expired) && (!linked || !expired || returnTo.endsWith('/prepare'))) {
       const link = document.createElement('a');
       link.className = 'button';
       link.href = returnTo;
-      link.textContent = 'Check current visit';
+      link.textContent = fromLead ? 'Resume setup' : 'Check current visit';
       document.body.append(link);
     }
     listener?.close();
@@ -223,19 +233,18 @@ function prepare(base, proof, closed, leadDefaults) {
       ${proofField(proof)}
       <fieldset><legend>Practice scenario</legend><div class="scenarios">${presets}</div></fieldset>
       <div class="fields">
-        <label>Company name<input required name="companyName" maxlength="96" value="${escape(values.companyName)}"${fromLead ? ' readonly' : ''}
-          pattern="[\\p{L}0-9][\\p{L}\\p{M}0-9 .&amp;'’\\-]*" title="Start with a letter or number and omit commas and parentheses.">
-          <small>${fromLead ? 'Confirmed on the selected Lead.' : 'Use a fictional name without commas or parentheses. Start with a letter or number.'}</small></label>
-        <label>Business hours<input required name="hours" maxlength="120" value="${escape(values.hours)}"
-          pattern="[\\p{L}0-9][\\p{L}0-9 .,:–\\-]*" title="Start with a letter or number. Use spaces, commas, periods, colons or dashes.">
-          <small>Include the time zone. Use commas between schedules and omit parentheses and slashes.</small></label>
+        <label>Company name<input required name="companyName" maxlength="96" value="${escape(values.companyName)}"${fromLead ? ' readonly' : ''}>
+          <small>${fromLead ? 'Demo wording for the confirmed Lead. The original name stays in CRM.' : 'Use a fictional business. Commas and parentheses become spaces in the demo.'}</small></label>
+        <label>Business hours<input required name="hours" maxlength="120" value="${escape(values.hours)}">
+          <small>Enter 24/7 or include the time zone with your schedule.</small></label>
         <label>Services<input required name="services" value="${escape(values.services)}">
           ${fromLead ? '<small data-options aria-live="polite">Select a scenario to see available services.</small>'
             : '<small>Use services from one trade. Include the service in your scenario.</small>'}</label>
         <fieldset data-picker hidden><legend>Services</legend><div></div></fieldset>
         <label>Service ZIP codes<input required name="serviceArea" value="${escape(values.serviceArea)}">
-          <small>Enter up to 32 five-digit codes separated by commas.</small></label>
+          <small>Separate up to 32 ZIP codes with spaces or commas.</small></label>
       </div>
+      <div data-preview role="status"></div>
       <div class="bar"><div><strong>Telephone routing is off</strong>
         <p>Starting saves this setup for one visit. No calls or messages are sent.</p></div>
         <button type="submit">Start visit</button></div>
@@ -382,7 +391,7 @@ function channelAttribute(name, revision) {
 // host. Never fall back from an empty visit to a standalone synthetic record.
 function renderTablet({ page, basePath = '', proof, officeProof, displayRef, checkRef, receiptRef, hasReader, visit, closed, request,
   delivery, notice, setupMs, hangupAt, assignment, linkedUntil, visitRevision, previousRevision,
-  leadReview, leadDefaults, leadProof, leadUntil, serviceChoices, now = Date.now() }) {
+  leadReview, leadDefaults, leadProof, leadUntil, leadRef, serviceChoices, now = Date.now() }) {
   const review = page === 'lead-review';
   if (typeof basePath !== 'string' || !/^(?:\/[A-Za-z0-9_-]+)*\/?$/.test(basePath)
     || (!Object.hasOwn(pages, page) && page !== 'display' && !review) || !instant(now)) throw new Error('Tablet view unavailable.');
@@ -406,7 +415,8 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   // Returning to a hidden view may reopen its stored result but cannot
   // spend a mailbox check. A final receipt needs no further action.
   const linkedPage = page === 'request' && linked;
-  const returnTo = review ? undefined : linkedPage ? recheck?.returnTo : base + '/prepare';
+  const returnTo = business ? (!review && typeof leadRef === 'string' && /^[a-f0-9]{64}$/.test(leadRef)
+    ? base + '/lead-prepare/' + leadRef : undefined) : linkedPage ? recheck?.returnTo : base + '/prepare';
   const interactive = active || page === 'prepare' || review;
   const watch = interactive && !review ? channelAttribute('watch', visitRevision) : '';
   const clear = watch && !display && (active || closed === 'stopped') && previousRevision !== visitRevision
@@ -447,7 +457,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   } else {
     body = introduction('Visit closed', 'No active visit', 'There is no current request to display.');
   }
-  const nav = display || review ? '' : '<nav aria-label="Revenue Desk">' + Object.entries(pages)
+  const nav = display || business ? '' : '<nav aria-label="Revenue Desk">' + Object.entries(pages)
     .filter(([path]) => path !== 'proof').map(([path, label]) =>
     `<a href="${base}/${path}"${page === path ? ' aria-current="page"' : ''}>${label}</a>`).join('') + '</nav>';
   const status = notice && !display && page !== 'sample' ? `<p role="status" class="warning">${escape(notice)}</p>` : '';

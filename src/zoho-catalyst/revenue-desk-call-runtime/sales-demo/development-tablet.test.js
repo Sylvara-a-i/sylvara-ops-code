@@ -195,14 +195,15 @@ function browser() {
     const picker = createElement('fieldset');
     const optionsById = new Map([...html.matchAll(/value="([a-z]+)" data-company="([^"]*)"\s+data-services="([^"]+)"/g)]
       .map(([, id, company, services]) => [id, { name: 'preset', dataset: { company: company.replaceAll('&amp;', '&'), services } }]));
-    const hint = {};
+    const hint = {}, preview = {};
     let selected = optionsById.get(/name="preset"[^>]*value="([a-z]+)"[^>]* checked/.exec(html)?.[1]);
     const fields = Object.fromEntries(['companyName', 'services', 'serviceArea', 'hours'].map(name => {
       const value = html.match(new RegExp('name="' + name + '"[^>]*?value="([^"]*)"'))?.[1];
       return [name, Object.assign(createElement('input'), { value, defaultValue: value, parentElement: {} })];
     }));
     form.elements = fields;
-    form.querySelector = selector => selector === '[data-picker]' ? picker : selector === '[data-options]' ? hint : selected;
+    form.querySelector = selector => selector === '[data-picker]' ? picker : selector === '[data-options]' ? hint
+      : selector === '[data-preview]' ? preview : selected;
     picker.querySelector = () => picker;
     form.reportValidity = () => Object.values(fields).every(field => !field.error);
     const document = Object.assign(new EventTarget(), { hidden: false, body, createElement,
@@ -213,7 +214,13 @@ function browser() {
       document, window, BroadcastChannel: api,
       setTimeout: (fn, delay) => timers.push({ fn, delay }), Date: { now: () => now },
     }, { timeout: 1000 });
-    return { html, body, timers, fields, picker, hint, submit: () => form.dispatchEvent(new Event('submit', { cancelable: true })),
+    return { html, body, timers, fields, picker, hint, preview, submit: () => form.dispatchEvent(new Event('submit', { cancelable: true })),
+      edit(name, value) {
+        fields[name].value = value;
+        const event = new Event('input');
+        Object.defineProperty(event, 'target', { value: fields[name] });
+        form.dispatchEvent(event);
+      },
       select(id) {
         selected = optionsById.get(id);
         const event = new Event('change');
@@ -284,6 +291,23 @@ test('business review and preparation clear at the grant deadline, including a s
   }
 });
 
+test('a hidden Lead setup clears immediately and offers only its original recovery path until expiry', () => {
+  const leadDefaults = { companyName: 'Sample LLC', hours: 'Daily', services: 'Drains', serviceArea: '00012', preset: 'drain' };
+  for (const leadRef of ['c'.repeat(64), undefined, 'wrong/path']) {
+    const tab = browser().open('prepare', { visit: null, leadDefaults, leadRef });
+    assert.doesNotMatch(tab.html, /<nav|data-return-to="[^"]*\/prepare"/);
+    tab.hide();
+    assert.equal(tab.body.className, 'closed');
+    assert.doesNotMatch(tab.body.children[0].textContent, /Sample LLC/);
+    if (leadRef?.length === 64) {
+      assert.equal(tab.body.children[1].textContent, 'Resume setup');
+      assert.equal(tab.body.children[1].href, '/server/demo/lead-prepare/' + leadRef);
+    } else assert.equal(tab.body.children.length, 1);
+    tab.timers[0].fn();
+    assert.equal(tab.body.children.length, 1);
+  }
+});
+
 test('Lead preparation preserves unknowns and never replaces business details with the selected scenario', () => {
   const leadDefaults = { companyName: '', hours: '', services: '', serviceArea: '', preset: '' };
   const { open } = browser();
@@ -324,6 +348,23 @@ test('only an active Request may continue to the selected Lead using a separate 
     { leadProof: 'private-proof' }, { assignment: 'linked', linkedUntil: now }]) {
     assert.doesNotMatch(render('request', { ...args, ...patch }), /lead-only|lead-continue|Free-Test Request/);
   }
+});
+
+test('demo wording is visible before Start without editing the original form values', () => {
+  const tab = browser().open('prepare', { visit: null });
+  tab.edit('companyName', 'Harbor (Plumbing), LLC');
+  tab.edit('hours', '24/7');
+  tab.edit('serviceArea', '00010 00011; 00012');
+  assert.equal(tab.preview.textContent, 'Demo wording · Harbor Plumbing LLC · 24 hours a day, 7 days a week');
+  assert.equal(tab.submit(), true);
+  assert.equal(tab.fields.companyName.value, 'Harbor (Plumbing), LLC');
+  assert.equal(tab.fields.hours.value, '24/7');
+  tab.edit('hours', 'Mon/Wed');
+  assert.equal(tab.submit(), false);
+  tab.edit('hours', 'Daily');
+  tab.edit('companyName', 'Harbor (Plumbing');
+  assert.equal(tab.submit(), false);
+  assert.equal(tab.preview.textContent, '');
 });
 
 test('the live setup script offers only matching services and catches bad ZIPs before POST', () => {

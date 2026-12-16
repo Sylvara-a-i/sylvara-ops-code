@@ -110,12 +110,25 @@ every request. Unbound devices have no review route or continuation action.
    The [conditional update](https://www.zoho.com/crm/developer/docs/api/v8/update-records.html)
    targets one Lead, requests no workflow triggers and skips cadences.
    Separately verify review processes and every other automation. Require
-   exact success and readback of all selected fields. A lost reply or a
-   stale record stops progress. Reconcile outside the tablet without replay.
+   exact success and readback of all selected fields. If the CRM reply is
+   lost or the data changes, reconcile outside the tablet without replay.
+   A confirmed update or verified unchanged record gets a second immutable
+   receipt bound to the original attempt, operator, browser, launch window,
+   allowed services and verified version. An attempt alone cannot resume.
+   Switch apps after saving. Verify the screen clears and **Resume setup**
+   rechecks that same record. Reload after a worker restart. If the browser
+   lost the redirect, reopen review within the same launch. These reads
+   must produce zero new updates. A different launch, an expired grant or a
+   consumed visit must block the old link without showing any details.
 3. Confirm only supported defaults cross into the demo. A scouting ZIP,
    a street address and a free-text territory are insufficient to infer
    coverage ZIPs. Leave uncertain selections blank. The demo requires a
-   compatible display name. Scenario changes, fictional callbacks, alerts,
+   compatible display name. Check a company such as “Example (West), LLC”
+   and hours of “24/7”. Keep those exact values on the Lead. The demo shows
+   “Example West LLC” and “24 hours a day, 7 days a week”. Only complete
+   lists of distinct five-digit ZIP codes qualify for automatic coverage.
+   Check the exact proposed wording against the approved phone configuration.
+   Scenario changes, fictional callbacks, alerts,
    consent and rehearsal data cannot update the Lead.
 4. Bind the exact new visit revision. Check the clean screen has no CRM
    controls. Try Stop, swapping Leads, editing in a different tab, double

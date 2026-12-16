@@ -2,8 +2,7 @@
 
 const { types } = require('node:util');
 const { check } = require('./ledger');
-const { companyPattern, hoursPattern, zipPattern } = require('./evidence');
-const { scenarios, validateScenario } = require('./visit-scenarios');
+const { scenarios, validateScenario, demoCompany, demoHours, demoArea } = require('./visit-scenarios');
 
 // Approved projection only. Hours and services are proposed Lead mappings,
 // not evidence that the sandbox has those fields or allows a write.
@@ -78,19 +77,15 @@ function businessPatch(source, review) {
 
 function leadDefaults(source) {
   const { companyName, primaryServiceArea, hours } = leadReview(source);
-  const codes = primaryServiceArea.split(',').map(code => code.trim());
-  const coverage = codes.length <= 32 && codes.every(code => zipPattern.test(code))
-    && new Set(codes).size === codes.length;
   const services = (source.Services_Handled ?? []).map(name => demoNames.get(name) ?? name);
   const matches = Object.keys(scenarios).filter(preset => validateScenario({ preset, services }));
   // A scenario only labels an unambiguous match. Never fill missing business
   // information with fictional examples, or extract ZIPs from free-form prose.
   return Object.freeze({
-    companyName: companyName.length <= 96 && companyPattern.test(companyName)
-      && /^[\p{L}\d][\p{L}\p{M}\d .&'’-]*$/u.test(companyName) ? companyName : '',
-    hours: hours.length <= 120 && /^[\p{L}\d]/u.test(hours) && hoursPattern.test(hours) ? hours : '',
+    companyName: demoCompany(companyName),
+    hours: demoHours(hours),
     services: matches.length ? services.join(', ') : '',
-    serviceArea: coverage ? codes.join(', ') : '',
+    serviceArea: demoArea(primaryServiceArea),
     preset: matches.length === 1 ? matches[0] : '',
   });
 }

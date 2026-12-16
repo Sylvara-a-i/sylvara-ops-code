@@ -25,4 +25,33 @@ function validateScenario({ preset, services }) {
     && services.every(item => item === required || item === extra || (optional !== undefined && item === optional));
 }
 
-module.exports = { scenarios, validateScenario };
+// Demo wording only. Keep these helpers self-contained so the tablet
+// preview can use the same code as the independent server checks.
+function demoCompany(value) {
+  const spokenName = /^[\p{L}\d][\p{L}\p{M}\d .&'’-]*$/u;
+  if (typeof value !== 'string' || value.length > 200 || value !== value.trim()) return '';
+  if (spokenName.test(value)) return value.length <= 96 ? value : '';
+  // Separate words without dropping legal suffixes or parenthetical names.
+  // Unbalanced/nested groups, empty segments and numeric commas are ambiguous.
+  if (!/^[\p{L}\d][\p{L}\p{M}\d .,()&'’-]*$/u.test(value) || /\d,\d/.test(value)) return '';
+  const words = value.replace(/\(([\p{L}\d][\p{L}\p{M}\d .&'’-]*)\)/gu, ' $1 ');
+  const parts = words.split(',').map(part => part.trim());
+  if (!parts.every(part => spokenName.test(part))) return '';
+  const name = parts.join(' ').replace(/ +/g, ' ');
+  return name.length <= 96 ? name : '';
+}
+
+function demoHours(value) {
+  if (value === '24/7') return '24 hours a day, 7 days a week';
+  return typeof value === 'string' && value.length <= 120 && value === value.trim()
+    && /^[\p{L}\d][\p{L}\d .,:–-]*$/u.test(value) ? value : '';
+}
+
+function demoArea(value) {
+  if (typeof value !== 'string' || value.length > 2000 || value !== value.trim() || !/^[\d ,;]+$/.test(value)) return '';
+  const codes = value.split(/ *[,;] *| +/);
+  return codes.length <= 32 && codes.every(code => /^\d{5}$/.test(code))
+    && new Set(codes).size === codes.length ? codes.join(', ') : '';
+}
+
+module.exports = { scenarios, validateScenario, demoCompany, demoHours, demoArea };
