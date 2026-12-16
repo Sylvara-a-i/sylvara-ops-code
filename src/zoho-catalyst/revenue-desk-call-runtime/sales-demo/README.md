@@ -100,6 +100,23 @@ operator revision on both sides of the insert. Two unique columns protect
 both directions of the assignment. Reconcile ambiguous inserts by readback.
 Never bind from a browser action or derive authority from the setup form.
 
+With `telnyx.catalyst`, the private host calls
+`tablet.bind({ projectId, operator, revision }, visitKey)`. Use the exact
+approved revision and the key of the reviewed route. Supply two distinct
+SDK clients with frozen Development configurations. The host reads the
+company from the active operator journal and checks it against the selected
+profile, approval and carrier route. No local preparation session is needed.
+Only after independent assignment readback can it record the encrypted
+preparation time. A completed replay preserves that time. A partial record
+or a previously assigned call requires reconciliation.
+
+For an isolated check, start one fictional visit in the authenticated
+operator with no local session. Verify the exact link on a fresh worker
+after a lost insert reply. Verify that a different revision, a changed
+company and a stopped visit cannot bind. Stop the visit and disconnect the
+private host on any discrepancy. Keep the original records for review.
+The installed standalone operator does not expose or invoke this binder.
+
 The coupled runtime checks the approved assignment before answering, before
 assistant admission, on watchdog reviews and before mail dispatch. Stop before
 answer prevents the call. Stop after admission permits private settlement of
@@ -344,7 +361,16 @@ This read alone cannot prove per-call version or exclude a concurrent change.
 
 The trusted host may supply `telnyx.watchdog` with an independent account-bound GET client, `maxStepMs` and `maxCallMs`. Invoke `app.telnyx.inspect()` from a separately managed scheduler. There is no timer or HTTP control endpoint here. Compare the [active call listing](https://developers.telnyx.com/api-reference/call-information/list-all-active-calls-for-given-connection) to the saved signed session, leg and control handle and independently read current call status. A retired grant permits only containment of the exact previously authenticated leg. A missed step, revoked authority, visit closure or elapsed duration can take the same one-shot hangup claim as a terminal event. A lost reply never reopens that claim.
 
-An empty connection with no unresolved journal entry yields `idle`. A current verified call yields `watching`. An independently observed physical disconnect after intervention yields `disconnect_observed`. Escalate `hold` for manual reconciliation, including a partial list, unknown call, ambiguous result or missing signed terminal event. A physical status check cannot settle a request. Provider-side hard limits and loss-of-controller behavior must be independently qualified even if this check succeeds.
+Only a complete local journal with no unresolved call can return `idle`
+on an empty connection. With shared progress, an empty connection always
+returns `hold` until a complete independent journal review is available.
+An individual worker cannot see every missing terminal event.
+A current verified call yields `watching`. An independently observed
+physical disconnect after intervention yields `disconnect_observed`.
+Escalate `hold` for manual reconciliation, including a partial list, unknown
+call, ambiguous result or missing signed terminal event. A physical status
+check cannot settle a request. Qualify provider hard limits and loss of
+controller behavior independently.
 
 ### Storage and hosting boundary
 
@@ -364,6 +390,10 @@ group. The reader authenticates each record and still checks the original
 command reservations. An explicit absence is valid only for that read.
 Never cache a missing result, reuse an old permission check or infer a
 new dispatch right from a missing receipt.
+
+Within one result lookup, reuse the verified assignment only for the
+matching original answer and revision. Check the route again before
+display. Measure both checks and all independent reads on fresh workers.
 
 Before connecting the private worker to the tablet, verify both query sizes
 on the exact Development table. Use a mixture of known synthetic keys and

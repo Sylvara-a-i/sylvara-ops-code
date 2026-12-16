@@ -4,8 +4,10 @@
 // readbacks, never Telnyx webhook bodies or caller-selected tenant metadata.
 const { KeyObject, randomUUID, verify } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
-const { canonicalJson, sha256, callFact, deploymentFact, normalizeFactTimestamps, createOutboxRow } = require('./analytics-outbox');
-const { crmReportSourceSet } = require('./crm-report-outbox');
+const { canonicalJson, sha256, callFact, deploymentFact, finalTestResultFact,
+  normalizeFactTimestamps, createOutboxRow } = require('./analytics-outbox');
+const { buildCrmReportSummary, crmReportSourceSet } = require('./crm-report-outbox');
+const { STOP_REASON_TO_CRM, ROLLBACK_CONTROL_REASON_TO_CRM } = require('./contracts');
 const { verifiedIntake, projection } = require('./telnyx-intake');
 const { keyedDigest, publicCorrelationId } = require('./security');
 const { invariant } = require('./errors');
@@ -97,6 +99,9 @@ function createTerminalReader(input, runtime) {
   const verifySettlement = Object.hasOwn(input, 'readSettledSources');
   if (verifySettlement) requireEvidence(compareSources && typeof readSettledSources === 'function'
     && ![readAdmissionInventory, readTerminalInventory, readCompleteScope].includes(readSettledSources));
+  const prepareFinal = Object.hasOwn(input, 'prepareForSettlementDigest');
+  const expectedSettlement = input.prepareForSettlementDigest;
+  if (prepareFinal) requireEvidence(verifySettlement && digest(expectedSettlement));
   const prepareSources = Object.hasOwn(input, 'prepareForInventoryDigest');
   const expectedInventory = input.prepareForInventoryDigest;
   if (prepareSources) requireEvidence(!compareSources && digest(expectedInventory));
@@ -114,6 +119,7 @@ function createTerminalReader(input, runtime) {
   if (inventoryOnly) exact(input, ['binding', 'admissionKey', 'terminalKey',
     'readAdmissionInventory', 'readTerminalInventory', ...(compareSources ? ['readCompleteScope'] : []),
     ...(verifySettlement ? ['readSettledSources'] : []),
+    ...(prepareFinal ? ['prepareForSettlementDigest'] : []),
     ...(prepareSources ? ['prepareForInventoryDigest'] : [])]);
   if (compareSources) requireEvidence(typeof readCompleteScope === 'function'
     && readCompleteScope !== readAdmissionInventory && readCompleteScope !== readTerminalInventory);
@@ -716,6 +722,53 @@ function createTerminalReader(input, runtime) {
     return observed.historyDigest;
   }
 
+  function finalSources(d, deployment, facts, sourceVersions, settled, started) {
+    // A confirmed but unresolved inquiry is reportable. A counted terminal
+    // still waiting for intake is not. The renderer also requires connections
+    // to begin inside the test period, even for an earlier valid admission.
+    const testEndReason = STOP_REASON_TO_CRM.get(d.stopReason) || ROLLBACK_CONTROL_REASON_TO_CRM.get(d.stopReason);
+    requireEvidence(settled.settlementDigest === expectedSettlement && testEndReason
+      && settled.callbackRequests !== null && sourceVersions.every(([, version]) => version === 3)
+      && facts.every(call => call.HANDLED_RECORDED && typeof call.OFFICE_FOLLOW_UP_REQUIRED === 'boolean'
+        && call.STARTED_AT >= deployment.ACTUAL_START_AT && call.STARTED_AT <= deployment.STOPPED_AT));
+    const count = predicate => facts.filter(predicate).length;
+    const report = {
+      schemaVersion: 2, clientId: d.clientId, deploymentId: d.deploymentId,
+      configurationVersionId: d.configurationVersionId, configurationVersion: d.configurationVersion,
+      engagementType: d.engagementType, capabilityProfile: d.capabilityProfile,
+      testStart: deployment.ACTUAL_START_AT, testEnd: deployment.STOPPED_AT, testEndReason,
+      sourceVersions, sourceModifiedAt: facts.reduce((latest, call) =>
+        call.SOURCE_MODIFIED_AT > latest ? call.SOURCE_MODIFIED_AT : latest, deployment.SOURCE_MODIFIED_AT),
+      handledCallCount: d.handledCount, callLimit: d.callLimit, callsCaptured: facts.length,
+      inFlightOvershoot: settled.inFlightOvershoot,
+      qualifiedOpportunities: count(call => ['potential_job', 'urgent_potential_job'].includes(call.OUTCOME)),
+      existingCustomerCalls: count(call => call.OUTCOME === 'existing_customer'),
+      outOfAreaOrWrongFitCalls: count(call => ['out_of_area', 'unsupported_service'].includes(call.OUTCOME)),
+      urgentRequests: count(call => call.URGENCY_CLASS === 'urgent'),
+      officeFollowUpCalls: count(call => call.OFFICE_FOLLOW_UP_REQUIRED),
+      // Neither carrier time nor AI time satisfies the existing duration
+      // contract. Only an empty verified cohort proves zero bookable calls.
+      bookableOpportunities: facts.length ? null : 0, actualAverageCallDurationSeconds: null,
+      durationEvidenceComplete: false, durationWithheldCalls: facts.length, legacySchemaCallsWithheld: 0,
+      structuredAnalysisComplete: false, workflowFailureEvidenceComplete: false, observedWorkflowFailures: null,
+      expectedMonthlyConnectedMinutesMin: null, expectedMonthlyConnectedMinutesMax: null, recommendedPaidCoverage: null,
+      dataConfidenceNotes: [
+        'Counts reflect the verified connected calls and their signed intake. Office follow-up does not prove a callback.',
+        'Duration, expanded analysis, workflow failures, paid coverage and monthly minutes remain unverified.',
+        'The total includes ' + settled.inFlightOvershoot + ' calls above the limit admitted before cutoff.',
+      ],
+    };
+    const finalResultCandidate = createOutboxRow('final_test_result', finalTestResultFact(config, d, d.row, report),
+      new Date(started).toISOString());
+    const crmSummaryCandidate = buildCrmReportSummary(config, d, report);
+    // Bind private review to immutable content only. Never issue a CRM
+    // operation key, enqueue a Pending row or mark reconciliation complete.
+    const finalSourceDigest = seal('final-source-review', settled.settlementDigest, finalResultCandidate.OUTBOX_KEY,
+      finalResultCandidate.PAYLOAD_HASH, sha256(canonicalJson(crmSummaryCandidate)));
+    return Object.freeze({ ...settled, status: 'FinalSourcesPreparedReportHeld',
+      finalResultCandidate, crmSummaryCandidate, finalSourceDigest });
+  }
+
   async function reportSources(d, deploymentRow, deployment, before, started, result) {
     // Count-only calls stay unresolved. Intake contributes verified
     // classifications only, never a duration estimate or recovered value.
@@ -767,9 +820,10 @@ function createTerminalReader(input, runtime) {
     const requests = before.rows.map(row => stored(row.CANONICAL_CALL_JSON).callbackRequested);
     const callbackRequests = requests.every(value => typeof value === 'boolean')
       ? requests.filter(Boolean).length : null;
-    return Object.freeze({ ...result, status: 'AnalyticsSourcesSettledReportHeld', reportSourceDigest,
+    const settled = Object.freeze({ ...result, status: 'AnalyticsSourcesSettledReportHeld', reportSourceDigest,
       callbackRequests, settlementDigest: seal('settled-sources', reportSourceDigest, history,
         JSON.stringify(callbackRequests)) });
+    return prepareFinal ? finalSources(fresh, deployment, facts, sourceSet.sourceVersions, settled, started) : settled;
   }
 
   // This composition is read-only. Neither source learns our count, call
@@ -850,6 +904,7 @@ function createTerminalReader(input, runtime) {
     return compareSources || prepareSources ? reportSources(d, deploymentRow, deployment, before, started, result) : result;
   }
   if (intakeOnly) return Object.freeze({ recordIntake });
+  if (prepareFinal) return Object.freeze({ prepareFinalSources: reconcileInventory });
   if (verifySettlement) return Object.freeze({ reconcileSettledSources: reconcileInventory });
   if (compareSources) return Object.freeze({ reconcileReportSources: reconcileInventory });
   if (prepareSources) return Object.freeze({ prepareReportSources: reconcileInventory });
