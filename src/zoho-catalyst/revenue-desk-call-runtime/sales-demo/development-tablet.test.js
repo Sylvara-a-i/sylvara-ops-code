@@ -297,20 +297,27 @@ test('the unassigned clean view explains a practice setup and never shows operat
   assert.doesNotMatch(render('prepare', { request: null, hasReader: true }), /Telephone routing is/);
 });
 
-test('only a linked Request with a host-supplied reference offers the appropriate manual GET', () => {
+test('only a linked Request offers a waiting GET or separate pending receipt POST', () => {
   const checkRef = 'd'.repeat(64);
+  const receiptRef = 'e'.repeat(64);
   const waiting = { checkRef, linkedUntil: now + 5000, assignment: 'waiting', request: null };
-  const pending = { checkRef, linkedUntil: now + 5000, assignment: 'linked', delivery: { status: 'pending' } };
+  const pending = { checkRef, receiptRef, linkedUntil: now + 5000, assignment: 'linked', delivery: { status: 'pending' } };
   const href = 'href="' + basePath + '/check-request/' + checkRef + '">';
   assert.ok(render('request', waiting).includes(href + 'Check for request</a>'));
   for (const status of ['pending', 'accepted', 'uncertain']) {
     const html = render('request', { ...pending, delivery: { status } });
-    assert.ok(html.includes(href + 'Check inbox receipt</a>'));
+    assert.ok(html.includes('method="post" action="' + basePath + '/check-inbox"'));
+    assert.ok(html.includes('name="proof" value="' + receiptRef + '"'));
+    assert.match(html, /<button type="submit">Check inbox receipt<\/button>/);
+    assert.ok(!html.includes('/check-request/' + receiptRef));
     const closed = render('request', { ...pending, delivery: { status, receiptCheckClosed: true } });
     assert.doesNotMatch(closed, /check-request|Check inbox receipt/);
     assert.match(closed, /Inbox check window closed\. Review the original message\. Do not resend\./);
     assert.equal(closed.match(/Do not resend/g).length, 1);
-    assert.doesNotMatch(html, /Check for request|<form|fetch\(|setInterval\(|http-equiv="refresh"/);
+    assert.doesNotMatch(html, /Check for request|href="[^"]*check-inbox|fetch\(|setInterval\(|http-equiv="refresh"/);
+  }
+  for (const ref of [undefined, checkRef, 'bad', receiptRef + '/other']) {
+    assert.doesNotMatch(render('request', { ...pending, receiptRef: ref }), /check-request|Check inbox receipt/);
   }
   for (const options of [waiting, pending]) {
     const tab = browser().open('request', options);

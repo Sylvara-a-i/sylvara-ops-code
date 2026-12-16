@@ -451,7 +451,7 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     return actual;
   }
   return Object.freeze({ projectId, commit, claimCommand, claimNotification, verifyNotification,
-    reserveInboxCheck: budget.reserveInboxCheck,
+    reserveInboxCheck: budget.reserveInboxCheck, readInboxClosed: budget.readInboxClosed,
     recordAnswer, readAnswer, readAnsweredCall, recordProgress, readProgress, readProgressBatch,
     stopCall, stopReservedLeg, requireOpen, requireMonitor,
     verify: (kind, key, binding, report = null, evidence = null) =>

@@ -126,8 +126,8 @@ cannot terminate a physical call by itself.
 The authenticated operator can consume the private `readResult` function.
 It rechecks approval, the call index, consent, terminal facts, the persisted
 request and available Mail evidence, then checks the operator revision again.
-Its inbox refresh shares the bounded read budget with the existing operations
-view. It cannot send or acknowledge. The original send observation and time
+Ordinary reads verify stored evidence without reserving a Mail check.
+The reader cannot send or acknowledge. The original send observation and time
 commit together before independent audit so delayed readback cannot reset them.
 The standalone Development entry deliberately has no telephone reader. The
 integrated path is exercised with synthetic fixtures until a qualified shared
@@ -135,18 +135,27 @@ telephone journal, approval source and provider route exist.
 
 On an unassigned visit, Clean display shows **Practice setup only**. No
 synthetic proof can populate that visit. With an approved linked reader,
-**Check for request** and **Check inbox receipt** each perform one
-authenticated lookup against the original browser, operator, visit and
-assignment. There is no automatic polling or resend. A verified receipt
+**Check for request** reopens the verified request as soon as it exists.
+The inbox can still show **Unverified**. Only **Check inbox receipt** can
+reserve a fresh Mail lookup. That button submits a same-origin POST with
+a separate proof for the original browser, operator, visit and assignment.
+After the check, a 303 redirects to the same visit's stored request.
+Reload, Clean display, Operations and a return from a hidden tab check
+stored evidence only. There is no automatic polling or resend. A verified receipt
 removes the inbox action. The check window ends 60 seconds after the
-original notification claim. After that deadline a new worker can still
+original notification claim. During the last ten seconds a pending view
+reads the sealed reservations to check whether another attempt would fit.
+This keeps a spent final slot closed across redirects and restarts.
+After that deadline a new worker can still
 show a stored receipt. If none exists, the operator sees a manual review
 warning and no inbox action. Do not resend. Office acknowledgment remains
 independent.
 
 For linked visits the [receipt budget](receipt-budget.js) lives in the
-same effects table as the original notification. Only the authenticated
-linked view can spend it. Each check requires one unique, sealed
+same effects table as the original notification. The private reader defaults
+to stored evidence. Only the operator's verified receipt POST can pass
+`checkInbox = true` as the fourth argument to `readResult`. Never take that
+flag from a browser field. Each check requires one unique, sealed
 `inbox_check` row and independent ownership readback. Across workers,
 allow at most 12 checks. Leave five seconds after the previous worker's
 latest allowed start. The original deadline can therefore allow fewer
@@ -205,7 +214,12 @@ An expired lookup cannot start another reservation or save a late observation.
 An insert already issued may finish. Read back its outcome and keep its slot
 spent. A timeout never confirms delivery or office action.
 
-Before connecting a hosted reader, run two authorized checks together.
+During hosted acceptance, open the request, Clean display and Operations
+while delivery is pending. Reopen the original waiting link. Verify that
+the same confirmed request appears without a mailbox call or reservation.
+After a missing receipt, reload the redirected page once another slot is
+available. Check that no slot was spent. A cross-origin POST must be denied.
+Run two authorized **Check inbox receipt** actions together.
 Verify one winner, one lookup and no extra message. Check withdrawal
 during reservation, a lost insert reply, an incomplete chain, the cutoff
 and a new worker reading a previously verified receipt. Check the request

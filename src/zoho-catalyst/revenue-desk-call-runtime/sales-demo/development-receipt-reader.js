@@ -10,7 +10,7 @@ const { refreshReceipt } = require('./notifications');
 
 // Keep reservation, proof and encrypted checkpoint writes tied to the
 // verified request. No assignment, command, send or human action is exposed.
-function receiptEffects(store, signal, active) {
+function receiptEffects(store, signal, active, checkInbox) {
   let call, operation;
   const read = method => async (...args) => {
     active();
@@ -23,6 +23,7 @@ function receiptEffects(store, signal, active) {
     readProgress: read(store.readProgress),
     readProgressBatch: read(store.readProgressBatch),
     verifyNotification: read(store.verifyNotification),
+    readInboxClosed: read(store.readInboxClosed),
     async readAnsweredCall(key) {
       check(!call || call === key);
       const result = await read(store.readAnsweredCall)(key);
@@ -39,19 +40,19 @@ function receiptEffects(store, signal, active) {
     },
     reserveInboxCheck(row, winner, now, parent) {
       active();
-      check(operation && row.operationKey === operation && row.callKey === call && parent === signal);
+      check(checkInbox && operation && row.operationKey === operation && row.callKey === call && parent === signal);
       return store.reserveInboxCheck(row, winner, now, signal);
     },
     commit(kind, key, digest, report, evidence, readOnly, parent) {
       active();
-      check(operation && key === operation && kind === 'inbox' && report === null && evidence === null
+      check(checkInbox && operation && key === operation && kind === 'inbox' && report === null && evidence === null
         && readOnly === false && parent === signal);
       return store.commit('inbox', operation, digest, null, null, false, signal);
     },
     recordProgress(entry, parent) {
       active();
       exact(entry, ['callKey', 'stage', 'content']);
-      check(operation && entry.callKey === call && entry.stage === 'mail_inbox' && parent === signal);
+      check(checkInbox && operation && entry.callKey === call && entry.stage === 'mail_inbox' && parent === signal);
       return store.recordProgress(entry, signal);
     },
   });
@@ -85,7 +86,7 @@ function createDevelopmentReceiptReader(settings) {
     && get !== readEvidence && Buffer.isBuffer(callIndex.key) && callIndex.key.length === 32
     && Object.isFrozen(effects) && effects.projectId === projectId
     && ['readAnsweredCall', 'readProgress', 'readProgressBatch', 'verify', 'verifyNotification',
-      'reserveInboxCheck', 'commit', 'recordProgress'].every(name => typeof effects[name] === 'function'));
+      'reserveInboxCheck', 'readInboxClosed', 'commit', 'recordProgress'].every(name => typeof effects[name] === 'function'));
   const indexKey = Buffer.from(callIndex.key);
   const sdkConfig = auditor.config;
   const { qaMailbox, mailFrom, audit, inboxAccountId, inboxFolderId, orgId } = mail;
@@ -113,8 +114,9 @@ function createDevelopmentReceiptReader(settings) {
     createDemoMailEnvelope({ keySecret, qaMailbox, mailFrom, binding: route.binding }, route.visitKey);
   }
 
-  return async function readResult(scope, link, signal) {
-    check(signal instanceof AbortSignal && scope.projectId === projectId && scope.operator === operator);
+  return async function readResult(scope, link, signal, checkInbox = false) {
+    check(typeof checkInbox === 'boolean' && signal instanceof AbortSignal
+      && scope.projectId === projectId && scope.operator === operator);
     const { route } = selectLinkedPlan(plans, keySecret, scope.visit, link.visitKey);
     check(route.expiresAt <= scope.visit.expiresAt);
     function checkAccess() {
@@ -136,10 +138,11 @@ function createDevelopmentReceiptReader(settings) {
     };
     const config = { mode: 'development_receipt_v04', now, timeoutMs, keySecret, eventSecret,
       readConfirmation: guarded(readConfirmation), qaMailbox, mailFrom, mailReaderOnly: true,
-      mailProjectId: projectId, readInbox: (subject, context) => inbox.readInbox(subject, context, checkAccess),
+      mailProjectId: projectId,
+      readInbox: checkInbox ? (subject, context) => inbox.readInbox(subject, context, checkAccess) : undefined,
       telnyx: { ...release, readRoute: guarded(readRoute), readConsent: guarded(readConsent),
         tablet: { auditor, operator, projectId, readApproval: guarded(readApproval) },
-        effects: receiptEffects(effects, signal, active),
+        effects: receiptEffects(effects, signal, active, checkInbox),
         callIndex: { key: indexKey, readEvidence: guarded(readEvidence), get(input) {
           active();
           check(input.method === 'GET');
@@ -150,7 +153,7 @@ function createDevelopmentReceiptReader(settings) {
       const restore = row => restorePlan(ledger, plans, keySecret, row);
       const reader = createTelnyxRuntime({ config, ledger, plans, restore,
         refreshReceipt: (...args) => refreshReceipt(config, ledger, ...args) });
-      const result = await reader.tablet.readResult(scope, link, signal);
+      const result = await reader.tablet.readResult(scope, link, signal, checkInbox);
       active();
       return result;
     });

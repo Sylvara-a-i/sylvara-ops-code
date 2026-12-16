@@ -20,11 +20,16 @@ function createReceiptBudget({ projectId, timeoutMs, digest, seal, callOperation
   const bindingFor = key => digest('inbox-budget/1', projectId, key);
   const selector = key => 'BINDING = ' + sqlValue(bindingFor(key));
 
-  async function reserveInboxCheck({ operationKey, messageKey, callKey, claimed }, winner, now, signal) {
+  async function nextCheck({ operationKey, messageKey, callKey, claimed }, winner, now, signal, inspectOnly) {
     signal?.throwIfAborted();
     check(typeof operationKey === 'string' && /^(?:demo_)?[a-f0-9]{64}$/.test(operationKey)
-      && [winner, messageKey].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))
-      && !receiptWindowClosed(claimed, now()));
+      && [winner, messageKey].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)));
+    // The window may have closed since readInboxClosed sampled the clock.
+    // Preserve the verified result when only its check button has expired.
+    if (receiptWindowClosed(claimed, now())) {
+      check(inspectOnly);
+      return { closed: true };
+    }
     const binding = bindingFor(operationKey);
     // A peer may have saved a recoverable receipt since this worker rebuilt
     // its cache. Leave that evidence to the normal authenticated restore.
@@ -65,7 +70,7 @@ function createReceiptBudget({ projectId, timeoutMs, digest, seal, callOperation
     if (history.length === checkLimit || earliest > claimed + windowMs || receiptWindowClosed(claimed, at)) {
       return { closed: true };
     }
-    if (at < earliest) return null;
+    if (inspectOnly || at < earliest) return null;
     // Space reads from the prior winner's latest permitted start. A slow
     // insert or a suspended worker must not compress two checks into one burst.
     const until = Math.min(at + timeoutMs, claimed + windowMs);
@@ -78,7 +83,18 @@ function createReceiptBudget({ projectId, timeoutMs, digest, seal, callOperation
     return { at, until, closed: history.length + 1 === checkLimit || until + checkInterval > claimed + windowMs };
   }
 
-  return { selector, reserveInboxCheck };
+  async function readInboxClosed(row, winner, now, signal) {
+    signal?.throwIfAborted();
+    const at = now();
+    if (receiptWindowClosed(row.claimed, at)) return true;
+    // The effect reader caps every worker's start allowance at five seconds.
+    // Earlier than that plus one interval, even a new slot cannot be final.
+    if (at - row.claimed <= windowMs - checkInterval - 5000) return false;
+    return (await nextCheck(row, winner, now, signal, true))?.closed === true;
+  }
+
+  return { selector, readInboxClosed,
+    reserveInboxCheck: (row, winner, now, signal) => nextCheck(row, winner, now, signal, false) };
 }
 
 module.exports = { checkInterval, checkLimit, receiptWindowClosed, createReceiptBudget };

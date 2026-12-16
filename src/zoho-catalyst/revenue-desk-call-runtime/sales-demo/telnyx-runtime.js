@@ -43,7 +43,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     && (Object.hasOwn(t, 'callIndex') ? !Object.hasOwn(t, 'readConversation') : typeof t.readConversation === 'function')
     && typeof effects?.commit === 'function' && typeof effects.verify === 'function'
     && typeof effects.verifyNotification === 'function');
-  if (t.tablet) check(typeof effects.reserveInboxCheck === 'function');
+  if (t.tablet) check(typeof effects.reserveInboxCheck === 'function' && typeof effects.readInboxClosed === 'function');
   const template = receptionistTemplate(t.model);
   identifier(connectionId, 'connection');
   identifier(noticeVersion, 'notice');
