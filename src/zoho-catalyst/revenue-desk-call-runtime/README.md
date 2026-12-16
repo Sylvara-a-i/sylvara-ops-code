@@ -66,6 +66,15 @@ Turning off the private composition prevents new intake. Preserve the
 versioned records for reconciliation. No hosted signer or intake adapter
 has been qualified by these synthetic tests.
 
+During a controlled settlement check, deliver the terminal event while
+late intake advances the counted call from version 2 to version 3.
+Repeat on a duplicate after expiry. Both paths must verify the original
+count window. Accept version 3 only with its matching intake and request
+evidence. Require one connected call, one intake and no notification.
+Only the acknowledged insert winner reports a new intake. A lost reply
+can establish recovery by readback, without a fresh insert. Conflicting
+receipts or invalid count times require reconciliation.
+
 For private reconciliation, supply the same binding and public keys with
 `readAdmissionInventory` and `readTerminalInventory` instead of the live
 readers. This composition exposes only `reconcileInventory()`. Each signer

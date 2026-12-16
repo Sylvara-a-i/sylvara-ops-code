@@ -2095,6 +2095,108 @@ test('signed intake allows only one of two competing classifications for the sam
   assert.equal((await inventory(f, inventoryInput(f, [1]))).connectedCalls, 1);
 });
 
+test('terminal readback accepts a verified intake that wins during first settlement or late redelivery', async () => {
+  for (const duplicate of [false, true]) {
+    const f = setup({ approvedZip: true });
+    const store = f.host.store;
+    let intake;
+    async function promote() {
+      f.clock.value += 1000;
+      intake = await intakeService(f).recordIntake();
+    }
+    if (duplicate) {
+      await f.connected();
+      await expire(f);
+      // A late analysis finishes after the duplicate's first version-2 read.
+      const read = store.unique.bind(store);
+      store.unique = async (...args) => {
+        const row = await read(...args);
+        if (args[0] === f.host.config.tables.CANONICAL_CALL_TABLE && row?.CALL_VERSION === 2) {
+          store.unique = read;
+          await promote();
+        }
+        return row;
+      };
+    } else {
+      await f.admit();
+      // The terminal completes before its worker observes the final call row.
+      const mutate = store.mutate.bind(store);
+      store.mutate = async (...args) => {
+        const row = await mutate(...args);
+        if (row.RECEIPT_KIND === 'telnyx_terminal' && row.STATUS === 'Completed') {
+          store.mutate = mutate;
+          await promote();
+        }
+        return row;
+      };
+    }
+    const status = 'IntakeVerifiedReportHeld';
+    assert.deepEqual(await f.run(), { status, duplicate });
+    assert.deepEqual(intake, { status, duplicate: false });
+    assert.equal(f.calls[0].CALL_VERSION, 3);
+    assert.equal(f.deployment.HANDLED_COUNT, 1);
+    assert.equal(requestOwners(f).length, 1);
+    assert.equal(intakeReceipts(f).length, 1);
+    assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+    const settled = structuredClone(store.rows);
+    assert.deepEqual(await f.run(), { status, duplicate: true });
+    assert.deepEqual(store.rows, settled);
+    if (!duplicate) await expire(f);
+    assert.equal((await inventory(f, inventoryInput(f, [1]))).connectedCalls, 1);
+  }
+});
+
+test('a completed terminal cannot acknowledge a malformed counted call before intake', async () => {
+  for (const damage of [
+    (call) => { call.CALL_VERSION = 1; },
+    (call, receipt) => { call.UPDATED_AT = receipt.RECEIVED_AT; },
+    (call, receipt) => { receipt.PROCESSED_AT = call.STARTED_AT; },
+    (call, receipt) => { receipt.LEASE_EXPIRES_AT = receipt.PROCESSED_AT; },
+  ]) {
+    const f = setup();
+    await f.connected();
+    damage(f.calls[0], f.receipts.find(row => row.RECEIPT_KIND === 'telnyx_terminal'));
+    const before = structuredClone(f.host.store.rows);
+    await assert.rejects(f.run(), { code: 'TELNYX_EVIDENCE_HELD' });
+    assert.deepEqual(f.host.store.rows, before);
+  }
+});
+
+test('two identical late intake workers report only one new receipt in the same tick', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected();
+  await expire(f);
+  const deployment = structuredClone(f.deployment);
+  const results = await Promise.all([intakeService(f).recordIntake(), intakeService(f).recordIntake()]);
+  assert.ok(results.every(result => result.status === 'IntakeVerifiedReportHeld'));
+  assert.deepEqual(results.map(result => result.duplicate).sort(), [false, true]);
+  assert.equal(intakeReceipts(f).length, 1);
+  assert.equal(requestOwners(f).length, 1);
+  assert.equal(f.calls[0].CALL_VERSION, 3);
+  assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+  assert.deepEqual(f.deployment, deployment);
+  assert.equal((await inventory(f, inventoryInput(f, [1]))).connectedCalls, 1);
+});
+
+test('a mismatched intake insert acknowledgment cannot claim or promote another receipt', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected();
+  const insert = f.host.store.insertUnique.bind(f.host.store);
+  f.host.store.insertUnique = async (...args) => {
+    const result = await insert(...args);
+    if (args[2].RECEIPT_KIND === 'telnyx_intake') result.row.ROWID = '999';
+    return result;
+  };
+  await assert.rejects(intakeService(f).recordIntake(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.equal(f.calls[0].CALL_VERSION, 2);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  const receipt = structuredClone(intakeReceipts(f));
+  assert.equal(receipt.length, 1);
+  assert.deepEqual(await intakeService(f).recordIntake(), { status: 'IntakeVerifiedReportHeld', duplicate: true });
+  assert.deepEqual(intakeReceipts(f), receipt);
+  assert.equal(f.calls[0].CALL_VERSION, 3);
+});
+
 test('signed intake survives lost receipt acknowledgment and duplicate terminal delivery without a second count', async () => {
   const f = setup({ approvedZip: true });
   await f.connected();
@@ -2109,7 +2211,7 @@ test('signed intake survives lost receipt acknowledgment and duplicate terminal 
     }
     return result;
   };
-  await intakeService(f).recordIntake();
+  assert.deepEqual(await intakeService(f).recordIntake(), { status: 'IntakeVerifiedReportHeld', duplicate: true });
   assert.equal(lost, true);
   const settled = structuredClone(f.host.store.rows);
   f.clock.value += 1000;
