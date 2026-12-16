@@ -81,6 +81,24 @@ function setup() {
     read: createTelnyxRouteReader(options) };
 }
 
+test('Development routing binds both versions of the intake tool to the same isolated Catalyst function', async () => {
+  const base = 'https://demo.development.catalystserverless.com';
+  const prefix = base + '/server/demo_voice';
+  for (const [event, tool, allowed] of [
+    [prefix, prefix, true], [base, base, false], [prefix, base, false],
+    [prefix, base + '/server/demo_operator', false], [prefix, origin, false],
+    ...['https://demo.catalystserverless.com', 'https://demo.development.catalystserverless.com:444']
+      .map(url => [url, url, false]),
+  ]) {
+    const { approval, resources, read } = setup();
+    approval.webhookUrl = resources.application.webhook_event_url = event + '/admit';
+    resources.assistant.tools[1].webhook.url = prefix + '/final-intake';
+    resources.version.tools[1].webhook.url = tool + '/final-intake';
+    approval.configurationDigest = routeConfigurationDigest(keySecret, resources);
+    assert.equal((await read(ref)).length, allowed ? 1 : 0);
+  }
+});
+
 test('reads one application and dedicated line by GET, verifies approval twice and exposes only the runtime fields', async () => {
   const f = setup();
   assert.deepEqual(await f.read(ref), [{ visitKey: ref.visitKey, connectionId: 'app', status: 'verified_active',

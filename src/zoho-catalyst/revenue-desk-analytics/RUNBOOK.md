@@ -192,6 +192,23 @@ An import is not complete when the HTTP request succeeds. Keep every row nonterm
 
 Official Job codes `1001` and `1002` remain pending; `1003` is an import failure; `1005`, an unknown code, an expired summary, or an ambiguous response requires reconciliation. Import summaries are short-lived, so polling is bounded and durable rather than an unbounded in-process wait.
 
+Check the exact original string job ID in every [import status](https://www.zoho.com/analytics/api/v2/bulk-api/import-data-async/get-import-job.html)
+and [export status](https://www.zoho.com/analytics/api/v2/bulk-api/export-data-async/get-export.html) response.
+An export creation GET allocates a new job. A timeout after dispatch, an
+interrupted `ReadbackStarting` transition or mismatched job IDs across a batch
+requires reconciliation. Retain the original import ID and every recorded
+export ID. Compare provider history and all batch members independently.
+Do not reset the batch or reissue the export to discover whether it ran.
+Only a verified pre-dispatch Connection failure can resume import polling
+within the existing poll budget. After a confirmed export, poll only its
+stored ID. Any manual invocation still requires a valid allocation.
+
+Before an approved populated test, exercise the timeout and restart cases in
+`test/service.test.js` and `test/analytics-client.test.js` under `functions/analytics_sync`.
+During that test, compare the submitted and returned IDs at each phase and
+confirm a single export per batch before accepting the readback watermark.
+If an interrupted batch cannot be accounted for, leave sync disabled.
+
 ## Containment And Rollback
 
 Containment:

@@ -129,6 +129,21 @@ Both remain separate from the required iPad measurements. The historical
 request view can compare a fresh lookup to a [reviewed receipt](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#reading-the-historical-request-notification).
 Never treat the owner self-check as delivery of that request.
 
+**Operator observation after [PR #256](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/256).**
+The rebuilt private operator matched the reviewed build in Development.
+Signed-out access returned 401. Three fictional presets in desktop Chrome
+showed matching server intervals in Operations and in storage. Independent
+readback confirmed three linked Starts, three Stops, an idle final visit
+and unchanged proof rows. The historical request showed no notification
+claim. The separate mailbox diagnostic did not change that result.
+
+**Telephone integration in source.** The [Advanced I/O callback](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#catalyst-callback-qualification)
+binds the two provider paths to one Development function. Synthetic signed
+events across fresh workers exercise the request and mailbox readback.
+The adapter is absent from the operator build. Native header preservation,
+provider timing, consent evidence, shared storage and physical disconnect
+remain open. Check the single-attempt operator save separately in Development.
+
 **Notification ownership in source.** The private telephone runtime binds
 the envelope to the stored request and all delivery observations to the
 winning claim. An acknowledged insert alone cannot authorize a send.
@@ -225,8 +240,13 @@ was installed and read back in Analytics Development. The saved result showed
 timestamp. A rounded display cannot establish exact counts, freshness or zero
 binding exceptions. A later metadata read matched all 141 declared columns
 across the five Development tables. Each table reported zero rows in
-metadata. Verify fresh full-precision aggregates and the actual stored
-values before using a feed. Qualify timestamp precision, nulls and typed
+metadata. A subsequent aggregate-only Development query against the five
+base tables returned exact zeroes for row count, distinct keys and binding
+exceptions on all five. This establishes an empty baseline only. The
+[Analytics recovery procedure](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md)
+now holds an uncertain export creation and checks provider job identity in
+source. Keep imports disabled pending a populated test with independent
+readback. Qualify timestamp precision, nulls and typed
 fields with the [readback contract](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md).
 Reconcile old pending checkpoints without replaying imports.
 Shared Forms have enabled webhooks. Verify the downstream CRM

@@ -49,9 +49,12 @@ class DevelopmentBuildTests(unittest.TestCase):
 
     def test_stale_or_unreviewed_dependency_fails_closed(self):
         for sources in [builder.OPERATOR_SOURCES | {builder.ENTRY},
-                        builder.OPERATOR_SOURCES - {builder.STYLESHEET}]:
+                        builder.OPERATOR_SOURCES - {builder.STYLESHEET},
+                        builder.OPERATOR_SOURCES - {builder.TRANSPORT}]:
             with patch.object(builder, "OPERATOR_SOURCES", sources), self.assertRaises(SystemExit):
                 builder.source_files(operator=True)
+        with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
+            builder.source_files(operator=True)
 
     def test_disjoint_archives_without_installing_sdk_or_running_handlers(self):
         until = datetime.now(timezone.utc) + timedelta(minutes=30)
@@ -89,6 +92,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                     self.assertIn("sales-demo/catalyst-effect-records.js", names)
                     self.assertNotIn("sales-demo/catalyst-effects.js", names)
                     self.assertNotIn("sales-demo/catalyst-effect-insert.js", names)
+                    self.assertEqual(builder.TRANSPORT in names, operator)
                     self.assertNotIn("sales-demo/development-mail.js", names)
                     self.assertNotIn("sales-demo/zoho-mail.js", names)
                     self.assertEqual("sales-demo/development-delivery-proof.js" in names, operator)

@@ -5,6 +5,7 @@ const { check, openLedger } = require('./ledger');
 const { preparePlan, selectProfile, fromForm, lineKey, observation, assemble, variables, exact } = require('./evidence');
 const { notifyOnce, reconcile } = require('./notifications');
 const { render, response } = require('./views');
+const { callbackUrls, catalystCallback, validateHeaders, dispatch } = require('./telnyx-callbacks');
 const { createDemoMailEnvelope, launchOperationKey } = require('../launch-catch-handoff');
 const { createDemoPhoneCandidate, authenticated } = require('../launch-phone-admission');
 const { keyedDigest, callLookupKey } = require('../functions/revenue_desk_call_gateway/lib/security');
@@ -159,12 +160,10 @@ function createDemo(options = {}) {
         // Keep the exact bytes intact until the provider adapter verifies them.
         const tool = url.pathname === '/final-intake';
         try {
-          check(url.href === origin + url.pathname && !request.headers.has('cookie')
-            && !request.headers.has('content-encoding') && request.headers.get('content-type')?.split(';')[0] === 'application/json');
+          check(!callbacks.catalyst && url.href === origin + url.pathname);
+          validateHeaders(request.headers, tool);
           const body = await readBytes(request, tool ? 4096 : 256 * 1024);
-          const handler = tool ? telnyx.tool : telnyx.receive;
-          const outcome = await handler({ body, headers: request.headers });
-          check(!['hold', 'conflict'].includes(outcome));
+          await dispatch(telnyx, tool, body, request.headers);
           return Response.json({ accepted: true }, { headers: { 'Cache-Control': 'no-store' } });
         } catch { return response(409); }
       }
@@ -276,6 +275,7 @@ function createDemo(options = {}) {
 
   let access;
   let telnyx;
+  let callbacks;
   function close() {
     try { telnyx?.close?.(); }
     finally {
@@ -286,9 +286,17 @@ function createDemo(options = {}) {
   try {
     access = openTabletAccess(config, sessions);
     if (useTelnyx) {
-      check(plans.every(plan => plan.route.inboundWebhookUrl === origin + '/admit'));
+      callbacks = callbackUrls(origin);
+      check(plans.every(plan => plan.route.inboundWebhookUrl === callbacks.event));
       telnyx = require('./telnyx-runtime').createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt });
       if (config.mailReaderOnly) return Object.freeze({ telnyx, close });
+      if (config.telnyx.catalyst) {
+        const { initialize, env } = config.telnyx.catalyst;
+        check(config.telnyx.effects.projectId === config.mailProjectId);
+        const callback = catalystCallback({ origin, projectId: config.mailProjectId, env, initialize,
+          runtime: telnyx, timeoutMs });
+        return Object.freeze({ callback, telnyx, close });
+      }
       return Object.freeze({ ...disabled, handle, telnyx, close });
     }
     return Object.freeze({ handle, admit, receive, close });

@@ -77,13 +77,18 @@ function mailbox(f, readerOnly = false) {
     ...mailTarget, inboxAccountId: '200', inboxFolderId: '500', now: f.config.now });
 }
 
-async function setup(t, useMail = false, watchdog) {
-  const f = fixture(t);
+const devOrigin = 'https://demo.development.catalystserverless.com';
+const voiceMount = '/server/demo_voice';
+
+async function setup(t, useMail = false, watchdog, catalyst) {
+  const source = company('a');
+  if (catalyst) source.route.inboundWebhookUrl = devOrigin + voiceMount + '/admit';
+  const f = fixture(t, catalyst ? { origin: devOrigin, plans: [source] } : {});
   const { state } = f;
   const provider = cloud();
   const commands = [];
   const record = { session: 'session-a', leg: 'leg-a', conversation: 'conversation-a', start: NOW };
-  const route = company('a').route;
+  const route = source.route;
   const consent = { status: 'verified_active', noticeVersion: 'notice-1', receiptRef: 'receipt-a',
     preConsentAudio: 'discarded', fullHistory: true, playbackStartedAt: NOW + 200,
     playbackCompletedAt: NOW + 5300, gatherOpenedAt: NOW + 5350, digits: [{ at: NOW + 5500, releasedAt: NOW + 5600,
@@ -197,6 +202,7 @@ async function setup(t, useMail = false, watchdog) {
       finally { reader.close(); }
     };
     const settings = { ...overrides.telnyx, effects: provider.open() };
+    if (catalyst) settings.catalyst = catalyst;
     if (edits.mailReaderOnly) {
       delete settings.request;
       delete settings.watchdog;
@@ -210,7 +216,7 @@ async function setup(t, useMail = false, watchdog) {
         return [{ admissionKey: mapping.admissionKey, callbackNumber: state.confirmed,
           confirmedAt: record.start + 8300, status: 'final_confirmed' }];
       }, ...edits });
-    return { ...worker.telnyx, rows };
+    return { ...worker.telnyx, rows, ...(worker.callback && { callback: worker.callback }) };
   }
   return { ...f, get app() { return app; }, cold, useTablet, provider, pin, record, commands, packet, send, start, notice, gathered, playback, telnyx,
     admit, tool, initial, ended, hangup, consent, result, restart: (edits = {}) => f.start({ ...overrides, ...edits }) };
@@ -255,6 +261,11 @@ async function linkedTablet(f, readOffice) {
   const session = { config, userManagement: () => ({ getCurrentUser: () => ({ status: 'ACTIVE',
     user_id: '11', email_id: email, role_details: { role_name: 'App User' }, is_confirmed: true }) }) };
   const tablet = f.useTablet({ writer, auditor, operator, projectId: scope.projectId, readOffice,
+    insertAssignment: ({ app, projectId }, row) => {
+      assert.equal(app, writer);
+      assert.equal(projectId, scope.projectId);
+      return app.datastore().table('DemoOperatorEventsV1').insertRow(row);
+    },
     readApproval: ref => state.readApproval ? state.readApproval(ref) : [state.authority] });
   const restart = () => f.restart().telnyx.tablet;
   function changeVisit(next) {
@@ -415,14 +426,85 @@ function monitor() {
   return { settings, state, leg };
 }
 
-async function beginHandoff(t, readOffice) {
+async function beginHandoff(t, readOffice, catalyst) {
   const watch = monitor();
-  const f = await setup(t, true, watch.settings);
+  const f = await setup(t, true, watch.settings, catalyst);
   const device = await linkedTablet(f, readOffice);
   const link = await device.tablet.bind(device.scope, device.visitKey);
   const init = f.packet('initiated', 10, f.initial);
   return { f, device, link, watch, init };
 }
+
+async function callbackFixture(t) {
+  const config = { projectId: '101', environment: 'Development' };
+  const env = { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' };
+  const handoff = await beginHandoff(t, undefined, { initialize: () => ({ config }), env });
+  async function post(packet, { path = '/admit', method = 'POST', headers = {}, duplicates = {},
+    chunks = [packet.body.subarray(0, 4), packet.body.subarray(4)], extra = {} } = {}) {
+    const values = { host: new URL(devOrigin).host, 'content-type': 'application/json',
+      'x-zc-projectid': '101', 'x-zc-environment': 'Development', ...Object.fromEntries(packet.headers), ...headers };
+    const headersDistinct = Object.fromEntries(Object.entries(values).map(([k, v]) => [k, [v]]));
+    const req = Object.assign(Readable.from(chunks), { method, url: path, headers: values,
+      headersDistinct: { ...headersDistinct, ...duplicates }, ...extra });
+    const response = { headers: {}, setHeader(k, v) { this.headers[k] = v; }, end(value) { this.body = value; } };
+    await handoff.f.cold().callback(req, response);
+    assert.equal(response.headers['cache-control'], 'no-store');
+    assert.deepEqual(JSON.parse(response.body), { accepted: response.statusCode === 200 });
+    return response.statusCode;
+  }
+  return { ...handoff, post, env, config };
+}
+
+test('Advanced I/O callbacks preserve signed bytes across fresh workers through one request and inbox readback', async t => {
+  const { f, device, post, init } = await callbackFixture(t);
+  assert.equal(await post(init, { path: voiceMount + '/admit', headers: { 'content-length': String(init.body.length) } }), 200);
+  assert.equal(await post(f.packet('answered', 100)), 200);
+  assert.equal(await post(f.packet('playback.started', 200)), 200);
+  assert.equal(await post(f.packet('playback.ended', 5300, f.playback)), 200);
+  assert.equal(await post(f.packet('dtmf.received', 5500, { digit: '1' })), 200);
+  assert.equal(await post(f.packet('gather.ended', 6700, f.gathered())), 200);
+  assert.equal(await post(f.packet('conversation.created', 6800, { conversation_id: f.record.conversation })), 200);
+  const tool = f.tool();
+  assert.equal(await post(tool, { path: '/final-intake', duplicates: { authorization: ['one', 'two'] } }), 409);
+  assert.equal(await post(f.tool({}, 'wrong'), { path: '/final-intake' }), 409);
+  assert.equal(await post(tool, { path: voiceMount + '/final-intake' }), 200);
+  assert.equal(await post(f.ended()), 200);
+  const terminal = f.hangup();
+  assert.equal(await post(terminal), 200);
+  assert.equal(await post(terminal), 200);
+  assert.equal(f.state.submitted.length, 1);
+  f.state.arrived = f.state.at;
+  const page = await device.page('/request', f.cold().tablet.readResult);
+  assert.match(page.body, /Fictional slow drain/);
+  assert.doesNotMatch(page.body, /5550107|private fixture/);
+  assert.equal([...f.provider.rows.values()].filter(r => r.KIND === 'inbox').length, 1);
+});
+
+test('Catalyst callback holds wrong routes, roles, projects, environments and ambiguous or altered input before effects', async t => {
+  const { f, post, init, env, config } = await callbackFixture(t);
+  // Binding the tablet has already persisted the private preparation time.
+  const before = structuredClone(f.provider.rows);
+  for (const edits of [
+    { method: 'GET' }, { path: '/server/demo_operator/admit' }, { path: '/admit?extra' }, { path: '/final-intake' },
+    { path: '/admit/' }, { path: '/server/demo_voice/../admit' },
+    { headers: { host: 'other.development.catalystserverless.com' } },
+    { headers: { 'x-zc-environment': 'Production' } }, { headers: { 'x-zc-projectid': '102' } },
+    { duplicates: { 'telnyx-timestamp': ['first', 'other'] } }, { headers: { 'content-type': 'text/plain' } },
+    { headers: { authorization: 'other' } }, { headers: { cookie: 'session=other' } },
+    { headers: { 'content-encoding': 'gzip' } }, { headers: { 'content-length': '3' } },
+    { headers: { 'transfer-encoding': 'gzip' } },
+    { headers: { 'content-length': String(init.body.length), 'transfer-encoding': 'chunked' } },
+    { chunks: [Buffer.alloc(256 * 1024 + 1)] }, { chunks: [init.body, Buffer.from(' ')] },
+    { extra: { rawBody: init.body.toString() } }, { extra: { body: JSON.parse(init.body) } },
+  ]) assert.equal(await post(init, edits), 409);
+  env.X_ZOHO_CATALYST_ENVIRONMENT = 'Production';
+  assert.equal(await post(init), 409);
+  env.X_ZOHO_CATALYST_ENVIRONMENT = 'Development';
+  config.projectId = '102';
+  assert.equal(await post(init), 409);
+  assert.equal(f.commands.length, 0);
+  assert.deepEqual(f.provider.rows, before);
+});
 
 test('a cold worker verifies the acknowledged answer before playback and completes the original visit', async t => {
   const { f, device, link, init } = await beginHandoff(t);

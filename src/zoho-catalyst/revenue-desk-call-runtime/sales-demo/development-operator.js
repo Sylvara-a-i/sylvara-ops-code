@@ -7,6 +7,7 @@ const { readDevelopmentRequest } = require('./development-mail-proof');
 const { readDeliveryProof } = require('./development-delivery-proof');
 const { renderTablet, tabletHeaders } = require('./development-tablet');
 const { findLink } = require('./tablet-binding');
+const { insertOperatorOnce } = require('./catalyst-insert');
 const { companyPattern, hoursPattern } = require('./evidence');
 const { validateScenario } = require('./visit-scenarios');
 
@@ -189,15 +190,17 @@ function displayRef(key, subject, revision) {
   return createHmac('sha256', key).update(JSON.stringify(['display-v1', subject, revision])).digest('hex');
 }
 
-async function save(app, operator, state, visit, at, now, setupMs) {
-  const row = event(state.revision, operator, visit, at, setupMs);
+async function save(app, binding, state, row, now, insertVisit) {
+  const { operatorDigest: operator, job: { projectId } } = binding;
   // Each attempt has a unique event ID, even when two tabs submit identical
   // details. Pin its revision before handing the row to the SDK.
   const expected = row.REVISION_KEY;
-  try { await io(() => app.datastore().table(EVENTS).insertRow(row)); }
+  let outcome = 'unknown';
+  try { outcome = await io(() => insertVisit(Object.freeze({ app, projectId }), row)); }
   catch { /* The insert may have committed. Read the journal without retrying it. */ }
   const head = await current(app, operator, now);
-  requireState(head.revision === expected && head.previousRevision === state.revision);
+  requireState((outcome === 'success' || outcome === 'unknown')
+    && head.revision === expected && head.previousRevision === state.revision);
 }
 
 function checkProject(app, binding) {
@@ -227,7 +230,8 @@ async function transportNotice(app, operationKey, operator, now) {
   return 'Separate mail check · One test email reached the sender’s own inbox. It was independent of this request.';
 }
 
-async function handle(req, res, { initialize, binding, env, now = Date.now, readResult, reconcileOffice }) {
+async function handle(req, res, { initialize, binding, env, now = Date.now, readResult, reconcileOffice,
+  insertVisit = insertOperatorOnce }) {
   for (const [key, value] of Object.entries(tabletHeaders)) res.setHeader(key, value);
   try {
     requireState(env.ZC_SECURE?.toLowerCase() !== 'override' && ID.test(binding.job.projectId)
@@ -256,6 +260,8 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       && hash(user.email_id.toLowerCase()) === binding.operatorDigest && ID.test(user.user_id), 403);
     const app = initialize(req, { scope: 'admin' });
     checkProject(app, binding);
+    // The SDK consults its project configuration again after fetching credentials.
+    Object.freeze(app.config);
     const state = ['proof', 'sample'].includes(page) ? null : await current(app, binding.operatorDigest, now);
     const key = cookie(req);
     if (post) {
@@ -288,7 +294,8 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         && hoursPattern.test(values.hours), 400);
       const visit = page === 'start' ? { ...configuration(values), expiresAt: at + TTL } : null;
       if (visit) requireState(validateScenario(visit), 400);
-      await save(app, binding.operatorDigest, state, visit, at, now, visit ? at - issuedAt : undefined);
+      const row = event(state.revision, binding.operatorDigest, visit, at, visit ? at - issuedAt : undefined);
+      await save(app, binding, state, Object.freeze(row), now, insertVisit);
       res.statusCode = 303;
       res.setHeader('Location', BASE + (visit ? '/request' : '/prepare'));
       return res.end();

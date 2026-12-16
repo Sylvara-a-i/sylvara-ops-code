@@ -22,6 +22,12 @@ JOB = "demo_request_proof"
 ENTRY = "sales-demo/development-job/index.js"
 OPERATOR = "demo_operator"
 OPERATOR_ENTRY = "sales-demo/development-operator-entry.js"
+TRANSPORT = "sales-demo/catalyst-insert.js"
+TRANSPORT_SDK = {
+    "zcatalyst-sdk-node/package.json", "zcatalyst-sdk-node/lib/catalyst-app",
+    "zcatalyst-sdk-node/lib/utils/api-request", "zcatalyst-sdk-node/lib/utils/credential",
+    "zcatalyst-sdk-node/lib/utils/constants", "zcatalyst-sdk-node/lib/utils/logger",
+}
 TABLET = "sales-demo/development-tablet.js"
 STYLESHEET = "sales-demo/development-tablet.css"
 GATEWAY = "functions/revenue_desk_call_gateway"
@@ -39,7 +45,7 @@ SOURCES = {
 }
 OPERATOR_SOURCES = (SOURCES - {ENTRY}) | {
     OPERATOR_ENTRY, "sales-demo/development-operator.js", "sales-demo/tablet-binding.js", TABLET, STYLESHEET,
-    "sales-demo/visit-scenarios.js", "sales-demo/development-delivery-proof.js",
+    "sales-demo/visit-scenarios.js", "sales-demo/development-delivery-proof.js", TRANSPORT,
 }
 
 
@@ -110,11 +116,16 @@ def source_files(operator=False):
             check(len(imports) == len(re.findall(r"\brequire\s*\(", js)), "Dynamic import refused.")
             if name == entry:
                 check(imports.count(binding) == 1, "Missing or duplicate private binding.")
+            if name == TRANSPORT:
+                check(operator and {dep for dep in imports if dep.startswith("zcatalyst-sdk-node/")} == TRANSPORT_SDK,
+                      "Unreviewed SDK transport dependency.")
             if name == TABLET:
                 check("join(__dirname, 'development-tablet.css')" in js, "Stale stylesheet dependency.")
                 pending.append(STYLESHEET)
             for dep in imports:
                 if dep.startswith("node:") or dep == "zcatalyst-sdk-node":
+                    continue
+                if name == TRANSPORT and dep in TRANSPORT_SDK:
                     continue
                 if name == entry and dep == binding:
                     continue
@@ -182,9 +193,11 @@ def package(files, stage, operator=False):
             files[rel.as_posix()] = path.read_bytes()
         else:
             path.unlink()  # Smoke-test the filtered temporary package, without binding.
-    run(node, "--no-global-search-paths", "--permission", "--allow-fs-read=*", "-e",
-        "if (typeof require('./index') !== 'function' || "
-        "typeof require('zcatalyst-sdk-node').initialize !== 'function') process.exit(1)")
+    smoke = ("if (typeof require('./index') !== 'function' || "
+             "typeof require('zcatalyst-sdk-node').initialize !== 'function') process.exit(1);")
+    if operator:
+        smoke += f"for (const path of {json.dumps(sorted(TRANSPORT_SDK))}) require(path)"
+    run(node, "--no-global-search-paths", "--permission", "--allow-fs-read=*", "-e", smoke)
 
 
 def main():

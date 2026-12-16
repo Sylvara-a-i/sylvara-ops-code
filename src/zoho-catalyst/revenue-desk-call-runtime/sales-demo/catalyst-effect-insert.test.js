@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -14,12 +15,13 @@ const sdk = path.join(gateway, 'node_modules/zcatalyst-sdk-node');
 const sdkTest = fs.existsSync(path.join(sdk, 'package.json')) ? test
   : name => test.skip(name + ' (gateway SDK is not installed)');
 const source = path.resolve(__dirname, 'catalyst-effect-insert.js');
+const transport = path.resolve(__dirname, 'catalyst-insert.js');
 const success = { status: 'success', data: [{ ROWID: '456' }] };
 const duplicate = { status: 'failure', data: { error_code: 'DUPLICATE_VALUE', message: 'private' } };
 
 // Execute the installed SDK and the adapter together, with no network, host
 // configuration, token files, telemetry or real credentials in the VM.
-function fixture({ env = {}, version, environment = 'Development', freeze = true,
+function fixture({ env = {}, version, environment = 'Development', freeze = true, scope, debug = false,
   reply = wire => wire.respond(200, success) } = {}) {
   const requests = [];
   const forbidden = () => { throw new Error('Forbidden offline operation.'); };
@@ -32,6 +34,7 @@ function fixture({ env = {}, version, environment = 'Development', freeze = true
       project: headers.PROJECT_ID, environment: headers['X-Catalyst-Environment'],
       type: headers['Content-Type'], length: headers['Content-Length'],
       scoped: headers.Authorization === 'Zoho-oauthtoken synthetic-user',
+      admin: headers.Authorization === 'Zoho-oauthtoken synthetic-admin',
       fail() { req.emit('error', transportError()); },
       respond(statusCode, body, interrupted = false) {
         const response = Object.assign(new EventEmitter(), { statusCode, headers: {}, destroyed: false });
@@ -52,19 +55,23 @@ function fixture({ env = {}, version, environment = 'Development', freeze = true
     });
     return req;
   }
-  const allowed = new Set(['package.json', 'lib/catalyst-app.js', 'lib/datastore/datastore.js',
+  const allowed = new Set(['package.json', 'lib/catalyst-namespace.js', 'lib/catalyst-app.js', 'lib/datastore/datastore.js',
     'lib/datastore/table.js', 'lib/datastore/bulk-job.js', 'lib/utils/api-request.js',
     'lib/utils/constants.js', 'lib/utils/credential.js', 'lib/utils/error.js', 'lib/utils/helper.js',
     'lib/utils/request-agent.js', 'lib/utils/validator.js'].map(name => path.join(sdk, name)));
   allowed.add(source);
+  allowed.add(transport);
+  const entry = path.resolve(__dirname, 'development-operator-entry.js');
+  allowed.add(entry);
   const cache = new Map([
     ['./catalyst-effect-records', { TABLE }],
     ['https', { Agent, request }], ['http', { Agent, request: forbidden }],
     ['fs', { readFileSync: forbidden }], ['path', path], ['url', require('node:url')],
     ['util', require('node:util')], ['node:util', require('node:util')],
-    ['node:stream', require('node:stream')], ['querystring', require('node:querystring')],
+    ['node:stream', require('node:stream')], ['node:crypto', require('node:crypto')], ['querystring', require('node:querystring')],
     [path.join(sdk, 'lib/apminsight.js'), { startTracker: forbidden }],
-    [path.join(sdk, 'lib/utils/logger.js'), { LOGGER: { debug() {}, fine: forbidden, warn() {} } }],
+    [path.join(sdk, 'lib/utils/logger.js'), { LOGGER: { debug() {}, fine: forbidden, warn() {},
+      logOptions: { enable_debug: debug, enable_fine: false } } }],
   ]);
   const context = vm.createContext({ Buffer, process: { env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development', ...env } } });
   // A real transport failure shares the SDK's realm for its instanceof check.
@@ -90,21 +97,39 @@ function fixture({ env = {}, version, environment = 'Development', freeze = true
     cache.set(filename, module.exports);
     return module.exports;
   }
-  const { CatalystApp } = load(path.join(sdk, 'lib/catalyst-app.js'));
-  const { CatalystCredential } = load(path.join(sdk, 'lib/utils/credential.js'));
-  const credential = new CatalystCredential({
+  const Namespace = load(path.join(sdk, 'lib/catalyst-namespace.js')).default;
+  const projectId = '123';
+  const app = new Namespace().initialize({ headers: {
+    'x-zc-projectid': projectId, 'x-zc-project-key': 'synthetic-key', 'x-zc-environment': environment,
     adminType: 'token', adminToken: 'synthetic-admin',
     'x-zc-user-cred-type': 'token', 'x-zc-user-cred-token': 'synthetic-user',
-  });
-  const projectId = '123';
-  const app = new CatalystApp({ projectId, projectKey: 'synthetic-key', environment, credential });
+  } }, { scope });
   if (freeze) Object.freeze(app.config);
   const { insertEffectOnce } = load(source);
   const { effect } = createEffectRows('a'.repeat(64));
   const row = effect('request', 'b'.repeat(64), 'c'.repeat(64), JSON.stringify({ issue: 'Synthetic café' }));
   const writer = Object.freeze({ app, projectId });
-  return { requests, writer, row, insert: () => insertEffectOnce(writer, row), insertEffectOnce };
+  const { insertOperatorOnce } = load(transport);
+  let entered = false;
+  cache.set('./development-operator', { handle() { entered = true; } });
+  cache.set('./operator-binding.json', {});
+  cache.set('zcatalyst-sdk-node', Namespace);
+  return { requests, writer, row, insert: () => insertEffectOnce(writer, row), insertEffectOnce, insertOperatorOnce,
+    operator: load(entry), entered: () => entered };
 }
+
+sdkTest('the operator checks SDK destination and diagnostics before authenticating a GET', async () => {
+  for (const options of [{ debug: true }, { env: { X_ZOHO_CATALYST_IS_LOCAL: 'true' } },
+    { env: { X_ZOHO_CATALYST_CONSOLE_URL: 'https://unreviewed.invalid' } },
+    { env: { NODE_TLS_REJECT_UNAUTHORIZED: '0' } }, { version: '3.4.1' }, {}]) {
+    const f = fixture(options);
+    const res = { setHeader() {}, end(body) { this.body = body; } };
+    await f.operator({ method: 'GET', url: '/prepare' }, res);
+    assert.equal(f.entered(), !Object.keys(options).length);
+    if (!f.entered()) assert.equal(res.statusCode, 503);
+    assert.equal(f.requests.length, 0);
+  }
+});
 
 sdkTest('the pinned SDK signs one Development table POST with an exact UTF-8 row snapshot', async () => {
   assert.equal(require(path.join(gateway, 'package-lock.json')).packages['node_modules/zcatalyst-sdk-node'].version, '3.4.0');
@@ -163,10 +188,11 @@ sdkTest('socket loss, interrupted conflict and late completion never initiate an
 });
 
 sdkTest('reject drift, forged bindings and non-effect inputs without issuing a request', async () => {
-  for (const options of [{ version: '3.4.1' }, { environment: 'Production' }, { freeze: false }, ...[
+  for (const options of [{ version: '3.4.1' }, { environment: 'Production' }, { freeze: false }, { debug: true }, ...[
     { X_ZOHO_CATALYST_ENVIRONMENT: 'Production' }, { X_ZOHO_CATALYST_IS_LOCAL: 'true' },
     { X_ZOHO_CATALYST_CONSOLE_URL: 'https://elsewhere.invalid' },
     { X_ZOHO_CATALYST_REQ_RETRY: '0' }, { ZC_SECURE: 'OVERRIDE' },
+    { NODE_DEBUG: 'http' }, { NODE_TLS_REJECT_UNAUTHORIZED: '0' },
   ].map(env => ({ env }))]) {
     const f = fixture(options);
     assert.equal(await f.insert(), 'unknown');
@@ -203,4 +229,72 @@ sdkTest('wrong table, substituted transport and rebound client have no fallback'
   assert.equal(await f.insert(), 'unknown');
   assert.equal(attempts, 0);
   assert.equal(f.requests.length, 0);
+});
+
+function operatorRows() {
+  const key = '5'.repeat(64);
+  const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const at = 1700000000000;
+  function event(visit) {
+    const content = JSON.stringify({ operator: 'a'.repeat(64), at,
+      id: '11111111-2222-4333-8444-000000000000', visit, setupMs: visit ? 6000 : undefined });
+    return { OPERATION_KEY: key, REVISION_KEY: hash(['visit', key, content]),
+      EVENT_KIND: 'visit', CONTENT: content };
+  }
+  const visitKey = '6'.repeat(64);
+  const link = { OPERATION_KEY: key, REVISION_KEY: hash(['telephone-visit-v1', visitKey]),
+    EVENT_KIND: 'telephone_visit', CONTENT: JSON.stringify({ visitKey, seal: '7'.repeat(64) }) };
+  return [event({ companyName: 'Café Plumbing', hours: 'Mon-Fri 8 AM-5 PM CT', preset: 'drain',
+    services: ['Drains'], serviceArea: ['00010'], expiresAt: at + 900000 }), event(null), link];
+}
+
+sdkTest('Start, Stop and sealed assignments use the strict admin app and one immutable operator insert', async () => {
+  for (const row of operatorRows()) {
+    const expected = { ...row };
+    const f = fixture({ scope: 'admin' });
+    const pending = f.insertOperatorOnce(f.writer, row);
+    row.CONTENT = 'late mutation';
+    assert.equal(await pending, 'success');
+    assert.equal(f.requests.length, 1);
+    const [wire] = f.requests;
+    assert.equal(wire.admin, true);
+    assert.equal(wire.scoped, false);
+    assert.equal(wire.method, 'POST');
+    assert.equal(wire.host, 'api.catalyst.zoho.com');
+    assert.equal(wire.path, '/baas/v1/project/123/table/DemoOperatorEventsV1/row');
+    assert.equal(wire.environment, 'Development');
+    assert.equal(wire.length, String(Buffer.byteLength(wire.body)));
+    assert.deepEqual(JSON.parse(wire.body), [expected]);
+  }
+});
+
+sdkTest('operator insert cannot switch scope, table, kind, content, revision or project', async () => {
+  const [start, stop, link] = operatorRows();
+  for (const options of [{ scope: undefined }, { scope: 'user' }, { freeze: false }, { environment: 'Production' }]) {
+    const f = fixture({ scope: 'admin', ...options });
+    assert.equal(await f.insertOperatorOnce(f.writer, start), 'unknown');
+    assert.equal(f.requests.length, 0);
+  }
+  const f = fixture({ scope: 'admin' });
+  for (const row of [f.row, { ...start, CONTENT: stop.CONTENT }, { ...stop, EVENT_KIND: 'mail_self_check' },
+    { ...start, OPERATION_KEY: 'a'.repeat(64) }, { ...start, ROWID: '1' },
+    { ...link, CONTENT: link.CONTENT + ' ' }, { ...link, REVISION_KEY: start.REVISION_KEY },
+    { ...link, CONTENT: JSON.stringify({ ...JSON.parse(link.CONTENT), seal: '' }) }]) {
+    assert.equal(await f.insertOperatorOnce(f.writer, row), 'unknown');
+  }
+  assert.equal(await f.insertEffectOnce(f.writer, link), 'unknown');
+  assert.equal(await f.insertOperatorOnce({ ...f.writer, projectId: '234' }, start), 'unknown');
+  assert.equal(f.requests.length, 0);
+});
+
+sdkTest('a lost or rejected journal write never repeats the POST', async () => {
+  for (const row of operatorRows()) {
+    for (const [reply, expected] of [[w => w.fail(), 'unknown'], [w => w.respond(409, duplicate), 'duplicate'],
+      [w => w.respond(409, duplicate, true), 'unknown']]) {
+      const f = fixture({ scope: 'admin', reply });
+      assert.equal(await f.insertOperatorOnce(f.writer, row), expected);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(f.requests.length, 1);
+    }
+  }
 });
