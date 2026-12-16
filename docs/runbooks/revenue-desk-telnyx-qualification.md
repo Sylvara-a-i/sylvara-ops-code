@@ -50,6 +50,38 @@ hang-up to inbox arrival. Repeat with distinct fictional companies on the
 same deployment. Verify all negative cases and restore prestate. A separate
 review must cover the actual prospect setting before any prospect call.
 
+### Carrier evidence before a direct call
+
+The December 15 review separates the published interface from a qualified
+route. Keep the same-leg Call Control candidate disabled. Prioritize an
+operator-only, direct inbound call with fictional details. Do not turn on a
+second vendor, a forwarding rule or an automatic fallback to fill a gap.
+
+| Control | What the public interface supports | What must be proved on the approved route |
+| --- | --- | --- |
+| Account | [Trial](https://developers.telnyx.com/docs/account-setup/levels-and-capabilities/trial) restricts incoming callers and call length. [Paid](https://developers.telnyx.com/docs/account-setup/levels-and-capabilities/paid) still lists an automatic announcement for playback. [Verified](https://developers.telnyx.com/docs/account-setup/account-upgrade) removes the announcement. | Check the exact account, eligibility, announcement order and final audio. A pricing plan alone cannot establish access. Do not upgrade for diagnostics. |
+| Media | [Attach an assistant](https://developers.telnyx.com/docs/voice/programmable-voice/ai-assistant-start) supports a separate start on an active call. Supplying an assistant on Answer can begin preparation before pickup. | Answer without any assistant, transcription, streaming or recording. Require an approved notice asset and matching [completed playback](https://developers.telnyx.com/api-reference/callbacks/call-playback-ended). Verify what is sampled, buffered or forwarded before and after consent. |
+| Consent | [Gather](https://developers.telnyx.com/api-reference/call-commands/gather) documents a caller-specified gather reference. The [callback example](https://developers.telnyx.com/api-reference/callbacks/call-gather-ended) omits it. [Digit events](https://developers.telnyx.com/api-reference/callbacks/call-dtmf-received) show one digit. | Collect all valid symbols, disable the terminator and allow room for a repeat. Verify a single fresh affirmative press, release, no earlier or buffered input, complete history and exact reference. Test timeout, repeat and out-of-order events. Missing evidence holds. No timestamp inferred from webhook arrival. |
+| Release | [Assistant start](https://developers.telnyx.com/api-reference/call-commands/start-ai-assistant) selects an ID plus variables. [Traffic splits](https://developers.telnyx.com/api-reference/assistants/get-canary-deploy) and [editable versions](https://developers.telnyx.com/api-reference/assistants/update-a-specific-assistant-version) require separate checks. | Require a pinned deployment and independent change exclusion throughout the call. Reconcile the start reply with the [created event](https://developers.telnyx.com/api-reference/callbacks/call-conversation-created). Require observed model and revision. Never inject an undocumented version selector. |
+| Intake | [Signed tool calls](https://developers.telnyx.com/docs/edge-compute/guides/ai-assistant-backend) and [preset fields](https://developers.telnyx.com/docs/inference/ai-assistants/preset-webhook-parameters) bind raw bytes and an opaque call reference. | Require both signature and managed authorization. A model response cannot confirm the corrected number. A separate same-leg readback and fresh keypad confirmation is a design candidate only. It requires a bounded phase, a distinct gather and a receipt bound to the final number before hangup. Current code ends the call when the assistant ends. |
+| Privacy | [Retention controls](https://developers.telnyx.com/docs/inference/data-residency) leave live webhook data unredacted and can retain tool responses. [Quality records](https://developers.telnyx.com/docs/inference/ai-insights/call-quality) require conversation retention. | Disable retention, recording and history delivery separately. Require stored response redaction and return an opaque result. Test the independent call lookup, release and measured duration with retention off. Never enable retention to obtain a missing receipt. |
+| Disconnect | [Application limits](https://developers.telnyx.com/api-reference/call-control-applications/retrieve-a-call-control-application) support one inbound channel. The assistant timer can leave a billable call connected. | Require one claimed [hangup](https://developers.telnyx.com/api-reference/call-commands/hangup-call), signed terminal event, independent status and active-list reconciliation. Prove a provider-enforced cutoff when the controller and monitor are both down. Neither concurrency nor an outbound spending limit bounds this duration. |
+
+**Alternatives reviewed.** A final [TeXML assistant](https://developers.telnyx.com/docs/voice/programmable-voice/texml-verbs/aiassistant)
+with no continuation can end the call when the assistant stops. Its
+[Gather](https://developers.telnyx.com/docs/voice/programmable-voice/texml-verbs/gather)
+does not document the required key history or a release selector. A separate
+SIP media service would introduce another pre-consent media handler. Keep
+both off. A revised consent design requires explicit approval and review.
+
+Before any test check the applicable [terms](https://telnyx.com/terms-and-conditions-of-service)
+for security processing, traffic eligibility and deliberately short calls.
+Classify direct inbound, contractor-forwarded terminating calls and onward
+transfers separately. Obtain a signed exception if required. Use the existing
+explicit model allowlist and [voice verification list](https://developers.telnyx.com/docs/voice/conversational-ai/quickstart)
+to select a reviewed native candidate. Keep account terms and costs private.
+Any remaining ambiguity stops only the affected route.
+
 ## v0.5 · One continuous assisted journey
 
 Continue the existing CRM and Forms flow. Resolve the original converted

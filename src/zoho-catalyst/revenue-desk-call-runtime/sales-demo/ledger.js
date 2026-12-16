@@ -154,13 +154,18 @@ function openLedger(filename, now, verifyPair) {
     return row;
   }
 
+  function mailCandidate(plan, request) {
+    active(plan);
+    const row = current(plan);
+    check(row?.conflict === 0 && row.events === 2 && row.report === request.report
+      && row.operationKey === request.operationKey && row.evidenceKey === request.evidenceKey
+      && row.payloadDigest === request.payloadDigest);
+    return row;
+  }
+
   function claim(plan, request, messageKey) {
     return transaction(() => {
-      active(plan);
-      const row = current(plan);
-      check(row?.conflict === 0 && row.events === 2 && row.report === request.report
-        && row.operationKey === request.operationKey && row.evidenceKey === request.evidenceKey
-        && row.payloadDigest === request.payloadDigest);
+      const row = mailCandidate(plan, request);
       const token = randomUUID();
       const claimed = now();
       if (!run(`INSERT INTO DemoNotifications (operationKey,messageKey,ownerToken,claimed,status)
@@ -169,6 +174,39 @@ function openLedger(filename, now, verifyPair) {
       check(owner?.ownerToken === token && owner.status === 'pending' && owner.messageKey === messageKey
         && owner.claimed === claimed && owner.providerRef === null && owner.inboxRef === null);
       return token;
+    });
+  }
+
+  // Restore only independently verified facts, including the original claim
+  // time. No send token leaves this transaction, even for a pending result.
+  function restoreMail(plan, prior, saved, recordAcceptance) {
+    return transaction(() => {
+      const row = current(plan);
+      const { messageKey, claimed, status, providerRef, rejectionRef, inboxRef, receivedAt } = saved;
+      check(row?.conflict === 0 && row.events === 2 && row.report && JSON.stringify(row) === JSON.stringify(prior)
+        && claimed >= visit(plan).prepared && claimed < plan.route.expiresAt && claimed <= now());
+      if (row.status === null) {
+        check(run(`INSERT INTO DemoNotifications
+          (operationKey,messageKey,ownerToken,claimed,status,providerRef,rejectionRef,inboxRef,receivedAt)
+          VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
+        row.operationKey, messageKey, randomUUID(), claimed, status, providerRef, rejectionRef, inboxRef, receivedAt) === 1);
+      } else {
+        check(row.messageKey === messageKey && row.claimed === claimed
+          && (row.status === 'pending' || (row.status === status && row.providerRef === providerRef
+            && row.rejectionRef === rejectionRef))
+          && (row.inboxRef === null || (row.inboxRef === inboxRef && row.receivedAt === receivedAt)));
+        if (row.status !== status || row.inboxRef !== inboxRef) {
+          check(run(`UPDATE DemoNotifications SET status=?,providerRef=?,rejectionRef=?,inboxRef=?,receivedAt=?
+            WHERE operationKey=? AND messageKey=?`,
+          status, providerRef, rejectionRef, inboxRef, receivedAt, row.operationKey, messageKey) === 1);
+        }
+      }
+      recordAcceptance();
+      const restored = current(plan);
+      check(restored.messageKey === messageKey && restored.claimed === claimed && restored.status === status
+        && restored.providerRef === providerRef && restored.rejectionRef === rejectionRef
+        && restored.inboxRef === inboxRef && restored.receivedAt === receivedAt);
+      return restored;
     });
   }
 
@@ -209,6 +247,8 @@ function openLedger(filename, now, verifyPair) {
   // The signature and stage-specific authorization are checked by the
   // provider adapter. Only one contender can own a command-bearing step.
   const voice = Object.freeze({
+    restoreMail,
+    mailAvailable: (plan, request) => mailCandidate(plan, request).status === null,
     // Serialize the final keypad read and start claim with any in-flight
     // digit observation on another connection. Never await a provider here.
     transition: transaction,

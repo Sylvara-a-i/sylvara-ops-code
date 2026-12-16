@@ -12,10 +12,10 @@ const presets = [
   ['garage', 'Stuck garage door', 'Grove Garage Doors', 'Garage doors, Springs'],
 ];
 
-// No request data or action submission. A backgrounded display stays blank
-// until its original visit is checked again with a fresh authenticated GET.
+// This script can only clear a tab. Returning requires a fresh authenticated
+// GET. Neither an action attempt nor an unconfirmed redirect sends a signal.
 const script = `'use strict';
-const form = document.querySelector('form[data-setup]');
+let form = document.querySelector('form[data-setup]');
 if (form) {
   form.addEventListener('change', event => {
     if (event.target.name !== 'preset') return;
@@ -27,28 +27,56 @@ if (form) {
   });
 }
 const lifetime = Number(document.body.dataset.lifetime);
-if (lifetime > 0) {
-  const end = Date.now() + lifetime;
+if (lifetime > 0 || form) {
+  const end = lifetime > 0 ? Date.now() + lifetime : Infinity;
   const display = document.body.hasAttribute('data-display');
-  const clearVisit = (message = 'Visit closed') => {
+  const { watch, clear, returnTo } = document.body.dataset;
+  let listener;
+  let cleared = false;
+  const clearVisit = message => {
+    if (cleared) return;
+    cleared = true;
     const heading = document.createElement('h1');
-    heading.textContent = message;
+    heading.textContent = display ? message + ' Use Back to return.' : message;
     document.body.replaceChildren(heading);
     document.body.className = 'closed';
+    form = null;
+    if (!display && returnTo) {
+      const link = document.createElement('a');
+      link.className = 'button';
+      link.href = returnTo;
+      link.textContent = 'Check current visit';
+      document.body.append(link);
+    }
+    listener?.close();
   };
   const checkVisibility = () => {
-    if (Date.now() >= end) clearVisit();
-    else if (display && document.hidden) clearVisit('Display hidden. Refresh to check this visit.');
+    if (Date.now() >= end) clearVisit('Visit expired.');
+    else if (document.hidden) clearVisit('Visit hidden.');
   };
-  window.addEventListener('pagehide', () => clearVisit());
-  // The operator returns from the clean display via Back. Restore a GET
-  // from the server instead of leaving a cleared history snapshot on screen.
+  window.addEventListener('pagehide', () => clearVisit('Visit hidden.'));
   window.addEventListener('pageshow', event => {
-    if (event.persisted && !display) window.location.reload();
+    if (event.persisted) clearVisit('Visit hidden.');
   });
   document.addEventListener('visibilitychange', checkVisibility);
+  if (lifetime > 0) setTimeout(() => clearVisit('Visit expired.'), lifetime);
+  // Target only the exact predecessor. A delayed page cannot clear a newer
+  // visit. Visibility and expiry safeguards work without channel support.
+  if (typeof BroadcastChannel === 'function') {
+    try {
+      if (watch) {
+        listener = new BroadcastChannel('sylvara-visit-' + watch);
+        listener.onmessage = event => {
+          if (event.data === 'clear') clearVisit('Visit changed.');
+        };
+      }
+      if (!display && clear) {
+        const sender = new BroadcastChannel('sylvara-visit-' + clear);
+        try { sender.postMessage('clear'); } finally { sender.close(); }
+      }
+    } catch {}
+  }
   checkVisibility();
-  setTimeout(clearVisit, lifetime);
 }`;
 
 const digest = value => createHash('sha256').update(value).digest('base64');
@@ -182,15 +210,28 @@ function sample() {
     <aside><strong>What happened next?</strong><p>This example shows why people called. It includes no confirmed callbacks, jobs or revenue.</p></aside></section>`;
 }
 
+// A separate one-way label prevents a journal key, action proof or display
+// link from becoming browser messaging data. Labels only select tabs to blank.
+function channelAttribute(name, revision) {
+  if (typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision)) return '';
+  const label = createHash('sha256').update('tablet-clear-only-v1:' + revision).digest('hex');
+  return ' data-' + name + '="' + label + '"';
+}
+
 // Authentication, record ownership and receipt verification belong to the
 // host. Never fall back from an empty visit to a standalone synthetic record.
-function renderTablet({ page, basePath = '', proof, displayRef, visit, closed, request, delivery, notice, assignment, now = Date.now() }) {
+function renderTablet({ page, basePath = '', proof, displayRef, visit, closed, request, delivery, notice,
+  assignment, visitRevision, previousRevision, now = Date.now() }) {
   if (typeof basePath !== 'string' || !/^(?:\/[A-Za-z0-9_-]+)*\/?$/.test(basePath)
     || (!Object.hasOwn(pages, page) && page !== 'display') || !instant(now)) throw new Error('Tablet view unavailable.');
   const base = basePath.replace(/\/$/, '');
   const display = page === 'display';
   const end = visit?.expiresAt ?? visit?.activeUntil;
   const active = instant(end) && end > now && !['proof', 'sample'].includes(page);
+  const interactive = active || page === 'prepare';
+  const watch = interactive ? channelAttribute('watch', visitRevision) : '';
+  const clear = watch && !display && (active || closed === 'stopped') && previousRevision !== visitRevision
+    ? channelAttribute('clear', previousRevision) : '';
   let body;
   if (page === 'sample') {
     body = sample();
@@ -209,10 +250,12 @@ function renderTablet({ page, basePath = '', proof, displayRef, visit, closed, r
   } else if (active) {
     const link = typeof displayRef === 'string' && /^[0-9a-f]{64}$/.test(displayRef)
       ? `<a class="button" href="${base}/display/${displayRef}">Clean display</a>` : '';
+    const recheck = !request && assignment === 'waiting'
+      ? `<a class="button" href="${base}/request">Check for request</a>` : '';
     body = introduction('Current visit', visit.companyName, display ? 'Fictional details only. Telephone routing is off.'
       : 'Keep the iPad with you. Clean display hides controls while you stay signed in. Telephone routing is off.')
       + requestPanel(request, delivery, now, display ? undefined : assignment)
-      + (display ? '' : `<div class="actions">${link}
+      + (display ? '' : `<div class="actions">${recheck}${link}
         <a href="${base}/prepare">Manage visit</a></div>`);
   } else {
     body = introduction('Visit closed', 'No active visit', 'There is no current request to display.');
@@ -225,11 +268,11 @@ function renderTablet({ page, basePath = '', proof, displayRef, visit, closed, r
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="format-detection" content="telephone=no,address=no,email=no">
     <title>${display ? 'Current visit' : pages[page]} · Sylvara Revenue Desk</title>
-    <style>${css}</style></head><body${display ? ' data-display' : ''}${active ? ' data-lifetime="' + Math.min(end - now, 2147483647) + '"' : ''}>
+    <style>${css}</style></head><body${display ? ' data-display' : ''}${active ? ' data-lifetime="' + Math.min(end - now, 2147483647) + '"' : ''}${watch}${clear}${interactive && !display ? ' data-return-to="' + base + '/prepare"' : ''}>
     <header><div class="wrap"><div class="brand">Sylvara<span>Revenue Desk</span></div>
       <span class="tag">Development</span>${nav}</div></header>
     <main class="wrap">${status}${body}</main>
-    ${active || page === 'prepare' ? '<script>' + script + '</script>' : ''}</body></html>`;
+    ${interactive ? '<script>' + script + '</script>' : ''}</body></html>`;
 }
 
 module.exports = { renderTablet, tabletHeaders };

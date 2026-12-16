@@ -8,17 +8,31 @@ composition in dry-run mode can use it. The
 [synthetic checks](functions/revenue_desk_call_gateway/test/telnyx-terminal.test.js)
 exercise distinct admission and terminal signers. The approved activation
 must bind both keys, the route, Journey, deployment and Telnyx configuration.
-An existing Retell activation cannot be reused.
+Reserve the server-assigned `telnyx_dev_v1_` deployment ID prefix for new
+isolated Development cohorts. Route approval and activation both bind that
+ID. Retell ingress, number fallback, service-area lookup and legacy report
+projections reject the reserved cohort even if admission rows are missing.
+Keep historical IDs and activations unchanged.
 
-The reader reserves admission, leg, consent and conversation identities and
-counts a connected session once. A partial reservation holds settlement.
-The result stays in `AwaitingAnalysis`. The connected window alone cannot
-supply AI duration, intake, a notification, billable usage or a report.
-There is no automatic retry or transition to paid service.
+Call `admit()` before connection. It verifies current approval, the signed
+admission, monitored handoff and exact handled count. It reserves the session,
+leg and consent, then seals the independently verified admission receipt.
+The first reservation blocks even a zero-call report. A duplicate can recover
+the same seal while still eligible. It grants no second connection.
+
+The independent connection record must carry that seal. At hangup,
+`settle()` requires the original signed decision and every durable owner,
+checks that admission completed by connection time and reserves the
+conversation. It cannot create a missing admission. Pre-cutoff admissions
+can settle late through the same 168-hour and 25-call counter. Intake stays
+in `AwaitingAnalysis`. No duration estimate, notification, billing, automatic
+retry, report projection or paid transition follows from this evidence.
 
 Before installation, verify separate native signers and a dedicated locked
-partition. Record admitted identities before hangup. Block report closure
-until every admission is reconciled, including a delayed first terminal.
+partition. Verify the host records the seal at connection, blocks a duplicate
+connection and holds partial or unanswered admissions for reconciliation.
+Run the expiry scan before the first delayed terminal and confirm there is
+no empty report, CRM transition or Analytics publication.
 Race duplicate and conflicting claims on the actual store, test cutoff and
 late settlement, compare the independent call identities and prove no other
 effects. On uncertainty keep the adapter disconnected, preserve partial

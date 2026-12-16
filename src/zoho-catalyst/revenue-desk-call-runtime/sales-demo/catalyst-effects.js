@@ -11,24 +11,48 @@ const { insertEffectOnce } = require('./catalyst-effect-insert');
 
 const KEY = /^[a-f0-9]{64}$/;
 const COMMANDS = new Set(['answer', 'playback_start', 'gather', 'ai_assistant_start']);
+const ACTION = new Map([['playback', 'playback_start'], ['gather', 'gather'], ['started', 'ai_assistant_start']]);
+const STAGE = new Map([...ACTION].map(([stage, action]) => [action, stage]));
+const PROGRESS = new Set([...ACTION.keys(), 'prepared', 'assigned', 'playing', 'digit', 'created', 'ended', 'hangup',
+  'intake', 'blocked', 'disconnect', 'mail_claim', 'mail_result', 'mail_inbox']);
+const COMMAND_FIELDS = ['visitKey', 'legRef', 'binding', 'owner'];
 const ANSWER_KEYS = ['visit', 'identity', 'release', 'revision', 'eventId', 'eventDigest', 'binding'];
 const TIMES = ['prepared', 'initiatedAt', 'commandAt', 'acknowledgedAt'];
 const FIELDS = [...ANSWER_KEYS, 'owner', ...TIMES];
 const isKey = value => typeof value === 'string' && KEY.test(value);
 const isCall = key => typeof key === 'string' && /^call_[a-f0-9]{64}$/.test(key);
+const isOwner = value => typeof value === 'string'
+  && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 
-function checkedAnswer(input) {
+function ordered(input, names) {
   check(input && !types.isProxy(input) && Object.getPrototypeOf(input) === Object.prototype);
   const fields = Reflect.ownKeys(input);
-  check(fields.length === FIELDS.length && fields.every((name, i) => {
+  check(fields.length === names.length && fields.every((name, i) => {
     const field = Object.getOwnPropertyDescriptor(input, name);
-    return name === FIELDS[i] && field.enumerable && Object.hasOwn(field, 'value');
+    return name === names[i] && field.enumerable && Object.hasOwn(field, 'value');
   }));
-  check(ANSWER_KEYS.every(key => isKey(input[key])) && typeof input.owner === 'string'
-    && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(input.owner)
+}
+
+function checkedAnswer(input) {
+  ordered(input, FIELDS);
+  check(ANSWER_KEYS.every(key => isKey(input[key])) && isOwner(input.owner)
     && TIMES.every((key, i) => Number.isSafeInteger(input[key]) && input[key] > 0
       && (!i || input[key] >= input[TIMES[i - 1]])));
   return Object.freeze({ ...input });
+}
+
+// The runtime owns authenticated decryption and semantic equality. This layer
+// admits only the canonical byte encoding and non-secret command references.
+function checkedProgress(stage, content, command) {
+  check(PROGRESS.has(stage) && typeof content === 'string' && content.length >= 39 && content.length <= 7600);
+  const bytes = Buffer.from(content, 'base64url');
+  check(bytes.length >= 29 && bytes.length <= 5700 && bytes.toString('base64url') === content);
+  if (ACTION.has(stage)) {
+    ordered(command, COMMAND_FIELDS);
+    check([command.visitKey, command.legRef, command.binding].every(isKey) && isOwner(command.owner));
+    command = Object.freeze({ ...command });
+  } else check(command === null);
+  return Object.freeze({ content, command });
 }
 
 function createCatalystEffects({ environment, table, writer, auditor, keySecret, timeoutMs },
@@ -43,7 +67,7 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
   const writerConfig = app.config;
   const auditConfig = auditor.config;
   const lookup = createEffectReader({ auditor, keySecret, timeoutMs });
-  const pendingAnswers = new Map();
+  const pendingCommands = new Map();
 
   function requireTarget() {
     check(app.config === writerConfig && auditor.config === auditConfig);
@@ -79,13 +103,17 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     check(!(await exists('SELECT OPERATION_KEY FROM ' + TABLE + ' WHERE ' + where + ' LIMIT 1')));
   }
 
-  async function exists(query) {
+  async function queryRows(query) {
     requireTarget();
     let result;
     try { result = await bounded(() => auditor.zcql().executeZCQLQuery(query), timeoutMs); }
     catch { throw new EffectPending(); }
     requireTarget();
-    return unwrapRows(result, TABLE).length !== 0;
+    return unwrapRows(result, TABLE);
+  }
+
+  async function exists(query) {
+    return (await queryRows(query)).length !== 0;
   }
 
   // Only the original writer may cross the send boundary. Reading the same
@@ -120,9 +148,13 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
   async function claimCommand(input) {
     const owner = randomUUID();
     const row = commandRow(input, owner);
+    const progress = input.progress === true;
     // A partial restore could leave the receipt without its original command.
     if (row.KIND === 'answer' && await callRecordExists('answer_receipt', input.callKey)) return null;
-    const won = await persist(row, false);
+    if (progress && STAGE.has(row.KIND) && await callRecordExists('progress/' + STAGE.get(row.KIND), input.callKey)) {
+      return null;
+    }
+    const won = await persist(row, false, progress);
     return won ? owner : null;
   }
 
@@ -137,10 +169,10 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     return reserved;
   }
 
-  const commandRef = (primary, reserved) => digest('answer-command/1', projectId,
-    primary.ROWID, primary.SEAL, reserved.ROWID, reserved.SEAL);
+  const commandRef = (primary, reserved) => digest(primary.KIND === 'answer' ? 'answer-command/1' : 'progress-command/1',
+    projectId, primary.ROWID, primary.SEAL, reserved.ROWID, reserved.SEAL);
 
-  async function persist(row, readOnly) {
+  async function persist(row, readOnly, progress = false) {
     const primary = await storeOrRead(row, readOnly);
     const won = !readOnly && primary.OWNER === row.OWNER;
     // Development permits only two unique varchar columns. Reserve the
@@ -148,13 +180,13 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     // companion reservation. A partial pair stays spent and needs review.
     if ((won || readOnly) && (row.KIND === 'admission' || COMMANDS.has(row.KIND))) {
       const reserved = await reserve(primary, readOnly);
-      if (won && primary.KIND === 'answer') {
+      if (won && (primary.KIND === 'answer' || progress)) {
         // Only this worker can record the acknowledgment. Expiry or capacity
         // failure leaves the durable command spent, never eligible for replay.
         const now = performance.now();
-        for (const [key, entry] of pendingAnswers) if (entry.until <= now) pendingAnswers.delete(key);
-        check(pendingAnswers.size < 64);
-        pendingAnswers.set(primary.CALL_KEY, { owner: primary.OWNER, until: now + 60_000,
+        for (const [key, entry] of pendingCommands) if (entry.until <= now) pendingCommands.delete(key);
+        check(pendingCommands.size < 64);
+        pendingCommands.set(primary.CALL_KEY, { owner: primary.OWNER, until: now + 60_000,
           ref: commandRef(primary, reserved) });
       }
     }
@@ -166,12 +198,25 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     return digest('call-operation/1', projectId, kind, callKey);
   }
 
+  function takePending(action, callKey, owner) {
+    const key = digest('command-call', action, callKey);
+    const pending = pendingCommands.get(key);
+    check(pending?.owner === owner);
+    pendingCommands.delete(key);
+    check(pending.until > performance.now());
+    return pending;
+  }
+
+  async function verifyCommand(action, callKey, command) {
+    const primary = await storeOrRead(commandRow({ ...command, action, callKey }, command.owner), true);
+    check(primary.OWNER === command.owner);
+    return commandRef(primary, await reserve(primary, true));
+  }
+
   async function answerRow(callKey, legRef, answer) {
     const operation = callOperation('answer_receipt', callKey);
-    const primary = await storeOrRead(commandRow({ action: 'answer', visitKey: answer.visit,
-      callKey, legRef, binding: answer.binding }, answer.owner), true);
-    check(primary.OWNER === answer.owner);
-    const binding = commandRef(primary, await reserve(primary, true));
+    const binding = await verifyCommand('answer', callKey, { visitKey: answer.visit,
+      legRef, binding: answer.binding, owner: answer.owner });
     return seal({ operation, kind: 'answer_receipt', binding, content: JSON.stringify(answer),
       owner: answer.owner, call: digest('other-call', operation), leg: legRef,
       receipt: digest('other-receipt', operation) });
@@ -180,10 +225,7 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
   async function recordAnswer({ callKey, legRef, answer }) {
     const snapshot = checkedAnswer(answer);
     check(isCall(callKey) && isKey(legRef));
-    const key = digest('command-call', 'answer', callKey);
-    const pending = pendingAnswers.get(key);
-    check(pending?.owner === snapshot.owner);
-    pendingAnswers.delete(key);
+    const pending = takePending('answer', callKey, snapshot.owner);
     const row = await answerRow(callKey, legRef, snapshot);
     check(pending.until > performance.now() && row.BINDING === pending.ref);
     const actual = await storeOrRead(row, false);
@@ -194,18 +236,79 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
   // check is mandatory immediately before each subsequent command.
   async function readAnswer({ callKey, legRef }) {
     check(isKey(legRef));
+    const result = await readAnsweredCall(callKey);
+    check(result.legRef === legRef);
+    return result.answer;
+  }
+
+  async function readAnsweredCall(callKey) {
     const row = await read(callOperation('answer_receipt', callKey));
-    check(row.KIND === 'answer_receipt' && row.LEG_KEY === legRef && typeof row.CONTENT === 'string');
+    const legRef = row.LEG_KEY;
+    check(row.KIND === 'answer_receipt' && isKey(legRef) && typeof row.CONTENT === 'string');
     let input;
     try { input = JSON.parse(row.CONTENT); } catch { throw new EffectPending(); }
     const answer = checkedAnswer(input);
     check(row.SEAL === (await answerRow(callKey, legRef, answer)).SEAL);
-    return answer;
+    return Object.freeze({ legRef, answer });
+  }
+
+  function progressRow(operation, value, owner, reference) {
+    return seal({ operation, kind: 'call_progress', owner,
+      binding: value.command ? reference : digest('observation/1', operation),
+      content: JSON.stringify(value), call: digest('other-call', operation),
+      leg: value.command?.legRef ?? digest('other-leg', operation), receipt: digest('other-receipt', operation) });
+  }
+
+  async function restoreProgress(callKey, stage, operation, row) {
+    check(row.KIND === 'call_progress' && typeof row.ROWID === 'string' && /^[1-9]\d{0,29}$/.test(row.ROWID)
+      && isOwner(row.OWNER) && typeof row.CONTENT === 'string' && Buffer.byteLength(row.CONTENT) <= 8000);
+    let data;
+    try { data = JSON.parse(row.CONTENT); } catch { throw new EffectPending(); }
+    const value = checkedProgress(stage, data?.content, data?.command);
+    const expected = progressRow(operation, value, row.OWNER, row.BINDING);
+    check(Object.entries(expected).every(([name, field]) => row[name] === field));
+    if (value.command) {
+      check(row.OWNER === value.command.owner
+        && row.BINDING === await verifyCommand(ACTION.get(stage), callKey, value.command));
+    }
+    return value;
+  }
+
+  async function readProgress({ callKey, stage }) {
+    check(PROGRESS.has(stage));
+    const operation = callOperation('progress/' + stage, callKey);
+    // A failed query or an encrypted column the auditor cannot read must
+    // never be treated as proof that a transition has not yet happened.
+    const rows = await queryRows(operationQuery(operation));
+    if (rows.length === 0) return null;
+    check(rows.length === 1);
+    return restoreProgress(callKey, stage, operation, rows[0]);
+  }
+
+  async function recordProgress({ callKey, stage, content, command = null }) {
+    const value = checkedProgress(stage, content, command);
+    const operation = callOperation('progress/' + stage, callKey);
+    let reference;
+    if (value.command) {
+      const action = ACTION.get(stage);
+      const pending = takePending(action, callKey, value.command.owner);
+      reference = await verifyCommand(action, callKey, value.command);
+      check(pending.until > performance.now() && pending.ref === reference);
+    } else {
+      const prior = await readProgress({ callKey, stage });
+      if (prior) return prior;
+    }
+    const candidate = progressRow(operation, value, value.command?.owner ?? randomUUID(), reference);
+    const row = await insertAndRead(candidate);
+    if (value.command || row.OWNER === candidate.OWNER) check(row.SEAL === candidate.SEAL);
+    // Independent encryptions of the same facts can differ. Return the actual
+    // winner, including to a racing observer, for the caller to decrypt/check.
+    return restoreProgress(callKey, stage, operation, row);
   }
 
   async function stopCall(stopKey, callKey = stopKey) {
     const operation = callOperation('call_stop', stopKey);
-    pendingAnswers.delete(digest('command-call', 'answer', callKey));
+    for (const action of COMMANDS) pendingCommands.delete(digest('command-call', action, callKey));
     const binding = digest('stop/1', operation);
     const recorded = await callRecordExists('call_stop', stopKey);
     await storeOrRead(seal({ operation, kind: 'call_stop', owner: randomUUID(), binding,
@@ -237,9 +340,12 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
       + sqlValue(digest('command', 'playback_start', visitKey)) + ' LIMIT 2')));
   }
 
+  function operationQuery(operation) {
+    return 'SELECT * FROM ' + TABLE + ' WHERE OPERATION_KEY = ' + sqlValue(operation) + ' LIMIT 2';
+  }
+
   function callRecordExists(kind, callKey) {
-    const operation = callOperation(kind, callKey);
-    return exists('SELECT * FROM ' + TABLE + ' WHERE OPERATION_KEY = ' + sqlValue(operation) + ' LIMIT 2');
+    return exists(operationQuery(callOperation(kind, callKey)));
   }
 
   async function requireOpen(stopKey, beforeBindingCall) {
@@ -247,30 +353,34 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     if (beforeBindingCall) check(!(await callRecordExists('answer_receipt', beforeBindingCall)));
   }
 
-  async function storeOrRead(row, readOnly) {
-    const { OPERATION_KEY: operation, KIND: kind, BINDING: binding, CONTENT: content,
-      CALL_KEY: call, LEG_KEY: leg, RECEIPT_KEY: receipt } = row;
+  async function insertAndRead(row) {
+    requireTarget();
     let outcome;
-    if (!readOnly) {
-      requireTarget();
-      try {
-        outcome = await bounded(() => insert(target, row), timeoutMs);
-      } catch {
-        // An ambiguous insert can still be resolved by an independent read.
-        outcome = 'unknown';
-      }
+    try {
+      outcome = await bounded(() => insert(target, row), timeoutMs);
+    } catch {
+      // An ambiguous insert can still be resolved by an independent read.
+      outcome = 'unknown';
     }
-    const actual = await read(operation);
+    const actual = await read(row.OPERATION_KEY);
     // A lost reply is recoverable by this attempt's UUID. A contradictory
     // response, even with a valid row, is never authority to dispatch.
     if (outcome === 'duplicate') check(actual.OWNER !== row.OWNER);
     if (outcome === 'success') check(actual.OWNER === row.OWNER);
+    return actual;
+  }
+
+  async function storeOrRead(row, readOnly) {
+    const { OPERATION_KEY: operation, KIND: kind, BINDING: binding, CONTENT: content,
+      CALL_KEY: call, LEG_KEY: leg, RECEIPT_KEY: receipt } = row;
+    const actual = readOnly ? await read(operation) : await insertAndRead(row);
     check(actual.KIND === kind && actual.BINDING === binding && actual.CONTENT === content
       && actual.CALL_KEY === call && actual.LEG_KEY === leg && actual.RECEIPT_KEY === receipt);
     return actual;
   }
   return Object.freeze({ projectId, commit, claimCommand, claimNotification, verifyNotification,
-    recordAnswer, readAnswer, stopCall, stopReservedLeg, requireOpen, requireMonitor,
+    recordAnswer, readAnswer, readAnsweredCall, recordProgress, readProgress,
+    stopCall, stopReservedLeg, requireOpen, requireMonitor,
     verify: (kind, key, binding, report = null, admission = null) =>
     commit(kind, key, binding, report, admission, true) });
 }

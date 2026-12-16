@@ -1,0 +1,148 @@
+'use strict';
+
+const { createCipheriv, createDecipheriv, randomBytes } = require('node:crypto');
+const { isDeepStrictEqual: same } = require('node:util');
+const { check } = require('./ledger');
+
+// These are projections of already verified events. No raw body, transcript,
+// authentication header or control handle belongs in the shared store.
+function createProgress({ effects, seal, release, step, put, voice, ledger, index, now, startParameters }) {
+  const domain = 'demo-progress/1';
+  const key = Buffer.from(seal(domain, 'encryption', effects.projectId, release), 'hex');
+  const address = (visit, revision) => 'call_' + seal(domain, 'visit', effects.projectId, visit, revision);
+  const aad = (call, stage, command) =>
+    Buffer.from(JSON.stringify([domain, effects.projectId, release, call, stage, command]));
+
+  function open(call, stage, { command, content }) {
+    const data = Buffer.from(content, 'base64url');
+    check(data.length > 28 && data.length <= 5700 && data.toString('base64url') === content);
+    const decrypt = createDecipheriv('aes-256-gcm', key, data.subarray(0, 12));
+    decrypt.setAAD(aad(call, stage, command));
+    decrypt.setAuthTag(data.subarray(12, 28));
+    const bytes = Buffer.concat([decrypt.update(data.subarray(28)), decrypt.final()]);
+    return JSON.parse(bytes.toString('utf8'));
+  }
+
+  async function load(callKey, stage) {
+    const row = await effects.readProgress({ callKey, stage });
+    return row === null ? null : open(callKey, stage, row);
+  }
+
+  async function save(callKey, stage, value, command) {
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, nonce);
+    cipher.setAAD(aad(callKey, stage, command ?? null));
+    const body = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]);
+    const content = Buffer.concat([nonce, cipher.getAuthTag(), body]).toString('base64url');
+    const row = await effects.recordProgress({ callKey, stage, content, ...(command ? { command } : {}) });
+    const winner = open(callKey, stage, row);
+    if (stage === 'disconnect') return winner === value;
+    check(same(winner, value) && same(row.command, command ?? null));
+  }
+
+  const stages = {
+    playback: ['call.answered', 'playback_start'],
+    gather: ['call.playback.ended', 'gather'],
+    started: ['call.gather.ended', 'ai_assistant_start'],
+  };
+
+  // Only an acknowledged command, never a pending command row, advances
+  // another worker. Tie the encrypted facts to the same immutable pair.
+  async function accepted(call, stage, legRef, mapping) {
+    const [name, action] = stages[stage];
+    const init = step(call, 'call.initiated');
+    const command = step(call, 'command.' + action);
+    const facts = { event: step(call, name), command, acknowledgedAt: now() };
+    if (stage === 'started') Object.assign(facts, {
+      mapping, starting: step(call, 'starting'), started: step(call, 'started'),
+    });
+    await save(call, stage, facts, { visitKey: init.visit, legRef, binding: command.binding, owner: command.id });
+  }
+
+  function verifyCommand(call, plan, answer, legRef, stage, record) {
+    if (!record) return null;
+    const facts = open(call, stage, record);
+    const { event, command, acknowledgedAt } = facts;
+    const [, action] = stages[stage];
+    const params = stage === 'gather' ? { gather_id: event.gatherId }
+      : stage === 'started' ? startParameters(plan, call) : {};
+    check(same(record.command, { visitKey: answer.visit, legRef, binding: command.binding, owner: command.id })
+      && command.binding === seal('command', action, call, answer.identity, answer.visit, release,
+        event.id, event.at, JSON.stringify(params))
+      && event.at >= answer.commandAt && command.at >= event.at && acknowledgedAt >= command.at
+      && acknowledgedAt <= now());
+    return facts;
+  }
+
+  async function requireClear(call) {
+    check(await load(call, 'blocked') === null);
+  }
+
+  async function hydrate(call, plan, answer, legRef) {
+    const readCommand = async stage => verifyCommand(call, plan, answer, legRef, stage,
+      await effects.readProgress({ callKey: call, stage }));
+    // A command is single-use even when the response is lost. Missing
+    // evidence never licenses rebuilding a later phase from the callback.
+    const [playback, playing, gather, digit, start, created, ended, hangup, intake] = await Promise.all([
+      readCommand('playback'), load(call, 'playing'), readCommand('gather'), load(call, 'digit'),
+      readCommand('started'), load(call, 'created'), load(call, 'ended'), load(call, 'hangup'),
+      load(call, 'intake'), requireClear(call),
+    ]);
+    check(!playing || (playback && playing.at >= playback.command.at));
+    check(!gather || (playing && gather.event.at - playing.at >= plan.route.noticeDurationMs));
+    check(!digit || (gather && digit.at > gather.command.at));
+    check(!start || (gather && start.event.at > gather.command.at
+      && start.event.at - gather.event.at <= plan.route.keypadWindowMs));
+    check(!(created || ended) || start);
+    check(!intake || created);
+    if (start) {
+      const { mapping, started, starting } = start;
+      check(mapping.callKey === call && mapping.provider === 'telnyx'
+        && mapping.carrierLegRef === legRef && mapping.journeyId === plan.route.journeyId
+        && mapping.authorizationId === plan.route.authorizationId
+        && mapping.admissionKey === starting.admissionKey && started.admissionKey === starting.admissionKey
+        && (!digit || (digit.at >= starting.pressedAt && digit.at <= starting.releasedAt))
+        && (!created || created.stamp.conversation === started.conversation)
+        && (!ended || ended.conversation === started.conversation));
+      await effects.verify('admission', answer.visit, mapping.admissionKey, null, mapping);
+    }
+    await requireClear(call);
+    voice.restoreAnswer(plan, call, answer, () => {
+      put(call, 'call.initiated', { id: answer.eventId, at: answer.initiatedAt, digest: answer.eventDigest,
+        identity: answer.identity, release, visit: answer.visit });
+      put(call, 'command.answer', { id: answer.owner, binding: answer.binding, at: answer.commandAt });
+      for (const [name, facts] of Object.entries({ playback, gather, started: start })) {
+        const [event, action] = stages[name];
+        if (facts) {
+          put(call, event, facts.event);
+          put(call, 'command.' + action, facts.command);
+        } else check(!step(call, 'command.' + action));
+      }
+      for (const [name, value] of [['call.playback.started', playing], ['call.dtmf.received', digit],
+        ['call.conversation.ended', ended], ['call.hangup', hangup], ['intake', intake]]) {
+        if (value) put(call, name, value);
+        else check(!step(call, name));
+      }
+      if (start) {
+        put(call, 'starting', start.starting);
+        put(call, 'started', start.started);
+      }
+      if (created) {
+        put(call, 'call.conversation.created', created.stamp);
+        index.save(call, { type: 'call.conversation.created', sessionId: created.sessionId, legId: created.legId,
+          payload: { conversation_id: created.conversationId } });
+      } else check(!step(call, 'call.conversation.created'));
+      check(!step(call, 'blocked'));
+    });
+    if (start) {
+      const store = ledger.admissions(plan);
+      if (!store.find(call)) store.claim(start.mapping);
+      check(same(store.find(call)?.mapping, start.mapping));
+    }
+    return { playback, playing, gather, start, created, ended, hangup, intake };
+  }
+
+  return Object.freeze({ address, load, save, requireClear, accepted, hydrate });
+}
+
+module.exports = { createProgress };

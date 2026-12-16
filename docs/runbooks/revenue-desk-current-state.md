@@ -73,11 +73,14 @@ stopped one fictional visit. The closure confirmation was visible. Independent
 readback found the two corresponding events and unchanged proof rows.
 The signed-out operator remained restricted. Repeat on the iPad.
 
-**Telephone continuity in source.** An independent synthetic worker can
-verify the original answer and take over notice playback. The losing monitor
-holds. The [handoff checklist](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#first-worker-handoff)
-tracks remaining hosted event delivery and recovery. No listener, receiving
-line or external assistant has been activated by this change.
+**Telephone continuity in source.** Synthetic workers with empty journals
+can recover an approved assignment, verified commands, consent, intake,
+terminal events, the request and separate Mail observations. Competing
+monitors share a single disconnect. The private operator adds a clear-only
+signal for prior tabs and clears hidden setup screens. Confirm on iPad.
+The [handoff checklist](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#first-worker-handoff)
+and [carrier qualification](revenue-desk-telnyx-qualification.md#carrier-evidence-before-a-direct-call)
+track the remaining native proof. No listener, line or assistant was activated.
 
 **Notification ownership in source.** The private telephone runtime binds
 the envelope to the stored request and all delivery observations to the
@@ -91,7 +94,9 @@ the same deadline under the count version. Previously admitted calls settle
 after the limit. A late 25th call cannot move the end in CRM or Analytics
 past expiry. Keep prior manual and earlier limit stops. The isolated
 [Telnyx reader](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#telnyx-free-test-evidence-boundary)
-checks synthetic connected-call evidence and leaves intake unresolved.
+reserves the original synthetic admission before connection, checks a separate
+terminal signature and leaves intake unresolved. The reserved Development
+deployments reject legacy routing and hold reports even if an owner row is lost.
 Require authenticated admission inventory before report closure, qualified
 native signers, reporting reconciliation and routing restoration for a pilot.
 

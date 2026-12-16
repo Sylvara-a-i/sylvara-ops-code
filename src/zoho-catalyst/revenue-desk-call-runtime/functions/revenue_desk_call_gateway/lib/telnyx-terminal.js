@@ -2,22 +2,22 @@
 
 // Private Development composition. These are two independently signed internal
 // readbacks, never Telnyx webhook bodies or caller-selected tenant metadata.
-const { KeyObject, verify } = require('node:crypto');
+const { KeyObject, randomUUID, verify } = require('node:crypto');
 const { canonicalJson, sha256 } = require('./analytics-outbox');
 const { keyedDigest, publicCorrelationId } = require('./security');
 const { invariant } = require('./errors');
-const { assertExecutionTimingSupported, isPlainObject } = require('./validation');
+const { assertExecutionTimingSupported, assertNotificationHandoffReady, isPlainObject } = require('./validation');
 
 const PURPOSE = 'telnyx_free_test_development_v1';
 const ADMISSION = ['scope', 'admissionRef', 'sessionRef', 'legRef', 'consentRef', 'decision',
   'consent', 'preConsentMedia', 'consentedAt', 'admittedAt', 'handledCount'];
-const TERMINAL = ['admissionDigest', 'sessionRef', 'legRef', 'conversationRef', 'status',
+const TERMINAL = ['admissionDigest', 'admissionSeal', 'sessionRef', 'legRef', 'conversationRef', 'status',
   'connectedAt', 'conversationEndedAt', 'disconnectedAt', 'aiDurationMs'];
 const RECEIPT_FIELDS = ['EVENT_KEY', 'RECEIPT_KIND', 'EVENT_TYPE', 'CALL_KEY', 'CORRELATION_ID',
   'DEPLOYMENT_ID', 'PAYLOAD_FINGERPRINT', 'EVENT_DATA_JSON', 'SOURCE_REVISION', 'SOURCE_ENVIRONMENT'];
 
 function requireEvidence(ok) {
-  invariant(ok, 'TELNYX_EVIDENCE_HELD', 'Terminal evidence is unavailable or inconsistent.', { httpStatus: 409 });
+  invariant(ok, 'TELNYX_EVIDENCE_HELD', 'Telnyx evidence is unavailable or inconsistent.', { httpStatus: 409 });
 }
 
 function exact(value, names) {
@@ -61,7 +61,7 @@ async function signedRead(reader, key, kind, fields, reference, timeoutMs) {
 }
 
 function createTerminalReader(input, runtime) {
-  const { config, store, now, readDeployment, claimExistingReceipt, mutateClaimedReceipt,
+  const { config, store, now, activeAt, readDeployment, claimExistingReceipt, mutateClaimedReceipt,
     insertOwnedCall, countHandledCall, nextMutationTimestamp } = runtime;
   const { EVENT_RECEIPT_TABLE: receipts, CANONICAL_CALL_TABLE: calls } = config.tables;
   const { admissionKey, terminalKey, readAdmission, readTerminal, admissionRef } = input;
@@ -72,7 +72,7 @@ function createTerminalReader(input, runtime) {
   requireEvidence(config.environment === 'development' && config.mailMode === 'dry_run'
     && Object.values(pin).every(value => typeof value === 'string' && value.length > 0 && value.length <= 128)
     && pin.purpose === PURPOSE && pin.projectId === config.projectId && pin.sourceRevision === config.sourceRevision
-    && typeof pin.deploymentId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(pin.deploymentId)
+    && runtime.isTelnyxDeployment(pin.deploymentId) && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(pin.deploymentId)
     && [pin.routeEvidenceRef, pin.accountRef, pin.assistantRef, pin.authorizationRef, pin.noticeRef,
       admissionRef].every(digest)
     && [readAdmission, readTerminal].every(reader => typeof reader === 'function') && readAdmission !== readTerminal
@@ -103,34 +103,44 @@ function createTerminalReader(input, runtime) {
     return d;
   }
 
-  // Never adopt an existing demo or Retell cohort, even with a matching
-  // telephone line. The whole bounded Development partition must agree.
-  async function isolated(d) {
-    const rows = await store.queryBounded(calls, 'DEPLOYMENT_ID', d.deploymentId, 'UPDATED_AT', 100);
-    const group = (kind, limit) => store.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId,
-      'RECEIVED_AT', limit, { RECEIPT_KIND: kind });
-    // Four rows per call already exceed a single 100-row page on overshoot.
-    // Never filter one truncated page in memory to infer absence or ownership.
-    const [events, legacy, inbound, ...owners] = await Promise.all([
-      group('telnyx_terminal', 100), group('provider_event', 1), group('inbound_resolution', 1),
-      group('telnyx_leg', 100), group('telnyx_consent', 100), group('telnyx_conversation', 100),
-    ]);
-    requireEvidence(rows.length < 100 && events.length < 100 && !legacy.length && !inbound.length
-      && events.every(row => stored(row.EVENT_DATA_JSON)?.scope === scope)
-      && owners.every(groupRows => groupRows.length < 100 && groupRows.every(owner =>
-        owner.STATUS === 'Completed' && stored(owner.EVENT_DATA_JSON)?.scope === scope))
-      && rows.every(row => {
-        const fact = stored(row.CANONICAL_CALL_JSON);
-        if (fact?.schemaVersion !== 3 || fact.provider !== 'telnyx' || fact.scope !== scope
-          || fact.callKey !== row.CALL_KEY) return false;
-        const linked = proof => proof.CALL_KEY === row.CALL_KEY
-          && proof.PAYLOAD_FINGERPRINT === fact.evidenceDigest && proof.CORRELATION_ID === row.CORRELATION_ID;
-        return events.filter(linked).length === 1 && owners.every(groupRows => groupRows.filter(linked).length === 1);
-      }) && d.countedCallKeys.every(key => rows.some(row => row.CALL_KEY === key)));
+  const seal = (domain, ...values) => keyedDigest(config.eventSecret, PURPOSE + '/' + domain, values);
+  const keyFor = (kind, ref) => 'tel_' + seal(kind, pin.accountRef, ref);
+  const find = key => store.unique(receipts, 'EVENT_KEY', key);
+  const matches = (row, expected) => RECEIPT_FIELDS.every(column => row?.[column] === expected[column]);
+  const ownerKinds = ['session', 'leg', 'consent'];
+
+  function receipt(binding, kind, key, data, at) {
+    const terminal = kind === 'terminal';
+    const evidence = canonicalJson(data);
+    return {
+      EVENT_KEY: key, RECEIPT_KIND: 'telnyx_' + kind,
+      EVENT_TYPE: terminal ? 'connected_ended' : kind === 'admission' ? 'admitted' : kind + '_owner',
+      CALL_KEY: binding.callKey, CORRELATION_ID: binding.correlationId, DEPLOYMENT_ID: pin.deploymentId,
+      EVENT_DATA_JSON: evidence, PAYLOAD_FINGERPRINT: seal('evidence', evidence),
+      SOURCE_ENVIRONMENT: config.environment, SOURCE_REVISION: config.sourceRevision,
+      STATUS: terminal ? 'Pending' : 'Completed', RECEIPT_VERSION: 1, ATTEMPT_COUNT: terminal ? 0 : 1,
+      RECEIVED_AT: at, PROCESSED_AT: terminal ? null : at, NEXT_ATTEMPT_AT: null, LAST_ERROR_CODE: null,
+      JOB_REFERENCE: null, ENQUEUED_AT: null, LEASE_TOKEN: null, LEASE_EXPIRES_AT: null,
+    };
   }
 
-  async function settle(...args) {
-    requireEvidence(args.length === 0);
+  function immutable(row, expected) {
+    requireEvidence(matches(row, expected) && row.STATUS === 'Completed' && Number(row.RECEIPT_VERSION) === 1
+      && Number(row.ATTEMPT_COUNT) === 1 && /^[1-9][0-9]*$/.test(String(row.ROWID))
+      && row.PROCESSED_AT === row.RECEIVED_AT && Number.isFinite(Date.parse(row.PROCESSED_AT)));
+    return row;
+  }
+
+  async function reserve(expected) {
+    try {
+      await store.insertUnique(receipts, 'EVENT_KEY', expected, RECEIPT_FIELDS);
+    } catch {
+      // A lost reply and an ownership conflict both require independent readback.
+    }
+    return immutable(await find(expected.EVENT_KEY), expected);
+  }
+
+  async function readEntry() {
     const admission = await signedRead(readAdmission, admissionKey, 'admission', ADMISSION,
       { scope, admissionRef }, config.platformTimeoutMs);
     requireEvidence(admission.scope === scope && admission.admissionRef === admissionRef
@@ -138,49 +148,148 @@ function createTerminalReader(input, runtime) {
       && admission.consent === 'full_notice_single_fresh_affirmative'
       && [admission.sessionRef, admission.legRef, admission.consentRef].every(digest)
       && [admission.consentedAt, admission.admittedAt, admission.handledCount].every(Number.isSafeInteger)
-      && admission.consentedAt <= admission.admittedAt);
-    const admissionDigest = sha256(canonicalJson(admission));
+      && admission.consentedAt <= admission.admittedAt && admission.admittedAt <= now());
+    const callKey = 'call_' + seal('session', pin.accountRef, admission.sessionRef);
+    return { admission, admissionDigest: sha256(canonicalJson(admission)), callKey,
+      correlationId: publicCorrelationId(config.eventSecret, [PURPOSE, callKey]),
+      ownerKeys: ownerKinds.map(kind => keyFor(kind, admission[kind + 'Ref'])),
+      proofKey: keyFor('admission-proof', admissionRef) };
+  }
+
+  async function live(entry) {
+    const d = await approvedDeployment(entry.admission);
+    const at = now();
+    activeAt(d, at);
+    assertNotificationHandoffReady(d.configuration, { now: at });
+    requireEvidence(d.handledCount === entry.admission.handledCount && at >= entry.admission.admittedAt
+      && at - entry.admission.admittedAt <= config.maxSignatureAgeMs);
+    return d;
+  }
+
+  // Bind the durable creation time and every unique row into the admission.
+  // Neither a partial reservation nor an older terminal-only cohort proves it.
+  function proofData(entry, owners, committedAt) {
+    const nonce = stored(owners[0]?.EVENT_DATA_JSON)?.nonce;
+    const observedAt = owners[0]?.RECEIVED_AT;
+    requireEvidence(digest(nonce) && Date.parse(observedAt) >= entry.admission.admittedAt
+      && Date.parse(observedAt) <= Date.parse(committedAt) && Date.parse(committedAt) <= now());
+    const data = { scope, admissionDigest: entry.admissionDigest, observedAt, nonce };
+    const identities = ownerKinds.map((kind, i) => {
+      const row = immutable(owners[i], receipt(entry, kind, entry.ownerKeys[i], data, observedAt));
+      requireEvidence(row.RECEIVED_AT === observedAt);
+      return row.ROWID;
+    });
+    return { ...data, committedAt, owners: seal('owners', ...identities) };
+  }
+
+  async function original(entry, deployment) {
+    const [proof, ...owners] = await Promise.all([entry.proofKey, ...entry.ownerKeys].map(find));
+    const at = proof?.PROCESSED_AT;
+    const data = proofData(entry, owners, at);
+    immutable(proof, receipt(entry, 'admission', entry.proofKey, data, at));
+    const committedAt = Date.parse(at);
+    requireEvidence(committedAt < Date.parse(deployment.expiresAt)
+      && (!deployment.stoppedAt || committedAt < Date.parse(deployment.stoppedAt)));
+    return { committedAt, admissionSeal: seal('committed', proof.ROWID, proof.PAYLOAD_FINGERPRINT) };
+  }
+
+  // Never adopt an existing demo or Retell cohort, even with a matching
+  // telephone line. The whole bounded Development partition must agree.
+  async function isolated(d, admitting = false) {
+    const rows = await store.queryBounded(calls, 'DEPLOYMENT_ID', d.deploymentId, 'UPDATED_AT', 100);
+    const group = (kind, limit) => store.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId,
+      'RECEIVED_AT', limit, { RECEIPT_KIND: kind });
+    // One page of receipts can truncate even before the 25th connected call.
+    const [legacy, inbound, events, conversations, proofs, ...owners] = await Promise.all([
+      group('provider_event', 1), group('inbound_resolution', 1), group('telnyx_terminal', 100),
+      group('telnyx_conversation', 100), group('telnyx_admission', 100),
+      ...ownerKinds.map(kind => group('telnyx_' + kind, 100)),
+    ]);
+    requireEvidence(rows.length < 100 && !legacy.length && !inbound.length
+      && [events, conversations, proofs, ...owners].every(groupRows => groupRows.length < 100
+        && groupRows.every(row => row.SOURCE_ENVIRONMENT === config.environment
+          && row.SOURCE_REVISION === config.sourceRevision && stored(row.EVENT_DATA_JSON)?.scope === scope
+          && row.PAYLOAD_FINGERPRINT === seal('evidence', row.EVENT_DATA_JSON)
+          && (groupRows === events || row.STATUS === 'Completed')))
+      && rows.every(row => {
+        const fact = stored(row.CANONICAL_CALL_JSON);
+        if (fact?.schemaVersion !== 3 || fact.provider !== 'telnyx' || fact.scope !== scope
+          || fact.callKey !== row.CALL_KEY || row.SOURCE_REVISION !== config.sourceRevision
+          || row.SOURCE_ENVIRONMENT !== config.environment || row.CLIENT_ID !== pin.clientId
+          || row.CONFIGURATION_VERSION_ID !== pin.configurationVersionId
+          || (admitting && row.HANDLED_RECORDED !== true)
+          || (row.HANDLED_RECORDED && !d.countedCallKeys.includes(row.CALL_KEY))) return false;
+        const linked = proof => proof.CALL_KEY === row.CALL_KEY && proof.CORRELATION_ID === row.CORRELATION_ID
+          && stored(proof.EVENT_DATA_JSON).admissionDigest === fact.admissionDigest;
+        return [proofs, ...owners].every(groupRows => groupRows.filter(linked).length === 1)
+          && [events, conversations].every(groupRows => groupRows.filter(proof =>
+            linked(proof) && proof.PAYLOAD_FINGERPRINT === fact.evidenceDigest).length === 1);
+      }) && d.countedCallKeys.every(key => rows.some(row => row.CALL_KEY === key)));
+  }
+
+  async function admit(...args) {
+    requireEvidence(args.length === 0);
+    const entry = await readEntry();
+    const d = await live(entry);
+    await isolated(d, true);
+    const existing = await Promise.all([entry.proofKey, ...entry.ownerKeys].map(find));
+    const duplicate = existing.some(Boolean);
+    if (!duplicate) {
+      // Publish a session marker first. A crash here keeps even a zero-call
+      // report open. Another process must never fill in partial reservations.
+      const observedAt = new Date(now()).toISOString();
+      const data = { scope, admissionDigest: entry.admissionDigest, observedAt, nonce: sha256(randomUUID()) };
+      for (const [i, kind] of ownerKinds.entries()) {
+        await reserve(receipt(entry, kind, entry.ownerKeys[i], data, observedAt));
+      }
+      const owners = await Promise.all(entry.ownerKeys.map(find));
+      requireEvidence((await readEntry()).admissionDigest === entry.admissionDigest);
+      await isolated(await live(entry), true);
+      await live(entry);
+      const committedAt = new Date(now()).toISOString();
+      const proof = proofData(entry, owners, committedAt);
+      requireEvidence(proof.nonce === data.nonce);
+      await reserve(receipt(entry, 'admission', entry.proofKey, proof, committedAt));
+    }
+    const { admissionSeal } = await original(entry, d);
+    requireEvidence((await readEntry()).admissionDigest === entry.admissionDigest);
+    await live(entry);
+    return Object.freeze({ status: 'AdmissionRecorded', duplicate, admissionSeal });
+  }
+
+  async function settle(...args) {
+    requireEvidence(args.length === 0);
+    const entry = await readEntry();
+    const { admission, admissionDigest, callKey, correlationId } = entry;
+    const deployment = await approvedDeployment(admission);
+    const { committedAt, admissionSeal } = await original(entry, deployment);
+    // The independent connection record must already carry the admission
+    // seal. Never supply it as a lookup parameter to the terminal signer.
     const terminal = await signedRead(readTerminal, terminalKey, 'terminal', TERMINAL,
       { scope, admissionRef, admissionDigest }, config.platformTimeoutMs);
     const { connectedAt, conversationEndedAt, disconnectedAt, aiDurationMs } = terminal;
     const window = Math.min(conversationEndedAt, disconnectedAt) - connectedAt;
-    requireEvidence(terminal.admissionDigest === admissionDigest && terminal.status === 'connected_ended'
+    requireEvidence(terminal.admissionDigest === admissionDigest && terminal.admissionSeal === admissionSeal
+      && terminal.status === 'connected_ended'
       && terminal.sessionRef === admission.sessionRef && terminal.legRef === admission.legRef
       && digest(terminal.conversationRef) && [connectedAt, conversationEndedAt, disconnectedAt].every(Number.isSafeInteger)
-      && connectedAt >= admission.admittedAt && window > 0 && Math.max(conversationEndedAt, disconnectedAt) <= now()
+      && connectedAt >= committedAt && window > 0 && Math.max(conversationEndedAt, disconnectedAt) <= now()
       && (aiDurationMs === null || (Number.isSafeInteger(aiDurationMs) && aiDurationMs > 0 && aiDurationMs <= window)));
 
-    const deployment = await approvedDeployment(admission);
-    await isolated(deployment);
-    // Session and admission each have a distinct unique index. Reserve the
-    // other physical identities independently of both, across deployments.
-    const seal = (domain, ...values) => keyedDigest(config.eventSecret, PURPOSE + '/' + domain, values);
-    const callKey = 'call_' + seal('session', pin.accountRef, admission.sessionRef);
-    const eventKey = 'tel_' + seal('admission', pin.accountRef, admissionRef);
-    const correlationId = publicCorrelationId(config.eventSecret, [PURPOSE, callKey]);
-    const evidence = canonicalJson({ scope, admissionDigest, terminalDigest: sha256(canonicalJson(terminal)) });
+    async function verifyAdmission() {
+      requireEvidence((await readEntry()).admissionDigest === admissionDigest);
+      const current = await approvedDeployment(admission);
+      requireEvidence((await original(entry, current)).admissionSeal === admissionSeal);
+      return current;
+    }
+    await isolated(await verifyAdmission());
+    const eventKey = keyFor('admission', admissionRef);
+    const evidence = { scope, admissionDigest, admissionSeal, terminalDigest: sha256(canonicalJson(terminal)) };
     const at = new Date(now()).toISOString();
-    const receipt = {
-      EVENT_KEY: eventKey, RECEIPT_KIND: 'telnyx_terminal', EVENT_TYPE: 'connected_ended', CALL_KEY: callKey,
-      CORRELATION_ID: correlationId, DEPLOYMENT_ID: deployment.deploymentId, EVENT_DATA_JSON: evidence,
-      PAYLOAD_FINGERPRINT: seal('evidence', evidence), SOURCE_ENVIRONMENT: config.environment,
-      SOURCE_REVISION: config.sourceRevision, STATUS: 'Pending', RECEIPT_VERSION: 1, ATTEMPT_COUNT: 0,
-      RECEIVED_AT: at, PROCESSED_AT: null, NEXT_ATTEMPT_AT: null, LAST_ERROR_CODE: null,
-      JOB_REFERENCE: null, ENQUEUED_AT: null, LEASE_TOKEN: null, LEASE_EXPIRES_AT: null,
-    };
-    const owners = [['leg', admission.legRef], ['consent', admission.consentRef],
-      ['conversation', terminal.conversationRef]].map(([kind, ref]) => ({
-      ...receipt, EVENT_KEY: 'tel_' + seal(kind, pin.accountRef, ref),
-      RECEIPT_KIND: 'telnyx_' + kind, EVENT_TYPE: kind + '_owner',
-      STATUS: 'Completed', PROCESSED_AT: at, ATTEMPT_COUNT: 1,
-    }));
-    const matches = (row, expected = receipt) => RECEIPT_FIELDS.every(column => row?.[column] === expected[column]);
-    const find = key => store.unique(receipts, 'EVENT_KEY', key);
-    async function verifyOwners(allowMissing = false) {
-      const rows = await Promise.all(owners.map(owner => find(owner.EVENT_KEY)));
-      rows.forEach((row, i) => requireEvidence((allowMissing && row === null)
-        || (matches(row, owners[i]) && row.STATUS === 'Completed' && Number(row.RECEIPT_VERSION) === 1)));
-      return owners.filter((_, i) => rows[i] === null);
+    const event = receipt(entry, 'terminal', eventKey, evidence, at);
+    const conversation = receipt(entry, 'conversation', keyFor('conversation', terminal.conversationRef), evidence, at);
+    async function verifyConversation() {
+      immutable(await find(conversation.EVENT_KEY), conversation);
     }
     // Keep AI time independent of the carrier window. Never pass these facts
     // through the Retell duration, analysis, notification or billing contracts.
@@ -191,7 +300,7 @@ function createTerminalReader(input, runtime) {
       engagementType: deployment.engagementType, capabilityProfile: deployment.capabilityProfile,
       bindingId: deployment.bindingId, bindingVersion: deployment.bindingVersion,
       numberLookupHash: deployment.numberLookupHash, coverageMode: deployment.coverageMode,
-      evidenceDigest: receipt.PAYLOAD_FINGERPRINT, admissionDigest,
+      evidenceDigest: event.PAYLOAD_FINGERPRINT, admissionDigest,
       startedAt: new Date(connectedAt).toISOString(), endedAt: new Date(disconnectedAt).toISOString(),
       connectedWindowMs: window, aiDurationMs, callStatus: 'ended', outcome: 'unresolved',
     };
@@ -210,55 +319,49 @@ function createTerminalReader(input, runtime) {
     const existing = await store.unique(calls, 'CALL_KEY', callKey);
     if (existing) checkCall(existing);
     const prior = await find(eventKey);
-    requireEvidence(!prior || matches(prior));
-    const missing = await verifyOwners(!existing && prior?.STATUS !== 'Completed');
-    if (!prior) await store.insertUnique(receipts, 'EVENT_KEY', receipt, RECEIPT_FIELDS);
+    const owner = await find(conversation.EVENT_KEY);
+    requireEvidence(!prior || matches(prior, event));
+    if (owner || existing || prior?.STATUS === 'Completed') immutable(owner, conversation);
+    if (!prior) await store.insertUnique(receipts, 'EVENT_KEY', event, RECEIPT_FIELDS);
     const saved = await find(eventKey);
-    requireEvidence(matches(saved));
+    requireEvidence(matches(saved, event));
     const claim = await claimExistingReceipt(eventKey, saved);
     if (claim.terminal) {
       if (claim.terminal.status !== 'Completed') return claim.terminal;
     } else {
-      requireEvidence(matches(claim.row));
-      for (const owner of missing) {
-        try {
-          await store.insertUnique(receipts, 'EVENT_KEY', owner, RECEIPT_FIELDS);
-        } catch {
-          // A lost response can only be resolved by reading this exact owner.
-          requireEvidence(matches(await find(owner.EVENT_KEY), owner));
-        }
-      }
-      await verifyOwners();
-      // A scan, operator stop or a competing claim may have advanced the test
-      // during reservations. Unfinished terminals must hold report settlement.
-      await approvedDeployment(admission);
+      requireEvidence(matches(claim.row, event));
+      if (!owner) await reserve(conversation);
+      await verifyConversation();
+      await verifyAdmission();
       checkCall(await insertOwnedCall(canonical, { deployment, correlationId }, 'AwaitingAnalysis', at));
       checkCall(await store.unique(calls, 'CALL_KEY', callKey));
-      await verifyOwners();
+      const currentDeployment = await verifyAdmission();
+      await isolated(currentDeployment);
+      await verifyConversation();
       const leased = await find(eventKey);
-      requireEvidence(matches(leased) && leased.STATUS === 'Processing' && typeof claim.workerToken === 'string'
+      requireEvidence(matches(leased, event) && leased.STATUS === 'Processing' && typeof claim.workerToken === 'string'
         && claim.workerToken.length > 0 && claim.workerToken === leased.LEASE_TOKEN
         && Date.parse(leased.LEASE_EXPIRES_AT) > now());
-      await countHandledCall(callKey, deployment, admission.admittedAt);
+      await countHandledCall(callKey, currentDeployment, committedAt);
       await store.mutate(calls, 'CALL_KEY', callKey, 'CALL_VERSION', row => {
         checkCall(row);
         return row.HANDLED_RECORDED ? null : { HANDLED_RECORDED: true,
           UPDATED_AT: nextMutationTimestamp(row.UPDATED_AT, new Date(now()).toISOString()) };
       });
       await mutateClaimedReceipt(eventKey, claim.workerToken, row => {
-        requireEvidence(matches(row));
+        requireEvidence(matches(row, event));
         return { STATUS: 'Completed', PROCESSED_AT: new Date(now()).toISOString(), LEASE_EXPIRES_AT: null };
       });
     }
     const actual = await store.unique(calls, 'CALL_KEY', callKey);
     checkCall(actual);
-    await verifyOwners();
+    await verifyConversation();
     const current = await find(eventKey);
-    requireEvidence(matches(current) && current.STATUS === 'Completed' && actual.HANDLED_RECORDED
-      && (await approvedDeployment(admission)).countedCallKeys.includes(callKey));
+    requireEvidence(matches(current, event) && current.STATUS === 'Completed' && actual.HANDLED_RECORDED
+      && (await verifyAdmission()).countedCallKeys.includes(callKey));
     return Object.freeze({ status: 'ConnectedIntakeHeld', duplicate: Boolean(claim.terminal) });
   }
-  return Object.freeze({ settle });
+  return Object.freeze({ admit, settle });
 }
 
 module.exports = { createTerminalReader };

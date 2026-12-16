@@ -1,0 +1,193 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { createCipheriv, randomBytes, randomUUID } = require('node:crypto');
+const { performance } = require('node:perf_hooks');
+const test = require('node:test');
+const { createCatalystEffects, EffectPending, TABLE } = require('./catalyst-effects');
+
+const hex = digit => digit.repeat(64);
+const callKey = 'call_' + hex('a');
+const details = { visitKey: hex('b'), legRef: hex('c'), binding: hex('d') };
+const actions = { playback: 'playback_start', gather: 'gather', started: 'ai_assistant_start' };
+const key = randomBytes(32);
+function encrypt(bytes = 16) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const payload = cipher.update(Buffer.alloc(bytes, 1));
+  return Buffer.concat([iv, payload, cipher.final(), cipher.getAuthTag()]).toString('base64url');
+}
+
+function fixture() {
+  const rows = new Map();
+  const attempts = [];
+  const reads = [];
+  const state = {};
+  const config = Object.freeze({ projectId: '101', environment: 'Development' });
+  const writer = { app: { config }, projectId: config.projectId };
+  const auditor = { config, zcql: () => ({ executeZCQLQuery(sql) {
+    const [, operation] = /^SELECT \* FROM DemoVoiceEffectsV1 WHERE OPERATION_KEY = '([0-9a-f]{64})' LIMIT 2$/.exec(sql);
+    reads.push(operation);
+    if (state.offline) throw new Error('Unavailable');
+    const row = rows.get(operation);
+    if (state.invalid) return null;
+    if (!row) return [];
+    const result = { [TABLE]: { ...row } };
+    return state.duplicate ? [result, result] : [result];
+  } }) };
+  const open = () => createCatalystEffects({ environment: 'development', table: TABLE, writer, auditor,
+    keySecret: hex('e'), timeoutMs: 500 }, async (target, row) => {
+    attempts.push(row.KIND);
+    assert.equal(target.app, writer.app);
+    if (state.reject) throw new Error('No acknowledgment');
+    if (rows.has(row.OPERATION_KEY) || [...rows.values()].some(r => r.CALL_KEY === row.CALL_KEY)) return 'duplicate';
+    rows.set(row.OPERATION_KEY, { ...row, ROWID: String(rows.size + 1) });
+    if (state.lose) throw new Error('Lost acknowledgment');
+    return 'success';
+  });
+  const effects = open();
+  const claim = async (stage, progress = true) => {
+    const owner = await effects.claimCommand({ callKey, ...details, action: actions[stage], progress });
+    return { ...details, owner };
+  };
+  return { effects, open, state, rows, auditor, attempts, reads, claim,
+    row: kind => [...rows.values()].find(row => row.KIND === kind) };
+}
+
+test('each observation is isolated by call and stage, including blind assignment and mail receipt stages', async () => {
+  const f = fixture();
+  for (const stage of ['prepared', 'assigned', 'playing', 'digit', 'created', 'ended', 'hangup', 'intake', 'blocked',
+    'disconnect', 'mail_claim', 'mail_result', 'mail_inbox']) {
+    const input = { callKey, stage, content: encrypt(1) };
+    const expected = { content: input.content, command: null };
+    assert.equal(await f.effects.readProgress({ callKey, stage }), null);
+    assert.deepEqual(await f.effects.recordProgress(input), expected);
+    assert.deepEqual(await f.open().readProgress({ callKey, stage }), expected);
+    assert.equal(await f.open().readProgress({ callKey: 'call_' + hex('f'), stage }), null);
+  }
+  assert.equal(f.rows.size, 13);
+  assert.equal(new Set([...f.rows.values()].map(row => row.CALL_KEY)).size, 13);
+});
+
+test('two independent ciphertexts for identical observations resolve to the single stored winner', async () => {
+  const f = fixture();
+  f.state.lose = true;
+  const ref = { callKey, stage: 'disconnect' };
+  const values = [encrypt(), encrypt()];
+  const winners = await Promise.all(values.map(content => f.open().recordProgress({ ...ref, content })));
+  assert.deepEqual(winners[0], winners[1]);
+  assert.ok(values.includes(winners[0].content));
+  assert.equal(f.rows.size, 1);
+  assert.deepEqual(f.attempts, ['call_progress', 'call_progress']);
+  assert.deepEqual(await f.open().recordProgress({ ...ref, content: encrypt() }), winners[0]);
+  assert.equal(f.attempts.length, 2);
+});
+
+test('every command stage requires a live local winner and both physical command records on recovery', async () => {
+  for (const stage of Object.keys(actions)) {
+    const f = fixture();
+    const command = await f.claim(stage);
+    const ref = { callKey, stage };
+    const input = { ...ref, command, content: encrypt(5672) };
+    await assert.rejects(f.open().recordProgress(input));
+    f.state.lose = true;
+    const attempts = await Promise.allSettled([f.effects.recordProgress(input), f.effects.recordProgress(input)]);
+    assert.equal(attempts.filter(result => result.status === 'fulfilled').length, 1);
+    assert.deepEqual(f.attempts, [actions[stage], 'reservation', 'call_progress']);
+    assert.ok(Buffer.byteLength(f.row('call_progress').CONTENT) <= 8000);
+    const reads = f.reads.length;
+    const restored = await f.open().readProgress(ref);
+    assert.equal(f.reads.length - reads, 3);
+    assert.deepEqual(restored, { content: input.content, command });
+    assert.ok(Object.isFrozen(restored) && Object.isFrozen(restored.command));
+    for (const kind of [actions[stage], 'reservation']) {
+      const row = f.row(kind);
+      const original = { ...row };
+      for (const field of ['ROWID', 'OWNER', 'SEAL', 'BINDING', 'LEG_KEY']) {
+        row[field] = field === 'ROWID' ? '99' : hex('0');
+        await assert.rejects(f.open().readProgress(ref));
+        Object.assign(row, original);
+      }
+      f.rows.delete(row.OPERATION_KEY);
+      await assert.rejects(f.open().readProgress(ref));
+      f.rows.set(row.OPERATION_KEY, row);
+    }
+    // Recovery after a partial restore cannot recreate the dispatch right.
+    for (const kind of [actions[stage], 'reservation']) f.rows.delete(f.row(kind).OPERATION_KEY);
+    assert.equal(await f.open().claimCommand({ callKey, action: actions[stage], progress: true, ...details }), null);
+    assert.equal(f.attempts.length, 3);
+  }
+});
+
+test('absent opt-in, expiry, stop, tampering and unresolved inserts spend no second attempt', async t => {
+  let clock = 1;
+  t.mock.method(performance, 'now', () => clock);
+  for (const fault of ['legacy', 'expiry', 'stop', 'owner', 'binding', 'legRef', 'visitKey', 'physical', 'lost']) {
+    const f = fixture();
+    const command = await f.claim('playback', fault !== 'legacy');
+    const changed = { ...command };
+    if (fault === 'expiry') clock += 60_000;
+    if (fault === 'stop') await f.effects.stopCall(callKey);
+    if (Object.hasOwn(command, fault)) changed[fault] = fault === 'owner' ? randomUUID() : hex('8');
+    if (fault === 'physical') f.row('reservation').ROWID = '99';
+    if (fault === 'lost') f.state.reject = true;
+    const input = { callKey, stage: 'playback', content: encrypt(), command };
+    await assert.rejects(f.effects.recordProgress({ ...input, command: changed }));
+    if (fault !== 'owner') await assert.rejects(f.effects.recordProgress(input));
+    assert.equal(f.attempts.filter(kind => kind === 'call_progress').length, Number(fault === 'lost'));
+    assert.ok(!f.row('call_progress'));
+  }
+});
+
+test('invalid ciphertext, command shape, stage or call never reaches the journal', async () => {
+  const f = fixture();
+  const content = encrypt(1);
+  const input = { callKey, stage: 'playing', content };
+  const command = { ...details, owner: randomUUID() };
+  for (const patch of [
+    { content: encrypt(0) }, { content: encrypt(5673) }, { content: content + '=' }, { content: ' '.repeat(39) },
+    { content: Buffer.alloc(29) }, { stage: 'other' }, { callKey: hex('a') }, { command }, { stage: 'started' },
+    { stage: 'started', command: { ...command, extra: true } },
+    { stage: 'started', command: { owner: command.owner, ...command } },
+  ]) await assert.rejects(f.effects.recordProgress({ ...input, ...patch }));
+  await assert.rejects(f.effects.readProgress({ callKey, stage: 'other' }));
+  assert.equal(f.attempts.length + f.reads.length, 0);
+});
+
+test('only a completed empty lookup is absence, including for encrypted or inaccessible cells', async () => {
+  const f = fixture();
+  const ref = { callKey, stage: 'intake' };
+  f.state.offline = true;
+  await assert.rejects(f.effects.readProgress(ref), EffectPending);
+  f.state.offline = false;
+  f.state.invalid = true;
+  await assert.rejects(f.effects.readProgress(ref));
+  f.state.invalid = false;
+  await f.effects.recordProgress({ ...ref, content: encrypt() });
+  f.state.duplicate = true;
+  await assert.rejects(f.effects.readProgress(ref));
+  f.state.duplicate = false;
+  const row = f.row('call_progress');
+  for (const patch of [{ CONTENT: '****' }, { CONTENT: null }, { SEAL: hex('0') }, { KIND: 'answer' },
+    { ROWID: '' }, { CALL_KEY: hex('0') }, { OPERATION_KEY: hex('0') }]) {
+    f.rows.set(row.OPERATION_KEY, { ...row, ...patch });
+    await assert.rejects(f.effects.readProgress(ref));
+  }
+  f.rows.set(row.OPERATION_KEY, row);
+  f.auditor.config = Object.freeze({ projectId: '999', environment: 'Development' });
+  await assert.rejects(f.effects.readProgress(ref));
+  assert.equal(f.attempts.length, 1);
+});
+
+test('recovery by call alone verifies the original leg and its immutable command pair', async () => {
+  const f = fixture();
+  const owner = await f.effects.claimCommand({ callKey, action: 'answer', ...details });
+  const answer = { visit: details.visitKey, identity: hex('1'), release: hex('2'), revision: hex('3'),
+    eventId: hex('4'), eventDigest: hex('5'), binding: details.binding, owner,
+    prepared: 1, initiatedAt: 2, commandAt: 2, acknowledgedAt: 3 };
+  await f.effects.recordAnswer({ callKey, legRef: details.legRef, answer });
+  assert.deepEqual(await f.open().readAnsweredCall(callKey), { legRef: details.legRef, answer });
+  await assert.rejects(f.open().readAnswer({ callKey, legRef: hex('9') }));
+  f.row('reservation').ROWID = '123';
+  await assert.rejects(f.open().readAnsweredCall(callKey));
+});

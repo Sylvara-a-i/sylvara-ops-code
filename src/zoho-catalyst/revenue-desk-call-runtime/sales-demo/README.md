@@ -13,6 +13,14 @@ The local composition has a disabled Telnyx candidate and separate historical Re
 3. **To present** open Request and choose Clean display. It hides the controls while the operator stays signed in. Keep the device in your hands. The display link requires both the original browser cookie and the same active visit. A hidden display clears its details. Refresh it to recheck that visit. After stopping A and starting B, reopening A's old display must show a closed screen. A generic display bookmark cannot select a company.
 4. **To finish** return to the operator screen, stop the visit, then confirm Operations shows no active visit. A stale form must reload. After an unconfirmed action check Operations and the stored revisions before doing anything else. Storage proof and the sample report are separate examples and never stand in for a current request.
 
+Returning to a hidden or restored page can require **Check current visit**.
+Finish edits before switching apps. Unsubmitted entries clear for privacy.
+On supported browsers a confirmed successor also clears other open tabs
+for its exact predecessor in the same browser storage partition. This
+one-way message carries no request or authority. Test expiry and Back
+without browser messaging too. Only an assigned, waiting visit offers
+**Check for request**. With routing off, an empty Clean display is expected.
+
 ### Install and verify the Development landing page
 
 Use [Catalyst Hosted Authentication](https://docs.catalyst.zoho.com/en/tutorials/hosted-login-app/nodejs/configure-client/).
@@ -118,7 +126,7 @@ The trusted host chooses the provider once at construction. With `telnyx` config
 1. Review the disabled [template](telnyx-template.js) and explicitly select a model. Compare the template digest, private version lock, tool destination, privacy settings, pinned application and operator-approved visit against fresh independent readback. Require no agent at answer, alternate route, recording, retention, cross-call memory or automatic model fallback. Resolve model access and costs separately.
 2. Supply exact raw JSON bytes at POST `/admit`. [Wire verification](telnyx-wire.js) checks the timestamp and Ed25519 signature before projecting an allowlist. [Call handling](telnyx-runtime.js) binds the signed connection, session, leg and control handle to the selected visit. It issues one answer, notice playback, separate keypad collection and, only after verified consent, one same-leg assistant start. Each step is immutable. Do not reopen a command on timeout. Explicitly end the physical call when the AI finishes and independently observe hang-up.
 3. Require `readRoute`, `readConsent`, `readConversation` and `readConfirmation` to return a single independently authenticated observation. A keypad result alone cannot establish press onset, release, discarded media, full history or withdrawal. An unknown release lock, incomplete history, buffered key, held key or repeated input blocks admission. The host must schedule a monitor to contain incomplete physical calls when callbacks never arrive. No such schedule is installed.
-4. Configure the final tool for POST `/final-intake` with a protected header and preset visit reference. Use the exact [intake fields](telnyx-intake.js). Only the independent final confirmation can provide a durable callback number. An earlier number is removed from narrative text. The tool supplies no tenant, destination, route, permission or charge. The HTTP acknowledgment only confirms processing of the input.
+4. Configure the final tool for POST `/final-intake` with a protected header and preset visit reference. Check the [provider signature](https://developers.telnyx.com/docs/edge-compute/guides/ai-assistant-backend) on the unmodified bytes before parsing the exact [intake fields](telnyx-intake.js). Require both credentials. Only the independent final confirmation can provide a durable callback number. An earlier number is removed from narrative text. The tool supplies no tenant, destination, route, permission or charge. Respond with an opaque acknowledgment. Tool responses can be logged even when conversation retention is off.
 5. The [conversation reader](telnyx-conversation.js) compares the [conversation](https://developers.telnyx.com/api-reference/conversations/get-a-conversation) to the [private call index](telnyx-call-index.js). Require independent per-call version evidence matching the approved release. Reconcile conversation completion and hang-up in either order. [Usage](telnyx-usage.js) requires positive measured AI duration bounded by the connected window. It never creates a charge.
 6. Only a routine in-area request for a callback can trigger the controlled notification. [Zoho Mail](zoho-mail.js) requires distinct short-lived Development sender and audit identities, one permitted recipient and a dedicated non-forwarding inbox. Read back the exact plaintext content between two complete, stable folder scans. A folder containing 200 or more messages, missing metadata, inconsistent content or multiple matches needs private review. The tablet makes at most twelve automatic checks over a minute. Manual reconciliation never submits mail.
 
@@ -126,7 +134,7 @@ The trusted host chooses the provider once at construction. With `telnyx` config
 
 Supply a trusted managed `connection` instead of the test `request` function for authenticated readback. Its verified contract requires `enabled`, `environment` set to Development, `connectionId`, `accountRef`, `expiresAt` in milliseconds, `readOnly`, zero `retries` and an authenticated Fetch-compatible `fetch` that honors abort and denies redirects. Require enforcement at the provider. The reader constructs seven fixed-purpose GETs, limits each response to 256 KiB and rejects drift, duplicate JSON members and partial responses. Keep operator credentials and MCP tools outside the application.
 
-Pass `telnyx.callIndex` instead of `readConversation` for the restart-safe local path. Supply a separate persistent 32-byte Buffer as `key`, a scoped conversation client as `get` and an independent `readEvidence({ callKey, conversationId, terminal }, signal)`. Require exactly one authenticated record binding both identities, observed `assistantId` and `assistantVersionId`, and status `observed` or `ended`. Terminal evidence requires measured `aiDurationMs`. The [Telnyx API schema](https://github.com/team-telnyx/openapi/blob/129679f87127486511c62cfc6f3701903605bc9a/openapi/spec3.json) inspected on December 15 did not establish a conversation quality endpoint or a mandatory per-call version. Never copy the configured version, mutable metadata or carrier duration into a receipt. Keep admission closed until an independent source is qualified.
+Pass `telnyx.callIndex` instead of `readConversation` for the restart-safe local path. Supply a separate persistent 32-byte Buffer as `key`, a scoped conversation client as `get` and an independent `readEvidence({ callKey, conversationId, terminal }, signal)`. Require exactly one authenticated record binding both identities, observed `assistantId` and `assistantVersionId`, and status `observed` or `ended`. Terminal evidence requires measured `aiDurationMs`. The [earlier schema](https://github.com/team-telnyx/openapi/blob/129679f87127486511c62cfc6f3701903605bc9a/openapi/spec3.json) lacked a quality endpoint. The [current guide](https://developers.telnyx.com/docs/inference/ai-insights/call-quality) describes a post-call record that is unavailable with retention off. Never copy the configured version, mutable metadata or carrier duration into a receipt. Keep admission closed until independent conversation lookup and version evidence are qualified under the approved privacy settings.
 
 Only a signed creation event can populate the index. Store encrypted references and the event stamp together. On each lookup verify the original admission and obtain fresh consent including the bound `callKey` and measured `observedAt`. Require the shorter watchdog deadline until the creation event and the assistant start acknowledgment agree.
 
@@ -144,9 +152,10 @@ Reserve answer, playback, gather and assistant start independently by visit, cal
 
 #### First worker handoff
 
-The disabled [telephone runtime](telnyx-runtime.js) can resume at the signed
-answer event when both the private tablet reader and the independent monitor
-are present. Only the answer winner can store an acknowledgment. Use the same
+The disabled [telephone runtime](telnyx-runtime.js) can reconstruct a call
+across independent synthetic workers when the private tablet reader, call
+index and independent monitor are present. Only the answer winner can store
+an acknowledgment. Use the same
 Development project and separate writer and reader identities. The immutable
 receipt binds both original reservation rows, the command and the visit
 revision. It contains keyed references and times. Never store the wire body.
@@ -154,9 +163,9 @@ revision. It contains keyed references and times. Never store the wire body.
 1. Require the original active assignment, approval, pinned release, exact
    live call and an open stop record check. Reconstruct only the matching
    catalog selection and the original preparation time. Never extend expiry.
-2. Deliver a signed answer on a second worker with an empty local journal.
-   The playback winner takes over monitoring. The earlier worker and losing
-   contenders must hold at their old deadlines. Verify one playback and no
+2. Deliver each signed event on a new worker with an empty local journal.
+   Each monitor must recover the latest verified deadline before acting.
+   Race two monitors and two listeners. Verify one playback and no
    additional answer. Interrupt the response and deliver a signed hangup
    before the acknowledgment. The reserved leg must stay inhibited.
 3. Stop the tablet, replace the visit, change the leg or omit either row.
@@ -164,10 +173,21 @@ revision. It contains keyed references and times. Never store the wire body.
    arriving before acknowledgment needs bounded redelivery of the same
    authenticated event. Never reissue the command to manufacture a receipt.
 
-**Hosted use remains closed.** The tests keep subsequent progress, control
-and intake on the winning journal. Before listening, qualify durable event
-delivery, monitor takeover after a second failure, independent containment of
-orphans, shared later steps, real storage visibility and command timing.
+4. Use [encrypted progress](telnyx-progress.js) to recover the original
+   acknowledgment, notice, gather, admission, intake and two terminal
+   observations. Never recreate dispatch rights. Match the independently
+   verified callback before committing the single request. A tablet GET
+   can verify an existing request but cannot claim it or send mail.
+5. Interrupt the send and restore [Mail evidence](telnyx-mail-progress.js)
+   on another worker. Verify the winning claim time, acceptance and inbox
+   evidence independently. A partial result stays pending or held. Confirm
+   a conflicting tool submission removes eligibility to show the request.
+
+**Hosted use remains closed.** The independent databases in the tests share
+an injected store. Qualify durable event delivery, real storage consistency,
+bounded read volume, latency, cost, loss of the controller and physical
+disconnect during a shared storage outage. After assignment, a worker cannot
+claim a second disconnect if the original claim is unreadable.
 Disable ingress and restore the prior route on failure. Retain the claims,
 signed evidence and stop markers for independent reconciliation.
 

@@ -556,6 +556,12 @@ async function loadDeployment(store, row, config, {
   return Object.freeze({ ...validated, rollbackClaimActive });
 }
 
+// Both the approved route and its activation sign the deployment ID. Reserve
+// this namespace before the first call, independently of mutable call rows.
+function isTelnyxDeployment(id) {
+  return typeof id === 'string' && id.startsWith('telnyx_dev_v1_');
+}
+
 function activeAt(deployment, timestampMs, { allowRollbackClaim = false } = {}) {
   // This is the new-admission boundary, not historical event settlement. It
   // also protects number-only fallback events lacking prior admission proof.
@@ -895,7 +901,7 @@ function createRuntimeService({
       && config.mailMode === 'dry_run', 'INVALID_RUNTIME_CONFIGURATION',
     'The terminal evidence reader requires an isolated Development runtime.');
     return require('./telnyx-terminal').createTerminalReader(telnyxTerminal, {
-      config, store, now, claimExistingReceipt, mutateClaimedReceipt, insertOwnedCall,
+      config, store, now, activeAt, isTelnyxDeployment, claimExistingReceipt, mutateClaimedReceipt, insertOwnedCall,
       countHandledCall, nextMutationTimestamp,
       readDeployment: async (id) => {
         const deployment = await loadDeployment(store,
@@ -1022,15 +1028,16 @@ function createRuntimeService({
       store.query(callTable, 'DEPLOYMENT_ID', deployment.deploymentId),
       store.query(notificationTable, 'DEPLOYMENT_ID', deployment.deploymentId),
     ]);
-    // A pending Telnyx terminal blocks the report, including a crash before
-    // call insertion. Retell's retry scanner must never interpret it.
+    // The first reservation blocks even a zero-call report. Telnyx admission
+    // and terminal receipts have no qualified report projection yet.
     const providerReceipts = receipts.filter((row) => row.RECEIPT_KIND === 'provider_event'
       || row.RECEIPT_KIND === 'telnyx_terminal');
     const inboundReceipts = receipts.filter((row) => row.RECEIPT_KIND === 'inbound_resolution');
     const completedProviderKeys = new Set(providerReceipts
       .filter((row) => row.STATUS === 'Completed').map((row) => row.CALL_KEY));
     const callCorrelations = new Set(calls.map((row) => row.CORRELATION_ID));
-    const unresolvedInboundCount = inboundReceipts.filter((row) => (
+    const unresolvedInboundCount = new Set(receipts.filter(row => row.RECEIPT_KIND?.startsWith('telnyx_'))
+      .map(row => row.CALL_KEY)).size + inboundReceipts.filter((row) => (
       row.STATUS !== 'Completed' || !callCorrelations.has(row.CORRELATION_ID)
     )).length;
     const unsettledProviderCount = providerReceipts.filter((row) => row.STATUS !== 'Completed').length;
@@ -1044,7 +1051,8 @@ function createRuntimeService({
     ]);
     const unsettledNotificationCount = notifications
       .filter((row) => !settledNotificationStates.has(row.STATUS)).length;
-    const ready = unresolvedInboundCount === 0 && unsettledProviderCount === 0
+    const ready = !isTelnyxDeployment(deployment.deploymentId)
+      && unresolvedInboundCount === 0 && unsettledProviderCount === 0
       && unsettledCallCount === 0 && unsettledNotificationCount === 0;
     return Object.freeze({
       ready,
@@ -1055,11 +1063,18 @@ function createRuntimeService({
     });
   }
 
+  async function retellDeployment(row, options) {
+    const deployment = await loadDeployment(store, row, config, options);
+    invariant(!isTelnyxDeployment(deployment.deploymentId),
+      'CALL_OWNERSHIP_UNRESOLVED', 'Deployment is not assigned to this provider.', { httpStatus: 403 });
+    return deployment;
+  }
+
   async function findByNumber(toNumber) {
     const lookup = numberLookupKey(config.numberSecret, toNumber);
     const rows = await store.query(deploymentTable, 'NUMBER_LOOKUP_HASH', lookup);
     invariant(rows.length === 1, 'CONFIGURATION_UNAVAILABLE', 'Called number does not resolve uniquely.');
-    const deployment = await loadDeployment(store, rows[0], config);
+    const deployment = await retellDeployment(rows[0]);
     invariant(deployment.numberLookupHash === lookup, 'CONFIGURATION_UNAVAILABLE', 'Called-number binding is inconsistent.');
     return deployment;
   }
@@ -1157,7 +1172,7 @@ function createRuntimeService({
     if (isPlainObject(eventData.metadata) && Object.keys(eventData.metadata).length > 0) {
       const metadata = parseOwnershipMetadata(eventData.metadata, config);
       const row = await store.unique(deploymentTable, 'DEPLOYMENT_ID', metadata.deployment_id);
-      const deployment = await loadDeployment(store, row, config);
+      const deployment = await retellDeployment(row);
       invariant(eventNumberHash === deployment.numberLookupHash,
         'CALL_OWNERSHIP_UNRESOLVED', 'Event called number conflicts with ownership metadata.');
       validateMetadataBinding(metadata, deployment, config);
@@ -1169,7 +1184,7 @@ function createRuntimeService({
     const existing = await store.unique(callTable, 'CALL_KEY', callKey);
     if (existing) {
       const deploymentRow = await store.unique(deploymentTable, 'DEPLOYMENT_ID', existing.DEPLOYMENT_ID);
-      const deployment = await loadDeployment(store, deploymentRow, config);
+      const deployment = await retellDeployment(deploymentRow);
       const canonical = assertCanonicalCallIntegrity(existing,
         parseJsonColumn(existing.CANONICAL_CALL_JSON, 'CANONICAL_CALL_JSON'), deployment);
       invariant(CALL_IMMUTABLE.every((column) => existing[column] !== null && existing[column] !== undefined)
@@ -1182,7 +1197,7 @@ function createRuntimeService({
     const rows = await store.query(deploymentTable, 'NUMBER_LOOKUP_HASH', eventNumberHash);
     invariant(rows.length === 1, 'CALL_OWNERSHIP_UNRESOLVED',
       'Called-number hash does not resolve uniquely.');
-    const deployment = await loadDeployment(store, rows[0], config);
+    const deployment = await retellDeployment(rows[0]);
     // A number-only fallback has no durable proof that it was admitted before
     // a rollback claim. Treat it as new ingress and fail closed once rollback
     // has been claimed; signed metadata and an existing call are handled above.
@@ -1200,7 +1215,7 @@ function createRuntimeService({
       'CALL_OWNERSHIP_UNRESOLVED', 'Service-area call agent is not approved.', { httpStatus: 403 });
     const metadata = parseOwnershipMetadata(call.metadata, config);
     const row = await store.unique(deploymentTable, 'DEPLOYMENT_ID', metadata.deployment_id);
-    const deployment = await loadDeployment(store, row, config);
+    const deployment = await retellDeployment(row);
     validateMetadataBinding(metadata, deployment, config);
     invariant(numberLookupKey(config.numberSecret, call.toNumber) === deployment.numberLookupHash,
       'CALL_OWNERSHIP_UNRESOLVED', 'Service-area called number conflicts with ownership.', { httpStatus: 403 });
@@ -2595,7 +2610,7 @@ function createRuntimeService({
       try {
         // Readiness uses the same exact immutable-version and authorization-receipt readback
         // as ingress; status strings or shallow row shape can never make a route ready.
-        deployment = await loadDeployment(store, row, config, {
+        deployment = await retellDeployment(row, {
           rollbackClaims: claimsByDeployment.get(row.DEPLOYMENT_ID) || [],
           rollbackClaimsComplete,
         });
@@ -2645,7 +2660,7 @@ function createRuntimeService({
 }
 
 module.exports = {
-  createRuntimeService, deploymentFromRow, loadDeployment, activeAt, resolverMetadata, unavailable,
+  createRuntimeService, deploymentFromRow, loadDeployment, activeAt, isTelnyxDeployment, resolverMetadata, unavailable,
   normalizeEventForReceipt, assertCanonicalCallIntegrity,
   boundedPendingDeployments, durableErrorCode,
 };

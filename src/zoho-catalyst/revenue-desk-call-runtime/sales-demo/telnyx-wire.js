@@ -107,17 +107,30 @@ function createTelnyxWire(options) {
     && /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(line(noticeMediaName, 128)));
   const authenticated = new WeakSet();
 
+  // Telnyx signs both Call Control events and assistant tool requests.
+  // Verify the exact bytes once. Only events can be command triggers.
+  function signedBody({ body, headers }, limit) {
+    check(Buffer.isBuffer(body) && body.length > 0 && body.length <= limit && headers instanceof Headers);
+    const timestamp = headers.get('telnyx-timestamp');
+    const signature = base64(headers.get('telnyx-signature-ed25519'), 64);
+    const current = now();
+    check(Number.isSafeInteger(current) && /^\d{10}$/.test(timestamp)
+      && Math.abs(Math.floor(current / 1000) - Number(timestamp)) <= 300);
+    const raw = Buffer.from(body);
+    check(verifySignature(null, Buffer.concat([Buffer.from(timestamp + '|'), raw]), key, signature));
+    return { raw, timestamp, current };
+  }
+
+  function verifyTool(input) {
+    try {
+      const { raw } = signedBody(input, 4096);
+      return { body: raw, headers: input.headers };
+    } catch { throw new Error('Telnyx tool rejected.'); }
+  }
+
   function verify(input) {
     try {
-      const { body, headers } = input;
-      check(Buffer.isBuffer(body) && body.length > 0 && body.length <= 256 * 1024 && headers instanceof Headers);
-      const timestamp = headers.get('telnyx-timestamp');
-      const signature = base64(headers.get('telnyx-signature-ed25519'), 64);
-      const current = now();
-      check(Number.isSafeInteger(current) && /^\d{10}$/.test(timestamp)
-        && Math.abs(Math.floor(current / 1000) - Number(timestamp)) <= 300);
-      const raw = Buffer.from(body);
-      check(verifySignature(null, Buffer.concat([Buffer.from(timestamp + '|'), raw]), key, signature));
+      const { raw, timestamp, current } = signedBody(input, 256 * 1024);
       const event = readEvent(raw);
       check(event.at <= current && event.at < (Number(timestamp) + 1) * 1000);
       authenticated.add(event);
@@ -202,7 +215,7 @@ function createTelnyxWire(options) {
   function watchdog(options) {
     return createWatchdog({ ...options, stop: leg => options.stop(leg, monitoredHangup) });
   }
-  return Object.freeze({ verify, command, watchdog });
+  return Object.freeze({ verify, verifyTool, command, watchdog });
 }
 
 module.exports = { createTelnyxWire, parseTelnyxJson };
