@@ -14,7 +14,7 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery with injected clients | No qualified receiving line or released assistant | Confirm media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
 | v0.4 · Operator | Private tablet, expiring setup and exact assignment reader | Owner exercised Start, Stop and Clean display on iPad. Verified login redirect on desktop | Confirm fresh sign-in on iPad. Bind one approved call and measure setup, receipt and visible result |
 | v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with independent receipt recovery | Demo Development shows the enrolled domain as verified and authenticated. The staged alias still needs address confirmation. The separate owner diagnostic is closed | Confirm the sender and separate restricted inbox. Qualify one request delivery, lost response, failure and human acknowledgment |
-| v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) support separate sandbox readers | Both new Development Connections showed the intended sandbox at consent and the exact read scopes when reopened. Only Modules and Fields were selected for sandbox population | Reconcile each runtime organization and verify grant revisions separately. Keep writers, launchers and shared Forms webhooks held pending isolation and approved synthetic prefill |
+| v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) support separate sandbox readers | Both read-only Connections reached the intended sandbox in one Development Job. Only Modules and Fields were selected for sandbox population | Establish each grant revision and an approved synthetic fixture. Keep writers, launchers and shared Forms webhooks held pending isolated record checks and approved prefill |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
 | v0.5 · Reports | [Reporting](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md) reconciles corrections and preserves every supporting call | Five saved Development queries matched the reviewed definitions and source references. Freshness and settled identities remain open | Reconcile the exact cohort, private versions, authenticated delivery, receipt and CRM results |
 | Later · Commercial operations | [Billing reconciliation](../../src/zoho-catalyst/billing-webhook-gateway/README.md) checks account and subscription evidence offline | Test catalog visible. Legacy receiver isolation, metering and Books test access unverified | Contain the legacy sender before matching events. Verify no provisioning, invitations or duplicate accounting effects |
@@ -100,6 +100,10 @@ is source only. Synthetic callbacks exercise an authenticated display with
 fresh reconstruction, bounded Mail reads and an independent receipt. The
 installed standalone package has no linked reader. Check the hosted
 deadline, route and receipt on an approved call before enabling that path.
+The linked view now uses the shorter telephone deadline for waiting,
+request, display and office actions. Synthetic tests include expiry during
+final storage readback and page loading. Verify that the actual tablet
+clears the result while the operator can still stop the original setup.
 
 **Assisted authorization.** The [private review path](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md)
 checks the original consumed Form 1 and converted Lead before issuing a
@@ -117,6 +121,16 @@ the selected links, owner and visible scopes. The console did not provide
 an authoritative grant revision. Keep the [identity-only observation](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md#check-two-fresh-consents-when-provider-revisions-are-unavailable)
 separate from full grant qualification. No record read, issuance, writer,
 webhook cutover or production permission follows from this check.
+
+After [PR #268](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/268),
+the installed identity-only entry point and private binding matched the
+reviewed build. One unscheduled Development Job succeeded with zero retries.
+Each reader resolved a distinct credential, matched the same independently
+verified sandbox organization and passed the final credential check.
+Scheduler history and Job readback agreed. Existing functions and schedules
+were unchanged. That authorization is spent. The [synthetic Lead check](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md#check-one-approved-synthetic-lead)
+is source only. It requires fresh grant evidence, an independently verified
+sandbox record and separate approval. Never substitute a production record.
 
 **Reporting.** The five Development fact tables matched all 141 modeled
 column names, types and positions. Metadata cannot establish row freshness

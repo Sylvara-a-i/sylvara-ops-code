@@ -15,13 +15,13 @@ const { EVENTS, TTL, HEX, ID, hash, Refusal, requireState, configuration, visitR
   require('./visit-journal');
 const HEAD = "SELECT * FROM DemoOperatorEventsV1 WHERE EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1";
 const COOKIE = '__Host-sylvara-visit';
-const io = operation => bounded(operation, 4500);
+const io = (operation, remaining = 4500) => bounded(operation, Math.min(4500, remaining));
 
 // A timed-out promise can still resume. Cancel this lookup before the
 // handler returns a held response so it cannot start another effect.
-async function linkedIo(operation) {
+async function linkedIo(operation, remaining) {
   const controller = new AbortController();
-  try { return await io(() => operation(controller.signal)); }
+  try { return await io(() => operation(controller.signal), remaining); }
   finally { controller.abort(); }
 }
 
@@ -159,8 +159,14 @@ async function linkedRequest(app, binding, state, readResult, now, check) {
     requireState(fresh?.visitKey === link.visitKey && fresh.seal === link.seal, 409);
     return observed;
   });
-  if (result === null) return { assignment: 'waiting', scope, link };
-  requireState(result?.revision === scope.revision && result.request?.callbackConfirmed === true
+  requireState(result?.revision === scope.revision && Number.isSafeInteger(result.linkedUntil)
+    && result.linkedUntil > now() && result.linkedUntil <= state.visit.expiresAt, 409);
+  const { linkedUntil } = result;
+  if (result.request === null) {
+    requireState(result.delivery === undefined && result.hangupAt === undefined, 409);
+    return { assignment: 'waiting', scope, link, linkedUntil };
+  }
+  requireState(result.request?.callbackConfirmed === true
     && result.delivery && Number.isSafeInteger(result.request.confirmedAt)
     && result.request.confirmedAt <= now() && result.request.confirmedAt >= state.visit.expiresAt - TTL);
   if (result.hangupAt !== undefined) {
@@ -168,7 +174,8 @@ async function linkedRequest(app, binding, state, readResult, now, check) {
       && result.hangupAt <= now() && (result.delivery.receivedAt === undefined
         || (Number.isSafeInteger(result.delivery.receivedAt) && result.delivery.receivedAt >= result.hangupAt)));
   }
-  return { assignment: 'linked', scope, link, request: result.request, delivery: result.delivery, hangupAt: result.hangupAt };
+  return { assignment: 'linked', scope, link, linkedUntil,
+    request: result.request, delivery: result.delivery, hangupAt: result.hangupAt };
 }
 
 // A display link selects one revision in this browser. It grants no access
@@ -261,8 +268,9 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         requireState(values.proof === officeChallenge(key, user.user_id, linked, now), 409);
         const { scope, link, delivery: { receivedAt } } = linked;
         const after = await current(app, binding.operatorDigest, now);
-        requireState(after.revision === scope.revision && after.visit?.expiresAt > now(), 409);
-        const confirmed = await linkedIo(signal => reconcileOffice(scope, link, receivedAt, signal));
+        const at = now();
+        requireState(after.revision === scope.revision && after.visit?.expiresAt > at && linked.linkedUntil > at, 409);
+        const confirmed = await linkedIo(signal => reconcileOffice(scope, link, receivedAt, signal), linked.linkedUntil - at);
         requireState(typeof confirmed === 'boolean');
         // Both outcomes require a fresh view of the stored evidence.
         res.statusCode = 303;
@@ -288,7 +296,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       return res.end();
     }
     if (refresh) requireState(key && state.visit && typeof readResult === 'function', 409);
-    let request, notice, assignment, officeProof, hangupAt, checkRef;
+    let request, notice, assignment, officeProof, hangupAt, checkRef, linkedUntil;
     let delivery = { status: 'held' };
     if (page === 'proof') {
       const proof = await readDevelopmentProof(app, binding, now);
@@ -312,6 +320,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
           if (canCheckOffice) officeProof = officeChallenge(nonce, user.user_id, linked, now);
         }
         assignment = linked.assignment;
+        linkedUntil = linked.linkedUntil;
         request = linked.request;
         delivery = linked.delivery;
       } catch (error) {
@@ -333,13 +342,19 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       }
     }
     const renderedAt = now();
+    // The final journal read may cross the phone deadline while the
+    // operator still has time to manage or stop this visit.
+    if (linkedUntil !== undefined && renderedAt >= linkedUntil) {
+      if (page !== 'display') throw new Refusal('409');
+      show = false;
+    }
     const html = renderTablet({ page, basePath: BASE, now: renderedAt, visit: show ? state?.visit : null,
       visitRevision: show ? state?.revision : undefined, previousRevision: show ? state?.previousRevision : undefined,
       closed: page === 'prepare' ? state.closed : undefined,
       displayRef: page === 'request' ? ref : undefined,
       proof: state && challenge(nonce, user.user_id, state, renderedAt), request: show ? request : null, notice,
       setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt,
-      delivery, assignment, officeProof, checkRef, hasReader: typeof readResult === 'function' });
+      delivery, assignment, linkedUntil, officeProof, checkRef, hasReader: typeof readResult === 'function' });
     res.statusCode = 200;
     return res.end(html);
   } catch (error) {

@@ -60,6 +60,19 @@ function createFixture(testContext, mutateBeforeCommit) {
   fs.mkdirSync(artifactParent);
   copyTree(controllerRoot, copiedController);
 
+  // The private Lead test shares the Setup Job boundary. Include only its
+  // source dependencies in this fixture, outside the deployable function.
+  const setup = "src/zoho-catalyst/revenue-leak-test-setup-form";
+  for (const relative of [
+    "tools/sandbox-connection-job.js", "tools/verify-sandbox-connection.js",
+    ...["connection-boundary", "destinations", "http", "operation-timeout"]
+      .map(name => `functions/revenue_leak_test_setup_form/lib/${name}.js`),
+  ]) {
+    const destination = path.join(repository, setup, relative);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.copyFileSync(path.join(repositoryRoot, setup, relative), destination);
+  }
+
   const sharedBuilder = path.join(repository, "tools/build-catalyst-function-artifact.js");
   fs.mkdirSync(path.dirname(sharedBuilder), { recursive: true });
   fs.copyFileSync(

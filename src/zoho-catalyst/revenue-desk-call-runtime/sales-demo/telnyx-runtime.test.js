@@ -303,6 +303,7 @@ async function linkedTablet(f, readOffice, selection) {
   const auditor = { config, zcql: () => ({ executeZCQLQuery(sql) {
     state.reads++;
     assert.ok(sql.startsWith('SELECT * FROM DemoOperatorEventsV1 WHERE '));
+    state.onLookup?.(sql);
     const key = /WHERE (OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
     const rows = key ? journal.filter(r => r[key[1]] === key[2])
       : journal.filter(r => r.EVENT_KIND === 'visit').slice(-1);
@@ -704,10 +705,12 @@ test('a fresh receipt reader recovers the exact personalized visit and rejects a
   const page = await device.page('/request', reader);
   assert.match(page.body, /Harbor West Plumbing/);
   assert.match(page.body, /Verified ·/);
+  assert.ok(page.body.includes('data-lifetime="' + (device.state.authority.expiresAt - f.state.at) + '"'));
   assert.doesNotMatch(page.body, /Harbor Plumbing/);
   const stored = structuredClone(f.provider.rows);
   const reload = createDevelopmentReceiptReader(receiptHost(fixture));
   const result = await reload(device.scope, link, new AbortController().signal);
+  assert.equal(result.linkedUntil, device.state.authority.expiresAt);
   assert.equal(result.delivery.receivedAt, f.state.arrived);
   assert.deepEqual(f.provider.rows, stored);
   assert.equal(f.state.submitted.length, 1);
@@ -1355,6 +1358,40 @@ test('only Operations can check an independent acknowledgment and recover it on 
   assert.doesNotMatch(JSON.stringify(rows), /independent-office-record/);
 });
 
+test('telephone expiry during final office readback stops the next effect even with the setup active', async t => {
+  for (const phase of ['assignment', 'committed']) {
+    const { f, office, device, open, proof } = await officeVisit(t);
+    office.records = [office.ack];
+    const before = new Set(f.provider.rows.keys());
+    const expire = () => { f.state.at = device.state.authority.expiresAt; };
+    if (phase === 'assignment') {
+      // Only the last successor lookup after the office evidence and
+      // private approval may advance the clock in this case.
+      office.onCheck = () => {
+        device.state.readApproval = () => {
+          device.state.onLookup = sql => {
+            if (sql.includes("WHERE OPERATION_KEY = '" + device.scope.revision + "'")) expire();
+          };
+          return [device.state.authority];
+        };
+      };
+    } else {
+      // Preserve the issued write for reconciliation. Do not also write
+      // the encrypted progress row after the window closes.
+      f.provider.state.pauseAction = 'office';
+      f.provider.state.pauseCommand = expire;
+    }
+    const result = await open(proof);
+    assert.equal(office.checks, 1);
+    assert.equal(f.state.at, device.state.authority.expiresAt);
+    assert.ok(f.state.at < device.scope.visit.expiresAt);
+    assert.equal(result.statusCode, 503);
+    assert.deepEqual([...f.provider.rows.values()].filter(r => !before.has(r.OPERATION_KEY)).map(r => r.KIND),
+      phase === 'assignment' ? [] : ['office']);
+    assert.equal(f.state.submitted.length, 1);
+  }
+});
+
 test('stopping a visit while office evidence loads leaves the verified receipt unacknowledged', async t => {
   const { f, office, device, open, proof } = await officeVisit(t);
   office.records = [office.ack];
@@ -1397,7 +1434,9 @@ test('a project mismatch or missing send role cannot consume a fresh notificatio
     assert.throws(() => f.cold(options, { [method]: undefined }), method);
   }
   const peer = f.cold(options);
-  assert.equal(await peer.tablet.readResult(device.scope, link), null);
+  assert.deepEqual(await peer.tablet.readResult(device.scope, link), {
+    revision: device.scope.revision, linkedUntil: device.state.authority.expiresAt, request: null,
+  });
   assert.equal(f.state.submitted.length, 0);
   assert.equal([...f.provider.rows.values()].some(row => row.KIND === 'notification'), false);
 });
@@ -2502,7 +2541,7 @@ test('uncertain or absent intake never sends and unsupported, informational and 
 
 // Hold the real worker at an asynchronous boundary. Resolve it only after
 // the operator has returned, as a late SDK response would do.
-async function afterOperatorDeadline(t, open, resume) {
+async function afterOperatorDeadline(t, open, resume, timeoutMs = 4500) {
   const waiting = Promise.withResolvers();
   const release = Promise.withResolvers();
   const done = Promise.withResolvers();
@@ -2517,12 +2556,13 @@ async function afterOperatorDeadline(t, open, resume) {
     });
     const signal = await Promise.race([waiting.promise, page]);
     assert.ok(signal instanceof AbortSignal);
-    t.mock.timers.tick(4499);
+    t.mock.timers.tick(timeoutMs - 1);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(signal.aborted, false);
     t.mock.timers.tick(1);
-    const response = await page;
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(signal.aborted, true);
+    const response = await page;
     release.resolve();
     await done.promise;
     return response;
@@ -2577,6 +2617,17 @@ test('the linked GET deadline stops new reservations, preserves spent slots and 
   assert.equal((await read()).delivery.receivedAt, f.state.arrived);
   assert.equal(count('inbox'), 1);
   assert.equal(f.state.submitted.length, 1);
+});
+
+test('the office cancellation signal uses the shorter remaining telephone lifetime', async t => {
+  const { f, office, peer, open, proof, device } = await officeVisit(t);
+  const remaining = 50;
+  f.state.at = device.state.authority.expiresAt - remaining;
+  const result = await afterOperatorDeadline(t, reconcileOffice => open(proof, { reconcileOffice }),
+    peer.tablet.reconcileOffice, remaining);
+  assert.equal(result.statusCode, 503);
+  assert.equal(office.checks, 0);
+  assert.equal([...f.provider.rows.values()].some(row => row.KIND === 'office'), false);
 });
 
 test('the office deadline stops a delayed check and cannot convert a late observation to an acknowledgment', async t => {

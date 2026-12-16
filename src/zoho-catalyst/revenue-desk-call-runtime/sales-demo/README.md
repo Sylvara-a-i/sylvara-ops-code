@@ -184,8 +184,20 @@ issued reservation spent. Stop at the earlier telephone deadline, even if
 the visit is still visible. Recheck the same assignment after the lookup
 before showing a result or a waiting action.
 
-The operator closes each linked result or office lookup after 4.5 seconds.
-This bounds the callback inside the handler. Measure the whole page separately.
+The private reader returns the verified visit `revision` and the sealed
+telephone deadline `linkedUntil` in milliseconds, including when
+`request` is `null`. Hold any undated result. Check the deadline again
+after journal readback and before an office lookup. The linked Request,
+clean display and Operations views deduct page load time from the remaining
+window. During Development acceptance, let that shorter window close with
+those pages open. Confirm that linked details and refresh actions disappear
+and the original setup remains stoppable from Prepare.
+
+The operator limits each linked lookup to 4.5 seconds. For the separate
+office lookup, use the shorter remaining telephone lifetime when applicable.
+Check the active assignment after the final journal read and before each
+office write. If the window closes after a write, preserve it for independent
+reconciliation. Measure the whole page separately.
 Propagate its signal through any host wrapper. The inbox and office adapters
 receive a combined signal for that lookup and the shorter transport timeout.
 This deadline never changes the time allowed for the original submission.

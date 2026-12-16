@@ -154,6 +154,7 @@ function createMailProgress({ config, ledger, progress, step, put }) {
   // record. Ordinary receipt recovery reads previously verified evidence.
   async function reconcileOffice(plan, row, readOffice, confirm, signal) {
     current(plan, row);
+    ledger.active(plan);
     check(!config.mailReaderOnly && row.inboxRef && !row.officeRef);
     const record = await officeObservation(row, readOffice, config.timeoutMs, now, signal);
     if (!record) return false;
@@ -166,8 +167,12 @@ function createMailProgress({ config, ledger, progress, step, put }) {
     signal?.throwIfAborted();
     current(plan, row);
     const evidence = { officeRef: record.officeRef };
+    // The lookup timer cannot interrupt synchronous work. Check the
+    // telephone window again before each independent write.
+    ledger.active(plan);
     await effects.commit('office', operationKey, digest, null, evidence, false, signal);
     await effects.verify('office', operationKey, digest, null, evidence);
+    ledger.active(plan);
     await save(callKey, 'mail_office', office, undefined, signal);
     const restored = await restore(plan, row, signal);
     check(restored.officeRef === record.officeRef && restored.acknowledgedAt === record.acknowledgedAt);

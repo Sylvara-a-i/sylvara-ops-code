@@ -133,6 +133,52 @@ class SandboxJobPackage(unittest.TestCase):
             builder.build(self.binding, self.output, reader_review_sha256=hashlib.sha256(duplicate).hexdigest())
         self.assertFalse(self.output.exists())
 
+    def lead_pins(self):
+        pins = self.reader_pins()
+        del pins["form2_reader"]
+        pins["syntheticLead"] = {
+            "id": "4000000001", "modifiedTime": "2026-01-01T00:00:00+00:00",
+            "projectionHash": digest("approved projection"), "fixtureEvidenceHash": digest("synthetic approval"),
+        }
+        return pins
+
+    def test_lead_job_includes_the_real_reader_and_exact_binding_without_controllers(self):
+        raw = (json.dumps(self.lead_pins(), separators=(",", ":")) + "\r\n").encode()
+        self.binding.write_bytes(raw)
+        reviewed = hashlib.sha256(raw).hexdigest()
+        report = io.StringIO()
+        with redirect_stdout(report):
+            builder.build(self.binding, self.output, lead_review_sha256=reviewed)
+        self.assertNotIn("4000000001", report.getvalue())
+        self.assertNotIn("lead_read", report.getvalue())
+        with zipfile.ZipFile(self.output) as archive:
+            self.assertEqual(archive.read("revenue-leak-test-setup-form/tools/sandbox-binding.json"), raw)
+            self.assertIn(b'require("./revenue-leak-test-request-form/tools/sandbox-lead-job");', archive.read("index.js"))
+            self.assertEqual(json.loads(archive.read("catalyst-config.json"))["deployment"],
+                             {"name": "form1_lead_check", "type": "job", "stack": "node24"})
+            component = [name for name in archive.namelist() if name.startswith("revenue-leak-test-")]
+            self.assertIn("revenue-leak-test-request-form/functions/revenue_leak_test_request_form/lib/crm-client.js",
+                          component)
+            self.assertFalse(any(name.endswith(("handler.js", "session-store.js", "catalyst-adapter.js",
+                                                "sandbox-reader-job.js", "index.js")) for name in component))
+
+    def test_lead_build_requires_its_own_review_and_rejects_a_changed_target(self):
+        raw = builder.encode(self.lead_pins())
+        self.binding.write_bytes(raw)
+        reviewed = hashlib.sha256(raw).hexdigest()
+        with self.assertRaises(SystemExit):
+            builder.build(self.binding, self.output, lead_review_sha256=reviewed, reader_review_sha256=reviewed)
+        with self.assertRaises(SystemExit):
+            builder.build(self.binding, self.output, identity_review_sha256=reviewed)
+        self.binding.write_bytes(raw.replace(b"4000000001", b"4000000002"))
+        with self.assertRaises(SystemExit):
+            builder.build(self.binding, self.output, lead_review_sha256=reviewed)
+        raw = builder.encode(self.identity_pins())
+        self.binding.write_bytes(raw)
+        with self.assertRaises(SystemExit):
+            builder.build(self.binding, self.output, lead_review_sha256=hashlib.sha256(raw).hexdigest())
+        self.assertFalse(self.output.exists())
+
     def test_review_rejects_rebinding_and_does_not_expand_allowed_scopes(self):
         for key, value in [("connectionLinkName", "replacement"), ("versionHash", digest("revision-b")),
                            ("principalHash", digest("other"))]:
