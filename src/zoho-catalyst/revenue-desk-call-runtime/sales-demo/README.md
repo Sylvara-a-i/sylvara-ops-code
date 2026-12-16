@@ -8,10 +8,30 @@ The local composition has a disabled Telnyx candidate and separate historical Re
 
 ### Rehearse an assisted visit
 
-1. **Before arrival** open sign-in and then Prepare in the same browser profile. The two private launch codes are ordinary links. Neither authenticates a user. Bookmark Prepare for future visits. Verify Operations shows no active visit and keep the iPad under operator control.
+1. **Before arrival** bookmark the private Hosted Authentication link in Safari. With the [Development client](development-client/client-package.json) installed, that link opens Prepare after login or immediately with an existing session. A bookmark or QR code never grants access. If a direct Prepare link returns 401, open sign-in in the same browser profile. Verify Operations shows no active visit and keep the iPad under operator control.
 2. **During setup** choose a fictional scenario, confirm the business name, hours, services and ZIP codes, then tap Start visit. This starts a 15-minute visit independently of the sign-in session. Telephone routing remains off. A saved setup gives no authority to handle calls or contact anyone.
 3. **To present** open Request and choose Clean display. It hides the controls while the operator stays signed in. Keep the device in your hands. The display link requires both the original browser cookie and the same active visit. A hidden display clears its details. Refresh it to recheck that visit. After stopping A and starting B, reopening A's old display must show a closed screen. A generic display bookmark cannot select a company.
 4. **To finish** return to the operator screen, stop the visit, then confirm Operations shows no active visit. A stale form must reload. After an unconfirmed action check Operations and the stored revisions before doing anything else. Storage proof and the sample report are separate examples and never stand in for a current request.
+
+### Install and verify the Development landing page
+
+Use [Catalyst Hosted Authentication](https://docs.catalyst.zoho.com/en/tutorials/hosted-login-app/nodejs/configure-client/).
+The sign-in endpoint can skip the form for an active session. Without a web
+client, the resulting default landing page can show “Site Not Found” even
+when the protected operator function works.
+
+Verify the isolated Development project, client history and existing private
+operator first. Stage only the two files in `development-client/` as the
+client source. Deploy only the client. Keep the registered client name
+stable. The static page contains one fixed same-origin destination and no
+operator data. Both Catalyst and the operator still check access.
+
+Check that signed-out Prepare returns 401, signed-out login shows the form,
+and login with an existing session reaches Prepare without a loop or a
+visit change. Repeat on the iPad after a fresh login. If navigation fails,
+open `/server/demo_operator/prepare` in the same signed-in profile. Revert
+to the last verified client version if one exists, or deploy a reviewed
+link-only page with the next version. Never relax function authentication.
 
 ### Assign one telephone result
 

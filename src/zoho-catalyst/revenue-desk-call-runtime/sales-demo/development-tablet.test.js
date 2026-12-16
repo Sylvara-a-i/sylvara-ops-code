@@ -3,6 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
+const { readFileSync, readdirSync } = require('node:fs');
+const { join } = require('node:path');
 const { renderTablet, tabletHeaders } = require('./development-tablet');
 const { intake } = require('./telnyx-intake');
 
@@ -15,6 +17,18 @@ const request = intake(visit, { caller_name: 'Alex Sample', customer_type: 'new'
   service_address: '12 Example Lane 00010', zip: '00010', service: 'Drains', urgency: 'routine',
   requested_action: 'callback', sensitive_data_detected: false });
 const render = (page, args = {}) => renderTablet({ now, page, basePath, visit, request, proof: 'private-proof', ...args });
+
+test('Hosted login always lands on the protected Prepare route, including an existing session', () => {
+  const root = join(__dirname, 'development-client');
+  assert.deepEqual(readdirSync(root).sort(), ['client-package.json', 'index.html']);
+  const config = JSON.parse(readFileSync(join(root, 'client-package.json'), 'utf8'));
+  assert.equal(config.homepage, '/__catalyst/auth/login');
+  assert.equal(config.login_redirect, 'index.html');
+  const html = readFileSync(join(root, config.login_redirect), 'utf8');
+  assert.match(html, /<meta http-equiv="refresh" content="0;url=\/server\/demo_operator\/prepare">/);
+  assert.match(html, /<a href="\/server\/demo_operator\/prepare">/);
+  assert.doesNotMatch(html, /<(?:script|base|form|iframe|input)\b|https?:|[?]redirect/i);
+});
 
 test('Development setup uses a scoped POST, editable fixture presets and an expiring frozen visit', () => {
   const html = render('prepare', { visit: null, request: null });
