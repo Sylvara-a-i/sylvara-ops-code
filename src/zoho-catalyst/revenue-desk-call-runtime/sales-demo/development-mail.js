@@ -29,13 +29,14 @@ function developmentMailKeys(row, binding) {
 function plan(row, binding, mail) {
   const report = verifyDevelopmentRequest(row, binding);
   const keys = keysFor(row);
-  const { keySecret, senderAccountId, inboxAccountId, inboxFolderId, mailFrom, qaMailbox } = mail;
+  const { keySecret, orgId, projectId, inboxAccountId, inboxFolderId, mailFrom, qaMailbox } = mail;
   check(mail.enabled === true && mail.environment === 'Development' && mail.dataCenter === 'US'
-    && id(senderAccountId) && id(inboxAccountId) && id(inboxFolderId) && senderAccountId !== inboxAccountId
+    && id(orgId) && projectId === binding.projectId && id(inboxAccountId) && id(inboxFolderId)
+    && !Object.hasOwn(mail, 'senderAccountId')
     && typeof mailFrom === 'string' && typeof qaMailbox === 'string' && mailFrom.toLowerCase() !== qaMailbox.toLowerCase());
   const { seal, digest } = createEffectRows(keySecret);
-  const payloadDigest = digest('synthetic-mail', row.ROWID, row.OPERATION_KEY, row.SEAL,
-    senderAccountId, inboxAccountId, inboxFolderId);
+  const payloadDigest = digest('synthetic-catalyst-mail/1', row.ROWID, row.OPERATION_KEY, row.SEAL,
+    orgId, projectId, inboxAccountId, inboxFolderId);
   const operationKey = 'demo_' + digest('synthetic-correlation', payloadDigest);
   const message = { from_email: mailFrom, to_email: [qaMailbox], subject: 'Demo internal QA request ' + operationKey,
     content: ['Synthetic Development storage test only.', report.service + ' - ' + report.issue,
@@ -125,7 +126,9 @@ async function runDevelopmentMail({ row, binding, mail, writer, auditor, authori
       return at;
     }
     const remaining = () => Math.min(timeoutMs, expiresAt - checkedNow());
-    const adapter = createZohoMailAdapter({ ...mail, now: checkedNow });
+    check(mail.readerOnly === undefined);
+    const adapter = createZohoMailAdapter(mode === 'submit' ? { ...mail, now: checkedNow }
+      : { ...mail, outbound: undefined, readerOnly: true, now: checkedNow });
     const where = [row.OPERATION_KEY, ...Object.values(keys)].map(key => 'OPERATION_KEY = ' + sqlValue(key));
     const query = 'SELECT * FROM ' + TABLE + ' WHERE ' + where.join(' OR ') + ' LIMIT 6';
 
@@ -160,7 +163,7 @@ async function runDevelopmentMail({ row, binding, mail, writer, auditor, authori
       check(!state.sent && !state.inbox);
       const signal = AbortSignal.timeout(remaining());
       attempted = true;
-      const sent = await adapter.submit(packet, { payloadDigest, signal });
+      const sent = await adapter.submit(packet, { payloadDigest, signal, projectId: binding.projectId });
       check(sent.operationKey === operationKey && sent.messageKey === messageKey && sent.status === 'accepted');
       state = await persist(event('submission', state.claim.seal, checkedNow(), sent.receiptRef));
       return state.delivery;

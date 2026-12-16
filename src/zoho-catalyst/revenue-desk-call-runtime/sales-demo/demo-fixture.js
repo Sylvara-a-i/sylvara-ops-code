@@ -165,4 +165,23 @@ async function complete(f) {
   assert.equal(await f.app.receive(f.analyzed()), 'created');
 }
 
-module.exports = { fixture, complete, company, binding, empty, NOW, origin, rejected, headers, finalNumber, keySecret, qaMailbox, mailFrom };
+// Parse the actual multipart wire bytes rather than echoing the original
+// application packet. The mailbox readback is supplied separately.
+const mailTarget = { orgId: '901', projectId: '101' };
+function catalystSender(identity, receive) {
+  return { ...identity, ...mailTarget, connectionId: 'send', address: mailFrom, retries: 0,
+    scope: 'ZohoCatalyst.email.CREATE', soleRecipient: qaMailbox,
+    senderVerified: true, domainVerified: true, builtIn: true,
+    async fetch(url, init) {
+      assert.equal(init.method, 'POST');
+      assert.equal(url, 'https://api.catalyst.zoho.com/baas/v1/project/101/email/send');
+      const form = await new Response(init.body, { headers: init.headers }).formData();
+      assert.deepEqual([...form.keys()], ['from_email', 'to_email', 'subject', 'content', 'html_mode']);
+      assert.equal(form.get('html_mode'), 'false');
+      const data = { ...Object.fromEntries(form), to_email: form.getAll('to_email'), html_mode: false,
+        isAsync: false, project_details: { id: 101, project_type: 'Live' } };
+      return receive(data, url, init);
+    } };
+}
+
+module.exports = { catalystSender, mailTarget, fixture, complete, company, binding, empty, NOW, origin, rejected, headers, finalNumber, keySecret, qaMailbox, mailFrom };

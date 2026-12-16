@@ -28,6 +28,19 @@ can settle late through the same 168-hour and 25-call counter. Intake stays
 in `AwaitingAnalysis`. No duration estimate, notification, billing, automatic
 retry, report projection or paid transition follows from this evidence.
 
+For private reconciliation, supply the same binding and public keys with
+`readAdmissionInventory` and `readTerminalInventory` instead of the live
+readers. This composition exposes only `reconcileInventory()`. Each signer
+must independently enumerate its entire closed journal for that activation,
+including unresolved admissions. Sign the scope, fresh challenge, cutoff,
+observation time, count and ordered entry digest. The two complete journals
+must agree with the immutable owners, canonical calls, counter order and stop
+evidence before returning `InventoryVerifiedReportHeld`. A genuine zero
+requires both signed empty journals. Preserve late settlements and disclose
+in-flight overshoot. A pending admission, partial read, inconsistent cutoff
+or changed deployment holds reconciliation. This check never completes an
+intake, establishes a commercial result or releases a report.
+
 Before installation, verify separate native signers and a dedicated locked
 partition. Verify the host records the seal at connection, blocks a duplicate
 connection and holds partial or unanswered admissions for reconciliation.

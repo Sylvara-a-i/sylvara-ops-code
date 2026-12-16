@@ -108,7 +108,37 @@ During Development acceptance, an acknowledged Stop received a larger row identi
 
 ### Mail and evidence
 
-The [private Mail worker](development-mail.js) is excluded from the tablet package. It requires an independently approved envelope, distinct managed accounts, a dedicated inbox, an exclusive stored claim and independent readback. Only reconciliation may follow an uncertain submission. Provider acceptance, inbox arrival, human acknowledgment and completed follow-up remain separate.
+The [private Mail worker](development-mail.js) is excluded from the tablet package.
+Use [Catalyst Mail](https://docs.catalyst.zoho.com/en/cloud-scale/help/mail/introduction/)
+for transactional submission. The [Zoho Mail policy](https://www.zoho.com/mail/help/usage-policy.html)
+excludes automated and transactional sending. Zoho Mail serves as the independent
+inbox reader. Never redirect the transport through a mailbox API or its SMTP server.
+The separate historical self-check is spent.
+
+1. Before any submission verify the US Development organization and project,
+   [verified sender and domain](https://docs.catalyst.zoho.com/en/cloud-scale/help/mail/email-configuration/),
+   built-in client, bounded cost, and an independently approved sole recipient.
+   Pin the actual inbox account and folder ID by readback. A folder type alone
+   can match several folders. Verify a dedicated mailbox, no aliases to the sender,
+   no forwarding, including rules, and separate management of both principals.
+2. Supply separate short-lived, abortable, no-retry clients. Pin the sender to
+   [ZohoCatalyst.email.CREATE](https://docs.catalyst.zoho.com/en/api/code-reference/cloud-scale/mail/send-email/)
+   with the Development header, org and project. Verify the deployed grant and
+   recipient control independently. A field on an object cannot establish scope.
+   Pin the reader to ZohoMail.messages.READ. Neither client belongs in the browser.
+3. Read back the winning request and notification before the sole plaintext POST.
+   Match the synchronous project and envelope echo. Preserve older operation keys.
+   Never transfer authorization to this transport or replay older uncertain sends.
+   If any error or ambiguity occurs, disable submission and inspect the original
+   claim, envelope, timestamp and inbox independently.
+4. For recovery pass `readerOnly: true` without an outbound client. Supply only
+   the approved visit reader, signed call readbacks, protected progress store,
+   inbox reader and fresh local projection. Omit the tablet writer, carrier
+   command client, tool secret, watchdog and submit function. The cold worker
+   exposes only `telnyx.tablet.readResult` and close. It can append verified
+   receipt evidence. It cannot send or acknowledge. Prove one exact inbox copy,
+   independently confirm its time, then verify that human acknowledgment and
+   follow-up remain separate. Repeat after a lost POST response without a resend.
 
 | Check | Observed scope | Remaining acceptance |
 | --- | --- | --- |
@@ -128,7 +158,7 @@ The trusted host chooses the provider once at construction. With `telnyx` config
 3. Require `readRoute`, `readConsent`, `readConversation` and `readConfirmation` to return a single independently authenticated observation. A keypad result alone cannot establish press onset, release, discarded media, full history or withdrawal. An unknown release lock, incomplete history, buffered key, held key or repeated input blocks admission. The host must schedule a monitor to contain incomplete physical calls when callbacks never arrive. No such schedule is installed.
 4. Configure the final tool for POST `/final-intake` with a protected header and preset visit reference. Check the [provider signature](https://developers.telnyx.com/docs/edge-compute/guides/ai-assistant-backend) on the unmodified bytes before parsing the exact [intake fields](telnyx-intake.js). Require both credentials. Only the independent final confirmation can provide a durable callback number. An earlier number is removed from narrative text. The tool supplies no tenant, destination, route, permission or charge. Respond with an opaque acknowledgment. Tool responses can be logged even when conversation retention is off.
 5. The [conversation reader](telnyx-conversation.js) compares the [conversation](https://developers.telnyx.com/api-reference/conversations/get-a-conversation) to the [private call index](telnyx-call-index.js). Require independent per-call version evidence matching the approved release. Reconcile conversation completion and hang-up in either order. [Usage](telnyx-usage.js) requires positive measured AI duration bounded by the connected window. It never creates a charge.
-6. Only a routine in-area request for a callback can trigger the controlled notification. [Zoho Mail](zoho-mail.js) requires distinct short-lived Development sender and audit identities, one permitted recipient and a dedicated non-forwarding inbox. Read back the exact plaintext content between two complete, stable folder scans. A folder containing 200 or more messages, missing metadata, inconsistent content or multiple matches needs private review. The tablet makes at most twelve automatic checks over a minute. Manual reconciliation never submits mail.
+6. Only a routine in-area request for a callback can trigger the controlled notification. The [Catalyst sender and Zoho Mail reader](zoho-mail.js) require the [separate grants](#mail-and-evidence) above. Read back the exact plaintext content between two complete, stable folder scans. A folder containing 200 or more messages, missing metadata, inconsistent content or multiple matches needs private review. The tablet makes at most twelve automatic checks over a minute. Manual reconciliation never submits mail.
 
 ### Independent inspection and containment
 

@@ -13,7 +13,7 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | --- | --- | --- | --- |
 | v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery with injected clients | No qualified receiving line or released assistant | Confirm media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
 | v0.4 · Operator | Private tablet, expiring setup and exact assignment reader | Owner exercised Start, Stop and Clean display on iPad. Verified login redirect on desktop | Confirm fresh sign-in on iPad. Bind one approved call and measure setup, receipt and visible result |
-| v0.4 · Delivery | Request-specific envelope and independent Mail verification | Separate owner mailbox diagnostic only | Qualify distinct managed sender and reader, destination, independent inbox receipt, failure and human acknowledgment |
+| v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with independent receipt recovery | Separate owner mailbox diagnostic only. Demo Development has no configured sender, domain, SMTP client or managed connection | Verify the built-in sender, domain and separate restricted inbox. Qualify one request delivery, lost response, failure and human acknowledgment |
 | v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) clients require a pinned CRM sandbox | One active configuration sandbox listed. Shared Forms webhooks exist. Connection targets unverified | Check the four grants and organization readbacks, isolate the Forms senders and verify synthetic prefill before any submission |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
 | v0.5 · Reports | [Reporting](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md) reconciles corrections and preserves every supporting call | Development health query and five source tables matched. Freshness and settled identities remain open | Reconcile the exact cohort, private versions, authenticated delivery, receipt and CRM results |
@@ -82,12 +82,23 @@ The [handoff checklist](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-
 and [carrier qualification](revenue-desk-telnyx-qualification.md#carrier-evidence-before-a-direct-call)
 track the remaining native proof. No listener, line or assistant was activated.
 
+**Development readback.** After [PR #251](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/251)
+only the operator was updated. Signed-out access returned 401. Back hid
+unsaved setup in desktop Chrome and a fresh read confirmed the stopped
+visit. No visit or proof records changed. Tab switching did not demonstrate
+backgrounding. Verify that separately on the iPad.
+
 **Notification ownership in source.** The private telephone runtime binds
 the envelope to the stored request and all delivery observations to the
 winning claim. An acknowledged insert alone cannot authorize a send.
 The [qualification steps](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#storage-and-hosting-boundary)
 remain open on hosted workers. Keep the historic Job and the separate
-mailbox diagnostic closed. The tablet uses only the effect reader.
+mailbox diagnostic closed. The installed tablet uses only the effect reader.
+The new recovery composition can verify inbox receipt without a sender
+or telephone command client. Its evidence is synthetic. Before installation,
+verify permissions, no forwarding, the unique folder and actual response
+shape. Never select the first folder based on type alone. Automated sending
+via a Zoho Mail account was removed from the demo and Launch QA.
 
 **Free-test limits in source.** The call counter and expiry scanner check
 the same deadline under the count version. Previously admitted calls settle
@@ -97,12 +108,18 @@ past expiry. Keep prior manual and earlier limit stops. The isolated
 reserves the original synthetic admission before connection, checks a separate
 terminal signature and leaves intake unresolved. The reserved Development
 deployments reject legacy routing and hold reports even if an owner row is lost.
-Require authenticated admission inventory before report closure, qualified
-native signers, reporting reconciliation and routing restoration for a pilot.
+The private inventory reader in source checks two fresh independent closed
+journals, each persisted owner, the count order and the cutoff. Even two
+verified empty journals confer no reporting authority. Require native
+signers, verified intake, reporting reconciliation and restoration for a pilot.
 
 **CRM boundary.** The current CRM inventory supersedes the historical empty
 sandbox page recorded below. A configuration sandbox exists. Its presence
 proves neither the copied records nor the target of a managed Connection.
+The inspected Setup writers also permit linked-record updates. Keep them
+out of the single-Deal path. Require a dedicated grant limited to organization
+readback and Deal updates, then verify its sandbox identity and disclose
+the remaining record and field access before use.
 The [private reviewer](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md)
 now checks fresh linked records and both Connection organizations before
 Issue in source. A private commit remains ineligible for ordinary staging,

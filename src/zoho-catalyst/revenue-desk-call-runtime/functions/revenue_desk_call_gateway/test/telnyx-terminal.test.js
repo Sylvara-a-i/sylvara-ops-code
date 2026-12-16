@@ -81,6 +81,8 @@ function setup({ historical = false, legacyId = false } = {}) {
       const scope = id(canonicalJson(candidate(1, { company }).binding));
       const readback = 'readback_' + id(JSON.stringify([purpose, 'route', row.APPROVED_ROUTE_FINGERPRINT,
         scope, ...signers]));
+      // Mirror the two controller mutations represented by authorizationRows.
+      row.COUNT_VERSION = 2;
       return authorizationRows(row, rows('CONFIGURATION_VERSION_TABLE')[index], company,
         config.authorizationEventSecret, readback);
     });
@@ -104,6 +106,36 @@ function setup({ historical = false, legacyId = false } = {}) {
   return { host, run, admit, connected, candidate, rows, clock, deployment, calls: rows('CANONICAL_CALL_TABLE'),
     receipts: rows('EVENT_RECEIPT_TABLE') };
 }
+
+// The external journals enumerate their own records. Do not build an expected
+// inventory by scanning the same Catalyst rows the reader needs to verify.
+function inventoryInput(f, indexes = [], terminalIndexes = indexes, company = 'A') {
+  const { binding, admissionKey, terminalKey } = f.candidate(1, { company });
+  const list = (kind, signer, refs) => async reference => {
+    const entries = await Promise.all(refs.map(async index => {
+      const candidate = f.candidate(index, { company });
+      const [entry] = await (signer === admission ? candidate.readAdmission() : candidate.readTerminal());
+      return entry.facts;
+    }));
+    const facts = { ...reference, observedAt: f.clock.value, status: 'closed_complete',
+      count: entries.length, entriesDigest: id(JSON.stringify(entries.map(item => id(canonicalJson(item))))) };
+    return [{ ...signed(kind, facts, signer)[0], entries }];
+  };
+  return { binding, admissionKey, terminalKey,
+    readAdmissionInventory: list('admission_inventory', admission, indexes),
+    readTerminalInventory: list('terminal_inventory', terminal, terminalIndexes) };
+}
+
+async function expire(f) {
+  f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+  await assert.rejects(createRuntimeService(f.host).reconcileDeployment(f.deployment.DEPLOYMENT_ID),
+    { code: 'REPORT_RECONCILIATION_REQUIRED' });
+  assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
+}
+
+const inventory = (f, input = inventoryInput(f)) => createRuntimeService({
+  ...f.host, telnyxTerminal: input,
+}).reconcileInventory();
 
 test('Retell cannot claim a signed Telnyx deployment before or after its first admission', async () => {
   await assert.rejects(setup({ legacyId: true }).admit(), { code: 'TELNYX_EVIDENCE_HELD' });
@@ -506,6 +538,11 @@ test('the same counter closes at 25 or expiry and holds incomplete intake during
     assert.equal(f.deployment.STOP_REASON, expired ? 'seven_day_limit_reached' : 'call_limit_reached');
     assert.equal(f.deployment.STOPPED_AT, new Date(expired ? end : end - 1).toISOString());
     assert.equal(f.receipts.length, 156);
+    const refs = Array.from({ length: 26 }, (_, i) => i + 1);
+    const result = await inventory(f, inventoryInput(f, refs, refs.toReversed()));
+    assert.equal(result.connectedCalls, 26);
+    assert.equal(result.inFlightOvershoot, 1);
+    assert.equal(result.status, 'InventoryVerifiedReportHeld');
     await assert.rejects(f.admit(27));
     assert.equal(f.calls.length, 26);
     assert.equal((await f.run(26)).duplicate, true);
@@ -523,4 +560,194 @@ test('the same counter closes at 25 or expiry and holds incomplete intake during
     assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
     assert.equal(f.rows('OPERATION_TABLE').length, 0);
   }
+});
+
+test('a true zero needs independent current signed empties and never closes a client report', async () => {
+  const f = setup();
+  const input = inventoryInput(f);
+  const service = createRuntimeService({ ...f.host, telnyxTerminal: input });
+  assert.deepEqual(Object.keys(service), ['reconcileInventory']);
+  assert.equal(createRuntimeService(f.host).reconcileInventory, undefined);
+  await assert.rejects(service.reconcileInventory(), { code: 'TELNYX_EVIDENCE_HELD' });
+  await expire(f);
+  const before = structuredClone(f.host.store.rows);
+  const result = await service.reconcileInventory();
+  assert.equal(result.status, 'InventoryVerifiedReportHeld');
+  assert.equal(result.connectedCalls + result.inFlightOvershoot, 0);
+  assert.match(result.inventoryDigest, /^[a-f0-9]{64}$/);
+  assert.deepEqual(await inventory(f), result);
+  await assert.rejects(service.reconcileInventory({ stopReason: 'operator_requested' }));
+  await assert.rejects(queryClientReport(f.host.store, f.host.config, 'client_A', f.deployment.DEPLOYMENT_ID, f.clock.value),
+    { code: 'REPORT_RECONCILIATION_REQUIRED' });
+  assert.deepEqual(f.host.store.rows, before);
+});
+
+test('an empty cache, stale challenge or unapproved signer cannot attest a closed journal', async () => {
+  const f = setup();
+  await expire(f);
+  const input = inventoryInput(f);
+  const other = generateKeyPairSync('ed25519');
+  assert.throws(() => inventory(f, { ...input, readTerminalInventory: undefined }));
+  assert.throws(() => inventory(f, { ...input, readTerminalInventory: input.readAdmissionInventory }));
+  assert.throws(() => inventory(f, { ...input, ...f.candidate() }));
+  assert.throws(() => createRuntimeService({ ...f.host, telnyxTerminal: input, mailAdapter: {} }));
+  const cached = await input.readAdmissionInventory({
+    scope: id(canonicalJson(input.binding)), challenge: id('previous'), stoppedAt: f.deployment.STOPPED_AT,
+    stopReason: f.deployment.STOP_REASON,
+  });
+  const changed = (patch, signer = admission) => async ref => {
+    const [{ facts, entries }] = await input.readAdmissionInventory(ref);
+    return [{ ...signed('admission_inventory', { ...facts, ...patch }, signer)[0], entries }];
+  };
+  for (const reader of [
+    () => [], () => [...cached, ...cached], () => cached, changed({}, terminal),
+    changed({ scope: id('other deployment') }), changed({ status: 'partial' }), changed({ count: 1 }),
+    changed({ entriesDigest: id('foreign') }), changed({ stoppedAt: null }), changed({ stopReason: 'other' }),
+    changed({ observedAt: f.clock.value - 1 }), changed({ observedAt: f.clock.value + 1 }),
+    changed({ unexpected: true }), () => { throw new Error('private vendor detail'); },
+  ]) await assert.rejects(inventory(f, { ...input, readAdmissionInventory: reader }),
+    { code: 'TELNYX_EVIDENCE_HELD' });
+  await assert.rejects(inventory(f, { ...input, terminalKey: other.publicKey }), { code: 'TELNYX_EVIDENCE_HELD' });
+  const stalled = createRuntimeService({ ...f.host, config: { ...f.host.config, platformTimeoutMs: 10 },
+    telnyxTerminal: { ...input, readTerminalInventory: () => new Promise(() => {}) } });
+  await assert.rejects(stalled.reconcileInventory(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
+});
+
+test('unanswered and lost local admissions hold reconciliation until exact late settlement', async () => {
+  const f = setup();
+  await f.admit();
+  await expire(f);
+  await assert.rejects(inventory(f), { code: 'TELNYX_EVIDENCE_HELD' });
+  const original = f.receipts.splice(0);
+  await assert.rejects(inventory(f, inventoryInput(f, [1], [])), { code: 'TELNYX_EVIDENCE_HELD' });
+  await assert.rejects(inventory(f, inventoryInput(f, [], [1])), { code: 'TELNYX_EVIDENCE_HELD' });
+  f.receipts.push(...original);
+  await f.run();
+  const result = await inventory(f, inventoryInput(f, [1]));
+  assert.equal(result.connectedCalls, 1);
+  assert.equal(result.status, 'InventoryVerifiedReportHeld');
+  assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
+  assert.equal(f.rows('NOTIFICATION_TABLE').length + f.rows('OPERATION_TABLE').length
+    + f.rows('ANALYTICS_OUTBOX_TABLE').length, 0);
+});
+
+test('an operator stop still needs exact completed rollback evidence before inventory review', async () => {
+  const f = setup();
+  Object.assign(f.deployment, { TEST_STATUS: 'Stopped', STOP_REASON: 'operator_requested',
+    STOPPED_AT: new Date(f.clock.value).toISOString(), GO_LIVE_APPROVAL_STATUS: 'Revoked',
+    COUNT_VERSION: f.deployment.COUNT_VERSION + 1 });
+  await assert.rejects(inventory(f), { code: 'REPORT_RECONCILIATION_REQUIRED' });
+});
+
+test('automatic completion requires the approved state and every post-activation counter advance', async () => {
+  const f = setup();
+  await expire(f);
+  for (const approval of ['Revoked', 'Unapproved', 'Pending']) {
+    f.deployment.GO_LIVE_APPROVAL_STATUS = approval;
+    await assert.rejects(inventory(f), { code: 'TELNYX_EVIDENCE_HELD' });
+  }
+  f.deployment.GO_LIVE_APPROVAL_STATUS = 'Approved';
+  for (const version of [0, 2]) {
+    f.deployment.COUNT_VERSION = version;
+    await assert.rejects(inventory(f), { code: 'TELNYX_EVIDENCE_HELD' });
+  }
+  const counted = setup();
+  await counted.connected(1);
+  const beforeScan = counted.deployment.COUNT_VERSION;
+  await expire(counted);
+  assert.equal(counted.deployment.COUNT_VERSION, beforeScan + 1);
+  assert.equal((await inventory(counted, inventoryInput(counted, [1]))).connectedCalls, 1);
+  for (const version of [beforeScan - 1, beforeScan]) {
+    counted.deployment.COUNT_VERSION = version;
+    await assert.rejects(inventory(counted, inventoryInput(counted, [1])), { code: 'TELNYX_EVIDENCE_HELD' });
+  }
+  const late = setup();
+  await late.admit();
+  late.clock.value = Date.parse(late.deployment.EXPIRES_AT);
+  await late.run();
+  assert.equal(late.deployment.COUNT_VERSION, beforeScan);
+  assert.equal((await inventory(late, inventoryInput(late, [1]))).connectedCalls, 1);
+});
+
+test('the 25th append must explain the recorded cutoff even when a later admission settles first', async () => {
+  const f = setup();
+  for (let i = 1; i <= 23; i += 1) await f.connected(i);
+  await f.admit(24);
+  await f.admit(25);
+  await f.run(25);
+  f.clock.value += 1000;
+  await f.run(24);
+  const input = inventoryInput(f, Array.from({ length: 25 }, (_, i) => i + 1));
+  const cutoff = f.deployment.STOPPED_AT;
+  const keys = JSON.parse(f.deployment.COUNTED_CALL_KEYS_JSON);
+  assert.equal(f.deployment.STOP_REASON, 'call_limit_reached');
+  assert.equal((await inventory(f, input)).connectedCalls, 25);
+  f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+  for (const offset of [-1, 1]) {
+    f.deployment.STOPPED_AT = new Date(Date.parse(cutoff) + offset).toISOString();
+    await assert.rejects(inventory(f, input), { code: 'TELNYX_EVIDENCE_HELD' });
+  }
+  f.deployment.STOP_REASON = 'seven_day_limit_reached';
+  f.deployment.STOPPED_AT = f.deployment.EXPIRES_AT;
+  await assert.rejects(inventory(f, input), { code: 'TELNYX_EVIDENCE_HELD' });
+  f.deployment.STOP_REASON = 'call_limit_reached';
+  f.deployment.STOPPED_AT = cutoff;
+  [keys[23], keys[24]] = [keys[24], keys[23]];
+  f.deployment.COUNTED_CALL_KEYS_JSON = JSON.stringify(keys);
+  await assert.rejects(inventory(f, input), { code: 'TELNYX_EVIDENCE_HELD' });
+});
+
+test('two independent inventories reconcile identities in any order and reject duplicate or foreign facts', async () => {
+  const f = setup();
+  await f.connected(1);
+  await f.connected(2);
+  await expire(f);
+  const input = inventoryInput(f, [1, 2]);
+  const before = structuredClone(f.host.store.rows);
+  const result = await inventory(f, input);
+  assert.equal(result.connectedCalls, 2);
+  assert.deepEqual(await inventory(f, inventoryInput(f, [2, 1], [1, 2])), result);
+  for (const bad of [
+    inventoryInput(f, [1]), inventoryInput(f, [1, 1]), inventoryInput(f, [1, 2], [1, 1]),
+    inventoryInput(f, [1, 2], []), inventoryInput(f, [1, 3]),
+    { ...input, readAdmissionInventory: inventoryInput(f, [1, 2], [], 'B').readAdmissionInventory },
+    { ...input, readTerminalInventory: async ref => {
+      const signed = await input.readTerminalInventory(ref);
+      signed[0].entries[1].aiDurationMs = null;
+      return signed;
+    } },
+  ]) await assert.rejects(inventory(f, bad), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.deepEqual(f.host.store.rows, before);
+});
+
+test('readback requires each durable owner, unchanged canonical content and a stable closed window', async () => {
+  for (const alter of [
+    f => f.receipts.shift(),
+    f => { f.receipts[0].ROWID = '999'; },
+    f => { f.receipts[0].EVENT_KEY = id('foreign'); },
+    f => { f.receipts.find(r => r.RECEIPT_KIND === 'telnyx_terminal').STATUS = 'Processing'; },
+    f => { f.receipts.push({ ...f.receipts[0], ROWID: '998' }); },
+    f => { f.calls[0].CANONICAL_CALL_JSON = f.calls[0].CANONICAL_CALL_JSON.replace('"aiDurationMs":1901', '"aiDurationMs":1900'); },
+    f => { f.calls[0].CALL_VERSION += 1; },
+    f => { f.calls[0].HANDLED_RECORDED = false; },
+    f => { f.rows('NOTIFICATION_TABLE').push({ DEPLOYMENT_ID: f.deployment.DEPLOYMENT_ID }); },
+    f => { f.deployment.COUNTED_CALL_KEYS_JSON = JSON.stringify(['call_' + id('foreign')]); },
+    f => { f.deployment.STOP_REASON = 'call_limit_reached'; },
+    f => { f.deployment.STOPPED_AT = new Date(f.clock.value - 1).toISOString(); },
+  ]) {
+    const f = setup();
+    await f.connected();
+    await expire(f);
+    alter(f);
+    await assert.rejects(inventory(f, inventoryInput(f, [1])), { code: 'TELNYX_EVIDENCE_HELD' });
+  }
+  const f = setup();
+  await f.connected();
+  await expire(f);
+  const input = inventoryInput(f, [1]);
+  await assert.rejects(inventory(f, { ...input, readAdmissionInventory: ref => {
+    f.deployment.COUNT_VERSION += 1;
+    return input.readAdmissionInventory(ref);
+  } }), { code: 'TELNYX_EVIDENCE_HELD' });
 });

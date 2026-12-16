@@ -34,7 +34,18 @@ function createDemo(options = {}) {
   Object.freeze(config);
   const { origin, keySecret, verificationKey, eventSecret, qaMailbox, mailFrom, now, timeoutMs } = config;
   const keys = [keySecret, eventSecret];
-  const required = ['now', 'readConfirmation', 'submit', 'readInbox'];
+  const required = ['now', 'readConfirmation', 'readInbox'];
+  if (useTelnyx && config.mailProjectId !== undefined) {
+    check(config.mailProjectId === config.telnyx.effects?.projectId);
+  }
+  if (config.mailReaderOnly === true) {
+    // A reconciler never inherits an old worker's submission or call controls.
+    check(useTelnyx && config.submit === undefined && config.mailProjectId
+      && config.telnyx.tablet && config.telnyx.tablet.writer === undefined);
+  } else {
+    check(config.mailReaderOnly === undefined);
+    required.push('submit');
+  }
   if (!useTelnyx) {
     keys.push(verificationKey);
     required.push('readRoute', 'readCarrierEvidence');
@@ -275,6 +286,7 @@ function createDemo(options = {}) {
     if (useTelnyx) {
       check(plans.every(plan => plan.route.inboundWebhookUrl === origin + '/admit'));
       telnyx = require('./telnyx-runtime').createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt });
+      if (config.mailReaderOnly) return Object.freeze({ telnyx, close });
       return Object.freeze({ ...disabled, handle, telnyx, close });
     }
     return Object.freeze({ handle, admit, receive, close });

@@ -29,23 +29,31 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   const { keySecret, eventSecret, now, timeoutMs, telnyx: t } = config;
   const { assistantId, assistantVersionId, noticeMediaName, publicKey, request, connectionId,
     noticeVersion, templateRevision, toolSecret, effects } = t;
-  check(config.mode === 'offline_synthetic_v04' && typeof toolSecret === 'string'
-    && /^[A-Za-z0-9_.-]{32,256}$/.test(toolSecret) && ![keySecret, eventSecret].includes(toolSecret)
+  const receiptOnly = config.mailReaderOnly === true;
+  if (receiptOnly) {
+    check(t.tablet && t.callIndex && !t.watchdog && request === undefined && toolSecret === undefined
+      && effects?.projectId === t.tablet.projectId && typeof config.submit === 'undefined');
+  } else {
+    check(typeof toolSecret === 'string' && /^[A-Za-z0-9_.-]{32,256}$/.test(toolSecret)
+      && ![keySecret, eventSecret].includes(toolSecret)
+      && typeof effects?.claimCommand === 'function' && typeof effects.claimNotification === 'function');
+  }
+  check(config.mode === 'offline_synthetic_v04'
     && ['readRoute', 'readConsent'].every(name => typeof t[name] === 'function')
     && (Object.hasOwn(t, 'callIndex') ? !Object.hasOwn(t, 'readConversation') : typeof t.readConversation === 'function')
     && typeof effects?.commit === 'function' && typeof effects.verify === 'function'
-    && typeof effects.claimCommand === 'function'
-    && typeof effects.claimNotification === 'function' && typeof effects.verifyNotification === 'function');
+    && typeof effects.verifyNotification === 'function');
   const template = receptionistTemplate(t.model);
   identifier(connectionId, 'connection');
   identifier(noticeVersion, 'notice');
-  const wire = createTelnyxWire({ publicKey, now, request, assistantId, assistantVersionId, noticeMediaName });
+  const wire = !receiptOnly && createTelnyxWire({ publicKey, now, request, assistantId, assistantVersionId, noticeMediaName });
   const { voice } = ledger;
   const watchdog = t.watchdog && Object.freeze({ ...t.watchdog });
   const handoff = t.tablet && watchdog && createLegReader({ get: watchdog.get, connectionId, timeoutMs });
-  if (handoff) check(effects.projectId === t.tablet.projectId
-    && ['recordAnswer', 'readAnswer', 'readAnsweredCall', 'recordProgress', 'readProgress',
-      'stopCall', 'stopReservedLeg', 'requireOpen', 'requireMonitor']
+  if (handoff || receiptOnly) check(effects.projectId === t.tablet.projectId
+    && ['readAnsweredCall', 'recordProgress', 'readProgress']
+      .every(name => typeof effects[name] === 'function'));
+  if (handoff) check(['recordAnswer', 'readAnswer', 'stopCall', 'stopReservedLeg', 'requireOpen', 'requireMonitor']
       .every(name => typeof effects[name] === 'function'));
   const seal = (...parts) => keyedDigest(keySecret, 'telnyx-demo-v1', parts);
   const identity = event => seal('identity', connectionId, event.sessionId, event.legId, event.controlId);
@@ -56,11 +64,11 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   let index;
   if (Object.hasOwn(t, 'callIndex')) {
     check(Buffer.isBuffer(t.callIndex?.key)
-      && [keySecret, eventSecret, toolSecret].every(secret => !t.callIndex.key.equals(Buffer.from(secret))));
+      && [keySecret, eventSecret, ...(receiptOnly ? [] : [toolSecret])].every(secret => !t.callIndex.key.equals(Buffer.from(secret))));
     index = createTelnyxCallIndex({ settings: t.callIndex, voice, seal, step, callKey,
       authorize: verifyAdmission, timeoutMs });
   }
-  const progress = handoff && createProgress({ effects, seal, release, step, put, voice, ledger,
+  const progress = (handoff || receiptOnly) && createProgress({ effects, seal, release, step, put, voice, ledger,
     index, now, startParameters });
   const mail = progress && createMailProgress({ config, ledger, save: progress.save, load: progress.load, step, put });
   const read = async (reader, ref) => {
@@ -747,7 +755,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     } catch { put(key, 'hangup_pending', true); }
   }
 
-  const inspect = t.watchdog === undefined ? undefined : wire.watchdog({
+  const inspect = receiptOnly || t.watchdog === undefined ? undefined : wire.watchdog({
     settings: watchdog, connectionId, timeoutMs, now, evaluate, stop, unresolved: voice.unresolved,
   });
   let tablet;
@@ -756,6 +764,9 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     tablet = tabletReader({ config, ledger, plans, restore, verifyRoute: verifyCarrier, verifyConversation, step,
       refreshReceipt, recoverResult: progress && recoverResult, progress, mail });
   }
+  // Only a readResult projection is available to the receipt worker. It may
+  // persist a verified inbox observation, never bind a visit or drive a call.
+  if (receiptOnly) return Object.freeze({ tablet: Object.freeze({ readResult: tablet.readResult }) });
   return Object.freeze({ receive, tool, ...(inspect ? { inspect } : {}), ...(tablet ? { tablet } : {}) });
 }
 
