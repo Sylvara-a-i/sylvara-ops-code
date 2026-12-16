@@ -232,6 +232,8 @@ class DevelopmentBuildTests(unittest.TestCase):
                     self.assertNotIn("sales-demo/catalyst-effects.js", names)
                     self.assertNotIn("sales-demo/development-mail.js", names)
                     self.assertNotIn("sales-demo/zoho-mail.js", names)
+                    for isolated in ("alias-review", "alias-arrival", "alias-challenge", "alias-webhook"):
+                        self.assertNotIn(f"sales-demo/{isolated}.js", names)
                     self.assertNotIn("sales-demo/telnyx-runtime.js", names)
                     self.assertNotIn("sales-demo/telnyx-wire.js", names)
                     for key in (builder.PROGRESS_ENTRY, "sales-demo/catalyst-effect-insert.js",

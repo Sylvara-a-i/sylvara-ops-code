@@ -13,7 +13,7 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | --- | --- | --- | --- |
 | v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery with injected clients | No qualified receiving line or released assistant | Confirm media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
 | v0.4 · Operator | Private tablet, expiring setup and exact assignment reader | Owner confirmed the updated Safari link works and previously exercised Start, Stop and Clean display on iPad. Verified login redirect on desktop | Confirm fresh sign-in and saved bookmark reuse. Bind one approved call and measure setup, receipt and visible result |
-| v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with separate demo alias and independent receipt paths | Verified Development domain and sender. One send-only Connection. No connected mailbox reader or outgoing rule. The owner diagnostic is closed | Qualify grant, key enrollment and signed limited payload for the demo. Keep independent receipt, failure recovery and human acknowledgment as separate gates |
+| v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with separate demo alias and independent receipt paths | Verified Development domain and sender. One send-only Connection. Empty restricted enrollment table verified. No connected mailbox reader or outgoing rule. The owner diagnostic is closed | Qualify grant, key enrollment and signed limited payload for the demo. Keep independent receipt, failure recovery and human acknowledgment as separate gates |
 | v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) support separate sandbox readers | Both read-only Connections reached the intended sandbox in one Development Job. Only Modules and Fields were selected for sandbox population | Establish each grant revision and an approved synthetic fixture. Keep writers, launchers and shared Forms webhooks held pending isolated record checks and approved prefill |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
 | v0.5 · Reports | [Reporting](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md) reconciles corrections and preserves every supporting call | Five saved Development queries matched the reviewed definitions and source references. Freshness and settled identities remain open | Reconcile the exact cohort, private versions, authenticated delivery, receipt and CRM results |
@@ -141,13 +141,20 @@ signed arrival, wrong request, a policy change on restart, withdrawal and
 lost responses. No mailbox grant, live notification, independent delivery
 or office acknowledgment follows from this evidence.
 
+The empty Development enrollment table passed independent readback of
+its unique operation key, owner, mandatory encrypted content and restricted
+permissions. App administrators have read and insert access only. App
+users have no table access. Keep the table empty and the listener off
+until the one-time setup is authorized. No deployment, Mail rule, signing
+key, sent message or verified arrival follows from the schema check.
+
 The [enrollment package](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#one-time-mail-enrollment)
-can quarantine one encrypted setup candidate in Development. Synthetic
-tests cover competing registrations, a stalled read and a lost response.
-The tablet has a read-only projection and the listener has one arrival
-operation. These source changes do not establish the origin of a setup
-event. No registration, protected key installation or signed challenge
-has been verified with Mail.
+and [challenge review](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#verify-the-enrolled-alias)
+cover separate setup and signed test events in source. Synthetic cases
+exercise a wrapped candidate, changed rules and keys, overlapping writes,
+lost responses and independent evidence after restart. The challenge is
+excluded from the existing packages. Protected key retrieval, actual
+Limited Data List fields and native verification remain open.
 
 **Assisted handoff boundaries.** For the single-use Setup reviewer,
 the [linked-record comparison](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#one-acceptance-sequence-after-separate-approval)
