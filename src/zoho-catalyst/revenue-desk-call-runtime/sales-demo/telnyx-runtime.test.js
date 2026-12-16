@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { generateKeyPairSync, randomBytes, sign } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const { dirname, join } = require('node:path');
 const { fixture, company, keySecret, mailFrom, qaMailbox, NOW, finalNumber, empty, origin } = require('./demo-fixture');
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { createCatalystEffects } = require('./catalyst-effects');
@@ -20,7 +21,7 @@ const model = 'openai/gpt-5.4-mini';
 function cloud() {
   const rows = new Map();
   const state = { lose: false, mismatch: false, hide: false };
-  const config = Object.freeze({ projectId: '100', environment: 'Development' });
+  const config = Object.freeze({ projectId: '101', environment: 'Development' });
   const writer = { app: { config }, projectId: config.projectId };
   async function insert(target, row) {
     assert.equal(target.app, writer.app);
@@ -116,6 +117,7 @@ async function setup(t, useMail = false, watchdog) {
     async request({ path, body }) {
       const action = path.split('/').at(-1);
       commands.push({ action, body });
+      if (action === 'answer') await state.pauseAnswer?.();
       if (action === 'ai_assistant_start') await state.pauseStart?.();
       if (action === state.loseCommand) throw new Error('ambiguous');
       return { status: 200, body: { data: { result: 'ok', conversation_id: record.conversation } } };
@@ -181,7 +183,25 @@ async function setup(t, useMail = false, watchdog) {
     app = f.start(overrides);
     return app.telnyx.tablet;
   }
-  return { ...f, get app() { return app; }, useTablet, provider, pin, record, commands, packet, send, start, notice, gathered, playback, telnyx,
+  // A new file and effects instance, with only the synthetic provider and
+  // tablet stores shared. There is no copied visit or command journal.
+  function cold(edits = {}) {
+    const database = join(dirname(f.database), randomBytes(8).toString('hex') + '.demo.sqlite');
+    const rows = table => {
+      const reader = new DatabaseSync(database, { readOnly: true });
+      try { return reader.prepare('SELECT * FROM ' + table).all(); }
+      finally { reader.close(); }
+    };
+    const worker = f.start({ ...overrides, database,
+      telnyx: { ...overrides.telnyx, effects: provider.open() },
+      readConfirmation(callKey) {
+        const mapping = rows('DemoCalls').find(c => c.callKey === callKey);
+        return [{ admissionKey: mapping.admissionKey, callbackNumber: state.confirmed,
+          confirmedAt: record.start + 8300, status: 'final_confirmed' }];
+      }, ...edits });
+    return { ...worker.telnyx, rows };
+  }
+  return { ...f, get app() { return app; }, cold, useTablet, provider, pin, record, commands, packet, send, start, notice, gathered, playback, telnyx,
     admit, tool, initial, ended, hangup, consent, result, restart: (edits = {}) => f.start({ ...overrides, ...edits }) };
 }
 
@@ -226,11 +246,13 @@ async function linkedTablet(f) {
   const tablet = f.useTablet({ writer, auditor, operator, projectId: scope.projectId,
     readApproval: () => [state.authority] });
   const restart = () => f.restart().telnyx.tablet;
-  function stop() {
-    const content = JSON.stringify({ operator, at: f.state.at, id: 'stopped', visit: null });
-    journal.push({ EVENT_KIND: 'visit', ROWID: String(journal.length + 1), OPERATION_KEY: revision,
-      REVISION_KEY: digest(JSON.stringify(['visit', revision, content])), CONTENT: content });
+  function changeVisit(next) {
+    const previous = journal.findLast(row => row.EVENT_KIND === 'visit').REVISION_KEY;
+    const content = JSON.stringify({ operator, at: f.state.at, id: next ? 'next' : 'stopped', visit: next });
+    journal.push({ EVENT_KIND: 'visit', ROWID: String(journal.length + 1), OPERATION_KEY: previous,
+      REVISION_KEY: digest(JSON.stringify(['visit', previous, content])), CONTENT: content });
   }
+  const stop = () => changeVisit(null);
   const page = async (url, readResult = tablet.readResult) => {
     const res = { setHeader() {}, end(v) { this.body = v; } };
     await handle({ method: 'GET', url, headers: { cookie: '__Host-sylvara-visit=' + '5'.repeat(64) } },
@@ -240,7 +262,7 @@ async function linkedTablet(f) {
           origin: 'https://demo.development.catalystserverless.com' } });
     return res;
   };
-  return { state, tablet, page, restart, scope, visitKey, writer, stop };
+  return { state, tablet, page, restart, scope, visitKey, writer, stop, changeVisit };
 }
 
 test('server-bound visit joins the exact Telnyx request and reconciles Mail independently after restart', async t => {
@@ -379,6 +401,182 @@ function monitor() {
   } };
   return { settings, state, leg };
 }
+
+async function beginHandoff(t) {
+  const watch = monitor();
+  const f = await setup(t, true, watch.settings);
+  const device = await linkedTablet(f);
+  const link = await device.tablet.bind(device.scope, device.visitKey);
+  const init = f.packet('initiated', 10, f.initial);
+  return { f, device, link, watch, init };
+}
+
+test('a cold worker verifies the acknowledged answer before playback and completes the original visit', async t => {
+  const { f, device, link, init } = await beginHandoff(t);
+  f.provider.state.lose = true; // insert replies lost, independent reads still available
+  assert.equal(await f.app.telnyx.receive(init), 'observed');
+  f.stop(f.app);
+  const peer = f.cold();
+  assert.equal(peer.rows('DemoVisits').length, 0);
+  const event = f.packet('answered', 100);
+  assert.equal(await peer.receive(event), 'observed');
+  assert.equal(await peer.receive(init), 'replay');
+  assert.equal(await peer.receive(event), 'replay');
+  assert.equal(peer.rows('DemoVisits')[0].prepared, f.rows('DemoVisits')[0].prepared);
+  assert.equal(peer.rows('DemoVisits')[0].visitKey, device.visitKey);
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start']);
+  const rows = JSON.stringify([...f.provider.rows.values()]);
+  assert.doesNotMatch(rows, /Harbor|approved-a|555010|synthetic-leg|session-a|leg-a|notice-1|Drains/);
+  assert.equal(await peer.receive(f.packet('playback.started', 200)), 'observed');
+  assert.equal(await peer.receive(f.packet('playback.ended', 5300, f.playback)), 'observed');
+  assert.equal(await peer.receive(f.packet('dtmf.received', 5500, { digit: '1' })), 'observed');
+  assert.equal(await peer.receive(f.packet('gather.ended', 6700, f.gathered())), 'started');
+  assert.equal(await peer.receive(f.packet('conversation.created', 6800, { conversation_id: f.record.conversation })), 'waiting');
+  await peer.tool(f.tool());
+  await peer.receive(f.ended());
+  assert.equal(await peer.receive(f.hangup()), 'created');
+  f.state.arrived = f.state.at;
+  const result = await peer.tablet.readResult(device.scope, link);
+  assert.equal(result.request.callbackNumber, finalNumber);
+  assert.equal(result.delivery.receivedAt, f.state.at);
+  assert.equal(f.state.submitted.length, 1);
+  assert.equal(peer.rows('DemoRequests').length, 1);
+  assert.equal(await f.cold().receive(event), 'hold');
+  assert.equal(f.commands.filter(c => c.action === 'playback_start').length, 1);
+});
+
+test('two new workers receiving one signed answer never repeat answer or interrupt the playback winner', async t => {
+  const { f, init } = await beginHandoff(t);
+  assert.equal(await f.app.telnyx.receive(init), 'observed');
+  const packet = f.packet('answered', 100);
+  const workers = [f.cold(), f.cold()];
+  const replies = await Promise.all(workers.map(worker => worker.receive(packet)));
+  assert.deepEqual(replies.sort(), ['hold', 'observed']);
+  const winner = workers.find(worker => worker.rows('DemoVoiceSteps').some(row => row.stage === 'command.playback_start'));
+  const other = workers.find(worker => worker !== winner);
+  const playing = f.packet('playback.started', 200);
+  assert.equal(await f.app.telnyx.receive(playing), 'hold');
+  assert.equal(await other.receive(playing), 'hold');
+  assert.equal(await winner.receive(playing), 'observed');
+  f.state.at = NOW + 3300;
+  assert.equal(await f.app.telnyx.inspect(), 'hold');
+  assert.equal(await other.inspect(), 'hold');
+  assert.equal(await f.cold().inspect(), 'hold');
+  assert.equal(await winner.inspect(), 'watching');
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start']);
+});
+
+test('a cold worker needs exact answer redelivery after a delayed POST and cannot reopen an early hangup', async t => {
+  for (const stopped of [false, true]) {
+    const { f, init } = await beginHandoff(t);
+    const peer = f.cold();
+    let packet;
+    const observations = [];
+    f.state.pauseAnswer = async () => {
+      packet = f.packet('answered', 100);
+      observations.push(await peer.receive(packet));
+      if (stopped) observations.push(await peer.receive(f.packet('hangup', 120, { hangup_cause: 'normal_clearing' })));
+    };
+    assert.equal(await f.app.telnyx.receive(init), stopped ? 'hold' : 'observed');
+    assert.deepEqual(observations, stopped ? ['hold', 'hold'] : ['hold']);
+    assert.equal(await peer.receive(packet), stopped ? 'hold' : 'observed');
+    assert.equal(f.commands.filter(c => c.action === 'answer').length, 1);
+    assert.equal(f.commands.filter(c => c.action === 'playback_start').length, stopped ? 0 : 1);
+    assert.equal([...f.provider.rows.values()].some(r => r.KIND === 'answer_receipt'), !stopped);
+  }
+});
+
+test('a cold worker holds the prior answer after a new business takes the tablet', async t => {
+  const { f, init, device } = await beginHandoff(t);
+  assert.equal(await f.app.telnyx.receive(init), 'observed');
+  device.stop();
+  f.state.at++;
+  const { companyName, hours, services, serviceArea } = company('b');
+  device.changeVisit({ companyName, hours, preset: 'drain', services, serviceArea, expiresAt: f.state.at + 900000 });
+  const peer = f.cold();
+  assert.equal(await peer.receive(f.packet('answered', 100)), 'hold');
+  assert.equal(peer.rows('DemoVisits').length, 0);
+  assert.deepEqual(f.commands.map(c => c.action), ['answer']);
+});
+
+test('a cold worker can halt an answered leg without settling it or duplicating the stop', async t => {
+  const { f, init } = await beginHandoff(t);
+  assert.equal(await f.app.telnyx.receive(init), 'observed');
+  const answer = f.packet('answered', 100);
+  const stop = f.packet('hangup', 130, { hangup_cause: 'normal_clearing' });
+  const peer = f.cold();
+  assert.equal(await peer.receive(stop), 'hold');
+  assert.equal(await peer.receive(stop), 'hold');
+  assert.equal([...f.provider.rows.values()].filter(r => r.KIND === 'call_stop').length, 1);
+  assert.equal(await f.cold().receive(answer), 'hold');
+  assert.equal(peer.rows('DemoRequests').length, 0);
+  assert.deepEqual(f.commands.map(c => c.action), ['answer']);
+});
+
+test('a cold worker cannot begin notice playback if the tablet stops during its command claim', async t => {
+  const { f, init, device } = await beginHandoff(t);
+  assert.equal(await f.app.telnyx.receive(init), 'observed');
+  f.provider.state.pauseAction = 'playback_start';
+  f.provider.state.pauseCommand = device.stop;
+  assert.equal(await f.cold().receive(f.packet('answered', 100)), 'hold');
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'hangup']);
+  empty(f);
+});
+
+test('only a fresh, matching, live call and original current approval can restore an answer', async t => {
+  for (const fault of ['stopped', 'revoked', 'different setup', 'receipt', 'pair', 'wrong leg', 'wrong caller',
+    'inactive', 'different active call', 'deadline', 'terminal', 'route']) {
+    const { f, init, device, watch } = await beginHandoff(t);
+    assert.equal(await f.app.telnyx.receive(init), 'observed');
+    const edits = {};
+    const fields = {};
+    if (fault === 'stopped') device.stop();
+    if (fault === 'revoked') device.state.authority.status = 'revoked';
+    if (fault === 'different setup') edits.plans = [company('b')];
+    if (fault === 'receipt') f.provider.state.hideKind = 'answer_receipt';
+    if (fault === 'pair') f.provider.state.hideKind = 'reservation';
+    if (fault === 'wrong leg') fields.call_leg_id = 'leg-other';
+    if (fault === 'wrong caller') fields.from = '+12025550188';
+    if (fault === 'inactive') watch.state.alive = false;
+    if (fault === 'different active call') watch.leg.call_session_id = 'session-other';
+    if (fault === 'deadline') f.state.at = NOW + 3010;
+    if (fault === 'terminal') await f.app.telnyx.receive(f.hangup());
+    if (fault === 'route') f.pin.recording = true;
+    const peer = f.cold(edits);
+    assert.equal(await peer.receive(f.packet('answered', 100, fields)), 'hold', fault);
+    assert.equal(peer.rows('DemoVisits').length, 0, fault);
+    assert.deepEqual(f.commands.map(c => c.action), ['answer'], fault);
+  }
+});
+
+test('an answer claim without an acknowledged command never authorizes another worker', async t => {
+  for (const fault of ['lost answer', 'missing receipt', 'stop before dispatch']) {
+    const { f, device, init } = await beginHandoff(t);
+    if (fault === 'lost answer') f.state.loseCommand = 'answer';
+    if (fault === 'missing receipt') f.provider.state.rejectKind = 'answer_receipt';
+    if (fault === 'stop before dispatch') {
+      f.provider.state.pauseAction = 'reservation';
+      f.provider.state.pauseCommand = device.stop;
+    }
+    assert.equal(await f.app.telnyx.receive(init), 'hold', fault);
+    assert.equal(await f.cold().receive(f.packet('answered', 100)), 'hold');
+    assert.ok(![...f.provider.rows.values()].some(r => r.KIND === 'answer_receipt'));
+    assert.equal(f.commands.filter(c => c.action === 'answer').length, fault === 'stop before dispatch' ? 0 : 1);
+    assert.equal(f.commands.filter(c => c.action === 'playback_start').length, 0);
+    empty(f);
+  }
+});
+
+test('a tablet stop during the last consent observation prevents AI start', async t => {
+  const { f, device } = await beginHandoff(t);
+  await f.notice();
+  let reads = 0;
+  f.state.pauseConsent = () => { if (++reads === 2) device.stop(); };
+  assert.equal(await f.send('gather.ended', 6700, f.gathered()), 'hold');
+  assert.equal(reads, 2);
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'gather', 'hangup']);
+  empty(f);
+});
 
 async function pauseAssistantStart(f) {
   const worker = f.restart({ timeoutMs: 3000 });

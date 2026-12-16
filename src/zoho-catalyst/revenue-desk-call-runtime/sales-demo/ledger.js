@@ -29,14 +29,18 @@ function openLedger(filename, now, verifyPair) {
     }
   }
 
+  function insertVisit(plan, prepared) {
+    const { visitKey, authorizationId, journeyId, opensAt, expiresAt } = plan.route;
+    check(Number.isSafeInteger(prepared) && opensAt <= prepared && prepared <= now() && now() < expiresAt);
+    check(run('INSERT INTO DemoVisits VALUES (?,?,?,?,?,?,?,?,NULL)', visitKey, plan.owner,
+      plan.lineKey, authorizationId, journeyId, JSON.stringify(plan), prepared, expiresAt) === 1);
+  }
+
   function prepare(plan) {
     transaction(() => {
-      const { visitKey, authorizationId, journeyId, opensAt, expiresAt } = plan.route;
       const at = now();
-      check(opensAt <= at && at < expiresAt);
       run('UPDATE DemoVisits SET closed=? WHERE expires<=? AND closed IS NULL', at, at);
-      check(run('INSERT INTO DemoVisits VALUES (?,?,?,?,?,?,?,?,NULL)', visitKey, plan.owner,
-        plan.lineKey, authorizationId, journeyId, JSON.stringify(plan), at, expiresAt) === 1);
+      insertVisit(plan, at);
       active(plan);
     });
   }
@@ -194,6 +198,14 @@ function openLedger(filename, now, verifyPair) {
     });
   }
 
+  function bindCall(plan, callKey, identity) {
+    active(plan);
+    run('INSERT INTO DemoVoiceCalls VALUES (?,?,?) ON CONFLICT DO NOTHING',
+      plan.route.visitKey, callKey, identity);
+    const row = get('SELECT * FROM DemoVoiceCalls WHERE callKey=?', callKey);
+    check(row?.visitKey === plan.route.visitKey && row.identity === identity);
+  }
+
   // The signature and stage-specific authorization are checked by the
   // provider adapter. Only one contender can own a command-bearing step.
   const voice = Object.freeze({
@@ -202,13 +214,16 @@ function openLedger(filename, now, verifyPair) {
     transition: transaction,
     unresolved: () => Boolean(get(`SELECT 1 FROM DemoVoiceCalls c WHERE NOT EXISTS
       (SELECT 1 FROM DemoVoiceSteps s WHERE s.callKey=c.callKey AND s.stage='call.hangup') LIMIT 1`)),
-    bind(plan, callKey, identity) {
+    bind: (plan, key, identity) => transaction(() => bindCall(plan, key, identity)),
+    // Install the verified historical facts as one local cache entry. Never
+    // reprepare, extend or reopen a visit to make a late event fit.
+    restoreAnswer(plan, callKey, answer, storeSteps) {
       transaction(() => {
-        active(plan);
-        run('INSERT INTO DemoVoiceCalls VALUES (?,?,?) ON CONFLICT DO NOTHING',
-          plan.route.visitKey, callKey, identity);
-        const row = get('SELECT * FROM DemoVoiceCalls WHERE callKey=?', callKey);
-        check(row?.visitKey === plan.route.visitKey && row.identity === identity);
+        check(plan.route.visitKey === answer.visit);
+        if (!get('SELECT 1 FROM DemoVisits WHERE visitKey=?', answer.visit)) insertVisit(plan, answer.prepared);
+        check(active(plan) === answer.prepared);
+        bindCall(plan, callKey, answer.identity);
+        storeSteps();
       });
     },
     find: key => get(`SELECT v.snapshot,c.identity FROM DemoVoiceCalls c JOIN DemoVisits v USING(visitKey)

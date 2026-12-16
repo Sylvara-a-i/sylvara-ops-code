@@ -78,4 +78,4 @@ function createWatchdog({ settings, connectionId, timeoutMs, now, evaluate, stop
   };
 }
 
-module.exports = { createWatchdog };
+module.exports = { createLegReader, createWatchdog };

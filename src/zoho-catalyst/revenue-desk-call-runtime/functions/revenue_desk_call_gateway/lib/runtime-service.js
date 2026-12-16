@@ -865,6 +865,7 @@ function boundedPendingDeployments(rows, limit) {
 function createRuntimeService({
   store,
   mailAdapter,
+  telnyxTerminal = null,
   crmSummaryDispatcher = null,
   onTerminalReportReconciled = null,
   jobAdapter = null,
@@ -886,6 +887,28 @@ function createRuntimeService({
   const receiptTable = config.tables.EVENT_RECEIPT_TABLE;
   const callTable = config.tables.CANONICAL_CALL_TABLE;
   const notificationTable = config.tables.NOTIFICATION_TABLE;
+
+  // Private, isolated composition only. No HTTP handler or Job supplies these
+  // readers. This instance cannot accept a Retell event or dispatch any effect.
+  if (telnyxTerminal !== null) {
+    invariant(!mailAdapter && !jobAdapter && !crmSummaryDispatcher && !onTerminalReportReconciled
+      && config.mailMode === 'dry_run', 'INVALID_RUNTIME_CONFIGURATION',
+    'The terminal evidence reader requires an isolated Development runtime.');
+    return require('./telnyx-terminal').createTerminalReader(telnyxTerminal, {
+      config, store, now, claimExistingReceipt, mutateClaimedReceipt, insertOwnedCall,
+      countHandledCall, nextMutationTimestamp,
+      readDeployment: async (id) => {
+        const deployment = await loadDeployment(store,
+          await store.unique(deploymentTable, 'DEPLOYMENT_ID', id), config);
+        invariant(deployment.activationEvidenceValidated, 'CONFIGURATION_UNAVAILABLE',
+          'A verified activation is required for terminal settlement.');
+        const activation = authorizationReceiptData(
+          await store.unique(receiptTable, 'EVENT_KEY', deployment.activationEventKey),
+          deployment, config, 'Activation');
+        return { deployment, activation };
+      },
+    });
+  }
 
   async function materializeDeploymentOutbox(deploymentId, createdAt) {
     const row = await store.unique(deploymentTable, 'DEPLOYMENT_ID', deploymentId);
@@ -999,7 +1022,10 @@ function createRuntimeService({
       store.query(callTable, 'DEPLOYMENT_ID', deployment.deploymentId),
       store.query(notificationTable, 'DEPLOYMENT_ID', deployment.deploymentId),
     ]);
-    const providerReceipts = receipts.filter((row) => row.RECEIPT_KIND === 'provider_event');
+    // A pending Telnyx terminal blocks the report, including a crash before
+    // call insertion. Retell's retry scanner must never interpret it.
+    const providerReceipts = receipts.filter((row) => row.RECEIPT_KIND === 'provider_event'
+      || row.RECEIPT_KIND === 'telnyx_terminal');
     const inboundReceipts = receipts.filter((row) => row.RECEIPT_KIND === 'inbound_resolution');
     const completedProviderKeys = new Set(providerReceipts
       .filter((row) => row.STATUS === 'Completed').map((row) => row.CALL_KEY));
@@ -1200,10 +1226,9 @@ function createRuntimeService({
       new Date(timestamp).toISOString().slice(0, 10));
   }
 
-  async function upsertCall(eventData, callKey, owner, analysis, at) {
-    const canonical = canonicalCallObject(eventData, owner.deployment, callKey, owner.correlationId, analysis);
+  async function insertOwnedCall(canonical, owner, processingState, at) {
     const initial = {
-      CALL_KEY: callKey, CALL_VERSION: 1, CORRELATION_ID: owner.correlationId,
+      CALL_KEY: canonical.callKey, CALL_VERSION: 1, CORRELATION_ID: owner.correlationId,
       CLIENT_ID: owner.deployment.clientId, DEPLOYMENT_ID: owner.deployment.deploymentId,
       CONFIGURATION_VERSION_ID: owner.deployment.configurationVersionId,
       CONFIGURATION_VERSION: owner.deployment.configurationVersion,
@@ -1211,7 +1236,7 @@ function createRuntimeService({
       CAPABILITY_PROFILE: owner.deployment.capabilityProfile,
       BINDING_ID: owner.deployment.bindingId, BINDING_VERSION: owner.deployment.bindingVersion,
       CANONICAL_CALL_JSON: JSON.stringify(canonical), OUTCOME: canonical.outcome,
-      PROCESSING_STATE: analysis ? 'Analyzed' : 'AwaitingAnalysis', HANDLED_RECORDED: false,
+      PROCESSING_STATE: processingState, HANDLED_RECORDED: false,
       NOTIFICATION_STATE: null, STARTED_AT: canonical.startedAt, ENDED_AT: canonical.endedAt,
       SOURCE_REVISION: config.sourceRevision, SOURCE_ENVIRONMENT: config.environment, UPDATED_AT: at,
     };
@@ -1222,6 +1247,12 @@ function createRuntimeService({
       'CALL_OWNERSHIP_UNRESOLVED', 'Provider call identity is already bound elsewhere.');
     invariant(row.SOURCE_ENVIRONMENT === config.environment && /^[0-9a-f]{40}$/.test(row.SOURCE_REVISION),
       'CALL_OWNERSHIP_UNRESOLVED', 'Canonical call source audit identity is invalid.');
+    return row;
+  }
+
+  async function upsertCall(eventData, callKey, owner, analysis, at) {
+    const canonical = canonicalCallObject(eventData, owner.deployment, callKey, owner.correlationId, analysis);
+    const row = await insertOwnedCall(canonical, owner, analysis ? 'Analyzed' : 'AwaitingAnalysis', at);
     const durableCanonical = assertCanonicalCallIntegrity(row,
       parseJsonColumn(row.CANONICAL_CALL_JSON, 'CANONICAL_CALL_JSON'), owner.deployment);
     // Schema v1 never established authoritative provider duration or the new
@@ -1409,7 +1440,7 @@ function createRuntimeService({
     };
   }
 
-  async function countHandledCall(callKey, deployment) {
+  async function countHandledCall(callKey, deployment, admittedAt = null) {
     return store.mutate(
       deploymentTable,
       'DEPLOYMENT_ID',
@@ -1428,6 +1459,17 @@ function createRuntimeService({
         && keys.every((key) => /^call_[a-f0-9]{64}$/.test(key)),
       'CONFIGURATION_UNAVAILABLE', 'Handled-call convergence state is inconsistent.');
       if (keys.includes(callKey)) return null;
+      if (admittedAt !== null) {
+        invariant(current.ACTIVATION_EVENT_KEY === deployment.activationEventKey
+          && current.ACTUAL_START_AT === deployment.actualStartAt && current.EXPIRES_AT === deployment.expiresAt
+          && current.CLIENT_ID === deployment.clientId && current.NUMBER_LOOKUP_HASH === deployment.numberLookupHash
+          && current.BINDING_ID === deployment.bindingId && Number(current.BINDING_VERSION) === deployment.bindingVersion
+          && callLimit === deployment.callLimit && current.REPORT_RECONCILIATION_STATUS !== 'Completed'
+          && ['Live', 'Completed', 'Stopped'].includes(current.TEST_STATUS)
+          && (current.TEST_STATUS === 'Live' ? !current.STOPPED_AT && !current.STOP_REASON
+            : admittedAt < Date.parse(current.STOPPED_AT)),
+        'CALL_OWNERSHIP_UNRESOLVED', 'Admission conflicts with the current test window.');
+      }
       const nextKeys = [...keys, callKey];
       const observedAt = new Date(now()).toISOString();
       const reachedCallLimit = handledCount < callLimit && nextKeys.length >= callLimit;

@@ -142,6 +142,35 @@ An empty connection with no unresolved journal entry yields `idle`. A current ve
 
 Reserve answer, playback, gather and assistant start independently by visit, call and leg. The winning row's UUID is the provider command ID. Verify ownership before dispatch, recheck visit and route eligibility and refresh consent before starting AI. A dead worker may leave a claimed but unsent command. Reconcile without retry. The event handler and monitor use a shared local one-shot hangup claim so an unavailable external effect store cannot disable containment.
 
+#### First worker handoff
+
+The disabled [telephone runtime](telnyx-runtime.js) can resume at the signed
+answer event when both the private tablet reader and the independent monitor
+are present. Only the answer winner can store an acknowledgment. Use the same
+Development project and separate writer and reader identities. The immutable
+receipt binds both original reservation rows, the command and the visit
+revision. It contains keyed references and times. Never store the wire body.
+
+1. Require the original active assignment, approval, pinned release, exact
+   live call and an open stop record check. Reconstruct only the matching
+   catalog selection and the original preparation time. Never extend expiry.
+2. Deliver a signed answer on a second worker with an empty local journal.
+   The playback winner takes over monitoring. The earlier worker and losing
+   contenders must hold at their old deadlines. Verify one playback and no
+   additional answer. Interrupt the response and deliver a signed hangup
+   before the acknowledgment. The reserved leg must stay inhibited.
+3. Stop the tablet, replace the visit, change the leg or omit either row.
+   Verify zero continued commands and no cross-visit result. An answer
+   arriving before acknowledgment needs bounded redelivery of the same
+   authenticated event. Never reissue the command to manufacture a receipt.
+
+**Hosted use remains closed.** The tests keep subsequent progress, control
+and intake on the winning journal. Before listening, qualify durable event
+delivery, monitor takeover after a second failure, independent containment of
+orphans, shared later steps, real storage visibility and command timing.
+Disable ingress and restore the prior route on failure. Retain the claims,
+signed evidence and stop markers for independent reconciliation.
+
 The [effect writer](catalyst-effect-insert.js) belongs only in the private
 telephone host. The operator and historical Job packages exclude it.
 Pass a writer with the managed SDK app and independently pinned project ID,

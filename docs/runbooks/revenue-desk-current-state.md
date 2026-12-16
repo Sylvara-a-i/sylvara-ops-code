@@ -67,6 +67,18 @@ desktop read the original corrected example while the expired Request
 screen showed no earlier details. At this later check the iPad sequence
 contained eight Starts and seven Stops. The remaining visit expired.
 
+The [visit closure update](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/249)
+was installed in Development. The signed-in desktop check started and
+stopped one fictional visit. The closure confirmation was visible. Independent
+readback found the two corresponding events and unchanged proof rows.
+The signed-out operator remained restricted. Repeat on the iPad.
+
+**Telephone continuity in source.** An independent synthetic worker can
+verify the original answer and take over notice playback. The losing monitor
+holds. The [handoff checklist](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#first-worker-handoff)
+tracks remaining hosted event delivery and recovery. No listener, receiving
+line or external assistant has been activated by this change.
+
 **Notification ownership in source.** The private telephone runtime binds
 the envelope to the stored request and all delivery observations to the
 winning claim. An acknowledged insert alone cannot authorize a send.
@@ -77,9 +89,11 @@ mailbox diagnostic closed. The tablet uses only the effect reader.
 **Free-test limits in source.** The call counter and expiry scanner check
 the same deadline under the count version. Previously admitted calls settle
 after the limit. A late 25th call cannot move the end in CRM or Analytics
-past expiry. Keep prior manual and earlier limit stops. The current gateway
-fixtures use historical carrier identities. Require a separately qualified
-Telnyx connection, terminal identity and routing restoration for a pilot.
+past expiry. Keep prior manual and earlier limit stops. The isolated
+[Telnyx reader](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#telnyx-free-test-evidence-boundary)
+checks synthetic connected-call evidence and leaves intake unresolved.
+Require authenticated admission inventory before report closure, qualified
+native signers, reporting reconciliation and routing restoration for a pilot.
 
 **CRM boundary.** The current CRM inventory supersedes the historical empty
 sandbox page recorded below. A configuration sandbox exists. Its presence
@@ -89,6 +103,9 @@ now checks fresh linked records and both Connection organizations before
 Issue in source. A private commit remains ineligible for ordinary staging,
 approval and activation even after signing. Only the private reader can
 prepare an inactive candidate after current signature and revocation checks.
+The [journal candidate](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#single-use-development-storage-candidate)
+has synthetic proof of one reservation and one signed append. Actual table
+isolation, timing and independent readback remain open.
 Reconcile any earlier private records marked as ordinary successes separately.
 Keep the writer unregistered pending review of authority and all Voice
 consumers of the signed receipt. Both assisted forms, the route controller and the reporting

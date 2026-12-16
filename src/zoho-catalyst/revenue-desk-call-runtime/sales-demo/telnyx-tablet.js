@@ -7,6 +7,7 @@ const { notification, submissionEvidence } = require('./notifications');
 const { findLink, linkFor } = require('./tablet-binding');
 const { current } = require('./development-operator');
 const { check } = require('./ledger');
+const { selectProfile } = require('./evidence');
 
 const TABLE = 'DemoOperatorEventsV1';
 
@@ -66,25 +67,54 @@ async function delivery(plan, row, config, accepted) {
  * independent approval reader. Never infer a permit from name, recent use,
  * caller number, or an operator's editable setup fields.
  */
-function tabletReader({ config, ledger, restore, verifyRoute, verifyConversation, step, refreshReceipt }) {
+function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConversation, step, refreshReceipt }) {
   const { now, keySecret, timeoutMs, telnyx: { tablet, effects } } = config;
   const { operator, projectId } = tablet;
   check(typeof tablet.readApproval === 'function' && typeof refreshReceipt === 'function'
     && typeof operator === 'string' && /^[a-f0-9]{64}$/.test(operator)
     && typeof projectId === 'string' && /^[1-9]\d{0,29}$/.test(projectId));
-  async function approved(scope, visitKey) {
+  async function verifyApproval(scope, plan) {
     check(scope.projectId === projectId && scope.operator === operator);
-    const saved = ledger.byVisit(visitKey);
-    check(saved);
-    const plan = restore(saved);
-    ledger.active(plan);
+    const { visitKey } = plan.route;
     const expected = { projectId: scope.projectId, operator: scope.operator, revision: scope.revision, visitKey,
       owner: plan.owner, authorizationId: plan.route.authorizationId, journeyId: plan.route.journeyId,
       expiresAt: plan.route.expiresAt, status: 'verified_active' };
     const records = await bounded(() => tablet.readApproval(Object.freeze({ projectId: scope.projectId, operator: scope.operator,
       revision: scope.revision, visitKey })), timeoutMs);
     check(Array.isArray(records) && records.length === 1 && isDeepStrictEqual(records[0], expected));
+  }
+
+  async function approved(scope, visitKey) {
+    const saved = ledger.byVisit(visitKey);
+    check(saved);
+    const plan = restore(saved);
     ledger.active(plan);
+    await verifyApproval(scope, plan);
+    ledger.active(plan);
+    return plan;
+  }
+
+  // Recover only the catalog entry committed by the original answer. The
+  // current tablet supplies the selection, never an alternative visit key.
+  async function recoverAssignment({ visit, revision }) {
+    const head = await current(tablet.auditor, operator, now);
+    check(head.visit && head.revision === revision && effects.projectId === projectId);
+    const scope = { operator, projectId, ...head };
+    const link = await findLink(tablet.auditor, scope, timeoutMs);
+    check(link?.visitKey === visit);
+    const matches = [];
+    for (const source of plans) {
+      let candidate;
+      try { candidate = selectProfile(source, keySecret, head.visit); }
+      catch { continue; } // The selected services may be outside this catalog entry.
+      if (candidate.route.visitKey === visit) matches.push(candidate);
+    }
+    const [plan] = matches;
+    check(matches.length === 1 && linkFor(scope, plan, keySecret).CONTENT === JSON.stringify(link));
+    await verifyRoute(plan);
+    await verifyApproval(scope, plan);
+    const fresh = await current(tablet.auditor, operator, now);
+    check(fresh.visit && fresh.revision === revision);
     return plan;
   }
 
@@ -99,6 +129,7 @@ function tabletReader({ config, ledger, restore, verifyRoute, verifyConversation
     await approved(scope, link.visitKey);
     const fresh = await current(tablet.auditor, operator, now);
     check(fresh.visit && fresh.revision === head.revision);
+    return head.revision;
   }
 
   async function bind(input, visitKey) {
@@ -167,7 +198,7 @@ function tabletReader({ config, ledger, restore, verifyRoute, verifyConversation
     return Object.freeze({ revision: scope.revision, request: Object.freeze(request), delivery: Object.freeze(status) });
   }
 
-  return Object.freeze({ bind, readResult, requireAssignment });
+  return Object.freeze({ bind, readResult, requireAssignment, recoverAssignment });
 }
 
 module.exports = { tabletReader };

@@ -1960,6 +1960,239 @@ test("single-use inactive preparation withholds the candidate without confirmed 
   assert.deepEqual(prepared.unresolved, ["NOTIFICATION_HANDOFF_ACKNOWLEDGMENT_REQUIRED"]);
 });
 
+const journalHeld = /^Error: Private journal held\. Preserve both slots and reconcile\.$/;
+
+// Only the storage boundary is synthetic. Use the same reviewer, lease,
+// journal history, post-close authority and Voice reader as a private host.
+async function lifetimeFixture(t) {
+  const { journalScopeDigest, createJournal, createHistory } = require("./catalyst-single-use-journal");
+  const f = await singleFixture(t);
+  const { deps, state, current, journal } = f;
+  const { pinned } = state.independent;
+  const digest = label => createHash("sha256").update(label).digest("hex");
+  const managed = label => ({ principalHash: digest(label), connectionHash: digest(label + " connector"),
+    versionHash: digest(label + " version") });
+  const storage = { claimTableHash: digest("reserve"), commitTableHash: digest("commit"),
+    reader: managed("journal read"), inserter: managed("journal insert") };
+  const scope = structuredClone({ pinned, storage, intent: state.intent });
+  const material = deps.config.workflowKeyMaterial;
+  const approvedDigest = journalScopeDigest({ ...scope, material });
+  const { claimTableHash, commitTableHash } = storage;
+  const ledger = { claims: [], commits: [], calls: [], closed: false };
+  const table = name => {
+    if (name === claimTableHash) return ledger.claims;
+    if (name === commitTableHash) return ledger.commits;
+    throw new Error("Unbound table");
+  };
+  const base = challenge => ({ challenge, projectHash: pinned.projectHash, observedAt: current.ms });
+  const options = {
+    scope, approvedDigest, material, now: deps.now,
+    readAuthority: async ({ challenge }) => {
+      ledger.onAudit?.();
+      return { ...base(challenge), approvedDigest,
+        principalHash: pinned.auditorPrincipalHash, environment: "development", mode: ledger.closed ? "read" : "insert",
+        preserved: true, exclusiveLifetimeSlots: true, immutableRows: true, transportAttempts: 1,
+        managedSeparatePrincipals: true, authoritativeMillis: true, active: true, revoked: false,
+        writerDisabled: ledger.closed, routeInactive: true, ...ledger.drift };
+    },
+    readRows: async ({ tableHash, limit, challenge, projectHash, expectedBinding }) => {
+      assert.equal(limit, 2);
+      assert.ok(projectHash === pinned.projectHash &&
+        require("node:util").isDeepStrictEqual(expectedBinding, storage.reader));
+      if (tableHash === claimTableHash) ledger.onRead?.();
+      return { ...base(challenge), tableHash, rows: structuredClone(table(tableHash)),
+        binding: storage.reader, ...ledger.readDrift };
+    },
+  };
+  const insertOnce = async ({ tableHash, fields, challenge, projectHash, expectedBinding, deadline,
+    signal, beforeDispatch }) => {
+    assert.ok(current.ms < deadline && projectHash === pinned.projectHash &&
+      require("node:util").isDeepStrictEqual(expectedBinding, storage.inserter));
+    const rows = table(tableHash);
+    if (ledger.beforeSend) await ledger.beforeSend(signal);
+    beforeDispatch();
+    ledger.calls.push(tableHash === claimTableHash ? "claim" : "commit");
+    if (ledger.closed || rows.some(row => fields.SLOT === row.fields.SLOT)) throw new Error("Storage conflict");
+    const row = { fields: structuredClone(fields), rowId: String(ledger.calls.length), committedAt: current.ms };
+    rows.push(row);
+    if (tableHash === claimTableHash) {
+      journal.events.push({ attempt: fields.ATTEMPT, decision: fields.DECISION, seal: fields.SEAL });
+    } else journal.events.push(JSON.parse(fields.RECEIPT));
+    ledger.afterInsert?.(row, ledger.calls.at(-1));
+    return { ...base(challenge), tableHash, binding: storage.inserter, rowId: row.rowId, inserted: true,
+      ...ledger.insertDrift };
+  };
+  const writer = () => createJournal({ ...options, insertOnce });
+  Object.assign(journal, writer());
+  const reader = createHistory(options);
+  f.options.readHistory = reader.read;
+  const keys = require("./deal-entry-receipt").locks(deps.config, state.intent);
+  const staging = f.options.readStagingAuthority;
+  f.options.readStagingAuthority = async challenge => ({
+    ...await staging(challenge), ...await reader.readCommit(keys[0]),
+  });
+  return { ...f, writer, reader, ledger, keys, journalOptions: options, insertOnce };
+}
+
+test("lifetime journal binds the original Deal once and verifies the real signed inactive reader after close", async t => {
+  const f = await lifetimeFixture(t);
+  await f.commit();
+  const { ledger, reader, keys, journal } = f;
+  assert.deepEqual(ledger.calls, ["claim", "commit"]);
+  assert.equal(f.state.writes.length, 1);
+  assert.ok(!Object.hasOwn(reader, "appendOnce") && !Object.hasOwn(reader, "reserveOnce"));
+  await assert.rejects(reader.read(keys[0]), journalHeld);
+  ledger.closed = true;
+  const rows = await reader.read(keys[0]);
+  assert.ok(require("node:util").isDeepStrictEqual(rows, journal.events));
+  const verified = await f.readSource();
+  assert.equal(verified.signedAuthorizationVerified, true);
+  assert.equal(verified.authorized, false);
+  assert.equal((await inactivePreparation(f).run()).status, "prepared_local_only");
+  await assertOrdinaryVoiceHeld(f);
+  await assert.rejects(f.writer().read(keys[0]), journalHeld);
+  assert.equal(ledger.calls.length, 2);
+  const commit = ledger.commits[0];
+  for (const mutate of [
+    row => row.committedAt--,
+    row => row.committedAt = journal.events[1].body.expiresAt,
+    row => row.fields.RECEIPT += " ",
+    row => row.fields.RECEIPT = "x".repeat(8193),
+    row => row.fields.CLAIM_ROW = "88",
+    row => row.fields.ROW_MAC = "a".repeat(64),
+  ]) {
+    const row = structuredClone(commit);
+    mutate(row);
+    ledger.commits[0] = row;
+    await assert.rejects(f.readSource, unavailable);
+  }
+  ledger.commits[0] = commit;
+  ledger.claims.push(structuredClone(ledger.claims[0]));
+  await assert.rejects(f.readSource, unavailable);
+  ledger.claims.length = 0;
+  await assert.rejects(f.readSource, unavailable);
+  assert.equal(ledger.calls.length, 2);
+});
+
+test("lifetime journal rejects unapproved pins, managed identities and changed storage before writes", async t => {
+  const f = await lifetimeFixture(t);
+  const { journalScopeDigest, createHistory, createJournal } = require("./catalyst-single-use-journal");
+  const { journalOptions: options, insertOnce } = f;
+  assert.throws(() => createHistory({ ...options, insertOnce }), journalHeld);
+  for (const mutate of [
+    scope => scope.pinned.environment = "production",
+    scope => scope.storage.claimTableHash = scope.storage.commitTableHash,
+    scope => scope.storage.inserter = scope.storage.reader,
+    scope => scope.storage.reader.principalHash = scope.pinned.writer.principalHash,
+    scope => scope.intent.dealId = scope.pinned.contactId,
+  ]) {
+    const scope = structuredClone(options.scope);
+    mutate(scope);
+    const approvedDigest = journalScopeDigest({ ...scope, material: options.material });
+    assert.throws(() => createJournal({ ...options, scope, approvedDigest, insertOnce }), journalHeld);
+  }
+  for (const key of ["entryId", "uniqueId"]) {
+    const scope = structuredClone(options.scope);
+    scope.intent[key] += "1";
+    assert.throws(() => createJournal({ ...options, scope, insertOnce }), journalHeld);
+  }
+  for (const drift of [{ revoked: true }, { authoritativeMillis: false }, { transportAttempts: 2 },
+    { immutableRows: false }, { exclusiveLifetimeSlots: false }, { approvedDigest: "0".repeat(64) }]) {
+    f.ledger.drift = drift;
+    await assert.rejects(f.journal.read(f.keys[0]), journalHeld);
+  }
+  f.ledger.drift = null;
+  f.ledger.readDrift = { binding: options.scope.storage.inserter };
+  await assert.rejects(f.commit, commitHeld);
+  assert.equal(f.ledger.calls.length + f.state.writes.length, 0);
+});
+
+for (const fault of ["lost claim", "wrong acknowledgment", "late claim", "lost commit", "late commit"]) {
+  test("lifetime journal holds without redispatch on " + fault, async t => {
+    const f = await lifetimeFixture(t);
+    const { ledger, current, keys, journal } = f;
+    if (fault === "wrong acknowledgment") ledger.insertDrift = { rowId: "81" };
+    ledger.afterInsert = (row, type) => {
+      if (fault === "lost " + type) throw new Error("Synthetic provider detail");
+      if (fault === "late " + type) row.committedAt = current.ms += 30_000;
+    };
+    await assert.rejects(f.commit, commitHeld);
+    const dispatched = fault.endsWith("commit");
+    assert.equal(f.state.writes.length, Number(dispatched));
+    assert.deepEqual(ledger.calls, dispatched ? ["claim", "commit"] : ["claim"]);
+    const deadline = ledger.claims[0].fields.DEADLINE_MS;
+    const budget = { deadline: current.ms + 5000, signal: new AbortController().signal };
+    await assert.rejects(journal.reserveOnce(keys, journal.events[0], deadline, budget), journalHeld);
+    await assert.rejects(f.writer().reserveOnce(keys, journal.events[0], deadline, budget), journalHeld);
+    await assert.rejects(f.writer().appendOnce(keys[0], journal.events[0], journal.events[1], budget), journalHeld);
+    await assert.rejects(f.commit, commitHeld);
+    ledger.closed = true;
+    if (fault.startsWith("late")) await assert.rejects(f.reader.read(keys[0]), journalHeld);
+    else {
+      const retained = await f.reader.read(keys[0]);
+      assert.ok(require("node:util").isDeepStrictEqual(retained, journal.events));
+    }
+    assert.equal(ledger.calls.length, dispatched ? 2 : 1);
+  });
+}
+
+for (const operation of ["reserveOnce", "appendOnce"]) {
+  for (const delay of ["cumulative reads", "transport resolution"]) {
+    test("lifetime journal prevents late " + operation + " after " + delay, async t => {
+      const { journal, ledger, current, commit, state } = await lifetimeFixture(t);
+      const write = journal[operation];
+      const start = current.ms;
+      journal[operation] = (...args) => {
+        if (delay === "cumulative reads") {
+          ledger.onAudit = () => { current.ms += 3000; };
+          ledger.onRead = () => { current.ms += 3000; };
+        } else ledger.beforeSend = () => { current.ms += 5000; };
+        return write(...args);
+      };
+      await assert.rejects(commit, commitHeld);
+      assert.equal(current.ms - start, delay === "cumulative reads" ? 6000 : 5000);
+      assert.deepEqual(ledger.calls, operation === "reserveOnce" ? [] : ["claim"]);
+      assert.equal(state.writes.length, operation === "reserveOnce" ? 0 : 1);
+    });
+  }
+}
+
+test("lifetime journal revokes dispatch on an outer timeout even when its wall clock stalls", async t => {
+  const { ledger, commit, state } = await lifetimeFixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let started, finish;
+  const waiting = new Promise(resolve => { started = resolve; });
+  ledger.beforeSend = signal => new Promise(resolve => { finish = resolve; started(signal); });
+  const result = assert.rejects(commit, commitHeld);
+  const signal = await waiting;
+  t.mock.timers.tick(5000);
+  await result;
+  assert.equal(signal.aborted, true);
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ledger.calls.length + state.writes.length, 0);
+});
+
+test("one lifetime insert wins a concurrent claim and every other identity remains denied", async t => {
+  const { keys, writer, ledger, current } = await lifetimeFixture(t);
+  const claim = { attempt: require("node:crypto").randomUUID(), decision: "a".repeat(64), seal: "b".repeat(64) };
+  const deadline = current.ms + 30_000;
+  const budget = { deadline: current.ms + 5000, signal: new AbortController().signal };
+  for (const i of keys.keys()) {
+    const changed = [...keys];
+    changed[i] = "e".repeat(64);
+    await assert.rejects(writer().reserveOnce(changed, claim, deadline, budget), journalHeld);
+  }
+  assert.equal(ledger.calls.length, 0);
+  const results = await Promise.allSettled([writer(), writer()].map(j => j.reserveOnce(keys, claim, deadline, budget)));
+  assert.equal(results.filter(r => r.status === "fulfilled" && r.value === true).length, 1);
+  assert.equal(results.filter(r => r.status === "rejected" && journalHeld.test(String(r.reason))).length, 1);
+  assert.equal(ledger.claims.length, 1);
+  assert.deepEqual(ledger.calls, ["claim", "claim"]);
+  await assert.rejects(writer().reserveOnce(keys, claim, deadline, budget), journalHeld);
+  assert.equal(ledger.calls.length, 2);
+});
+
 // Exercise the backend contract across real database closes. Only synthetic
 // fixtures use this temporary file. It is never a hosted storage fallback.
 function diskJournal(t) {
