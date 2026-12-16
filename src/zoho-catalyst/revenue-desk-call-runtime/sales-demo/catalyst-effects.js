@@ -67,7 +67,7 @@ function createCatalystEffects(options, insert = insertEffectOnce) {
 // must never stand in for either of these private roles.
 const aliasRoles = new WeakMap();
 
-function aliasSettings(value, fields) {
+function exactSettings(value, fields) {
   check(value && !types.isProxy(value) && Object.getPrototypeOf(value) === Object.prototype
     && Reflect.ownKeys(value).length === fields.length && fields.every(name =>
       Object.hasOwn(Object.getOwnPropertyDescriptor(value, name) ?? {}, 'value')));
@@ -78,9 +78,9 @@ function createAliasEffects(options, insert) {
   const receiver = Object.hasOwn(options, 'writer');
   const fields = ['environment', 'table', 'auditor', 'keySecret', 'timeoutMs'];
   if (receiver) fields.push('writer');
-  aliasSettings(options, fields);
+  exactSettings(options, fields);
   if (receiver) {
-    aliasSettings(options.writer, ['app', 'projectId']);
+    exactSettings(options.writer, ['app', 'projectId']);
     check(options.writer?.app && (insert === undefined || typeof insert === 'function'));
     insert ??= insertEffectOnce;
   } else check(options.writer === undefined && insert === undefined);
@@ -93,7 +93,27 @@ function isAliasEffects(store, receiver) {
   return typeof receiver === 'boolean' && aliasRoles.get(store) === receiver;
 }
 
-function createEffects({ environment, table, writer, auditor, keySecret, timeoutMs }, insert, aliasOnly) {
+// The private binder can observe whether this visit has already been used.
+// Only the call worker can assign the incoming call. Neither the cold tablet
+// nor a narrowed copy of a general worker can stand in for the binder.
+const assignments = new WeakMap();
+
+function createAssignmentEffects(options, insert = insertEffectOnce) {
+  exactSettings(options, ['environment', 'table', 'writer', 'auditor', 'keySecret', 'timeoutMs', 'callKey']);
+  exactSettings(options.writer, ['app', 'projectId']);
+  const { callKey, keySecret } = options;
+  check(isCall(callKey) && typeof keySecret === 'string' && keySecret.length >= 32 && typeof insert === 'function');
+  const store = createEffects(options, insert, false, callKey);
+  assignments.set(store, { callKey, keySecret });
+  return store;
+}
+
+function isAssignmentEffects(store, projectId, callKey, keySecret) {
+  const pin = assignments.get(store);
+  return !!pin && store.projectId === projectId && pin.callKey === callKey && pin.keySecret === keySecret;
+}
+
+function createEffects({ environment, table, writer, auditor, keySecret, timeoutMs }, insert, aliasOnly, assignmentKey) {
   const reader = aliasOnly && !writer;
   const app = writer?.app;
   const projectId = reader ? auditor?.config?.projectId : writer?.projectId;
@@ -442,7 +462,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     return Object.freeze(Object.fromEntries(entries));
   }
 
-  async function recordProgress({ callKey, stage, content, command = null }, signal) {
+  async function recordProgress({ callKey, stage, content, command = null }, signal, checkBeforeInsert = undefined) {
     signal?.throwIfAborted();
     const value = checkedProgress(stage, content, command);
     const operation = callOperation('progress/' + stage, callKey);
@@ -457,6 +477,13 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
       if (prior) return prior;
     }
     const candidate = progressRow(operation, value, value.command?.owner ?? randomUUID(), reference);
+    if (assignmentKey) {
+      // The prior-row read could outlast approval. Bound only the recheck
+      // here so a late result can never continue into the insert.
+      signal?.throwIfAborted();
+      const ready = await bounded(checkBeforeInsert, timeoutMs);
+      check(ready === undefined || ready === true);
+    }
     signal?.throwIfAborted();
     const row = await insertAndRead(candidate, signal);
     if (value.command || row.OWNER === candidate.OWNER) check(row.SEAL === candidate.SEAL);
@@ -511,6 +538,8 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
 
   async function insertAndRead(row, signal) {
     check(target && (!aliasOnly || row.KIND === 'alias_arrival'));
+    if (assignmentKey) check(row.KIND === 'call_progress'
+      && row.OPERATION_KEY === callOperation('progress/prepared', assignmentKey));
     requireTarget();
     let outcome;
     let attempted = false;
@@ -543,6 +572,19 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
       && actual.CALL_KEY === row.CALL_KEY && actual.LEG_KEY === row.LEG_KEY && actual.RECEIPT_KEY === row.RECEIPT_KEY);
     return actual;
   }
+  if (assignmentKey) return Object.freeze({
+    projectId,
+    async readProgress(input) {
+      exactSettings(input, ['callKey', 'stage']);
+      check(input.callKey === assignmentKey && ['prepared', 'assigned'].includes(input.stage));
+      return readProgress({ callKey: assignmentKey, stage: input.stage });
+    },
+    async recordProgress(input, signal, checkBeforeInsert) {
+      exactSettings(input, ['callKey', 'stage', 'content']);
+      check(input.callKey === assignmentKey && input.stage === 'prepared' && typeof checkBeforeInsert === 'function');
+      return recordProgress({ callKey: assignmentKey, stage: 'prepared', content: input.content }, signal, checkBeforeInsert);
+    },
+  });
   const reads = { projectId, readAnsweredCall, readProgress, readProgressBatch, verifyNotification,
     readAliasArrival, verify: (kind, key, binding, report = null, evidence = null) =>
       commit(kind, key, binding, report, evidence, true) };
@@ -552,5 +594,5 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     recordAnswer, readAnswer, recordProgress, stopCall, stopReservedLeg, requireOpen, requireMonitor });
 }
 
-module.exports = { createCatalystEffects, createAliasEffects, isAliasEffects, createEffectReader, createEffectRows,
-  EffectPending, TABLE };
+module.exports = { createCatalystEffects, createAliasEffects, isAliasEffects, createAssignmentEffects, isAssignmentEffects,
+  createEffectReader, createEffectRows, EffectPending, TABLE };

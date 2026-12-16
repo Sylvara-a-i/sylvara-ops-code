@@ -106,7 +106,27 @@ operator revision on both sides of the insert. Two unique columns protect
 both directions of the assignment. Reconcile ambiguous inserts by readback.
 Never bind from a browser action or derive authority from the setup form.
 
-With `telnyx.catalyst`, the private host calls
+For a dedicated Development worker, use the [private assignment
+factory](development-assignment.js). It is disabled by default. Pin
+one server-selected project, operator, revision and visit key, one
+reviewed catalog entry, the exact Development origin, Mail policy,
+carrier configuration and independent approval and route readers.
+The selector and plan never come from tablet parameters. Use
+`createAssignmentEffects` with the progress address for this one visit.
+Only the preparation and assignment markers are readable. Only preparation
+can be written. A full worker, a tablet reader or a copy of either cannot
+serve as the assignment store.
+
+Invoke the returned `bind()` with no arguments. A successful result means
+the reviewed visit link and preparation time have been independently
+read back. Call admission still requires the original approval, verified
+route, fresh consent and exclusive call ownership. This source has no
+registered endpoint or schedule. It needs no local ledger, telephone
+commands, intake tool or Mail submission permission. Do not deploy it
+as part of the operator client. Verify the actual host and separate
+reader and writer grants before any Development trial.
+
+In the existing full worker with `telnyx.catalyst`, the host calls
 `tablet.bind({ projectId, operator, revision }, visitKey)`. Use the exact
 approved revision and the key of the reviewed route. Supply two distinct
 SDK clients with frozen Development configurations. The host reads the

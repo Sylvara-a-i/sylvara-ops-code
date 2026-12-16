@@ -7,14 +7,13 @@ const { lineKey, variables, evidenceDigest, exact } = require('./evidence');
 const { authenticateTool, intake } = require('./telnyx-intake');
 const { createTelnyxWire } = require('./telnyx-wire');
 const { createTelnyxCallIndex } = require('./telnyx-call-index');
-const { receptionistTemplate } = require('./telnyx-template');
 const { projectTelnyxUsage } = require('./telnyx-usage');
 const { bounded, launchOperationKey } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { identifier, unixMillis } = require('../functions/revenue_desk_call_gateway/lib/validation');
 const { notifyOnce, submissionEvidence } = require('./notifications');
 const { EffectPending } = require('./catalyst-effects');
-const { tabletReader } = require('./telnyx-tablet');
+const { tabletReader, assignmentRelease } = require('./telnyx-tablet');
 const { createLegReader } = require('./telnyx-watchdog');
 const { createProgress } = require('./telnyx-progress');
 const { createMailProgress } = require('./telnyx-mail-progress');
@@ -28,7 +27,7 @@ class CommandTaken extends Error {}
 function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt }) {
   const { keySecret, eventSecret, now, timeoutMs, telnyx: t } = config;
   const { assistantId, assistantVersionId, noticeMediaName, publicKey, request, connectionId,
-    noticeVersion, templateRevision, toolSecret, effects } = t;
+    toolSecret, effects } = t;
   const receiptOnly = config.mailReaderOnly === true;
   const aliasReplay = receiptOnly && config.mailAliasOnly === true;
   if (receiptOnly) {
@@ -52,9 +51,6 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   } else if (t.tablet) {
     check(typeof effects.reserveInboxCheck === 'function' && typeof effects.readInboxClosed === 'function');
   }
-  const template = receptionistTemplate(t.model);
-  identifier(connectionId, 'connection');
-  identifier(noticeVersion, 'notice');
   const wire = !receiptOnly && createTelnyxWire({ publicKey, now, request, assistantId, assistantVersionId, noticeMediaName });
   const { voice } = ledger;
   const watchdog = t.watchdog && Object.freeze({ ...t.watchdog });
@@ -65,15 +61,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       .every(name => typeof effects[name] === 'function'));
   if (handoff) check(['recordAnswer', 'readAnswer', 'stopCall', 'stopReservedLeg', 'requireOpen', 'requireMonitor']
       .every(name => typeof effects[name] === 'function'));
-  const seal = (...parts) => keyedDigest(keySecret, 'telnyx-demo-v1', parts);
+  const { seal, release, verifyCarrier } = assignmentRelease(config, read);
   const identity = event => seal('identity', connectionId, event.sessionId, event.legId, event.controlId);
   const stopKey = event => 'call_' + identity(event);
   const callKey = event => 'call_' + keyedDigest(eventSecret, 'telnyx-session/1', [event.sessionId]);
-  // Bind the mail policy before preparation. A restarted worker must never
-  // reinterpret an alias visit as permission to inspect an inbox or vice versa.
-  const release = seal(config.mailAliasOnly ? 'release/alias-only/1' : 'release',
-    connectionId, assistantId, assistantVersionId, templateRevision,
-    noticeVersion, noticeMediaName, template.digest);
   let index;
   if (Object.hasOwn(t, 'callIndex')) {
     check(Buffer.isBuffer(t.callIndex?.key)
@@ -84,14 +75,14 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   const progress = (handoff || receiptOnly) && createProgress({ effects, seal, release, step, put, voice, ledger,
     index, now, startParameters });
   const mail = progress && createMailProgress({ config, ledger, progress, step, put });
-  const read = async (reader, ref) => {
+  async function read(reader, ref) {
     let rows;
     try { rows = await bounded(() => reader(Object.freeze(ref)), timeoutMs); }
     catch { throw new PendingRead(); }
     if (Array.isArray(rows) && rows.length === 0) throw new PendingRead();
     check(Array.isArray(rows) && rows.length === 1);
     return rows[0];
-  };
+  }
 
   function step(key, stage) {
     const row = voice.step(key, stage);
@@ -126,21 +117,6 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   async function verifyRoute(plan) {
     await verifyCarrier(plan);
     if (tablet) return tablet.requireAssignment(plan);
-  }
-
-  async function verifyCarrier(plan) {
-    const r = plan.route;
-    check(r.binding.agentId === assistantId && r.agentVersion === templateRevision && r.noticeVersion === noticeVersion);
-    const current = await read(t.readRoute, { routeId: r.routeId, visitKey: r.visitKey });
-    check(current.status === 'verified_active' && current.visitKey === r.visitKey
-      && current.connectionId === connectionId && current.receivingLine === r.receivingLine
-      && current.testCaller === r.testCaller && current.webhookUrl === r.inboundWebhookUrl
-      && current.modifiedAt === r.routeModifiedAt && current.noticeMediaName === noticeMediaName
-      && current.noticeVersion === r.noticeVersion && current.assistantId === assistantId
-      && current.assistantVersionId === assistantVersionId && current.immutableRelease === true
-      && current.templateDigest === template.digest && current.model === template.model
-      && current.autoAnswerAgent === false && current.fallback === false && current.recording === false
-      && current.retention === false && current.crossCallMemory === false && current.preConsentMediaIsolated === true);
   }
 
   async function disconnect(event, key, exclusiveAnswer = false) {

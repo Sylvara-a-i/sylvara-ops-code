@@ -51,7 +51,13 @@ effects and the operator journal were unchanged. Keep the Job unscheduled
 and the original proof closed. Contention, physical disconnection and a
 linked telephone result remain open.
 
-**Visit to call.** The [private host](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#assign-one-telephone-result)
+**Visit to call.** The [assignment-only worker](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-assignment.js)
+prepares one approved operator revision without granting the tablet
+telephone or Mail commands. Its two stored results are the visit link
+and sealed preparation time. A partial pair stays on hold. Synthetic
+tests exercise a restart, lost replies, stale permission and the original
+call worker. Nothing is installed or scheduled for assignment. The
+[private host](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#assign-one-telephone-result)
 can bind an approved operator revision across fresh workers in source
 tests. The test begins at the authenticated visit form without a local
 preparation session. An empty carrier list on a shared worker holds for

@@ -11,7 +11,9 @@ const { catalystSender, originalMail, mailTarget, fixture, company, keySecret, m
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { createDevelopmentReceiptReader, createDevelopmentAliasReceiver } = require('./development-receipt-reader');
 const { createAliasWebhook } = require('./alias-webhook');
-const { createCatalystEffects, createAliasEffects, createEffectRows } = require('./catalyst-effects');
+const { createCatalystEffects, createAliasEffects, createAssignmentEffects, createEffectRows } = require('./catalyst-effects');
+const { createDevelopmentAssignment } = require('./development-assignment');
+const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { preparePlan } = require('./evidence');
 const { receptionistTemplate } = require('./telnyx-template');
 
@@ -81,7 +83,8 @@ function cloud() {
   const open = () => createCatalystEffects(options, insert);
   const { writer: excluded, ...auditOnly } = options;
   const alias = receiver => receiver ? createAliasEffects(options, insert) : createAliasEffects(auditOnly);
-  return { options, open, alias, store: open(), state, rows };
+  const assignment = callKey => createAssignmentEffects({ ...options, callKey }, insert);
+  return { options, open, alias, assignment, store: open(), state, rows };
 }
 
 function mailboxSettings(f, readerOnly) {
@@ -341,13 +344,14 @@ async function linkedTablet(f, readOffice, selection) {
     assert.deepEqual(JSON.parse(journal[0].CONTENT).visit, visit);
     scope.revision = authority.revision = journal[0].REVISION_KEY;
   }
-  const tablet = f.useTablet({ writer, auditor, operator, projectId: scope.projectId, readOffice,
+  const tabletOptions = { writer, auditor, operator, projectId: scope.projectId, readOffice,
     insertAssignment: ({ app, projectId }, row) => {
       assert.equal(app, writer);
       assert.equal(projectId, scope.projectId);
       return app.datastore().table('DemoOperatorEventsV1').insertRow(row);
     },
-    readApproval: ref => state.readApproval ? state.readApproval(ref) : [state.authority] });
+    readApproval: ref => state.readApproval ? state.readApproval(ref) : [state.authority] };
+  const tablet = f.useTablet(tabletOptions);
   const restart = () => f.restart().telnyx.tablet;
   function changeVisit(next) {
     const previous = journal.findLast(row => row.EVENT_KIND === 'visit').REVISION_KEY;
@@ -368,7 +372,8 @@ async function linkedTablet(f, readOffice, selection) {
     return res;
   };
   const selector = { projectId: scope.projectId, operator, revision: scope.revision };
-  return { state, tablet, page, restart, selector, scope, visitKey, writer, auditor, stop, changeVisit };
+  return { state, tablet, page, restart, selector, scope, visitKey, writer, auditor, stop, changeVisit,
+    insertAssignment: tabletOptions.insertAssignment, readApproval: tabletOptions.readApproval };
 }
 
 function receiptProof(html) {
@@ -550,6 +555,207 @@ async function unassignedWorker(t, selection, aliasOnly) {
   const bind = () => f.cold(aliasOnly ? aliasSender(f) : {}).tablet.bind(device.selector, device.visitKey);
   return { f, device, bind, watch, env, config };
 }
+
+function assignmentHost({ f, device, env }, mailAliasOnly = false) {
+  const { auditor, writer, selector, visitKey, readApproval } = device;
+  const callKey = 'call_' + keyedDigest(keySecret, 'telnyx-demo-v1',
+    ['demo-progress/1', 'visit', selector.projectId, visitKey, selector.revision]);
+  return { enabled: true, env, origin: devOrigin, selector: { ...selector }, visitKey, keySecret,
+    now: f.config.now, timeoutMs: 5000, plans: structuredClone(f.config.plans), mailAliasOnly,
+    telnyx: { assistantId, assistantVersionId, connectionId, model, noticeMediaName, noticeVersion: 'notice-1',
+      templateRevision: 7, readRoute: f.telnyx.readRoute, tablet: { auditor, writer, readApproval },
+      effects: f.provider.assignment(callKey) } };
+}
+
+test('the private assignment host is disabled by default and cannot take a caller selection or dispatch capability', async t => {
+  assert.equal(createDevelopmentAssignment(), undefined);
+  assert.equal(createDevelopmentAssignment({ enabled: false }), undefined);
+  const fixture = await unassignedWorker(t);
+  const { f, device } = fixture;
+  const settings = assignmentHost(fixture);
+  const open = input => createDevelopmentAssignment(input, device.insertAssignment);
+  const worker = open(settings);
+  assert.deepEqual(Reflect.ownKeys(worker), ['bind']);
+  assert.ok(Object.isFrozen(worker));
+  await assert.rejects(async () => worker.bind(device.selector, device.visitKey));
+  const { telnyx } = settings;
+  for (const patch of [
+    { submit() {} }, { readInbox() {} }, { mailAliasOnly: 1 }, { selector: device.scope },
+    { plans: [...settings.plans, company('b')] }, { visitKey: 'f'.repeat(64) },
+    { selector: { ...device.selector, revision: 'b'.repeat(64) } },
+    ...[{ request() {} }, { toolSecret }, { callIndex: f.telnyx.callIndex }, { watchdog: {} },
+      { tablet: { ...telnyx.tablet, readOffice() {} } }, { effects: f.provider.open() },
+      { effects: Object.freeze({ ...telnyx.effects }) }, { effects: f.provider.assignment('call_' + 'c'.repeat(64)) }]
+      .map(extra => ({ telnyx: { ...telnyx, ...extra } })),
+  ]) await assert.rejects(async () => open({ ...settings, ...patch }).bind());
+  assert.equal(device.state.inserts, 0);
+  assert.equal(f.provider.rows.size, 0);
+  assert.equal(f.commands.length, 0);
+});
+
+test('the private assignment survives both lost replies and a restart and is readable by the original cold worker', async t => {
+  for (const alias of [false, true]) {
+    const fixture = await unassignedWorker(t, { companyName: 'Harbor West Plumbing', hours: 'Sat 8 AM-2 PM CT',
+      services: ['Drains'], serviceArea: ['00010'] }, alias);
+    const { f, device } = fixture;
+    const bind = () => createDevelopmentAssignment(assignmentHost(fixture, alias), device.insertAssignment).bind();
+    f.provider.state.lose = true; // The journal fixture also loses the assignment reply.
+    const link = await bind();
+    f.provider.state.lose = false;
+    const original = structuredClone(f.provider.rows);
+    f.state.at += 50;
+    assert.equal(link.visitKey, device.visitKey);
+    await assert.rejects(createDevelopmentAssignment(assignmentHost(fixture, !alias), device.insertAssignment).bind());
+    assert.deepEqual(await bind(), link);
+    assert.deepEqual(f.provider.rows, original);
+    assert.equal(device.state.inserts, 1);
+    assert.deepEqual(device.state.journal.map(row => row.EVENT_KIND), ['visit', 'telephone_visit']);
+    assert.deepEqual([...original.values()].map(row => row.KIND), ['call_progress']);
+    const read = createDevelopmentReceiptReader(alias ? aliasHost(fixture) : receiptHost(fixture));
+    assert.match((await device.page('/request', read)).body, /Check for request/);
+    assert.equal(f.commands.length, 0);
+    assert.equal(f.state.submitted.length, 0);
+    const peer = f.cold(alias ? aliasSender(f) : {});
+    assert.equal(await peer.receive(f.packet('initiated', 100, f.initial)), 'observed');
+    assert.deepEqual(f.commands.map(c => c.action), ['answer']);
+    await assert.rejects(bind());
+    assert.equal(device.state.inserts, 1);
+  }
+});
+
+test('the private assignment requires one current approval and rejects drift before writes', async t => {
+  const fixture = await unassignedWorker(t);
+  const { f, device } = fixture;
+  const { authority } = device.state;
+  for (const result of [[], [authority, authority], [{ ...authority, owner: 'other' }],
+    [{ ...authority, status: 'revoked' }], [{ ...authority, revision: 'e'.repeat(64) }]]) {
+    device.state.readApproval = () => result;
+    await assert.rejects(createDevelopmentAssignment(assignmentHost(fixture), device.insertAssignment).bind());
+  }
+  delete device.state.readApproval;
+  for (const drift of [
+    settings => { settings.enabled = false; },
+    settings => { settings.selector.revision = 'f'.repeat(64); },
+    settings => { settings.mailAliasOnly = true; },
+    settings => { settings.plans[0].route.noticeVersion = 'changed'; },
+    settings => { settings.telnyx.tablet.readApproval = () => [authority]; },
+    settings => { settings.telnyx.effects = f.provider.open(); },
+    settings => { settings.env = { X_ZOHO_CATALYST_ENVIRONMENT: 'Production' }; },
+  ]) {
+    const settings = assignmentHost(fixture);
+    const worker = createDevelopmentAssignment(settings, device.insertAssignment);
+    drift(settings);
+    await assert.rejects(worker.bind());
+  }
+  f.pin.fallback = true;
+  await assert.rejects(createDevelopmentAssignment(assignmentHost(fixture), device.insertAssignment).bind());
+  assert.equal(device.state.inserts, 0);
+  assert.equal(f.provider.rows.size, 0);
+  assert.equal(f.commands.length, 0);
+});
+
+test('private assignment cannot repair an incomplete or conflicting link on restart', async t => {
+  for (const conflict of [false, true]) {
+    const fixture = await unassignedWorker(t);
+    const { f, device } = fixture;
+    const bind = () => createDevelopmentAssignment(assignmentHost(fixture), device.insertAssignment).bind();
+    if (conflict) {
+      const link = await bind();
+      device.state.journal[1].CONTENT = JSON.stringify({ ...link, seal: 'f'.repeat(64) });
+    } else {
+      f.provider.state.rejectKind = 'call_progress';
+      await assert.rejects(bind());
+      delete f.provider.state.rejectKind;
+    }
+    const prior = structuredClone(f.provider.rows);
+    await assert.rejects(bind());
+    assert.equal(device.state.inserts, 1);
+    assert.deepEqual(f.provider.rows, prior);
+    assert.equal(f.commands.length, 0);
+  }
+});
+
+test('private assignment holds if the permit expires during the last lookup or approval before insertion', async t => {
+  const { linkFor } = require('./tablet-binding');
+  for (const phase of ['lookup', 'approval']) {
+    const fixture = await unassignedWorker(t);
+    const { f, device } = fixture;
+    const { state, scope } = device;
+    const plan = preparePlan(f.config.plans[0], keySecret, scope.visit);
+    const key = linkFor(scope, plan, keySecret).OPERATION_KEY;
+    let lookups = 0;
+    state.onLookup = sql => {
+      // The first read decides whether this is a restart. The second is
+      // the exact preimage read immediately before attempting a new link.
+      if (!sql.includes(key) || ++lookups !== 2) return;
+      if (phase === 'lookup') f.state.at = state.authority.expiresAt;
+      else state.readApproval = () => {
+        f.state.at = state.authority.expiresAt;
+        return [state.authority];
+      };
+    };
+    await assert.rejects(createDevelopmentAssignment(assignmentHost(fixture), device.insertAssignment).bind());
+    assert.equal(f.state.at, state.authority.expiresAt);
+    assert.equal(state.inserts, 0);
+    assert.equal(f.provider.rows.size, 0);
+  }
+});
+
+test('private assignment cannot complete a competing link discovered on the final pre-insert read', async t => {
+  const { linkFor } = require('./tablet-binding');
+  const fixture = await unassignedWorker(t);
+  const { f, device } = fixture;
+  const plan = preparePlan(f.config.plans[0], keySecret, device.scope.visit);
+  const row = linkFor(device.scope, plan, keySecret);
+  let lookups = 0;
+  device.state.onLookup = sql => {
+    if (sql.includes(row.OPERATION_KEY) && ++lookups === 2) device.state.journal.push({ ...row, ROWID: '2' });
+  };
+  await assert.rejects(createDevelopmentAssignment(assignmentHost(fixture), device.insertAssignment).bind());
+  delete device.state.onLookup;
+  assert.equal(device.state.journal.length, 2);
+  await assert.rejects(createDevelopmentAssignment(assignmentHost(fixture), device.insertAssignment).bind());
+  assert.equal(device.state.inserts, 0);
+  assert.equal(f.provider.rows.size, 0);
+  assert.equal(f.commands.length, 0);
+});
+
+test('private assignment cannot publish preparation after a definitive duplicate even with an identical winner', async t => {
+  const fixture = await unassignedWorker(t);
+  const { f, device } = fixture;
+  const competingInsert = (_, row) => {
+    device.state.journal.push({ ...row, ROWID: '2' });
+    return 'duplicate';
+  };
+  await assert.rejects(createDevelopmentAssignment(assignmentHost(fixture), competingInsert).bind());
+  assert.equal(device.state.journal.length, 2);
+  await assert.rejects(createDevelopmentAssignment(assignmentHost(fixture), device.insertAssignment).bind());
+  assert.equal(device.state.inserts, 0);
+  assert.equal(f.provider.rows.size, 0);
+  assert.equal(f.commands.length, 0);
+});
+
+test('private assignment rechecks carrier and approval after the last progress lookup before publication', async t => {
+  for (const fault of ['carrier', 'approval']) {
+    const fixture = await unassignedWorker(t);
+    const { f, device } = fixture;
+    const bind = () => createDevelopmentAssignment(assignmentHost(fixture), device.insertAssignment).bind();
+    f.provider.state.onRead = () => {
+      if (!device.state.inserts) return;
+      if (fault === 'carrier') f.pin.fallback = true;
+      else device.state.authority.status = 'revoked';
+    };
+    await assert.rejects(bind());
+    assert.ok(f.pin.fallback || device.state.authority.status === 'revoked');
+    delete f.provider.state.onRead;
+    device.state.authority.status = 'verified_active';
+    f.pin.fallback = false;
+    await assert.rejects(bind());
+    assert.equal(device.state.inserts, 1);
+    assert.equal(f.provider.rows.size, 0);
+    assert.equal(f.commands.length, 0);
+  }
+});
 
 async function callbackFixture(t, selection, aliasOnly) {
   const { f, device, bind, watch, env, config } = await unassignedWorker(t, selection, aliasOnly);
