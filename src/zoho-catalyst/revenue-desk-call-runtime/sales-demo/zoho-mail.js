@@ -154,10 +154,6 @@ function createZohoMailAdapter(config = {}) {
   }
   if (readerOnly) verifyInbox();
   else verifyDispatch();
-  const reader = { fetch(url, init) {
-    verifyInbox();
-    return audit.fetch(url, init);
-  } };
 
   async function run(action, external, verify) {
     const controller = new AbortController();
@@ -202,7 +198,13 @@ function createZohoMailAdapter(config = {}) {
     }, options?.signal, verifyDispatch);
   }
 
-  function readInbox(subject, context) {
+  function readInbox(subject, context, checkAccess) {
+    // The narrower visit permission can end between two pages of a scan.
+    const reader = { fetch(url, init) {
+      checkAccess?.();
+      verifyInbox();
+      return audit.fetch(url, init);
+    } };
     return run(async signal => {
       const { claimed, operationKey, messageKey, payloadDigest } = context;
       validateKeys(subject, operationKey, messageKey, payloadDigest);
@@ -232,7 +234,7 @@ function createZohoMailAdapter(config = {}) {
   // A fresh reconciliation worker can hold only the inbox grant. No sender
   // credential renewal or submit method is needed to prove an earlier delivery.
   return Object.freeze({ readInbox, mailProjectId: projectId,
-    ...(readerOnly ? { mailReaderOnly: true } : { submit }) });
+    ...(readerOnly ? { mailReaderOnly: true, verifyInbox } : { submit }) });
 }
 
 module.exports = { createZohoMailAdapter };

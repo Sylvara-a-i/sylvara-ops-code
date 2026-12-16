@@ -1,6 +1,5 @@
 'use strict';
 
-const { DatabaseSync } = require('node:sqlite');
 const { readFileSync } = require('node:fs');
 const { isAbsolute, join } = require('node:path');
 const { randomUUID } = require('node:crypto');
@@ -13,8 +12,23 @@ function check(ok) {
 // implicit table access on the existing Launch or Free Test storage accounts.
 function openLedger(filename, now, verifyPair) {
   check(typeof filename === 'string' && isAbsolute(filename) && filename.endsWith('.demo.sqlite'));
+  return createLedger(filename, now, verifyPair);
+}
+
+// Only the receipt reader may use disposable state. Reconstruct every fact
+// from independent records on each lookup, including after a failed read.
+// The durable ledger used for rehearsal never falls back to this database.
+async function withReceiptView(now, verifyPair, read) {
+  const ledger = createLedger(':memory:', now, verifyPair);
+  try { return await read(ledger); }
+  finally { ledger.close(); }
+}
+
+function createLedger(filename, now, verifyPair) {
+  const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(filename);
-  db.exec(readFileSync(join(__dirname, 'schema.sql'), 'utf8'));
+  try { db.exec(readFileSync(join(__dirname, 'schema.sql'), 'utf8')); }
+  catch (error) { db.close(); throw error; }
   const get = (sql, ...params) => db.prepare(sql).get(...params);
   const run = (sql, ...params) => db.prepare(sql).run(...params).changes;
   function transaction(fn) {
@@ -333,4 +347,4 @@ function openLedger(filename, now, verifyPair) {
     close: () => db.close() });
 }
 
-module.exports = { openLedger, check };
+module.exports = { openLedger, withReceiptView, check };

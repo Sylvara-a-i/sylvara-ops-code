@@ -9,6 +9,7 @@ const { dirname, join } = require('node:path');
 const { catalystSender, originalMail, mailTarget, fixture, company, keySecret, mailFrom, qaMailbox, NOW,
   finalNumber, empty, origin } = require('./demo-fixture');
 const { createZohoMailAdapter } = require('./zoho-mail');
+const { createDevelopmentReceiptReader } = require('./development-receipt-reader');
 const { createCatalystEffects } = require('./catalyst-effects');
 const { preparePlan } = require('./evidence');
 const { receptionistTemplate } = require('./telnyx-template');
@@ -79,11 +80,12 @@ function cloud() {
   return { options, open, store: open(), state, rows };
 }
 
-function mailbox(f, readerOnly = false) {
+function mailboxSettings(f, readerOnly) {
   const shared = { environment: 'Development', dataCenter: 'US', expiresAt: NOW + 150000 };
   const ok = data => Response.json({ status: { code: 200, description: 'success' }, data });
   const outbound = readerOnly ? undefined : catalystSender(shared, data => {
     f.state.submitted.push(data);
+    f.state.at += f.state.acceptanceDelay ?? 0;
     if (f.state.lost) throw new Error('no acknowledgment');
     return Response.json({ status: 'success', data });
   });
@@ -99,9 +101,13 @@ function mailbox(f, readerOnly = false) {
         subject: message.subject, messageId: '400', folderId: '500', hasAttachment: '0',
         hasInline: 'false', ccAddress: '', receivedTime: String(f.state.arrived) }] : []);
     } };
-  const adapter = createZohoMailAdapter({ enabled: true, ...shared, keySecret, mailFrom, qaMailbox, outbound, audit,
+  return { enabled: true, ...shared, keySecret, mailFrom, qaMailbox, outbound, audit,
     ...(readerOnly ? { readerOnly } : {}),
-    ...mailTarget, inboxAccountId: '200', inboxFolderId: '500', now: f.config.now });
+    ...mailTarget, inboxAccountId: '200', inboxFolderId: '500', now: f.config.now };
+}
+
+function mailbox(f, readerOnly = false) {
+  const adapter = createZohoMailAdapter(mailboxSettings(f, readerOnly));
   return { ...adapter, readInbox(...args) {
     f.state.inboxReads = (f.state.inboxReads || 0) + 1;
     return adapter.readInbox(...args);
@@ -251,8 +257,10 @@ async function setup(t, useMail = false, watchdog, catalyst) {
     const worker = f.start({ ...overrides, database, telnyx: settings,
       readConfirmation(callKey) {
         const mapping = rows('DemoCalls').find(c => c.callKey === callKey);
-        return [{ admissionKey: mapping.admissionKey, callbackNumber: state.confirmed,
-          confirmedAt: record.start + 8300, status: 'final_confirmed' }];
+        const result = { admissionKey: mapping.admissionKey, callbackNumber: state.confirmed,
+          confirmedAt: record.start + 8300, status: 'final_confirmed' };
+        state.confirmation = { callKey, result: { ...result } };
+        return [result];
       }, ...edits });
     return { ...worker.telnyx, rows, ...(worker.callback && { callback: worker.callback }) };
   }
@@ -352,7 +360,7 @@ async function linkedTablet(f, readOffice) {
     return res;
   };
   const selector = { projectId: scope.projectId, operator, revision: scope.revision };
-  return { state, tablet, page, restart, selector, scope, visitKey, writer, stop, changeVisit };
+  return { state, tablet, page, restart, selector, scope, visitKey, writer, auditor, stop, changeVisit };
 }
 
 test('server-bound visit joins the exact Telnyx request and reconciles Mail independently after restart', async t => {
@@ -523,7 +531,7 @@ async function callbackFixture(t) {
     const req = Object.assign(Readable.from(chunks), { method, url: path, headers: values,
       headersDistinct: { ...headersDistinct, ...duplicates }, ...extra });
     const response = { headers: {}, setHeader(k, v) { this.headers[k] = v; }, end(value) { this.body = value; } };
-    await f.cold().callback(req, response);
+    await f.cold({ timeoutMs: 5000 }).callback(req, response);
     assert.equal(response.headers['cache-control'], 'no-store');
     assert.deepEqual(JSON.parse(response.body), { accepted: response.statusCode === 200 });
     return response.statusCode;
@@ -607,8 +615,27 @@ test('two cold Catalyst binders converge on one assignment that cannot be rearme
   assert.deepEqual(f.commands.map(c => c.action), ['answer']);
 });
 
-test('Advanced I/O callbacks preserve signed bytes across fresh workers through one request and inbox readback', async t => {
-  const { f, device, post, init } = await callbackFixture(t);
+function receiptHost({ f, device, env }) {
+  const { readRoute, readConsent, callIndex } = f.telnyx;
+  Object.freeze(device.auditor.config);
+  return {
+    enabled: true, env, binding: { origin: devOrigin, operatorDigest: device.scope.operator, job: { projectId: '101' } },
+    now: f.config.now, timeoutMs: 5000, keySecret, eventSecret: f.config.eventSecret, plans: f.config.plans,
+    readConfirmation(key, signal) {
+      signal.throwIfAborted();
+      return key === f.state.confirmation?.callKey ? [{ ...f.state.confirmation.result }] : [];
+    },
+    mail: mailboxSettings(f, true),
+    telnyx: { assistantId, assistantVersionId, connectionId, model, noticeMediaName, noticeVersion: 'notice-1',
+      templateRevision: 7, readRoute, readConsent, callIndex, effects: f.provider.open(),
+      tablet: { auditor: device.auditor, readApproval: () => [device.state.authority] } },
+  };
+}
+
+async function callbackRequest(t, acceptanceDelay = 0) {
+  const fixture = await callbackFixture(t);
+  const { f, device, post, init } = fixture;
+  f.state.acceptanceDelay = acceptanceDelay;
   assert.equal(f.app.handle, undefined);
   assert.equal(f.rows('DemoVisits').length, 0);
   assert.equal(device.state.inserts, 1);
@@ -628,11 +655,130 @@ test('Advanced I/O callbacks preserve signed bytes across fresh workers through 
   assert.equal(await post(terminal), 200);
   assert.equal(await post(terminal), 200);
   assert.equal(f.state.submitted.length, 1);
+  return fixture;
+}
+
+test('Advanced I/O callbacks preserve signed bytes across fresh workers through one request and inbox readback', async t => {
+  // Historical submission had a longer budget than a new display lookup.
+  const fixture = await callbackRequest(t, 4600);
+  const { f, device } = fixture;
   f.state.arrived = f.state.at;
-  const page = await device.page('/request', f.cold().tablet.readResult);
+  const before = new Set(f.provider.rows.keys());
+  const commands = f.commands.length;
+  const reader = createDevelopmentReceiptReader(receiptHost(fixture));
+  const page = await device.page('/request', reader);
   assert.match(page.body, /Fictional slow drain/);
-  assert.doesNotMatch(page.body, /5550107|private fixture/);
-  assert.equal([...f.provider.rows.values()].filter(r => r.KIND === 'inbox').length, 1);
+  assert.match(page.body, /Verified ·/);
+  assert.doesNotMatch(page.body, /5550107|private fixture|Acknowledged ·/);
+  const repeated = await device.page('/operations', createDevelopmentReceiptReader(receiptHost(fixture)));
+  assert.match(repeated.body, /Verified ·/);
+  assert.doesNotMatch(repeated.body, /Check office acknowledgment|Acknowledged ·/);
+  assert.deepEqual([...f.provider.rows.values()].filter(r => !before.has(r.OPERATION_KEY)).map(r => r.KIND),
+    ['inbox_check', 'inbox', 'call_progress']);
+  assert.equal(f.commands.length, commands);
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('private receipt composition rejects mixed targets or broad capabilities before any lookup', async t => {
+  const fixture = await callbackFixture(t);
+  const { f, device } = fixture;
+  const before = f.provider.state.reads;
+  assert.equal(createDevelopmentReceiptReader(), undefined);
+  assert.equal(createDevelopmentReceiptReader({ enabled: false }), undefined);
+  for (const edit of [
+    h => { h.env = { X_ZOHO_CATALYST_ENVIRONMENT: 'Production' }; },
+    h => { h.binding.job.projectId = '102'; },
+    h => { h.binding.origin = 'https://other.development.catalystserverless.com'; },
+    h => { h.mail.enabled = false; }, h => { h.mail.projectId = '102'; },
+    h => { h.mail = mailboxSettings(f, false); }, h => { h.mail.qaMailbox = mailFrom; },
+    h => { h.plans = [...h.plans, ...h.plans]; }, h => { h.eventSecret = keySecret; },
+    h => { h.timeoutMs = 5001; },
+    h => { h.database = f.database; }, h => { h.submit = () => {}; },
+    h => { h.telnyx.request = f.telnyx.request; }, h => { h.telnyx.toolSecret = toolSecret; },
+    h => { h.telnyx.tablet.writer = device.writer; }, h => { h.telnyx.tablet.readOffice = () => []; },
+  ]) {
+    const settings = receiptHost(fixture);
+    edit(settings);
+    assert.throws(() => createDevelopmentReceiptReader(settings));
+  }
+  assert.equal(f.provider.state.reads, before);
+  assert.equal(f.state.submitted.length, 0);
+});
+
+test('private receipt reads check cancellation and current Mail authority before using a slot', async t => {
+  const fixture = await callbackRequest(t);
+  const { f, device, link } = fixture;
+  const before = structuredClone(f.provider.rows);
+  const controller = new AbortController();
+  const read = reader => reader(device.scope, link, controller.signal);
+  for (const change of [
+    m => { m.audit.dedicated = false; }, m => { m.audit.forwardingDisabled = false; },
+    m => { m.audit.expiresAt = f.state.at; }, m => { m.audit = { ...m.audit }; },
+    m => { m.qaMailbox = m.mailFrom; }, m => { m.inboxFolderId = '501'; },
+  ]) {
+    const host = receiptHost(fixture);
+    const reader = createDevelopmentReceiptReader(host);
+    change(host.mail);
+    await assert.rejects(read(reader));
+  }
+  const host = receiptHost(fixture);
+  host.telnyx.readRoute = async (ref, signal) => {
+    controller.abort();
+    signal.throwIfAborted();
+  };
+  await assert.rejects(read(createDevelopmentReceiptReader(host)));
+  assert.ok(controller.signal.aborted);
+  assert.deepEqual(f.provider.rows, before);
+});
+
+test('withdrawal or earlier telephone expiry during the first inbox GET stops further reads and proof', async t => {
+  for (const stop of ['host', 'mail', 'expiry']) {
+    const fixture = await callbackRequest(t);
+    const { f, device, link } = fixture;
+    const before = new Set(f.provider.rows.keys());
+    const host = receiptHost(fixture);
+    f.state.arrived = f.state.at;
+    const fetch = host.mail.audit.fetch;
+    let reads = 0;
+    host.mail.audit.fetch = (...args) => {
+      reads++;
+      if (stop === 'host') host.enabled = false;
+      if (stop === 'mail') host.mail.enabled = false;
+      if (stop === 'expiry') f.state.at = device.state.authority.expiresAt;
+      return fetch(...args);
+    };
+    await assert.rejects(createDevelopmentReceiptReader(host)(device.scope, link, new AbortController().signal));
+    assert.ok(f.state.at < device.scope.visit.expiresAt);
+    assert.equal(reads, 1);
+    assert.deepEqual([...f.provider.rows.values()].filter(r => !before.has(r.OPERATION_KEY)).map(r => r.KIND),
+      ['inbox_check']);
+  }
+});
+
+test('the private reader discards each view and cannot reuse successful evidence after withdrawal', async t => {
+  const fixture = await callbackRequest(t);
+  const { f, device, link } = fixture;
+  const host = receiptHost(fixture);
+  const reader = createDevelopmentReceiptReader(host);
+  const read = (signal = new AbortController().signal) => reader(device.scope, link, signal);
+  assert.equal((await read()).request.callbackNumber, finalNumber);
+  const before = structuredClone(f.provider.rows);
+  await assert.rejects(read(AbortSignal.abort()));
+  f.state.confirmation.result.callbackNumber = '+12025550107';
+  await assert.rejects(read());
+  f.state.confirmation.result.callbackNumber = finalNumber;
+  f.state.conversationPatch = { consentStatus: 'revoked' };
+  await assert.rejects(read());
+  delete f.state.conversationPatch;
+  device.state.authority.status = 'revoked';
+  const res = await device.page('/request', reader);
+  assert.match(res.body, /verification on hold/i);
+  assert.doesNotMatch(res.body, /Alex Sample|5550109|Fictional slow drain/);
+  device.state.authority.status = 'verified_active';
+  host.enabled = false;
+  await assert.rejects(read());
+  assert.deepEqual(f.provider.rows, before);
+  assert.equal(f.state.submitted.length, 1);
 });
 
 test('Catalyst callback holds wrong routes, roles, projects, environments and ambiguous or altered input before effects', async t => {

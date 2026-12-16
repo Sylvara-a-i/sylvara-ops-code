@@ -65,8 +65,10 @@ function checkSdk(env, sdkRequire) {
     && constants.REQ_RETRY_THRESHOLD === 2 && log.enable_fine === false && log.enable_debug === false);
 }
 
+// The package entry point fixes the check. Job parameters cannot select a
+// different mode, link, verifier or destination.
 function createSandboxJob({ binding, env, initialize, fetchImpl, now = Date.now, nodeVersion = process.versions.node,
-  sdkRequire = require }) {
+  sdkRequire = require }, { mode = "verify_sandbox", validate = validatePins, check = verifySandboxConnection } = {}) {
   const pins = Object.freeze(binding);
   let attempted = false;
   return async function verify(job, context) {
@@ -76,7 +78,7 @@ function createSandboxJob({ binding, env, initialize, fetchImpl, now = Date.now,
         && env.NODE_TLS_REJECT_UNAUTHORIZED !== "0");
       const params = job.getAllJobParams();
       exact(params, ["mode", "runId"]);
-      requireMatch(params.mode === "verify_sandbox" && params.runId === pins.runId);
+      requireMatch(params.mode === mode && params.runId === pins.runId);
       const project = job.getProjectDetails();
       identity(project.id, pins.expectedCatalystProjectIdSha256);
       if (Object.hasOwn(project, "environment")) requireMatch(["Development", "development"].includes(project.environment));
@@ -85,7 +87,7 @@ function createSandboxJob({ binding, env, initialize, fetchImpl, now = Date.now,
       requireMatch(pool.type === "Function");
       checkContext(context, pins);
       checkSdk(env, sdkRequire);
-      return validatePins(pins, now());
+      return validate(pins, now());
     }
     try {
       const version = /^24\.(\d+)\.(\d+)$/.exec(nodeVersion);
@@ -96,7 +98,7 @@ function createSandboxJob({ binding, env, initialize, fetchImpl, now = Date.now,
       attempted = true;
       const app = initialize(context);
       Object.freeze(app.config);
-      await verifySandboxConnection({ app, pinned: pins, fetchImpl, checkRuntime });
+      await check({ app, pinned: pins, fetchImpl, checkRuntime });
     } catch {
       return context.closeWithFailure();
     }
@@ -104,15 +106,22 @@ function createSandboxJob({ binding, env, initialize, fetchImpl, now = Date.now,
   };
 }
 
-let handler;
-module.exports = function sandboxJob(job, context) {
-  try {
-    handler ??= createSandboxJob({ binding: require("./sandbox-binding.json"), env: process.env,
-      initialize: ctx => require("zcatalyst-sdk-node").initialize(ctx), fetchImpl: globalThis.fetch });
-  } catch {
-    return context.closeWithFailure();
-  }
-  return handler(job, context);
-};
+function createHandler(factory) {
+  let handler;
+  return function sandboxJob(job, context) {
+    try {
+      handler ??= factory({ binding: require("./sandbox-binding.json"), env: process.env,
+        initialize: ctx => require("zcatalyst-sdk-node").initialize(ctx), fetchImpl: globalThis.fetch });
+    } catch {
+      return context.closeWithFailure();
+    }
+    return handler(job, context);
+  };
+}
+
+module.exports = createHandler(createSandboxJob);
+module.exports.createHandler = createHandler;
 module.exports.createSandboxJob = createSandboxJob;
 module.exports.validatePins = validatePins;
+module.exports.exact = exact;
+module.exports.requireMatch = requireMatch;

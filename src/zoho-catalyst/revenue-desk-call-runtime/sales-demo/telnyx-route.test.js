@@ -276,6 +276,18 @@ test('configuration drift, pagination, mixed accounts, ambiguous reads or revoca
   }
 });
 
+test('an operator cancellation stops the current route read and any final approval', async () => {
+  const f = setup();
+  const parent = new AbortController();
+  assert.deepEqual(await f.read(ref, AbortSignal.abort()), []);
+  assert.equal(f.observations.length, 0);
+  f.state.intercept = () => parent.abort();
+  assert.deepEqual(await f.read(ref, parent.signal), []);
+  assert.equal(f.observations.length, 1);
+  assert.equal(f.calls.length, 1);
+  assert.ok(f.calls[0].signal.aborted);
+});
+
 test('one deadline aborts stalled reads without retries or any late approval', async () => {
   const f = setup();
   const release = Promise.withResolvers();

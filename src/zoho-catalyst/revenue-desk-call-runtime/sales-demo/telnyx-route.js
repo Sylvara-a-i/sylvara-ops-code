@@ -236,9 +236,10 @@ function createTelnyxRouteReader({ accountRef, keySecret, request, connection, r
     return [result];
   }
 
-  return async function readRoute(input) {
+  return async function readRoute(input, parent) {
     const controller = new AbortController();
-    try { return await bounded(() => inspect(input, controller.signal), timeoutMs); }
+    const signal = parent ? AbortSignal.any([controller.signal, parent]) : controller.signal;
+    try { return await bounded(() => inspect(input, signal), timeoutMs); }
     catch { return []; }
     finally { controller.abort(); }
   };

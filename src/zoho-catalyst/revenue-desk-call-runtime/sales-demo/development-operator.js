@@ -138,21 +138,27 @@ async function linkedRequest(app, binding, state, readResult, now, check) {
     visit: Object.freeze({ ...state.visit, services: Object.freeze([...state.visit.services]),
       serviceArea: Object.freeze([...state.visit.serviceArea]) }) });
   const link = await findLink(app, scope, 3500);
+  if (!link && !check) return { assignment: 'unassigned' };
+  requireState(link && state.visit.expiresAt > now(), 409);
   if (check) {
-    requireState(link && state.visit.expiresAt > now(), 409);
     const { key, subject, ref } = check;
     const expected = check.office ? officeRef(key, subject, scope, link, ref.slice(0, 32))
       : requestRef(key, subject, scope, link);
     requireState(ref === expected, 409);
   }
-  if (!link) return { assignment: 'unassigned' };
   // Installing the tablet does not enable the telephone host.
   requireState(typeof readResult === 'function');
-  const result = await linkedIo(signal => readResult(scope, link, signal));
-  if (check) {
+  const result = await linkedIo(async signal => {
+    const observed = await readResult(scope, link, signal);
+    signal.throwIfAborted();
+    // A waiting result also issues a visit-specific action. Verify the
+    // assignment inside the same deadline, then recheck the active visit
+    // in the handler before rendering or consulting the office.
     const fresh = await findLink(app, scope, 3500);
+    signal.throwIfAborted();
     requireState(fresh?.visitKey === link.visitKey && fresh.seal === link.seal, 409);
-  }
+    return observed;
+  });
   if (result === null) return { assignment: 'waiting', scope, link };
   requireState(result?.revision === scope.revision && result.request?.callbackConfirmed === true
     && result.delivery && Number.isSafeInteger(result.request.confirmedAt)
@@ -255,7 +261,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         requireState(values.proof === officeChallenge(key, user.user_id, linked, now), 409);
         const { scope, link, delivery: { receivedAt } } = linked;
         const after = await current(app, binding.operatorDigest, now);
-        requireState(after.revision === scope.revision && after.visit, 409);
+        requireState(after.revision === scope.revision && after.visit?.expiresAt > now(), 409);
         const confirmed = await linkedIo(signal => reconcileOffice(scope, link, receivedAt, signal));
         requireState(typeof confirmed === 'boolean');
         // Both outcomes require a fresh view of the stored evidence.
@@ -321,7 +327,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         }
       }
       const after = await current(app, binding.operatorDigest, now);
-      if (after.revision !== state.revision || !after.visit) {
+      if (after.revision !== state.revision || !after.visit || after.visit.expiresAt <= now()) {
         show = false;
         if (page !== 'display') throw new Refusal('409');
       }

@@ -88,8 +88,18 @@ now checks an office form against the browser and visit assignment before
 the linked inbox lookup. It verifies the receipt again before checking the
 office record. The separate historical Storage proof uses one query for the
 original request and four possible delivery events. Source tests reject
-changed assignments, repeated keys and unrelated rows. Verify both reads
-in Development without reissuing the historical test.
+changed assignments, repeated keys and unrelated rows. After
+[PR #266](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/266),
+only the private operator changed in Development. Signed-out access returned
+401. Two authenticated desktop reads showed the original fictional request
+with no send claim or verified receipt. The current view had no active
+visit. The journal and effect rows matched the prior observations.
+
+The [isolated receipt reader](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-receipt-reader.js)
+is source only. Synthetic callbacks exercise an authenticated display with
+fresh reconstruction, bounded Mail reads and an independent receipt. The
+installed standalone package has no linked reader. Check the hosted
+deadline, route and receipt on an approved call before enabling that path.
 
 **Assisted authorization.** The [private review path](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md)
 checks the original consumed Form 1 and converted Lead before issuing a
@@ -97,6 +107,12 @@ setup link and again before spending the single Deal write. Pin the original
 conversion time. A new read may have a later observation time. Verify the
 sandbox module readers, native entry and fresh authority independently
 before any external effect. Keep the original Journey inactive.
+
+The [paired reader check](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md#verify-both-assisted-readers-without-issuing-either-form)
+uses two separate reviewed Connections and reads only organization metadata.
+The earlier organization-only check does not authorize either module grant.
+The new package has passed synthetic checks. Independent scope and principal
+review, installation and both sandbox observations are still pending.
 
 **Reporting.** The five Development fact tables matched all 141 modeled
 column names, types and positions. Metadata cannot establish row freshness
@@ -110,7 +126,11 @@ how earlier consumers treat a new row before any insert. The existing
 [ReportRuns](../../src/zoho-catalyst/revenue-desk-analytics/config/report-run-schema.json)
 metadata also matched all 29 application columns and the four system names.
 Keep the existing nullable version column. Hosted ownership and recovery
-remain open.
+remain open. Narrow Development queries found an existing version-two
+outbox row and accepted the nested due-work predicate. Changing only the
+seventh condition excluded a known match. These read-only observations
+do not establish the required legacy field mapping or authorize a write.
+
 The private source check now reads all outbox versions
 before and after comparing the provider partition. Even a matching provider
 row cannot settle an ambiguous import. The private callback-request count

@@ -220,6 +220,56 @@ Pin `deploymentEnvironment` to `development`, `expectedCatalystProjectIdSha256` 
    reviewed rollback. Verify containment independently. Recheck every changed
    grant before use. No package, test or Job success activates a launcher.
 
+#### Verify both assisted readers without issuing either form
+
+The [paired Job](tools/sandbox-reader-job.js) is a separate, unregistered
+Development target. It checks the two reviewed Connections against the same
+previously verified sandbox. It does one CRM `GET /org` per reader, in order,
+and rechecks each credential after its response. After both responses,
+it resolves both Connections again in order and compares their in-memory
+fingerprints with the credentials used for the GETs. A successful check
+uses six SDK credential lookups and two CRM GETs. Each operation requires
+more than five seconds remaining and has a five-second timeout. SDK retries
+or a late provider response can outlive that timeout. A shared or changed
+credential, mismatch or missing response holds the pair. These observations
+cannot detect a change reversed between samples or a later rotation after
+the final lookup for that reader. Recheck both grants before future use.
+The only result is Job success or failure. It cannot read a record, verify
+module access, issue a link, send mail or use a writer.
+
+1. Obtain separate approval for the two sandbox readers and the bounded
+   check. Read back the exact principal, physical Connection, grant revision
+   and full scope list independently. SDK 3.4.0 supplies credentials only.
+   Hold if the revision or privileges cannot be established, the sandbox
+   changed or either Connection has other privileges.
+2. Reuse the private Job file format above with the verified organization
+   digest, a fresh run ID and a UTC ISO `reviewedAt` with milliseconds. Set
+   `expiresAt` no later than 15 minutes after review. Replace `role` and
+   `connectionLinkName` with two objects named below. Each contains
+   `connectionLinkName`, `connectionHash`, `principalHash`, `versionHash`
+   and `scopes`. Use lowercase SHA-256 over the exact private Connection ID,
+   principal ID and reviewed grant revision respectively. Require distinct
+   links and Connection IDs. Use these exact scope arrays in order.
+
+   | Role | Reviewed scopes |
+   | --- | --- |
+   | `form1_reader` | `ZohoCRM.org.READ`, `ZohoCRM.modules.leads.READ` |
+   | `form2_reader` | `ZohoCRM.org.READ`, `ZohoCRM.modules.contacts.READ`, `ZohoCRM.modules.accounts.READ`, `ZohoCRM.modules.deals.READ` |
+
+3. Retain the independent reviewer's SHA-256 of the exact private JSON file
+   bytes separately. The digest detects a changed file and cannot grant
+   approval. Run `node --test functions/revenue_leak_test_setup_form/test/sandbox-*.test.js` and the
+   preceding package tests. With the same offline build controls, run
+   `python -B tools/build-sandbox-connection-job.py --binding <private-json> --reader-review-sha256 <reviewed-digest> --output <unused-private-zip>`.
+4. Verify the SHA-256 of the packaged `tools/sandbox-binding.json` against
+   the independent review, including the original line endings.
+   Confirm the reviewed ZIP and both grant revisions again before any
+   separately authorized installation and one execution. Use only
+   `forms_reader_check` with `mode` set to `verify_forms_readers` and the
+   pinned `runId`. Apply the same zero retries, independent Job readback
+   and containment steps above. Reconcile any uncertainty without replay.
+   Leave the previous identity Job, both form callers and all records alone.
+
 ## Manual Development Setup
 
 The Catalyst MCP catalog cannot create a project, create a function, or upload function source. The existing Retell Development project contains the preserved Form 2 version-2 stores and the four empty operational version-3 targets described above. `Form2SessionsV3` and the two `ZZZ_Quarantined_*` artifacts are empty schema probes only; the controller must bind to `Form2SessionsV3Runtime` and must never bind or remove a probe during migration, cutover, or rollback rehearsal. A later post-cutover removal follows the central Development table-disposition gate. The two target CRM Connections have current console evidence for their private link names, Connected status, and exact grants, but not for the bound CRM organization or runtime behavior. The canonical function definition, approved private-variable map, and six-route configuration now have exact Development readback, but no caller has been cut over. The separately approved Forms containment sequence left the dashboard and submission webhook persistently Disabled with anonymous disabled-message readback, zero visible fields, and zero submit controls; the complete private webhook configuration shape remained unchanged. That containment does not prove the bound CRM organization, Catalyst Mail behavior, Forms caller correctness, Data Store or Connection runtime access, pipeline behavior, or an end-to-end lifecycle. The checked-in pipeline remains containment-only, and every Form 2 reconfiguration and acceptance gate remains blocked.

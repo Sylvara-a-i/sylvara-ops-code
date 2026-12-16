@@ -161,10 +161,29 @@ proof. A surviving reservation also blocks a replacement send claim.
 The standalone rehearsal keeps its local counter and cannot acquire a
 linked check.
 
+The [private Development reader](development-receipt-reader.js) supplies
+`readResult` only to an authenticated host. Leave it disabled in the
+standalone operator package. Require a reviewed Development binding, the
+approved plans, original submission timeout, Catalyst effect store and
+independent read access to the route, consent, conversation, confirmation
+and restricted mailbox. Keep sender credentials, telephone commands,
+assignment writes and office actions out of the reader. The host must
+enforce these access limits independently of the code.
+
+Each lookup reconstructs a disposable in-memory SQLite view from the
+original records, then closes it even on error. Verify Node SQLite support,
+include the matching schema and measure cold startup before deployment.
+Only the durable check reservation, verified inbox effect and encrypted
+receipt checkpoint may be written. Withdrawing access mid-scan leaves any
+issued reservation spent. Stop at the earlier telephone deadline, even if
+the visit is still visible. Recheck the same assignment after the lookup
+before showing a result or a waiting action.
+
 The operator closes each linked result or office lookup after 4.5 seconds.
 This bounds the callback inside the handler. Measure the whole page separately.
 Propagate its signal through any host wrapper. The inbox and office adapters
 receive a combined signal for that lookup and the shorter transport timeout.
+This deadline never changes the time allowed for the original submission.
 An expired lookup cannot start another reservation or save a late observation.
 An insert already issued may finish. Read back its outcome and keep its slot
 spent. A timeout never confirms delivery or office action.

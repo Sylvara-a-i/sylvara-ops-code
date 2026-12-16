@@ -154,6 +154,29 @@ async function reconcile(plan, row, ledger, config) {
   ledger.reconcile(plan, prior, inboxRef, receivedAt, officeRef, acknowledgedAt);
 }
 
+// A display may verify receipt but can neither submit a message nor mark it
+// acknowledged. Never pass the broader worker configuration to reconcile.
+async function refreshReceipt(config, ledger, plan, row, confirmVisit, signal) {
+  const { keySecret, qaMailbox, mailFrom, readInbox, telnyx, timeoutMs, now } = config;
+  let closed = false;
+  try {
+    await reconcile(plan, row, ledger, { keySecret, qaMailbox, mailFrom, readInbox, telnyx, timeoutMs, now, signal,
+      async beforeInbox(winner) {
+        const slot = await telnyx.effects.reserveInboxCheck(row, winner, now, signal);
+        signal?.throwIfAborted();
+        closed = slot?.closed === true;
+        if (slot?.until === undefined) return null;
+        await confirmVisit();
+        return slot;
+      } });
+  } catch {
+    // Missing or ambiguous evidence stays unverified. The tablet must
+    // recheck the current ledger and visit even after a failed lookup.
+    signal?.throwIfAborted();
+  }
+  return closed;
+}
+
 // Checking an independently managed office record is never itself a human
 // acknowledgment. Both the rehearsal and the private tablet use this contract.
 async function officeObservation(prior, readOffice, timeoutMs, now, signal) {
@@ -176,4 +199,4 @@ async function officeObservation(prior, readOffice, timeoutMs, now, signal) {
   return Object.freeze({ officeRef, acknowledgedAt: ack.at });
 }
 
-module.exports = { notification, notifyOnce, reconcile, submissionEvidence, officeObservation };
+module.exports = { notification, notifyOnce, reconcile, refreshReceipt, submissionEvidence, officeObservation };

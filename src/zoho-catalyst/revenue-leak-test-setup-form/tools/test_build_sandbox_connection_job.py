@@ -54,6 +54,68 @@ class SandboxJobPackage(unittest.TestCase):
             sdk = json.loads(archive.read("node_modules/zcatalyst-sdk-node/package.json"))
             self.assertEqual(sdk["version"], "3.4.0")
 
+    def reader_pins(self):
+        def grant(link, *modules):
+            return {
+                "connectionLinkName": link, "connectionHash": digest(f"id-{link}"),
+                "versionHash": digest(f"revision-{link}"), "principalHash": digest("owner"),
+                "scopes": ["ZohoCRM.org.READ", *[f"ZohoCRM.modules.{name}.READ" for name in modules]],
+            }
+
+        return {
+            **{key: value for key, value in self.pins.items() if key not in ("connectionLinkName", "role")},
+            "reviewedAt": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "form1_reader": grant("lead_read", "leads"),
+            "form2_reader": grant("setup_read", "contacts", "accounts", "deals"),
+        }
+
+    def test_separate_reader_archive_matches_independent_review(self):
+        pins = self.reader_pins()
+        self.binding.write_bytes((json.dumps(pins, separators=(",", ":")) + "\r\n").encode())
+        reviewed = hashlib.sha256(self.binding.read_bytes()).hexdigest()
+        report = io.StringIO()
+        with redirect_stdout(report):
+            builder.build(self.binding, self.output, reader_review_sha256=reviewed)
+        for grant in ["lead_read", "setup_read", reviewed]:
+            self.assertNotIn(grant, report.getvalue())
+        with zipfile.ZipFile(self.output) as archive:
+            files = {name for name in archive.namelist() if not name.startswith("node_modules/")}
+            self.assertEqual(files, set(builder.SOURCES) | {"index.js", "package.json", "package-lock.json",
+                             "catalyst-config.json", "tools/sandbox-binding.json", "tools/sandbox-reader-job.js"})
+            self.assertIn(b'require("./tools/sandbox-reader-job")', archive.read("index.js"))
+            packaged = archive.read("tools/sandbox-binding.json")
+            self.assertEqual(hashlib.sha256(packaged).hexdigest(), reviewed)
+            self.assertEqual(json.loads(packaged), pins)
+            self.assertEqual(json.loads(archive.read("catalyst-config.json"))["deployment"],
+                             {"name": "forms_reader_check", "type": "job", "stack": "node24"})
+
+    def test_duplicate_grant_field_cannot_hide_behind_the_review_digest(self):
+        encoded = builder.encode(self.reader_pins())
+        duplicate = encoded.replace(b'"versionHash":', b'"versionHash":"other","versionHash":', 1)
+        self.binding.write_bytes(duplicate)
+        with self.assertRaises(SystemExit):
+            builder.build(self.binding, self.output, reader_review_sha256=hashlib.sha256(duplicate).hexdigest())
+        self.assertFalse(self.output.exists())
+
+    def test_review_rejects_rebinding_and_does_not_expand_allowed_scopes(self):
+        for key, value in [("connectionLinkName", "replacement"), ("versionHash", digest("revision-b")),
+                           ("principalHash", digest("other"))]:
+            pins = self.reader_pins()
+            reviewed = hashlib.sha256(builder.encode(pins)).hexdigest()
+            pins["form2_reader"][key] = value
+            self.binding.write_bytes(builder.encode(pins))
+            with self.assertRaises(SystemExit):
+                builder.build(self.binding, self.output, reader_review_sha256=reviewed)
+        pins = self.reader_pins()
+        pins["form1_reader"]["scopes"].append("ZohoCRM.modules.leads.UPDATE")
+        self.binding.write_bytes(builder.encode(pins))
+        reviewed = hashlib.sha256(self.binding.read_bytes()).hexdigest()
+        with self.assertRaises(SystemExit):
+            builder.build(self.binding, self.output, reader_review_sha256=reviewed)
+        with self.assertRaises(SystemExit):
+            builder.build(self.binding, self.output)
+        self.assertFalse(self.output.exists())
+
     def test_no_overwrite_or_escape(self):
         self.output.write_bytes(b"keep")
         for output in [self.output, self.output.parent.parent / self.output.name, self.output.with_suffix(".js")]:
