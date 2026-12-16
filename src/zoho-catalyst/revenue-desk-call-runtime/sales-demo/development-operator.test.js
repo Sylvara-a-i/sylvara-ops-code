@@ -94,6 +94,7 @@ async function cleanLink(s) {
 test('native visit transitions survive restart, reject old controls and isolate two companies', async () => {
   const s = setup();
   const form = await s.visit('/server/demo_operator/prepare');
+  assert.doesNotMatch(form.body, /Visit stopped|previous visit expired|Storage proof/);
   assert.match(form.headers['Set-Cookie'], /Secure; HttpOnly; SameSite=Strict/);
   assert.match(form.headers['Cache-Control'], /no-store/);
   assert.equal(form.headers['Referrer-Policy'], 'same-origin');
@@ -105,10 +106,13 @@ test('native visit transitions survive restart, reject old controls and isolate 
   const first = await cleanLink(s);
   assert.match((await s.visit(first)).body, /Seabird Plumbing/);
   const ops = await s.visit('/operations');
+  assert.match(ops.body, /href="\/server\/demo_operator\/proof">Storage proof<\/a>Historical test only/);
   assert.match(ops.body, /Seabird/);
   assert.equal((await s.visit('/stop', { proof: ops.token })).statusCode, 303);
   assert.match((await s.visit(first)).body, /No active visit/);
   const next = await s.visit('/prepare');
+  assert.match(next.body, /Visit stopped\. No visit is active\./);
+  assert.doesNotMatch(next.body, /previous visit expired|Storage proof/);
   assert.doesNotMatch(next.body, /Seabird/);
   assert.equal((await s.visit('/start', { ...sample, companyName: 'Beacon Garage', preset: 'garage',
     services: 'Garage doors, Springs', proof: next.token })).statusCode, 303);
@@ -121,10 +125,14 @@ test('native visit transitions survive restart, reject old controls and isolate 
     assert.doesNotMatch(closed.body, /Seabird|Beacon Garage|<form|<nav|href=|data-lifetime/);
   }
   const display = await s.visit(second);
+  assert.doesNotMatch(display.body, /Visit stopped|previous visit expired|Storage proof/);
   assert.match(display.body, /Beacon Garage/);
   assert.doesNotMatch(display.body, /Seabird|Fictional slow drain|<form/);
   s.time += 900000;
   assert.doesNotMatch((await s.visit(second)).body, /Seabird|Beacon Garage/);
+  const expired = await s.visit('/prepare');
+  assert.match(expired.body, /The previous visit expired\. No visit is active\./);
+  assert.doesNotMatch(expired.body, /Visit stopped|Seabird|Beacon Garage/);
   assert.equal(s.writes, 3);
 });
 

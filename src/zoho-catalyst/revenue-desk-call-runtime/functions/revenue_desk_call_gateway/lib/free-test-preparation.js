@@ -156,7 +156,9 @@ function validateSubmittedContext(input, now, preservedCoreApproval, singleUse) 
       && instant(value.Modified_Time, 'RECORD_VERSION_MISMATCH') <= capturedAt,
     'RECORD_VERSION_MISMATCH');
   }
-  requireValue(submission.STATUS === 'succeeded' && submission.LAST_OUTCOME === 'succeeded'
+  requireValue((singleUse
+    ? submission.STATUS === 'private_committed' && submission.LAST_OUTCOME === 'signed_receipt_required'
+    : submission.STATUS === 'succeeded' && submission.LAST_OUTCOME === 'succeeded')
     && session.STATUS === 'submitted' && proof.STATUS === 'consumed'
     && /^[1-9][0-9]{0,29}$/.test(String(session.ROWID || ''))
     && String(proof.SESSION_ROW_ID) === String(session.ROWID)

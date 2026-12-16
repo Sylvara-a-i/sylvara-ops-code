@@ -6,7 +6,7 @@ const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/secu
 const { sqlValue, unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { check } = require('./ledger');
 const { exact } = require('./evidence');
-const { createEffectRows, TABLE } = require('./catalyst-effects');
+const { createEffectRows, TABLE } = require('./catalyst-effect-records');
 const { verifyDevelopmentRequest } = require('./development-mail-proof');
 const { createZohoMailAdapter } = require('./zoho-mail');
 

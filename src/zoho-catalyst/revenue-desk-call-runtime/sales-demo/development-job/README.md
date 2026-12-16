@@ -1,6 +1,6 @@
 # Development request storage proof
 
-This private Node 24 Job has no HTTP trigger. It exercises the same [intake](../telnyx-intake.js) and [row construction](../catalyst-effects.js) as the demo. Only a built-in fictional request is eligible. No authorization or billing event is created. Do not treat the synthetic callback flag as caller consent.
+This private Node 24 Job has no HTTP trigger. It exercises the same [intake](../telnyx-intake.js) and [row construction](../catalyst-effect-records.js) as the demo. Only a built-in fictional request is eligible. No authorization or billing event is created. Do not treat the synthetic callback flag as caller consent.
 
 ## Prepare
 

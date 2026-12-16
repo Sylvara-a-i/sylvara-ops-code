@@ -35,8 +35,8 @@ async function delivery(plan, row, config, accepted) {
   if (row.status === null) return { status: 'not_sent' };
   check(notification(plan, row, config).messageKey === messageKey
     && Number.isSafeInteger(claimed) && claimed >= plan.route.opensAt && claimed <= now());
-  await effects.verify('notification', operationKey, messageKey);
-  if (row.status !== 'pending') await submissionEvidence(row, config, true);
+  const winner = await effects.verifyNotification(row);
+  if (row.status !== 'pending') await submissionEvidence(row, config, winner, true);
   const result = { status: row.status };
   if (row.status === 'accepted') {
     check(row.providerRef && !row.rejectionRef && accepted?.messageKey === messageKey
@@ -49,13 +49,13 @@ async function delivery(plan, row, config, accepted) {
   if (inboxRef) {
     check(row.status !== 'failed' && Number.isSafeInteger(receivedAt) && receivedAt >= claimed && receivedAt <= now());
     await effects.verify('inbox', operationKey,
-      keyedDigest(keySecret, 'demo-inbox/1', [messageKey, inboxRef, receivedAt]));
+      keyedDigest(keySecret, 'demo-inbox/2', [winner, messageKey, inboxRef, receivedAt]));
     result.receivedAt = receivedAt;
   }
   if (officeRef) {
     check(inboxRef && Number.isSafeInteger(acknowledgedAt) && acknowledgedAt >= receivedAt && acknowledgedAt <= now());
     await effects.verify('office', operationKey,
-      keyedDigest(keySecret, 'demo-office/1', [messageKey, inboxRef, officeRef, acknowledgedAt]));
+      keyedDigest(keySecret, 'demo-office/2', [winner, messageKey, inboxRef, officeRef, acknowledgedAt]));
     result.acknowledgedAt = acknowledgedAt;
   }
   return result;

@@ -35,8 +35,13 @@ link-only page with the next version. Never relax function authentication.
 
 ### Verify the storage reader
 
-Open Storage proof in the authenticated operator view. Its fixed synthetic
-operation uses the [same bounded lookup](catalyst-effects.js) as a request.
+After Stop, Prepare reads the current revision and distinguishes a stopped
+visit from an expired one. A first visit carries no previous status. Neither
+closure message includes any previous company details. A failed read must
+leave the status unconfirmed. The clean display never shows those messages.
+
+Open Operations, then Storage proof. Its fixed synthetic
+operation uses the [same bounded lookup](catalyst-effect-records.js) as a request.
 Require the original project, row, owner, content and seal. A missing,
 duplicate or mismatched result must hold the page without a fallback.
 Compare the original row independently and confirm the visit view still
@@ -136,6 +141,32 @@ An empty connection with no unresolved journal entry yields `idle`. A current ve
 [Catalyst effects](catalyst-effects.js) requires separate Development writer and audit SDK clients. The verified Development limit is two unique varchar columns. On `DemoVoiceEffectsV1` enforce uniqueness on `OPERATION_KEY` and `CALL_KEY`. For admission and provider commands reserve the visit and call first, then use a companion row with domain-separated leg and receipt digests in those same two unique columns. The second row binds the first row's seal and owner. Each insert requires independent readback. A missing or mismatched half blocks dispatch and consumes the primary claim pending review. Never complete a partial pair on replay. Requests and notification claims need one row each. Requalify both operations under contention before routing a call.
 
 Reserve answer, playback, gather and assistant start independently by visit, call and leg. The winning row's UUID is the provider command ID. Verify ownership before dispatch, recheck visit and route eligibility and refresh consent before starting AI. A dead worker may leave a claimed but unsent command. Reconcile without retry. The event handler and monitor use a shared local one-shot hangup claim so an unavailable external effect store cannot disable containment.
+
+The [effect writer](catalyst-effect-insert.js) belongs only in the private
+telephone host. The operator and historical Job packages exclude it.
+Pass a writer with the managed SDK app and independently pinned project ID,
+and a separate audit client. Freeze each client's configuration at startup.
+Verify the actual principals independently. Separate objects alone cannot
+prove separate identities. Keep the SDK pinned to the tested version.
+Its JSON insert can retry after transport loss. The adapter uses one request
+stream and authenticates through the SDK. Run the transport suite against
+the installed gateway SDK. A skipped suite cannot qualify a release.
+
+For each notification, verify the exact stored request first. Bind the one
+claim to its row ID, seal and full envelope. The winner must reread both
+records and confirm the visit immediately before sending. Check that no
+submission, inbox or office observation already exists, including after
+a partial restore. A losing worker leaves its local claim pending and
+cannot record a submission. Bind each subsequent observation to the
+winning row. Treat earlier unbound records as held for manual review.
+
+Before connecting a number, prove this sequence with two independent
+workers in isolated Development. Preserve their insert outcomes and
+independent readbacks. Check one winner, one definitive duplicate and one
+downstream effect. Interrupt a response, restart, and check that only
+reconciliation remains possible. Also stop the visit during final readback.
+Keep delivery disabled if any outcome, caller permission or principal
+is uncertain. Preserve spent rows during rollback.
 
 The view, call index, hangup and step journal still require SQLite. Before hosting, independently qualify shared storage, grant issuer, operator identity, consent source, credential separation, failed-webhook disconnect and rollback. No deployment manifest or customer route is enabled.
 

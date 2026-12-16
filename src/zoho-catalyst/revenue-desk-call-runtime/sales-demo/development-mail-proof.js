@@ -2,7 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { intake } = require('./telnyx-intake');
-const { createEffectReader, createEffectRows } = require('./catalyst-effects');
+const { createEffectReader, createEffectRows } = require('./catalyst-effect-records');
 const { check } = require('./ledger');
 
 const id = value => typeof value === 'string' && /^[1-9][0-9]{0,29}$/.test(value);

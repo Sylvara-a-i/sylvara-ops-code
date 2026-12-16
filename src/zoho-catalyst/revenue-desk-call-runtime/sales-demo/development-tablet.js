@@ -87,11 +87,14 @@ function introduction(label, title, description) {
     <p>${escape(description)}</p></div>`;
 }
 
-function prepare(base, proof) {
+function prepare(base, proof, closed) {
   const scenarios = presets.map(([id, label, company, services], i) =>
     `<label><input name="preset" type="radio" value="${id}" data-company="${escape(company)}"
       data-services="${escape(services)}"${i ? '' : ' checked'}><span>${label}</span></label>`).join('');
-  return `${introduction('Operator only', 'Prepare a visit', 'Sign in before you arrive. Start the 15-minute visit when you’re ready to practice.')}
+  const status = closed === 'stopped' ? 'Visit stopped. No visit is active.'
+    : closed === 'expired' ? 'The previous visit expired. No visit is active.' : '';
+  return `${introduction('Operator only', 'Prepare a visit', 'Start a 15-minute visit when you’re ready to practice.')}
+    ${status ? `<aside role="status">${status}</aside>` : ''}
     <form method="post" action="${base}/start" autocomplete="off" data-setup class="card setup">
       ${proofField(proof)}
       <fieldset><legend>Practice scenario</legend><div class="scenarios">${scenarios}</div></fieldset>
@@ -181,7 +184,7 @@ function sample() {
 
 // Authentication, record ownership and receipt verification belong to the
 // host. Never fall back from an empty visit to a standalone synthetic record.
-function renderTablet({ page, basePath = '', proof, displayRef, visit, request, delivery, notice, assignment, now = Date.now() }) {
+function renderTablet({ page, basePath = '', proof, displayRef, visit, closed, request, delivery, notice, assignment, now = Date.now() }) {
   if (typeof basePath !== 'string' || !/^(?:\/[A-Za-z0-9_-]+)*\/?$/.test(basePath)
     || (!Object.hasOwn(pages, page) && page !== 'display') || !instant(now)) throw new Error('Tablet view unavailable.');
   const base = basePath.replace(/\/$/, '');
@@ -198,10 +201,11 @@ function renderTablet({ page, basePath = '', proof, displayRef, visit, request, 
     body = introduction('Internal only', 'Operations', 'Telephone routing is off. Only the current visit is shown.')
       + (active ? `<div class="split">${configuration(visit, base, proof, end)}
           ${request ? deliveryPanel(delivery, now) : emptyRequest(assignment, true)}</div>`
-        : `<section class="card"><h2>No active visit</h2><a href="${base}/prepare">Prepare a visit</a></section>`);
+        : `<section class="card"><h2>No active visit</h2><a href="${base}/prepare">Prepare a visit</a></section>`)
+      + `<div class="actions"><a href="${base}/proof">Storage proof</a>Historical test only</div>`;
   } else if (page === 'prepare') {
     body = active ? introduction('Active setup', visit.companyName, 'Telephone routing is off. Stop this visit before changing its details.')
-      + configuration(visit, base, proof, end) : prepare(base, proof);
+      + configuration(visit, base, proof, end) : prepare(base, proof, closed);
   } else if (active) {
     const link = typeof displayRef === 'string' && /^[0-9a-f]{64}$/.test(displayRef)
       ? `<a class="button" href="${base}/display/${displayRef}">Clean display</a>` : '';
@@ -213,7 +217,8 @@ function renderTablet({ page, basePath = '', proof, displayRef, visit, request, 
   } else {
     body = introduction('Visit closed', 'No active visit', 'There is no current request to display.');
   }
-  const nav = display ? '' : '<nav aria-label="Revenue Desk">' + Object.entries(pages).map(([path, label]) =>
+  const nav = display ? '' : '<nav aria-label="Revenue Desk">' + Object.entries(pages)
+    .filter(([path]) => path !== 'proof').map(([path, label]) =>
     `<a href="${base}/${path}"${page === path ? ' aria-current="page"' : ''}>${label}</a>`).join('') + '</nav>';
   const status = notice && !display && page !== 'sample' ? `<p role="status" class="warning">${escape(notice)}</p>` : '';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">

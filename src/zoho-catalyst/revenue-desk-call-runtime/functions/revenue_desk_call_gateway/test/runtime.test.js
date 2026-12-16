@@ -1013,7 +1013,7 @@ test('integration: call_ended counts toward the limit while notification waits f
   assert.deepEqual(extra.body, { call_inbound: { reject: true } });
 });
 
-test('integration: a pre-expiry in-flight call reopens terminal evidence and creates a new report revision', async () => {
+async function fixtureWithTwentyFifthCallInFlight() {
   const fixture = runtimeFixture();
   fixture.store.rows.set('RevenueDeskDeployments', fixture.store.rows.get('RevenueDeskDeployments')
     .filter((row) => row.DEPLOYMENT_ID === 'deployment_A'));
@@ -1035,6 +1035,103 @@ test('integration: a pre-expiry in-flight call reopens terminal evidence and cre
     url: '/retell/inbound', payload: payloadInbound('A'), env: fixture.env,
   });
   const lateCallId = 'late_settlement_24';
+  assert.equal(fixture.store.rows.get('RevenueDeskDeployments')[0].HANDLED_COUNT, 24);
+  return { fixture, inFlightInbound, lateCallId };
+}
+
+test('the first limit governs the report even if the 25th call settles before the expiry scan', async (t) => {
+  for (const offset of [0, 30_000]) {
+    await t.test(offset === 0 ? 'at expiry' : 'after expiry', async () => {
+      const { fixture, inFlightInbound, lateCallId } = await fixtureWithTwentyFifthCallInFlight();
+      const deployment = fixture.store.rows.get('RevenueDeskDeployments')[0];
+      fixture.clock.value = Date.parse(deployment.EXPIRES_AT) + offset;
+      for (const event of ['call_ended', 'call_ended', 'call_analyzed']) {
+        const response = await invoke(fixture.listener, {
+          url: '/retell/events', env: fixture.env, signatureTimestamp: fixture.clock.value,
+          payload: eventPayload(event, lateCallId, inFlightInbound.body.call_inbound.metadata, 'A'),
+        });
+        assert.equal(response.status, 200);
+        assert.equal(deployment.HANDLED_COUNT, 25);
+        assert.equal(deployment.STOP_REASON, 'seven_day_limit_reached');
+        assert.equal(deployment.STOPPED_AT, deployment.EXPIRES_AT);
+      }
+      assert.deepEqual(fixture.workerErrors, []);
+      const summaries = fixture.store.rows.get('CRMBillingOperations');
+      assert.equal(summaries.length, 1);
+      const summary = JSON.parse(summaries[0].OPERATION_PAYLOAD_JSON);
+      assert.equal(summary.testEndAt, deployment.EXPIRES_AT);
+      assert.equal(summary.testEndReason, 'Seven-Day Limit Reached');
+      const finals = fixture.store.rows.get('AnalyticsSyncOutbox')
+        .filter((row) => row.RECORD_TYPE === 'final_test_result');
+      assert.equal(finals.length, 1);
+      assert.equal(JSON.parse(finals[0].PAYLOAD_JSON).TEST_ENDED_AT, deployment.EXPIRES_AT);
+    });
+  }
+});
+
+test('a count retry crossing expiry rechecks the limit inside the versioned mutation', async () => {
+  const { fixture, inFlightInbound, lateCallId } = await fixtureWithTwentyFifthCallInFlight();
+  const deployment = fixture.store.rows.get('RevenueDeskDeployments')[0];
+  fixture.clock.value = Date.parse(deployment.EXPIRES_AT) - 1;
+  const mutate = fixture.store.mutate.bind(fixture.store);
+  let discarded;
+  fixture.store.mutate = async (table, key, id, version, apply) => {
+    if (version === 'COUNT_VERSION' && !discarded) {
+      // The first proposal lost its conditional update. Retry after the deadline.
+      discarded = apply({ ...deployment });
+      fixture.clock.value += 2;
+    }
+    return mutate(table, key, id, version, apply);
+  };
+  await invoke(fixture.listener, { url: '/retell/events', env: fixture.env,
+    signatureTimestamp: fixture.clock.value,
+    payload: eventPayload('call_ended', lateCallId, inFlightInbound.body.call_inbound.metadata, 'A') });
+  assert.deepEqual(fixture.workerErrors, []);
+  assert.equal(discarded.STOP_REASON, 'call_limit_reached');
+  assert.equal(deployment.STOP_REASON, 'seven_day_limit_reached');
+  assert.equal(deployment.STOPPED_AT, deployment.EXPIRES_AT);
+  assert.equal(deployment.HANDLED_COUNT, 25);
+});
+
+test('late in-flight calls preserve an earlier call-limit or manual stop and count overshoot once', async (t) => {
+  for (const manual of [false, true]) {
+    await t.test(manual ? 'operator stop' : 'call-limit stop', async () => {
+      const { fixture, inFlightInbound, lateCallId } = await fixtureWithTwentyFifthCallInFlight();
+      const deployment = fixture.store.rows.get('RevenueDeskDeployments')[0];
+      const extra = await invoke(fixture.listener, { url: '/retell/inbound', env: fixture.env,
+        payload: payloadInbound('A') });
+      const expiry = Date.parse(deployment.EXPIRES_AT);
+      fixture.clock.value = expiry - 1;
+      const stoppedAt = new Date(fixture.clock.value).toISOString();
+      if (manual) {
+        Object.assign(deployment, { TEST_STATUS: 'Stopped', STOP_REASON: 'operator_requested', STOPPED_AT: stoppedAt });
+        fixture.clock.value = expiry + 1;
+      }
+      await invoke(fixture.listener, { url: '/retell/events', env: fixture.env,
+        signatureTimestamp: fixture.clock.value,
+        payload: eventPayload('call_analyzed', lateCallId, inFlightInbound.body.call_inbound.metadata, 'A') });
+      fixture.clock.value = expiry + 30_000;
+      const payload = eventPayload('call_analyzed', 'late_settlement_25', extra.body.call_inbound.metadata, 'A');
+      for (let i = 0; i < 2; i += 1) {
+        await invoke(fixture.listener, { url: '/retell/events', env: fixture.env,
+          signatureTimestamp: fixture.clock.value, payload });
+      }
+      assert.deepEqual(fixture.workerErrors, []);
+      assert.equal(deployment.TEST_STATUS, manual ? 'Stopped' : 'Completed');
+      assert.equal(deployment.STOP_REASON, manual ? 'operator_requested' : 'call_limit_reached');
+      assert.equal(deployment.STOPPED_AT, stoppedAt);
+      const report = await queryClientReport(fixture.store, fixture.config,
+        'client_A', 'deployment_A', fixture.clock.value);
+      assert.equal(report.testEnd, stoppedAt);
+      assert.equal(report.testEndReason, manual ? 'Sylvara Stopped' : 'Call Limit Reached');
+      assert.equal(report.callsCaptured, 26);
+      assert.equal(report.inFlightOvershoot, 1);
+    });
+  }
+});
+
+test('integration: a pre-expiry in-flight call reopens terminal evidence and creates a new report revision', async () => {
+  const { fixture, inFlightInbound, lateCallId } = await fixtureWithTwentyFifthCallInFlight();
 
   fixture.clock.value = Date.parse('2026-08-27T12:00:00.000Z');
   const handler = createWorkerJobHandler({
@@ -1078,6 +1175,8 @@ test('integration: a pre-expiry in-flight call reopens terminal evidence and cre
   assert.equal(secondOperation.STATUS, 'pending');
   const secondSummary = JSON.parse(secondOperation.OPERATION_PAYLOAD_JSON);
   assert.equal(secondSummary.callsCaptured, 25);
+  assert.equal(secondSummary.testEndAt, deployment.EXPIRES_AT);
+  assert.equal(secondSummary.testEndReason, 'Seven-Day Limit Reached');
   assert.equal(secondSummary.existingCustomerCalls, 1);
   const finalRows = fixture.store.rows.get('AnalyticsSyncOutbox')
     .filter((row) => row.RECORD_TYPE === 'final_test_result');

@@ -59,13 +59,39 @@ the original login link reached Prepare in the same desktop browser.
 Signed-out access showed the login page and direct Prepare returned 401.
 Repeat after the next fresh sign-in on the physical iPad.
 
+The [operator rebuild](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/248)
+matched the reviewed package. Development readback showed the operator
+changed and the closed Job, table grants and visit history stayed intact.
+Signed-out Prepare and Storage proof both returned 401. The signed-in
+desktop read the original corrected example while the expired Request
+screen showed no earlier details. At this later check the iPad sequence
+contained eight Starts and seven Stops. The remaining visit expired.
+
+**Notification ownership in source.** The private telephone runtime binds
+the envelope to the stored request and all delivery observations to the
+winning claim. An acknowledged insert alone cannot authorize a send.
+The [qualification steps](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#storage-and-hosting-boundary)
+remain open on hosted workers. Keep the historic Job and the separate
+mailbox diagnostic closed. The tablet uses only the effect reader.
+
+**Free-test limits in source.** The call counter and expiry scanner check
+the same deadline under the count version. Previously admitted calls settle
+after the limit. A late 25th call cannot move the end in CRM or Analytics
+past expiry. Keep prior manual and earlier limit stops. The current gateway
+fixtures use historical carrier identities. Require a separately qualified
+Telnyx connection, terminal identity and routing restoration for a pilot.
+
 **CRM boundary.** The current CRM inventory supersedes the historical empty
 sandbox page recorded below. A configuration sandbox exists. Its presence
 proves neither the copied records nor the target of a managed Connection.
 The [private reviewer](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md)
 now checks fresh linked records and both Connection organizations before
-Issue in source. Keep it unregistered pending review of authority and all
-Voice consumers of the signed receipt. Both assisted forms, the route controller and the reporting
+Issue in source. A private commit remains ineligible for ordinary staging,
+approval and activation even after signing. Only the private reader can
+prepare an inactive candidate after current signature and revocation checks.
+Reconcile any earlier private records marked as ordinary successes separately.
+Keep the writer unregistered pending review of authority and all Voice
+consumers of the signed receipt. Both assisted forms, the route controller and the reporting
 reader must agree on the same CRM sandbox. The sender and report writer require
 separate organization qualification. A connected grant with organization
 read scope does not identify the destination. Keep the [report sender check](../../src/zoho-catalyst/revenue-desk-analytics/REPORT-DELIVERY-V1.md#disabled-read-only-sender-qualification)

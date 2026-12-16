@@ -699,7 +699,7 @@ async function privateFixture(t, ledger, isolated) {
         Object.assign(state.isolation, isolated.isolation);
         const signingBackend = {
           ...backend, publicKey: isolated.publicKey, signEvidence: async bytes => {
-            assert.equal(rows.Receipts[0].STATUS, "succeeded");
+            assert.equal(rows.Receipts[0].STATUS, isolated.single ? "private_committed" : "succeeded");
             assert.ok(["Deals", "Contacts", "Accounts"].every(name => state.reads.includes(name)));
             assert.equal(ledger.events.length, 1);
             return isolated.sign(bytes);
@@ -1336,6 +1336,18 @@ async function singleFixture(t, { journal = fakeJournal(), changeContact, unsupp
   return f;
 }
 
+async function assertOrdinaryVoiceHeld(f) {
+  const { deterministicIdempotencyKey } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/journey-core-service");
+  const { reader, command } = stagingReader(f);
+  const { dealId, journeyId, configurationVersionId } = command;
+  const invalid = { code: "FORM2_EVIDENCE_INVALID" };
+  await assert.rejects(reader.readStagingSource(command), invalid);
+  await assert.rejects(reader.approve(command), invalid);
+  await assert.rejects(reader.activate({ ...command,
+    idempotencyKey: deterministicIdempotencyKey("activate", dealId, journeyId, configurationVersionId) }), invalid);
+}
+
 test("single-use binds one disclosed 23-field PUT to signed authorization and fresh Voice V3 staging", async t => {
   const f = await singleFixture(t, { journal: diskJournal(t) });
   const { journal, state, isolated, rows } = f;
@@ -1364,7 +1376,9 @@ test("single-use binds one disclosed 23-field PUT to signed authorization and fr
   assert.equal(state.live.deal.Authorization_Signed_At, null);
   assert.deepEqual(state.live.account, f.existing.account);
   assert.deepEqual(state.live.contact, f.existing.contact);
-  assert.equal(rows.Receipts[0].STATUS, "succeeded");
+  assert.equal(rows.Receipts[0].STATUS, "private_committed");
+  assert.equal(rows.Receipts[0].LAST_OUTCOME, "signed_receipt_required");
+  await assertOrdinaryVoiceHeld(f);
   assert.equal(rows.Proofs[0].STATUS, "consumed");
   assert.equal(isolated.signatures, 1);
   assert.equal(journal.events.length, 2);
@@ -1600,12 +1614,13 @@ test("single-use lost reservation and lost receipt acknowledgments are never rep
   }
 });
 
-test("single-use partial finalization cannot promote a successful canonical row by itself", async t => {
+test("single-use crash before signing cannot reach ordinary staging, approval or activation", async t => {
   const f = await singleFixture(t);
   f.isolated.sign = () => "0".repeat(128);
   await assert.rejects(f.commit, commitHeld);
-  assert.equal(f.rows.Receipts[0].STATUS, "succeeded");
+  assert.equal(f.rows.Receipts[0].STATUS, "private_committed");
   assert.equal(f.journal.events.length, 1);
+  await assertOrdinaryVoiceHeld(f);
   await assert.rejects(f.readSource, unavailable);
   await assert.rejects(f.commit, commitHeld);
   assert.equal(f.state.writes.length, 1);
@@ -1617,6 +1632,7 @@ for (const [reason, change] of Object.entries({
   "different archived grant": f => f.state.staging.archivedGrant.effective.Accounts.recordCount++,
   "altered seal": f => f.journal.events[1].signature = "0".repeat(128),
   "duplicate event": f => f.journal.events.push(f.journal.events[1]),
+  "changed commitment outcome": f => f.rows.Receipts[0].LAST_OUTCOME = "succeeded",
   "partial canonical read": f => delete f.rows.Prefills[0].SNAPSHOT_FINGERPRINT,
   "other session": f => f.rows.Sessions[0].JOURNEY_BINDING_DIGEST = "1".repeat(64),
   "other receipt": f => f.rows.Receipts[0].SUBMISSION_KEY = "1".repeat(64),
@@ -1637,6 +1653,7 @@ for (const [reason, change] of Object.entries({
     await f.commit();
     change(f);
     await assert.rejects(f.readSource, unavailable);
+    await assertOrdinaryVoiceHeld(f);
     assert.equal(f.state.writes.length, 1);
   });
 }
@@ -1653,7 +1670,8 @@ test("single-use private staging interface returns the bound initial Voice sourc
   assert.equal(verified.deal.Modified_Time, f.state.live.deal.Modified_Time);
   assert.equal(verified.priorApproval, null);
   assert.equal(verified.bundle.session.VERIFIED_AT, f.rows.Sessions[0].VERIFIED_AT);
-  assert.equal(verified.bundle.submission.STATUS, "succeeded");
+  assert.equal(verified.bundle.submission.STATUS, "private_committed");
+  assert.equal(verified.bundle.submission.LAST_OUTCOME, "signed_receipt_required");
   assert.equal(verified.bundle.proof.STATUS, "consumed");
   assert.equal(verified.evidenceFingerprint, (await f.readSource()).evidenceFingerprint);
   await assert.rejects(() => reader.readStagingSource({ ...command, journeyId: "other" }), unavailable);
@@ -1743,6 +1761,9 @@ test("single-use only prepares inactive Voice from the actual unchanged related 
   const ordinary = () => prepareFreeTestConfiguration(input, { now: f.current.ms, singleUse: true }, true);
   assert.deepEqual(ordinary().unresolved, ["SUBMISSION_EVIDENCE_INCOMPLETE"]);
   input.evidence.session.SUBMITTED_AT = input.evidence.submission.SUCCEEDED_AT;
+  assert.deepEqual(ordinary().unresolved, ["SUBMISSION_EVIDENCE_INCOMPLETE"]);
+  // The ordinary contract still requires all three Composite record versions.
+  Object.assign(input.evidence.submission, { STATUS: "succeeded", LAST_OUTCOME: "succeeded" });
   assert.deepEqual(ordinary().unresolved, ["RECORD_VERSION_MISMATCH"]);
 });
 

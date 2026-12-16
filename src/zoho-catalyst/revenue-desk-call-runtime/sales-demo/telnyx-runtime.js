@@ -31,7 +31,8 @@ function createTelnyxRuntime({ config, ledger, restore, refreshReceipt }) {
     && ['readRoute', 'readConsent'].every(name => typeof t[name] === 'function')
     && (Object.hasOwn(t, 'callIndex') ? !Object.hasOwn(t, 'readConversation') : typeof t.readConversation === 'function')
     && typeof effects?.commit === 'function' && typeof effects.verify === 'function'
-    && typeof effects.claimCommand === 'function');
+    && typeof effects.claimCommand === 'function'
+    && typeof effects.claimNotification === 'function' && typeof effects.verifyNotification === 'function');
   const template = receptionistTemplate(t.model);
   identifier(connectionId, 'connection');
   identifier(noticeVersion, 'notice');
@@ -374,7 +375,8 @@ function createTelnyxRuntime({ config, ledger, restore, refreshReceipt }) {
           && !step(key, 'blocked')) {
           const row = ledger.current(plan);
           if (!row?.status) return await settle(key, plan);
-          if (row.status !== 'pending') await submissionEvidence(row, config, true);
+          const winner = await effects.verifyNotification(row);
+          if (row.status !== 'pending') await submissionEvidence(row, config, winner, true);
         }
         return 'replay';
       }

@@ -614,6 +614,30 @@ test("a concurrent retry or lost conditional write never grants the losing lease
   assert.equal(notReclaimed.receipt.leaseOwner, UUIDS[0]);
 });
 
+test("a private commitment is terminal and cannot become an ordinary success or retry", async () => {
+  const { store, tables } = fixture();
+  const { receipt: { rowId, leaseOwner } } = await store.claimSubmission(submissionClaim());
+  const reference = { rowId, leaseOwner };
+  const committed = await store.markPrivateSubmissionCommitted(reference);
+  assert.equal(committed.status, "private_committed");
+  assert.equal(committed.lastOutcome, "signed_receipt_required");
+  assert.ok(committed.succeededAt);
+  assert.deepEqual(await store.markPrivateSubmissionCommitted(reference), committed);
+  assert.equal((await store.claimSubmission(submissionClaim())).outcome, "unresolved");
+  for (const transition of [store.markSubmissionSucceeded, store.markSubmissionFailed,
+    store.markSubmissionReconciliationRequired]) {
+    await assert.rejects(transition(reference), error => error.publicCode === "submission_unresolved");
+  }
+  const row = tables[SUBMISSION_TABLE][0];
+  for (const [field, invalid] of Object.entries({ LAST_OUTCOME: "succeeded", SUCCEEDED_AT: "",
+    FAILED_AT: committed.succeededAt, RECONCILIATION_REQUIRED_AT: committed.succeededAt })) {
+    const original = row[field];
+    row[field] = invalid;
+    await assert.rejects(store.readSubmission(submissionClaim()), WorkflowStoreError);
+    row[field] = original;
+  }
+});
+
 test("never auto-reclaims reconciliation-required or non-retryable failure states", async () => {
   const reconciled = fixture();
   const claim = await reconciled.store.claimSubmission(submissionClaim());
