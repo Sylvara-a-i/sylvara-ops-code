@@ -55,13 +55,25 @@ linked telephone result remain open.
 is covered by synthetic tests only. It keeps the original company and hours
 on the Lead, projects compatible demo wording and restores confirmed setup
 without repeating the save. Test app switching and interrupted browser
-navigation against the same launch on iPad. CRM metadata showed the existing
-assisted request and setup actions on Leads and Deals respectively. No
-demo action was installed. Verify the proposed hours and services mappings,
-independent sandbox read and update permissions, durable claims, authenticated
-launch and same-record Form 1 handoff on iPad. Do not use the production
-record or the consumed organization checks. The standalone operator and
-assisted Forms remain separate until native acceptance.
+navigation against the same launch on iPad. The existing assisted request
+and setup actions remain on Leads and Deals respectively.
+
+**Native CRM review.** In a separately approved live CRM trial, the two
+optional Lead fields for hours and services matched the Account types and
+choices. Independent readback confirmed both Account conversion mappings
+and preserved all prior mappings. One fictional Lead passed a native editor
+correction of the four business fields. Only those fields and CRM timestamps
+changed. The [administrator action](../../src/zoho-crm/free-revenue-leak-test/README.md#prepare-demo-in-crm)
+needs its own installed and device evidence. A manual edit cannot prove it.
+Keep the original Journey out of this trial. Verify the authenticated handoff,
+durable claims, current Form 1 destination and same-record prefill before
+issuing access. Never direct a sandbox-only worker at the live organization.
+
+**Operator package.** The standalone Development update after PR #277
+matched the reviewed archive file for file. Authentication stayed enabled,
+signed-out reads and submissions were denied, and both stored histories
+were unchanged. Authenticated desktop preview accepted company punctuation
+and round-the-clock hours. The package has no CRM writer or phone routing.
 
 **Visit to call.** The [assignment-only worker](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-assignment.js)
 prepares one approved operator revision without granting the tablet
