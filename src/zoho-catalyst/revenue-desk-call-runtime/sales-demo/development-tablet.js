@@ -10,10 +10,27 @@ const css = readFileSync(join(__dirname, 'development-tablet.css'), 'utf8').repl
 // or network access. The host validates the entire selection independently.
 const script = `'use strict';
 let form = document.querySelector('form[data-setup]');
+const review = document.body.dataset.businessReview;
+const fromLead = document.body.hasAttribute('data-business-setup');
+if (review) {
+  const picker = document.querySelector('[data-business-services]');
+  if (picker) picker.addEventListener('change', () => {
+    const values = Array.from(picker.querySelectorAll('input:checked'), input => input.value);
+    picker.querySelector('input[name=services]').value = values.join(', ');
+  });
+}
 if (form) {
   const { companyName: company, services, serviceArea, hours } = form.elements;
   const picker = form.querySelector('[data-picker]');
   function selectScenario(option) {
+    // A practice scenario can suggest services. It never supplies or
+    // replaces a business fact from CRM, including an intentionally blank one.
+    if (fromLead) {
+      services.setCustomValidity('');
+      if (option) form.querySelector('[data-options]').textContent =
+        'Include ' + option.dataset.services.split(', ')[0] + '. Choose from ' + option.dataset.services + '.';
+      return;
+    }
     if (company.value === company.defaultValue) {
       company.value = company.defaultValue = option.dataset.company;
     }
@@ -45,6 +62,12 @@ if (form) {
   form.addEventListener('input', event => event.target.setCustomValidity(''));
   form.addEventListener('submit', event => {
     const codes = serviceArea.value.split(',').map(code => code.trim());
+    if (fromLead) {
+      const allowed = form.querySelector('input[name=preset]:checked')?.dataset.services.split(', ') || [];
+      const chosen = services.value.split(',').map(value => value.trim());
+      services.setCustomValidity(chosen.includes(allowed[0]) && new Set(chosen).size === chosen.length
+        && chosen.every(value => allowed.includes(value)) ? '' : 'Use the services listed for this scenario.');
+    }
     company.setCustomValidity(company.value === company.value.trim() ? '' : 'Remove spaces at the beginning or end.');
     hours.setCustomValidity(hours.value === hours.value.trim() ? '' : 'Remove spaces at the beginning or end.');
     serviceArea.setCustomValidity(codes.length <= 32 && codes.every(code => /^[0-9]{5}$/.test(code))
@@ -54,11 +77,12 @@ if (form) {
 }
 // Only clear a tab. Returning requires a fresh authenticated GET.
 const lifetime = Number(document.body.dataset.lifetime);
-if (lifetime > 0 || form) {
+if (lifetime > 0 || form || review) {
   // Deduct the full navigation time conservatively. A slow response must
   // not extend the shorter telephone authorization or flash a stale result.
   const linked = document.body.hasAttribute('data-linked');
-  const remaining = linked ? Math.max(0, lifetime - Math.ceil(window.performance?.now?.() ?? lifetime)) : lifetime;
+  const remaining = linked || review || fromLead
+    ? Math.max(0, lifetime - Math.ceil(window.performance?.now?.() ?? lifetime)) : lifetime;
   const end = lifetime > 0 ? Date.now() + remaining : Infinity;
   const display = document.body.hasAttribute('data-display');
   const { watch, clear, returnTo } = document.body.dataset;
@@ -68,7 +92,7 @@ if (lifetime > 0 || form) {
     if (cleared && !(linked && expired)) return;
     cleared = true;
     const heading = document.createElement('h1');
-    heading.textContent = display ? message + ' Use Back to return.' : message;
+    heading.textContent = review || (display ? message + ' Use Back to return.' : message);
     document.body.replaceChildren(heading);
     document.body.className = 'closed';
     form = null;
@@ -109,7 +133,7 @@ if (lifetime > 0 || form) {
     } catch {}
   }
   checkVisibility();
-  if (linked) document.body.hidden = false;
+  if (linked || review || fromLead) document.body.hidden = false;
 }`;
 
 const digest = value => createHash('sha256').update(value).digest('base64');
@@ -148,29 +172,68 @@ function introduction(label, title, description) {
     <p>${escape(description)}</p></div>`;
 }
 
-function prepare(base, proof, closed) {
-  const presets = Object.entries(scenarios).map(([id, { label, company, required, extra, optional }], i) =>
-    `<label><input name="preset" type="radio" value="${id}" data-company="${escape(company)}"
-      data-services="${escape([required, extra, optional].filter(Boolean).join(', '))}"${i ? '' : ' checked'}><span>${label}</span></label>`).join('');
+function reviewLead(base, proof, details, choices) {
+  if (!details) throw new Error('Business details unavailable.');
+  function field(name, label, max) {
+    const value = details[name] ?? '';
+    if (typeof value !== 'string' || value.length > max || /[\r\n]/.test(value)) {
+      throw new Error('Business details unavailable.');
+    }
+    return `<label>${label}<input${name === 'companyName' ? ' required' : ''} name="${name}" maxlength="${max}" value="${escape(value)}"></label>`;
+  }
+  const services = choices ? '<fieldset data-picker data-business-services><legend>Services</legend>'
+    + '<input type="hidden" name="services" value="' + escape(details.services) + '"><div>'
+    + choices.map(name => '<label><input type="checkbox" value="' + escape(name) + '"'
+      + (details.services.split(', ').includes(name) ? ' checked' : '') + '>' + escape(name) + '</label>').join('')
+    + '</div></fieldset>' : field('services', 'Services (separate with commas)', 255);
+  return introduction('Operator only', 'Review business details',
+    'Review these details with the owner. Only your changes will be saved to the selected Lead in Zoho CRM.')
+    + `<form method="post" action="${base}/lead-review" autocomplete="off" class="card setup">
+      ${proofField(proof)}
+      <div class="fields">
+        ${field('companyName', 'Company name (required)', 200)}
+        ${field('primaryServiceArea', 'Primary service area', 2000)}
+        ${field('hours', 'Business hours', 120)}
+        ${services}
+      </div>
+      <div class="bar"><div><strong>Next, prepare the demonstration</strong>
+        <p>Leave unknown details blank. Practice scenarios are never saved to the Lead.</p></div>
+        <button type="submit">Save corrections &amp; prepare</button></div>
+    </form>`;
+}
+
+function prepare(base, proof, closed, leadDefaults) {
+  const fromLead = leadDefaults !== undefined;
   const first = scenarios.drain;
+  const values = fromLead ? leadDefaults : { preset: 'drain', companyName: first.company, hours: 'Mon-Fri 8 AM-5 PM CT',
+    services: first.required + ', ' + first.extra, serviceArea: '00010, 00011' };
+  if (!['preset', 'companyName', 'hours', 'services', 'serviceArea'].every(key => typeof values?.[key] === 'string')
+    || (values.preset && !Object.hasOwn(scenarios, values.preset))) throw new Error('Visit details unavailable.');
+  const presets = Object.entries(scenarios).map(([id, { label, company, required, extra, optional }], i) =>
+    `<label><input name="preset" type="radio" value="${id}" data-company="${fromLead ? '' : escape(company)}"
+      data-services="${escape([required, extra, optional].filter(Boolean).join(', '))}"${values.preset === id ? ' checked' : ''}${fromLead && !i ? ' required' : ''}><span>${label}</span></label>`).join('');
   const status = closed === 'stopped' ? 'Visit stopped. No visit is active.'
     : closed === 'expired' ? 'The previous visit expired. No visit is active.' : '';
-  return `${introduction('Operator only', 'Prepare a visit', 'Start a 15-minute visit when you’re ready to practice.')}
+  const description = fromLead
+    ? 'The previous screen saves business details to the selected Lead. Changes here apply only to this 15-minute demonstration.'
+    : 'Start a 15-minute visit when you’re ready to practice.';
+  return `${introduction('Operator only', 'Prepare a visit', description)}
     ${status ? `<aside role="status">${status}</aside>` : ''}
     <form method="post" action="${base}/start" autocomplete="off" data-setup class="card setup">
       ${proofField(proof)}
       <fieldset><legend>Practice scenario</legend><div class="scenarios">${presets}</div></fieldset>
       <div class="fields">
-        <label>Company name<input required name="companyName" maxlength="96" value="${first.company}"
+        <label>Company name<input required name="companyName" maxlength="96" value="${escape(values.companyName)}"${fromLead ? ' readonly' : ''}
           pattern="[\\p{L}0-9][\\p{L}\\p{M}0-9 .&amp;'’\\-]*" title="Start with a letter or number and omit commas and parentheses.">
-          <small>Use a fictional name without commas or parentheses. Start with a letter or number.</small></label>
-        <label>Business hours<input required name="hours" maxlength="120" value="Mon-Fri 8 AM-5 PM CT"
+          <small>${fromLead ? 'Confirmed on the selected Lead.' : 'Use a fictional name without commas or parentheses. Start with a letter or number.'}</small></label>
+        <label>Business hours<input required name="hours" maxlength="120" value="${escape(values.hours)}"
           pattern="[\\p{L}0-9][\\p{L}0-9 .,:–\\-]*" title="Start with a letter or number. Use spaces, commas, periods, colons or dashes.">
           <small>Include the time zone. Use commas between schedules and omit parentheses and slashes.</small></label>
-        <label>Services<input required name="services" value="${first.required}, ${first.extra}">
-          <small>Use services from one trade. Include the service in your scenario.</small></label>
+        <label>Services<input required name="services" value="${escape(values.services)}">
+          ${fromLead ? '<small data-options aria-live="polite">Select a scenario to see available services.</small>'
+            : '<small>Use services from one trade. Include the service in your scenario.</small>'}</label>
         <fieldset data-picker hidden><legend>Services</legend><div></div></fieldset>
-        <label>Service ZIP codes<input required name="serviceArea" value="00010, 00011">
+        <label>Service ZIP codes<input required name="serviceArea" value="${escape(values.serviceArea)}">
           <small>Enter up to 32 five-digit codes separated by commas.</small></label>
       </div>
       <div class="bar"><div><strong>Telephone routing is off</strong>
@@ -318,9 +381,11 @@ function channelAttribute(name, revision) {
 // Authentication, record ownership and receipt verification belong to the
 // host. Never fall back from an empty visit to a standalone synthetic record.
 function renderTablet({ page, basePath = '', proof, officeProof, displayRef, checkRef, receiptRef, hasReader, visit, closed, request,
-  delivery, notice, setupMs, hangupAt, assignment, linkedUntil, visitRevision, previousRevision, now = Date.now() }) {
+  delivery, notice, setupMs, hangupAt, assignment, linkedUntil, visitRevision, previousRevision,
+  leadReview, leadDefaults, leadProof, leadUntil, serviceChoices, now = Date.now() }) {
+  const review = page === 'lead-review';
   if (typeof basePath !== 'string' || !/^(?:\/[A-Za-z0-9_-]+)*\/?$/.test(basePath)
-    || (!Object.hasOwn(pages, page) && page !== 'display') || !instant(now)) throw new Error('Tablet view unavailable.');
+    || (!Object.hasOwn(pages, page) && page !== 'display' && !review) || !instant(now)) throw new Error('Tablet view unavailable.');
   const base = basePath.replace(/\/$/, '');
   const display = page === 'display';
   const end = visit?.expiresAt ?? visit?.activeUntil;
@@ -328,7 +393,10 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
     && (assignment === 'linked' || assignment === 'waiting');
   const visibleUntil = linked ? linkedUntil : end;
   const active = instant(end) && instant(visibleUntil) && visibleUntil <= end && visibleUntil > now
-    && !['proof', 'sample'].includes(page);
+    && !review && !['proof', 'sample'].includes(page);
+  const business = review || (page === 'prepare' && !active && leadDefaults !== undefined);
+  if (business && (!instant(leadUntil) || leadUntil <= now)) throw new Error('Business review expired.');
+  const lifetime = business ? leadUntil - now : active ? visibleUntil - now : 0;
   if (!validAliasProjection(delivery, request, hangupAt, now)
     || (delivery?.aliasOnly && (!active || !linked || assignment !== 'linked'))) delivery = { status: 'held' };
   // An assignment verifies a visit association, never the current carrier route.
@@ -338,13 +406,15 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   // Returning to a hidden view may reopen its stored result but cannot
   // spend a mailbox check. A final receipt needs no further action.
   const linkedPage = page === 'request' && linked;
-  const returnTo = linkedPage ? recheck?.returnTo : base + '/prepare';
-  const interactive = active || page === 'prepare';
-  const watch = interactive ? channelAttribute('watch', visitRevision) : '';
+  const returnTo = review ? undefined : linkedPage ? recheck?.returnTo : base + '/prepare';
+  const interactive = active || page === 'prepare' || review;
+  const watch = interactive && !review ? channelAttribute('watch', visitRevision) : '';
   const clear = watch && !display && (active || closed === 'stopped') && previousRevision !== visitRevision
     ? channelAttribute('clear', previousRevision) : '';
   let body;
-  if (page === 'sample') {
+  if (review) {
+    body = reviewLead(base, proof, leadReview, serviceChoices);
+  } else if (page === 'sample') {
     body = sample();
   } else if (page === 'proof') {
     body = introduction('Synthetic data', 'Storage proof', 'This separate Development check uses a fictional request. It did not come from a telephone call.')
@@ -357,31 +427,38 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
       + `<div class="actions"><a href="${base}/proof">Storage proof</a>Historical test only</div>`;
   } else if (page === 'prepare') {
     body = active ? introduction('Active setup', visit.companyName, 'Stop this visit before changing its details.' + routing)
-      + configuration(visit, base, proof, end) : prepare(base, proof, closed);
+      + configuration(visit, base, proof, end) : prepare(base, proof, closed, leadDefaults);
   } else if (active) {
     const link = typeof displayRef === 'string' && /^[0-9a-f]{64}$/.test(displayRef)
       ? `<a class="button" href="${base}/display/${displayRef}">Clean display</a>` : '';
     const practice = display && !request && assignment === 'unassigned';
+    const continueLead = page === 'request' && typeof leadProof === 'string' && leadProof.trim()
+      && ![proof, officeProof, receiptRef, checkRef].includes(leadProof)
+      ? `<form method="post" action="${base}/lead-continue">${proofField(leadProof)}
+          <button type="submit">Continue to Free-Test Request</button></form>` : '';
     body = introduction('Current visit', visit.companyName, (display ? 'Fictional details only.'
       : 'Keep the iPad with you. Clean display hides controls while you stay signed in.') + routing)
       + (practice ? `<section class="card empty"><h2>Practice setup only</h2>
           <p>This visit shows the business setup. A service request appears only after a verified call.</p></section>`
         : requestPanel(request, delivery, now, 'Confirmed callback', display && assignment === 'held' ? undefined : assignment))
       + (!display && !request && assignment === 'unassigned' ? practiceGuide(visit) : '')
-      + (display ? '' : `<div class="actions">${recheck?.control ?? ''}${link}
+      + (display ? '' : `<div class="actions">${recheck?.control ?? ''}${link}${continueLead}
         <a href="${base}/prepare">Manage visit</a></div>`);
   } else {
     body = introduction('Visit closed', 'No active visit', 'There is no current request to display.');
   }
-  const nav = display ? '' : '<nav aria-label="Revenue Desk">' + Object.entries(pages)
+  const nav = display || review ? '' : '<nav aria-label="Revenue Desk">' + Object.entries(pages)
     .filter(([path]) => path !== 'proof').map(([path, label]) =>
     `<a href="${base}/${path}"${page === path ? ' aria-current="page"' : ''}>${label}</a>`).join('') + '</nav>';
   const status = notice && !display && page !== 'sample' ? `<p role="status" class="warning">${escape(notice)}</p>` : '';
+  const privatePage = review ? ' data-business-review="Review closed. Reopen the selected Lead in Zoho CRM." hidden'
+    : page === 'prepare' && !active && leadDefaults ? ' data-business-setup hidden'
+      : active && linked ? ' data-linked hidden' : '';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="format-detection" content="telephone=no,address=no,email=no">
-    <title>${display ? 'Current visit' : pages[page]} · Sylvara Revenue Desk</title>
-    <style>${css}</style></head><body${display ? ' data-display' : ''}${active ? ' data-lifetime="' + Math.min(visibleUntil - now, 2147483647) + '"' : ''}${active && linked ? ' data-linked hidden' : ''}${watch}${clear}${interactive && !display && returnTo ? ' data-return-to="' + returnTo + '"' : ''}>
+    <title>${review ? 'Review business details' : display ? 'Current visit' : pages[page]} · Sylvara Revenue Desk</title>
+    <style>${css}</style></head><body${display ? ' data-display' : ''}${lifetime ? ' data-lifetime="' + Math.min(lifetime, 2147483647) + '"' : ''}${privatePage}${watch}${clear}${interactive && !display && returnTo ? ' data-return-to="' + returnTo + '"' : ''}>
     <header><div class="wrap"><div class="brand">Sylvara<span>Revenue Desk</span></div>
       <span class="tag">Development</span>${nav}</div></header>
     <main class="wrap">${status}${body}</main>

@@ -58,7 +58,7 @@ function setup() {
     const output = { headers: {}, setHeader(key, value) { this.headers[key] = value; },
       end(value = '') { this.body = value; this.token = /name="proof" value="([0-9a-f]+)"/.exec(value)?.[1]; } };
     await handle(req, output, { initialize, binding, env: state.env, now: () => state.time, insertVisit,
-      readResult: state.readResult, reconcileOffice: state.reconcileOffice });
+      readResult: state.readResult, reconcileOffice: state.reconcileOffice, leadVisit: state.leadVisit });
     if (output.headers['Set-Cookie']) state.cookie = output.headers['Set-Cookie'].split(';')[0];
     return output;
   };
@@ -89,6 +89,239 @@ test('private Development only, no administrator data access for invalid identit
   s.env.ZC_SECURE = 'override';
   assert.equal((await s.visit('/')).statusCode, 503);
   assert.deepEqual(s.scopes, []);
+});
+
+
+async function leadFixture() {
+  const { createLeadVisit } = require('./lead-visit');
+  const s = setup();
+  await s.visit('/prepare');
+  const hash = data => createHash('sha256').update(data).digest('hex');
+  const operator = s.binding.operatorDigest;
+  const target = { orgHash: hash('synthetic sandbox'), module: 'Leads', leadId: '1010101010' };
+  const launch = { ...target, projectId: s.binding.job.projectId, operator,
+    browser: hash(JSON.stringify([s.user.user_id, s.cookie.split('=')[1]])),
+    launchKey: hash('private launch'), predecessor: hash('visit-v1:' + operator),
+    issuedAt: s.time, expiresAt: s.time + 1200000, environment: 'Development', crmEnvironment: 'sandbox',
+    synthetic: true, automationContained: true, schemaVerified: true,
+    serviceChoices: ['Drain Cleaning', 'Fixtures & Faucets', 'Water Heaters'] };
+  const fields = { Company: 'Sample North', Primary_Service_Area: '00010', Normal_Business_Hours: null,
+    Services_Handled: ['Drain Cleaning'] };
+  const row = { target, fields, environment: 'sandbox', eligible: true, unconverted: true,
+    modifiedTime: '2026-03-09T00:00:00+00:00' };
+  const view = { companyName: fields.Company, primaryServiceArea: fields.Primary_Service_Area, hours: '', services: 'Drain Cleaning' };
+  const claims = new Map();
+  const writes = [], opened = [];
+  const service = {
+    enabled: true, launch, keySecret: hash('private seal'), now: () => s.time,
+    async authorize() { await s.onAuthorization?.(); return !s.revoked; },
+    read(ref) { assert.deepEqual(ref, target); return row; },
+    audit(ref) { assert.deepEqual(ref, target); return s.conflict ?? row; },
+    receipt: key => claims.get(key) ?? null,
+    reserve(item) {
+      if (claims.has(item.key)) return 'duplicate';
+      claims.set(item.key, item);
+      s.onClaim?.();
+      return 'inserted';
+    },
+    update(op) {
+      writes.push(op);
+      const { id, ...patch } = op.body.data[0];
+      assert.equal(id, target.leadId);
+      Object.assign(fields, patch);
+      row.modifiedTime = '2026-03-09T00:01:00+00:00';
+      if (s.lostUpdate) throw Error('private diagnostic');
+      if (s.changed) fields.Services_Handled = ['Cooling'];
+      return { status: 'updated', target, modifiedTime: row.modifiedTime };
+    },
+    accessPage: 'https://sample.development.catalystserverless.com/start/' + 'x'.repeat(32),
+    issueOrResume(ref, at) {
+      opened.push({ ref, at });
+      if (s.lostIssue) throw Error('private diagnostic');
+      return { target, status: 'resumed', accessUrl: s.wrongUrl ?? service.accessPage + '#journeyToken=' + 'z'.repeat(43) };
+    },
+  };
+  const restart = () => { s.leadVisit = createLeadVisit(service); };
+  restart();
+  const submit = async changes => {
+    const review = await s.visit('/lead-review');
+    assert.equal(review.statusCode, 200);
+    return s.visit('/lead-review', { ...view, ...changes, proof: review.token });
+  };
+  const start = async () => {
+    const ready = await submit();
+    const started = await s.visit('/start', { ...sample, companyName: fields.Company, proof: ready.token });
+    assert.equal(started.statusCode, 303);
+    return s.visit('/request');
+  };
+  return { s, target, view, claims, writes, opened, service, restart, submit, start, row };
+}
+
+const nextProof = page => /action="[^"]*\/lead-continue">\s*<input type="hidden" name="proof" value="([a-f0-9]{64})"/.exec(page.body)?.[1];
+
+test('review saves only confirmed differences and continues Form 1 on the original Lead after restart', async () => {
+  const { s, target, submit, service, restart, writes, opened, claims, row } = await leadFixture();
+  const ready = await submit({ companyName: sample.companyName, hours: sample.hours, services: 'Drain Cleaning, Fixtures & Faucets' });
+  assert.equal(ready.statusCode, 200);
+  assert.match(ready.body, /value="Harbor Plumbing"/);
+  assert.equal(ready.token.length, 142);
+  assert.deepEqual(writes, [{ target, headers: { 'If-Unmodified-Since': '2026-03-09T00:00:00+00:00' },
+    body: { data: [{ id: target.leadId, Company: sample.companyName, Normal_Business_Hours: sample.hours,
+      Services_Handled: ['Drain Cleaning', 'Fixtures & Faucets'] }], trigger: [], skip_feature_execution: [{ name: 'cadences' }] } }]);
+  assert.match(ready.body, /name="services" value="Drains, Fixtures"/);
+  restart();
+  assert.equal((await s.visit('/start', { ...sample, proof: ready.token })).statusCode, 303);
+  restart();
+  const request = await s.visit('/request');
+  assert.equal(request.statusCode, 200);
+  const proof = nextProof(request);
+  assert.ok(proof);
+  assert.equal(opened.length, 0);
+  const view = await s.visit(await cleanLink(s));
+  assert.doesNotMatch(view.body, /lead-continue|Free-Test Request/);
+  assert.ok(!JSON.stringify([s.rows, ready.body, request.body, view.body, [...claims]]).includes(target.leadId));
+  assert.equal((await s.visit('/lead-continue', { proof: ready.token })).statusCode, 409);
+  const next = await s.visit('/lead-continue', { proof });
+  assert.equal(next.statusCode, 200);
+  const url = next.body.match(/href="([^"]+)"/)[1];
+  assert.equal(url, service.accessPage + '#journeyToken=' + 'z'.repeat(43));
+  assert.equal(next.headers['Referrer-Policy'], 'no-referrer');
+  assert.match(next.headers['Cache-Control'], /no-store/);
+  assert.ok(!next.body.includes(target.leadId));
+  const script = next.body.split('<script>')[1].split('</script>')[0];
+  const digest = createHash('sha256').update(script).digest('base64');
+  assert.ok(next.headers['Content-Security-Policy'].includes("script-src 'sha256-" + digest + "'"));
+  const links = [];
+  require('node:vm').runInNewContext(script, { document: { querySelector: tag => tag === 'a' && { href: url } },
+    location: { replace: value => links.push(value) } }, { timeout: 1000 });
+  assert.deepEqual(links, [url]);
+  assert.deepEqual(opened, [{ ref: target, at: row.modifiedTime }]);
+  assert.equal((await s.visit('/lead-continue', { proof })).statusCode, 409);
+  assert.equal(nextProof(await s.visit('/request')), undefined);
+  assert.equal(opened.length, 1);
+  assert.equal(writes.length, 1);
+  assert.equal(row.fields.Primary_Service_Area, '00010');
+});
+
+test('business details are unavailable without the same authenticated Lead launch and verified schema', async () => {
+  const { createLeadVisit } = require('./lead-visit');
+  const { s, service, row, writes } = await leadFixture();
+  assert.equal(createLeadVisit({ enabled: false }), undefined);
+  for (const delta of [{ environment: 'Production' }, { crmEnvironment: 'production' }, { module: 'Deals' },
+    { synthetic: false }, { schemaVerified: false }, { automationContained: false }]) {
+    assert.throws(() => createLeadVisit({ ...service, launch: { ...service.launch, ...delta } }));
+  }
+  assert.equal((await setup().visit('/lead-review')).statusCode, 404);
+  assert.equal((await s.visit('/lead-review', undefined, { cookie: '' })).statusCode, 409);
+  const good = await s.visit('/lead-review');
+  assert.match(good.body, /type="checkbox" value="Drain Cleaning" checked/);
+  assert.match(good.body, /type="checkbox" value="Fixtures &amp; Faucets">/);
+  assert.equal((await s.visit('/lead-review', { proof: good.token, id: row.target.leadId })).statusCode, 400);
+  row.unconverted = false;
+  assert.equal((await s.visit('/lead-review')).statusCode, 409);
+  row.unconverted = true;
+  s.cookie = s.cookie.replace(/=.+/, '=' + 'd'.repeat(64));
+  assert.equal((await s.visit('/lead-review')).statusCode, 409);
+  assert.equal(writes.length, 0);
+});
+
+test('a changed, unsupported or revoked Lead cannot spend a correction or start a linked visit', async () => {
+  for (const fault of ['version', 'fields', 'name', 'conflict', 'revoke', 'expiry']) {
+    const { s, service, row, view, writes, opened } = await leadFixture();
+    const { token: proof } = await s.visit('/lead-review');
+    if (fault === 'version') row.modifiedTime = '2026-03-09T00:00:05+00:00';
+    if (fault === 'fields') row.fields.Company = 'Different';
+    if (fault === 'conflict') s.conflict = { ...row, target: { ...row.target, leadId: '2020202020' } };
+    if (fault === 'revoke') s.onClaim = () => { s.revoked = true; };
+    if (fault === 'expiry') s.onClaim = () => { s.time = service.launch.expiresAt; };
+    const res = await s.visit('/lead-review', { ...view, proof, companyName: fault === 'name' ? 'Long, LLC' : 'Corrected Name' });
+    assert.equal(res.statusCode, fault === 'name' ? 422 : 409);
+    assert.deepEqual([writes.length, opened.length, s.rows.length], [0, 0, 0]);
+  }
+});
+
+test('a concurrent Start or Stop during final approval prevents correction and Form 1 issuance', async () => {
+  for (const issuing of [false, true]) {
+    const { s, submit, start, writes, opened } = await leadFixture();
+    const request = issuing ? await start() : undefined;
+    const prior = await s.visit('/prepare');
+    let authorization = 0;
+    s.onClaim = () => {
+      s.onAuthorization = async () => {
+        if (++authorization !== 3) return;
+        const result = issuing ? await s.visit('/stop', { proof: prior.token })
+          : await s.visit('/start', { ...sample, proof: prior.token });
+        assert.equal(result.statusCode, 303);
+      };
+    };
+    const result = issuing ? await s.visit('/lead-continue', { proof: nextProof(request) })
+      : await submit({ hours: 'Daily' });
+    assert.equal(authorization, 3);
+    assert.equal(result.statusCode, 409);
+    assert.deepEqual([writes.length, opened.length], [0, 0]);
+  }
+});
+
+test('empty and absent field values cannot substitute for an independently verified preimage', async () => {
+  const { s, row, writes, submit } = await leadFixture();
+  s.conflict = { ...row, fields: { ...row.fields, Normal_Business_Hours: '' } };
+  assert.equal((await submit({ hours: 'Daily' })).statusCode, 409);
+  assert.equal(writes.length, 0);
+});
+
+test('duplicate corrections, uncertain replies and unexpected related field changes never retry', async () => {
+  for (const fault of ['lostUpdate', 'changed', 'ok']) {
+    const { s, view, restart, writes } = await leadFixture();
+    const { token: proof } = await s.visit('/lead-review');
+    const save = () => s.visit('/lead-review', { ...view, proof, hours: sample.hours });
+    s[fault] = true;
+    const pair = await Promise.all([save(), save()]);
+    assert.equal(pair.filter(r => r.statusCode === 200).length, fault === 'ok' ? 1 : 0);
+    restart();
+    assert.equal((await save()).statusCode, 409);
+    assert.equal((await s.visit('/lead-review')).statusCode, 409);
+    assert.equal(writes.length, 1);
+    assert.doesNotMatch(JSON.stringify(pair), /private diagnostic/);
+  }
+});
+
+test('demo-only service labels cannot replace actual CRM picklist values', async () => {
+  const { submit, writes, claims } = await leadFixture();
+  assert.equal((await submit({ services: 'Drains' })).statusCode, 409);
+  assert.equal(writes.length, 0);
+  assert.equal(claims.size, 0);
+});
+
+test('no-change saves skip CRM and demo details never select another Lead', async () => {
+  const { s, submit, writes, view } = await leadFixture();
+  const ready = await submit();
+  assert.equal(ready.statusCode, 200);
+  assert.equal((await s.visit('/start', { ...sample, proof: ready.token })).statusCode, 409);
+  assert.equal((await s.visit('/start', { ...sample, proof: ready.token, companyName: view.companyName })).statusCode, 303);
+  assert.equal(writes.length, 0);
+});
+
+test('continuation holds on a changed Lead, withdrawal, closed visit, misplaced URL or an uncertain issue', async () => {
+  for (const fault of ['changed', 'closed', 'revoked', 'wrongUrl', 'lostIssue', 'expired']) {
+    const { s, start, row, opened, writes, restart } = await leadFixture();
+    const proof = nextProof(await start());
+    assert.ok(proof);
+    if (fault === 'changed') row.fields.Company = 'Moved';
+    if (fault === 'closed') await s.visit('/stop', { proof: (await s.visit('/prepare')).token });
+    if (fault === 'revoked') s.revoked = true;
+    if (fault === 'wrongUrl') s.wrongUrl = 'https://example.invalid/';
+    if (fault === 'lostIssue') s.lostIssue = true;
+    if (fault === 'expired') s.time += 900000;
+    for (let i = 0; i < 2; i++) {
+      restart();
+      const result = await s.visit('/lead-continue', { proof });
+      assert.equal(result.statusCode >= 400, true);
+      assert.ok(!result.headers.Location);
+      assert.doesNotMatch(result.body, /journeyToken|diagnostic/);
+    }
+    assert.equal(writes.length, 0);
+    assert.equal(opened.length, ['lostIssue', 'wrongUrl'].includes(fault) ? 1 : 0);
+  }
 });
 
 async function cleanLink(s) {

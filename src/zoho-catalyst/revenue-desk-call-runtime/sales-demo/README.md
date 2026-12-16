@@ -76,6 +76,62 @@ the project and the GET and POST rules before any change. Revert
 to the last verified client version if one exists, or deploy a reviewed
 link-only page with the next version. Never relax function authentication.
 
+### Review a selected CRM Lead
+
+For an existing Lead, the proposed operator sequence is **Prepare demo**
+on the record, **Save corrections & prepare** with its owner, **Start visit**
+for a fictional scenario, then **Continue to Free-Test Request** if the
+owner wants the test. Keep the independent Safari bookmark for rehearsal.
+The existing direct Form 1 action also remains available. Form 2 stays on
+the converted Deal. The operator keeps control of the signed-in device.
+
+The [private review](lead-visit.js) is a Development-only composition.
+No connector, issuer or CRM launch is installed by the operator build.
+The host must establish a short-lived, independently authorized binding
+from that exact CRM detail record to the authenticated operator, browser,
+project and predecessor. The first visit to the launcher establishes the
+browser context. Never put a Lead ID or customer data in an operator URL.
+Only supply `leadVisit` after verifying the broker binding. Recheck it on
+every request. Unbound devices have no review route or continuation action.
+
+1. Verify one synthetic, unconverted Lead in the intended sandbox and the
+   exact reader, restricted updater, independent auditor and private storage
+   permissions. Keep permissions out of the web client. Require the exact
+   [field mapping](lead-business.js). Company and primary service area have
+   Lead counterparts. Normal hours and services are proposed Lead fields
+   using the existing Account names. Verify actual types, lengths, options,
+   conversion mapping and automation isolation before connecting a writer.
+   Leave setup held while any destination is missing.
+2. Open the private review with the current app session. Confirm changes
+   once. Only edited business facts may be sent. Blank values cannot erase
+   existing answers. A fresh independent read must match the original
+   record and modification time. The store must enforce unique insert,
+   independent readback and permanent consumption per launch and purpose.
+   The [conditional update](https://www.zoho.com/crm/developer/docs/api/v8/update-records.html)
+   targets one Lead, requests no workflow triggers and skips cadences.
+   Separately verify review processes and every other automation. Require
+   exact success and readback of all selected fields. A lost reply or a
+   stale record stops progress. Reconcile outside the tablet without replay.
+3. Confirm only supported defaults cross into the demo. A scouting ZIP,
+   a street address and a free-text territory are insufficient to infer
+   coverage ZIPs. Leave uncertain selections blank. The demo requires a
+   compatible display name. Scenario changes, fictional callbacks, alerts,
+   consent and rehearsal data cannot update the Lead.
+4. Bind the exact new visit revision. Check the clean screen has no CRM
+   controls. Try Stop, swapping Leads, editing in a different tab, double
+   taps, withdrawal and an expired visit. Confirm the original Lead only
+   can continue. Independently verify the Form 1 destination, issue status
+   and existing Journey before handing off. The broker must reuse an
+   available valid session or hold for reconciliation. The existing Issue
+   path can initialize a Journey or rotate a previous link. Never call it
+   blindly. Verify actual iPad navigation and prefill with consent unset.
+   No Form 1 submission, conversion, enrollment or route activation is
+   authorized by the demonstration.
+
+Containment removes the optional binding and disables the new CRM action.
+Keep the original assisted launcher, saved corrections, reservations and
+disputed results for independent review. Never overwrite a subsequent edit.
+
 ### Verify the storage reader
 
 After Stop, Prepare reads the current revision and distinguishes a stopped
