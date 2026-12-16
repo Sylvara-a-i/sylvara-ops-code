@@ -89,6 +89,43 @@ host must pin the approved record. Reject missing fields and a changed
 credential. Do not initialize a Journey or use an ordinary Lead read to
 prove a conversion. Keep the issue and writer preflights separate.
 
+#### Check one approved synthetic Lead
+
+The [private Job](tools/sandbox-lead-job.js) is source only. It requires its
+own reviewed Development installation and one authorized submission. Keep it
+closed while the physical grant revision, synthetic record or independent
+projection is unavailable. The earlier organization checks cannot authorize
+this read. Leave both controllers, identity Jobs and shared Forms untouched.
+
+1. Independently verify the active sandbox, owning project, Function pool
+   and exact Form 1 reader. Follow the [private Job controls](../revenue-leak-test-setup-form/README.md#verify-both-assisted-readers-without-issuing-either-form)
+   for the project, pool, organization, fresh run ID and 15-minute review
+   window. Keep only the full `form1_reader` grant with its exact scopes,
+   link, physical Connection, principal and revision hashes. Omit
+   `form2_reader`. Consent observations cannot replace grant evidence.
+2. Obtain independent approval of one known synthetic, unconverted sandbox
+   Lead. Add `syntheticLead` with its exact string `id`, original CRM
+   `modifiedTime` including offset, `fixtureEvidenceHash` of the private
+   approval and `projectionHash`. Compute the latter using
+   `projectionDigest(crmOrganizationHash, approvedLead)` on the independently
+   verified image with every [selected field](functions/revenue_leak_test_request_form/lib/crm-client.js),
+   including nulls. Keep the image outside the package and all logs.
+   Never derive expected values from the response under test.
+3. Run `npm run ci` inside the Form 1 function. From the Setup component,
+   run `python -B tools/test_build_sandbox_connection_job.py` and build with
+   `python -B tools/build-sandbox-connection-job.py --binding <private-json> --lead-review-sha256 <independent-digest> --output <unused-private-zip>`.
+   Verify the digest of the exact private JSON bytes against the packaged
+   `revenue-leak-test-setup-form/tools/sandbox-binding.json`. Independently
+   check the ZIP and current grant again. Restrict the archive as private.
+4. Only with fresh authority, deploy just `form1_lead_check`. Submit once
+   with `mode` set to `inspect_synthetic_lead`, the exact `runId`, zero
+   retries and no notification. Expect three bounded SDK credential lookups,
+   one sandbox organization GET and one field-selected Lead GET. Check
+   the single Job status and unchanged targets independently, then close
+   access under the approved rollback. Hold on ambiguity without replay.
+   Success only matches the projected record at that instant. It cannot
+   attest a grant revision, prove conversion or permit issuance or updates.
+
 ### Installation
 
 Install only from the final immutable release. The complete variable-name and classification registry is [`config/variables.json`](config/variables.json); values remain private Catalyst configuration.

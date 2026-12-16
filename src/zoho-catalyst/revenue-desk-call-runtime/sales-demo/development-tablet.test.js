@@ -88,7 +88,7 @@ function browser() {
   function deliver({ name, data }) {
     for (const channel of channels) if (channel.name === name) channel.onmessage({ data });
   }
-  function open(page, options, api = Channel) {
+  function open(page, options, api = Channel, elapsed = 0) {
     const html = render(page, options);
     const attributes = html.match(/<body([^>]*)>/)[1];
     const dataset = Object.fromEntries([...attributes.matchAll(/data-([a-z-]+)="([^"]+)"/g)]
@@ -97,6 +97,7 @@ function browser() {
       hasAttribute: name => attributes.includes(' ' + name),
       replaceChildren(...items) { this.children = items; }, append(item) { this.children.push(item); } };
     const window = new EventTarget();
+    window.performance = { now: () => elapsed };
     const createElement = tag => Object.assign(new EventTarget(), { tag, append(...items) { this.children = items; },
       replaceChildren(...items) { this.children = items; }, setCustomValidity(message) { this.error = message; } });
     const form = createElement('form');
@@ -252,6 +253,36 @@ test('hidden, restored and expired screens stay cleared without messaging APIs o
   }
 });
 
+test('linked views expire at the telephone deadline including page load time', () => {
+  const linkedUntil = now + 5000;
+  const { open } = browser();
+  for (const page of ['request', 'operations', 'display']) {
+    const options = { linkedUntil, assignment: 'linked' };
+    const tab = open(page, options, null, 1200.1);
+    assert.match(tab.html, /data-lifetime="5000" data-linked hidden/);
+    assert.equal(tab.body.hidden, false);
+    assert.deepEqual(tab.timers.map(timer => timer.delay), [3799]);
+    tab.timers[0].fn();
+    assert.match(tab.body.children[0].textContent, /^Request view expired/);
+    if (page === 'display') assert.equal(tab.body.children.length, 1);
+    if (page === 'operations') assert.equal(tab.body.children[1].href, basePath + '/prepare');
+    const stale = open(page, options, null, 5000);
+    assert.equal(stale.body.className, 'closed');
+    assert.equal(stale.body.hidden, false);
+    assert.equal(stale.timers.length, 0);
+    for (const bad of [undefined, now, visit.expiresAt + 1]) {
+      assert.doesNotMatch(render(page, { ...options, linkedUntil: bad }), /Pine|Alex|0109|data-lifetime/);
+    }
+  }
+  const pending = open('request', { assignment: 'waiting', linkedUntil, request: null, checkRef: 'a'.repeat(64) });
+  pending.hide();
+  assert.match(pending.body.children[1].href, /check-request/);
+  pending.timers[0].fn();
+  assert.equal(pending.body.children.length, 1);
+  const setup = open('prepare', { assignment: 'linked', linkedUntil }, null, 5000);
+  assert.deepEqual(setup.timers.map(timer => timer.delay), [72000]);
+});
+
 test('the unassigned clean view explains a practice setup and never shows operator controls', () => {
   const unassigned = { assignment: 'unassigned', request: null };
   const display = render('display', unassigned);
@@ -268,8 +299,8 @@ test('the unassigned clean view explains a practice setup and never shows operat
 
 test('only a linked Request with a host-supplied reference offers the appropriate manual GET', () => {
   const checkRef = 'd'.repeat(64);
-  const waiting = { checkRef, assignment: 'waiting', request: null };
-  const pending = { checkRef, assignment: 'linked', delivery: { status: 'pending' } };
+  const waiting = { checkRef, linkedUntil: now + 5000, assignment: 'waiting', request: null };
+  const pending = { checkRef, linkedUntil: now + 5000, assignment: 'linked', delivery: { status: 'pending' } };
   const href = 'href="' + basePath + '/check-request/' + checkRef + '">';
   assert.ok(render('request', waiting).includes(href + 'Check for request</a>'));
   for (const status of ['pending', 'accepted', 'uncertain']) {

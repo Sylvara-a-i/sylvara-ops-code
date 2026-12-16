@@ -55,20 +55,24 @@ if (form) {
 // Only clear a tab. Returning requires a fresh authenticated GET.
 const lifetime = Number(document.body.dataset.lifetime);
 if (lifetime > 0 || form) {
-  const end = lifetime > 0 ? Date.now() + lifetime : Infinity;
+  // Deduct the full navigation time conservatively. A slow response must
+  // not extend the shorter telephone authorization or flash a stale result.
+  const linked = document.body.hasAttribute('data-linked');
+  const remaining = linked ? Math.max(0, lifetime - Math.ceil(window.performance?.now?.() ?? lifetime)) : lifetime;
+  const end = lifetime > 0 ? Date.now() + remaining : Infinity;
   const display = document.body.hasAttribute('data-display');
   const { watch, clear, returnTo } = document.body.dataset;
   let listener;
   let cleared = false;
-  const clearVisit = message => {
-    if (cleared) return;
+  const clearVisit = (message, expired = false) => {
+    if (cleared && !(linked && expired)) return;
     cleared = true;
     const heading = document.createElement('h1');
     heading.textContent = display ? message + ' Use Back to return.' : message;
     document.body.replaceChildren(heading);
     document.body.className = 'closed';
     form = null;
-    if (!display && returnTo) {
+    if (!display && returnTo && (!linked || !expired || returnTo.endsWith('/prepare'))) {
       const link = document.createElement('a');
       link.className = 'button';
       link.href = returnTo;
@@ -77,8 +81,9 @@ if (lifetime > 0 || form) {
     }
     listener?.close();
   };
+  const expire = () => clearVisit(linked ? 'Request view expired.' : 'Visit expired.', true);
   const checkVisibility = () => {
-    if (Date.now() >= end) clearVisit('Visit expired.');
+    if (Date.now() >= end) expire();
     else if (document.hidden) clearVisit('Visit hidden.');
   };
   window.addEventListener('pagehide', () => clearVisit('Visit hidden.'));
@@ -86,7 +91,7 @@ if (lifetime > 0 || form) {
     if (event.persisted) clearVisit('Visit hidden.');
   });
   document.addEventListener('visibilitychange', checkVisibility);
-  if (lifetime > 0) setTimeout(() => clearVisit('Visit expired.'), lifetime);
+  if (remaining > 0) setTimeout(expire, remaining);
   // Target only the exact predecessor. A delayed page cannot clear a newer
   // visit. Visibility and expiry safeguards work without channel support.
   if (typeof BroadcastChannel === 'function') {
@@ -104,6 +109,7 @@ if (lifetime > 0 || form) {
     } catch {}
   }
   checkVisibility();
+  if (linked) document.body.hidden = false;
 }`;
 
 const digest = value => createHash('sha256').update(value).digest('base64');
@@ -284,20 +290,24 @@ function channelAttribute(name, revision) {
 // Authentication, record ownership and receipt verification belong to the
 // host. Never fall back from an empty visit to a standalone synthetic record.
 function renderTablet({ page, basePath = '', proof, officeProof, displayRef, checkRef, hasReader, visit, closed, request,
-  delivery, notice, setupMs, hangupAt, assignment, visitRevision, previousRevision, now = Date.now() }) {
+  delivery, notice, setupMs, hangupAt, assignment, linkedUntil, visitRevision, previousRevision, now = Date.now() }) {
   if (typeof basePath !== 'string' || !/^(?:\/[A-Za-z0-9_-]+)*\/?$/.test(basePath)
     || (!Object.hasOwn(pages, page) && page !== 'display') || !instant(now)) throw new Error('Tablet view unavailable.');
   const base = basePath.replace(/\/$/, '');
   const display = page === 'display';
   const end = visit?.expiresAt ?? visit?.activeUntil;
-  const active = instant(end) && end > now && !['proof', 'sample'].includes(page);
+  const linked = ['request', 'display', 'operations'].includes(page)
+    && (assignment === 'linked' || assignment === 'waiting');
+  const visibleUntil = linked ? linkedUntil : end;
+  const active = instant(end) && instant(visibleUntil) && visibleUntil <= end && visibleUntil > now
+    && !['proof', 'sample'].includes(page);
   // An assignment verifies a visit association, never the current carrier route.
   const routing = assignment === 'unassigned' || (!hasReader && !assignment && !request)
     ? ' Telephone routing is off.' : '';
   const recheck = active && page === 'request' ? manualCheck(base, checkRef, assignment, request, delivery) : null;
   // A hidden linked page can reopen only its original lookup. Once the
   // receipt is final there is no further action, even after a tab restore.
-  const linkedPage = page === 'request' && (assignment === 'linked' || assignment === 'waiting');
+  const linkedPage = page === 'request' && linked;
   const returnTo = linkedPage ? recheck?.path : base + '/prepare';
   const interactive = active || page === 'prepare';
   const watch = interactive ? channelAttribute('watch', visitRevision) : '';
@@ -342,7 +352,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="format-detection" content="telephone=no,address=no,email=no">
     <title>${display ? 'Current visit' : pages[page]} · Sylvara Revenue Desk</title>
-    <style>${css}</style></head><body${display ? ' data-display' : ''}${active ? ' data-lifetime="' + Math.min(end - now, 2147483647) + '"' : ''}${watch}${clear}${interactive && !display && returnTo ? ' data-return-to="' + returnTo + '"' : ''}>
+    <style>${css}</style></head><body${display ? ' data-display' : ''}${active ? ' data-lifetime="' + Math.min(visibleUntil - now, 2147483647) + '"' : ''}${active && linked ? ' data-linked hidden' : ''}${watch}${clear}${interactive && !display && returnTo ? ' data-return-to="' + returnTo + '"' : ''}>
     <header><div class="wrap"><div class="brand">Sylvara<span>Revenue Desk</span></div>
       <span class="tag">Development</span>${nav}</div></header>
     <main class="wrap">${status}${body}</main>

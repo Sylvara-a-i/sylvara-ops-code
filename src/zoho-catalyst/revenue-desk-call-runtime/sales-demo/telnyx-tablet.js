@@ -160,6 +160,8 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     await approved(scope, link.visitKey);
     const fresh = await current(tablet.auditor, operator, now);
     check(fresh.visit && fresh.revision === head.revision);
+    // An active setup can outlast its telephone assignment.
+    ledger.active(plan);
     return head.revision;
   }
 
@@ -244,11 +246,20 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
 
   async function readResult(scope, link, signal) {
     signal?.throwIfAborted();
+    // The assignment seals a shorter lifetime than the operator setup.
+    // Waiting views can issue a refresh link, so they need the same bound.
+    const displayScope = plan => {
+      signal?.throwIfAborted();
+      const linkedUntil = plan.route.expiresAt;
+      check(now() < linkedUntil && linkedUntil <= scope.visit.expiresAt);
+      return { revision: scope.revision, linkedUntil };
+    };
+    const waiting = plan => Object.freeze({ ...displayScope(plan), request: null });
     if (recoverResult) {
       const original = await recoverAssignment({ visit: link.visitKey, revision: scope.revision });
       signal?.throwIfAborted();
       check(linkFor(scope, original, keySecret).CONTENT === JSON.stringify(link));
-      if (!await recoverResult(scope, link, original, signal)) return null;
+      if (!await recoverResult(scope, link, original, signal)) return waiting(original);
     }
     signal?.throwIfAborted();
     const plan = await approved(scope, link.visitKey);
@@ -270,7 +281,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     await confirmLink();
     signal?.throwIfAborted();
     const row = ledger.current(plan);
-    if (!row || (!row.conflict && !row.report)) return null;
+    if (!row || (!row.conflict && !row.report)) return waiting(plan);
     const key = row.callKey;
     const created = step(key, 'call.conversation.created');
     const ended = step(key, 'call.conversation.ended');
@@ -323,7 +334,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
       && (status.receivedAt === undefined || status.receivedAt >= hangup.at));
     if (!observed.inboxRef && ['pending', 'uncertain', 'accepted'].includes(status.status)
       && (checksClosed || receiptWindowClosed(observed.claimed, now()))) status.receiptCheckClosed = true;
-    return Object.freeze({ revision: scope.revision, request: Object.freeze(request), hangupAt: hangup.at,
+    return Object.freeze({ ...displayScope(plan), request: Object.freeze(request), hangupAt: hangup.at,
       delivery: Object.freeze(status) });
   }
 
@@ -333,7 +344,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
   async function reconcileOffice(scope, link, expectedReceivedAt, signal) {
     check(Number.isSafeInteger(expectedReceivedAt) && expectedReceivedAt > 0);
     const result = await readResult(scope, link, signal);
-    check(result?.delivery.receivedAt === expectedReceivedAt && !result.delivery.acknowledgedAt);
+    check(result.delivery?.receivedAt === expectedReceivedAt && !result.delivery.acknowledgedAt);
     const plan = await approved(scope, link.visitKey);
     const row = ledger.current(plan);
     check(row?.receivedAt === expectedReceivedAt && !row.officeRef);

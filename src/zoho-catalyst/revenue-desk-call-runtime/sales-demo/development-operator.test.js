@@ -311,11 +311,13 @@ async function officeVisit() {
   await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
   const { visit, operator } = JSON.parse(s.rows[0].CONTENT);
   s.scope = { projectId: s.config.projectId, operator, revision: s.rows[0].REVISION_KEY, visit };
-  const link = linkFor(s.scope, preparePlan(company('a'), keySecret), keySecret);
+  const plan = preparePlan(company('a'), keySecret);
+  const link = linkFor(s.scope, plan, keySecret);
   s.rows.unshift({ ...link, ROWID: '10' });
   s.link = JSON.parse(link.CONTENT);
   s.time = NOW + 30000;
-  s.result = { revision: s.scope.revision, request: { issue: 'Slow drain', callbackNumber: finalNumber,
+  s.waiting = { revision: s.scope.revision, linkedUntil: plan.route.expiresAt, request: null };
+  s.result = { ...s.waiting, request: { issue: 'Slow drain', callbackNumber: finalNumber,
     callbackConfirmed: true, confirmedAt: NOW + 10000, action: 'internal_review', fit: 'in_area', urgency: 'routine' },
     delivery: { status: 'accepted', providerAcceptedAt: NOW + 15000, receivedAt: NOW + 20000 } };
   s.readResult = () => structuredClone(s.result);
@@ -340,7 +342,7 @@ function checkPath(page, label) {
 
 test('one manual GET follows a linked visit from waiting through receipt without an office action', async () => {
   const s = await officeVisit();
-  let result = null;
+  let result = s.waiting;
   const reads = [];
   s.readResult = (scope, link) => { reads.push([scope, link]); return structuredClone(result); };
   const page = await s.visit('/request');
@@ -421,7 +423,7 @@ test('plain tablet views recheck the assignment and visit even for a waiting res
         reads++;
         if (fault === 'lost') s.rows.shift();
         if (fault === 'changed') s.rows[0].CONTENT = JSON.stringify({ ...link, seal: '4'.repeat(64) });
-        return fault === 'changed' ? s.result : null;
+        return fault === 'changed' ? s.result : s.waiting;
       };
       const response = await s.visit(path);
       const queries = s.queries.slice(offset);
@@ -482,6 +484,63 @@ test('the final assignment read shares the original deadline and a late reply ca
   }
 });
 
+test('the earlier telephone deadline bounds waiting, receipt and office views without closing the setup', async () => {
+  const s = await officeVisit();
+  const display = await cleanLink(s);
+  for (const result of [s.waiting, s.result]) {
+    s.readResult = () => result;
+    for (const path of ['/request', display, '/operations']) {
+      const page = await s.visit(path);
+      assert.match(page.body, /data-lifetime="90000"/);
+      assert.match(page.body, /Harbor Plumbing/);
+    }
+  }
+  const { proof } = await s.operations();
+  s.time = s.result.linkedUntil;
+  assert.equal((await s.visit('/check-office', { proof })).statusCode, 409);
+  assert.deepEqual(s.calls, []);
+  const setup = await s.visit('/prepare');
+  assert.match(setup.body, /data-lifetime="779999"/);
+  assert.equal((await s.visit('/stop', { proof: setup.token })).statusCode, 303);
+});
+
+test('a deadline crossed during final assignment or journal readback blocks caller details and actions', async () => {
+  for (const endpoint of ['/request', 'display', '/operations', '/check-office']) {
+    for (const during of ['assignment', 'journal']) {
+      const s = await officeVisit();
+      const path = endpoint === 'display' ? await cleanLink(s) : endpoint;
+      const post = endpoint === '/check-office' ? { proof: (await s.operations()).proof } : undefined;
+      const lastKey = during === 'assignment' ? s.rows[0].OPERATION_KEY : s.scope.revision;
+      let selected = false;
+      s.readResult = () => { selected = true; return s.result; };
+      s.onLookup = (key, rows) => {
+        if (selected && key === lastKey) s.time = s.result.linkedUntil;
+        return rows;
+      };
+      const response = await s.visit(path, post);
+      assert.equal(s.time, s.result.linkedUntil);
+      assert.ok(s.time < s.scope.visit.expiresAt);
+      assert.doesNotMatch(response.body, /Slow drain|0109|Verified ·|check-request|check-office/);
+      if (endpoint === 'display') assert.doesNotMatch(response.body, /Harbor/);
+      if (post) assert.equal(response.statusCode, 409);
+      assert.deepEqual(s.calls, []);
+      assert.equal(s.writes, 1);
+    }
+  }
+});
+
+test('an unbounded waiting or captured result cannot authorize display or a follow-up action', async () => {
+  const s = await officeVisit();
+  const display = await cleanLink(s);
+  for (const result of [s.waiting, s.result]) {
+    for (const linkedUntil of [undefined, String(s.time + 1), s.time, s.scope.visit.expiresAt + 1]) {
+      s.readResult = () => ({ ...result, linkedUntil });
+      assert.doesNotMatch((await s.visit(display)).body, /Harbor|Slow drain|0109/);
+      assert.doesNotMatch((await s.visit('/request')).body, /Slow drain|0109|check-request/);
+    }
+  }
+});
+
 test('a result arriving after expiry or replacement cannot display either company or a stale action', async () => {
   for (const view of ['/request', '/operations', 'display']) {
     for (const fault of ['expired', 'replaced']) {
@@ -510,7 +569,7 @@ test('a result arriving after expiry or replacement cannot display either compan
 test('manual checks close on expiry, another device replacing the visit or a change during readback', async () => {
   for (const fault of ['expiry', 'replacement', 'during read', 'link lost', 'reader unavailable']) {
     const s = await officeVisit();
-    s.readResult = () => null;
+    s.readResult = () => s.waiting;
     const path = checkPath(await s.visit('/request'), 'Check for request');
     const replace = async () => {
       const original = s.cookie;
@@ -643,7 +702,7 @@ test('an old office form cannot spend the next linked company’s inbox budget',
   const link = linkFor(scope, preparePlan(next, keySecret), keySecret);
   s.rows.unshift({ ...link, ROWID: '11' });
   let reads = 0;
-  s.readResult = () => { reads++; return null; };
+  s.readResult = () => { reads++; return { revision: scope.revision, linkedUntil: next.route.expiresAt, request: null }; };
   const rejected = await s.visit('/check-office', { proof });
   assert.equal(rejected.statusCode, 409);
   assert.doesNotMatch(rejected.body, /Harbor|Pine|Slow drain/);
