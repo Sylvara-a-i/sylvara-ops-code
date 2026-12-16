@@ -28,14 +28,16 @@ cross-application handoff requires separate verification.
    The script limits its operations. The administrator retains normal CRM
    access. No persistent external update grant is needed for this review.
 3. Verify the saved script, button scope and exact target. Test Cancel,
-   unchanged selections and changed details. Only explicitly confirmed
-   corrections may reach the [conditional update](https://www.zoho.com/crm/developer/docs/api/v8/update-records.html).
+   unchanged selections and changed details. **Save to Lead** in the
+   review dialog is the confirmation. There is no second prompt. Only
+   changed fields may reach the [conditional update](https://www.zoho.com/crm/developer/docs/api/v8/update-records.html).
    Preserve picklist values and legal spelling. Limit demo hours to a single
    line of up to 120 characters. Hold longer CRM schedules for review.
 4. Compare the exact record, timeline and automated actions independently.
    On a lost response, conflict or unexplained difference, stop and reconcile
-   before any further save. For containment disable only this button and
-   preserve the synthetic record and prior action evidence. Repeat on iPad
+   before any further save. For containment restore the reviewed source
+   with the unbound placeholder on this button only. Preserve the
+   synthetic record and prior action evidence. Repeat on iPad
    before relying on the native action during a visit.
 
 ## Current Journey-Core Profile

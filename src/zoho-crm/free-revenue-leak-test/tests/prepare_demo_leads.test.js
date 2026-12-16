@@ -20,20 +20,19 @@ const modified = '2026-01-01T12:00:01+00:00';
 const initial = [lead.Company, lead.Normal_Business_Hours, lead.Services_Handled, lead.Primary_Service_Area];
 const changed = [lead.Company, '24/7', ['Water Heaters', 'Drain Cleaning'], lead.Primary_Service_Area];
 
-async function run({ page, row, answers = changed, confirm = true, drift, after, failure, bound = true, switched } = {}) {
+async function run({ page, row, answers = changed, drift, after, failure, bound = true, switched } = {}) {
   const events = [], messages = [], reads = [], writes = [];
   const context = { module: 'Leads', record_id: id, ...page };
   let inputs, current = { ...lead, ...row };
   const Client = {
-    getInput(fields) {
+    getInput(fields, title, accept, reject) {
       events.push('review');
+      assert.equal(title, 'Prepare demo · Review changes to this Lead');
+      assert.equal(accept, 'Save to Lead');
+      assert.equal(reject, 'Cancel');
       inputs = structuredClone(fields);
-      return structuredClone(answers);
-    },
-    showConfirmation() {
-      events.push('confirm');
       if (switched) context.record_id = other;
-      return confirm;
+      return structuredClone(answers);
     },
     showMessage(text, options) { messages.push({ text, type: options.type }); },
   };
@@ -64,7 +63,7 @@ async function run({ page, row, answers = changed, confirm = true, drift, after,
     assert.deepEqual(query.get('fields').split(',').sort(), Object.keys(lead).filter(key => key !== 'id').sort());
   }
   assert.doesNotMatch(JSON.stringify(messages), /synthetic private response|1010101010|2020202020/);
-  return { events, inputs, reads, writes, result: messages.at(-1)?.type };
+  return { events, inputs, reads, writes, result: messages.at(-1)?.type, notice: messages.at(-1)?.text };
 }
 
 test('the reviewed fixture and Leads detail context are required before reading', async () => {
@@ -89,7 +88,7 @@ test('prefill uses only the selected business facts and unchanged answers never 
 
 test('confirmed edits persist only the changed fields on the original version and require readback', async () => {
   const { events, writes, result } = await run();
-  assert.deepEqual(events, ['get', 'review', 'confirm', 'get', 'put', 'get']);
+  assert.deepEqual(events, ['get', 'review', 'get', 'put', 'get']);
   assert.deepEqual(writes, [{ path: url, body: {
     data: [{ id, Normal_Business_Hours: '24/7', Services_Handled: ['Drain Cleaning', 'Water Heaters'] }],
     trigger: [], skip_feature_execution: [{ name: 'cadences' }],
@@ -97,8 +96,20 @@ test('confirmed edits persist only the changed fields on the original version an
   assert.equal(result, 'success');
 });
 
+test('a service area correction works with only the input dialog and existing multi-select defaults', async () => {
+  const services = ['Drain Cleaning', 'Water Heaters'];
+  const area = '00010, 00011, 00012';
+  const { writes, result } = await run({
+    row: { Services_Handled: services, Primary_Service_Area: '00010, 00011', Normal_Business_Hours: '24/7' },
+    answers: [lead.Company, '24/7', services.toReversed(), area],
+  });
+  assert.equal(result, 'success');
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0].body.data, [{ id, Primary_Service_Area: area }]);
+});
+
 test('canceled or invalid answers never change the Lead', async () => {
-  for (const options of [{ answers: null }, { confirm: false }, { confirm: 'true' },
+  for (const options of [{ answers: null }, { answers: false }, { answers: [] }, { answers: 'true' },
     { answers: initial.with(1, 'a'.repeat(121)) }, { answers: initial.with(0, 'a'.repeat(201)) },
     { answers: initial.with(3, 'a'.repeat(2001)) }, { row: { $converted: true } },
     ...initial.map((_, index) => ({ answers: initial.with(index, index === 2 ? [] : '') })),
@@ -110,11 +121,12 @@ test('canceled or invalid answers never change the Lead', async () => {
 });
 
 test('wrong identity, prior participation or drift before saving blocks the update', async () => {
-  assert.deepEqual((await run({ switched: true })).events, ['get', 'review', 'confirm']);
+  assert.deepEqual((await run({ switched: true })).events, ['get', 'review']);
   for (const row of [{ id: other }, { Last_Name: 'Different' }, { Converted__s: true },
     { Free_Test_Contact_Consent: true }, { Entry_Offer: 'Other' }, { Intake_Submission_ID: 'existing' },
     { Modified_Time: modified }, { Company: 'Changed' }]) {
-    const { writes, result } = await run({ drift: row });
+    const { writes, result, notice } = await run({ drift: row });
+    assert.match(notice, /No update was sent/);
     assert.deepEqual(writes, []);
     assert.equal(result, 'error');
   }
@@ -124,7 +136,8 @@ test('conflicts, lost replies, wrong receipts or mismatched rereads cannot succe
   for (const options of [{ failure: 'lost' }, { failure: 'conflict' }, { failure: 'wrong' },
     { after: { id: other } }, { after: { Modified_Time: lead.Modified_Time } },
     { after: { Normal_Business_Hours: lead.Normal_Business_Hours } }, { after: { Company: 'Changed' } }]) {
-    const { writes, result } = await run(options);
+    const { writes, result, notice } = await run(options);
+    assert.match(notice, /Save unconfirmed/);
     assert.equal(writes.length, 1);
     assert.equal(result, 'error');
   }
