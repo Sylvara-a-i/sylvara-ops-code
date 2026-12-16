@@ -146,7 +146,10 @@ async function leadFixture() {
   const submit = async changes => {
     const review = await s.visit('/lead-review');
     assert.equal(review.statusCode, 200);
-    return s.visit('/lead-review', { ...view, ...changes, proof: review.token });
+    const response = await s.visit('/lead-review', { ...view, ...changes, proof: review.token });
+    if (response.statusCode !== 303) return response;
+    assert.match(response.headers.Location, /^\/server\/demo_operator\/lead-prepare\/[a-f0-9]{64}$/);
+    return s.visit(response.headers.Location);
   };
   const start = async () => {
     const ready = await submit();
@@ -225,6 +228,16 @@ test('business details are unavailable without the same authenticated Lead launc
   assert.equal(writes.length, 0);
 });
 
+test('withdrawal during the initial history read hides all business details', async () => {
+  const { s, service, restart, writes } = await leadFixture();
+  service.receipt = () => { s.revoked = true; return null; };
+  restart();
+  const page = await s.visit('/lead-review');
+  assert.equal(page.statusCode, 409);
+  assert.doesNotMatch(page.body, /Sample North|00010|name="proof"/);
+  assert.equal(writes.length, 0);
+});
+
 test('a changed, unsupported or revoked Lead cannot spend a correction or start a linked visit', async () => {
   for (const fault of ['version', 'fields', 'name', 'conflict', 'revoke', 'expiry']) {
     const { s, service, row, view, writes, opened } = await leadFixture();
@@ -234,7 +247,7 @@ test('a changed, unsupported or revoked Lead cannot spend a correction or start 
     if (fault === 'conflict') s.conflict = { ...row, target: { ...row.target, leadId: '2020202020' } };
     if (fault === 'revoke') s.onClaim = () => { s.revoked = true; };
     if (fault === 'expiry') s.onClaim = () => { s.time = service.launch.expiresAt; };
-    const res = await s.visit('/lead-review', { ...view, proof, companyName: fault === 'name' ? 'Long, LLC' : 'Corrected Name' });
+    const res = await s.visit('/lead-review', { ...view, proof, companyName: fault === 'name' ? 'Long (LLC' : 'Corrected Name' });
     assert.equal(res.statusCode, fault === 'name' ? 422 : 409);
     assert.deepEqual([writes.length, opened.length, s.rows.length], [0, 0, 0]);
   }
@@ -276,12 +289,86 @@ test('duplicate corrections, uncertain replies and unexpected related field chan
     const save = () => s.visit('/lead-review', { ...view, proof, hours: sample.hours });
     s[fault] = true;
     const pair = await Promise.all([save(), save()]);
-    assert.equal(pair.filter(r => r.statusCode === 200).length, fault === 'ok' ? 1 : 0);
+    assert.equal(pair.filter(r => r.statusCode === 303).length, fault === 'ok' ? 1 : 0);
     restart();
     assert.equal((await save()).statusCode, 409);
-    assert.equal((await s.visit('/lead-review')).statusCode, 409);
+    const restored = await s.visit('/lead-review');
+    assert.equal(restored.statusCode, fault === 'ok' ? 303 : 409);
+    if (fault === 'ok') assert.equal(restored.headers.Location, pair.find(r => r.statusCode === 303).headers.Location);
     assert.equal(writes.length, 1);
     assert.doesNotMatch(JSON.stringify(pair), /private diagnostic/);
+  }
+});
+
+test('reopening confirmed details after a lost browser reply neither repeats the update nor starts a second visit', async () => {
+  for (const changed of [false, true]) {
+    const { s, view, row, restart, writes, claims, opened } = await leadFixture();
+    const edits = changed ? { ...view, companyName: 'North (Service), LLC', hours: '24/7', primaryServiceArea: '00010 00011' } : view;
+    const proof = (await s.visit('/lead-review')).token;
+    const saved = await s.visit('/lead-review', { ...edits, proof });
+    const path = saved.headers.Location;
+    assert.equal(saved.statusCode, 303);
+    assert.equal(saved.body, '');
+    assert.equal(row.fields.Company, edits.companyName);
+    assert.equal(row.fields.Normal_Business_Hours, edits.hours || null);
+    assert.equal(row.fields.Primary_Service_Area, edits.primaryServiceArea);
+    restart();
+    const back = await s.visit('/lead-review');
+    assert.equal(back.headers.Location, path);
+    assert.equal(claims.size, 2);
+    assert.equal((await s.visit(path, { proof })).statusCode, 404);
+    assert.equal((await s.visit(path, undefined, { cookie: '' })).statusCode, 409);
+    assert.equal((await setup().visit(path)).statusCode, 404);
+    const ready = await s.visit(path);
+    assert.equal(ready.statusCode, 200);
+    assert.ok(ready.body.includes('data-return-to="' + path + '"'));
+    assert.ok(!path.includes(ready.token.slice(78)));
+    assert.doesNotMatch(ready.body, /<nav|href="[^"]*\/prepare"/);
+    const companyName = changed ? 'North Service LLC' : view.companyName;
+    assert.ok(ready.body.includes('value="' + companyName + '" readonly'));
+    if (changed) assert.match(ready.body, /24 hours a day, 7 days a week[\s\S]*00010, 00011/);
+    const start = () => s.visit('/start', { ...sample, companyName, proof: ready.token });
+    const results = await Promise.all([start(), start()]);
+    assert.deepEqual(results.map(r => r.statusCode).sort(), [303, 409]);
+    assert.equal((await s.visit(path)).statusCode, 409);
+    assert.equal((await s.visit('/lead-review')).statusCode, 409);
+    assert.deepEqual([writes.length, s.rows.length, opened.length], [Number(changed), 1, 0]);
+  }
+});
+
+test('a missing or mismatched confirmation cannot restore a different setup or spend an old Start', async () => {
+  for (const fault of ['review', 'confirmed', 'owner', 'content', 'expiry', 'window', 'revoked', 'drift', 'audit', 'launch', 'visit']) {
+    const { s, row, claims, service, submit, restart, writes } = await leadFixture();
+    const ready = await submit();
+    const path = (await s.visit('/lead-review')).headers.Location;
+    const [attempt, confirmed] = [...claims.values()];
+    if (fault === 'review') claims.delete(attempt.key);
+    if (fault === 'confirmed') claims.delete(confirmed.key);
+    if (fault === 'owner') claims.set(attempt.key, { ...attempt, owner: confirmed.owner });
+    if (fault === 'content') claims.set(confirmed.key, { ...confirmed, content: attempt.content });
+    if (fault === 'expiry') s.time = service.launch.expiresAt;
+    if (fault === 'window') service.launch.expiresAt++;
+    if (fault === 'revoked') s.revoked = true;
+    if (fault === 'drift') row.fields.Primary_Service_Area = '00011';
+    if (fault === 'audit') s.conflict = { ...row, eligible: false };
+    if (fault === 'visit') {
+      s.outcome = 'unknown';
+      s.afterInsert = () => { s.rows.length = 0; };
+      assert.notEqual((await s.visit('/start', { ...sample, companyName: row.fields.Company, proof: ready.token })).statusCode, 303);
+    }
+    if (fault === 'launch') {
+      service.launch.launchKey = 'c'.repeat(64);
+      service.launch.leadId = row.target.leadId = '2020202020';
+      row.fields.Company = 'Other Lead';
+      restart();
+      assert.equal((await submit({ companyName: row.fields.Company })).statusCode, 200);
+    }
+    restart();
+    const restored = await s.visit(path);
+    assert.equal(restored.statusCode, 409, fault);
+    assert.doesNotMatch(restored.body, /Other Lead|Sample North|name="proof"/);
+    assert.equal((await s.visit('/start', { ...sample, companyName: row.fields.Company, proof: ready.token })).statusCode, 409);
+    assert.deepEqual([writes.length, s.rows.length], [0, 0]);
   }
 });
 
@@ -299,6 +386,24 @@ test('no-change saves skip CRM and demo details never select another Lead', asyn
   assert.equal((await s.visit('/start', { ...sample, proof: ready.token })).statusCode, 409);
   assert.equal((await s.visit('/start', { ...sample, proof: ready.token, companyName: view.companyName })).statusCode, 303);
   assert.equal(writes.length, 0);
+});
+
+test('an active demonstration cannot transfer the Form 1 action to a changed grant or incomplete history', async () => {
+  for (const fault of ['window', 'choices', 'attempt', 'confirmation', 'owner']) {
+    const { s, service, claims, start, opened, restart } = await leadFixture();
+    const proof = nextProof(await start());
+    assert.ok(proof);
+    const [attempt, confirmation, visit] = [...claims.values()];
+    if (fault === 'window') service.launch.expiresAt++;
+    if (fault === 'choices') service.launch.serviceChoices.pop();
+    if (fault === 'attempt') claims.delete(attempt.key);
+    if (fault === 'confirmation') claims.delete(confirmation.key);
+    if (fault === 'owner') claims.set(visit.key, { ...visit, owner: attempt.owner });
+    restart();
+    assert.equal(nextProof(await s.visit('/request')), undefined);
+    assert.equal((await s.visit('/lead-continue', { proof })).statusCode, 409);
+    assert.equal(opened.length, 0);
+  }
 });
 
 test('continuation holds on a changed Lead, withdrawal, closed visit, misplaced URL or an uncertain issue', async () => {
@@ -460,11 +565,24 @@ test('a display reference grants no login or form access and cannot move between
   assert.equal(s.writes, 1);
 });
 
+test('standalone visit preserves the words of a legal name and uses the same validated hours and coverage as Lead setup', async () => {
+  const s = setup();
+  const proof = (await s.visit('/prepare')).token;
+  const started = await s.visit('/start', { ...sample, proof, companyName: 'Harbor (Plumbing), LLC',
+    hours: '24/7', serviceArea: '00010 00011;00012' });
+  assert.equal(started.statusCode, 303);
+  const { visit } = JSON.parse(s.rows[0].CONTENT);
+  assert.equal(visit.companyName, 'Harbor Plumbing LLC');
+  assert.equal(visit.hours, '24 hours a day, 7 days a week');
+  assert.deepEqual(visit.serviceArea, ['00010', '00011', '00012']);
+  assert.match((await s.visit('/prepare')).body, /Harbor Plumbing LLC/);
+});
+
 test('malformed, foreign, stale and double-submitted forms cannot mutate setup', async () => {
   const s = setup();
   const good = { ...sample, proof: (await s.visit('/')).token };
   for (const patch of [{ recipient: 'elsewhere' }, { companyName: '<div>' }, { hours: 'x\n' },
-    { companyName: 'Harbor Plumbing, LLC' }, { companyName: 'Harbor Plumbing ' }, { hours: 'Daily 8-5 (CT)' },
+    { companyName: 'Harbor Plumbing,, LLC' }, { companyName: 'Harbor Plumbing ' }, { hours: 'Daily 8-5 (CT)' },
     { hours: 'Mon/Wed' }, { hours: 'Daily ' },
     { serviceArea: '00010, 00010' }, { services: 'Unknown' }, { preset: 'dispatch' }]) {
     assert.equal((await s.visit('/start', { ...good, ...patch })).statusCode, 400);

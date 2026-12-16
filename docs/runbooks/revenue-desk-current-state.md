@@ -52,7 +52,10 @@ and the original proof closed. Contention, physical disconnection and a
 linked telephone result remain open.
 
 **Lead-assisted demo.** The optional [business review and handoff](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#review-a-selected-crm-lead)
-is covered by synthetic tests only. CRM metadata showed the existing
+is covered by synthetic tests only. It keeps the original company and hours
+on the Lead, projects compatible demo wording and restores confirmed setup
+without repeating the save. Test app switching and interrupted browser
+navigation against the same launch on iPad. CRM metadata showed the existing
 assisted request and setup actions on Leads and Deals respectively. No
 demo action was installed. Verify the proposed hours and services mappings,
 independent sandbox read and update permissions, durable claims, authenticated

@@ -8,7 +8,7 @@ const { renderTablet, tabletHeaders, validAliasProjection } = require('./develop
 const { findLink } = require('./tablet-binding');
 const { insertOperatorOnce } = require('./catalyst-insert');
 const { companyPattern, hoursPattern } = require('./evidence');
-const { validateScenario } = require('./visit-scenarios');
+const { validateScenario, demoCompany, demoHours, demoArea } = require('./visit-scenarios');
 
 const BASE = '/server/demo_operator';
 const { EVENTS, TTL, HEX, ID, hash, Refusal, requireState, configuration, visitRecord, visitTransition } =
@@ -242,14 +242,15 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const path = req.url.replace(/^\/server\/demo_operator(?=\/|$)/, '') || '/';
     const display = /^\/display\/([a-f0-9]{64})$/.exec(path);
     const refresh = /^\/check-request\/([a-f0-9]{64})$/.exec(path);
-    const page = refresh ? 'request' : display ? 'display' : path === '/' ? 'prepare' : path.slice(1);
+    const resume = /^\/lead-prepare\/([a-f0-9]{64})$/.exec(path);
+    const page = resume ? 'lead-prepare' : refresh ? 'request' : display ? 'display' : path === '/' ? 'prepare' : path.slice(1);
     const post = req.method === 'POST';
     const canCheckOffice = typeof reconcileOffice === 'function' && typeof readResult === 'function';
     requireState(path.startsWith('/') && (post ? ['start', 'stop'].includes(page) || (page === 'check-office' && canCheckOffice)
       || (page === 'check-inbox' && typeof readResult === 'function')
       || (leadVisit && ['lead-review', 'lead-continue'].includes(page))
       : req.method === 'GET' && (['prepare', 'request', 'display', 'operations', 'proof', 'sample'].includes(page)
-        || (leadVisit && page === 'lead-review'))), 404);
+        || (leadVisit && (page === 'lead-review' || resume)))), 404);
     if (post) requireState(req.headers.origin === binding.origin, 403);
 
     // Never substitute the administrator for a missing Catalyst application user.
@@ -276,18 +277,30 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         const latest = await current(app, binding.operatorDigest, now);
         return latest.revision === state.revision && Boolean(latest.visit) === Boolean(state.visit);
       } });
-    if (page === 'lead-review') {
+    if (page === 'lead-review' || resume) {
       requireState(actor && !state.visit, 409);
-      let result;
+      let saved;
       if (post) {
         const { proof, ...edits } = await bounded(() => form(req, page), 3500);
         requireState(HEX.test(proof), 400);
-        const saved = await leadVisit.confirm(actor, proof, edits);
-        const at = now();
-        result = { page: 'prepare', leadDefaults: saved.leadDefaults, leadUntil: saved.leadUntil,
-          proof: challenge(key, user.user_id, state, at) + saved.proof };
-      } else result = { page, ...await leadVisit.review(actor) };
+        saved = await leadVisit.confirm(actor, proof, edits);
+      } else saved = await (resume ? leadVisit.resume(actor) : leadVisit.review(actor));
       requireState(await actor.stillCurrent(), 409);
+      // The URL is a comparison value only. A second tab can replace the
+      // active CRM launch. Never display its details through an older link.
+      let result = { page, ...saved };
+      if (post || resume || saved.leadDefaults) {
+        requireState(saved.leadDefaults && HEX.test(saved.proof), 409);
+        const leadRef = hash('lead-prepare:' + saved.proof);
+        if (!resume) {
+          res.statusCode = 303;
+          res.setHeader('Location', BASE + '/lead-prepare/' + leadRef);
+          return res.end();
+        }
+        requireState(resume[1] === leadRef, 409);
+        result = { page: 'prepare', leadDefaults: saved.leadDefaults, leadUntil: saved.leadUntil,
+          leadRef, proof: challenge(key, user.user_id, state, now()) + saved.proof };
+      }
       const html = renderTablet({ ...result, basePath: BASE, now: now(), visitRevision: state.revision });
       res.statusCode = 200;
       return res.end(html);
@@ -335,9 +348,12 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         && visitProof === challenge(key, user.user_id, state, issuedAt), 409);
       // Keep old revisions readable and stoppable. New visits must also
       // pass the exact telephone projection before taking the slot.
-      if (page === 'start') requireState(values.companyName === values.companyName.trim()
-        && values.hours === values.hours.trim() && companyPattern.test(values.companyName)
-        && hoursPattern.test(values.hours), 400);
+      if (page === 'start') {
+        values.companyName = demoCompany(values.companyName);
+        values.hours = demoHours(values.hours);
+        values.serviceArea = demoArea(values.serviceArea);
+        requireState(companyPattern.test(values.companyName) && hoursPattern.test(values.hours), 400);
+      }
       const visit = page === 'start' ? { ...configuration(values), expiresAt: at + TTL } : null;
       if (visit) requireState(validateScenario(visit), 400);
       const row = event(state.revision, binding.operatorDigest, visit, at, visit ? at - issuedAt : undefined);
@@ -424,7 +440,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
   } catch (error) {
     res.statusCode = error instanceof Refusal ? Number(error.message) : 503;
     if (res.statusCode === 422) return res.end('This company name needs a separate display name. No Lead was changed.');
-    if (leadVisit && ['/lead-review', '/lead-continue'].some(path => req.url === path || req.url === BASE + path)) {
+    if (leadVisit && /^\/(?:server\/demo_operator\/)?lead-(?:review|continue|prepare\/[a-f0-9]{64})$/.test(req.url)) {
       return res.end('Lead not confirmed. Check the original Lead and any prior request before continuing.');
     }
     return res.end(({ 403: 'Private sign-in required.', 404: 'Unavailable.', 400: 'Check the visit details.',

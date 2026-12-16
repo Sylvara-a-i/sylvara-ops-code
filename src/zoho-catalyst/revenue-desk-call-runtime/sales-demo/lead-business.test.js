@@ -2,9 +2,11 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const { runInNewContext } = require('node:vm');
 const { leadReview, businessPatch, leadDefaults } = require('./lead-business');
 const { configuration } = require('./visit-journal');
-const { validateScenario } = require('./visit-scenarios');
+const { companyPattern, hoursPattern, zipPattern } = require('./evidence');
+const { validateScenario, demoCompany, demoHours, demoArea } = require('./visit-scenarios');
 
 const empty = { Company: 'Sample & Co', Primary_Service_Area: null, Normal_Business_Hours: null, Services_Handled: null };
 const saved = { ...empty, Primary_Service_Area: '00010,00011', Normal_Business_Hours: 'Mon-Fri 8 AM-5 PM CT',
@@ -85,10 +87,43 @@ test('Account service labels are translated for the demo only, preserving multip
   assert.deepEqual(businessPatch(source, leadReview(source)), {});
 });
 
+test('demo wording preserves the exact business facts for review and CRM corrections', () => {
+  const source = { ...saved, Company: 'Sample (North), LLC', Normal_Business_Hours: '24/7',
+    Primary_Service_Area: '00010; 00011 00012,00013' };
+  const review = leadReview(source);
+  const defaults = leadDefaults(source);
+  assert.deepEqual(defaults, { companyName: 'Sample North LLC', hours: '24 hours a day, 7 days a week',
+    serviceArea: '00010, 00011, 00012, 00013', services: 'Drains, Fixtures', preset: 'drain' });
+  const visit = configuration(defaults);
+  assert.ok(validateScenario(visit) && companyPattern.test(visit.companyName) && hoursPattern.test(visit.hours)
+    && visit.serviceArea.every(code => zipPattern.test(code)));
+  assert.deepEqual(businessPatch(source, review), {});
+  assert.deepEqual(businessPatch(saved, review), { Company: source.Company,
+    Normal_Business_Hours: source.Normal_Business_Hours, Primary_Service_Area: source.Primary_Service_Area });
+});
+
+test('the standalone tablet helpers agree with server validation and never truncate or guess', () => {
+  for (const [format, input, expected, bad] of [
+    [demoCompany, 'Sample, Inc. (West)', 'Sample Inc. West',
+      ['Sample,, LLC', 'Sample (North', 'Sample ()', 'Sample ((West))', '1,000 Drains', 'A'.repeat(97)]],
+    [demoHours, '24/7', '24 hours a day, 7 days a week', ['Mon/Wed', '24/7 except Sundays', 'A'.repeat(121)]],
+    [demoArea, '00010 ; 00011', '00010, 00011', ['Near 00010', '00010-00011', '00010,,00011', '00010;00010']],
+  ]) {
+    const preview = runInNewContext('(' + format.toString() + ')');
+    for (const fn of [format, preview]) {
+      assert.equal(fn(input), expected);
+      assert.equal(fn(expected), expected);
+      for (const value of [...bad, null, 123, [input], ' ' + input, input + ' ', input + '\n', input + '\u202e']) {
+        assert.equal(fn(value), '');
+      }
+    }
+  }
+});
+
 test('prose, ambiguous trades and incompatible display values remain reviewable but never become defaults', () => {
   for (const services of [['Cooling', 'Drains'], ['Fixtures'], ['Other'], ['drains']]) {
-    const fields = { ...saved, Company: 'Sample, Inc.', Primary_Service_Area: 'Near 00010',
-      Normal_Business_Hours: '24/7', Services_Handled: services };
+    const fields = { ...saved, Company: 'Sample/Other', Primary_Service_Area: 'Near 00010',
+      Normal_Business_Hours: 'Mon/Wed', Services_Handled: services };
     assert.deepEqual(businessPatch(fields, leadReview(fields)), {});
     assert.deepEqual(leadDefaults(fields), { companyName: '', hours: '', services: '', serviceArea: '', preset: '' });
   }

@@ -74,27 +74,62 @@ function createLeadVisit(settings) {
 
   // One irreversible reservation per launch and purpose, even across restarts.
   // A timeout or a competing owner is a reconciliation case. Never dispatch twice.
-  async function claim(actor, action, content) {
+  async function claim(actor, action, content, owner = randomUUID()) {
     await approved(actor);
-    const item = Object.freeze({ key: seal(action), owner: randomUUID(), content });
+    const item = Object.freeze({ key: seal(action), owner, content });
     check(await io(() => reserve(item)) === 'inserted');
     check(same(await io(() => receipt(item.key)), item));
     await approved(actor);
+    return item;
   }
 
-  async function review(actor) {
+  // A reservation alone cannot distinguish a rejected write from a lost
+  // response. Only the separately verified result may restore preparation.
+  const reviewProof = version => seal('confirm', issuedAt, expiresAt, choices, version);
+  const confirmation = (attempt, owner, version) => seal('confirmed/1', issuedAt, expiresAt, choices,
+    attempt.owner, attempt.content, owner, version);
+
+  async function history(started = false) {
+    const [attempt, confirmed, visit, form] = await Promise.all(['review', 'confirmed', 'visit', 'form1']
+      .map(action => io(() => receipt(seal(action)))));
+    check(form === null && (started ? visit !== null : visit === null));
+    if (!started && attempt === null && confirmed === null) return null;
+    const records = [['review', attempt], ['confirmed', confirmed]];
+    if (started) records.push(['visit', visit]);
+    for (const [action, item] of records) {
+      check(item && typeof item.owner === 'string' && typeof item.content === 'string' && HEX.test(item.content)
+        && same(item, { key: seal(action), owner: item.owner, content: item.content }));
+    }
+    return { attempt, confirmed, visit };
+  }
+
+  async function load(actor, allowReview) {
     check(actor.revision === predecessor);
     const before = await snapshot(actor, read);
-    check(await io(() => receipt(seal('review'))) === null);
+    const saved = await history();
     current(actor);
     check((before.fields.Services_Handled ?? []).every(name => choices.includes(name)));
-    return { leadReview: before.review, serviceChoices: choices, proof: seal('confirm', before.version), leadUntil: expiresAt };
+    if (!saved) {
+      check(allowReview);
+      await approved(actor);
+      return { view: { leadReview: before.review, serviceChoices: choices, proof: reviewProof(before.version),
+        leadUntil: expiresAt } };
+    }
+    const { attempt, confirmed } = saved;
+    check(confirmed.content === confirmation(attempt, confirmed.owner, before.version));
+    const row = await snapshot(actor, audit);
+    check(row.version === before.version);
+    await approved(actor);
+    return { view: prepare(row, confirmed) };
   }
+
+  const review = async actor => (await load(actor, true)).view;
+  const resume = async actor => (await load(actor, false)).view;
 
   async function confirm(actor, proof, values) {
     check(actor.revision === predecessor);
     const before = await snapshot(actor, read);
-    check(proof === seal('confirm', before.version));
+    check(proof === reviewProof(before.version));
     const patch = businessPatch(before.fields, values);
     const changed = Object.keys(patch).length > 0;
     const expected = { ...before.fields, ...patch };
@@ -102,8 +137,10 @@ function createLeadVisit(settings) {
     // An unsupported display name must never turn into a blank, read-only
     // field or a reason to guess a different company's identity.
     requireState(leadDefaults(expected).companyName, 422);
-    await claim(actor, 'review', seal(before.version, leadReview(expected)));
-    check((await snapshot(actor, audit)).version === before.version);
+    check(await history() === null);
+    const attempt = await claim(actor, 'review', seal(before.version, leadReview(expected)));
+    let verified = await snapshot(actor, audit);
+    check(verified.version === before.version);
     if (changed) {
       await approved(actor);
       // The broker owns a separate, restricted sandbox connection. Never use
@@ -116,31 +153,37 @@ function createLeadVisit(settings) {
       const after = await snapshot(actor, audit);
       check(result?.status === 'updated' && same(result.target, target) && same(after.fields, expected)
         && result.modifiedTime === after.modifiedTime && Date.parse(after.modifiedTime) > Date.parse(before.modifiedTime));
-      return prepare(after);
+      verified = after;
     }
-    return prepare(before);
+    check(same(await io(() => receipt(attempt.key)), attempt));
+    const owner = randomUUID();
+    const saved = await claim(actor, 'confirmed', confirmation(attempt, owner, verified.version), owner);
+    return prepare(verified, saved);
   }
 
-  function prepare(row) {
-    return { leadDefaults: leadDefaults(row.fields), proof: seal('start', row.version), leadUntil: expiresAt };
+  function prepare(row, confirmed) {
+    return { leadDefaults: leadDefaults(row.fields), proof: seal('start', row.version, confirmed.content), leadUntil: expiresAt };
   }
 
   async function attach(actor, proof, revision, visit) {
-    check(actor.revision === predecessor && HEX.test(revision));
-    const row = await snapshot(actor, audit);
-    check(proof === seal('start', row.version) && visit.companyName === row.review.companyName);
-    await claim(actor, 'visit', seal(revision, row.version));
+    check(HEX.test(revision));
+    const { view } = await load(actor, false);
+    check(proof === view.proof && visit.companyName === view.leadDefaults.companyName);
+    const owner = randomUUID();
+    await claim(actor, 'visit', seal('visit/1', owner, revision, proof), owner);
   }
 
   async function continuation(actor, proof) {
     check(actor.revision !== predecessor);
     await approved(actor);
-    const visit = await io(() => receipt(seal('visit')));
-    check(visit?.key === seal('visit') && await io(() => receipt(seal('form1'))) === null);
+    const { attempt, confirmed, visit } = await history(true);
     const row = await snapshot(actor, audit);
-    check(visit.content === seal(actor.revision, row.version));
-    current(actor);
-    const expected = seal('form1', actor.revision, row.version);
+    // A replacement launch window or missing confirmation cannot inherit
+    // the already-running visit, even if all business fields still match.
+    check(confirmed.content === confirmation(attempt, confirmed.owner, row.version));
+    check(visit.content === seal('visit/1', visit.owner, actor.revision, prepare(row, confirmed).proof));
+    await approved(actor);
+    const expected = seal('form1', actor.revision, row.version, visit.content);
     if (proof === undefined) return expected;
     check(proof === expected);
     await claim(actor, 'form1', expected);
@@ -159,7 +202,7 @@ function createLeadVisit(settings) {
       + '<a rel="noreferrer" href="' + response.accessUrl + '">Open Free-Test Request</a><script>' + navigate + '</script></html>' };
   }
 
-  return Object.freeze({ review, confirm, attach, continuation });
+  return Object.freeze({ review, confirm, resume, attach, continuation });
 }
 
 module.exports = { createLeadVisit };
