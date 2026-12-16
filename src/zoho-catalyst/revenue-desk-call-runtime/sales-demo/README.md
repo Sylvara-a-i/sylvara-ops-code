@@ -576,6 +576,37 @@ The trusted host chooses the provider once at construction. With `telnyx` config
 5. The [conversation reader](telnyx-conversation.js) compares the [conversation](https://developers.telnyx.com/api-reference/conversations/get-a-conversation) to the [private call index](telnyx-call-index.js). Require independent per-call version evidence matching the approved release. Reconcile conversation completion and hang-up in either order. [Usage](telnyx-usage.js) requires positive measured AI duration bounded by the connected window. It never creates a charge.
 6. Only a routine in-area request for a callback can trigger the controlled notification. The [Catalyst sender and Zoho Mail reader](zoho-mail.js) require the [separate grants](#mail-and-evidence) above. Read back the exact plaintext content between two complete, stable folder scans. A folder containing 200 or more messages, missing metadata, inconsistent content or multiple matches needs private review. The tablet makes at most twelve automatic checks over a minute. Manual reconciliation never submits mail.
 
+### Sensitive intake stop
+
+Only a signed tool request with the correct credential, preset reference and
+matching admitted assistant start can stop intake. A warning may arrive before
+the conversation creation event, during a delayed start reply or while the
+tablet approval reader is unavailable. Verify the original answer and paired
+admission and start records independently. Pending commands authorize only
+containment. A clean intake still needs the acknowledged start and matching
+signed conversation creation. An explicit
+`sensitive_data_detected: true` takes precedence over all other intake
+fields. The worker discards the flagged fields, blocks the call and inhibits
+the original leg. A later clean submission cannot clear this decision.
+The independent monitor verifies the live leg before its one-shot disconnect.
+
+The ordinary leg stop also occurs on successful calls. To prevent later
+settlement, verify the encrypted block separately. If its insert cannot be
+confirmed, the worker attempts a distinct session stop and leaves the
+original insert untouched. Each worker checks both keys in one read.
+If neither can be verified, suspend the route and reconcile the call
+privately before allowing any worker to resume. Local state alone cannot
+protect a new worker during a shared storage outage.
+
+In isolated Development, repeat the warning before and after a clean tool
+submission. Delay the creation event and withhold current tablet approval
+during separate trials. Restart the worker, deliver both terminal events and confirm
+no request, notification or tablet result. Repeat while a request or send
+claim is being stored. Reconcile any already issued effect independently.
+The stop prevents further processing once observed. It cannot recall an
+effect already in flight. Confirm unsigned, misbound and wrongly authorized
+warnings cannot stop a different call. Use fictional details throughout.
+
 ### Catalyst callback qualification
 
 [Advanced I/O](https://docs.catalyst.zoho.com/en/serverless/help/functions/advanced-io/)

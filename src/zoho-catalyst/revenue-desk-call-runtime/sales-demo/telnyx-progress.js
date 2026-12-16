@@ -39,6 +39,7 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
 
   async function load(callKey, stage) {
     const row = await effects.readProgress({ callKey, stage });
+    if (stage === 'blocked' && row?.sessionStopped === true) return true;
     return row === null ? null : open(callKey, stage, row);
   }
 
@@ -66,6 +67,7 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
     signal?.throwIfAborted();
     const content = encode(callKey, stage, value, command);
     const row = await effects.recordProgress({ callKey, stage, content, ...(command ? { command } : {}) }, signal);
+    if (stage === 'blocked' && value === true && row?.sessionStopped === true) return;
     const winner = open(callKey, stage, row);
     if (stage === 'disconnect') return winner === value;
     check(same(winner, value) && same(row.command, command ?? null));
@@ -107,6 +109,22 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
 
   async function requireClear(call) {
     check(await load(call, 'blocked') === null);
+  }
+
+  // A veto never grants access to intake. Only the immutable assignment
+  // and admitted start are relevant, even if the tablet has moved on.
+  async function requireWarningTarget(callKey, answer, legRef) {
+    const record = await effects.readProgress({ callKey, stage: 'started' });
+    if (record === null) {
+      await effects.requireStartReservation({ callKey, legRef, visitKey: answer.visit });
+      return;
+    }
+    const { command, acknowledgedAt, mapping, started, starting } = open(callKey, 'started', record);
+    check(same(record.command, { visitKey: answer.visit, legRef, binding: command.binding, owner: command.id })
+      && command.at >= answer.commandAt && acknowledgedAt >= command.at && acknowledgedAt <= now()
+      && mapping.callKey === callKey && mapping.provider === 'telnyx' && mapping.carrierLegRef === legRef
+      && mapping.admissionKey === starting.admissionKey && started.admissionKey === starting.admissionKey);
+    await effects.verify('admission', answer.visit, mapping.admissionKey, null, mapping);
   }
 
   async function hydrate(call, plan, answer, legRef, closedAt, signal) {
@@ -184,7 +202,7 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
     return { playback, playing, gather, start, created, ended, hangup, intake };
   }
 
-  return Object.freeze({ address, load, loadMail, save, requireClear, accepted, hydrate });
+  return Object.freeze({ address, load, loadMail, save, requireClear, requireWarningTarget, accepted, hydrate });
 }
 
 module.exports = { createProgress, progressCodec };
