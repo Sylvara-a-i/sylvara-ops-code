@@ -114,12 +114,16 @@ function runClientScript(config, overrides = {}) {
           Functions: {
             execute(functionName, parameters) {
               events.push('execute');
-              if (Object.prototype.toString.call(parameters) !== '[object Object]') {
+              if (config.module === 'Deals' && Object.prototype.toString.call(parameters) !== '[object Object]') {
                 throw new Error('provider_requires_json_object_parameters');
               }
               calls.execute.push({
                 functionName,
-                parameters: Object.entries(JSON.parse(JSON.stringify(parameters))),
+                // A VM Map belongs to another realm. Use the native iterator
+                // so a plain object cannot masquerade as bound Lead inputs.
+                parameters: config.module === 'Leads'
+                  ? Array.from(Map.prototype.entries.call(parameters), ([key, value]) => [key, value])
+                  : Object.entries(JSON.parse(JSON.stringify(parameters))),
               });
               if (overrides.executeError) {
                 throw new Error('synthetic_execute_error');
@@ -164,6 +168,18 @@ function assertOneSafeError(result, message = errorMessage) {
   assert.deepEqual(result.calls.confirmations, []);
   assert.deepEqual(result.calls.logs, []);
 }
+
+test('Lead launcher preserves the full string ID and module in one named parameter Map', () => {
+  const lead = scripts.find(script => script.module === 'Leads');
+  const id = '1' + '2'.repeat(18);
+  const result = runClientScript(lead, { recordId: ` ${id} ` });
+  assert.equal(result.unhandledError, null);
+  assert.deepEqual(result.calls.execute, [{
+    functionName: lead.functionName,
+    parameters: [['record_id', id], ['crm_module', 'Leads']],
+  }]);
+  assert.equal(result.calls.open.length, 1);
+});
 
 for (const config of scripts) {
   test(`${config.name} opens only the exact validated provider response`, () => {

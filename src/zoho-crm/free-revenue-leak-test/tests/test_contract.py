@@ -2557,8 +2557,11 @@ class FreeRevenueLeakTestCrmPackageTests(unittest.TestCase):
                 f'const accessUrlPrefix = "{contract["placeholder"]}{contract["fragment"]}";',
                 source,
             )
-            self.assertEqual(source.count("const parameters = {"), 1)
-            self.assertNotIn("new Map(", source)
+            if contract["module"] == "Leads":
+                self.assertEqual(source.count("const parameters = new Map(Object.entries({"), 1)
+            else:
+                self.assertEqual(source.count("const parameters = {"), 1)
+                self.assertNotIn("new Map(", source)
             self.assertNotIn("parameters.set(", source)
             for parameter in contract["parameters"]:
                 self.assertIn(parameter, source)

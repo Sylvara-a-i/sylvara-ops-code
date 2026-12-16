@@ -67,11 +67,22 @@ changed. The first [administrator action](../../src/zoho-crm/free-revenue-leak-t
 was visible on the Standard detail page. Desktop CRM loaded all four
 defaults and verified unchanged answers. Both an area edit and an hours
 edit stopped before confirmation. Independent readback found no changes.
-The revised dialog uses one explicit **Save to Lead** action. Verify a
-single-field correction independently in CRM and check the iPad separately.
-Keep the original Journey out of this trial. Verify the authenticated handoff,
-durable claims, current Form 1 destination and same-record prefill before
-issuing access. Never direct a sandbox-only worker at the live organization.
+The revised **Save to Lead** action passed a single service-area correction
+and independent desktop readback on the fictional Lead. Check the iPad
+separately. Keep the original Journey out of this trial.
+
+**Assisted Form 1.** The first launch on that fixture rejected the inputs
+before issuance. Independent readback found no new Journey or session.
+An administrator ran a temporary, record-free Deluge diagnostic in the
+CRM Client Script preview. A plain object lost both named arguments even
+though the function returned success. A JavaScript `Map` preserved both
+strings and the validation rejected a malformed ID and wrong module.
+The diagnostic's OAuth access was disabled after the comparison. Use the
+[Lead script](../../src/zoho-crm/free-revenue-leak-test/client-scripts/open_free_test_setup_leads.js)
+only after checking the deployed issuer and target. Verify a single
+Journey, session, prefill and correct company independently. Reconcile
+any uncertain outcome before another launch. Never direct a sandbox-only
+worker at the live organization.
 
 **Operator package.** The standalone Development update after PR #277
 matched the reviewed archive file for file. Authentication stayed enabled,
