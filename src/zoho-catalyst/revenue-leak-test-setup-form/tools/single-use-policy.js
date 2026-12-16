@@ -20,7 +20,10 @@ const TABLES = Object.freeze({
 });
 const MODULES = ["Accounts", "Contacts", "Deals"];
 const TARGET = { Accounts: "accountId", Contacts: "contactId", Deals: "dealId" };
-const crmId = value => typeof value === "string" && /^[1-9][0-9]{7,29}$/.test(value);
+// Mirror Voice's configuration-conversion-reader before Issue. An incompatible
+// identity cannot be repaired by replaying the single-use Deal write.
+const crmId = value => typeof value === "string" && /^[1-9][0-9]{9,29}$/.test(value);
+const journeyId = value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(value);
 const MINIMUM = ["ZohoCRM.modules.deals.UPDATE", "ZohoCRM.org.READ"];
 const COMPOSITE = ["ZohoCRM.org.READ", "ZohoCRM.composite_requests.CUSTOM",
   ...MODULES.map(name => "ZohoCRM.modules." + name.toLowerCase() + ".UPDATE")].sort();
@@ -111,7 +114,7 @@ function bindPins({ pinned, material }) {
     typeof scope.sourceRevision === "string" && /^[0-9a-f]{40}$/.test(scope.sourceRevision) &&
     [scope.leadId, scope.dealId, scope.contactId, scope.accountId].every(crmId) &&
     new Set([scope.leadId, scope.dealId, scope.contactId, scope.accountId]).size === 4 &&
-    typeof scope.journeyId === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(scope.journeyId) &&
+    journeyId(scope.journeyId) &&
     typeof scope.formVersion === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(scope.formVersion) &&
     [scope.start, scope.end, scope.expiresAt].every(Number.isSafeInteger) &&
     scope.start < scope.end && scope.end - scope.start <= 300_000 &&

@@ -163,20 +163,33 @@ async function readSingleUseStaging(options) {
 async function prepareSingleUseInactive(options, review) {
   const { prepareSingleUseForm2Configuration } =
     require("../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/free-test-preparation");
+  const { createConfigurationSourceReader } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-source-reader");
   try {
     const bound = { ...options, command: structuredClone(options.command),
       pinned: structuredClone(options.pinned), config: structuredClone(options.config) };
     const prepared = await prepareSingleUseForm2Configuration(review, async () => {
       const { source, context, policy } = await verifiedSource(bound);
       const { leadId, accountId, contactId, dealId, journeyId } = policy.scope;
+      // The private host supplies only the assisted Form 1 select. Never fall
+      // back to a public Lead lookup when the consumed session is missing.
+      check(typeof bound.queryAssistedForm1 === "function");
+      const reader = createConfigurationSourceReader({
+        zcql: () => ({ executeZCQLQuery: bound.queryAssistedForm1 }),
+      }, bound.config, { now: policy.current });
+      const readLineage = () => policy.read(() => reader.readAssistedLineage(journeyId));
+      const lineage = await readLineage();
+      check(lineage.originalLeadId === leadId && lineage.journeyId === journeyId);
       const before = policy.current();
       const converted = structuredClone(await policy.read(() => bound.conversionReader.readConversion(leadId)));
       check(converted.originalLeadId === leadId && converted.journeyId === journeyId &&
         converted.accountId === accountId && converted.contactId === contactId && converted.dealId === dealId &&
+        Date.parse(lineage.consumedAt) <= Date.parse(converted.convertedAt) &&
         Date.parse(converted.convertedAt) <= Date.parse(source.bundle.session.VERIFIED_AT) &&
         before <= Date.parse(converted.observedAt) && Date.parse(converted.observedAt) <= policy.current());
-      // The independent conversion read may outlast the decision or see a
-      // concurrent change. Only compile from a still-current, identical pair.
+      // Recheck the same consumed row, fingerprint and revision after CRM,
+      // then close with the signed Form 2 and current read authority.
+      check(same(lineage, await readLineage()));
       const fresh = await readStaging(bound, policy);
       check(same(source, fresh.source) && same(context, fresh.context));
       return { crm: { ...context, deal: source.deal }, bundle: source.bundle, observedAt: policy.current(),
