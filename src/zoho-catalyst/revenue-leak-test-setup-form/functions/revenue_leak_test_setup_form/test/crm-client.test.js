@@ -3,6 +3,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { CrmClientError, READ_FIELDS, createCrmClient } = require("../lib/crm-client");
+const { verifySandboxConnection } = require("../../../tools/verify-sandbox-connection");
 
 const IDS = Object.freeze({
   contact: `${"9".repeat(17)}1`,
@@ -255,6 +256,61 @@ test("writer preflight reads only the organization and never grants the later di
   await assert.rejects(crm.updateRecord("Contacts", IDS.contact, { First_Name: "Example" },
     { ifUnmodifiedSince: OLD_TIME }), { publicCode: "connection_organization_mismatch" });
   assert.deepEqual(requests, [["GET", "/crm/v8/org"], ["GET", "/crm/v8/org"]]);
+});
+
+test("an unsuccessful org-only reader refresh invalidates the cached credential", async () => {
+  const requests = [];
+  const crm = createCrmClient(config(), {
+    readAuthorizationProvider: async () => READ_AUTHORIZATION,
+    writeAuthorizationProvider: async () => assert.fail("no writer"),
+    fetchImpl: async url => {
+      requests.push(url.endsWith("/org") ? "org" : "record");
+      if (!url.endsWith("/org")) return jsonResponse({ data: [existingRecords().contact] });
+      const type = requests.length === 1 ? "sandbox" : "production";
+      return jsonResponse({ org: [{ type, zgid: SYNTHETIC_ORG_REFERENCE }] });
+    },
+  });
+  await crm.getRecord("Contacts", IDS.contact);
+  await assert.rejects(crm.preflightReaderOrganization(), { publicCode: "connection_organization_mismatch" });
+  await assert.rejects(crm.getRecord("Contacts", IDS.contact), { publicCode: "connection_organization_mismatch" });
+  assert.deepEqual(requests, ["org", "record", "org", "org"]);
+});
+
+test("standalone Development verification uses only the reviewed grant and a single sandbox GET", async () => {
+  for (const issue of ["none", "environment", "project", "drift", "rotated", "organization", "grant"]) {
+    const connections = [];
+    const requests = [];
+    const pinned = {
+      deploymentEnvironment: "development", connectionLinkName: "synthetic_grant",
+      expectedCatalystProjectIdSha256: require("node:crypto").createHash("sha256").update("12345").digest("hex"),
+      crmOrganizationHash: CRM_ORGANIZATION_HASH,
+    };
+    const app = {
+      config: { environment: issue === "environment" ? "Production" : "Development",
+        projectId: issue === "project" ? "99999" : "12345" },
+      connections: () => ({
+        async getConnectionCredentials(name) {
+          connections.push(name);
+          if (issue === "drift") app.config.projectId = "99999";
+          if (issue === "grant") throw new Error("private provider detail");
+          const rotated = issue === "rotated" && connections.length === 2;
+          return { parameters: {}, headers: { Authorization: rotated ? WRITE_AUTHORIZATION : READ_AUTHORIZATION } };
+        },
+      }),
+    };
+    const check = verifySandboxConnection({ app, pinned, fetchImpl: async (url, options) => {
+      requests.push([url, options.method, options.redirect, options.body]);
+      const type = issue === "organization" ? "production" : "sandbox";
+      return jsonResponse({ org: [{ type, zgid: SYNTHETIC_ORG_REFERENCE }] });
+    } });
+    if (issue === "none") assert.deepEqual(await check, { matched: true });
+    else await assert.rejects(check, error => !String(error).includes("private provider detail"));
+    const expected = ["environment", "project"].includes(issue) ? 0 :
+      ["drift", "grant", "organization"].includes(issue) ? 1 : 2;
+    assert.deepEqual(connections, Array(expected).fill(pinned.connectionLinkName));
+    assert.deepEqual(requests, expected === 2 || issue === "organization"
+      ? [["https://sandbox.zohoapis.com/crm/v8/org", "GET", "error", undefined]] : []);
+  }
 });
 
 test("a writer outside the pinned sandbox stops before reservation and dispatch", async () => {

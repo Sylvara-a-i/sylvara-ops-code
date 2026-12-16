@@ -40,6 +40,7 @@ function setup() {
         state.writes++;
         if (rows.some(r => r.OPERATION_KEY === row.OPERATION_KEY)) throw Error('conflict');
         rows.push({ ...row, ROWID: String(rows.length + 1) });
+        state.afterInsert?.(rows.at(-1));
         if (state.lost) throw Error('lost');
         return rows.at(-1);
       } };
@@ -216,16 +217,110 @@ test('malformed, foreign, stale and double-submitted forms cannot mutate setup',
   assert.equal(s.rows.length, 1);
 });
 
-test('unconfirmed insert requires readback, no replay, corrupt journal fails closed', async () => {
+test('Start requires the scenario service and accepts only services of that trade', async () => {
+  for (const [preset, required, additional, foreign] of [
+    ['drain', 'Drains', 'Fixtures', 'Cooling'],
+    ['heater', 'Water heaters', 'Fixtures', 'Springs'],
+    ['cooling', 'Cooling', 'Heating', 'Drains'],
+    ['garage', 'Garage doors', 'Springs', 'Heating'],
+  ]) {
+    const s = setup();
+    const visit = { ...sample, preset, proof: (await s.visit('/prepare')).token };
+    for (const services of [additional, required + ', ' + foreign]) {
+      assert.equal((await s.visit('/start', { ...visit, services })).statusCode, 400);
+    }
+    assert.equal(s.writes, 0);
+    assert.equal((await s.visit('/start', { ...visit, services: additional + ', ' + required })).statusCode, 303);
+    assert.equal(s.writes, 1);
+  }
+});
+
+test('the real Prepare defaults and reordered services bind to the approved call without weakening the visit seal', async () => {
+  const { company, NOW, keySecret } = require('./demo-fixture');
+  const { linkFor } = require('./tablet-binding');
+  const { preparePlan } = require('./evidence');
+  const plan = preparePlan(company('a'), keySecret);
+  for (const reversed of [false, true]) {
+    const s = setup();
+    s.time = NOW - 1;
+    const { body, token } = await s.visit('/prepare');
+    const fields = Object.fromEntries(Object.keys(sample).map(name =>
+      [name, body.match(new RegExp('name="' + name + '"[^>]*?value="([^"]+)"'))[1]]));
+    assert.deepEqual(fields, sample);
+    if (reversed) {
+      fields.services = 'Fixtures, Drains';
+      fields.serviceArea = '00011, 00010';
+    }
+    assert.equal((await s.visit('/start', { ...fields, proof: token })).statusCode, 303);
+    const { visit, operator } = JSON.parse(s.rows[0].CONTENT);
+    const scope = { projectId: s.config.projectId, operator, revision: s.rows[0].REVISION_KEY, visit };
+    const bind = changes => linkFor({ ...scope, visit: { ...visit, ...changes } }, plan, keySecret);
+    const link = bind({});
+    assert.equal(JSON.parse(link.CONTENT).visitKey, plan.route.visitKey);
+    assert.notEqual(bind({ services: [...visit.services].reverse() }).CONTENT, link.CONTENT);
+    for (const fault of [{ preset: 'garage' }, { services: ['Drains'] }, { services: ['Drains', 'Drains'] },
+      { serviceArea: ['00010', '00010'] }, { serviceArea: ['00010', '00012'] }, { hours: 'Other' }]) {
+      assert.throws(() => bind(fault));
+    }
+  }
+});
+
+function revise(row, change) {
+  const content = JSON.parse(row.CONTENT);
+  change(content);
+  row.CONTENT = JSON.stringify(content);
+  row.REVISION_KEY = createHash('sha256').update(JSON.stringify(['visit', row.OPERATION_KEY, row.CONTENT])).digest('hex');
+}
+
+test('a historical mismatched scenario stays readable and stoppable', async () => {
+  const s = setup();
+  await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
+  revise(s.rows[0], data => { data.visit.preset = 'garage'; });
+  const active = await s.visit('/prepare');
+  assert.match(active.body, /Drains, Fixtures/);
+  assert.equal((await s.visit('/stop', { proof: active.token })).statusCode, 303);
+  assert.match((await s.visit('/prepare')).body, /Visit stopped/);
+  assert.equal(s.writes, 2);
+});
+
+test('lost Start and Stop responses recover only from the exact saved revision without replay', async () => {
   const s = setup();
   s.lost = true;
   const visit = { ...sample, proof: (await s.visit('/')).token };
-  assert.equal((await s.visit('/start', visit)).statusCode, 503);
+  const started = await s.visit('/start', visit);
+  assert.equal(started.statusCode, 303);
+  assert.equal(started.headers.Location, '/server/demo_operator/request');
   assert.match((await s.visit('/request')).body, /Harbor Plumbing/);
   assert.equal((await s.visit('/start', visit)).statusCode, 409);
-  assert.equal(s.writes, 1);
-  s.rows[0].CONTENT += ' ';
+  const stop = { proof: (await s.visit('/prepare')).token };
+  const stopped = await s.visit('/stop', stop);
+  assert.equal(stopped.statusCode, 303);
+  assert.equal(stopped.headers.Location, '/server/demo_operator/prepare');
+  assert.match((await s.visit('/prepare')).body, /Visit stopped/);
+  assert.equal((await s.visit('/stop', stop)).statusCode, 409);
+  assert.equal(s.writes, 2);
+  s.rows[1].CONTENT += ' ';
   assert.equal((await s.visit('/operations')).statusCode, 503);
+});
+
+test('missing, damaged and competing readbacks cannot confirm an insert even with identical visit details', async () => {
+  for (const lost of [false, true]) {
+    for (const fault of ['missing', 'damaged', 'other winner']) {
+      const s = setup();
+      const visit = { ...sample, proof: (await s.visit('/prepare')).token };
+      s.lost = lost;
+      s.afterInsert = row => {
+        if (fault === 'missing') s.rows.pop();
+        if (fault === 'damaged') row.CONTENT += ' ';
+        if (fault === 'other winner') revise(row, data => { data.id = 'other-tab'; });
+      };
+      const result = await s.visit('/start', visit);
+      assert.equal(result.statusCode, 503);
+      assert.equal(result.headers.Location, undefined);
+      assert.match(result.body, /State unconfirmed/);
+      assert.equal(s.writes, 1);
+    }
+  }
 });
 
 test('decreasing row identifiers and tied timestamps cannot hide the next business or revive a stopped visit', async () => {

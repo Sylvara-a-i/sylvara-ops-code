@@ -7,6 +7,7 @@ const { readDevelopmentRequest } = require('./development-mail-proof');
 const { renderTablet, tabletHeaders } = require('./development-tablet');
 const { findLink } = require('./tablet-binding');
 const { companyPattern, hoursPattern } = require('./evidence');
+const { validateScenario } = require('./visit-scenarios');
 
 const BASE = '/server/demo_operator';
 const EVENTS = 'DemoOperatorEventsV1';
@@ -120,11 +121,13 @@ function displayRef(key, subject, revision) {
 
 async function save(app, operator, state, visit, at, now) {
   const row = event(state.revision, operator, visit, at);
-  // A lost response may mean the write succeeded. Never dispatch a second insert.
-  const result = await io(() => app.datastore().table(EVENTS).insertRow(row));
-  requireState(ID.test(result?.ROWID));
+  // Each attempt has a unique event ID, even when two tabs submit identical
+  // details. Pin its revision before handing the row to the SDK.
+  const expected = row.REVISION_KEY;
+  try { await io(() => app.datastore().table(EVENTS).insertRow(row)); }
+  catch { /* The insert may have committed. Read the journal without retrying it. */ }
   const head = await current(app, operator, now);
-  requireState(head.revision === row.REVISION_KEY);
+  requireState(head.revision === expected && head.previousRevision === state.revision);
 }
 
 function checkProject(app, binding) {
@@ -196,6 +199,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         && values.hours === values.hours.trim() && companyPattern.test(values.companyName)
         && hoursPattern.test(values.hours), 400);
       const visit = page === 'start' ? { ...configuration(values), expiresAt: at + TTL } : null;
+      if (visit) requireState(validateScenario(visit), 400);
       await save(app, binding.operatorDigest, state, visit, at, now);
       res.statusCode = 303;
       res.setHeader('Location', BASE + (visit ? '/request' : '/prepare'));

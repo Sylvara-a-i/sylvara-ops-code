@@ -119,6 +119,7 @@ function createCrmClient(settings, { readAuthorizationProvider, writeAuthorizati
         ? writeAuthorizationProvider()
         : readAuthorizationProvider()));
     } catch (error) {
+      verified.delete(write);
       const diagnostic = report(write ? "writer_credentials" : diagnosticStage, error?.diagnostic);
       if (error instanceof CrmClientError) {
         error.diagnostic = diagnostic;
@@ -133,14 +134,17 @@ function createCrmClient(settings, { readAuthorizationProvider, writeAuthorizati
   async function verifiedAuthorization(write, diagnosticStage, preflight = false) {
     const credential = await resolveAuthorization(write, diagnosticStage);
     const digest = crypto.createHash("sha256").update(credential).digest("hex");
-    if (verified.get(write) !== digest) {
+    if (preflight || verified.get(write) !== digest) {
+      // Explicit checks and credential changes invalidate the previous grant,
+      // including when verification fails or the original header reappears.
+      verified.delete(write);
       await assertOrganization(credential, write ? "writer_organization" : diagnosticStage);
-      if (!preflight && await resolveAuthorization(write, diagnosticStage) !== credential) {
+      if (await resolveAuthorization(write, diagnosticStage) !== credential) {
         fail("CRM authorization changed during verification", {
           publicCode: "connection_organization_mismatch", status: 503,
         });
       }
-      verified.set(write, digest);
+      if (!preflight) verified.set(write, digest);
     }
     return credential;
   }
@@ -223,6 +227,10 @@ function createCrmClient(settings, { readAuthorizationProvider, writeAuthorizati
     }
     modifiedTime(result.json.data[0].Modified_Time, result.diagnostic);
     return Object.freeze({ ...result.json.data[0] });
+  }
+
+  async function preflightReaderOrganization() {
+    await verifiedAuthorization(false, null, true);
   }
 
   async function preflightAssistedWrite() {
@@ -394,6 +402,7 @@ function createCrmClient(settings, { readAuthorizationProvider, writeAuthorizati
     getRecord,
     getOrInitializeJourney,
     preflightAssistedWrite,
+    preflightReaderOrganization,
     recordVersion,
     recordMatches,
   });

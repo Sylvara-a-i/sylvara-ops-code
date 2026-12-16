@@ -4,7 +4,8 @@
 // readbacks, never Telnyx webhook bodies or caller-selected tenant metadata.
 const { KeyObject, randomUUID, verify } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
-const { canonicalJson, sha256 } = require('./analytics-outbox');
+const { canonicalJson, sha256, callFact, deploymentFact, normalizeFactTimestamps } = require('./analytics-outbox');
+const { crmReportSourceSet } = require('./crm-report-outbox');
 const { keyedDigest, publicCorrelationId } = require('./security');
 const { invariant } = require('./errors');
 const { assertStoppedReportEvidence } = require('./route-control-service');
@@ -36,29 +37,40 @@ function stored(text) {
   try { return JSON.parse(text); } catch { requireEvidence(false); }
 }
 
+function timestamp(value) {
+  const ms = Date.parse(value);
+  requireEvidence(Number.isFinite(ms) && new Date(ms).toISOString() === value);
+  return ms;
+}
+
 function flatFacts(facts, fields) {
   exact(facts, fields);
   requireEvidence(Object.values(facts).every(value => value === null
     || Number.isSafeInteger(value) || (typeof value === 'string' && value.length <= 64)));
 }
 
-async function signedRead(reader, key, kind, fields, reference, timeoutMs, entryFields = null) {
+async function boundedRead(operation, timeoutMs) {
   const controller = new AbortController();
   let timer;
-  let record;
   try {
-    const rows = await Promise.race([
+    return await Promise.race([
       new Promise((_, reject) => {
         timer = setTimeout(() => { controller.abort(); reject(); }, timeoutMs);
       }),
-      reader(Object.freeze(reference), controller.signal),
+      operation(controller.signal),
     ]);
-    requireEvidence(Array.isArray(rows) && rows.length === 1);
-    if (entryFields) requireEvidence(Array.isArray(rows[0]?.entries) && rows[0].entries.length < 100);
-    record = structuredClone(rows[0]);
   } catch {
     requireEvidence(false);
   } finally { clearTimeout(timer); }
+}
+
+async function signedRead(reader, key, kind, fields, reference, timeoutMs, entryFields = null) {
+  const record = await boundedRead(async signal => {
+    const rows = await reader(Object.freeze(reference), signal);
+    requireEvidence(Array.isArray(rows) && rows.length === 1);
+    if (entryFields) requireEvidence(Array.isArray(rows[0]?.entries) && rows[0].entries.length < 100);
+    return structuredClone(rows[0]);
+  }, timeoutMs);
   exact(record, entryFields ? ['facts', 'signature', 'entries'] : ['facts', 'signature']);
   const { facts, signature, entries } = record;
   flatFacts(facts, fields);
@@ -79,10 +91,13 @@ function createTerminalReader(input, runtime) {
     insertOwnedCall, countHandledCall, nextMutationTimestamp } = runtime;
   const { EVENT_RECEIPT_TABLE: receipts, CANONICAL_CALL_TABLE: calls } = config.tables;
   const { admissionKey, terminalKey, readAdmission, readTerminal, admissionRef } = input;
-  const { readAdmissionInventory, readTerminalInventory } = input;
-  const inventoryOnly = readAdmissionInventory !== undefined || readTerminalInventory !== undefined;
+  const { readAdmissionInventory, readTerminalInventory, readCompleteScope } = input;
+  const compareSources = Object.hasOwn(input, 'readCompleteScope');
+  const inventoryOnly = compareSources || readAdmissionInventory !== undefined || readTerminalInventory !== undefined;
   if (inventoryOnly) exact(input, ['binding', 'admissionKey', 'terminalKey',
-    'readAdmissionInventory', 'readTerminalInventory']);
+    'readAdmissionInventory', 'readTerminalInventory', ...(compareSources ? ['readCompleteScope'] : [])]);
+  if (compareSources) requireEvidence(typeof readCompleteScope === 'function'
+    && readCompleteScope !== readAdmissionInventory && readCompleteScope !== readTerminalInventory);
   const pin = Object.freeze({ ...input.binding });
   exact(pin, ['purpose', 'projectId', 'sourceRevision', 'clientId', 'deploymentId', 'configurationVersionId',
     'journeyId', 'activationEventKey', 'routeEvidenceRef', 'accountRef', 'assistantRef',
@@ -341,7 +356,7 @@ function createTerminalReader(input, runtime) {
         && row.ENDED_AT === canonical.endedAt && row.OUTCOME === 'unresolved' && row.NOTIFICATION_STATE === null
         && row.PROCESSING_STATE === 'AwaitingAnalysis' && typeof row.HANDLED_RECORDED === 'boolean');
     }
-    return { event, conversation, canonical, checkCall, at };
+    return { event, conversation, canonical, checkCall };
   }
 
   async function settle(...args) {
@@ -355,7 +370,7 @@ function createTerminalReader(input, runtime) {
     // seal. Never supply it as a lookup parameter to the terminal signer.
     const terminal = await signedRead(readTerminal, terminalKey, 'terminal', TERMINAL,
       { scope, admissionRef, admissionDigest }, config.platformTimeoutMs);
-    const { event, conversation, canonical, checkCall, at } = terminalFacts(entry, deployment, proof, terminal);
+    const { event, conversation, canonical, checkCall } = terminalFacts(entry, deployment, proof, terminal);
     const eventKey = event.EVENT_KEY;
     async function verifyAdmission() {
       requireEvidence((await readEntry()).admissionDigest === admissionDigest);
@@ -384,7 +399,12 @@ function createTerminalReader(input, runtime) {
       if (!owner) await reserve(conversation);
       await verifyConversation();
       await verifyAdmission();
-      checkCall(await insertOwnedCall(canonical, { deployment, correlationId }, 'AwaitingAnalysis', at));
+      // A peer can insert the receipt after our read but before our claim.
+      // The first call version cannot predate the actual winning receipt.
+      const observed = now();
+      requireEvidence(timestamp(saved.RECEIVED_AT) <= observed);
+      checkCall(await insertOwnedCall(canonical, { deployment, correlationId }, 'AwaitingAnalysis',
+        new Date(observed).toISOString()));
       checkCall(await store.unique(calls, 'CALL_KEY', callKey));
       const currentDeployment = await verifyAdmission();
       await isolated(currentDeployment);
@@ -440,13 +460,15 @@ function createTerminalReader(input, runtime) {
 
   function verifyCountOrder(d, windows) {
     const cutoff = Date.parse(d.stoppedAt);
+    const deploymentUpdated = timestamp(d.row.UPDATED_AT);
+    requireEvidence(deploymentUpdated >= cutoff);
     let earliest = Date.parse(d.actualStartAt);
     // A count is committed between receipt and completion. Overlapping
     // workers can finish in either order, so compare feasible count times
     // in the counter's append order rather than sorting by hangup.
     for (const [index, key] of d.countedCallKeys.entries()) {
       const window = windows.get(key);
-      requireEvidence(window && window.priorCount <= index);
+      requireEvidence(window && window.priorCount <= index && deploymentUpdated >= window.received);
       earliest = Math.max(earliest, window.received);
       if (index + 1 === d.callLimit) {
         // A count stop is part of this exact mutation. A different stop
@@ -454,14 +476,69 @@ function createTerminalReader(input, runtime) {
         if (d.stopReason === 'call_limit_reached') requireEvidence(earliest <= cutoff);
         earliest = Math.max(earliest, cutoff);
       }
-      requireEvidence(earliest <= window.processed);
+      requireEvidence(earliest <= window.countedBy);
     }
     // A late count may record expiry in its own mutation. If the last
     // append had already finished, only a separate stop could close the test.
     const last = windows.get(d.countedCallKeys.at(-1));
-    if (d.testStatus === 'Stopped' || !last || last.processed < cutoff) {
+    if (d.testStatus === 'Stopped' || !last || last.countedBy < cutoff) {
       requireEvidence(d.countVersion > d.minimumCountVersion);
     }
+  }
+
+  async function comparePartition(partition, type, expected, started) {
+    const requested = now();
+    const remainingMs = started + config.maxSignatureAgeMs - requested;
+    requireEvidence(requested >= started && remainingMs > 0);
+    const observed = await boundedRead(async signal => {
+      const response = await readCompleteScope(partition, type, { signal });
+      exact(response, ['scope', 'recordType', 'rows', 'complete', 'bindingVerified', 'observedAt']);
+      requireEvidence(Array.isArray(response.rows) && response.rows.length === expected.length);
+      return structuredClone(response);
+    }, Math.min(config.platformTimeoutMs, remainingMs));
+    const at = Date.parse(observed.observedAt);
+    requireEvidence(observed.recordType === type && observed.complete === true && observed.bindingVerified === true
+      && isDeepStrictEqual(observed.scope, partition) && at >= requested && at <= now()
+      && new Date(at).toISOString() === observed.observedAt);
+    const remaining = new Map(expected.map(fact => [fact.RECORD_KEY, fact]));
+    const hashes = [];
+    for (const row of observed.rows) {
+      const fact = remaining.get(row?.RECORD_KEY);
+      requireEvidence(fact && remaining.delete(row.RECORD_KEY)
+        && isDeepStrictEqual(row, { ...fact, PAYLOAD_HASH: sha256(canonicalJson(fact)) }));
+      hashes.push(row.PAYLOAD_HASH);
+    }
+    requireEvidence(remaining.size === 0);
+    return hashes.sort();
+  }
+
+  async function compareReportSources(d, deploymentRow, before, started, result) {
+    // A connected call is still unresolved. The existing projection omits
+    // duration, lead value and follow-up when there is no approved evidence.
+    const deployment = normalizeFactTimestamps('deployment', deploymentFact(config, d, deploymentRow));
+    const facts = before.rows.map(row => normalizeFactTimestamps('call',
+      callFact(config, row, stored(row.CANONICAL_CALL_JSON))));
+    requireEvidence([deployment, ...facts].every(fact => Date.parse(fact.SOURCE_MODIFIED_AT) <= started
+      && fact.SOURCE_MODIFIED_AT >= (fact.ENDED_AT || fact.STOPPED_AT)));
+    const versions = before.rows.map(row => ['c:' + row.CALL_KEY.slice('call_'.length), Number(row.CALL_VERSION)])
+      .sort(([a], [b]) => a < b ? -1 : 1);
+    const sourceSet = crmReportSourceSet(config, d, versions);
+    const partition = Object.freeze({ CLIENT_KEY: deployment.CLIENT_KEY, DEPLOYMENT_KEY: deployment.DEPLOYMENT_KEY,
+      CONFIGURATION_VERSION: deployment.CONFIGURATION_VERSION, ENGAGEMENT_TYPE: deployment.ENGAGEMENT_TYPE,
+      ENVIRONMENT: deployment.ENVIRONMENT, SOURCE_REVISION: deployment.SOURCE_REVISION });
+    // Use the fixed-target Analytics reader. Never supply a known-key filter.
+    // Any existing final result conflicts with this pending source cohort.
+    const deployments = await comparePartition(partition, 'deployment', [deployment], started);
+    const calls = await comparePartition(partition, 'call', facts, started);
+    await comparePartition(partition, 'final_test_result', [], started);
+    const current = await inventoryRows(d);
+    const fresh = await closedDeployment();
+    const finished = now();
+    requireEvidence(isDeepStrictEqual(before, current) && isDeepStrictEqual(deploymentRow, fresh.row)
+      && finished >= started && finished - started <= config.maxSignatureAgeMs);
+    return Object.freeze({ ...result, status: 'AnalyticsSourcesMatchedReportHeld',
+      reportSourceDigest: seal('report-sources', result.inventoryDigest, JSON.stringify(sourceSet),
+        JSON.stringify(deployments), JSON.stringify(calls)) });
   }
 
   // This composition is read-only. Neither source learns our count, call
@@ -514,17 +591,22 @@ function createTerminalReader(input, runtime) {
       const { event, conversation, checkCall } = terminalFacts(entry, d, proof, terminal);
       immutable(take(conversations, conversation.EVENT_KEY), conversation);
       const settled = take(events, event.EVENT_KEY);
+      const received = timestamp(settled.RECEIVED_AT);
+      const processed = timestamp(settled.PROCESSED_AT);
       requireEvidence(matches(settled, event) && settled.STATUS === 'Completed'
         && Number(settled.RECEIPT_VERSION) >= 3 && Number(settled.ATTEMPT_COUNT) >= 1
         && settled.LEASE_EXPIRES_AT === null && settled.LAST_ERROR_CODE === null
-        && Date.parse(settled.RECEIVED_AT) >= Math.max(terminal.conversationEndedAt, terminal.disconnectedAt)
-        && Date.parse(settled.PROCESSED_AT) >= Date.parse(settled.RECEIVED_AT)
-        && Date.parse(settled.PROCESSED_AT) <= started);
-      windows.set(entry.callKey, { priorCount: admission.handledCount,
-        received: Date.parse(settled.RECEIVED_AT), processed: Date.parse(settled.PROCESSED_AT) });
+        && received >= Math.max(terminal.conversationEndedAt, terminal.disconnectedAt)
+        && processed >= received && processed <= started);
       const row = rows.find(item => item.CALL_KEY === entry.callKey);
       checkCall(row);
-      requireEvidence(Number(row.CALL_VERSION) === 2);
+      // Version 2 records the completed count before closing the receipt.
+      // nextMutationTimestamp advances by 1 ms even on a same-tick insert.
+      const updated = timestamp(row.UPDATED_AT);
+      requireEvidence((row.CALL_VERSION === 2 || row.CALL_VERSION === '2')
+        && received < updated && updated <= processed + 1);
+      windows.set(entry.callKey, { priorCount: admission.handledCount, received,
+        countedBy: Math.min(processed, updated) });
       identities.push([entry.callKey, event.PAYLOAD_FINGERPRINT]);
     }
     requireEvidence(!remaining.size && byAdmission.size === identities.length);
@@ -532,10 +614,12 @@ function createTerminalReader(input, runtime) {
     // Independent of signer ordering and the one-time read challenge. No
     // report, delivery or financial authority is granted by this comparison.
     identities.sort(([a], [b]) => a < b ? -1 : 1);
-    return Object.freeze({ status: 'InventoryVerifiedReportHeld', connectedCalls: identities.length,
+    const result = Object.freeze({ status: 'InventoryVerifiedReportHeld', connectedCalls: identities.length,
       inFlightOvershoot: Math.max(0, identities.length - d.callLimit),
       inventoryDigest: seal('inventory', scope, d.stoppedAt, d.stopReason, d.countVersion, JSON.stringify(identities)) });
+    return compareSources ? compareReportSources(d, deploymentRow, before, started, result) : result;
   }
+  if (compareSources) return Object.freeze({ reconcileReportSources: reconcileInventory });
   return Object.freeze(inventoryOnly ? { reconcileInventory } : { admit, settle });
 }
 

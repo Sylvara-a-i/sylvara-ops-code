@@ -97,14 +97,34 @@ function browser() {
       hasAttribute: name => attributes.includes(' ' + name),
       replaceChildren(...items) { this.children = items; }, append(item) { this.children.push(item); } };
     const window = new EventTarget();
-    const document = Object.assign(new EventTarget(), { hidden: false, body, createElement: tag => ({ tag }),
-      querySelector: () => html.includes(' data-setup ') ? new EventTarget() : null });
+    const createElement = tag => Object.assign(new EventTarget(), { tag, append(...items) { this.children = items; },
+      replaceChildren(...items) { this.children = items; }, setCustomValidity(message) { this.error = message; } });
+    const form = createElement('form');
+    const picker = createElement('fieldset');
+    const optionsById = new Map([...html.matchAll(/value="([a-z]+)" data-company="([^"]+)"\s+data-services="([^"]+)"/g)]
+      .map(([, id, company, services]) => [id, { name: 'preset', dataset: { company: company.replaceAll('&amp;', '&'), services } }]));
+    const fields = Object.fromEntries(['companyName', 'services', 'serviceArea', 'hours'].map(name => {
+      const value = html.match(new RegExp('name="' + name + '"[^>]*?value="([^"]*)"'))?.[1];
+      return [name, Object.assign(createElement('input'), { value, defaultValue: value, parentElement: {} })];
+    }));
+    form.elements = fields;
+    form.querySelector = selector => selector === '[data-picker]' ? picker : optionsById.get('drain');
+    picker.querySelector = () => picker;
+    form.reportValidity = () => Object.values(fields).every(field => !field.error);
+    const document = Object.assign(new EventTarget(), { hidden: false, body, createElement,
+      querySelector: () => html.includes(' data-setup ') ? form : null });
     const timers = [];
     runInNewContext(html.split('<script>')[1].split('</script>')[0], {
       document, window, BroadcastChannel: api,
       setTimeout: (fn, delay) => timers.push({ fn, delay }), Date: { now: () => now },
     }, { timeout: 1000 });
-    return { html, body, timers, hide(hidden = true) {
+    return { html, body, timers, fields, picker, submit: () => form.dispatchEvent(new Event('submit', { cancelable: true })),
+      select(id) {
+        const event = new Event('change');
+        Object.defineProperty(event, 'target', { value: optionsById.get(id) });
+        form.dispatchEvent(event);
+      },
+      hide(hidden = true) {
       document.hidden = hidden;
       document.dispatchEvent(new Event('visibilitychange'));
     }, leave: () => window.dispatchEvent(new Event('pagehide')),
@@ -112,6 +132,53 @@ function browser() {
   }
   return { open, messages, deliver, channels };
 }
+
+test('the live setup script offers only matching services and catches bad ZIPs before POST', () => {
+  const { fields, picker, submit, select } = browser().open('prepare', { visit: null, request: null });
+  assert.equal(fields.services.value, 'Drains, Fixtures');
+  assert.equal(fields.services.type, 'hidden');
+  assert.equal(picker.hidden, false);
+  const toggle = index => {
+    const input = picker.children[index].children[0];
+    input.checked = !input.checked;
+    input.dispatchEvent(new Event('change'));
+  };
+  assert.equal(picker.children[0].children[0].disabled, true);
+  toggle(1);
+  toggle(2);
+  assert.equal(fields.services.value, 'Drains, Water heaters');
+  select('cooling');
+  assert.equal(fields.companyName.value, 'Meadow Heating & Air');
+  assert.equal(fields.services.value, 'Cooling, Heating');
+  assert.equal(picker.children.length, 2);
+  fields.companyName.value = 'Custom Example';
+  select('garage');
+  assert.equal(fields.companyName.value, 'Custom Example');
+  assert.equal(fields.services.value, 'Garage doors, Springs');
+  select('heater');
+  assert.equal(fields.services.value, 'Water heaters, Fixtures');
+  assert.equal(submit(), true);
+  for (const value of ['00010, 00010', '00010,', '1234', '1x000', Array.from({ length: 33 }, (_, i) => i + 10000).join(',')]) {
+    fields.serviceArea.value = value;
+    assert.equal(submit(), false);
+  }
+  fields.serviceArea.value = '00011, 00010';
+  assert.equal(submit(), true);
+});
+
+test('practice prompts use the frozen scenario only on an unassigned operator request', () => {
+  const args = { visit: { ...visit, preset: 'drain' }, assignment: 'unassigned', request: null };
+  const guide = render('request', args);
+  assert.match(guide, /No verified request[\s\S]*Practice script · Slow drain/);
+  assert.match(guide, /kitchen sink drains slowly/);
+  assert.match(guide, /Sample City 00010/);
+  assert.match(guide, /555-0107[\s\S]*555-0109/);
+  for (const html of [render('display', args), render('operations', args), render('request', { ...args, request }),
+    render('request', { ...args, assignment: 'held' }), render('request', { ...args, assignment: 'waiting' }),
+    render('request', { ...args, visit: { ...visit, preset: 'cooling' } })]) {
+    assert.doesNotMatch(html, /Practice script|555-0107|Casey Example|Fiction Lane/);
+  }
+});
 
 test('a confirmed stop clears visible tabs for that visit only, including Clean display', () => {
   const { open, messages, deliver, channels } = browser();

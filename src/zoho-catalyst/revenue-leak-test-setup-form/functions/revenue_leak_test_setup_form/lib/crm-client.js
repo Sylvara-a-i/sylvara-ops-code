@@ -529,6 +529,7 @@ function createCrmClient(
       const provider = write ? writeAuthorizationProvider : readAuthorizationProvider;
       return validateAuthorization(await provider());
     } catch (error) {
+      verified.delete(write);
       if (error instanceof CrmClientError) throw error;
       fail("CRM Connection authorization is unavailable", {
         publicCode: "connection_unavailable",
@@ -537,6 +538,8 @@ function createCrmClient(
   }
 
   async function verifyCurrentOrganization(authorization, write) {
+    // A failed recheck must not restore a prior grant if its header returns.
+    verified.delete(write);
     await assertOrganization(authorization);
     // The private reviewer also checks principal, scope and version at
     // resolution time. Recheck those bindings after awaiting the org read.
@@ -547,8 +550,12 @@ function createCrmClient(
     }
   }
 
-  // Verify only the writer's sandbox identity. Never prime the dispatch cache
-  // or use a module read to test a writer that may have only Deal UPDATE.
+  // Check each Connection without priming the record cache. A Deal-only
+  // writer must not need a module read to identify its sandbox.
+  async function preflightReaderOrganization() {
+    await verifyCurrentOrganization(await resolveAuthorization(false), false);
+  }
+
   async function preflightWriterOrganization() {
     await verifyCurrentOrganization(await resolveAuthorization(true), true);
   }
@@ -778,7 +785,8 @@ function createCrmClient(
     return Object.freeze({ ...readback, replayed: false });
   }
 
-  return Object.freeze({ getRecord, preflightWriterOrganization, updateForm2Composite, updateRecord });
+  return Object.freeze({ getRecord, preflightReaderOrganization, preflightWriterOrganization,
+    updateForm2Composite, updateRecord });
 }
 
 module.exports = {

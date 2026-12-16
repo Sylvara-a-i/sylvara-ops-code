@@ -3,13 +3,16 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { generateKeyPairSync, sign } = require('node:crypto');
-const { canonicalJson, sha256 } = require('../lib/analytics-outbox');
+const { canonicalJson, sha256, deploymentFact, callFact, createOutboxRow } = require('../lib/analytics-outbox');
 const { createRuntimeService, loadDeployment, resolverMetadata } = require('../lib/runtime-service');
 const { queryClientReport } = require('../lib/reporting');
 const { projectRawUsageEvidence } = require('../lib/raw-usage-evidence');
 const { createCatalystStore } = require('../lib/catalyst-store');
 const { contract } = require('../lib/service-area-tool');
 const { runtimeFixture, authorizationRows, payloadInbound, eventPayload, NOW } = require('./runtime-fixture');
+const { createAnalyticsClient } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/analytics-client');
+const { TARGET_TABLE_NAMES } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/config');
+const { parseOutboxRow, targetRow, readbackColumns } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/facts');
 
 const purpose = 'telnyx_free_test_development_v1';
 const admission = generateKeyPairSync('ed25519');
@@ -136,6 +139,52 @@ async function expire(f) {
 const inventory = (f, input = inventoryInput(f)) => createRuntimeService({
   ...f.host, telnyxTerminal: input,
 }).reconcileInventory();
+
+// Use the actual Analytics metadata, export and stored-row verification
+// against a synthetic transport. No outbox entry is persisted.
+async function analyticsFixture(f) {
+  f.clock.value += 1000;
+  const { store, config, now } = f.host;
+  const deployment = await loadDeployment(store, f.deployment, config);
+  function asStored(type, fact) {
+    const outbox = createOutboxRow(type, fact, new Date(now()).toISOString());
+    const row = targetRow(parseOutboxRow(outbox, 'development'));
+    return Object.fromEntries(readbackColumns(type).map(field => [field, row[field] ?? null]));
+  }
+  const data = {
+    deployment: [asStored('deployment', deploymentFact(config, deployment, f.deployment))],
+    call: f.calls.map(row => asStored('call', callFact(config, row, JSON.parse(row.CANONICAL_CALL_JSON)))),
+    final_test_result: [],
+  };
+  const targets = Object.fromEntries(Object.keys(data).map((type, i) =>
+    [type, { viewId: String(1000 + i), table: TARGET_TABLE_NAMES[type] }]));
+  const provider = { apiBaseUrl: 'https://analytics.invalid', workspaceId: '5001', organizationId: '5101', targets };
+  const reads = [];
+  const client = createAnalyticsClient({ now,
+    config: { ...config, provider, responseMaxBytes: 1048576, analyticsTimeoutMs: 2000 },
+    readAuthorizationProvider: async () => 'synthetic',
+    writeAuthorizationProvider: async () => assert.fail('No write authority'),
+    fetchImpl: async (url, { method }) => {
+      const type = Object.keys(targets).find(key => url.includes('/views/' + targets[key].viewId));
+      const { viewId, table } = targets[type];
+      assert.equal(method, 'GET');
+      const query = new URL(url).searchParams.get('CONFIG');
+      if (query) {
+        reads.push(type);
+        assert.doesNotMatch(JSON.parse(query).criteria, /RECORD_KEY|CALL_KEY/);
+      }
+      const body = query ? data[type] : { status: 'success', data: { views: {
+        viewId, viewName: table, viewType: 'Table', workspaceId: provider.workspaceId, orgId: provider.organizationId,
+      } } };
+      return new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
+    },
+  });
+  return { data, reads, read: client.readCompleteScope };
+}
+
+const reportSources = (f, input, readCompleteScope) => createRuntimeService({
+  ...f.host, telnyxTerminal: { ...input, readCompleteScope },
+});
 
 test('Retell cannot claim a signed Telnyx deployment before or after its first admission', async () => {
   await assert.rejects(setup({ legacyId: true }).admit(), { code: 'TELNYX_EVIDENCE_HELD' });
@@ -314,6 +363,8 @@ test('a lost count acknowledgment recovers from the same receipt without a secon
   assert.equal(f.calls[0].HANDLED_RECORDED, true);
   assert.equal(f.deployment.HANDLED_COUNT, 1);
   assert.equal(f.receipts.length, 6);
+  await expire(f);
+  assert.equal((await inventory(f, inventoryInput(f, [1]))).connectedCalls, 1);
 });
 
 test('leg, consent and conversation ownership survive fresh sessions and simultaneous claimants', async () => {
@@ -543,6 +594,10 @@ test('the same counter closes at 25 or expiry and holds incomplete intake during
     assert.equal(result.connectedCalls, 26);
     assert.equal(result.inFlightOvershoot, 1);
     assert.equal(result.status, 'InventoryVerifiedReportHeld');
+    const analytics = await analyticsFixture(f);
+    const matched = await reportSources(f, inventoryInput(f, refs), analytics.read).reconcileReportSources();
+    assert.equal(matched.inventoryDigest, result.inventoryDigest);
+    assert.equal(matched.inFlightOvershoot, 1);
     await assert.rejects(f.admit(27));
     assert.equal(f.calls.length, 26);
     assert.equal((await f.run(26)).duplicate, true);
@@ -730,6 +785,7 @@ test('readback requires each durable owner, unchanged canonical content and a st
     f => { f.receipts.push({ ...f.receipts[0], ROWID: '998' }); },
     f => { f.calls[0].CANONICAL_CALL_JSON = f.calls[0].CANONICAL_CALL_JSON.replace('"aiDurationMs":1901', '"aiDurationMs":1900'); },
     f => { f.calls[0].CALL_VERSION += 1; },
+    f => { f.calls[0].CALL_VERSION = '02'; },
     f => { f.calls[0].HANDLED_RECORDED = false; },
     f => { f.rows('NOTIFICATION_TABLE').push({ DEPLOYMENT_ID: f.deployment.DEPLOYMENT_ID }); },
     f => { f.deployment.COUNTED_CALL_KEYS_JSON = JSON.stringify(['call_' + id('foreign')]); },
@@ -750,4 +806,166 @@ test('readback requires each durable owner, unchanged canonical content and a st
     f.deployment.COUNT_VERSION += 1;
     return input.readAdmissionInventory(ref);
   } }), { code: 'TELNYX_EVIDENCE_HELD' });
+});
+
+test('taking over a later receipt in the same tick preserves the call revision sequence', async () => {
+  const f = setup();
+  const insert = f.host.store.insertUnique.bind(f.host.store);
+  f.host.store.insertUnique = async (...args) => {
+    const entry = args[2];
+    if (entry.RECEIPT_KIND === 'telnyx_terminal') {
+      await insert(args[0], args[1], { ...entry, RECEIVED_AT: new Date(++f.clock.value).toISOString() }, args[3]);
+    }
+    return insert(...args);
+  };
+  await f.connected(1);
+  assert.equal(Date.parse(f.calls[0].UPDATED_AT), f.clock.value + 1);
+  await expire(f);
+  assert.equal((await inventory(f, inventoryInput(f, [1]))).connectedCalls, 1);
+});
+
+test('matching Analytics copies cannot validate a call watermark outside its settlement window', async () => {
+  const f = setup();
+  await f.connected(1);
+  await expire(f);
+  const input = inventoryInput(f, [1]);
+  const event = f.receipts.find(row => row.RECEIPT_KIND === 'telnyx_terminal');
+  const [call] = f.calls;
+  const processed = Date.parse(event.PROCESSED_AT);
+  assert.equal(Date.parse(call.UPDATED_AT), processed + 1);
+  assert.equal((await inventory(f, input)).connectedCalls, 1);
+  for (const at of [call.ENDED_AT, event.RECEIVED_AT, new Date(processed + 2).toISOString()]) {
+    call.UPDATED_AT = at;
+    const analytics = await analyticsFixture(f);
+    await assert.rejects(inventory(f, input), { code: 'TELNYX_EVIDENCE_HELD' });
+    await assert.rejects(reportSources(f, input, analytics.read).reconcileReportSources(),
+      { code: 'TELNYX_EVIDENCE_HELD' });
+    assert.deepEqual(analytics.reads, []);
+  }
+});
+
+test('a late count advances the deployment watermark past expiry even when the call ended earlier', async () => {
+  const f = setup();
+  await f.admit(1);
+  await expire(f);
+  f.clock.value += 5000;
+  await f.run(1);
+  const input = inventoryInput(f, [1]);
+  const valid = await analyticsFixture(f);
+  assert.equal((await reportSources(f, input, valid.read).reconcileReportSources()).connectedCalls, 1);
+  f.deployment.UPDATED_AT = f.deployment.STOPPED_AT;
+  const stale = await analyticsFixture(f);
+  await assert.rejects(inventory(f, input), { code: 'TELNYX_EVIDENCE_HELD' });
+  await assert.rejects(reportSources(f, input, stale.read).reconcileReportSources(),
+    { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.deepEqual(stale.reads, []);
+});
+
+test('verified closed inventories match complete Analytics sources without projecting intake or CRM success', async () => {
+  for (const refs of [[], [1, 2]]) {
+    const f = setup();
+    for (const ref of refs) await f.connected(ref);
+    await expire(f);
+    const input = inventoryInput(f, refs);
+    const analytics = await analyticsFixture(f);
+    const before = structuredClone(f.host.store.rows);
+    const service = reportSources(f, input, analytics.read);
+    assert.deepEqual(Object.keys(service), ['reconcileReportSources']);
+    assert.equal(createRuntimeService(f.host).reconcileReportSources, undefined);
+    await assert.rejects(service.reconcileReportSources({ rows: [] }), { code: 'TELNYX_EVIDENCE_HELD' });
+    assert.equal(analytics.reads.length, 0);
+    const result = await service.reconcileReportSources();
+    assert.deepEqual(analytics.reads, ['deployment', 'call', 'final_test_result']);
+    assert.deepEqual(result, { ...await inventory(f, input), status: 'AnalyticsSourcesMatchedReportHeld',
+      reportSourceDigest: result.reportSourceDigest });
+    assert.match(result.reportSourceDigest, /^[0-9a-f]{64}$/);
+    assert.equal(result.connectedCalls, refs.length);
+    for (const call of analytics.data.call) {
+      assert.equal(call.OUTCOME, 'unresolved');
+      for (const field of ['DURATION_MILLISECONDS', 'DURATION_SECONDS', 'OFFICE_FOLLOW_UP_REQUIRED',
+        'NOTIFICATION_STATE', 'BOOKABLE_OPPORTUNITY', 'VALUE_MINOR_UNITS']) assert.equal(call[field], null);
+    }
+    analytics.data.call.reverse();
+    assert.deepEqual(await service.reconcileReportSources(), result);
+    assert.deepEqual(f.host.store.rows, before);
+    assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
+  }
+});
+
+test('partial, stale, duplicate and self-consistent but foreign Analytics results never reconcile', async () => {
+  const f = setup();
+  await f.connected(1);
+  await f.connected(2);
+  await expire(f);
+  const input = inventoryInput(f, [1, 2]);
+  const { read } = await analyticsFixture(f);
+  const before = structuredClone(f.host.store.rows);
+  assert.throws(() => reportSources(f, input, null));
+  assert.throws(() => reportSources(f, f.candidate(), read));
+  assert.throws(() => reportSources(f, input, input.readTerminalInventory));
+  for (const [target, edit] of [
+    ['deployment', result => { result.rows.length = 0; }],
+    ['deployment', result => { result.rows[0].HANDLED_COUNT = 1; }],
+    ['call', result => { result.recordType = 'deployment'; }],
+    ['call', result => { result.observedAt = new Date(f.clock.value - 1).toISOString(); }],
+    ['call', result => { result.observedAt = new Date(f.clock.value + 1).toISOString(); }],
+    ['call', result => { result.scope.CLIENT_KEY = id('other'); }],
+    ['call', result => { result.scope.CONFIGURATION_VERSION = 'wrong'; }],
+    ['call', result => { result.bindingVerified = false; }],
+    ['call', result => { result.complete = false; }],
+    ['call', result => { result.next = 'truncated'; }],
+    ['call', result => { result.rows.pop(); }],
+    ['call', result => { result.rows[1] = result.rows[0]; }],
+    ['call', result => { result.rows[0].PAYLOAD_HASH = id('wrong'); }],
+    ['call', result => {
+      const fact = result.rows[0];
+      delete fact.PAYLOAD_HASH;
+      fact.OUTCOME = 'potential_job';
+      fact.PAYLOAD_HASH = id(canonicalJson(fact));
+    }],
+    ['final_test_result', result => { result.rows.push({}); }],
+    ['final_test_result', result => { result.complete = false; }],
+  ]) {
+    const service = reportSources(f, input, async (scope, type, options) => {
+      const result = structuredClone(await read(scope, type, options));
+      if (type === target) edit(result);
+      return result;
+    });
+    await assert.rejects(service.reconcileReportSources(), { code: 'TELNYX_EVIDENCE_HELD' });
+  }
+  assert.deepEqual(f.host.store.rows, before);
+});
+
+test('provider comparison cancels on timeout, rejects moving sources and requires fresh journals first', async () => {
+  const f = setup();
+  await f.connected();
+  await expire(f);
+  const input = inventoryInput(f, [1]);
+  const analytics = await analyticsFixture(f);
+  const missing = reportSources(f, inventoryInput(f), analytics.read);
+  await assert.rejects(missing.reconcileReportSources(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.deepEqual(analytics.reads, []);
+  let aborted = false;
+  const timed = reportSources({ ...f, host: { ...f.host, config: { ...f.host.config, platformTimeoutMs: 20 } } },
+    input, (_scope, _type, { signal }) => new Promise(() => {
+      signal.addEventListener('abort', () => { aborted = true; });
+    }));
+  await assert.rejects(timed.reconcileReportSources(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.equal(aborted, true);
+  const failed = reportSources(f, input, () => { throw new Error('sensitive provider error'); });
+  await assert.rejects(failed.reconcileReportSources(), { code: 'TELNYX_EVIDENCE_HELD',
+    message: 'Telnyx evidence is unavailable or inconsistent.' });
+  const expired = reportSources(f, input, async (...args) => {
+    const result = await analytics.read(...args);
+    f.clock.value += f.host.config.maxSignatureAgeMs + 1;
+    return result;
+  });
+  await assert.rejects(expired.reconcileReportSources(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.deepEqual(analytics.reads, ['deployment']);
+  const changing = reportSources(f, input, async (...args) => {
+    const result = await analytics.read(...args);
+    if (args[1] === 'final_test_result') f.calls[0].UPDATED_AT = new Date(f.clock.value).toISOString();
+    return result;
+  });
+  await assert.rejects(changing.reconcileReportSources(), { code: 'TELNYX_EVIDENCE_HELD' });
 });

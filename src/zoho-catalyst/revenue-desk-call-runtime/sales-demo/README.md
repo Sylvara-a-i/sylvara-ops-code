@@ -13,6 +13,21 @@ The local composition has a disabled Telnyx candidate and separate historical Re
 3. **To present** open Request and choose Clean display. It hides the controls while the operator stays signed in. Keep the device in your hands. The display link requires both the original browser cookie and the same active visit. A hidden display clears its details. Refresh it to recheck that visit. After stopping A and starting B, reopening A's old display must show a closed screen. A generic display bookmark cannot select a company.
 4. **To finish** return to the operator screen, stop the visit, then confirm Operations shows no active visit. A stale form must reload. After an unconfirmed action check Operations and the stored revisions before doing anything else. Storage proof and the sample report are separate examples and never stand in for a current request.
 
+**Setup check.** The [scenario list](visit-scenarios.js) fixes the required
+service and offers additional services for that trade. Switch scenarios
+before Start and verify the custom company name stays in place. Try a
+duplicate ZIP and check that the form keeps your entries. After Start the
+operator can expand a fictional practice script for an unassigned visit.
+It must disappear on Clean display, on a held or linked visit and on expiry.
+The caller example grants no permission and supplies no request evidence.
+
+**Binding and recovery.** Service and ZIP order can differ from the approved
+catalog. Require exactly the selected values and seal the original order and
+revision. Earlier incompatible setups remain stoppable. On a lost Start or
+Stop response, the handler reads the journal once more and accepts only its
+own new revision and predecessor. An unknown outcome requires a fresh check
+of Operations before another action.
+
 Returning to a hidden or restored page can require **Check current visit**.
 Finish edits before switching apps. Unsubmitted entries clear for privacy.
 On supported browsers a confirmed successor also clears other open tabs
@@ -114,6 +129,13 @@ for transactional submission. The [Zoho Mail policy](https://www.zoho.com/mail/h
 excludes automated and transactional sending. Zoho Mail serves as the independent
 inbox reader. Never redirect the transport through a mailbox API or its SMTP server.
 The separate historical self-check is spent.
+
+An [email alias](https://www.zoho.com/mail/help/adminconsole/user-settings.html#email-alias)
+can be reviewed as a sender address. Two aliases of one mailbox cannot
+prove independent receipt. The [shared mailbox detail API](https://www.zoho.com/mail/help/api/v2/get-a-message.html)
+documents a preview and message creation time. Neither establishes the
+full body and arrival time required by this reader. Do not use a group
+identifier as a personal account ID or expose an operator inbox to the app.
 
 1. Before any submission verify the US Development organization and project,
    [verified sender and domain](https://docs.catalyst.zoho.com/en/cloud-scale/help/mail/email-configuration/),
