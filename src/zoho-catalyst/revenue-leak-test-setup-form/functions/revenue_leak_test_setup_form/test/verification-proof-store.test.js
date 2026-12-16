@@ -383,6 +383,71 @@ test("stale mail claims retry only before invocation and quarantine after invoca
   )).status, "ambiguous");
 });
 
+test("an expired code or stale claim cannot begin an invocation", async () => {
+  const claim = `claim_${"a".repeat(64)}`;
+  for (const checkpoint of ["pending", "claimed", "last_claim"]) {
+    const selected = fixture({ form2ProofMaxSends: checkpoint === "last_claim" ? 1 : 2 });
+    let proof = await selected.store.reserve({
+      ...reservation(), sessionExpiresAt: new Date(NOW + 60_000).toISOString(),
+    });
+    if (checkpoint !== "pending") proof = await selected.store.claimSend(proof, claim);
+    selected.setNow(NOW + (checkpoint === "last_claim" ? 30_000 : 60_000));
+    proof = checkpoint === "pending" ? await selected.store.claimSend(proof, claim)
+      : await selected.store.markSendInvoking(proof, claim);
+    assert.equal(proof.status, "terminal_failure");
+    assert.equal(proof.sendCount, 0);
+    assert.equal(proof.providerInvokedAt, "");
+    assert.equal(proof.providerAttemptCount, checkpoint === "pending" ? 0 : 1);
+  }
+});
+
+test("late acceptance stays quarantined across restarts at either send deadline", async () => {
+  for (const remaining of [5_000, 60_000]) {
+    const selected = fixture();
+    let proof = await selected.store.reserve({
+      ...reservation(), sessionExpiresAt: new Date(NOW + remaining).toISOString(),
+    });
+    const claim = `claim_${"a".repeat(64)}`;
+    proof = await selected.store.claimSend(proof, claim);
+    proof = await selected.store.markSendInvoking(proof, claim);
+    selected.setNow(NOW + Math.min(remaining, 30_000));
+    proof = await selected.store.completeSend(proof, {
+      outcome: "accepted", providerResultReference: `mail_${"b".repeat(64)}`,
+    }, claim);
+    assert.equal(proof.status, "ambiguous");
+    const reopened = selected.reopenStore();
+    const persisted = await reopened.readByProofKey(proof.proofKey);
+    assert.equal((await reopened.claimSend(persisted, claim)).status, "ambiguous");
+    assert.equal(persisted.sendCount, 1);
+  }
+});
+
+test("a released claim counts toward the limit without invalidating the last usable OTP", async () => {
+  const selected = fixture({ form2ProofMaxSends: 2 });
+  let proof = await selected.store.reserve(reservation());
+  const claim = `claim_${"a".repeat(64)}`;
+  proof = await selected.store.claimSend(proof, claim);
+  selected.setNow(NOW + 30_000);
+  proof = await selected.store.markSendInvoking(proof, claim);
+  assert.equal(proof.status, "retry_required");
+  proof = await selected.store.prepareResend(proof, "6".repeat(64), reservation().sessionExpiresAt);
+  const second = `claim_${"b".repeat(64)}`;
+  proof = await selected.store.claimSend(proof, second);
+  proof = await selected.store.markSendInvoking(proof, second);
+  proof = await selected.store.completeSend(proof, {
+    outcome: "accepted", providerResultReference: `mail_${"b".repeat(64)}`,
+  }, second);
+  assert.equal(proof.sendCount, 1);
+  assert.equal(proof.providerAttemptCount, 2);
+  selected.setNow(NOW + 95_000);
+  assert.deepEqual(await selected.store.prepareResend(proof, "7".repeat(64), reservation().sessionExpiresAt), proof);
+  const owner = `verify_${"a".repeat(64)}`;
+  proof = await selected.store.claimVerificationAttempt(proof, owner);
+  selected.setNow(Date.parse(proof.verificationLeaseExpiresAt));
+  await assert.rejects(selected.store.markVerified(proof, owner), /cannot be verified/);
+  assert.equal(selected.row.STATUS, "verifying");
+});
+
 test("an expired OTP at the send ceiling becomes terminal instead of sent-confirmed", async () => {
   const selected = fixture();
   let proof = await selected.store.reserve(reservation());
@@ -468,6 +533,7 @@ test("the real default also blocks a third provider claim after retryable delive
     proof = await selected.store.claimSend(proof, claim);
     proof = await selected.store.markSendInvoking(proof, claim);
     proof = await selected.store.completeSend(proof, { outcome: "retry_required" }, claim);
+    assert.equal(proof.status, attempt === 1 ? "retry_required" : "terminal_failure");
   }
   proof = await selected.store.claimSend(proof, `claim_${"3".repeat(64)}`);
   assert.equal(proof.status, "terminal_failure");

@@ -1,5 +1,5 @@
 {
-  "schema_version": 6,
+  "schema_version": 7,
   "status": "development-active-production-dark",
   "rules": {
     "values": "Any real secret, private endpoint, route, alias, Connection, picklist, project-identity digest, and deployment value must exist only in active Catalyst Development configuration. Reviewed public protocol constants and exact canonical table names may use the declared code defaults. Dark Production requires only deployment mode and source revision.",
@@ -33,6 +33,8 @@
     { "name": "FORM2_PUBLIC_URL", "classification": "private-endpoint", "required": true, "example_allowed": false },
     { "name": "FORM2_PROOF_MODE", "classification": "safe-enum", "required": true, "example_allowed": true },
     { "name": "FORM2_MAIL_FROM", "classification": "private-outbound-allowlist", "required": true, "example_allowed": false },
+    { "name": "FORM2_MAIL_CONNECTION_LINK_NAME", "classification": "private-connection-identity", "required": false, "required_when": "FORM2_PROOF_MODE=send_development", "example_allowed": false },
+    { "name": "FORM2_MAIL_ORG_ID", "classification": "private-platform-identifier", "required": false, "required_when": "FORM2_PROOF_MODE=send_development", "example_allowed": false },
     { "name": "FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS", "classification": "private-outbound-allowlist", "required": false, "required_when": "FORM2_PROOF_MODE=send_development", "example_allowed": false, "safe_default": "[]" },
     { "name": "FORM2_PROOF_ADDITIONAL_RECIPIENT_DIGEST", "classification": "private-outbound-allowlist", "required": false, "example_allowed": false },
     { "name": "FORM2_PROOF_TEMPLATE_VERSION", "classification": "business-contract", "required": false, "example_allowed": true, "safe_default": "email-otp-v1" },

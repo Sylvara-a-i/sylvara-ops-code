@@ -266,16 +266,33 @@ function validateTemplateVersion(value) {
   return value;
 }
 
+function isSimpleMailAddress(value) {
+  return typeof value === "string" && value.length <= 254 && value.indexOf("@") <= 64 &&
+    /^[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)*@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(value);
+}
+
 function validateEmailAddress(value, name) {
-  if (
-    value.length > 254 ||
-    value !== value.trim() ||
-    /[\u0000-\u001f\u007f\s]/.test(value) ||
-    !/^[^@]+@[^@]+\.[^@]+$/.test(value)
-  ) {
+  if (!isSimpleMailAddress(value)) {
     throw new ConfigurationError(`${name} must be one bounded email address`);
   }
   return value;
+}
+
+function readMailBinding(environment, crmReadLink, crmWriteLink) {
+  const form2MailConnectionLinkName = validateConnectionLinkName(
+    readRequired(environment, "FORM2_MAIL_CONNECTION_LINK_NAME"),
+    "FORM2_MAIL_CONNECTION_LINK_NAME",
+  );
+  if ([crmReadLink, crmWriteLink].some((link) =>
+    link.toLowerCase() === form2MailConnectionLinkName.toLowerCase())) {
+    throw new ConfigurationError("FORM2_MAIL_CONNECTION_LINK_NAME must be distinct from both CRM Connections");
+  }
+  // Catalyst defaults to the principal's default organization when this header is absent.
+  const form2MailOrgId = readRequired(environment, "FORM2_MAIL_ORG_ID");
+  if (!/^[1-9][0-9]{0,29}$/.test(form2MailOrgId)) {
+    throw new ConfigurationError("FORM2_MAIL_ORG_ID must be a positive decimal Catalyst organization ID");
+  }
+  return { form2MailConnectionLinkName, form2MailOrgId };
 }
 
 function validateBoundedBusinessValue(value, name) {
@@ -660,6 +677,9 @@ function loadConfig(
       readRequired(environment, "FORM2_MAIL_FROM"),
       "FORM2_MAIL_FROM",
     ),
+    ...(proofMode === "send_development"
+      ? readMailBinding(environment, crmReadConnectionLinkName, crmWriteConnectionLinkName)
+      : {}),
     form2ProofTemplateVersion: validateTemplateVersion(
       readReviewedDefault(
         environment,
@@ -754,5 +774,6 @@ module.exports = {
   PRIVATE_CHOICE_LIMITS,
   SESSION_STATUSES,
   SOURCE_REVISION_PATTERN,
+  isSimpleMailAddress,
   loadConfig,
 };

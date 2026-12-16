@@ -366,11 +366,11 @@ function createVerificationProofStore(adapter, config, { now = Date.now } = {}) 
       return current;
     }
     const nowMs = currentTime();
-    if (
-      current.status === "issued" &&
-      parseIso(current.expiresAt, "EXPIRES_AT") <= nowMs &&
-      current.sendCount >= current.maxSends
-    ) {
+    const exhausted = current.sendCount >= current.maxSends || current.providerAttemptCount >= current.maxSends;
+    if (exhausted) {
+      // A released claim used an attempt even if it never sent mail. Do not
+      // replace a still-valid code with a generation that cannot be sent.
+      if (current.status === "issued" && parseIso(current.expiresAt, "EXPIRES_AT") > nowMs) return current;
       const timestamp = new Date(nowMs).toISOString();
       return writeAndReadBack(current, {
         STATUS: "terminal_failure",
@@ -380,12 +380,8 @@ function createVerificationProofStore(adapter, config, { now = Date.now } = {}) 
         UPDATED_AT: timestamp,
       });
     }
-    if (
-      current.sendCount >= current.maxSends ||
-      (current.status === "issued" && nowMs - parseIso(current.issuedAt, "ISSUED_AT") <
-        config.form2ProofResendCooldownSeconds * 1000
-      )
-    ) {
+    if (current.status === "issued" &&
+        nowMs - parseIso(current.issuedAt, "ISSUED_AT") < config.form2ProofResendCooldownSeconds * 1000) {
       return current;
     }
     const expiresAtMs = Math.min(
@@ -423,17 +419,18 @@ function createVerificationProofStore(adapter, config, { now = Date.now } = {}) 
     if (!/^claim_[a-f0-9]{64}$/.test(claimKey ?? "")) {
       fail("Verification provider claim is invalid");
     }
-    if (current.providerAttemptCount >= current.maxSends) {
-      const exhaustedAt = new Date(currentTime()).toISOString();
+    const nowMs = currentTime();
+    const timestamp = new Date(nowMs).toISOString();
+    const expired = parseIso(current.expiresAt, "EXPIRES_AT") <= nowMs;
+    if (expired || current.sendCount >= current.maxSends || current.providerAttemptCount >= current.maxSends) {
       return writeAndReadBack(current, {
         STATUS: "terminal_failure",
         PROVIDER_STATE: "terminal_failure",
         PROVIDER_RESULT_REFERENCE: "",
-        LAST_OUTCOME: "provider_claim_limit_exhausted",
-        UPDATED_AT: exhaustedAt,
+        LAST_OUTCOME: expired ? "otp_expired" : "provider_claim_limit_exhausted",
+        UPDATED_AT: timestamp,
       });
     }
-    const timestamp = new Date(currentTime()).toISOString();
     return writeAndReadBack(current, {
       STATUS: "sending",
       PROVIDER_STATE: "claimed",
@@ -452,7 +449,9 @@ function createVerificationProofStore(adapter, config, { now = Date.now } = {}) 
       current.providerResultReference !== claimKey ||
       !/^claim_[a-f0-9]{64}$/.test(claimKey ?? "")
     ) return current;
-    const timestamp = new Date(currentTime()).toISOString();
+    const nowMs = currentTime();
+    if (nowMs >= sendDeadline(current)) return resolveStaleSend(current);
+    const timestamp = new Date(nowMs).toISOString();
     return writeAndReadBack(current, {
       SEND_COUNT: current.sendCount + 1,
       PROVIDER_STATE: "invoking",
@@ -465,9 +464,7 @@ function createVerificationProofStore(adapter, config, { now = Date.now } = {}) 
     });
   }
 
-  async function resolveStaleSend(current) {
-    if (current.status !== "sending") return current;
-    const nowMs = currentTime();
+  function sendDeadline(current) {
     const leaseStartedAt = current.providerState === "claimed"
       ? parseIso(current.updatedAt, "UPDATED_AT")
       : current.providerState === "invoking"
@@ -476,17 +473,25 @@ function createVerificationProofStore(adapter, config, { now = Date.now } = {}) 
     if (!Number.isFinite(leaseStartedAt)) {
       fail("Verification provider claim state is invalid", "reconciliation_required");
     }
-    if (nowMs < leaseStartedAt + config.form2ProofSendLeaseSeconds * 1000) {
-      return current;
-    }
+    return Math.min(parseIso(current.expiresAt, "EXPIRES_AT"),
+      leaseStartedAt + config.form2ProofSendLeaseSeconds * 1000);
+  }
+
+  async function resolveStaleSend(current) {
+    if (current.status !== "sending") return current;
+    const nowMs = currentTime();
+    if (nowMs < sendDeadline(current)) return current;
     const timestamp = new Date(nowMs).toISOString();
-    const safePreInvocationRetry = current.providerState === "claimed";
+    const unsent = current.providerState === "claimed";
+    const retryable = unsent && current.providerAttemptCount < current.maxSends &&
+      parseIso(current.expiresAt, "EXPIRES_AT") > nowMs;
+    const status = !unsent ? "ambiguous" : retryable ? "retry_required" : "terminal_failure";
     return writeAndReadBack(current, {
-      STATUS: safePreInvocationRetry ? "retry_required" : "ambiguous",
-      PROVIDER_STATE: safePreInvocationRetry ? "retry_required" : "ambiguous",
-      PROVIDER_INVOKED_AT: safePreInvocationRetry ? "" : current.providerInvokedAt,
+      STATUS: status,
+      PROVIDER_STATE: status,
+      PROVIDER_INVOKED_AT: unsent ? "" : current.providerInvokedAt,
       PROVIDER_RESULT_REFERENCE: "",
-      LAST_OUTCOME: safePreInvocationRetry
+      LAST_OUTCOME: unsent
         ? "stale_provider_claim_released"
         : "stale_provider_invocation_ambiguous",
       UPDATED_AT: timestamp,
@@ -505,10 +510,15 @@ function createVerificationProofStore(adapter, config, { now = Date.now } = {}) 
     ) {
       fail("Verification provider claim does not match", "reconciliation_required");
     }
+    // Never publish a late acceptance after another worker could already
+    // have quarantined the invocation, even if nobody has polled the row.
+    const nowMs = currentTime();
+    if (nowMs >= sendDeadline(current)) return resolveStaleSend(current);
     const selected = {
       accepted: ["issued", "accepted", result?.providerResultReference ?? ""],
       stubbed: ["issued", "stubbed", result?.providerResultReference ?? ""],
-      retry_required: ["retry_required", "retry_required", ""],
+      retry_required: current.providerAttemptCount < current.maxSends
+        ? ["retry_required", "retry_required", ""] : ["terminal_failure", "terminal_failure", ""],
       terminal_failure: ["terminal_failure", "terminal_failure", ""],
       ambiguous: ["ambiguous", "ambiguous", ""],
     }[result?.outcome];
@@ -520,12 +530,13 @@ function createVerificationProofStore(adapter, config, { now = Date.now } = {}) 
     ) {
       fail("Verification provider acceptance is not evidenced", "reconciliation_required");
     }
-    const timestamp = new Date(currentTime()).toISOString();
+    const timestamp = new Date(nowMs).toISOString();
     let readback = await writeAndReadBack(current, {
       STATUS: selected[0],
       PROVIDER_STATE: selected[1],
       PROVIDER_RESULT_REFERENCE: selected[2],
-      LAST_OUTCOME: `provider_${selected[1]}`,
+      LAST_OUTCOME: result.outcome === "retry_required" && selected[0] === "terminal_failure"
+        ? "provider_claim_limit_exhausted" : `provider_${selected[1]}`,
       UPDATED_AT: timestamp,
     }, { PROVIDER_RESULT_REFERENCE: claimKey });
     if (
@@ -618,15 +629,17 @@ function createVerificationProofStore(adapter, config, { now = Date.now } = {}) 
 
   async function markVerified(current, owner) {
     if (new Set(["verified", "consumed"]).has(current.status)) return current;
+    const nowMs = currentTime();
     if (
       current.status !== "verifying" ||
       current.verificationOwner !== owner ||
       !VERIFICATION_OWNER_PATTERN.test(owner ?? "") ||
-      parseIso(current.expiresAt, "EXPIRES_AT") <= currentTime()
+      parseIso(current.expiresAt, "EXPIRES_AT") <= nowMs ||
+      parseIso(current.verificationLeaseExpiresAt, "VERIFICATION_LEASE_EXPIRES_AT") <= nowMs
     ) {
       fail("Verification proof cannot be verified", "verification_required");
     }
-    const timestamp = new Date(currentTime()).toISOString();
+    const timestamp = new Date(nowMs).toISOString();
     return writeAndReadBack(current, {
       STATUS: "verified",
       VERIFICATION_OWNER: "",

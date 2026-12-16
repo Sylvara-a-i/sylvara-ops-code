@@ -531,6 +531,14 @@
       },
       "bindings": ["session", "Contact", "Account", "Deal", "issuance request", "destination"],
       "mail_modes": ["stub", "send_development"],
+      "development_mail": {
+        "connection_scope": "ZohoCatalyst.email.CREATE",
+        "require_separate_connection": true,
+        "max_transport_attempts_per_claim": 1,
+        "require_synchronous_project_and_message_echo": true,
+        "retry_ambiguous_result": false,
+        "provider_acceptance_proves_receipt": false
+      },
       "sms_allowed": false
     },
     "required_affirmations": ["Authorized_Representative_Confirmed", "Test_Scope_Accepted"],
@@ -1223,6 +1231,8 @@
     {"name": "FORM2_PROOF_MAX_ATTEMPTS", "consumer": "revenue_leak_test_setup_form", "secret": false},
     {"name": "FORM2_PROOF_SEND_LEASE_SECONDS", "consumer": "revenue_leak_test_setup_form", "secret": false},
     {"name": "FORM2_MAIL_FROM", "consumer": "revenue_leak_test_setup_form", "secret": false},
+    {"name": "FORM2_MAIL_CONNECTION_LINK_NAME", "consumer": "revenue_leak_test_setup_form", "secret": false, "requirement": "Required only for send_development. Separate managed Catalyst Mail Connection."},
+    {"name": "FORM2_MAIL_ORG_ID", "consumer": "revenue_leak_test_setup_form", "secret": false, "requirement": "Required only for send_development. Verified Catalyst organization."},
     {"name": "FORM2_PROOF_TEMPLATE_VERSION", "consumer": "revenue_leak_test_setup_form", "secret": false},
     {"name": "WORKFLOW_HMAC_SECRET", "consumer": "revenue_leak_test_setup_form", "secret": true},
     {"name": "PAID_COMMERCIAL_TERMS_JSON", "consumer": "crm_billing_orchestrator", "secret": true},
@@ -1242,7 +1252,7 @@
   ],
   "oauth_connection_references": {
     "revenue_leak_test_request_form": ["CRM_READ_CONNECTION_LINK_NAME", "CRM_WRITE_CONNECTION_LINK_NAME"],
-    "revenue_leak_test_setup_form": ["CRM_READ_CONNECTION_LINK_NAME", "CRM_WRITE_CONNECTION_LINK_NAME"],
+    "revenue_leak_test_setup_form": ["FORM2_MAIL_CONNECTION_LINK_NAME", "CRM_READ_CONNECTION_LINK_NAME", "CRM_WRITE_CONNECTION_LINK_NAME"],
     "revenue_desk_call_gateway": [],
     "revenue_desk_route_control": ["CRM_READ_CONNECTION_LINK_NAME", "CRM_WRITE_CONNECTION_LINK_NAME", "RETELL_CONNECTION_LINK_NAME"],
     "revenue_desk_call_worker": ["CRM_BILLING_CONNECTION_LINK_NAME"],
