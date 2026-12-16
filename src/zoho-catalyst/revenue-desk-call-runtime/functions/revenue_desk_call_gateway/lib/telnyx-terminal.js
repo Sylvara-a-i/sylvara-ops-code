@@ -92,8 +92,11 @@ function createTerminalReader(input, runtime) {
     insertOwnedCall, countHandledCall, nextMutationTimestamp } = runtime;
   const { EVENT_RECEIPT_TABLE: receipts, CANONICAL_CALL_TABLE: calls } = config.tables;
   const { admissionKey, terminalKey, readAdmission, readTerminal, admissionRef } = input;
-  const { readAdmissionInventory, readTerminalInventory, readCompleteScope } = input;
+  const { readAdmissionInventory, readTerminalInventory, readCompleteScope, readSettledSources } = input;
   const compareSources = Object.hasOwn(input, 'readCompleteScope');
+  const verifySettlement = Object.hasOwn(input, 'readSettledSources');
+  if (verifySettlement) requireEvidence(compareSources && typeof readSettledSources === 'function'
+    && ![readAdmissionInventory, readTerminalInventory, readCompleteScope].includes(readSettledSources));
   const prepareSources = Object.hasOwn(input, 'prepareForInventoryDigest');
   const expectedInventory = input.prepareForInventoryDigest;
   if (prepareSources) requireEvidence(!compareSources && digest(expectedInventory));
@@ -110,6 +113,7 @@ function createTerminalReader(input, runtime) {
     readConfirmation: input.readConfirmation, postalSnapshot: input.postalSnapshot });
   if (inventoryOnly) exact(input, ['binding', 'admissionKey', 'terminalKey',
     'readAdmissionInventory', 'readTerminalInventory', ...(compareSources ? ['readCompleteScope'] : []),
+    ...(verifySettlement ? ['readSettledSources'] : []),
     ...(prepareSources ? ['prepareForInventoryDigest'] : [])]);
   if (compareSources) requireEvidence(typeof readCompleteScope === 'function'
     && readCompleteScope !== readAdmissionInventory && readCompleteScope !== readTerminalInventory);
@@ -498,6 +502,9 @@ function createTerminalReader(input, runtime) {
     // A signer returning two different final request identities for the
     // same call is not redelivery. Keep the owners for private review.
     if (!prior) await recheck();
+    // A fresh read must match the original signed request digest. It cannot
+    // add a newly available field to a previously sealed projection.
+    if (prior && !Object.hasOwn(stored(prior.EVENT_DATA_JSON), 'callbackRequested')) delete facts.callbackRequested;
     const expected = at => receipt(entry, 'intake', key,
       intakeData(entry, pair, settled, initial, countedAt, facts, at, requestOwner), at);
     // Only the unique receipt selects a projection. A second worker may
@@ -693,10 +700,26 @@ function createTerminalReader(input, runtime) {
     return hashes.sort();
   }
 
-  async function reportSources(d, deploymentRow, before, started, result) {
+  async function settledHistory(partition, expected, started) {
+    const requested = now();
+    const remainingMs = started + config.maxSignatureAgeMs - requested;
+    requireEvidence(requested >= started && remainingMs > 0);
+    const observed = await boundedRead(async signal => {
+      const response = await readSettledSources(partition, { signal });
+      exact(response, ['scope', 'observedAt', 'historyDigest', 'latest']);
+      requireEvidence(Array.isArray(response.latest) && response.latest.length === expected.length);
+      return structuredClone(response);
+    }, Math.min(config.platformTimeoutMs, remainingMs));
+    requireEvidence(Number.isSafeInteger(observed.observedAt) && observed.observedAt >= requested
+      && observed.observedAt <= now() && digest(observed.historyDigest)
+      && isDeepStrictEqual(observed.scope, partition) && isDeepStrictEqual(observed.latest, expected));
+    return observed.historyDigest;
+  }
+
+  async function reportSources(d, deploymentRow, deployment, before, started, result) {
     // Count-only calls stay unresolved. Intake contributes verified
     // classifications only, never a duration estimate or recovered value.
-    const deployment = normalizeFactTimestamps('deployment', deploymentFact(config, d, deploymentRow));
+    requireEvidence(timestamp(deploymentRow.UPDATED_AT) <= started);
     const facts = before.rows.map(row => normalizeFactTimestamps('call',
       callFact(config, row, stored(row.CANONICAL_CALL_JSON))));
     requireEvidence([deployment, ...facts].every(fact => Date.parse(fact.SOURCE_MODIFIED_AT) <= started
@@ -704,33 +727,49 @@ function createTerminalReader(input, runtime) {
     const versions = before.rows.map(row => ['c:' + row.CALL_KEY.slice('call_'.length), Number(row.CALL_VERSION)])
       .sort(([a], [b]) => a < b ? -1 : 1);
     const sourceSet = crmReportSourceSet(config, d, versions);
+    const candidates = () => {
+      const at = new Date(started).toISOString();
+      return [createOutboxRow('deployment', deployment, at),
+        ...facts.sort((a, b) => a.RECORD_KEY < b.RECORD_KEY ? -1 : 1)
+          .map(fact => createOutboxRow('call', fact, at))];
+    };
     if (prepareSources) {
       // These are private candidates for a separate, approved outbox writer.
       // Never insert here. Even a Pending row can wake a connected sync job.
       requireEvidence(expectedInventory === result.inventoryDigest);
-      const at = new Date(started).toISOString();
-      const rows = [createOutboxRow('deployment', deployment, at),
-        ...facts.sort((a, b) => a.RECORD_KEY < b.RECORD_KEY ? -1 : 1)
-          .map(fact => createOutboxRow('call', fact, at))];
       return Object.freeze({ ...result, status: 'AnalyticsSourcesPreparedReportHeld',
-        candidates: Object.freeze(rows) });
+        candidates: Object.freeze(candidates()) });
     }
     const partition = Object.freeze({ CLIENT_KEY: deployment.CLIENT_KEY, DEPLOYMENT_KEY: deployment.DEPLOYMENT_KEY,
       CONFIGURATION_VERSION: deployment.CONFIGURATION_VERSION, ENGAGEMENT_TYPE: deployment.ENGAGEMENT_TYPE,
       ENVIRONMENT: deployment.ENVIRONMENT, SOURCE_REVISION: deployment.SOURCE_REVISION });
+    // A remote row can exist even if the import reply was lost. Independently
+    // read all local versions around the provider comparison, without telling
+    // either reader which identities or hashes are expected.
+    const expected = verifySettlement && candidates().map(row => [row.OUTBOX_KEY, row.PAYLOAD_HASH])
+      .sort(([a], [b]) => a.localeCompare(b));
+    const history = verifySettlement && await settledHistory(partition, expected, started);
     // Use the fixed-target Analytics reader. Never supply a known-key filter.
     // Any existing final result conflicts with this pending source cohort.
     const deployments = await comparePartition(partition, 'deployment', [deployment], started);
     const calls = await comparePartition(partition, 'call', facts, started);
     await comparePartition(partition, 'final_test_result', [], started);
+    if (verifySettlement) requireEvidence(history === await settledHistory(partition, expected, started));
     const current = await inventoryRows(d);
     const fresh = await closedDeployment();
     const finished = now();
     requireEvidence(isDeepStrictEqual(before, current) && isDeepStrictEqual(deploymentRow, fresh.row)
       && finished >= started && finished - started <= config.maxSignatureAgeMs);
-    return Object.freeze({ ...result, status: 'AnalyticsSourcesMatchedReportHeld',
-      reportSourceDigest: seal('report-sources', result.inventoryDigest, JSON.stringify(sourceSet),
-        JSON.stringify(deployments), JSON.stringify(calls)) });
+    const reportSourceDigest = seal('report-sources', result.inventoryDigest, JSON.stringify(sourceSet),
+      JSON.stringify(deployments), JSON.stringify(calls));
+    if (!verifySettlement) return Object.freeze({ ...result, status: 'AnalyticsSourcesMatchedReportHeld',
+      reportSourceDigest });
+    const requests = before.rows.map(row => stored(row.CANONICAL_CALL_JSON).callbackRequested);
+    const callbackRequests = requests.every(value => typeof value === 'boolean')
+      ? requests.filter(Boolean).length : null;
+    return Object.freeze({ ...result, status: 'AnalyticsSourcesSettledReportHeld', reportSourceDigest,
+      callbackRequests, settlementDigest: seal('settled-sources', reportSourceDigest, history,
+        JSON.stringify(callbackRequests)) });
   }
 
   // This composition is read-only. Neither source learns our count, call
@@ -794,15 +833,24 @@ function createTerminalReader(input, runtime) {
     }
     requireEvidence(!remaining.size && byAdmission.size === identities.length);
     verifyCountOrder(d, windows);
+    // UPDATED_AT also rotates the retry scanner's cursor. A scan must not
+    // create another Analytics version. The stop and verified terminal
+    // completions date this closed cohort, including late counted calls.
+    // Bind every projected field so a changed fact invalidates preparation.
+    const modified = Math.max(timestamp(d.stoppedAt), ...events.map(event => timestamp(event.PROCESSED_AT)));
+    const deployment = normalizeFactTimestamps('deployment', deploymentFact(config, d,
+      { ...deploymentRow, UPDATED_AT: new Date(modified).toISOString() }));
     // Independent of signer ordering and the one-time read challenge. No
     // report, delivery or financial authority is granted by this comparison.
     identities.sort(([a], [b]) => a < b ? -1 : 1);
     const result = Object.freeze({ status: 'InventoryVerifiedReportHeld', connectedCalls: identities.length,
       inFlightOvershoot: Math.max(0, identities.length - d.callLimit),
-      inventoryDigest: seal('inventory', scope, d.stoppedAt, d.stopReason, d.countVersion, JSON.stringify(identities)) });
-    return compareSources || prepareSources ? reportSources(d, deploymentRow, before, started, result) : result;
+      inventoryDigest: seal('inventory', scope, d.stoppedAt, d.stopReason, d.countVersion,
+        JSON.stringify(identities), canonicalJson(deployment)) });
+    return compareSources || prepareSources ? reportSources(d, deploymentRow, deployment, before, started, result) : result;
   }
   if (intakeOnly) return Object.freeze({ recordIntake });
+  if (verifySettlement) return Object.freeze({ reconcileSettledSources: reconcileInventory });
   if (compareSources) return Object.freeze({ reconcileReportSources: reconcileInventory });
   if (prepareSources) return Object.freeze({ prepareReportSources: reconcileInventory });
   return Object.freeze(inventoryOnly ? { reconcileInventory } : { admit, settle });

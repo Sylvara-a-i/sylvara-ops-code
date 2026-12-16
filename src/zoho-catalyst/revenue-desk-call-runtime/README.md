@@ -104,6 +104,26 @@ holds the check. Even `AnalyticsSourcesMatchedReportHeld` records only
 source agreement. It cannot publish facts, verify a CRM write, infer the
 value of unresolved calls, or release a WorkDrive report.
 
+For the stronger check, also supply `readSettledSources` from the Analytics
+[source reader](../revenue-desk-analytics/tools/read-reconciled-free-test-input.js).
+Use the separate `reconcileSettledSources()` method. It requires all historical
+versions in the partition to have reconciled successfully, and the latest keys
+and hashes to match the signed cohort. It compares history before and after the
+remote reads. A lost import response blocks settlement even if the destination
+already contains the expected row. Never clear or resubmit an uncertain import.
+Keep the report on hold until final reconciliation, review and delivery approval.
+
+The closed deployment uses the later of Stop and the last verified terminal
+completion for its source timestamp. A routine scanner update cannot create
+a new business version. Reconcile previously prepared keys individually
+before adopting this timestamp. Regenerate the inventory review on a change.
+
+The private result counts explicit callback requests only when every connected
+call carries that evidence. An empty verified cohort returns zero. An older
+receipt or unresolved intake leaves the count unknown. Office follow-up can
+also include urgent or existing customers who never requested a callback.
+Neither measure establishes an actual callback, a job or revenue.
+
 Before installation, verify separate native signers and a dedicated locked
 partition. Verify the host records the seal at connection, blocks a duplicate
 connection and holds partial or unanswered admissions for reconciliation.

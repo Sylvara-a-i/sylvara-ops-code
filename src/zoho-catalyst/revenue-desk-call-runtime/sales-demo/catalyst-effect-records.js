@@ -80,7 +80,21 @@ function createEffectRows(keySecret) {
       call: digest('other-call', operation), leg: digest('other-leg', operation),
       receipt: digest('other-receipt', operation) });
   }
-  return Object.freeze({ effect, notificationRow, seal, digest });
+
+  function callOperation(projectId, kind, callKey) {
+    check(typeof projectId === 'string' && /^[1-9]\d{0,29}$/.test(projectId)
+      && typeof callKey === 'string' && /^call_[a-f0-9]{64}$/.test(callKey));
+    return digest('call-operation/1', projectId, kind, callKey);
+  }
+
+  function progressRow(operation, value, owner, reference) {
+    return seal({ operation, kind: 'call_progress', owner,
+      binding: value.command ? reference : digest('observation/1', operation),
+      content: JSON.stringify(value), call: digest('other-call', operation),
+      leg: value.command?.legRef ?? digest('other-leg', operation), receipt: digest('other-receipt', operation) });
+  }
+
+  return Object.freeze({ effect, notificationRow, seal, digest, progressRow, callOperation });
 }
 
 // Read one exact operation without constructing a writer or a dispatch claim.

@@ -63,6 +63,30 @@ function sourceSnapshot(rows, scope) {
     fingerprint: parsed.map((row) => canonicalJson(row)).sort().join('\n') };
 }
 
+// Pre-final Telnyx reconciliation reads the same complete outbox history as
+// the draft gate. No provider response, supplied row list or current-looking
+// revision can waive a failed or uncertain earlier import.
+function createTelnyxSettledSourceReader({ analyticsStore, now = Date.now } = {}) {
+  requireCondition(typeof analyticsStore?.listReportRows === 'function' && typeof now === 'function');
+  return async function readSettledSources(scope, { signal } = {}) {
+    requireCondition(exactKeys(scope, SCOPE_KEYS) && scope.ENVIRONMENT === 'development'
+      && scope.ENGAGEMENT_TYPE === 'free_test' && signal instanceof AbortSignal && !signal.aborted);
+    const rows = await analyticsStore.listReportRows(scope, { signal });
+    const snapshot = sourceSnapshot(rows, scope);
+    const observedAt = now();
+    requireCondition(!signal.aborted && Number.isSafeInteger(observedAt) && snapshot.settled
+      && snapshot.rows.filter(row => row.RECORD_TYPE === 'deployment').length === 1
+      && rows.every(row => row.RECORD_TYPE !== 'final_test_result' && row.SOURCE_REVISION === scope.SOURCE_REVISION
+        && row.PROVIDER_STATE === 'Succeeded' && row.LAST_ERROR_CODE === null
+        && canonicalTime(row.RECONCILED_AT) && Date.parse(row.RECONCILED_AT) <= observedAt
+        && integer(row.EXPECTED_ROW_COUNT) > 0 && integer(row.REJECTED_ROW_COUNT) === 0
+        && integer(row.EXPECTED_ROW_COUNT) === integer(row.ACCEPTED_ROW_COUNT)
+        && integer(row.EXPECTED_ROW_COUNT) === integer(row.READBACK_ROW_COUNT)));
+    return Object.freeze({ scope, observedAt, historyDigest: sha256(snapshot.fingerprint),
+      latest: Object.freeze(snapshot.rows.map(row => Object.freeze([row.OUTBOX_KEY, row.PAYLOAD_HASH]))) });
+  };
+}
+
 function checkpointProjection(row, scope, type) {
   if (row === null) return null;
   requireCondition(row && integer(row.ROW_SCHEMA_VERSION) === 2 && row.RECORD_TYPE === type
@@ -308,4 +332,4 @@ function createReconciledFreeTestInputReader({ runtimeStore, runtimeConfig, anal
   };
 }
 
-module.exports = { createReconciledFreeTestInputReader };
+module.exports = { createReconciledFreeTestInputReader, createTelnyxSettledSourceReader };

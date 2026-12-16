@@ -38,7 +38,8 @@ function classify(configuration, intake, postalSnapshot) {
     else if (requestedAction === 'information') outcome = 'other_general_inquiry';
   }
   assertOutcomeUrgencyConsistency(outcome, urgency, 'TELNYX_EVIDENCE_HELD');
-  return { outcome, customerType, urgency, officeFollowUpRequired: requestedAction === 'callback'
+  const callbackRequested = requestedAction === 'callback';
+  return { outcome, customerType, urgency, callbackRequested, officeFollowUpRequired: callbackRequested
     || urgency === 'urgent' || customerType === 'existing' || outcome === 'unresolved' };
 }
 
@@ -72,7 +73,14 @@ async function verifiedIntake({ input, reference, terminal, terminalDigest, conf
 }
 
 function projection(data) {
-  return Object.fromEntries(PROJECTION.map(name => [name, data[name]]));
+  const fields = Object.fromEntries(PROJECTION.map(name => [name, data[name]]));
+  // Historical receipts attest follow-up only. An urgent or existing customer
+  // can require an office review without having requested a callback.
+  if (Object.hasOwn(data, 'callbackRequested')) {
+    check(typeof data.callbackRequested === 'boolean');
+    fields.callbackRequested = data.callbackRequested;
+  }
+  return fields;
 }
 
 module.exports = { verifiedIntake, projection };

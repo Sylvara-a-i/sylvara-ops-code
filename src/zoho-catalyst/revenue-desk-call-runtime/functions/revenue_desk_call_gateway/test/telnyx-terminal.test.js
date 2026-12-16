@@ -8,6 +8,7 @@ const { createRuntimeService, loadDeployment, resolverMetadata } = require('../l
 const { queryClientReport } = require('../lib/reporting');
 const { projectRawUsageEvidence } = require('../lib/raw-usage-evidence');
 const { createCatalystStore } = require('../lib/catalyst-store');
+const { keyedDigest } = require('../lib/security');
 const { contract } = require('../lib/service-area-tool');
 const { declarationFingerprint } = require('../lib/service-area-configuration');
 const { loadPostalSnapshot } = require('../lib/postal-index-loader');
@@ -18,6 +19,7 @@ const { TARGET_TABLE_NAMES } = require('../../../../revenue-desk-analytics/funct
 const { parseOutboxRow, targetRow, readbackColumns } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/facts');
 const { createAnalyticsSyncService } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/service');
 const { MemoryStore, serviceConfig } = require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers');
+const { createTelnyxSettledSourceReader } = require('../../../../revenue-desk-analytics/tools/read-reconciled-free-test-input');
 
 const purpose = 'telnyx_free_test_development_v1';
 const admission = generateKeyPairSync('ed25519');
@@ -168,9 +170,11 @@ async function analyticsFixture(f, imported = null) {
     const outbox = createOutboxRow(type, fact, new Date(now()).toISOString());
     return asStored(type, targetRow(parseOutboxRow(outbox, 'development')));
   }
+  const closedAt = [f.deployment.STOPPED_AT, ...f.receipts
+    .filter(row => row.RECEIPT_KIND === 'telnyx_terminal').map(row => row.PROCESSED_AT)].sort().at(-1);
   const data = imported ? Object.fromEntries(['deployment', 'call', 'final_test_result'].map(type =>
     [type, [...imported.get(type).values()].map(row => asStored(type, row))])) : {
-    deployment: [project('deployment', deploymentFact(config, deployment, f.deployment))],
+    deployment: [project('deployment', deploymentFact(config, deployment, { ...f.deployment, UPDATED_AT: closedAt }))],
     call: f.calls.map(row => project('call', callFact(config, row, JSON.parse(row.CANONICAL_CALL_JSON)))),
     final_test_result: [],
   };
@@ -202,6 +206,11 @@ async function analyticsFixture(f, imported = null) {
 
 const reportSources = (f, input, readCompleteScope) => createRuntimeService({
   ...f.host, telnyxTerminal: { ...input, readCompleteScope },
+});
+
+const settledSources = (f, input, analyticsStore, readCompleteScope) => createRuntimeService({
+  ...f.host, telnyxTerminal: { ...input, readCompleteScope,
+    readSettledSources: createTelnyxSettledSourceReader({ analyticsStore, now: f.host.now }) },
 });
 
 const preparation = (f, input, prepareForInventoryDigest) => createRuntimeService({
@@ -995,6 +1004,9 @@ test('closed Telnyx calls reach Analytics through the existing outbox without re
     const matched = await reportSources(f, input, reads.read).reconcileReportSources();
     assert.equal(matched.status, 'AnalyticsSourcesMatchedReportHeld');
     assert.equal(matched.inventoryDigest, proof.inventoryDigest);
+    const settled = await settledSources(f, input, batch.store, reads.read).reconcileSettledSources();
+    assert.equal(settled.callbackRequests, size ? null : 0);
+    assert.equal(settled.reportSourceDigest, matched.reportSourceDigest);
     const submitted = batch.submissions.length;
     const repeated = await preparation(f, inventoryInput(f, refs.toReversed()),
       proof.inventoryDigest).prepareReportSources();
@@ -1018,6 +1030,104 @@ test('an ambiguous Analytics import is held through fresh source preparation wit
   assert.equal(batch.submissions.filter(type => type === 'call').length, 1);
   assert.equal(batch.store.rows.find(row => row.RECORD_TYPE === 'call').SYNC_STATUS, 'ReconciliationRequired');
   assert.equal(batch.tables.get('final_test_result').size, 0);
+  const reads = await analyticsFixture(f, batch.tables);
+  assert.equal((await reportSources(f, input, reads.read).reconcileReportSources()).status,
+    'AnalyticsSourcesMatchedReportHeld');
+  reads.reads.length = 0;
+  await assert.rejects(settledSources(f, input, batch.store, reads.read).reconcileSettledSources(),
+    { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.deepEqual(reads.reads, []);
+  assert.equal(batch.submissions.filter(type => type === 'call').length, 1);
+});
+
+test('a routine retry scan cannot create a new Telnyx deployment fact or invalidate settled evidence', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected();
+  await intakeService(f).recordIntake();
+  await expire(f);
+  f.clock.value += 1000;
+  const input = inventoryInput(f, [1]);
+  const proof = await inventory(f, input);
+  const prepare = preparation(f, input, proof.inventoryDigest);
+  const batch = syntheticSync(f);
+  const first = await prepare.prepareReportSources();
+  assert.equal(await batch.sync(first.candidates), 'Idle');
+  const reads = await analyticsFixture(f, batch.tables);
+  const service = settledSources(f, input, batch.store, reads.read);
+  const before = await service.reconcileSettledSources();
+  const cursor = f.deployment.UPDATED_AT;
+  f.clock.value += 60_000;
+  await createRuntimeService(f.host).reconcileDueDeployments();
+  assert.ok(f.deployment.UPDATED_AT > cursor);
+  f.clock.value += 1000;
+  const next = await prepare.prepareReportSources();
+  const identities = rows => rows.map(row => [row.OUTBOX_KEY, row.PAYLOAD_HASH]);
+  assert.deepEqual(identities(next.candidates), identities(first.candidates));
+  assert.deepEqual(await service.reconcileSettledSources(), before);
+  assert.equal(batch.submissions.filter(type => type === 'deployment').length, 1);
+  f.deployment.GO_LIVE_APPROVAL_STATUS = 'Revoked';
+  await assert.rejects(prepare.prepareReportSources(), { code: 'TELNYX_EVIDENCE_HELD' });
+});
+
+test('Telnyx settlement verifies all import versions and detects changes across provider reads', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected();
+  await expire(f);
+  f.clock.value += 1000;
+  const input = inventoryInput(f, [1]);
+  const batch = syntheticSync(f);
+  async function syncCurrent() {
+    const proof = await inventory(f, input);
+    const prepared = await preparation(f, input, proof.inventoryDigest).prepareReportSources();
+    assert.equal(await batch.sync(prepared.candidates), 'Idle');
+    return analyticsFixture(f, batch.tables);
+  }
+  const initial = await syncCurrent();
+  assert.equal((await settledSources(f, input, batch.store, initial.read).reconcileSettledSources()).callbackRequests, null);
+  await intakeService(f).recordIntake();
+  const reads = await syncCurrent();
+  const successful = await settledSources(f, input, batch.store, reads.read).reconcileSettledSources();
+  assert.equal(successful.connectedCalls, 1);
+  assert.equal(successful.callbackRequests, 1);
+  assert.equal([...batch.tables.get('daily_metric').values()][0].TOTAL_CALLS_HANDLED, 1);
+  const held = { code: 'TELNYX_EVIDENCE_HELD' };
+  const original = structuredClone(batch.store.rows);
+  reads.reads.length = 0;
+  for (const change of [
+    (rows, old) => { old.SYNC_STATUS = 'ReconciliationRequired'; },
+    (rows, old) => { old.READBACK_ROW_COUNT = 0; },
+    (rows, old, latest) => rows.splice(rows.indexOf(latest), 1),
+    (rows, old, latest) => rows.push({ ...latest }),
+    (rows, old, latest) => {
+      const key = id('another call');
+      const extra = createOutboxRow('call', { ...JSON.parse(latest.PAYLOAD_JSON), CALL_KEY: key, RECORD_KEY: key },
+        latest.CREATED_AT);
+      rows.push({ ...latest, OUTBOX_KEY: extra.OUTBOX_KEY, RECORD_KEY: key,
+        PAYLOAD_JSON: extra.PAYLOAD_JSON, PAYLOAD_HASH: extra.PAYLOAD_HASH });
+    },
+  ]) {
+    const store = { async listReportRows(...args) {
+      const rows = await batch.store.listReportRows(...args);
+      change(rows, ...rows.filter(row => row.RECORD_TYPE === 'call'));
+      return rows;
+    } };
+    await assert.rejects(settledSources(f, input, store, reads.read).reconcileSettledSources(), held);
+  }
+  assert.deepEqual(reads.reads, []);
+  let moved = false;
+  const changingStore = { async listReportRows(...args) {
+    const rows = await batch.store.listReportRows(...args);
+    if (moved) rows.find(row => row.RECORD_TYPE === 'call').UPDATED_AT = new Date(f.clock.value).toISOString();
+    return rows;
+  } };
+  const changing = settledSources(f, input, changingStore, async (...args) => {
+    const reply = await reads.read(...args);
+    if (args[1] === 'call') moved = true;
+    return reply;
+  });
+  await assert.rejects(changing.reconcileSettledSources(), held);
+  assert.deepEqual(reads.reads, ['deployment', 'call', 'final_test_result']);
+  assert.deepEqual(batch.store.rows, original);
 });
 
 test('preparation requires the same signed closed inventory again and never accepts raw facts', async () => {
@@ -1171,6 +1281,7 @@ test('signed intake respects approved geography and service fit through the real
     assert.equal(row.OUTCOME, outcome);
     assert.equal(canonical.outcome, outcome);
     assert.equal(canonical.urgency, intake.urgency || 'routine');
+    assert.equal(canonical.callbackRequested, (intake.requestedAction ?? 'callback') === 'callback');
     if (outcome === 'other_general_inquiry') assert.equal(canonical.officeFollowUpRequired, false);
     if (outcome === 'potential_job') assert.equal(canonical.officeFollowUpRequired, true);
     assert.equal(Object.hasOwn(canonical, 'bookableOpportunity'), false);
@@ -1201,13 +1312,24 @@ test('signed intake respects approved geography and service fit through the real
   assert.equal(day.WRONG_FIT_CALLS, 2);
   assert.equal(day.GENERAL_INQUIRY_CALLS, 1);
   assert.equal(day.UNRESOLVED_CALLS, 2);
+  assert.equal(day.OFFICE_FOLLOW_UP_CALLS, 7);
   const reads = await analyticsFixture(f, batch.tables);
   assert.deepEqual(reads.data.call.map(row => row.OUTCOME).sort(), cases.map(([, outcome]) => outcome).sort());
   assert.ok(reads.data.call.every(row => row.BOOKABLE_OPPORTUNITY === null && row.NOTIFICATION_STATE === null
     && row.DURATION_MILLISECONDS === null && row.VALUE_MINOR_UNITS === null));
   assert.equal(reads.data.call.find(row => row.OUTCOME === 'urgent_potential_job').OFFICE_FOLLOW_UP_REQUIRED, true);
-  assert.equal((await reportSources(f, input, reads.read).reconcileReportSources()).status,
-    'AnalyticsSourcesMatchedReportHeld');
+  const matched = await reportSources(f, input, reads.read).reconcileReportSources();
+  assert.equal(matched.status, 'AnalyticsSourcesMatchedReportHeld');
+  assert.equal(Object.hasOwn(matched, 'callbackRequests'), false);
+  const service = settledSources(f, input, batch.store, reads.read);
+  assert.deepEqual(Object.keys(service), ['reconcileSettledSources']);
+  await assert.rejects(service.reconcileSettledSources({ calls: [] }), { code: 'TELNYX_EVIDENCE_HELD' });
+  const settled = await service.reconcileSettledSources();
+  assert.deepEqual(settled, { ...matched, status: 'AnalyticsSourcesSettledReportHeld',
+    callbackRequests: 6, settlementDigest: settled.settlementDigest });
+  assert.match(settled.settlementDigest, /^[a-f0-9]{64}$/);
+  assert.deepEqual(await service.reconcileSettledSources(), settled);
+  assert.doesNotMatch(JSON.stringify(prepared.candidates), /callbackRequested|callbackRef|requestRef|water heaters/);
   assert.equal(batch.tables.get('final_test_result').size, 0);
   assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
   for (const table of ['NOTIFICATION_TABLE', 'ANALYTICS_OUTBOX_TABLE', 'OPERATION_TABLE']) {
@@ -1223,6 +1345,35 @@ test('signed intake never turns an unconfirmed ZIP into a qualified opportunity'
   assert.equal(f.calls[0].OUTCOME, 'unresolved');
   await expire(f);
   assert.equal((await inventory(f, inventoryInput(f, [1]))).connectedCalls, 1);
+});
+
+test('a sealed pre-callback intake remains replayable without backfilling an unobserved field', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected();
+  await intakeService(f).recordIntake();
+  // Recreate the previous receipt shape using only this fixture's synthetic key.
+  const [receipt] = intakeReceipts(f);
+  const data = JSON.parse(receipt.EVENT_DATA_JSON);
+  const call = JSON.parse(f.calls[0].CANONICAL_CALL_JSON);
+  delete data.callbackRequested;
+  delete call.callbackRequested;
+  receipt.EVENT_DATA_JSON = canonicalJson(data);
+  receipt.PAYLOAD_FINGERPRINT = keyedDigest(f.host.config.eventSecret, purpose + '/evidence', [receipt.EVENT_DATA_JSON]);
+  call.intakeEvidenceDigest = receipt.PAYLOAD_FINGERPRINT;
+  f.calls[0].CANONICAL_CALL_JSON = JSON.stringify(call);
+  const before = structuredClone(f.host.store.rows);
+  assert.equal((await intakeService(f).recordIntake()).duplicate, true);
+  assert.deepEqual(f.host.store.rows, before);
+  await expire(f);
+  f.clock.value += 1000;
+  const input = inventoryInput(f, [1]);
+  const proof = await inventory(f, input);
+  const prepared = await preparation(f, input, proof.inventoryDigest).prepareReportSources();
+  const batch = syntheticSync(f);
+  assert.equal(await batch.sync(prepared.candidates), 'Idle');
+  const reads = await analyticsFixture(f, batch.tables);
+  assert.equal(reads.data.call[0].OFFICE_FOLLOW_UP_REQUIRED, true);
+  assert.equal((await settledSources(f, input, batch.store, reads.read).reconcileSettledSources()).callbackRequests, null);
 });
 
 test('signed intake rejects ZIP approval after admission even if it predates connection', async () => {

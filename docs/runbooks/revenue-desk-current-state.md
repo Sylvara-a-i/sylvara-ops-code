@@ -33,6 +33,25 @@ original private evidence. Never rerun an uncertain external effect.
 
 ### Retained Development observations and sequencing
 
+**Operator and storage.** After [PR #260](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/260),
+the rebuilt private operator matched the reviewed package. Development
+readback confirmed that only the operator changed. Signed-out access
+returned 401. In authenticated desktop Chrome, Clean display showed
+practice only at two tablet widths with no controls. One Start and Stop
+were independently verified. The prior evidence was unchanged. A physical
+iPad result still requires an approved linked call. The separate
+[encrypted stop check](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-job/README.md#separate-encrypted-stop-check)
+does not arm a visit or change telephone handling.
+
+**Reporting.** The five Development fact tables matched all 141 modeled
+column names, types and positions. Metadata cannot establish row freshness
+or completed imports. The private source check now reads all outbox versions
+before and after comparing the provider partition. Even a matching provider
+row cannot settle an ambiguous import. The private callback-request count
+stays unknown if any connected call lacks explicit intent. Keep office
+follow-up and confirmed outcomes separate. Reconcile old candidate keys
+before adopting the closed-cohort timestamp. No new export or sync is enabled.
+
 **Private operator.** The source from [PR #245](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/245)
 was rebuilt after merge. The reviewed and rebuilt packages matched. Only the
 operator function changed on Development readback. The private request job

@@ -6,12 +6,12 @@ const { check } = require('./ledger');
 
 // These are projections of already verified events. No raw body, transcript,
 // authentication header or control handle belongs in the shared store.
-function createProgress({ effects, seal, release, step, put, voice, ledger, index, now, startParameters }) {
+function progressCodec({ projectId, seal, release }) {
   const domain = 'demo-progress/1';
-  const key = Buffer.from(seal(domain, 'encryption', effects.projectId, release), 'hex');
-  const address = (visit, revision) => 'call_' + seal(domain, 'visit', effects.projectId, visit, revision);
+  const key = Buffer.from(seal(domain, 'encryption', projectId, release), 'hex');
+  const address = (visit, revision) => 'call_' + seal(domain, 'visit', projectId, visit, revision);
   const aad = (call, stage, command) =>
-    Buffer.from(JSON.stringify([domain, effects.projectId, release, call, stage, command]));
+    Buffer.from(JSON.stringify([domain, projectId, release, call, stage, command]));
 
   function open(call, stage, { command, content }) {
     const data = Buffer.from(content, 'base64url');
@@ -22,6 +22,20 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
     const bytes = Buffer.concat([decrypt.update(data.subarray(28)), decrypt.final()]);
     return JSON.parse(bytes.toString('utf8'));
   }
+
+  function encode(callKey, stage, value, command) {
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, nonce);
+    cipher.setAAD(aad(callKey, stage, command ?? null));
+    const body = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]);
+    return Buffer.concat([nonce, cipher.getAuthTag(), body]).toString('base64url');
+  }
+
+  return Object.freeze({ address, open, encode });
+}
+
+function createProgress({ effects, seal, release, step, put, voice, ledger, index, now, startParameters }) {
+  const { address, open, encode } = progressCodec({ projectId: effects.projectId, seal, release });
 
   async function load(callKey, stage) {
     const row = await effects.readProgress({ callKey, stage });
@@ -49,11 +63,7 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
   }
 
   async function save(callKey, stage, value, command) {
-    const nonce = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', key, nonce);
-    cipher.setAAD(aad(callKey, stage, command ?? null));
-    const body = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]);
-    const content = Buffer.concat([nonce, cipher.getAuthTag(), body]).toString('base64url');
+    const content = encode(callKey, stage, value, command);
     const row = await effects.recordProgress({ callKey, stage, content, ...(command ? { command } : {}) });
     const winner = open(callKey, stage, row);
     if (stage === 'disconnect') return winner === value;
@@ -174,4 +184,4 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
   return Object.freeze({ address, load, loadMail, save, requireClear, accepted, hydrate });
 }
 
-module.exports = { createProgress };
+module.exports = { createProgress, progressCodec };
