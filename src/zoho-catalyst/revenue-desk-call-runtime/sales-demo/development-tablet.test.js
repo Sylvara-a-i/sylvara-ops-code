@@ -252,13 +252,54 @@ test('hidden, restored and expired screens stay cleared without messaging APIs o
   }
 });
 
-test('only a linked waiting Request offers a manual GET recheck', () => {
-  const waiting = { assignment: 'waiting', request: null };
-  assert.ok(render('request', waiting).includes('href="' + basePath + '/request">Check for request</a>'));
-  for (const html of [render('display', waiting), render('request', { assignment: 'waiting' }),
-    render('request', { ...waiting, assignment: 'held' }), render('request', { ...waiting, assignment: 'unassigned' })]) {
-    assert.doesNotMatch(html, /Check for request/);
+test('the unassigned clean view explains a practice setup and never shows operator controls', () => {
+  const unassigned = { assignment: 'unassigned', request: null };
+  const display = render('display', unassigned);
+  assert.match(display, /Fictional details only\. Telephone routing is off\./);
+  assert.match(display, /Practice setup only[\s\S]*verified call/);
+  assert.doesNotMatch(display, /No verified request|No telephone assignment|<form|href=|<nav|<button/);
+  for (const page of ['request', 'operations']) {
+    assert.match(render(page, unassigned), /Telephone routing is off/);
+    assert.match(render(page, { ...unassigned, hasReader: true }), /Telephone routing is off/);
   }
+  assert.match(render('prepare', { request: null }), /Telephone routing is off/);
+  assert.doesNotMatch(render('prepare', { request: null, hasReader: true }), /Telephone routing is/);
+});
+
+test('only a linked Request with a host-supplied reference offers the appropriate manual GET', () => {
+  const checkRef = 'd'.repeat(64);
+  const waiting = { checkRef, assignment: 'waiting', request: null };
+  const pending = { checkRef, assignment: 'linked', delivery: { status: 'pending' } };
+  const href = 'href="' + basePath + '/check-request/' + checkRef + '">';
+  assert.ok(render('request', waiting).includes(href + 'Check for request</a>'));
+  for (const status of ['pending', 'accepted', 'uncertain']) {
+    const html = render('request', { ...pending, delivery: { status } });
+    assert.ok(html.includes(href + 'Check inbox receipt</a>'));
+    assert.doesNotMatch(html, /Check for request|<form|fetch\(|setInterval\(|http-equiv="refresh"/);
+  }
+  for (const options of [waiting, pending]) {
+    const tab = browser().open('request', options);
+    tab.hide();
+    assert.equal(tab.body.children[1].href, basePath + '/check-request/' + checkRef);
+    for (const page of ['request', 'display', 'operations']) {
+      assert.doesNotMatch(render(page, options), /Telephone routing is|Practice setup only/);
+    }
+    for (const page of ['display', 'operations', 'proof', 'sample', 'prepare']) {
+      assert.doesNotMatch(render(page, options), /Check for request|Check inbox receipt|check-request/);
+    }
+    for (const ref of [undefined, '', 'latest', checkRef + '/next', checkRef + '"']) {
+      assert.doesNotMatch(render('request', { ...options, checkRef: ref }), /check-request/);
+    }
+    for (const assignment of ['held', 'unassigned', undefined]) {
+      assert.doesNotMatch(render('request', { ...options, assignment }), /check-request/);
+    }
+  }
+  for (const delivery of [{ status: 'accepted', receivedAt: now }, { status: 'pending', acknowledgedAt: now },
+    { status: 'sent' }, { status: 'failed' }, { status: 'not_sent' }, { status: 'held' }, undefined]) {
+    assert.doesNotMatch(render('request', { ...pending, delivery }), /check-request/);
+  }
+  assert.doesNotMatch(render('request', { ...waiting, request }), /check-request/);
+  assert.doesNotMatch(render('request', { ...pending, request: null }), /check-request/);
 });
 
 test('standalone proof and sample never get substituted for missing visit evidence', () => {
