@@ -1,4 +1,4 @@
-"""Build a private Development proof, progress check, operator or Mail enrollment with a pinned SDK."""
+"""Build one isolated Development Job or handler with a pinned SDK."""
 
 import argparse
 import hashlib
@@ -27,9 +27,12 @@ PROGRESS = "demo_progress_check"
 PROGRESS_ENTRY = "sales-demo/development-job/progress.js"
 ENROLLMENT = "demo_mail"
 ENROLLMENT_ENTRY = "sales-demo/alias-enrollment.js"
+MAIL_CONNECTION = "demo_mail_connection"
+MAIL_CONNECTION_ENTRY = "sales-demo/development-job/mail-connection.js"
 DEVELOPMENT_ORIGIN = re.compile(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
                                 r"\.development\.catalystserverless\.com")
 TRANSPORT = "sales-demo/catalyst-insert.js"
+MAIL_CONNECTION_SOURCES = {MAIL_CONNECTION_ENTRY, TRANSPORT}
 TRANSPORT_SDK = {
     "zcatalyst-sdk-node/package.json", "zcatalyst-sdk-node/lib/catalyst-app",
     "zcatalyst-sdk-node/lib/utils/api-request", "zcatalyst-sdk-node/lib/utils/credential",
@@ -90,9 +93,11 @@ def unique(pairs):
     return dict(pairs)
 
 
-def package_target(operator, progress, enrollment=False):
+def package_target(operator, progress, enrollment=False, mail_connection=False):
     """Keep each entry, private import and reviewed dependency set together."""
-    check(sum((operator, progress, enrollment)) <= 1, "Choose one Development target.")
+    check(sum((operator, progress, enrollment, mail_connection)) <= 1, "Choose one Development target.")
+    if mail_connection:
+        return MAIL_CONNECTION, MAIL_CONNECTION_ENTRY, "./mail-connection-binding.json", MAIL_CONNECTION_SOURCES
     if enrollment:
         return ENROLLMENT, ENROLLMENT_ENTRY, "./enrollment-binding.json", ENROLLMENT_SOURCES
     if progress:
@@ -143,8 +148,21 @@ def validate_enrollment(data):
           "Enrollment must expire within the next two hours.")
 
 
-def validate_binding(data, operator=False, progress=False, enrollment=False):
-    package_target(operator, progress, enrollment)
+def validate_binding(data, operator=False, progress=False, enrollment=False, mail_connection=False):
+    package_target(operator, progress, enrollment, mail_connection)
+    if mail_connection:
+        check(isinstance(data, dict)
+              and set(data) == {"projectId", "poolId", "connectionLinkName", "opensAt", "expiresAt"}
+              and all(isinstance(data[k], str) and re.fullmatch(r"[1-9][0-9]{0,29}", data[k])
+                      for k in ("projectId", "poolId"))
+              and isinstance(data["connectionLinkName"], str)
+              and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,99}", data["connectionLinkName"])
+              and all(type(data[k]) is int for k in ("opensAt", "expiresAt"))
+              and 0 < data["opensAt"] < data["expiresAt"] <= data["opensAt"] + 7_200_000,
+              "Invalid Mail connection binding.")
+        check(0 < data["expiresAt"] - time_ns() // 1_000_000 <= 7_200_000,
+              "Mail connection check must expire within the next two hours.")
+        return
     if enrollment:
         return validate_enrollment(data)
     if operator:
@@ -175,9 +193,9 @@ def validate_binding(data, operator=False, progress=False, enrollment=False):
               "Binding must expire within the next two hours.")
 
 
-def source_files(operator=False, progress=False, enrollment=False):
+def source_files(operator=False, progress=False, enrollment=False, mail_connection=False):
     """Fail on dependency drift instead of automatically expanding the deployment."""
-    _, entry, binding, sources = package_target(operator, progress, enrollment)
+    _, entry, binding, sources = package_target(operator, progress, enrollment, mail_connection)
     files, pending = {}, [entry]
     while pending:
         name = pending.pop()
@@ -192,7 +210,7 @@ def source_files(operator=False, progress=False, enrollment=False):
             if name == entry:
                 check(imports.count(binding) == 1, "Missing or duplicate private binding.")
             if name == TRANSPORT:
-                check((operator or progress or enrollment)
+                check((operator or progress or enrollment or mail_connection)
                       and {dep for dep in imports if dep.startswith("zcatalyst-sdk-node/")} == TRANSPORT_SDK,
                       "Unreviewed SDK transport dependency.")
             if name == TABLET:
@@ -212,8 +230,8 @@ def source_files(operator=False, progress=False, enrollment=False):
     return files
 
 
-def add_manifest(files, operator=False, progress=False, enrollment=False):
-    name, entry, _, _ = package_target(operator, progress, enrollment)
+def add_manifest(files, operator=False, progress=False, enrollment=False, mail_connection=False):
+    name, entry, _, _ = package_target(operator, progress, enrollment, mail_connection)
     kind = "advancedio" if operator or enrollment else "job"
     entry = entry.removesuffix("/index.js")
     raw = safe(LOCK).read_bytes().replace(b"\r\n", b"\n")
@@ -231,8 +249,8 @@ def add_manifest(files, operator=False, progress=False, enrollment=False):
     return lock
 
 
-def package(files, stage, operator=False, progress=False, enrollment=False):
-    lock = add_manifest(files, operator, progress, enrollment)
+def package(files, stage, operator=False, progress=False, enrollment=False, mail_connection=False):
+    lock = add_manifest(files, operator, progress, enrollment, mail_connection)
     for name, content in files.items():
         path = stage / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -268,8 +286,12 @@ def package(files, stage, operator=False, progress=False, enrollment=False):
             path.unlink()  # Smoke-test the filtered temporary package, without binding.
     smoke = ("if (typeof require('./index') !== 'function' || "
              "typeof require('zcatalyst-sdk-node').initialize !== 'function') process.exit(1);")
-    if operator or progress or enrollment:
-        smoke += f"for (const path of {json.dumps(sorted(TRANSPORT_SDK))}) require(path)"
+    if operator or progress or enrollment or mail_connection:
+        smoke += f"for (const path of {json.dumps(sorted(TRANSPORT_SDK))}) require(path);"
+    if mail_connection:
+        # initialize() does not load this service until the first lookup.
+        smoke += ("if (typeof require('zcatalyst-sdk-node/lib/connections/connections').Connections"
+                  ".prototype.getConnectionCredentials !== 'function') process.exit(1);")
     run(node, "--no-global-search-paths", "--permission", "--allow-fs-read=*", "-e", smoke)
 
 
@@ -279,6 +301,7 @@ def main():
     target.add_argument("--operator", action="store_true", help="Build demo_operator instead of the request Job.")
     target.add_argument("--progress", action="store_true", help="Build the private demo_progress_check Job.")
     target.add_argument("--enrollment", action="store_true", help="Build the private demo_mail enrollment function.")
+    target.add_argument("--mail-connection", action="store_true", help="Build only the private no-send Mail Job.")
     parser.add_argument("--binding", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
@@ -289,7 +312,7 @@ def main():
     binding = safe(args.binding)
     check(binding.is_file() and binding.stat().st_size <= 1024, "Invalid binding file.")
     data = json.loads(binding.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
-    modes = (args.operator, args.progress, args.enrollment)
+    modes = (args.operator, args.progress, args.enrollment, args.mail_connection)
     validate_binding(data, *modes)
     files = source_files(*modes)
     with tempfile.TemporaryDirectory() as folder:

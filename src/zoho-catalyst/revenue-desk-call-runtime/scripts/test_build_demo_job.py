@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import zipfile
 from datetime import datetime, timedelta, timezone
+from itertools import combinations
 from pathlib import Path
 from time import time_ns
 from unittest.mock import patch
@@ -89,17 +90,44 @@ class DevelopmentBuildTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 builder.validate_binding(dict(self.enrollment(), wrappingKey=key), enrollment=True)
 
+    def mail_connection(self):
+        now = time_ns() // 1_000_000
+        return {"projectId": "11", "poolId": "22", "connectionLinkName": "synthetic_check",
+                "opensAt": now, "expiresAt": now + 300_000}
+
+    def test_connection_requires_exact_private_short_lived_binding(self):
+        binding = self.mail_connection()
+        start = binding["opensAt"]
+        builder.validate_binding(binding, mail_connection=True)
+        for field in binding:
+            with self.subTest(missing=field), self.assertRaises(SystemExit):
+                builder.validate_binding({k: v for k, v in binding.items() if k != field}, mail_connection=True)
+        for change in [{"projectId": 11}, {"poolId": "01"}, {"origin": OPERATOR["origin"]},
+                       {"connectionLinkName": "other/link"}, {"connectionLinkName": "x\n"},
+                       {"connectionLinkName": "x" * 101}, {"opensAt": True}, {"expiresAt": str(start)},
+                       {"expiresAt": start}, {"opensAt": start - 1, "expiresAt": start},
+                       {"expiresAt": start + 7_200_001}, {"opensAt": start + 1000, "expiresAt": start + 9_000_000}]:
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                builder.validate_binding(dict(binding, **change), mail_connection=True)
+        with self.assertRaises(SystemExit):
+            builder.validate_binding(binding, enrollment=True, mail_connection=True)
+
+    def test_connection_expiry_during_packaging_leaves_no_archive(self):
+        self.assert_expiry("--mail-connection", self.mail_connection(), "Mail connection check must expire")
+
     def test_enrollment_expiry_during_packaging_leaves_no_archive(self):
-        binding = self.enrollment()
+        self.assert_expiry("--enrollment", self.enrollment(), "Enrollment must expire")
+
+    def assert_expiry(self, switch, binding, message):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             source, output = root / "binding.json", root / "test.zip"
             source.write_bytes(builder.encode(binding))
-            args = ["builder", "--enrollment", "--binding", str(source), "--output", str(output)]
+            args = ["builder", switch, "--binding", str(source), "--output", str(output)]
             times = [binding[k] * 1_000_000 for k in ("opensAt", "expiresAt")]
             with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
                     patch.object(builder, "time_ns", side_effect=times), patch.object(builder, "package") as pack:
-                with self.assertRaisesRegex(SystemExit, "Enrollment must expire"):
+                with self.assertRaisesRegex(SystemExit, message):
                     builder.main()
                 pack.assert_called_once()
                 self.assertFalse(output.exists())
@@ -148,7 +176,7 @@ class DevelopmentBuildTests(unittest.TestCase):
             builder.validate_binding(OPERATOR, progress=True)
 
     def test_targets_are_mutually_exclusive(self):
-        for pair in [("--operator", "--progress"), ("--operator", "--enrollment"), ("--progress", "--enrollment")]:
+        for pair in combinations(("--operator", "--progress", "--enrollment", "--mail-connection"), 2):
             args = ["builder", *pair, "--binding", "unused", "--output", "unused.zip"]
             with patch.object(sys, "argv", args), patch.object(sys, "stderr"), self.assertRaises(SystemExit) as raised:
                 builder.main()
@@ -169,7 +197,11 @@ class DevelopmentBuildTests(unittest.TestCase):
                         builder.ENROLLMENT_SOURCES - {"sales-demo/alias-event.js"}]:
             with patch.object(builder, "ENROLLMENT_SOURCES", sources), self.assertRaises(SystemExit):
                 builder.source_files(enrollment=True)
-        for mode in ("operator", "progress", "enrollment"):
+        for sources in [builder.MAIL_CONNECTION_SOURCES | {builder.ENROLLMENT_ENTRY},
+                        builder.MAIL_CONNECTION_SOURCES - {builder.TRANSPORT}]:
+            with patch.object(builder, "MAIL_CONNECTION_SOURCES", sources), self.assertRaises(SystemExit):
+                builder.source_files(mail_connection=True)
+        for mode in ("operator", "progress", "enrollment", "mail_connection"):
             with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
                 builder.source_files(**{mode: True})
 
@@ -181,6 +213,9 @@ class DevelopmentBuildTests(unittest.TestCase):
             "functions/revenue_desk_call_gateway/lib/catalyst-store.js",
         }
         cases = [
+            ("--mail-connection", self.mail_connection(), "demo_mail_connection", "job",
+             "sales-demo/development-job/mail-connection-binding.json", "sales-demo/development-job/mail-connection.js",
+             {"sales-demo/development-job/mail-connection.js", "sales-demo/catalyst-insert.js"}),
             ("--enrollment", self.enrollment(), "demo_mail", "advancedio", "sales-demo/enrollment-binding.json",
              "sales-demo/alias-enrollment.js", enrollment_sources),
             ("--operator", OPERATOR, "demo_operator", "advancedio", "sales-demo/operator-binding.json",
@@ -213,6 +248,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                     names = set(archive.namelist())
                     operator, progress = switch == "--operator", switch == "--progress"
                     enrollment = switch == "--enrollment"
+                    connection = switch == "--mail-connection"
                     self.assertEqual(names, sources | {
                         "index.js", "package.json", "package-lock.json", "catalyst-config.json", target,
                     })
@@ -228,7 +264,8 @@ class DevelopmentBuildTests(unittest.TestCase):
                     self.assertEqual(builder.ENTRY in names, switch is None)
                     self.assertEqual("sales-demo/alias-enrollment.js" in names, enrollment)
                     self.assertEqual("sales-demo/alias-event.js" in names, enrollment)
-                    self.assertEqual("sales-demo/catalyst-effect-records.js" in names, not enrollment)
+                    self.assertEqual(builder.MAIL_CONNECTION_ENTRY in names, connection)
+                    self.assertEqual("sales-demo/catalyst-effect-records.js" in names, not (enrollment or connection))
                     self.assertNotIn("sales-demo/catalyst-effects.js", names)
                     self.assertNotIn("sales-demo/development-mail.js", names)
                     self.assertNotIn("sales-demo/zoho-mail.js", names)
@@ -239,12 +276,12 @@ class DevelopmentBuildTests(unittest.TestCase):
                     for key in (builder.PROGRESS_ENTRY, "sales-demo/catalyst-effect-insert.js",
                                 "sales-demo/telnyx-progress.js"):
                         self.assertEqual(key in names, progress)
-                    self.assertEqual(builder.TRANSPORT in names, operator or progress or enrollment)
+                    self.assertEqual(builder.TRANSPORT in names, switch is not None)
                     for key in ("sales-demo/visit-journal.js", "sales-demo/tablet-binding.js"):
                         self.assertEqual(key in names, operator or progress)
                     for key in ("sales-demo/development-mail-proof.js", "sales-demo/telnyx-intake.js",
                                 "launch-phone-admission.js"):
-                        self.assertEqual(key in names, not progress and not enrollment)
+                        self.assertEqual(key in names, operator or switch is None)
                     for key in (builder.OPERATOR_ENTRY, builder.TABLET, builder.STYLESHEET,
                                 "sales-demo/development-operator.js", "sales-demo/development-delivery-proof.js"):
                         self.assertEqual(key in names, operator)
