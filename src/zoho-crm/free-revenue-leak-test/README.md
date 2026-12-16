@@ -40,6 +40,25 @@ cross-application handoff requires separate verification.
    synthetic record and prior action evidence. Repeat on iPad
    before relying on the native action during a visit.
 
+## Verify an assisted Form 1 launch
+
+1. Before an approved test, check the exact Lead, administrator profile,
+   saved script, issuer revision, CRM organization and destination. Record
+   the current Journey and session state privately. The **Start Free-Test
+   Request** button can initialize a Journey even if navigation fails.
+2. Launch once. Match the CRM timeline to the same Lead and the session's
+   Journey, record version, prefill count and consumed handle. If the page
+   fails to open, reconcile these records before taking any recovery action.
+   Keep credential URLs and form values out of logs and screenshots.
+3. Compare spelling and capitalization on the form with the confirmed CRM
+   values. The [Zoho Forms Input Text Case setting](https://help.zoho.com/portal/en/kb/forms/field-types/field-properties/articles/field-properties)
+   can change names during prefill. The submission handler includes names
+   in the CRM update. Resolve any unwanted conversion before submission.
+4. Check the service area on page two only in an approved full test.
+   Hours and services stay on the Lead. Do not invent contact information,
+   grant consent or submit to finish a prefill check. Confirm the same
+   behavior on the physical iPad before relying on this handoff in a visit.
+
 ## Current Journey-Core Profile
 
 `free-test-journey-core-v1` keeps Catalyst as the authoritative security and state controller while CRM remains the operator surface and operational record. The Deal-side `Open Free-Test Setup` function accepts only the current Deal ID, fresh-reads the exact eligible Free-Test Deal, initializes only missing approved defaults plus the deterministic setup-issue identity, suppresses CRM automation triggers, and requires exact post-write readback before issuing Form 2 access. Conflicting nonblank state fails closed without overwrite. Form 2 is mandatory and its authenticated Catalyst controller persists the canonical `Submitted` state directly with exact CRM readback.

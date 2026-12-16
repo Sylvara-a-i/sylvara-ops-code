@@ -77,12 +77,24 @@ An administrator ran a temporary, record-free Deluge diagnostic in the
 CRM Client Script preview. A plain object lost both named arguments even
 though the function returned success. A JavaScript `Map` preserved both
 strings and the validation rejected a malformed ID and wrong module.
-The diagnostic's OAuth access was disabled after the comparison. Use the
-[Lead script](../../src/zoho-crm/free-revenue-leak-test/client-scripts/open_free_test_setup_leads.js)
-only after checking the deployed issuer and target. Verify a single
-Journey, session, prefill and correct company independently. Reconcile
-any uncertain outcome before another launch. Never direct a sandbox-only
-worker at the live organization.
+The temporary diagnostic was disabled and removed. No diagnostic button
+was published.
+
+After [PR #281](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/281),
+fresh CRM readback matched the merged Lead script. The original
+administrator restriction, layout and destination were unchanged.
+One approved desktop retest on the same fictional Lead opened the assisted
+form. Independent CRM and Catalyst Development reads matched one Journey,
+one session and one consumed prefill handle. The only CRM business field
+written was the intake identifier. Earlier sessions remained unchanged.
+
+The first name and corrected company matched. The Name field applied
+Proper Case to the surname. The form was closed on page one without
+consent or submission. The service-area value on page two, spelling
+preservation through submission and iPad handoff remain unverified.
+Follow the [assisted launch checks](../../src/zoho-crm/free-revenue-leak-test/README.md#verify-an-assisted-form-1-launch).
+Keep this test closed. Never direct a sandbox-only worker at the live
+organization.
 
 **Operator package.** The standalone Development update after PR #277
 matched the reviewed archive file for file. Authentication stayed enabled,
