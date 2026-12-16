@@ -204,13 +204,32 @@ function configuration(visit, base, proof, end, setupMs) {
     </div></section>`;
 }
 
+// A demo alias observation has its own timestamp. It can never supply
+// independent inbox, office or follow-up evidence.
+function validAliasProjection(delivery, request, hangupAt, now) {
+  if (delivery?.aliasOnly !== true) {
+    return delivery?.sylvaraObservedAt === undefined && (delivery?.aliasOnly === undefined || delivery.aliasOnly === false);
+  }
+  const { status, providerAcceptedAt, sylvaraObservedAt } = delivery;
+  const confirmed = request?.confirmedAt;
+  return ['pending', 'uncertain', 'accepted'].includes(status)
+    && Reflect.ownKeys(delivery).every(key => ['status', 'providerAcceptedAt', 'aliasOnly', 'sylvaraObservedAt'].includes(key))
+    && request?.callbackConfirmed === true && instant(confirmed) && confirmed <= now
+    && (hangupAt === undefined || (instant(hangupAt) && hangupAt >= confirmed && hangupAt <= now))
+    && (status === 'accepted' ? instant(providerAcceptedAt)
+      && providerAcceptedAt >= (hangupAt ?? confirmed) && providerAcceptedAt <= now : providerAcceptedAt === undefined)
+    && (sylvaraObservedAt === undefined || (instant(sylvaraObservedAt)
+      && sylvaraObservedAt >= (hangupAt ?? confirmed) && sylvaraObservedAt <= now));
+}
+
 function deliveryPanel(delivery, now, office) {
   const { status, providerAcceptedAt, receivedAt, acknowledgedAt } = delivery || {};
   const observed = t => instant(t) && t <= now;
   const sent = choice({ unclaimed: 'No claim found', not_sent: 'Not sent', held: 'On hold', pending: 'Pending reconciliation',
     uncertain: 'Uncertain', failed: 'Failed', accepted: 'Accepted', sent: 'Accepted' }, status);
-  const received = observed(receivedAt);
-  const acknowledged = observed(acknowledgedAt);
+  const alias = delivery?.aliasOnly === true && observed(delivery.sylvaraObservedAt);
+  const received = !delivery?.aliasOnly && observed(receivedAt);
+  const acknowledged = !delivery?.aliasOnly && observed(acknowledgedAt);
   const accepted = ['accepted', 'sent'].includes(status) && observed(providerAcceptedAt);
   const closed = delivery?.receiptCheckClosed === true && !received;
   const needsReview = ['uncertain', 'pending', 'held'].includes(status) && !received && !closed;
@@ -218,6 +237,7 @@ function deliveryPanel(delivery, now, office) {
     && ['accepted', 'pending', 'uncertain'].includes(status);
   return `<section class="card delivery"><h2>Notification</h2>
     ${facts([['Mail submission', accepted ? 'Accepted · ' + time(providerAcceptedAt) : sent],
+      ...(alias ? [['Received by Sylvara', time(delivery.sylvaraObservedAt) + ' · Demo mailbox only']] : []),
       ['Inbox receipt', received ? 'Verified · ' + time(receivedAt) : 'Unverified'],
       ['Office acknowledgment', acknowledged ? 'Acknowledged · ' + time(acknowledgedAt) : 'Unconfirmed'],
       ['Human follow-up', 'Unverified'],
@@ -248,8 +268,12 @@ function manualCheck(base, ref, receiptRef, assignment, request, delivery) {
   const pending = request && assignment === 'linked' && ['accepted', 'pending', 'uncertain'].includes(delivery?.status)
     && delivery.receiptCheckClosed !== true && delivery.receivedAt === undefined && delivery.acknowledgedAt === undefined;
   if (!waiting && !pending) return null;
-  if (pending && (typeof receiptRef !== 'string' || !/^[a-f0-9]{64}$/.test(receiptRef) || receiptRef === ref)) return null;
   const returnTo = base + '/check-request/' + ref;
+  if (pending && delivery.aliasOnly === true) {
+    if (delivery.sylvaraObservedAt !== undefined) return null;
+    return { returnTo, control: `<a class="button" href="${returnTo}">Check for update</a>` };
+  }
+  if (pending && (typeof receiptRef !== 'string' || !/^[a-f0-9]{64}$/.test(receiptRef) || receiptRef === ref)) return null;
   const control = waiting ? `<a class="button" href="${returnTo}">Check for request</a>`
     : `<form method="post" action="${base}/check-inbox">${proofField(receiptRef)}<button type="submit">Check inbox receipt</button></form>`;
   return { returnTo, control };
@@ -305,6 +329,8 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   const visibleUntil = linked ? linkedUntil : end;
   const active = instant(end) && instant(visibleUntil) && visibleUntil <= end && visibleUntil > now
     && !['proof', 'sample'].includes(page);
+  if (!validAliasProjection(delivery, request, hangupAt, now)
+    || (delivery?.aliasOnly && (!active || !linked || assignment !== 'linked'))) delivery = { status: 'held' };
   // An assignment verifies a visit association, never the current carrier route.
   const routing = assignment === 'unassigned' || (!hasReader && !assignment && !request)
     ? ' Telephone routing is off.' : '';
@@ -362,4 +388,4 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
     ${interactive ? '<script>' + script + '</script>' : ''}</body></html>`;
 }
 
-module.exports = { renderTablet, tabletHeaders };
+module.exports = { renderTablet, tabletHeaders, validAliasProjection };

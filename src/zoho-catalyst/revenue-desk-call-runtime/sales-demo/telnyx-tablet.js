@@ -48,6 +48,20 @@ async function delivery(plan, row, config, accepted, signal, checkInbox) {
     check(['failed', 'pending', 'uncertain'].includes(row.status) && !row.providerRef
       && (row.status === 'failed') === Boolean(row.rejectionRef));
   }
+  if (config.mailAliasOnly) {
+    check(!checkInbox && !inboxRef && !officeRef && !receivedAt && !acknowledgedAt);
+    const at = await effects.readAliasArrival(row, winner, signal);
+    if (row.status === 'failed') {
+      check(at === null);
+      return result;
+    }
+    result.aliasOnly = true;
+    if (at !== null) {
+      check(Number.isSafeInteger(at) && at >= claimed && at <= now() && at - claimed <= 60000);
+      result.sylvaraObservedAt = at;
+    }
+    return result;
+  }
   if (inboxRef) {
     check(row.status !== 'failed' && Number.isSafeInteger(receivedAt) && receivedAt >= claimed && receivedAt <= now());
     await effects.verify('inbox', operationKey,
@@ -247,7 +261,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
   }
 
   async function readResult(scope, link, signal, checkInbox = false) {
-    check(typeof checkInbox === 'boolean');
+    check(typeof checkInbox === 'boolean' && !(config.mailAliasOnly && checkInbox));
     signal?.throwIfAborted();
     // The assignment seals a shorter lifetime than the operator setup.
     // Waiting views can issue a refresh link, so they need the same bound.
@@ -337,7 +351,14 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
       && request.confirmedAt <= Math.min(ended.at, hangup.at) && request.confirmedAt <= now());
     check(Number.isSafeInteger(hangup.at) && hangup.at <= now()
       && (status.receivedAt === undefined || status.receivedAt >= hangup.at));
-    if (!observed.inboxRef && ['pending', 'uncertain', 'accepted'].includes(status.status)
+    if (config.onAlias && status.aliasOnly) {
+      check(config.mailReaderOnly && !checkInbox);
+      await config.onAlias(row, hangup.at, displayScope(plan).linkedUntil, async () => {
+        await progress.requireClear(key);
+        await confirmVisit();
+      });
+    }
+    if (!config.mailAliasOnly && !observed.inboxRef && ['pending', 'uncertain', 'accepted'].includes(status.status)
       && (checksClosed || receiptWindowClosed(observed.claimed, now()))) status.receiptCheckClosed = true;
     return Object.freeze({ ...displayScope(plan), request: Object.freeze(request), hangupAt: hangup.at,
       delivery: Object.freeze(status) });

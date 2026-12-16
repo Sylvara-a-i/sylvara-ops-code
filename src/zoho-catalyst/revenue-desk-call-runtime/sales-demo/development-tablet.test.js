@@ -297,6 +297,33 @@ test('the unassigned clean view explains a practice setup and never shows operat
   assert.doesNotMatch(render('prepare', { request: null, hasReader: true }), /Telephone routing is/);
 });
 
+test('only the current linked request can show a demo mailbox observation or request a stored update', () => {
+  const checkRef = 'd'.repeat(64);
+  const options = { assignment: 'linked', linkedUntil: now + 5000, checkRef, receiptRef: 'e'.repeat(64),
+    request: { ...request, confirmedAt: now - 2000, callbackConfirmed: true }, hangupAt: now - 1000 };
+  for (const status of ['pending', 'uncertain', 'accepted']) {
+    const pending = { ...options, delivery: { aliasOnly: true, status,
+      ...(status === 'accepted' && { providerAcceptedAt: now }) } };
+    const page = render('request', pending);
+    assert.ok(page.includes('href="' + basePath + '/check-request/' + checkRef + '">Check for update</a>'));
+    assert.doesNotMatch(page, /Received by Sylvara|<form|check-inbox|check-office|fetch\(|setInterval\(/);
+    assert.doesNotMatch(render('request', { ...pending, checkRef: undefined }), /Check for update|check-inbox/);
+    const observed = { ...pending, delivery: { ...pending.delivery, sylvaraObservedAt: now - 1000 } };
+    for (const view of ['request', 'operations', 'display']) {
+      const html = render(view, observed);
+      assert.match(html, /Received by Sylvara<\/dt><dd>[^<]*11:59:59[^<]* · Demo mailbox only/);
+      assert.doesNotMatch(html, /check-inbox|check-office|check-request|Verified ·|Acknowledged ·|Hang-up to inbox/);
+      if (view !== 'request') assert.doesNotMatch(render(view, pending), /Check for update|check-inbox|check-request/);
+    }
+    for (const view of ['proof', 'prepare', 'sample']) {
+      assert.doesNotMatch(render(view, observed), /Received by Sylvara|Demo mailbox only|Check for update/);
+    }
+    for (const assignment of ['unassigned', 'waiting', 'held', undefined]) {
+      assert.doesNotMatch(render('request', { ...observed, assignment }), /Received by Sylvara|Demo mailbox only|Check for update/);
+    }
+  }
+});
+
 test('only a linked Request offers a waiting GET or separate pending receipt POST', () => {
   const checkRef = 'd'.repeat(64);
   const receiptRef = 'e'.repeat(64);

@@ -4,7 +4,7 @@ const { createHmac, randomBytes, randomUUID } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { readDevelopmentProof } = require('./development-delivery-proof');
-const { renderTablet, tabletHeaders } = require('./development-tablet');
+const { renderTablet, tabletHeaders, validAliasProjection } = require('./development-tablet');
 const { findLink } = require('./tablet-binding');
 const { insertOperatorOnce } = require('./catalyst-insert');
 const { companyPattern, hoursPattern } = require('./evidence');
@@ -172,6 +172,8 @@ async function linkedRequest(app, binding, state, readResult, now, check) {
   requireState(result.request?.callbackConfirmed === true
     && result.delivery && Number.isSafeInteger(result.request.confirmedAt)
     && result.request.confirmedAt <= now() && result.request.confirmedAt >= state.visit.expiresAt - TTL);
+  requireState(validAliasProjection(result.delivery, result.request, result.hangupAt, now())
+    && !(result.delivery.aliasOnly && (checkInbox || check?.office)), 409);
   if (result.hangupAt !== undefined) {
     requireState(Number.isSafeInteger(result.hangupAt) && result.hangupAt >= result.request.confirmedAt
       && result.hangupAt <= now() && (result.delivery.receivedAt === undefined
@@ -326,11 +328,11 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
           refresh && { key, subject: user.user_id, ref: refresh[1] });
         if (page === 'request' && linked.link) {
           checkRef = requestRef(nonce, user.user_id, linked.scope, linked.link);
-          if (linked.request) receiptRef = requestRef(nonce, user.user_id, linked.scope, linked.link, true);
+          if (linked.request && !linked.delivery.aliasOnly) receiptRef = requestRef(nonce, user.user_id, linked.scope, linked.link, true);
         }
         if (page === 'operations') {
           hangupAt = linked.hangupAt;
-          if (canCheckOffice) officeProof = officeChallenge(nonce, user.user_id, linked, now);
+          if (canCheckOffice && !linked.delivery?.aliasOnly) officeProof = officeChallenge(nonce, user.user_id, linked, now);
         }
         assignment = linked.assignment;
         linkedUntil = linked.linkedUntil;
