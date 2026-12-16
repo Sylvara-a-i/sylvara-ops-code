@@ -42,6 +42,41 @@ After durable email verification, a failed session/CRM/prefill preparation repor
 
 The Deal subrequest is last so the canonical setup state is written only after the related Contact and Account updates succeed. All three Journey-core subrequests use `trigger: []`; the inactive Form 2 workflow and its ancillary internal review task are deferred and cannot affect submission acceptance.
 
+## Development email verification
+
+Catalyst manages [sender enrollment](https://docs.catalyst.zoho.com/en/cloud-scale/help/mail/email-configuration/)
+in the console. A confirmation code for the demo project proves control of
+that address there. The Setup controller separately issues a code to the
+authorized Contact for a specific session. It never uses a console code.
+
+Keep the installed controller held. Before any separately approved test,
+verify each of the following in the exact Setup Development project.
+
+1. Qualify the sender and a managed Mail Connection scoped to
+   [ZohoCatalyst.email.CREATE](https://docs.catalyst.zoho.com/en/api/code-reference/cloud-scale/mail/send-email/).
+   Verify effective project access, the sole Authorization header and no
+   Production exposure. If the provider cannot enforce the approved boundary,
+   hold. No CRM grant, administrator fallback or demo grant is interchangeable.
+2. Set `FORM2_MAIL_CONNECTION_LINK_NAME` and the Catalyst organization
+   `FORM2_MAIL_ORG_ID` privately for `send_development`. Verify the project
+   digest and independent Development [request headers](https://docs.catalyst.zoho.com/en/api/introduction/request-format/).
+   Pin the one approved synthetic Contact digest and the private one-send
+   ceiling. The stub needs no Mail Connection and never issues delivery evidence.
+3. After approval, exchange one invitation. Match one multipart POST to one
+   synchronous success response echoing project, sender, sole recipient,
+   subject and exact HTML. Independently observe one message, then verify
+   the current code once. Provider acceptance alone cannot demonstrate receipt.
+   Keep codes, addresses, headers and response bodies out of evidence and logs.
+4. Reconcile an unresolved invocation before further action. The deadline
+   spans managed authorization and transport and ends by the earliest lease,
+   code or session expiry. The SDK mail method can retry socket failures, so
+   the controller opens one HTTPS request per claim. A lost reply, unexpected
+   echo or expired invocation stays on hold. Prior receipts cannot be promoted
+   to the new project and generation binding. Preserve them for reconciliation.
+5. Contain a failed test by closing ingress, keeping all writers held and
+   restoring the reviewed disabled configuration. Preserve the proof row.
+   Do not generate another code as a recovery check.
+
 ## Security Contract
 
 - Production activation is rejected in `loadConfig()`. Only `production`/`dark` is accepted, loads no operational dependencies, and returns unavailable; no variable can activate it.

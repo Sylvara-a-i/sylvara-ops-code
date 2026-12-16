@@ -9,6 +9,7 @@ const singleUse = require("./single-use-policy");
 const { createCatalystSessionStore } = require("../functions/revenue_leak_test_setup_form/lib/session-store");
 const { createWorkflowStore } = require("../functions/revenue_leak_test_setup_form/lib/workflow-store");
 const { createVerificationProofStore } = require("../functions/revenue_leak_test_setup_form/lib/verification-proof-store");
+const { otpAcceptanceReference } = require("../functions/revenue_leak_test_setup_form/lib/catalyst-mail");
 const { createVerificationService } = require("../functions/revenue_leak_test_setup_form/lib/verification-service");
 const { CLIENT_KEYS } = require("../functions/revenue_leak_test_setup_form/lib/form-contract");
 const { fingerprintSnapshot, fingerprintSubmission } = require("../functions/revenue_leak_test_setup_form/lib/snapshot");
@@ -93,6 +94,8 @@ function fixture(t, project = row => row, reviewer, singleUseOptions) {
     form2FieldTeamSizeBands: ["Synthetic Approved Band"],
     form2AccessStatuses: { initial: "Not Issued", submitted: "Submitted" },
     proofMode: "send_development", form2ProofMaxSends: 1, oneDealSubmissionEnabled: true,
+    form2MailFrom: "verified@example.invalid", form2MailOrgId: "123456",
+    expectedCatalystProjectIdSha256: "f".repeat(64), form2ProofTemplateVersion: "email-otp-v1",
     proofTableName: "Proofs", form2ProofTtlSeconds: 300, form2ProofMaxAttempts: 3,
     form2ProofResendCooldownSeconds: 60, form2ProofSendLeaseSeconds: 30,
   };
@@ -228,9 +231,13 @@ function fixture(t, project = row => row, reviewer, singleUseOptions) {
       SEND_COUNT: 1, MAX_SENDS: 1, ISSUED_AT: stamp, EXPIRES_AT: new Date(now() + 300000).toISOString(),
       LAST_ATTEMPT_AT: "", VERIFICATION_OWNER: "", VERIFICATION_LEASE_EXPIRES_AT: "",
       VERIFIED_AT: stamp, CONSUMED_AT: "", PROVIDER_STATE: "accepted", PROVIDER_ATTEMPT_COUNT: 1,
-      PROVIDER_INVOKED_AT: stamp, PROVIDER_RESULT_REFERENCE: "mail_" + "0".repeat(64),
+      PROVIDER_INVOKED_AT: stamp,
       SOURCE_REVISION: config.sourceRevision, SOURCE_ENVIRONMENT: "development",
       LAST_OUTCOME: "email_otp_verified", UPDATED_AT: stamp,
+    });
+    metadata.PROVIDER_RESULT_REFERENCE = otpAcceptanceReference(config, {
+      proofKey: metadata.PROOF_KEY, otpGeneration: metadata.OTP_GENERATION, otpDigest: metadata.OTP_DIGEST,
+      destinationDigest: metadata.DESTINATION_DIGEST, expiresAt: metadata.EXPIRES_AT,
     });
     rows.Proofs.push(metadata);
     change(metadata, locator);
@@ -407,6 +414,15 @@ for (const [name, change] of Object.entries({
     assert.equal(f.reads(), 0);
   });
 }
+
+test("private proof consumption rejects a receipt that metadata alone cannot authenticate", async t => {
+  const f = fixture(t);
+  await f.issue();
+  await assert.rejects(f.verify(row => { row.PROVIDER_RESULT_REFERENCE = "mail_" + "0".repeat(64); }), held);
+  assert.equal(f.metadata.STATUS, "verified");
+  assert.equal(f.rows.Prefills.length, 0);
+  assert.equal(f.reads(), 0);
+});
 
 test("a projection returning an unrequested column cannot consume the proof", async t => {
   const f = fixture(t, row => ({ ...row, UNREQUESTED: true }));

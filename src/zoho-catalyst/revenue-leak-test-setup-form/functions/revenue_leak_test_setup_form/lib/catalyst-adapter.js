@@ -241,6 +241,11 @@ function createRequestListener({
     const startedAt = now();
     const requestId = randomUUID();
     let sourceRevision = "unavailable";
+    const disconnected = new AbortController();
+    const cancel = () => disconnected.abort();
+    request.once?.("aborted", cancel);
+    response.once?.("close", cancel);
+    if (request.aborted || response.destroyed) cancel();
     try {
       const config = loadConfig(
         environment,
@@ -290,7 +295,8 @@ function createRequestListener({
       const verificationService = createVerificationService({
         config,
         crmClient,
-        mailAdapter: createCatalystMailAdapter(app, config),
+        mailAdapter: createCatalystMailAdapter(app, config, { now }),
+        signal: disconnected.signal,
         proofStore: verificationProofStore,
         sessionStore,
         now,
@@ -325,6 +331,9 @@ function createRequestListener({
         elapsedMs: now() - startedAt,
       });
       sendJson(response, status, { ok: false, code, requestId });
+    } finally {
+      request.off?.("aborted", cancel);
+      response.off?.("close", cancel);
     }
   };
 }

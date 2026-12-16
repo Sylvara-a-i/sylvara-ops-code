@@ -70,7 +70,7 @@ test("the public variable registry and placeholder environment file stay in lock
     },
   );
   const byName = Object.fromEntries(registry.variables.map((entry) => [entry.name, entry]));
-  assert.equal(registry.schema_version, 6);
+  assert.equal(registry.schema_version, 7);
   assert.deepEqual(byName.ZOHO_CATALYST_ZCQL_PARSER, {
     name: "ZOHO_CATALYST_ZCQL_PARSER",
     classification: "safe-enum",
@@ -126,6 +126,19 @@ test("the public variable registry and placeholder environment file stay in lock
     .map((line) => line.slice(0, line.indexOf("=")));
   assert.deepEqual([...names].sort(), [...exampleNames].sort());
   const example = fs.readFileSync(path.join(functionRoot, ".env.example"), "utf8");
+  for (const [name, classification] of [
+    ["FORM2_MAIL_CONNECTION_LINK_NAME", "private-connection-identity"],
+    ["FORM2_MAIL_ORG_ID", "private-platform-identifier"],
+  ]) {
+    assert.deepEqual(byName[name], {
+      name,
+      classification,
+      required: false,
+      required_when: "FORM2_PROOF_MODE=send_development",
+      example_allowed: false,
+    });
+    assert.match(example, new RegExp(`^${name}=<private-[a-z-]+>$`, "m"));
+  }
   assert.match(example, /^FORM2_PROOF_MAX_SENDS=2$/m);
   for (const tableName of [
     "Form2SessionsV3Runtime",

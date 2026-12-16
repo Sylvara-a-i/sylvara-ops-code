@@ -1,6 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const { otpAcceptanceReference } = require("./catalyst-mail");
 const { verifyRecordRelationships } = require("./form-contract");
 const {
   constantTimeEqual,
@@ -45,6 +46,7 @@ function createVerificationService({
   now = Date.now,
   randomInt,
   randomBytes = crypto.randomBytes,
+  signal: hostSignal,
 }) {
   if (
     !config ||
@@ -218,6 +220,21 @@ function createVerificationService({
     return `${prefix}_${source.toString("hex")}`;
   }
 
+  function mailEvidence(proof) {
+    const { proofKey, otpGeneration, otpDigest, destinationDigest, expiresAt } = proof;
+    return { proofKey, otpGeneration, otpDigest, destinationDigest, expiresAt };
+  }
+
+  function requireAcceptance(proof) {
+    if (config.proofMode !== "send_development") return;
+    if (proof.providerState !== "accepted" ||
+        !constantTimeEqual(proof.providerResultReference, otpAcceptanceReference(config, mailEvidence(proof)))) {
+      fail("Verification delivery evidence is unavailable", {
+        publicCode: "reconciliation_required", status: 503, ambiguous: true,
+      });
+    }
+  }
+
   function evidencedDeliveryState(proof) {
     // A delivery request carries only pre-authentication capabilities. Observing
     // somebody else's completed proof must never elevate that caller.
@@ -225,6 +242,7 @@ function createVerificationService({
       fail("Verified setup requires its recovery capability");
     }
     if (proof?.status === "sending") return "in_flight";
+    if (proof?.status === "issued" || proof?.status === "verifying") requireAcceptance(proof);
     if (
       new Set(["issued", "verifying"]).has(proof?.status) &&
       proof.providerState === "accepted" &&
@@ -242,7 +260,35 @@ function createVerificationService({
     return null;
   }
 
-  async function requestEmailOtpForContext(context) {
+  async function sendClaimedCode(context, invoking, otp, signal) {
+    const invokedAt = Date.parse(invoking.providerInvokedAt);
+    const sendDeadlineMs = Math.min(Date.parse(invoking.expiresAt), Date.parse(context.binding.expiresAt),
+      invokedAt + config.form2ProofSendLeaseSeconds * 1000);
+    // After the durable invocation transition, any unconfirmed dispatch is
+    // held. A late response cannot revive an expired lease or authorize retry.
+    const uncertain = { outcome: "ambiguous", providerResultReference: "" };
+    try {
+      const started = nowMs();
+      if (!Number.isSafeInteger(sendDeadlineMs) || started < invokedAt ||
+          started >= sendDeadlineMs || signal?.aborted) return uncertain;
+      const result = await mailAdapter.sendOtp({
+        destination: context.destination, otp, ...mailEvidence(invoking), sendDeadlineMs, signal,
+      });
+      const finished = nowMs();
+      if (signal?.aborted || finished < started || finished >= sendDeadlineMs) return uncertain;
+      if (!["accepted", "stubbed", "retry_required", "terminal_failure"].includes(result?.outcome)) return uncertain;
+      if (result.outcome === "accepted" || result.outcome === "stubbed") {
+        requireAcceptance({ ...invoking, providerState: result.outcome,
+          providerResultReference: result.providerResultReference });
+      }
+      return result;
+    } catch {
+      return uncertain;
+    }
+  }
+
+  async function requestEmailOtpForContext(context, signal) {
+    if (signal?.aborted) fail("Verification request cancelled");
     let proof = await proofStore.readByProofKey(context.proofKey);
     assertProofOwnership(proof, context);
     if (proof?.status === "sending") {
@@ -265,6 +311,7 @@ function createVerificationService({
       return Object.freeze({ state: existingState });
     }
 
+    if (signal?.aborted) fail("Verification request cancelled");
     const otp = generateEmailOtp(randomInt);
     let preparedOtpDigest;
     if (!proof) {
@@ -310,8 +357,13 @@ function createVerificationService({
       }
       return Object.freeze({ state });
     }
+    if (signal?.aborted || nowMs() >= Date.parse(context.binding.expiresAt)) {
+      fail("Verification request unavailable");
+    }
     const claimKey = randomOwner("claim");
     const claimed = await proofStore.claimSend(proof, claimKey);
+    assertProofOwnership(claimed, context);
+    if (claimed.status === "terminal_failure") return Object.freeze({ state: "terminal_failure" });
     if (
       claimed.status !== "sending" ||
       claimed.providerState !== "claimed" ||
@@ -321,7 +373,11 @@ function createVerificationService({
     ) {
       return Object.freeze({ state: "in_flight" });
     }
+    if (signal?.aborted) fail("Verification request cancelled");
     const invoking = await proofStore.markSendInvoking(claimed, claimKey);
+    assertProofOwnership(invoking, context);
+    if (invoking.status === "terminal_failure") return Object.freeze({ state: "terminal_failure" });
+    if (invoking.status === "retry_required") return Object.freeze({ state: "retryable_failure" });
     if (
       invoking.status !== "sending" ||
       invoking.providerState !== "invoking" ||
@@ -335,14 +391,11 @@ function createVerificationService({
         ambiguous: true,
       });
     }
-    const providerResult = await mailAdapter.sendOtp({
-      destination: context.destination,
-      otp,
-      proofKey: context.proofKey,
-      expiresAt: invoking.expiresAt,
-    });
+    const providerResult = await sendClaimedCode(context, invoking, otp, signal);
     const completed = await proofStore.completeSend(invoking, providerResult, claimKey);
-    if (new Set(["ambiguous", "sending", "reconciliation_required"]).has(completed.status)) {
+    assertProofOwnership(completed, context);
+    if (completed.otpGeneration !== invoking.otpGeneration || completed.otpDigest !== invoking.otpDigest ||
+        new Set(["ambiguous", "sending", "reconciliation_required"]).has(completed.status)) {
       fail("OTP delivery outcome is ambiguous", {
         publicCode: "reconciliation_required",
         status: 503,
@@ -364,10 +417,17 @@ function createVerificationService({
     });
   }
 
-  async function exchangeSetupToken(setupToken) {
+  function sendSignal(signal) {
+    return hostSignal && signal ? AbortSignal.any([hostSignal, signal]) : hostSignal ?? signal;
+  }
+
+  async function exchangeSetupToken(setupToken, options) {
+    const signal = sendSignal(options?.signal);
+    if (signal?.aborted) fail("Verification request cancelled");
     const context = await readContext(setupToken);
+    if (signal?.aborted) fail("Verification request cancelled");
     await sessionStore.exchangeSetupToken(context.session.tokenHash, randomOwner("exchange"));
-    return withPublicIdentity(await requestEmailOtpForContext(context), context);
+    return withPublicIdentity(await requestEmailOtpForContext(context, signal), context);
   }
 
   function recoveryTokenFor(proof) {
@@ -375,6 +435,7 @@ function createVerificationService({
         !Number.isFinite(Date.parse(proof.verifiedAt))) {
       fail("Verification proof is unavailable");
     }
+    requireAcceptance(proof);
     // This capability is disclosed only to the successful OTP verifier. It is
     // distinct from the setup link and pre-OTP ID, and survives proof consumption
     // without storing another bearer or adding schema. The binding digest covers
@@ -388,7 +449,7 @@ function createVerificationService({
       .digest("hex");
   }
 
-  async function requestEmailOtp(verificationId, recoveryToken) {
+  async function requestEmailOtp(verificationId, recoveryToken, options) {
     const context = await readContextByVerificationId(verificationId);
     if (recoveryToken !== undefined) {
       const proof = await proofStore.readByProofKey(context.proofKey);
@@ -399,7 +460,7 @@ function createVerificationService({
       }
       return withPublicIdentity({ state: "already_verified" }, context);
     }
-    return withPublicIdentity(await requestEmailOtpForContext(context), context);
+    return withPublicIdentity(await requestEmailOtpForContext(context, sendSignal(options?.signal)), context);
   }
 
   async function verifyEmailOtp(verificationId, otp) {
@@ -416,8 +477,11 @@ function createVerificationService({
     ) {
       fail("Verification proof is unavailable");
     }
+    requireAcceptance(proof);
+    const expectedDigest = proof.otpDigest;
     const verificationOwner = randomOwner("verify");
     proof = await proofStore.claimVerificationAttempt(proof, verificationOwner);
+    assertProofOwnership(proof, context);
     if (
       proof.status !== "verifying" ||
       proof.verificationOwner !== verificationOwner
@@ -427,6 +491,10 @@ function createVerificationService({
         status: 409,
       });
     }
+    requireAcceptance(proof);
+    if (proof.otpDigest !== expectedDigest || !(nowMs() < Math.min(
+      Date.parse(proof.verificationLeaseExpiresAt), Date.parse(proof.expiresAt), Date.parse(context.binding.expiresAt),
+    ))) fail("Verification proof is unavailable");
     const candidate = proofOtpDigest({
       selectedProofKey: context.proofKey,
       generation: proof.otpGeneration,
@@ -450,7 +518,9 @@ function createVerificationService({
         : "Verification code is invalid");
     }
     proof = await proofStore.markVerified(proof, verificationOwner);
-    if (proof.status !== "verified") {
+    assertProofOwnership(proof, context);
+    requireAcceptance(proof);
+    if (proof.status !== "verified" || proof.otpDigest !== expectedDigest) {
       fail("Verification proof did not converge", {
         publicCode: "reconciliation_required",
         status: 503,
@@ -481,7 +551,11 @@ function createVerificationService({
     ) {
       fail("Verification proof binding does not match");
     }
+    // An earlier stub or a receipt from a different project must not become
+    // valid merely because this controller has since enabled delivery.
+    requireAcceptance(proof);
     proof = await proofStore.consume(proof, bindingDigest, destinationDigest);
+    requireAcceptance(proof);
     return Object.freeze({
       status: proof.status,
       proofKey: proof.proofKey,

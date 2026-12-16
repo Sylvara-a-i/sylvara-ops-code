@@ -103,6 +103,16 @@ function load(environment = baseEnvironment()) {
   );
 }
 
+function developmentMailEnvironment(overrides = {}) {
+  return baseEnvironment({
+    FORM2_PROOF_MODE: "send_development",
+    FORM2_MAIL_CONNECTION_LINK_NAME: "Synthetic_Mail_Only",
+    FORM2_MAIL_ORG_ID: "3".repeat(18),
+    FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS: JSON.stringify(["a".repeat(64)]),
+    ...overrides,
+  });
+}
+
 test("loads an immutable active Development configuration with bounded defaults", () => {
   const config = load();
   assert.equal(config.deploymentEnvironment, "development");
@@ -231,17 +241,51 @@ test("uses reviewed public defaults when Catalyst map limits require omission", 
   }), ConfigurationError);
 });
 
+test("only Development delivery loads a dedicated mail Connection and Catalyst organization", () => {
+  const environment = developmentMailEnvironment();
+  const config = load(environment);
+  assert.equal(config.form2MailConnectionLinkName, environment.FORM2_MAIL_CONNECTION_LINK_NAME);
+  assert.equal(config.form2MailOrgId, environment.FORM2_MAIL_ORG_ID);
+  for (const stub of [baseEnvironment(), { ...environment, FORM2_PROOF_MODE: "stub" }]) {
+    const parsed = load(stub);
+    assert.equal(Object.hasOwn(parsed, "form2MailConnectionLinkName"), false);
+    assert.equal(Object.hasOwn(parsed, "form2MailOrgId"), false);
+  }
+  for (const value of [
+    undefined, "", INVALID_CONNECTION_LINK, "a".repeat(101),
+    SYNTHETIC_CRM_READ_LINK, SYNTHETIC_CRM_WRITE_LINK,
+    SYNTHETIC_CRM_READ_LINK.toUpperCase(), SYNTHETIC_CRM_WRITE_LINK.toUpperCase(),
+  ]) {
+    assert.throws(() => load({ ...environment, FORM2_MAIL_CONNECTION_LINK_NAME: value }),
+      /FORM2_MAIL_CONNECTION_LINK_NAME/);
+  }
+  for (const value of [undefined, "", 1, "0", "01", "-2", "+2", "2.5", "1e2", " 1", "2\n", "1".repeat(31)]) {
+    assert.throws(() => load({ ...environment, FORM2_MAIL_ORG_ID: value }), /FORM2_MAIL_ORG_ID/);
+  }
+});
+
+test("the mail sender must be one simple mailbox without display names or extra recipients", () => {
+  const sender = "Synthetic.test+qa-1@example.invalid";
+  assert.equal(load(developmentMailEnvironment({ FORM2_MAIL_FROM: sender })).form2MailFrom, sender);
+  for (const value of [
+    "Test <test@example.invalid>", "a,b@example.invalid", "a;b@example.invalid",
+    "a@example.invalid,b@example.invalid", "a\r\nb@example.invalid", "a\0b@example.invalid",
+    ".a@example.invalid", "a..b@example.invalid", "a.@example.invalid", "a@-example.invalid",
+    "a@example-.invalid", "a@example..invalid", "a@local", `${"a".repeat(65)}@example.invalid`,
+    `a@${"a".repeat(64)}.invalid`, `a@${"abc.".repeat(62)}invalid`,
+  ]) {
+    assert.throws(() => load(baseEnvironment({ FORM2_MAIL_FROM: value })), /FORM2_MAIL_FROM/);
+  }
+});
+
 test("Development proof delivery requires a bounded private recipient digest allowlist", () => {
   const approvedDigest = "a".repeat(64);
-  const config = load(baseEnvironment({
-    FORM2_PROOF_MODE: "send_development",
+  const config = load(developmentMailEnvironment({
     FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS: JSON.stringify([approvedDigest]),
   }));
   assert.deepEqual(config.form2ProofAllowedRecipientDigests, [approvedDigest]);
 
-  const missingAllowlist = baseEnvironment({
-    FORM2_PROOF_MODE: "send_development",
-  });
+  const missingAllowlist = developmentMailEnvironment();
   delete missingAllowlist.FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS;
   assert.throws(() => load(missingAllowlist), ConfigurationError);
 
@@ -252,8 +296,7 @@ test("Development proof delivery requires a bounded private recipient digest all
     JSON.stringify(Array.from({ length: 17 }, (_, index) =>
       index.toString(16).padStart(64, "0"))),
   ]) {
-    assert.throws(() => load(baseEnvironment({
-      FORM2_PROOF_MODE: "send_development",
+    assert.throws(() => load(developmentMailEnvironment({
       FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS: value,
     })), ConfigurationError);
   }
@@ -263,8 +306,7 @@ test("accepts compact full-width digests without truncating either recipient", (
   const a = "a".repeat(64);
   const b = "b".repeat(64);
   const compact = (hex) => `b64:${Buffer.from(hex, "hex").toString("base64url")}`;
-  const read = (value) => load(baseEnvironment({
-    FORM2_PROOF_MODE: "send_development",
+  const read = (value) => load(developmentMailEnvironment({
     FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS: value,
   })).form2ProofAllowedRecipientDigests;
   assert.equal(compact(a + b).length, 90);
@@ -282,8 +324,7 @@ test("accepts compact full-width digests without truncating either recipient", (
 test("accepts a separately stored additional digest without replacing the original list", () => {
   const original = "a".repeat(64);
   const additional = "b".repeat(64);
-  const environment = baseEnvironment({
-    FORM2_PROOF_MODE: "send_development",
+  const environment = developmentMailEnvironment({
     FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS: JSON.stringify([original]),
     FORM2_PROOF_ADDITIONAL_RECIPIENT_DIGEST: additional,
   });
@@ -302,43 +343,6 @@ test("accepts a separately stored additional digest without replacing the origin
   ]) {
     assert.throws(() => load({ ...environment, FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS: list }), ConfigurationError);
   }
-});
-
-test("the mail adapter sends only to the matched destination with a split allowlist", async () => {
-  const { createCatalystMailAdapter } = require("../lib/catalyst-mail");
-  const { proofDestinationDigest } = require("../lib/security");
-  const environment = baseEnvironment({ FORM2_PROOF_MODE: "send_development" });
-  const [first, second] = ["first@example.invalid", "second@example.invalid"];
-  const digest = (address) => proofDestinationDigest(address, environment.FORM2_PROOF_HMAC_SECRET);
-  environment.FORM2_PROOF_ALLOWED_RECIPIENT_DIGESTS = JSON.stringify([digest(first)]);
-  environment.FORM2_PROOF_ADDITIONAL_RECIPIENT_DIGEST = digest(second);
-  const dispatched = [];
-  const adapter = createCatalystMailAdapter({
-    email() {
-      return {
-        async sendMail(candidate) {
-          dispatched.push(candidate.to_email);
-          return {
-            isAsync: true,
-            from_email: candidate.from_email,
-            to_email: candidate.to_email,
-            project_details: { id: "synthetic-project" },
-          };
-        },
-      };
-    },
-  }, load(environment));
-  const send = (destination) => adapter.sendOtp({
-    destination,
-    otp: "12345678",
-    proofKey: "1".repeat(64),
-    expiresAt: "2026-08-14T18:10:00.000Z",
-  });
-  await assert.rejects(() => send("unlisted@example.invalid"), /not approved/);
-  assert.deepEqual(dispatched, []);
-  assert.equal((await send(first)).outcome, "accepted");
-  assert.equal((await send(second)).outcome, "accepted");
-  assert.deepEqual(dispatched, [[first], [second]]);
 });
 
 test("requires one private lowercase digest for the reviewed Catalyst project", () => {
