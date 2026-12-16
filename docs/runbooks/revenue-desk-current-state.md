@@ -63,8 +63,12 @@ optional Lead fields for hours and services matched the Account types and
 choices. Independent readback confirmed both Account conversion mappings
 and preserved all prior mappings. One fictional Lead passed a native editor
 correction of the four business fields. Only those fields and CRM timestamps
-changed. The [administrator action](../../src/zoho-crm/free-revenue-leak-test/README.md#prepare-demo-in-crm)
-needs its own installed and device evidence. A manual edit cannot prove it.
+changed. The first [administrator action](../../src/zoho-crm/free-revenue-leak-test/README.md#prepare-demo-in-crm)
+was visible on the Standard detail page. Desktop CRM loaded all four
+defaults and verified unchanged answers. Both an area edit and an hours
+edit stopped before confirmation. Independent readback found no changes.
+The revised dialog uses one explicit **Save to Lead** action. Verify a
+single-field correction independently in CRM and check the iPad separately.
 Keep the original Journey out of this trial. Verify the authenticated handoff,
 durable claims, current Form 1 destination and same-record prefill before
 issuing access. Never direct a sandbox-only worker at the live organization.
