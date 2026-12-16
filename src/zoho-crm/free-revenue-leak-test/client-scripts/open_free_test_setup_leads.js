@@ -22,12 +22,12 @@ try {
     throw new Error("invalid_page_context");
   }
 
-  // ZDK requires a JSON object here. An ES Map serializes as an empty object
-  // at the provider boundary, so the CRM function never receives its inputs.
-  const parameters = {
+  // The CRM Lead button binds both named inputs from a Map. A plain object
+  // reached Deluge with both values empty during the synthetic check.
+  const parameters = new Map(Object.entries({
     record_id: recordId,
     crm_module: expectedModule,
-  };
+  }));
   ZDK.Client.showLoader({
     type: "page",
     template: "spinner",
