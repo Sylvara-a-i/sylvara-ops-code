@@ -448,6 +448,27 @@ test("prefill returns minimum mapped data plus non-secret binding and never cons
   assert.equal(JSON.stringify(result.body).includes(JOURNEY_ID), false);
 });
 
+test("assisted names preserve mixed case and an intentional case-only correction across replay", async () => {
+  const selected = fixture();
+  const record = selected.records.get(RECORD_ID);
+  Object.assign(record, { First_Name: "Zzz", Last_Name: "McExample" });
+  const token = journeyTokenFrom(await launch(selected));
+  const { prefillHandle } = await exchange(selected, token);
+  const { body } = await prefill(selected, prefillHandle);
+  assert.equal(body.firstName, "Zzz");
+  assert.equal(body.lastName, "McExample");
+
+  const correction = { formData: formData({ firstName: "ZZZ", lastName: body.lastName }) };
+  assert.equal((await submit(selected, body, "submission_001", correction)).body.replayed, false);
+  assert.equal((await submit(selected, body, "submission_001", correction)).body.replayed, true);
+  assert.equal(record.First_Name, "ZZZ");
+  assert.equal(record.Last_Name, "McExample");
+  await assert.rejects(() => submit(selected, body, "submission_001", {
+    formData: formData({ firstName: "ZZZ", lastName: "Mcexample" }),
+  }), (error) => error.status === 409 && error.publicCode === "submission_conflict");
+  assert.equal(selected.events.filter(([action]) => action === "update").length, 1);
+});
+
 test("assisted submission resolves CRM server-side and contains no bearer", async () => {
   const selected = fixture();
   const prepared = await prepare(selected);
