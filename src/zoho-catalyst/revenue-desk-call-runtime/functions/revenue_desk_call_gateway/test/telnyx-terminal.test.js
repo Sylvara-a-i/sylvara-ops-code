@@ -1398,6 +1398,58 @@ test('signed intake never reconstructs missing, replaced or swapped request owne
   }
 });
 
+test('two independently confirmed request identities on one call require reconciliation, never a guessed winner', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected();
+  const both = Promise.withResolvers();
+  const insert = f.host.store.insertUnique.bind(f.host.store);
+  f.host.store.insertUnique = async (...args) => {
+    const result = await insert(...args);
+    if (args[2].RECEIPT_KIND === 'telnyx_request') {
+      if (requestOwners(f).length === 2) both.resolve();
+      await both.promise;
+    }
+    return result;
+  };
+  const record = index => {
+    const shared = { requestRef: id('conflicting-request-' + index) };
+    return intakeService(f, intakeInput(f, 1, { intake: shared, confirmation: shared })).recordIntake();
+  };
+  const held = { code: 'TELNYX_EVIDENCE_HELD' };
+  await Promise.all([assert.rejects(record(1), held), assert.rejects(record(2), held)]);
+  assert.equal(requestOwners(f).length, 2);
+  assert.equal(intakeReceipts(f).length, 0);
+  assert.equal(f.calls[0].CALL_VERSION, 2);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  await expire(f);
+  const before = structuredClone(f.host.store.rows);
+  await assert.rejects(record(1), held);
+  await assert.rejects(inventory(f, inventoryInput(f, [1])), held);
+  assert.deepEqual(f.host.store.rows, before);
+});
+
+test('a reservation surviving a failure before intake can only resume the exact signed evidence', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected();
+  const insert = f.host.store.insertUnique.bind(f.host.store);
+  f.host.store.insertUnique = async (...args) => {
+    if (args[2].RECEIPT_KIND === 'telnyx_intake') throw new Error('interrupted before receipt');
+    return insert(...args);
+  };
+  const held = { code: 'TELNYX_EVIDENCE_HELD' };
+  await assert.rejects(intakeService(f).recordIntake(), held);
+  const [owner] = structuredClone(requestOwners(f));
+  assert.ok(owner);
+  assert.equal(intakeReceipts(f).length, 0);
+  f.host.store.insertUnique = insert;
+  f.clock.value += 1000;
+  await assert.rejects(intakeService(f, intakeInput(f, 1, { intake: { urgency: 'urgent' } })).recordIntake(), held);
+  await intakeService(f).recordIntake();
+  assert.deepEqual(requestOwners(f), [owner]);
+  assert.equal(f.calls[0].CALL_VERSION, 3);
+  assert.equal(f.calls[0].OUTCOME, 'potential_job');
+});
+
 test('signed intake allows only one of two competing classifications for the same call', async () => {
   const f = setup({ approvedZip: true });
   await f.connected();

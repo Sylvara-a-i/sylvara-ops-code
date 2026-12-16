@@ -362,7 +362,7 @@ test('one manual GET follows a linked visit from waiting through receipt without
   result = s.result;
   const received = await s.visit(path);
   assert.match(received.body, /Inbox receipt<\/dt><dd>Verified ·[\s\S]*Unconfirmed/);
-  assert.doesNotMatch(received.body, /check-request|check-office/);
+  assert.doesNotMatch(received.body, /check-request|check-office|data-return-to/);
   assert.deepEqual(reads, Array(5).fill([s.scope, s.link]));
   assert.equal((await s.visit('/stop', { proof: tag })).statusCode, 409);
   assert.equal((await s.visit('/check-office', { proof: tag })).statusCode, 409);

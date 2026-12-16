@@ -495,6 +495,9 @@ function createTerminalReader(input, runtime) {
     }
     requireEvidence(requestOwner && now() - started <= config.maxSignatureAgeMs);
     immutable(requestOwner, requestClaim(entry, facts, requestOwner.RECEIVED_AT));
+    // A signer returning two different final request identities for the
+    // same call is not redelivery. Keep the owners for private review.
+    if (!prior) await recheck();
     const expected = at => receipt(entry, 'intake', key,
       intakeData(entry, pair, settled, initial, countedAt, facts, at, requestOwner), at);
     // Only the unique receipt selects a projection. A second worker may

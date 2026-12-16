@@ -1269,6 +1269,7 @@ function singleUseFixtureBackend({ config, pins, now }, existing, rows, state, s
     Object.assign(Deals, { recordCount: 1, fields: [...SETUP_FIELDS], allWritableFields: [...SETUP_FIELDS] });
   }
   const { start, end } = config.oneDealProbe;
+  const { assistedForm1Digest } = require("./private-voice-evidence");
   const pinned = { action: singleUse.ACTION, environment: "development", projectHash: state.closure.projectHash,
     organizationHash: config.crmOrganizationHash, sourceRevision: config.sourceRevision, artifactHash: hash("artifact"),
     leadId: "1000000001", contactId, accountId, dealId, journeyId: existing.deal.Intake_Submission_ID,
@@ -1279,6 +1280,7 @@ function singleUseFixtureBackend({ config, pins, now }, existing, rows, state, s
     grantMode, grantDigest: singleUse.grantDigest(state.grant, config.workflowKeyMaterial),
     storageDigest: hash("four canonical identities"), verifierKeyHash: state.isolation.verifierKeyHash,
     epoch: state.isolation.epoch, start, end, expiresAt: end + 60_000 };
+  pinned.form1ReceiptDigest = assistedForm1Digest(assistedForm1Row(pinned), config.workflowKeyMaterial);
   state.auditor = pinned.auditorPrincipalHash;
   const independent = state.independent = {
     pinned: structuredClone(pinned),
@@ -1426,6 +1428,12 @@ test("single-use rejects incompatible native conversion pins before Issue", asyn
     }
   }
   assert.throws(() => bind({ leadId: dealId }), invalid);
+  assert.throws(() => bind({ form1ReceiptDigest: "unknown" }), invalid);
+  const { form1ReceiptDigest, ...legacy } = independent.pinned;
+  assert.throws(() => singleUse.createPolicy({ ...independent, now: f.deps.now,
+    material: f.deps.config.workflowKeyMaterial, pinned: legacy }), invalid);
+  assert.notEqual(bind({ form1ReceiptDigest: "f".repeat(64) }).approval.authorityDigest,
+    bind({ form1ReceiptDigest }).approval.authorityDigest);
   for (const journeyId of ["", ".invalid", "has space", "A".repeat(101)]) {
     assert.throws(() => bind({ journeyId }), invalid);
   }
@@ -1800,16 +1808,12 @@ test("single-use requires a unique canonical reread at signing and rejects stale
 });
 
 
-function assistedForm1(f) {
-  const { FIELDS, TABLE } =
-    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-source-reader");
-  const { config, pinned } = f.options;
-  Object.assign(config, { form1DestinationSha256: "d".repeat(64), platformTimeoutMs: 500 });
+function assistedForm1Row(pinned) {
   const at = minutes => new Date(Date.parse(modified) + minutes * 60_000).toISOString();
-  const row = {
+  return {
     ROWID: "71", CRM_LEAD_ID: pinned.leadId, INTAKE_SUBMISSION_ID: pinned.journeyId,
-    CRM_ORGANIZATION_HASH: config.crmOrganizationSha256, CRM_MODULE: "Leads", EXPECTED_STAGE: "form1",
-    FORM_IDENTITY_HASH: config.form1DestinationSha256, SOURCE_ENVIRONMENT: "development",
+    CRM_ORGANIZATION_HASH: pinned.organizationHash, CRM_MODULE: "Leads", EXPECTED_STAGE: "form1",
+    FORM_IDENTITY_HASH: "d".repeat(64), SOURCE_ENVIRONMENT: "development",
     SOURCE_REVISION: "c".repeat(40), CONFIGURATION_REVISION: "c".repeat(40), STATUS: "consumed",
     LAST_OUTCOME: "submitted", CREATED_AT: at(-6), ISSUED_AT: at(-6), EXPIRES_AT: at(4),
     LAST_PREFILLED_AT: at(-5), PREFILL_HANDLE_CONSUMED_AT: at(-5), SUBMISSION_STARTED_AT: at(-3),
@@ -1817,6 +1821,14 @@ function assistedForm1(f) {
     SUBMISSION_CLAIM_ID: "10000000-0000-4000-8000-000000000002",
     CRM_RECORD_VERSION: at(-4), PREFILL_COUNT: 1, MAX_PREFILLS: 1, SESSION_VERSION: 5,
   };
+}
+
+function assistedForm1(f) {
+  const { FIELDS, TABLE } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-source-reader");
+  const { config, pinned } = f.options;
+  const row = assistedForm1Row(pinned);
+  Object.assign(config, { form1DestinationSha256: row.FORM_IDENTITY_HASH, platformTimeoutMs: 500 });
   const form1 = { rows: [row], reads: 0 };
   f.options.queryAssistedForm1 = async statement => {
     assert.equal(statement, "SELECT " + FIELDS.join(", ") + " FROM " + TABLE +
@@ -1904,6 +1916,7 @@ test("single-use inactive preparation requires one consumed assisted Form 1 befo
     rows => rows.pop(),
     rows => rows.push({ ...rows[0], ROWID: "72" }),
     rows => rows[0].STATUS = "issued",
+    rows => delete rows[0].REVOKED_AT,
     rows => rows[0].REVOKED_AT = late,
     rows => rows[0].CRM_LEAD_ID = "1000000002",
     rows => rows[0].INTAKE_SUBMISSION_ID = "another-journey",
@@ -1917,6 +1930,8 @@ test("single-use inactive preparation requires one consumed assisted Form 1 befo
     assert.equal(form1.reads, 1);
   }
   const { run, conversion } = inactivePreparation(f);
+  conversion.convertedAt = new Date(Date.parse(modified) - 180_000).toISOString();
+  await assert.rejects(run, unavailable);
   conversion.convertedAt = new Date(Date.parse(f.rows.Sessions[0].VERIFIED_AT) + 1).toISOString();
   await assert.rejects(run, unavailable);
   conversion.convertedAt = modified;
@@ -1925,10 +1940,35 @@ test("single-use inactive preparation requires one consumed assisted Form 1 befo
   assert.equal(f.state.writes.length, 1);
 });
 
+test("single-use rejects a stable replacement Form 1 receipt before native conversion", async t => {
+  const f = await singleFixture(t);
+  await f.commit();
+  let conversions = 0;
+  for (const change of [{ ROWID: "72" }, { SUBMISSION_FINGERPRINT: "a".repeat(64) },
+    { SUBMISSION_CLAIM_ID: "10000000-0000-4000-8000-000000000003" }, { FORM_IDENTITY_HASH: "e".repeat(64) },
+    { SOURCE_REVISION: "a".repeat(40), CONFIGURATION_REVISION: "a".repeat(40) }]) {
+    const { run, form1 } = inactivePreparation(f, () => { conversions++; });
+    const row = Object.assign(form1.rows[0], change);
+    f.options.config.form1DestinationSha256 = row.FORM_IDENTITY_HASH;
+    await assert.rejects(run, unavailable);
+    assert.equal(form1.reads, 1);
+  }
+  // Even a matching replacement pin cannot reuse the previous decision.
+  const { run, form1 } = inactivePreparation(f, () => { conversions++; });
+  form1.rows[0].ROWID = "72";
+  f.options.pinned.form1ReceiptDigest = require("./private-voice-evidence").assistedForm1Digest(
+    form1.rows[0], f.options.config.form2WorkflowHmacMaterial);
+  await assert.rejects(run, unavailable);
+  assert.equal(form1.reads, 0);
+  assert.equal(conversions, 0);
+  assert.equal(f.state.writes.length, 1);
+});
+
 test("single-use inactive preparation rejects replacement Form 1 evidence during conversion", async t => {
   const f = await singleFixture(t);
   await f.commit();
   for (const change of [{ ROWID: "72" }, { SUBMISSION_FINGERPRINT: "a".repeat(64) },
+    { SUBMISSION_CLAIM_ID: "10000000-0000-4000-8000-000000000003" },
     { SOURCE_REVISION: "a".repeat(40), CONFIGURATION_REVISION: "a".repeat(40) }]) {
     const { run, form1 } = inactivePreparation(f, (_, evidence) => Object.assign(evidence.rows[0], change));
     await assert.rejects(run, unavailable);

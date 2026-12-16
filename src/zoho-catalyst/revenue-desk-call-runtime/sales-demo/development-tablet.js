@@ -293,8 +293,10 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   const routing = assignment === 'unassigned' || (!hasReader && !assignment && !request)
     ? ' Telephone routing is off.' : '';
   const recheck = active && page === 'request' ? manualCheck(base, checkRef, assignment, request, delivery) : null;
-  // Returning to a hidden lookup must not silently switch to a replacement visit.
-  const returnTo = recheck?.path ?? base + '/prepare';
+  // A hidden linked page can reopen only its original lookup. Once the
+  // receipt is final there is no further action, even after a tab restore.
+  const linkedPage = page === 'request' && (assignment === 'linked' || assignment === 'waiting');
+  const returnTo = linkedPage ? recheck?.path : base + '/prepare';
   const interactive = active || page === 'prepare';
   const watch = interactive ? channelAttribute('watch', visitRevision) : '';
   const clear = watch && !display && (active || closed === 'stopped') && previousRevision !== visitRevision
@@ -338,7 +340,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="format-detection" content="telephone=no,address=no,email=no">
     <title>${display ? 'Current visit' : pages[page]} · Sylvara Revenue Desk</title>
-    <style>${css}</style></head><body${display ? ' data-display' : ''}${active ? ' data-lifetime="' + Math.min(end - now, 2147483647) + '"' : ''}${watch}${clear}${interactive && !display ? ' data-return-to="' + returnTo + '"' : ''}>
+    <style>${css}</style></head><body${display ? ' data-display' : ''}${active ? ' data-lifetime="' + Math.min(end - now, 2147483647) + '"' : ''}${watch}${clear}${interactive && !display && returnTo ? ' data-return-to="' + returnTo + '"' : ''}>
     <header><div class="wrap"><div class="brand">Sylvara<span>Revenue Desk</span></div>
       <span class="tag">Development</span>${nav}</div></header>
     <main class="wrap">${status}${body}</main>

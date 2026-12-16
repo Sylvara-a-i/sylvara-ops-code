@@ -105,11 +105,12 @@ function bindPins({ pinned, material }) {
   const scope = structuredClone(pinned);
   exact(scope, ["action", "environment", "projectHash", "organizationHash", "sourceRevision", "artifactHash",
     "leadId", "dealId", "contactId", "accountId", "journeyId", "journeyBindingDigest", "issueRequestKey", "preimageDigest",
-    "formIdentityHash", "formVersion", "reviewerPrincipalHash", "auditorPrincipalHash", "reader", "writer", "grantDigest",
+    "form1ReceiptDigest", "formIdentityHash", "formVersion", "reviewerPrincipalHash", "auditorPrincipalHash",
+    "reader", "writer", "grantDigest",
     "grantMode", "storageDigest", "verifierKeyHash", "epoch", "start", "end", "expiresAt"]);
   check(scope.action === ACTION && scope.environment === "development" &&
     [scope.projectHash, scope.organizationHash, scope.artifactHash, scope.journeyBindingDigest,
-      scope.issueRequestKey, scope.preimageDigest, scope.formIdentityHash, scope.grantDigest, scope.storageDigest,
+      scope.issueRequestKey, scope.preimageDigest, scope.form1ReceiptDigest, scope.formIdentityHash, scope.grantDigest, scope.storageDigest,
       scope.verifierKeyHash, scope.epoch, scope.reviewerPrincipalHash, scope.auditorPrincipalHash].every(hash) &&
     typeof scope.sourceRevision === "string" && /^[0-9a-f]{40}$/.test(scope.sourceRevision) &&
     [scope.leadId, scope.dealId, scope.contactId, scope.accountId].every(crmId) &&

@@ -48,6 +48,12 @@ An incomplete pair holds inventory. On an uncertain result, read the exact
 owners and call before any separately authorized recovery. Never delete
 the originals to clear a conflict.
 
+If two confirmed request identities compete for one admission, stop the
+intake worker for that cohort. Preserve both owners, the original counter
+and the two independent source journals. Withhold reporting and have the
+operator compare the signed source revisions before approving any repair.
+Neither arrival order nor a repeated event resolves contradictory evidence.
+
 For a closed test, repeat with delayed intake, two calls claiming the same
 request, a lost reply and a changed owner. Require one projection and the
 same total calls. A changed inventory invalidates earlier preparation.

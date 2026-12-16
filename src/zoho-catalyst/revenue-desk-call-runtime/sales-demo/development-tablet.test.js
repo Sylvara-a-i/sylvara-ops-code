@@ -296,7 +296,12 @@ test('only a linked Request with a host-supplied reference offers the appropriat
   }
   for (const delivery of [{ status: 'accepted', receivedAt: now }, { status: 'pending', acknowledgedAt: now },
     { status: 'sent' }, { status: 'failed' }, { status: 'not_sent' }, { status: 'held' }, undefined]) {
-    assert.doesNotMatch(render('request', { ...pending, delivery }), /check-request/);
+    const settled = browser().open('request', { ...pending, delivery });
+    assert.doesNotMatch(settled.html, /check-request|data-return-to/);
+    settled.hide();
+    settled.restore();
+    assert.equal(settled.body.children.length, 1);
+    assert.equal(settled.body.children[0].href, undefined);
   }
   assert.doesNotMatch(render('request', { ...waiting, request }), /check-request/);
   assert.doesNotMatch(render('request', { ...pending, request: null }), /check-request/);
