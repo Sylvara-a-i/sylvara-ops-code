@@ -9,6 +9,7 @@ const { insertOperatorOnce } = require('./catalyst-insert');
 const { current, visitTransition } = require('./development-operator');
 const { check } = require('./ledger');
 const { exact, selectProfile } = require('./evidence');
+const { receiptWindowClosed } = require('./ui-access');
 
 // This is a private preparation step. Successful readback conveys no right
 // to issue a provider command. On ambiguity inspect both keys, never reclaim.
@@ -307,6 +308,8 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
       && request.confirmedAt <= Math.min(ended.at, hangup.at) && request.confirmedAt <= now());
     check(Number.isSafeInteger(hangup.at) && hangup.at <= now()
       && (status.receivedAt === undefined || status.receivedAt >= hangup.at));
+    if (!observed.inboxRef && ['pending', 'uncertain', 'accepted'].includes(status.status)
+      && receiptWindowClosed(observed.claimed, now())) status.receiptCheckClosed = true;
     return Object.freeze({ revision: scope.revision, request: Object.freeze(request), hangupAt: hangup.at,
       delivery: Object.freeze(status) });
   }

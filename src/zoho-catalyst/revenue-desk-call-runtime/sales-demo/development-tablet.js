@@ -206,7 +206,8 @@ function deliveryPanel(delivery, now, office) {
   const received = observed(receivedAt);
   const acknowledged = observed(acknowledgedAt);
   const accepted = ['accepted', 'sent'].includes(status) && observed(providerAcceptedAt);
-  const needsReview = ['uncertain', 'pending', 'held'].includes(status) && !received;
+  const closed = delivery?.receiptCheckClosed === true && !received;
+  const needsReview = ['uncertain', 'pending', 'held'].includes(status) && !received && !closed;
   const checkOffice = office?.proof && received && acknowledgedAt === undefined
     && ['accepted', 'pending', 'uncertain'].includes(status);
   return `<section class="card delivery"><h2>Notification</h2>
@@ -216,6 +217,7 @@ function deliveryPanel(delivery, now, office) {
       ['Human follow-up', 'Unverified'],
       ...(received && observed(office?.hangupAt) ? elapsed('Hang-up to inbox', receivedAt - office.hangupAt) : [])])}
     ${status === 'unclaimed' ? '<p>No notification claim was found for this test request. Sending remains off.</p>' : ''}
+    ${closed ? '<p class="warning">Inbox check window closed. Review the original message. Do not resend.</p>' : ''}
     ${needsReview ? '<p class="warning">Check the original message before any further action. Do not resend.</p>' : ''}
     ${status === 'failed' ? '<p class="warning">Review the delivery failure before attempting recovery.</p>' : ''}
     ${checkOffice ? `<form class="actions" method="post" action="${office.base}/check-office">
@@ -238,7 +240,7 @@ function manualCheck(base, ref, assignment, request, delivery) {
   if (typeof ref !== 'string' || !/^[a-f0-9]{64}$/.test(ref)) return null;
   const waiting = !request && assignment === 'waiting';
   const pending = request && assignment === 'linked' && ['accepted', 'pending', 'uncertain'].includes(delivery?.status)
-    && delivery.receivedAt === undefined && delivery.acknowledgedAt === undefined;
+    && delivery.receiptCheckClosed !== true && delivery.receivedAt === undefined && delivery.acknowledgedAt === undefined;
   if (!waiting && !pending) return null;
   return { path: base + '/check-request/' + ref, label: waiting ? 'Check for request' : 'Check inbox receipt' };
 }

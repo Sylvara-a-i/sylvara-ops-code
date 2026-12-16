@@ -79,6 +79,7 @@ function mailbox(f, readerOnly = false) {
     scope: 'ZohoMail.messages.READ', inboxFolderId: '500', forwardingDisabled: true, dedicated: true,
     fetch(url, init) {
       assert.equal(init.method, 'GET');
+      f.state.inboxReads = (f.state.inboxReads || 0) + 1;
       const message = f.state.submitted[0];
       if (url.endsWith('/accounts/200/messages/400/originalmessage')) {
         return ok({ messageId: '400', content: originalMail(message) });
@@ -930,6 +931,34 @@ test('a cold tablet read before request storage never consumes a future request 
   assert.equal(await peer.receive(terminal), 'replay');
   assert.equal(f.state.submitted.length, 1);
   assert.equal([...f.provider.rows.values()].filter(r => r.KIND === 'request').length, 1);
+});
+
+test('fresh tablet workers share the original inbox deadline and still recover verified receipts', async t => {
+  for (const delay of [60_000, 60_001]) {
+    const { f, link, device, next } = await separateWorkers(t);
+    assert.equal(await f.cold().tool(f.tool()), 'waiting');
+    await next(f.ended(), 'waiting');
+    await next(f.hangup(), 'created');
+    const view = () => f.cold().tablet.readResult(device.scope, link);
+    f.state.at += delay;
+    f.state.arrived = f.state.at;
+    const reads = f.state.inboxReads || 0;
+    const result = await view();
+    if (delay === 60_000) {
+      assert.ok(f.state.inboxReads > reads);
+      assert.equal(result.delivery.receivedAt, f.state.arrived);
+      assert.equal(result.delivery.receiptCheckClosed, undefined);
+    } else {
+      assert.equal(f.state.inboxReads || 0, reads);
+      assert.equal(result.delivery.receivedAt, undefined);
+      assert.equal(result.delivery.receiptCheckClosed, true);
+    }
+    const after = f.state.inboxReads;
+    f.state.at++;
+    assert.deepEqual(await view(), result);
+    assert.equal(f.state.inboxReads, after);
+    assert.equal(f.state.submitted.length, 1);
+  }
 });
 
 test('fresh workers reconstruct every event through the protected tablet with one request and one send', async t => {

@@ -138,7 +138,13 @@ synthetic proof can populate that visit. With an approved linked reader,
 **Check for request** and **Check inbox receipt** each perform one
 authenticated lookup against the original browser, operator, visit and
 assignment. There is no automatic polling or resend. A verified receipt
-removes the inbox action. Office acknowledgment remains independent.
+removes the inbox action. The check window ends 60 seconds after the
+original notification claim. After that deadline a new worker can still
+show a stored receipt. If none exists, the operator sees a manual review
+warning and no inbox action. Do not resend. The attempt counter is local
+to a shared database. Qualify the aggregate read limit across independent
+workers before connecting a hosted reader. Office acknowledgment remains
+independent.
 
 During acceptance, open one check in a second browser and repeat after
 changing the visit. Each must refuse the old link without displaying either
