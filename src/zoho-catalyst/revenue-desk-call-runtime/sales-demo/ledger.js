@@ -188,30 +188,33 @@ function openLedger(filename, now, verifyPair) {
   function restoreMail(plan, prior, saved, recordAcceptance) {
     return transaction(() => {
       const row = current(plan);
-      const { messageKey, claimed, status, providerRef, rejectionRef, inboxRef, receivedAt } = saved;
+      const { messageKey, claimed, status, providerRef, rejectionRef, inboxRef, receivedAt, officeRef, acknowledgedAt } = saved;
       check(row?.conflict === 0 && row.events === 2 && row.report && JSON.stringify(row) === JSON.stringify(prior)
         && claimed >= visit(plan).prepared && claimed < plan.route.expiresAt && claimed <= now());
       if (row.status === null) {
         check(run(`INSERT INTO DemoNotifications
-          (operationKey,messageKey,ownerToken,claimed,status,providerRef,rejectionRef,inboxRef,receivedAt)
-          VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
-        row.operationKey, messageKey, randomUUID(), claimed, status, providerRef, rejectionRef, inboxRef, receivedAt) === 1);
+          (operationKey,messageKey,ownerToken,claimed,status,providerRef,rejectionRef,inboxRef,receivedAt,officeRef,acknowledgedAt)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
+        row.operationKey, messageKey, randomUUID(), claimed, status, providerRef, rejectionRef,
+        inboxRef, receivedAt, officeRef, acknowledgedAt) === 1);
       } else {
         check(row.messageKey === messageKey && row.claimed === claimed
           && (row.status === 'pending' || (row.status === status && row.providerRef === providerRef
             && row.rejectionRef === rejectionRef))
-          && (row.inboxRef === null || (row.inboxRef === inboxRef && row.receivedAt === receivedAt)));
-        if (row.status !== status || row.inboxRef !== inboxRef) {
-          check(run(`UPDATE DemoNotifications SET status=?,providerRef=?,rejectionRef=?,inboxRef=?,receivedAt=?
+          && (row.inboxRef === null || (row.inboxRef === inboxRef && row.receivedAt === receivedAt))
+          && (row.officeRef === null || (row.officeRef === officeRef && row.acknowledgedAt === acknowledgedAt)));
+        if (row.status !== status || row.inboxRef !== inboxRef || row.officeRef !== officeRef) {
+          check(run(`UPDATE DemoNotifications SET status=?,providerRef=?,rejectionRef=?,inboxRef=?,receivedAt=?,officeRef=?,acknowledgedAt=?
             WHERE operationKey=? AND messageKey=?`,
-          status, providerRef, rejectionRef, inboxRef, receivedAt, row.operationKey, messageKey) === 1);
+          status, providerRef, rejectionRef, inboxRef, receivedAt, officeRef, acknowledgedAt, row.operationKey, messageKey) === 1);
         }
       }
       recordAcceptance();
       const restored = current(plan);
       check(restored.messageKey === messageKey && restored.claimed === claimed && restored.status === status
         && restored.providerRef === providerRef && restored.rejectionRef === rejectionRef
-        && restored.inboxRef === inboxRef && restored.receivedAt === receivedAt);
+        && restored.inboxRef === inboxRef && restored.receivedAt === receivedAt
+        && restored.officeRef === officeRef && restored.acknowledgedAt === acknowledgedAt);
       return restored;
     });
   }

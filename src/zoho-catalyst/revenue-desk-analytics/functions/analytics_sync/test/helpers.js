@@ -91,16 +91,23 @@ class MemoryStore {
       .sort(compareWatermark).map((row) => ({ ...row }));
   }
 
-  async listRollupCalls(seed, batchKey, limit) {
-    const matches = this.rows.filter((row) => Number(row.ROW_SCHEMA_VERSION) === 2
+  dailyCalls(seed) {
+    return this.rows.filter(row => Number(row.ROW_SCHEMA_VERSION) === 2
       && row.RECORD_TYPE === 'call' && row.ENVIRONMENT === seed.ENVIRONMENT
       && row.CLIENT_KEY === seed.CLIENT_KEY && row.DEPLOYMENT_KEY === seed.DEPLOYMENT_KEY
       && row.CONFIGURATION_VERSION === seed.CONFIGURATION_VERSION
-      && row.ENGAGEMENT_TYPE === seed.ENGAGEMENT_TYPE
-      && row.METRIC_VERSION === seed.METRIC_VERSION
-      && row.SOURCE_DATE_UTC === seed.SOURCE_DATE_UTC
-      && (row.SYNC_STATUS === 'Succeeded' || (row.SYNC_STATUS === 'Claimed'
-        && row.PROVIDER_STATE === FULL_FACT_VERIFIED && row.BATCH_KEY === batchKey)))
+      && row.ENGAGEMENT_TYPE === seed.ENGAGEMENT_TYPE && row.METRIC_VERSION === seed.METRIC_VERSION
+      && row.SOURCE_DATE_UTC === seed.SOURCE_DATE_UTC);
+  }
+
+  async hasUnresolvedRollupPeer(seed) {
+    return this.dailyCalls(seed).some(row => row.SOURCE_MODIFIED_AT === seed.SOURCE_MODIFIED_AT
+      && row.RECORD_KEY > seed.RECORD_KEY && row.SYNC_STATUS !== 'Succeeded');
+  }
+
+  async listRollupCalls(seed, batchKey, limit) {
+    const matches = this.dailyCalls(seed).filter(row => row.SYNC_STATUS === 'Succeeded'
+      || (row.SYNC_STATUS === 'Claimed' && row.PROVIDER_STATE === FULL_FACT_VERIFIED && row.BATCH_KEY === batchKey))
       .sort(compareWatermark);
     if (matches.length > limit) throw new Error('Synthetic rollup bound exceeded.');
     return matches.map((row) => ({ ...row }));

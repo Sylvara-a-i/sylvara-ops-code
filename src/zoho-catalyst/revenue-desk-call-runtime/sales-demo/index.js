@@ -245,7 +245,9 @@ function createDemo(options = {}) {
           ledger.closeVisit(plan);
           return response(303, '', '/next');
         }
-        check(operations);
+        // A linked tablet must use its current, authenticated visit and
+        // verified inbox receipt. The rehearsal session has no such binding.
+        check(operations && !config.telnyx?.tablet);
         await reconcile(selected, ledger.current(selected), ledger, config);
         return response(303, '', '/operations');
       }

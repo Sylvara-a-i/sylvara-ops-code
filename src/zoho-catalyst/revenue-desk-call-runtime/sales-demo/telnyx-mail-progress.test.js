@@ -50,7 +50,7 @@ function fixture(t, response = 'accepted') {
       check(operation === operationKey && proofs.get(kind) === digest);
     },
     async recordProgress({ callKey: key, stage, content }) {
-      check(key === callKey && ['mail_claim', 'mail_result', 'mail_inbox'].includes(stage));
+      check(key === callKey && ['mail_claim', 'mail_result', 'mail_inbox', 'mail_office'].includes(stage));
       if (!records.has(stage)) records.set(stage, { command: null, content });
       state.writes++;
       if (state.lost === stage) throw new Error('Uncertain write');
@@ -126,7 +126,7 @@ test('fresh and warm ledgers recover the winning claim time, acceptance and inde
   await initial.send();
   state.at += 2000;
   const second = host();
-  assert.deepEqual(Object.keys(second.mail), ['beforeSend', 'afterSend', 'restore', 'saveInbox']);
+  assert.deepEqual(Object.keys(second.mail), ['beforeSend', 'afterSend', 'restore', 'saveInbox', 'reconcileOffice']);
   const result = await second.restore();
   assert.equal(result.claimed, NOW);
   assert.equal(result.status, 'accepted');
@@ -151,6 +151,77 @@ test('fresh and warm ledgers recover the winning claim time, acceptance and inde
   for (const { content } of records.values()) assert.doesNotMatch(content, /Alex|Slow drain|provider-result|verified-inbox/);
   const claim = await initial.load(callKey, 'mail_claim');
   assert.deepEqual(Object.keys(claim), ['winner', 'messageKey', 'claimed']);
+});
+
+test('office evidence survives lost confirmation and cannot regress or substitute a different receipt', async t => {
+  const { host, plan, records, proofs, state } = fixture(t);
+  const worker = host();
+  await worker.send();
+  await worker.observeInbox();
+  const stale = host();
+  const inbox = await stale.restore();
+  state.at += 40;
+  const ack = { operationKey: inbox.operationKey, status: 'office_acknowledged', inboxRef: inbox.inboxRef,
+    officeRef: 'separate-office-event', at: state.at };
+  const observe = records => worker.mail.reconcileOffice(plan, worker.current(), () => records, async () => {});
+  assert.equal(await observe([]), false);
+  for (const change of [{ at: inbox.receivedAt - 1 }, { at: state.at + 1 }, { officeRef: inbox.providerRef },
+    { officeRef: inbox.inboxRef }, { inboxRef: 'another-inbox' }, { operationKey: 'another-request' },
+    { status: 'sent' }, { followUp: true }]) await assert.rejects(observe([{ ...ack, ...change }]));
+  await assert.rejects(observe([ack, ack]));
+  assert.equal(proofs.has('office'), false);
+  state.lost = 'mail_office';
+  await assert.rejects(observe([ack]));
+  assert.equal(worker.current().officeRef, null);
+  assert.doesNotMatch(records.get('mail_office').content, /separate-office-event|verified-inbox/);
+  for (const cache of [host(), worker, stale]) {
+    const saved = await cache.restore();
+    assert.equal(saved.officeRef, ack.officeRef);
+    assert.equal(saved.acknowledgedAt, state.at);
+    assert.equal(saved.receivedAt, inbox.receivedAt);
+    await cache.send();
+  }
+  const proof = proofs.get('office');
+  proofs.delete('office');
+  const cold = host();
+  await assert.rejects(cold.restore);
+  assert.equal(cold.current().status, null);
+  proofs.set('office', proof);
+  for (const stage of ['mail_claim', 'mail_inbox', 'mail_office']) {
+    const saved = records.get(stage);
+    records.delete(stage);
+    await assert.rejects(worker.restore);
+    assert.equal(worker.current().officeRef, ack.officeRef);
+    if (stage !== 'mail_office') await assert.rejects(host().restore);
+    records.set(stage, saved);
+  }
+  for (const patch of [{ winner: 'a'.repeat(64) }, { messageKey: 'other' }, { inboxRef: 'other' },
+    { officeRef: 'other' }, { acknowledgedAt: inbox.receivedAt }, { extra: true }]) {
+    const reader = host({ load: async (key, stage) => {
+      const value = await worker.load(key, stage);
+      return stage === 'mail_office' ? { ...value, ...patch } : value;
+    } });
+    await assert.rejects(reader.restore);
+    assert.equal(reader.current().status, null);
+  }
+  assert.equal(state.sends, 1);
+});
+
+test('a lost provider reply does not let transport identifiers count as office acknowledgments', async t => {
+  const { host, plan, proofs, state } = fixture(t, 'lost');
+  const worker = host();
+  await worker.send();
+  await worker.observeInbox();
+  const row = worker.current();
+  assert.equal(row.providerRef, null);
+  for (const prefix of ['mail_', 'inbox_', 'MAIL_']) {
+    const records = [{ operationKey: row.operationKey, status: 'office_acknowledged', inboxRef: row.inboxRef,
+      officeRef: prefix + 'a'.repeat(64), at: state.at }];
+    await assert.rejects(worker.mail.reconcileOffice(plan, row, () => records, async () => {}));
+  }
+  assert.equal(proofs.has('office'), false);
+  assert.equal((await host().restore()).acknowledgedAt, null);
+  assert.equal(state.sends, 1);
 });
 
 test('a staggered losing worker retains no claim and restores the original winner without sending', async t => {

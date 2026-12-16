@@ -13,6 +13,8 @@ const { runtimeFixture, authorizationRows, payloadInbound, eventPayload, NOW } =
 const { createAnalyticsClient } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/analytics-client');
 const { TARGET_TABLE_NAMES } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/config');
 const { parseOutboxRow, targetRow, readbackColumns } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/facts');
+const { createAnalyticsSyncService } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/service');
+const { MemoryStore, serviceConfig } = require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers');
 
 const purpose = 'telnyx_free_test_development_v1';
 const admission = generateKeyPairSync('ed25519');
@@ -142,18 +144,21 @@ const inventory = (f, input = inventoryInput(f)) => createRuntimeService({
 
 // Use the actual Analytics metadata, export and stored-row verification
 // against a synthetic transport. No outbox entry is persisted.
-async function analyticsFixture(f) {
+async function analyticsFixture(f, imported = null) {
   f.clock.value += 1000;
   const { store, config, now } = f.host;
   const deployment = await loadDeployment(store, f.deployment, config);
-  function asStored(type, fact) {
-    const outbox = createOutboxRow(type, fact, new Date(now()).toISOString());
-    const row = targetRow(parseOutboxRow(outbox, 'development'));
+  function asStored(type, row) {
     return Object.fromEntries(readbackColumns(type).map(field => [field, row[field] ?? null]));
   }
-  const data = {
-    deployment: [asStored('deployment', deploymentFact(config, deployment, f.deployment))],
-    call: f.calls.map(row => asStored('call', callFact(config, row, JSON.parse(row.CANONICAL_CALL_JSON)))),
+  function project(type, fact) {
+    const outbox = createOutboxRow(type, fact, new Date(now()).toISOString());
+    return asStored(type, targetRow(parseOutboxRow(outbox, 'development')));
+  }
+  const data = imported ? Object.fromEntries(['deployment', 'call', 'final_test_result'].map(type =>
+    [type, [...imported.get(type).values()].map(row => asStored(type, row))])) : {
+    deployment: [project('deployment', deploymentFact(config, deployment, f.deployment))],
+    call: f.calls.map(row => project('call', callFact(config, row, JSON.parse(row.CANONICAL_CALL_JSON)))),
     final_test_result: [],
   };
   const targets = Object.fromEntries(Object.keys(data).map((type, i) =>
@@ -185,6 +190,52 @@ async function analyticsFixture(f) {
 const reportSources = (f, input, readCompleteScope) => createRuntimeService({
   ...f.host, telnyxTerminal: { ...input, readCompleteScope },
 });
+
+const preparation = (f, input, prepareForInventoryDigest) => createRuntimeService({
+  ...f.host, telnyxTerminal: { ...input, prepareForInventoryDigest },
+});
+
+// Exercise the existing daily rollup, durable states and checkpoints. Only the
+// remote job protocol and storage are replaced, and the tables start empty.
+function syntheticSync(f, loseReply = false) {
+  const store = new MemoryStore();
+  const tables = new Map(['deployment', 'call', 'daily_metric', 'final_test_result'].map(type => [type, new Map()]));
+  const jobs = new Map();
+  const submissions = [];
+  const job = rows => {
+    const jobId = String(1000 + jobs.size);
+    jobs.set(jobId, structuredClone(rows));
+    return { jobId };
+  };
+  const adapter = {
+    async submitBatch(type, rows) {
+      submissions.push(type);
+      for (const row of rows) tables.get(type).set(row.RECORD_KEY, structuredClone(row));
+      if (loseReply && type === 'call') throw new Error('Synthetic lost import reply');
+      return job(rows);
+    },
+    async pollImport(id) {
+      const count = jobs.get(id).length;
+      return { state: 'complete', totalRows: count, acceptedRows: count, rejectedRows: 0 };
+    },
+    async startReadback(type, rows) {
+      return job(rows.map(row => tables.get(type).get(row.RECORD_KEY)));
+    },
+    async pollReadback(id) { return { state: 'complete', rows: jobs.get(id) }; },
+  };
+  async function sync(rows) {
+    for (const row of rows) await store.ensureOutbox(row);
+    const service = createAnalyticsSyncService({ store, adapter, now: f.host.now,
+      config: serviceConfig({ sourceRevision: f.host.config.sourceRevision }) });
+    for (let i = 0; i < 80; i += 1) {
+      const result = await service.run();
+      if (['Idle', 'ReconciliationRequired', 'TerminalFailure'].includes(result.state)) return result.state;
+      f.clock.value += 30_000;
+    }
+    assert.fail('Analytics sync did not settle');
+  }
+  return { sync, tables, submissions, store };
+}
 
 test('Retell cannot claim a signed Telnyx deployment before or after its first admission', async () => {
   await assert.rejects(setup({ legacyId: true }).admit(), { code: 'TELNYX_EVIDENCE_HELD' });
@@ -890,6 +941,92 @@ test('verified closed inventories match complete Analytics sources without proje
     assert.deepEqual(f.host.store.rows, before);
     assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
   }
+});
+
+test('closed Telnyx calls reach Analytics through the existing outbox without releasing a report', async () => {
+  for (const [size, late] of [[0, false], [25, false], [25, true], [26, false]]) {
+    const f = setup();
+    const refs = Array.from({ length: size }, (_, i) => i + 1);
+    for (const i of refs.slice(0, 24)) await f.connected(i);
+    for (const i of refs.slice(24)) await f.admit(i);
+    if (late || !size) await expire(f);
+    await Promise.all(refs.slice(24).map(i => f.run(i)));
+    f.clock.value += 1000;
+    const input = inventoryInput(f, refs);
+    const before = structuredClone(f.host.store.rows);
+    const proof = await inventory(f, input);
+    const service = preparation(f, input, proof.inventoryDigest);
+    assert.deepEqual(Object.keys(service), ['prepareReportSources']);
+    const prepared = await service.prepareReportSources();
+    assert.equal(prepared.status, 'AnalyticsSourcesPreparedReportHeld');
+    assert.equal(prepared.connectedCalls, size);
+    assert.equal(prepared.inFlightOvershoot, size > 25 ? 1 : 0);
+    assert.ok(Object.isFrozen(prepared.candidates) && prepared.candidates.every(Object.isFrozen));
+    assert.equal(prepared.candidates.length, size + 1);
+    const batch = syntheticSync(f);
+    assert.equal(await batch.sync(prepared.candidates), 'Idle');
+    assert.ok(batch.store.rows.every(row => row.SYNC_STATUS === 'Succeeded'));
+    assert.equal(batch.tables.get('final_test_result').size, 0);
+    const reads = await analyticsFixture(f, batch.tables);
+    assert.equal(reads.data.call.length, size);
+    assert.equal(reads.data.deployment[0].HANDLED_COUNT, size);
+    assert.equal(reads.data.deployment[0].STOP_REASON, late || !size ? 'seven_day_limit_reached' : 'call_limit_reached');
+    assert.ok(reads.data.call.every(row => row.OUTCOME === 'unresolved'
+      && row.NOTIFICATION_STATE === null && row.OFFICE_FOLLOW_UP_REQUIRED === null
+      && row.BOOKABLE_OPPORTUNITY === null && row.DURATION_MILLISECONDS === null));
+    if (size) {
+      const [day] = batch.tables.get('daily_metric').values();
+      assert.equal(day.UNRESOLVED_CALLS, size);
+      assert.equal(day.TOTAL_CALLS_HANDLED, size);
+    }
+    const matched = await reportSources(f, input, reads.read).reconcileReportSources();
+    assert.equal(matched.status, 'AnalyticsSourcesMatchedReportHeld');
+    assert.equal(matched.inventoryDigest, proof.inventoryDigest);
+    const submitted = batch.submissions.length;
+    const repeated = await preparation(f, inventoryInput(f, refs.toReversed()),
+      proof.inventoryDigest).prepareReportSources();
+    assert.equal(await batch.sync(repeated.candidates), 'Idle');
+    assert.equal(batch.submissions.length, submitted);
+    assert.deepEqual(f.host.store.rows, before);
+  }
+});
+
+test('an ambiguous Analytics import is held through fresh source preparation without a second submission', async () => {
+  const f = setup();
+  await f.connected();
+  await expire(f);
+  f.clock.value += 1000;
+  const input = inventoryInput(f, [1]);
+  const proof = await inventory(f, input);
+  const service = preparation(f, input, proof.inventoryDigest);
+  const batch = syntheticSync(f, true);
+  assert.equal(await batch.sync((await service.prepareReportSources()).candidates), 'ReconciliationRequired');
+  await batch.sync((await service.prepareReportSources()).candidates);
+  assert.equal(batch.submissions.filter(type => type === 'call').length, 1);
+  assert.equal(batch.store.rows.find(row => row.RECORD_TYPE === 'call').SYNC_STATUS, 'ReconciliationRequired');
+  assert.equal(batch.tables.get('final_test_result').size, 0);
+});
+
+test('preparation requires the same signed closed inventory again and never accepts raw facts', async () => {
+  const f = setup();
+  await f.connected();
+  const input = inventoryInput(f, [1]);
+  const held = { code: 'TELNYX_EVIDENCE_HELD' };
+  const wrong = id('other cohort');
+  assert.equal(createRuntimeService(f.host).prepareReportSources, undefined);
+  assert.throws(() => preparation(f, input, null), held);
+  assert.throws(() => preparation(f, { ...input, readCompleteScope: () => assert.fail() }, wrong), held);
+  await assert.rejects(preparation(f, input, wrong).prepareReportSources(), held);
+  await expire(f);
+  const proof = await inventory(f, input);
+  const before = structuredClone(f.host.store.rows);
+  const service = preparation(f, input, proof.inventoryDigest);
+  await assert.rejects(service.prepareReportSources({ rows: [] }), held);
+  await assert.rejects(preparation(f, input, wrong).prepareReportSources(), held);
+  await assert.rejects(preparation(f, inventoryInput(f), proof.inventoryDigest).prepareReportSources(), held);
+  assert.deepEqual(f.host.store.rows, before);
+  f.receipts.find(row => row.RECEIPT_KIND === 'telnyx_terminal').STATUS = 'Processing';
+  await assert.rejects(service.prepareReportSources(), held);
 });
 
 test('partial, stale, duplicate and self-consistent but foreign Analytics results never reconcile', async () => {

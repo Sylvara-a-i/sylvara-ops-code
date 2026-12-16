@@ -372,10 +372,14 @@ function createAnalyticsSyncService(options) {
       return result('ReconciliationRequired', { claimed: rows.length, failed: rows.length });
     }
     const nowIso = iso(nowMs);
+    // The daily metric's immutable version is the latest source timestamp.
+    // Simultaneous calls split across batches must share one complete rollup.
+    // Checkpoint each verified batch so the final sibling can advance.
+    const deferRollup = last.RECORD_TYPE === 'call' && await store.hasUnresolvedRollupPeer(last);
     await store.upsertCheckpoint(checkpointRow(last, last.RECORD_TYPE, nowIso,
       iso(nowMs + config.staleAfterMs)));
     let dailyMetricsEnsured = 0;
-    if (last.RECORD_TYPE === 'call') {
+    if (last.RECORD_TYPE === 'call' && !deferRollup) {
       const callRows = (await store.listRollupCalls(
         last,
         last.BATCH_KEY,
@@ -396,7 +400,17 @@ function createAnalyticsSyncService(options) {
         sourceRevision: config.sourceRevision,
       });
       const metricRow = createOutboxRow('daily_metric', metric, nowIso);
-      const readback = await store.ensureOutbox(metricRow);
+      let readback;
+      try {
+        readback = await store.ensureOutbox(metricRow);
+      } catch (error) {
+        // A lease expiring cannot settle an uncertain insert or supersede a
+        // conflicting daily version. Preserve the completed call readback.
+        if (!(error instanceof AnalyticsSyncError) || !['OUTBOX_WRITE_AMBIGUOUS',
+          'DURABLE_IDEMPOTENCY_CONFLICT', 'DURABLE_OWNERSHIP_AMBIGUOUS'].includes(error.code)) throw error;
+        await quarantine(rows, error.code, nowMs);
+        return result('ReconciliationRequired', { claimed: rows.length, failed: rows.length });
+      }
       parseOutboxRow(readback, config.environment);
       dailyMetricsEnsured = 1;
     }
@@ -412,7 +426,7 @@ function createAnalyticsSyncService(options) {
     // injected owner must assemble fresh independent readbacks and canonical
     // call details. Neither raw facts nor credentials enter this event.
     let reportDraftStatus;
-    if (onReconciledScope && last.ENGAGEMENT_TYPE === 'free_test'
+    if (!deferRollup && onReconciledScope && last.ENGAGEMENT_TYPE === 'free_test'
       && ['deployment', 'call', 'final_test_result'].includes(last.RECORD_TYPE)) {
       try {
         const completion = await onReconciledScope(Object.freeze({

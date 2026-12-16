@@ -3,6 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
+const { identifier } = require('../functions/revenue_desk_call_gateway/lib/validation');
 const { unwrapRows, sqlValue } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { check } = require('./ledger');
 
@@ -13,6 +14,14 @@ const TABLE = 'DemoVoiceEffectsV1';
 const KEY = /^[a-f0-9]{64}$/;
 const TYPES = new Set(['admission', 'request', 'submission', 'inbox', 'office']);
 class EffectPending extends Error {}
+
+function officeReference(value) {
+  const ref = identifier(value, 'office reference');
+  // A missing send response leaves no provider reference to compare against.
+  // Transport identifiers still cannot stand in for a person's action.
+  check(!/^(?:mail|inbox)_/i.test(ref));
+  return ref;
+}
 
 // Pure construction shared with the isolated synthetic storage job. Creating
 // a row confers no dispatch rights and performs no SDK operation.
@@ -27,7 +36,7 @@ function createEffectRows(keySecret) {
 
   // Payload is either a minimized request for an encrypted Text column or a
   // keyed receipt digest. Never store webhook bodies, assistant text or mail.
-  function effect(kind, key, binding, report = null, admission = null) {
+  function effect(kind, key, binding, report = null, evidence = null) {
     check(TYPES.has(kind) && typeof key === 'string' && /^(?:demo_)?[a-f0-9]{64}$/.test(key)
       && typeof binding === 'string' && KEY.test(binding));
     if (kind === 'request') {
@@ -40,14 +49,24 @@ function createEffectRows(keySecret) {
     const operation = digest('operation', kind, key);
     const owner = randomUUID();
     const content = report ?? binding;
+    let call;
     if (kind === 'admission') {
+      const admission = evidence;
       check(admission?.admissionKey === binding && admission.provider === 'telnyx'
         && typeof admission.callKey === 'string' && /^call_[a-f0-9]{64}$/.test(admission.callKey)
         && [admission.carrierLegRef, admission.consentReceiptRef].every(v => typeof v === 'string' && KEY.test(v)));
-    } else check(admission === null);
-    const call = admission?.callKey.slice(5) ?? digest('other-call', operation);
-    const leg = admission?.carrierLegRef ?? digest('other-leg', operation);
-    const receipt = admission?.consentReceiptRef ?? digest('other-receipt', operation);
+      call = admission.callKey.slice(5);
+    } else if (kind === 'office') {
+      // The second unique column prevents the same independent office
+      // event from being attributed to two requests on different workers.
+      check(evidence && Reflect.ownKeys(evidence).length === 1 && Object.hasOwn(evidence, 'officeRef'));
+      call = digest('office-reference/1', officeReference(evidence.officeRef));
+    } else {
+      check(evidence === null);
+      call = digest('other-call', operation);
+    }
+    const leg = kind === 'admission' ? evidence.carrierLegRef : digest('other-leg', operation);
+    const receipt = kind === 'admission' ? evidence.consentReceiptRef : digest('other-receipt', operation);
     return seal({ operation, kind, binding, content, owner, call, leg, receipt });
   }
   // The operation stays unique across recipients. A different envelope or
@@ -88,4 +107,4 @@ function createEffectReader({ auditor, keySecret, timeoutMs }) {
   };
 }
 
-module.exports = { createEffectReader, createEffectRows, EffectPending, TABLE };
+module.exports = { createEffectReader, createEffectRows, EffectPending, TABLE, officeReference };

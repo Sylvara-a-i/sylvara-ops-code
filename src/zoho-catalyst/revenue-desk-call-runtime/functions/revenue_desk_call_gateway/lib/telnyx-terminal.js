@@ -4,7 +4,7 @@
 // readbacks, never Telnyx webhook bodies or caller-selected tenant metadata.
 const { KeyObject, randomUUID, verify } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
-const { canonicalJson, sha256, callFact, deploymentFact, normalizeFactTimestamps } = require('./analytics-outbox');
+const { canonicalJson, sha256, callFact, deploymentFact, normalizeFactTimestamps, createOutboxRow } = require('./analytics-outbox');
 const { crmReportSourceSet } = require('./crm-report-outbox');
 const { keyedDigest, publicCorrelationId } = require('./security');
 const { invariant } = require('./errors');
@@ -93,9 +93,14 @@ function createTerminalReader(input, runtime) {
   const { admissionKey, terminalKey, readAdmission, readTerminal, admissionRef } = input;
   const { readAdmissionInventory, readTerminalInventory, readCompleteScope } = input;
   const compareSources = Object.hasOwn(input, 'readCompleteScope');
-  const inventoryOnly = compareSources || readAdmissionInventory !== undefined || readTerminalInventory !== undefined;
+  const prepareSources = Object.hasOwn(input, 'prepareForInventoryDigest');
+  const expectedInventory = input.prepareForInventoryDigest;
+  if (prepareSources) requireEvidence(!compareSources && digest(expectedInventory));
+  const inventoryOnly = compareSources || prepareSources
+    || readAdmissionInventory !== undefined || readTerminalInventory !== undefined;
   if (inventoryOnly) exact(input, ['binding', 'admissionKey', 'terminalKey',
-    'readAdmissionInventory', 'readTerminalInventory', ...(compareSources ? ['readCompleteScope'] : [])]);
+    'readAdmissionInventory', 'readTerminalInventory', ...(compareSources ? ['readCompleteScope'] : []),
+    ...(prepareSources ? ['prepareForInventoryDigest'] : [])]);
   if (compareSources) requireEvidence(typeof readCompleteScope === 'function'
     && readCompleteScope !== readAdmissionInventory && readCompleteScope !== readTerminalInventory);
   const pin = Object.freeze({ ...input.binding });
@@ -512,7 +517,7 @@ function createTerminalReader(input, runtime) {
     return hashes.sort();
   }
 
-  async function compareReportSources(d, deploymentRow, before, started, result) {
+  async function reportSources(d, deploymentRow, before, started, result) {
     // A connected call is still unresolved. The existing projection omits
     // duration, lead value and follow-up when there is no approved evidence.
     const deployment = normalizeFactTimestamps('deployment', deploymentFact(config, d, deploymentRow));
@@ -523,6 +528,17 @@ function createTerminalReader(input, runtime) {
     const versions = before.rows.map(row => ['c:' + row.CALL_KEY.slice('call_'.length), Number(row.CALL_VERSION)])
       .sort(([a], [b]) => a < b ? -1 : 1);
     const sourceSet = crmReportSourceSet(config, d, versions);
+    if (prepareSources) {
+      // These are private candidates for a separate, approved outbox writer.
+      // Never insert here. Even a Pending row can wake a connected sync job.
+      requireEvidence(expectedInventory === result.inventoryDigest);
+      const at = new Date(started).toISOString();
+      const rows = [createOutboxRow('deployment', deployment, at),
+        ...facts.sort((a, b) => a.RECORD_KEY < b.RECORD_KEY ? -1 : 1)
+          .map(fact => createOutboxRow('call', fact, at))];
+      return Object.freeze({ ...result, status: 'AnalyticsSourcesPreparedReportHeld',
+        candidates: Object.freeze(rows) });
+    }
     const partition = Object.freeze({ CLIENT_KEY: deployment.CLIENT_KEY, DEPLOYMENT_KEY: deployment.DEPLOYMENT_KEY,
       CONFIGURATION_VERSION: deployment.CONFIGURATION_VERSION, ENGAGEMENT_TYPE: deployment.ENGAGEMENT_TYPE,
       ENVIRONMENT: deployment.ENVIRONMENT, SOURCE_REVISION: deployment.SOURCE_REVISION });
@@ -617,9 +633,10 @@ function createTerminalReader(input, runtime) {
     const result = Object.freeze({ status: 'InventoryVerifiedReportHeld', connectedCalls: identities.length,
       inFlightOvershoot: Math.max(0, identities.length - d.callLimit),
       inventoryDigest: seal('inventory', scope, d.stoppedAt, d.stopReason, d.countVersion, JSON.stringify(identities)) });
-    return compareSources ? compareReportSources(d, deploymentRow, before, started, result) : result;
+    return compareSources || prepareSources ? reportSources(d, deploymentRow, before, started, result) : result;
   }
   if (compareSources) return Object.freeze({ reconcileReportSources: reconcileInventory });
+  if (prepareSources) return Object.freeze({ prepareReportSources: reconcileInventory });
   return Object.freeze(inventoryOnly ? { reconcileInventory } : { admit, settle });
 }
 

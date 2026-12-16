@@ -90,6 +90,24 @@ function reportReadFixture(respond) {
   return { scope, statements, durable };
 }
 
+test('pending rollup peer lookup covers the exact day and timestamp beyond the due page', async () => {
+  const seed = outboxRow();
+  for (const pending of [true, false]) {
+    const { durable, statements } = reportReadFixture(() => pending ? [{ [OUTBOX]: { OUTBOX_KEY: key('f') } }] : []);
+    assert.equal(await durable.hasUnresolvedRollupPeer(seed), pending);
+    assert.equal(statements.length, 1);
+    const [sql] = statements;
+    assert.match(sql, /^SELECT OUTBOX_KEY FROM AnalyticsSyncOutbox WHERE ROW_SCHEMA_VERSION = 2/);
+    for (const column of ['RECORD_TYPE', 'ENVIRONMENT', 'CLIENT_KEY', 'DEPLOYMENT_KEY', 'CONFIGURATION_VERSION',
+      'ENGAGEMENT_TYPE', 'METRIC_VERSION', 'SOURCE_DATE_UTC', 'SOURCE_MODIFIED_AT']) {
+      assert.equal(literal(sql, column), seed[column]);
+    }
+    assert.ok(sql.includes(`RECORD_KEY > '${seed.RECORD_KEY}'`));
+    assert.match(sql, /SYNC_STATUS IS NULL OR SYNC_STATUS != 'Succeeded'\) LIMIT 1$/);
+    assert.doesNotMatch(sql, /NEXT_ATTEMPT_AT|BATCH_KEY/);
+  }
+});
+
 test('report source cancellation stops partition enumeration after a pending query', async () => {
   const controller = new AbortController();
   let release;

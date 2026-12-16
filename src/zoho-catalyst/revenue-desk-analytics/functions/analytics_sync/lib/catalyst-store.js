@@ -200,20 +200,35 @@ function createCatalystStore(app, config) {
     return rows.filter((row) => !TERMINAL_STATUSES.has(row.SYNC_STATUS));
   }
 
-  async function listRollupCalls(seed, batchKey, limit) {
+  function dailyCallGrain(seed) {
     invariant(seed.RECORD_TYPE === 'call' && seed.ENVIRONMENT === 'development'
-      && /^\d{4}-\d{2}-\d{2}$/.test(seed.SOURCE_DATE_UTC)
-      && /^[a-f0-9]{64}$/.test(batchKey)
-      && Number.isSafeInteger(limit) && limit >= 1 && limit <= config.maxRollupCalls,
+      && /^\d{4}-\d{2}-\d{2}$/.test(seed.SOURCE_DATE_UTC),
     'ROLLUP_QUERY_INVALID', 'Analytics daily-rollup query is invalid.');
-    const rows = await query(outbox, `SELECT * FROM ${outbox} WHERE ROW_SCHEMA_VERSION = 2`
+    return `FROM ${outbox} WHERE ROW_SCHEMA_VERSION = 2`
       + ` AND RECORD_TYPE = 'call' AND ENVIRONMENT = ${sqlValue(seed.ENVIRONMENT)}`
       + ` AND CLIENT_KEY = ${sqlValue(seed.CLIENT_KEY)}`
       + ` AND DEPLOYMENT_KEY = ${sqlValue(seed.DEPLOYMENT_KEY)}`
       + ` AND CONFIGURATION_VERSION = ${sqlValue(seed.CONFIGURATION_VERSION)}`
       + ` AND ENGAGEMENT_TYPE = ${sqlValue(seed.ENGAGEMENT_TYPE)}`
       + ` AND METRIC_VERSION = ${sqlValue(seed.METRIC_VERSION)}`
-      + ` AND SOURCE_DATE_UTC = ${sqlValue(seed.SOURCE_DATE_UTC)}`
+      + ` AND SOURCE_DATE_UTC = ${sqlValue(seed.SOURCE_DATE_UTC)}`;
+  }
+
+  async function hasUnresolvedRollupPeer(last) {
+    // Check beyond the current batch and any scheduling delay. Earlier keys
+    // already passed hasOlderUnresolved. One later sibling is enough to defer.
+    const rows = await query(outbox, `SELECT OUTBOX_KEY ${dailyCallGrain(last)}`
+      + ` AND SOURCE_MODIFIED_AT = ${sqlValue(last.SOURCE_MODIFIED_AT)}`
+      + ` AND RECORD_KEY > ${sqlValue(last.RECORD_KEY)}`
+      + " AND (SYNC_STATUS IS NULL OR SYNC_STATUS != 'Succeeded') LIMIT 1");
+    return rows.length > 0;
+  }
+
+  async function listRollupCalls(seed, batchKey, limit) {
+    invariant(/^[a-f0-9]{64}$/.test(batchKey)
+      && Number.isSafeInteger(limit) && limit >= 1 && limit <= config.maxRollupCalls,
+    'ROLLUP_QUERY_INVALID', 'Analytics daily-rollup query is invalid.');
+    const rows = await query(outbox, `SELECT * ${dailyCallGrain(seed)}`
       + ` AND (SYNC_STATUS = 'Succeeded' OR (SYNC_STATUS = 'Claimed'`
       + ` AND PROVIDER_STATE = ${sqlValue(FULL_FACT_VERIFIED)} AND BATCH_KEY = ${sqlValue(batchKey)}))`
       + ` ORDER BY SOURCE_MODIFIED_AT ASC, RECORD_KEY ASC LIMIT ${limit + 1}`);
@@ -551,7 +566,7 @@ function createCatalystStore(app, config) {
   }
 
   return Object.freeze({
-    listDue, listBatch, listRollupCalls, ensureOutbox, claim, patchClaim,
+    listDue, listBatch, hasUnresolvedRollupPeer, listRollupCalls, ensureOutbox, claim, patchClaim,
     hasOlderUnresolved, hasOutboxOwnershipConflict, upsertCheckpoint, readiness,
     listReportRows, getReportCheckpoint, reattestReportCheckpoint,
   });

@@ -41,6 +41,25 @@ in-flight overshoot. A pending admission, partial read, inconsistent cutoff
 or changed deployment holds reconciliation. This check never completes an
 intake, establishes a commercial result or releases a report.
 
+After a successful inventory review, construct a separate private reader
+with the same binding, signers and inventory readers plus
+`prepareForInventoryDigest` from that review. Its sole operation,
+`prepareReportSources()`, repeats the two signed reads and requires the
+same closed cohort. The result contains immutable v2 Analytics outbox
+candidates for one deployment and each connected call. No final result
+is created. Keep these candidates private. They carry opaque identifiers
+and can include a minimized baseline. The digest identifies the inventory
+and grants no permission to write. Preparation never queues a row or
+starts a job.
+
+Before a separately approved native sync, hold all import triggers while
+staging the complete reviewed cohort. Reconcile each outbox key and provider
+version against independent readback. A matching existing row keeps its
+state, including any outstanding import. Stop on a missing, changed or
+ambiguous write. Do not resubmit. The offline tests exercise the Analytics
+service with synthetic storage and transport, including a late 25th call,
+concurrent settlements, a lost import acknowledgment and duplicate preparation.
+
 With the independently bound Analytics `readCompleteScope` provider, the
 private inventory composition instead exposes `reconcileReportSources()`.
 It verifies the signed inventory first, projects the deployment and call

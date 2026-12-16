@@ -57,7 +57,7 @@ function fixture() {
 test('each observation is isolated by call and stage, including blind assignment and mail receipt stages', async () => {
   const f = fixture();
   for (const stage of ['prepared', 'assigned', 'playing', 'digit', 'created', 'ended', 'hangup', 'intake', 'blocked',
-    'disconnect', 'mail_claim', 'mail_result', 'mail_inbox']) {
+    'disconnect', 'mail_claim', 'mail_result', 'mail_inbox', 'mail_office']) {
     const input = { callKey, stage, content: encrypt(1) };
     const expected = { content: input.content, command: null };
     assert.equal(await f.effects.readProgress({ callKey, stage }), null);
@@ -65,8 +65,8 @@ test('each observation is isolated by call and stage, including blind assignment
     assert.deepEqual(await f.open().readProgress({ callKey, stage }), expected);
     assert.equal(await f.open().readProgress({ callKey: 'call_' + hex('f'), stage }), null);
   }
-  assert.equal(f.rows.size, 13);
-  assert.equal(new Set([...f.rows.values()].map(row => row.CALL_KEY)).size, 13);
+  assert.equal(f.rows.size, 14);
+  assert.equal(new Set([...f.rows.values()].map(row => row.CALL_KEY)).size, 14);
 });
 
 test('two independent ciphertexts for identical observations resolve to the single stored winner', async () => {
