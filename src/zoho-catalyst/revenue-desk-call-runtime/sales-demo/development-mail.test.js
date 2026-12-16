@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { keySecret, qaMailbox, mailFrom, NOW } = require('./demo-fixture');
+const { catalystSender, mailTarget, keySecret, qaMailbox, mailFrom, NOW } = require('./demo-fixture');
 const { requestRow } = require('./development-mail-proof');
 const { developmentMailKeys, developmentMailIntent,
   readDevelopmentDelivery, runDevelopmentMail } = require('./development-mail');
@@ -32,14 +32,12 @@ function fixture() {
     return [state.proof, ...state.rows].map(item => ({ DemoVoiceEffectsV1: { ...item } }));
   } }) };
   const identity = { environment: 'Development', dataCenter: 'US', expiresAt: NOW + 120000 };
-  const outbound = { ...identity, connectionId: 'send', accountId: '100', address: mailFrom,
-    scope: 'ZohoMail.messages.CREATE', soleRecipient: qaMailbox, fetch(url, init) {
-      const body = JSON.parse(init.body);
-      state.posts.push(body);
-      if (state.lost) throw new Error('unconfirmed');
-      return ok({ ...body, messageId: '401' });
-    } };
-  const audit = { ...identity, connectionId: 'audit', accountId: '200', address: qaMailbox,
+  const outbound = catalystSender(identity, data => {
+    state.posts.push(data);
+    if (state.lost) throw new Error('unconfirmed');
+    return Response.json({ status: 'success', data });
+  });
+  const audit = { ...identity, retries: 0, connectionId: 'audit', accountId: '200', address: qaMailbox,
     scope: 'ZohoMail.messages.READ', dedicated: true, inboxFolderId: '300', forwardingDisabled: true,
     fetch(url, init) {
       state.reads.push(init.method);
@@ -50,7 +48,7 @@ function fixture() {
         hasAttachment: '0', hasInline: 'false' }]);
     } };
   const mail = { enabled: true, environment: 'Development', dataCenter: 'US', keySecret, mailFrom, qaMailbox,
-    senderAccountId: '100', inboxAccountId: '200', inboxFolderId: '300', outbound, audit };
+    ...mailTarget, inboxAccountId: '200', inboxFolderId: '300', outbound, audit };
   const authority = { approved: true, projectId: binding.projectId, notBefore: NOW, expiresAt: NOW + 60000,
     messageKey: developmentMailIntent({ row, binding, mail }) };
   const run = (mode, overrides = {}) => runDevelopmentMail({ row, binding, writer, auditor, now, mail,
@@ -69,8 +67,8 @@ test('one sterile notification, independently read inbox and separately observed
   const [message] = state.posts;
   assert.match(message.content, /Synthetic Development.*\nDrains - Fictional slow drain/);
   assert.doesNotMatch(JSON.stringify(message), /Alex|Example Lane|5550109|555-0107/);
-  assert.equal(message.toAddress, qaMailbox);
-  assert.equal(message.mailFormat, 'plaintext');
+  assert.deepEqual(message.to_email, [qaMailbox]);
+  assert.equal(message.html_mode, false);
   assert.match(message.subject, /^Demo internal QA request demo_[a-f0-9]{64}$/);
   state.at += 2000;
   await run('reconcile');
@@ -101,14 +99,14 @@ test('one sterile notification, independently read inbox and separately observed
 });
 
 test('lost POST response survives restart and remains uncertain even when independent receipt is later proved', async () => {
-  const { state, run, read } = fixture();
+  const { state, run, read, mail } = fixture();
   state.lost = true;
   assert.deepEqual(await run('submit'), { status: 'uncertain' });
   assert.deepEqual(await run('submit'), { status: 'uncertain' });
   state.at += 2000;
   state.mailbox = state.posts[0];
   const expected = { status: 'uncertain', receivedAt: NOW + 1000 };
-  assert.deepEqual(await run('reconcile'), expected);
+  assert.deepEqual(await run('reconcile', { mail: { ...mail, outbound: undefined } }), expected);
   assert.deepEqual(read(), expected);
   assert.equal(state.posts.length, 1);
   assert.deepEqual(state.rows.map(r => r.KIND), ['notification', 'inbox']);
@@ -134,7 +132,8 @@ test('no authority, shared connections, changed binding or mismatched proof bloc
     { row: { ...row, CONTENT: '{}' } }, { mail: undefined }, { mail: { ...mail, enabled: false } },
     { mail: { ...mail, environment: 'Production' } }, { mail: { ...mail, audit: mail.outbound } },
     { mail: { ...mail, audit: { ...mail.audit, forwardingDisabled: false } } },
-    { mail: { ...mail, inboxAccountId: mail.senderAccountId } }, { mail: { ...mail, audit: null } },
+    { mail: { ...mail, projectId: '202' } }, { mail: { ...mail, readerOnly: true } },
+    { mail: { ...mail, inboxAccountId: '999' } }, { mail: { ...mail, audit: null } },
     ...[{ approved: false }, { notBefore: NOW + 1 }, { expiresAt: NOW }, { expiresAt: NOW + 7200001 },
       { messageKey: 'wrong' }, { projectId: '202' }].map(drift => ({ authority: { ...authority, mode: 'submit', ...drift } }))]) {
     assert.deepEqual(await run('submit', overrides), { status: 'held' });

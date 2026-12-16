@@ -3,9 +3,11 @@
 // Private Development composition. These are two independently signed internal
 // readbacks, never Telnyx webhook bodies or caller-selected tenant metadata.
 const { KeyObject, randomUUID, verify } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { canonicalJson, sha256 } = require('./analytics-outbox');
 const { keyedDigest, publicCorrelationId } = require('./security');
 const { invariant } = require('./errors');
+const { assertStoppedReportEvidence } = require('./route-control-service');
 const { assertExecutionTimingSupported, assertNotificationHandoffReady, isPlainObject } = require('./validation');
 
 const PURPOSE = 'telnyx_free_test_development_v1';
@@ -13,6 +15,7 @@ const ADMISSION = ['scope', 'admissionRef', 'sessionRef', 'legRef', 'consentRef'
   'consent', 'preConsentMedia', 'consentedAt', 'admittedAt', 'handledCount'];
 const TERMINAL = ['admissionDigest', 'admissionSeal', 'sessionRef', 'legRef', 'conversationRef', 'status',
   'connectedAt', 'conversationEndedAt', 'disconnectedAt', 'aiDurationMs'];
+const INVENTORY = ['scope', 'challenge', 'stoppedAt', 'stopReason', 'status', 'observedAt', 'count', 'entriesDigest'];
 const RECEIPT_FIELDS = ['EVENT_KEY', 'RECEIPT_KIND', 'EVENT_TYPE', 'CALL_KEY', 'CORRELATION_ID',
   'DEPLOYMENT_ID', 'PAYLOAD_FINGERPRINT', 'EVENT_DATA_JSON', 'SOURCE_REVISION', 'SOURCE_ENVIRONMENT'];
 
@@ -33,31 +36,42 @@ function stored(text) {
   try { return JSON.parse(text); } catch { requireEvidence(false); }
 }
 
-async function signedRead(reader, key, kind, fields, reference, timeoutMs) {
+function flatFacts(facts, fields) {
+  exact(facts, fields);
+  requireEvidence(Object.values(facts).every(value => value === null
+    || Number.isSafeInteger(value) || (typeof value === 'string' && value.length <= 64)));
+}
+
+async function signedRead(reader, key, kind, fields, reference, timeoutMs, entryFields = null) {
   const controller = new AbortController();
   let timer;
-  let rows;
+  let record;
   try {
-    rows = await Promise.race([
+    const rows = await Promise.race([
       new Promise((_, reject) => {
         timer = setTimeout(() => { controller.abort(); reject(); }, timeoutMs);
       }),
       reader(Object.freeze(reference), controller.signal),
     ]);
+    requireEvidence(Array.isArray(rows) && rows.length === 1);
+    if (entryFields) requireEvidence(Array.isArray(rows[0]?.entries) && rows[0].entries.length < 100);
+    record = structuredClone(rows[0]);
   } catch {
     requireEvidence(false);
   } finally { clearTimeout(timer); }
-  requireEvidence(Array.isArray(rows) && rows.length === 1);
-  const record = structuredClone(rows[0]);
-  exact(record, ['facts', 'signature']);
-  const { facts, signature } = record;
-  exact(facts, fields);
-  requireEvidence(Object.values(facts).every(value => value === null
-    || Number.isSafeInteger(value) || (typeof value === 'string' && value.length <= 64))
-    && typeof signature === 'string' && /^[a-f0-9]{128}$/.test(signature)
+  exact(record, entryFields ? ['facts', 'signature', 'entries'] : ['facts', 'signature']);
+  const { facts, signature, entries } = record;
+  flatFacts(facts, fields);
+  requireEvidence(typeof signature === 'string' && /^[a-f0-9]{128}$/.test(signature)
     && verify(null, Buffer.from(PURPOSE + '/' + kind + '\0' + canonicalJson(facts)),
       key, Buffer.from(signature, 'hex')));
-  return facts;
+  if (!entryFields) return facts;
+  // Each journal signs its entire ordered inventory, including a true empty
+  // result. A list from the caller or a truncated read is never the inventory.
+  requireEvidence(Array.isArray(entries) && entries.length < 100 && facts.count === entries.length);
+  for (const entry of entries) flatFacts(entry, entryFields);
+  requireEvidence(facts.entriesDigest === sha256(JSON.stringify(entries.map(entry => sha256(canonicalJson(entry))))));
+  return { facts, entries };
 }
 
 function createTerminalReader(input, runtime) {
@@ -65,6 +79,10 @@ function createTerminalReader(input, runtime) {
     insertOwnedCall, countHandledCall, nextMutationTimestamp } = runtime;
   const { EVENT_RECEIPT_TABLE: receipts, CANONICAL_CALL_TABLE: calls } = config.tables;
   const { admissionKey, terminalKey, readAdmission, readTerminal, admissionRef } = input;
+  const { readAdmissionInventory, readTerminalInventory } = input;
+  const inventoryOnly = readAdmissionInventory !== undefined || readTerminalInventory !== undefined;
+  if (inventoryOnly) exact(input, ['binding', 'admissionKey', 'terminalKey',
+    'readAdmissionInventory', 'readTerminalInventory']);
   const pin = Object.freeze({ ...input.binding });
   exact(pin, ['purpose', 'projectId', 'sourceRevision', 'clientId', 'deploymentId', 'configurationVersionId',
     'journeyId', 'activationEventKey', 'routeEvidenceRef', 'accountRef', 'assistantRef',
@@ -73,9 +91,12 @@ function createTerminalReader(input, runtime) {
     && Object.values(pin).every(value => typeof value === 'string' && value.length > 0 && value.length <= 128)
     && pin.purpose === PURPOSE && pin.projectId === config.projectId && pin.sourceRevision === config.sourceRevision
     && runtime.isTelnyxDeployment(pin.deploymentId) && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(pin.deploymentId)
-    && [pin.routeEvidenceRef, pin.accountRef, pin.assistantRef, pin.authorizationRef, pin.noticeRef,
-      admissionRef].every(digest)
-    && [readAdmission, readTerminal].every(reader => typeof reader === 'function') && readAdmission !== readTerminal
+    && [pin.routeEvidenceRef, pin.accountRef, pin.assistantRef, pin.authorizationRef, pin.noticeRef].every(digest)
+    && (inventoryOnly
+      ? [readAdmissionInventory, readTerminalInventory].every(reader => typeof reader === 'function')
+        && readAdmissionInventory !== readTerminalInventory
+      : digest(admissionRef) && [readAdmission, readTerminal].every(reader => typeof reader === 'function')
+        && readAdmission !== readTerminal)
     && [admissionKey, terminalKey].every(key => key instanceof KeyObject && key.type === 'public'
       && key.asymmetricKeyType === 'ed25519') && !admissionKey.equals(terminalKey));
   const scope = sha256(canonicalJson(pin));
@@ -90,17 +111,27 @@ function createTerminalReader(input, runtime) {
     assertExecutionTimingSupported(d.configuration);
     requireEvidence(d.engagementType === 'free_test' && d.capabilityProfile === 'call_gap_monitor_v1'
       && d.reportReconciliationStatus !== 'Completed'
+      && (d.testStatus === 'Stopped' || d.approvalStatus === d.configuredGoLiveApprovalStatus)
       && d.approvalEvidenceValidated && d.activationEvidenceValidated && d.clientId === pin.clientId
       && d.configurationVersionId === pin.configurationVersionId && d.activationEventKey === pin.activationEventKey
       && activation.controlBinding.journeyId === pin.journeyId
       && activation.routeReadbackFingerprint === 'readback_' + sha256(JSON.stringify([
         PURPOSE, 'route', d.approvedRouteFingerprint, scope, ...signerRefs,
-      ]))
-      && admission.consentedAt >= Date.parse(d.actualStartAt) && admission.admittedAt < Date.parse(d.expiresAt)
+      ])));
+    // Activation advances the signed prestate by one. Every distinct count
+    // advances it again. Recovery and a separate stop can advance it further.
+    const minimumCountVersion = activation.expectedDeploymentVersion + 1 + d.handledCount;
+    requireEvidence(d.countVersion >= minimumCountVersion);
+    if (inventoryOnly) return Object.freeze({ ...d, minimumCountVersion });
+    verifyWindow(d, admission);
+    return d;
+  }
+
+  function verifyWindow(d, admission) {
+    requireEvidence(admission.consentedAt >= Date.parse(d.actualStartAt) && admission.admittedAt < Date.parse(d.expiresAt)
       && admission.handledCount >= 0 && admission.handledCount < d.callLimit && admission.handledCount <= d.handledCount
       && (d.testStatus === 'Live' ? !d.stoppedAt && !d.stopReason && !d.rollbackClaimActive
         : ['Completed', 'Stopped'].includes(d.testStatus) && admission.admittedAt < Date.parse(d.stoppedAt)));
-    return d;
   }
 
   const seal = (domain, ...values) => keyedDigest(config.eventSecret, PURPOSE + '/' + domain, values);
@@ -143,7 +174,12 @@ function createTerminalReader(input, runtime) {
   async function readEntry() {
     const admission = await signedRead(readAdmission, admissionKey, 'admission', ADMISSION,
       { scope, admissionRef }, config.platformTimeoutMs);
-    requireEvidence(admission.scope === scope && admission.admissionRef === admissionRef
+    requireEvidence(admission.admissionRef === admissionRef);
+    return entryFrom(admission);
+  }
+
+  function entryFrom(admission) {
+    requireEvidence(admission.scope === scope && digest(admission.admissionRef)
       && admission.decision === 'after_hours_admitted' && admission.preConsentMedia === 'isolated'
       && admission.consent === 'full_notice_single_fresh_affirmative'
       && [admission.sessionRef, admission.legRef, admission.consentRef].every(digest)
@@ -153,7 +189,7 @@ function createTerminalReader(input, runtime) {
     return { admission, admissionDigest: sha256(canonicalJson(admission)), callKey,
       correlationId: publicCorrelationId(config.eventSecret, [PURPOSE, callKey]),
       ownerKeys: ownerKinds.map(kind => keyFor(kind, admission[kind + 'Ref'])),
-      proofKey: keyFor('admission-proof', admissionRef) };
+      proofKey: keyFor('admission-proof', admission.admissionRef) };
   }
 
   async function live(entry) {
@@ -184,6 +220,10 @@ function createTerminalReader(input, runtime) {
 
   async function original(entry, deployment) {
     const [proof, ...owners] = await Promise.all([entry.proofKey, ...entry.ownerKeys].map(find));
+    return verifyOriginal(entry, deployment, proof, owners);
+  }
+
+  function verifyOriginal(entry, deployment, proof, owners) {
     const at = proof?.PROCESSED_AT;
     const data = proofData(entry, owners, at);
     immutable(proof, receipt(entry, 'admission', entry.proofKey, data, at));
@@ -225,6 +265,7 @@ function createTerminalReader(input, runtime) {
           && [events, conversations].every(groupRows => groupRows.filter(proof =>
             linked(proof) && proof.PAYLOAD_FINGERPRINT === fact.evidenceDigest).length === 1);
       }) && d.countedCallKeys.every(key => rows.some(row => row.CALL_KEY === key)));
+    return { rows, events, conversations, proofs, owners };
   }
 
   async function admit(...args) {
@@ -257,16 +298,10 @@ function createTerminalReader(input, runtime) {
     return Object.freeze({ status: 'AdmissionRecorded', duplicate, admissionSeal });
   }
 
-  async function settle(...args) {
-    requireEvidence(args.length === 0);
-    const entry = await readEntry();
+  // Live settlement and the independent report pass must reconstruct the
+  // exact same canonical record, including an unknown AI duration.
+  function terminalFacts(entry, deployment, { committedAt, admissionSeal }, terminal) {
     const { admission, admissionDigest, callKey, correlationId } = entry;
-    const deployment = await approvedDeployment(admission);
-    const { committedAt, admissionSeal } = await original(entry, deployment);
-    // The independent connection record must already carry the admission
-    // seal. Never supply it as a lookup parameter to the terminal signer.
-    const terminal = await signedRead(readTerminal, terminalKey, 'terminal', TERMINAL,
-      { scope, admissionRef, admissionDigest }, config.platformTimeoutMs);
     const { connectedAt, conversationEndedAt, disconnectedAt, aiDurationMs } = terminal;
     const window = Math.min(conversationEndedAt, disconnectedAt) - connectedAt;
     requireEvidence(terminal.admissionDigest === admissionDigest && terminal.admissionSeal === admissionSeal
@@ -276,21 +311,11 @@ function createTerminalReader(input, runtime) {
       && connectedAt >= committedAt && window > 0 && Math.max(conversationEndedAt, disconnectedAt) <= now()
       && (aiDurationMs === null || (Number.isSafeInteger(aiDurationMs) && aiDurationMs > 0 && aiDurationMs <= window)));
 
-    async function verifyAdmission() {
-      requireEvidence((await readEntry()).admissionDigest === admissionDigest);
-      const current = await approvedDeployment(admission);
-      requireEvidence((await original(entry, current)).admissionSeal === admissionSeal);
-      return current;
-    }
-    await isolated(await verifyAdmission());
-    const eventKey = keyFor('admission', admissionRef);
+    const eventKey = keyFor('admission', admission.admissionRef);
     const evidence = { scope, admissionDigest, admissionSeal, terminalDigest: sha256(canonicalJson(terminal)) };
     const at = new Date(now()).toISOString();
     const event = receipt(entry, 'terminal', eventKey, evidence, at);
     const conversation = receipt(entry, 'conversation', keyFor('conversation', terminal.conversationRef), evidence, at);
-    async function verifyConversation() {
-      immutable(await find(conversation.EVENT_KEY), conversation);
-    }
     // Keep AI time independent of the carrier window. Never pass these facts
     // through the Retell duration, analysis, notification or billing contracts.
     const canonical = {
@@ -316,6 +341,32 @@ function createTerminalReader(input, runtime) {
         && row.ENDED_AT === canonical.endedAt && row.OUTCOME === 'unresolved' && row.NOTIFICATION_STATE === null
         && row.PROCESSING_STATE === 'AwaitingAnalysis' && typeof row.HANDLED_RECORDED === 'boolean');
     }
+    return { event, conversation, canonical, checkCall, at };
+  }
+
+  async function settle(...args) {
+    requireEvidence(args.length === 0);
+    const entry = await readEntry();
+    const { admission, admissionDigest, callKey, correlationId } = entry;
+    const deployment = await approvedDeployment(admission);
+    const proof = await original(entry, deployment);
+    const { committedAt, admissionSeal } = proof;
+    // The independent connection record must already carry the admission
+    // seal. Never supply it as a lookup parameter to the terminal signer.
+    const terminal = await signedRead(readTerminal, terminalKey, 'terminal', TERMINAL,
+      { scope, admissionRef, admissionDigest }, config.platformTimeoutMs);
+    const { event, conversation, canonical, checkCall, at } = terminalFacts(entry, deployment, proof, terminal);
+    const eventKey = event.EVENT_KEY;
+    async function verifyAdmission() {
+      requireEvidence((await readEntry()).admissionDigest === admissionDigest);
+      const current = await approvedDeployment(admission);
+      requireEvidence((await original(entry, current)).admissionSeal === admissionSeal);
+      return current;
+    }
+    async function verifyConversation() {
+      immutable(await find(conversation.EVENT_KEY), conversation);
+    }
+    await isolated(await verifyAdmission());
     const existing = await store.unique(calls, 'CALL_KEY', callKey);
     if (existing) checkCall(existing);
     const prior = await find(eventKey);
@@ -361,7 +412,131 @@ function createTerminalReader(input, runtime) {
       && (await verifyAdmission()).countedCallKeys.includes(callKey));
     return Object.freeze({ status: 'ConnectedIntakeHeld', duplicate: Boolean(claim.terminal) });
   }
-  return Object.freeze({ admit, settle });
+
+  async function closedDeployment() {
+    const d = await approvedDeployment();
+    const cutoff = Date.parse(d.stoppedAt);
+    requireEvidence(cutoff >= Date.parse(d.actualStartAt) && cutoff <= now());
+    if (d.testStatus === 'Stopped') return assertStoppedReportEvidence(store, d, config);
+    requireEvidence(d.testStatus === 'Completed' && !d.rollbackClaimActive
+      && ((d.stopReason === 'seven_day_limit_reached' && d.stoppedAt === d.expiresAt)
+        || (d.stopReason === 'call_limit_reached' && d.handledCount >= d.callLimit
+          && cutoff < Date.parse(d.expiresAt))));
+    return d;
+  }
+
+  async function inventoryRows(d) {
+    const snapshot = await isolated(d, true);
+    const { rows, events, conversations, proofs, owners } = snapshot;
+    const groups = [events, conversations, proofs, ...owners];
+    requireEvidence([rows, ...groups].every(group => group.length === d.handledCount
+        && group.every(row => /^[1-9][0-9]*$/.test(String(row.ROWID))))
+      && new Set(groups.flat().map(row => String(row.ROWID))).size === groups.length * d.handledCount
+      && new Set(rows.map(row => String(row.ROWID))).size === d.handledCount
+      && !(await store.queryBounded(config.tables.NOTIFICATION_TABLE, 'DEPLOYMENT_ID',
+        pin.deploymentId, 'UPDATED_AT', 1)).length);
+    return snapshot;
+  }
+
+  function verifyCountOrder(d, windows) {
+    const cutoff = Date.parse(d.stoppedAt);
+    let earliest = Date.parse(d.actualStartAt);
+    // A count is committed between receipt and completion. Overlapping
+    // workers can finish in either order, so compare feasible count times
+    // in the counter's append order rather than sorting by hangup.
+    for (const [index, key] of d.countedCallKeys.entries()) {
+      const window = windows.get(key);
+      requireEvidence(window && window.priorCount <= index);
+      earliest = Math.max(earliest, window.received);
+      if (index + 1 === d.callLimit) {
+        // A count stop is part of this exact mutation. A different stop
+        // can win only if the 25th count did not already occur before it.
+        if (d.stopReason === 'call_limit_reached') requireEvidence(earliest <= cutoff);
+        earliest = Math.max(earliest, cutoff);
+      }
+      requireEvidence(earliest <= window.processed);
+    }
+    // A late count may record expiry in its own mutation. If the last
+    // append had already finished, only a separate stop could close the test.
+    const last = windows.get(d.countedCallKeys.at(-1));
+    if (d.testStatus === 'Stopped' || !last || last.processed < cutoff) {
+      requireEvidence(d.countVersion > d.minimumCountVersion);
+    }
+  }
+
+  // This composition is read-only. Neither source learns our count, call
+  // identities or expected digest. Signers must enumerate closed journals,
+  // including outstanding admissions, independently of the local tables.
+  async function reconcileInventory(...args) {
+    requireEvidence(args.length === 0);
+    const d = await closedDeployment();
+    const deploymentRow = structuredClone(d.row);
+    const before = structuredClone(await inventoryRows(d));
+    const started = now();
+    const reference = { scope, challenge: sha256(randomUUID()), stoppedAt: d.stoppedAt, stopReason: d.stopReason };
+    const [admissions, terminals] = await Promise.all([
+      signedRead(readAdmissionInventory, admissionKey, 'admission_inventory', INVENTORY,
+        reference, config.platformTimeoutMs, ADMISSION),
+      signedRead(readTerminalInventory, terminalKey, 'terminal_inventory', INVENTORY,
+        reference, config.platformTimeoutMs, TERMINAL),
+    ]);
+    for (const { facts } of [admissions, terminals]) {
+      requireEvidence(Object.keys(reference).every(key => facts[key] === reference[key])
+        && facts.status === 'closed_complete' && facts.count === d.handledCount
+        && Number.isSafeInteger(facts.observedAt) && facts.observedAt >= started && facts.observedAt <= now());
+    }
+    const after = await inventoryRows(d);
+    const fresh = await closedDeployment();
+    const finished = now();
+    requireEvidence(isDeepStrictEqual(before, after) && isDeepStrictEqual(deploymentRow, fresh.row)
+      && finished >= Math.max(admissions.facts.observedAt, terminals.facts.observedAt)
+      && finished - started <= config.maxSignatureAgeMs);
+    const { rows, events, conversations, proofs, owners } = after;
+    const remaining = new Set(d.countedCallKeys);
+    const byAdmission = new Map(terminals.entries.map(row => [row.admissionDigest, row]));
+    const windows = new Map();
+    const identities = [];
+    const seen = new Set();
+    function take(group, key) {
+      const row = group.find(item => item.EVENT_KEY === key);
+      requireEvidence(row && !seen.has(key));
+      seen.add(key);
+      return row;
+    }
+    for (const admission of admissions.entries) {
+      const entry = entryFrom(admission);
+      verifyWindow(d, admission);
+      const terminal = byAdmission.get(entry.admissionDigest);
+      requireEvidence(remaining.delete(entry.callKey) && terminal
+        && Math.max(terminal.conversationEndedAt, terminal.disconnectedAt) <= terminals.facts.observedAt);
+      const proof = verifyOriginal(entry, d, take(proofs, entry.proofKey),
+        entry.ownerKeys.map((key, i) => take(owners[i], key)));
+      const { event, conversation, checkCall } = terminalFacts(entry, d, proof, terminal);
+      immutable(take(conversations, conversation.EVENT_KEY), conversation);
+      const settled = take(events, event.EVENT_KEY);
+      requireEvidence(matches(settled, event) && settled.STATUS === 'Completed'
+        && Number(settled.RECEIPT_VERSION) >= 3 && Number(settled.ATTEMPT_COUNT) >= 1
+        && settled.LEASE_EXPIRES_AT === null && settled.LAST_ERROR_CODE === null
+        && Date.parse(settled.RECEIVED_AT) >= Math.max(terminal.conversationEndedAt, terminal.disconnectedAt)
+        && Date.parse(settled.PROCESSED_AT) >= Date.parse(settled.RECEIVED_AT)
+        && Date.parse(settled.PROCESSED_AT) <= started);
+      windows.set(entry.callKey, { priorCount: admission.handledCount,
+        received: Date.parse(settled.RECEIVED_AT), processed: Date.parse(settled.PROCESSED_AT) });
+      const row = rows.find(item => item.CALL_KEY === entry.callKey);
+      checkCall(row);
+      requireEvidence(Number(row.CALL_VERSION) === 2);
+      identities.push([entry.callKey, event.PAYLOAD_FINGERPRINT]);
+    }
+    requireEvidence(!remaining.size && byAdmission.size === identities.length);
+    verifyCountOrder(d, windows);
+    // Independent of signer ordering and the one-time read challenge. No
+    // report, delivery or financial authority is granted by this comparison.
+    identities.sort(([a], [b]) => a < b ? -1 : 1);
+    return Object.freeze({ status: 'InventoryVerifiedReportHeld', connectedCalls: identities.length,
+      inFlightOvershoot: Math.max(0, identities.length - d.callLimit),
+      inventoryDigest: seal('inventory', scope, d.stoppedAt, d.stopReason, d.countVersion, JSON.stringify(identities)) });
+  }
+  return Object.freeze(inventoryOnly ? { reconcileInventory } : { admit, settle });
 }
 
 module.exports = { createTerminalReader };

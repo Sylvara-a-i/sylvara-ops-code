@@ -4,7 +4,7 @@ const https = require('node:https');
 
 // Launch providers use one fresh socket, a bounded response and the Launch deadline.
 // No redirect or retry may replay a POST whose effect is unknown.
-function postOnce(hostname, path, headers, body, signal, allowedStatuses) {
+function postOnce(hostname, path, headers, body, signal, allowedStatuses, parse) {
   return new Promise((resolve, reject) => {
     const req = https.request({
       hostname, path, method: 'POST', agent: false, signal,
@@ -29,7 +29,10 @@ function postOnce(hostname, path, headers, body, signal, allowedStatuses) {
         chunks.push(chunk);
       });
       res.once('end', () => {
-        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        try {
+          const bytes = Buffer.concat(chunks);
+          resolve(parse ? parse(bytes) : JSON.parse(bytes.toString('utf8')));
+        }
         catch { reject(new Error('Launch QA submission is unconfirmed.')); }
       });
     });

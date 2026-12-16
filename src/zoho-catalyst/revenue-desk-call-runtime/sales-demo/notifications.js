@@ -25,6 +25,7 @@ function notification(plan, row, config) {
 
 async function notifyOnce(plan, row, ledger, config, { beforeSend, afterSend, recordAcceptance } = {}) {
   const { timeoutMs, now, submit } = config;
+  check(!config.mailReaderOnly && typeof submit === 'function');
   const packet = notification(plan, row, config);
   const { operationKey, messageKey } = packet;
   const effects = config.telnyx?.effects;
@@ -60,7 +61,8 @@ async function notifyOnce(plan, row, ledger, config, { beforeSend, afterSend, re
       ledger.active(plan);
       const live = ledger.current(plan);
       check(live.conflict === 0 && live.status === 'pending' && live.messageKey === messageKey && now() < until);
-      return submit(packet, { signal: AbortSignal.timeout(left), payloadDigest: row.payloadDigest });
+      return submit(packet, { signal: AbortSignal.timeout(left), payloadDigest: row.payloadDigest,
+        projectId: effects ? effects.projectId : config.mailProjectId });
     }, left);
     exact(response, ['status', 'operationKey', 'messageKey', 'receiptRef']);
     check(now() < until && response.operationKey === operationKey

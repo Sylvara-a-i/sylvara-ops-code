@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { generateKeyPairSync, randomBytes, sign } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { dirname, join } = require('node:path');
-const { fixture, company, keySecret, mailFrom, qaMailbox, NOW, finalNumber, empty, origin } = require('./demo-fixture');
+const { catalystSender, mailTarget, fixture, company, keySecret, mailFrom, qaMailbox, NOW, finalNumber, empty, origin } = require('./demo-fixture');
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { createCatalystEffects } = require('./catalyst-effects');
 const { receptionistTemplate } = require('./telnyx-template');
@@ -53,28 +53,27 @@ function cloud() {
   return { options, open, store: open(), state, rows };
 }
 
-function mailbox(f) {
+function mailbox(f, readerOnly = false) {
   const shared = { environment: 'Development', dataCenter: 'US', expiresAt: NOW + 150000 };
   const ok = data => Response.json({ status: { code: 200, description: 'success' }, data });
-  const outbound = { ...shared, connectionId: 'sender', accountId: '100', address: mailFrom,
-    scope: 'ZohoMail.messages.CREATE', soleRecipient: qaMailbox, fetch(url, init) {
-      assert.equal(init.method, 'POST');
-      const data = JSON.parse(init.body);
-      f.state.submitted.push(data);
-      if (f.state.lost) throw new Error('no acknowledgment');
-      return ok({ ...data, messageId: '300' });
-    } };
-  const audit = { ...shared, connectionId: 'auditor', accountId: '200', address: qaMailbox,
+  const outbound = readerOnly ? undefined : catalystSender(shared, data => {
+    f.state.submitted.push(data);
+    if (f.state.lost) throw new Error('no acknowledgment');
+    return Response.json({ status: 'success', data });
+  });
+  const audit = { ...shared, retries: 0, connectionId: 'auditor', accountId: '200', address: qaMailbox,
     scope: 'ZohoMail.messages.READ', inboxFolderId: '500', forwardingDisabled: true, dedicated: true,
     fetch(url, init) {
       assert.equal(init.method, 'GET');
       const message = f.state.submitted[0];
       if (url.endsWith('/content')) return ok({ messageId: '400', content: message.content });
-      return ok(f.state.arrived ? [{ ...message, messageId: '400', folderId: '500', hasAttachment: '0',
+      return ok(f.state.arrived ? [{ fromAddress: message.from_email, toAddress: message.to_email[0],
+        subject: message.subject, messageId: '400', folderId: '500', hasAttachment: '0',
         hasInline: 'false', ccAddress: '', receivedTime: String(f.state.arrived) }] : []);
     } };
   return createZohoMailAdapter({ enabled: true, ...shared, keySecret, mailFrom, qaMailbox, outbound, audit,
-    senderAccountId: '100', inboxAccountId: '200', inboxFolderId: '500', now: f.config.now });
+    ...(readerOnly ? { readerOnly } : {}),
+    ...mailTarget, inboxAccountId: '200', inboxFolderId: '500', now: f.config.now });
 }
 
 async function setup(t, useMail = false, watchdog) {
@@ -189,15 +188,22 @@ async function setup(t, useMail = false, watchdog) {
   }
   // A new file and effects instance, with only the synthetic provider and
   // tablet stores shared. There is no copied visit or command journal.
-  function cold(edits = {}) {
+  function cold(edits = {}, effectOverrides = {}) {
     const database = join(dirname(f.database), randomBytes(8).toString('hex') + '.demo.sqlite');
     const rows = table => {
       const reader = new DatabaseSync(database, { readOnly: true });
       try { return reader.prepare('SELECT * FROM ' + table).all(); }
       finally { reader.close(); }
     };
-    const worker = f.start({ ...overrides, database,
-      telnyx: { ...overrides.telnyx, effects: provider.open() },
+    const settings = { ...overrides.telnyx, effects: provider.open() };
+    if (edits.mailReaderOnly) {
+      delete settings.request;
+      delete settings.watchdog;
+      delete settings.toolSecret;
+      settings.tablet = { ...settings.tablet, writer: undefined };
+      settings.effects = { ...settings.effects, claimCommand: undefined, claimNotification: undefined, ...effectOverrides };
+    }
+    const worker = f.start({ ...overrides, database, telnyx: settings,
       readConfirmation(callKey) {
         const mapping = rows('DemoCalls').find(c => c.callKey === callKey);
         return [{ admissionKey: mapping.admissionKey, callbackNumber: state.confirmed,
@@ -619,11 +625,29 @@ test('separate workers can settle a late tool after hangup and recover an uncert
   assert.equal(await worker.tool(f.tool()), 'created');
   assert.equal(await f.cold().tool(f.tool()), 'replay');
   f.state.arrived = f.state.at;
-  const result = await f.cold().tablet.readResult(device.scope, link);
+  const reader = mailbox(f, true);
+  assert.throws(() => f.cold(reader)); // Inheriting even the fixture sender is unsafe.
+  const peer = f.cold({ submit: undefined, ...reader });
+  assert.deepEqual(Object.keys(peer).sort(), ['rows', 'tablet']);
+  assert.deepEqual(Object.keys(peer.tablet), ['readResult']);
+  const result = await peer.tablet.readResult(device.scope, link);
   assert.equal(result.delivery.status, 'uncertain');
   assert.equal(result.delivery.receivedAt, f.state.arrived);
   assert.equal(f.state.submitted.length, 1);
   assert.equal(f.commands.filter(c => c.action === 'hangup').length, 0);
+});
+
+test('a project mismatch or missing send role cannot consume a fresh notification', async t => {
+  const { f, device, link } = await separateWorkers(t);
+  assert.throws(() => f.cold({ mailProjectId: '202' }));
+  const options = { submit: undefined, ...mailbox(f, true) };
+  for (const method of ['readAnsweredCall', 'readProgress', 'recordProgress']) {
+    assert.throws(() => f.cold(options, { [method]: undefined }), method);
+  }
+  const peer = f.cold(options);
+  assert.equal(await peer.tablet.readResult(device.scope, link), null);
+  assert.equal(f.state.submitted.length, 0);
+  assert.equal([...f.provider.rows.values()].some(row => row.KIND === 'notification'), false);
 });
 
 test('a cold tablet never sends or publishes details after a competing intake or damaged progress', async t => {
@@ -930,7 +954,7 @@ test('monitor stops an overdue, withdrawn or closed call and needs separate phys
   }
 });
 
-test('signed Telnyx call to shared intake, Catalyst claims, Zoho dispatch and independent tablet receipt', async t => {
+test('signed Telnyx call to shared intake, Catalyst claims and send, independent Zoho Mail receipt on tablet', async t => {
   const f = await setup(t, true);
   assert.equal(await f.app.receive({}), 'hold');
   await f.admit();

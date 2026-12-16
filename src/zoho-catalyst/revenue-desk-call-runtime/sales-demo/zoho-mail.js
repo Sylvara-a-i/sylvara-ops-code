@@ -1,5 +1,7 @@
 'use strict';
 
+const { randomUUID } = require('node:crypto');
+const { catalystBody, verifiedResponse, parseResponse } = require('../catalyst-mail');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { bounded } = require('../launch-catch-handoff');
 const { exact } = require('./evidence');
@@ -22,28 +24,12 @@ function mailbox(value) {
     && value.split('@')[1].split('.').every(label => label.length <= 63 && !/^-|-$/.test(label));
 }
 
-// Keep the wire ID, even when Zoho serializes a 19-digit messageId as a JSON
-// number in /content. Reject duplicate fields before trusting any status or ID.
-function parseResponse(raw) {
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
-  let members = 0;
-  const result = JSON.parse(text, function revive(key, value, context) {
-    if (this !== null && !Array.isArray(this)) members++;
-    if (typeof value === 'number' && ['messageId', 'folderId'].includes(key)) return context.source;
-    return value;
-  });
-  requireMatch(members === text.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length);
-  requireMatch(result?.status?.code === 200 && result.status.description === 'success');
-  return result.data;
-}
-
-async function request(client, url, signal, body, limit = 16384) {
+async function request(client, url, signal, submission, limit = 16384) {
   signal.throwIfAborted();
-  const headers = { Accept: 'application/json' };
-  if (body) headers['Content-Type'] = 'application/json';
-  const response = await client.fetch(url, { method: body ? 'POST' : 'GET', headers, signal,
-    body: body && JSON.stringify(body), redirect: 'error', cache: 'no-store' });
-  requireMatch(response.status === 200 && !response.redirected && (!response.url || response.url === url)
+  const init = submission || { method: 'GET', headers: { Accept: 'application/json' } };
+  const response = await client.fetch(url, { ...init, signal, redirect: 'error', cache: 'no-store' });
+  requireMatch((response.status === 200 || (submission && response.status === 201))
+    && !response.redirected && (!response.url || response.url === url)
     && /^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(response.headers.get('content-type') || ''));
   const chunks = [];
   let size = 0;
@@ -54,7 +40,10 @@ async function request(client, url, signal, body, limit = 16384) {
     chunks.push(chunk);
   }
   signal.throwIfAborted();
-  return parseResponse(Buffer.concat(chunks));
+  const result = parseResponse(Buffer.concat(chunks));
+  if (submission) return result;
+  requireMatch(result?.status?.code === 200 && result.status.description === 'success');
+  return result.data;
 }
 
 function validateKeys(subject, operationKey, messageKey, payloadDigest) {
@@ -70,8 +59,8 @@ function validateEnvelope(keySecret, operationKey, messageKey, payloadDigest, me
       [operationKey, payloadDigest, JSON.stringify(message)]));
 }
 
-const noCopies = (data, inbox = false) => ['ccAddress', 'bccAddress', 'replyTo', 'replyToAddress'].every(
-  name => data[name] === undefined || data[name] === '' || (inbox && data[name] === 'Not Provided'));
+const noCopies = data => ['ccAddress', 'bccAddress', 'replyTo', 'replyToAddress'].every(
+  name => data[name] === undefined || data[name] === '' || data[name] === 'Not Provided');
 
 function verifyTarget(hit, mailFrom, qaMailbox, claimed, now) {
   // Zoho can return a single HTML-escaped display name and address. Never
@@ -79,7 +68,7 @@ function verifyTarget(hit, mailFrom, qaMailbox, claimed, now) {
   const recipient = typeof hit.toAddress === 'string' && hit.toAddress.length <= 512
     && /^(?:&quot;[\p{L}\p{N} ._@'-]{1,128}&quot; ?)?&lt;([^&<>]+)&gt;$/u.exec(hit.toAddress);
   requireMatch(hit.fromAddress === mailFrom && (hit.toAddress === qaMailbox || recipient?.[1] === qaMailbox)
-    && Object.hasOwn(hit, 'ccAddress') && noCopies(hit, true)
+    && Object.hasOwn(hit, 'ccAddress') && noCopies(hit)
     && hit.hasAttachment === '0' && hit.hasInline === 'false'
     && typeof hit.receivedTime === 'string' && /^[1-9]\d{12}$/.test(hit.receivedTime)
     && Number(hit.receivedTime) >= claimed && Number(hit.receivedTime) <= now);
@@ -121,18 +110,22 @@ async function scan(client, root, folderId, subject, signal) {
  */
 function createZohoMailAdapter(config = {}) {
   if (config?.enabled !== true) return disabled;
-  const { environment, dataCenter, keySecret, mailFrom, qaMailbox, senderAccountId, inboxAccountId,
+  const { environment, dataCenter, keySecret, mailFrom, qaMailbox, projectId, orgId, inboxAccountId,
     inboxFolderId, outbound, audit, now = Date.now, timeoutMs = 2000 } = config;
   requireMatch(environment === 'Development' && dataCenter === 'US' && typeof keySecret === 'string'
     && keySecret.length >= 32 && mailbox(mailFrom) && mailbox(qaMailbox)
     && mailFrom.toLowerCase() !== qaMailbox.toLowerCase()
-    && id(senderAccountId) && id(inboxAccountId) && id(inboxFolderId) && senderAccountId !== inboxAccountId
+    && id(projectId) && id(orgId) && id(inboxAccountId) && id(inboxFolderId)
+    && !Object.hasOwn(config, 'senderAccountId')
     && typeof now === 'function' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000
-    && outbound && audit && outbound.fetch !== audit.fetch && outbound.connectionId !== audit.connectionId);
-  const sender = origin + senderAccountId;
+    && audit && (config.readerOnly === undefined || config.readerOnly === true));
+  const readerOnly = config.readerOnly === true;
+  requireMatch(readerOnly ? outbound === undefined
+    : outbound && outbound.fetch !== audit.fetch && outbound.connectionId !== audit.connectionId);
+  const sender = 'https://api.catalyst.zoho.com/baas/v1/project/' + projectId + '/email/send';
   const inbox = origin + inboxAccountId;
 
-  function bind(client, accountId, address, scope) {
+  function bind(client, address, scope) {
     const { connectionId, fetch, expiresAt } = client;
     requireMatch(typeof connectionId === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(connectionId)
       && typeof fetch === 'function' && fetch !== globalThis.fetch && Number.isSafeInteger(expiresAt));
@@ -141,24 +134,31 @@ function createZohoMailAdapter(config = {}) {
       requireMatch(Number.isSafeInteger(time) && time >= 0 && time < expiresAt
         && client.connectionId === connectionId && client.fetch === fetch && client.expiresAt === expiresAt
         && client.environment === environment && client.dataCenter === dataCenter
-        && client.accountId === accountId && client.address === address && client.scope === scope);
+        && client.address === address && client.scope === scope && client.retries === 0);
     };
   }
-  const verifySender = bind(outbound, senderAccountId, mailFrom, 'ZohoMail.messages.CREATE');
-  const verifyReader = bind(audit, inboxAccountId, qaMailbox, 'ZohoMail.messages.READ');
-  function verify() {
-    verifySender();
+  const verifySender = !readerOnly && bind(outbound, mailFrom, 'ZohoCatalyst.email.CREATE');
+  const verifyReader = bind(audit, qaMailbox, 'ZohoMail.messages.READ');
+  function verifyInbox() {
     verifyReader();
-    requireMatch(outbound.soleRecipient === qaMailbox && audit.inboxFolderId === inboxFolderId
+    requireMatch(audit.accountId === inboxAccountId && audit.inboxFolderId === inboxFolderId
       && audit.forwardingDisabled === true && audit.dedicated === true);
   }
-  verify();
+  function verifyDispatch() {
+    verifyInbox();
+    verifySender();
+    requireMatch(outbound.projectId === projectId && outbound.orgId === orgId
+      && outbound.soleRecipient === qaMailbox && outbound.builtIn === true
+      && outbound.senderVerified === true && outbound.domainVerified === true);
+  }
+  if (readerOnly) verifyInbox();
+  else verifyDispatch();
   const reader = { fetch(url, init) {
-    verify();
+    verifyInbox();
     return audit.fetch(url, init);
   } };
 
-  async function run(action, external) {
+  async function run(action, external, verify) {
     const controller = new AbortController();
     try {
       const signal = external ? AbortSignal.any([external, controller.signal]) : controller.signal;
@@ -181,20 +181,24 @@ function createZohoMailAdapter(config = {}) {
       requireMatch(options.signal instanceof AbortSignal && message.html_mode === false
         && message.from_email === mailFrom && Array.isArray(message.to_email)
         && message.to_email.length === 1 && message.to_email[0] === qaMailbox);
-      const { subject, content } = message;
-      validateEnvelope(keySecret, operationKey, messageKey, options.payloadDigest,
-        { from_email: mailFrom, to_email: [qaMailbox], subject, content, html_mode: false });
+      requireMatch(options.projectId === projectId);
+      const envelope = { from_email: mailFrom, to_email: [qaMailbox],
+        subject: message.subject, content: message.content, html_mode: false };
+      validateEnvelope(keySecret, operationKey, messageKey, options.payloadDigest, envelope);
       // The ledger owns the durable claim. Any ambiguous response, including
       // an incomplete echo, is final for submission and eligible for readback.
-      const result = await request(outbound, sender + '/messages', signal,
-        { fromAddress: mailFrom, toAddress: qaMailbox, subject, content, mailFormat: 'plaintext' });
-      requireMatch(id(result.messageId) && result.fromAddress === mailFrom && result.toAddress === qaMailbox
-        && (result.mailFormat === undefined || result.mailFormat === 'plaintext')
-        && noCopies(result) && result.subject === subject && typeof result.content === 'string'
-        && result.content.replaceAll('\r\n', '\n') === content);
+      const boundary = 'demo-' + randomUUID();
+      const result = await request(outbound, sender, signal, {
+        method: 'POST', body: catalystBody(envelope, boundary),
+        headers: { Accept: 'application/json', Environment: 'Development', 'CATALYST-ORG': orgId,
+          'Content-Type': 'multipart/form-data; boundary=' + boundary },
+      });
+      requireMatch(verifiedResponse(result, envelope, projectId));
+      // Catalyst echoes the project and envelope, not a mailbox message ID.
       return { operationKey, messageKey, status: 'accepted',
-        receiptRef: 'mail_' + keyedDigest(keySecret, 'demo-mail-sent/1', [senderAccountId, result.messageId]) };
-    }, options?.signal);
+        receiptRef: 'mail_' + keyedDigest(keySecret, 'demo-catalyst-acceptance/1',
+          [orgId, projectId, operationKey, messageKey]) };
+    }, options?.signal, verifyDispatch);
   }
 
   function readInbox(subject, context) {
@@ -220,10 +224,13 @@ function createZohoMailAdapter(config = {}) {
         [inboxAccountId, inboxFolderId, hit.messageId]);
       return [{ inboxRef, receivedAt: Number(hit.receivedTime), from: mailFrom,
         to: [qaMailbox], cc: [], bcc: [], subject, content }];
-    }, context?.signal);
+    }, context?.signal, verifyInbox);
   }
 
-  return Object.freeze({ submit, readInbox });
+  // A fresh reconciliation worker can hold only the inbox grant. No sender
+  // credential renewal or submit method is needed to prove an earlier delivery.
+  return Object.freeze({ readInbox, mailProjectId: projectId,
+    ...(readerOnly ? { mailReaderOnly: true } : { submit }) });
 }
 
 module.exports = { createZohoMailAdapter };
