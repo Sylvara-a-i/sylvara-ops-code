@@ -89,15 +89,15 @@ function createEvidenceStage(dependencies) {
 
 // Only the private operator can select the separate, read-only quarantine.
 // This variant has no Submit handler and never stages a canonical submission.
-function createReviewSource(dependencies, readQuarantine) {
+function createReviewSource(dependencies, readQuarantine, readIssuePreimage) {
   check(typeof readQuarantine === "function");
-  return buildStage(dependencies, readQuarantine);
+  return buildStage(dependencies, readQuarantine, readIssuePreimage);
 }
 
 function buildStage({
   config: input, pins, sessionStore: sessions, workflowStore: workflow,
   verificationService, readProofMetadata, nativeReader, ownerFormDetails, now = Date.now,
-}, readQuarantine) {
+}, readQuarantine, readIssuePreimage) {
   const config = structuredClone(input);
   const { dealId, contactId, accountId, start, end, digest } = config.oneDealProbe ?? {};
   const { journeyBindingDigest, issueRequestKey, preimageDigest, signatureField } = pins ?? {};
@@ -217,6 +217,12 @@ function buildStage({
     check(body.dealId === dealId && digestMatches(deriveIssueRequestKey(body.issueRequestId), issueRequestKey) &&
       !await sessions.readByIssueRequestKey(issueRequestKey) && !await sessions.readActiveByCrmDealId(dealId));
     context(existing);
+    if (readIssuePreimage) {
+      // Only the private single-use composition supplies this server-side
+      // reader. Authenticate the request and reject prior effects before CRM.
+      // The live image must satisfy the same immutable pins as the worksheet.
+      context(await readIssuePreimage(read));
+    }
     tokenHash = hashAccessToken(deriveAccessToken(body.issueRequestId, config.tokenPepper), config.tokenPepper);
     clock();
     const created = await sessions.issue({ ...ids, journeyBindingDigest, issueRequestKey, tokenHash });

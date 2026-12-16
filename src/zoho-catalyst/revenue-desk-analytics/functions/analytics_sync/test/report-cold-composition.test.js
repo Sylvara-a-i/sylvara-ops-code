@@ -120,7 +120,7 @@ async function coldFixture(outcome){
    const [kind,target]=entry;
    if(!u.pathname.endsWith('/data'))return json({status:'success',data:{views:{viewId:view,viewName:target.table,viewType:'Table',workspaceId:analytics.provider.workspaceId,orgId:'606'}}});
    const config=JSON.parse(u.searchParams.get('CONFIG'));assert.equal(config.keyValueFormat,true);assert.doesNotMatch(config.criteria,/LIMIT|RECORD_KEY/);
-   return json({data:[...(f.imported.get(kind)?.values()||[])].map(r=>Object.fromEntries(config.selectedColumns.map(k=>[k,r[k]])))});
+   return json({data:[...(f.imported.get(kind)?.values()||[])].map(r=>Object.fromEntries(config.selectedColumns.map(k=>[k,r[k]??null])))});
   }
   if(u.origin==='https://api.catalyst.zoho.com'){
    assert.equal(init.headers.Authorization,'Zoho-oauthtoken '+'synthetic_pdf'.padEnd(30,'x'));

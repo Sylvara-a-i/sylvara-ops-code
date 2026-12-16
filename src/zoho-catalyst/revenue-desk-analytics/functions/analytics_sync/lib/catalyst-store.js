@@ -2,7 +2,7 @@
 
 const { AnalyticsSyncError, invariant } = require('./errors');
 const { withTimeout } = require('./connection-boundary');
-const { checkpointKey, compareWatermark, parseOutboxRow, sameLegacyDailyMetricVersion } = require('./facts');
+const { checkpointKey, compareWatermark, FULL_FACT_VERIFIED, parseOutboxRow, sameLegacyDailyMetricVersion } = require('./facts');
 const { isReportAttemptBudget } = require('./report-attempt-budget');
 const { checkpointState, checkpointVerificationPatch } = require('./report-checkpoint-verification');
 const { IMPORT_MATCH_COLUMNS, TARGET_TABLE_NAMES } = require('./config');
@@ -215,7 +215,7 @@ function createCatalystStore(app, config) {
       + ` AND METRIC_VERSION = ${sqlValue(seed.METRIC_VERSION)}`
       + ` AND SOURCE_DATE_UTC = ${sqlValue(seed.SOURCE_DATE_UTC)}`
       + ` AND (SYNC_STATUS = 'Succeeded' OR (SYNC_STATUS = 'Claimed'`
-      + ` AND PROVIDER_STATE = 'Reconciled' AND BATCH_KEY = ${sqlValue(batchKey)}))`
+      + ` AND PROVIDER_STATE = ${sqlValue(FULL_FACT_VERIFIED)} AND BATCH_KEY = ${sqlValue(batchKey)}))`
       + ` ORDER BY SOURCE_MODIFIED_AT ASC, RECORD_KEY ASC LIMIT ${limit + 1}`);
     invariant(rows.length <= limit, 'ROLLUP_BOUND_EXCEEDED',
       'Analytics daily-rollup source exceeds the approved per-day bound.');

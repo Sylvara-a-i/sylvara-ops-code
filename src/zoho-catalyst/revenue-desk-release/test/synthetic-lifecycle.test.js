@@ -690,14 +690,7 @@ test('synthetic Development lifecycle covers the bound Form 1 journey through An
       return { jobId: '700102' };
     },
     async pollReadback() {
-      return { state: 'complete', rows: [{
-        RECORD_KEY: expectedTarget.RECORD_KEY,
-        CLIENT_KEY: expectedTarget.CLIENT_KEY,
-        DEPLOYMENT_KEY: expectedTarget.DEPLOYMENT_KEY,
-        ENVIRONMENT: expectedTarget.ENVIRONMENT,
-        PAYLOAD_HASH: expectedTarget.PAYLOAD_HASH,
-        SOURCE_MODIFIED_AT: expectedTarget.SOURCE_MODIFIED_AT,
-      }] };
+      return { state: 'complete', rows: [expectedTarget] };
     },
   };
   let connectionAccesses = 0;

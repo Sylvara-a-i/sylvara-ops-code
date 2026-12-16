@@ -3,8 +3,8 @@
 const crypto = require('node:crypto');
 const { AnalyticsSyncError, classified, invariant } = require('./errors');
 const {
-  canonicalJson, checkpointRow, compareWatermark, createOutboxRow, makeBatchKey,
-  parseOutboxRow, targetRow,
+  canonicalJson, checkpointRow, compareWatermark, createOutboxRow, FULL_FACT_VERIFIED, makeBatchKey,
+  parseOutboxRow, sha256, targetRow,
 } = require('./facts');
 const { buildDailyMetricFact } = require('./daily-rollup');
 
@@ -54,12 +54,31 @@ function contiguousUniqueCandidates(rows, maximum) {
   return selected;
 }
 
+function hasCheckpointEvidence(row) {
+  return row.SYNC_STATUS === 'CheckpointPending' || row.PROVIDER_STATE === 'Reconciled'
+    || row.PROVIDER_STATE === FULL_FACT_VERIFIED || row.RECONCILED_AT != null
+    || row.READBACK_ROW_COUNT != null || row.READBACK_WATERMARK != null;
+}
+
+function verifiedCheckpointBatch(rows) {
+  const first = rows[0];
+  const watermark = [...rows].sort(compareWatermark).at(-1).SOURCE_MODIFIED_AT;
+  return /^\d{3,30}$/.test(first.PROVIDER_JOB_ID) && /^\d{3,30}$/.test(first.READBACK_JOB_ID)
+    && Number.isFinite(Date.parse(first.RECONCILED_AT))
+    && new Date(first.RECONCILED_AT).toISOString() === first.RECONCILED_AT
+    && rows.every((row) => row.PROVIDER_STATE === FULL_FACT_VERIFIED
+      && row.PROVIDER_JOB_ID === first.PROVIDER_JOB_ID && row.READBACK_JOB_ID === first.READBACK_JOB_ID
+      && row.EXPECTED_ROW_COUNT === rows.length && row.ACCEPTED_ROW_COUNT === rows.length
+      && row.REJECTED_ROW_COUNT === 0 && row.READBACK_ROW_COUNT === rows.length
+      && row.READBACK_WATERMARK === watermark && row.RECONCILED_AT === first.RECONCILED_AT);
+}
+
 function contiguousEligibleCandidates(rows, first, maximum) {
   const prefix = [];
   for (const row of rows) {
     const eligible = samePartition(row, first)
       && (row.SYNC_STATUS === 'Pending' || row.SYNC_STATUS === 'RetryRequired')
-      && !row.PROVIDER_JOB_ID && !row.READBACK_JOB_ID;
+      && !row.PROVIDER_JOB_ID && !row.READBACK_JOB_ID && !hasCheckpointEvidence(row);
     // Watermark ordering is global within the checkpoint partition. Skipping a
     // different grain here would let later rows repeatedly wait behind it.
     if (!eligible) break;
@@ -70,14 +89,9 @@ function contiguousEligibleCandidates(rows, first, maximum) {
 }
 
 function readbackIdentity(row) {
-  return canonicalJson({
-    CLIENT_KEY: row.CLIENT_KEY,
-    DEPLOYMENT_KEY: row.DEPLOYMENT_KEY,
-    ENVIRONMENT: row.ENVIRONMENT,
-    PAYLOAD_HASH: row.PAYLOAD_HASH,
-    RECORD_KEY: row.RECORD_KEY,
-    SOURCE_MODIFIED_AT: row.SOURCE_MODIFIED_AT,
-  });
+  // Compare the stored business values too. A copied PAYLOAD_HASH can
+  // survive a partial provider update or a later change to one column.
+  return sha256(canonicalJson(row));
 }
 
 function createAnalyticsSyncService(options) {
@@ -301,7 +315,7 @@ function createAnalyticsSyncService(options) {
     }
     let status;
     try {
-      status = await adapter.pollReadback([...jobIds][0]);
+      status = await adapter.pollReadback([...jobIds][0], rows[0].RECORD_TYPE);
     } catch (error) {
       return deferPoll(rows, error, nowMs);
     }
@@ -339,7 +353,7 @@ function createAnalyticsSyncService(options) {
     const nowIso = iso(nowMs);
     await transitionAll(rows, () => ({
       SYNC_STATUS: 'CheckpointPending',
-      PROVIDER_STATE: 'Reconciled',
+      PROVIDER_STATE: FULL_FACT_VERIFIED,
       READBACK_ROW_COUNT: actual.length,
       READBACK_WATERMARK: watermark,
       RECONCILED_AT: nowIso,
@@ -439,6 +453,8 @@ function createAnalyticsSyncService(options) {
       if (candidates.some((row) => row.SYNC_STATUS === 'ReconciliationRequired')) {
         return result('ReconciliationRequired', { examined: candidates.length, failed: candidates.length });
       }
+    } else if (hasCheckpointEvidence(first)) {
+      return result('ReconciliationRequired', { examined: 1, failed: 1 });
     } else {
       candidates = contiguousEligibleCandidates(parsedDue, first, config.maxBatchSize);
       const conflicts = [];
@@ -498,7 +514,14 @@ function createAnalyticsSyncService(options) {
       return result('ReconciliationRequired', { claimed: claimed.length, failed: claimed.length });
     }
     let outcome;
-    if (claimed.every((row) => row.PROVIDER_STATE === 'Reconciled')) {
+    // Claiming replaces SYNC_STATUS. Check both snapshots so a legacy or
+    // partially transitioned batch cannot fall through to polling or import.
+    if (candidates.some(hasCheckpointEvidence) || claimed.some(hasCheckpointEvidence)) {
+      if (!candidates.every((row) => ['CheckpointPending', 'Claimed'].includes(row.SYNC_STATUS))
+        || !verifiedCheckpointBatch(candidates) || !verifiedCheckpointBatch(claimed)) {
+        await quarantine(claimed, 'ANALYTICS_FULL_READBACK_REQUIRED', nowMs);
+        return result('ReconciliationRequired', { claimed: claimed.length, failed: claimed.length });
+      }
       outcome = await commitCheckpoint(claimed, nowMs);
     } else if (claimed.every((row) => row.READBACK_JOB_ID)) {
       outcome = await pollReadback(claimed, nowMs);

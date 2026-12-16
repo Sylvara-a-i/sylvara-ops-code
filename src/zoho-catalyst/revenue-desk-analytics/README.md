@@ -39,9 +39,12 @@ an email, import, PDF, authentication result, or publication authorization.
 static printable HTML draft. It performs no network request, reads no credential
 files, loads no remote fonts/assets, and sends nothing. It rejects an existing
 output, paths inside a Git checkout, invalid evidence, and cross-test data.
-`readbackRowsetDigest` needs only `RECORD_KEY`, `PAYLOAD_HASH`, and
-`SOURCE_MODIFIED_AT` from the existing bounded readback. Partition, checkpoint,
-single-record, watermark and isolation checks still apply; no raw call export.
+The sync and report readers verify every approved minimized Analytics field
+against Catalyst before reducing the evidence to the existing
+`readbackRowsetDigest` of `RECORD_KEY`, `PAYLOAD_HASH` and `SOURCE_MODIFIED_AT`.
+An unchanged writer-supplied hash cannot conceal edited business values.
+Partition, checkpoint, watermark and isolation checks still apply. The
+[readback contract](LOCAL-REPORTING-V1.md) excludes raw call content.
 
 CRM remains the baseline owner. `buildCrmReportBaseline` requires the approved
 Deal/Account/Contact/intake/configuration binding, CRM revision, pre-test capture,

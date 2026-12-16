@@ -121,7 +121,8 @@ function buildReviewer(dependencies, {
   const workflow = capturedComparison ? null :
     createWorkflowStore(adapter, { ...config, maxSubmissionAttempts: 1 }, { now });
   const source = capturedComparison ? { compare: capturedComparison } :
-    createReviewSource({ ...dependencies, sessionStore: sessions, workflowStore: workflow }, readQuarantine);
+    createReviewSource({ ...dependencies, sessionStore: sessions, workflowStore: workflow },
+      readQuarantine, policy ? readIssuePreimage : undefined);
   // The write connection may take time to resolve and attest its org. Burn
   // the only dispatch capability and recheck authority at the actual send.
   let beforeWrite, prepareDispatch;
@@ -176,10 +177,32 @@ function buildReviewer(dependencies, {
     return c.sessionRowId;
   }
 
-  async function preimage() {
-    const contact = await read(() => crm.getRecord("Contacts", contactId));
-    const account = await read(() => crm.getRecord("Accounts", accountId));
-    const deal = await read(() => crm.getRecord("Deals", dealId));
+  async function readIssuePreimage(issueRead) {
+    // The closed-review clock starts at the end of the Issue window. Use the
+    // earlier deadline and an independent GET-only client for this check.
+    const reader = createCrmClient(config, {
+      ...crmTransport,
+      fetchImpl(url, options) {
+        requireMatch(options.method === "GET" && policy.current() < end);
+        return fetchImpl(url, options);
+      },
+    });
+    await issueRead(reader.preflightWriterOrganization);
+    const existing = await preimage(reader, issueRead);
+    const { requireReadyPreimage } = require("./single-use-policy");
+    requireReadyPreimage(existing, policy.scope);
+    // Another request may have claimed the Deal while CRM was read. Repeat
+    // both checks, then revalidate the grant and authority before issuance.
+    requireMatch(!await issueRead(() => sessions.readByIssueRequestKey(issueRequestKey)) &&
+      !await issueRead(() => sessions.readActiveByCrmDealId(dealId)));
+    await issueRead(policy.confirm);
+    return existing;
+  }
+
+  async function preimage(client = crm, boundedRead = read) {
+    const contact = await boundedRead(() => client.getRecord("Contacts", contactId));
+    const account = await boundedRead(() => client.getRecord("Accounts", accountId));
+    const deal = await boundedRead(() => client.getRecord("Deals", dealId));
     for (const [module, row] of [["Contacts", contact], ["Accounts", account], ["Deals", deal]]) {
       requireMatch(READ_FIELDS[module].every(name => Object.hasOwn(row, name)));
     }
@@ -393,13 +416,11 @@ function buildReviewer(dependencies, {
     return result;
   };
   if (policy) {
-    const { requireReadyPreimage } = require("./single-use-policy");
     for (const [name, operation] of Object.entries(preparation)) {
       preparation[name] = async (...args) => {
         try {
           requireMatch(phase === "preparing");
           await policy.confirm();
-          if (name === "issue") requireReadyPreimage(args[1], policy.scope);
           return await operation(...args);
         } catch {
           phase = "spent";

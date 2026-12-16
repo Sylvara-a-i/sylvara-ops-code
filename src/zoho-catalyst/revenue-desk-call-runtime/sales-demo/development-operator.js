@@ -3,7 +3,7 @@
 const { createHash, createHmac, randomBytes, randomUUID } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
-const { verifyDevelopmentRequest } = require('./development-mail-proof');
+const { readDevelopmentRequest } = require('./development-mail-proof');
 const { renderTablet, tabletHeaders } = require('./development-tablet');
 const { findLink } = require('./tablet-binding');
 const { companyPattern, hoursPattern } = require('./evidence');
@@ -130,8 +130,8 @@ function checkProject(app, binding) {
 
 // This separately operated self-test has no authority over the request's
 // notification status. Only the verified diagnostic pair can show its notice.
-async function transportNotice(app, row, operator, now) {
-  const key = hash('development-owner-transport-v1:' + row.OPERATION_KEY + ':' + operator);
+async function transportNotice(app, operationKey, operator, now) {
+  const key = hash('development-owner-transport-v1:' + operationKey + ':' + operator);
   const sql = "SELECT * FROM DemoOperatorEventsV1 WHERE EVENT_KIND = 'mail_self_check' LIMIT 3";
   const rows = unwrapRows(await io(() => app.zcql().executeZCQLQuery(sql)), EVENTS);
   if (!rows.length) return undefined;
@@ -199,11 +199,9 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     }
     let request, notice, assignment;
     if (page === 'proof') {
-      requireState(ID.test(binding.requestId));
-      const row = await io(() => app.datastore().table('DemoVoiceEffectsV1').getRow(binding.requestId));
-      requireState(row?.ROWID === binding.requestId && row.OWNER === binding.requestOwner);
-      request = verifyDevelopmentRequest(row, binding.job);
-      notice = await transportNotice(app, row, binding.operatorDigest, now);
+      const proof = await readDevelopmentRequest(app, binding);
+      request = proof.request;
+      notice = await transportNotice(app, proof.operationKey, binding.operatorDigest, now);
     }
     const nonce = key || randomBytes(32).toString('hex');
     if (!key && state) res.setHeader('Set-Cookie', COOKIE + '=' + nonce + '; Path=/; Secure; HttpOnly; SameSite=Strict');

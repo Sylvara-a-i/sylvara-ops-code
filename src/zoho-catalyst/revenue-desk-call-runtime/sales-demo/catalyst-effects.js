@@ -54,13 +54,15 @@ function createEffectRows(keySecret) {
   return Object.freeze({ effect, seal, digest });
 }
 
-function createCatalystEffects({ environment, table, writer, auditor, keySecret, timeoutMs }) {
-  check(environment === 'development' && table === TABLE && writer && auditor && writer !== auditor
-    && typeof writer.datastore === 'function' && typeof auditor.zcql === 'function'
+// Read one exact operation without constructing a writer or a dispatch claim.
+// The calling host owns the project pin and the expected business binding.
+function createEffectReader({ auditor, keySecret, timeoutMs }) {
+  check(typeof auditor?.zcql === 'function'
     && Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
-  const { effect, seal, digest } = createEffectRows(keySecret);
+  const { digest } = createEffectRows(keySecret);
 
-  async function read(operationKey) {
+  return async function read(operationKey) {
+    check(typeof operationKey === 'string' && KEY.test(operationKey));
     const query = 'SELECT * FROM ' + TABLE + ' WHERE OPERATION_KEY = ' + sqlValue(operationKey) + ' LIMIT 2';
     let result;
     try { result = await bounded(() => auditor.zcql().executeZCQLQuery(query), timeoutMs); }
@@ -73,7 +75,14 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
       && row.SEAL === digest('seal', operationKey, row.KIND, row.BINDING, row.CONTENT, row.OWNER,
         row.CALL_KEY, row.LEG_KEY, row.RECEIPT_KEY));
     return row;
-  }
+  };
+}
+
+function createCatalystEffects({ environment, table, writer, auditor, keySecret, timeoutMs }) {
+  check(environment === 'development' && table === TABLE && writer && auditor && writer !== auditor
+    && typeof writer.datastore === 'function');
+  const { effect, seal, digest } = createEffectRows(keySecret);
+  const read = createEffectReader({ auditor, keySecret, timeoutMs });
 
   async function commit(kind, key, binding, report = null, admission = null, readOnly = false) {
     return persist(effect(kind, key, binding, report, admission), readOnly);
@@ -131,4 +140,4 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     commit(kind, key, binding, report, admission, true) });
 }
 
-module.exports = { createCatalystEffects, createEffectRows, EffectPending, TABLE };
+module.exports = { createCatalystEffects, createEffectReader, createEffectRows, EffectPending, TABLE };

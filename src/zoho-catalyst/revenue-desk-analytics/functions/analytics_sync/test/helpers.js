@@ -1,6 +1,6 @@
 'use strict';
 
-const { checkpointKey, compareWatermark, createOutboxRow, sameLegacyDailyMetricVersion } = require('../lib/facts');
+const { checkpointKey, compareWatermark, createOutboxRow, FULL_FACT_VERIFIED, sameLegacyDailyMetricVersion } = require('../lib/facts');
 const { REPORT_SOURCE_PAGE_SIZE } = require('../lib/catalyst-store');
 const { checkpointState, checkpointVerificationPatch } = require('../lib/report-checkpoint-verification');
 const LEASE_PROOF_COLUMN = 'LEASE_' + 'TOKEN';
@@ -100,7 +100,7 @@ class MemoryStore {
       && row.METRIC_VERSION === seed.METRIC_VERSION
       && row.SOURCE_DATE_UTC === seed.SOURCE_DATE_UTC
       && (row.SYNC_STATUS === 'Succeeded' || (row.SYNC_STATUS === 'Claimed'
-        && row.PROVIDER_STATE === 'Reconciled' && row.BATCH_KEY === batchKey)))
+        && row.PROVIDER_STATE === FULL_FACT_VERIFIED && row.BATCH_KEY === batchKey)))
       .sort(compareWatermark);
     if (matches.length > limit) throw new Error('Synthetic rollup bound exceeded.');
     return matches.map((row) => ({ ...row }));

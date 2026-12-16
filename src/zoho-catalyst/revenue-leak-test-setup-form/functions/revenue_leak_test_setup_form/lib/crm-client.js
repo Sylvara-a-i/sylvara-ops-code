@@ -536,18 +536,28 @@ function createCrmClient(
     }
   }
 
+  async function verifyCurrentOrganization(authorization, write) {
+    await assertOrganization(authorization);
+    // The private reviewer also checks principal, scope and version at
+    // resolution time. Recheck those bindings after awaiting the org read.
+    if (await resolveAuthorization(write) !== authorization) {
+      fail("CRM authorization changed during verification", {
+        publicCode: "connection_organization_mismatch", status: 503,
+      });
+    }
+  }
+
+  // Verify only the writer's sandbox identity. Never prime the dispatch cache
+  // or use a module read to test a writer that may have only Deal UPDATE.
+  async function preflightWriterOrganization() {
+    await verifyCurrentOrganization(await resolveAuthorization(true), true);
+  }
+
   async function authorizedRequest(url, options, { sideEffecting, write }) {
     const authorization = await resolveAuthorization(write);
     const digest = crypto.createHash("sha256").update(authorization).digest("hex");
     if (verified.get(write) !== digest) {
-      await assertOrganization(authorization);
-      // The private reviewer also checks principal, scope and version at
-      // resolution time. Recheck those bindings after awaiting the org read.
-      if (await resolveAuthorization(write) !== authorization) {
-        fail("CRM authorization changed during verification", {
-          publicCode: "connection_organization_mismatch", status: 503,
-        });
-      }
+      await verifyCurrentOrganization(authorization, write);
       verified.set(write, digest);
     }
     // The private reviewer must finish its bounded reservation and evidence
@@ -768,7 +778,7 @@ function createCrmClient(
     return Object.freeze({ ...readback, replayed: false });
   }
 
-  return Object.freeze({ getRecord, updateForm2Composite, updateRecord });
+  return Object.freeze({ getRecord, preflightWriterOrganization, updateForm2Composite, updateRecord });
 }
 
 module.exports = {

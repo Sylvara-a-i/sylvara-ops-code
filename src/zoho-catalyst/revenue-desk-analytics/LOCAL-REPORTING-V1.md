@@ -147,7 +147,14 @@ The provider client now implements `readCompleteScope(scope, recordType)` using
 the official [synchronous Export Data API](https://www.zoho.com/analytics/api/v2/bulk-api/export-data.html)
 (contract reviewed 2026-09-29). It first verifies the fixed view, table type,
 workspace and organization through the existing metadata boundary, then requests
-all matching environment/client/deployment rows and exactly six approved columns.
+all matching environment/client/deployment rows with the exact column list
+from the applicable minimized fact schema. All five import readbacks and the
+three complete report partitions use this rule. The reader recomputes the
+canonical fact digest from the actual stored values and checks the supplied
+`PAYLOAD_HASH`. The sync service and report assembler independently match the
+whole normalized record to Catalyst before any checkpoint or report can advance.
+The durable receipt format stays unchanged. No raw call data, arbitrary table
+columns or additional provider operations are required.
 It never filters by known record keys, so unexpected rows remain visible to the
 assembler; an explicit empty export proves zero calls. It rejects partial HTTP
 responses, unrecognized or paginated JSON envelopes, extra/missing columns,
@@ -157,8 +164,30 @@ are bounded; timeout aborts the request and prevents late authorization from
 starting a read. The coordinator forwards its worker cancellation signal through
 the assembler to the adapter, releasing pending authorization/body waits and
 preventing reads of later partitions after cancellation. Only the read
-authorization provider is used. The established
-asynchronous batch import/readback protocol is unchanged.
+authorization provider is used. For the existing asynchronous batch flow,
+`pollReadback(jobId, recordType)` uses the original claimed record type even
+after restart. Both paths reject duplicate JSON fields, including keys that
+decode to the same name through Unicode escapes.
+
+Before upgrading the worker, inspect pending batches and expired claims.
+Only a complete batch carrying `FullFactVerifiedV1` in the existing
+`PROVIDER_STATE` column can resume checkpointing. The marker is recorded
+after all stored values match. Job IDs, counts, watermark and verification
+time must agree across every unfinished row. Hold legacy `Reconciled` rows,
+six-column results and partial transitions for independent review. Preserve
+completed history and existing evidence. Never relabel old rows, resubmit
+imports or advance a checkpoint to clear a hold.
+
+Before enabling this revision, separately qualify the Development export
+contract with synthetic records. Exercise nonzero UTC milliseconds, exact
+zero, false, unknown optional values and a corrected outcome. Every requested
+column must be present. Use explicit null for absent optional values. Require
+canonical UTC timestamps with milliseconds and a trailing `Z`. Accept safe
+integers and booleans as JSON scalars or canonical decimal and lowercase boolean
+text. Hold ambiguous rounding, locale-specific dates, missing columns or
+unexpected fields. Verify a changed value with the prior hash blocks both
+checkpoint advancement and report delivery. Reconcile existing claims before
+any further operation. A passing synthetic fixture cannot qualify the provider.
 Canonical helper reads and source-history enumeration also check cancellation
 before each subsequent store request. A Catalyst SDK query already in flight
 retains its existing timeout; its late result cannot start another query.
@@ -287,7 +316,7 @@ Remaining integration work is bounded. These are separate evidence layers:
 
 | Requirement | Existing evidence and remaining gap | Next action and passing condition |
 |---|---|---|
-| Complete-partition Analytics read | Local provider adapter, assembler and rejection tests exist. Live target configuration, effective role visibility, exact response contract and runtime latency are unverified; factory stays unbound. | Under separately scoped Development read authority, verify fixed table/workspace/organization and read role, full and empty exports, unexpected-row detection and exact six-column digests. All three partitions must match canonical source and fresh checkpoints within the attempt budget. The export adapter performs reads only; the separately approved verifier below may update checkpoint verification state. |
+| Complete-partition Analytics read | Local provider adapter, assembler and rejection tests exist. Live target configuration, effective role visibility, exact response contract and runtime latency are unverified; factory stays unbound. | Under separately scoped Development read authority, verify fixed table/workspace/organization and read role, full and empty exports, unexpected-row detection and every stored fact against Catalyst before comparing rowset digests. All three partitions must match canonical source and fresh checkpoints within the attempt budget. The export adapter performs reads only; the separately approved verifier below may update checkpoint verification state. |
 | Durable private drafts | Owner-confirmed WorkDrive storage and an existing Sylvara company structure have been discovered through fresh metadata UI inspection. The WorkDrive client, durable writer and ReportRuns adapter are implemented and locally tested; the exact destination, effective access, retention, writer identity and tenant API contract are not accepted. | Reuse the discovered structure and resolve the exact existing destination/CRM mapping in the private binding packet. Approve its writer, readers, retention and bounded operations; verify upload/version/download response contracts and ReportRuns schema/CAS behavior. Concurrent/repeated attempts must produce one matching document/receipt; conflicting or uncertain outcomes remain held. |
 | Fresh checkpoints | Local authoritative re-attestation, optimistic version guards, independent durable readback and partial-write recovery are implemented and synthetically tested. Import history is preserved; the nullable verification-digest column is a held schema proposal, not installed metadata. | Separately approve/install/read back the additive checkpoint column and bound verifier in Development. Verify expired and empty-call partitions against real complete Analytics exports, concurrent-change rejection and exact readback, with no import or CRM replay. A failed/partial/conflicting verification must hold generation; only a successful fresh complete retry may resume it. |
 | Installed composition and retry | Trusted factory, durable composition and worker packaging are implemented. Isolated extracted-archive tests exercise the assembler/renderer/writer through one canonical runtime trust module. The worker index remains unbound; no installed reporting composition is accepted. | Build the final clean revision using the runtime packaging procedure, identify any separately reviewed auth-preserving composition, materialize reviewed dependencies and verify the final archive/digests. Separately authorize installation and exact private binding only after schema/storage acceptance. Verify bounded scheduling, cancellation, failure recovery and no replay of completed CRM/import writes against the approved destination. |
