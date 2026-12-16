@@ -10,7 +10,8 @@ const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/secu
 
 // The progress store authenticates and encrypts each small projection.
 // Its contents alone never replace the independent winning claim and effects.
-function createMailProgress({ config, ledger, save, load, step, put }) {
+function createMailProgress({ config, ledger, progress, step, put }) {
+  const { save, load, loadMail } = progress;
   const { now, keySecret, telnyx: { effects } } = config;
   const current = (plan, row) => {
     check(row?.conflict === 0 && row.events === 2 && /^call_[a-f0-9]{64}$/.test(row.callKey)
@@ -116,8 +117,7 @@ function createMailProgress({ config, ledger, save, load, step, put }) {
   async function restore(plan, row) {
     current(plan, row);
     const { callKey } = row;
-    const [claim, result, inbox, office] = await Promise.all(
-      ['mail_claim', 'mail_result', 'mail_inbox', 'mail_office'].map(stage => load(callKey, stage)));
+    const { claim, result, inbox, office } = await loadMail(callKey);
     if (claim === null) {
       check(result === null && inbox === null && office === null
         && row.status === null && step(callKey, 'mail_accepted') === null);

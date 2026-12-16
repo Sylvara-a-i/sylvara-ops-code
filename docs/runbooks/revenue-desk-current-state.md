@@ -1,6 +1,6 @@
 # Revenue Desk Current Delivery State
 
-## December 15, 2026 — engineering roadmap and release checklist
+## December 16, 2026 — engineering roadmap and release checklist
 
 **Neither release is accepted.** Use this register for handoff. The integration
 owner coordinates changes, reviews the combined diff and reconciles GitHub.
@@ -14,7 +14,7 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery with injected clients | No qualified receiving line or released assistant | Confirm media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
 | v0.4 · Operator | Private tablet, expiring setup and exact assignment reader | Owner exercised Start, Stop and Clean display on iPad. Verified login redirect on desktop | Confirm fresh sign-in on iPad. Bind one approved call and measure setup, receipt and visible result |
 | v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with independent receipt recovery | Demo Development shows the enrolled domain as verified and authenticated. The staged alias still needs address confirmation. The separate owner diagnostic is closed | Confirm the sender and separate restricted inbox. Qualify one request delivery, lost response, failure and human acknowledgment |
-| v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) clients require a pinned CRM sandbox | A separate organization-only Connection shows Connected in Development. The four Forms grants remain unverified. Only Modules and Fields were selected for sandbox population | Check the sandbox identity and each grant independently. Verify launchers and automation, isolate shared Forms webhooks and verify synthetic prefill |
+| v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) clients require a pinned CRM sandbox | The organization-only Connection matched the intended sandbox in Development. The four Forms grants remain unverified. Only Modules and Fields were selected for sandbox population | Check each grant independently. Verify launchers and automation, isolate shared Forms webhooks and verify synthetic prefill |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
 | v0.5 · Reports | [Reporting](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md) reconciles corrections and preserves every supporting call | Five saved Development queries matched the reviewed definitions and source references. Freshness and settled identities remain open | Reconcile the exact cohort, private versions, authenticated delivery, receipt and CRM results |
 | Later · Commercial operations | [Billing reconciliation](../../src/zoho-catalyst/billing-webhook-gateway/README.md) checks account and subscription evidence offline | Test catalog visible. Legacy receiver isolation, metering and Books test access unverified | Contain the legacy sender before matching events. Verify no provisioning, invitations or duplicate accounting effects |
@@ -203,11 +203,13 @@ and Fields in its selected settings. Do not infer that Client Scripts,
 functions, Connections or workflows were copied. Check the sandbox itself
 before launching either form. Preserve the sandbox and its change history.
 The [private verifier Job](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md#establish-the-sandbox-identity-first)
-can compare an inventory candidate against a separate sandbox organization
-read. The owner approved that role alone. The grant screen identified the
-named sandbox and only organization read. Reopening the Connection confirmed
-the scope and Connected status. Require a separate runtime result before
-using the candidate for any Forms role.
+from [PR #258](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/258)
+matched the inventory candidate to the organization returned by the
+sandbox API. The grant screen identified the named sandbox and only
+organization read. The reviewed and rebuilt packages matched. Development
+history showed one successful run and the separate Job lookup confirmed
+zero retries. That run is consumed. Check for sandbox refresh or grant
+changes before using the private digest to verify each Forms role.
 The [private sandbox check](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/verify-sandbox-connection.js)
 can read one pinned Connection's organization without running either
 controller. The grant's principal and effective permissions require separate

@@ -21,7 +21,7 @@ const model = 'openai/gpt-5.4-mini';
 
 function cloud() {
   const rows = new Map();
-  const state = { lose: false, mismatch: false, hide: false };
+  const state = { lose: false, mismatch: false, hide: false, reads: 0, batches: [] };
   const config = Object.freeze({ projectId: '101', environment: 'Development' });
   const writer = { app: { config }, projectId: config.projectId };
   async function insert(target, row) {
@@ -36,18 +36,29 @@ function cloud() {
     return state.outcome ?? 'success';
   }
   const auditor = { config, zcql: () => ({ executeZCQLQuery(q) {
+    state.reads++;
     if (state.unavailable) throw new Error('audit unavailable');
+    const keys = [...q.matchAll(/OPERATION_KEY = '([0-9a-f]{64})'/g)].map(match => match[1]);
     if (q.startsWith('SELECT OPERATION_KEY FROM DemoVoiceEffectsV1 WHERE ')) {
-      const keys = [...q.matchAll(/OPERATION_KEY = '([0-9a-f]{64})'/g)].map(match => match[1]);
       assert.equal(new Set(keys).size, 3);
       if (state.outcomesUnavailable) throw new Error('audit unavailable');
       return keys.filter(k => rows.has(k)).map(OPERATION_KEY => ({ OPERATION_KEY })).slice(0, 1);
     }
-    const key = /WHERE OPERATION_KEY = '([0-9a-f]{64})' LIMIT 2$/.exec(q)[1];
-    const row = rows.get(key);
-    if (row?.KIND === 'notification') state.onNotificationRead?.();
-    return !row || state.hide || state.hideKind === row.KIND ? []
-      : [{ DemoVoiceEffectsV1: state.mismatch ? { ...row, CONTENT: 'changed' } : row }];
+    assert.ok([1, 4, 9].includes(keys.length));
+    assert.equal(new Set(keys).size, keys.length);
+    const where = keys.map(key => "OPERATION_KEY = '" + key + "'").join(' OR ');
+    assert.equal(q, 'SELECT * FROM DemoVoiceEffectsV1 WHERE ' + where + ' LIMIT ' + (keys.length + 1));
+    const result = keys.reverse().flatMap(key => {
+      const row = rows.get(key);
+      if (row?.KIND === 'notification') state.onNotificationRead?.();
+      return !row || state.hide || state.hideKind === row.KIND ? []
+        : [{ DemoVoiceEffectsV1: state.mismatch ? { ...row, CONTENT: 'changed' } : row }];
+    });
+    if (keys.length > 1) {
+      state.batches.push(keys.length);
+      state.onProgressBatch?.(keys.length);
+    }
+    return result;
   } }) };
   const options = { environment: 'development', writer, auditor, table: 'DemoVoiceEffectsV1', keySecret, timeoutMs: 300 };
   const open = () => createCatalystEffects(options, insert);
@@ -241,7 +252,7 @@ async function linkedTablet(f, readOffice) {
   const authority = { projectId: scope.projectId, operator, revision, visitKey, owner: source.owner, expiresAt: source.route.expiresAt,
     authorizationId: source.route.authorizationId, journeyId: source.route.journeyId, status: 'verified_active' };
   const journal = [prepared];
-  const state = { authority, journal, inserts: 0 };
+  const state = { authority, journal, inserts: 0, reads: 0 };
   const writer = { config: { projectId: scope.projectId, environment: 'Development' },
     datastore: () => ({ table: name => ({ insertRow(row) {
     assert.equal(name, 'DemoOperatorEventsV1');
@@ -252,6 +263,7 @@ async function linkedTablet(f, readOffice) {
   } }) }) };
   const config = { projectId: '101', environment: 'Development' };
   const auditor = { config, zcql: () => ({ executeZCQLQuery(sql) {
+    state.reads++;
     assert.ok(sql.startsWith('SELECT * FROM DemoOperatorEventsV1 WHERE '));
     const key = /WHERE (OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
     const rows = key ? journal.filter(r => r[key[1]] === key[2])
@@ -814,6 +826,39 @@ test('fresh workers reconstruct every event through the protected tablet with on
   await assert.rejects(view());
 });
 
+test('cold receipt readers batch call and mail progress but recheck authority after each read', async t => {
+  const { f, link, device, next } = await separateWorkers(t);
+  assert.equal(await f.cold().tool(f.tool()), 'waiting');
+  await next(f.ended(), 'waiting');
+  await next(f.hangup(), 'created');
+  f.state.arrived = f.state.at;
+  const effects = f.provider.state;
+  const view = () => f.cold({ submit: undefined, ...mailbox(f, true) }).tablet.readResult(device.scope, link);
+  // First receipt and cold replay previously took 83 and 62 ZCQL reads.
+  // Count both stores so moving a lookup cannot disguise a regression.
+  for (const budget of [72, 51]) {
+    const before = effects.reads + device.state.reads;
+    const offset = effects.batches.length;
+    const result = await view();
+    const queries = effects.reads + device.state.reads - before;
+    assert.deepEqual(effects.batches.slice(offset), [9, 4]);
+    assert.ok(queries <= budget, 'expected at most ' + budget + ' queries, got ' + queries);
+    assert.equal(result.request.callbackNumber, finalNumber);
+    assert.equal(result.delivery.receivedAt, f.state.arrived);
+    assert.equal(result.delivery.acknowledgedAt, undefined);
+  }
+  effects.onProgressBatch = size => {
+    if (size === 4) device.state.authority.status = 'revoked';
+  };
+  await assert.rejects(view());
+  assert.equal(device.state.authority.status, 'revoked');
+  assert.equal(f.state.submitted.length, 1);
+  const rows = [...f.provider.rows.values()];
+  for (const kind of ['request', 'notification', 'submission', 'inbox']) {
+    assert.equal(rows.filter(r => r.KIND === kind).length, 1, kind);
+  }
+});
+
 async function officeVisit(t) {
   const office = { checks: 0, records: [] };
   const { f, link, device, next } = await separateWorkers(t, key => {
@@ -913,7 +958,7 @@ test('a project mismatch or missing send role cannot consume a fresh notificatio
   const { f, device, link } = await separateWorkers(t);
   assert.throws(() => f.cold({ mailProjectId: '202' }));
   const options = { submit: undefined, ...mailbox(f, true) };
-  for (const method of ['readAnsweredCall', 'readProgress', 'recordProgress']) {
+  for (const method of ['readAnsweredCall', 'readProgress', 'readProgressBatch', 'recordProgress']) {
     assert.throws(() => f.cold(options, { [method]: undefined }), method);
   }
   const peer = f.cold(options);

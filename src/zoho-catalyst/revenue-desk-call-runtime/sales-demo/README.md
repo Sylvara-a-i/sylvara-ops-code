@@ -323,6 +323,25 @@ An empty connection with no unresolved journal entry yields `idle`. A current ve
 
 Reserve answer, playback, gather and assistant start independently by visit, call and leg. The winning row's UUID is the provider command ID. Verify ownership before dispatch, recheck visit and route eligibility and refresh consent before starting AI. A dead worker may leave a claimed but unsent command. Reconcile without retry. The event handler and monitor use a shared local one-shot hangup claim so an unavailable external effect store cannot disable containment.
 
+#### Read progress for one call
+
+The [effect reader](catalyst-effects.js) fetches nine call observations or
+four Mail observations with one bounded query per group. It derives every
+lookup key from one call and fixed stage names. The order of returned rows
+does not matter. Duplicate, foreign, unreadable or invalid rows hold the
+group. The reader authenticates each record and still checks the original
+command reservations. An explicit absence is valid only for that read.
+Never cache a missing result, reuse an old permission check or infer a
+new dispatch right from a missing receipt.
+
+Before connecting the private worker to the tablet, verify both query sizes
+on the exact Development table. Use a mixture of known synthetic keys and
+absent keys. Check each returned identity, including matches at both ends
+of the query. Confirm an empty lookup and verify that the table did not
+change. Then measure complete cold receipt and repeat reads with the SDK,
+including approval, consent and provider calls. An isolated query timing
+cannot establish the end-to-end operator deadline.
+
 #### First worker handoff
 
 The disabled [telephone runtime](telnyx-runtime.js) can reconstruct a call
