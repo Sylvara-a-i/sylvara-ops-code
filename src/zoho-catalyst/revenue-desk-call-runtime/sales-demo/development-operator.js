@@ -18,6 +18,14 @@ const HEAD = "SELECT * FROM DemoOperatorEventsV1 WHERE EVENT_KIND = 'visit' ORDE
 const COOKIE = '__Host-sylvara-visit';
 const io = operation => bounded(operation, 4500);
 
+// A timed-out promise can still resume. Cancel this lookup before the
+// handler returns a held response so it cannot start another effect.
+async function linkedIo(operation) {
+  const controller = new AbortController();
+  try { return await io(() => operation(controller.signal)); }
+  finally { controller.abort(); }
+}
+
 async function form(req, action) {
   requireState(/^application\/x-www-form-urlencoded(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'])
     && !req.headers['content-encoding'], 400);
@@ -125,7 +133,7 @@ async function linkedRequest(app, binding, state, readResult, now, check) {
   if (!link) return { assignment: 'unassigned' };
   // Installing the tablet does not enable the telephone host.
   requireState(typeof readResult === 'function');
-  const result = await io(() => readResult(scope, link));
+  const result = await linkedIo(signal => readResult(scope, link, signal));
   if (check) {
     const fresh = await findLink(app, scope, 3500);
     requireState(fresh?.visitKey === link.visitKey && fresh.seal === link.seal, 409);
@@ -234,7 +242,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         requireState(fresh?.visitKey === link.visitKey && fresh.seal === link.seal, 409);
         const after = await current(app, binding.operatorDigest, now);
         requireState(after.revision === scope.revision && after.visit, 409);
-        const confirmed = await io(() => reconcileOffice(scope, link, receivedAt));
+        const confirmed = await linkedIo(signal => reconcileOffice(scope, link, receivedAt, signal));
         requireState(typeof confirmed === 'boolean');
         // Both outcomes require a fresh view of the stored evidence.
         res.statusCode = 303;

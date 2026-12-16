@@ -66,7 +66,9 @@ function cloud() {
       return !row || state.hide || state.hideKind === row.KIND ? []
         : [{ DemoVoiceEffectsV1: state.mismatch ? { ...row, CONTENT: 'changed' } : row }];
     });
-    if (keys.length > 1) {
+    if (keys.length === 2) {
+      state.pairs = (state.pairs || 0) + 1;
+    } else if (keys.length > 2) {
       state.batches.push(keys.length);
       state.onProgressBatch?.();
     }
@@ -1080,13 +1082,15 @@ test('cold receipt readers batch call and mail progress but recheck authority af
   // The first lookup also reserves a shared check, reads back its owner
   // and verifies the visit again. A persisted receipt needs no reservation.
   // Count both stores so moving a lookup cannot disguise a regression.
-  for (const budget of [77, 49]) {
+  for (const [budget, pairs, expectedRoutes] of [[63, 14, 3], [40, 9, 2]]) {
     const before = effects.reads + device.state.reads;
+    const priorPairs = effects.pairs;
     const routes = f.state.routeChecks;
     const offset = effects.batches.length;
     const result = await view();
     const queries = effects.reads + device.state.reads - before;
-    assert.equal(f.state.routeChecks - routes, budget === 77 ? 3 : 2);
+    assert.equal(f.state.routeChecks - routes, expectedRoutes);
+    assert.equal(effects.pairs - priorPairs, pairs);
     assert.deepEqual(effects.batches.slice(offset), [5, 4, 4]);
     assert.ok(queries <= budget, 'expected at most ' + budget + ' queries, got ' + queries);
     assert.equal(result.request.callbackNumber, finalNumber);
@@ -1110,10 +1114,12 @@ test('cold receipt readers batch call and mail progress but recheck authority af
 
 async function officeVisit(t) {
   const office = { checks: 0, records: [] };
-  const { f, link, device, next } = await separateWorkers(t, key => {
+  const { f, link, device, next } = await separateWorkers(t, async (key, options) => {
     assert.equal(key, office.ack.operationKey);
+    assert.deepEqual(Object.keys(options), ['signal']);
+    assert.ok(options.signal instanceof AbortSignal && !options.signal.aborted);
     office.checks++;
-    office.onCheck?.();
+    await office.onCheck?.(options);
     return office.records;
   });
   await f.cold().tool(f.tool());
@@ -1834,6 +1840,50 @@ test('Catalyst sole winner and independent readback survive lost insert replies 
   await assert.rejects(claim());
 });
 
+test('a missing, replaced or mismatched request cannot support a paired notification read', async () => {
+  const c = cloud();
+  const operationKey = 'a'.repeat(64);
+  const payloadDigest = 'b'.repeat(64);
+  const report = '{"issue":"test"}';
+  const input = { operationKey, payloadDigest, report, messageKey: 'c'.repeat(64) };
+  await c.store.commit('request', operationKey, payloadDigest, report);
+  const authorize = await c.store.claimNotification(input);
+  const winner = await authorize();
+  const [request, notification] = c.rows.values();
+  const read = () => c.open().verifyNotification(input);
+  for (const [row, change] of [[request, { ROWID: '97' }], [request, { ROWID: notification.ROWID }],
+    [request, { SEAL: payloadDigest }], [notification, { BINDING: payloadDigest }],
+    [notification, { SEAL: request.SEAL }], [notification, { OPERATION_KEY: request.OPERATION_KEY }]]) {
+    c.rows.set(row.OPERATION_KEY, { ...row, ...change });
+    const before = c.state.reads;
+    await assert.rejects(read());
+    assert.equal(c.state.reads - before, 1);
+    c.rows.set(row.OPERATION_KEY, row);
+  }
+  for (const kind of ['request', 'notification']) {
+    c.state.hideKind = kind;
+    await assert.rejects(read());
+  }
+  delete c.state.hideKind;
+  await assert.rejects(c.open().verifyNotification({ ...input, messageKey: payloadDigest }));
+  assert.equal(await read(), winner);
+  assert.equal(c.rows.size, 2);
+  await assert.rejects(authorize());
+});
+
+test('a cancellation between receipt commit and scheduled insert starts no write or fallback read', async () => {
+  const c = cloud();
+  for (const kind of ['inbox', 'office']) {
+    const stop = new AbortController();
+    const evidence = kind === 'office' ? { officeRef: 'staff-proof' } : null;
+    const pending = c.store.commit(kind, 'a'.repeat(64), 'b'.repeat(64), null, evidence, false, stop.signal);
+    stop.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+  }
+  assert.equal(c.rows.size, 0);
+  assert.equal(c.state.reads, 0);
+});
+
 test('a stop during the final notification read prevents dispatch even after restart', async t => {
   const f = await setup(t, true);
   const { tablet, stop, scope, visitKey } = await linkedTablet(f);
@@ -2268,4 +2318,109 @@ test('uncertain or absent intake never sends and unsupported, informational and 
     assert.equal(JSON.parse(f.rows('DemoRequests')[0].report).action, disposition);
     assert.equal(f.state.submitted.length, 0);
   }
+});
+
+// Hold the real worker at an asynchronous boundary. Resolve it only after
+// the operator has returned, as a late SDK response would do.
+async function afterOperatorDeadline(t, open, resume) {
+  const waiting = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const done = Promise.withResolvers();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const page = open(async (...args) => {
+      waiting.resolve(args.at(-1));
+      await release.promise;
+      const result = resume(...args);
+      done.resolve(assert.rejects(result, { name: 'AbortError' }));
+      return result;
+    });
+    const signal = await Promise.race([waiting.promise, page]);
+    assert.ok(signal instanceof AbortSignal);
+    t.mock.timers.tick(4499);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(signal.aborted, false);
+    t.mock.timers.tick(1);
+    const response = await page;
+    assert.equal(signal.aborted, true);
+    release.resolve();
+    await done.promise;
+    return response;
+  } finally {
+    release.resolve();
+    t.mock.timers.reset();
+  }
+}
+
+test('the linked GET deadline stops new reservations, preserves spent slots and drops late Mail', async t => {
+  const { f, link, device, next } = await separateWorkers(t);
+  await f.cold().tool(f.tool());
+  await next(f.ended(), 'waiting');
+  await next(f.hangup(), 'created');
+  f.state.arrived = f.state.at;
+  const options = { submit: undefined, ...mailbox(f, true) };
+  const count = kind => [...f.provider.rows.values()].filter(row => row.KIND === kind).length;
+  const open = reserveInboxCheck =>
+    device.page('/request', f.cold(options, { reserveInboxCheck }).tablet.readResult);
+  const result = await afterOperatorDeadline(t, open, f.provider.store.reserveInboxCheck);
+  assert.equal(result.statusCode, 200);
+  assert.match(result.body, /verification on hold/);
+  assert.doesNotMatch(result.body, /Alex|5550109/);
+  assert.equal(count('inbox_check'), 0);
+
+  const reserved = new AbortController();
+  f.provider.state.pauseAction = 'inbox_check';
+  f.provider.state.pauseCommand = () => reserved.abort();
+  const read = signal => f.cold(options).tablet.readResult(device.scope, link, signal);
+  await assert.rejects(read(reserved.signal), { name: 'AbortError' });
+  delete f.provider.state.pauseAction;
+  await read();
+  assert.equal(count('inbox_check'), 1);
+  assert.equal(f.state.inboxReads || 0, 0);
+
+  f.state.at += 5300;
+  const inFlight = new AbortController();
+  let transport;
+  const slow = f.cold({ ...options, async readInbox(subject, context) {
+    transport = context.signal;
+    const found = await options.readInbox(subject, context);
+    inFlight.abort();
+    return found;
+  } });
+  await assert.rejects(slow.tablet.readResult(device.scope, link, inFlight.signal), { name: 'AbortError' });
+  assert.ok(transport.aborted);
+  assert.equal(count('inbox_check'), 2);
+  assert.equal(f.state.inboxReads, 1);
+  assert.equal(count('inbox'), 0);
+  assert.equal(slow.rows('DemoNotifications')[0].inboxRef, null);
+  f.state.at += 5300;
+  assert.equal((await read()).delivery.receivedAt, f.state.arrived);
+  assert.equal(count('inbox'), 1);
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('the office deadline stops a delayed check and cannot convert a late observation to an acknowledgment', async t => {
+  const { f, office, peer, args, open, proof } = await officeVisit(t);
+  office.records = [office.ack];
+  const result = await afterOperatorDeadline(t, reconcileOffice => open(proof, { reconcileOffice }),
+    peer.tablet.reconcileOffice);
+  assert.equal(result.statusCode, 503);
+  assert.equal(office.checks, 0);
+  const controller = new AbortController();
+  const started = Promise.withResolvers();
+  office.onCheck = ({ signal }) => new Promise(resolve => {
+    signal.addEventListener('abort', resolve, { once: true });
+    started.resolve(signal);
+  });
+  const checking = peer.tablet.reconcileOffice(...args, f.state.arrived, controller.signal);
+  const transport = await Promise.race([started.promise, checking]);
+  assert.notEqual(transport, controller.signal);
+  assert.equal(transport.aborted, false);
+  controller.abort();
+  assert.equal(transport.aborted, true);
+  await assert.rejects(checking, { name: 'AbortError' });
+  assert.equal(office.checks, 1);
+  assert.equal([...f.provider.rows.values()].some(row => row.KIND === 'office'), false);
+  assert.equal(peer.rows('DemoNotifications')[0].officeRef, null);
+  assert.equal(f.state.submitted.length, 1);
 });

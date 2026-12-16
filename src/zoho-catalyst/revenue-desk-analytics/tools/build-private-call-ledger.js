@@ -1,6 +1,7 @@
 'use strict';
 
-const { isClientCallDetails } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
+const { isClientCallDetails, isTelnyxDraftDetails } =
+  require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
 const { minimizeFact, canonicalJson } = require('../functions/analytics_sync/lib/facts');
 
 function requireCondition(condition, code) {
@@ -12,8 +13,9 @@ function requireCondition(condition, code) {
  * Never accept a deserialized JSON adjunct as a substitute for the canonical
  * reader. The store supplied to that reader remains an application trust boundary.
  */
-function buildPrivateCallLedger(snapshot, calls, deployment, now) {
-  requireCondition(isClientCallDetails(snapshot), 'REPORT_DETAILS_SOURCE_REQUIRED');
+function buildPrivateCallLedger(snapshot, calls, deployment, now, finalResult = null) {
+  requireCondition(isClientCallDetails(snapshot) || isTelnyxDraftDetails(snapshot, deployment, finalResult),
+    'REPORT_DETAILS_SOURCE_REQUIRED');
   const captured = Date.parse(snapshot.capturedAt);
   requireCondition(Number.isFinite(captured) && captured <= now && now - captured <= 300_000,
     'REPORT_DETAILS_STALE');

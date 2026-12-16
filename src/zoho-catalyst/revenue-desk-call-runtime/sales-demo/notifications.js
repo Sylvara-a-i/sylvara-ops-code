@@ -93,25 +93,35 @@ async function submissionEvidence(row, config, winner, readOnly) {
   else await store.commit('submission', row.operationKey, evidence);
 }
 
+function readSignal(signal, timeoutMs) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
 async function reconcile(plan, row, ledger, config) {
-  const { readInbox, readOffice, timeoutMs, now } = config;
+  const { readInbox, readOffice, timeoutMs, now, signal } = config;
+  signal?.throwIfAborted();
   const { operationKey, messageKey, message } = notification(plan, row, config);
   check(row.conflict === 0 && row.messageKey === messageKey && row.status && row.status !== 'failed');
   const effects = config.telnyx?.effects;
   const winner = effects && await effects.verifyNotification(row);
   if (effects && row.status !== 'pending') await submissionEvidence(row, config, winner, true);
+  signal?.throwIfAborted();
   const slot = config.telnyx?.tablet && await config.beforeInbox(winner);
   if (config.telnyx?.tablet && !slot) return;
   const matches = await bounded(() => {
     // Check the same reservation at the last synchronous point before Mail.
+    signal?.throwIfAborted();
     if (slot) {
       const at = now();
       check(Number.isSafeInteger(at) && at >= slot.at && at <= slot.until);
     }
     return readInbox(message.subject, {
-      claimed: row.claimed, operationKey, messageKey, payloadDigest: row.payloadDigest, signal: AbortSignal.timeout(timeoutMs),
+      claimed: row.claimed, operationKey, messageKey, payloadDigest: row.payloadDigest,
+      signal: readSignal(signal, timeoutMs),
     });
   }, timeoutMs);
+  signal?.throwIfAborted();
   check(Array.isArray(matches) && matches.length === 1);
   const hit = matches[0];
   exact(hit, ['inboxRef', 'receivedAt', 'from', 'to', 'cc', 'bcc', 'subject', 'content']);
@@ -125,7 +135,8 @@ async function reconcile(plan, row, ledger, config) {
     && hit.content === message.content);
   if (!row.inboxRef) {
     if (effects) await effects.commit('inbox', operationKey,
-      keyedDigest(config.keySecret, 'demo-inbox/2', [winner, messageKey, inboxRef, receivedAt]));
+      keyedDigest(config.keySecret, 'demo-inbox/2', [winner, messageKey, inboxRef, receivedAt]), null, null, false, signal);
+    signal?.throwIfAborted();
     ledger.reconcile(plan, row, inboxRef, receivedAt);
   }
   if (row.officeRef || !readOffice) return;
@@ -133,20 +144,27 @@ async function reconcile(plan, row, ledger, config) {
   // Persist the independent inbox observation even if the separate human
   // acknowledgment service is offline or returns ambiguous evidence.
   const prior = ledger.current(plan);
-  const record = await officeObservation(prior, readOffice, timeoutMs, now);
+  const record = await officeObservation(prior, readOffice, timeoutMs, now, signal);
   if (!record) return;
   const { officeRef, acknowledgedAt } = record;
   if (effects) await effects.commit('office', operationKey,
-    keyedDigest(config.keySecret, 'demo-office/2', [winner, messageKey, inboxRef, officeRef, acknowledgedAt]), null, { officeRef });
+    keyedDigest(config.keySecret, 'demo-office/2', [winner, messageKey, inboxRef, officeRef, acknowledgedAt]),
+    null, { officeRef }, false, signal);
+  signal?.throwIfAborted();
   ledger.reconcile(plan, prior, inboxRef, receivedAt, officeRef, acknowledgedAt);
 }
 
 // Checking an independently managed office record is never itself a human
 // acknowledgment. Both the rehearsal and the private tablet use this contract.
-async function officeObservation(prior, readOffice, timeoutMs, now) {
+async function officeObservation(prior, readOffice, timeoutMs, now, signal) {
   const { operationKey, inboxRef, receivedAt } = prior;
   check(inboxRef && receivedAt && !prior.officeRef && prior.status !== 'failed');
-  const records = await bounded(() => readOffice(operationKey), timeoutMs);
+  const transport = readSignal(signal, timeoutMs);
+  const records = await bounded(() => {
+    transport.throwIfAborted();
+    return readOffice(operationKey, { signal: transport });
+  }, timeoutMs);
+  transport.throwIfAborted();
   check(Array.isArray(records) && records.length <= 1);
   if (!records.length) return null;
   const ack = records[0];

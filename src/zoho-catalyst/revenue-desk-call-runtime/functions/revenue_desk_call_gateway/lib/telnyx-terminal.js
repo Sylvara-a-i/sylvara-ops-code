@@ -16,6 +16,17 @@ const { assertStoppedReportEvidence } = require('./route-control-service');
 const { assertExecutionTimingSupported, assertNotificationHandoffReady, isPlainObject } = require('./validation');
 
 const PURPOSE = 'telnyx_free_test_development_v1';
+// Keep the exact verified cohort out of receipts and out of serializable
+// results. Only a successful, in-process final read can provide this proof.
+const privateCohorts = new WeakMap();
+
+function takeTelnyxDraftCohort(result) {
+  const cohort = privateCohorts.get(result);
+  requireEvidence(cohort);
+  privateCohorts.delete(result);
+  return cohort;
+}
+
 const ADMISSION = ['scope', 'admissionRef', 'sessionRef', 'legRef', 'consentRef', 'decision',
   'consent', 'preConsentMedia', 'consentedAt', 'admittedAt', 'handledCount'];
 const TERMINAL = ['admissionDigest', 'admissionSeal', 'sessionRef', 'legRef', 'conversationRef', 'status',
@@ -857,14 +868,15 @@ function createTerminalReader(input, runtime) {
         JSON.stringify(callbackRequests)) });
     // Only this dedicated mode can accept a final. Rebuild both candidates
     // from the original cohort and recheck the private review before CRM.
-    let crmDigest;
+    let crmDigest, finalResult;
     if (reconcileFinal) {
       const { finalResultCandidate: final, crmSummaryCandidate: summary } =
         finalSources(d, deployment, facts, sourceSet.sourceVersions, settled, started);
       requireEvidence(isDeepStrictEqual(history.final, [final.OUTBOX_KEY, final.PAYLOAD_HASH]));
       const readyAt = Math.max(timestamp(summary.testEndAt), timestamp(final.SOURCE_MODIFIED_AT), history.baseSettledAt);
       crmDigest = await crmReadback(summary, started, readyAt);
-      await comparePartition(partition, 'final_test_result', [stored(final.PAYLOAD_JSON)], started);
+      finalResult = Object.freeze(stored(final.PAYLOAD_JSON));
+      await comparePartition(partition, 'final_test_result', [finalResult], started);
       requireEvidence(crmDigest === await crmReadback(summary, started, readyAt));
     } else await comparePartition(partition, 'final_test_result', [], started);
     if (verifySettlement) requireEvidence(isDeepStrictEqual(history, await settledHistory(partition, expected, started)));
@@ -875,9 +887,15 @@ function createTerminalReader(input, runtime) {
       && finished >= started && finished - started <= config.maxSignatureAgeMs);
     if (!verifySettlement) return Object.freeze({ ...result, status: 'AnalyticsSourcesMatchedReportHeld',
       reportSourceDigest });
-    if (reconcileFinal) return Object.freeze({ ...settled, status: 'FinalSourcesReconciledReportHeld',
-      finalSourceDigest: expectedFinal,
-      finalReadbackDigest: seal('final-source-readback', expectedFinal, history.fullHistoryDigest, crmDigest) });
+    if (reconcileFinal) {
+      const verified = Object.freeze({ ...settled, status: 'FinalSourcesReconciledReportHeld',
+        finalSourceDigest: expectedFinal,
+        finalReadbackDigest: seal('final-source-readback', expectedFinal, history.fullHistoryDigest, crmDigest) });
+      privateCohorts.set(verified, Object.freeze({ partition, started, finished, finalResult,
+        fullHistoryDigest: history.fullHistoryDigest, deployment: Object.freeze(deployment),
+        calls: Object.freeze(facts.map(fact => Object.freeze(fact))) }));
+      return verified;
+    }
     return prepareFinal ? finalSources(fresh, deployment, facts, sourceSet.sourceVersions, settled, started) : settled;
   }
 
@@ -967,4 +985,4 @@ function createTerminalReader(input, runtime) {
   return Object.freeze(inventoryOnly ? { reconcileInventory } : { admit, settle });
 }
 
-module.exports = { createTerminalReader };
+module.exports = { createTerminalReader, takeTelnyxDraftCohort };

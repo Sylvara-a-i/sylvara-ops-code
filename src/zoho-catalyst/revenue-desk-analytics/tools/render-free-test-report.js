@@ -233,7 +233,7 @@ ${synthetic ? '<p class="synthetic">Synthetic Demo — No Live Calls</p>' : ''}
 ${metric('Calls Handled', during.callsCaptured)}${metric('Potential New-Job Calls', opportunities)}${metric('Reviewed Opportunity Groups', report.opportunityValue?.reviewedGroupCount)}
 </dl>${renderOpportunitySummary(report.opportunityValue)}</div>
 <p>Calls Handled counts unique connected calls. Potential New-Job Calls are call classifications; reviewed opportunity groups can contain repeat calls about the same job.</p>
-<p><strong>Flagged for Office Follow-Up:</strong> ${escapeHtml(count(during.officeFollowUpCalls))} calls. A follow-up flag does not establish whether office work is still outstanding.</p>
+${Object.hasOwn(during, 'callbackRequests') ? '<p>Calls requesting a callback (' + escapeHtml(count(during.callbackRequests)) + '). Completed callbacks and unhandled attempts remain unknown.</p>' : ''}<p><strong>Flagged for Office Follow-Up:</strong> ${escapeHtml(count(during.officeFollowUpCalls))} calls. A follow-up flag does not establish whether office work is still outstanding.</p>
 ${table('Connected-call breakdown — each call appears once', ['Call category', 'Calls'], [
     ...during.callMix.map((group) => [group.category === 'new_job_opportunities' ? 'Potential New-Job Calls' : group.label, group.calls]), ['Total', during.callsCaptured],
   ])}
@@ -266,6 +266,9 @@ function renderFreeTestReport(input, options = {}) {
     || !Number.isSafeInteger(documentRevisionAt) || documentRevisionAt < 0
     || documentRevisionAt > now) fail('REPORT_RENDER_OPTIONS_INVALID');
   const report = buildFreeTestReport(input, now, callDetails, opportunityReview);
+  if (Object.hasOwn(report.duringTest, 'callbackRequests') && (!synthetic || packetRole !== null)) {
+    fail('REPORT_RENDER_OPTIONS_INVALID');
+  }
   if (packetRole === 'summary') return require('./report-packet-layout').renderSummaryPacket(report, { now: documentRevisionAt, synthetic, money: opportunityAmount });
   if (audience === 'client') {
     const html = renderClientSummary(report, { now: documentRevisionAt, synthetic });

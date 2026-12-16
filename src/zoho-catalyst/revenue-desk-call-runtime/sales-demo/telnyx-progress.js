@@ -62,9 +62,10 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
     };
   }
 
-  async function save(callKey, stage, value, command) {
+  async function save(callKey, stage, value, command, signal) {
+    signal?.throwIfAborted();
     const content = encode(callKey, stage, value, command);
-    const row = await effects.recordProgress({ callKey, stage, content, ...(command ? { command } : {}) });
+    const row = await effects.recordProgress({ callKey, stage, content, ...(command ? { command } : {}) }, signal);
     const winner = open(callKey, stage, row);
     if (stage === 'disconnect') return winner === value;
     check(same(winner, value) && same(row.command, command ?? null));
@@ -108,12 +109,13 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
     check(await load(call, 'blocked') === null);
   }
 
-  async function hydrate(call, plan, answer, legRef, closedAt) {
+  async function hydrate(call, plan, answer, legRef, closedAt, signal) {
     // Group only immutable observations. A concurrent Stop must still be
     // visible to the independent checks before restoring or acting on them.
     const [rows] = await Promise.all([
       effects.readProgressBatch({ callKey: call, group: 'call' }), requireClear(call),
     ]);
+    signal?.throwIfAborted();
     const command = stage => verifyCommand(call, plan, answer, legRef, stage, rows[stage]);
     const [playback, gather, start] = ['playback', 'gather', 'started'].map(command);
     const [playing, digit, created, ended, hangup, intake] = ['playing', 'digit', 'created', 'ended', 'hangup', 'intake']
@@ -144,6 +146,7 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
       await effects.verify('admission', answer.visit, mapping.admissionKey, null, mapping);
     }
     await requireClear(call);
+    signal?.throwIfAborted();
     const storeSteps = () => {
       put(call, 'call.initiated', { id: answer.eventId, at: answer.initiatedAt, digest: answer.eventDigest,
         identity: answer.identity, release, visit: answer.visit });

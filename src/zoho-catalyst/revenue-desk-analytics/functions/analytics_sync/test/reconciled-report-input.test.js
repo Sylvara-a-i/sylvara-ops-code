@@ -51,8 +51,10 @@ test('post-import history requires exactly one settled final and preserves every
   const [final] = rows.splice(rows.findIndex(row => row.RECORD_TYPE === 'final_test_result'), 1);
   const base = await before(f.scope, options);
   assert.equal(Object.hasOwn(base, 'baseSettledAt'), false);
-  const baseSettledAt = Math.max(...rows.filter(row => ['deployment', 'call'].includes(row.RECORD_TYPE))
-    .map(row => Date.parse(row.RECONCILED_AT)));
+  const sources = rows.filter(row => ['deployment', 'call'].includes(row.RECORD_TYPE));
+  const baseSettledAt = Math.max(...sources.map(row => Date.parse(row.UPDATED_AT)));
+  const checkpointPendingAt = Math.max(...sources.map(row => Date.parse(row.RECONCILED_AT)));
+  assert.ok(checkpointPendingAt < baseSettledAt);
   await assert.rejects(after(f.scope, options), REJECTED);
   rows.push(final);
   await assert.rejects(before(f.scope, options), REJECTED);
@@ -63,6 +65,8 @@ test('post-import history requires exactly one settled final and preserves every
   assert.deepEqual(result.final, [final.OUTBOX_KEY, final.PAYLOAD_HASH]);
   assert.notEqual(result.fullHistoryDigest, result.historyDigest);
   const createdAt = final.CREATED_AT;
+  final.CREATED_AT = new Date(checkpointPendingAt).toISOString();
+  await assert.rejects(after(f.scope, options), REJECTED);
   final.CREATED_AT = new Date(baseSettledAt - 1).toISOString();
   await assert.rejects(after(f.scope, options), REJECTED);
   final.CREATED_AT = createdAt;

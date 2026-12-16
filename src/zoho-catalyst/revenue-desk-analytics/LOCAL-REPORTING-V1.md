@@ -55,6 +55,34 @@ retention; a new rendering does not authorize wider access or longer retention.
 The old runtime JSON/CSV and default internal report remain unchanged. The new
 detail path is explicit, not a silent expansion of existing exports.
 
+### Telnyx Development preview
+
+Use `createTelnyxPrivateDraftReader` in
+[the private reader module](tools/read-reconciled-free-test-input.js) only
+for synthetic Development review with Mail in dry-run mode. Bind the exact
+runtime and Analytics stores, signed admission and terminal inventories,
+independent Deal and operation guard readers, and full Analytics partition
+reader. Pin the reviewed `finalSourceDigest` and `finalReadbackDigest` from
+the [final reconciliation](../revenue-desk-call-runtime/README.md#telnyx-free-test-evidence-boundary).
+Supply one existing report attempt budget and close it in the host when done.
+
+The reader checks the records before and after the export. Final and CRM
+work must follow successful base imports. A pending checkpoint cannot start
+that clock. If a checkpoint has been reverified, every populated partition
+must have the same verification, time and expiry for this exact cohort.
+The draft uses the signed, minimized calls from that pass. Keep request
+text withheld and distinguish callback intent from an office follow-up flag,
+delivery, acknowledgment and completed work.
+
+Verify a genuinely empty cohort, one call and two simultaneous completions
+at 24 calls. The last case must retain all 26 calls and disclose the one
+above the cutoff. Repeat with a changed Deal, a missing call, a pending
+batch and an unrelated checkpoint digest. Each discrepancy must hold.
+On success the caller receives only `PrivateDraftHeld` and private synthetic
+HTML. Do not publish it or feed it to the PDF or WorkDrive writers. Disable
+the reader on discrepancy and retain the original source history. No
+deployment state, import, report run or customer record should change.
+
 ## Estimated Opportunity Value
 
 The existing results review supplies the strict packet consumed by
@@ -130,18 +158,23 @@ back every result; the assembler then rechecks canonical/source/checkpoint state
 A conflict or partial write cannot return a ready draft. A new complete retry may
 finish partial verification without reimporting facts or replaying CRM work.
 
-The held [additive schema proposal](config/report-checkpoint-verification-schema.json)
-adds nullable `REPORT_VERIFICATION_DIGEST` to AnalyticsSyncCheckpoints. The digest
+The [checkpoint contract](config/report-checkpoint-verification-schema.json)
+uses nullable `REPORT_VERIFICATION_DIGEST` on AnalyticsSyncCheckpoints. The digest
 binds the scope, source/canonical snapshots and all three rowsets. Re-attestation
 records the actual verification time in `LAST_RECONCILED_AT`, a bounded freshness
 window, and a new CAS version. It preserves `LAST_SYNC_AT`, provider import job,
 accepted/rejected import counts, source watermarks and ownership. True empty-call
 reports verify the empty partition and never manufacture a call checkpoint.
 Legacy import-only checkpoints remain valid, and ordinary imports/readiness do
-not depend on the proposed column. This code and proposal are not installed or
-live-accepted; metadata change, binding and runtime verification require separate
-scoped approval. The existing `upsertCheckpoint` behavior for same/older source
-watermarks is unchanged.
+not depend on this column. The existing `upsertCheckpoint` behavior for
+same or older source watermarks is unchanged.
+
+On December 16, 2026, the Development column list and a separate lookup of
+that column agreed on a nullable, non-unique varchar of length 64. Preserve
+the existing table and its older mandatory fields. Check the target and
+role again before using it. This evidence covers metadata only. Verify
+actual import, checkpoint ownership, update behavior and independent
+readback separately before enabling a writer.
 
 The provider client now implements `readCompleteScope(scope, recordType)` using
 the official [synchronous Export Data API](https://www.zoho.com/analytics/api/v2/bulk-api/export-data.html)

@@ -97,7 +97,8 @@ function createMailProgress({ config, ledger, progress, step, put }) {
     await save(row.callKey, 'mail_result', result);
   }
 
-  async function saveInbox(plan, row) {
+  async function saveInbox(plan, row, signal) {
+    signal?.throwIfAborted();
     current(plan, row);
     const { callKey, messageKey, inboxRef, receivedAt } = row;
     const claim = await load(callKey, 'mail_claim');
@@ -111,13 +112,15 @@ function createMailProgress({ config, ledger, progress, step, put }) {
     const inbox = { winner: claim.winner, messageKey, inboxRef, receivedAt };
     await verifyInbox(row, claim, inbox, row.status);
     current(plan, row);
-    await save(callKey, 'mail_inbox', inbox);
+    await save(callKey, 'mail_inbox', inbox, undefined, signal);
   }
 
-  async function restore(plan, row) {
+  async function restore(plan, row, signal) {
+    signal?.throwIfAborted();
     current(plan, row);
     const { callKey } = row;
     const { claim, result, inbox, office } = await loadMail(callKey);
+    signal?.throwIfAborted();
     if (claim === null) {
       check(result === null && inbox === null && office === null
         && row.status === null && step(callKey, 'mail_accepted') === null);
@@ -134,6 +137,7 @@ function createMailProgress({ config, ledger, progress, step, put }) {
         null, { officeRef: office.officeRef });
     }
     const { messageKey, claimed } = claim;
+    signal?.throwIfAborted();
     const accepted = status === 'accepted' ? { messageKey, at: result.acceptedAt } : null;
     return ledger.voice.restoreMail(plan, row, {
       messageKey, claimed, status, providerRef: result?.providerRef ?? null,
@@ -148,10 +152,10 @@ function createMailProgress({ config, ledger, progress, step, put }) {
 
   // Only the private operator action may consult the independent office
   // record. Ordinary receipt recovery reads previously verified evidence.
-  async function reconcileOffice(plan, row, readOffice, confirm) {
+  async function reconcileOffice(plan, row, readOffice, confirm, signal) {
     current(plan, row);
     check(!config.mailReaderOnly && row.inboxRef && !row.officeRef);
-    const record = await officeObservation(row, readOffice, config.timeoutMs, now);
+    const record = await officeObservation(row, readOffice, config.timeoutMs, now, signal);
     if (!record) return false;
     const { callKey, operationKey, messageKey, inboxRef } = row;
     const winner = await effects.verifyNotification(row);
@@ -159,12 +163,13 @@ function createMailProgress({ config, ledger, progress, step, put }) {
     const digest = officeDigest({ winner, messageKey }, row, row.providerRef, office);
     // Do not turn a delayed lookup into permission on a replacement visit.
     await confirm();
+    signal?.throwIfAborted();
     current(plan, row);
     const evidence = { officeRef: record.officeRef };
-    await effects.commit('office', operationKey, digest, null, evidence);
+    await effects.commit('office', operationKey, digest, null, evidence, false, signal);
     await effects.verify('office', operationKey, digest, null, evidence);
-    await save(callKey, 'mail_office', office);
-    const restored = await restore(plan, row);
+    await save(callKey, 'mail_office', office, undefined, signal);
+    const restored = await restore(plan, row, signal);
     check(restored.officeRef === record.officeRef && restored.acknowledgedAt === record.acknowledgedAt);
     return true;
   }

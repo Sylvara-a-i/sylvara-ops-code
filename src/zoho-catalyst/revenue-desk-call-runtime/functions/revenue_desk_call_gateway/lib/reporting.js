@@ -1,5 +1,6 @@
 'use strict';
 
+const { isDeepStrictEqual } = require('node:util');
 const { invariant } = require('./errors');
 const {
   CONTRACT, COVERAGE_MODE_TO_LABEL, STOP_REASON_TO_CRM, ROLLBACK_CONTROL_REASON_TO_CRM,
@@ -16,6 +17,34 @@ const { callFact, opaqueKeys, normalizeFactTimestamps } = require('./analytics-o
 // Serialized input cannot acquire this brand and must never be treated as a
 // trusted canonical read merely because it supplies matching Analytics keys.
 const clientCallDetailSnapshots = new WeakSet();
+const telnyxDraftSnapshots = new WeakMap();
+
+// A private Telnyx preview cannot authorize the ordinary draft writer. Keep
+// separate provenance and never reconstruct missing request text or triggers.
+function telnyxDraftSnapshot(result, approvedReadbackDigest, asOfMs) {
+  const cohort = require('./telnyx-terminal').takeTelnyxDraftCohort(result);
+  const { partition, calls, started, finished } = cohort;
+  invariant(result.finalReadbackDigest === approvedReadbackDigest && Number.isSafeInteger(asOfMs)
+    && asOfMs >= finished && asOfMs - started <= 300_000,
+  'REPORT_RECONCILIATION_REQUIRED', 'Telnyx draft requires a fresh approved readback.');
+  const rows = calls.map(fact => Object.freeze({
+    // Final reconciliation requires version 3 signed intake on every call.
+    fact, sourceVersion: 3, callerIntent: null, issueSummary: null, coverageTrigger: null, contentWithheld: true,
+  })).sort((a, b) => a.fact.STARTED_AT.localeCompare(b.fact.STARTED_AT)
+    || a.fact.CALL_KEY.localeCompare(b.fact.CALL_KEY));
+  const details = Object.freeze({ schemaVersion: 1, capturedAt: new Date(finished).toISOString(),
+    clientKey: partition.CLIENT_KEY, deploymentKey: partition.DEPLOYMENT_KEY,
+    configurationVersionId: partition.CONFIGURATION_VERSION, sourceRevision: partition.SOURCE_REVISION,
+    callbackRequests: result.callbackRequests, rows: Object.freeze(rows) });
+  telnyxDraftSnapshots.set(details, cohort);
+  return Object.freeze({ cohort, details });
+}
+
+function isTelnyxDraftDetails(snapshot, deployment, finalResult) {
+  const proof = telnyxDraftSnapshots.get(snapshot);
+  return Boolean(proof && isDeepStrictEqual(proof.deployment, deployment)
+    && isDeepStrictEqual(proof.finalResult, finalResult));
+}
 
 const DAY_MS = 86_400_000;
 const QUALIFIED_OUTCOMES = new Set(['potential_job', 'urgent_potential_job']);
@@ -652,4 +681,5 @@ function reportToCsv(report) {
     .join('\r\n');
 }
 
-module.exports = { queryClientPortalCallCandidates, queryClientReport, queryClientCallDetails, isClientCallDetails, reportToCsv, csvCell };
+module.exports = { queryClientPortalCallCandidates, queryClientReport, queryClientCallDetails, isClientCallDetails,
+  telnyxDraftSnapshot, isTelnyxDraftDetails, reportToCsv, csvCell };

@@ -483,7 +483,9 @@ test('only Operations can ask the independent office source about a confirmed re
   const checked = await s.visit('/server/demo_operator/check-office', { proof });
   assert.equal(checked.statusCode, 303);
   assert.equal(checked.headers.Location, '/server/demo_operator/operations');
-  assert.deepEqual(s.calls, [[s.scope, s.link, s.result.delivery.receivedAt]]);
+  const signal = s.calls[0][3];
+  assert.ok(signal instanceof AbortSignal && signal.aborted);
+  assert.deepEqual(s.calls, [[s.scope, s.link, s.result.delivery.receivedAt, signal]]);
   // The callback's return value is never itself an acknowledgment.
   assert.doesNotMatch((await s.visit(checked.headers.Location)).body, /Acknowledged ·/);
   s.result.delivery.acknowledgedAt = s.time;

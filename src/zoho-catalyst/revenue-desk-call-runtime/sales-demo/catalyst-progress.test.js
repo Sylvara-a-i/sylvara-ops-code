@@ -29,7 +29,7 @@ function fixture() {
     if (sql.includes(' OR ')) {
       const operations = [...sql.matchAll(/OPERATION_KEY = '([0-9a-f]{64})'/g)].map(match => match[1]);
       reads.push(operations);
-      assert.ok([4, 5].includes(operations.length));
+      assert.ok([2, 4, 5].includes(operations.length));
       assert.equal(new Set(operations).size, operations.length);
       const where = operations.map(key => "OPERATION_KEY = '" + key + "'").join(' OR ');
       assert.equal(sql, 'SELECT * FROM DemoVoiceEffectsV1 WHERE ' + where + ' LIMIT ' + (operations.length + 1));
@@ -112,7 +112,7 @@ test('one fresh batch per group restores unordered observations and rechecks all
     const result = await read();
     assert.deepEqual(result, expected);
     assert.deepEqual(f.reads.slice(start, start + chunks.length), chunks);
-    assert.equal(f.reads.length - start, group === 'call' ? 8 : 1);
+    assert.deepEqual(f.reads.slice(start).map(keys => keys.length), group === 'call' ? [5, 4, 2, 2, 2] : [4]);
     assert.ok(Object.isFrozen(result) && Object.values(result).every(value =>
       Object.isFrozen(value) && (!value.command || Object.isFrozen(value.command))));
     assert.deepEqual(await peer.readProgressBatch({ callKey: 'call_' + hex('f'), group }),
@@ -162,6 +162,62 @@ test('a batch rejects unknown groups and bad call keys before accessing the jour
     await assert.rejects(f.effects.readProgressBatch({ callKey: invalid, group: 'mail' }));
   }
   assert.equal(f.attempts.length + f.reads.length, 0);
+});
+
+test('one command pair must match both stored identities before progress can be recovered', async () => {
+  const f = fixture();
+  const command = await f.claim('started');
+  const ref = { callKey, stage: 'started' };
+  const saved = await f.effects.recordProgress({ ...ref, command, content: encrypt() });
+  const peer = f.open();
+  const read = () => peer.readProgress(ref);
+  const writes = f.attempts.length;
+  const other = f.row('call_progress');
+  for (const fault of [
+    () => [], rows => rows.slice(0, 1), rows => [rows[0], rows[0]], rows => [...rows, other],
+    rows => [rows[0], other], rows => [other, rows[1]],
+    ...['ROWID', 'OWNER', 'BINDING', 'SEAL', 'CONTENT', 'CALL_KEY', 'LEG_KEY', 'RECEIPT_KEY'].flatMap(field =>
+      [0, 1].map(index => rows => {
+        rows[index][field] = field === 'ROWID' ? rows[1 - index].ROWID : hex('0');
+        return rows;
+      })),
+  ]) {
+    const before = f.reads.length;
+    f.state.batch = fault;
+    await assert.rejects(read());
+    assert.equal(f.reads.length - before, 2);
+    assert.equal(f.reads.at(-1).length, 2);
+  }
+  f.state.batch = rows => rows.reverse();
+  assert.deepEqual(await read(), saved);
+  assert.equal(f.attempts.length, writes);
+});
+
+test('cancelling before a progress insert consumes no row and cancellation after dispatch still reads back', async () => {
+  const f = fixture();
+  const args = { callKey, stage: 'mail_inbox', content: encrypt() };
+  const early = new AbortController();
+  const late = new AbortController();
+  const lookup = f.auditor.zcql();
+  f.auditor.zcql = () => ({ executeZCQLQuery(sql) {
+    early.abort();
+    return lookup.executeZCQLQuery(sql);
+  } });
+  await assert.rejects(f.effects.recordProgress(args, early.signal), { name: 'AbortError' });
+  await assert.rejects(f.effects.recordProgress(args, early.signal), { name: 'AbortError' });
+  assert.equal(f.reads.length, 1);
+  assert.equal(f.attempts.length, 0);
+  const client = { config: f.auditor.config };
+  const other = createCatalystEffects({ environment: 'development', table: TABLE, auditor: f.auditor,
+    writer: { app: client, projectId: client.config.projectId }, keySecret: hex('e'), timeoutMs: 500 },
+  async (_, row) => {
+    f.rows.set(row.OPERATION_KEY, { ...row, ROWID: '1' });
+    late.abort();
+    throw new Error('lost reply');
+  });
+  assert.deepEqual(await other.recordProgress(args, late.signal), { content: args.content, command: null });
+  assert.equal(f.reads.length, 3);
+  assert.equal(f.rows.size, 1);
 });
 
 test('ambiguous, foreign or unreadable progress holds the entire batch without a fallback query', async () => {
@@ -224,7 +280,8 @@ test('every command stage requires a live local winner and both physical command
     assert.ok(Buffer.byteLength(f.row('call_progress').CONTENT) <= 8000);
     const reads = f.reads.length;
     const restored = await f.open().readProgress(ref);
-    assert.equal(f.reads.length - reads, 3);
+    assert.equal(f.reads.length - reads, 2);
+    assert.equal(f.reads.at(-1).length, 2);
     assert.deepEqual(restored, { content: input.content, command });
     assert.ok(Object.isFrozen(restored) && Object.isFrozen(restored.command));
     const peer = f.open();
