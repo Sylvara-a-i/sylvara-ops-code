@@ -2,7 +2,7 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { CrmClientError, READ_FIELDS, createCrmClient } = require("../lib/crm-client");
+const { CrmClientError, READ_FIELDS, createCrmClient, createCrmReader } = require("../lib/crm-client");
 const { verifySandboxConnection } = require("../../../tools/verify-sandbox-connection");
 
 const IDS = Object.freeze({
@@ -407,6 +407,99 @@ function projectedRecord(record, url) {
   const fields = new URL(url).searchParams.get("fields").split(",");
   return { id: record.id, ...Object.fromEntries(fields.map((field) => [field, record[field]])) };
 }
+
+test("a standalone Setup reader exposes only complete, selected sandbox record reads", async () => {
+  const settings = config({ deploymentEnvironment: "development" });
+  const existing = existingRecords();
+  const records = { Contacts: existing.contact, Accounts: existing.account, Deals: existing.deal };
+  const calls = [];
+  const providers = {
+    readAuthorizationProvider: async () => READ_AUTHORIZATION,
+    async fetchImpl(url, options) {
+      const { pathname, searchParams } = new URL(url);
+      calls.push([pathname, options.method, options.body, options.redirect]);
+      if (pathname.endsWith("/org")) return jsonResponse({ org: [{ type: "sandbox", zgid: SYNTHETIC_ORG_REFERENCE }] });
+      const module = pathname.split("/")[3];
+      assert.deepEqual([...searchParams.keys()], ["fields"]);
+      assert.ok(searchParams.get("fields").split(",").every(field => READ_FIELDS[module].includes(field)));
+      return jsonResponse({ data: [{ ...projectedRecord(records[module], url), Owner: { name: "unselected" } }] });
+    },
+  };
+  const reader = createCrmReader(settings, providers);
+  assert.ok(Object.isFrozen(reader));
+  assert.deepEqual(Object.keys(reader).sort(), ["getRecord", "preflightReaderOrganization"]);
+  assert.throws(() => createCrmClient(settings, providers), { publicCode: "configuration_invalid" });
+  await assert.rejects(reader.getRecord("Leads", IDS.contact), { publicCode: "configuration_invalid" });
+  await assert.rejects(reader.getRecord("Deals", IDS.deal + "/other"), { publicCode: "context_invalid" });
+  assert.deepEqual(calls, []);
+  await reader.preflightReaderOrganization();
+  for (const [module, row] of Object.entries(records)) {
+    const actual = await reader.getRecord(module, row.id);
+    assert.deepEqual(actual, row);
+    assert.ok(Object.isFrozen(actual));
+  }
+  assert.deepEqual(calls, ["org", "org", "Contacts/" + IDS.contact, "Accounts/" + IDS.account,
+    "Deals/" + IDS.deal, "Deals/" + IDS.deal].map(path => ["/crm/v8/" + path, "GET", undefined, "error"]));
+  for (const [module, field] of [["Contacts", "Email"], ["Accounts", "Other_Service_Details"], ["Deals", "Stage"]]) {
+    delete records[module][field];
+    await assert.rejects(reader.getRecord(module, records[module].id), { publicCode: "crm_dependency_failed" });
+  }
+});
+
+test("Setup inspection rejects write capabilities, a wrong sandbox, changed credentials and mixed Deal revisions", async () => {
+  const settings = config({ deploymentEnvironment: "development" });
+  const calls = [];
+  let token = READ_AUTHORIZATION;
+  let fault = "sandbox";
+  const providers = {
+    readAuthorizationProvider: async () => token,
+    async fetchImpl(url) {
+      if (url.endsWith("/org")) {
+        const type = fault === "sandbox" ? "production" : "sandbox";
+        return jsonResponse({ org: [{ type, zgid: SYNTHETIC_ORG_REFERENCE }] });
+      }
+      calls.push(fault);
+      const deal = projectedRecord(existingRecords().deal, url);
+      if (fault === "rotation") token = "Zoho-oauthtoken " + "b".repeat(32);
+      if (fault === "revision" && calls.length === 2) deal.Modified_Time = NEW_TIME;
+      return jsonResponse({ data: [deal] });
+    },
+  };
+  for (const patch of [{ deploymentEnvironment: "production" }, { crmApiBaseUrl: "https://www.zohoapis.com/crm/v8" },
+    { outboundTimeoutMs: 0 }, { outboundMaxBytes: 524289 }, { fields: ["Email"] }]) {
+    assert.throws(() => createCrmReader({ ...settings, ...patch }, providers), { publicCode: "configuration_invalid" });
+  }
+  for (const patch of [{ writeAuthorizationProvider: () => token }, { authorizationProvider: () => token },
+    { fetchImpl: undefined }, { readAuthorizationProvider: null }]) {
+    assert.throws(() => createCrmReader(settings, { ...providers, ...patch }), { publicCode: "configuration_invalid" });
+  }
+  const read = () => createCrmReader(settings, providers).getRecord("Deals", IDS.deal);
+  await assert.rejects(read(), { publicCode: "connection_organization_mismatch" });
+  fault = "revision";
+  await assert.rejects(read(), { publicCode: "record_stale" });
+  fault = "rotation";
+  await assert.rejects(read(), { publicCode: "connection_organization_mismatch" });
+  assert.deepEqual(calls, ["revision", "revision", "rotation"]);
+});
+
+test("a new reader grant cannot complete the second projection of a partially read Deal", async () => {
+  let pages = 0;
+  let rechecked = false;
+  const reader = createCrmReader(config({ deploymentEnvironment: "development" }), {
+    async readAuthorizationProvider() {
+      if (rechecked) return "Zoho-oauthtoken " + "b".repeat(32);
+      if (pages === 1) rechecked = true;
+      return READ_AUTHORIZATION;
+    },
+    async fetchImpl(url) {
+      if (url.endsWith("/org")) return jsonResponse({ org: [{ type: "sandbox", zgid: SYNTHETIC_ORG_REFERENCE }] });
+      pages++;
+      return jsonResponse({ data: [projectedRecord(existingRecords().deal, url)] });
+    },
+  });
+  await assert.rejects(reader.getRecord("Deals", IDS.deal), { publicCode: "connection_organization_mismatch" });
+  assert.equal(pages, 1);
+});
 
 test("Deal GET preserves all 54 fields in two bounded complete revision-bound projections", async () => {
   const calls = [];

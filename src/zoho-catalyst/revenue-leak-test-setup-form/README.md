@@ -153,6 +153,18 @@ It deliberately does not update `Pipeline`, `Stage`, `Setup_Access_Issue_Request
 
 `Setup_Form_Submission_ID` is case-insensitive unique in the current CRM snapshot. The globally namespaced Forms identity and unique Catalyst receipt remain the primary concurrency and replay boundaries because CRM uniqueness alone cannot atomically bind the full three-record submission. If CRM returns the documented rollback response with the Deal update failing as `DUPLICATE_DATA`, the controller treats it as a replay only after independent Contact, Account, and Deal reads match every intended update, relationship, and protected field. Any different response shape or readback enters normal rejection or reconciliation handling.
 
+### Reader-only inspection
+
+The [Setup client](functions/revenue_leak_test_setup_form/lib/crm-client.js)
+provides `createCrmReader` for separately authorized inspection of the
+server-selected Contact, Account and Deal. Supply only the Development
+environment, sandbox API base, organization digest, timeout and response
+limit, plus the dedicated read provider and HTTP transport. Reconcile
+every projected key, including explicit nulls. Reject a changed credential
+or Deal modification time across the two projections. The result cannot
+authorize a setup link, signature decision, update or activation. Leave
+the issue path's independent writer preflight in place.
+
 ### Independent sandbox check
 
 [The private Job](tools/sandbox-connection-job.js) runs [verifySandboxConnection](tools/verify-sandbox-connection.js) for one reviewed identity, Form 1 or Form 2 Connection. It has no registered target, HTTP endpoint, scheduler or route. The separate package excludes both controllers, record clients, Data Store operations and mail. It shares the Setup client's exact sandbox response check. Verify the grant’s principal and scopes separately. Exclude linked-record writers from the single-Deal path.
@@ -219,6 +231,36 @@ Pin `deploymentEnvironment` to `development`, `expectedCatalystProjectIdSha256` 
 6. Close the execution window and restore the prior target state under the
    reviewed rollback. Verify containment independently. Recheck every changed
    grant before use. No package, test or Job success activates a launcher.
+
+#### Check two fresh consents when provider revisions are unavailable
+
+Use this narrower mode only to identify the sandbox reached by each
+Connection at observation time. It cannot qualify a grant revision or
+approve record access. Never run both modes under one allocation.
+
+1. Verify the project, principal and fresh sandbox inventory against the
+   prior independent organization digest. Check the two separate **New**
+   consents, selected sandbox, exact read scopes listed below, unique
+   Connection links, creation events and reopened Connected details.
+   Hold on a mismatch or additional permission. A creation event does
+   not establish the authorization time or current credential version.
+2. Use the same short-lived private review file and role names as below.
+   For each role keep `connectionLinkName`, `principalHash` and `scopes`.
+   Replace both physical grant hashes with one `consentEvidenceHash`, the
+   SHA-256 of the separate private observation for that role. Include the
+   reviewed display and link names, principal, sandbox, scopes, consent
+   observation time, creation event and reopened details. Keep the two
+   hashes distinct. Never put a credential in the observations.
+3. Build with `--identity-review-sha256` using the independently retained
+   digest of the complete file. Verify the archive, one fixed mode
+   `verify_reader_identities` and an unused run ID. Follow the same
+   Development Job, execution, readback and containment steps below.
+   Reconcile one submission, no retries or notifications and unchanged
+   other targets. Each reader makes at most one organization GET.
+4. Record only observed sandbox identity or hold. If a later operation
+   needs physical grant or revision evidence, obtain independent provider
+   evidence and separate authority first. Never use consent hashes as
+   connection IDs or version hashes.
 
 #### Verify both assisted readers without issuing either form
 

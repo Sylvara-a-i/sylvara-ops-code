@@ -119,7 +119,10 @@ const voiceMount = '/server/demo_voice';
 
 async function setup(t, useMail = false, watchdog, catalyst) {
   const source = company('a');
-  if (catalyst) source.route.inboundWebhookUrl = devOrigin + voiceMount + '/admit';
+  if (catalyst) {
+    source.route.inboundWebhookUrl = devOrigin + voiceMount + '/admit';
+    source.alternatives = { names: ['Harbor West Plumbing'], hours: ['Sat 8 AM-2 PM CT'] };
+  }
   const f = fixture(t, catalyst ? { origin: devOrigin, plans: [source] } : {});
   const { state } = f;
   const provider = cloud();
@@ -268,7 +271,7 @@ async function setup(t, useMail = false, watchdog, catalyst) {
     admit, tool, initial, ended, hangup, consent, result, restart: (edits = {}) => f.start({ ...overrides, ...edits }) };
 }
 
-async function linkedTablet(f, readOffice) {
+async function linkedTablet(f, readOffice, selection) {
   const { createHash } = require('node:crypto');
   const { handle } = require('./development-operator');
   const email = 'owner@example.invalid';
@@ -276,14 +279,14 @@ async function linkedTablet(f, readOffice) {
   const operator = digest(email);
   const source = company('a');
   const visit = { companyName: source.companyName, hours: source.hours, preset: 'drain',
-    services: source.services, serviceArea: source.serviceArea, expiresAt: NOW + 899999 };
+    services: source.services, serviceArea: source.serviceArea, ...selection, expiresAt: NOW + 899999 };
   const initial = digest('visit-v1:' + operator);
   const content = JSON.stringify({ operator, at: NOW - 1, id: 'fixture', visit });
   const revision = digest(JSON.stringify(['visit', initial, content]));
   const scope = { projectId: '101', operator, revision, visit };
   const prepared = { EVENT_KIND: 'visit', ROWID: '1', CONTENT: content,
     OPERATION_KEY: initial, REVISION_KEY: revision };
-  const { visitKey } = f.catalyst ? preparePlan(f.config.plans[0], keySecret).route : f.rows('DemoVisits')[0];
+  const { visitKey } = f.catalyst ? preparePlan(f.config.plans[0], keySecret, visit).route : f.rows('DemoVisits')[0];
   const authority = { projectId: scope.projectId, operator, revision, visitKey, owner: source.owner, expiresAt: source.route.expiresAt,
     authorizationId: source.route.authorizationId, journeyId: source.route.journeyId, status: 'verified_active' };
   const journal = f.catalyst ? [] : [prepared];
@@ -509,18 +512,18 @@ async function beginHandoff(t, readOffice) {
   return { f, device, link, watch, init };
 }
 
-async function unassignedWorker(t) {
+async function unassignedWorker(t, selection) {
   const config = { projectId: '101', environment: 'Development' };
   const env = { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' };
   const watch = monitor();
   const f = await setup(t, true, watch.settings, { initialize: () => ({ config }), env });
-  const device = await linkedTablet(f);
+  const device = await linkedTablet(f, undefined, selection);
   const bind = () => f.cold().tablet.bind(device.selector, device.visitKey);
   return { f, device, bind, watch, env, config };
 }
 
-async function callbackFixture(t) {
-  const { f, device, bind, watch, env, config } = await unassignedWorker(t);
+async function callbackFixture(t, selection) {
+  const { f, device, bind, watch, env, config } = await unassignedWorker(t, selection);
   const link = await bind();
   const init = f.packet('initiated', 10, f.initial);
   async function post(packet, { path = '/admit', method = 'POST', headers = {}, duplicates = {},
@@ -632,8 +635,8 @@ function receiptHost({ f, device, env }) {
   };
 }
 
-async function callbackRequest(t, acceptanceDelay = 0) {
-  const fixture = await callbackFixture(t);
+async function callbackRequest(t, { acceptanceDelay = 0, selection } = {}) {
+  const fixture = await callbackFixture(t, selection);
   const { f, device, post, init } = fixture;
   f.state.acceptanceDelay = acceptanceDelay;
   assert.equal(f.app.handle, undefined);
@@ -660,7 +663,7 @@ async function callbackRequest(t, acceptanceDelay = 0) {
 
 test('Advanced I/O callbacks preserve signed bytes across fresh workers through one request and inbox readback', async t => {
   // Historical submission had a longer budget than a new display lookup.
-  const fixture = await callbackRequest(t, 4600);
+  const fixture = await callbackRequest(t, { acceptanceDelay: 4600 });
   const { f, device } = fixture;
   f.state.arrived = f.state.at;
   const before = new Set(f.provider.rows.keys());
@@ -676,6 +679,37 @@ test('Advanced I/O callbacks preserve signed bytes across fresh workers through 
   assert.deepEqual([...f.provider.rows.values()].filter(r => !before.has(r.OPERATION_KEY)).map(r => r.KIND),
     ['inbox_check', 'inbox', 'call_progress']);
   assert.equal(f.commands.length, commands);
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('a fresh receipt reader recovers the exact personalized visit and rejects another approved selection', async t => {
+  const selection = { companyName: 'Harbor West Plumbing', hours: 'Sat 8 AM-2 PM CT',
+    services: ['Drains'], serviceArea: ['00010'] };
+  const fixture = await callbackRequest(t, { selection });
+  const { f, device, link } = fixture;
+  const defaults = preparePlan(f.config.plans[0], keySecret);
+  assert.notEqual(link.visitKey, defaults.route.visitKey);
+  const variables = f.commands.find(c => c.action === 'ai_assistant_start').body.assistant.dynamic_variables;
+  assert.equal(variables.company_name, selection.companyName);
+  assert.equal(variables.business_hours, selection.hours);
+  assert.equal(variables.services, 'Drains');
+  assert.equal(variables.service_area, '00010');
+  assert.ok(f.state.submitted[0].content.startsWith(selection.companyName + '\n'));
+  f.state.arrived = f.state.at;
+  const reader = createDevelopmentReceiptReader(receiptHost(fixture));
+  const before = f.provider.state.reads;
+  const changed = { ...device.scope, visit: { ...device.scope.visit, services: defaults.services } };
+  await assert.rejects(reader(changed, link, new AbortController().signal));
+  assert.equal(f.provider.state.reads, before);
+  const page = await device.page('/request', reader);
+  assert.match(page.body, /Harbor West Plumbing/);
+  assert.match(page.body, /Verified ·/);
+  assert.doesNotMatch(page.body, /Harbor Plumbing/);
+  const stored = structuredClone(f.provider.rows);
+  const reload = createDevelopmentReceiptReader(receiptHost(fixture));
+  const result = await reload(device.scope, link, new AbortController().signal);
+  assert.equal(result.delivery.receivedAt, f.state.arrived);
+  assert.deepEqual(f.provider.rows, stored);
   assert.equal(f.state.submitted.length, 1);
 });
 

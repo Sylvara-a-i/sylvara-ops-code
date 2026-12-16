@@ -46,19 +46,21 @@ def encode(value):
     return (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()
 
 
-def source_files(*, readers=False):
+def source_files(*, readers=False, identities=False):
+    check(not (readers and identities))
     lock_bytes = safe(ROOT / SOURCE / "package-lock.json").read_bytes().replace(b"\r\n", b"\n")
     check(hashlib.sha256(lock_bytes).hexdigest() == LOCK_HASH)
     lock = json.loads(lock_bytes)
     manifest = lock["packages"][""]
-    target = READER_TARGET if readers else TARGET
+    target = READER_TARGET if readers or identities else TARGET
     lock["name"] = manifest["name"] = target
     files = {name: safe(ROOT / name).read_bytes().replace(b"\r\n", b"\n") for name in SOURCES}
     entry = "tools/sandbox-connection-job"
-    if readers:
+    if readers or identities:
         entry = "tools/sandbox-reader-job"
         files[f"{entry}.js"] = safe(ROOT / f"{entry}.js").read_bytes().replace(b"\r\n", b"\n")
-    files["index.js"] = f'"use strict";\nmodule.exports = require("./{entry}");\n'.encode()
+    export = ".identityOnly" if identities else ""
+    files["index.js"] = f'"use strict";\nmodule.exports = require("./{entry}"){export};\n'.encode()
     files["package.json"] = encode(dict(manifest, private=True, type="commonjs", main="index.js"))
     files["package-lock.json"] = encode(lock)
     files["catalyst-config.json"] = encode({
@@ -68,19 +70,20 @@ def source_files(*, readers=False):
     return files, lock
 
 
-def build(binding, output, *, reader_review_sha256=None):
+def build(binding, output, *, reader_review_sha256=None, identity_review_sha256=None):
     binding, output = safe(binding), safe(output)
-    readers = reader_review_sha256 is not None
-    check(binding.parent == PRIVATE and binding.is_file() and binding.stat().st_size <= (4096 if readers else 1024)
+    check(reader_review_sha256 is None or identity_review_sha256 is None)
+    review = identity_review_sha256 if identity_review_sha256 is not None else reader_review_sha256
+    check(binding.parent == PRIVATE and binding.is_file() and binding.stat().st_size <= (4096 if review is not None else 1024)
           and binding.suffix == ".json" and binding.stat().st_nlink == 1
           and output.parent == PRIVATE and re.fullmatch(r"[\w.-]+\.zip", output.name) and not output.exists())
-    # Bind both roles and versions to the independently retained review, not
+    # Bind both roles and evidence to the independently retained review, not
     # a digest supplied by the file being checked. Parse those exact bytes.
     raw = binding.read_bytes()
-    if readers:
-        check(hashlib.sha256(raw).hexdigest() == reader_review_sha256)
+    if review is not None:
+        check(hashlib.sha256(raw).hexdigest() == review)
     data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique)
-    files, lock = source_files(readers=readers)
+    files, lock = source_files(readers=reader_review_sha256 is not None, identities=identity_review_sha256 is not None)
     node, npm = shutil.which("node"), shutil.which("npm")
     check(node and npm)
     if os.name == "nt":
@@ -121,7 +124,7 @@ def build(binding, output, *, reader_review_sha256=None):
                 files[rel.as_posix()] = path.read_bytes()
         # Preserve the exact bytes covered by the paired review, including
         # ordering and line endings. The single-reader format stays unchanged.
-        files["tools/sandbox-binding.json"] = raw if readers else encode(data)
+        files["tools/sandbox-binding.json"] = raw if review is not None else encode(data)
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as archive:
             for name in sorted(files):
@@ -145,9 +148,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binding", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--reader-review-sha256", help="Build only the paired reader check against this approved digest")
+    review = parser.add_mutually_exclusive_group()
+    review.add_argument("--reader-review-sha256", help="Build the paired check with physical Connection and revision pins")
+    review.add_argument("--identity-review-sha256", help="Build the identity-only check with consent evidence pins")
     args = parser.parse_args()
     try:
-        build(args.binding, args.output, reader_review_sha256=args.reader_review_sha256)
+        build(args.binding, args.output, reader_review_sha256=args.reader_review_sha256,
+              identity_review_sha256=args.identity_review_sha256)
     except (OSError, ValueError, subprocess.SubprocessError):
         raise SystemExit("Private build held. Check the inputs, runtime and pinned offline npm cache.") from None

@@ -82,12 +82,48 @@ class SandboxJobPackage(unittest.TestCase):
             files = {name for name in archive.namelist() if not name.startswith("node_modules/")}
             self.assertEqual(files, set(builder.SOURCES) | {"index.js", "package.json", "package-lock.json",
                              "catalyst-config.json", "tools/sandbox-binding.json", "tools/sandbox-reader-job.js"})
-            self.assertIn(b'require("./tools/sandbox-reader-job")', archive.read("index.js"))
+            self.assertIn(b'require("./tools/sandbox-reader-job");', archive.read("index.js"))
             packaged = archive.read("tools/sandbox-binding.json")
             self.assertEqual(hashlib.sha256(packaged).hexdigest(), reviewed)
             self.assertEqual(json.loads(packaged), pins)
             self.assertEqual(json.loads(archive.read("catalyst-config.json"))["deployment"],
                              {"name": "forms_reader_check", "type": "job", "stack": "node24"})
+
+    def identity_pins(self):
+        pins = self.reader_pins()
+        for role in ("form1_reader", "form2_reader"):
+            del pins[role]["connectionHash"], pins[role]["versionHash"]
+            pins[role]["consentEvidenceHash"] = digest(f"reviewed-consent-{role}")
+        return pins
+
+    def test_identity_archive_preserves_exact_observations_and_fixes_the_entry_point(self):
+        raw = (json.dumps(self.identity_pins(), separators=(",", ":")) + "\r\n").encode()
+        self.binding.write_bytes(raw)
+        reviewed = hashlib.sha256(raw).hexdigest()
+        with redirect_stdout(io.StringIO()):
+            builder.build(self.binding, self.output, identity_review_sha256=reviewed)
+        with zipfile.ZipFile(self.output) as archive:
+            self.assertIn(b'require("./tools/sandbox-reader-job").identityOnly;', archive.read("index.js"))
+            self.assertEqual(archive.read("tools/sandbox-binding.json"), raw)
+            self.assertEqual(json.loads(archive.read("catalyst-config.json"))["deployment"],
+                             {"name": "forms_reader_check", "type": "job", "stack": "node24"})
+
+    def test_identity_review_cannot_replace_a_revision_review_or_mix_with_it(self):
+        raw = builder.encode(self.identity_pins())
+        self.binding.write_bytes(raw)
+        reviewed = hashlib.sha256(raw).hexdigest()
+        with self.assertRaises(SystemExit):
+            builder.build(self.binding, self.output, identity_review_sha256=reviewed, reader_review_sha256=reviewed)
+        with self.assertRaises(SystemExit):
+            builder.build(self.binding, self.output, reader_review_sha256=reviewed)
+        self.binding.write_bytes(raw + b"\n")
+        with self.assertRaises(SystemExit):
+            builder.build(self.binding, self.output, identity_review_sha256=reviewed)
+        raw = builder.encode(self.reader_pins())
+        self.binding.write_bytes(raw)
+        with self.assertRaises(SystemExit):
+            builder.build(self.binding, self.output, identity_review_sha256=hashlib.sha256(raw).hexdigest())
+        self.assertFalse(self.output.exists())
 
     def test_duplicate_grant_field_cannot_hide_behind_the_review_digest(self):
         encoded = builder.encode(self.reader_pins())

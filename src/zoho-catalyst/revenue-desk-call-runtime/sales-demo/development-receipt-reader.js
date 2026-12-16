@@ -1,7 +1,7 @@
 'use strict';
 
 const { check, withReceiptView } = require('./ledger');
-const { exact, preparePlan, restorePlan, verifyPair } = require('./evidence');
+const { exact, preparePlan, restorePlan, selectLinkedPlan, verifyPair } = require('./evidence');
 const { createDemoMailEnvelope } = require('../launch-catch-handoff');
 const { createTelnyxRuntime } = require('./telnyx-runtime');
 const { callbackUrls } = require('./telnyx-callbacks');
@@ -115,8 +115,8 @@ function createDevelopmentReceiptReader(settings) {
 
   return async function readResult(scope, link, signal) {
     check(signal instanceof AbortSignal && scope.projectId === projectId && scope.operator === operator);
-    const { route } = plans.find(p => p.route.visitKey === link.visitKey) || {};
-    check(route && route.expiresAt <= scope.visit.expiresAt);
+    const { route } = selectLinkedPlan(plans, keySecret, scope.visit, link.visitKey);
+    check(route.expiresAt <= scope.visit.expiresAt);
     function checkAccess() {
       signal.throwIfAborted();
       requireTarget();

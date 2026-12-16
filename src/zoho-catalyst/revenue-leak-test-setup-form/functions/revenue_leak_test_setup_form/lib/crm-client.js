@@ -503,7 +503,27 @@ function isDealDuplicateRollback(json, targetCount) {
   );
 }
 
-function createCrmClient(
+function createCrmClient(config, providers = {}) {
+  return buildClient(config, providers, false);
+}
+
+// The inspection client accepts only reader dependencies. Never substitute
+// the generic authorization provider for a reviewed, separate reader.
+function createCrmReader(config, providers) {
+  const keys = ["deploymentEnvironment", "crmApiBaseUrl", "crmOrganizationHash", "outboundTimeoutMs", "outboundMaxBytes"];
+  const { readAuthorizationProvider, fetchImpl } = providers ?? {};
+  if (!isPlainObject(config) || Reflect.ownKeys(config).length !== keys.length ||
+      !keys.every(key => Object.hasOwn(config, key)) ||
+      config.deploymentEnvironment !== "development" ||
+      !isPlainObject(providers) || Reflect.ownKeys(providers).length !== 2 ||
+      !Object.hasOwn(providers, "readAuthorizationProvider") || !Object.hasOwn(providers, "fetchImpl") ||
+      typeof fetchImpl !== "function" || typeof readAuthorizationProvider !== "function") {
+    fail("CRM reader configuration is invalid", { publicCode: "configuration_invalid" });
+  }
+  return buildClient(config, { readAuthorizationProvider, fetchImpl }, true);
+}
+
+function buildClient(
   config,
   {
     authorizationProvider,
@@ -511,18 +531,20 @@ function createCrmClient(
     writeAuthorizationProvider = authorizationProvider,
     beforeConditionalDispatch,
     fetchImpl = globalThis.fetch,
-  } = {},
+  },
+  readerOnly,
 ) {
   const boundary = validateConfig(config);
   if (
     typeof readAuthorizationProvider !== "function" ||
-    typeof writeAuthorizationProvider !== "function"
+    (!readerOnly && typeof writeAuthorizationProvider !== "function")
   ) {
     fail("CRM authorization providers are unavailable", { publicCode: "configuration_invalid" });
   }
   // Both managed Connections must prove their own sandbox binding. A new
   // authorization cannot inherit an earlier header's organization check.
   const verified = new Map();
+  let inspectionGrant;
 
   async function resolveAuthorization(write) {
     try {
@@ -563,6 +585,14 @@ function createCrmClient(
   async function authorizedRequest(url, options, { sideEffecting, write }) {
     const authorization = await resolveAuthorization(write);
     const digest = crypto.createHash("sha256").update(authorization).digest("hex");
+    // A parallel preflight can reset the org cache. Keep the inspection
+    // grant separate so a replacement cannot finish a partial Deal.
+    if (readerOnly) {
+      inspectionGrant ??= digest;
+      if (inspectionGrant !== digest) {
+        fail("CRM authorization changed between reads", { publicCode: "connection_organization_mismatch" });
+      }
+    }
     if (verified.get(write) !== digest) {
       await verifyCurrentOrganization(authorization, write);
       verified.set(write, digest);
@@ -572,7 +602,12 @@ function createCrmClient(
     if (sideEffecting && options.method === "PUT" && beforeConditionalDispatch !== undefined) {
       await beforeConditionalDispatch();
     }
-    return send(url, options, authorization, sideEffecting);
+    const result = await send(url, options, authorization, sideEffecting);
+    if (readerOnly && await resolveAuthorization(false) !== authorization) {
+      verified.delete(false);
+      fail("CRM authorization changed during readback", { publicCode: "connection_organization_mismatch" });
+    }
+    return result;
   }
 
   async function send(url, options, authorization, sideEffecting) {
@@ -624,7 +659,7 @@ function createCrmClient(
         }));
       }
       const record = parseRecordResponse(response.json, recordId);
-      if (projections.length === 1) return record;
+      if (!readerOnly && projections.length === 1) return record;
       if (fields.some((field) => !Object.hasOwn(record, field))) {
         fail("CRM record projection is incomplete", { publicCode: "crm_dependency_failed" });
       }
@@ -635,8 +670,10 @@ function createCrmClient(
       // projection or overwrite an already verified part of the record.
       for (const field of fields) merged[field] = record[field];
     }
-    return merged;
+    return readerOnly ? Object.freeze(merged) : merged;
   }
+
+  if (readerOnly) return Object.freeze({ getRecord, preflightReaderOrganization });
 
   async function updateRecord(module, recordId, update, { ifUnmodifiedSince } = {}) {
     const serializedUpdate = serializeUpdate(module, update);
@@ -787,4 +824,5 @@ module.exports = {
   PRESERVED_DEAL_FIELDS,
   READ_FIELDS,
   createCrmClient,
+  createCrmReader,
 };
