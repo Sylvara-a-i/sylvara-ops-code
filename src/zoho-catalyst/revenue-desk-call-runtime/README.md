@@ -12,7 +12,11 @@ Reserve the server-assigned `telnyx_dev_v1_` deployment ID prefix for new
 isolated Development cohorts. Route approval and activation both bind that
 ID. Retell ingress, number fallback, service-area lookup and legacy report
 projections reject the reserved cohort even if admission rows are missing.
-Keep historical IDs and activations unchanged.
+The legacy controller rejects these identifiers before approval, activation
+or rollback can replay a decision, mutate CRM, claim a rollback or select
+a provider number. Test both staged and unstaged records. Preserve the
+existing signed history. This fence supplies no Telnyx activation or
+restoration path. Prove each separately before allowing a call.
 
 Call `admit()` before connection. It verifies current approval, the signed
 admission, monitored handoff and exact handled count. It reserves the session,

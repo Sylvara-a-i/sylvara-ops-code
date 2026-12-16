@@ -28,6 +28,7 @@ const {
   buildCrmReportSummary, ensureCrmReportSummary, reportSummaryIdentity,
 } = require('./crm-report-outbox');
 const { routeFingerprint, routeFromRows } = require('./approval-control');
+const { isTelnyxDeployment } = require('./test-number-assignment');
 const { assertStoppedReportEvidence, isStoppedReportEvidence } = require('./route-control-service');
 const {
   verifyAuthorizationReceiptIntegrity,
@@ -554,12 +555,6 @@ async function loadDeployment(store, row, config, {
     deployment, approvalReceipt, activationReceipt, config,
   );
   return Object.freeze({ ...validated, rollbackClaimActive });
-}
-
-// Both the approved route and its activation sign the deployment ID. Reserve
-// this namespace before the first call, independently of mutable call rows.
-function isTelnyxDeployment(id) {
-  return typeof id === 'string' && id.startsWith('telnyx_dev_v1_');
 }
 
 function activeAt(deployment, timestampMs, { allowRollbackClaim = false } = {}) {

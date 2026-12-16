@@ -15,7 +15,7 @@ const {
 } = require('./contracts');
 const { RevenueDeskError, invariant } = require('./errors');
 const { keyedDigest, numberLookupKey } = require('./security');
-const { assignedTestPhoneNumber } = require('./test-number-assignment');
+const { assignedTestPhoneNumber, isTelnyxDeployment } = require('./test-number-assignment');
 const { E164_PATTERN, validateConfiguration, assertExecutionTimingSupported,
   assertNotificationHandoffReady } = require('./validation');
 const {
@@ -93,6 +93,16 @@ function validateCommand(action, body) {
   if (action === 'rollback') invariant(ROLLBACK_REASONS.has(body.reason),
     'INVALID_CONTROL_REQUEST', 'Rollback reason is invalid.', { httpStatus: 400 });
   return Object.freeze({ ...body });
+}
+
+// Approval can write without a number lookup. Activation replay and rollback
+// can also mutate state before provider I/O. Fence commands at entry, while
+// leaving shared historical receipt validation independent of the provider.
+function validateRetellCommand(action, body) {
+  const command = validateCommand(action, body);
+  invariant(typeof command.deploymentId === 'string' && !isTelnyxDeployment(command.deploymentId),
+    'CONTROL_PRECONDITION_FAILED', 'Deployment is outside Retell route control.', { httpStatus: 409 });
+  return command;
 }
 
 function same(actual, expected) {
@@ -2276,7 +2286,7 @@ function createRouteControlService({
   }
 
   async function approve(raw) {
-    const command = validateCommand('approve', raw);
+    const command = validateRetellCommand('approve', raw);
     const replay = await existingDecision('approve', command);
     if (replay) {
       if (replay.deployment.TEST_STATUS === 'Scheduled') await crm.recordApproval(command.dealId, {
@@ -2343,7 +2353,7 @@ function createRouteControlService({
   }
 
   async function activate(raw) {
-    const command = validateCommand('activate', raw);
+    const command = validateRetellCommand('activate', raw);
     await assertNoActiveRollbackClaim(command);
     // A Prepared activation resume can apply its deployment CAS inside existingDecision.
     // Prove the immutable approval receipt before entering that resumable write path.
@@ -2516,7 +2526,7 @@ function createRouteControlService({
   }
 
   async function rollback(raw) {
-    const command = validateCommand('rollback', raw);
+    const command = validateRetellCommand('rollback', raw);
     // Immutable CRM/configuration ownership is proven before the one global
     // deployment claim is inserted. The claim then fences every mutable read,
     // activation CAS, runtime admission, provider change, and exact retry.

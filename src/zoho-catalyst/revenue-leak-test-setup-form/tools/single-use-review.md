@@ -35,6 +35,14 @@ Neither mode admits a shared or administrative writer, an unexplained privilege,
 
 ## One acceptance sequence after separate approval
 
+For the single-use review, compare the same selected fields as the
+independent reader. A single CRM read can include an unrequested top-level
+`Owner` on a Contact or Account. Exclude only that extra field. Require
+the record ID, revision, every selected field including explicit nulls,
+and complete nested lookups. Hold on any other extra linked field or
+changed selected value. Verify this through Issue, commit and private
+Voice preparation. Do not issue from a partial snapshot.
+
 **Before Issue** the single-use reviewer authenticates the request and rejects prior sessions. It checks both Connections against the pinned CRM sandbox, reads the linked Contact, Account and both Deal projections, and compares the complete current image with the approved snapshot. It rechecks session ownership, the grant and active authority before creating a session. A mismatch or timeout holds the attempt. The writer gets only an organization lookup during this check and must independently pass verification again at dispatch. This source adds no callable endpoint.
 
 Verify every frozen [Form 2 field](../functions/revenue_leak_test_setup_form/lib/form-contract.js) even when the review digest matches. Include the first and last names, decision maker role, company name, canonical US business phone and approved team size. Check that the final linked values can round-trip without trimming or clearing a stale Other service detail. Preserve the Contact mobile as stored. The [Voice preparation](../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/free-test-preparation.js) requires single-line service area and hours text of at most 2,000 and 500 characters respectively. Correct unusable CRM source data only through a separate approved operation before pinning a new image.

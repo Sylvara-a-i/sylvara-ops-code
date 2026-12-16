@@ -92,6 +92,14 @@ operation. These source changes do not establish the origin of a setup
 event. No registration, protected key installation or signed challenge
 has been verified with Mail.
 
+**Assisted handoff boundaries.** For the single-use Setup reviewer,
+the [linked-record comparison](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#one-acceptance-sequence-after-separate-approval)
+uses the independently selected CRM fields. Synthetic checks distinguish
+extra owner metadata from a missing field or modified nested lookup.
+The legacy controller rejects a reserved Telnyx deployment before approval,
+activation or rollback, even on replay. Neither source check proves that
+an inactive Journey is authorized or that a Telnyx route can be restored.
+
 The [Form 2 sender](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md#development-email-verification)
 has a separate project, permission and proof lifecycle. Its one-attempt
 transport is source only. Keep it disabled pending isolated qualification.
@@ -238,8 +246,13 @@ and Private Safari. The confirmed user was enabled. Desktop login with an
 existing session still worked. The installed first client forwarded even
 a signed-out visitor directly to the protected page. The revised
 [launcher](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-client/index.html)
-checks access before navigating. Require a fresh physical iPad sign-in
-and bookmark reopen before accepting this path.
+checks access before navigating. The [Development update](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/273)
+installed only the two web client files. Version history showed 1.0.1
+active and 1.0.0 retained. A signed-out read matched the reviewed HTML,
+and the protected page still returned 401. The existing desktop session
+opened Prepare from the new bookmark. Function metadata and both journals
+were unchanged. Require a fresh physical iPad sign-in and bookmark reopen
+before accepting this path.
 
 The [operator rebuild](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/248)
 matched the reviewed package. Development readback showed the operator

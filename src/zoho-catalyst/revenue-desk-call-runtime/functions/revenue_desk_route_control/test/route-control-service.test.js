@@ -471,6 +471,33 @@ function command(action, overrides = {}) {
   };
 }
 
+for (const staged of [false, true]) {
+  test(`legacy route control leaves ${staged ? 'staged' : 'unstaged'} Telnyx deployments untouched`, async t => {
+    const deploymentId = 'telnyx_dev_v1_synthetic';
+    const approvalSource = t.mock.fn(async () => staged ? { configurationStaged: true } : null);
+    const subject = fixture({
+      dealOverrides: { Deployment_Record_ID: deploymentId },
+      deploymentOverrides: { DEPLOYMENT_ID: deploymentId,
+        ...(staged ? { DEPLOYMENT_KEY: 'cfgdeployment_synthetic' } : {}) },
+      configOverrides: { DEPLOYMENT_ID: deploymentId,
+        CONFIGURATION_JSON: JSON.stringify({ ...configuration(), deploymentId }) },
+      configurationStaging: { assertApprovalSource: approvalSource },
+    });
+    const before = copy({ rows: subject.store.rows, deal: subject.crmState });
+    const lookup = t.mock.method(subject.store, 'unique');
+    for (const action of ['approve', 'activate', 'rollback']) {
+      await assert.rejects(subject.service[action](command(action, { deploymentId })),
+        { code: 'CONTROL_PRECONDITION_FAILED', httpStatus: 409 });
+    }
+    assert.equal(lookup.mock.callCount(), 0);
+    assert.equal(approvalSource.mock.callCount(), 0);
+    assert.deepEqual({ rows: subject.store.rows, deal: subject.crmState }, before);
+    assert.equal(subject.getCrmActivationCalls(), 0);
+    assert.equal(subject.getProviderVerificationCalls(), 0);
+    assert.equal(subject.getProviderDisableCalls(), 0);
+  });
+}
+
 function coreApprovedFixture(options = {}) {
   const label = 'form2_core_approved_v1';
   const approvedAt = '2026-08-29T12:05:00.000Z';
