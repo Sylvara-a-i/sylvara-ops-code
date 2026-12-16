@@ -34,6 +34,10 @@ function checkJob(job, context, binding) {
   const params = job.getAllJobParams();
   exact(params, ['mode']);
   const details = job.getJobDetails();
+  // Direct Development Jobs can carry their own ID as the parent.
+  // A different parent or any retry still disqualifies the invocation.
+  check(validId(details.job_id) && [undefined, null, '', details.job_id].includes(details.parent_job_id)
+    && [undefined, null, 0].includes(details.retried_count));
   const meta = job.getJobMetaDetails();
   exact(meta.params, ['mode']);
   if (meta.headers !== undefined) exact(meta.headers, []);
@@ -44,8 +48,7 @@ function checkJob(job, context, binding) {
     && (meta.target_id === undefined || meta.target_id === meta.target_details.id)
     && idMatches(meta.jobpool_id, binding.poolId) && meta.params.mode === params.mode
     && meta.job_config.number_of_retries === 0
-    && (meta.job_config.retry_interval === undefined || meta.job_config.retry_interval === 0)
-    && [undefined, null, 0].includes(details.retried_count) && [undefined, null, ''].includes(details.parent_job_id));
+    && (meta.job_config.retry_interval === undefined || meta.job_config.retry_interval === 0));
   const project = job.getProjectDetails();
   const pool = typeof job.getJobPoolDetails === 'function' ? job.getJobPoolDetails() : job.getJobpoolDetails();
   check(params.mode === 'verify_mail_connection' && idMatches(project.id, binding.projectId)
@@ -58,7 +61,7 @@ function checkJob(job, context, binding) {
     check(Object.hasOwn(headers, name) && Object.keys(headers).filter(key => key.toLowerCase() === name).length === 1);
   }
   check(idMatches(headers['x-zc-projectid'], binding.projectId) && development(headers['x-zc-environment']));
-  return meta.target_details.id;
+  return details.job_id + ':' + meta.target_details.id;
 }
 
 // The SDK returns header and parameter maps only. This cannot attest to the
@@ -89,11 +92,11 @@ function createMailConnectionJob({ binding, initialize, env = process.env, now =
       validateBinding(binding);
       const start = now();
       let previous = start;
-      let functionId;
+      let invocation;
       function budget() {
         const current = checkJob(job, context, binding);
-        functionId ??= current;
-        check(current === functionId);
+        invocation ??= current;
+        check(current === invocation);
         check(env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development'
           && (!env.X_ZOHO_CATALYST_CONSOLE_URL || env.X_ZOHO_CATALYST_CONSOLE_URL === 'https://api.catalyst.zoho.com')
           && (!env.X_ZOHO_CATALYST_IS_LOCAL || env.X_ZOHO_CATALYST_IS_LOCAL === 'false')

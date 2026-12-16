@@ -18,7 +18,7 @@ function fixture() {
   const meta = { source_type: 'API', target_type: 'Function', headers: {}, url: '',
     target_details: { target_name: 'demo_mail_connection', id: '33' },
     jobpool_id: '22', job_config: { number_of_retries: 0, retry_interval: 0 }, params };
-  const details = { retried_count: null, parent_job_id: '', job_meta_details: meta };
+  const details = { job_id: '77', retried_count: null, parent_job_id: '', job_meta_details: meta };
   const job = { getProjectDetails: () => project, getJobpoolDetails: () => pool,
     getJobDetails: () => details, getJobMetaDetails: () => meta, getAllJobParams: () => params };
   const context = { headers: { 'x-zc-projectid': '11', 'x-zc-environment': 'Development' },
@@ -63,6 +63,37 @@ test('one private SDK lookup closes with status only for both native pool access
     assert.deepEqual(f.state.reads, [['Synthetic_Reader']]);
     assert.deepEqual(f.state.closes, [['pass']]);
   }
+});
+
+test('direct Catalyst Job may identify itself as parent only on the original attempt', async () => {
+  const f = fixture();
+  Object.assign(f.details, { parent_job_id: f.details.job_id, retried_count: 0 });
+  delete f.meta.job_config.retry_interval;
+  await f.invoke();
+  assert.deepEqual(f.state.reads, [['Synthetic_Reader']]);
+  assert.deepEqual(f.state.closes, [['pass']]);
+  for (const invalid of [
+    { job_id: '0', parent_job_id: '0' }, { job_id: ' 77', parent_job_id: ' 77' },
+    { job_id: ['77'] }, { job_id: '78' }, { parent_job_id: 77 }, { retried_count: 1 },
+    { job_id: '', parent_job_id: '' }, { job_id: undefined, parent_job_id: undefined },
+  ]) {
+    const bad = fixture();
+    Object.assign(bad.details, { parent_job_id: '77', retried_count: 0 }, invalid);
+    await bad.invoke();
+    assert.equal(bad.state.initialized, 0);
+    assert.deepEqual(bad.state.closes, [['hold']]);
+  }
+});
+
+test('a different original Job cannot replace the in-flight caller', async () => {
+  const f = fixture();
+  f.state.lookup = () => {
+    f.details.job_id = '88';
+    return response();
+  };
+  await f.invoke();
+  assert.equal(f.state.reads.length, 1);
+  assert.deepEqual(f.state.closes, [['hold']]);
 });
 
 test('no SDK initialization for invalid scope, time, runtime, link, Job or explicit host context', async () => {
