@@ -1,7 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { isDeepStrictEqual } = require('node:util');
+const { scenarios, validateScenario } = require('./visit-scenarios');
 const { bounded } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
@@ -17,15 +17,22 @@ function selector({ projectId, operator, revision }) {
   return digest('operator-visit-v1', projectId, operator, revision);
 }
 
+// Catalog selection normalizes order. Compare the exact distinct selections
+// here and keep the original order in the sealed visit below.
+function sameSelection(values, approved) {
+  return Array.isArray(values) && Array.isArray(approved) && values.length > 0
+    && values.length === approved.length && new Set(values).size === values.length
+    && values.every(value => approved.includes(value));
+}
+
 // Only the approval host knows the telephone journal key. Neither the tablet
 // nor the caller can choose a telephone assignment or sign a new association.
 function linkFor(scope, plan, secret) {
   const { visit, revision, operator } = scope;
   const { route } = plan;
-  const trade = { drain: 'plumbing', heater: 'plumbing', cooling: 'hvac', garage: 'garage_door' }[visit.preset];
-  check(trade && trade === (plan.trade || 'plumbing') && visit.companyName === plan.companyName
-    && visit.hours === plan.hours && isDeepStrictEqual(visit.services, plan.services)
-    && isDeepStrictEqual(visit.serviceArea, plan.serviceArea)
+  check(validateScenario(visit) && scenarios[visit.preset].trade === (plan.trade || 'plumbing')
+    && visit.companyName === plan.companyName && visit.hours === plan.hours
+    && sameSelection(visit.services, plan.services) && sameSelection(visit.serviceArea, plan.serviceArea)
     && Number.isSafeInteger(visit.expiresAt) && route.expiresAt <= visit.expiresAt
     && route.opensAt >= visit.expiresAt - 900000 && route.expiresAt > route.opensAt
     && route.purpose === 'synthetic_demo_qa' && route.binding.environment === 'development'

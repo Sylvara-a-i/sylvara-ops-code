@@ -3,29 +3,56 @@
 const { createHash } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
+const { scenarios, validateScenario } = require('./visit-scenarios');
 
 const css = readFileSync(join(__dirname, 'development-tablet.css'), 'utf8').replaceAll('\r\n', '\n');
-const presets = [
-  ['drain', 'Slow drain', 'Harbor Plumbing', 'Drains, Fixtures'],
-  ['heater', 'Water heater leak', 'Harbor Plumbing', 'Water heaters, Fixtures'],
-  ['cooling', 'No cooling', 'Meadow Heating & Air', 'Cooling, Heating'],
-  ['garage', 'Stuck garage door', 'Grove Garage Doors', 'Garage doors, Springs'],
-];
-
-// This script can only clear a tab. Returning requires a fresh authenticated
-// GET. Neither an action attempt nor an unconfirmed redirect sends a signal.
+// Enhance the existing single-field POST without adding any browser storage
+// or network access. The host validates the entire selection independently.
 const script = `'use strict';
 let form = document.querySelector('form[data-setup]');
 if (form) {
-  form.addEventListener('change', event => {
-    if (event.target.name !== 'preset') return;
-    const company = form.elements.companyName;
+  const { companyName: company, services, serviceArea, hours } = form.elements;
+  const picker = form.querySelector('[data-picker]');
+  function selectScenario(option) {
     if (company.value === company.defaultValue) {
-      company.value = company.defaultValue = event.target.dataset.company;
+      company.value = company.defaultValue = option.dataset.company;
     }
-    form.elements.services.value = event.target.dataset.services;
+    const choices = option.dataset.services.split(', ');
+    const boxes = [];
+    const labels = choices.map((value, index) => {
+      const label = document.createElement('label');
+      const box = document.createElement('input');
+      boxes.push(box);
+      box.type = 'checkbox';
+      box.checked = index < 2;
+      box.disabled = index === 0;
+      box.addEventListener('change', () => {
+        services.value = choices.filter((_, i) => boxes[i].checked).join(', ');
+      });
+      label.append(box, value + (index === 0 ? ' (required)' : ''));
+      return label;
+    });
+    picker.querySelector('div').replaceChildren(...labels);
+    services.value = choices.slice(0, 2).join(', ');
+    services.type = 'hidden';
+    services.parentElement.hidden = true;
+    picker.hidden = false;
+  }
+  selectScenario(form.querySelector('input[name=preset]:checked'));
+  form.addEventListener('change', event => {
+    if (event.target.name === 'preset') selectScenario(event.target);
+  });
+  form.addEventListener('input', event => event.target.setCustomValidity(''));
+  form.addEventListener('submit', event => {
+    const codes = serviceArea.value.split(',').map(code => code.trim());
+    company.setCustomValidity(company.value === company.value.trim() ? '' : 'Remove spaces at the beginning or end.');
+    hours.setCustomValidity(hours.value === hours.value.trim() ? '' : 'Remove spaces at the beginning or end.');
+    serviceArea.setCustomValidity(codes.length <= 32 && codes.every(code => /^[0-9]{5}$/.test(code))
+      && new Set(codes).size === codes.length ? '' : 'Enter 1 to 32 different five-digit ZIP codes, separated by commas.');
+    if (!form.reportValidity()) event.preventDefault();
   });
 }
+// Only clear a tab. Returning requires a fresh authenticated GET.
 const lifetime = Number(document.body.dataset.lifetime);
 if (lifetime > 0 || form) {
   const end = lifetime > 0 ? Date.now() + lifetime : Infinity;
@@ -116,23 +143,27 @@ function introduction(label, title, description) {
 }
 
 function prepare(base, proof, closed) {
-  const scenarios = presets.map(([id, label, company, services], i) =>
+  const presets = Object.entries(scenarios).map(([id, { label, company, required, extra, optional }], i) =>
     `<label><input name="preset" type="radio" value="${id}" data-company="${escape(company)}"
-      data-services="${escape(services)}"${i ? '' : ' checked'}><span>${label}</span></label>`).join('');
+      data-services="${escape([required, extra, optional].filter(Boolean).join(', '))}"${i ? '' : ' checked'}><span>${label}</span></label>`).join('');
+  const first = scenarios.drain;
   const status = closed === 'stopped' ? 'Visit stopped. No visit is active.'
     : closed === 'expired' ? 'The previous visit expired. No visit is active.' : '';
   return `${introduction('Operator only', 'Prepare a visit', 'Start a 15-minute visit when you’re ready to practice.')}
     ${status ? `<aside role="status">${status}</aside>` : ''}
     <form method="post" action="${base}/start" autocomplete="off" data-setup class="card setup">
       ${proofField(proof)}
-      <fieldset><legend>Practice scenario</legend><div class="scenarios">${scenarios}</div></fieldset>
+      <fieldset><legend>Practice scenario</legend><div class="scenarios">${presets}</div></fieldset>
       <div class="fields">
-        <label>Company name<input required name="companyName" maxlength="96" value="${presets[0][2]}">
+        <label>Company name<input required name="companyName" maxlength="96" value="${first.company}"
+          pattern="[\\p{L}0-9][\\p{L}\\p{M}0-9 .&amp;'’\\-]*" title="Start with a letter or number and omit commas and parentheses.">
           <small>Use a fictional name without commas or parentheses. Start with a letter or number.</small></label>
-        <label>Business hours<input required name="hours" maxlength="120" value="Mon-Fri 8 AM-5 PM CT">
+        <label>Business hours<input required name="hours" maxlength="120" value="Mon-Fri 8 AM-5 PM CT"
+          pattern="[\\p{L}0-9][\\p{L}0-9 .,:–\\-]*" title="Start with a letter or number. Use spaces, commas, periods, colons or dashes.">
           <small>Include the time zone. Use commas between schedules and omit parentheses and slashes.</small></label>
-        <label>Services<input required name="services" value="${presets[0][3]}">
-          <small>Separate services with commas. Choose Drains, Fixtures, Water heaters, Heating, Cooling, Garage doors or Springs.</small></label>
+        <label>Services<input required name="services" value="${first.required}, ${first.extra}">
+          <small>Use services from one trade. Include the service in your scenario.</small></label>
+        <fieldset data-picker hidden><legend>Services</legend><div></div></fieldset>
         <label>Service ZIP codes<input required name="serviceArea" value="00010, 00011">
           <small>Enter up to 32 five-digit codes separated by commas.</small></label>
       </div>
@@ -140,6 +171,17 @@ function prepare(base, proof, closed) {
         <p>Starting saves this setup for one visit. No calls or messages are sent.</p></div>
         <button type="submit">Start visit</button></div>
     </form>`;
+}
+
+function practiceGuide(visit) {
+  if (!validateScenario(visit)) return '';
+  const { label, issue } = scenarios[visit.preset];
+  return `<details class="practice"><summary>Practice script · ${escape(label)}</summary>
+    <p>Rehearsal only. Use fictional details and leave the phone disconnected.</p>
+    ${facts([['Caller', 'Casey Example'], ['Say', issue],
+      ['Address', '15 Fiction Lane, Sample City ' + visit.serviceArea[0]], ['First number', '(202) 555-0107'],
+      ['Correction', 'Please use (202) 555-0109 instead.']])}
+    <p>Confirm the corrected number when you hear it. This script creates no request.</p></details>`;
 }
 
 function configuration(visit, base, proof, end) {
@@ -255,6 +297,7 @@ function renderTablet({ page, basePath = '', proof, displayRef, visit, closed, r
     body = introduction('Current visit', visit.companyName, display ? 'Fictional details only. Telephone routing is off.'
       : 'Keep the iPad with you. Clean display hides controls while you stay signed in. Telephone routing is off.')
       + requestPanel(request, delivery, now, display ? undefined : assignment)
+      + (!display && !request && assignment === 'unassigned' ? practiceGuide(visit) : '')
       + (display ? '' : `<div class="actions">${recheck}${link}
         <a href="${base}/prepare">Manage visit</a></div>`);
   } else {

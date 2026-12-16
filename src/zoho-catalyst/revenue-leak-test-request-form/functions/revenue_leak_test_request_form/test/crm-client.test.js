@@ -73,7 +73,7 @@ test("replacing the writer after preflight requires a new sandbox check before P
     const type = methods.length === 1 ? "sandbox" : "production";
     return response(200, { org: [{ type, zgid: ZGID }] });
   }, {
-    writeAuthorizationProvider: async () => `Zoho-oauthtoken ${(++resolutions === 1 ? "a" : "b").repeat(32)}`,
+    writeAuthorizationProvider: async () => `Zoho-oauthtoken ${(++resolutions <= 2 ? "a" : "b").repeat(32)}`,
   });
   await crm.preflightAssistedWrite();
   const update = { Intake_Submission_ID: EXISTING_JOURNEY, First_Name: "Example" };
@@ -82,6 +82,40 @@ test("replacing the writer after preflight requires a new sandbox check before P
     { publicCode: "connection_organization_mismatch" },
   );
   assert.deepEqual(methods, ["GET", "GET"]);
+});
+
+test("an explicit check never authorizes a later GET or PUT with the same credential", async () => {
+  for (const writer of [false, true]) {
+    const methods = [];
+    const crm = fixture(async (url, { method }) => {
+      methods.push(method);
+      assert.equal(url, "https://sandbox.zohoapis.com/crm/v8/org");
+      const type = methods.length === 1 ? "sandbox" : "production";
+      return response(200, { org: [{ type, zgid: ZGID }] });
+    });
+    if (writer) await crm.preflightAssistedWrite();
+    else await crm.preflightReaderOrganization();
+    const patch = { Intake_Submission_ID: EXISTING_JOURNEY, First_Name: "Example" };
+    await assert.rejects(writer
+      ? crm.completeAssistedSubmission("Leads", record(EXISTING_JOURNEY).data[0], patch, MODIFIED)
+      : crm.getRecord("Leads", RECORD_ID), { publicCode: "connection_organization_mismatch" });
+    assert.deepEqual(methods, ["GET", "GET"]);
+  }
+});
+
+test("each role rechecks its credential across its own organization read", async () => {
+  for (const writer of [false, true]) {
+    let resolutions = 0;
+    const changed = async () => `Zoho-oauthtoken ${(++resolutions === 1 ? "a" : "b").repeat(32)}`;
+    const wrong = async () => assert.fail("incorrect role");
+    const crm = fixture(async () => response(200, { org: [{ type: "sandbox", zgid: ZGID }] }), {
+      readAuthorizationProvider: writer ? wrong : changed,
+      writeAuthorizationProvider: writer ? changed : wrong,
+    });
+    await assert.rejects(writer ? crm.preflightAssistedWrite() : crm.preflightReaderOrganization(),
+      { publicCode: "connection_organization_mismatch" });
+    assert.equal(resolutions, 2);
+  }
 });
 
 test("existing CRM journey is authoritative and is never rewritten", async () => {
@@ -236,8 +270,8 @@ test("writer preflight performs only an organization GET and ignores callback re
   });
   assert.deepEqual(await crm.preflightAssistedWrite(), { ok: true });
   assert.deepEqual(await crm.preflightAssistedWrite(), { ok: true });
-  assert.deepEqual(methods, ["GET"]);
-  assert.equal(writerCredentials, 2);
+  assert.deepEqual(methods, ["GET", "GET"]);
+  assert.equal(writerCredentials, 4);
 });
 
 test("writer credential failures retain only safe SDK code and numeric HTTP status", async () => {

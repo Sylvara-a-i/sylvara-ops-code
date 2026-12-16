@@ -41,6 +41,16 @@ in-flight overshoot. A pending admission, partial read, inconsistent cutoff
 or changed deployment holds reconciliation. This check never completes an
 intake, establishes a commercial result or releases a report.
 
+With the independently bound Analytics `readCompleteScope` provider, the
+private inventory composition instead exposes `reconcileReportSources()`.
+It verifies the signed inventory first, projects the deployment and call
+facts, checks the CRM source identities and versions, and reads the entire
+Analytics partition for each record type. A missing or extra row, different
+watermark or hash, premature final result, partial read or changed source
+holds the check. Even `AnalyticsSourcesMatchedReportHeld` records only
+source agreement. It cannot publish facts, verify a CRM write, infer the
+value of unresolved calls, or release a WorkDrive report.
+
 Before installation, verify separate native signers and a dedicated locked
 partition. Verify the host records the seal at connection, blocks a duplicate
 connection and holds partial or unanswered admissions for reconciliation.

@@ -70,7 +70,7 @@ test('two companies use immutable per-visit variables, same line, no stale resul
   f.plans[0].companyName = 'Modified after construction';
   const a = await f.admit();
   assert.deepEqual(a.dynamic_variables, { company_name: 'Harbor Plumbing', services: 'Drains, Fixtures',
-    business_hours: 'Mon-Fri 8-5 CT', service_area: '00010, 00011' });
+    business_hours: 'Mon-Fri 8 AM-5 PM CT', service_area: '00010, 00011' });
   await f.app.receive(f.ended());
   await f.app.receive(f.analyzed());
   const old = f.state.result;

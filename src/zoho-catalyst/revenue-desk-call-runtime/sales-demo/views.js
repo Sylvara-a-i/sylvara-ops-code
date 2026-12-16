@@ -5,6 +5,7 @@ const { logoSvg } = require('../../revenue-desk-analytics/tools/report-brand');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { createHash } = require('node:crypto');
+const { scenarios } = require('./visit-scenarios');
 
 const styles = readFileSync(join(__dirname, 'tablet.css'), 'utf8').replaceAll('\r\n', '\n');
 const hash = createHash('sha256').update(styles).digest('base64');
@@ -63,10 +64,10 @@ function callCard(plan, viewer) {
   const { trade = 'plumbing', services, serviceArea } = plan;
   const service = services.find(name => /water heater/i.test(name)) || services[0];
   let issue = `I’d like someone to call me about ${service.toLowerCase()}.`;
-  if (trade === 'plumbing' && /water heater/i.test(service)) issue = 'My water heater has a slow drip. Could someone call me back?';
-  else if (trade === 'plumbing' && /drain/i.test(service)) issue = 'The kitchen sink drains slowly. Could someone call me back?';
-  else if (trade === 'hvac' && /cooling|air condition|^ac$/i.test(service)) issue = 'My air conditioner runs but the house stays warm. Could someone call me back?';
-  else if (trade === 'garage_door' && /door|opener/i.test(service)) issue = 'My garage door makes a noise as it opens. Could someone call me back?';
+  if (trade === 'plumbing' && /water heater/i.test(service)) issue = scenarios.heater.issue;
+  else if (trade === 'plumbing' && /drain/i.test(service)) issue = scenarios.drain.issue;
+  else if (trade === 'hvac' && /cooling|air condition|^ac$/i.test(service)) issue = scenarios.cooling.issue;
+  else if (trade === 'garage_door' && /door|opener/i.test(service)) issue = scenarios.garage.issue;
   const line = plan.route.receivingLine.replace(/^\+1(\d{3})(\d{3})(\d{4})$/, '+1 ($1) $2-$3');
   return `<h2>Waiting for the call</h2>
     ${viewer ? '' : `<p class="hint">Rehearsal only. Do not dial. The approved demo line is <strong>${escape(line)}</strong>.</p>`}

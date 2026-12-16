@@ -34,7 +34,7 @@ function validateSourceVersions(value) {
   invariant(Array.isArray(value) && value.length <= MAX_REPORT_SOURCE_VERSIONS,
     'REPORT_DATA_INVALID', 'CRM report source version evidence is invalid.');
   let previous = '';
-  const result = value.map((entry) => {
+  const result = Array.from(value, (entry) => {
     invariant(Array.isArray(entry) && entry.length === 2
       && typeof entry[0] === 'string' && /^c:[a-f0-9]{64}$/.test(entry[0])
       && entry[0] > previous && Number.isSafeInteger(entry[1]) && entry[1] > 0,
@@ -83,6 +83,22 @@ function nullableCount(value, name) {
   return value;
 }
 
+// A source comparison can establish which revisions would underpin a CRM
+// summary without constructing a report, queuing an operation or claiming
+// that CRM has received anything.
+function crmReportSourceSet(config, deployment, versions) {
+  const countedCallKeys = [...deployment.countedCallKeys].sort();
+  const sourceVersions = validateSourceVersions(versions);
+  invariant(countedCallKeys.length === deployment.handledCount
+    && sourceVersions.length === deployment.handledCount
+    && sourceVersions.every(([key], index) => `call_${key.slice(2)}` === countedCallKeys[index]),
+  'REPORT_RECONCILIATION_REQUIRED', 'CRM report source version evidence is incomplete.');
+  return Object.freeze({
+    callSetDigest: hmac(config.analyticsPartitionSecret, 'call-set', JSON.stringify(countedCallKeys)),
+    sourceVersions,
+  });
+}
+
 function buildCrmReportSummary(config, deployment, report) {
   invariant(deployment.engagementType === 'free_test'
     && CRM_RECORD_ID.test(deployment.crmDealId)
@@ -100,14 +116,9 @@ function buildCrmReportSummary(config, deployment, report) {
   'REPORT_RECONCILIATION_REQUIRED', 'Terminal report is incomplete.');
   invariant(deployment.testStatus !== 'Stopped' || isStoppedReportEvidence(deployment),
     'REPORT_RECONCILIATION_REQUIRED', 'Stopped report requires completed rollback evidence.');
-  const countedCallKeys = [...deployment.countedCallKeys].sort();
-  invariant(countedCallKeys.length === report.handledCallCount,
+  invariant(report.callsCaptured === report.handledCallCount,
     'REPORT_RECONCILIATION_REQUIRED', 'Terminal report call identities are incomplete.');
-  const callSetDigest = hmac(
-    config.analyticsPartitionSecret,
-    'call-set',
-    JSON.stringify(countedCallKeys),
-  );
+  const { callSetDigest, sourceVersions } = crmReportSourceSet(config, deployment, report.sourceVersions);
   const confidence = report.dataConfidenceNotes.join(' | ');
   invariant(confidence.length <= 2000 && Buffer.byteLength(confidence, 'utf8') <= 2000,
     'REPORT_DATA_INVALID', 'CRM confidence evidence exceeds its approved bound.');
@@ -120,11 +131,6 @@ function buildCrmReportSummary(config, deployment, report) {
   invariant((minutesMin === null) === (minutesMax === null)
     && (minutesMin === null || minutesMin <= minutesMax),
   'REPORT_DATA_INVALID', 'Expected monthly connected-minute bounds are invalid.');
-  const sourceVersions = validateSourceVersions(report.sourceVersions);
-  invariant(sourceVersions.length === report.callsCaptured
-    && sourceVersions.length === report.handledCallCount
-    && sourceVersions.every(([key], index) => `call_${key.slice(2)}` === countedCallKeys[index]),
-  'REPORT_RECONCILIATION_REQUIRED', 'CRM report source version evidence is incomplete.');
   return Object.freeze({
     schemaVersion: REPORT_SUMMARY_SCHEMA_VERSION,
     dealId: deployment.crmDealId,
@@ -234,6 +240,7 @@ module.exports = {
   MAX_REPORT_SOURCE_VERSIONS,
   SUMMARY_FIELDS,
   LEGACY_SUMMARY_FIELDS,
+  crmReportSourceSet,
   buildCrmReportSummary,
   canonicalSummary,
   ensureCrmReportSummary,

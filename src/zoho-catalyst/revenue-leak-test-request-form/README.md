@@ -76,6 +76,8 @@ This Development source accepts only the [US CRM sandbox API](https://www.zoho.c
 2. Bind `CRM_ORGANIZATION_ID_SHA256` privately to the lowercase SHA-256 of the exact sandbox `zgid` string. The controller checks each role and rechecks a changed credential before using it. A successful writer preflight verifies organization access only.
 3. Verify the separate Form 2 Connections against that same sandbox before exercising the assisted Journey. On mismatch keep the launcher and webhooks disabled, preserve existing sessions and reconcile any prior issue attempts. Never redirect a failed sandbox flow to production.
 
+Use the [private sandbox check](../revenue-leak-test-setup-form/README.md#independent-sandbox-check) to qualify one reviewed Connection without invoking either form. The client’s `preflightReaderOrganization()` and `preflightAssistedWrite()` each make a fresh organization read and recheck the credential. Neither grants later record access.
+
 ### Installation
 
 Install only from the final immutable release. The complete variable-name and classification registry is [`config/variables.json`](config/variables.json); values remain private Catalyst configuration.

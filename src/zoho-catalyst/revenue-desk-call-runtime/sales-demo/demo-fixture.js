@@ -31,7 +31,7 @@ function binding(id, profile = 'sales_demo_v04') {
 function company(id) {
   const first = id === 'a';
   return { owner: 'staff', companyName: first ? 'Harbor Plumbing' : 'Pine & Vale',
-    services: first ? ['Drains', 'Fixtures'] : ['Water heaters'], hours: first ? 'Mon-Fri 8-5 CT' : 'Daily 7-4 CT',
+    services: first ? ['Drains', 'Fixtures'] : ['Water heaters'], hours: first ? 'Mon-Fri 8 AM-5 PM CT' : 'Daily 7-4 CT',
     serviceArea: first ? ['00010', '00011'] : ['00012'],
     route: { purpose: 'synthetic_demo_qa', binding: binding(id), authorizationId: 'approved-' + id,
       journeyId: 'visit-' + id, routeId: 'demo-route', agentVersion: 7, routeModifiedAt: NOW - 5000,

@@ -88,6 +88,13 @@ unsaved setup in desktop Chrome and a fresh read confirmed the stopped
 visit. No visit or proof records changed. Tab switching did not demonstrate
 backgrounding. Verify that separately on the iPad.
 
+**Operator setup in source.** A [scenario](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/visit-scenarios.js)
+requires matching services before Start. An unassigned operator can read a
+fictional script. Keep it separate from Clean display and real requests.
+Start and Stop check their unique journal revision even after a lost reply.
+Qualify the service picker, invalid entries, stopped state and private display
+on the physical iPad.
+
 **Notification ownership in source.** The private telephone runtime binds
 the envelope to the stored request and all delivery observations to the
 winning claim. An acknowledged insert alone cannot authorize a send.
@@ -112,10 +119,18 @@ The private inventory reader in source checks two fresh independent closed
 journals, each persisted owner, the count order and the cutoff. Even two
 verified empty journals confer no reporting authority. Require native
 signers, verified intake, reporting reconciliation and restoration for a pilot.
+The additional Analytics comparison in source checks complete deployment,
+call and final-result partitions against the same signed cohort and CRM
+source versions. Test fixtures cover zero calls and an in-flight overshoot.
+Native fact publication, CRM readback and private report delivery remain open.
 
 **CRM boundary.** The current CRM inventory supersedes the historical empty
 sandbox page recorded below. A configuration sandbox exists. Its presence
 proves neither the copied records nor the target of a managed Connection.
+The [private sandbox check](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/verify-sandbox-connection.js)
+can read one pinned Connection's organization without running either
+controller. The grant's principal and effective permissions require separate
+review. No Connection was activated by this source change.
 The inspected Setup writers also permit linked-record updates. Keep them
 out of the single-Deal path. Require a dedicated grant limited to organization
 readback and Deal updates, then verify its sandbox identity and disclose

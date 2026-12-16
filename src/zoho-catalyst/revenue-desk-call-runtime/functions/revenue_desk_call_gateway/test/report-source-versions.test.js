@@ -7,7 +7,7 @@ const guard = installOfflineGuard();
 const { queryClientReport } = require('../lib/reporting');
 const { CONTRACT } = require('../lib/contracts');
 const { loadDeployment } = require('../lib/runtime-service');
-const { buildCrmReportSummary, canonicalSummary, ensureCrmReportSummary,
+const { buildCrmReportSummary, canonicalSummary, crmReportSourceSet, ensureCrmReportSummary,
   reportSummaryIdentity, validateSourceVersions, SUMMARY_FIELDS,
   LEGACY_SUMMARY_FIELDS, REPORT_SUMMARY_DOMAIN } = require('../lib/crm-report-outbox');
 const { runtimeFixture, invoke, payloadInbound, eventPayload } = require('./runtime-fixture');
@@ -75,6 +75,12 @@ test('schema 3 appends only sorted sourceVersions and binds its exact vector to 
   assert.equal(SUMMARY_FIELDS.includes('accountId'), false);
   assert.deepEqual(Object.keys(summary), SUMMARY_FIELDS);
   assert.deepEqual(summary.sourceVersions, report.sourceVersions);
+  const compared = crmReportSourceSet(fixture.config, deployment, report.sourceVersions);
+  assert.deepEqual(compared, { callSetDigest: summary.callSetDigest, sourceVersions: summary.sourceVersions });
+  assert.throws(() => crmReportSourceSet(fixture.config, deployment, new Array(1)),
+    { code: 'REPORT_DATA_INVALID' });
+  assert.throws(() => crmReportSourceSet(fixture.config, deployment, [[`c:${'f'.repeat(64)}`, 1]]),
+    { code: 'REPORT_RECONCILIATION_REQUIRED' });
   const advanced = { ...summary, sourceVersions: summary.sourceVersions.map(([key, version]) => [key, version + 1]) };
   assert.notDeepEqual(reportSummaryIdentity(fixture.config, summary),
     reportSummaryIdentity(fixture.config, advanced));
