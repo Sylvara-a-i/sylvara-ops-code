@@ -7,10 +7,13 @@ const { createTelnyxRuntime } = require('./telnyx-runtime');
 const { callbackUrls } = require('./telnyx-callbacks');
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { refreshReceipt } = require('./notifications');
+const { current } = require('./development-operator');
+const { findLink } = require('./tablet-binding');
+const { authenticateAliasEvent } = require('./alias-event');
 
 // Keep reservation, proof and encrypted checkpoint writes tied to the
 // verified request. No assignment, command, send or human action is exposed.
-function receiptEffects(store, signal, active, checkInbox) {
+function receiptEffects(store, signal, active, checkInbox, aliasOnly) {
   let call, operation;
   const read = method => async (...args) => {
     active();
@@ -23,6 +26,10 @@ function receiptEffects(store, signal, active, checkInbox) {
     readProgress: read(store.readProgress),
     readProgressBatch: read(store.readProgressBatch),
     verifyNotification: read(store.verifyNotification),
+    ...(aliasOnly && { async readAliasArrival(row, winner, parent) {
+      check(!checkInbox && operation && row.operationKey === operation && row.callKey === call && parent === signal);
+      return read(store.readAliasArrival)(row, winner, signal);
+    } }),
     readInboxClosed: read(store.readInboxClosed),
     async readAnsweredCall(key) {
       check(!call || call === key);
@@ -61,7 +68,7 @@ function receiptEffects(store, signal, active, checkInbox) {
 // Private host composition only. Supply the returned function as readResult
 // to the authenticated operator. Never load these dependencies from an HTTP
 // request or install the telephone listener in the operator.
-function createDevelopmentReceiptReader(settings) {
+function createReader(settings, onAlias) {
   if (settings?.enabled !== true) return undefined;
   exact(settings, ['enabled', 'env', 'binding', 'now', 'timeoutMs', 'keySecret', 'eventSecret', 'plans',
     'readConfirmation', 'mail', 'telnyx']);
@@ -90,21 +97,28 @@ function createDevelopmentReceiptReader(settings) {
   const indexKey = Buffer.from(callIndex.key);
   const sdkConfig = auditor.config;
   const { qaMailbox, mailFrom, audit, inboxAccountId, inboxFolderId, orgId } = mail;
+  const aliasOnly = mail.aliasOnly === true;
+  if (aliasOnly) check(typeof effects.readAliasArrival === 'function' && typeof orgId === 'string'
+    && /^[1-9]\d{0,29}$/.test(orgId) && mailFrom.toLowerCase() !== qaMailbox.toLowerCase());
+  else check(!onAlias && mail.aliasOnly === undefined);
   function requireTarget() {
+    if (aliasOnly) exact(mail, ['enabled', 'aliasOnly', 'readerOnly', 'environment', 'dataCenter',
+      'projectId', 'orgId', 'mailFrom', 'qaMailbox']);
     check(settings.enabled === true && env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development'
       && env.ZC_SECURE?.toLowerCase() !== 'override' && binding.origin === origin
       && binding.job.projectId === projectId && binding.operatorDigest === operator
       && Object.isFrozen(sdkConfig) && auditor.config === sdkConfig
       && sdkConfig.projectId === projectId && sdkConfig.environment?.toLowerCase() === 'development'
       && settings.mail === mail && mail.enabled === true && mail.readerOnly === true
+      && mail.aliasOnly === (aliasOnly ? true : undefined)
       && mail.projectId === projectId && mail.orgId === orgId && mail.environment === 'Development'
       && mail.dataCenter === 'US' && mail.audit === audit && mail.outbound === undefined
       && mail.inboxAccountId === inboxAccountId && mail.inboxFolderId === inboxFolderId
       && mail.qaMailbox === qaMailbox && mail.mailFrom === mailFrom);
   }
   requireTarget();
-  const inbox = createZohoMailAdapter({ ...mail, keySecret, now, timeoutMs });
-  check(inbox.mailReaderOnly === true && inbox.mailProjectId === projectId && inbox.submit === undefined);
+  const inbox = aliasOnly ? null : createZohoMailAdapter({ ...mail, keySecret, now, timeoutMs });
+  if (!aliasOnly) check(inbox.mailReaderOnly === true && inbox.mailProjectId === projectId && inbox.submit === undefined);
   const plans = settings.plans.map(source => preparePlan(structuredClone(source), keySecret));
   check(plans.length && new Set(plans.map(p => p.route.authorizationId)).size === plans.length
     && new Set(plans.map(p => p.route.journeyId)).size === plans.length
@@ -115,7 +129,7 @@ function createDevelopmentReceiptReader(settings) {
   }
 
   return async function readResult(scope, link, signal, checkInbox = false) {
-    check(typeof checkInbox === 'boolean' && signal instanceof AbortSignal
+    check(typeof checkInbox === 'boolean' && !(aliasOnly && checkInbox) && signal instanceof AbortSignal
       && scope.projectId === projectId && scope.operator === operator);
     const { route } = selectLinkedPlan(plans, keySecret, scope.visit, link.visitKey);
     check(route.expiresAt <= scope.visit.expiresAt);
@@ -129,7 +143,7 @@ function createDevelopmentReceiptReader(settings) {
       checkAccess();
       // Verify the original grant before reserving a scarce check as well
       // as before each folder or message read.
-      inbox.verifyInbox();
+      inbox?.verifyInbox();
     };
     active();
     const guarded = fn => (ref, local) => {
@@ -138,11 +152,11 @@ function createDevelopmentReceiptReader(settings) {
     };
     const config = { mode: 'development_receipt_v04', now, timeoutMs, keySecret, eventSecret,
       readConfirmation: guarded(readConfirmation), qaMailbox, mailFrom, mailReaderOnly: true,
-      mailProjectId: projectId,
+      mailProjectId: projectId, mailAliasOnly: aliasOnly, onAlias,
       readInbox: checkInbox ? (subject, context) => inbox.readInbox(subject, context, checkAccess) : undefined,
       telnyx: { ...release, readRoute: guarded(readRoute), readConsent: guarded(readConsent),
         tablet: { auditor, operator, projectId, readApproval: guarded(readApproval) },
-        effects: receiptEffects(effects, signal, active, checkInbox),
+        effects: receiptEffects(effects, signal, active, checkInbox, aliasOnly),
         callIndex: { key: indexKey, readEvidence: guarded(readEvidence), get(input) {
           active();
           check(input.method === 'GET');
@@ -160,4 +174,51 @@ function createDevelopmentReceiptReader(settings) {
   };
 }
 
-module.exports = { createDevelopmentReceiptReader };
+function createDevelopmentReceiptReader(settings) {
+  return createReader(settings);
+}
+
+// Separate from the operator. A signed event can only corroborate the
+// already linked, active request after the full read-only replay succeeds.
+function createDevelopmentAliasReceiver(settings, signingKey) {
+  if (settings?.enabled !== true) return undefined;
+  const { binding, mail, telnyx, now, timeoutMs } = settings;
+  const { operatorDigest: operator, job: { projectId } } = binding;
+  const { mailFrom: from, qaMailbox: to } = mail;
+  const { effects, tablet: { auditor } } = telnyx;
+  check(mail.aliasOnly === true && typeof effects.recordAliasArrival === 'function'
+    && Buffer.isBuffer(signingKey) && signingKey.length >= 32 && signingKey.length <= 256
+    && [settings.keySecret, settings.eventSecret, telnyx.callIndex.key].every(k => !signingKey.equals(Buffer.from(k))));
+  const secret = Buffer.from(signingKey);
+  return async function receive(raw, rawHeaders, signal) {
+    const match = authenticateAliasEvent({ raw, rawHeaders, secret, from, to, now: now() });
+    signal.throwIfAborted();
+    check(settings.enabled === true && settings.telnyx === telnyx && telnyx.effects === effects
+      && telnyx.tablet.auditor === auditor && binding === settings.binding && binding.job.projectId === projectId
+      && binding.operatorDigest === operator && settings.mail === mail && mail.mailFrom === from && mail.qaMailbox === to);
+    let recorded = false;
+    const read = createReader(settings, async (row, hangupAt, expiresAt, confirmVisit) => {
+      const { observedAt } = match({ claimed: row.claimed, operationKey: row.operationKey, expiresAt });
+      const confirm = async () => {
+        await confirmVisit();
+        const at = now();
+        check(observedAt >= hangupAt && Number.isSafeInteger(at) && at >= observedAt && at < expiresAt
+          && at - row.claimed <= 60000 && settings.enabled === true && settings.telnyx === telnyx
+          && telnyx.effects === effects && settings.mail === mail && settings.now === now);
+      };
+      const winner = await effects.verifyNotification(row);
+      check(await effects.recordAliasArrival(row, winner, observedAt, signal, confirm) === observedAt);
+      recorded = true;
+    });
+    const head = await current(auditor, operator, now);
+    check(head.visit);
+    const scope = { projectId, operator, revision: head.revision, visit: head.visit };
+    const link = await findLink(auditor, scope, timeoutMs);
+    check(link);
+    const result = await read(scope, link, signal);
+    check(result.delivery?.aliasOnly && recorded);
+    signal.throwIfAborted();
+  };
+}
+
+module.exports = { createDevelopmentReceiptReader, createDevelopmentAliasReceiver };

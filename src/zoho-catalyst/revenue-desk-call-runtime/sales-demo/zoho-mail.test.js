@@ -80,6 +80,94 @@ test('defaults off and refuses unpinned, expired, shared or unrestricted identit
   assert.equal(calls.length, 0);
 });
 
+function aliasSender() {
+  const { config, outbound, calls, state } = clients();
+  const { audit, inboxAccountId, inboxFolderId, ...sender } = config;
+  sender.aliasOnly = true;
+  return { config: sender, outbound, calls, state, adapter: () => createZohoMailAdapter(sender) };
+}
+
+test('the explicit alias sender has only Catalyst submission and returns no delivery observation', async () => {
+  const { config, adapter, calls } = aliasSender();
+  for (const enabled of [false, undefined, 'true']) {
+    const off = createZohoMailAdapter({ ...config, enabled });
+    assert.equal(off.readInbox, undefined);
+    assert.equal(off.verifyInbox, undefined);
+    await assert.rejects(off.submit(packet, options), held);
+  }
+  const sender = adapter();
+  assert.ok(Object.isFrozen(sender));
+  assert.deepEqual(Object.keys(sender).sort(), ['mailAliasOnly', 'mailProjectId', 'submit']);
+  assert.equal(sender.mailAliasOnly, true);
+  assert.equal(sender.mailProjectId, mailTarget.projectId);
+  const result = await sender.submit(packet, options);
+  assert.deepEqual(result, { operationKey, messageKey, status: 'accepted',
+    receiptRef: 'mail_' + keyedDigest(keySecret, 'demo-catalyst-acceptance/1', ['901', '101', operationKey, messageKey]) });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].headers.Environment, 'Development');
+  assert.equal(calls[0].headers['CATALYST-ORG'], '901');
+  assert.equal(calls[0].data.from_email, mailFrom);
+  assert.deepEqual(calls[0].data.to_email, [qaMailbox]);
+});
+
+test('alias mode rejects mailbox access, mixed modes and any unverified or unbound sender', () => {
+  const { config, outbound, calls } = aliasSender();
+  const { audit } = clients();
+  for (const change of [{ audit }, { audit: undefined }, { inboxAccountId: '200' }, { inboxFolderId: '300' },
+    { readerOnly: true }, { readerOnly: undefined }, { senderAccountId: '100' }, { readInbox: audit.fetch },
+    { aliasOnly: false }, { aliasOnly: 'true' }, { aliasOnly: undefined }, { outbound: undefined },
+    { environment: 'Production' }, { dataCenter: 'EU' }, { projectId: '999' }, { orgId: '902' },
+    { mailFrom: 'other@example.invalid' }, { qaMailbox: mailFrom.toUpperCase() }, { qaMailbox: 'other@example.invalid' },
+    ...[{ scope: 'ZohoMail.messages.CREATE' }, { scope: 'ZohoCatalyst.email.ALL' }, { audit }, { fetch: globalThis.fetch },
+      { retries: 1 }, { builtIn: false }, { senderVerified: false }, { domainVerified: false }, { expiresAt: NOW },
+      { soleRecipient: mailFrom }, { address: qaMailbox }, { projectId: '102' }, { orgId: '902' },
+      { environment: 'Production' }].map(p => ({ outbound: { ...outbound, ...p } }))]) {
+    assert.throws(() => createZohoMailAdapter({ ...config, ...change }), held);
+  }
+  assert.throws(() => createZohoMailAdapter({ ...clients().config, aliasOnly: true }), held);
+  assert.equal(calls.length, 0);
+});
+
+test('alias mode blocks changed configuration or envelope and holds an uncertain submission without retry', async () => {
+  for (const edit of [
+    c => { c.enabled = false; }, c => { delete c.aliasOnly; }, c => { c.environment = 'Production'; },
+    c => { c.dataCenter = 'EU'; }, c => { c.keySecret += 'x'; }, c => { c.projectId = '102'; }, c => { c.orgId = '902'; },
+    c => { c.mailFrom = 'new@example.invalid'; }, c => { c.qaMailbox = 'new@example.invalid'; },
+    c => { c.outbound = { ...c.outbound }; }, c => { c.now = () => NOW; }, c => { c.timeoutMs = 1; },
+    c => { c.audit = clients().audit; }, c => { c.outbound.scope = 'ZohoMail.messages.ALL'; },
+    c => { c.outbound.connectionId = 'replacement'; }, c => { c.outbound.soleRecipient = mailFrom; },
+    c => { c.outbound.senderVerified = false; }, c => { c.outbound.fetch = clients().outbound.fetch; },
+  ]) {
+    const f = aliasSender();
+    const sender = f.adapter();
+    edit(f.config);
+    await assert.rejects(sender.submit(packet, options), held);
+    assert.equal(f.calls.length, 0);
+  }
+  const { config, adapter, state, calls } = aliasSender();
+  const sender = adapter();
+  for (const change of [{ cc: [] }, { to_email: [qaMailbox, mailFrom] }, { from_email: qaMailbox },
+    { html_mode: true }, { content: 'changed' }]) {
+    await assert.rejects(sender.submit({ ...packet, message: { ...message, ...change } }, options), held);
+  }
+  for (const change of [{ projectId: '102' }, { signal: AbortSignal.abort() }, { payloadDigest: messageKey }]) {
+    await assert.rejects(sender.submit(packet, { ...options, ...change }), held);
+  }
+  assert.equal(calls.length, 0);
+  state.send = data => {
+    config.enabled = false;
+    return Response.json({ status: 'success', data });
+  };
+  await assert.rejects(sender.submit(packet, options), held);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].signal.aborted, true);
+  const mismatch = aliasSender();
+  mismatch.state.send = data => Response.json({ status: 'success', data: { ...data, bcc: [mailFrom] } });
+  await assert.rejects(mismatch.adapter().submit(packet, options), held);
+  assert.equal(mismatch.calls.length, 1);
+});
+
 test('one pinned plaintext send returns only opaque correlated acceptance', async () => {
   const { adapter, calls } = clients();
   const result = await adapter().submit(packet, options);

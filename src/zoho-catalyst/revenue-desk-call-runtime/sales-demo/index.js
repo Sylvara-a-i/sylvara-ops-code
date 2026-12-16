@@ -35,7 +35,16 @@ function createDemo(options = {}) {
   Object.freeze(config);
   const { origin, keySecret, verificationKey, eventSecret, qaMailbox, mailFrom, now, timeoutMs } = config;
   const keys = [keySecret, eventSecret];
-  const required = ['now', 'readConfirmation', 'readInbox'];
+  check(config.onAlias === undefined);
+  const required = ['now', 'readConfirmation'];
+  if (config.mailAliasOnly === true) {
+    check(useTelnyx && config.telnyx.catalyst && config.telnyx.tablet && config.mailProjectId
+      && config.mailReaderOnly === undefined && config.readInbox === undefined && config.readOffice === undefined
+      && config.telnyx.tablet.readOffice === undefined);
+  } else {
+    check(config.mailAliasOnly === undefined);
+    required.push('readInbox');
+  }
   if (useTelnyx && config.mailProjectId !== undefined) {
     check(config.mailProjectId === config.telnyx.effects?.projectId);
   }

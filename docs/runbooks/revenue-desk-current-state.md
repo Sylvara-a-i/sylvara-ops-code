@@ -13,7 +13,7 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | --- | --- | --- | --- |
 | v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery with injected clients | No qualified receiving line or released assistant | Confirm media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
 | v0.4 · Operator | Private tablet, expiring setup and exact assignment reader | Owner exercised Start, Stop and Clean display on iPad. Verified login redirect on desktop | Confirm fresh sign-in on iPad. Bind one approved call and measure setup, receipt and visible result |
-| v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with independent receipt recovery | Demo Development retained verified domain and sender status. One send-only Connection is connected in the console. The separate owner diagnostic is closed | Qualify the runtime grant and separate restricted inbox. Verify one request delivery, lost response, failure and human acknowledgment |
+| v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with separate demo alias and independent receipt paths | Verified Development domain and sender. One send-only Connection. No connected mailbox reader or outgoing rule. The owner diagnostic is closed | Qualify grant, key enrollment and signed limited payload for the demo. Keep independent receipt, failure recovery and human acknowledgment as separate gates |
 | v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) support separate sandbox readers | Both read-only Connections reached the intended sandbox in one Development Job. Only Modules and Fields were selected for sandbox population | Establish each grant revision and an approved synthetic fixture. Keep writers, launchers and shared Forms webhooks held pending isolated record checks and approved prefill |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
 | v0.5 · Reports | [Reporting](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md) reconciles corrections and preserves every supporting call | Five saved Development queries matched the reviewed definitions and source references. Freshness and settled identities remain open | Reconcile the exact cohort, private versions, authenticated delivery, receipt and CRM results |
@@ -73,6 +73,16 @@ offers `ZohoMail.messages.READ`. No reader was connected. The consent
 screen did not establish a restriction to a particular project or recipient.
 Before dispatch, verify the effective grant, approved principal, runtime
 binding and destination independently. No grant was exercised in this check.
+
+**Demo alias arrival.** The Mail configuration screen offered an exact
+Delivered To, sender, subject prefix, all-conditions matching and limited
+data. No rule was saved. The Development inventory contains the operator
+and two proof functions. It has no Mail callback or call producer.
+The [alias receiver](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#demo-alias-arrival)
+and linked tablet projection are source only. Synthetic verification covers
+signed arrival, wrong request, a policy change on restart, withdrawal and
+lost responses. No mailbox grant, live notification, independent delivery
+or office acknowledgment follows from this evidence.
 
 The [Form 2 sender](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md#development-email-verification)
 has a separate project, permission and proof lifecycle. Its one-attempt

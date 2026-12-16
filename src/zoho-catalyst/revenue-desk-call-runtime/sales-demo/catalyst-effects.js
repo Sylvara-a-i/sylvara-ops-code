@@ -118,10 +118,65 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     return claimRef(companion);
   }
 
+  // The alias timestamp is independent of the controlled inbox and office
+  // receipts. A restored notification cannot inherit a different winner's event.
+  function aliasIdentity({ operationKey, messageKey, claimed }, winner) {
+    check(typeof operationKey === 'string' && /^demo_[a-f0-9]{64}$/.test(operationKey)
+      && isKey(messageKey) && isKey(winner) && Number.isSafeInteger(claimed) && /^[1-9]\d{12}$/.test(String(claimed)));
+    return { operation: digest('operation', 'alias_arrival', operationKey), claimed,
+      binding: digest('alias-arrival/1', projectId, operationKey, messageKey, claimed, winner) };
+  }
+
+  function aliasRow({ operation, claimed, binding }, observedAt, owner) {
+    check(isOwner(owner) && Number.isSafeInteger(observedAt) && /^[1-9]\d{12}$/.test(String(observedAt))
+      && observedAt >= claimed && observedAt - claimed <= 60000);
+    return seal({ operation, binding, kind: 'alias_arrival', content: String(observedAt), owner,
+      call: digest('other-call', operation), leg: digest('other-leg', operation),
+      receipt: digest('other-receipt', operation) });
+  }
+
+  // The caller has already verified the notification pair. Only a successful
+  // exact lookup with zero rows means there was no matching alias observation.
+  async function readAliasArrival(row, winner, signal) {
+    signal?.throwIfAborted();
+    const identity = aliasIdentity(row, winner);
+    const rows = await queryRows(operationQuery(identity.operation));
+    signal?.throwIfAborted();
+    if (!rows.length) return null;
+    check(rows.length === 1);
+    const actual = checkedRow(identity.operation, rows[0]);
+    check(typeof actual.CONTENT === 'string' && /^[1-9]\d{12}$/.test(actual.CONTENT));
+    const observedAt = Number(actual.CONTENT);
+    matchEffect(aliasRow(identity, observedAt, actual.OWNER), actual);
+    return observedAt;
+  }
+
+  async function recordAliasArrival({ operationKey, payloadDigest, report, messageKey, claimed },
+    winner, observedAt, signal, confirm) {
+    const row = { operationKey, payloadDigest, report, messageKey, claimed };
+    const candidate = aliasRow(aliasIdentity(row, winner), observedAt, randomUUID());
+    const prior = await readAliasArrival(row, winner, signal);
+    check(prior === null || prior === observedAt);
+    signal?.throwIfAborted();
+    check(await verifyNotification(row) === winner);
+    // The final readbacks can outlive the visit. Recheck its authority
+    // immediately before insertion and before acknowledging a stored result.
+    await confirm();
+    signal?.throwIfAborted();
+    if (prior === null) {
+      const stored = await storeOrRead(candidate, false, signal);
+      signal?.throwIfAborted();
+      check(isOwner(stored.OWNER));
+      await confirm();
+      signal?.throwIfAborted();
+    }
+    return observedAt;
+  }
+
   // A partial restore may have lost the claim but retained its children.
   // Never recreate a dispatch right on top of an existing outcome.
   async function requireUnsettled(operationKey) {
-    const where = ['submission', 'inbox', 'office'].map(kind =>
+    const where = ['submission', 'inbox', 'office', 'alias_arrival'].map(kind =>
       'OPERATION_KEY = ' + sqlValue(digest('operation', kind, operationKey)))
       .concat(budget.selector(operationKey)).join(' OR ');
     check(!(await exists('SELECT OPERATION_KEY FROM ' + TABLE + ' WHERE ' + where + ' LIMIT 1')));
@@ -451,6 +506,7 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     return actual;
   }
   return Object.freeze({ projectId, commit, claimCommand, claimNotification, verifyNotification,
+    readAliasArrival, recordAliasArrival,
     reserveInboxCheck: budget.reserveInboxCheck, readInboxClosed: budget.readInboxClosed,
     recordAnswer, readAnswer, readAnsweredCall, recordProgress, readProgress, readProgressBatch,
     stopCall, stopReservedLeg, requireOpen, requireMonitor,

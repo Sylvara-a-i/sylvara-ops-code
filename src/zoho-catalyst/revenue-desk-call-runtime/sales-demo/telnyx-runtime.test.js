@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { generateKeyPairSync, randomBytes, sign } = require('node:crypto');
+const { createHmac, generateKeyPairSync, randomBytes, sign } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { Readable } = require('node:stream');
 const { dirname, join } = require('node:path');
@@ -10,6 +10,7 @@ const { catalystSender, originalMail, mailTarget, fixture, company, keySecret, m
   finalNumber, empty, origin } = require('./demo-fixture');
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { createDevelopmentReceiptReader } = require('./development-receipt-reader');
+const { createAliasWebhook } = require('./alias-webhook');
 const { createCatalystEffects } = require('./catalyst-effects');
 const { preparePlan } = require('./evidence');
 const { receptionistTemplate } = require('./telnyx-template');
@@ -53,7 +54,7 @@ function cloud() {
     assert.ok(keys.length > 0 && keys.length <= 5);
     assert.equal(new Set(keys).size, keys.length);
     if (q.startsWith('SELECT OPERATION_KEY FROM DemoVoiceEffectsV1 WHERE ')) {
-      assert.equal(keys.length, 3);
+      assert.equal(keys.length, 4);
       assert.ok(binding);
       if (state.outcomesUnavailable) throw new Error('audit unavailable');
       if (checks.length) return [{ OPERATION_KEY: checks[0].OPERATION_KEY }];
@@ -529,18 +530,26 @@ async function beginHandoff(t, readOffice) {
   return { f, device, link, watch, init };
 }
 
-async function unassignedWorker(t, selection) {
+function aliasSender(f) {
+  const { outbound } = mailboxSettings(f, false);
+  return { readInbox: undefined, readOffice: undefined, ...createZohoMailAdapter({
+    enabled: true, aliasOnly: true, environment: 'Development', dataCenter: 'US', keySecret,
+    mailFrom, qaMailbox, ...mailTarget, outbound, now: f.config.now,
+  }) };
+}
+
+async function unassignedWorker(t, selection, aliasOnly) {
   const config = { projectId: '101', environment: 'Development' };
   const env = { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' };
   const watch = monitor();
   const f = await setup(t, true, watch.settings, { initialize: () => ({ config }), env });
   const device = await linkedTablet(f, undefined, selection);
-  const bind = () => f.cold().tablet.bind(device.selector, device.visitKey);
+  const bind = () => f.cold(aliasOnly ? aliasSender(f) : {}).tablet.bind(device.selector, device.visitKey);
   return { f, device, bind, watch, env, config };
 }
 
-async function callbackFixture(t, selection) {
-  const { f, device, bind, watch, env, config } = await unassignedWorker(t, selection);
+async function callbackFixture(t, selection, aliasOnly) {
+  const { f, device, bind, watch, env, config } = await unassignedWorker(t, selection, aliasOnly);
   const link = await bind();
   const init = f.packet('initiated', 10, f.initial);
   async function post(packet, { path = '/admit', method = 'POST', headers = {}, duplicates = {},
@@ -551,7 +560,9 @@ async function callbackFixture(t, selection) {
     const req = Object.assign(Readable.from(chunks), { method, url: path, headers: values,
       headersDistinct: { ...headersDistinct, ...duplicates }, ...extra });
     const response = { headers: {}, setHeader(k, v) { this.headers[k] = v; }, end(value) { this.body = value; } };
-    await f.cold({ timeoutMs: 5000 }).callback(req, response);
+    const edits = { timeoutMs: 5000 };
+    if (aliasOnly) Object.assign(edits, aliasSender(f));
+    await f.cold(edits).callback(req, response);
     assert.equal(response.headers['cache-control'], 'no-store');
     assert.deepEqual(JSON.parse(response.body), { accepted: response.statusCode === 200 });
     return response.statusCode;
@@ -652,10 +663,11 @@ function receiptHost({ f, device, env }) {
   };
 }
 
-async function callbackRequest(t, { acceptanceDelay = 0, selection } = {}) {
-  const fixture = await callbackFixture(t, selection);
+async function callbackRequest(t, { acceptanceDelay = 0, selection, aliasOnly = false, lost = false } = {}) {
+  const fixture = await callbackFixture(t, selection, aliasOnly);
   const { f, device, post, init } = fixture;
   f.state.acceptanceDelay = acceptanceDelay;
+  f.state.lost = lost;
   assert.equal(f.app.handle, undefined);
   assert.equal(f.rows('DemoVisits').length, 0);
   assert.equal(device.state.inserts, 1);
@@ -677,6 +689,147 @@ async function callbackRequest(t, { acceptanceDelay = 0, selection } = {}) {
   assert.equal(f.state.submitted.length, 1);
   return fixture;
 }
+
+function aliasHost(fixture) {
+  const host = receiptHost(fixture);
+  host.mail = { enabled: true, aliasOnly: true, readerOnly: true, environment: 'Development',
+    dataCenter: 'US', mailFrom, qaMailbox, ...mailTarget };
+  return host;
+}
+
+function aliasPost(fixture) {
+  const { config, f } = fixture;
+  const signingKey = randomBytes(32);
+  const { subject } = f.state.submitted[0];
+  const event = { subject, fromAddress: mailFrom, toAddress: qaMailbox, receivedTime: f.state.at };
+  return async function post(patch = {}, options = {}) {
+    const raw = Buffer.from(JSON.stringify({ ...event, ...patch }));
+    const signature = createHmac('sha256', signingKey).update(raw).digest('base64');
+    const req = Object.assign(Readable.from([raw.subarray(0, 4), raw.subarray(4)]), {
+      method: 'POST', url: '/server/demo_mail/arrival',
+      rawHeaders: ['host', new URL(devOrigin).host, 'x-zc-projectid', '101', 'x-zc-environment', 'Development',
+        'content-type', 'application/json', 'x-hook-signature', signature, ...options.extra || []],
+      ...options.req,
+    });
+    const res = { setHeader() {}, end(value) { this.body = value; } };
+    await createAliasWebhook({ settings: aliasHost(fixture), signingKey, initialize: () => ({ config }),
+      ...options.host })(req, res);
+    assert.deepEqual(JSON.parse(res.body), { accepted: res.statusCode === 200 });
+    return res.statusCode;
+  };
+}
+
+test('one signed alias event survives lost storage reply and restart without any inbox or office action', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true });
+  const { f, device, link } = fixture;
+  const post = aliasPost(fixture);
+  const reader = () => createDevelopmentReceiptReader(aliasHost(fixture));
+  const size = f.provider.rows.size;
+  const before = f.provider.state.reads;
+  await assert.rejects(reader()(device.scope, link, AbortSignal.timeout(5000), true));
+  assert.equal(f.provider.state.reads, before);
+  const page = await device.page('/request', reader());
+  assert.match(page.body, /Check for update/);
+  assert.doesNotMatch(page.body, /Received by Sylvara|check-inbox/);
+  const path = /href="([^"]+)">Check for update/.exec(page.body)[1];
+  f.provider.state.lose = true;
+  assert.equal(await post(), 200);
+  f.provider.state.lose = false;
+  assert.equal(await post({}, { req: { url: '/arrival' } }), 200);
+  f.state.at += 1;
+  assert.equal(await post({ receivedTime: f.state.at }), 409);
+  f.state.at += 61000;
+  assert.equal(await post(), 409);
+  const seen = await device.page(path, reader());
+  assert.match(seen.body, /Received by Sylvara/);
+  assert.match(seen.body, /Demo mailbox only/);
+  assert.doesNotMatch(seen.body, /check-inbox|check-office|Verified ·|Acknowledged ·|Hang-up to inbox/);
+  assert.equal(f.provider.rows.size, size + 1);
+  assert.equal(f.state.submitted.length, 1);
+  assert.equal(f.state.inboxReads, undefined);
+  const record = [...f.provider.rows.values()].find(r => r.KIND === 'alias_arrival');
+  record.CONTENT = String(f.state.at);
+  assert.doesNotMatch((await device.page('/request', reader())).body, /Received by Sylvara/);
+});
+
+test('an alias arrival after a lost send response cannot promote the submission, acknowledgment or follow-up', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true, lost: true });
+  const { f, device } = fixture;
+  assert.equal(await aliasPost(fixture)(), 200);
+  const page = await device.page('/request', createDevelopmentReceiptReader(aliasHost(fixture)));
+  assert.match(page.body, /Received by Sylvara/);
+  assert.match(page.body, /Mail submission<\/dt><dd>Uncertain/);
+  assert.match(page.body, /Do not resend/);
+  assert.doesNotMatch(page.body, /check-inbox|check-office|Verified ·|Acknowledged ·|Accepted ·/);
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('a stop or expiry during the last independent pair read prevents a new observation', async t => {
+  for (const stop of [false, true]) {
+    const fixture = await callbackRequest(t, { aliasOnly: true });
+    const { f, device } = fixture;
+    const size = f.provider.rows.size;
+    const settings = aliasHost(fixture);
+    const store = settings.telnyx.effects;
+    let withdrawn = false;
+    settings.telnyx.effects = Object.freeze({ ...store, recordAliasArrival(...args) {
+      f.provider.state.onNotificationRead = () => {
+        withdrawn = true;
+        if (stop) device.stop();
+        else f.state.at += 60001;
+      };
+      return store.recordAliasArrival(...args);
+    } });
+    assert.equal(await aliasPost(fixture)({}, { host: { settings } }), 409);
+    assert.equal(withdrawn, true);
+    assert.equal(f.provider.rows.size, size);
+    assert.equal(f.state.submitted.length, 1);
+  }
+});
+
+test('a worker restart cannot change the original mail policy in either direction', async t => {
+  for (const aliasOnly of [true, false]) {
+    const fixture = await callbackRequest(t, { aliasOnly });
+    const { f, device, link } = fixture;
+    const size = f.provider.rows.size;
+    const host = aliasOnly ? receiptHost(fixture) : aliasHost(fixture);
+    let scans = 0;
+    if (aliasOnly) host.mail.audit.fetch = () => { scans++; throw new Error('unexpected'); };
+    else assert.equal(await aliasPost(fixture)(), 409);
+    await assert.rejects(createDevelopmentReceiptReader(host)(device.scope, link, AbortSignal.timeout(5000), aliasOnly));
+    assert.equal(f.provider.rows.size, size);
+    assert.equal(scans, 0);
+  }
+});
+
+test('a setup POST, different request, unsigned data, revoked visit or wrong project cannot mark arrival', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true });
+  const { f, device } = fixture;
+  const post = aliasPost(fixture);
+  const size = f.provider.rows.size;
+  const before = f.provider.state.reads;
+  assert.equal(createAliasWebhook(), undefined);
+  const settings = aliasHost(fixture);
+  settings.mail.audit = {};
+  assert.throws(() => createDevelopmentReceiptReader(settings));
+  for (const options of [
+    { extra: ['X-Hook-Secret', 'untrusted'] }, { extra: ['x-hook-signature', 'duplicate'] },
+    { extra: ['Cookie', 'unexpected'] }, { req: { method: 'GET' } }, { req: { body: {} } },
+    { req: { url: '/arrival?other=true' } }, { req: { rawTrailers: ['x-extra', 'trailer'] } },
+    { host: { signingKey: randomBytes(32) } },
+    { host: { initialize: () => ({ config: { projectId: '102', environment: 'Development' } }) } },
+  ]) assert.equal(await post({}, options), 409);
+  for (const patch of [{ fromAddress: qaMailbox }, { content: 'full mail' }, { receivedTime: f.state.at + 1 }]) {
+    assert.equal(await post(patch), 409);
+  }
+  assert.equal(f.provider.state.reads, before);
+  assert.equal(await post({ subject: 'Demo internal QA request demo_' + 'b'.repeat(64) }), 409);
+  assert.equal(await post({ receivedTime: f.state.at - 1 }), 409);
+  device.stop();
+  assert.equal(await post(), 409);
+  assert.equal(f.provider.rows.size, size);
+  assert.equal(f.state.submitted.length, 1);
+});
 
 test('Advanced I/O callbacks preserve signed bytes across fresh workers through one request and inbox readback', async t => {
   // Historical submission had a longer budget than a new display lookup.

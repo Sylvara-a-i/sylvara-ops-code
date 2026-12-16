@@ -348,6 +348,72 @@ function receiptProof(page) {
   return proof;
 }
 
+test('a linked alias update reopens stored evidence only and never confirms independent delivery', async () => {
+  const s = await officeVisit();
+  const checks = [];
+  s.readResult = (_scope, _link, _signal, checkInbox) => { checks.push(checkInbox); return s.result; };
+  s.result.hangupAt = s.result.request.confirmedAt + 500;
+  s.result.delivery = { status: 'accepted', providerAcceptedAt: s.time - 2000, aliasOnly: true };
+  const first = await s.visit('/request');
+  const path = checkPath(first, 'Check for update');
+  const display = await cleanLink(s);
+  assert.doesNotMatch(first.body, /Received by Sylvara|check-inbox|check-office|<form/);
+  const proof = path.split('/').at(-1);
+  const count = checks.length;
+  for (const action of ['/check-inbox', '/check-office', '/stop']) {
+    assert.equal((await s.visit(action, { proof })).statusCode, 409);
+  }
+  for (const url of [path + '?checkInbox=true', '/request?aliasOnly=true', '/check-inbox', '/check-update']) {
+    assert.equal((await s.visit(url)).statusCode, 404);
+  }
+  assert.equal(checks.length, count);
+  s.result.delivery.sylvaraObservedAt = s.time - 1000;
+  for (const url of [path, display, '/operations']) {
+    const page = await s.visit(url);
+    assert.equal(page.statusCode, 200);
+    assert.match(page.body, /Received by Sylvara<\/dt><dd>[^<]+ · Demo mailbox only/);
+    assert.match(page.body, /Inbox receipt<\/dt><dd>Unverified/);
+    assert.match(page.body, /Office acknowledgment<\/dt><dd>Unconfirmed/);
+    assert.doesNotMatch(page.body, /Verified ·|Acknowledged ·|Hang-up to inbox|check-inbox|check-office|check-request/);
+    if (url === display) assert.doesNotMatch(page.body, /href=|<form|<button|<nav/);
+  }
+  for (const url of ['/prepare', '/proof', '/sample']) {
+    assert.doesNotMatch((await s.visit(url)).body, /Received by Sylvara|Demo mailbox only|Check for update/);
+  }
+  assert.ok(checks.every(check => check === false));
+  assert.deepEqual(s.calls, []);
+  assert.equal(s.writes, 1);
+  s.time = s.result.linkedUntil;
+  assert.equal((await s.visit(path)).statusCode, 409);
+  assert.doesNotMatch((await s.visit(display)).body, /Harbor|Received by Sylvara|Slow drain/);
+});
+
+test('contradictory or mistimed alias projections stay off the linked display', async () => {
+  const s = await officeVisit();
+  const display = await cleanLink(s);
+  const at = s.result.request.confirmedAt;
+  s.result.hangupAt = at + 500;
+  const valid = { aliasOnly: true, status: 'pending', sylvaraObservedAt: s.time };
+  for (const change of [{ aliasOnly: false }, { aliasOnly: undefined }, { aliasOnly: 'true' },
+    { receivedAt: s.time }, { acknowledgedAt: s.time }, { inboxRef: 'test' }, { officeRef: 'test' },
+    { receiptCheckClosed: true }, { status: 'failed' }, { status: 'held' }, { status: 'sent' },
+    { status: 'accepted' }, { status: 'accepted', providerAcceptedAt: at },
+    { status: 'accepted', providerAcceptedAt: s.time + 1 }, { providerAcceptedAt: s.time },
+    ...[0, at - 1, at + 499, s.time + 1, s.time - 0.5, String(s.time), null].map(sylvaraObservedAt => ({ sylvaraObservedAt }))]) {
+    s.result.delivery = { ...valid, ...change };
+    const page = await s.visit('/operations');
+    assert.match(page.body, /verification on hold/);
+    assert.doesNotMatch(page.body, /Received by Sylvara|check-office|Verified ·|Acknowledged ·/);
+    assert.doesNotMatch((await s.visit(display)).body, /Harbor|Slow drain|Received by Sylvara/);
+  }
+  delete s.result.hangupAt;
+  s.result.delivery = { ...valid, sylvaraObservedAt: at - 1 };
+  assert.doesNotMatch((await s.visit(display)).body, /Received by Sylvara/);
+  s.result.delivery.sylvaraObservedAt = at;
+  assert.match((await s.visit(display)).body, /Received by Sylvara/);
+  assert.deepEqual(s.calls, []);
+});
+
 test('only a separate receipt POST can request an inbox lookup within the same linked visit', async () => {
   const s = await officeVisit();
   let result = s.waiting;

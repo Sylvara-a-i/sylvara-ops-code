@@ -270,6 +270,48 @@ documents a preview and message creation time. Neither establishes the
 full body and arrival time required by this reader. Do not use a group
 identifier as a personal account ID or expose an operator inbox to the app.
 
+#### Demo alias arrival
+
+For an internal demonstration, **Received by Sylvara** means Zoho Mail
+reported matching metadata at the designated alias. It cannot establish
+the message body, an independent recipient, forwarding controls, office
+acknowledgment, follow-up or customer delivery. Keep those proofs separate.
+The historical self-check and Form 2 do not use this flow.
+
+1. Verify the Development project, sender grant, approved sole recipient,
+   alias ownership, isolation from other workflows and costs. Use a fresh
+   visit. The [send-only adapter](zoho-mail.js) requires explicit
+   `enabled` and `aliasOnly` with no audit client or inbox IDs. Pass its
+   capabilities to the dedicated Telnyx worker without any reader. The
+   release binding prevents switching an existing visit between modes.
+   The private tablet uses `readerOnly` and `aliasOnly` with the same
+   reviewed sender and destination. It reads the stored result only.
+2. Keep the [callback](alias-webhook.js) off until there is an isolated
+   Development handler and approved one-time enrollment. [Zoho Mail](https://www.zoho.com/mail/help/dev-platform/webhook.html)
+   expects HTTP 200 when saving a rule and sends the signing key on the first
+   request. The delivery handler rejects that request. Do not point a new
+   rule directly at it. Establish key custody separately with a time-limited
+   enrollment path, independent operator verification and protected storage.
+   Never put the key in logs, source, a URL or the effects table. A setup
+   request must never count as a delivery or replace a previously pinned key.
+3. In the outgoing rule require **All conditions**. Use exact **Delivered To**
+   and **From** aliases plus **Subject begins with** the demo request prefix.
+   Require **Limited Data List**. Independently read back the saved rule.
+   The exact field types and timestamp semantics are unverified.
+   Qualify [the candidate parser](alias-event.js) against a separately approved
+   synthetic message before enabling the display. A full event, unrelated
+   mail, unsigned data or a conflicting timestamp must leave the request held.
+4. The isolated listener checks the original signed bytes, replays the
+   current linked visit and requires the original send winner. Store one
+   sealed arrival time under that claim. A fresh operator view may show
+   **Received by Sylvara** and **Demo mailbox only**. Confirm a reload,
+   competing delivery, lost response and a second business cannot change
+   the first observation or cause a new submission. Stop or expiry must
+   remove the display. On drift disable the rule and receiver, preserve
+   the evidence and reconcile manually. Never replay a send.
+
+#### Independent inbox receipt
+
 1. Before any submission verify the US Development organization and project,
    [verified sender and domain](https://docs.catalyst.zoho.com/en/cloud-scale/help/mail/email-configuration/),
    built-in client, bounded cost, and an independently approved sole recipient.

@@ -155,6 +155,19 @@ sdkTest('the pinned SDK signs one Development table POST with an exact UTF-8 row
   assert.deepEqual(JSON.parse(wire.body), [expected]);
 });
 
+sdkTest('the alias observation transport accepts only an epoch millisecond string as content', async () => {
+  const { writer, row, insertEffectOnce, requests } = fixture();
+  const alias = { ...row, KIND: 'alias_arrival', CONTENT: String(Date.UTC(2026, 0, 1)) };
+  for (const CONTENT of [row.CONTENT, Number(alias.CONTENT), '0' + alias.CONTENT, alias.CONTENT + '.0',
+    alias.CONTENT.slice(0, 10), '0'.repeat(13), alias.CONTENT + '\n']) {
+    assert.equal(await insertEffectOnce(writer, { ...alias, CONTENT }), 'unknown');
+  }
+  assert.equal(requests.length, 0);
+  assert.equal(await insertEffectOnce(writer, alias), 'success');
+  assert.equal(requests.length, 1);
+  assert.deepEqual(JSON.parse(requests[0].body), [alias]);
+});
+
 sdkTest('only an explicit Catalyst conflict is a duplicate and only one coherent row is success', async () => {
   for (const [status, body, expected = 'unknown'] of [
     [409, duplicate, 'duplicate'], [400, duplicate], [409, { data: { error_code: 'INVALID_DATA' } }],

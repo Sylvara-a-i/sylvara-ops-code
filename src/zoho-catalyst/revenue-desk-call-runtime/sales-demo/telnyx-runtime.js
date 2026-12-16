@@ -43,7 +43,12 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     && (Object.hasOwn(t, 'callIndex') ? !Object.hasOwn(t, 'readConversation') : typeof t.readConversation === 'function')
     && typeof effects?.commit === 'function' && typeof effects.verify === 'function'
     && typeof effects.verifyNotification === 'function');
-  if (t.tablet) check(typeof effects.reserveInboxCheck === 'function' && typeof effects.readInboxClosed === 'function');
+  if (config.mailAliasOnly === true) {
+    check(t.tablet && typeof effects.readAliasArrival === 'function' && config.readInbox === undefined
+      && config.readOffice === undefined && t.tablet.readOffice === undefined);
+  } else if (t.tablet) {
+    check(typeof effects.reserveInboxCheck === 'function' && typeof effects.readInboxClosed === 'function');
+  }
   const template = receptionistTemplate(t.model);
   identifier(connectionId, 'connection');
   identifier(noticeVersion, 'notice');
@@ -60,7 +65,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   const identity = event => seal('identity', connectionId, event.sessionId, event.legId, event.controlId);
   const stopKey = event => 'call_' + identity(event);
   const callKey = event => 'call_' + keyedDigest(eventSecret, 'telnyx-session/1', [event.sessionId]);
-  const release = seal('release', connectionId, assistantId, assistantVersionId, templateRevision,
+  // Bind the mail policy before preparation. A restarted worker must never
+  // reinterpret an alias visit as permission to inspect an inbox or vice versa.
+  const release = seal(config.mailAliasOnly ? 'release/alias-only/1' : 'release',
+    connectionId, assistantId, assistantVersionId, templateRevision,
     noticeVersion, noticeMediaName, template.digest);
   let index;
   if (Object.hasOwn(t, 'callIndex')) {
