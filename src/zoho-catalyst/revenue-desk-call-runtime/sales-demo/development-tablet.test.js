@@ -264,13 +264,28 @@ test('only a linked waiting Request offers a manual GET recheck', () => {
 test('standalone proof and sample never get substituted for missing visit evidence', () => {
   const proof = render('proof');
   assert.match(proof, /Synthetic data[\s\S]*Storage proof[\s\S]*Alex Sample/);
-  assert.doesNotMatch(proof, /private-proof|Pine|data-lifetime|<form/);
+  assert.match(proof, /Example callback<\/dt><dd>\+12025550109/);
+  assert.doesNotMatch(proof, /Confirmed callback|0107|private-proof|Pine|data-lifetime|<form/);
   const sample = render('sample', { notice: 'private notice' });
   assert.match(sample, /Sample Seven-Day Report[\s\S]*Illustrative figures only/);
   assert.doesNotMatch(sample, /Pine|Alex|private|0109|data-lifetime|<script\b|<form/i);
   assert.match(render('request', { request: null }), /No verified request/);
   for (const page of ['request', 'display', 'operations']) {
     assert.doesNotMatch(render(page, { visit: null }), /Pine|Alex|0109|Slow drain/);
+  }
+});
+
+test('a separate office check control appears only on an active Operations receipt', () => {
+  const state = { officeProof: 'office-only', delivery: { status: 'pending', receivedAt: now } };
+  const ops = render('operations', state);
+  assert.match(ops, /method="post" action="\/server\/demo\/check-office">\s*<input type="hidden" name="proof" value="office-only"/);
+  assert.match(ops, /Check office acknowledgment/);
+  for (const page of ['prepare', 'request', 'display', 'sample', 'proof']) {
+    assert.doesNotMatch(render(page, state), /office-only|check-office/);
+  }
+  for (const patch of [{ officeProof: undefined }, { visit: null }, { request: null },
+    { delivery: { status: 'pending' } }, { delivery: { ...state.delivery, acknowledgedAt: now } }]) {
+    assert.doesNotMatch(render('operations', { ...state, ...patch }), /office-only|check-office/);
   }
 });
 

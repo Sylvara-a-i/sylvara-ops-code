@@ -52,7 +52,8 @@ function setup() {
       headers: { origin, 'content-type': 'application/x-www-form-urlencoded', cookie: state.cookie, ...headers } });
     const output = { headers: {}, setHeader(key, value) { this.headers[key] = value; },
       end(value = '') { this.body = value; this.token = /name="proof" value="([0-9a-f]+)"/.exec(value)?.[1]; } };
-    await handle(req, output, { initialize, binding, env: state.env, now: () => state.time });
+    await handle(req, output, { initialize, binding, env: state.env, now: () => state.time,
+      readResult: state.readResult, reconcileOffice: state.reconcileOffice });
     if (output.headers['Set-Cookie']) state.cookie = output.headers['Set-Cookie'].split(';')[0];
     return output;
   };
@@ -272,6 +273,133 @@ function revise(row, change) {
   row.REVISION_KEY = createHash('sha256').update(JSON.stringify(['visit', row.OPERATION_KEY, row.CONTENT])).digest('hex');
 }
 
+async function officeVisit() {
+  const { company, NOW, keySecret, finalNumber } = require('./demo-fixture');
+  const { linkFor } = require('./tablet-binding');
+  const { preparePlan } = require('./evidence');
+  const s = setup();
+  s.time = NOW - 1;
+  await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
+  const { visit, operator } = JSON.parse(s.rows[0].CONTENT);
+  s.scope = { projectId: s.config.projectId, operator, revision: s.rows[0].REVISION_KEY, visit };
+  const link = linkFor(s.scope, preparePlan(company('a'), keySecret), keySecret);
+  s.rows.unshift({ ...link, ROWID: '10' });
+  s.link = JSON.parse(link.CONTENT);
+  s.time = NOW + 30000;
+  s.result = { revision: s.scope.revision, request: { issue: 'Slow drain', callbackNumber: finalNumber,
+    callbackConfirmed: true, confirmedAt: NOW + 10000, action: 'internal_review', fit: 'in_area', urgency: 'routine' },
+    delivery: { status: 'accepted', providerAcceptedAt: NOW + 15000, receivedAt: NOW + 20000 } };
+  s.readResult = () => structuredClone(s.result);
+  s.calls = [];
+  s.reconcileOffice = (...args) => { s.calls.push(args); return true; };
+  s.operations = async () => {
+    const page = await s.visit('/operations');
+    const proof = /action="\/server\/demo_operator\/check-office">\s*<input type="hidden" name="proof" value="([a-f0-9]{64})"/.exec(page.body);
+    assert.ok(proof);
+    return { page, proof: proof[1] };
+  };
+  return s;
+}
+
+test('only Operations can ask the independent office source about a confirmed receipt', async () => {
+  const s = await officeVisit();
+  const { page, proof } = await s.operations();
+  assert.notEqual(page.token, proof);
+  assert.match(page.body, /Check office acknowledgment/);
+  for (const privateValue of [s.scope.revision, s.link.visitKey, s.link.seal, s.result.delivery.receivedAt]) {
+    assert.ok(!page.body.includes(privateValue));
+  }
+  for (const path of ['/prepare', '/proof', '/sample', '/request', await cleanLink(s)]) {
+    const { body } = await s.visit(path);
+    assert.doesNotMatch(body, /check-office|Check office acknowledgment/);
+    assert.ok(!body.includes(proof));
+    if (path === '/request' || path.includes('/display/')) assert.match(body, /Confirmed callback<\/dt><dd>\+12025550109/);
+  }
+  assert.equal((await s.visit('/check-office')).statusCode, 404);
+  assert.equal((await s.visit('/check-office', { proof: page.token })).statusCode, 409);
+  assert.equal((await s.visit('/stop', { proof })).statusCode, 409);
+  assert.equal((await s.visit('/check-office', { proof, receivedAt: s.time })).statusCode, 400);
+  assert.equal((await s.visit('/check-office', { proof }, { origin: 'https://elsewhere.invalid' })).statusCode, 403);
+  assert.equal((await s.visit('/check-office', { proof }, { cookie: '' })).statusCode, 409);
+  assert.equal(s.calls.length, 0);
+  const checked = await s.visit('/server/demo_operator/check-office', { proof });
+  assert.equal(checked.statusCode, 303);
+  assert.equal(checked.headers.Location, '/server/demo_operator/operations');
+  assert.deepEqual(s.calls, [[s.scope, s.link, s.result.delivery.receivedAt]]);
+  // The callback's return value is never itself an acknowledgment.
+  assert.doesNotMatch((await s.visit(checked.headers.Location)).body, /Acknowledged ·/);
+  s.result.delivery.acknowledgedAt = s.time;
+  const fresh = await s.visit('/operations');
+  assert.match(fresh.body, /Acknowledged ·/);
+  assert.doesNotMatch(fresh.body, /check-office/);
+  assert.equal((await s.visit('/check-office', { proof })).statusCode, 409);
+  assert.equal(s.calls.length, 1);
+  assert.equal(s.writes, 1);
+});
+
+test('a missing, stale or changed binding never reaches the office source', async () => {
+  for (const change of [
+    s => { s.user.user_id = '44'; },
+    s => { s.cookie = '__Host-sylvara-visit=' + 'b'.repeat(64); },
+    s => { s.rows.shift(); },
+    s => { s.rows[0].CONTENT = JSON.stringify({ ...s.link, seal: '3'.repeat(64) }); },
+    s => { s.result.delivery.receivedAt++; },
+    s => { s.result = null; },
+    s => { s.time += 900000; },
+    s => { s.readResult = () => { s.rows.shift(); return s.result; }; },
+    s => { s.readResult = async () => {
+      await s.visit('/stop', { proof: (await s.visit('/prepare')).token });
+      return s.result;
+    }; },
+  ]) {
+    const s = await officeVisit();
+    const { proof } = await s.operations();
+    change(s);
+    assert.equal((await s.visit('/check-office', { proof })).statusCode, 409);
+    assert.equal(s.calls.length, 0);
+  }
+});
+
+test('receipt and callback must be independently verified before a check is offered or accepted', async () => {
+  for (const change of [
+    s => { delete s.reconcileOffice; },
+    s => { delete s.readResult; },
+    s => { delete s.result.delivery.receivedAt; },
+    s => { s.result.delivery.receivedAt = s.time + 1; },
+    s => { s.result.delivery.receivedAt = s.result.request.confirmedAt - 1; },
+    s => { s.result.delivery.status = 'failed'; },
+    s => { s.result.request.callbackConfirmed = false; },
+    s => { s.result.revision = 'other'; },
+  ]) {
+    const s = await officeVisit();
+    const { proof } = await s.operations();
+    change(s);
+    assert.doesNotMatch((await s.visit('/operations')).body, /check-office/);
+    const result = await s.visit('/check-office', { proof });
+    assert.ok([404, 409, 503].includes(result.statusCode));
+    assert.equal(s.calls.length, 0);
+  }
+});
+
+test('a verified inbox after a lost send reply permits a check, with no retry on an ambiguous office result', async () => {
+  for (const outcome of [false, null, 'error']) {
+    const s = await officeVisit();
+    s.result.delivery = { status: 'uncertain', receivedAt: s.time };
+    const { proof } = await s.operations();
+    s.reconcileOffice = () => {
+      s.calls.push(1);
+      if (outcome === 'error') throw new Error('private response');
+      return outcome;
+    };
+    const checked = await s.visit('/check-office', { proof });
+    assert.equal(checked.statusCode, outcome === false ? 303 : 503);
+    assert.equal(checked.headers.Location, outcome === false ? '/server/demo_operator/operations' : undefined);
+    assert.doesNotMatch(checked.body, /private response|Acknowledged ·/);
+    assert.equal(s.calls.length, 1);
+    assert.equal(s.writes, 1);
+  }
+});
+
 test('a historical mismatched scenario stays readable and stoppable', async () => {
   const s = setup();
   await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
@@ -370,8 +498,9 @@ test('separate proof requires the exact historical request and never claims rece
     "SELECT * FROM DemoOperatorEventsV1 WHERE EVENT_KIND = 'mail_self_check' LIMIT 3",
   ]);
   assert.match(proof.body, /Fictional slow drain/);
+  assert.match(proof.body, /Example callback<\/dt><dd>\+12025550109/);
   assert.match(proof.body, /Unconfirmed/);
-  assert.doesNotMatch(proof.body, /Verified ·|Acknowledged ·|555-0107/);
+  assert.doesNotMatch(proof.body, /Verified ·|Acknowledged ·|Confirmed callback|0107/);
   for (const page of ['sample', 'display', 'request', 'operations']) {
     assert.doesNotMatch((await s.visit('/' + page)).body, /Fictional slow drain/);
   }

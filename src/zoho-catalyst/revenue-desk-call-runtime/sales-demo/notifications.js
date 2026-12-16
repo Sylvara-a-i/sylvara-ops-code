@@ -1,6 +1,7 @@
 'use strict';
 
 const { check } = require('./ledger');
+const { officeReference } = require('./catalyst-effect-records');
 const { exact } = require('./evidence');
 const { identifier, unixMillis } = require('../functions/revenue_desk_call_gateway/lib/validation');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
@@ -123,18 +124,29 @@ async function reconcile(plan, row, ledger, config) {
   // Persist the independent inbox observation even if the separate human
   // acknowledgment service is offline or returns ambiguous evidence.
   const prior = ledger.current(plan);
+  const record = await officeObservation(prior, readOffice, timeoutMs, now);
+  if (!record) return;
+  const { officeRef, acknowledgedAt } = record;
+  if (effects) await effects.commit('office', operationKey,
+    keyedDigest(config.keySecret, 'demo-office/2', [winner, messageKey, inboxRef, officeRef, acknowledgedAt]), null, { officeRef });
+  ledger.reconcile(plan, prior, inboxRef, receivedAt, officeRef, acknowledgedAt);
+}
+
+// Checking an independently managed office record is never itself a human
+// acknowledgment. Both the rehearsal and the private tablet use this contract.
+async function officeObservation(prior, readOffice, timeoutMs, now) {
+  const { operationKey, inboxRef, receivedAt } = prior;
+  check(inboxRef && receivedAt && !prior.officeRef && prior.status !== 'failed');
   const records = await bounded(() => readOffice(operationKey), timeoutMs);
   check(Array.isArray(records) && records.length <= 1);
-  if (!records.length) return;
+  if (!records.length) return null;
   const ack = records[0];
   exact(ack, ['operationKey', 'inboxRef', 'status', 'officeRef', 'at']);
   check(ack.operationKey === operationKey && ack.inboxRef === inboxRef && ack.status === 'office_acknowledged'
     && unixMillis(ack.at, 'office time') >= receivedAt && ack.at <= now()
     && ack.officeRef !== inboxRef && ack.officeRef !== prior.providerRef);
-  const officeRef = identifier(ack.officeRef, 'office reference');
-  if (effects) await effects.commit('office', operationKey,
-    keyedDigest(config.keySecret, 'demo-office/2', [winner, messageKey, inboxRef, officeRef, ack.at]));
-  ledger.reconcile(plan, prior, inboxRef, receivedAt, officeRef, ack.at);
+  const officeRef = officeReference(ack.officeRef);
+  return Object.freeze({ officeRef, acknowledgedAt: ack.at });
 }
 
-module.exports = { notification, notifyOnce, reconcile, submissionEvidence };
+module.exports = { notification, notifyOnce, reconcile, submissionEvidence, officeObservation };

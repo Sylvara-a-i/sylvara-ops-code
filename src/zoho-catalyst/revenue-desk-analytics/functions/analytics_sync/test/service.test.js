@@ -8,7 +8,7 @@ const { parseOutboxRow, targetRow } = require('../lib/facts');
 const { createAnalyticsSyncService } = require('../lib/service');
 const { MemoryStore, key, outboxRow, serviceConfig } = require('./helpers');
 
-function harness(rows, adapterOverrides = {}, configOverrides = {}) {
+function harness(rows, adapterOverrides = {}, configOverrides = {}, onReconciledScope = null) {
   let clock = Date.parse('2026-08-24T12:06:00.000Z');
   let randomCounter = 1;
   const store = new MemoryStore(rows);
@@ -20,7 +20,7 @@ function harness(rows, adapterOverrides = {}, configOverrides = {}) {
     ...adapterOverrides,
   };
   const service = createAnalyticsSyncService({
-    store, adapter, config: serviceConfig(configOverrides), now: () => clock,
+    store, adapter, config: serviceConfig(configOverrides), now: () => clock, onReconciledScope,
     randomBytes: (size) => Buffer.alloc(size, randomCounter++),
   });
   return { store, adapter, service, advance: (milliseconds) => { clock += milliseconds; } };
@@ -311,6 +311,70 @@ test('a deferred middle watermark blocks provider submission and checkpoint adva
   assert.equal(h.store.rows[0].SYNC_STATUS, 'Pending');
   assert.equal(h.store.rows[1].SYNC_STATUS, 'RetryRequired');
   assert.equal(h.store.rows[2].SYNC_STATUS, 'Pending');
+});
+
+test('a deferred same-timestamp call holds the daily rollup and draft until both calls reconcile', async () => {
+  const first = outboxRow({}, '1');
+  const second = outboxRow({ RECORD_KEY: key('e'), CALL_KEY: key('e'),
+    NEXT_ATTEMPT_AT: '2026-08-24T13:00:00.000Z' }, '2');
+  const calls = [first, second].map(row => targetRow(parseOutboxRow(row, 'development')));
+  let wakeups = 0;
+  const h = harness([first, second], {
+    pollImport: async () => ({ state: 'complete', totalRows: 1, acceptedRows: 1, rejectedRows: 0 }),
+    pollReadback: async () => ({ state: 'complete', rows: [calls.shift()] }),
+  }, {}, async () => {
+    wakeups++;
+    return { status: 'awaiting_reconciled_evidence' };
+  });
+  async function runBatch() {
+    assert.equal((await h.service.run()).state, 'Submitted');
+    h.advance(30000);
+    assert.equal((await h.service.run()).state, 'ReadbackSubmitted');
+    h.advance(30000);
+    assert.equal((await h.service.run()).state, 'CheckpointPending');
+    return h.service.run();
+  }
+  assert.equal((await runBatch()).dailyMetricsEnsured, 0);
+  assert.equal(h.store.rows[0].SYNC_STATUS, 'Succeeded');
+  assert.equal(h.store.rows.length, 2);
+  assert.equal(wakeups, 0);
+  h.advance(3600000);
+  assert.equal((await runBatch()).dailyMetricsEnsured, 1);
+  assert.equal(h.store.rows.length, 3);
+  assert.equal(wakeups, 1);
+  const metric = parseOutboxRow(h.store.rows[2], 'development').fact;
+  assert.equal(metric.TOTAL_CALLS_HANDLED, 2);
+  assert.equal(metric.SOURCE_MODIFIED_AT, first.SOURCE_MODIFIED_AT);
+});
+
+test('an ambiguous or conflicting daily insert holds the verified batch beyond lease expiry', async () => {
+  for (const code of ['OUTBOX_WRITE_AMBIGUOUS', 'DURABLE_IDEMPOTENCY_CONFLICT', 'DURABLE_OWNERSHIP_AMBIGUOUS']) {
+    const initial = outboxRow();
+    let submissions = 0;
+    let attempts = 0;
+    const h = harness([initial], {
+      submitBatch: async () => { submissions++; return { jobId: '1001' }; },
+      pollImport: async () => ({ state: 'complete', totalRows: 1, acceptedRows: 1, rejectedRows: 0 }),
+      pollReadback: async () => ({ state: 'complete', rows: [targetRow(parseOutboxRow(initial, 'development'))] }),
+    });
+    h.store.ensureOutbox = async row => {
+      assert.equal(row.RECORD_TYPE, 'daily_metric');
+      attempts++;
+      throw new AnalyticsSyncError(code, 'Synthetic unresolved daily row');
+    };
+    assert.equal((await h.service.run()).state, 'Submitted');
+    h.advance(30000);
+    assert.equal((await h.service.run()).state, 'ReadbackSubmitted');
+    h.advance(30000);
+    assert.equal((await h.service.run()).state, 'CheckpointPending');
+    assert.equal((await h.service.run()).state, 'ReconciliationRequired');
+    assert.equal(h.store.rows[0].LAST_ERROR_CODE, code);
+    assert.equal(h.store.rows[0].READBACK_ROW_COUNT, 1);
+    h.advance(180000);
+    assert.equal((await h.service.run()).state, 'Idle');
+    assert.equal(attempts, 1);
+    assert.equal(submissions, 1);
+  }
 });
 
 test('daily metrics exclude newer source facts that have not reconciled', async () => {

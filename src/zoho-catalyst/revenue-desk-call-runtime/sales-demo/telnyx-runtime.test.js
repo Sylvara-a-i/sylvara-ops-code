@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { generateKeyPairSync, randomBytes, sign } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const { Readable } = require('node:stream');
 const { dirname, join } = require('node:path');
 const { catalystSender, mailTarget, fixture, company, keySecret, mailFrom, qaMailbox, NOW, finalNumber, empty, origin } = require('./demo-fixture');
 const { createZohoMailAdapter } = require('./zoho-mail');
@@ -215,7 +216,7 @@ async function setup(t, useMail = false, watchdog) {
     admit, tool, initial, ended, hangup, consent, result, restart: (edits = {}) => f.start({ ...overrides, ...edits }) };
 }
 
-async function linkedTablet(f) {
+async function linkedTablet(f, readOffice) {
   const { createHash } = require('node:crypto');
   const { handle } = require('./development-operator');
   const email = 'owner@example.invalid';
@@ -253,7 +254,7 @@ async function linkedTablet(f) {
   } }) };
   const session = { config, userManagement: () => ({ getCurrentUser: () => ({ status: 'ACTIVE',
     user_id: '11', email_id: email, role_details: { role_name: 'App User' }, is_confirmed: true }) }) };
-  const tablet = f.useTablet({ writer, auditor, operator, projectId: scope.projectId,
+  const tablet = f.useTablet({ writer, auditor, operator, projectId: scope.projectId, readOffice,
     readApproval: ref => state.readApproval ? state.readApproval(ref) : [state.authority] });
   const restart = () => f.restart().telnyx.tablet;
   function changeVisit(next) {
@@ -263,13 +264,15 @@ async function linkedTablet(f) {
       REVISION_KEY: digest(JSON.stringify(['visit', previous, content])), CONTENT: content });
   }
   const stop = () => changeVisit(null);
-  const page = async (url, readResult = tablet.readResult) => {
+  const page = async (url, readResult = tablet.readResult, reconcileOffice, proof) => {
     const res = { setHeader() {}, end(v) { this.body = v; } };
-    await handle({ method: 'GET', url, headers: { cookie: '__Host-sylvara-visit=' + '5'.repeat(64) } },
-      res, { initialize: (_, opts) => opts.scope === 'user' ? session : auditor,
+    const origin = 'https://demo.development.catalystserverless.com';
+    const req = Object.assign(Readable.from(proof ? ['proof=' + proof] : []), {
+      method: proof ? 'POST' : 'GET', url, headers: { origin, 'content-type': 'application/x-www-form-urlencoded',
+        cookie: '__Host-sylvara-visit=' + '5'.repeat(64) } });
+    await handle(req, res, { initialize: (_, opts) => opts.scope === 'user' ? session : auditor, reconcileOffice,
         env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' }, now: f.config.now, readResult,
-        binding: { job: { projectId: '101' }, operatorDigest: operator,
-          origin: 'https://demo.development.catalystserverless.com' } });
+        binding: { job: { projectId: '101' }, operatorDigest: operator, origin } });
     return res;
   };
   return { state, tablet, page, restart, scope, visitKey, writer, stop, changeVisit };
@@ -412,10 +415,10 @@ function monitor() {
   return { settings, state, leg };
 }
 
-async function beginHandoff(t) {
+async function beginHandoff(t, readOffice) {
   const watch = monitor();
   const f = await setup(t, true, watch.settings);
-  const device = await linkedTablet(f);
+  const device = await linkedTablet(f, readOffice);
   const link = await device.tablet.bind(device.scope, device.visitKey);
   const init = f.packet('initiated', 10, f.initial);
   return { f, device, link, watch, init };
@@ -476,8 +479,8 @@ test('two new workers receiving one signed answer never repeat answer or interru
   assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start']);
 });
 
-async function separateWorkers(t) {
-  const fixture = await beginHandoff(t);
+async function separateWorkers(t, readOffice) {
+  const fixture = await beginHandoff(t, readOffice);
   const { f, init } = fixture;
   const next = async (packet, status) => {
     const worker = f.cold();
@@ -726,6 +729,80 @@ test('fresh workers reconstruct every event through the protected tablet with on
     /Alex Sample|Example Lane|555010|Harbor|synthetic-leg|session-a|leg-a|turn history|private fixture/);
   device.stop();
   await assert.rejects(view());
+});
+
+async function officeVisit(t) {
+  const office = { checks: 0, records: [] };
+  const { f, link, device, next } = await separateWorkers(t, key => {
+    assert.equal(key, office.ack.operationKey);
+    office.checks++;
+    office.onCheck?.();
+    return office.records;
+  });
+  await f.cold().tool(f.tool());
+  await next(f.ended(), 'waiting');
+  await next(f.hangup(), 'created');
+  const peer = f.cold();
+  const args = [device.scope, link];
+  await assert.rejects(peer.tablet.reconcileOffice(...args, f.state.at));
+  f.state.arrived = f.state.at;
+  f.state.at += 5000; // Respect the same worker's receipt-check interval.
+  await peer.tablet.readResult(...args);
+  const [{ operationKey, inboxRef }] = peer.rows('DemoNotifications');
+  assert.ok(inboxRef);
+  f.state.at += 100;
+  office.ack = { operationKey, inboxRef, officeRef: 'independent-office-record', status: 'office_acknowledged', at: f.state.at };
+  const reader = () => f.cold({ submit: undefined, ...mailbox(f, true) }).tablet;
+  const open = (proof, worker = f.cold().tablet) => device.page(proof ? '/check-office' : '/operations',
+    reader().readResult, worker.reconcileOffice, proof);
+  const page = await open();
+  const proof = /action="[^"]+\/check-office">\s*<input type="hidden" name="proof" value="([a-f0-9]{64})"/.exec(page.body)?.[1];
+  assert.ok(proof);
+  assert.equal(office.checks, 0);
+  return { f, office, peer, reader, args, open, proof, device };
+}
+
+test('only Operations can check an independent acknowledgment and recover it on a new tablet worker', async t => {
+  const { f, office, peer, reader, args, open, proof, device } = await officeVisit(t);
+  assert.deepEqual(Object.keys(reader()), ['readResult']);
+  assert.equal((await open(proof)).statusCode, 303);
+  assert.equal(office.checks, 1);
+  assert.match((await open()).body, /Unconfirmed/);
+  await assert.rejects(peer.tablet.reconcileOffice(...args, f.state.arrived - 1));
+  assert.equal(office.checks, 1);
+  office.records = [office.ack];
+  f.provider.state.lose = true;
+  assert.equal((await open(proof)).statusCode, 303);
+  assert.equal(office.checks, 2);
+  assert.equal((await open(proof)).statusCode, 409);
+  for (const worker of [reader(), peer.tablet]) {
+    const result = await worker.readResult(...args);
+    assert.equal(result.delivery.acknowledgedAt, office.ack.at);
+    assert.equal(result.delivery.receivedAt, f.state.arrived);
+  }
+  const page = (await open()).body;
+  assert.match(page, /Acknowledged ·/);
+  assert.match(page, /Human follow-up<\/dt><dd>Unverified/);
+  assert.doesNotMatch(page, /check-office|independent-office-record/);
+  assert.match((await device.page('/request', reader().readResult)).body, /Confirmed callback/);
+  assert.equal(office.checks, 2);
+  assert.equal(f.state.submitted.length, 1);
+  const rows = [...f.provider.rows.values()];
+  assert.equal(rows.filter(r => r.KIND === 'office').length, 1);
+  assert.doesNotMatch(JSON.stringify(rows), /independent-office-record/);
+});
+
+test('stopping a visit while office evidence loads leaves the verified receipt unacknowledged', async t => {
+  const { f, office, device, open, proof } = await officeVisit(t);
+  office.records = [office.ack];
+  office.onCheck = device.stop;
+  const result = await open(proof);
+  assert.equal(result.statusCode, 503);
+  assert.equal(office.checks, 1);
+  assert.equal(f.state.submitted.length, 1);
+  const rows = [...f.provider.rows.values()];
+  assert.equal(rows.filter(r => r.KIND === 'inbox').length, 1);
+  assert.equal(rows.filter(r => r.KIND === 'office').length, 0);
 });
 
 test('separate workers can settle a late tool after hangup and recover an uncertain send without resending', async t => {
@@ -1417,6 +1494,23 @@ test('a replacement claim cannot inherit acceptance and a missing claim cannot r
   assert.equal(f.state.submitted.length, 1);
 });
 
+test('two independent workers cannot attribute one office event to different requests', async () => {
+  const c = cloud();
+  const evidence = { officeRef: 'one-independent-ack' };
+  const inputs = ['a', 'b'].map(k => ['office', k.repeat(64), k.repeat(64), null, evidence]);
+  const outcomes = await Promise.allSettled(inputs.map(args => c.open().commit(...args)));
+  assert.equal(outcomes.filter(r => r.status === 'fulfilled' && r.value === true).length, 1);
+  const winner = outcomes.findIndex(r => r.status === 'fulfilled');
+  assert.equal(outcomes[1 - winner].status, 'rejected');
+  await c.open().verify(...inputs[winner]);
+  await assert.rejects(c.open().verify(...inputs[1 - winner]));
+  const args = inputs[winner].slice(0, 4);
+  await assert.rejects(c.open().verify(...args, { officeRef: 'different' }));
+  await assert.rejects(c.open().commit(...args));
+  assert.equal(c.rows.size, 1);
+  assert.doesNotMatch(JSON.stringify([...c.rows.values()]), /one-independent-ack/);
+});
+
 test('independent outcome records or an unavailable outcome audit block a fresh send claim', async () => {
   for (const kind of ['inbox', 'office', 'unavailable']) {
     const c = cloud();
@@ -1424,7 +1518,8 @@ test('independent outcome records or an unavailable outcome audit block a fresh 
       report: '{"issue":"test"}', messageKey: 'c'.repeat(64) };
     await c.store.commit('request', input.operationKey, input.payloadDigest, input.report);
     if (kind === 'unavailable') c.state.outcomesUnavailable = true;
-    else await c.store.commit(kind, input.operationKey, input.messageKey);
+    else await c.store.commit(kind, input.operationKey, input.messageKey, null,
+      kind === 'office' ? { officeRef: 'existing-office-record' } : null);
     await assert.rejects(c.open().claimNotification(input));
     assert.ok(![...c.rows.values()].some(r => r.KIND === 'notification'));
   }

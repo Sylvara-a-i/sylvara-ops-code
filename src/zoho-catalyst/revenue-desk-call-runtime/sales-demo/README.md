@@ -162,6 +162,44 @@ identifier as a personal account ID or expose an operator inbox to the app.
    independently confirm its time, then verify that human acknowledgment and
    follow-up remain separate. Repeat after a lost POST response without a resend.
 
+### Checking an office acknowledgment
+
+Keep the historical Storage proof separate. Its example number has no
+caller confirmation. After installing the operator, open Operations and
+Storage proof, verify the example label and check that neither page
+offers an office action without a linked request and verified inbox.
+
+Only a separately authorized private telephone host can supply
+`telnyx.tablet.readOffice(operationKey)`. It reads an independent office
+record. An empty list means no acknowledgment. Require one record with the
+matching operation and inbox, status `office_acknowledged`, a distinct
+`officeRef` and the observed time `at` in milliseconds. That time cannot
+precede receipt or lie in the future. A button press is only a lookup.
+
+Use a stable project-wide office identifier. The unique `CALL_KEY` column
+reserves its digest across workers, even for different requests. Keep the
+`mail_` and `inbox_` prefixes for transport evidence. Hold any earlier
+office record without the matching binding for independent reconciliation.
+
+Pass the resulting `tablet.reconcileOffice` and the approved `readResult`
+to the authenticated operator handler. The current hosted entry supplies
+neither. Never put a sender, a telephone client or office credentials in
+the tablet. The receipt-only worker exposes just its existing reader.
+The rehearsal reconciliation route is unavailable for linked visits.
+
+1. With an approved assigned visit, verify one receipt. In Operations,
+   check the office record while it is empty. Confirm that acknowledgment
+   and follow-up remain unverified. An ordinary page load must never ask
+   the office service to acknowledge anything.
+2. After the independent office action, choose **Check office acknowledgment**.
+   Verify one matching office effect and its encrypted checkpoint. Repeat
+   the read on a fresh worker. The original submission and inbox times must
+   remain intact. The acknowledgment cannot establish a completed callback.
+3. Exercise Stop during lookup, a stale form, duplicate evidence, a missing
+   checkpoint and a lost reply. Hold contradictory results. Reconcile the
+   original records without sending again. For containment remove the
+   injected office reader and action, retain all claims and recheck access.
+
 | Check | Observed scope | Remaining acceptance |
 | --- | --- | --- |
 | Storage | Isolated Development request proof available for exact readback | Genuine consented telephone intake |

@@ -14,7 +14,7 @@ const COMMANDS = new Set(['answer', 'playback_start', 'gather', 'ai_assistant_st
 const ACTION = new Map([['playback', 'playback_start'], ['gather', 'gather'], ['started', 'ai_assistant_start']]);
 const STAGE = new Map([...ACTION].map(([stage, action]) => [action, stage]));
 const PROGRESS = new Set([...ACTION.keys(), 'prepared', 'assigned', 'playing', 'digit', 'created', 'ended', 'hangup',
-  'intake', 'blocked', 'disconnect', 'mail_claim', 'mail_result', 'mail_inbox']);
+  'intake', 'blocked', 'disconnect', 'mail_claim', 'mail_result', 'mail_inbox', 'mail_office']);
 const COMMAND_FIELDS = ['visitKey', 'legRef', 'binding', 'owner'];
 const ANSWER_KEYS = ['visit', 'identity', 'release', 'revision', 'eventId', 'eventDigest', 'binding'];
 const TIMES = ['prepared', 'initiatedAt', 'commandAt', 'acknowledgedAt'];
@@ -80,8 +80,8 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     return row;
   }
 
-  async function commit(kind, key, binding, report = null, admission = null, readOnly = false) {
-    return persist(effect(kind, key, binding, report, admission), readOnly);
+  async function commit(kind, key, binding, report = null, evidence = null, readOnly = false) {
+    return persist(effect(kind, key, binding, report, evidence), readOnly);
   }
 
   async function envelope({ operationKey, payloadDigest, report, messageKey }) {
@@ -381,8 +381,8 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
   return Object.freeze({ projectId, commit, claimCommand, claimNotification, verifyNotification,
     recordAnswer, readAnswer, readAnsweredCall, recordProgress, readProgress,
     stopCall, stopReservedLeg, requireOpen, requireMonitor,
-    verify: (kind, key, binding, report = null, admission = null) =>
-    commit(kind, key, binding, report, admission, true) });
+    verify: (kind, key, binding, report = null, evidence = null) =>
+    commit(kind, key, binding, report, evidence, true) });
 }
 
 module.exports = { createCatalystEffects, createEffectReader, createEffectRows, EffectPending, TABLE };

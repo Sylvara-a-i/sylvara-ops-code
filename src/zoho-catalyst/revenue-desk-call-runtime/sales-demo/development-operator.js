@@ -50,7 +50,7 @@ async function form(req, action) {
     chunks.push(Buffer.from(chunk));
   }
   const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
-  const names = action === 'stop' ? ['proof'] : ['proof', 'companyName', 'hours', 'preset', 'services', 'serviceArea'];
+  const names = action === 'start' ? ['proof', 'companyName', 'hours', 'preset', 'services', 'serviceArea'] : ['proof'];
   requireState(params.size === names.length && names.every(key => params.has(key)), 400);
   const values = Object.fromEntries(params);
   requireState(Object.values(values).every(value => !/[\x00-\x1f\x7f\ufffd]/.test(value)), 400);
@@ -143,6 +143,32 @@ function challenge(key, subject, state) {
   return createHmac('sha256', key).update(JSON.stringify([subject, state.revision, state.visit ? 'stop' : 'start'])).digest('hex');
 }
 
+// The operator can request a check of an existing receipt. The office source
+// alone can confirm acknowledgment. Keep the link and time out of form fields.
+function officeChallenge(key, subject, { scope, link, request, delivery }, now) {
+  if (!request || !['accepted', 'pending', 'uncertain'].includes(delivery.status)
+    || !Number.isSafeInteger(delivery.receivedAt) || delivery.receivedAt < request.confirmedAt
+    || delivery.receivedAt > now() || delivery.acknowledgedAt !== undefined) return null;
+  return createHmac('sha256', key).update(JSON.stringify(['office-check-v1', subject, scope.projectId,
+    scope.operator, scope.revision, link.visitKey, link.seal, delivery.receivedAt])).digest('hex');
+}
+
+async function linkedRequest(app, binding, state, readResult, now) {
+  const scope = Object.freeze({ projectId: binding.job.projectId, operator: binding.operatorDigest, revision: state.revision,
+    visit: Object.freeze({ ...state.visit, services: Object.freeze([...state.visit.services]),
+      serviceArea: Object.freeze([...state.visit.serviceArea]) }) });
+  const link = await findLink(app, scope, 3500);
+  if (!link) return { assignment: 'unassigned' };
+  // Installing the tablet does not enable the telephone host.
+  requireState(typeof readResult === 'function');
+  const result = await io(() => readResult(scope, link));
+  if (result === null) return { assignment: 'waiting' };
+  requireState(result?.revision === scope.revision && result.request?.callbackConfirmed === true
+    && result.delivery && Number.isSafeInteger(result.request.confirmedAt)
+    && result.request.confirmedAt <= now() && result.request.confirmedAt >= state.visit.expiresAt - TTL);
+  return { scope, link, request: result.request, delivery: result.delivery };
+}
+
 // A display link selects one revision in this browser. It grants no access
 // and cannot be used as a start/stop proof or as a link to the next visit.
 function displayRef(key, subject, revision) {
@@ -187,7 +213,7 @@ async function transportNotice(app, operationKey, operator, now) {
   return 'Separate mail check · One test email reached the sender’s own inbox. Request notification remains on hold.';
 }
 
-async function handle(req, res, { initialize, binding, env, now = Date.now, readResult }) {
+async function handle(req, res, { initialize, binding, env, now = Date.now, readResult, reconcileOffice }) {
   for (const [key, value] of Object.entries(tabletHeaders)) res.setHeader(key, value);
   try {
     requireState(env.ZC_SECURE?.toLowerCase() !== 'override' && ID.test(binding.job.projectId)
@@ -199,9 +225,9 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const display = /^\/display\/([a-f0-9]{64})$/.exec(path);
     const page = display ? 'display' : path === '/' ? 'prepare' : path.slice(1);
     const post = req.method === 'POST';
-    requireState(path.startsWith('/') && (post ? ['start', 'stop']
-      : ['prepare', 'request', 'display', 'operations', 'proof', 'sample']).includes(page)
-      && (post || req.method === 'GET'), 404);
+    const canCheckOffice = typeof reconcileOffice === 'function' && typeof readResult === 'function';
+    requireState(path.startsWith('/') && (post ? ['start', 'stop'].includes(page) || (page === 'check-office' && canCheckOffice)
+      : req.method === 'GET' && ['prepare', 'request', 'display', 'operations', 'proof', 'sample'].includes(page)), 404);
     if (post) requireState(req.headers.origin === binding.origin, 403);
 
     // Never substitute the administrator for a missing Catalyst application user.
@@ -220,6 +246,22 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const key = cookie(req);
     if (post) {
       const values = await bounded(() => form(req, page), 3500);
+      if (page === 'check-office') {
+        requireState(key && state.visit && HEX.test(values.proof), 409);
+        const linked = await linkedRequest(app, binding, state, readResult, now);
+        requireState(values.proof === officeChallenge(key, user.user_id, linked, now), 409);
+        const { scope, link, delivery: { receivedAt } } = linked;
+        const fresh = await findLink(app, scope, 3500);
+        requireState(fresh?.visitKey === link.visitKey && fresh.seal === link.seal, 409);
+        const after = await current(app, binding.operatorDigest, now);
+        requireState(after.revision === scope.revision && after.visit, 409);
+        const confirmed = await io(() => reconcileOffice(scope, link, receivedAt));
+        requireState(typeof confirmed === 'boolean');
+        // Both outcomes require a fresh view of the stored evidence.
+        res.statusCode = 303;
+        res.setHeader('Location', BASE + '/operations');
+        return res.end();
+      }
       requireState(key && values.proof === challenge(key, user.user_id, state)
         && (page === 'start') === !state.visit, 409);
       const at = now();
@@ -235,7 +277,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       res.setHeader('Location', BASE + (visit ? '/request' : '/prepare'));
       return res.end();
     }
-    let request, notice, assignment;
+    let request, notice, assignment, officeProof;
     if (page === 'proof') {
       const proof = await readDevelopmentRequest(app, binding);
       request = proof.request;
@@ -249,26 +291,12 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     let show = page !== 'display' || Boolean(key && ref && display?.[1] === ref);
     let delivery = { status: 'held' };
     if (show && state?.visit && ['request', 'operations', 'display'].includes(page)) {
-      const scope = Object.freeze({ projectId: binding.job.projectId, operator: binding.operatorDigest, revision: state.revision,
-        visit: Object.freeze({ ...state.visit, services: Object.freeze([...state.visit.services]),
-          serviceArea: Object.freeze([...state.visit.serviceArea]) }) });
       try {
-        const link = await findLink(app, scope, 3500);
-        if (!link) assignment = 'unassigned';
-        else {
-          // Only a private server composition can supply a fresh, authorized
-          // result. Installing the tablet does not enable the telephone host.
-          requireState(typeof readResult === 'function');
-          const result = await io(() => readResult(scope, link));
-          assignment = 'waiting';
-          if (result !== null) {
-            requireState(result?.revision === scope.revision && result.request?.callbackConfirmed === true
-              && result.delivery && Number.isSafeInteger(result.request.confirmedAt)
-              && result.request.confirmedAt <= now() && result.request.confirmedAt >= state.visit.expiresAt - TTL);
-            request = result.request;
-            delivery = result.delivery;
-          }
-        }
+        const linked = await linkedRequest(app, binding, state, readResult, now);
+        if (page === 'operations' && canCheckOffice) officeProof = officeChallenge(nonce, user.user_id, linked, now);
+        assignment = linked.assignment;
+        request = linked.request;
+        delivery = linked.delivery;
       } catch {
         // Preserve the operator's Stop action even if a linked record is
         // unreadable. A clean display never shows a partial result.
@@ -289,7 +317,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       closed: page === 'prepare' ? state.closed : undefined,
       displayRef: page === 'request' ? ref : undefined,
       proof: state && challenge(nonce, user.user_id, state), request: show ? request : null, notice,
-      delivery, assignment });
+      delivery, assignment, officeProof });
     res.statusCode = 200;
     return res.end(html);
   } catch (error) {

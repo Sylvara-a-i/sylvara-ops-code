@@ -56,7 +56,7 @@ async function delivery(plan, row, config, accepted) {
   if (officeRef) {
     check(inboxRef && Number.isSafeInteger(acknowledgedAt) && acknowledgedAt >= receivedAt && acknowledgedAt <= now());
     await effects.verify('office', operationKey,
-      keyedDigest(keySecret, 'demo-office/2', [winner, messageKey, inboxRef, officeRef, acknowledgedAt]));
+      keyedDigest(keySecret, 'demo-office/2', [winner, messageKey, inboxRef, officeRef, acknowledgedAt]), null, { officeRef });
     result.acknowledgedAt = acknowledgedAt;
   }
   return result;
@@ -246,7 +246,31 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     return Object.freeze({ revision: scope.revision, request: Object.freeze(request), delivery: Object.freeze(status) });
   }
 
-  return Object.freeze({ bind, readResult, requireAssignment, recoverAssignment, ...(progress ? { recoverIncoming, terminalAssignment } : {}) });
+  // The host injects this separately from the GET reader, after the signed
+  // Operations form has selected the same visit and verified receipt.
+  const readOffice = tablet.readOffice;
+  async function reconcileOffice(scope, link, expectedReceivedAt) {
+    check(Number.isSafeInteger(expectedReceivedAt) && expectedReceivedAt > 0);
+    const result = await readResult(scope, link);
+    check(result?.delivery.receivedAt === expectedReceivedAt && !result.delivery.acknowledgedAt);
+    const plan = await approved(scope, link.visitKey);
+    const row = ledger.current(plan);
+    check(row?.receivedAt === expectedReceivedAt && !row.officeRef);
+    const confirm = async () => {
+      const key = row.callKey;
+      const evidence = await verifyConversation(key, step(key, 'call.conversation.created').conversation, true);
+      check(evidence.aiDurationMs === step(key, 'usage').aiDurationMs);
+      await progress.requireClear(key);
+      check(await requireAssignment(plan) === scope.revision && !step(key, 'blocked'));
+    };
+    const found = await mail.reconcileOffice(plan, row, readOffice, confirm);
+    check(await requireAssignment(plan) === scope.revision);
+    return found;
+  }
+
+  return Object.freeze({ bind, readResult, requireAssignment, recoverAssignment,
+    ...(progress ? { recoverIncoming, terminalAssignment } : {}),
+    ...(mail && !config.mailReaderOnly && typeof readOffice === 'function' ? { reconcileOffice } : {}) });
 }
 
 module.exports = { tabletReader };
