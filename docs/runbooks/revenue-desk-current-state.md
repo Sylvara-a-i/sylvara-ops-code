@@ -151,6 +151,14 @@ The server interval matched the Operations display. Independent storage reads
 found exactly one new linked pair, an idle visit and unchanged proof records.
 Lost acknowledgments remain covered by source tests only.
 
+**Grouped progress reads.** The [reader](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#read-progress-for-one-call)
+uses two queries for call progress and a third for Mail. In the Development
+console, a five-key lookup matched the two expected synthetic rows, a
+four-key lookup matched all three and an all-miss lookup returned none.
+Independent readback found the same records and an idle visit. This verifies
+the query shapes only. The private worker and end-to-end timing remain untested
+on the hosted route.
+
 **Notification ownership in source.** The private telephone runtime binds
 the envelope to the stored request and all delivery observations to the
 winning claim. An acknowledged insert alone cannot authorize a send.

@@ -39,13 +39,13 @@ function cloud() {
     state.reads++;
     if (state.unavailable) throw new Error('audit unavailable');
     const keys = [...q.matchAll(/OPERATION_KEY = '([0-9a-f]{64})'/g)].map(match => match[1]);
+    assert.ok(keys.length > 0 && keys.length <= 5);
+    assert.equal(new Set(keys).size, keys.length);
     if (q.startsWith('SELECT OPERATION_KEY FROM DemoVoiceEffectsV1 WHERE ')) {
-      assert.equal(new Set(keys).size, 3);
+      assert.equal(keys.length, 3);
       if (state.outcomesUnavailable) throw new Error('audit unavailable');
       return keys.filter(k => rows.has(k)).map(OPERATION_KEY => ({ OPERATION_KEY })).slice(0, 1);
     }
-    assert.ok([1, 4, 9].includes(keys.length));
-    assert.equal(new Set(keys).size, keys.length);
     const where = keys.map(key => "OPERATION_KEY = '" + key + "'").join(' OR ');
     assert.equal(q, 'SELECT * FROM DemoVoiceEffectsV1 WHERE ' + where + ' LIMIT ' + (keys.length + 1));
     const result = keys.reverse().flatMap(key => {
@@ -56,7 +56,7 @@ function cloud() {
     });
     if (keys.length > 1) {
       state.batches.push(keys.length);
-      state.onProgressBatch?.(keys.length);
+      state.onProgressBatch?.();
     }
     return result;
   } }) };
@@ -836,21 +836,24 @@ test('cold receipt readers batch call and mail progress but recheck authority af
   const view = () => f.cold({ submit: undefined, ...mailbox(f, true) }).tablet.readResult(device.scope, link);
   // First receipt and cold replay previously took 83 and 62 ZCQL reads.
   // Count both stores so moving a lookup cannot disguise a regression.
-  for (const budget of [72, 51]) {
+  for (const budget of [73, 52]) {
     const before = effects.reads + device.state.reads;
     const offset = effects.batches.length;
     const result = await view();
     const queries = effects.reads + device.state.reads - before;
-    assert.deepEqual(effects.batches.slice(offset), [9, 4]);
+    assert.deepEqual(effects.batches.slice(offset), [5, 4, 4]);
     assert.ok(queries <= budget, 'expected at most ' + budget + ' queries, got ' + queries);
     assert.equal(result.request.callbackNumber, finalNumber);
     assert.equal(result.delivery.receivedAt, f.state.arrived);
     assert.equal(result.delivery.acknowledgedAt, undefined);
   }
-  effects.onProgressBatch = size => {
-    if (size === 4) device.state.authority.status = 'revoked';
+  const beforeRace = effects.batches.length;
+  effects.onProgressBatch = () => {
+    // The second four-key lookup is Mail, after both call queries.
+    if (effects.batches.length === beforeRace + 3) device.state.authority.status = 'revoked';
   };
   await assert.rejects(view());
+  assert.deepEqual(effects.batches.slice(beforeRace), [5, 4, 4]);
   assert.equal(device.state.authority.status, 'revoked');
   assert.equal(f.state.submitted.length, 1);
   const rows = [...f.provider.rows.values()];

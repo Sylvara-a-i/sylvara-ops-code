@@ -29,13 +29,13 @@ function fixture() {
     if (sql.includes(' OR ')) {
       const operations = [...sql.matchAll(/OPERATION_KEY = '([0-9a-f]{64})'/g)].map(match => match[1]);
       reads.push(operations);
-      assert.ok([4, 9].includes(operations.length));
+      assert.ok([4, 5].includes(operations.length));
       assert.equal(new Set(operations).size, operations.length);
       const where = operations.map(key => "OPERATION_KEY = '" + key + "'").join(' OR ');
       assert.equal(sql, 'SELECT * FROM DemoVoiceEffectsV1 WHERE ' + where + ' LIMIT ' + (operations.length + 1));
       if (state.offline) throw new Error('Unavailable');
       const matches = operations.filter(key => rows.has(key)).reverse().map(key => ({ ...rows.get(key) }));
-      return state.batch ? state.batch(matches) : matches.map(row => ({ [TABLE]: row }));
+      return state.batch ? state.batch(matches, operations) : matches.map(row => ({ [TABLE]: row }));
     }
     const [, operation] = /^SELECT \* FROM DemoVoiceEffectsV1 WHERE OPERATION_KEY = '([0-9a-f]{64})' LIMIT 2$/.exec(sql);
     reads.push(operation);
@@ -98,9 +98,10 @@ test('one fresh batch per group restores unordered observations and rechecks all
       assert.equal(await peer.readProgress({ callKey, stage }), null);
       keys.push(f.reads.at(-1));
     }
+    const chunks = group === 'call' ? [keys.slice(0, 5), keys.slice(5)] : [keys];
     const before = f.reads.length;
     assert.deepEqual(await read(), expected);
-    assert.deepEqual(f.reads.slice(before), [keys]);
+    assert.deepEqual(f.reads.slice(before), chunks);
     for (const stage of stages) {
       const command = Object.hasOwn(actions, stage) ? await f.claim(stage) : null;
       expected[stage] = await f.effects.recordProgress({ callKey, stage, content: encrypt(), command });
@@ -110,14 +111,46 @@ test('one fresh batch per group restores unordered observations and rechecks all
     const start = f.reads.length;
     const result = await read();
     assert.deepEqual(result, expected);
-    assert.deepEqual(f.reads[start], keys);
-    assert.equal(f.reads.length - start, group === 'call' ? 7 : 1);
+    assert.deepEqual(f.reads.slice(start, start + chunks.length), chunks);
+    assert.equal(f.reads.length - start, group === 'call' ? 8 : 1);
     assert.ok(Object.isFrozen(result) && Object.values(result).every(value =>
       Object.isFrozen(value) && (!value.command || Object.isFrozen(value.command))));
     assert.deepEqual(await peer.readProgressBatch({ callKey: 'call_' + hex('f'), group }),
       Object.fromEntries(stages.map(stage => [stage, null])));
     assert.equal(f.attempts.length, writes);
   }
+});
+
+test('call chunks run in parallel and a missing, misdirected or conflicting response holds all progress', async () => {
+  const f = fixture();
+  const read = () => f.effects.readProgressBatch({ callKey, group: 'call' });
+  const playing = await f.effects.recordProgress({ callKey, stage: 'playing', content: encrypt() });
+  const ended = await f.effects.recordProgress({ callKey, stage: 'ended', content: encrypt() });
+  const [first, second] = f.rows.values();
+  const writes = f.attempts.length;
+  const gate = Promise.withResolvers();
+  f.state.batch = (rows, keys) => {
+    if (keys.length === 5) return gate.promise.then(() => rows);
+    gate.resolve();
+    return rows;
+  };
+  const result = await read();
+  assert.deepEqual(result.playing, playing);
+  assert.deepEqual(result.ended, ended);
+  for (const fault of ['unavailable', 'invalid', 'wrong chunk', 'duplicate row', 'invalid seal']) {
+    const before = f.reads.length;
+    f.state.batch = (rows, keys) => {
+      if (fault === 'wrong chunk') return keys.length === 5 ? [second] : [first];
+      if (keys.length === 5) return rows;
+      if (fault === 'unavailable') throw new Error('Unavailable');
+      if (fault === 'invalid') return null;
+      if (fault === 'duplicate row') return [{ ...second, ROWID: first.ROWID }];
+      return [{ ...second, SEAL: hex('0') }];
+    };
+    await assert.rejects(read(), fault === 'unavailable' ? EffectPending : undefined, fault);
+    assert.deepEqual(f.reads.slice(before).map(keys => keys.length), [5, 4]);
+  }
+  assert.equal(f.attempts.length, writes);
 });
 
 test('a batch rejects unknown groups and bad call keys before accessing the journal', async () => {

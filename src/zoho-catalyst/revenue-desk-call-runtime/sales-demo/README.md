@@ -325,9 +325,11 @@ Reserve answer, playback, gather and assistant start independently by visit, cal
 
 #### Read progress for one call
 
-The [effect reader](catalyst-effects.js) fetches nine call observations or
-four Mail observations with one bounded query per group. It derives every
-lookup key from one call and fixed stage names. The order of returned rows
+The [effect reader](catalyst-effects.js) splits nine call observations into
+two parallel reads of five and four keys. Mail requires a separate four-key
+read. Each query stays within the [ZCQL limit of five conditions](https://docs.catalyst.zoho.com/en/cloud-scale/help/zcql/where/).
+The reader derives every lookup key from one call and fixed stage names.
+It rejects a key returned by the wrong query. The order of returned rows
 does not matter. Duplicate, foreign, unreadable or invalid rows hold the
 group. The reader authenticates each record and still checks the original
 command reservations. An explicit absence is valid only for that read.

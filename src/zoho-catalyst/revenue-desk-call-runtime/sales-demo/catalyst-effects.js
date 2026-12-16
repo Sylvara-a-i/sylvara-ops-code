@@ -10,6 +10,7 @@ const { createEffectReader, createEffectRows, EffectPending, TABLE } = require('
 const { insertEffectOnce } = require('./catalyst-effect-insert');
 
 const KEY = /^[a-f0-9]{64}$/;
+const MAX_WHERE_CONDITIONS = 5;
 const COMMANDS = new Set(['answer', 'playback_start', 'gather', 'ai_assistant_start']);
 const ACTION = new Map([['playback', 'playback_start'], ['gather', 'gather'], ['started', 'ai_assistant_start']]);
 const STAGE = new Map([...ACTION].map(([stage, action]) => [action, stage]));
@@ -292,13 +293,23 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     check(isCall(callKey) && (group === 'call' || group === 'mail'));
     const stages = group === 'call' ? CALL_PROGRESS : MAIL_PROGRESS;
     const operations = stages.map(stage => callOperation('progress/' + stage, callKey));
-    const where = operations.map(operation => 'OPERATION_KEY = ' + sqlValue(operation)).join(' OR ');
-    const rows = await queryRows('SELECT * FROM ' + TABLE + ' WHERE ' + where + ' LIMIT ' + (stages.length + 1));
-    check(rows.length <= stages.length);
+    // ZCQL allows five WHERE conditions. Require every bounded read to
+    // succeed and match its own keys before restoring any command.
+    const chunks = [];
+    for (let i = 0; i < operations.length; i += MAX_WHERE_CONDITIONS) {
+      chunks.push(operations.slice(i, i + MAX_WHERE_CONDITIONS));
+    }
+    const batches = await Promise.all(chunks.map(async keys => {
+      const where = keys.map(operation => 'OPERATION_KEY = ' + sqlValue(operation)).join(' OR ');
+      const rows = await queryRows('SELECT * FROM ' + TABLE + ' WHERE ' + where + ' LIMIT ' + (keys.length + 1));
+      check(rows.length <= keys.length);
+      for (const row of rows) check(keys.includes(row.OPERATION_KEY));
+      return rows;
+    }));
     const found = new Map();
     const ids = new Set();
-    for (const row of rows) {
-      check(operations.includes(row.OPERATION_KEY) && !found.has(row.OPERATION_KEY) && !ids.has(row.ROWID));
+    for (const row of batches.flat()) {
+      check(!found.has(row.OPERATION_KEY) && !ids.has(row.ROWID));
       found.set(row.OPERATION_KEY, row);
       ids.add(row.ROWID);
     }
