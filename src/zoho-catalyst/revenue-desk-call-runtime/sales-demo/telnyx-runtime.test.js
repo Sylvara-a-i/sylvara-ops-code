@@ -20,26 +20,35 @@ const model = 'openai/gpt-5.4-mini';
 function cloud() {
   const rows = new Map();
   const state = { lose: false, mismatch: false, hide: false };
-  const writer = { datastore: () => ({ table(table) {
-    assert.equal(table, 'DemoVoiceEffectsV1');
-    return { insertRow(row) {
-      if (row.KIND === state.rejectKind) throw new Error('rejected');
-      if ([...rows.values()].some(prior => ['OPERATION_KEY', 'CALL_KEY']
-        .some(name => prior[name] === row[name]))) throw new Error('unique');
-      rows.set(row.OPERATION_KEY, { ...row, ROWID: String(rows.size + 1) });
-      if (state.lose) throw new Error('reply lost');
-      if (row.KIND === 'admission') return state.pauseAdmission?.();
-      if (row.KIND === state.pauseAction) return state.pauseCommand();
-    } };
-  } }) };
-  const auditor = { zcql: () => ({ executeZCQLQuery(q) {
+  const config = Object.freeze({ projectId: '100', environment: 'Development' });
+  const writer = { app: { config }, projectId: config.projectId };
+  async function insert(target, row) {
+    assert.equal(target.app, writer.app);
+    if (row.KIND === state.rejectKind) throw new Error('rejected');
+    if ([...rows.values()].some(prior => ['OPERATION_KEY', 'CALL_KEY']
+      .some(name => prior[name] === row[name]))) return 'duplicate';
+    rows.set(row.OPERATION_KEY, { ...row, ROWID: String(rows.size + 1) });
+    if (state.lose) throw new Error('reply lost');
+    if (row.KIND === 'admission') await state.pauseAdmission?.();
+    if (row.KIND === state.pauseAction) await state.pauseCommand();
+    return state.outcome ?? 'success';
+  }
+  const auditor = { config, zcql: () => ({ executeZCQLQuery(q) {
+    if (q.startsWith('SELECT OPERATION_KEY FROM DemoVoiceEffectsV1 WHERE ')) {
+      const keys = [...q.matchAll(/OPERATION_KEY = '([0-9a-f]{64})'/g)].map(match => match[1]);
+      assert.equal(new Set(keys).size, 3);
+      if (state.outcomesUnavailable) throw new Error('audit unavailable');
+      return keys.filter(k => rows.has(k)).map(OPERATION_KEY => ({ OPERATION_KEY })).slice(0, 1);
+    }
     const key = /WHERE OPERATION_KEY = '([0-9a-f]{64})' LIMIT 2$/.exec(q)[1];
     const row = rows.get(key);
+    if (row?.KIND === 'notification') state.onNotificationRead?.();
     return !row || state.hide || state.hideKind === row.KIND ? []
       : [{ DemoVoiceEffectsV1: state.mismatch ? { ...row, CONTENT: 'changed' } : row }];
   } }) };
   const options = { environment: 'development', writer, auditor, table: 'DemoVoiceEffectsV1', keySecret, timeoutMs: 300 };
-  return { options, store: createCatalystEffects(options), state, rows };
+  const open = () => createCatalystEffects(options, insert);
+  return { options, open, store: open(), state, rows };
 }
 
 function mailbox(f) {
@@ -817,10 +826,26 @@ test('Catalyst sole winner and independent readback survive lost insert replies 
   const key = 'a'.repeat(64);
   const binding = 'b'.repeat(64);
   assert.throws(() => createCatalystEffects({ ...c.options, environment: 'production' }));
+  assert.throws(() => createCatalystEffects({ ...c.options, auditor: c.options.writer.app }));
+  assert.throws(() => createCatalystEffects({ ...c.options,
+    writer: { ...c.options.writer, projectId: '999' } }));
   c.state.lose = true;
-  const claim = () => c.store.commit('notification', key, binding);
-  const winners = await Promise.all([claim(), claim()]);
-  assert.deepEqual(winners.sort(), [false, true]);
+  const input = { operationKey: key, payloadDigest: binding, report: '{"issue":"test"}', messageKey: key };
+  const claim = () => c.open().claimNotification(input);
+  await assert.rejects(claim());
+  assert.equal(c.rows.size, 0);
+  await c.store.commit('request', key, binding, input.report);
+  await assert.rejects(c.store.claimNotification({ ...input, report: '{"issue":"different"}' }));
+  assert.equal(c.rows.size, 1);
+  const contenders = await Promise.all([claim(), claim()]);
+  assert.equal(contenders.filter(c => c === null).length, 1);
+  const authorize = contenders.find(Boolean);
+  const results = await Promise.allSettled([authorize(), authorize()]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal(await claim(), null);
+  assert.equal(await c.store.verifyNotification(input), results.find(r => r.status === 'fulfilled').value);
+  await assert.rejects(c.store.claimNotification({ ...input, messageKey: binding }));
+  await assert.rejects(c.store.verifyNotification({ ...input, payloadDigest: key }));
   const grant = { provider: 'telnyx', callKey: 'call_' + '1'.repeat(64), admissionKey: binding,
     carrierLegRef: '2'.repeat(64), consentReceiptRef: '3'.repeat(64) };
   assert.equal(await c.store.commit('admission', key, binding, null, grant), true);
@@ -836,12 +861,121 @@ test('Catalyst sole winner and independent readback survive lost insert replies 
   await assert.rejects(claim());
 });
 
+test('a stop during the final notification read prevents dispatch even after restart', async t => {
+  const f = await setup(t, true);
+  const { tablet, stop, scope, visitKey } = await linkedTablet(f);
+  await tablet.bind(scope, visitKey);
+  await f.admit();
+  await f.app.telnyx.tool(f.tool());
+  await f.app.telnyx.receive(f.ended());
+  let reads = 0;
+  f.provider.state.onNotificationRead = () => { if (++reads === 2) stop(); };
+  assert.equal(await f.app.telnyx.receive(f.hangup()), 'hold');
+  assert.equal(reads, 2);
+  await f.restart().telnyx.receive(f.hangup());
+  assert.equal(f.state.submitted.length, 0);
+  assert.ok(![...f.provider.rows.values()].some(r => r.KIND === 'submission'));
+});
+
+test('a replacement claim cannot inherit acceptance and a missing claim cannot rearm dispatch', async t => {
+  const f = await setup(t, true);
+  const { tablet, page, scope, visitKey } = await linkedTablet(f);
+  await tablet.bind(scope, visitKey);
+  await f.admit();
+  await f.app.telnyx.tool(f.tool());
+  await f.app.telnyx.receive(f.ended());
+  assert.equal(await f.app.telnyx.receive(f.hangup()), 'created');
+  const find = kind => [...f.provider.rows.values()].find(r => r.KIND === kind);
+  const claim = find('notification');
+  claim.ROWID = '999';
+  assert.match((await page('/request')).body, /verification on hold/);
+  assert.equal(await f.restart().telnyx.receive(f.hangup()), 'hold');
+  f.provider.rows.delete(claim.OPERATION_KEY);
+  const input = { operationKey: f.rows('DemoNotifications')[0].operationKey, payloadDigest: find('request').BINDING,
+    report: find('request').CONTENT, messageKey: claim.BINDING };
+  await assert.rejects(f.provider.open().claimNotification(input));
+  assert.equal(find('notification'), undefined);
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('independent outcome records or an unavailable outcome audit block a fresh send claim', async () => {
+  for (const kind of ['inbox', 'office', 'unavailable']) {
+    const c = cloud();
+    const input = { operationKey: 'd'.repeat(64), payloadDigest: 'b'.repeat(64),
+      report: '{"issue":"test"}', messageKey: 'c'.repeat(64) };
+    await c.store.commit('request', input.operationKey, input.payloadDigest, input.report);
+    if (kind === 'unavailable') c.state.outcomesUnavailable = true;
+    else await c.store.commit(kind, input.operationKey, input.messageKey);
+    await assert.rejects(c.open().claimNotification(input));
+    assert.ok(![...c.rows.values()].some(r => r.KIND === 'notification'));
+  }
+});
+
+test('changed, missing or replaced rows consume the sole authorization before dispatch', async () => {
+  for (const kind of ['request', 'notification']) {
+    for (const change of ['ROWID', 'OWNER', 'hidden']) {
+      const c = cloud();
+      const input = { operationKey: 'a'.repeat(64), payloadDigest: 'b'.repeat(64),
+        report: '{"issue":"test"}', messageKey: 'c'.repeat(64) };
+      await c.store.commit('request', input.operationKey, input.payloadDigest, input.report);
+      const authorize = await c.store.claimNotification(input);
+      const row = [...c.rows.values()].find(r => r.KIND === kind);
+      const original = { ...row };
+      if (change === 'hidden') c.state.hideKind = kind;
+      else row[change] = '90';
+      await assert.rejects(authorize());
+      Object.assign(row, original);
+      c.state.hideKind = undefined;
+      await assert.rejects(authorize());
+      assert.equal(await c.open().claimNotification(input), null);
+      assert.equal(c.rows.size, 2);
+    }
+  }
+});
+
+test('an independent notification loser cannot occupy the winner’s submission slot', async t => {
+  const f = await setup(t, true);
+  await f.admit();
+  await f.app.telnyx.tool(f.tool());
+  await f.app.telnyx.receive(f.ended());
+  const winner = f.provider.open();
+  let authorize;
+  const effects = { ...f.provider.store, async claimNotification(input) {
+    authorize = await winner.claimNotification(input);
+    return f.provider.store.claimNotification(input);
+  } };
+  const peer = f.restart({ telnyx: { ...f.telnyx, effects } });
+  assert.equal(await peer.telnyx.receive(f.hangup()), 'created');
+  assert.equal(f.rows('DemoNotifications')[0].status, 'pending');
+  assert.equal(await f.restart().telnyx.receive(f.hangup()), 'replay');
+  assert.equal(f.state.submitted.length, 0);
+  assert.ok(![...f.provider.rows.values()].some(r => r.KIND === 'submission'));
+  await authorize();
+  assert.equal(await winner.commit('submission', f.rows('DemoNotifications')[0].operationKey,
+    'c'.repeat(64)), true);
+});
+
+test('unreadable notification ownership never produces a submission or a resend', async t => {
+  const f = await setup(t, true);
+  await f.admit();
+  await f.app.telnyx.tool(f.tool());
+  await f.app.telnyx.receive(f.ended());
+  f.provider.state.hideKind = 'notification';
+  assert.equal(await f.app.telnyx.receive(f.hangup()), 'hold');
+  assert.equal(f.rows('DemoNotifications')[0].status, 'pending');
+  assert.equal(await f.restart().telnyx.receive(f.hangup()), 'hold');
+  f.provider.state.hideKind = undefined;
+  assert.equal(await f.restart().telnyx.receive(f.hangup()), 'replay');
+  assert.equal(f.state.submitted.length, 0);
+  assert.ok(![...f.provider.rows.values()].some(r => r.KIND === 'submission'));
+});
+
 test('two command writers share one durable winner per visit, physical leg and call across restarts', async () => {
   const c = cloud();
   c.state.lose = true;
   const claim = { action: 'answer', visitKey: '1'.repeat(64), callKey: 'call_' + '2'.repeat(64),
     legRef: '3'.repeat(64), binding: '4'.repeat(64) };
-  const retry = patch => createCatalystEffects(c.options).claimCommand({ ...claim, ...patch });
+  const retry = patch => c.open().claimCommand({ ...claim, ...patch });
   const winners = await Promise.all([c.store.claimCommand(claim), retry()]);
   assert.equal(winners.filter(Boolean).length, 1);
   assert.equal(winners.find(Boolean), [...c.rows.values()][0].OWNER);
@@ -863,7 +997,7 @@ test('a partial admission is spent, and a restart cannot fill in a missing reser
   c.state.rejectKind = 'reservation';
   await assert.rejects(c.store.commit(...args));
   c.state.rejectKind = null;
-  const restarted = createCatalystEffects(c.options);
+  const restarted = c.open();
   assert.equal(await restarted.commit(...args), false);
   await assert.rejects(restarted.verify(...args));
   assert.equal(c.rows.size, 1);
@@ -878,7 +1012,7 @@ test('distinct visits cannot reuse either a leg or a consent receipt across owne
       consentReceiptRef: digit.repeat(64), [field]: 'e'.repeat(64) }];
     const a = claim('a', '1');
     const b = claim('c', '2');
-    const outcomes = await Promise.allSettled([c.store.commit(...a), createCatalystEffects(c.options).commit(...b)]);
+    const outcomes = await Promise.allSettled([c.store.commit(...a), c.open().commit(...b)]);
     assert.equal(outcomes.filter(r => r.value === true).length, 1);
     const [winner, held] = outcomes[0].value ? [a, b] : [b, a];
     await c.store.verify(...winner);

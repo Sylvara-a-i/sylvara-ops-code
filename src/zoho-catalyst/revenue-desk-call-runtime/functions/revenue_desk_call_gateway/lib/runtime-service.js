@@ -1386,7 +1386,30 @@ function createRuntimeService({
     return settled.STATUS;
   }
 
-  async function countHandledCall(callKey, deployment, at) {
+  // The scanner and post-call worker share the same COUNT_VERSION fence.
+  // Recheck the clock on each mutation attempt. An admitted call still counts
+  // after expiry, but it cannot extend the window or replace an earlier stop.
+  function firstLimitPatch(current, deployment, observedAt, reachedCallLimit = false) {
+    if (current.TEST_STATUS !== CONTRACT.active_test_status) return null;
+    invariant(current.EXPIRES_AT === deployment.expiresAt
+      && current.ACTIVE_CONFIGURATION_VERSION_ID === deployment.configurationVersionId,
+    'CONFIGURATION_UNAVAILABLE', 'Deployment changed during limit evaluation.');
+    const expired = Date.parse(current.EXPIRES_AT) <= Date.parse(observedAt);
+    if (!expired && !reachedCallLimit) return null;
+    invariant(current.STOP_REASON === null && current.STOPPED_AT === null,
+      'CONFIGURATION_UNAVAILABLE', 'Active deployment stop state is inconsistent.');
+    return {
+      TEST_STATUS: 'Completed',
+      STOP_REASON: expired ? 'seven_day_limit_reached' : 'call_limit_reached',
+      STOPPED_AT: expired ? current.EXPIRES_AT : observedAt,
+      REPORT_RECONCILIATION_STATUS: 'Pending',
+      REPORT_RECONCILIATION_VERSION: integerColumn(
+        current.REPORT_RECONCILIATION_VERSION, 'REPORT_RECONCILIATION_VERSION',
+      ) + 1,
+    };
+  }
+
+  async function countHandledCall(callKey, deployment) {
     return store.mutate(
       deploymentTable,
       'DEPLOYMENT_ID',
@@ -1406,17 +1429,12 @@ function createRuntimeService({
       'CONFIGURATION_UNAVAILABLE', 'Handled-call convergence state is inconsistent.');
       if (keys.includes(callKey)) return null;
       const nextKeys = [...keys, callKey];
-      const reachedNow = current.TEST_STATUS === CONTRACT.active_test_status
-        && handledCount < callLimit && nextKeys.length >= callLimit;
-      const reconciliationVersion = integerColumn(
-        current.REPORT_RECONCILIATION_VERSION, 'REPORT_RECONCILIATION_VERSION',
-      );
+      const observedAt = new Date(now()).toISOString();
+      const reachedCallLimit = handledCount < callLimit && nextKeys.length >= callLimit;
       return {
         COUNTED_CALL_KEYS_JSON: JSON.stringify(nextKeys), HANDLED_COUNT: nextKeys.length,
-        ...(reachedNow ? { TEST_STATUS: 'Completed', STOP_REASON: 'call_limit_reached',
-          STOPPED_AT: at, REPORT_RECONCILIATION_STATUS: 'Pending',
-          REPORT_RECONCILIATION_VERSION: reconciliationVersion + 1 } : {}),
-        UPDATED_AT: nextMutationTimestamp(current.UPDATED_AT, at),
+        ...firstLimitPatch(current, deployment, observedAt, reachedCallLimit),
+        UPDATED_AT: nextMutationTimestamp(current.UPDATED_AT, observedAt),
       };
     });
   }
@@ -1619,7 +1637,7 @@ function createRuntimeService({
           legacyWithheld: true };
       }
       const handledEligible = eventData.callStatus === 'ended';
-      if (handledEligible) await countHandledCall(callKey, owner.deployment, at);
+      if (handledEligible) await countHandledCall(callKey, owner.deployment);
       if (analysis && handledEligible) {
         await mutateClaimedReceipt(receiptKey, workerToken, () => ({
           LEASE_EXPIRES_AT: new Date(now() + 30_000).toISOString(),
@@ -2115,23 +2133,9 @@ function createRuntimeService({
     if (deployment.testStatus !== CONTRACT.active_test_status
       || Date.parse(deployment.expiresAt) > now()) return row;
     return store.mutate(deploymentTable, 'DEPLOYMENT_ID', id, 'COUNT_VERSION', (current) => {
-      if (current.TEST_STATUS !== CONTRACT.active_test_status) return null;
-      const expiresAt = canonicalTimestamp(current.EXPIRES_AT, 'EXPIRES_AT');
-      if (Date.parse(expiresAt) > now()) return null;
-      invariant(current.STOP_REASON === null && current.STOPPED_AT === null,
-        'CONFIGURATION_UNAVAILABLE', 'Expired deployment stop state is inconsistent.');
-      return {
-        TEST_STATUS: 'Completed',
-        STOP_REASON: 'seven_day_limit_reached',
-        // Expiry is the authoritative first end condition; scanner delay must not
-        // lengthen the test or alter its report period.
-        STOPPED_AT: expiresAt,
-        REPORT_RECONCILIATION_STATUS: 'Pending',
-        REPORT_RECONCILIATION_VERSION: integerColumn(
-          current.REPORT_RECONCILIATION_VERSION, 'REPORT_RECONCILIATION_VERSION',
-        ) + 1,
-        UPDATED_AT: nextMutationTimestamp(current.UPDATED_AT, new Date(now()).toISOString()),
-      };
+      const observedAt = new Date(now()).toISOString();
+      const stop = firstLimitPatch(current, deployment, observedAt);
+      return stop && { ...stop, UPDATED_AT: nextMutationTimestamp(current.UPDATED_AT, observedAt) };
     });
   }
 

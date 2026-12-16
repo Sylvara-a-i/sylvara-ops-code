@@ -2,90 +2,69 @@
 
 const { randomUUID } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
-const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { unwrapRows, sqlValue } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { check } = require('./ledger');
+const { createEffectReader, createEffectRows, EffectPending, TABLE } = require('./catalyst-effect-records');
+const { insertEffectOnce } = require('./catalyst-effect-insert');
 
-// New, dedicated Development table only. No general query, UPDATE, claim expiry
-// or reclaim capability. A second SDK principal must independently see the
-// complete winning row before the caller can take the downstream action.
-const TABLE = 'DemoVoiceEffectsV1';
 const KEY = /^[a-f0-9]{64}$/;
-const TYPES = new Set(['admission', 'request', 'notification', 'submission', 'inbox', 'office']);
 const COMMANDS = new Set(['answer', 'playback_start', 'gather', 'ai_assistant_start']);
-class EffectPending extends Error {}
 
-// Pure construction shared with the isolated synthetic storage job. Creating
-// a row confers no dispatch rights and performs no SDK operation.
-function createEffectRows(keySecret) {
-  const digest = (type, ...parts) => keyedDigest(keySecret, 'demo-effects/' + type, parts);
-
-  function seal({ operation, kind, binding, content, owner, call, leg, receipt }) {
-    return { OPERATION_KEY: operation, KIND: kind, BINDING: binding, CONTENT: content, OWNER: owner,
-      CALL_KEY: call, LEG_KEY: leg, RECEIPT_KEY: receipt,
-      SEAL: digest('seal', operation, kind, binding, content, owner, call, leg, receipt) };
-  }
-
-  // Payload is either a minimized request for an encrypted Text column or a
-  // keyed receipt digest. Never store webhook bodies, assistant text or mail.
-  function effect(kind, key, binding, report = null, admission = null) {
-    check(TYPES.has(kind) && typeof key === 'string' && /^(?:demo_)?[a-f0-9]{64}$/.test(key)
-      && typeof binding === 'string' && KEY.test(binding));
-    if (kind === 'request') {
-      check(typeof report === 'string' && Buffer.byteLength(report) <= 8000);
-      const fields = Object.keys(JSON.parse(report));
-      check(fields.length && fields.every(field => ['issue', 'serviceAddress', 'callbackNumber', 'callerName',
-        'callbackConfirmed', 'service', 'urgency', 'fit', 'summary', 'action', 'confirmedAt', 'customerType',
-        'requestedAction'].includes(field)));
-    } else check(report === null);
-    const operation = digest('operation', kind, key);
-    const owner = randomUUID();
-    const content = report ?? binding;
-    if (kind === 'admission') {
-      check(admission?.admissionKey === binding && admission.provider === 'telnyx'
-        && typeof admission.callKey === 'string' && /^call_[a-f0-9]{64}$/.test(admission.callKey)
-        && [admission.carrierLegRef, admission.consentReceiptRef].every(v => typeof v === 'string' && KEY.test(v)));
-    } else check(admission === null);
-    const call = admission?.callKey.slice(5) ?? digest('other-call', operation);
-    const leg = admission?.carrierLegRef ?? digest('other-leg', operation);
-    const receipt = admission?.consentReceiptRef ?? digest('other-receipt', operation);
-    return seal({ operation, kind, binding, content, owner, call, leg, receipt });
-  }
-  return Object.freeze({ effect, seal, digest });
-}
-
-// Read one exact operation without constructing a writer or a dispatch claim.
-// The calling host owns the project pin and the expected business binding.
-function createEffectReader({ auditor, keySecret, timeoutMs }) {
-  check(typeof auditor?.zcql === 'function'
-    && Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
-  const { digest } = createEffectRows(keySecret);
-
-  return async function read(operationKey) {
-    check(typeof operationKey === 'string' && KEY.test(operationKey));
-    const query = 'SELECT * FROM ' + TABLE + ' WHERE OPERATION_KEY = ' + sqlValue(operationKey) + ' LIMIT 2';
-    let result;
-    try { result = await bounded(() => auditor.zcql().executeZCQLQuery(query), timeoutMs); }
-    catch { throw new EffectPending(); }
-    const rows = unwrapRows(result, TABLE);
-    if (!rows.length) throw new EffectPending();
-    check(rows.length === 1);
-    const [row] = rows;
-    check(row.OPERATION_KEY === operationKey && typeof row.ROWID === 'string' && /^[1-9][0-9]{0,29}$/.test(row.ROWID)
-      && row.SEAL === digest('seal', operationKey, row.KIND, row.BINDING, row.CONTENT, row.OWNER,
-        row.CALL_KEY, row.LEG_KEY, row.RECEIPT_KEY));
-    return row;
-  };
-}
-
-function createCatalystEffects({ environment, table, writer, auditor, keySecret, timeoutMs }) {
-  check(environment === 'development' && table === TABLE && writer && auditor && writer !== auditor
-    && typeof writer.datastore === 'function');
-  const { effect, seal, digest } = createEffectRows(keySecret);
+function createCatalystEffects({ environment, table, writer, auditor, keySecret, timeoutMs },
+  insert = insertEffectOnce) {
+  const { app, projectId } = writer;
+  check(environment === 'development' && table === TABLE && app && auditor && app !== auditor
+    && typeof projectId === 'string' && /^[1-9]\d{0,29}$/.test(projectId)
+    && [app, auditor].every(client => Object.isFrozen(client.config) && client.config?.projectId === projectId
+      && client.config.environment?.toLowerCase() === environment));
+  const target = Object.freeze({ app, projectId });
+  const { effect, notificationRow, seal, digest } = createEffectRows(keySecret);
   const read = createEffectReader({ auditor, keySecret, timeoutMs });
 
   async function commit(kind, key, binding, report = null, admission = null, readOnly = false) {
     return persist(effect(kind, key, binding, report, admission), readOnly);
+  }
+
+  async function envelope({ operationKey, payloadDigest, report, messageKey }) {
+    const request = await storeOrRead(effect('request', operationKey, payloadDigest, report), true);
+    return notificationRow(operationKey, messageKey, request);
+  }
+
+  const claimRef = row => digest('notification-winner/1', row.ROWID, row.SEAL);
+
+  async function verifyNotification(input) {
+    return claimRef(await storeOrRead(await envelope(input), true));
+  }
+
+  // A partial restore may have lost the claim but retained its children.
+  // Never recreate a dispatch right on top of an existing outcome.
+  async function requireUnsettled(operationKey) {
+    const where = ['submission', 'inbox', 'office'].map(kind =>
+      'OPERATION_KEY = ' + sqlValue(digest('operation', kind, operationKey))).join(' OR ');
+    const query = 'SELECT OPERATION_KEY FROM ' + TABLE + ' WHERE ' + where + ' LIMIT 1';
+    let result;
+    try { result = await bounded(() => auditor.zcql().executeZCQLQuery(query), timeoutMs); }
+    catch { throw new EffectPending(); }
+    check(unwrapRows(result, TABLE).length === 0);
+  }
+
+  // Only the original writer may cross the send boundary. Reading the same
+  // durable pair after a restart can verify evidence but cannot rearm it.
+  async function claimNotification({ operationKey, payloadDigest, report, messageKey }) {
+    const input = { operationKey, payloadDigest, report, messageKey };
+    const candidate = await envelope(input);
+    await requireUnsettled(operationKey);
+    const { OWNER, ROWID } = await storeOrRead(candidate, false);
+    if (OWNER !== candidate.OWNER) return null;
+    let spent = false;
+    return async function authorizeOnce() {
+      check(!spent);
+      spent = true;
+      const current = await storeOrRead(await envelope(input), true);
+      check(current.ROWID === ROWID && current.SEAL === candidate.SEAL);
+      await requireUnsettled(operationKey);
+      return claimRef(current);
+    };
   }
 
   // The immutable winner's UUID is the provider command_id. A fresh process
@@ -123,20 +102,26 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
   async function storeOrRead(row, readOnly) {
     const { OPERATION_KEY: operation, KIND: kind, BINDING: binding, CONTENT: content,
       CALL_KEY: call, LEG_KEY: leg, RECEIPT_KEY: receipt } = row;
+    let outcome;
     if (!readOnly) {
       try {
-        await bounded(() => writer.datastore().table(TABLE).insertRow(row), timeoutMs);
+        outcome = await bounded(() => insert(target, row), timeoutMs);
       } catch {
-        // A timeout and a unique-key rejection are indistinguishable until the
-        // other principal reads the winner. Never dispatch on just an HTTP 2xx.
+        // An ambiguous insert can still be resolved by an independent read.
+        outcome = 'unknown';
       }
     }
     const actual = await read(operation);
+    // A lost reply is recoverable by this attempt's UUID. A contradictory
+    // response, even with a valid row, is never authority to dispatch.
+    if (outcome === 'duplicate') check(actual.OWNER !== row.OWNER);
+    if (outcome === 'success') check(actual.OWNER === row.OWNER);
     check(actual.KIND === kind && actual.BINDING === binding && actual.CONTENT === content
       && actual.CALL_KEY === call && actual.LEG_KEY === leg && actual.RECEIPT_KEY === receipt);
     return actual;
   }
-  return Object.freeze({ commit, claimCommand, verify: (kind, key, binding, report = null, admission = null) =>
+  return Object.freeze({ commit, claimCommand, claimNotification, verifyNotification,
+    verify: (kind, key, binding, report = null, admission = null) =>
     commit(kind, key, binding, report, admission, true) });
 }
 

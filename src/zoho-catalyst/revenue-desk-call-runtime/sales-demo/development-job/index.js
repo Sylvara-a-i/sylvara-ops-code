@@ -2,7 +2,7 @@
 
 const { bounded } = require('../../launch-catch-handoff');
 const { requestRow } = require('../development-mail-proof');
-const { TABLE } = require('../catalyst-effects');
+const { TABLE } = require('../catalyst-effect-records');
 const { check } = require('../ledger');
 
 const MAX_WINDOW_MS = 2 * 60 * 60 * 1000;

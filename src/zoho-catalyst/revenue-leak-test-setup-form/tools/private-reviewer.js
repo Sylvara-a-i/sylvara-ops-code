@@ -8,7 +8,7 @@ const { createReviewSource } = require("./evidence-first");
 const { createCrmClient, READ_FIELDS } = require("../functions/revenue_leak_test_setup_form/lib/crm-client");
 const { withOperationTimeout } = require("../functions/revenue_leak_test_setup_form/lib/operation-timeout");
 const { createCatalystSessionStore } = require("../functions/revenue_leak_test_setup_form/lib/session-store");
-const { createWorkflowStore } = require("../functions/revenue_leak_test_setup_form/lib/workflow-store");
+const { createWorkflowStore, PRIVATE_COMMIT } = require("../functions/revenue_leak_test_setup_form/lib/workflow-store");
 
 const HASH = /^[a-f0-9]{64}$/;
 function requireMatch(ok) {
@@ -389,8 +389,10 @@ function buildReviewer(dependencies, {
       // Never overwrite a possibly committed success with a compensating
       // failure. A lost response here requires independent reconciliation.
       finalizing = true;
-      const success = await workflow.markSubmissionSucceeded(reference);
-      requireMatch(same(success, { ...claim, status: "succeeded", lastOutcome: "succeeded",
+      const success = policy ? await workflow.markPrivateSubmissionCommitted(reference)
+        : await workflow.markSubmissionSucceeded(reference);
+      const terminal = policy ? PRIVATE_COMMIT : { status: "succeeded", lastOutcome: "succeeded" };
+      requireMatch(same(success, { ...claim, ...terminal,
         succeededAt: success.succeededAt, updatedAt: success.succeededAt }) &&
         same(await workflow.readSubmission(binding), success));
       if (setupBackend) return await finalize({ submission: success, session: submitted, prefill: consumed,

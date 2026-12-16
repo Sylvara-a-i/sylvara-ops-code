@@ -29,14 +29,23 @@ async function notifyOnce(plan, row, ledger, config, { beforeSend, recordAccepta
   const { operationKey, messageKey } = packet;
   const token = ledger.claim(plan, row, messageKey);
   if (!token) return;
-  // The insert has committed before control leaves this process. Losing either
-  // response leaves no path to take ownership again, including after restart.
+  // An independent host can win the shared claim even after our local
+  // insert. A loser must never publish an uncertain result over its winner.
+  const effects = config.telnyx?.effects;
+  let authorize;
+  if (effects) {
+    authorize = await effects.claimNotification({ operationKey, messageKey,
+      payloadDigest: row.payloadDigest, report: row.report });
+    if (authorize === null) return;
+    check(typeof authorize === 'function');
+  }
+  const winner = authorize && await authorize();
+  if (effects) check(typeof winner === 'string' && /^[a-f0-9]{64}$/.test(winner));
+  // Check for a tablet stop after the final storage round trip.
+  if (beforeSend) await beforeSend();
   let receipt = null;
   let rejection = null;
   try {
-    const effects = config.telnyx?.effects;
-    if (effects) check(await effects.commit('notification', operationKey, messageKey));
-    if (beforeSend) await beforeSend();
     const claimed = ledger.current(plan);
     const until = Math.min(claimed.claimed + timeoutMs, plan.route.expiresAt);
     const left = until - now();
@@ -61,12 +70,12 @@ async function notifyOnce(plan, row, ledger, config, { beforeSend, recordAccepta
     ledger.settle(operationKey, token, receipt, rejection);
     if (receipt && recordAcceptance) recordAcceptance({ messageKey, at: now() });
   });
-  if (config.telnyx?.effects) await submissionEvidence(ledger.current(plan), config, false);
+  if (effects) await submissionEvidence(ledger.current(plan), config, winner, false);
 }
 
-async function submissionEvidence(row, config, readOnly) {
-  const evidence = keyedDigest(config.keySecret, 'demo-mail-result/1',
-    [row.messageKey, row.providerRef, row.rejectionRef]);
+async function submissionEvidence(row, config, winner, readOnly) {
+  const evidence = keyedDigest(config.keySecret, 'demo-mail-result/2',
+    [winner, row.messageKey, row.providerRef, row.rejectionRef]);
   const store = config.telnyx.effects;
   if (readOnly) await store.verify('submission', row.operationKey, evidence);
   else await store.commit('submission', row.operationKey, evidence);
@@ -76,6 +85,9 @@ async function reconcile(plan, row, ledger, config) {
   const { readInbox, readOffice, timeoutMs, now } = config;
   const { operationKey, messageKey, message } = notification(plan, row, config);
   check(row.conflict === 0 && row.messageKey === messageKey && row.status && row.status !== 'failed');
+  const effects = config.telnyx?.effects;
+  const winner = effects && await effects.verifyNotification(row);
+  if (effects && row.status !== 'pending') await submissionEvidence(row, config, winner, true);
   const matches = await bounded(() => readInbox(message.subject, {
     claimed: row.claimed, operationKey, messageKey, payloadDigest: row.payloadDigest, signal: AbortSignal.timeout(timeoutMs),
   }), timeoutMs);
@@ -91,8 +103,8 @@ async function reconcile(plan, row, ledger, config) {
     && Array.isArray(hit.bcc) && !hit.bcc.length && hit.subject === message.subject
     && hit.content === message.content);
   if (!row.inboxRef) {
-    if (config.telnyx?.effects) await config.telnyx.effects.commit('inbox', operationKey,
-      keyedDigest(config.keySecret, 'demo-inbox/1', [messageKey, inboxRef, receivedAt]));
+    if (effects) await effects.commit('inbox', operationKey,
+      keyedDigest(config.keySecret, 'demo-inbox/2', [winner, messageKey, inboxRef, receivedAt]));
     ledger.reconcile(plan, row, inboxRef, receivedAt);
   }
   if (row.officeRef || !readOffice) return;
@@ -109,8 +121,8 @@ async function reconcile(plan, row, ledger, config) {
     && unixMillis(ack.at, 'office time') >= receivedAt && ack.at <= now()
     && ack.officeRef !== inboxRef && ack.officeRef !== prior.providerRef);
   const officeRef = identifier(ack.officeRef, 'office reference');
-  if (config.telnyx?.effects) await config.telnyx.effects.commit('office', operationKey,
-    keyedDigest(config.keySecret, 'demo-office/1', [messageKey, inboxRef, officeRef, ack.at]));
+  if (effects) await effects.commit('office', operationKey,
+    keyedDigest(config.keySecret, 'demo-office/2', [winner, messageKey, inboxRef, officeRef, ack.at]));
   ledger.reconcile(plan, prior, inboxRef, receivedAt, officeRef, ack.at);
 }
 

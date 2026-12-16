@@ -116,7 +116,7 @@ function verificationAttempt(value) {
   return /^(?:[1-9]|10)$/.test(String(value)) ? Number(value) : null;
 }
 
-function validateEvidence(bundle, command, deal, config, expectedDeploymentId) {
+function validateBoundEvidence(bundle, command, deal, config, expectedDeploymentId) {
   const { submission, prefill, session, proof } = bundle;
   // The configuration pointer names the immutable Form 2 artifact that
   // produced the evidence. It deliberately survives later route-control
@@ -126,7 +126,6 @@ function validateEvidence(bundle, command, deal, config, expectedDeploymentId) {
       && row.SOURCE_ENVIRONMENT === 'development');
   invariant(sourceBound
     && String(submission.ROWID || '') === command.submissionRowId
-    && submission.STATUS === 'succeeded' && submission.LAST_OUTCOME === 'succeeded'
     && typeof submission.SUBMISSION_FINGERPRINT === 'string' && HASH.test(submission.SUBMISSION_FINGERPRINT)
     && catalystTimestamp(submission.SUCCEEDED_AT)
     && nullable(submission.FAILED_AT) && nullable(submission.RECONCILIATION_REQUIRED_AT)
@@ -330,15 +329,46 @@ function receiptMatches(data, command, action) {
     && HASH.test(data.form2EvidenceFingerprint || '');
 }
 
-function createJourneyCoreControlService({ config, store, evidenceStore, crm, now = Date.now }) {
+function requireEvidenceConfig(config) {
   invariant(config?.environment === 'development' && config?.deploymentMode === 'active'
     && HASH.test(config?.crmOrganizationSha256 || '')
     && HASH.test(config?.form2DestinationSha256 || '')
     && typeof config?.form2FormVersion === 'string'
     && /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(config.form2FormVersion)
     && typeof config?.form2WorkflowHmacMaterial === 'string'
-    && config.form2WorkflowHmacMaterial.length >= 32
-    && store && evidenceStore && crm && typeof crm.getDeal === 'function',
+    && config.form2WorkflowHmacMaterial.length >= 32,
+  'INVALID_RUNTIME_CONFIGURATION', 'Journey-core control dependencies are unavailable.',
+  { httpStatus: 503 });
+}
+
+function requireAwaitingSetup(deal) {
+  invariant(deal.Stage === 'Setup and Authorization'
+    && deal.Test_Status === 'Not Started'
+    && deal.Go_Live_Approval_Status === 'Not Ready'
+    && !deal.Approved_Configuration_Version && !deal.Go_Live_Approved_At
+    && !deal.Test_Start_At && !deal.Test_End_At,
+  'CONTROL_PRECONDITION_FAILED', 'Journey-core source is not awaiting setup.',
+  { httpStatus: 409 });
+}
+
+// The private reader owns signature, revocation and independent readback checks.
+// This pure projection returns only a distinct fingerprint, never control authority.
+function fingerprintPrivateInitialEvidence(config, raw, bundle, deal, verifiedSealDigest) {
+  requireEvidenceConfig(config);
+  const command = validateCommand('approve', raw);
+  invariant(!Object.hasOwn(raw, 'deploymentId') && HASH.test(verifiedSealDigest || '')
+    && bundle.submission.STATUS === 'private_committed'
+    && bundle.submission.LAST_OUTCOME === 'signed_receipt_required',
+  'FORM2_EVIDENCE_INVALID', 'Private Form 2 commitment is invalid.', { httpStatus: 409 });
+  requireAwaitingSetup(deal);
+  const bound = validateBoundEvidence(bundle, command, deal, config);
+  return keyedDigest(config.eventChainSecret, 'revenue-desk-private-inactive-form2-v1',
+    [bound, verifiedSealDigest]);
+}
+
+function createJourneyCoreControlService({ config, store, evidenceStore, crm, now = Date.now }) {
+  requireEvidenceConfig(config);
+  invariant(store && evidenceStore && crm && typeof crm.getDeal === 'function',
   'INVALID_RUNTIME_CONFIGURATION', 'Journey-core control dependencies are unavailable.',
   { httpStatus: 503 });
   const receiptTable = config.tables.EVENT_RECEIPT_TABLE;
@@ -353,7 +383,9 @@ function createJourneyCoreControlService({ config, store, evidenceStore, crm, no
     ]);
     invariant(receipts.length < 100, 'CONTROL_AUDIT_INVALID',
       'Journey-core receipt history exceeded its bounded read.', { httpStatus: 503 });
-    const evidenceFingerprint = validateEvidence(bundle, command, deal, config, expectedDeploymentId);
+    invariant(bundle.submission.STATUS === 'succeeded' && bundle.submission.LAST_OUTCOME === 'succeeded',
+      'FORM2_EVIDENCE_INVALID', 'Completed Form 2 submission evidence is invalid.', { httpStatus: 409 });
+    const evidenceFingerprint = validateBoundEvidence(bundle, command, deal, config, expectedDeploymentId);
     const parsed = receipts.map((receipt) => ({ receipt, data: parseReceipt(receipt, config) }));
     for (const item of parsed) {
       invariant(item.data.configurationVersionId === command.configurationVersionId
@@ -655,13 +687,7 @@ function createJourneyCoreControlService({ config, store, evidenceStore, crm, no
           && !context.deal.Go_Live_Approved_At && !context.deal.Approved_Configuration_Version),
       'CONTROL_PRECONDITION_FAILED', 'Staged Journey source changed.', { httpStatus: 409 });
     } else if (prior) assertApprovedDeal(context.deal, context.command, prior.data.decidedAt);
-    else invariant(context.deal.Stage === 'Setup and Authorization'
-      && context.deal.Test_Status === 'Not Started'
-      && context.deal.Go_Live_Approval_Status === 'Not Ready'
-      && !context.deal.Approved_Configuration_Version && !context.deal.Go_Live_Approved_At
-      && !context.deal.Test_Start_At && !context.deal.Test_End_At,
-    'CONTROL_PRECONDITION_FAILED', 'Journey-core source is not awaiting setup.',
-    { httpStatus: 409 });
+    else requireAwaitingSetup(context.deal);
     return Object.freeze({ bundle: context.bundle, deal: context.deal,
       evidenceFingerprint: context.evidenceFingerprint,
       priorApproval: prior ? Object.freeze({ eventKey: prior.receipt.EVENT_KEY,
@@ -679,5 +705,5 @@ function isJourneyCoreCommand(body) {
 
 module.exports = Object.freeze({
   RECEIPT_KIND, createJourneyCoreControlService, deterministicIdempotencyKey,
-  isJourneyCoreCommand, validateCommand,
+  fingerprintPrivateInitialEvidence, isJourneyCoreCommand, validateCommand,
 });

@@ -73,7 +73,11 @@ function decodeVisit(row, operator, now) {
     const checked = configuration({ ...visit, services: visit.services.join(','), serviceArea: visit.serviceArea.join(',') });
     requireState(JSON.stringify({ ...checked, expiresAt: at + TTL }) === JSON.stringify(visit));
   }
-  return { revision: row.REVISION_KEY, visit: visit?.expiresAt > now() ? visit : null };
+  // Only the authenticated journal can confirm closure. A redirect, a
+  // browser parameter or a timed-out Stop response is not a receipt.
+  const active = visit?.expiresAt > now();
+  return { revision: row.REVISION_KEY, visit: active ? visit : null,
+    closed: active ? undefined : visit === null ? 'stopped' : 'expired' };
 }
 
 async function current(app, operator, now) {
@@ -247,6 +251,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       }
     }
     const html = renderTablet({ page, basePath: BASE, now: now(), visit: show ? state?.visit : null,
+      closed: page === 'prepare' ? state.closed : undefined,
       displayRef: page === 'request' ? ref : undefined,
       proof: state && challenge(nonce, user.user_id, state), request: show ? request : null, notice,
       delivery, assignment });

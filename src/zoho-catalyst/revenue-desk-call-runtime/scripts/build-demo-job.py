@@ -28,7 +28,7 @@ GATEWAY = "functions/revenue_desk_call_gateway"
 SOURCES = {
     ENTRY, "sales-demo/telnyx-intake.js", "sales-demo/ledger.js",
     "sales-demo/development-mail-proof.js",
-    "sales-demo/evidence.js", "sales-demo/catalyst-effects.js",
+    "sales-demo/evidence.js", "sales-demo/catalyst-effect-records.js",
     "launch-catch-handoff.js", "launch-phone-admission.js",
     f"{GATEWAY}/contracts/revenue-desk-call-contract.json",
     f"{GATEWAY}/contracts/capability-profiles.json",

@@ -239,6 +239,7 @@ test('the actual admission handler answers only when its independent route reade
       noticeVersion: route.noticeVersion, noticeMediaName: 'notice.wav', templateRevision: 7,
       readRoute: f.read, readConsent: () => [], readConversation: () => [],
       effects: { commit: () => false, verify: () => false,
+        claimNotification: () => null, verifyNotification() { assert.fail('unexpected notification'); },
         claimCommand: () => '00000000-0000-4000-8000-000000000001' },
       request({ path }) { commands.push(path); return { status: 200, body: { data: { result: 'ok' } } }; } } });
     assert.equal((await desk.post('prepare', 0, 'operations', app)).status, 303);

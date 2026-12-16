@@ -84,6 +84,9 @@ class DevelopmentBuildTests(unittest.TestCase):
                     })
                     self.assertEqual(json.loads(archive.read("package.json"))["name"], name)
                     self.assertEqual(builder.ENTRY in names, not operator)
+                    self.assertIn("sales-demo/catalyst-effect-records.js", names)
+                    self.assertNotIn("sales-demo/catalyst-effects.js", names)
+                    self.assertNotIn("sales-demo/catalyst-effect-insert.js", names)
                     for key in (builder.OPERATOR_ENTRY, builder.TABLET, builder.STYLESHEET):
                         self.assertEqual(key in names, operator)
                     self.assertEqual(b"operator-entry" in archive.read("index.js"), operator)

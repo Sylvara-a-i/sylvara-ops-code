@@ -9,9 +9,13 @@ const PREFILL_STATUSES = Object.freeze([
   "submitted",
   "reconciliation_required",
 ]);
+// A single-Deal commit is never an ordinary success, even after signing.
+// The private verifier must check the independently revocable receipt on every read.
+const PRIVATE_COMMIT = Object.freeze({ status: "private_committed", lastOutcome: "signed_receipt_required" });
 const SUBMISSION_STATUSES = Object.freeze([
   "processing",
   "succeeded",
+  PRIVATE_COMMIT.status,
   "failed",
   "reconciliation_required",
 ]);
@@ -428,11 +432,16 @@ function normalizeSubmissionRow(rawRow, tableName) {
 
   const requiredTimestamp = {
     succeeded: normalized.succeededAt,
+    [PRIVATE_COMMIT.status]: normalized.succeededAt,
     failed: normalized.failedAt,
     reconciliation_required: normalized.reconciliationRequiredAt,
   }[normalized.status];
   if (normalized.status !== "processing" && !requiredTimestamp) {
     throw new WorkflowStoreError("Submission receipt terminal timestamp is missing");
+  }
+  if (normalized.status === PRIVATE_COMMIT.status &&
+    (normalized.lastOutcome !== PRIVATE_COMMIT.lastOutcome || normalized.failedAt || normalized.reconciliationRequiredAt)) {
+    throw new WorkflowStoreError("Private submission receipt is inconsistent");
   }
   return Object.freeze(normalized);
 }
@@ -1101,7 +1110,7 @@ function createWorkflowStore(
       }
       return Object.freeze({ outcome: "unresolved", receipt: reclaimed });
     }
-    if (new Set(["processing", "failed", "reconciliation_required"]).has(readback.status)) {
+    if (new Set(["processing", "failed", "reconciliation_required", PRIVATE_COMMIT.status]).has(readback.status)) {
       return Object.freeze({ outcome: "unresolved", receipt: readback });
     }
     throw new WorkflowStoreError("Submission receipt has an unknown state");
@@ -1172,6 +1181,13 @@ function createWorkflowStore(
     "SUCCEEDED_AT",
     new Set(["processing"]),
   );
+  const markPrivateSubmissionCommitted = (reference) => transitionSubmission(
+    reference,
+    PRIVATE_COMMIT.status,
+    PRIVATE_COMMIT.lastOutcome,
+    "SUCCEEDED_AT",
+    new Set(["processing"]),
+  );
   const markSubmissionFailed = (reference, outcome = "processing_failed") => transitionSubmission(
     reference,
     "failed",
@@ -1195,6 +1211,7 @@ function createWorkflowStore(
     consumePrefillHandle,
     consumePrefill,
     markPrefillReconciliationRequired,
+    markPrivateSubmissionCommitted,
     markSubmissionFailed,
     markSubmissionReconciliationRequired,
     markSubmissionSucceeded,
@@ -1207,6 +1224,7 @@ function createWorkflowStore(
 }
 
 module.exports = {
+  PRIVATE_COMMIT,
   PREFILL_STATUSES,
   PREFILL_STORED_FIELDS,
   SUBMISSION_STATUSES,

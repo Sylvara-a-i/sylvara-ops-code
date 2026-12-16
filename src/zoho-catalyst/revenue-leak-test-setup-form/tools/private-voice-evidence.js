@@ -5,6 +5,7 @@
 const { createHash, verify } = require("node:crypto");
 const { isDeepStrictEqual: same } = require("node:util");
 const { fingerprintSnapshot } = require("../functions/revenue_leak_test_setup_form/lib/snapshot");
+const { PRIVATE_COMMIT } = require("../functions/revenue_leak_test_setup_form/lib/workflow-store");
 const { withOperationTimeout } = require("../functions/revenue_leak_test_setup_form/lib/operation-timeout");
 const { dealLock } = require("./deal-entry-receipt");
 const { KIND: SIGNED, createStagingPolicy } = require("./single-use-policy");
@@ -80,7 +81,9 @@ function createProducer({ config, intent, patch, backend, read, clock, policy, l
     }
   }
   async function attest({ submission, session, prefill, proof, claim, epoch, observed }) {
-    check(submission.status === "succeeded" && session.status === "submitted" && prefill.status === "submitted" &&
+    const terminal = policy ? PRIVATE_COMMIT : { status: "succeeded", lastOutcome: "succeeded" };
+    check(submission.status === terminal.status && submission.lastOutcome === terminal.lastOutcome &&
+      session.status === "submitted" && prefill.status === "submitted" &&
       proof.STATUS === "consumed" && submission.rowId && observed.deal.Configuration_Version ===
         "form2cfgv1:" + submission.rowId + ":" + intent.sourceRevision &&
       submission.sessionRowId === intent.sessionRowId && proof.SESSION_ROW_ID === intent.sessionRowId &&
@@ -191,7 +194,7 @@ async function prepareSingleUseInactive(options, review) {
 async function readStaging({ config, command, publicKey, writerPrincipalHash, readAuthority, readDecision,
   readHistory, readContext, crm, store, now = Date.now }, policy) {
   try {
-    const { createJourneyCoreControlService, validateCommand } =
+    const { createJourneyCoreControlService, fingerprintPrivateInitialEvidence, RECEIPT_KIND, validateCommand } =
       require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/journey-core-service");
     const { DEAL_FIELDS } =
       require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/crm-client");
@@ -265,9 +268,8 @@ async function readStaging({ config, command, publicKey, writerPrincipalHash, re
       await policy.canonical(body.bundle);
     }
 
-    // Use the real 22bed6e staging checks with one immutable, verified source.
     // The independent Voice projection also owns billing and control history.
-    const core = createJourneyCoreControlService({
+    const readers = {
       config, now,
       evidenceStore: { async readBundle(rowId) {
         check(rowId === expected.submissionRowId);
@@ -289,8 +291,23 @@ async function readStaging({ config, command, publicKey, writerPrincipalHash, re
         check(same(rows, []));
         return rows;
       } },
-    });
-    const source = await core.readStagingSource(raw);
+    };
+    let source;
+    if (policy) {
+      // Keep the real V3 terminal state in the signed projection. No ordinary
+      // service accepts this row, including between CRM commit and signing.
+      const [bundle, live] = await Promise.all([
+        readers.evidenceStore.readBundle(expected.submissionRowId),
+        readers.crm.getDeal(expected.dealId),
+        readers.store.queryBounded(config.tables.EVENT_RECEIPT_TABLE, "CONFIGURATION_VERSION_ID",
+          expected.configurationVersionId, "RECEIVED_AT", 100, { RECEIPT_KIND }),
+      ]);
+      const sealDigest = createHash("sha256").update(Buffer.from(signature, "hex")).digest("hex");
+      const evidenceFingerprint = fingerprintPrivateInitialEvidence(config, raw, bundle, live, sealDigest);
+      source = Object.freeze({ bundle, deal: live, evidenceFingerprint, priorApproval: null });
+    } else {
+      source = await createJourneyCoreControlService(readers).readStagingSource(raw);
+    }
     check(source.priorApproval === null && HASH.test(source.evidenceFingerprint) &&
       same(events, await read(() => readHistory(key))) && same(context, await read(currentContext)) &&
       same(decision, await read(readDecision)));
