@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { createZohoMailAdapter } = require('./zoho-mail');
-const { catalystSender, mailTarget, fixture, complete, NOW, keySecret, qaMailbox, mailFrom } = require('./demo-fixture');
+const { catalystSender, originalMail, mailTarget, fixture, complete, NOW, keySecret, qaMailbox, mailFrom } = require('./demo-fixture');
 
 const operationKey = 'demo_' + 'a'.repeat(64);
 const payloadDigest = 'b'.repeat(64);
@@ -36,7 +36,7 @@ function clients() {
   const state = {
     send: data => Response.json({ status: 'success', data }),
     list: () => success([hit]),
-    content: () => raw(JSON.stringify({ status, data: { messageId: inboxId, content: content.replaceAll('\n', '\r\n') } })
+    content: () => raw(JSON.stringify({ status, data: { messageId: inboxId, content: originalMail(message) } })
       .replace('"' + inboxId + '"', inboxId)),
   };
   const outbound = catalystSender(identity, (data, url, init) => {
@@ -47,7 +47,7 @@ function clients() {
     scope: 'ZohoMail.messages.READ', dedicated: true, inboxFolderId: '300', forwardingDisabled: true,
     fetch(url, init) {
       calls.push({ url, ...init });
-      return url.endsWith('/content') ? state.content() : state.list(Number(new URL(url).searchParams.get('start')));
+      return url.endsWith('/originalmessage') ? state.content() : state.list(Number(new URL(url).searchParams.get('start')));
     } };
   const config = { enabled: true, environment: 'Development', dataCenter: 'US', keySecret, mailFrom, qaMailbox,
     ...mailTarget, inboxAccountId: '200', inboxFolderId: '300', now: () => NOW + 12000, outbound, audit };
@@ -161,8 +161,59 @@ test('folder scans are complete, stable and bound to independent content with a 
   }
   const page = start => base + '200/messages/view?folderId=300&start=' + start
     + '&limit=50&sortBy=messageId&sortorder=false&includeto=true&includesent=false&status=all';
-  assert.deepEqual(calls.map(r => r.url), [page(1), page(51), base + '200/folders/300/messages/' + inboxId
-    + '/content', page(1), page(51)]);
+  assert.deepEqual(calls.map(r => r.url), [page(1), page(51), base + '200/messages/' + inboxId
+    + '/originalmessage', page(1), page(51)]);
+});
+
+test('original message verifies folded headers and transfer encoding without rendering HTML', async () => {
+  const plain = content.replaceAll('\n', '\r\n');
+  const encoded = Buffer.from(plain).toString('base64');
+  for (const source of [
+    originalMail(message).replace('To: ' + qaMailbox, 'To: "QA" <' + qaMailbox + '>')
+      .replace('Subject: Demo internal', 'Subject: Demo\r\n internal')
+      .replace('charset="UTF-8"', 'charset=UTF-8'),
+    originalMail(message).replace(qaMailbox, '"' + qaMailbox + '" <' + qaMailbox + '>'),
+    originalMail(message).replace('8bit', 'quoted-printable').replace('·', '=C2=\r\n=B7'),
+    originalMail(message).replace('8bit', 'base64').replace(plain, encoded.slice(0, 16) + '\r\n' + encoded.slice(16)),
+  ]) {
+    const f = clients();
+    f.state.content = () => success({ messageId: inboxId, content: source });
+    const [receipt] = await f.adapter().readInbox(subject, context);
+    assert.equal(receipt.content, content);
+    assert.ok(f.calls.length === 3 && f.calls.every(c => c.method === 'GET'));
+  }
+});
+
+test('plain ASCII mail can use 7bit while preserving the signed line breaks', async () => {
+  const ascii = { ...message, content: 'Test request\nReview only.' };
+  const messageKey = keyedDigest(keySecret, 'demo-envelope/1', [operationKey, payloadDigest, JSON.stringify(ascii)]);
+  const f = clients();
+  f.state.content = () => success({ messageId: inboxId, content: originalMail(ascii).replace('8bit', '7bit') });
+  const [receipt] = await f.adapter().readInbox(subject, { ...context, messageKey });
+  assert.equal(receipt.content, ascii.content);
+});
+
+test('only the complete single-part original with matching sender, recipient, subject and body is evidence', async () => {
+  const raw = originalMail(message);
+  for (const source of [
+    ...['Cc: ' + mailFrom, 'Bcc: ' + mailFrom, 'Reply-To: ' + mailFrom, 'Resent-To: ' + qaMailbox,
+      'cOntent-Type: text/plain; charset=UTF-8', 'Content-Disposition: attachment', 'From: ' + mailFrom,
+      'Subject: ' + subject, 'To: ' + qaMailbox, 'broken header'].map(h => h + '\r\n' + raw),
+    raw.replace(mailFrom, qaMailbox), raw.replace(qaMailbox, mailFrom + ', ' + qaMailbox),
+    raw.replace(qaMailbox, '"' + mailFrom + '" <' + qaMailbox + '>'),
+    raw.replace(subject, subject + 'x'), raw.replace('text/plain', 'text/html'),
+    raw.replace('text/plain', 'multipart/alternative'), raw.replace('UTF-8', 'UTF-16'),
+    raw.replace('8bit', '7bit'), raw.replace('8bit', 'unknown'), raw.replace('8bit', 'base64'),
+    raw.replace('8bit', 'quoted-printable').replace('·', '=FF'),
+    raw.replace('8bit', 'quoted-printable').replace('·', '=ZZ'),
+    raw.replace('·', '&middot;'), raw.replace('line', 'line '), raw + '\r\n', raw.replace('\r\n', '\n'),
+    raw.replace('From: ', 'From: ' + ' '.repeat(1000)), raw + 'x'.repeat(65536),
+  ]) {
+    const f = clients();
+    f.state.content = () => success({ messageId: inboxId, content: source });
+    await assert.rejects(f.adapter().readInbox(subject, context), held);
+    assert.equal(f.calls.length, 2);
+  }
 });
 
 test('rejects bad delivery metadata, stale or ambiguous matches and changing scans', async () => {
@@ -209,7 +260,7 @@ test('aborted, rate-limited or timed out folder reads cannot continue to content
 });
 
 test('list summaries and matching subjects cannot substitute for exact content and identity', async () => {
-  for (const data of [{ messageId: sentId, content }, { messageId: inboxId, content: '<div>' + content + '</div>' },
+  for (const data of [{ messageId: sentId, content: originalMail(message) }, { messageId: inboxId, content: '<div>' + content + '</div>' },
     { messageId: inboxId, content: content + '\n' }, { messageId: inboxId, summary: content }]) {
     const f = clients();
     f.state.content = () => success(data);
@@ -231,7 +282,7 @@ test('demo ledger survives send response loss and restart, then records inbox pr
     assert.equal(calls.length, 1);
     const body = calls[0].data;
     state.list = () => success([{ ...hit, subject: body.subject, toAddress: qaMailbox }]);
-    state.content = () => success({ messageId: inboxId, content: body.content });
+    state.content = () => success({ messageId: inboxId, content: originalMail(body) });
     assert.equal((await demo.post('reconcile')).status, 303);
     assert.match(claim().inboxRef, /^inbox_[a-f0-9]{64}$/);
     assert.equal(claim().receivedAt, NOW + 12000);

@@ -43,6 +43,20 @@ iPad result still requires an approved linked call. The separate
 [encrypted stop check](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-job/README.md#separate-encrypted-stop-check)
 does not arm a visit or change telephone handling.
 
+After [PR #261](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/261)
+the private Development Job ran once on that closed practice visit with
+zero retries. Independent readback found one new encrypted progress row.
+A separate process verified the stop flag and absence of a command. Earlier
+effects and the operator journal were unchanged. Keep the Job unscheduled
+and the original proof closed. Contention, physical disconnection and a
+linked telephone result remain open.
+
+**Mail.** The historical self-check had a rendered HTML view and a plain
+text original. The [receipt reader](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence)
+now checks original message content in source. The earlier self-check used
+the owner mailbox. Verify the exact API response on the independent inbox
+before accepting any request delivery. No new send was made.
+
 **Reporting.** The five Development fact tables matched all 141 modeled
 column names, types and positions. Metadata cannot establish row freshness
 or completed imports. The private source check now reads all outbox versions
