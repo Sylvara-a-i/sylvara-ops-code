@@ -5,7 +5,7 @@ const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/secu
 const { identifier, unixMillis } = require('../functions/revenue_desk_call_gateway/lib/validation');
 const { extractAnalysis } = require('../functions/revenue_desk_call_gateway/lib/analysis');
 const { approvedDemoRoute } = require('../launch-phone-admission');
-const { normalizedIntake, displayName, intakeDigest, bounded } = require('../launch-catch-handoff');
+const { normalizedIntake, displayName, intakeDigest, bounded, launchOperationKey } = require('../launch-catch-handoff');
 
 function exact(value, names) {
   check(value && Object.getPrototypeOf(value) === Object.prototype
@@ -183,6 +183,22 @@ async function observation(verified, plan, options) {
   return { kind, common, facts, digest: evidenceDigest(keySecret, { kind, common, facts }), invalid };
 }
 
+function restorePlan(ledger, plans, secret, row, historical = false) {
+  const saved = JSON.parse(row.snapshot);
+  const source = historical ? saved : plans.find(p => p.route.authorizationId === saved.route.authorizationId);
+  const plan = selectProfile(source, secret, saved);
+  check(JSON.stringify(plan) === row.snapshot);
+  ledger.visit(plan);
+  return plan;
+}
+
+function verifyPair(secret, plan, mapping, ended, analyzed) {
+  const { binding, journeyId, authorizationId } = plan.route;
+  check(mapping.journeyId === journeyId && mapping.authorizationId === authorizationId
+    && mapping.operationKey === launchOperationKey(secret, binding, journeyId));
+  return assemble(secret, mapping, ended, analyzed);
+}
+
 function assemble(secret, mapping, ended, analyzed) {
   check(ended.common === analyzed.common && ended.facts === null && analyzed.facts
     && ended.digest === evidenceDigest(secret, ended) && analyzed.digest === evidenceDigest(secret, analyzed));
@@ -192,5 +208,5 @@ function assemble(secret, mapping, ended, analyzed) {
     payloadDigest: intakeDigest(secret, { issue, serviceAddress, callbackNumber }, evidenceKey) };
 }
 
-module.exports = { preparePlan, selectProfile, fromForm, variables, lineKey, observation, assemble, exact,
+module.exports = { preparePlan, selectProfile, restorePlan, verifyPair, fromForm, variables, lineKey, observation, assemble, exact,
   evidenceDigest, line, withoutNumbers, companyPattern, hoursPattern, servicePattern, zipPattern, screenText };

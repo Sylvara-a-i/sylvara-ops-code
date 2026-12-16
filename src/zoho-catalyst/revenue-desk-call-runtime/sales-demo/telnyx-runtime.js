@@ -38,7 +38,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       && ![keySecret, eventSecret].includes(toolSecret)
       && typeof effects?.claimCommand === 'function' && typeof effects.claimNotification === 'function');
   }
-  check(config.mode === 'offline_synthetic_v04'
+  check((config.mode === 'offline_synthetic_v04' || (receiptOnly && config.mode === 'development_receipt_v04'))
     && ['readRoute', 'readConsent'].every(name => typeof t[name] === 'function')
     && (Object.hasOwn(t, 'callIndex') ? !Object.hasOwn(t, 'readConversation') : typeof t.readConversation === 'function')
     && typeof effects?.commit === 'function' && typeof effects.verify === 'function'

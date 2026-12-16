@@ -32,7 +32,10 @@ function setup() {
       }
       if (sql.endsWith("EVENT_KIND = 'mail_self_check' LIMIT 3")) return state.diagnostic || [];
       const match = /WHERE (OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
-      if (match) return rows.filter(r => r[match[1]] === match[2]).map(r => ({ DemoOperatorEventsV1: r }));
+      if (match) {
+        const results = rows.filter(r => r[match[1]] === match[2]).map(r => ({ DemoOperatorEventsV1: r }));
+        return state.onLookup ? state.onLookup(match[2], results) : results;
+      }
       assert.match(sql, /EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1/);
       return rows.length ? [{ DemoOperatorEventsV1: rows.at(state.seed ?? -1) }] : [];
     } }) };
@@ -401,6 +404,107 @@ test('a manual GET cannot select another browser, operator, assignment or generi
   assert.equal((await s.visit(path)).statusCode, 403);
   assert.equal(reads, 0);
   assert.equal(s.writes, 1);
+});
+
+test('plain tablet views recheck the assignment and visit even for a waiting result without a second receipt read', async () => {
+  for (const view of ['/request', '/operations', 'display']) {
+    for (const fault of ['none', 'lost', 'changed']) {
+      const s = await officeVisit();
+      const path = view === 'display' ? await cleanLink(s) : view;
+      const operation = s.rows[0].OPERATION_KEY;
+      const offset = s.queries.length;
+      let reads = 0;
+      s.readResult = (scope, link, signal) => {
+        assert.deepEqual(scope, s.scope);
+        assert.deepEqual(link, s.link);
+        assert.equal(signal.aborted, false);
+        reads++;
+        if (fault === 'lost') s.rows.shift();
+        if (fault === 'changed') s.rows[0].CONTENT = JSON.stringify({ ...link, seal: '4'.repeat(64) });
+        return fault === 'changed' ? s.result : null;
+      };
+      const response = await s.visit(path);
+      const queries = s.queries.slice(offset);
+      assert.equal(queries.filter(sql => sql.includes(operation)).length, 2);
+      assert.equal(reads, 1);
+      assert.equal(s.writes, 1);
+      assert.deepEqual(s.calls, []);
+      if (fault === 'none') {
+        assert.equal(queries.filter(sql => sql.includes("EVENT_KIND = 'visit'")).length, 2);
+        assert.equal(response.statusCode, 200);
+        assert.match(response.body, /Harbor Plumbing/);
+        if (view === '/request') checkPath(response, 'Check for request');
+      } else {
+        assert.doesNotMatch(response.body, /Slow drain|0109|Verified ·|check-request|check-office/);
+        if (view === 'display') assert.doesNotMatch(response.body, /Harbor Plumbing/);
+        else assert.match(response.body, /verification on hold/);
+      }
+    }
+  }
+});
+
+test('the final assignment read shares the original deadline and a late reply cannot reveal a result', async t => {
+  const s = await officeVisit();
+  const path = await cleanLink(s);
+  const waiting = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let reads = 0;
+  let signal;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  s.readResult = (_scope, _link, active) => {
+    reads++;
+    signal = active;
+    t.mock.timers.tick(4000);
+    return s.result;
+  };
+  s.onLookup = (key, rows) => {
+    if (!reads || key !== s.rows[0].OPERATION_KEY) return rows;
+    waiting.resolve(true);
+    return release.promise.then(() => rows);
+  };
+  try {
+    const pending = s.visit(path);
+    assert.equal(await Promise.race([waiting.promise, pending]), true);
+    t.mock.timers.tick(499);
+    assert.equal(signal.aborted, false);
+    t.mock.timers.tick(1);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(signal.aborted, true);
+    release.resolve();
+    const response = await pending;
+    assert.match(response.body, /No active visit/);
+    assert.doesNotMatch(response.body, /Harbor|Slow drain|0109|Verified ·/);
+    assert.equal(reads, 1);
+    assert.deepEqual(s.calls, []);
+  } finally {
+    release.resolve();
+    t.mock.timers.reset();
+  }
+});
+
+test('a result arriving after expiry or replacement cannot display either company or a stale action', async () => {
+  for (const view of ['/request', '/operations', 'display']) {
+    for (const fault of ['expired', 'replaced']) {
+      const s = await officeVisit();
+      const path = view === 'display' ? await cleanLink(s) : view;
+      let reads = 0;
+      s.readResult = async () => {
+        reads++;
+        if (fault === 'expired') s.time = s.scope.visit.expiresAt;
+        else {
+          assert.equal((await s.visit('/stop', { proof: (await s.visit('/prepare')).token })).statusCode, 303);
+          assert.equal((await s.visit('/start', { ...sample, companyName: 'Beacon Plumbing',
+            proof: (await s.visit('/prepare')).token })).statusCode, 303);
+        }
+        return s.result;
+      };
+      const response = await s.visit(path);
+      assert.equal(response.statusCode, view === 'display' ? 200 : 409);
+      assert.doesNotMatch(response.body, /Harbor|Beacon|Slow drain|0109|Verified ·|check-request|check-office/);
+      assert.equal(reads, 1);
+      assert.deepEqual(s.calls, []);
+    }
+  }
 });
 
 test('manual checks close on expiry, another device replacing the visit or a change during readback', async () => {

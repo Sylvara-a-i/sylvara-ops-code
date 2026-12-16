@@ -2,11 +2,11 @@
 
 const { openTabletAccess } = require('./ui-access');
 const { check, openLedger } = require('./ledger');
-const { preparePlan, selectProfile, fromForm, lineKey, observation, assemble, variables, exact } = require('./evidence');
-const { notifyOnce, reconcile } = require('./notifications');
+const { preparePlan, restorePlan, fromForm, lineKey, observation, verifyPair, variables, exact } = require('./evidence');
+const { notifyOnce, reconcile, refreshReceipt: checkReceipt } = require('./notifications');
 const { render, response } = require('./views');
 const { callbackUrls, catalystCallback, validateHeaders, dispatch } = require('./telnyx-callbacks');
-const { createDemoMailEnvelope, launchOperationKey } = require('../launch-catch-handoff');
+const { createDemoMailEnvelope } = require('../launch-catch-handoff');
 const { createDemoPhoneCandidate, authenticated } = require('../launch-phone-admission');
 const { keyedDigest, callLookupKey } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { e164, identifier, unixMillis } = require('../functions/revenue_desk_call_gateway/lib/validation');
@@ -75,20 +75,8 @@ function createDemo(options = {}) {
     sessions.set(digest, { digest, role, owner: identifier(owner, 'operator'),
       expiresAt: unixMillis(expiresAt, 'session') });
   }
-  const ledger = openLedger(config.database, now, (plan, mapping, ended, analyzed) => {
-    const { binding, journeyId, authorizationId } = plan.route;
-    check(mapping.journeyId === journeyId && mapping.authorizationId === authorizationId
-      && mapping.operationKey === launchOperationKey(keySecret, binding, journeyId));
-    return assemble(keySecret, mapping, ended, analyzed);
-  });
-  function restore(row, historical = false) {
-    const saved = JSON.parse(row.snapshot);
-    const source = historical ? saved : plans.find(p => p.route.authorizationId === saved.route.authorizationId);
-    const plan = selectProfile(source, keySecret, saved);
-    check(JSON.stringify(plan) === row.snapshot);
-    ledger.visit(plan);
-    return plan;
-  }
+  const ledger = openLedger(config.database, now, verifyPair.bind(null, keySecret));
+  const restore = (row, historical) => restorePlan(ledger, plans, keySecret, row, historical);
 
   function phone(plan) {
     const { prepared } = ledger.visit(plan);
@@ -145,24 +133,7 @@ function createDemo(options = {}) {
     signal?.throwIfAborted();
     const shared = config.telnyx?.tablet;
     if (shared ? typeof confirmVisit !== 'function' : !access.reserveReceiptCheck(row)) return;
-    let closed = false;
-    try {
-      await reconcile(plan, row, ledger, { keySecret, qaMailbox, mailFrom, readInbox: config.readInbox,
-        telnyx: config.telnyx, timeoutMs, now, signal,
-        async beforeInbox(winner) {
-          const slot = await config.telnyx.effects.reserveInboxCheck(row, winner, now, signal);
-          signal?.throwIfAborted();
-          closed = slot?.closed === true;
-          if (slot?.until === undefined) return null;
-          await confirmVisit();
-          return slot;
-        } });
-    } catch {
-      // Missing or ambiguous evidence stays unverified. Always re-read the
-      // current ledger and session before rendering, even on a failed check.
-      signal?.throwIfAborted();
-    }
-    return closed;
+    return checkReceipt(config, ledger, plan, row, confirmVisit, signal);
   }
 
   async function handle(request) {
