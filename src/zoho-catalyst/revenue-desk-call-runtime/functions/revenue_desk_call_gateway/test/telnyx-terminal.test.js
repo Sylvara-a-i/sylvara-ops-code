@@ -9,6 +9,9 @@ const { queryClientReport } = require('../lib/reporting');
 const { projectRawUsageEvidence } = require('../lib/raw-usage-evidence');
 const { createCatalystStore } = require('../lib/catalyst-store');
 const { contract } = require('../lib/service-area-tool');
+const { declarationFingerprint } = require('../lib/service-area-configuration');
+const { loadPostalSnapshot } = require('../lib/postal-index-loader');
+const manifest = require('../contracts/postal-snapshot.json');
 const { runtimeFixture, authorizationRows, payloadInbound, eventPayload, NOW } = require('./runtime-fixture');
 const { createAnalyticsClient } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/analytics-client');
 const { TARGET_TABLE_NAMES } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/config');
@@ -26,7 +29,8 @@ function signed(kind, facts, key) {
     key.privateKey).toString('hex') }];
 }
 
-function setup({ historical = false, legacyId = false } = {}) {
+function setup({ historical = false, legacyId = false, approvedZip = false,
+  zipConfirmedAt = '2026-08-20T11:30:00.000Z' } = {}) {
   const { config, store, clock } = runtimeFixture();
   clock.value = NOW - 5000;
   const entries = new Map();
@@ -68,6 +72,15 @@ function setup({ historical = false, legacyId = false } = {}) {
     return { binding, admissionRef, admissionKey: admission.publicKey, terminalKey: terminal.publicKey,
       readAdmission: async () => signed('admission', entry, admission),
       readTerminal: async () => signed('terminal', connection, terminal), ...changes.sources };
+  }
+  if (approvedZip) {
+    const [version] = rows('CONFIGURATION_VERSION_TABLE');
+    const serviceArea = { cities: [], zips: ['66215'] };
+    version.CONFIGURATION_JSON = JSON.stringify({ ...JSON.parse(version.CONFIGURATION_JSON), serviceArea,
+      serviceAreaResolution: { schemaVersion: 1, approvedCoverage: { status: 'contractor_approved', ...serviceArea },
+        policy: {}, snapshotSha256: manifest.sha256,
+        confirmation: { confirmedAt: zipConfirmedAt, reference: 'synthetic_geography_review',
+          declarationSha256: declarationFingerprint(serviceArea) } } });
   }
   if (!legacyId) {
     store.authorizationRows = rows('DEPLOYMENT_TABLE').flatMap((row, index) => {
@@ -1105,4 +1118,372 @@ test('provider comparison cancels on timeout, rejects moving sources and require
     return result;
   });
   await assert.rejects(changing.reconcileReportSources(), { code: 'TELNYX_EVIDENCE_HELD' });
+});
+
+function intakeInput(f, index = 1, { intake, confirmation, capture } = {}) {
+  const candidate = f.candidate(index);
+  const read = (kind, signer) => async (reference, signal) => {
+    assert.ok(Object.isFrozen(reference) && signal instanceof AbortSignal && !signal.aborted);
+    const [{ facts: connection }] = await candidate.readTerminal();
+    assert.deepEqual(reference, { scope: id(canonicalJson(candidate.binding)),
+      admissionDigest: connection.admissionDigest, challenge: reference.challenge });
+    assert.match(reference.challenge, /^[a-f0-9]{64}$/);
+    const facts = { ...reference, observedAt: f.clock.value, admissionSeal: connection.admissionSeal,
+      terminalDigest: id(canonicalJson(connection)), conversationRef: connection.conversationRef,
+      requestRef: id('request-' + index), callbackRef: id('callback-' + index), confirmedAt: connection.connectedAt + 500 };
+    const fields = kind === 'intake' ? { status: 'complete', service: 'water heaters', zip: '66215',
+      addressKind: 'physical', customerType: 'new', urgency: 'routine', requestedAction: 'callback',
+      capturedAt: connection.connectedAt + 1000, ...intake } : { status: 'confirmed_final', ...confirmation };
+    const result = signed(kind, { ...facts, ...fields }, signer);
+    if (capture) capture[kind] = result;
+    return result;
+  };
+  return { ...candidate, postalSnapshot: loadPostalSnapshot({ allowSynthetic: true }),
+    readIntake: read('intake', terminal), readConfirmation: read('confirmation', admission) };
+}
+
+const intakeService = (f, telnyxTerminal = intakeInput(f)) => createRuntimeService({ ...f.host, telnyxTerminal });
+const intakeReceipts = f => f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_intake');
+const requestOwners = f => f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_request');
+
+test('signed intake respects approved geography and service fit through the real Analytics rollup', async () => {
+  const f = setup({ approvedZip: true });
+  const cases = [
+    [{}, 'potential_job'], [{ urgency: 'urgent' }, 'urgent_potential_job'],
+    [{ zip: '66212' }, 'out_of_area'], [{ service: 'septic pumping' }, 'unsupported_service'],
+    [{ customerType: 'existing' }, 'existing_customer'], [{ service: 'unlisted' }, 'unresolved'],
+    [{ requestedAction: 'information' }, 'other_general_inquiry'], [{ requestedAction: 'none' }, 'unresolved'],
+  ];
+  const indexes = cases.map((_, i) => i + 1);
+  for (const index of indexes) {
+    const [intake, outcome] = cases[index - 1];
+    await f.connected(index);
+    f.clock.value += 1000;
+    const deployment = structuredClone(f.deployment);
+    assert.deepEqual(await intakeService(f, intakeInput(f, index, { intake })).recordIntake(),
+      { status: 'IntakeVerifiedReportHeld', duplicate: false });
+    assert.deepEqual(f.deployment, deployment);
+    const row = f.calls.at(-1);
+    const canonical = JSON.parse(row.CANONICAL_CALL_JSON);
+    assert.equal(row.CALL_VERSION, 3);
+    assert.equal(row.PROCESSING_STATE, 'Analyzed');
+    assert.equal(row.HANDLED_RECORDED, true);
+    assert.equal(row.OUTCOME, outcome);
+    assert.equal(canonical.outcome, outcome);
+    assert.equal(canonical.urgency, intake.urgency || 'routine');
+    if (outcome === 'other_general_inquiry') assert.equal(canonical.officeFollowUpRequired, false);
+    if (outcome === 'potential_job') assert.equal(canonical.officeFollowUpRequired, true);
+    assert.equal(Object.hasOwn(canonical, 'bookableOpportunity'), false);
+    assert.equal(intakeReceipts(f).length, index);
+    assert.equal(requestOwners(f).length, index);
+    const stored = JSON.stringify([canonical, JSON.parse(intakeReceipts(f).at(-1).EVENT_DATA_JSON),
+      JSON.parse(requestOwners(f).at(-1).EVENT_DATA_JSON)]);
+    assert.doesNotMatch(stored, /water heaters|septic pumping|unlisted|"6621[25]"|callbackRef|requestRef|transcript|callerName|callbackNumber/);
+    for (const key of ['request-', 'callback-']) assert.ok(!stored.includes(id(key + index)));
+  }
+  await expire(f);
+  const input = inventoryInput(f, indexes);
+  const proof = await inventory(f, input);
+  assert.equal(proof.connectedCalls, cases.length);
+  // Expiry and the report hold advance the source watermark in the same tick.
+  assert.ok(Date.parse(f.deployment.UPDATED_AT) > f.clock.value);
+  await assert.rejects(preparation(f, input, proof.inventoryDigest).prepareReportSources(),
+    { code: 'TELNYX_EVIDENCE_HELD' });
+  f.clock.value += 1000;
+  const prepared = await preparation(f, input, proof.inventoryDigest).prepareReportSources();
+  const batch = syntheticSync(f);
+  assert.equal(await batch.sync(prepared.candidates), 'Idle');
+  const [day] = batch.tables.get('daily_metric').values();
+  assert.equal(day.TOTAL_CALLS_HANDLED, cases.length);
+  assert.equal(day.QUALIFIED_OPPORTUNITIES, 2);
+  assert.equal(day.URGENT_REQUESTS, 1);
+  assert.equal(day.EXISTING_CUSTOMER_CALLS, 1);
+  assert.equal(day.WRONG_FIT_CALLS, 2);
+  assert.equal(day.GENERAL_INQUIRY_CALLS, 1);
+  assert.equal(day.UNRESOLVED_CALLS, 2);
+  const reads = await analyticsFixture(f, batch.tables);
+  assert.deepEqual(reads.data.call.map(row => row.OUTCOME).sort(), cases.map(([, outcome]) => outcome).sort());
+  assert.ok(reads.data.call.every(row => row.BOOKABLE_OPPORTUNITY === null && row.NOTIFICATION_STATE === null
+    && row.DURATION_MILLISECONDS === null && row.VALUE_MINOR_UNITS === null));
+  assert.equal(reads.data.call.find(row => row.OUTCOME === 'urgent_potential_job').OFFICE_FOLLOW_UP_REQUIRED, true);
+  assert.equal((await reportSources(f, input, reads.read).reconcileReportSources()).status,
+    'AnalyticsSourcesMatchedReportHeld');
+  assert.equal(batch.tables.get('final_test_result').size, 0);
+  assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
+  for (const table of ['NOTIFICATION_TABLE', 'ANALYTICS_OUTBOX_TABLE', 'OPERATION_TABLE']) {
+    assert.equal(f.rows(table).length, 0);
+  }
+});
+
+test('signed intake never turns an unconfirmed ZIP into a qualified opportunity', async () => {
+  const f = setup();
+  await f.connected();
+  f.clock.value += 1000;
+  await intakeService(f).recordIntake();
+  assert.equal(f.calls[0].OUTCOME, 'unresolved');
+  await expire(f);
+  assert.equal((await inventory(f, inventoryInput(f, [1]))).connectedCalls, 1);
+});
+
+test('signed intake rejects ZIP approval after admission even if it predates connection', async () => {
+  const f = setup({ approvedZip: true, zipConfirmedAt: new Date(NOW - 4999).toISOString() });
+  await f.connected();
+  const before = structuredClone(f.host.store.rows);
+  await assert.rejects(intakeService(f).recordIntake(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.deepEqual(f.host.store.rows, before);
+});
+
+test('signed intake after expiry invalidates both earlier preparation and the prior Analytics call', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected();
+  await expire(f);
+  const input = inventoryInput(f, [1]);
+  const old = await inventory(f, input);
+  const prior = await analyticsFixture(f);
+  await intakeService(f).recordIntake();
+  const current = await inventory(f, input);
+  assert.notEqual(current.inventoryDigest, old.inventoryDigest);
+  assert.equal(current.connectedCalls, 1);
+  const held = { code: 'TELNYX_EVIDENCE_HELD' };
+  await assert.rejects(preparation(f, input, old.inventoryDigest).prepareReportSources(), held);
+  await assert.rejects(reportSources(f, input, prior.read).reconcileReportSources(), held);
+  const { read } = await analyticsFixture(f);
+  assert.equal((await reportSources(f, input, read).reconcileReportSources()).inventoryDigest, current.inventoryDigest);
+});
+
+test('signed intake rejects premature, malformed, mismatched or replayed evidence without writes', async () => {
+  const f = setup({ approvedZip: true });
+  const held = { code: 'TELNYX_EVIDENCE_HELD' };
+  await f.admit();
+  await assert.rejects(intakeService(f).recordIntake(), held);
+  await f.run();
+  f.clock.value += 1000;
+  const before = structuredClone(f.host.store.rows);
+  const candidate = intakeInput(f);
+  assert.equal(createRuntimeService(f.host).recordIntake, undefined);
+  assert.deepEqual(Object.keys(intakeService(f)), ['recordIntake']);
+  assert.throws(() => intakeService(f, { ...candidate, readConfirmation: candidate.readIntake }), held);
+  assert.throws(() => intakeService(f, { ...candidate, readIntake: undefined }), held);
+  assert.throws(() => intakeService(f, { ...inventoryInput(f, [1]), readIntake: candidate.readIntake }), held);
+  await assert.rejects(intakeService(f).recordIntake({ outcome: 'potential_job' }), held);
+  const foreign = id('foreign');
+  for (const intake of [
+    { status: 'partial' }, { transcript: 'unexpected' }, { zip: 'invalid' }, { urgency: 'unknown' },
+    { addressKind: 'po_box' }, { service: ' water heaters' },
+    { customerType: 'unknown' }, { requestedAction: 'dispatch' }, { capturedAt: NOW - 4000 },
+    { capturedAt: NOW - 1000 }, { admissionSeal: foreign }, { terminalDigest: foreign },
+    { conversationRef: foreign }, { challenge: foreign }, { observedAt: f.clock.value - 1 },
+  ]) await assert.rejects(intakeService(f, intakeInput(f, 1, { intake })).recordIntake(), held);
+  for (const confirmation of [
+    { status: 'unconfirmed' }, { callbackRef: foreign }, { requestRef: foreign },
+    { scope: foreign }, { admissionDigest: foreign }, { confirmedAt: NOW - 5000 }, { observedAt: f.clock.value + 1 },
+  ]) await assert.rejects(intakeService(f, intakeInput(f, 1, { confirmation })).recordIntake(), held);
+  for (const shared of [
+    { confirmedAt: NOW - 5000 }, { callbackRef: 'invalid' }, { requestRef: id('callback-1') },
+    { conversationRef: foreign }, { admissionSeal: foreign }, { terminalDigest: foreign },
+  ]) await assert.rejects(intakeService(f, intakeInput(f, 1, { intake: shared, confirmation: shared })).recordIntake(), held);
+  for (const override of [
+    { readIntake: async () => [] },
+    { readConfirmation: async (...args) => signed('confirmation', (await candidate.readConfirmation(...args))[0].facts, terminal) },
+    { readIntake: async (...args) => signed('intake', (await candidate.readIntake(...args))[0].facts, admission) },
+  ]) await assert.rejects(intakeService(f, { ...candidate, ...override }).recordIntake(), held);
+  assert.deepEqual(f.host.store.rows, before);
+  const capture = {};
+  await intakeService(f, intakeInput(f, 1, { capture })).recordIntake();
+  assert.equal(capture.intake[0].facts.challenge, capture.confirmation[0].facts.challenge);
+  const settled = structuredClone(f.host.store.rows);
+  await assert.rejects(intakeService(f, { ...candidate, readIntake: async () => capture.intake,
+    readConfirmation: async () => capture.confirmation }).recordIntake(), held);
+  await assert.rejects(intakeService(f, intakeInput(f, 1, { intake: { urgency: 'urgent' } })).recordIntake(), held);
+  assert.deepEqual(f.host.store.rows, settled);
+});
+
+test('signed intake cannot attribute one request to two distinct connected calls', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected(1);
+  await f.connected(2);
+  f.clock.value += 1000;
+  await intakeService(f).recordIntake();
+  const before = structuredClone(f.host.store.rows);
+  const shared = { requestRef: id('request-1') };
+  await assert.rejects(intakeService(f, intakeInput(f, 2, { intake: shared, confirmation: shared })).recordIntake(),
+    { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.deepEqual(f.host.store.rows, before);
+  assert.equal(f.deployment.HANDLED_COUNT, 2);
+  assert.equal(f.calls[1].OUTCOME, 'unresolved');
+  assert.equal(intakeReceipts(f).length, 1);
+  await expire(f);
+  const input = inventoryInput(f, [1, 2]);
+  assert.equal((await inventory(f, input)).connectedCalls, 2);
+});
+
+test('signed intake keeps both counted admissions when two workers race for one request', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected(1);
+  await f.connected(2);
+  const counted = structuredClone(f.deployment);
+  const shared = { requestRef: id('one-request') };
+  const record = index => intakeService(f, intakeInput(f, index, { intake: shared, confirmation: shared })).recordIntake();
+  const results = await Promise.allSettled([1, 2].map(record));
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  const winner = results.findIndex(r => r.status === 'fulfilled');
+  const loser = 1 - winner;
+  assert.deepEqual(results[winner].value, { status: 'IntakeVerifiedReportHeld', duplicate: false });
+  assert.equal(results[loser].reason.code, 'TELNYX_EVIDENCE_HELD');
+  assert.equal(f.calls[winner].OUTCOME, 'potential_job');
+  assert.equal(f.calls[loser].OUTCOME, 'unresolved');
+  for (const rows of [requestOwners(f), intakeReceipts(f)]) {
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].CALL_KEY, f.calls[winner].CALL_KEY);
+  }
+  assert.deepEqual(f.deployment, counted);
+  const before = structuredClone(f.host.store.rows);
+  f.clock.value += 1000;
+  assert.deepEqual(await record(winner + 1), { status: 'IntakeVerifiedReportHeld', duplicate: true });
+  await assert.rejects(record(loser + 1), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.deepEqual(f.host.store.rows, before);
+  await expire(f);
+  assert.equal((await inventory(f, inventoryInput(f, [1, 2]))).connectedCalls, 2);
+});
+
+test('signed intake reconciles a lost request claim response before recording the result', async () => {
+  for (const changed of [false, true]) {
+    const f = setup({ approvedZip: true });
+    await f.connected();
+    const insert = f.host.store.insertUnique.bind(f.host.store);
+    const attempts = [];
+    f.host.store.insertUnique = async (...args) => {
+      const kind = args[2].RECEIPT_KIND;
+      attempts.push(kind);
+      const result = await insert(...args);
+      if (kind === 'telnyx_request') {
+        if (changed) requestOwners(f)[0].CALL_KEY = 'call_' + id('foreign');
+        throw new Error('lost request confirmation');
+      }
+      return result;
+    };
+    if (changed) {
+      await assert.rejects(intakeService(f).recordIntake(), { code: 'TELNYX_EVIDENCE_HELD' });
+      assert.deepEqual(attempts, ['telnyx_request']);
+      assert.equal(f.calls[0].CALL_VERSION, 2);
+    } else {
+      assert.equal((await intakeService(f).recordIntake()).status, 'IntakeVerifiedReportHeld');
+      assert.deepEqual(attempts, ['telnyx_request', 'telnyx_intake']);
+      assert.equal(requestOwners(f)[0].CALL_KEY, f.calls[0].CALL_KEY);
+      assert.equal(f.calls[0].CALL_VERSION, 3);
+    }
+    assert.equal(f.deployment.HANDLED_COUNT, 1);
+  }
+});
+
+test('signed intake never reconstructs missing, replaced or swapped request owners on inventory or replay', async () => {
+  const held = { code: 'TELNYX_EVIDENCE_HELD' };
+  for (const change of ['missing', 'replaced', 'swapped']) {
+    const f = setup({ approvedZip: true });
+    for (const index of [1, 2]) {
+      await f.connected(index);
+      await intakeService(f, intakeInput(f, index)).recordIntake();
+    }
+    await expire(f);
+    const input = inventoryInput(f, [1, 2]);
+    assert.equal((await inventory(f, input)).connectedCalls, 2);
+    const [first, second] = requestOwners(f);
+    if (change === 'missing') f.receipts.splice(f.receipts.indexOf(first), 1);
+    else if (change === 'replaced') first.ROWID = '999';
+    else [first.EVENT_KEY, second.EVENT_KEY] = [second.EVENT_KEY, first.EVENT_KEY];
+    const before = structuredClone(f.host.store.rows);
+    await assert.rejects(inventory(f, input), held);
+    await assert.rejects(intakeService(f).recordIntake(), held);
+    assert.deepEqual(f.host.store.rows, before);
+  }
+});
+
+test('signed intake allows only one of two competing classifications for the same call', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected();
+  const results = await Promise.allSettled(['routine', 'urgent'].map(urgency =>
+    intakeService(f, intakeInput(f, 1, { intake: { urgency } })).recordIntake()));
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal(results.find(r => r.status === 'rejected').reason.code, 'TELNYX_EVIDENCE_HELD');
+  assert.equal(intakeReceipts(f).length, 1);
+  assert.equal(f.calls[0].OUTCOME, results[0].status === 'fulfilled' ? 'potential_job' : 'urgent_potential_job');
+  await expire(f);
+  assert.equal((await inventory(f, inventoryInput(f, [1]))).connectedCalls, 1);
+});
+
+test('signed intake survives lost receipt acknowledgment and duplicate terminal delivery without a second count', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected();
+  f.clock.value += 1000;
+  const insert = f.host.store.insertUnique.bind(f.host.store);
+  let lost = false;
+  f.host.store.insertUnique = async (...args) => {
+    const result = await insert(...args);
+    if (!lost && args[2].RECEIPT_KIND === 'telnyx_intake') {
+      lost = true;
+      throw new Error('lost confirmation');
+    }
+    return result;
+  };
+  await intakeService(f).recordIntake();
+  assert.equal(lost, true);
+  const settled = structuredClone(f.host.store.rows);
+  f.clock.value += 1000;
+  const duplicate = { status: 'IntakeVerifiedReportHeld', duplicate: true };
+  assert.deepEqual(await intakeService(f).recordIntake(), duplicate);
+  assert.deepEqual(await f.run(), duplicate);
+  assert.deepEqual(f.host.store.rows, settled);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  assert.equal(intakeReceipts(f).length, 1);
+});
+
+test('signed intake resumes only the committed projection after an interrupted call update', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected();
+  const held = { code: 'TELNYX_EVIDENCE_HELD' };
+  const mutate = f.host.store.mutate.bind(f.host.store);
+  let attempts = 0;
+  f.host.store.mutate = async (...args) => {
+    if (args[3] !== 'CALL_VERSION') return mutate(...args);
+    if (++attempts === 1) throw new Error('interrupted before update');
+    await mutate(...args);
+    throw new Error('lost update response');
+  };
+  await assert.rejects(intakeService(f).recordIntake(), held);
+  const [owner] = structuredClone(intakeReceipts(f));
+  assert.ok(owner);
+  assert.equal(f.calls[0].CALL_VERSION, 2);
+  await expire(f);
+  const input = inventoryInput(f, [1]);
+  await assert.rejects(inventory(f, input), held);
+  await assert.rejects(intakeService(f, intakeInput(f, 1, { intake: { urgency: 'urgent' } })).recordIntake(), held);
+  assert.equal(attempts, 1);
+  assert.equal((await intakeService(f).recordIntake()).status, 'IntakeVerifiedReportHeld');
+  assert.equal(attempts, 2);
+  assert.deepEqual(intakeReceipts(f), [owner]);
+  assert.equal(f.calls[0].CALL_VERSION, 3);
+  assert.equal(f.calls[0].OUTCOME, 'potential_job');
+  assert.equal((await inventory(f, input)).connectedCalls, 1);
+});
+
+test('signed intake requires the sealed receipt and analyzed call together at inventory readback', async () => {
+  for (const alter of [
+    (f, receipt) => f.receipts.splice(f.receipts.indexOf(receipt), 1),
+    (f, receipt) => { receipt.PAYLOAD_FINGERPRINT = id('other'); },
+    (f, receipt) => { receipt.EVENT_DATA_JSON = '{}'; },
+    (f, receipt) => { f.receipts.push({ ...receipt, ROWID: '999' }); },
+    (f, receipt, initial) => { f.calls[0] = initial; },
+    f => { f.calls[0].CANONICAL_CALL_JSON = f.calls[0].CANONICAL_CALL_JSON.replace('routine', 'urgent'); },
+  ]) {
+    const f = setup({ approvedZip: true });
+    await f.connected();
+    const initial = structuredClone(f.calls[0]);
+    f.clock.value += 1000;
+    await intakeService(f).recordIntake();
+    await expire(f);
+    alter(f, intakeReceipts(f)[0], initial);
+    const before = structuredClone(f.host.store.rows);
+    await assert.rejects(inventory(f, inventoryInput(f, [1])), { code: 'TELNYX_EVIDENCE_HELD' });
+    assert.deepEqual(f.host.store.rows, before);
+  }
 });

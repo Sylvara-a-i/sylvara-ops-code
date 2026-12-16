@@ -6,6 +6,7 @@ const { KeyObject, randomUUID, verify } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { canonicalJson, sha256, callFact, deploymentFact, normalizeFactTimestamps, createOutboxRow } = require('./analytics-outbox');
 const { crmReportSourceSet } = require('./crm-report-outbox');
+const { verifiedIntake, projection } = require('./telnyx-intake');
 const { keyedDigest, publicCorrelationId } = require('./security');
 const { invariant } = require('./errors');
 const { assertStoppedReportEvidence } = require('./route-control-service');
@@ -98,6 +99,15 @@ function createTerminalReader(input, runtime) {
   if (prepareSources) requireEvidence(!compareSources && digest(expectedInventory));
   const inventoryOnly = compareSources || prepareSources
     || readAdmissionInventory !== undefined || readTerminalInventory !== undefined;
+  const intakeOnly = ['readIntake', 'readConfirmation', 'postalSnapshot'].some(name => Object.hasOwn(input, name));
+  if (intakeOnly) {
+    exact(input, ['binding', 'admissionKey', 'terminalKey', 'admissionRef', 'readAdmission', 'readTerminal',
+      'readIntake', 'readConfirmation', ...(Object.hasOwn(input, 'postalSnapshot') ? ['postalSnapshot'] : [])]);
+    const readers = [readAdmission, readTerminal, input.readIntake, input.readConfirmation];
+    requireEvidence(!inventoryOnly && readers.every(reader => typeof reader === 'function') && new Set(readers).size === 4);
+  }
+  const intakeReaders = intakeOnly && Object.freeze({ admissionKey, terminalKey, readIntake: input.readIntake,
+    readConfirmation: input.readConfirmation, postalSnapshot: input.postalSnapshot });
   if (inventoryOnly) exact(input, ['binding', 'admissionKey', 'terminalKey',
     'readAdmissionInventory', 'readTerminalInventory', ...(compareSources ? ['readCompleteScope'] : []),
     ...(prepareSources ? ['prepareForInventoryDigest'] : [])]);
@@ -165,7 +175,8 @@ function createTerminalReader(input, runtime) {
     const evidence = canonicalJson(data);
     return {
       EVENT_KEY: key, RECEIPT_KIND: 'telnyx_' + kind,
-      EVENT_TYPE: terminal ? 'connected_ended' : kind === 'admission' ? 'admitted' : kind + '_owner',
+      EVENT_TYPE: terminal ? 'connected_ended' : kind === 'admission' ? 'admitted'
+        : kind === 'intake' ? 'intake_verified' : kind + '_owner',
       CALL_KEY: binding.callKey, CORRELATION_ID: binding.correlationId, DEPLOYMENT_ID: pin.deploymentId,
       EVENT_DATA_JSON: evidence, PAYLOAD_FINGERPRINT: seal('evidence', evidence),
       SOURCE_ENVIRONMENT: config.environment, SOURCE_REVISION: config.sourceRevision,
@@ -260,17 +271,21 @@ function createTerminalReader(input, runtime) {
     const group = (kind, limit) => store.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId,
       'RECEIVED_AT', limit, { RECEIPT_KIND: kind });
     // One page of receipts can truncate even before the 25th connected call.
-    const [legacy, inbound, events, conversations, proofs, ...owners] = await Promise.all([
+    const [legacy, inbound, events, conversations, proofs, intakes, requests, ...owners] = await Promise.all([
       group('provider_event', 1), group('inbound_resolution', 1), group('telnyx_terminal', 100),
       group('telnyx_conversation', 100), group('telnyx_admission', 100),
+      group('telnyx_intake', 100), group('telnyx_request', 100),
       ...ownerKinds.map(kind => group('telnyx_' + kind, 100)),
     ]);
     requireEvidence(rows.length < 100 && !legacy.length && !inbound.length
-      && [events, conversations, proofs, ...owners].every(groupRows => groupRows.length < 100
+      && [events, conversations, proofs, intakes, requests, ...owners].every(groupRows => groupRows.length < 100
         && groupRows.every(row => row.SOURCE_ENVIRONMENT === config.environment
           && row.SOURCE_REVISION === config.sourceRevision && stored(row.EVENT_DATA_JSON)?.scope === scope
           && row.PAYLOAD_FINGERPRINT === seal('evidence', row.EVENT_DATA_JSON)
           && (groupRows === events || row.STATUS === 'Completed')))
+      && new Set(intakes.map(row => row.CALL_KEY)).size === intakes.length
+      && new Set(intakes.map(row => stored(row.EVENT_DATA_JSON).requestDigest)).size === intakes.length
+      && intakes.every(item => rows.some(row => row.CALL_KEY === item.CALL_KEY && row.HANDLED_RECORDED === true))
       && rows.every(row => {
         const fact = stored(row.CANONICAL_CALL_JSON);
         if (fact?.schemaVersion !== 3 || fact.provider !== 'telnyx' || fact.scope !== scope
@@ -285,7 +300,7 @@ function createTerminalReader(input, runtime) {
           && [events, conversations].every(groupRows => groupRows.filter(proof =>
             linked(proof) && proof.PAYLOAD_FINGERPRINT === fact.evidenceDigest).length === 1);
       }) && d.countedCallKeys.every(key => rows.some(row => row.CALL_KEY === key)));
-    return { rows, events, conversations, proofs, owners };
+    return { rows, events, conversations, proofs, intakes, requests, owners };
   }
 
   async function admit(...args) {
@@ -349,7 +364,9 @@ function createTerminalReader(input, runtime) {
       startedAt: new Date(connectedAt).toISOString(), endedAt: new Date(disconnectedAt).toISOString(),
       connectedWindowMs: window, aiDurationMs, callStatus: 'ended', outcome: 'unresolved',
     };
-    function checkCall(row) {
+    function checkCall(row, intake = null) {
+      const expected = intake ? { ...canonical, ...projection(stored(intake.EVENT_DATA_JSON)),
+        intakeEvidenceDigest: intake.PAYLOAD_FINGERPRINT } : canonical;
       requireEvidence(row?.CALL_KEY === callKey && row.CORRELATION_ID === correlationId
         && row.DEPLOYMENT_ID === pin.deploymentId && row.CLIENT_ID === pin.clientId
         && row.CONFIGURATION_VERSION_ID === pin.configurationVersionId
@@ -357,11 +374,157 @@ function createTerminalReader(input, runtime) {
         && row.BINDING_ID === deployment.bindingId && Number(row.BINDING_VERSION) === deployment.bindingVersion
         && row.ENGAGEMENT_TYPE === deployment.engagementType && row.CAPABILITY_PROFILE === deployment.capabilityProfile
         && row.SOURCE_REVISION === config.sourceRevision && row.SOURCE_ENVIRONMENT === 'development'
-        && row.CANONICAL_CALL_JSON === JSON.stringify(canonical) && row.STARTED_AT === canonical.startedAt
-        && row.ENDED_AT === canonical.endedAt && row.OUTCOME === 'unresolved' && row.NOTIFICATION_STATE === null
-        && row.PROCESSING_STATE === 'AwaitingAnalysis' && typeof row.HANDLED_RECORDED === 'boolean');
+        && row.CANONICAL_CALL_JSON === JSON.stringify(expected) && row.STARTED_AT === canonical.startedAt
+        && row.ENDED_AT === canonical.endedAt && row.OUTCOME === expected.outcome && row.NOTIFICATION_STATE === null
+        && row.PROCESSING_STATE === (intake ? 'Analyzed' : 'AwaitingAnalysis') && typeof row.HANDLED_RECORDED === 'boolean');
     }
     return { event, conversation, canonical, checkCall };
+  }
+
+  // The original counted version establishes the cutoff window even when
+  // intake arrives days later. Never infer the count time from version 3.
+  function countedWindow(entry, terminal, pair, settled, row, intake, observedBy, requestOwner) {
+    const received = timestamp(settled?.RECEIVED_AT);
+    const processed = timestamp(settled?.PROCESSED_AT);
+    requireEvidence(matches(settled, pair.event) && settled.STATUS === 'Completed'
+      && Number(settled.RECEIPT_VERSION) >= 3 && Number(settled.ATTEMPT_COUNT) >= 1
+      && settled.LEASE_EXPIRES_AT === null && settled.LAST_ERROR_CODE === null
+      && received >= Math.max(terminal.conversationEndedAt, terminal.disconnectedAt)
+      && processed >= received && processed <= observedBy && row?.HANDLED_RECORDED === true);
+    let countedAt = row.UPDATED_AT;
+    if (intake) {
+      const data = stored(intake.EVENT_DATA_JSON);
+      countedAt = data?.countedAt;
+      const expected = intakeData(entry, pair, settled, row, countedAt, data, intake.RECEIVED_AT, requestOwner);
+      immutable(intake, receipt(entry, 'intake', keyFor('intake', entry.admission.admissionRef),
+        expected, intake.RECEIVED_AT));
+      requireEvidence(timestamp(intake.RECEIVED_AT) >= processed && timestamp(intake.RECEIVED_AT) <= observedBy
+        && row.UPDATED_AT === nextMutationTimestamp(countedAt, intake.RECEIVED_AT));
+    }
+    pair.checkCall(row, intake);
+    const updated = timestamp(countedAt);
+    const version = intake ? 3 : 2;
+    requireEvidence((row.CALL_VERSION === version || row.CALL_VERSION === String(version))
+      && received < updated && updated <= processed + 1);
+    return { priorCount: entry.admission.handledCount, received, countedBy: Math.min(processed, updated) };
+  }
+
+  function requestClaim(entry, facts, at) {
+    return receipt(entry, 'request', keyFor('intake-request', facts.requestDigest),
+      { scope, admissionDigest: entry.admissionDigest, requestDigest: facts.requestDigest,
+        intakeDigest: facts.intakeDigest, reservedAt: at }, at);
+  }
+
+  function intakeData(entry, pair, settled, row, countedAt, facts, recordedAt, requestOwner) {
+    requireEvidence(digest(facts?.requestDigest) && digest(facts.intakeDigest)
+      && /^[1-9]\d*$/.test(String(row.ROWID)) && /^[1-9]\d*$/.test(String(settled.ROWID)));
+    immutable(requestOwner, requestClaim(entry, facts, requestOwner?.RECEIVED_AT));
+    requireEvidence(timestamp(requestOwner.RECEIVED_AT) >= timestamp(settled.PROCESSED_AT)
+      && timestamp(requestOwner.RECEIVED_AT) <= timestamp(recordedAt));
+    return { scope, admissionDigest: entry.admissionDigest, countedAt, recordedAt,
+      requestOwner: seal('request-owner', requestOwner.ROWID, requestOwner.PAYLOAD_FINGERPRINT),
+      countedOwner: seal('counted-call', entry.callKey, row.ROWID, settled.ROWID,
+        pair.event.PAYLOAD_FINGERPRINT, settled.RECEIVED_AT, settled.PROCESSED_AT),
+      requestDigest: facts.requestDigest, intakeDigest: facts.intakeDigest, ...projection(facts) };
+  }
+
+  async function originalRequest(intake) {
+    if (!intake) return null;
+    const request = stored(intake.EVENT_DATA_JSON)?.requestDigest;
+    requireEvidence(digest(request));
+    return find(keyFor('intake-request', request));
+  }
+
+  async function recordIntake(...args) {
+    requireEvidence(args.length === 0);
+    const entry = await readEntry();
+    const { admission, admissionDigest, callKey } = entry;
+    const deployment = await approvedDeployment(admission);
+    const area = deployment.configuration.serviceAreaResolution;
+    requireEvidence(!area || timestamp(area.confirmation?.confirmedAt) <= admission.admittedAt);
+    const proof = await original(entry, deployment);
+    const terminal = await signedRead(readTerminal, terminalKey, 'terminal', TERMINAL,
+      { scope, admissionRef, admissionDigest }, config.platformTimeoutMs);
+    const pair = terminalFacts(entry, deployment, proof, terminal);
+    const key = keyFor('intake', admissionRef);
+    const readCall = () => store.unique(calls, 'CALL_KEY', callKey);
+    const [initial, settled, conversation, prior] = await Promise.all([
+      readCall(), find(pair.event.EVENT_KEY), find(pair.conversation.EVENT_KEY), find(key),
+    ]);
+    const duplicate = Number(initial?.CALL_VERSION) === 3;
+    immutable(conversation, pair.conversation);
+    requireEvidence(deployment.countedCallKeys.includes(callKey));
+    const priorRequest = await originalRequest(prior);
+    countedWindow(entry, terminal, pair, settled, initial, duplicate ? prior : null, now(), priorRequest);
+    const countedAt = duplicate ? stored(prior.EVENT_DATA_JSON).countedAt : initial.UPDATED_AT;
+    const started = now();
+    const facts = await verifiedIntake({
+      input: intakeReaders, reference: { scope, admissionDigest, challenge: sha256(randomUUID()) },
+      terminal, terminalDigest: sha256(canonicalJson(terminal)), configuration: deployment.configuration,
+      signedRead, seal, started, now, maxAge: config.maxSignatureAgeMs, timeout: config.platformTimeoutMs,
+    });
+    async function recheck() {
+      const current = await approvedDeployment(admission);
+      const { intakes, requests } = await isolated(current);
+      requireEvidence(current.countedCallKeys.includes(callKey)
+        && requests.every(item => item.CALL_KEY !== callKey
+          || stored(item.EVENT_DATA_JSON).requestDigest === facts.requestDigest)
+        && !intakes.some(item => item.CALL_KEY !== callKey
+          && stored(item.EVENT_DATA_JSON).requestDigest === facts.requestDigest)
+        && (await original(entry, current)).admissionSeal === proof.admissionSeal
+        && (await readEntry()).admissionDigest === admissionDigest
+        && isDeepStrictEqual(await find(pair.event.EVENT_KEY), settled)
+        && isDeepStrictEqual(await find(pair.conversation.EVENT_KEY), conversation));
+      const ended = now();
+      requireEvidence(ended >= started && ended - started <= config.maxSignatureAgeMs);
+    }
+    await recheck();
+    // The request and admission are two different uniqueness boundaries.
+    // Two calls can race for one request, so an inventory scan is not a lock.
+    // Never recreate an owner underneath an already published intake.
+    let requestOwner = priorRequest;
+    if (!prior) {
+      const requestKey = keyFor('intake-request', facts.requestDigest);
+      requestOwner = await find(requestKey);
+      if (!requestOwner) {
+        const claim = requestClaim(entry, facts, new Date(now()).toISOString());
+        try { await store.insertUnique(receipts, 'EVENT_KEY', claim, RECEIPT_FIELDS); }
+        catch { /* Verify a lost reply or an earlier claim by the stored time and exact signed facts. */ }
+        requestOwner = await find(requestKey);
+      }
+    }
+    requireEvidence(requestOwner && now() - started <= config.maxSignatureAgeMs);
+    immutable(requestOwner, requestClaim(entry, facts, requestOwner.RECEIVED_AT));
+    const expected = at => receipt(entry, 'intake', key,
+      intakeData(entry, pair, settled, initial, countedAt, facts, at, requestOwner), at);
+    // Only the unique receipt selects a projection. A second worker may
+    // recover that exact winner, never substitute its own time or payload.
+    if (!prior) {
+      const candidate = expected(new Date(now()).toISOString());
+      try { await store.insertUnique(receipts, 'EVENT_KEY', candidate, RECEIPT_FIELDS); }
+      catch { /* Reconcile the original key below. Do not resubmit. */ }
+    }
+    const winner = await find(key);
+    requireEvidence(winner && isDeepStrictEqual(await originalRequest(winner), requestOwner));
+    immutable(winner, expected(winner?.RECEIVED_AT));
+    const at = timestamp(winner.RECEIVED_AT);
+    requireEvidence(at >= timestamp(settled.PROCESSED_AT) && at <= now());
+    await recheck();
+    if (!duplicate) {
+      const canonical = { ...pair.canonical, ...projection(facts), intakeEvidenceDigest: winner.PAYLOAD_FINGERPRINT };
+      try {
+        await store.mutate(calls, 'CALL_KEY', callKey, 'CALL_VERSION', row => {
+          requireEvidence(isDeepStrictEqual(row, initial) && now() - started <= config.maxSignatureAgeMs);
+          return { CANONICAL_CALL_JSON: JSON.stringify(canonical), OUTCOME: facts.outcome, PROCESSING_STATE: 'Analyzed',
+            UPDATED_AT: nextMutationTimestamp(countedAt, winner.RECEIVED_AT) };
+        }, 1);
+      } catch { /* A lost reply or concurrent promotion requires exact readback. */ }
+    }
+    await recheck();
+    const observed = await readCall();
+    requireEvidence(observed?.ROWID === initial.ROWID && isDeepStrictEqual(await find(key), winner));
+    countedWindow(entry, terminal, pair, settled, observed, winner, now(), await originalRequest(winner));
+    return Object.freeze({ status: 'IntakeVerifiedReportHeld', duplicate });
   }
 
   async function settle(...args) {
@@ -375,7 +538,8 @@ function createTerminalReader(input, runtime) {
     // seal. Never supply it as a lookup parameter to the terminal signer.
     const terminal = await signedRead(readTerminal, terminalKey, 'terminal', TERMINAL,
       { scope, admissionRef, admissionDigest }, config.platformTimeoutMs);
-    const { event, conversation, canonical, checkCall } = terminalFacts(entry, deployment, proof, terminal);
+    const pair = terminalFacts(entry, deployment, proof, terminal);
+    const { event, conversation, canonical, checkCall } = pair;
     const eventKey = event.EVENT_KEY;
     async function verifyAdmission() {
       requireEvidence((await readEntry()).admissionDigest === admissionDigest);
@@ -388,9 +552,16 @@ function createTerminalReader(input, runtime) {
     }
     await isolated(await verifyAdmission());
     const existing = await store.unique(calls, 'CALL_KEY', callKey);
-    if (existing) checkCall(existing);
     const prior = await find(eventKey);
     const owner = await find(conversation.EVENT_KEY);
+    if (Number(existing?.CALL_VERSION) === 3) {
+      immutable(owner, conversation);
+      const intake = await find(keyFor('intake', admissionRef));
+      countedWindow(entry, terminal, pair, prior, existing, intake, now(), await originalRequest(intake));
+      requireEvidence((await verifyAdmission()).countedCallKeys.includes(callKey));
+      return Object.freeze({ status: 'IntakeVerifiedReportHeld', duplicate: true });
+    }
+    if (existing) checkCall(existing);
     requireEvidence(!prior || matches(prior, event));
     if (owner || existing || prior?.STATUS === 'Completed') immutable(owner, conversation);
     if (!prior) await store.insertUnique(receipts, 'EVENT_KEY', event, RECEIPT_FIELDS);
@@ -452,11 +623,13 @@ function createTerminalReader(input, runtime) {
 
   async function inventoryRows(d) {
     const snapshot = await isolated(d, true);
-    const { rows, events, conversations, proofs, owners } = snapshot;
+    const { rows, events, conversations, proofs, intakes, requests, owners } = snapshot;
     const groups = [events, conversations, proofs, ...owners];
     requireEvidence([rows, ...groups].every(group => group.length === d.handledCount
         && group.every(row => /^[1-9][0-9]*$/.test(String(row.ROWID))))
-      && new Set(groups.flat().map(row => String(row.ROWID))).size === groups.length * d.handledCount
+      && intakes.length === requests.length
+      && new Set([...groups.flat(), ...intakes, ...requests].map(row => String(row.ROWID))).size
+        === groups.length * d.handledCount + intakes.length + requests.length
       && new Set(rows.map(row => String(row.ROWID))).size === d.handledCount
       && !(await store.queryBounded(config.tables.NOTIFICATION_TABLE, 'DEPLOYMENT_ID',
         pin.deploymentId, 'UPDATED_AT', 1)).length);
@@ -518,8 +691,8 @@ function createTerminalReader(input, runtime) {
   }
 
   async function reportSources(d, deploymentRow, before, started, result) {
-    // A connected call is still unresolved. The existing projection omits
-    // duration, lead value and follow-up when there is no approved evidence.
+    // Count-only calls stay unresolved. Intake contributes verified
+    // classifications only, never a duration estimate or recovered value.
     const deployment = normalizeFactTimestamps('deployment', deploymentFact(config, d, deploymentRow));
     const facts = before.rows.map(row => normalizeFactTimestamps('call',
       callFact(config, row, stored(row.CANONICAL_CALL_JSON))));
@@ -584,7 +757,7 @@ function createTerminalReader(input, runtime) {
     requireEvidence(isDeepStrictEqual(before, after) && isDeepStrictEqual(deploymentRow, fresh.row)
       && finished >= Math.max(admissions.facts.observedAt, terminals.facts.observedAt)
       && finished - started <= config.maxSignatureAgeMs);
-    const { rows, events, conversations, proofs, owners } = after;
+    const { rows, events, conversations, proofs, intakes, requests, owners } = after;
     const remaining = new Set(d.countedCallKeys);
     const byAdmission = new Map(terminals.entries.map(row => [row.admissionDigest, row]));
     const windows = new Map();
@@ -604,26 +777,17 @@ function createTerminalReader(input, runtime) {
         && Math.max(terminal.conversationEndedAt, terminal.disconnectedAt) <= terminals.facts.observedAt);
       const proof = verifyOriginal(entry, d, take(proofs, entry.proofKey),
         entry.ownerKeys.map((key, i) => take(owners[i], key)));
-      const { event, conversation, checkCall } = terminalFacts(entry, d, proof, terminal);
+      const pair = terminalFacts(entry, d, proof, terminal);
+      const { event, conversation } = pair;
       immutable(take(conversations, conversation.EVENT_KEY), conversation);
       const settled = take(events, event.EVENT_KEY);
-      const received = timestamp(settled.RECEIVED_AT);
-      const processed = timestamp(settled.PROCESSED_AT);
-      requireEvidence(matches(settled, event) && settled.STATUS === 'Completed'
-        && Number(settled.RECEIPT_VERSION) >= 3 && Number(settled.ATTEMPT_COUNT) >= 1
-        && settled.LEASE_EXPIRES_AT === null && settled.LAST_ERROR_CODE === null
-        && received >= Math.max(terminal.conversationEndedAt, terminal.disconnectedAt)
-        && processed >= received && processed <= started);
       const row = rows.find(item => item.CALL_KEY === entry.callKey);
-      checkCall(row);
-      // Version 2 records the completed count before closing the receipt.
-      // nextMutationTimestamp advances by 1 ms even on a same-tick insert.
-      const updated = timestamp(row.UPDATED_AT);
-      requireEvidence((row.CALL_VERSION === 2 || row.CALL_VERSION === '2')
-        && received < updated && updated <= processed + 1);
-      windows.set(entry.callKey, { priorCount: admission.handledCount, received,
-        countedBy: Math.min(processed, updated) });
-      identities.push([entry.callKey, event.PAYLOAD_FINGERPRINT]);
+      const intake = intakes.find(item => item.CALL_KEY === entry.callKey);
+      const request = requests.find(item => item.CALL_KEY === entry.callKey);
+      windows.set(entry.callKey, countedWindow(entry, terminal, pair, settled, row, intake, started, request));
+      const identity = [entry.callKey, event.PAYLOAD_FINGERPRINT];
+      if (intake) identity.push(intake.PAYLOAD_FINGERPRINT);
+      identities.push(identity);
     }
     requireEvidence(!remaining.size && byAdmission.size === identities.length);
     verifyCountOrder(d, windows);
@@ -635,6 +799,7 @@ function createTerminalReader(input, runtime) {
       inventoryDigest: seal('inventory', scope, d.stoppedAt, d.stopReason, d.countVersion, JSON.stringify(identities)) });
     return compareSources || prepareSources ? reportSources(d, deploymentRow, before, started, result) : result;
   }
+  if (intakeOnly) return Object.freeze({ recordIntake });
   if (compareSources) return Object.freeze({ reconcileReportSources: reconcileInventory });
   if (prepareSources) return Object.freeze({ prepareReportSources: reconcileInventory });
   return Object.freeze(inventoryOnly ? { reconcileInventory } : { admit, settle });
