@@ -8,7 +8,7 @@ const { findLink, linkFor } = require('./tablet-binding');
 const { insertOperatorOnce } = require('./catalyst-insert');
 const { current, visitTransition } = require('./development-operator');
 const { check } = require('./ledger');
-const { exact, selectProfile } = require('./evidence');
+const { exact, selectLinkedPlan } = require('./evidence');
 const { receiptWindowClosed } = require('./receipt-budget');
 
 // This is a private preparation step. Successful readback conveys no right
@@ -96,24 +96,11 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     return plan;
   }
 
-  function selectedPlan(scope, visit) {
-    const matches = [];
-    for (const source of plans) {
-      let candidate;
-      try { candidate = selectProfile(source, keySecret, scope.visit); }
-      catch { continue; } // The selected services may be outside this catalog entry.
-      if (candidate.route.visitKey === visit) matches.push(candidate);
-    }
-    const [plan] = matches;
-    check(matches.length === 1);
-    return plan;
-  }
-
   async function linkedPlan(scope, visit) {
     check(effects.projectId === projectId);
     const link = await findLink(tablet.auditor, scope, timeoutMs);
     check(link?.visitKey === visit);
-    const plan = selectedPlan(scope, visit);
+    const plan = selectLinkedPlan(plans, keySecret, scope.visit, visit);
     check(linkFor(scope, plan, keySecret).CONTENT === JSON.stringify(link));
     return plan;
   }
@@ -199,7 +186,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     const head = await current(auditor, operator, now);
     check(head.visit && head.revision === revision);
     const scope = { projectId, operator, revision, visit: head.visit };
-    const plan = selectedPlan(scope, visitKey);
+    const plan = selectLinkedPlan(plans, keySecret, scope.visit, visitKey);
     const expected = linkFor(scope, plan, keySecret).CONTENT;
     const address = progress.address(visitKey, revision);
     const checkActive = async () => {

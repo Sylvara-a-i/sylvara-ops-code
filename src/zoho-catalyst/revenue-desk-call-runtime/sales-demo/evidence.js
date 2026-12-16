@@ -77,6 +77,20 @@ function selectProfile(plan, secret, fields) {
     alternatives: { names: choices.names.slice(1), hours: choices.hours.slice(1) } }, secret, fields);
 }
 
+// The link seals the operator's approved selection, which can differ from
+// the catalog defaults. Binding and cold receipt recovery must agree on it.
+function selectLinkedPlan(plans, secret, fields, visitKey) {
+  const matches = [];
+  for (const source of plans) {
+    let candidate;
+    try { candidate = selectProfile(source, secret, fields); }
+    catch { continue; } // This catalog entry may not offer the selection.
+    if (candidate.route.visitKey === visitKey) matches.push(candidate);
+  }
+  check(matches.length === 1);
+  return matches[0];
+}
+
 function fromForm(plan, secret, data) {
   check([...data.keys()].every(key => ['proof', 'companyName', 'hours', 'services', 'serviceArea'].includes(key))
     && data.getAll('companyName').length === 1 && data.getAll('hours').length === 1);
@@ -208,5 +222,6 @@ function assemble(secret, mapping, ended, analyzed) {
     payloadDigest: intakeDigest(secret, { issue, serviceAddress, callbackNumber }, evidenceKey) };
 }
 
-module.exports = { preparePlan, selectProfile, restorePlan, verifyPair, fromForm, variables, lineKey, observation, assemble, exact,
+module.exports = { preparePlan, selectProfile, selectLinkedPlan, restorePlan, verifyPair, fromForm, variables, lineKey,
+  observation, assemble, exact,
   evidenceDigest, line, withoutNumbers, companyPattern, hoursPattern, servicePattern, zipPattern, screenText };

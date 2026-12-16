@@ -4,17 +4,18 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { randomBytes } = require("node:crypto");
 const { destinationDigest: digest } = require("../lib/destinations");
-const { createReaderJob } = require("../../../tools/sandbox-reader-job");
+const { createReaderJob, identityOnly } = require("../../../tools/sandbox-reader-job");
 
 const NOW = Date.parse("2026-12-16T12:00:00.000Z");
 const synthetic = () => randomBytes(16).toString("hex");
 const org = "https://sandbox.zohoapis.com/crm/v8/org";
 
-function fixture() {
-  const params = { mode: "verify_forms_readers", runId: synthetic() };
+function fixture({ identities = false } = {}) {
+  const params = { mode: identities ? "verify_reader_identities" : "verify_forms_readers", runId: synthetic() };
   const grant = (link, ...modules) => ({
-    connectionLinkName: link, connectionHash: digest("id-" + link), principalHash: digest("owner"),
-    versionHash: digest("revision-" + link),
+    connectionLinkName: link, principalHash: digest("owner"),
+    ...(identities ? { consentEvidenceHash: digest("reviewed-consent-" + link) }
+      : { connectionHash: digest("id-" + link), versionHash: digest("revision-" + link) }),
     scopes: ["ZohoCRM.org.READ", ...modules.map(name => "ZohoCRM.modules." + name + ".READ")],
   });
   const binding = {
@@ -51,7 +52,10 @@ function fixture() {
       state.onRead?.(link);
       return new Response(JSON.stringify(state.response), { status: state.status ?? 200 });
     },
-    run() { return createReaderJob({ ...state, now: () => state.time }); },
+    run() {
+      const create = identities ? identityOnly.createReaderJob : createReaderJob;
+      return create({ ...state, now: () => state.time });
+    },
   };
   return state;
 }
@@ -61,18 +65,56 @@ const first = ["init", "lead_read", get, "lead_read"];
 const both = [...first, "setup_read", get, "setup_read"];
 
 test("paired Job rechecks both links after only one sandbox GET per role", async () => {
-  const f = fixture();
-  const run = f.run();
-  await run(f.job, f.context);
-  await run(f.job, f.context);
-  assert.deepEqual(f.events, [...both, "lead_read", "setup_read", ["matched"], ["held"]]);
+  for (const identities of [false, true]) {
+    const f = fixture({ identities });
+    const run = f.run();
+    await run(f.job, f.context);
+    await run(f.job, f.context);
+    assert.deepEqual(f.events, [...both, "lead_read", "setup_read", ["matched"], ["held"]]);
+  }
+});
+
+test("only the package selects the paired mode and its evidence requirements", async () => {
+  for (const identities of [false, true]) {
+    const other = fixture({ identities: !identities });
+    for (const change of [
+      f => { f.params.mode = other.params.mode; },
+      f => { f.binding.form1_reader = other.binding.form1_reader; },
+      f => { Object.assign(f.binding.form2_reader, other.binding.form2_reader); },
+    ]) {
+      const f = fixture({ identities });
+      change(f);
+      await f.run()(f.job, f.context);
+      assert.deepEqual(f.events, [["held"]]);
+    }
+  }
+});
+
+test("identity-only review requires two distinct consent observations and exact fresh sandbox scopes", async () => {
+  for (const change of [
+    f => { f.binding.form2_reader.consentEvidenceHash = f.binding.form1_reader.consentEvidenceHash; },
+    f => { f.binding.form1_reader.consentEvidenceHash = "invalid"; },
+    f => { delete f.binding.form2_reader.principalHash; },
+    f => { f.binding.form2_reader.connectionLinkName = "LEAD_READ"; },
+    f => { f.binding.form1_reader.scopes.push("ZohoCRM.modules.leads.UPDATE"); },
+    f => { f.binding.form2_reader.scopes.pop(); },
+    f => { f.binding.deploymentEnvironment = "production"; },
+    f => { f.time += 60000; },
+  ]) {
+    const f = fixture({ identities: true });
+    change(f);
+    await f.run()(f.job, f.context);
+    assert.deepEqual(f.events, [["held"]]);
+  }
 });
 
 test("a Lead reader rotation during the Setup GET holds the pair without another GET", async () => {
-  const f = fixture();
-  f.onRead = link => { if (link === "setup_read") f.credentials.lead_read = synthetic(); };
-  await f.run()(f.job, f.context);
-  assert.deepEqual(f.events, [...both, "lead_read", ["held"]]);
+  for (const identities of [false, true]) {
+    const f = fixture({ identities });
+    f.onRead = link => { if (link === "setup_read") f.credentials.lead_read = synthetic(); };
+    await f.run()(f.job, f.context);
+    assert.deepEqual(f.events, [...both, "lead_read", ["held"]]);
+  }
 });
 
 test("each final credential lookup requires its full budget and a matching result before expiry", async () => {
@@ -125,9 +167,11 @@ test("no partial success, shared credential, rotated grant, expired read or retr
     [secondRead(f => { f.credentials.setup_read = synthetic(); }), [...second, "setup_read"]],
     [secondRead(() => { throw new Error("private failure"); }), second],
   ]) {
-    const f = fixture();
-    mutate(f);
-    await f.run()(f.job, f.context);
-    assert.deepEqual(f.events, [...expected, ["held"]]);
+    for (const identities of [false, true]) {
+      const f = fixture({ identities });
+      mutate(f);
+      await f.run()(f.job, f.context);
+      assert.deepEqual(f.events, [...expected, ["held"]]);
+    }
   }
 });

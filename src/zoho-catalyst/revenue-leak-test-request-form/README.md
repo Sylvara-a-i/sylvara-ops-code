@@ -78,6 +78,17 @@ This Development source accepts only the [US CRM sandbox API](https://www.zoho.c
 
 Use the [private sandbox check](../revenue-leak-test-setup-form/README.md#independent-sandbox-check) to qualify one reviewed Connection without invoking either form. The client’s `preflightReaderOrganization()` and `preflightAssistedWrite()` each make a fresh organization read and recheck the credential. Neither grants later record access.
 
+### Reader-only inspection
+
+Use `createCrmReader` from [the Form 1 client](functions/revenue_leak_test_request_form/lib/crm-client.js)
+for separately authorized Lead inspection. Pass only the Development
+environment, sandbox API base, organization digest, timeout and response
+limit, plus the dedicated read provider and HTTP transport. The reader
+exposes only an organization check and exact Lead projections. The trusted
+host must pin the approved record. Reject missing fields and a changed
+credential. Do not initialize a Journey or use an ordinary Lead read to
+prove a conversion. Keep the issue and writer preflights separate.
+
 ### Installation
 
 Install only from the final immutable release. The complete variable-name and classification registry is [`config/variables.json`](config/variables.json); values remain private Catalyst configuration.

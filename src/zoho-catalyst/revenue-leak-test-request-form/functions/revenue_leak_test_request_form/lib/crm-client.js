@@ -87,8 +87,30 @@ function journeyFromRecord(record) {
   }
 }
 
-function createCrmClient(settings, { readAuthorizationProvider, writeAuthorizationProvider,
-  fetchImpl = globalThis.fetch, onDiagnostic } = {}) {
+function createCrmClient(settings, providers = {}) {
+  return buildClient(settings, providers, false);
+}
+
+// A prefill inspection must not inherit the assisted writer, journey
+// initialization, or the full client's secondary Deals module.
+function createCrmReader(settings, providers) {
+  const keys = ["deploymentEnvironment", "crmApiBaseUrl", "crmOrganizationHash", "outboundTimeoutMs", "outboundMaxBytes"];
+  const { readAuthorizationProvider, fetchImpl } = providers ?? {};
+  if (!plain(settings) || Reflect.ownKeys(settings).length !== keys.length ||
+      !keys.every(key => Object.hasOwn(settings, key)) ||
+      settings.deploymentEnvironment !== "development" ||
+      settings.outboundTimeoutMs < 250 || settings.outboundTimeoutMs > 15000 ||
+      settings.outboundMaxBytes < 4096 || settings.outboundMaxBytes > 524288 ||
+      !plain(providers) || Reflect.ownKeys(providers).length !== 2 ||
+      !Object.hasOwn(providers, "readAuthorizationProvider") || !Object.hasOwn(providers, "fetchImpl") ||
+      typeof fetchImpl !== "function" || typeof readAuthorizationProvider !== "function") {
+    fail("CRM reader configuration is invalid", { publicCode: "configuration_invalid" });
+  }
+  return buildClient(settings, { readAuthorizationProvider, fetchImpl }, true);
+}
+
+function buildClient(settings, { readAuthorizationProvider, writeAuthorizationProvider,
+  fetchImpl = globalThis.fetch, onDiagnostic }, readerOnly) {
   const { crmApiBaseUrl, crmOrganizationHash, outboundTimeoutMs, outboundMaxBytes } = settings ?? {};
   const config = Object.freeze({ crmApiBaseUrl, crmOrganizationHash, outboundTimeoutMs, outboundMaxBytes });
   if (config.crmApiBaseUrl !== CRM_API_BASE_URL ||
@@ -96,7 +118,7 @@ function createCrmClient(settings, { readAuthorizationProvider, writeAuthorizati
       !Number.isSafeInteger(config.outboundTimeoutMs) ||
       !Number.isSafeInteger(config.outboundMaxBytes) ||
       typeof readAuthorizationProvider !== "function" ||
-      typeof writeAuthorizationProvider !== "function") {
+      (!readerOnly && typeof writeAuthorizationProvider !== "function")) {
     fail("CRM client configuration is invalid", { publicCode: "configuration_invalid" });
   }
   // Connection credentials can rotate during one invocation. Only reuse an
@@ -153,7 +175,12 @@ function createCrmClient(settings, { readAuthorizationProvider, writeAuthorizati
     write = false, sideEffecting = false, diagnosticStage = null,
   } = {}) {
     const credential = await verifiedAuthorization(write, diagnosticStage);
-    return send(url, options, credential, sideEffecting, diagnosticStage);
+    const result = await send(url, options, credential, sideEffecting, diagnosticStage);
+    if (readerOnly && await resolveAuthorization(false) !== credential) {
+      verified.delete(false);
+      fail("CRM authorization changed during readback", { publicCode: "connection_organization_mismatch" });
+    }
+    return result;
   }
 
   async function send(url, options, credential, sideEffecting, diagnosticStage) {
@@ -209,6 +236,9 @@ function createCrmClient(settings, { readAuthorizationProvider, writeAuthorizati
 
   async function getRecord(module, recordId, { diagnosticStage = null } = {}) {
     const selectedModule = normalizeCrmModule(module);
+    if (readerOnly && selectedModule !== "Leads") {
+      fail("CRM module is not approved", { publicCode: "configuration_invalid" });
+    }
     const selectedId = normalizeCrmRecordId(recordId);
     const url = new URL(`${config.crmApiBaseUrl}/${selectedModule}/${selectedId}`);
     url.searchParams.set("fields", READ_FIELDS.join(","));
@@ -225,13 +255,20 @@ function createCrmClient(settings, { readAuthorizationProvider, writeAuthorizati
         diagnostic: result.diagnostic,
       });
     }
-    modifiedTime(result.json.data[0].Modified_Time, result.diagnostic);
-    return Object.freeze({ ...result.json.data[0] });
+    const row = result.json.data[0];
+    modifiedTime(row.Modified_Time, result.diagnostic);
+    if (!readerOnly) return Object.freeze({ ...row });
+    if (!READ_FIELDS.every(field => Object.hasOwn(row, field))) {
+      fail("CRM record projection is incomplete");
+    }
+    return Object.freeze({ id: selectedId, ...Object.fromEntries(READ_FIELDS.map(field => [field, row[field]])) });
   }
 
   async function preflightReaderOrganization() {
     await verifiedAuthorization(false, null, true);
   }
+
+  if (readerOnly) return Object.freeze({ getRecord, preflightReaderOrganization });
 
   async function preflightAssistedWrite() {
     // Verify only the existing writer's credentials and organization. This
@@ -408,4 +445,4 @@ function createCrmClient(settings, { readAuthorizationProvider, writeAuthorizati
   });
 }
 
-module.exports = { CrmClientError, READ_FIELDS, createCrmClient };
+module.exports = { CrmClientError, READ_FIELDS, createCrmClient, createCrmReader };

@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { Readable } = require("node:stream");
 const test = require("node:test");
-const { createCrmClient } = require("../lib/crm-client");
+const { READ_FIELDS, createCrmClient, createCrmReader } = require("../lib/crm-client");
 const { createConnectionAuthorizationProvider } = require("../lib/connection-boundary");
 
 const RECORD_ID = "4000000001";
@@ -47,6 +47,71 @@ function fixture(fetchImpl, options = {}) {
     ...options,
   });
 }
+
+const readerSettings = Object.freeze({
+  deploymentEnvironment: "development", crmApiBaseUrl: "https://sandbox.zohoapis.com/crm/v8",
+  crmOrganizationHash: crypto.createHash("sha256").update(ZGID).digest("hex"),
+  outboundTimeoutMs: 1000, outboundMaxBytes: 32768,
+});
+
+test("the standalone Lead reader needs no writer and reads only a complete selected record", async () => {
+  const calls = [];
+  const lead = { ...Object.fromEntries(READ_FIELDS.map(field => [field, null])),
+    ...record(EXISTING_JOURNEY).data[0] };
+  const providers = {
+    readAuthorizationProvider: async () => "Zoho-oauthtoken " + "a".repeat(32),
+    async fetchImpl(url, options) {
+      calls.push([url, options.method, options.redirect, options.body]);
+      if (url.endsWith("/org")) return response(200, { org: [{ type: "sandbox", zgid: ZGID }] });
+      return response(200, { data: [{ ...lead, Owner: { name: "unselected" } }] });
+    },
+  };
+  const client = createCrmReader(readerSettings, providers);
+  assert.ok(Object.isFrozen(client));
+  assert.deepEqual(Object.keys(client).sort(), ["getRecord", "preflightReaderOrganization"]);
+  assert.throws(() => createCrmClient(readerSettings, providers), { publicCode: "configuration_invalid" });
+  await assert.rejects(client.getRecord("Deals", RECORD_ID), { publicCode: "configuration_invalid" });
+  await assert.rejects(client.getRecord("Leads", RECORD_ID + "/other"));
+  assert.deepEqual(calls, []);
+  await client.preflightReaderOrganization();
+  const actual = await client.getRecord("Leads", RECORD_ID);
+  assert.ok(Object.isFrozen(actual));
+  assert.deepEqual(actual, lead);
+  const base = readerSettings.crmApiBaseUrl;
+  const fields = new URLSearchParams({ fields: READ_FIELDS.join(",") });
+  assert.deepEqual(calls, [base + "/org", base + "/org", base + "/Leads/" + RECORD_ID + "?" + fields]
+    .map(url => [url, "GET", "error", undefined]));
+  delete lead.Email;
+  await assert.rejects(client.getRecord("Leads", RECORD_ID), { publicCode: "crm_dependency_failed" });
+});
+
+test("Lead inspection rejects unreviewed dependencies, sandbox mismatch and grant rotation", async () => {
+  let token = "Zoho-oauthtoken " + "a".repeat(32);
+  let sandbox = false;
+  const calls = [];
+  const providers = {
+    readAuthorizationProvider: async () => token,
+    async fetchImpl(url) {
+      calls.push(new URL(url).pathname);
+      if (url.endsWith("/org")) return response(200, { org: [{ type: sandbox ? "sandbox" : "production", zgid: ZGID }] });
+      token = "Zoho-oauthtoken " + "b".repeat(32);
+      return response(200, record(EXISTING_JOURNEY));
+    },
+  };
+  for (const patch of [{ deploymentEnvironment: "production" }, { crmApiBaseUrl: "https://www.zohoapis.com/crm/v8" },
+    { outboundTimeoutMs: 0 }, { outboundMaxBytes: 524289 }, { fields: ["Email"] }]) {
+    assert.throws(() => createCrmReader({ ...readerSettings, ...patch }, providers), { publicCode: "configuration_invalid" });
+  }
+  for (const patch of [{ writeAuthorizationProvider: () => token }, { authorizationProvider: () => token },
+    { fetchImpl: undefined }, { readAuthorizationProvider: null }]) {
+    assert.throws(() => createCrmReader(readerSettings, { ...providers, ...patch }), { publicCode: "configuration_invalid" });
+  }
+  const client = createCrmReader(readerSettings, providers);
+  await assert.rejects(client.getRecord("Leads", RECORD_ID), { publicCode: "connection_organization_mismatch" });
+  sandbox = true;
+  await assert.rejects(client.getRecord("Leads", RECORD_ID), { publicCode: "connection_organization_mismatch" });
+  assert.deepEqual(calls, ["/crm/v8/org", "/crm/v8/org", "/crm/v8/Leads/" + RECORD_ID]);
+});
 
 test("the reader requires exactly one pinned sandbox before accessing a Lead", async () => {
   const expected = { type: "sandbox", zgid: ZGID };

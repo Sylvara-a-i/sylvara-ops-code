@@ -173,6 +173,11 @@ enforce these access limits independently of the code.
 Each lookup reconstructs a disposable in-memory SQLite view from the
 original records, then closes it even on error. Verify Node SQLite support,
 include the matching schema and measure cold startup before deployment.
+Recover the approved name, hours, service selection and territory from
+the current visit before checking its telephone key. One catalog may
+support multiple visits. Its default key cannot identify a personalized
+visit. Require exactly one matching selection and then verify the original
+assignment seal and approval independently.
 Only the durable check reservation, verified inbox effect and encrypted
 receipt checkpoint may be written. Withdrawing access mid-scan leaves any
 issued reservation spent. Stop at the earlier telephone deadline, even if
@@ -198,6 +203,9 @@ Keep existing rows and review the original message manually.
 During acceptance, open one check in a second browser and repeat after
 changing the visit. Each must refuse the old link without displaying either
 business. Stop during a pending read and confirm the same containment.
+Repeat with an alternate approved name and hours and a subset of services
+and ZIP codes. Verify the same company in the greeting, notification and
+reopened result. A different permitted subset must fail on that same link.
 Keep the clean display free of controls. To roll back, restore only the
 prior operator package and retain the original visit and storage history.
 
