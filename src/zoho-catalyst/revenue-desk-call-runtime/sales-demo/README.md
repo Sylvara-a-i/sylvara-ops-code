@@ -116,6 +116,19 @@ The standalone Development entry deliberately has no telephone reader. The
 integrated path is exercised with synthetic fixtures until a qualified shared
 telephone journal, approval source and provider route exist.
 
+On an unassigned visit, Clean display shows **Practice setup only**. No
+synthetic proof can populate that visit. With an approved linked reader,
+**Check for request** and **Check inbox receipt** each perform one
+authenticated lookup against the original browser, operator, visit and
+assignment. There is no automatic polling or resend. A verified receipt
+removes the inbox action. Office acknowledgment remains independent.
+
+During acceptance, open one check in a second browser and repeat after
+changing the visit. Each must refuse the old link without displaying either
+business. Stop during a pending read and confirm the same containment.
+Keep the clean display free of controls. To roll back, restore only the
+prior operator package and retain the original visit and storage history.
+
 For a hosted check, open two authenticated Prepare tabs on the same inactive
 revision. Start a fictional visit in one. The other must refuse its old form.
 Verify one stored successor and an unassigned Request, then stop once and

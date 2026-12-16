@@ -157,26 +157,58 @@ async function readSingleUseStaging(options) {
     authorized: false, voiceReady: false });
 }
 
+// The independent reviewer pins this before Issue. Bind the exact selected
+// fields, including the claim owner omitted by the reduced Voice projection.
+// The private approval carries only the digest, never a Form 1 record.
+function assistedForm1Digest(row, material) {
+  const { FIELDS, TABLE } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-source-reader");
+  const receipt = Object.fromEntries(FIELDS.map(name => {
+    check(Object.hasOwn(row, name));
+    return [name, row[name]];
+  }));
+  return fingerprintSnapshot({ domain: "form2-assisted-receipt-v1", table: TABLE, receipt }, material);
+}
+
 // Local-only consistency pass before a separate manual authorization. Never
 // call the ordinary staging writer, which can also transition the CRM Deal.
 // The conversion reader is the private Voice reader, not the CRM writer.
 async function prepareSingleUseInactive(options, review) {
   const { prepareSingleUseForm2Configuration } =
     require("../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/free-test-preparation");
+  const { createConfigurationSourceReader, TABLE } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-source-reader");
   try {
     const bound = { ...options, command: structuredClone(options.command),
       pinned: structuredClone(options.pinned), config: structuredClone(options.config) };
     const prepared = await prepareSingleUseForm2Configuration(review, async () => {
       const { source, context, policy } = await verifiedSource(bound);
       const { leadId, accountId, contactId, dealId, journeyId } = policy.scope;
+      // The private host supplies only the assisted Form 1 select. Never fall
+      // back to a public Lead lookup when the consumed session is missing.
+      check(typeof bound.queryAssistedForm1 === "function");
+      async function executeZCQLQuery(statement) {
+        const rows = await bound.queryAssistedForm1(statement);
+        check(Array.isArray(rows) && rows.length === 1);
+        const row = structuredClone(Object.hasOwn(rows[0], TABLE) ? rows[0][TABLE] : rows[0]);
+        check(assistedForm1Digest(row, bound.config.form2WorkflowHmacMaterial) === policy.scope.form1ReceiptDigest);
+        return [{ [TABLE]: row }];
+      }
+      const reader = createConfigurationSourceReader({ zcql: () => ({ executeZCQLQuery }) },
+        bound.config, { now: policy.current });
+      const readLineage = () => policy.read(() => reader.readAssistedLineage(journeyId));
+      const lineage = await readLineage();
+      check(lineage.originalLeadId === leadId && lineage.journeyId === journeyId);
       const before = policy.current();
       const converted = structuredClone(await policy.read(() => bound.conversionReader.readConversion(leadId)));
       check(converted.originalLeadId === leadId && converted.journeyId === journeyId &&
         converted.accountId === accountId && converted.contactId === contactId && converted.dealId === dealId &&
+        Date.parse(lineage.consumedAt) <= Date.parse(converted.convertedAt) &&
         Date.parse(converted.convertedAt) <= Date.parse(source.bundle.session.VERIFIED_AT) &&
         before <= Date.parse(converted.observedAt) && Date.parse(converted.observedAt) <= policy.current());
-      // The independent conversion read may outlast the decision or see a
-      // concurrent change. Only compile from a still-current, identical pair.
+      // Recheck the same consumed row, fingerprint and revision after CRM,
+      // then close with the signed Form 2 and current read authority.
+      check(same(lineage, await readLineage()));
       const fresh = await readStaging(bound, policy);
       check(same(source, fresh.source) && same(context, fresh.context));
       return { crm: { ...context, deal: source.deal }, bundle: source.bundle, observedAt: policy.current(),
@@ -321,5 +353,5 @@ async function readStaging({ config, command, publicKey, writerPrincipalHash, re
   }
 }
 
-module.exports = { createProducer, readPrivateStaging, readSingleUseStaging, createSingleUseStagingReader,
+module.exports = { createProducer, readPrivateStaging, readSingleUseStaging, createSingleUseStagingReader, assistedForm1Digest,
   prepareSingleUseInactive, keyId };

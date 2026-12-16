@@ -225,13 +225,22 @@ function deliveryPanel(delivery, now, office) {
 
 function emptyRequest(assignment, operations = false) {
   const messages = {
-    unassigned: 'No telephone assignment for this visit. You can review the setup or stop the visit.',
-    waiting: 'Waiting for a verified request. Refresh this visit to check again.',
+    unassigned: 'No telephone assignment for this visit. Starting a visit saves the setup. Only a verified call can create a request.',
+    waiting: 'Waiting for a verified request.',
     held: 'Review the original records. Do not repeat the call or resend a notification.',
   };
   const detail = Object.hasOwn(messages, assignment) ? messages[assignment]
     : operations ? 'No notification to reconcile.' : 'There is no service request to show here.';
   return `<section class="card empty"><h2>${operations ? 'No current request' : 'No verified request'}</h2><p>${detail}</p></section>`;
+}
+
+function manualCheck(base, ref, assignment, request, delivery) {
+  if (typeof ref !== 'string' || !/^[a-f0-9]{64}$/.test(ref)) return null;
+  const waiting = !request && assignment === 'waiting';
+  const pending = request && assignment === 'linked' && ['accepted', 'pending', 'uncertain'].includes(delivery?.status)
+    && delivery.receivedAt === undefined && delivery.acknowledgedAt === undefined;
+  if (!waiting && !pending) return null;
+  return { path: base + '/check-request/' + ref, label: waiting ? 'Check for request' : 'Check inbox receipt' };
 }
 
 function requestPanel(report, delivery, now, callbackLabel, assignment) {
@@ -272,14 +281,22 @@ function channelAttribute(name, revision) {
 
 // Authentication, record ownership and receipt verification belong to the
 // host. Never fall back from an empty visit to a standalone synthetic record.
-function renderTablet({ page, basePath = '', proof, officeProof, displayRef, visit, closed, request, delivery, notice, setupMs, hangupAt,
-  assignment, visitRevision, previousRevision, now = Date.now() }) {
+function renderTablet({ page, basePath = '', proof, officeProof, displayRef, checkRef, hasReader, visit, closed, request,
+  delivery, notice, setupMs, hangupAt, assignment, visitRevision, previousRevision, now = Date.now() }) {
   if (typeof basePath !== 'string' || !/^(?:\/[A-Za-z0-9_-]+)*\/?$/.test(basePath)
     || (!Object.hasOwn(pages, page) && page !== 'display') || !instant(now)) throw new Error('Tablet view unavailable.');
   const base = basePath.replace(/\/$/, '');
   const display = page === 'display';
   const end = visit?.expiresAt ?? visit?.activeUntil;
   const active = instant(end) && end > now && !['proof', 'sample'].includes(page);
+  // An assignment verifies a visit association, never the current carrier route.
+  const routing = assignment === 'unassigned' || (!hasReader && !assignment && !request)
+    ? ' Telephone routing is off.' : '';
+  const recheck = active && page === 'request' ? manualCheck(base, checkRef, assignment, request, delivery) : null;
+  // A hidden linked page can reopen only its original lookup. Once the
+  // receipt is final there is no further action, even after a tab restore.
+  const linkedPage = page === 'request' && (assignment === 'linked' || assignment === 'waiting');
+  const returnTo = linkedPage ? recheck?.path : base + '/prepare';
   const interactive = active || page === 'prepare';
   const watch = interactive ? channelAttribute('watch', visitRevision) : '';
   const clear = watch && !display && (active || closed === 'stopped') && previousRevision !== visitRevision
@@ -291,24 +308,26 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, vis
     body = introduction('Synthetic data', 'Storage proof', 'This separate Development check uses a fictional request. It did not come from a telephone call.')
       + requestPanel(request, delivery, now, 'Example callback');
   } else if (page === 'operations') {
-    body = introduction('Internal only', 'Operations', 'Telephone routing is off. Only the current visit is shown.')
+    body = introduction('Internal only', 'Operations', 'Only the current visit is shown.' + routing)
       + (active ? `<div class="split">${configuration(visit, base, proof, end, setupMs)}
           ${request ? deliveryPanel(delivery, now, { base, proof: officeProof, hangupAt }) : emptyRequest(assignment, true)}</div>`
         : `<section class="card"><h2>No active visit</h2><a href="${base}/prepare">Prepare a visit</a></section>`)
       + `<div class="actions"><a href="${base}/proof">Storage proof</a>Historical test only</div>`;
   } else if (page === 'prepare') {
-    body = active ? introduction('Active setup', visit.companyName, 'Telephone routing is off. Stop this visit before changing its details.')
+    body = active ? introduction('Active setup', visit.companyName, 'Stop this visit before changing its details.' + routing)
       + configuration(visit, base, proof, end) : prepare(base, proof, closed);
   } else if (active) {
     const link = typeof displayRef === 'string' && /^[0-9a-f]{64}$/.test(displayRef)
       ? `<a class="button" href="${base}/display/${displayRef}">Clean display</a>` : '';
-    const recheck = !request && assignment === 'waiting'
-      ? `<a class="button" href="${base}/request">Check for request</a>` : '';
-    body = introduction('Current visit', visit.companyName, display ? 'Fictional details only. Telephone routing is off.'
-      : 'Keep the iPad with you. Clean display hides controls while you stay signed in. Telephone routing is off.')
-      + requestPanel(request, delivery, now, 'Confirmed callback', display ? undefined : assignment)
+    const checkLink = recheck ? `<a class="button" href="${recheck.path}">${recheck.label}</a>` : '';
+    const practice = display && !request && assignment === 'unassigned';
+    body = introduction('Current visit', visit.companyName, (display ? 'Fictional details only.'
+      : 'Keep the iPad with you. Clean display hides controls while you stay signed in.') + routing)
+      + (practice ? `<section class="card empty"><h2>Practice setup only</h2>
+          <p>This visit shows the business setup. A service request appears only after a verified call.</p></section>`
+        : requestPanel(request, delivery, now, 'Confirmed callback', display && assignment === 'held' ? undefined : assignment))
       + (!display && !request && assignment === 'unassigned' ? practiceGuide(visit) : '')
-      + (display ? '' : `<div class="actions">${recheck}${link}
+      + (display ? '' : `<div class="actions">${checkLink}${link}
         <a href="${base}/prepare">Manage visit</a></div>`);
   } else {
     body = introduction('Visit closed', 'No active visit', 'There is no current request to display.');
@@ -321,7 +340,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, vis
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="format-detection" content="telephone=no,address=no,email=no">
     <title>${display ? 'Current visit' : pages[page]} · Sylvara Revenue Desk</title>
-    <style>${css}</style></head><body${display ? ' data-display' : ''}${active ? ' data-lifetime="' + Math.min(end - now, 2147483647) + '"' : ''}${watch}${clear}${interactive && !display ? ' data-return-to="' + base + '/prepare"' : ''}>
+    <style>${css}</style></head><body${display ? ' data-display' : ''}${active ? ' data-lifetime="' + Math.min(end - now, 2147483647) + '"' : ''}${watch}${clear}${interactive && !display && returnTo ? ' data-return-to="' + returnTo + '"' : ''}>
     <header><div class="wrap"><div class="brand">Sylvara<span>Revenue Desk</span></div>
       <span class="tag">Development</span>${nav}</div></header>
     <main class="wrap">${status}${body}</main>

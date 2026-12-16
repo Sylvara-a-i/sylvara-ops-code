@@ -1269,9 +1269,10 @@ function singleUseFixtureBackend({ config, pins, now }, existing, rows, state, s
     Object.assign(Deals, { recordCount: 1, fields: [...SETUP_FIELDS], allWritableFields: [...SETUP_FIELDS] });
   }
   const { start, end } = config.oneDealProbe;
+  const { assistedForm1Digest } = require("./private-voice-evidence");
   const pinned = { action: singleUse.ACTION, environment: "development", projectHash: state.closure.projectHash,
     organizationHash: config.crmOrganizationHash, sourceRevision: config.sourceRevision, artifactHash: hash("artifact"),
-    leadId: "100000001", contactId, accountId, dealId, journeyId: existing.deal.Intake_Submission_ID,
+    leadId: "1000000001", contactId, accountId, dealId, journeyId: existing.deal.Intake_Submission_ID,
     issueRequestKey: pins.issueRequestKey,
     journeyBindingDigest: pins.journeyBindingDigest, preimageDigest: pins.preimageDigest,
     formIdentityHash: config.formIdentityHash, formVersion: config.form2FormVersion, reviewerPrincipalHash: "b".repeat(64),
@@ -1279,6 +1280,7 @@ function singleUseFixtureBackend({ config, pins, now }, existing, rows, state, s
     grantMode, grantDigest: singleUse.grantDigest(state.grant, config.workflowKeyMaterial),
     storageDigest: hash("four canonical identities"), verifierKeyHash: state.isolation.verifierKeyHash,
     epoch: state.isolation.epoch, start, end, expiresAt: end + 60_000 };
+  pinned.form1ReceiptDigest = assistedForm1Digest(assistedForm1Row(pinned), config.workflowKeyMaterial);
   state.auditor = pinned.auditorPrincipalHash;
   const independent = state.independent = {
     pinned: structuredClone(pinned),
@@ -1413,6 +1415,32 @@ const issueHeld = /^Error: Single-use preparation held\. Reconcile before procee
 function preIssueFixture(t, beforePin) {
   return isolatedFixture(t, fakeJournal(), false, { beforeIssue: true, grantMode: "minimum", beforePin });
 }
+
+test("single-use rejects incompatible native conversion pins before Issue", async t => {
+  const f = await preIssueFixture(t);
+  const { independent } = f.state;
+  const bind = changes => singleUse.createPolicy({ ...independent, now: f.deps.now,
+    material: f.deps.config.workflowKeyMaterial, pinned: { ...independent.pinned, ...changes } });
+  const invalid = /^Error: Single-use authorization unavailable$/;
+  for (const field of ["leadId", "accountId", "contactId", "dealId"]) {
+    for (const value of ["100000001", "0".repeat(10), "1".repeat(31), 1000000001]) {
+      assert.throws(() => bind({ [field]: value }), invalid);
+    }
+  }
+  assert.throws(() => bind({ leadId: dealId }), invalid);
+  assert.throws(() => bind({ form1ReceiptDigest: "unknown" }), invalid);
+  const { form1ReceiptDigest, ...legacy } = independent.pinned;
+  assert.throws(() => singleUse.createPolicy({ ...independent, now: f.deps.now,
+    material: f.deps.config.workflowKeyMaterial, pinned: legacy }), invalid);
+  assert.notEqual(bind({ form1ReceiptDigest: "f".repeat(64) }).approval.authorityDigest,
+    bind({ form1ReceiptDigest }).approval.authorityDigest);
+  for (const journeyId of ["", ".invalid", "has space", "A".repeat(101)]) {
+    assert.throws(() => bind({ journeyId }), invalid);
+  }
+  assert.doesNotThrow(() => bind({ leadId: "1".repeat(30), journeyId: "A._:-" + "x".repeat(95) }));
+  assert.deepEqual(f.rows, { Sessions: [], Prefills: [], Receipts: [], Proofs: [] });
+  assert.equal(f.state.gets + f.state.writes.length + f.journal.events.length + f.reads(), 0);
+});
 
 test("single-use authenticates Issue before reading either sandbox Connection", async t => {
   const f = await preIssueFixture(t);
@@ -1780,8 +1808,41 @@ test("single-use requires a unique canonical reread at signing and rejects stale
 });
 
 
-function inactivePreparation(f) {
+function assistedForm1Row(pinned) {
+  const at = minutes => new Date(Date.parse(modified) + minutes * 60_000).toISOString();
+  return {
+    ROWID: "71", CRM_LEAD_ID: pinned.leadId, INTAKE_SUBMISSION_ID: pinned.journeyId,
+    CRM_ORGANIZATION_HASH: pinned.organizationHash, CRM_MODULE: "Leads", EXPECTED_STAGE: "form1",
+    FORM_IDENTITY_HASH: "d".repeat(64), SOURCE_ENVIRONMENT: "development",
+    SOURCE_REVISION: "c".repeat(40), CONFIGURATION_REVISION: "c".repeat(40), STATUS: "consumed",
+    LAST_OUTCOME: "submitted", CREATED_AT: at(-6), ISSUED_AT: at(-6), EXPIRES_AT: at(4),
+    LAST_PREFILLED_AT: at(-5), PREFILL_HANDLE_CONSUMED_AT: at(-5), SUBMISSION_STARTED_AT: at(-3),
+    CONSUMED_AT: at(-2), UPDATED_AT: at(-2), REVOKED_AT: null, SUBMISSION_FINGERPRINT: "b".repeat(64),
+    SUBMISSION_CLAIM_ID: "10000000-0000-4000-8000-000000000002",
+    CRM_RECORD_VERSION: at(-4), PREFILL_COUNT: 1, MAX_PREFILLS: 1, SESSION_VERSION: 5,
+  };
+}
+
+function assistedForm1(f) {
+  const { FIELDS, TABLE } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-source-reader");
+  const { config, pinned } = f.options;
+  const row = assistedForm1Row(pinned);
+  Object.assign(config, { form1DestinationSha256: row.FORM_IDENTITY_HASH, platformTimeoutMs: 500 });
+  const form1 = { rows: [row], reads: 0 };
+  f.options.queryAssistedForm1 = async statement => {
+    assert.equal(statement, "SELECT " + FIELDS.join(", ") + " FROM " + TABLE +
+      " WHERE INTAKE_SUBMISSION_ID = '" + pinned.journeyId + "' LIMIT 2");
+    form1.reads++;
+    return form1.rows.map(record => ({ [TABLE]: structuredClone(record) }));
+  };
+  return form1;
+}
+
+function inactivePreparation(f, onConversionRead) {
   const { prepareSingleUseInactive } = require("./private-voice-evidence");
+  const { createConfigurationConversionReader } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-conversion-reader");
   const { syntheticPreparationInputs } = require("../../revenue-desk-release/test/fixtures/free-test-preparation");
   const [{ review }] = syntheticPreparationInputs();
   review.notificationHandoff.acknowledgedAt = new Date(START).toISOString();
@@ -1789,19 +1850,29 @@ function inactivePreparation(f) {
   review.serviceArea = { cities: ["Synthetic County"], zips: [] };
   const conversion = { originalLeadId: f.options.pinned.leadId, accountId, contactId, dealId,
     journeyId: f.options.command.journeyId, convertedAt: modified };
-  f.options.conversionReader = { async readConversion(id) {
+  const form1 = assistedForm1(f);
+  async function getNativeConversion(id) {
     assert.equal(id, f.options.pinned.leadId);
-    return { ...conversion, observedAt: new Date(f.current.ms).toISOString() };
-  } };
-  return { review, conversion, run: () => prepareSingleUseInactive(f.options, review) };
+    onConversionRead?.(conversion, form1);
+    return {
+      data: [{ id, Converted__s: true, Intake_Submission_ID: conversion.journeyId,
+        Converted_Account: { id: conversion.accountId }, Converted_Contact: { id: conversion.contactId },
+        Converted_Deal: { id: conversion.dealId }, Converted_Date_Time: conversion.convertedAt,
+        Modified_Time: conversion.convertedAt }],
+      info: { count: 1, more_records: false },
+    };
+  }
+  f.options.conversionReader = createConfigurationConversionReader({ now: f.deps.now, crm: { getNativeConversion } });
+  return { review, conversion, form1, run: () => prepareSingleUseInactive(f.options, review) };
 }
 
 test("single-use only prepares inactive Voice from the actual unchanged related records and V3 write order", async t => {
   const { prepareFreeTestConfiguration } =
     require("../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/free-test-preparation");
   const f = await singleFixture(t);
-  const { run, review, conversion } = inactivePreparation(f);
+  const { run, review, conversion, form1 } = inactivePreparation(f);
   await assert.rejects(run, unavailable);
+  assert.equal(form1.reads, 0);
   f.state.onDecisionRead = () => {
     if (f.rows.Sessions[0].STATUS === "submitted" && f.rows.Receipts[0].STATUS === "processing") {
       f.current.ms += 15;
@@ -1810,6 +1881,7 @@ test("single-use only prepares inactive Voice from the actual unchanged related 
   await f.commit();
   const result = await run();
   assert.equal(result.status, "prepared_local_only", result.unresolved?.join(","));
+  assert.equal(form1.reads, 2);
   assert.deepEqual(result.unresolved, []);
   assert.equal(result.deploymentAuthorized, false);
   assert.equal(result.providerVerified, false);
@@ -1836,20 +1908,86 @@ test("single-use only prepares inactive Voice from the actual unchanged related 
   assert.deepEqual(ordinary().unresolved, ["RECORD_VERSION_MISMATCH"]);
 });
 
+test("single-use inactive preparation requires one consumed assisted Form 1 before native conversion", async t => {
+  const f = await singleFixture(t);
+  await f.commit();
+  const late = new Date(Date.parse(modified) + 1).toISOString();
+  for (const change of [
+    rows => rows.pop(),
+    rows => rows.push({ ...rows[0], ROWID: "72" }),
+    rows => rows[0].STATUS = "issued",
+    rows => delete rows[0].REVOKED_AT,
+    rows => rows[0].REVOKED_AT = late,
+    rows => rows[0].CRM_LEAD_ID = "1000000002",
+    rows => rows[0].INTAKE_SUBMISSION_ID = "another-journey",
+    rows => rows[0].CRM_ORGANIZATION_HASH = "f".repeat(64),
+    rows => rows[0].FORM_IDENTITY_HASH = "e".repeat(64),
+    rows => Object.assign(rows[0], { CONSUMED_AT: late, UPDATED_AT: late }),
+  ]) {
+    const { run, form1 } = inactivePreparation(f);
+    change(form1.rows);
+    await assert.rejects(run, unavailable);
+    assert.equal(form1.reads, 1);
+  }
+  const { run, conversion } = inactivePreparation(f);
+  conversion.convertedAt = new Date(Date.parse(modified) - 180_000).toISOString();
+  await assert.rejects(run, unavailable);
+  conversion.convertedAt = new Date(Date.parse(f.rows.Sessions[0].VERIFIED_AT) + 1).toISOString();
+  await assert.rejects(run, unavailable);
+  conversion.convertedAt = modified;
+  delete f.options.queryAssistedForm1;
+  await assert.rejects(run, unavailable);
+  assert.equal(f.state.writes.length, 1);
+});
+
+test("single-use rejects a stable replacement Form 1 receipt before native conversion", async t => {
+  const f = await singleFixture(t);
+  await f.commit();
+  let conversions = 0;
+  for (const change of [{ ROWID: "72" }, { SUBMISSION_FINGERPRINT: "a".repeat(64) },
+    { SUBMISSION_CLAIM_ID: "10000000-0000-4000-8000-000000000003" }, { FORM_IDENTITY_HASH: "e".repeat(64) },
+    { SOURCE_REVISION: "a".repeat(40), CONFIGURATION_REVISION: "a".repeat(40) }]) {
+    const { run, form1 } = inactivePreparation(f, () => { conversions++; });
+    const row = Object.assign(form1.rows[0], change);
+    f.options.config.form1DestinationSha256 = row.FORM_IDENTITY_HASH;
+    await assert.rejects(run, unavailable);
+    assert.equal(form1.reads, 1);
+  }
+  // Even a matching replacement pin cannot reuse the previous decision.
+  const { run, form1 } = inactivePreparation(f, () => { conversions++; });
+  form1.rows[0].ROWID = "72";
+  f.options.pinned.form1ReceiptDigest = require("./private-voice-evidence").assistedForm1Digest(
+    form1.rows[0], f.options.config.form2WorkflowHmacMaterial);
+  await assert.rejects(run, unavailable);
+  assert.equal(form1.reads, 0);
+  assert.equal(conversions, 0);
+  assert.equal(f.state.writes.length, 1);
+});
+
+test("single-use inactive preparation rejects replacement Form 1 evidence during conversion", async t => {
+  const f = await singleFixture(t);
+  await f.commit();
+  for (const change of [{ ROWID: "72" }, { SUBMISSION_FINGERPRINT: "a".repeat(64) },
+    { SUBMISSION_CLAIM_ID: "10000000-0000-4000-8000-000000000003" },
+    { SOURCE_REVISION: "a".repeat(40), CONFIGURATION_REVISION: "a".repeat(40) }]) {
+    const { run, form1 } = inactivePreparation(f, (_, evidence) => Object.assign(evidence.rows[0], change));
+    await assert.rejects(run, unavailable);
+    assert.equal(form1.reads, 2);
+  }
+  assert.equal(f.state.writes.length, 1);
+});
+
 test("single-use inactive preparation denies foreign conversion, revocation or manual transition during read", async t => {
   for (const drift of ["conversion", "revocation", "transition", "linked answer", "changed read ticket"]) {
     const f = await singleFixture(t);
     await f.commit();
-    const { run, conversion } = inactivePreparation(f);
-    const read = f.options.conversionReader.readConversion;
-    f.options.conversionReader.readConversion = async id => {
-      if (drift === "conversion") conversion.dealId = contactId;
+    const { run } = inactivePreparation(f, conversion => {
+      if (drift === "conversion") conversion.dealId = "1000000002";
       if (drift === "revocation") f.state.staging.revoked = true;
       if (drift === "transition") f.state.live.deal.Stage = "Test Authorized";
       if (drift === "linked answer") f.state.live.contact.Decision_Authority = "Changed";
       if (drift === "changed read ticket") f.state.staging.expiresAt++;
-      return read(id);
-    };
+    });
     await assert.rejects(run, unavailable);
     assert.equal(f.state.writes.length, 1);
   }

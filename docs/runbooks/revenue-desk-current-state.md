@@ -183,8 +183,11 @@ the same deadline under the count version. Previously admitted calls settle
 after the limit. A late 25th call cannot move the end in CRM or Analytics
 past expiry. Keep prior manual and earlier limit stops. The isolated
 [Telnyx reader](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#telnyx-free-test-evidence-boundary)
-reserves the original synthetic admission before connection, checks a separate
-terminal signature and leaves intake unresolved. The reserved Development
+reserves the original synthetic admission before connection and checks a separate
+terminal signature. Calls stay unresolved until the private intake reader
+matches a signed request and independent final callback confirmation. The
+new call version preserves the original count and invalidates stale Analytics
+preparation. No native signers, delivery or report have been qualified. The reserved Development
 deployments reject legacy routing and hold reports even if an owner row is lost.
 The private inventory reader in source checks two fresh independent closed
 journals, each persisted owner, the count order and the cutoff. Even two
@@ -222,6 +225,11 @@ The [private sandbox check](../../src/zoho-catalyst/revenue-leak-test-setup-form
 can read one pinned Connection's organization without running either
 controller. The grant's principal and effective permissions require separate
 review. No Forms grant was changed.
+The private reviewer checks the conversion reader's identity limits before
+issuing access. Inactive Voice preparation verifies a consumed assisted
+Form 1 session before and after reading the exact Lead conversion. The
+Development reader, restricted session lookup and native workflow still
+require independent qualification.
 The private Deal-only reviewer checks frozen related records against the
 downstream setup requirements before issuing a session. It also checks
 the three signed contact names against Voice limits before claiming a

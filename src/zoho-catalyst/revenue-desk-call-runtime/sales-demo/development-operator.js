@@ -163,16 +163,28 @@ function officeChallenge(key, subject, { scope, link, request, delivery }, now) 
     scope.operator, scope.revision, link.visitKey, link.seal, delivery.receivedAt])).digest('hex');
 }
 
-async function linkedRequest(app, binding, state, readResult, now) {
+// A manual lookup is valid only for the original browser, operator and
+// sealed assignment. It cannot select the next visit or authorize a POST.
+function requestRef(key, subject, scope, link) {
+  return createHmac('sha256', key).update(JSON.stringify(['request-check-v1', subject, scope.projectId,
+    scope.operator, scope.revision, link.visitKey, link.seal])).digest('hex');
+}
+
+async function linkedRequest(app, binding, state, readResult, now, check) {
   const scope = Object.freeze({ projectId: binding.job.projectId, operator: binding.operatorDigest, revision: state.revision,
     visit: Object.freeze({ ...state.visit, services: Object.freeze([...state.visit.services]),
       serviceArea: Object.freeze([...state.visit.serviceArea]) }) });
   const link = await findLink(app, scope, 3500);
+  if (check) requireState(link && check.ref === requestRef(check.key, check.subject, scope, link), 409);
   if (!link) return { assignment: 'unassigned' };
   // Installing the tablet does not enable the telephone host.
   requireState(typeof readResult === 'function');
   const result = await io(() => readResult(scope, link));
-  if (result === null) return { assignment: 'waiting' };
+  if (check) {
+    const fresh = await findLink(app, scope, 3500);
+    requireState(fresh?.visitKey === link.visitKey && fresh.seal === link.seal, 409);
+  }
+  if (result === null) return { assignment: 'waiting', scope, link };
   requireState(result?.revision === scope.revision && result.request?.callbackConfirmed === true
     && result.delivery && Number.isSafeInteger(result.request.confirmedAt)
     && result.request.confirmedAt <= now() && result.request.confirmedAt >= state.visit.expiresAt - TTL);
@@ -181,7 +193,7 @@ async function linkedRequest(app, binding, state, readResult, now) {
       && result.hangupAt <= now() && (result.delivery.receivedAt === undefined
         || (Number.isSafeInteger(result.delivery.receivedAt) && result.delivery.receivedAt >= result.hangupAt)));
   }
-  return { scope, link, request: result.request, delivery: result.delivery, hangupAt: result.hangupAt };
+  return { assignment: 'linked', scope, link, request: result.request, delivery: result.delivery, hangupAt: result.hangupAt };
 }
 
 // A display link selects one revision in this browser. It grants no access
@@ -241,7 +253,8 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       && env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development');
     const path = req.url.replace(/^\/server\/demo_operator(?=\/|$)/, '') || '/';
     const display = /^\/display\/([a-f0-9]{64})$/.exec(path);
-    const page = display ? 'display' : path === '/' ? 'prepare' : path.slice(1);
+    const refresh = /^\/check-request\/([a-f0-9]{64})$/.exec(path);
+    const page = refresh ? 'request' : display ? 'display' : path === '/' ? 'prepare' : path.slice(1);
     const post = req.method === 'POST';
     const canCheckOffice = typeof reconcileOffice === 'function' && typeof readResult === 'function';
     requireState(path.startsWith('/') && (post ? ['start', 'stop'].includes(page) || (page === 'check-office' && canCheckOffice)
@@ -300,7 +313,8 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       res.setHeader('Location', BASE + (visit ? '/request' : '/prepare'));
       return res.end();
     }
-    let request, notice, assignment, officeProof, hangupAt;
+    if (refresh) requireState(key && state.visit && typeof readResult === 'function', 409);
+    let request, notice, assignment, officeProof, hangupAt, checkRef;
     let delivery = { status: 'held' };
     if (page === 'proof') {
       const proof = await readDevelopmentRequest(app, binding);
@@ -318,7 +332,9 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     let show = page !== 'display' || Boolean(key && ref && display?.[1] === ref);
     if (show && state?.visit && ['request', 'operations', 'display'].includes(page)) {
       try {
-        const linked = await linkedRequest(app, binding, state, readResult, now);
+        const linked = await linkedRequest(app, binding, state, readResult, now,
+          refresh && { key, subject: user.user_id, ref: refresh[1] });
+        if (page === 'request' && linked.link) checkRef = requestRef(nonce, user.user_id, linked.scope, linked.link);
         if (page === 'operations') {
           hangupAt = linked.hangupAt;
           if (canCheckOffice) officeProof = officeChallenge(nonce, user.user_id, linked, now);
@@ -326,7 +342,10 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         assignment = linked.assignment;
         request = linked.request;
         delivery = linked.delivery;
-      } catch {
+      } catch (error) {
+        // A rejected refresh must never fall through to another visit's
+        // operator screen, even when the new visit has no assignment.
+        if (refresh) throw error;
         // Preserve the operator's Stop action even if a linked record is
         // unreadable. A clean display never shows a partial result.
         if (page === 'display') show = false;
@@ -348,13 +367,13 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       displayRef: page === 'request' ? ref : undefined,
       proof: state && challenge(nonce, user.user_id, state, renderedAt), request: show ? request : null, notice,
       setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt,
-      delivery, assignment, officeProof });
+      delivery, assignment, officeProof, checkRef, hasReader: typeof readResult === 'function' });
     res.statusCode = 200;
     return res.end(html);
   } catch (error) {
     res.statusCode = error instanceof Refusal ? Number(error.message) : 503;
     return res.end(({ 403: 'Private sign-in required.', 404: 'Unavailable.', 400: 'Check the visit details.',
-      413: 'Visit details too long.', 409: 'Visit changed. Reload before continuing.' })[res.statusCode]
+      413: 'Visit details too long.', 409: 'Visit changed. Open the Visit tab again before continuing.' })[res.statusCode]
       || 'State unconfirmed. Check Operations before taking another action.');
   }
 }

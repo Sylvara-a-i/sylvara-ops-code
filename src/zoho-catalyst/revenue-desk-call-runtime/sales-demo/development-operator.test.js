@@ -331,6 +331,114 @@ async function officeVisit() {
   return s;
 }
 
+function checkPath(page, label) {
+  assert.equal(page.statusCode, 200);
+  const match = /href="(\/server\/demo_operator\/check-request\/[a-f0-9]{64})">([^<]+)<\/a>/.exec(page.body);
+  assert.ok(match);
+  assert.equal(match[2], label);
+  return match[1];
+}
+
+test('one manual GET follows a linked visit from waiting through receipt without an office action', async () => {
+  const s = await officeVisit();
+  let result = null;
+  const reads = [];
+  s.readResult = (scope, link) => { reads.push([scope, link]); return structuredClone(result); };
+  const page = await s.visit('/request');
+  const path = checkPath(page, 'Check for request');
+  const tag = path.split('/').at(-1);
+  for (const value of [s.cookie.split('=')[1], s.scope.revision, s.link.visitKey, s.link.seal]) {
+    assert.ok(!page.body.includes(value));
+  }
+  assert.doesNotMatch(page.body, /routing is|Practice script/);
+  result = structuredClone(s.result);
+  for (const status of ['pending', 'uncertain', 'accepted']) {
+    result.delivery = { status };
+    const captured = await s.visit(path);
+    assert.equal(checkPath(captured, 'Check inbox receipt'), path);
+    assert.match(captured.body, /Slow drain[\s\S]*Inbox receipt<\/dt><dd>Unverified/);
+    assert.doesNotMatch(captured.body, /Verified ·|Acknowledged ·|routing is/);
+  }
+  result = s.result;
+  const received = await s.visit(path);
+  assert.match(received.body, /Inbox receipt<\/dt><dd>Verified ·[\s\S]*Unconfirmed/);
+  assert.doesNotMatch(received.body, /check-request|check-office|data-return-to/);
+  assert.deepEqual(reads, Array(5).fill([s.scope, s.link]));
+  assert.equal((await s.visit('/stop', { proof: tag })).statusCode, 409);
+  assert.equal((await s.visit('/check-office', { proof: tag })).statusCode, 409);
+  assert.equal(s.writes, 1);
+  assert.deepEqual(s.calls, []);
+});
+
+test('a manual GET cannot select another browser, operator, assignment or generic path', async () => {
+  const s = await officeVisit();
+  delete s.result.delivery.receivedAt;
+  const path = checkPath(await s.visit('/request'), 'Check inbox receipt');
+  const display = await cleanLink(s);
+  const stop = (await s.visit('/prepare')).token;
+  const cookie = s.cookie;
+  let reads = 0;
+  s.readResult = () => { reads++; return s.result; };
+  for (const invalid of ['/check-request', '/check-request/', '/check-request/latest', path + '?visit=latest',
+    path + '/', path + '/next', path.slice(0, -1)]) {
+    assert.equal((await s.visit(invalid)).statusCode, 404);
+  }
+  assert.equal((await s.visit(path, { proof: stop })).statusCode, 404);
+  for (const tag of [stop, display.split('/').at(-1), '0'.repeat(64)]) {
+    assert.equal((await s.visit('/check-request/' + tag)).statusCode, 409);
+  }
+  for (const header of ['', '__Host-sylvara-visit=' + 'a'.repeat(64), cookie + '; ' + cookie]) {
+    const response = await s.visit(path, null, { cookie: header });
+    assert.equal(response.statusCode, 409);
+    assert.equal(response.headers['Set-Cookie'], undefined);
+    assert.doesNotMatch(response.body, /Harbor|Slow drain|0109|href=/);
+  }
+  s.user.user_id = '20';
+  assert.equal((await s.visit(path)).statusCode, 409);
+  s.user.user_id = '10';
+  s.rows[0].CONTENT = JSON.stringify({ ...s.link, seal: '3'.repeat(64) });
+  assert.equal((await s.visit(path)).statusCode, 409);
+  s.rows.shift();
+  assert.equal((await s.visit(path)).statusCode, 409);
+  s.user = null;
+  assert.equal((await s.visit(path)).statusCode, 403);
+  assert.equal(reads, 0);
+  assert.equal(s.writes, 1);
+});
+
+test('manual checks close on expiry, another device replacing the visit or a change during readback', async () => {
+  for (const fault of ['expiry', 'replacement', 'during read', 'link lost', 'reader unavailable']) {
+    const s = await officeVisit();
+    s.readResult = () => null;
+    const path = checkPath(await s.visit('/request'), 'Check for request');
+    const replace = async () => {
+      const original = s.cookie;
+      s.cookie = undefined;
+      await s.visit('/stop', { proof: (await s.visit('/prepare')).token });
+      await s.visit('/start', { ...sample, companyName: 'Beacon Plumbing', proof: (await s.visit('/prepare')).token });
+      s.cookie = original;
+    };
+    if (fault === 'replacement') await replace();
+    if (fault === 'expiry') s.time += 900000;
+    let reads = 0;
+    s.readResult = async () => {
+      reads++;
+      if (fault === 'during read') await replace();
+      if (fault === 'link lost') s.rows.shift();
+      if (fault === 'reader unavailable') throw Error('private response');
+      return s.result;
+    };
+    const response = await s.visit(path);
+    assert.equal(response.statusCode, fault === 'reader unavailable' ? 503 : 409, fault);
+    assert.doesNotMatch(response.body, /Harbor|Beacon|Slow drain|0109|href=|private response/);
+    assert.equal(reads, ['replacement', 'expiry'].includes(fault) ? 0 : 1);
+    if (['replacement', 'during read'].includes(fault)) {
+      assert.match((await s.visit('/prepare')).body, /Beacon Plumbing/);
+    }
+    assert.deepEqual(s.calls, []);
+  }
+});
+
 test('Operations separates telephone hang-up to inbox latency from acceptance and later page views', async () => {
   const s = await officeVisit();
   assert.doesNotMatch((await s.visit('/operations')).body, /Hang-up to inbox/);

@@ -28,6 +28,40 @@ can settle late through the same 168-hour and 25-call counter. Intake stays
 in `AwaitingAnalysis`. No duration estimate, notification, billing, automatic
 retry, report projection or paid transition follows from this evidence.
 
+**Late intake.** A separate private composition exposes only `recordIntake()`.
+Pass the original single-call binding and readers plus `readIntake` and
+`readConfirmation`. The [intake verifier](functions/revenue_desk_call_gateway/lib/telnyx-intake.js)
+requires two fresh signed observations. The terminal signer attests to the
+complete protected request. The admission signer independently verifies
+the final corrected callback. Both must identify the same request, callback,
+conversation, admission and terminal evidence. Never derive confirmation
+from the intake itself. Pass the approved postal snapshot when resolving
+coverage. A missing decision cannot qualify a job. Reject coverage
+confirmed after admission.
+
+The unique request owner and per-admission receipt select the projection.
+One versioned update advances the counted call from version 2 to 3 without
+touching its count or terminal timing. The receipt preserves the original
+count watermark. Only classifications and keyed commitments survive.
+No contact details, street address, ZIP or service text enter these rows.
+An incomplete pair holds inventory. On an uncertain result, read the exact
+owners and call before any separately authorized recovery. Never delete
+the originals to clear a conflict.
+
+If two confirmed request identities compete for one admission, stop the
+intake worker for that cohort. Preserve both owners, the original counter
+and the two independent source journals. Withhold reporting and have the
+operator compare the signed source revisions before approving any repair.
+Neither arrival order nor a repeated event resolves contradictory evidence.
+
+For a closed test, repeat with delayed intake, two calls claiming the same
+request, a lost reply and a changed owner. Require one projection and the
+same total calls. A changed inventory invalidates earlier preparation.
+Compare the new Analytics and CRM source versions before any report.
+Turning off the private composition prevents new intake. Preserve the
+versioned records for reconciliation. No hosted signer or intake adapter
+has been qualified by these synthetic tests.
+
 For private reconciliation, supply the same binding and public keys with
 `readAdmissionInventory` and `readTerminalInventory` instead of the live
 readers. This composition exposes only `reconcileInventory()`. Each signer
