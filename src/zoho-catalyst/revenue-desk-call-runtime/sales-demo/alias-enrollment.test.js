@@ -46,10 +46,11 @@ function fixture() {
 }
 
 async function post(worker, { text = '{"event":"synthetic setup"}', signed = text, secret = candidate,
-  extra = [], headers = {}, request = {} } = {}) {
+  extra = [], headers = {}, request = {}, setup = true } = {}) {
   const raw = Buffer.from(text);
   const fields = { host, 'x-zc-projectid': '101', 'x-zc-environment': 'Development',
-    'x-hook-secret': secret, 'x-hook-signature': createHmac('sha256', secret).update(signed).digest('base64'),
+    ...(setup ? { 'x-hook-secret': secret } : {}),
+    'x-hook-signature': createHmac('sha256', secret).update(signed).digest('base64'),
     'content-length': String(raw.length), ...headers };
   const req = Object.assign(Readable.from([raw.subarray(0, 2), raw.subarray(2)]), {
     method: 'POST', url: '/server/demo_mail/arrival', rawHeaders: [...Object.entries(fields).flat(), ...extra], ...request });
@@ -215,4 +216,48 @@ test('expiry or a failed read after the insert cannot acknowledge or rearm the a
     assert.equal(f.writes.length, 1);
     assert.equal(f.rows.length, 1);
   }
+});
+
+test('private review joins the exact wrapped setup to a separate signed challenge without exposing keys', async () => {
+  const { reviewAliasEnrollment } = require('./alias-review');
+  const { createAliasChallenge, challengeReference, verifyChallengeProof } = require('./alias-challenge');
+  const f = fixture();
+  assert.equal(await post(f.worker()), 200);
+  const first = f.rows[0];
+  const material = { mailFrom: 'from@example.invalid', qaMailbox: 'to@example.invalid',
+    signingKey: Buffer.from(candidate), proofKey: randomBytes(32) };
+  const readCandidate = () => ({ ...material,
+    signingKey: Buffer.from(material.signingKey), proofKey: Buffer.from(material.proofKey) });
+  const review = change => {
+    const proofKey = change?.proofKey ?? Buffer.from(material.proofKey);
+    try {
+      return reviewAliasEnrollment({ enrollment: binding, rows: f.rows, observedRuleDigest: binding.ruleDigest,
+        privateKey, proofKey, mailFrom: material.mailFrom, qaMailbox: material.qaMailbox,
+        opensAt: binding.expiresAt, expiresAt: binding.expiresAt + 60000, now: binding.expiresAt, ...change });
+    } finally { assert.ok(proofKey.every(byte => !byte)); }
+  };
+  for (const change of [
+    { proofKey: Buffer.alloc(32) }, { rows: [] }, { rows: [first, first] }, { rows: [{ ...first, OWNER: 'not-an-owner' }] },
+    { rows: [{ ...first, CONTENT: randomBytes(384).toString('base64url') }] },
+    { enrollment: { ...binding, origin: 'https://other.development.catalystserverless.com' } },
+    { observedRuleDigest: 'c'.repeat(64) }, { now: binding.expiresAt - 1 }, { privateKey: publicKey },
+    { expiresAt: binding.expiresAt + 60001 }, { qaMailbox: material.mailFrom }, { mailFrom: '' },
+  ]) assert.throws(() => review(change), { message: 'Mail enrollment review unavailable.' });
+
+  const pin = review();
+  assert.ok(Object.isFrozen(pin));
+  assert.equal(Object.keys(pin).length, 8);
+  for (const value of [candidate, material.mailFrom, material.qaMailbox, first.CONTENT, binding.wrappingKey]) {
+    assert.ok(!JSON.stringify(pin).includes(value));
+  }
+  const at = pin.opensAt + 1000;
+  const settings = { enabled: true, env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' }, binding: pin, timeoutMs: 4500 };
+  const handler = createAliasChallenge({ settings, readCandidate, initialize: () => f.app,
+    version: '24.22.1', now: () => at, ready: () => true,
+    async insert(_, row) { f.rows.push({ ...row, ROWID: '2' }); return 'success'; } });
+  const text = JSON.stringify({ fromAddress: material.mailFrom, toAddress: material.qaMailbox,
+    subject: 'Demo internal QA request ' + challengeReference(pin), receivedTime: at });
+  assert.equal(await post(handler, { text, setup: false, headers: { 'content-type': 'application/json' } }), 200);
+  assert.equal(verifyChallengeProof({ binding: pin, rows: f.rows, candidate: readCandidate() }), true);
+  assert.throws(() => review(), { message: 'Mail enrollment review unavailable.' });
 });

@@ -433,6 +433,42 @@ Keep delivery disabled until these checks and protected key installation
 pass. The tablet uses `createAliasEffects` without a writer. The listener
 can record only an arrival for the original request. Neither can submit.
 
+#### Verify the enrolled alias
+
+The restricted Development table was verified empty after creation.
+All three columns are required. Only the operation key is unique.
+App administrators can select and insert. App users have no access.
+To contain an uncertain setup, leave the rows intact and withdraw the
+handler. Never extend the window or clear a claim for a retry.
+
+1. After the enrollment window closes, verify that the enrollment handler
+   is withdrawn. Read back the exact saved Mail rule, aliases and limited
+   fields independently. Query both operation keys for this enrollment
+   with room for a third row. Require exactly one wrapped registration.
+2. Run [the private review](alias-review.js) outside Catalyst. Supply the
+   original enrollment binding, complete rows, observed rule digest, pinned
+   RSA private key object, two addresses and a fresh disposable copy of an
+   independent proof key. Choose a future window of at most 60 seconds.
+   The result pins a new random challenge to that registration. Protect the
+   binding and subject until the test. The review does not install keys.
+3. The [challenge handler](alias-challenge.js) is source only and disabled
+   by default. Its protected reader must honor the abort signal and
+   supply fresh signing and proof key buffers and the reviewed addresses. Keep
+   private keys out of the package, console settings, logs and browser.
+   The current archives exclude the reviewer and challenge. Do not install
+   the callback until key custody, withdrawal and request protection pass.
+4. With separate test authority, send once to the controlled alias in that
+   window. Use the existing demo subject prefix and the exact result of
+   `challengeReference(binding)`. The callback checks the signed bytes,
+   address pair, reference, time and stored registration before attempting
+   one insert. The proof contains no message, address or signing key.
+5. Withdraw the handler and independently read both slots again. Run
+   `verifyChallengeProof` with the original binding, complete rows and
+   fresh disposable candidate buffers. Missing, extra, conflicting or
+   unverifiable evidence keeps delivery disabled. Reconcile any uncertainty
+   without resending. Even a valid proof only qualifies this test. A demo
+   arrival still needs the original visit, request and send claim.
+
 #### Independent inbox receipt
 
 1. Before any submission verify the US Development organization and project,

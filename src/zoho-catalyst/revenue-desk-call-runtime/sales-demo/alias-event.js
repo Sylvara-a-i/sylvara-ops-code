@@ -113,4 +113,4 @@ function authenticateAliasEvent(input) {
   }
 }
 
-module.exports = { authenticateAliasEvent, wrapRegistration };
+module.exports = { authenticateAliasEvent, wrapRegistration, matchesAddress };
