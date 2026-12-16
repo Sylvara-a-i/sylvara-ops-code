@@ -210,6 +210,7 @@ function verifyCanonicalForm1(manifest, executableContract) {
     if (assistedState?.native_crm_writer !== false ||
       assistedState?.catalyst_crm_writer !== true ||
       assistedState?.dynamic_prefill !== true ||
+      assistedState?.name_input_text_case !== "no_conversion" ||
       assistedState?.submission_webhook_key_count !== 25 ||
       assistedState?.submission_webhook_keys_reference !==
         "assisted_prefill.submission_webhook.provider_transport_keys") {
@@ -272,6 +273,13 @@ function verifySurfaceReadback(manifest, surfaceName, observed) {
     if (observed.integrations?.[property] !== value) {
       add(errors, "OBSERVED_INTEGRATION_DRIFT", surfaceName, property);
     }
+  }
+  // Both names share one Forms component. Require an explicit observation
+  // of no conversion because a case-only correction can be intentional.
+  if (surfaceName === "crm_assisted" &&
+    (expectedSurface.required_state?.name_input_text_case !== "no_conversion" ||
+      observed.name_input_text_case !== "no_conversion")) {
+    add(errors, "ASSISTED_NAME_CASE_UNPROVEN", surfaceName, "name_input_text_case");
   }
   if (surfaceName === "public") {
     // These are normalized private observations, never defaults inferred from intent.

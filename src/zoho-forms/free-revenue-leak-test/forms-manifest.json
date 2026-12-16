@@ -150,6 +150,7 @@
             "native_crm_writer": false,
             "catalyst_crm_writer": true,
             "dynamic_prefill": true,
+            "name_input_text_case": "no_conversion",
             "submission_webhook_key_count": 25,
             "submission_webhook_keys_reference": "assisted_prefill.submission_webhook.provider_transport_keys",
             "field_entry_uniqueness": {"email":false,"mobilePhone":false},

@@ -54,6 +54,11 @@ cross-application handoff requires separate verification.
    values. The [Zoho Forms Input Text Case setting](https://help.zoho.com/portal/en/kb/forms/field-types/field-properties/articles/field-properties)
    can change names during prefill. The submission handler includes names
    in the CRM update. Resolve any unwanted conversion before submission.
+   For assisted intake, inspect the saved Name component and record
+   `name_input_text_case` as `no_conversion` only when the setting explicitly
+   preserves the entered text. A matching example alone cannot establish
+   the setting. The release check rejects missing or conflicting evidence.
+   It cannot change a saved form or intercept a submission.
 4. Check the service area on page two only in an approved full test.
    Hours and services stay on the Lead. Do not invent contact information,
    grant consent or submit to finish a prefill check. Confirm the same

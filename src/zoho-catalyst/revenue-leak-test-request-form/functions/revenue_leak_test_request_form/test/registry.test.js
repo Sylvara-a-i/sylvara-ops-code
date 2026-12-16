@@ -22,6 +22,7 @@ function json(selected) {
 function surfaceReadback(form1, surfaceName) {
   return {
     readback_complete: true,
+    ...(surfaceName === "crm_assisted" ? { name_input_text_case: "no_conversion" } : {}),
     shared_fields: form1.shared_field_schema.map((field) => ({
       ...Object.fromEntries([
         "key", "type", "required", "maximum_length", "validation", "classification",
@@ -294,11 +295,7 @@ test("a complete sanitized Form 1 surface readback proves shared-field parity", 
     const field = sharedFields.find((candidate) => candidate.key === key);
     for (const noDuplicates of [true, undefined]) {
       field.no_duplicates = noDuplicates;
-      const uniquenessDrift = verifySurfaceReadback(manifest, "crm_assisted", {
-        readback_complete: true,
-        shared_fields: sharedFields,
-        integrations: { ...form1.physical_surfaces.crm_assisted.required_integrations },
-      });
+      const uniquenessDrift = verifySurfaceReadback(manifest, "crm_assisted", readback);
       assert.equal(uniquenessDrift.ok, false);
       assert.deepEqual(uniquenessDrift.errors, [{
         code: "OBSERVED_FIELD_UNIQUENESS_DRIFT",
@@ -310,16 +307,30 @@ test("a complete sanitized Form 1 surface readback proves shared-field parity", 
   }
 
   sharedFields[0].classification = "unexpected";
-  const drift = verifySurfaceReadback(manifest, "crm_assisted", {
-    readback_complete: true,
-    shared_fields: sharedFields,
-    integrations: { ...form1.physical_surfaces.crm_assisted.required_integrations },
-  });
+  const drift = verifySurfaceReadback(manifest, "crm_assisted", readback);
   assert.deepEqual(drift.errors.find(({ code }) => code === "OBSERVED_FIELD_DRIFT"), {
     code: "OBSERVED_FIELD_DRIFT",
     field: "firstName",
     property: "classification",
   });
+});
+
+test("assisted Form 1 requires explicit Name case preservation in policy and readback", () => {
+  const manifest = json(path.join(repositoryRoot, "src/zoho-forms/free-revenue-leak-test/forms-manifest.json"));
+  const readback = surfaceReadback(manifest.forms[0], "crm_assisted");
+  const contract = { fieldSpecs: FIELD_SPECS, formKeys: FORM_KEYS, submissionKeys: ZOHO_FORMS_SUBMISSION_KEYS };
+  for (const setting of [undefined, null, "unknown", "proper_case"]) {
+    const observed = { ...readback, name_input_text_case: setting };
+    if (setting === undefined) delete observed.name_input_text_case;
+    assert.deepEqual(verifySurfaceReadback(manifest, "crm_assisted", observed), {
+      ok: false,
+      errors: [{ code: "ASSISTED_NAME_CASE_UNPROVEN", field: "crm_assisted", property: "name_input_text_case" }],
+    });
+    const drifted = structuredClone(manifest);
+    drifted.forms[0].physical_surfaces.crm_assisted.required_state.name_input_text_case = setting;
+    assert.ok(verifyCanonicalForm1(drifted, contract).errors.some(({ code }) => code === "ASSISTED_REQUIRED_STATE_DRIFT"));
+    assert.equal(verifySurfaceReadback(drifted, "crm_assisted", readback).ok, false);
+  }
 });
 
 test("complete public parity preserves explicit unknowns and cannot lift the public hold", () => {
