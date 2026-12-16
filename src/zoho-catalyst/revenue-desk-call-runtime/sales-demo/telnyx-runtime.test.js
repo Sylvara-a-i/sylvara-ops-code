@@ -6,7 +6,8 @@ const { generateKeyPairSync, randomBytes, sign } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { Readable } = require('node:stream');
 const { dirname, join } = require('node:path');
-const { catalystSender, mailTarget, fixture, company, keySecret, mailFrom, qaMailbox, NOW, finalNumber, empty, origin } = require('./demo-fixture');
+const { catalystSender, originalMail, mailTarget, fixture, company, keySecret, mailFrom, qaMailbox, NOW,
+  finalNumber, empty, origin } = require('./demo-fixture');
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { createCatalystEffects } = require('./catalyst-effects');
 const { receptionistTemplate } = require('./telnyx-template');
@@ -78,7 +79,9 @@ function mailbox(f, readerOnly = false) {
     fetch(url, init) {
       assert.equal(init.method, 'GET');
       const message = f.state.submitted[0];
-      if (url.endsWith('/content')) return ok({ messageId: '400', content: message.content });
+      if (url.endsWith('/accounts/200/messages/400/originalmessage')) {
+        return ok({ messageId: '400', content: originalMail(message) });
+      }
       return ok(f.state.arrived ? [{ fromAddress: message.from_email, toAddress: message.to_email[0],
         subject: message.subject, messageId: '400', folderId: '500', hasAttachment: '0',
         hasInline: 'false', ccAddress: '', receivedTime: String(f.state.arrived) }] : []);

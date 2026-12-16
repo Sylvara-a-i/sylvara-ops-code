@@ -189,6 +189,22 @@ identifier as a personal account ID or expose an operator inbox to the app.
    independently confirm its time, then verify that human acknowledgment and
    follow-up remain separate. Repeat after a lost POST response without a resend.
 
+**Receipt check.** The [inbox listing](https://www.zoho.com/mail/help/api/get-emails-list.html)
+supplies folder membership, message identity and arrival time. Between two
+stable scans the reader fetches the matching [original message](https://www.zoho.com/mail/help/api/get-original-message.html)
+once with the same read grant. A rendered message can contain HTML even when
+the original is plain text. Keep raw mail and routing headers in memory only.
+
+For the first authorized request, verify the exact original message ID,
+single From and To, subject and complete decoded body against the reviewed
+envelope. Require a single UTF-8 text/plain part. The reader accepts 7bit,
+8bit, canonical base64 or a restricted quoted-printable representation.
+An extra recipient, unknown format, stale identity or mismatched body holds
+the delivery for independent review. Do not parse a preview, use the Sent
+folder or resend. On drift, disable the reader, retain its claim and verify
+the original message independently. No inbox observation proves hidden-copy
+or forwarding controls.
+
 ### Reading the historical request notification
 
 The separate [Development worker](development-mail.js) uses the same pinned

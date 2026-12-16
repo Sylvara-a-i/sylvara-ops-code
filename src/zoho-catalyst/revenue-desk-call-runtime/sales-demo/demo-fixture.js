@@ -184,4 +184,13 @@ function catalystSender(identity, receive) {
     } };
 }
 
-module.exports = { catalystSender, mailTarget, fixture, complete, company, binding, empty, NOW, origin, rejected, headers, finalNumber, keySecret, qaMailbox, mailFrom };
+function originalMail(message) {
+  return [
+    'From: ' + mailFrom, 'To: ' + qaMailbox, 'Subject: ' + message.subject,
+    'MIME-Version: 1.0', 'Content-Type: text/plain; charset="UTF-8"', 'Content-Transfer-Encoding: 8bit',
+    '', message.content.replace(/\r?\n/g, '\r\n'), '',
+  ].join('\r\n');
+}
+
+module.exports = { catalystSender, originalMail, mailTarget, fixture, complete, company, binding, empty, NOW,
+  origin, rejected, headers, finalNumber, keySecret, qaMailbox, mailFrom };

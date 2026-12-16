@@ -5,6 +5,7 @@ const { catalystBody, verifiedResponse, parseResponse } = require('../catalyst-m
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { bounded } = require('../launch-catch-handoff');
 const { exact } = require('./evidence');
+const { originalNotification } = require('./original-notification');
 
 const origin = 'https://mail.zoho.com/api/accounts/';
 const pageSize = 50;
@@ -209,11 +210,12 @@ function createZohoMailAdapter(config = {}) {
       const first = await scan(reader, inbox, inboxFolderId, subject, signal);
       const hit = first.match;
       verifyTarget(hit, mailFrom, qaMailbox, claimed, now());
-      const path = inbox + '/folders/' + inboxFolderId + '/messages/' + hit.messageId + '/content';
-      const data = await request(reader, path, signal);
+      // Original MIME uses an account-scoped URL. Both surrounding scans
+      // must independently place this exact message in the pinned folder.
+      const path = inbox + '/messages/' + hit.messageId + '/originalmessage';
+      const data = await request(reader, path, signal, null, 65536);
       requireMatch(data.messageId === hit.messageId && typeof data.content === 'string');
-      // No HTML scraping, trimming or matching the abbreviated list summary.
-      const content = data.content.replaceAll('\r\n', '\n');
+      const content = originalNotification(data.content, mailFrom, qaMailbox, subject);
       validateEnvelope(keySecret, operationKey, messageKey, payloadDigest,
         { from_email: mailFrom, to_email: [qaMailbox], subject, content, html_mode: false });
       const last = await scan(reader, inbox, inboxFolderId, subject, signal);

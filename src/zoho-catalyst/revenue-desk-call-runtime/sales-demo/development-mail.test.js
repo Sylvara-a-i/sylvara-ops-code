@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { compileFunction } = require('node:vm');
-const { catalystSender, mailTarget, keySecret, qaMailbox, mailFrom, NOW } = require('./demo-fixture');
+const { catalystSender, originalMail, mailTarget, keySecret, qaMailbox, mailFrom, NOW } = require('./demo-fixture');
 const { requestRow } = require('./development-mail-proof');
 const { readDeliveryProof } = require('./development-delivery-proof');
 const { developmentMailKeys, developmentMailIntent, readDevelopmentDelivery,
@@ -56,7 +56,9 @@ function fixture() {
     fetch(url, init) {
       state.reads.push(init.method);
       if (!state.mailbox) return ok([]);
-      if (url.endsWith('/content')) return ok({ messageId: '402', content: state.mailbox.content });
+      if (url.endsWith('/accounts/200/messages/402/originalmessage')) {
+        return ok({ messageId: '402', content: originalMail(state.mailbox) });
+      }
       return ok([{ messageId: '402', subject: state.mailbox.subject, folderId: '300', fromAddress: mailFrom,
         toAddress: qaMailbox, ccAddress: 'Not Provided', receivedTime: String(NOW + 1000),
         hasAttachment: '0', hasInline: 'false' }]);
