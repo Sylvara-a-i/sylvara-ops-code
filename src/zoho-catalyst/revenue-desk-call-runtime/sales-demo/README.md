@@ -8,7 +8,7 @@ The local composition has a disabled Telnyx candidate and separate historical Re
 
 ### Rehearse an assisted visit
 
-1. **Before arrival** bookmark the private Hosted Authentication link in Safari. With the [Development client](development-client/client-package.json) installed, that link opens Prepare after login or immediately with an existing session. A bookmark or QR code never grants access. If a direct Prepare link returns 401, open sign-in in the same browser profile. Verify Operations shows no active visit and keep the iPad under operator control.
+1. **Before arrival** bookmark the [Development landing page](development-client/index.html) at `/app/index.html` in Safari after checking the installed version. Use the invited operator account in that browser. A bookmark or QR code never grants access. Direct Prepare can return a platform 401 before the operator code runs. Verify Operations shows no active visit and keep the iPad under operator control.
 2. **During setup** choose a fictional scenario, confirm the business name, hours, services and ZIP codes, then tap Start visit. This starts a 15-minute visit independently of the sign-in session. Telephone routing remains off. A saved setup gives no authority to handle calls or contact anyone.
 3. **To present** open Request and choose Clean display. It hides the controls while the operator stays signed in. Keep the device in your hands. The display link requires both the original browser cookie and the same active visit. A hidden display clears its details. Refresh it to recheck that visit. After stopping A and starting B, reopening A's old display must show a closed screen. A generic display bookmark cannot select a company.
 4. **To finish** return to the operator screen, stop the visit, then confirm Operations shows no active visit. A stale form must reload. After an unconfirmed action check Operations and the stored revisions before doing anything else. Storage proof and the sample report are separate examples and never stand in for a current request.
@@ -60,13 +60,19 @@ when the protected operator function works.
 Verify the isolated Development project, client history and existing private
 operator first. Stage only the two files in `development-client/` as the
 client source. Deploy only the client. Keep the registered client name
-stable. The static page contains one fixed same-origin destination and no
-operator data. Both Catalyst and the operator still check access.
+stable. Version 1.0.1 checks the fixed Prepare URL with a same-origin GET.
+Only a direct HTML success opens the operator. The page never renders the
+response or consumes a return URL. A failed check leaves the hosted sign-in
+link in reach. Sign-in needs a tap to prevent redirect loops. Both Catalyst
+and the operator still check access.
 
-Check that signed-out Prepare returns 401, signed-out login shows the form,
-and login with an existing session reaches Prepare without a loop or a
-visit change. Repeat on the iPad after a fresh login. If navigation fails,
-open `/server/demo_operator/prepare` in the same signed-in profile. Revert
+Check signed-out Prepare returns 401 and the bookmarked page stays on
+screen with a sign-in option. Check that hosted login shows the form,
+and that an existing session reaches Prepare without a loop or a visit
+change. Repeat on the iPad after a fresh login. On a failure record only
+the final path and stage (before or after sign-in). Never capture query
+parameters, cookies or password fields. Check the confirmed operator,
+the project and the GET and POST rules before any change. Revert
 to the last verified client version if one exists, or deploy a reviewed
 link-only page with the next version. Never relax function authentication.
 
@@ -309,6 +315,34 @@ The historical self-check and Form 2 do not use this flow.
    the first observation or cause a new submission. Stop or expiry must
    remove the display. On drift disable the rule and receiver, preserve
    the evidence and reconcile manually. Never replay a send.
+
+##### One-time Mail enrollment
+
+The [registration handler](alias-enrollment.js) is a separate, disabled
+build. The [package tool](../scripts/build-demo-job.py) accepts
+`--enrollment` with a private binding. Use the exact Development project
+and origin, a new random enrollment identifier, the digest of the reviewed
+rule, an absolute window of at most five minutes and a public RSA-3072
+wrapping key. Keep the private key outside the function and repository.
+Deploy no handler until custody, header forwarding, log redaction,
+request limits, callback access and immediate withdrawal have been proven.
+
+Require a separate restricted `DemoMailEnrollmentV1` with unique
+`OPERATION_KEY` (64 characters), `OWNER` (64 characters) and encrypted
+`CONTENT` (text, no search). Verify absence for this slot independently.
+Only a single wrapped candidate with matching owner and readback can
+acknowledge setup. The first packet can demonstrate internal consistency
+only. An unrelated sender could occupy the slot. On a timeout or conflict
+close the receiver, inspect the exact slot and hold for reconciliation.
+Do not extend the window, overwrite the slot or automatically retry.
+
+Before trusting any candidate, withdraw enrollment, independently verify
+the rule in the correct account and prove an unpredictable test message
+under separate authorization. Verify the untouched body bytes used for
+the signature and the limited event schema without retaining message data.
+Keep delivery disabled until these checks and protected key installation
+pass. The tablet uses `createAliasEffects` without a writer. The listener
+can record only an arrival for the original request. Neither can submit.
 
 #### Independent inbox receipt
 

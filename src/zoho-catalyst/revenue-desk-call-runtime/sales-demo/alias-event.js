@@ -8,8 +8,8 @@ function check(condition) {
 
 // Registration is a separate operation. A live event cannot introduce or
 // replace its own signing key. Use the original headers before Node joins them.
-function authenticate(raw, rawHeaders, secret) {
-  check(Buffer.isBuffer(raw) && raw.length > 0 && raw.length <= 8192
+function authenticate(raw, rawHeaders, secret, allowEmpty = false) {
+  check(Buffer.isBuffer(raw) && (allowEmpty || raw.length > 0) && raw.length <= 8192
     && Buffer.isBuffer(secret) && secret.length >= 32 && secret.length <= 256
     && Array.isArray(rawHeaders) && rawHeaders.length % 2 === 0);
   const headers = new Map();
@@ -34,6 +34,30 @@ function authenticate(raw, rawHeaders, secret) {
   const expected = createHmac('sha256', secret).update(body).digest('base64');
   check(timingSafeEqual(Buffer.from(expected), Buffer.from(signature)));
   return body;
+}
+
+// At registration a key supplied by the caller can prove consistency only.
+// It is never a credential for a delivery. Keep this separate from the
+// signed limited-event parser and never expose the candidate to its caller.
+function wrapRegistration(raw, rawHeaders, wrappingKey, label) {
+  const headers = [];
+  let value;
+  check(Array.isArray(rawHeaders) && rawHeaders.length % 2 === 0);
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    if (rawHeaders[i].toLowerCase() === 'x-hook-secret') {
+      check(value === undefined && typeof rawHeaders[i + 1] === 'string' && /^[!-~]{32,256}$/.test(rawHeaders[i + 1]));
+      value = rawHeaders[i + 1];
+    } else headers.push(rawHeaders[i], rawHeaders[i + 1]);
+  }
+  check(value && wrappingKey?.type === 'public' && wrappingKey.asymmetricKeyType === 'rsa'
+    && wrappingKey.asymmetricKeyDetails.modulusLength === 3072 && Buffer.isBuffer(label) && label.length === 32);
+  const candidate = Buffer.from(value, 'ascii');
+  try {
+    authenticate(raw, headers, candidate, true);
+    const { publicEncrypt, constants } = require('node:crypto');
+    return publicEncrypt({ key: wrappingKey, padding: constants.RSA_PKCS1_OAEP_PADDING,
+      oaepHash: 'sha256', oaepLabel: label }, candidate).toString('base64url');
+  } finally { candidate.fill(0); }
 }
 
 // Candidate limited-data contract. A full Mail event or an unrecognized
@@ -89,4 +113,4 @@ function authenticateAliasEvent(input) {
   }
 }
 
-module.exports = { authenticateAliasEvent };
+module.exports = { authenticateAliasEvent, wrapRegistration };

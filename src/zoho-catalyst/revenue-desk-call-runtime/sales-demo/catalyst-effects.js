@@ -58,24 +58,61 @@ function checkedProgress(stage, content, command) {
   return Object.freeze({ content, command });
 }
 
-function createCatalystEffects({ environment, table, writer, auditor, keySecret, timeoutMs },
-  insert = insertEffectOnce) {
-  const { app, projectId } = writer;
-  check(environment === 'development' && table === TABLE && app && auditor && app !== auditor
+function createCatalystEffects(options, insert = insertEffectOnce) {
+  return createEffects(options, insert, false);
+}
+
+// The cold tablet has no writer. Only the separate signed-event listener
+// receives a single insert capability. A narrowed copy of a command worker
+// must never stand in for either of these private roles.
+const aliasRoles = new WeakMap();
+
+function aliasSettings(value, fields) {
+  check(value && !types.isProxy(value) && Object.getPrototypeOf(value) === Object.prototype
+    && Reflect.ownKeys(value).length === fields.length && fields.every(name =>
+      Object.hasOwn(Object.getOwnPropertyDescriptor(value, name) ?? {}, 'value')));
+}
+
+function createAliasEffects(options, insert) {
+  check(options && !types.isProxy(options));
+  const receiver = Object.hasOwn(options, 'writer');
+  const fields = ['environment', 'table', 'auditor', 'keySecret', 'timeoutMs'];
+  if (receiver) fields.push('writer');
+  aliasSettings(options, fields);
+  if (receiver) {
+    aliasSettings(options.writer, ['app', 'projectId']);
+    check(options.writer?.app && (insert === undefined || typeof insert === 'function'));
+    insert ??= insertEffectOnce;
+  } else check(options.writer === undefined && insert === undefined);
+  const store = createEffects(options, insert, true);
+  aliasRoles.set(store, receiver);
+  return store;
+}
+
+function isAliasEffects(store, receiver) {
+  return typeof receiver === 'boolean' && aliasRoles.get(store) === receiver;
+}
+
+function createEffects({ environment, table, writer, auditor, keySecret, timeoutMs }, insert, aliasOnly) {
+  const reader = aliasOnly && !writer;
+  const app = writer?.app;
+  const projectId = reader ? auditor?.config?.projectId : writer?.projectId;
+  const clients = reader ? [auditor] : [app, auditor];
+  check(environment === 'development' && table === TABLE && auditor && (reader || (app && app !== auditor))
     && typeof projectId === 'string' && /^[1-9]\d{0,29}$/.test(projectId)
-    && [app, auditor].every(client => Object.isFrozen(client.config) && client.config?.projectId === projectId
+    && clients.every(client => Object.isFrozen(client.config) && client.config?.projectId === projectId
       && client.config.environment?.toLowerCase() === environment));
-  const target = Object.freeze({ app, projectId });
+  const target = reader ? null : Object.freeze({ app, projectId });
   const { effect, notificationRow, seal, digest, progressRow, checkedRow,
     callOperation: operationFor } = createEffectRows(keySecret);
-  const writerConfig = app.config;
+  const writerConfig = app?.config;
   const auditConfig = auditor.config;
   const lookup = createEffectReader({ auditor, keySecret, timeoutMs });
   const pendingCommands = new Map();
   const budget = createReceiptBudget({ projectId, timeoutMs, digest, seal, callOperation, queryRows, insertAndRead });
 
   function requireTarget() {
-    check(app.config === writerConfig && auditor.config === auditConfig);
+    check(app?.config === writerConfig && auditor.config === auditConfig);
   }
 
   async function read(operation) {
@@ -473,6 +510,7 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
   }
 
   async function insertAndRead(row, signal) {
+    check(target && (!aliasOnly || row.KIND === 'alias_arrival'));
     requireTarget();
     let outcome;
     let attempted = false;
@@ -505,13 +543,14 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
       && actual.CALL_KEY === row.CALL_KEY && actual.LEG_KEY === row.LEG_KEY && actual.RECEIPT_KEY === row.RECEIPT_KEY);
     return actual;
   }
-  return Object.freeze({ projectId, commit, claimCommand, claimNotification, verifyNotification,
-    readAliasArrival, recordAliasArrival,
+  const reads = { projectId, readAnsweredCall, readProgress, readProgressBatch, verifyNotification,
+    readAliasArrival, verify: (kind, key, binding, report = null, evidence = null) =>
+      commit(kind, key, binding, report, evidence, true) };
+  if (aliasOnly) return Object.freeze(reader ? reads : { ...reads, recordAliasArrival });
+  return Object.freeze({ ...reads, commit, claimCommand, claimNotification, recordAliasArrival,
     reserveInboxCheck: budget.reserveInboxCheck, readInboxClosed: budget.readInboxClosed,
-    recordAnswer, readAnswer, readAnsweredCall, recordProgress, readProgress, readProgressBatch,
-    stopCall, stopReservedLeg, requireOpen, requireMonitor,
-    verify: (kind, key, binding, report = null, evidence = null) =>
-    commit(kind, key, binding, report, evidence, true) });
+    recordAnswer, readAnswer, recordProgress, stopCall, stopReservedLeg, requireOpen, requireMonitor });
 }
 
-module.exports = { createCatalystEffects, createEffectReader, createEffectRows, EffectPending, TABLE };
+module.exports = { createCatalystEffects, createAliasEffects, isAliasEffects, createEffectReader, createEffectRows,
+  EffectPending, TABLE };

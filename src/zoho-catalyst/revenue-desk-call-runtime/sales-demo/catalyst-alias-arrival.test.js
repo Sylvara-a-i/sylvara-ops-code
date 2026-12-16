@@ -2,13 +2,58 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createCatalystEffects, createEffectRows, EffectPending, TABLE } = require('./catalyst-effects');
+const { createCatalystEffects, createAliasEffects, createEffectRows, EffectPending, TABLE } = require('./catalyst-effects');
 
 const keySecret = 's'.repeat(64);
 const claimed = Date.UTC(2026, 0, 1);
 const observedAt = claimed + 300;
 const input = Object.freeze({ operationKey: 'demo_' + 'a'.repeat(64), payloadDigest: 'b'.repeat(64),
   messageKey: 'c'.repeat(64), report: '{"issue":"Synthetic issue"}', claimed });
+
+test('the alias tablet needs only the pinned auditor and the listener adds one operation', async () => {
+  const config = Object.freeze({ projectId: '101', environment: 'Development' });
+  const writer = { app: { config }, projectId: config.projectId };
+  let reads = 0, writes = 0;
+  const auditor = { config, zcql: () => ({ executeZCQLQuery() { reads++; return []; } }) };
+  const settings = { environment: 'development', table: TABLE, auditor, keySecret, timeoutMs: 300 };
+  const display = createAliasEffects(settings);
+  const listener = createAliasEffects({ ...settings, writer }, () => { writes++; });
+  const methods = ['projectId', 'readAnsweredCall', 'readProgress', 'readProgressBatch',
+    'verify', 'verifyNotification', 'readAliasArrival'];
+  assert.deepEqual(Reflect.ownKeys(display).sort(), [...methods].sort());
+  assert.deepEqual(Reflect.ownKeys(listener).sort(), [...methods, 'recordAliasArrival'].sort());
+  for (const view of [display, listener]) {
+    assert.ok(Object.isFrozen(view));
+    assert.equal(view.projectId, config.projectId);
+    await assert.rejects(view.verify('request', input.operationKey, input.payloadDigest, input.report, null, false),
+      EffectPending);
+    assert.equal(await view.readAliasArrival(input, 'd'.repeat(64)), null);
+  }
+  assert.equal(reads, 4);
+  writer.app.config = Object.freeze({ ...config });
+  await assert.rejects(listener.readAliasArrival(input, 'd'.repeat(64)));
+  assert.equal(await display.readAliasArrival(input, 'd'.repeat(64)), null);
+  auditor.config = Object.freeze({ ...config });
+  await assert.rejects(display.readAliasArrival(input, 'd'.repeat(64)));
+  assert.equal(reads, 5);
+  assert.equal(writes, 0);
+});
+
+test('no accidental alias writer, mixed clients, wrong environment or general worker without a writer', () => {
+  const config = Object.freeze({ projectId: '101', environment: 'Development' });
+  const auditor = { config, zcql() {} };
+  const writer = { app: { config }, projectId: config.projectId };
+  const settings = { environment: 'development', table: TABLE, auditor, keySecret, timeoutMs: 300 };
+  assert.throws(() => createCatalystEffects(settings));
+  assert.throws(() => createAliasEffects(settings, () => {}));
+  assert.throws(() => createAliasEffects({ ...settings, writer }, null));
+  for (const patch of [{ environment: 'production' }, { table: 'Other' }, { auditor: { ...auditor, config: { ...config } } },
+    { auditor: { ...auditor, config: Object.freeze({ ...config, environment: 'Production' }) } },
+    { writer: undefined }, { writer: { ...writer, app: auditor } }, { writer: { ...writer, projectId: '102' } },
+    { writer: { ...writer, send() {} } }, { submit() {} }, { outbound: {} }, { [Symbol()]: 'extra' }]) {
+    assert.throws(() => createAliasEffects({ ...settings, ...patch }));
+  }
+});
 
 async function fixture() {
   const rows = new Map();

@@ -5,11 +5,68 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex,nofollow">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'">
-  <meta http-equiv="refresh" content="0;url=/server/demo_operator/prepare">
-  <title>Opening Sylvara Revenue Desk</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'self'; style-src 'sha256-+vjNAEWAagv7pc8NBCN+Th8Jf0bgon8JseCG6SrwQyQ='; script-src 'sha256-0gnBIKoHstR+bBF5t84HwC55Xs6/buP32itw6IIg+Y4='">
+  <title>Sylvara Revenue Desk</title>
+  <style>
+    body { margin: 0; color: #122f44; background: #f2f6f6; font: 17px/1.5 -apple-system, system-ui, sans-serif }
+    main { max-width: 26rem; margin: 12vh auto; padding: 1.5rem }
+    strong { color: #08685e }
+    h1 { margin: .4rem 0; line-height: 1.2 }
+    p { color: #466073; min-height: 3em }
+    a, button { border: 0; border-radius: .7rem; padding: .8rem 1rem; font: inherit; font-weight: 600; cursor: pointer }
+    a { display: inline-block; color: white; background: #08685e; text-decoration: none }
+    button { color: #08685e; background: transparent }
+    button:disabled { color: #466073; cursor: wait }
+    :focus-visible { outline: 3px solid #a74c07; outline-offset: 4px }
+  </style>
 </head>
 <body>
-  <p><a href="/server/demo_operator/prepare">Open Sylvara Revenue Desk</a></p>
+  <main>
+    <strong>Sylvara · Development</strong>
+    <h1>Revenue Desk</h1>
+    <p id="message" role="status">Sign in to open your private operator page.</p>
+    <a href="/__catalyst/auth/login">Sign in</a>
+    <button id="retry" type="button" hidden>Try again</button>
+  </main>
+  <script>
+    'use strict';
+    const prepare = '/server/demo_operator/prepare';
+    const message = document.getElementById('message');
+    const retry = document.getElementById('retry');
+    async function checkAccess() {
+      if (retry.disabled) return;
+      retry.disabled = true;
+      message.textContent = 'Checking your access…';
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      try {
+        const response = await fetch(prepare, { method: 'GET', mode: 'same-origin', credentials: 'same-origin',
+          cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer', signal: controller.signal });
+        // Prepare may contain a visit. Only inspect the status, URL and media type.
+        response.body?.cancel().catch(() => {});
+        controller.signal.throwIfAborted();
+        if (response.status === 200 && response.url === location.origin + prepare && response.redirected === false
+          && response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'text/html') {
+          message.textContent = 'Opening Revenue Desk…';
+          location.replace(prepare);
+        } else if (response.status === 401) {
+          message.textContent = 'Sign in with your Sylvara account in this browser.';
+        } else if (response.status === 403) {
+          message.textContent = 'Access was denied. Use your approved operator account.';
+        } else {
+          message.textContent = 'Revenue Desk is unavailable. Try again shortly.';
+        }
+      } catch {
+        message.textContent = controller.signal.aborted ? 'The access check timed out. Try again.'
+          : 'Couldn’t check access. Check your connection or sign in again.';
+      } finally {
+        clearTimeout(timer);
+        retry.disabled = false;
+      }
+    }
+    retry.hidden = false;
+    retry.addEventListener('click', checkAccess);
+    checkAccess();
+  </script>
 </body>
 </html>

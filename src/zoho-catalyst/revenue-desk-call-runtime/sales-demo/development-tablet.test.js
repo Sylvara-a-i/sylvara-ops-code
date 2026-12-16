@@ -19,16 +19,106 @@ const request = intake(visit, { caller_name: 'Alex Sample', customer_type: 'new'
   requested_action: 'callback', sensitive_data_detected: false });
 const render = (page, args = {}) => renderTablet({ now, page, basePath, visit, request, proof: 'private-proof', ...args });
 
-test('Hosted login always lands on the protected Prepare route, including an existing session', () => {
-  const root = join(__dirname, 'development-client');
-  assert.deepEqual(readdirSync(root).sort(), ['client-package.json', 'index.html']);
-  const config = JSON.parse(readFileSync(join(root, 'client-package.json'), 'utf8'));
+const launchRoot = join(__dirname, 'development-client');
+const landing = readFileSync(join(launchRoot, 'index.html'), 'utf8').replaceAll('\r\n', '\n');
+const launchScript = landing.split('<script>')[1].split('</script>')[0];
+const prepare = '/server/demo_operator/prepare';
+const origin = 'https://demo.development.catalystserverless.com';
+
+test('the private Hosted login and its two-file client use only fixed routes and CSP-pinned assets', () => {
+  assert.deepEqual(readdirSync(launchRoot).sort(), ['client-package.json', 'index.html']);
+  const config = JSON.parse(readFileSync(join(launchRoot, 'client-package.json'), 'utf8'));
   assert.equal(config.homepage, '/__catalyst/auth/login');
   assert.equal(config.login_redirect, 'index.html');
-  const html = readFileSync(join(root, config.login_redirect), 'utf8');
-  assert.match(html, /<meta http-equiv="refresh" content="0;url=\/server\/demo_operator\/prepare">/);
-  assert.match(html, /<a href="\/server\/demo_operator\/prepare">/);
-  assert.doesNotMatch(html, /<(?:script|base|form|iframe|input)\b|https?:|[?]redirect/i);
+  const hash = text => createHash('sha256').update(text).digest('base64');
+  const style = landing.split('<style>')[1].split('</style>')[0];
+  assert.ok(landing.includes('http-equiv="Content-Security-Policy" content="default-src \'none\'; '
+    + "base-uri 'none'; form-action 'none'; connect-src 'self'; style-src 'sha256-" + hash(style)
+    + "'; script-src 'sha256-" + hash(launchScript) + "'\""));
+  assert.match(landing, /name="referrer" content="no-referrer"/);
+  assert.match(landing, /role="status"/);
+  assert.deepEqual(landing.match(/href="[^"]+"/g), ['href="/__catalyst/auth/login"']);
+  assert.doesNotMatch(landing, /refresh|<(?:base|form|iframe|input)\b|https?:|location\.(?:search|hash|href)|storage|cookie/i);
+});
+
+// Exercise the actual launch script with no browser session, URL input or real network.
+function launch() {
+  const calls = [], destinations = [], message = {};
+  const retry = { hidden: true, addEventListener(name, fn) { this[name] = fn; } };
+  const state = { calls, destinations, retry, message, cancelled: 0 };
+  state.done = runInNewContext(launchScript, {
+    document: { getElementById: id => ({ message, retry })[id] },
+    location: { origin, replace: path => destinations.push(path) },
+    AbortController,
+    setTimeout(fn, ms) { state.timeout = fn; state.delay = ms; return 1; },
+    clearTimeout() { state.timeout = null; },
+    fetch(path, options) {
+      const pending = Promise.withResolvers();
+      calls.push({ path, options, fail: pending.reject, finish(fields) {
+        pending.resolve({ status: 200, url: origin + prepare, redirected: false,
+          headers: new Headers({ 'content-type': tabletHeaders['Content-Type'] }),
+          body: { async cancel() { state.cancelled++; } }, ...fields });
+      } });
+      return pending.promise;
+    },
+  });
+  return state;
+}
+
+test('one same-origin check discards the body and opens Prepare only after valid authenticated HTML', async () => {
+  const f = launch();
+  const [call] = f.calls;
+  assert.equal(call.path, prepare);
+  const { signal, ...options } = call.options;
+  assert.deepEqual(options, { method: 'GET', mode: 'same-origin', credentials: 'same-origin',
+    cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer' });
+  assert.ok(signal instanceof AbortSignal && !signal.aborted);
+  assert.ok(f.retry.disabled);
+  await f.retry.click();
+  assert.equal(f.calls.length, 1);
+  call.finish();
+  await f.done;
+  assert.equal(f.cancelled, 1);
+  assert.deepEqual(f.destinations, [prepare]);
+  assert.equal(f.timeout, null);
+});
+
+test('signed-out, denied, unexpected and failed checks never loop or follow another destination', async () => {
+  for (const [fields, message] of [
+    [{ status: 401 }, /Sign in/], [{ status: 403 }, /denied/], [{ status: 503 }, /unavailable/],
+    [{ status: 204 }, /unavailable/], [{ redirected: true }, /unavailable/],
+    [{ url: origin + '/__catalyst/auth/login' }, /unavailable/],
+    [{ url: 'https://elsewhere.invalid' + prepare }, /unavailable/],
+    [{ headers: new Headers({ 'content-type': 'application/json' }) }, /unavailable/],
+    [{ headers: new Headers() }, /unavailable/], [null, /connection/],
+  ]) {
+    const f = launch();
+    if (fields) f.calls[0].finish(fields);
+    else f.calls[0].fail(new Error('private network error'));
+    await f.done;
+    assert.match(f.message.textContent, message);
+    assert.doesNotMatch(f.message.textContent, /private network error/);
+    assert.deepEqual(f.destinations, []);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.cancelled, Number(Boolean(fields)));
+    assert.ok(!f.retry.hidden && !f.retry.disabled);
+  }
+});
+
+test('a timeout rejects even a late success and only an explicit retry can reopen Prepare', async () => {
+  const f = launch();
+  assert.ok(f.delay > 0 && f.delay <= 6000);
+  f.timeout();
+  assert.ok(f.calls[0].options.signal.aborted);
+  f.calls[0].finish();
+  await f.done;
+  assert.match(f.message.textContent, /timed out/);
+  assert.deepEqual(f.destinations, []);
+  const retried = f.retry.click();
+  assert.equal(f.calls[1].path, prepare);
+  f.calls[1].finish({ body: null });
+  await retried;
+  assert.deepEqual(f.destinations, [prepare]);
 });
 
 test('Development setup uses a scoped POST, editable fixture presets and an expiring frozen visit', () => {

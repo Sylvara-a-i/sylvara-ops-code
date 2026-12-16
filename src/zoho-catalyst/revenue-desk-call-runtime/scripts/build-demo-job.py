@@ -1,4 +1,4 @@
-"""Build a private Development request proof, progress check or operator with a pinned SDK."""
+"""Build a private Development proof, progress check, operator or Mail enrollment with a pinned SDK."""
 
 import argparse
 import hashlib
@@ -13,6 +13,7 @@ import tempfile
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import time_ns
 
 RUNTIME = Path(__file__).absolute().parents[1]
 PRIVATE = RUNTIME.parents[2] / ".codex-tmp"
@@ -24,6 +25,10 @@ OPERATOR = "demo_operator"
 OPERATOR_ENTRY = "sales-demo/development-operator-entry.js"
 PROGRESS = "demo_progress_check"
 PROGRESS_ENTRY = "sales-demo/development-job/progress.js"
+ENROLLMENT = "demo_mail"
+ENROLLMENT_ENTRY = "sales-demo/alias-enrollment.js"
+DEVELOPMENT_ORIGIN = re.compile(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+                                r"\.development\.catalystserverless\.com")
 TRANSPORT = "sales-demo/catalyst-insert.js"
 TRANSPORT_SDK = {
     "zcatalyst-sdk-node/package.json", "zcatalyst-sdk-node/lib/catalyst-app",
@@ -56,6 +61,10 @@ OPERATOR_SOURCES = (SOURCES - {ENTRY}) | VISIT_SOURCES | {
 PROGRESS_SOURCES = COMMON | VISIT_SOURCES | {
     PROGRESS_ENTRY, "sales-demo/telnyx-progress.js", "sales-demo/catalyst-effect-insert.js",
 }
+ENROLLMENT_SOURCES = {
+    ENROLLMENT_ENTRY, "sales-demo/alias-event.js", TRANSPORT,
+    *(f"{GATEWAY}/lib/{name}.js" for name in ("http", "errors", "catalyst-store")),
+}
 
 
 def check(condition, message):
@@ -81,9 +90,11 @@ def unique(pairs):
     return dict(pairs)
 
 
-def package_target(operator, progress):
+def package_target(operator, progress, enrollment=False):
     """Keep each entry, private import and reviewed dependency set together."""
-    check(not (operator and progress), "Choose one Development target.")
+    check(sum((operator, progress, enrollment)) <= 1, "Choose one Development target.")
+    if enrollment:
+        return ENROLLMENT, ENROLLMENT_ENTRY, "./enrollment-binding.json", ENROLLMENT_SOURCES
     if progress:
         return PROGRESS, PROGRESS_ENTRY, "./progress-binding.json", PROGRESS_SOURCES
     if operator:
@@ -91,15 +102,57 @@ def package_target(operator, progress):
     return JOB, ENTRY, "./binding.json", SOURCES
 
 
-def validate_binding(data, operator=False, progress=False):
-    check(not (operator and progress), "Choose one Development target.")
+def build_node():
+    env = {k: v for k, v in os.environ.items() if k.upper() not in ("NODE_OPTIONS", "NODE_PATH")}
+    node = shutil.which("node")
+    check(node, "Node is required.")
+    raw = subprocess.run([node, "--version"], env=env, capture_output=True, check=True, timeout=10).stdout
+    version = re.fullmatch(rb"v24\.(\d+)\.(\d+)", raw.strip())
+    check(version and tuple(map(int, version.groups())) >= (22, 1), "Use Node 24.22.1 or later 24.x.")
+    return node, env
+
+
+def validate_enrollment(data):
+    fields = {"projectId", "origin", "enrollmentId", "ruleDigest", "opensAt", "expiresAt", "wrappingKey"}
+    times = {"opensAt", "expiresAt"}
+    check(isinstance(data, dict) and set(data) == fields
+          and all(isinstance(data[key], str) for key in fields - times)
+          and all(type(data[key]) is int for key in times)
+          and re.fullmatch(r"[1-9][0-9]{0,29}", data["projectId"])
+          and DEVELOPMENT_ORIGIN.fullmatch(data["origin"])
+          and all(re.fullmatch(r"[0-9a-f]{64}", data[key]) for key in ("enrollmentId", "ruleDigest"))
+          and data["enrollmentId"] != data["ruleDigest"]
+          and 0 < data["opensAt"] < data["expiresAt"] <= data["opensAt"] + 300_000
+          and re.fullmatch(r"[A-Za-z0-9+/]{563}=", data["wrappingKey"]), "Invalid enrollment binding.")
+    # RSA-3072/e=65537 SPKI is 422 bytes. Require exact round trips because
+    # permissive decoders can accept noncanonical text or trailing DER bytes.
+    script = """
+        const text = require('node:fs').readFileSync(0, 'ascii');
+        const der = Buffer.from(text, 'base64');
+        const options = {format: 'der', type: 'spki'};
+        const key = require('node:crypto').createPublicKey({...options, key: der});
+        if (der.toString('base64') !== text || key.type !== 'public' || key.asymmetricKeyType !== 'rsa'
+            || key.asymmetricKeyDetails.modulusLength !== 3072 || key.asymmetricKeyDetails.publicExponent !== 65537n
+            || !key.export(options).equals(der)) process.exit(1);
+    """
+    node, env = build_node()
+    result = subprocess.run([node, "--no-global-search-paths", "--permission", "-e", script],
+                            input=data["wrappingKey"].encode("ascii"), env=env, capture_output=True, timeout=10)
+    check(result.returncode == 0, "Invalid enrollment public key.")
+    check(0 < data["expiresAt"] - time_ns() // 1_000_000 <= 7_200_000,
+          "Enrollment must expire within the next two hours.")
+
+
+def validate_binding(data, operator=False, progress=False, enrollment=False):
+    package_target(operator, progress, enrollment)
+    if enrollment:
+        return validate_enrollment(data)
     if operator:
         check(isinstance(data, dict)
               and set(data) - {"deliveryDigest"} == {"job", "origin", "operatorDigest", "requestId", "requestOwner"}
               and all(isinstance(data[k], str) for k in data if k != "job")
               and ("deliveryDigest" not in data or re.fullmatch(r"[0-9a-f]{64}", data["deliveryDigest"]))
-              and re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-                               r"\.development\.catalystserverless\.com", data["origin"])
+              and DEVELOPMENT_ORIGIN.fullmatch(data["origin"])
               and re.fullmatch(r"[0-9a-f]{64}", data["operatorDigest"])
               and re.fullmatch(r"[1-9][0-9]{0,29}", data["requestId"])
               and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
@@ -122,9 +175,9 @@ def validate_binding(data, operator=False, progress=False):
               "Binding must expire within the next two hours.")
 
 
-def source_files(operator=False, progress=False):
+def source_files(operator=False, progress=False, enrollment=False):
     """Fail on dependency drift instead of automatically expanding the deployment."""
-    _, entry, binding, sources = package_target(operator, progress)
+    _, entry, binding, sources = package_target(operator, progress, enrollment)
     files, pending = {}, [entry]
     while pending:
         name = pending.pop()
@@ -139,7 +192,7 @@ def source_files(operator=False, progress=False):
             if name == entry:
                 check(imports.count(binding) == 1, "Missing or duplicate private binding.")
             if name == TRANSPORT:
-                check((operator or progress)
+                check((operator or progress or enrollment)
                       and {dep for dep in imports if dep.startswith("zcatalyst-sdk-node/")} == TRANSPORT_SDK,
                       "Unreviewed SDK transport dependency.")
             if name == TABLET:
@@ -159,9 +212,9 @@ def source_files(operator=False, progress=False):
     return files
 
 
-def add_manifest(files, operator=False, progress=False):
-    name, entry, _, _ = package_target(operator, progress)
-    kind = "advancedio" if operator else "job"
+def add_manifest(files, operator=False, progress=False, enrollment=False):
+    name, entry, _, _ = package_target(operator, progress, enrollment)
+    kind = "advancedio" if operator or enrollment else "job"
     entry = entry.removesuffix("/index.js")
     raw = safe(LOCK).read_bytes().replace(b"\r\n", b"\n")
     check(hashlib.sha256(raw).hexdigest() == LOCK_SHA256, "SDK lock changed. Review required.")
@@ -178,24 +231,21 @@ def add_manifest(files, operator=False, progress=False):
     return lock
 
 
-def package(files, stage, operator=False, progress=False):
-    lock = add_manifest(files, operator, progress)
+def package(files, stage, operator=False, progress=False, enrollment=False):
+    lock = add_manifest(files, operator, progress, enrollment)
     for name, content in files.items():
         path = stage / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
 
-    env = {k: v for k, v in os.environ.items() if k.upper() not in ("NODE_OPTIONS", "NODE_PATH")}
+    node, env = build_node()
 
     def run(*args):
         return subprocess.run(args, cwd=stage, env=env, capture_output=True,
                               check=True, timeout=90).stdout.strip().decode()
 
-    node = shutil.which("node")
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
-    check(node and npm, "Node and npm are required.")
-    version = re.fullmatch(r"v24\.(\d+)\.(\d+)", run(node, "--version"))
-    check(version and tuple(map(int, version.groups())) >= (22, 1), "Use Node 24.22.1 or later 24.x.")
+    check(npm, "npm is required.")
     if os.name == "nt":
         npm = Path(npm).parent / "node_modules/npm/bin/npm-cli.js"
     run(node, str(Path(npm).resolve()), "ci", "--ignore-scripts", "--omit=dev", "--no-audit",
@@ -218,7 +268,7 @@ def package(files, stage, operator=False, progress=False):
             path.unlink()  # Smoke-test the filtered temporary package, without binding.
     smoke = ("if (typeof require('./index') !== 'function' || "
              "typeof require('zcatalyst-sdk-node').initialize !== 'function') process.exit(1);")
-    if operator or progress:
+    if operator or progress or enrollment:
         smoke += f"for (const path of {json.dumps(sorted(TRANSPORT_SDK))}) require(path)"
     run(node, "--no-global-search-paths", "--permission", "--allow-fs-read=*", "-e", smoke)
 
@@ -228,6 +278,7 @@ def main():
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--operator", action="store_true", help="Build demo_operator instead of the request Job.")
     target.add_argument("--progress", action="store_true", help="Build the private demo_progress_check Job.")
+    target.add_argument("--enrollment", action="store_true", help="Build the private demo_mail enrollment function.")
     parser.add_argument("--binding", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
@@ -238,11 +289,12 @@ def main():
     binding = safe(args.binding)
     check(binding.is_file() and binding.stat().st_size <= 1024, "Invalid binding file.")
     data = json.loads(binding.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
-    validate_binding(data, args.operator, args.progress)
-    files = source_files(args.operator, args.progress)
+    modes = (args.operator, args.progress, args.enrollment)
+    validate_binding(data, *modes)
+    files = source_files(*modes)
     with tempfile.TemporaryDirectory() as folder:
-        package(files, safe(Path(folder)), args.operator, args.progress)
-    _, entry, private_import, _ = package_target(args.operator, args.progress)
+        package(files, safe(Path(folder)), *modes)
+    _, entry, private_import, _ = package_target(*modes)
     binding_path = posixpath.normpath(posixpath.join(posixpath.dirname(entry), private_import))
     files[binding_path] = encode(data)
     buffer = io.BytesIO()
@@ -252,7 +304,7 @@ def main():
             info.create_system = 3
             info.external_attr = 0o100644 << 16
             archive.writestr(info, files[name], compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-    validate_binding(data, args.operator, args.progress)
+    validate_binding(data, *modes)
     with safe(output).open("xb") as out:
         out.write(buffer.getvalue())
     print(f"Built {len(files)} files. SHA256 {hashlib.sha256(buffer.getvalue()).hexdigest()}")

@@ -1,13 +1,17 @@
 """Offline boundary checks for the private Catalyst Development packages."""
 
+import base64
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import time_ns
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("builder", Path(__file__).with_name("build-demo-job.py"))
@@ -29,6 +33,77 @@ def current_job(minutes=30):
 
 
 class DevelopmentBuildTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Generate a synthetic public key. Its private counterpart never leaves Node.
+        node, env = builder.build_node()
+        script = """
+            const {publicKey} = require('node:crypto').generateKeyPairSync('rsa', {modulusLength: 3072});
+            process.stdout.write(publicKey.export({format: 'der', type: 'spki'}).toString('base64'));
+        """
+        cls.public = subprocess.run([node, "--no-global-search-paths", "--permission", "-e", script],
+                                    env=env, capture_output=True, check=True, timeout=30).stdout.decode("ascii")
+
+    def enrollment(self):
+        now = time_ns() // 1_000_000
+        return {"projectId": "11", "origin": OPERATOR["origin"], "enrollmentId": "1" * 64,
+                "ruleDigest": "2" * 64, "opensAt": now, "expiresAt": now + 300_000, "wrappingKey": self.public}
+
+    def test_enrollment_requires_only_exact_short_lived_development_fields(self):
+        binding = self.enrollment()
+        start = binding["opensAt"]
+        with patch.object(builder, "time_ns", return_value=start * 1_000_000):
+            builder.validate_binding(binding, enrollment=True)
+            builder.validate_binding(dict(binding, opensAt=start + 7_199_999, expiresAt=start + 7_200_000),
+                                     enrollment=True)
+            for change in [
+                {"projectId": 11}, {"projectId": "011"}, {"projectId": "0"}, {"projectId": "9" * 31},
+                {"origin": "https://synthetic.catalystserverless.com"}, {"origin": binding["origin"] + "/"},
+                {"enrollmentId": "A" * 64}, {"ruleDigest": "a" * 63}, {"ruleDigest": binding["enrollmentId"]},
+                {"opensAt": str(start)}, {"opensAt": True}, {"opensAt": float(start)},
+                {"expiresAt": False}, {"expiresAt": float(start + 1)}, {"expiresAt": str(start + 1)},
+                {"opensAt": start - 1, "expiresAt": start}, {"opensAt": binding["expiresAt"]},
+                {"opensAt": binding["expiresAt"] + 1}, {"expiresAt": start + 300_001},
+                {"opensAt": start + 7_200_000, "expiresAt": start + 7_200_001}, {"poolId": "22"},
+            ]:
+                with self.subTest(change=change), self.assertRaises(SystemExit):
+                    builder.validate_binding({**binding, **change}, enrollment=True)
+        for key in binding:
+            with self.subTest(missing=key), self.assertRaises(SystemExit):
+                builder.validate_binding({k: v for k, v in binding.items() if k != key}, enrollment=True)
+        for mode in ({}, {"operator": True}, {"progress": True}):
+            with self.assertRaises(SystemExit):
+                builder.validate_binding(binding, **mode)
+
+    def test_enrollment_rejects_private_malformed_or_noncanonical_keys(self):
+        # Synthetic PKCS#8 Ed25519 private key constructed in memory only.
+        private = bytes.fromhex("302e020100300506032b657004220420") + os.urandom(32)
+        public = base64.b64decode(self.public)
+        noncanonical = self.public[:-2] + "F="
+        self.assertEqual(base64.b64decode(noncanonical), public)
+        for key in [
+            None, self.public + "\n", self.public.rstrip("="), noncanonical,
+            base64.b64encode(private).decode("ascii"), base64.b64encode(public + b"\0").decode("ascii"),
+            base64.b64encode(public[:-1] + b"\x03").decode("ascii"), "A" * 563 + "=",
+        ]:
+            with self.assertRaises(SystemExit):
+                builder.validate_binding(dict(self.enrollment(), wrappingKey=key), enrollment=True)
+
+    def test_enrollment_expiry_during_packaging_leaves_no_archive(self):
+        binding = self.enrollment()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, output = root / "binding.json", root / "test.zip"
+            source.write_bytes(builder.encode(binding))
+            args = ["builder", "--enrollment", "--binding", str(source), "--output", str(output)]
+            times = [binding[k] * 1_000_000 for k in ("opensAt", "expiresAt")]
+            with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
+                    patch.object(builder, "time_ns", side_effect=times), patch.object(builder, "package") as pack:
+                with self.assertRaisesRegex(SystemExit, "Enrollment must expire"):
+                    builder.main()
+                pack.assert_called_once()
+                self.assertFalse(output.exists())
+
     def test_original_timestamp_confers_no_job_authority(self):
         builder.validate_binding(OPERATOR, operator=True)
         with self.assertRaises(SystemExit):
@@ -72,11 +147,12 @@ class DevelopmentBuildTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             builder.validate_binding(OPERATOR, progress=True)
 
-    def test_progress_and_operator_are_mutually_exclusive(self):
-        args = ["builder", "--operator", "--progress", "--binding", "unused", "--output", "unused.zip"]
-        with patch.object(sys, "argv", args), patch.object(sys, "stderr"), self.assertRaises(SystemExit) as raised:
-            builder.main()
-        self.assertEqual(raised.exception.code, 2)
+    def test_targets_are_mutually_exclusive(self):
+        for pair in [("--operator", "--progress"), ("--operator", "--enrollment"), ("--progress", "--enrollment")]:
+            args = ["builder", *pair, "--binding", "unused", "--output", "unused.zip"]
+            with patch.object(sys, "argv", args), patch.object(sys, "stderr"), self.assertRaises(SystemExit) as raised:
+                builder.main()
+            self.assertEqual(raised.exception.code, 2)
 
     def test_stale_or_unreviewed_dependency_fails_closed(self):
         for sources in [builder.OPERATOR_SOURCES | {builder.ENTRY},
@@ -89,13 +165,24 @@ class DevelopmentBuildTests(unittest.TestCase):
                         builder.PROGRESS_SOURCES - {"sales-demo/catalyst-effect-insert.js"}]:
             with patch.object(builder, "PROGRESS_SOURCES", sources), self.assertRaises(SystemExit):
                 builder.source_files(progress=True)
-        for mode in ("operator", "progress"):
+        for sources in [builder.ENROLLMENT_SOURCES | {"sales-demo/zoho-mail.js"},
+                        builder.ENROLLMENT_SOURCES - {"sales-demo/alias-event.js"}]:
+            with patch.object(builder, "ENROLLMENT_SOURCES", sources), self.assertRaises(SystemExit):
+                builder.source_files(enrollment=True)
+        for mode in ("operator", "progress", "enrollment"):
             with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
                 builder.source_files(**{mode: True})
 
     def test_disjoint_archives_without_installing_sdk_or_running_handlers(self):
         current = current_job()
+        enrollment_sources = {
+            "sales-demo/alias-enrollment.js", "sales-demo/alias-event.js", "sales-demo/catalyst-insert.js",
+            "functions/revenue_desk_call_gateway/lib/http.js", "functions/revenue_desk_call_gateway/lib/errors.js",
+            "functions/revenue_desk_call_gateway/lib/catalyst-store.js",
+        }
         cases = [
+            ("--enrollment", self.enrollment(), "demo_mail", "advancedio", "sales-demo/enrollment-binding.json",
+             "sales-demo/alias-enrollment.js", enrollment_sources),
             ("--operator", OPERATOR, "demo_operator", "advancedio", "sales-demo/operator-binding.json",
              "sales-demo/development-operator-entry.js", builder.OPERATOR_SOURCES),
             ("--progress", {**current, **PINS}, "demo_progress_check", "job",
@@ -114,8 +201,8 @@ class DevelopmentBuildTests(unittest.TestCase):
                     args.append(switch)
                 # Exercise the real CLI, lock digest, source traversal and archive,
                 # skipping only the separate cached SDK installation and Node smoke test.
-                def manifest(files, stage, operator, progress):
-                    builder.add_manifest(files, operator, progress)
+                def manifest(files, stage, *modes):
+                    builder.add_manifest(files, *modes)
 
                 with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
                         patch.object(builder, "package", manifest):
@@ -125,6 +212,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                 with zipfile.ZipFile(output) as archive:
                     names = set(archive.namelist())
                     operator, progress = switch == "--operator", switch == "--progress"
+                    enrollment = switch == "--enrollment"
                     self.assertEqual(names, sources | {
                         "index.js", "package.json", "package-lock.json", "catalyst-config.json", target,
                     })
@@ -138,7 +226,9 @@ class DevelopmentBuildTests(unittest.TestCase):
                     })
                     self.assertEqual(json.loads(archive.read("package.json"))["name"], name)
                     self.assertEqual(builder.ENTRY in names, switch is None)
-                    self.assertIn("sales-demo/catalyst-effect-records.js", names)
+                    self.assertEqual("sales-demo/alias-enrollment.js" in names, enrollment)
+                    self.assertEqual("sales-demo/alias-event.js" in names, enrollment)
+                    self.assertEqual("sales-demo/catalyst-effect-records.js" in names, not enrollment)
                     self.assertNotIn("sales-demo/catalyst-effects.js", names)
                     self.assertNotIn("sales-demo/development-mail.js", names)
                     self.assertNotIn("sales-demo/zoho-mail.js", names)
@@ -147,11 +237,12 @@ class DevelopmentBuildTests(unittest.TestCase):
                     for key in (builder.PROGRESS_ENTRY, "sales-demo/catalyst-effect-insert.js",
                                 "sales-demo/telnyx-progress.js"):
                         self.assertEqual(key in names, progress)
-                    for key in (builder.TRANSPORT, "sales-demo/visit-journal.js", "sales-demo/tablet-binding.js"):
+                    self.assertEqual(builder.TRANSPORT in names, operator or progress or enrollment)
+                    for key in ("sales-demo/visit-journal.js", "sales-demo/tablet-binding.js"):
                         self.assertEqual(key in names, operator or progress)
                     for key in ("sales-demo/development-mail-proof.js", "sales-demo/telnyx-intake.js",
                                 "launch-phone-admission.js"):
-                        self.assertEqual(key in names, not progress)
+                        self.assertEqual(key in names, not progress and not enrollment)
                     for key in (builder.OPERATOR_ENTRY, builder.TABLET, builder.STYLESHEET,
                                 "sales-demo/development-operator.js", "sales-demo/development-delivery-proof.js"):
                         self.assertEqual(key in names, operator)
