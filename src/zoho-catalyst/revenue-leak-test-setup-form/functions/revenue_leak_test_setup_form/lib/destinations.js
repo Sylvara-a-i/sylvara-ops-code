@@ -86,6 +86,16 @@ function destinationDigest(value) {
   return crypto.createHash("sha256").update(value, "utf8").digest("hex");
 }
 
+// The isolated Job uses the same org check without bundling a record writer.
+function matchesSandboxOrganization(response, expected) {
+  const organizations = response.json?.org;
+  const id = Array.isArray(organizations) && organizations.length === 1 && organizations[0]?.type === "sandbox"
+    ? organizations[0]?.zgid : null;
+  return response.status === 200 && typeof id === "string" && /^[1-9][0-9]{0,29}$/.test(id)
+    && typeof expected === "string" && /^[a-f0-9]{64}$/.test(expected)
+    && crypto.timingSafeEqual(Buffer.from(destinationDigest(id), "hex"), Buffer.from(expected, "hex"));
+}
+
 function isArtifactBoundFormUrl(raw, approvedDigest) {
   const normalized = normalizeApprovedFormUrl(raw);
   if (!normalized || !/^[a-f0-9]{64}$/.test(String(approvedDigest ?? ""))) {
@@ -102,6 +112,7 @@ module.exports = {
   APPROVED_FORMS_PUBLIC_HOSTS,
   isApprovedCatalystDevelopmentHostname,
   destinationDigest,
+  matchesSandboxOrganization,
   isApprovedCrmApiHostname,
   isApprovedFormsPublicHostname,
   isArtifactBoundFormUrl,

@@ -298,7 +298,7 @@ test("standalone Development verification uses only the reviewed grant and a sin
         },
       }),
     };
-    const check = verifySandboxConnection({ app, pinned, fetchImpl: async (url, options) => {
+    const check = verifySandboxConnection({ app, pinned, checkRuntime: () => 60000, fetchImpl: async (url, options) => {
       requests.push([url, options.method, options.redirect, options.body]);
       const type = issue === "organization" ? "production" : "sandbox";
       return jsonResponse({ org: [{ type, zgid: SYNTHETIC_ORG_REFERENCE }] });

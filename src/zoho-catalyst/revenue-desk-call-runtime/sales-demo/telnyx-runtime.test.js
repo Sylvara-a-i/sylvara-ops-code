@@ -711,6 +711,7 @@ test('fresh workers reconstruct every event through the protected tablet with on
   const view = () => f.cold().tablet.readResult(device.scope, link);
   const initial = await view();
   assert.equal(initial.request.callbackNumber, finalNumber);
+  assert.equal(initial.hangupAt, NOW + 9100);
   assert.equal(initial.delivery.status, 'accepted');
   assert.equal(initial.delivery.receivedAt, undefined);
   f.state.arrived = f.state.at;

@@ -14,7 +14,7 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery with injected clients | No qualified receiving line or released assistant | Confirm media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
 | v0.4 · Operator | Private tablet, expiring setup and exact assignment reader | Owner exercised Start, Stop and Clean display on iPad. Verified login redirect on desktop | Confirm fresh sign-in on iPad. Bind one approved call and measure setup, receipt and visible result |
 | v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with independent receipt recovery | Separate owner mailbox diagnostic only. An existing alias is staged in Demo Development. Address confirmation and domain verification are pending | Verify the built-in sender, domain and separate restricted inbox. Qualify one request delivery, lost response, failure and human acknowledgment |
-| v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) clients require a pinned CRM sandbox | One active configuration sandbox listed. Shared Forms webhooks exist. Connection targets unverified | Check the four grants and organization readbacks, isolate the Forms senders and verify synthetic prefill before any submission |
+| v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) clients require a pinned CRM sandbox | Only Modules and Fields selected for sandbox population. Shared Forms webhooks exist. Connection targets unverified | Verify launchers and automation separately, check four grants and organization readbacks, isolate Forms and verify synthetic prefill |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
 | v0.5 · Reports | [Reporting](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md) reconciles corrections and preserves every supporting call | Five saved Development queries matched the reviewed definitions and source references. Freshness and settled identities remain open | Reconcile the exact cohort, private versions, authenticated delivery, receipt and CRM results |
 | Later · Commercial operations | [Billing reconciliation](../../src/zoho-catalyst/billing-webhook-gateway/README.md) checks account and subscription evidence offline | Test catalog visible. Legacy receiver isolation, metering and Books test access unverified | Contain the legacy sender before matching events. Verify no provisioning, invitations or duplicate accounting effects |
@@ -117,6 +117,18 @@ desktop read the original stopped visit and displayed an inactive state.
 Independent readback confirmed that the journal and proof rows did not
 change. This observation covers the stopped state only.
 
+The [next revision](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/255)
+was also installed in Development. The authenticated desktop showed the
+synthetic example callback, unverified inbox and unconfirmed acknowledgment.
+Operations showed no active visit or office action. Anonymous access returned
+401. The prior proof and visit journal matched on independent readback.
+
+Operations now measures the server interval from issuing Prepare to receiving
+Start and can calculate hang-up to verified receipt for linked requests.
+Both remain separate from the required iPad measurements. The historical
+request view can compare a fresh lookup to a [reviewed receipt](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#reading-the-historical-request-notification).
+Never treat the owner self-check as delivery of that request.
+
 **Notification ownership in source.** The private telephone runtime binds
 the envelope to the stored request and all delivery observations to the
 winning claim. An acknowledged insert alone cannot authorize a send.
@@ -164,8 +176,13 @@ and column resolution only. Check filtering on populated isolated rows and
 hold import triggers until the entire cohort can be staged and checked.
 
 **CRM boundary.** The current CRM inventory supersedes the historical empty
-sandbox page recorded below. A configuration sandbox exists. Its presence
-proves neither the copied records nor the target of a managed Connection.
+sandbox page recorded below. The sandbox detail response names only Modules
+and Fields in its selected settings. Do not infer that Client Scripts,
+functions, Connections or workflows were copied. Check the sandbox itself
+before launching either form. Preserve the sandbox and its change history.
+The [private verifier Job](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/sandbox-connection-job.js)
+has an isolated offline build. It remains uninstalled. A successful run
+could verify only the pinned organization for the selected role.
 The [private sandbox check](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/verify-sandbox-connection.js)
 can read one pinned Connection's organization without running either
 controller. The grant's principal and effective permissions require separate

@@ -1,25 +1,19 @@
 'use strict';
 
-const { createHash, randomUUID } = require('node:crypto');
+const { randomUUID } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { sqlValue, unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { check } = require('./ledger');
 const { exact } = require('./evidence');
-const { createEffectRows, TABLE } = require('./catalyst-effect-records');
+const { createEffectRows, officeReference, TABLE } = require('./catalyst-effect-records');
+const { insertEffectOnce } = require('./catalyst-effect-insert');
 const { verifyDevelopmentRequest } = require('./development-mail-proof');
+const { keysFor, kinds, deliveryDigest } = require('./development-delivery-proof');
 const { createZohoMailAdapter } = require('./zoho-mail');
 
-const kinds = ['notification', 'submission', 'inbox', 'office'];
 const held = Object.freeze({ status: 'held' });
 const id = value => typeof value === 'string' && /^[1-9][0-9]{0,29}$/.test(value);
-
-// Same unique operation even after a mailbox, authorization, signing key or
-// provider row changes. Those changes must hold the claim, never mint another.
-function keysFor(row) {
-  return Object.freeze(Object.fromEntries(kinds.map(kind => [kind, createHash('sha256')
-    .update(JSON.stringify(['synthetic-mail-operation-v1', row.OPERATION_KEY, kind])).digest('hex')])));
-}
 
 function developmentMailKeys(row, binding) {
   verifyDevelopmentRequest(row, binding);
@@ -100,6 +94,17 @@ function readDevelopmentDelivery({ row, binding, rows, mail, now = Date.now }) {
   catch { return held; }
 }
 
+// The private reviewer verifies the complete independently read snapshot.
+// Only its digest, never the mailbox configuration or key, goes to the tablet.
+function pinDevelopmentDelivery({ row, binding, rows, mail, now }) {
+  check(Array.isArray(rows) && rows.length > 0 && rows.length <= kinds.length);
+  const proof = Object.freeze({ ...row });
+  const effects = Object.freeze(rows.map(item => Object.freeze({ ...item })));
+  const delivery = readDevelopmentDelivery({ row: proof, binding, rows: effects, mail, now });
+  check(delivery.status === 'accepted' || delivery.status === 'uncertain');
+  return deliveryDigest(proof.OPERATION_KEY, proof.ROWID, proof.OWNER, effects);
+}
+
 /**
  * Private, one-operation Development worker. Its host must verify the project,
  * independent SDK principals, unique indexes and fresh operator approval.
@@ -115,14 +120,33 @@ async function runDevelopmentMail({ row, binding, mail, writer, auditor, authori
     const { operationKey, messageKey, message } = packet;
     const { keySecret, timeoutMs = 2000 } = mail;
     const { mode, notBefore, expiresAt } = authority;
-    check(authority.approved === true && authority.projectId === binding.projectId && authority.messageKey === messageKey
-      && ['submit', 'reconcile'].includes(mode) && Number.isSafeInteger(notBefore) && Number.isSafeInteger(expiresAt)
+    check(['submit', 'reconcile'].includes(mode) && Number.isSafeInteger(notBefore) && Number.isSafeInteger(expiresAt)
       && notBefore > 0 && expiresAt > notBefore && expiresAt - notBefore <= 2 * 60 * 60 * 1000
       && writer && auditor && writer !== auditor && typeof writer.datastore === 'function'
       && typeof auditor.zcql === 'function');
+    const target = Object.freeze({ app: writer, projectId: binding.projectId });
+    const writerConfig = writer.config;
+    const auditConfig = auditor.config;
+    check([writerConfig, auditConfig].every(config => Object.isFrozen(config)
+      && config?.projectId === target.projectId && config.environment?.toLowerCase() === 'development'));
+
+    // Check the original SDK targets and approval on both sides of each
+    // asynchronous operation. A replacement client cannot inherit a claim.
     function checkedNow() {
       const at = now();
-      check(Number.isSafeInteger(at) && at >= notBefore && at < expiresAt);
+      const env = process.env;
+      // The audit query precedes the insert transport. Check the host before
+      // either SDK can log request details or resolve an alternate target.
+      check(Number.isSafeInteger(at) && at >= notBefore && at < expiresAt
+        && env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development' && env.ZC_SECURE?.toLowerCase() !== 'override'
+        && (env.ZC_LOG_LVL ?? 'NONE') === 'NONE' && !env.NODE_DEBUG && env.NODE_TLS_REJECT_UNAUTHORIZED !== '0'
+        && !Object.hasOwn(env, 'X_ZOHO_CATALYST_REQ_RETRY') && (env.X_ZOHO_CATALYST_IS_LOCAL ?? 'false') === 'false'
+        && (env.X_ZOHO_CATALYST_CONSOLE_URL ?? 'https://api.catalyst.zoho.com') === 'https://api.catalyst.zoho.com'
+        && (env.X_ZOHO_CATALYST_ACCOUNTS_URL ?? 'https://accounts.zoho.com') === 'https://accounts.zoho.com'
+        && writer.config === writerConfig && auditor.config === auditConfig
+        && authority.approved === true && authority.projectId === target.projectId && authority.messageKey === messageKey
+        && authority.mode === mode && authority.notBefore === notBefore && authority.expiresAt === expiresAt
+        && mail.enabled === true && mail.environment === 'Development' && mail.projectId === target.projectId);
       return at;
     }
     const remaining = () => Math.min(timeoutMs, expiresAt - checkedNow());
@@ -133,7 +157,10 @@ async function runDevelopmentMail({ row, binding, mail, writer, auditor, authori
     const query = 'SELECT * FROM ' + TABLE + ' WHERE ' + where.join(' OR ') + ' LIMIT 6';
 
     async function snapshot() {
-      const results = await bounded(() => auditor.zcql().executeZCQLQuery(query), remaining());
+      const results = await bounded(() => {
+        checkedNow();
+        return auditor.zcql().executeZCQLQuery(query);
+      }, remaining());
       const rows = unwrapRows(results, TABLE);
       const proof = rows.filter(item => item.OPERATION_KEY === row.OPERATION_KEY);
       check(proof.length === 1 && proof[0].ROWID === row.ROWID && proof[0].SEAL === row.SEAL);
@@ -142,17 +169,19 @@ async function runDevelopmentMail({ row, binding, mail, writer, auditor, authori
     }
 
     async function persist(candidate) {
-      const expected = candidate.SEAL;
+      Object.freeze(candidate);
+      let outcome = 'unknown';
       try {
-        await bounded(() => {
+        outcome = await bounded(() => {
           checkedNow();
-          return writer.datastore().table(TABLE).insertRow(candidate);
+          return insertEffectOnce(target, candidate);
         }, remaining());
       } catch { /* Only a complete independent readback can resolve a lost insert response. */ }
       const current = await snapshot();
       const winner = { notification: current.claim, submission: current.sent,
         inbox: current.inbox, office: current.office }[candidate.KIND];
-      check(winner?.seal === expected);
+      // A confirmed conflict can never grant this attempt permission to send.
+      check((outcome === 'success' || outcome === 'unknown') && winner?.seal === candidate.SEAL);
       return current;
     }
 
@@ -176,7 +205,10 @@ async function runDevelopmentMail({ row, binding, mail, writer, auditor, authori
       state = await persist(event('inbox', state.claim.seal, hit.receivedAt, hit.inboxRef));
     }
     if (readOffice && !state.office) {
-      const records = await bounded(() => readOffice(operationKey), remaining());
+      const records = await bounded(() => {
+        checkedNow();
+        return readOffice(operationKey);
+      }, remaining());
       checkedNow();
       check(Array.isArray(records) && records.length <= 1);
       if (records.length) {
@@ -184,9 +216,8 @@ async function runDevelopmentMail({ row, binding, mail, writer, auditor, authori
         exact(ack, ['operationKey', 'inboxRef', 'status', 'officeRef', 'at']);
         check(ack.operationKey === operationKey && ack.inboxRef === state.inbox.ref && ack.status === 'office_acknowledged'
           && Number.isSafeInteger(ack.at) && ack.at >= state.inbox.at && ack.at <= checkedNow()
-          && typeof ack.officeRef === 'string' && /^[\w-]{1,128}$/.test(ack.officeRef)
-          && !/^(?:inbox|mail)_/.test(ack.officeRef));
-        const ref = keyedDigest(keySecret, 'demo-office/1', [messageKey, ack.inboxRef, ack.officeRef, ack.at]);
+          && typeof ack.officeRef === 'string' && /^[\w-]{1,128}$/.test(ack.officeRef));
+        const ref = keyedDigest(keySecret, 'demo-office/1', [messageKey, ack.inboxRef, officeReference(ack.officeRef), ack.at]);
         state = await persist(event('office', state.inbox.seal, ack.at, ref));
       }
     }
@@ -196,4 +227,4 @@ async function runDevelopmentMail({ row, binding, mail, writer, auditor, authori
   }
 }
 
-module.exports = { developmentMailKeys, developmentMailIntent, readDevelopmentDelivery, runDevelopmentMail };
+module.exports = { developmentMailKeys, developmentMailIntent, readDevelopmentDelivery, pinDevelopmentDelivery, runDevelopmentMail };

@@ -243,7 +243,10 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     const request = JSON.parse(row.report);
     check(request.callbackConfirmed === true && request.confirmedAt >= created.at
       && request.confirmedAt <= Math.min(ended.at, hangup.at) && request.confirmedAt <= now());
-    return Object.freeze({ revision: scope.revision, request: Object.freeze(request), delivery: Object.freeze(status) });
+    check(Number.isSafeInteger(hangup.at) && hangup.at <= now()
+      && (status.receivedAt === undefined || status.receivedAt >= hangup.at));
+    return Object.freeze({ revision: scope.revision, request: Object.freeze(request), hangupAt: hangup.at,
+      delivery: Object.freeze(status) });
   }
 
   // The host injects this separately from the GET reader, after the signed

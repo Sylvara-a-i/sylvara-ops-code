@@ -39,7 +39,7 @@ SOURCES = {
 }
 OPERATOR_SOURCES = (SOURCES - {ENTRY}) | {
     OPERATOR_ENTRY, "sales-demo/development-operator.js", "sales-demo/tablet-binding.js", TABLET, STYLESHEET,
-    "sales-demo/visit-scenarios.js",
+    "sales-demo/visit-scenarios.js", "sales-demo/development-delivery-proof.js",
 }
 
 
@@ -69,8 +69,9 @@ def unique(pairs):
 def validate_binding(data, operator=False):
     if operator:
         check(isinstance(data, dict)
-              and set(data) == {"job", "origin", "operatorDigest", "requestId", "requestOwner"}
+              and set(data) - {"deliveryDigest"} == {"job", "origin", "operatorDigest", "requestId", "requestOwner"}
               and all(isinstance(data[k], str) for k in data if k != "job")
+              and ("deliveryDigest" not in data or re.fullmatch(r"[0-9a-f]{64}", data["deliveryDigest"]))
               and re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
                                r"\.development\.catalystserverless\.com", data["origin"])
               and re.fullmatch(r"[0-9a-f]{64}", data["operatorDigest"])
