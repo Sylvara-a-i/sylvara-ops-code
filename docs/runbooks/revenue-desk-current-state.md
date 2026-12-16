@@ -138,6 +138,12 @@ screen did not establish a restriction to a particular project or recipient.
 Before dispatch, verify the effective grant, approved principal, runtime
 binding and destination independently. No grant was exercised in this check.
 
+The [private connection check](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-job/README.md#check-the-existing-mail-connection-without-sending)
+has a separate Development package. Synthetic tests covered scope,
+metadata, expiry and response handling. Runtime resolution, effective
+permissions, sender approval and an independently verified notification
+are separate evidence requirements.
+
 **Demo alias arrival.** The Mail configuration screen offered an exact
 Delivered To, sender, subject prefix, all-conditions matching and limited
 data. No rule was saved. The Development inventory contains the operator

@@ -1,5 +1,39 @@
 # Development request storage proof
 
+## Check the existing Mail connection without sending
+
+The [private Job](mail-connection.js) checks whether the pinned SDK can
+resolve the one reviewed Development connection into the expected
+authorization header. Its only output is Job success or failure. The Job
+has no email request, inbox query, HTTP handler or data store operation.
+Successful resolution alone cannot prove the account, actual grant,
+approved sender, delivery or receipt.
+
+1. Verify the operator, sole expected scope, existing connection link,
+   project, Development environment, Function pool and remaining allowance
+   privately. Use a reviewed revision, the pinned SDK and a patched Node 24
+   runtime. Do not enable debugging or change a Connection to pass a test.
+2. Use the existing [builder](../../scripts/build-demo-job.py) with only
+   `--mail-connection`, `--binding` and `--output`. Keep the JSON and ZIP
+   outside Git. The binding accepts string `projectId`, `poolId` and
+   `connectionLinkName` plus integer UTC milliseconds `opensAt` and
+   `expiresAt`. The interval and remaining lifetime are at most two hours.
+   Compare the two builds and confirm the only application files are this
+   entry, its private binding and the existing SDK transport guard.
+3. Verify the installed `demo_mail_connection` Job, exact function ID,
+   pool and lack of a public route. Submit one authorized immediate
+   Function Job with zero retries, no callback and only
+   `{"mode":"verify_mail_connection"}`. The SDK can retry a transport read
+   internally. The in-memory latch protects a single worker only.
+4. Check completion by the original Job ID and confirm project, pool,
+   target, retries and no notification. Verify the other functions, data
+   and schedules are unchanged. Keep only sanitized metadata. Never copy
+   an authorization header into the console, a log or a receipt.
+5. On a timeout, discrepancy or unknown submission, hold and reconcile
+   that Job. Leave it unscheduled and let the private interval expire.
+   Do not resubmit, enable mail delivery or treat the result as evidence
+   of receipt.
+
 ## Separate encrypted stop check
 
 [Progress check](progress.js) is a separate private Function Job. It verifies
