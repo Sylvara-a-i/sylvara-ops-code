@@ -8,6 +8,7 @@ const { unwrapRows, sqlValue } = require('../functions/revenue_desk_call_gateway
 const { check } = require('./ledger');
 const { createEffectReader, createEffectRows, EffectPending, TABLE } = require('./catalyst-effect-records');
 const { insertEffectOnce } = require('./catalyst-effect-insert');
+const { createReceiptBudget } = require('./receipt-budget');
 
 const KEY = /^[a-f0-9]{64}$/;
 const MAX_WHERE_CONDITIONS = 5;
@@ -70,6 +71,7 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
   const auditConfig = auditor.config;
   const lookup = createEffectReader({ auditor, keySecret, timeoutMs });
   const pendingCommands = new Map();
+  const budget = createReceiptBudget({ projectId, timeoutMs, digest, seal, callOperation, queryRows, insertAndRead });
 
   function requireTarget() {
     check(app.config === writerConfig && auditor.config === auditConfig);
@@ -101,7 +103,8 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
   // Never recreate a dispatch right on top of an existing outcome.
   async function requireUnsettled(operationKey) {
     const where = ['submission', 'inbox', 'office'].map(kind =>
-      'OPERATION_KEY = ' + sqlValue(digest('operation', kind, operationKey))).join(' OR ');
+      'OPERATION_KEY = ' + sqlValue(digest('operation', kind, operationKey)))
+      .concat(budget.selector(operationKey)).join(' OR ');
     check(!(await exists('SELECT OPERATION_KEY FROM ' + TABLE + ' WHERE ' + where + ' LIMIT 1')));
   }
 
@@ -411,6 +414,7 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     return actual;
   }
   return Object.freeze({ projectId, commit, claimCommand, claimNotification, verifyNotification,
+    reserveInboxCheck: budget.reserveInboxCheck,
     recordAnswer, readAnswer, readAnsweredCall, recordProgress, readProgress, readProgressBatch,
     stopCall, stopReservedLeg, requireOpen, requireMonitor,
     verify: (kind, key, binding, report = null, evidence = null) =>

@@ -1,6 +1,7 @@
 'use strict';
 
-const { canonicalJson, checkpointKey, minimizeFact, parseOutboxRow, sha256 } = require('../functions/analytics_sync/lib/facts');
+const { canonicalJson, checkpointKey, compareWatermark, makeBatchKey, minimizeFact,
+  parseOutboxRow, sha256 } = require('../functions/analytics_sync/lib/facts');
 const { REPORT_SOURCE_PAGE_SIZE } = require('../functions/analytics_sync/lib/catalyst-store');
 const { isReportAttemptBudget } = require('../functions/analytics_sync/lib/report-attempt-budget');
 const { checkpointState, checkpointVerificationPatch } = require('../functions/analytics_sync/lib/report-checkpoint-verification');
@@ -66,24 +67,118 @@ function sourceSnapshot(rows, scope) {
 // Pre-final Telnyx reconciliation reads the same complete outbox history as
 // the draft gate. No provider response, supplied row list or current-looking
 // revision can waive a failed or uncertain earlier import.
-function createTelnyxSettledSourceReader({ analyticsStore, now = Date.now } = {}) {
+function createTelnyxSettledSourceReader(options) {
+  return telnyxSourceReader(options, false);
+}
+
+function createTelnyxFinalSourceReader(options) {
+  return telnyxSourceReader(options, true);
+}
+
+function verifySettledBatches(rows, observedAt) {
+  // The sync service never combines deployments, record types or metric days
+  // in a batch. The complete report partition must contain every member.
+  const batches = new Map();
+  for (const row of rows) {
+    requireCondition(typeof row.BATCH_KEY === 'string' && /^[a-f0-9]{64}$/.test(row.BATCH_KEY)
+      && integer(row.ATTEMPT_COUNT) > 0);
+    if (!batches.has(row.BATCH_KEY)) batches.set(row.BATCH_KEY, []);
+    batches.get(row.BATCH_KEY).push(row);
+  }
+  for (const [key, batch] of batches) {
+    const first = batch[0];
+    const watermark = [...batch].sort(compareWatermark).at(-1).SOURCE_MODIFIED_AT;
+    // The submitting transition increments ATTEMPT_COUNT after key creation.
+    const original = batch.map(row => ({ ...row, ATTEMPT_COUNT: integer(row.ATTEMPT_COUNT) - 1 }));
+    requireCondition(key === makeBatchKey(original)
+      && new Set(batch.map(row => row.RECORD_KEY)).size === batch.length
+      && [first.PROVIDER_JOB_ID, first.READBACK_JOB_ID].every(id => typeof id === 'string' && /^\d{3,30}$/.test(id))
+      && canonicalTime(first.SUBMITTED_AT) && canonicalTime(first.RECONCILED_AT)
+      && watermark <= first.SUBMITTED_AT && first.SUBMITTED_AT <= first.RECONCILED_AT);
+    for (const row of batch) {
+      requireCondition(row.RECORD_TYPE === first.RECORD_TYPE && row.METRIC_VERSION === first.METRIC_VERSION
+        && row.SOURCE_DATE_UTC === first.SOURCE_DATE_UTC
+        && row.PROVIDER_JOB_ID === first.PROVIDER_JOB_ID && row.READBACK_JOB_ID === first.READBACK_JOB_ID
+        && integer(row.EXPECTED_ROW_COUNT) === batch.length && integer(row.ACCEPTED_ROW_COUNT) === batch.length
+        && integer(row.READBACK_ROW_COUNT) === batch.length && integer(row.REJECTED_ROW_COUNT) === 0
+        && row.READBACK_WATERMARK === watermark && row.RECONCILED_AT === first.RECONCILED_AT
+        && row.LAST_ATTEMPT_AT === first.SUBMITTED_AT && row.SUBMITTED_AT === first.SUBMITTED_AT
+        && canonicalTime(row.CREATED_AT) && canonicalTime(row.UPDATED_AT)
+        && row.CREATED_AT <= row.SUBMITTED_AT && row.RECONCILED_AT <= row.UPDATED_AT
+        && row.NEXT_ATTEMPT_AT === row.UPDATED_AT
+        && Date.parse(row.UPDATED_AT) <= observedAt);
+    }
+  }
+}
+
+function telnyxSourceReader({ analyticsStore, now = Date.now } = {}, withFinal) {
   requireCondition(typeof analyticsStore?.listReportRows === 'function' && typeof now === 'function');
   return async function readSettledSources(scope, { signal } = {}) {
     requireCondition(exactKeys(scope, SCOPE_KEYS) && scope.ENVIRONMENT === 'development'
       && scope.ENGAGEMENT_TYPE === 'free_test' && signal instanceof AbortSignal && !signal.aborted);
-    const rows = await analyticsStore.listReportRows(scope, { signal });
+    const rows = structuredClone(await analyticsStore.listReportRows(scope, { signal }));
     const snapshot = sourceSnapshot(rows, scope);
+    const finals = rows.filter(row => row.RECORD_TYPE === 'final_test_result');
     const observedAt = now();
     requireCondition(!signal.aborted && Number.isSafeInteger(observedAt) && snapshot.settled
       && snapshot.rows.filter(row => row.RECORD_TYPE === 'deployment').length === 1
-      && rows.every(row => row.RECORD_TYPE !== 'final_test_result' && row.SOURCE_REVISION === scope.SOURCE_REVISION
-        && row.PROVIDER_STATE === 'Succeeded' && row.LAST_ERROR_CODE === null
-        && canonicalTime(row.RECONCILED_AT) && Date.parse(row.RECONCILED_AT) <= observedAt
-        && integer(row.EXPECTED_ROW_COUNT) > 0 && integer(row.REJECTED_ROW_COUNT) === 0
-        && integer(row.EXPECTED_ROW_COUNT) === integer(row.ACCEPTED_ROW_COUNT)
-        && integer(row.EXPECTED_ROW_COUNT) === integer(row.READBACK_ROW_COUNT)));
-    return Object.freeze({ scope, observedAt, historyDigest: sha256(snapshot.fingerprint),
-      latest: Object.freeze(snapshot.rows.map(row => Object.freeze([row.OUTBOX_KEY, row.PAYLOAD_HASH]))) });
+      && finals.length === (withFinal ? 1 : 0)
+      && rows.every(row => row.SOURCE_REVISION === scope.SOURCE_REVISION
+        && row.PROVIDER_STATE === 'Succeeded' && row.LAST_ERROR_CODE === null));
+    verifySettledBatches(rows, observedAt);
+    // Reproduce the pre-import approval over every original version. Track
+    // the one additional final separately so a superseded final cannot hide.
+    const baseRows = rows.filter(row => row.RECORD_TYPE !== 'final_test_result');
+    const base = withFinal ? sourceSnapshot(baseRows, scope) : snapshot;
+    const baseSettledAt = Math.max(...baseRows.map(row => Date.parse(row.RECONCILED_AT)));
+    if (withFinal) requireCondition(Date.parse(finals[0].CREATED_AT) >= baseSettledAt
+      && finals[0].CREATED_AT >= finals[0].SOURCE_MODIFIED_AT);
+    return Object.freeze({ scope, observedAt, historyDigest: sha256(base.fingerprint),
+      latest: Object.freeze(base.rows.map(row => Object.freeze([row.OUTBOX_KEY, row.PAYLOAD_HASH]))),
+      ...(withFinal ? { fullHistoryDigest: sha256(snapshot.fingerprint), baseSettledAt,
+        final: Object.freeze([finals[0].OUTBOX_KEY, finals[0].PAYLOAD_HASH]) } : {}) });
+  };
+}
+
+// Private host adapter. Only the fixed Deal identity and the pinned binding
+// reach the independent readers. Never pass expected report values to CRM.
+function createTelnyxCrmProjectionReader({ readDeal, readReportGuard, accountId, reportMutableStageValue,
+  testCompletedStatusValue, now = Date.now } = {}) {
+  const { reportSummaryPatch, reportCrmPatchMatches, parseReportSummary } =
+    require('../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/report-summary');
+  const { PROTECTED_FIELDS } = require('../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/versioned-report');
+  requireCondition(typeof readDeal === 'function' && typeof readReportGuard === 'function' && readDeal !== readReportGuard
+    && typeof accountId === 'string' && /^[1-9][0-9]{7,29}$/.test(accountId)
+    && [reportMutableStageValue, testCompletedStatusValue].every(value => typeof value === 'string' && value.trim())
+    && typeof now === 'function');
+  return async function readCrmProjection(candidate, { signal } = {}) {
+    const summary = parseReportSummary(candidate);
+    requireCondition(signal instanceof AbortSignal && !signal.aborted && summary.schemaVersion === 3);
+    const { dealId, deploymentId, configurationVersion } = summary;
+    const binding = Object.freeze({ dealId, accountId, deploymentId, configurationVersion });
+    const requested = now();
+    const result = structuredClone(await readDeal(dealId, { signal }));
+    const patch = reportSummaryPatch({ testCompletedStatusValue }, summary);
+    const rolledBack = summary.testStatus === 'Rolled Back';
+    const deal = result?.deal;
+    requireCondition(!signal.aborted && exactKeys(result, ['deal', 'bindingVerified', 'observedAt'])
+      && result.bindingVerified === true && Number.isSafeInteger(result.observedAt)
+      && result.observedAt >= requested && result.observedAt <= now()
+      && exactKeys(deal, ['id', 'Account_Name', 'Deployment_Record_ID', 'Configuration_Version', 'Stage',
+        ...PROTECTED_FIELDS, ...Object.keys(patch), ...(rolledBack ? ['Rollback_Completed_At'] : [])])
+      && deal.id === dealId && exactKeys(deal.Account_Name, ['id']) && deal.Account_Name.id === accountId
+      && deal.Deployment_Record_ID === deploymentId && deal.Configuration_Version === configurationVersion
+      && deal.Stage === (rolledBack ? 'Closed Lost' : reportMutableStageValue)
+      && (!rolledBack || (typeof deal.Rollback_Completed_At === 'string'
+        && Date.parse(deal.Rollback_Completed_At) === Date.parse(summary.testEndAt)))
+      && PROTECTED_FIELDS.every(field => deal[field] === null) && reportCrmPatchMatches(deal, patch));
+    const guard = await readReportGuard(binding, { signal });
+    requireCondition(!signal.aborted && exactKeys(guard, ['schemaVersion', ...Object.keys(binding),
+      'confirmedOperationKey', 'inflightOperationKey']) && guard.schemaVersion === 1 && guard.inflightOperationKey === null
+      && typeof guard.confirmedOperationKey === 'string' && /^[a-f0-9]{64}$/.test(guard.confirmedOperationKey)
+      && Object.keys(binding).every(key => guard[key] === binding[key]));
+    return Object.freeze({ observedAt: result.observedAt, operationKey: guard.confirmedOperationKey,
+      summaryDigest: sha256(canonicalJson(summary)), projectionDigest: sha256(canonicalJson(deal)) });
   };
 }
 
@@ -332,4 +427,5 @@ function createReconciledFreeTestInputReader({ runtimeStore, runtimeConfig, anal
   };
 }
 
-module.exports = { createReconciledFreeTestInputReader, createTelnyxSettledSourceReader };
+module.exports = { createReconciledFreeTestInputReader, createTelnyxSettledSourceReader,
+  createTelnyxFinalSourceReader, createTelnyxCrmProjectionReader };

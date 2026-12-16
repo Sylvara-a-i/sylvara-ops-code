@@ -40,12 +40,22 @@ function cloud() {
   const auditor = { config, zcql: () => ({ executeZCQLQuery(q) {
     state.reads++;
     if (state.unavailable) throw new Error('audit unavailable');
+    const binding = /BINDING = '([0-9a-f]{64})'/.exec(q)?.[1];
     const keys = [...q.matchAll(/OPERATION_KEY = '([0-9a-f]{64})'/g)].map(match => match[1]);
+    const checks = [...rows.values()].filter(row => binding && row.BINDING === binding);
+    if (q.startsWith('SELECT * FROM DemoVoiceEffectsV1 WHERE BINDING = ')) {
+      assert.match(q, /^SELECT \* FROM DemoVoiceEffectsV1 WHERE BINDING = '[0-9a-f]{64}'( OR OPERATION_KEY = '[0-9a-f]{64}'){2} LIMIT 13$/);
+      if (state.historyUnavailable) throw new Error('history unavailable');
+      for (const key of keys) if (rows.has(key)) checks.push(rows.get(key));
+      return (state.history || checks).slice(0, 13).reverse().map(DemoVoiceEffectsV1 => ({ DemoVoiceEffectsV1 }));
+    }
     assert.ok(keys.length > 0 && keys.length <= 5);
     assert.equal(new Set(keys).size, keys.length);
     if (q.startsWith('SELECT OPERATION_KEY FROM DemoVoiceEffectsV1 WHERE ')) {
       assert.equal(keys.length, 3);
+      assert.ok(binding);
       if (state.outcomesUnavailable) throw new Error('audit unavailable');
+      if (checks.length) return [{ OPERATION_KEY: checks[0].OPERATION_KEY }];
       return keys.filter(k => rows.has(k)).map(OPERATION_KEY => ({ OPERATION_KEY })).slice(0, 1);
     }
     const where = keys.map(key => "OPERATION_KEY = '" + key + "'").join(' OR ');
@@ -79,7 +89,6 @@ function mailbox(f, readerOnly = false) {
     scope: 'ZohoMail.messages.READ', inboxFolderId: '500', forwardingDisabled: true, dedicated: true,
     fetch(url, init) {
       assert.equal(init.method, 'GET');
-      f.state.inboxReads = (f.state.inboxReads || 0) + 1;
       const message = f.state.submitted[0];
       if (url.endsWith('/accounts/200/messages/400/originalmessage')) {
         return ok({ messageId: '400', content: originalMail(message) });
@@ -88,9 +97,13 @@ function mailbox(f, readerOnly = false) {
         subject: message.subject, messageId: '400', folderId: '500', hasAttachment: '0',
         hasInline: 'false', ccAddress: '', receivedTime: String(f.state.arrived) }] : []);
     } };
-  return createZohoMailAdapter({ enabled: true, ...shared, keySecret, mailFrom, qaMailbox, outbound, audit,
+  const adapter = createZohoMailAdapter({ enabled: true, ...shared, keySecret, mailFrom, qaMailbox, outbound, audit,
     ...(readerOnly ? { readerOnly } : {}),
     ...mailTarget, inboxAccountId: '200', inboxFolderId: '500', now: f.config.now });
+  return { ...adapter, readInbox(...args) {
+    f.state.inboxReads = (f.state.inboxReads || 0) + 1;
+    return adapter.readInbox(...args);
+  } };
 }
 
 const devOrigin = 'https://demo.development.catalystserverless.com';
@@ -363,7 +376,7 @@ test('server-bound visit joins the exact Telnyx request and reconciles Mail inde
   assert.match(request, /Inbox receipt<\/dt><dd>Unverified/);
   const displayPath = /href="(\/server\/demo_operator\/display\/[a-f0-9]{64})"/.exec(request)[1];
   f.state.arrived = f.state.at;
-  f.state.at += 5000;
+  f.state.at += 5300;
   const clean = (await page(displayPath)).body;
   assert.match(clean, /Verified ·/);
   assert.match(clean, /Unconfirmed/);
@@ -443,7 +456,7 @@ test('withdrawn consent, missing storage, drift and stop during read cannot expo
   assert.doesNotMatch((await page('/request')).body, /Alex|5550109/);
   f.state.conversationPatch = {};
   f.state.arrived = f.state.at;
-  f.state.at += 5000;
+  f.state.at += 5300;
   const reconciled = (await page('/request')).body;
   assert.match(reconciled, /Uncertain/);
   assert.match(reconciled, /Verified ·/);
@@ -933,6 +946,69 @@ test('a cold tablet read before request storage never consumes a future request 
   assert.equal([...f.provider.rows.values()].filter(r => r.KIND === 'request').length, 1);
 });
 
+test('fresh receipt-only workers share one check and never advance a competing or ambiguous slot', async t => {
+  const { f, link, device, next } = await separateWorkers(t);
+  await f.cold().tool(f.tool());
+  await next(f.ended(), 'waiting');
+  await next(f.hangup(), 'created');
+  const view = () => f.cold({ submit: undefined, ...mailbox(f, true) }).tablet.readResult(device.scope, link);
+  const history = () => [...f.provider.rows.values()].filter(row => row.KIND === 'inbox_check');
+  const state = f.provider.state;
+  state.lose = true;
+  const results = await Promise.all([view(), view()]);
+  assert.ok(results.every(result => result.delivery.receivedAt === undefined));
+  assert.equal(f.state.inboxReads, 1);
+  assert.equal(history().length, 1);
+  state.lose = false;
+  f.state.at += 5299;
+  f.state.arrived = f.state.at;
+  await view();
+  assert.equal(f.state.inboxReads, 1);
+  f.state.at++;
+  state.hideKind = 'inbox_check';
+  await view();
+  assert.equal(history().length, 2);
+  delete state.hideKind;
+  await view();
+  assert.equal(f.state.inboxReads, 1);
+  f.state.at += 5300;
+  const receipt = await view();
+  assert.equal(receipt.delivery.receivedAt, f.state.arrived);
+  assert.equal(f.state.inboxReads, 2);
+  assert.deepEqual(await view(), receipt);
+  assert.equal(history().length, 3);
+  assert.equal(f.state.submitted.length, 1);
+  assert.doesNotMatch(JSON.stringify(history()), /Harbor|Alex|5550109|session-a|@/);
+});
+
+test('Stop, withdrawal, route drift or a delayed reservation reply consumes the check without reading Mail', async t => {
+  for (const change of ['stop', 'withdrawn', 'route', 'late']) {
+    const { f, link, device, next } = await separateWorkers(t);
+    await f.cold().tool(f.tool());
+    await next(f.ended(), 'waiting');
+    await next(f.hangup(), 'created');
+    f.state.arrived = f.state.at;
+    f.provider.state.pauseAction = 'inbox_check';
+    f.provider.state.pauseCommand = () => {
+      if (change === 'stop') device.stop();
+      else if (change === 'withdrawn') f.consent.status = 'withdrawn';
+      else if (change === 'route') f.pin.immutableRelease = false;
+      else f.state.at += 301;
+    };
+    const view = () => f.cold().tablet.readResult(device.scope, link);
+    if (change === 'stop' || change === 'withdrawn') await assert.rejects(view());
+    else if (change === 'route') assert.equal((await view()).delivery.receivedAt, undefined);
+    else {
+      assert.equal((await view()).delivery.receivedAt, undefined);
+      assert.equal((await view()).delivery.receivedAt, undefined);
+    }
+    assert.equal([...f.provider.rows.values()].filter(r => r.KIND === 'inbox_check').length, 1);
+    assert.equal(f.state.inboxReads || 0, 0);
+    assert.equal([...f.provider.rows.values()].some(r => r.KIND === 'inbox'), false);
+    assert.equal(f.state.submitted.length, 1);
+  }
+});
+
 test('fresh tablet workers share the original inbox deadline and still recover verified receipts', async t => {
   for (const delay of [60_000, 60_001]) {
     const { f, link, device, next } = await separateWorkers(t);
@@ -974,6 +1050,7 @@ test('fresh workers reconstruct every event through the protected tablet with on
   assert.equal(initial.hangupAt, NOW + 9100);
   assert.equal(initial.delivery.status, 'accepted');
   assert.equal(initial.delivery.receivedAt, undefined);
+  f.state.at += 5300;
   f.state.arrived = f.state.at;
   const received = await view();
   assert.equal(received.delivery.receivedAt, f.state.at);
@@ -1000,15 +1077,16 @@ test('cold receipt readers batch call and mail progress but recheck authority af
   f.state.arrived = f.state.at;
   const effects = f.provider.state;
   const view = () => f.cold({ submit: undefined, ...mailbox(f, true) }).tablet.readResult(device.scope, link);
-  // First receipt and cold replay previously took 73 and 52 ZCQL reads.
+  // The first lookup also reserves a shared check, reads back its owner
+  // and verifies the visit again. A persisted receipt needs no reservation.
   // Count both stores so moving a lookup cannot disguise a regression.
-  for (const budget of [68, 47]) {
+  for (const budget of [77, 49]) {
     const before = effects.reads + device.state.reads;
     const routes = f.state.routeChecks;
     const offset = effects.batches.length;
     const result = await view();
     const queries = effects.reads + device.state.reads - before;
-    assert.equal(f.state.routeChecks - routes, 2);
+    assert.equal(f.state.routeChecks - routes, budget === 77 ? 3 : 2);
     assert.deepEqual(effects.batches.slice(offset), [5, 4, 4]);
     assert.ok(queries <= budget, 'expected at most ' + budget + ' queries, got ' + queries);
     assert.equal(result.request.callbackNumber, finalNumber);
@@ -1045,7 +1123,7 @@ async function officeVisit(t) {
   const args = [device.scope, link];
   await assert.rejects(peer.tablet.reconcileOffice(...args, f.state.at));
   f.state.arrived = f.state.at;
-  f.state.at += 5000; // Respect the same worker's receipt-check interval.
+  f.state.at += 5300; // Respect the last permitted start plus the check interval.
   await peer.tablet.readResult(...args);
   const [{ operationKey, inboxRef }] = peer.rows('DemoNotifications');
   assert.ok(inboxRef);
@@ -1129,7 +1207,7 @@ test('a project mismatch or missing send role cannot consume a fresh notificatio
   const { f, device, link } = await separateWorkers(t);
   assert.throws(() => f.cold({ mailProjectId: '202' }));
   const options = { submit: undefined, ...mailbox(f, true) };
-  for (const method of ['readAnsweredCall', 'readProgress', 'readProgressBatch', 'recordProgress']) {
+  for (const method of ['readAnsweredCall', 'readProgress', 'readProgressBatch', 'recordProgress', 'reserveInboxCheck']) {
     assert.throws(() => f.cold(options, { [method]: undefined }), method);
   }
   const peer = f.cold(options);
@@ -1810,6 +1888,67 @@ test('two independent workers cannot attribute one office event to different req
   assert.doesNotMatch(JSON.stringify([...c.rows.values()]), /one-independent-ack/);
 });
 
+test('stored receipt progress prevents stale workers from spending a check before a fresh restore', async () => {
+  for (const stage of ['mail_inbox', 'mail_office']) {
+    const c = cloud();
+    const row = { operationKey: 'a'.repeat(64), payloadDigest: 'b'.repeat(64), claimed: NOW,
+      report: '{"issue":"test"}', messageKey: 'c'.repeat(64), callKey: 'call_' + 'd'.repeat(64) };
+    await c.store.commit('request', row.operationKey, row.payloadDigest, row.report);
+    const winner = await (await c.store.claimNotification(row))();
+    const peer = c.open();
+    await c.store.recordProgress({ callKey: row.callKey, stage, content: randomBytes(40).toString('base64url') });
+    assert.deepEqual(await peer.reserveInboxCheck(row, winner, () => NOW), { closed: true });
+    assert.equal([...c.rows.values()].some(r => r.KIND === 'inbox_check'), false);
+  }
+});
+
+test('one notification permits at most twelve spaced reservations across restarts and holds damaged history', async () => {
+  const c = cloud();
+  const row = { operationKey: 'd'.repeat(64), payloadDigest: 'b'.repeat(64),
+    report: '{"issue":"test"}', messageKey: 'c'.repeat(64), callKey: 'call_' + 'a'.repeat(64), claimed: NOW };
+  await c.store.commit('request', row.operationKey, row.payloadDigest, row.report);
+  const authorize = await c.store.claimNotification(row);
+  const winner = await authorize();
+  let at = NOW;
+  const attempt = (input = row, ref = winner) => c.open().reserveInboxCheck(input, ref, () => at);
+  const history = () => [...c.rows.values()].filter(record => record.KIND === 'inbox_check');
+  for (let i = 0; i < 12; i++) {
+    const slot = await attempt();
+    assert.deepEqual(slot, { at, until: at + 300, closed: i === 11 });
+    assert.equal(history().length, i + 1);
+    if (i < 11) {
+      at += 5299;
+      assert.equal(await attempt(), null);
+      at++;
+    }
+  }
+  at = NOW + 60_000;
+  assert.deepEqual(await attempt(), { closed: true });
+  assert.equal(history().length, 12);
+  await assert.rejects(attempt({ ...row, claimed: NOW + 1 }));
+  await assert.rejects(attempt({ ...row, messageKey: 'e'.repeat(64) }));
+  await assert.rejects(attempt(row, 'f'.repeat(64)));
+  const [first, second] = history();
+  for (const invalid of [[second], [first, first], [first, { ...second, ROWID: first.ROWID }],
+    [{ ...first, CONTENT: '{}' }], [{ ...first, SEAL: '0'.repeat(64) }],
+    [{ ...first, ROWID: '999' }, second], [...history(), first]]) {
+    c.state.history = invalid;
+    await assert.rejects(attempt());
+  }
+  c.state.history = [];
+  assert.equal(await attempt(), null); // A hidden history cannot recreate slot zero.
+  delete c.state.history;
+  c.state.historyUnavailable = true;
+  await assert.rejects(attempt());
+  assert.equal(history().length, 12);
+  // Even a single surviving check blocks dispatch after a damaged restore.
+  for (const [key, entry] of c.rows) {
+    if (entry.KIND !== 'request' && entry !== second) c.rows.delete(key);
+  }
+  await assert.rejects(c.open().claimNotification(row));
+  assert.equal(c.rows.size, 2);
+});
+
 test('independent outcome records or an unavailable outcome audit block a fresh send claim', async () => {
   for (const kind of ['inbox', 'office', 'unavailable']) {
     const c = cloud();
@@ -2062,11 +2201,14 @@ test('a delayed Catalyst read after request or submission can recover without a 
     const peer = f.restart();
     assert.equal(await peer.telnyx.receive(f.hangup()), 'replay');
     f.state.arrived = f.state.at;
+    // The rehearsal session cannot consume a linked visit's inbox grant.
     await f.get(f.result, 'operations', peer);
+    assert.equal(f.state.inboxReads || 0, 0);
+    await page('/operations', peer.telnyx.tablet.readResult);
     assert.equal(f.rows('DemoCalls')[0].conflict, 0);
     assert.equal(f.state.submitted.length, 1);
     assert.ok(f.rows('DemoNotifications')[0].inboxRef);
-    assert.equal(f.provider.rows.size, 14);
+    assert.equal(f.provider.rows.size, 15);
     const recovered = await restart().readResult(scope, link);
     assert.equal(recovered.delivery.providerAcceptedAt, hideKind === 'submission' ? firstAttemptAt : f.state.at);
     assert.equal(recovered.delivery.receivedAt, f.state.at);

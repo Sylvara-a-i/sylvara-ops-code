@@ -65,6 +65,16 @@ now checks original message content in source. The earlier self-check used
 the owner mailbox. Verify the exact API response on the independent inbox
 before accepting any request delivery. No new send was made.
 
+The [linked receipt budget](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/receipt-budget.js)
+uses one append-only reservation sequence across workers. Synthetic tests
+cover simultaneous checks, withdrawal, lost acknowledgments and exhaustion.
+On the existing Development table, a read-only query combining a binding
+and two operation keys returned exactly three expected synthetic record
+types. The send guard found the expected row when only the binding matched
+and none when all four conditions missed. Independent readback showed no
+state changes. These checks prove lookup behavior only. Qualify hosted
+ownership, read timing and recovery before connecting Mail.
+
 **Reporting.** The five Development fact tables matched all 141 modeled
 column names, types and positions. Metadata cannot establish row freshness
 or completed imports. The private source check now reads all outbox versions
@@ -75,9 +85,12 @@ follow-up and confirmed outcomes separate. Reconcile old candidate keys
 before adopting the closed-cohort timestamp. No new export or sync is enabled.
 
 The [private settlement reader](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md)
-now prepares a CRM summary and final Analytics candidate in memory after
-rechecking the reviewed settlement. Before delivery, qualify the writers,
-verify both final records independently and reconcile a Telnyx call ledger.
+prepares a CRM summary and final Analytics candidate in memory after
+rechecking the reviewed settlement. A separate post-import source check
+compares the complete Analytics history, successful batches and current
+CRM operation, guard and Deal. Both phases have synthetic coverage.
+Before delivery, qualify the writers, verify both records independently
+on the approved deployment and reconcile a trusted Telnyx call ledger.
 The legacy report reader still excludes these deployments. Keep that
 boundary until the separate readback passes.
 

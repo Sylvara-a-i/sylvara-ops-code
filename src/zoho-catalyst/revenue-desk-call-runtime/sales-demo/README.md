@@ -141,10 +141,32 @@ assignment. There is no automatic polling or resend. A verified receipt
 removes the inbox action. The check window ends 60 seconds after the
 original notification claim. After that deadline a new worker can still
 show a stored receipt. If none exists, the operator sees a manual review
-warning and no inbox action. Do not resend. The attempt counter is local
-to a shared database. Qualify the aggregate read limit across independent
-workers before connecting a hosted reader. Office acknowledgment remains
+warning and no inbox action. Do not resend. Office acknowledgment remains
 independent.
+
+For linked visits the [receipt budget](receipt-budget.js) lives in the
+same effects table as the original notification. Only the authenticated
+linked view can spend it. Each check requires one unique, sealed
+`inbox_check` row and independent ownership readback. Across workers,
+allow at most 12 checks. Leave five seconds after the previous worker's
+latest allowed start. The original deadline can therefore allow fewer
+checks. Each check can involve multiple Mail API requests. A failed read
+uses its reservation. Missing, conflicting or ambiguous evidence never
+authorizes a second lookup in the same slot.
+
+Recheck the route, consent, approval, current visit and stop state after
+reservation. If a peer already persisted receipt progress, reload it on
+the next authenticated view. A receipt digest alone still needs independent
+proof. A surviving reservation also blocks a replacement send claim.
+The standalone rehearsal keeps its local counter and cannot acquire a
+linked check.
+
+Before connecting a hosted reader, run two authorized checks together.
+Verify one winner, one lookup and no extra message. Check withdrawal
+during reservation, a lost insert reply, an incomplete chain, the cutoff
+and a new worker reading a previously verified receipt. Check the request
+and effect rows independently. Disconnect the reader on discrepancy.
+Keep existing rows and review the original message manually.
 
 During acceptance, open one check in a second browser and repeat after
 changing the visit. Each must refuse the old link without displaying either

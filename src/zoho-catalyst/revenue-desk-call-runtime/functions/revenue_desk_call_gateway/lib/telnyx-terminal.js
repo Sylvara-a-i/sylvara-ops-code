@@ -6,7 +6,8 @@ const { KeyObject, randomUUID, verify } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { canonicalJson, sha256, callFact, deploymentFact, finalTestResultFact,
   normalizeFactTimestamps, createOutboxRow } = require('./analytics-outbox');
-const { buildCrmReportSummary, crmReportSourceSet } = require('./crm-report-outbox');
+const { buildCrmReportSummary, crmReportSourceSet, reportSummaryIdentity,
+  REPORT_SUMMARY_ACTION } = require('./crm-report-outbox');
 const { STOP_REASON_TO_CRM, ROLLBACK_CONTROL_REASON_TO_CRM } = require('./contracts');
 const { verifiedIntake, projection } = require('./telnyx-intake');
 const { keyedDigest, publicCorrelationId } = require('./security');
@@ -102,6 +103,11 @@ function createTerminalReader(input, runtime) {
   const prepareFinal = Object.hasOwn(input, 'prepareForSettlementDigest');
   const expectedSettlement = input.prepareForSettlementDigest;
   if (prepareFinal) requireEvidence(verifySettlement && digest(expectedSettlement));
+  const reconcileFinal = Object.hasOwn(input, 'reconcileForFinalSourceDigest');
+  const { reconcileForFinalSourceDigest: expectedFinal, readCrmProjection } = input;
+  if (reconcileFinal) requireEvidence(verifySettlement && !prepareFinal && digest(expectedFinal)
+    && typeof readCrmProjection === 'function'
+    && ![readAdmissionInventory, readTerminalInventory, readCompleteScope, readSettledSources].includes(readCrmProjection));
   const prepareSources = Object.hasOwn(input, 'prepareForInventoryDigest');
   const expectedInventory = input.prepareForInventoryDigest;
   if (prepareSources) requireEvidence(!compareSources && digest(expectedInventory));
@@ -120,6 +126,7 @@ function createTerminalReader(input, runtime) {
     'readAdmissionInventory', 'readTerminalInventory', ...(compareSources ? ['readCompleteScope'] : []),
     ...(verifySettlement ? ['readSettledSources'] : []),
     ...(prepareFinal ? ['prepareForSettlementDigest'] : []),
+    ...(reconcileFinal ? ['reconcileForFinalSourceDigest', 'readCrmProjection'] : []),
     ...(prepareSources ? ['prepareForInventoryDigest'] : [])]);
   if (compareSources) requireEvidence(typeof readCompleteScope === 'function'
     && readCompleteScope !== readAdmissionInventory && readCompleteScope !== readTerminalInventory);
@@ -712,14 +719,48 @@ function createTerminalReader(input, runtime) {
     requireEvidence(requested >= started && remainingMs > 0);
     const observed = await boundedRead(async signal => {
       const response = await readSettledSources(partition, { signal });
-      exact(response, ['scope', 'observedAt', 'historyDigest', 'latest']);
+      exact(response, ['scope', 'observedAt', 'historyDigest', 'latest',
+        ...(reconcileFinal ? ['fullHistoryDigest', 'final', 'baseSettledAt'] : [])]);
       requireEvidence(Array.isArray(response.latest) && response.latest.length === expected.length);
       return structuredClone(response);
     }, Math.min(config.platformTimeoutMs, remainingMs));
     requireEvidence(Number.isSafeInteger(observed.observedAt) && observed.observedAt >= requested
       && observed.observedAt <= now() && digest(observed.historyDigest)
       && isDeepStrictEqual(observed.scope, partition) && isDeepStrictEqual(observed.latest, expected));
-    return observed.historyDigest;
+    if (reconcileFinal) requireEvidence(digest(observed.fullHistoryDigest)
+      && observed.fullHistoryDigest !== observed.historyDigest
+      && Number.isSafeInteger(observed.baseSettledAt) && observed.baseSettledAt <= started
+      && Array.isArray(observed.final) && observed.final.length === 2 && observed.final.every(digest));
+    return { historyDigest: observed.historyDigest, fullHistoryDigest: observed.fullHistoryDigest,
+      final: observed.final, baseSettledAt: observed.baseSettledAt };
+  }
+
+  async function crmReadback(summary, started, readyAt) {
+    const identity = reportSummaryIdentity(config, summary);
+    const operation = structuredClone(await store.unique(config.tables.OPERATION_TABLE, 'OPERATION_KEY', identity.operationKey));
+    requireEvidence(operation?.OPERATION_KEY === identity.operationKey
+      && operation.OPERATION_FINGERPRINT === identity.operationFingerprint
+      && operation.ACTION === REPORT_SUMMARY_ACTION && operation.CRM_DEAL_ID === summary.dealId
+      && operation.OPERATION_PAYLOAD_JSON === JSON.stringify(summary)
+      && operation.SOURCE_ENVIRONMENT === config.environment && operation.SOURCE_REVISION === config.sourceRevision
+      && operation.STATUS === 'completed' && operation.LAST_OUTCOME === 'report_summary_readback_confirmed'
+      && /^[1-9][0-9]*$/.test(String(operation.ROWID))
+      && /^[1-9][0-9]*$/.test(String(operation.OPERATION_VERSION))
+      // Even a no-change projection must have been created, claimed and
+      // confirmed after all of the reviewed source records were available.
+      && Number.isSafeInteger(Number(operation.OPERATION_VERSION)) && Number(operation.OPERATION_VERSION) >= 3
+      && timestamp(operation.CREATED_AT) >= readyAt
+      && timestamp(operation.UPDATED_AT) >= timestamp(operation.CREATED_AT) && timestamp(operation.UPDATED_AT) <= started);
+    const requested = now();
+    const remainingMs = started + config.maxSignatureAgeMs - requested;
+    requireEvidence(requested >= started && remainingMs > 0);
+    const observed = await boundedRead(async signal => structuredClone(await readCrmProjection(summary, { signal })),
+      Math.min(config.platformTimeoutMs, remainingMs));
+    exact(observed, ['observedAt', 'operationKey', 'summaryDigest', 'projectionDigest']);
+    requireEvidence(Number.isSafeInteger(observed.observedAt) && observed.observedAt >= requested
+      && observed.observedAt <= now() && observed.operationKey === identity.operationKey
+      && observed.summaryDigest === sha256(canonicalJson(summary)) && digest(observed.projectionDigest));
+    return seal('crm-readback', sha256(canonicalJson(operation)), observed.projectionDigest);
   }
 
   function finalSources(d, deployment, facts, sourceVersions, settled, started) {
@@ -727,7 +768,7 @@ function createTerminalReader(input, runtime) {
     // still waiting for intake is not. The renderer also requires connections
     // to begin inside the test period, even for an earlier valid admission.
     const testEndReason = STOP_REASON_TO_CRM.get(d.stopReason) || ROLLBACK_CONTROL_REASON_TO_CRM.get(d.stopReason);
-    requireEvidence(settled.settlementDigest === expectedSettlement && testEndReason
+    requireEvidence((reconcileFinal || settled.settlementDigest === expectedSettlement) && testEndReason
       && settled.callbackRequests !== null && sourceVersions.every(([, version]) => version === 3)
       && facts.every(call => call.HANDLED_RECORDED && typeof call.OFFICE_FOLLOW_UP_REQUIRED === 'boolean'
         && call.STARTED_AT >= deployment.ACTUAL_START_AT && call.STARTED_AT <= deployment.STOPPED_AT));
@@ -765,6 +806,7 @@ function createTerminalReader(input, runtime) {
     // operation key, enqueue a Pending row or mark reconciliation complete.
     const finalSourceDigest = seal('final-source-review', settled.settlementDigest, finalResultCandidate.OUTBOX_KEY,
       finalResultCandidate.PAYLOAD_HASH, sha256(canonicalJson(crmSummaryCandidate)));
+    if (reconcileFinal) requireEvidence(finalSourceDigest === expectedFinal);
     return Object.freeze({ ...settled, status: 'FinalSourcesPreparedReportHeld',
       finalResultCandidate, crmSummaryCandidate, finalSourceDigest });
   }
@@ -803,26 +845,39 @@ function createTerminalReader(input, runtime) {
       .sort(([a], [b]) => a.localeCompare(b));
     const history = verifySettlement && await settledHistory(partition, expected, started);
     // Use the fixed-target Analytics reader. Never supply a known-key filter.
-    // Any existing final result conflicts with this pending source cohort.
     const deployments = await comparePartition(partition, 'deployment', [deployment], started);
     const calls = await comparePartition(partition, 'call', facts, started);
-    await comparePartition(partition, 'final_test_result', [], started);
-    if (verifySettlement) requireEvidence(history === await settledHistory(partition, expected, started));
+    const reportSourceDigest = seal('report-sources', result.inventoryDigest, JSON.stringify(sourceSet),
+      JSON.stringify(deployments), JSON.stringify(calls));
+    const requests = before.rows.map(row => stored(row.CANONICAL_CALL_JSON).callbackRequested);
+    const callbackRequests = requests.every(value => typeof value === 'boolean')
+      ? requests.filter(Boolean).length : null;
+    const settled = verifySettlement && Object.freeze({ ...result, status: 'AnalyticsSourcesSettledReportHeld', reportSourceDigest,
+      callbackRequests, settlementDigest: seal('settled-sources', reportSourceDigest, history.historyDigest,
+        JSON.stringify(callbackRequests)) });
+    // Only this dedicated mode can accept a final. Rebuild both candidates
+    // from the original cohort and recheck the private review before CRM.
+    let crmDigest;
+    if (reconcileFinal) {
+      const { finalResultCandidate: final, crmSummaryCandidate: summary } =
+        finalSources(d, deployment, facts, sourceSet.sourceVersions, settled, started);
+      requireEvidence(isDeepStrictEqual(history.final, [final.OUTBOX_KEY, final.PAYLOAD_HASH]));
+      const readyAt = Math.max(timestamp(summary.testEndAt), timestamp(final.SOURCE_MODIFIED_AT), history.baseSettledAt);
+      crmDigest = await crmReadback(summary, started, readyAt);
+      await comparePartition(partition, 'final_test_result', [stored(final.PAYLOAD_JSON)], started);
+      requireEvidence(crmDigest === await crmReadback(summary, started, readyAt));
+    } else await comparePartition(partition, 'final_test_result', [], started);
+    if (verifySettlement) requireEvidence(isDeepStrictEqual(history, await settledHistory(partition, expected, started)));
     const current = await inventoryRows(d);
     const fresh = await closedDeployment();
     const finished = now();
     requireEvidence(isDeepStrictEqual(before, current) && isDeepStrictEqual(deploymentRow, fresh.row)
       && finished >= started && finished - started <= config.maxSignatureAgeMs);
-    const reportSourceDigest = seal('report-sources', result.inventoryDigest, JSON.stringify(sourceSet),
-      JSON.stringify(deployments), JSON.stringify(calls));
     if (!verifySettlement) return Object.freeze({ ...result, status: 'AnalyticsSourcesMatchedReportHeld',
       reportSourceDigest });
-    const requests = before.rows.map(row => stored(row.CANONICAL_CALL_JSON).callbackRequested);
-    const callbackRequests = requests.every(value => typeof value === 'boolean')
-      ? requests.filter(Boolean).length : null;
-    const settled = Object.freeze({ ...result, status: 'AnalyticsSourcesSettledReportHeld', reportSourceDigest,
-      callbackRequests, settlementDigest: seal('settled-sources', reportSourceDigest, history,
-        JSON.stringify(callbackRequests)) });
+    if (reconcileFinal) return Object.freeze({ ...settled, status: 'FinalSourcesReconciledReportHeld',
+      finalSourceDigest: expectedFinal,
+      finalReadbackDigest: seal('final-source-readback', expectedFinal, history.fullHistoryDigest, crmDigest) });
     return prepareFinal ? finalSources(fresh, deployment, facts, sourceSet.sourceVersions, settled, started) : settled;
   }
 
@@ -904,6 +959,7 @@ function createTerminalReader(input, runtime) {
     return compareSources || prepareSources ? reportSources(d, deploymentRow, deployment, before, started, result) : result;
   }
   if (intakeOnly) return Object.freeze({ recordIntake });
+  if (reconcileFinal) return Object.freeze({ reconcileFinalSources: reconcileInventory });
   if (prepareFinal) return Object.freeze({ prepareFinalSources: reconcileInventory });
   if (verifySettlement) return Object.freeze({ reconcileSettledSources: reconcileInventory });
   if (compareSources) return Object.freeze({ reconcileReportSources: reconcileInventory });

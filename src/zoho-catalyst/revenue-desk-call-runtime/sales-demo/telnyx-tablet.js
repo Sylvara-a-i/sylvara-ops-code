@@ -9,7 +9,7 @@ const { insertOperatorOnce } = require('./catalyst-insert');
 const { current, visitTransition } = require('./development-operator');
 const { check } = require('./ledger');
 const { exact, selectProfile } = require('./evidence');
-const { receiptWindowClosed } = require('./ui-access');
+const { receiptWindowClosed } = require('./receipt-budget');
 
 // This is a private preparation step. Successful readback conveys no right
 // to issue a provider command. On ambiguity inspect both keys, never reclaim.
@@ -267,6 +267,14 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
       const actual = await findLink(tablet.auditor, scope, timeoutMs);
       check(isDeepStrictEqual(actual, link));
     };
+    const confirmVisit = async () => {
+      // This lookup already has an exact sealed revision. Recheck the
+      // original link and grant, then the active journal after both reads.
+      await confirmLink();
+      await approved(scope, link.visitKey);
+      const head = await current(tablet.auditor, operator, now);
+      check(head.revision === scope.revision && isDeepStrictEqual(head.visit, scope.visit));
+    };
     await confirmLink();
     const row = ledger.current(plan);
     if (!row || (!row.conflict && !row.report)) return null;
@@ -289,9 +297,17 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     const observation = await verifyConversation(key, created.conversation, true);
     check(usage && observation.aiDurationMs === usage.aiDurationMs);
     let observed = row;
+    let checksClosed = false;
     if (row.status && !row.inboxRef && row.status !== 'failed') {
-      await requireAssignment(plan);
-      await refreshReceipt(plan, row);
+      await confirmVisit();
+      checksClosed = await refreshReceipt(plan, row, async () => {
+        await verifyRoute(plan);
+        const fresh = await verifyConversation(key, created.conversation, true);
+        check(fresh.aiDurationMs === usage.aiDurationMs);
+        await confirmVisit();
+        if (progress) await progress.requireClear(key);
+        check(!step(key, 'blocked') && isDeepStrictEqual(ledger.current(plan), row));
+      });
       observed = ledger.current(plan);
       check(isDeepStrictEqual({ ...row, inboxRef: observed.inboxRef, receivedAt: observed.receivedAt }, { ...observed }));
       if (observed.inboxRef) status = await delivery(plan, observed, config, accepted);
@@ -299,8 +315,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
       const latest = await verifyConversation(key, created.conversation, true);
       check(latest.aiDurationMs === usage.aiDurationMs);
     }
-    await confirmLink();
-    await approved(scope, link.visitKey);
+    await confirmVisit();
     if (progress) await progress.requireClear(key);
     check(!step(key, 'blocked') && isDeepStrictEqual(ledger.current(plan), observed));
     const request = JSON.parse(row.report);
@@ -309,7 +324,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     check(Number.isSafeInteger(hangup.at) && hangup.at <= now()
       && (status.receivedAt === undefined || status.receivedAt >= hangup.at));
     if (!observed.inboxRef && ['pending', 'uncertain', 'accepted'].includes(status.status)
-      && receiptWindowClosed(observed.claimed, now())) status.receiptCheckClosed = true;
+      && (checksClosed || receiptWindowClosed(observed.claimed, now()))) status.receiptCheckClosed = true;
     return Object.freeze({ revision: scope.revision, request: Object.freeze(request), hangupAt: hangup.at,
       delivery: Object.freeze(status) });
   }

@@ -140,9 +140,34 @@ private, especially the CRM Deal reference. The candidates preserve late
 intake and in-flight overshoot. They withhold unsupported duration, booking,
 workflow-failure and paid projections. No operation is queued. Recheck a
 26-call close, a missing intake and a lost Analytics reply in isolation.
-On conflict, disconnect this reader and retain the evidence. Any approved
-writer, independent final Analytics and CRM readback, trusted private call
-details, report reconciliation and delivery still require separate work.
+On conflict, disconnect this reader and retain the evidence.
+
+After separately approved imports, use a fresh private composition with
+the reviewed `finalSourceDigest` as `reconcileForFinalSourceDigest`. Use
+`createTelnyxFinalSourceReader` for `readSettledSources` and
+`createTelnyxCrmProjectionReader` for `readCrmProjection` from the same
+Analytics source reader module. Only `reconcileFinalSources()` is exposed.
+The original preparation path still rejects every existing final.
+
+Pin the verified CRM Account, mutable stage and completed status in the
+private host. Supply the CRM operation store's authenticated `readReportGuard`
+and a fresh, independent Development Deal reader returning
+`{ deal, observedAt, bindingVerified }` with an observation time in epoch
+milliseconds. Project only the Deal ID, Account lookup ID, deployment,
+configuration, stage, protected fields and report patch fields. Include the
+rollback completion time on rollback. Missing fields must stay missing.
+Keep CRM values private and preserve explicit nulls.
+
+Verify exactly one successful final import, unchanged source history and
+full Analytics partition, and a confirmed, idle CRM guard for the same
+completed operation. Repeat with an extra final, a changed historical row
+and a superseded guard. All three must hold without any write or retry.
+`FinalSourcesReconciledReportHeld` returns only counts, status and digests.
+It grants no report or delivery authority. Approved writers, hosted reader
+qualification and trusted Telnyx call details are still required. The
+existing `reporting.js` snapshot reader excludes Telnyx. A digest cannot
+substitute for its authenticated per-call detail snapshot or for the
+separate report reconciliation, review and delivery gates.
 
 Before installation, verify separate native signers and a dedicated locked
 partition. Verify the host records the seal at connection, blocks a duplicate
