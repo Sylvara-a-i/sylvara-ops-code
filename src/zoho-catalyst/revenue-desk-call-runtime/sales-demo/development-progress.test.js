@@ -29,10 +29,13 @@ function fixture({ visit = active, ended = at + 10000, owner = operator } = {}) 
   const state = { clock: at + 1000000, events: [initial, final], stored: [], writes: 0, initialized: 0, closes: [] };
   const config = { projectId: '11', environment: 'Development' };
   const zcql = () => ({ async executeZCQLQuery(query) {
-    const found = /^SELECT \* FROM (DemoOperatorEventsV1|DemoVoiceEffectsV1) WHERE (OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})' LIMIT 2$/.exec(query);
+    const found = /^SELECT \* FROM (DemoOperatorEventsV1|DemoVoiceEffectsV1) WHERE (OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})'(?: OR OPERATION_KEY = '([a-f0-9]{64})')? LIMIT ([23])$/.exec(query);
     assert.ok(found);
-    const [, table, column, key] = found;
-    const rows = (table === 'DemoOperatorEventsV1' ? state.events : state.stored).filter(row => row[column] === key);
+    const [, table, column, key, stop, limit] = found;
+    assert.equal(limit, stop ? '3' : '2');
+    if (stop) assert.ok(table === 'DemoVoiceEffectsV1' && column === 'OPERATION_KEY' && stop !== key);
+    const rows = (table === 'DemoOperatorEventsV1' ? state.events : state.stored)
+      .filter(row => row[column] === key || (stop && row[column] === stop));
     if (state.assigned && table === 'DemoOperatorEventsV1' && column === 'OPERATION_KEY' && key !== binding.revision) {
       rows.push({ EVENT_KIND: 'telephone_visit', ROWID: '1003', OPERATION_KEY: key, CONTENT: '{}' });
     }

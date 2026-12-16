@@ -27,11 +27,12 @@ const model = 'openai/gpt-5.4-mini';
 
 function cloud() {
   const rows = new Map();
-  const state = { lose: false, mismatch: false, hide: false, reads: 0, batches: [] };
+  const state = { lose: false, mismatch: false, hide: false, reads: 0, batches: [], attempts: [] };
   const config = Object.freeze({ projectId: '101', environment: 'Development' });
   const writer = { app: { config }, projectId: config.projectId };
   async function insert(target, row) {
     assert.equal(target.app, writer.app);
+    state.attempts.push(row.KIND);
     if (row.KIND === state.rejectKind) throw new Error('rejected');
     if ([...rows.values()].some(prior => ['OPERATION_KEY', 'CALL_KEY']
       .some(name => prior[name] === row[name]))) return 'duplicate';
@@ -1734,7 +1735,9 @@ test('cold receipt readers batch call and mail progress but recheck authority af
   // The first lookup also reserves a shared check, reads back its owner
   // and verifies the visit again. A persisted receipt needs no reservation.
   // Count both stores so moving a lookup cannot disguise a regression.
-  for (const [budget, pairs, expectedRoutes] of [[63, 14, 3], [40, 9, 2]]) {
+  // Each fresh block check now reads both the encrypted block and session
+  // stop in one query, without increasing the total number of trips.
+  for (const [budget, pairs, expectedRoutes] of [[63, 19, 3], [40, 13, 2]]) {
     const before = effects.reads + device.state.reads;
     const priorPairs = effects.pairs;
     const routes = f.state.routeChecks;
@@ -1920,6 +1923,146 @@ test('a cold tablet never sends or publishes details after a competing intake or
   await assert.rejects(f.cold().tablet.readResult(device.scope, link));
   assert.equal(f.state.submitted.length, 0);
   assert.equal([...f.provider.rows.values()].some(r => r.KIND === 'request'), false);
+});
+
+test('a signed sensitive flag holds the call across restarts without saving the flagged fields', async t => {
+  const f = await setup(t);
+  await f.admit();
+  const warning = f.tool({ sensitive_data_detected: true, summary: 'Never store this warning', callback_confirmed: false });
+  assert.equal(await f.app.telnyx.tool(warning), 'hold');
+  const peer = f.restart().telnyx;
+  assert.equal(await peer.tool(warning), 'hold');
+  assert.equal(await peer.tool(f.tool()), 'hold');
+  await peer.receive(f.ended());
+  await peer.receive(f.hangup());
+  const steps = f.rows('DemoVoiceSteps');
+  assert.equal(steps.filter(row => row.stage === 'blocked').length, 1);
+  assert.ok(!steps.some(row => row.stage === 'intake'));
+  assert.doesNotMatch(JSON.stringify(steps), /Never store this warning/);
+  assert.equal(f.rows('DemoCalls')[0].conflict, 1);
+  empty(f);
+});
+
+test('invalid signatures, tool credentials and unbound sensitive flags cannot veto a different call', async t => {
+  const { f, next } = await separateWorkers(t);
+  const warning = { sensitive_data_detected: true };
+  const tampered = f.tool(warning);
+  tampered.body = Buffer.concat([tampered.body, Buffer.from(' ')]);
+  const attempts = f.provider.state.attempts.length;
+  for (const packet of [tampered, f.tool(warning, 'wrong'), f.tool({ ...warning, visit_ref: '0'.repeat(64) })]) {
+    assert.equal(await f.cold().tool(packet), 'hold');
+  }
+  assert.equal(f.provider.state.attempts.length, attempts);
+  assert.equal(await f.cold().inspect(), 'watching');
+  assert.equal(await f.cold().tool(f.tool()), 'waiting');
+  await next(f.ended(), 'waiting');
+  await next(f.hangup(), 'created');
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('a privacy warning before creation blocks clean intake even while the assistant start reply is pending', async t => {
+  for (const pending of [false, true]) {
+    const { f, device, link } = await beginHandoff(t);
+    await f.notice();
+    const resume = pending && await pauseAssistantStart(f);
+    if (!pending) assert.equal(await f.send('gather.ended', 6700, f.gathered()), 'started');
+    const clean = f.tool();
+    const warning = f.tool({ sensitive_data_detected: true });
+    const attempts = f.provider.state.attempts;
+    const before = attempts.length;
+    assert.equal(await f.cold().tool(clean), 'hold');
+    assert.equal(attempts.length, before);
+    assert.equal(await f.cold().tool(warning), 'hold');
+    assert.ok(attempts.slice(before).includes('call_progress'));
+    if (pending) await resume();
+    const created = f.packet('conversation.created', 6800, { conversation_id: f.record.conversation });
+    assert.equal(await f.cold().receive(created), 'hold');
+    assert.equal(await f.cold().tool(clean), 'hold');
+    assert.equal(await f.cold().receive(f.ended()), 'hold');
+    assert.equal(await f.cold().receive(f.hangup()), 'hold');
+    await assert.rejects(f.cold().tablet.readResult(device.scope, link));
+    assert.ok(!attempts.some(kind => ['request', 'notification', 'submission'].includes(kind)));
+    assert.equal(f.state.submitted.length, 0);
+  }
+});
+
+test('a privacy warning during an unavailable tablet approval still vetoes prior clean intake', async t => {
+  const { f, device, link } = await separateWorkers(t);
+  assert.equal(await f.cold().tool(f.tool()), 'waiting');
+  device.state.readApproval = () => [];
+  assert.equal(await f.cold().tool(f.tool({ sensitive_data_detected: true })), 'hold');
+  delete device.state.readApproval;
+  assert.equal(await f.cold().receive(f.ended()), 'hold');
+  assert.equal(await f.cold().receive(f.hangup()), 'hold');
+  await assert.rejects(f.cold().tablet.readResult(device.scope, link));
+  assert.ok(!f.provider.state.attempts.some(kind => ['request', 'notification', 'submission'].includes(kind)));
+  assert.equal(f.state.submitted.length, 0);
+});
+
+test('a cold privacy stop survives lost replies, a missing block and a prior clean intake', async t => {
+  for (const fault of ['lost', 'missing', 'prior']) {
+    const { f, device, link } = await separateWorkers(t);
+    const { state } = f.provider;
+    if (fault !== 'lost') assert.equal(await f.cold().tool(f.tool()), 'waiting');
+    const warning = f.tool({ sensitive_data_detected: true, issue: 'Private dummy content' });
+    const offset = state.attempts.length;
+    if (fault === 'missing') state.rejectKind = 'call_progress';
+    state.lose = fault === 'lost';
+    const worker = f.cold();
+    assert.equal(await worker.tool(warning), 'hold');
+    state.lose = false;
+    delete state.rejectKind;
+    assert.equal(await worker.tool(f.tool()), 'hold');
+    assert.equal(await f.cold().tool(warning), 'hold');
+    assert.equal(await f.cold().tool(f.tool()), 'hold');
+    assert.equal(state.attempts.slice(offset).filter(kind => kind === 'call_progress').length, 1);
+    assert.equal(state.attempts.slice(offset).filter(kind => kind === 'call_stop').length, fault === 'missing' ? 2 : 1);
+    assert.doesNotMatch(JSON.stringify(worker.rows('DemoVoiceSteps')), /Private dummy content/);
+    f.state.loseCommand = 'hangup';
+    assert.equal(await f.cold().inspect(), 'hold');
+    assert.equal(await f.cold().inspect(), 'hold');
+    assert.equal(f.commands.filter(c => c.action === 'hangup').length, 1);
+    assert.equal(state.attempts.slice(offset).filter(kind => kind === 'call_progress').length, 2); // Block and disconnect.
+    assert.equal(await f.cold().receive(f.ended()), 'hold');
+    assert.equal(await f.cold().receive(f.hangup()), 'hold');
+    await assert.rejects(f.cold().tablet.readResult(device.scope, link));
+    assert.ok(![...f.provider.rows.values()].some(row => ['request', 'notification', 'submission'].includes(row.KIND)));
+    assert.equal(f.state.submitted.length, 0);
+  }
+});
+
+test('a privacy stop during final authority or request storage prevents any later effect', async t => {
+  for (const boundary of ['confirmation', 'assignment', 'request', 'notification']) {
+    const { f, device, link, next } = await separateWorkers(t);
+    assert.equal(await f.cold().tool(f.tool()), 'waiting');
+    await next(f.ended(), 'waiting');
+    let blocked;
+    async function warn() {
+      blocked = await f.cold().tool(f.tool({ sensitive_data_detected: true }));
+    }
+    if (boundary === 'confirmation' || boundary === 'assignment') {
+      let reads = 0;
+      device.state.readApproval = async () => {
+        if (f.state.confirmation && ++reads === (boundary === 'confirmation' ? 1 : 2)) await warn();
+        return [device.state.authority];
+      };
+    } else {
+      f.provider.state.pauseAction = boundary;
+      f.provider.state.pauseCommand = warn;
+    }
+    const worker = f.cold();
+    const terminal = f.hangup();
+    assert.equal(await worker.receive(terminal), 'hold');
+    assert.equal(blocked, 'hold');
+    assert.equal(await f.cold().receive(terminal), 'hold');
+    if (boundary === 'confirmation') assert.equal(worker.rows('DemoRequests').length, 0);
+    const attempts = f.provider.state.attempts;
+    assert.equal(attempts.includes('request'), ['request', 'notification'].includes(boundary));
+    assert.equal(attempts.includes('notification'), boundary === 'notification');
+    assert.ok(!attempts.includes('submission'));
+    await assert.rejects(f.cold().tablet.readResult(device.scope, link));
+    assert.equal(f.state.submitted.length, 0);
+  }
 });
 
 test('a cold worker needs exact answer redelivery after a delayed POST and cannot reopen an early hangup', async t => {
@@ -2379,7 +2522,7 @@ test('reject untrusted intake, wrong callback, mismatched conversation and templ
   const f = await setup(t);
   await f.admit();
   for (const tool of [f.tool({}, 'wrong'), f.tool({ visit_ref: '0'.repeat(64) }),
-    f.tool({ transcript: 'never save this' }), f.tool({ sensitive_data_detected: true }),
+    f.tool({ transcript: 'never save this' }),
     f.tool({ callback_confirmed: false }), f.tool({ requested_action: 'dispatch' }), f.tool({ zip: '00012' })]) {
     assert.equal(await f.app.telnyx.tool(tool), 'hold');
   }

@@ -59,7 +59,8 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     && (aliasReplay || typeof effects.recordProgress === 'function')
     && ['readAnsweredCall', 'readProgress', 'readProgressBatch']
       .every(name => typeof effects[name] === 'function'));
-  if (handoff) check(['recordAnswer', 'readAnswer', 'stopCall', 'stopReservedLeg', 'requireOpen', 'requireMonitor']
+  if (handoff) check(['recordAnswer', 'readAnswer', 'stopCall', 'stopReservedLeg', 'requireOpen', 'requireMonitor',
+    'requireStartReservation']
       .every(name => typeof effects[name] === 'function'));
   const { seal, release, verifyCarrier } = assignmentRelease(config, read);
   const identity = event => seal('identity', connectionId, event.sessionId, event.legId, event.controlId);
@@ -246,13 +247,41 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     catch { /* A storage outage must not suppress physical disconnect. */ }
   }
 
-  async function block(key) {
+  function blockLocal(key) {
     put(key, 'blocked', true);
     voice.block(key);
+  }
+
+  async function block(key) {
+    blockLocal(key);
     if (progress) {
       try { await progress.save(key, 'blocked', true); }
       catch { /* The local block still takes effect if storage failed. */ }
     }
+  }
+
+  async function stopSensitiveIntake(key) {
+    if (!progress) {
+      const plan = restoreCall(key);
+      const mapping = ledger.admissions(plan).find(key)?.mapping;
+      check(mapping?.provider === 'telnyx' && mapping.admissionKey === step(key, 'starting')?.admissionKey
+        && step(key, 'command.ai_assistant_start'));
+      await effects.verify('admission', plan.route.visitKey, mapping.admissionKey, null, mapping);
+      blockLocal(key);
+      return;
+    }
+    // A signed warning must survive delayed creation and a missing or
+    // withdrawn tablet approval. No fresh permission to settle is needed.
+    const { answer, legRef } = await originalAnswer(null, key);
+    await progress.requireWarningTarget(key, answer, legRef);
+    // A cold worker has no SQLite call row. Neither a missing cache nor a
+    // failed stop of the physical leg may suppress the shared veto. Never
+    // retry an uncertain block insert. Close the session separately.
+    await Promise.allSettled([
+      progress.save(key, 'blocked', true).catch(() => effects.stopCall(key)),
+      effects.stopCall('call_' + answer.identity, key),
+      Promise.resolve().then(() => { if (voice.find(key)) blockLocal(key); }),
+    ]);
   }
 
   async function command(event, action, params = {}) {
@@ -442,6 +471,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     const record = (kind, facts) => ledger.observe(plan, mapping,
       { kind, common, facts, digest: evidenceDigest(keySecret, { kind, common, facts }) });
     await verifySettlement(key, plan);
+    if (progress && !readOnly) await progress.requireClear(key);
     signal?.throwIfAborted();
     check(!step(key, 'blocked'));
     put(key, 'usage', usage);
@@ -450,8 +480,9 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     const state = record('call_analyzed', report);
     if (!['created', 'replay'].includes(state)) return state;
     const row = ledger.current(plan);
-    if (progress) await progress.requireClear(key);
     if (!readOnly) await verifySettlement(key, plan);
+    if (progress) await progress.requireClear(key);
+    check(!step(key, 'blocked'));
     if (!readOnly && put(key, 'request_claimed', row.payloadDigest)) {
       await effects.commit('request', mapping.operationKey, row.payloadDigest, row.report);
     } else {
@@ -479,6 +510,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     }
     if (row.status === null && fields.action === 'internal_review') {
       await verifyCarrier(plan);
+      if (progress) await progress.requireClear(key);
       check(!step(key, 'blocked'));
       await notifyOnce(plan, row, ledger, config, {
         beforeSend: tablet && (async winner => {
@@ -498,6 +530,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     try {
       const payload = authenticateTool(wire.verifyTool(request), toolSecret);
       const key = 'call_' + payload.visit_ref;
+      if (payload.sensitive_data_detected === true) {
+        await stopSensitiveIntake(key);
+        return 'hold';
+      }
       const plan = progress ? (await recover(key, null, true)).plan : restoreCall(key);
       const created = step(key, 'call.conversation.created');
       check(created && !step(key, 'blocked') && step(key, 'started')?.conversation === created.conversation);

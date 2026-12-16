@@ -160,6 +160,27 @@ test('each observation is isolated by call and stage, including blind assignment
   assert.equal(new Set([...f.rows.values()].map(row => row.CALL_KEY)).size, 14);
 });
 
+test('a separate session stop survives a delayed block without reopening the write', async () => {
+  const f = fixture();
+  const input = { callKey, stage: 'blocked', content: encrypt(1) };
+  await f.effects.recordProgress(input);
+  const block = f.row('call_progress');
+  f.rows.delete(block.OPERATION_KEY);
+  await f.open().stopCall(callKey);
+  const read = () => f.open().readProgress({ callKey, stage: 'blocked' });
+  assert.deepEqual(await read(), { sessionStopped: true });
+  assert.deepEqual(await f.open().recordProgress(input), { sessionStopped: true });
+  f.rows.set(block.OPERATION_KEY, { ...block, ROWID: '2' });
+  assert.deepEqual(await read(), { sessionStopped: true });
+  assert.equal(await f.open().readProgress({ callKey: 'call_' + hex('f'), stage: 'blocked' }), null);
+  for (const fault of [rows => [rows[0], rows[0]], rows => rows.map(row => ({ ...row, ROWID: '1' })),
+    rows => rows.map(row => ({ ...row, SEAL: hex('a') }))]) {
+    f.state.batch = fault;
+    await assert.rejects(read());
+  }
+  assert.deepEqual(f.attempts, ['call_progress', 'call_stop']);
+});
+
 test('one fresh batch per group restores unordered observations and rechecks all command pairs', async () => {
   const f = fixture();
   const peer = f.open();

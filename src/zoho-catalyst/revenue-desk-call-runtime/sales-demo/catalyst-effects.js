@@ -360,6 +360,21 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     return commandRef(primary, companion);
   }
 
+  // A signed warning can beat the start reply. Confirm both immutable
+  // reservations for this call and leg. This never grants command authority.
+  async function requireStartReservation({ visitKey, callKey, legRef }) {
+    check(isCall(callKey) && isKey(visitKey) && isKey(legRef));
+    const action = 'ai_assistant_start';
+    const [admission, command] = await Promise.all([
+      read(digest('operation', 'admission', visitKey)), read(digest('command', action, visitKey)),
+    ]);
+    check(admission.KIND === 'admission' && admission.CALL_KEY === callKey.slice(5)
+      && admission.LEG_KEY === legRef && admission.CONTENT === admission.BINDING);
+    await Promise.all([verifiedReservation(admission), verifyCommand(action, callKey, {
+      visitKey, legRef, owner: command.OWNER, binding: command.BINDING,
+    })]);
+  }
+
   async function answerRow(callKey, legRef, answer) {
     const operation = callOperation('answer_receipt', callKey);
     const binding = await verifyCommand('answer', callKey, { visitKey: answer.visit,
@@ -417,10 +432,25 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
   async function readProgress({ callKey, stage }) {
     check(PROGRESS.has(stage));
     const operation = callOperation('progress/' + stage, callKey);
+    // An unconfirmed privacy block can also close the session. Check both
+    // in one read. Normal hangup stops only the physical leg, a separate key.
+    const stop = stage === 'blocked' && callOperation('call_stop', callKey);
     // A failed query or an encrypted column the auditor cannot read must
     // never be treated as proof that a transition has not yet happened.
-    const rows = await queryRows(operationQuery(operation));
+    const rows = await queryRows(stop ? 'SELECT * FROM ' + TABLE + ' WHERE OPERATION_KEY = '
+      + sqlValue(operation) + ' OR OPERATION_KEY = ' + sqlValue(stop) + ' LIMIT 3' : operationQuery(operation));
     if (rows.length === 0) return null;
+    if (stop) {
+      check(rows.length <= 2 && new Set(rows.map(row => row.OPERATION_KEY)).size === rows.length
+        && new Set(rows.map(row => row.ROWID)).size === rows.length);
+      const veto = rows.find(row => row.OPERATION_KEY === stop);
+      if (veto) {
+        check(isOwner(veto.OWNER));
+        matchEffect(stopRow(stop, veto.OWNER), checkedRow(stop, veto));
+        if (rows.length === 2) await restoreProgress(callKey, stage, operation, rows.find(row => row !== veto));
+        return Object.freeze({ sessionStopped: true });
+      }
+    }
     check(rows.length === 1);
     return restoreProgress(callKey, stage, operation, rows[0]);
   }
@@ -492,14 +522,18 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     return restoreProgress(callKey, stage, operation, row);
   }
 
+  function stopRow(operation, owner) {
+    const binding = digest('stop/1', operation);
+    return seal({ operation, kind: 'call_stop', owner, binding,
+      content: binding, call: digest('other-call', operation), leg: digest('other-leg', operation),
+      receipt: digest('other-receipt', operation) });
+  }
+
   async function stopCall(stopKey, callKey = stopKey) {
     const operation = callOperation('call_stop', stopKey);
     for (const action of COMMANDS) pendingCommands.delete(digest('command-call', action, callKey));
-    const binding = digest('stop/1', operation);
     const recorded = await callRecordExists('call_stop', stopKey);
-    await storeOrRead(seal({ operation, kind: 'call_stop', owner: randomUUID(), binding,
-      content: binding, call: digest('other-call', operation), leg: digest('other-leg', operation),
-      receipt: digest('other-receipt', operation) }), recorded);
+    await storeOrRead(stopRow(operation, randomUUID()), recorded);
   }
 
   // A signed terminal can beat the answer POST response. Require the
@@ -591,7 +625,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
   if (aliasOnly) return Object.freeze(reader ? reads : { ...reads, recordAliasArrival });
   return Object.freeze({ ...reads, commit, claimCommand, claimNotification, recordAliasArrival,
     reserveInboxCheck: budget.reserveInboxCheck, readInboxClosed: budget.readInboxClosed,
-    recordAnswer, readAnswer, recordProgress, stopCall, stopReservedLeg, requireOpen, requireMonitor });
+    recordAnswer, readAnswer, recordProgress, stopCall, stopReservedLeg, requireOpen, requireMonitor, requireStartReservation });
 }
 
 module.exports = { createCatalystEffects, createAliasEffects, isAliasEffects, createAssignmentEffects, isAssignmentEffects,
