@@ -9,6 +9,13 @@ const digest = value => createHash('sha256').update(value).digest('hex');
 const checkInterval = 5000;
 const checkLimit = 12;
 
+// The original claim is durable across workers. A restored cache must
+// never start a new receipt window or keep offering an expired action.
+function receiptWindowClosed(claimed, at) {
+  return !Number.isSafeInteger(claimed) || !Number.isSafeInteger(at)
+    || at < claimed || at - claimed > checkInterval * checkLimit;
+}
+
 // Local fixture only. Peer processes must agree that a tablet handed to a
 // visitor has lost its operator session, including after a restart. Only the
 // trusted host can provision a new operator session. There is no unlock URL.
@@ -63,12 +70,12 @@ function openTabletAccess({ database, now, keySecret }, sessions) {
     return `__Host-demo=${token}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.ceil((expires - at) / 1000)}`;
   }
 
-  // Refreshes share the same budget, independent of device or process.
+  // Devices using this database also share a local attempt counter.
   // No dispatch claim, office acknowledgment or human action is created here.
   function reserveReceiptCheck(row) {
     const at = now();
     if (!row?.status || row.conflict || row.status === 'failed' || row.inboxRef
-      || at < row.claimed || at > row.claimed + checkInterval * checkLimit) return false;
+      || receiptWindowClosed(row.claimed, at)) return false;
     return db.prepare(`INSERT INTO DemoReceiptChecks VALUES (?, ?, 1)
       ON CONFLICT(operationKey) DO UPDATE SET nextAt=excluded.nextAt, attempts=attempts+1
       WHERE nextAt<=? AND attempts<?`).run(row.operationKey, at + checkInterval, at, checkLimit).changes === 1;
@@ -77,4 +84,4 @@ function openTabletAccess({ database, now, keySecret }, sessions) {
   return { sessionFor, present, reserveReceiptCheck, close: () => db.close() };
 }
 
-module.exports = { openTabletAccess };
+module.exports = { openTabletAccess, receiptWindowClosed };

@@ -8,7 +8,8 @@ const { findLink, linkFor } = require('./tablet-binding');
 const { insertOperatorOnce } = require('./catalyst-insert');
 const { current, visitTransition } = require('./development-operator');
 const { check } = require('./ledger');
-const { selectProfile } = require('./evidence');
+const { exact, selectProfile } = require('./evidence');
+const { receiptWindowClosed } = require('./ui-access');
 
 // This is a private preparation step. Successful readback conveys no right
 // to issue a provider command. On ambiguity inspect both keys, never reclaim.
@@ -95,10 +96,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     return plan;
   }
 
-  async function linkedPlan(scope, visit) {
-    check(effects.projectId === projectId);
-    const link = await findLink(tablet.auditor, scope, timeoutMs);
-    check(link?.visitKey === visit);
+  function selectedPlan(scope, visit) {
     const matches = [];
     for (const source of plans) {
       let candidate;
@@ -107,7 +105,16 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
       if (candidate.route.visitKey === visit) matches.push(candidate);
     }
     const [plan] = matches;
-    check(matches.length === 1 && linkFor(scope, plan, keySecret).CONTENT === JSON.stringify(link));
+    check(matches.length === 1);
+    return plan;
+  }
+
+  async function linkedPlan(scope, visit) {
+    check(effects.projectId === projectId);
+    const link = await findLink(tablet.auditor, scope, timeoutMs);
+    check(link?.visitKey === visit);
+    const plan = selectedPlan(scope, visit);
+    check(linkFor(scope, plan, keySecret).CONTENT === JSON.stringify(link));
     return plan;
   }
 
@@ -169,7 +176,63 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     return head.revision;
   }
 
+  // A Catalyst worker has no local /prepare route. Only the private host
+  // supplies this selector, and the business comes from the pinned journal.
+  // Publish the preparation time *after* independent link readback. A link
+  // alone cannot admit a call or authorize filling a partial write on replay.
+  async function bindHosted(input, visitKey) {
+    exact(input, ['projectId', 'operator', 'revision']);
+    const { revision } = input;
+    const { writer, auditor, insertAssignment } = tablet;
+    const { env } = config.telnyx.catalyst;
+    check(progress && input.operator === operator && input.projectId === projectId
+      && effects.projectId === projectId && writer && auditor && writer !== auditor
+      && typeof revision === 'string' && /^[a-f0-9]{64}$/.test(revision)
+      && typeof visitKey === 'string' && /^[a-f0-9]{64}$/.test(visitKey));
+    const targets = [writer.config, auditor.config];
+    function confirmTargets() {
+      check(env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development' && env.ZC_SECURE?.toLowerCase() !== 'override'
+        && [writer, auditor].every((app, i) => app.config === targets[i] && Object.isFrozen(app.config)
+          && app.config.projectId === projectId && app.config.environment?.toLowerCase() === 'development'));
+    }
+    confirmTargets();
+    const head = await current(auditor, operator, now);
+    check(head.visit && head.revision === revision);
+    const scope = { projectId, operator, revision, visit: head.visit };
+    const plan = selectedPlan(scope, visitKey);
+    const expected = linkFor(scope, plan, keySecret).CONTENT;
+    const address = progress.address(visitKey, revision);
+    const checkActive = async () => {
+      confirmTargets();
+      await verifyApproval(scope, plan);
+      const fresh = await current(auditor, operator, now);
+      const at = now();
+      check(fresh.revision === revision && isDeepStrictEqual(fresh.visit, scope.visit)
+        && Number.isSafeInteger(at) && at >= plan.route.opensAt && at < plan.route.expiresAt);
+      confirmTargets();
+      return at;
+    };
+    await checkActive();
+    await verifyRoute(plan);
+    const existing = await findLink(auditor, scope, timeoutMs);
+    const prior = await progress.load(address, 'prepared');
+    check(await progress.load(address, 'assigned') === null);
+    if (existing) {
+      check(JSON.stringify(existing) === expected && Number.isSafeInteger(prior) && prior >= plan.route.opensAt);
+      check(prior <= await checkActive());
+      return existing;
+    }
+    check(prior === null);
+    await checkActive();
+    const link = await persistLink({ scope, plan, secret: keySecret, writer, auditor, timeoutMs, insertAssignment });
+    const prepared = await checkActive();
+    await progress.save(address, 'prepared', prepared);
+    await checkActive();
+    return link;
+  }
+
   async function bind(input, visitKey) {
+    if (config.telnyx.catalyst) return bindHosted(input, visitKey);
     const scope = structuredClone(input);
     const confirmVisit = async () => {
       check(tablet.auditor.config?.projectId === scope.projectId
@@ -196,7 +259,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     if (recoverResult) {
       const original = await recoverAssignment({ visit: link.visitKey, revision: scope.revision });
       check(linkFor(scope, original, keySecret).CONTENT === JSON.stringify(link));
-      if (!await recoverResult(scope, link)) return null;
+      if (!await recoverResult(scope, link, original)) return null;
     }
     const plan = await approved(scope, link.visitKey);
     check(linkFor(scope, plan, keySecret).CONTENT === JSON.stringify(link));
@@ -245,6 +308,8 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
       && request.confirmedAt <= Math.min(ended.at, hangup.at) && request.confirmedAt <= now());
     check(Number.isSafeInteger(hangup.at) && hangup.at <= now()
       && (status.receivedAt === undefined || status.receivedAt >= hangup.at));
+    if (!observed.inboxRef && ['pending', 'uncertain', 'accepted'].includes(status.status)
+      && receiptWindowClosed(observed.claimed, now())) status.receiptCheckClosed = true;
     return Object.freeze({ revision: scope.revision, request: Object.freeze(request), hangupAt: hangup.at,
       delivery: Object.freeze(status) });
   }

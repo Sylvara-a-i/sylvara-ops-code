@@ -275,6 +275,10 @@ test('only a linked Request with a host-supplied reference offers the appropriat
   for (const status of ['pending', 'accepted', 'uncertain']) {
     const html = render('request', { ...pending, delivery: { status } });
     assert.ok(html.includes(href + 'Check inbox receipt</a>'));
+    const closed = render('request', { ...pending, delivery: { status, receiptCheckClosed: true } });
+    assert.doesNotMatch(closed, /check-request|Check inbox receipt/);
+    assert.match(closed, /Inbox check window closed\. Review the original message\. Do not resend\./);
+    assert.equal(closed.match(/Do not resend/g).length, 1);
     assert.doesNotMatch(html, /Check for request|<form|fetch\(|setInterval\(|http-equiv="refresh"/);
   }
   for (const options of [waiting, pending]) {

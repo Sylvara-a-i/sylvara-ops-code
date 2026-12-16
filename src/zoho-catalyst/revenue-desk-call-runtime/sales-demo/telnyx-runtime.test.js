@@ -10,6 +10,7 @@ const { catalystSender, originalMail, mailTarget, fixture, company, keySecret, m
   finalNumber, empty, origin } = require('./demo-fixture');
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { createCatalystEffects } = require('./catalyst-effects');
+const { preparePlan } = require('./evidence');
 const { receptionistTemplate } = require('./telnyx-template');
 
 const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -78,6 +79,7 @@ function mailbox(f, readerOnly = false) {
     scope: 'ZohoMail.messages.READ', inboxFolderId: '500', forwardingDisabled: true, dedicated: true,
     fetch(url, init) {
       assert.equal(init.method, 'GET');
+      f.state.inboxReads = (f.state.inboxReads || 0) + 1;
       const message = f.state.submitted[0];
       if (url.endsWith('/accounts/200/messages/400/originalmessage')) {
         return ok({ messageId: '400', content: originalMail(message) });
@@ -113,7 +115,11 @@ async function setup(t, useMail = false, watchdog, catalyst) {
     model, templateDigest: receptionistTemplate(model).digest,
     autoAnswerAgent: false, preConsentMediaIsolated: true, recording: false, retention: false, crossCallMemory: false };
   const telnyx = { assistantId, assistantVersionId, noticeMediaName, noticeVersion: 'notice-1', templateRevision: 7, toolSecret, publicKey,
-    connectionId, model, effects: provider.store, readRoute: ({ visitKey }) => [{ ...pin, visitKey }], watchdog,
+    connectionId, model, effects: provider.store, watchdog,
+    readRoute: ({ visitKey }) => {
+      state.routeChecks = (state.routeChecks || 0) + 1;
+      return [{ ...pin, visitKey }];
+    },
     async readConsent(details) {
       await state.pauseConsent?.();
       return [{ ...details, observedAt: state.at, ...consent,
@@ -149,10 +155,14 @@ async function setup(t, useMail = false, watchdog, catalyst) {
       return [{ admissionKey: mapping.admissionKey, callbackNumber: state.confirmed, confirmedAt: record.start + 8300,
         status: 'final_confirmed' }];
     }, ...(useMail ? mailbox(f) : {}) };
-  let app = f.start(overrides);
-  const visit = await f.post('prepare', 0, 'operations', app);
-  assert.equal(visit.status, 303);
-  const result = visit.headers.get('location');
+  let app, result;
+  if (catalyst) overrides.sessions = [];
+  else {
+    app = f.start(overrides);
+    const visit = await f.post('prepare', 0, 'operations', app);
+    assert.equal(visit.status, 303);
+    result = visit.headers.get('location');
+  }
 
   function packet(type, ms, fields = {}) {
     const at = record.start + ms;
@@ -202,7 +212,7 @@ async function setup(t, useMail = false, watchdog, catalyst) {
     conversation_id: record.conversation, messages: [{ text: 'private fixture never stored' }] });
   const hangup = () => packet('hangup', 9100, { hangup_cause: 'normal_clearing' });
   function useTablet(tablet) {
-    overrides.telnyx = { ...telnyx, tablet };
+    overrides.telnyx = { ...telnyx, tablet, ...(catalyst && { catalyst }) };
     app = f.start(overrides);
     return app.telnyx.tablet;
   }
@@ -216,7 +226,6 @@ async function setup(t, useMail = false, watchdog, catalyst) {
       finally { reader.close(); }
     };
     const settings = { ...overrides.telnyx, effects: provider.open() };
-    if (catalyst) settings.catalyst = catalyst;
     if (edits.mailReaderOnly) {
       delete settings.request;
       delete settings.watchdog;
@@ -232,7 +241,7 @@ async function setup(t, useMail = false, watchdog, catalyst) {
       }, ...edits });
     return { ...worker.telnyx, rows, ...(worker.callback && { callback: worker.callback }) };
   }
-  return { ...f, get app() { return app; }, cold, useTablet, provider, pin, record, commands, packet, send, start, notice, gathered, playback, telnyx,
+  return { ...f, catalyst, get app() { return app; }, cold, useTablet, provider, pin, record, commands, packet, send, start, notice, gathered, playback, telnyx,
     admit, tool, initial, ended, hangup, consent, result, restart: (edits = {}) => f.start({ ...overrides, ...edits }) };
 }
 
@@ -251,10 +260,10 @@ async function linkedTablet(f, readOffice) {
   const scope = { projectId: '101', operator, revision, visit };
   const prepared = { EVENT_KIND: 'visit', ROWID: '1', CONTENT: content,
     OPERATION_KEY: initial, REVISION_KEY: revision };
-  const { visitKey } = f.rows('DemoVisits')[0];
+  const { visitKey } = f.catalyst ? preparePlan(f.config.plans[0], keySecret).route : f.rows('DemoVisits')[0];
   const authority = { projectId: scope.projectId, operator, revision, visitKey, owner: source.owner, expiresAt: source.route.expiresAt,
     authorizationId: source.route.authorizationId, journeyId: source.route.journeyId, status: 'verified_active' };
-  const journal = [prepared];
+  const journal = f.catalyst ? [] : [prepared];
   const state = { authority, journal, inserts: 0, reads: 0 };
   const writer = { config: { projectId: scope.projectId, environment: 'Development' },
     datastore: () => ({ table: name => ({ insertRow(row) {
@@ -275,6 +284,32 @@ async function linkedTablet(f, readOffice) {
   } }) };
   const session = { config, userManagement: () => ({ getCurrentUser: () => ({ status: 'ACTIVE',
     user_id: '11', email_id: email, role_details: { role_name: 'App User' }, is_confirmed: true }) }) };
+  if (f.catalyst) {
+    Object.freeze(writer.config);
+    // Exercise the actual operator form and journal. The callback worker
+    // has no local login, form handler or prepared DemoVisits row.
+    const start = async values => {
+      const res = { setHeader() {}, end(body) { this.body = body; } };
+      const req = Object.assign(Readable.from(values ? [new URLSearchParams(values).toString()] : []), {
+        method: values ? 'POST' : 'GET', url: values ? '/start' : '/prepare',
+        headers: { origin: devOrigin, 'content-type': 'application/x-www-form-urlencoded',
+          cookie: '__Host-sylvara-visit=' + '5'.repeat(64) } });
+      await handle(req, res, { initialize: (_, o) => o.scope === 'user' ? session : auditor,
+        env: f.catalyst.env, now: () => NOW - 1, binding: { job: { projectId: '101' }, operatorDigest: operator, origin: devOrigin },
+        insertVisit(_, row) {
+          journal.push({ ...row, ROWID: '1' });
+          return 'success';
+        } });
+      return res;
+    };
+    const form = await start();
+    const proof = /name="proof" value="([0-9a-f]+)"/.exec(form.body)?.[1];
+    const result = await start({ proof, companyName: visit.companyName, hours: visit.hours, preset: visit.preset,
+      services: visit.services.join(','), serviceArea: visit.serviceArea.join(',') });
+    assert.equal(result.statusCode, 303);
+    assert.deepEqual(JSON.parse(journal[0].CONTENT).visit, visit);
+    scope.revision = authority.revision = journal[0].REVISION_KEY;
+  }
   const tablet = f.useTablet({ writer, auditor, operator, projectId: scope.projectId, readOffice,
     insertAssignment: ({ app, projectId }, row) => {
       assert.equal(app, writer);
@@ -301,7 +336,8 @@ async function linkedTablet(f, readOffice) {
         binding: { job: { projectId: '101' }, operatorDigest: operator, origin } });
     return res;
   };
-  return { state, tablet, page, restart, scope, visitKey, writer, stop, changeVisit };
+  const selector = { projectId: scope.projectId, operator, revision: scope.revision };
+  return { state, tablet, page, restart, selector, scope, visitKey, writer, stop, changeVisit };
 }
 
 test('server-bound visit joins the exact Telnyx request and reconciles Mail independently after restart', async t => {
@@ -441,19 +477,29 @@ function monitor() {
   return { settings, state, leg };
 }
 
-async function beginHandoff(t, readOffice, catalyst) {
+async function beginHandoff(t, readOffice) {
   const watch = monitor();
-  const f = await setup(t, true, watch.settings, catalyst);
+  const f = await setup(t, true, watch.settings);
   const device = await linkedTablet(f, readOffice);
   const link = await device.tablet.bind(device.scope, device.visitKey);
   const init = f.packet('initiated', 10, f.initial);
   return { f, device, link, watch, init };
 }
 
-async function callbackFixture(t) {
+async function unassignedWorker(t) {
   const config = { projectId: '101', environment: 'Development' };
   const env = { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' };
-  const handoff = await beginHandoff(t, undefined, { initialize: () => ({ config }), env });
+  const watch = monitor();
+  const f = await setup(t, true, watch.settings, { initialize: () => ({ config }), env });
+  const device = await linkedTablet(f);
+  const bind = () => f.cold().tablet.bind(device.selector, device.visitKey);
+  return { f, device, bind, watch, env, config };
+}
+
+async function callbackFixture(t) {
+  const { f, device, bind, watch, env, config } = await unassignedWorker(t);
+  const link = await bind();
+  const init = f.packet('initiated', 10, f.initial);
   async function post(packet, { path = '/admit', method = 'POST', headers = {}, duplicates = {},
     chunks = [packet.body.subarray(0, 4), packet.body.subarray(4)], extra = {} } = {}) {
     const values = { host: new URL(devOrigin).host, 'content-type': 'application/json',
@@ -462,16 +508,95 @@ async function callbackFixture(t) {
     const req = Object.assign(Readable.from(chunks), { method, url: path, headers: values,
       headersDistinct: { ...headersDistinct, ...duplicates }, ...extra });
     const response = { headers: {}, setHeader(k, v) { this.headers[k] = v; }, end(value) { this.body = value; } };
-    await handoff.f.cold().callback(req, response);
+    await f.cold().callback(req, response);
     assert.equal(response.headers['cache-control'], 'no-store');
     assert.deepEqual(JSON.parse(response.body), { accepted: response.statusCode === 200 });
     return response.statusCode;
   }
-  return { ...handoff, post, env, config };
+  return { f, device, link, watch, init, post, env, config };
 }
+
+test('Catalyst binding requires the approved selector, live journal, independent authority and pinned environment', async t => {
+  const { f, device, env, bind } = await unassignedWorker(t);
+  const { state, selector, visitKey, scope, tablet } = device;
+  for (const patch of [{ projectId: '102' }, { operator: 'f'.repeat(64) }, { revision: 'b'.repeat(64) }, scope]) {
+    await assert.rejects(tablet.bind({ ...selector, ...patch }, visitKey));
+  }
+  await assert.rejects(tablet.bind(selector, 'd'.repeat(64)));
+  env.X_ZOHO_CATALYST_ENVIRONMENT = 'Production';
+  await assert.rejects(bind());
+  env.X_ZOHO_CATALYST_ENVIRONMENT = 'Development';
+  state.readApproval = () => [state.authority, state.authority];
+  await assert.rejects(bind());
+  delete state.readApproval;
+  f.pin.immutableRelease = false;
+  await assert.rejects(bind());
+  f.pin.immutableRelease = true;
+  device.stop();
+  await assert.rejects(bind());
+  assert.equal(state.inserts, 0);
+  assert.equal(f.provider.rows.size, 0);
+  assert.equal(f.commands.length, 0);
+});
+
+test('hosted bindings recover original time without extending it or admitting pre-link calls', async t => {
+  const { f, device, bind } = await unassignedWorker(t);
+  const early = f.packet('initiated', 10, f.initial);
+  f.state.at += 100;
+  const link = await bind();
+  const snapshot = structuredClone(f.provider.rows);
+  f.state.at += 50;
+  assert.deepEqual(await bind(), link);
+  assert.deepEqual(f.provider.rows, snapshot);
+  assert.equal(device.state.inserts, 1);
+  assert.equal(await f.cold().receive(early), 'hold');
+  assert.equal(f.commands.length, 0);
+  f.state.at = device.state.authority.expiresAt;
+  await assert.rejects(bind());
+  assert.deepEqual(f.provider.rows, snapshot);
+});
+
+test('incomplete Catalyst assignment stays held after lost writes, Stop or withdrawn authority', async t => {
+  for (const fault of ['progress', 'stop', 'revoked']) {
+    const { f, device, bind } = await unassignedWorker(t);
+    const { state } = device;
+    if (fault === 'progress') f.provider.state.rejectKind = 'call_progress';
+    else state.readApproval = () => {
+      if (state.inserts) {
+        if (fault === 'revoked') return [];
+        device.stop();
+      }
+      return [state.authority];
+    };
+    await assert.rejects(bind(), fault);
+    assert.equal(state.inserts, 1);
+    delete state.readApproval;
+    delete f.provider.state.rejectKind;
+    await assert.rejects(bind(), fault);
+    assert.equal(await f.cold().receive(f.packet('initiated', 10, f.initial)), 'hold');
+    assert.equal(state.inserts, 1);
+    assert.equal(f.provider.rows.size, 0);
+    assert.equal(f.commands.length, 0);
+    empty(f);
+  }
+});
+
+test('two cold Catalyst binders converge on one assignment that cannot be rearmed after answer', async t => {
+  const { f, device, bind } = await unassignedWorker(t);
+  const [a, b] = await Promise.all([bind(), bind()]);
+  assert.deepEqual(a, b);
+  assert.equal(device.state.journal.filter(r => r.EVENT_KIND === 'telephone_visit').length, 1);
+  assert.equal(f.provider.rows.size, 1);
+  assert.equal(await f.cold().receive(f.packet('initiated', 10, f.initial)), 'observed');
+  await assert.rejects(bind());
+  assert.deepEqual(f.commands.map(c => c.action), ['answer']);
+});
 
 test('Advanced I/O callbacks preserve signed bytes across fresh workers through one request and inbox readback', async t => {
   const { f, device, post, init } = await callbackFixture(t);
+  assert.equal(f.app.handle, undefined);
+  assert.equal(f.rows('DemoVisits').length, 0);
+  assert.equal(device.state.inserts, 1);
   assert.equal(await post(init, { path: voiceMount + '/admit', headers: { 'content-length': String(init.body.length) } }), 200);
   assert.equal(await post(f.packet('answered', 100)), 200);
   assert.equal(await post(f.packet('playback.started', 200)), 200);
@@ -574,6 +699,16 @@ test('two new workers receiving one signed answer never repeat answer or interru
   assert.equal(await f.app.telnyx.receive(playing), 'replay');
   assert.equal(await other.receive(playing), 'replay');
   assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start']);
+});
+
+test('a fresh monitor cannot clear a shared call on an empty listing without its terminal event', async t => {
+  const { f, watch, init } = await beginHandoff(t);
+  assert.equal(await f.cold().receive(init), 'observed');
+  watch.state.data = [];
+  const peer = f.cold();
+  assert.equal(peer.rows('DemoVoiceCalls').length, 0);
+  assert.equal(await peer.inspect(), 'hold');
+  assert.deepEqual(f.commands.map(c => c.action), ['answer']);
 });
 
 async function separateWorkers(t, readOffice) {
@@ -798,6 +933,34 @@ test('a cold tablet read before request storage never consumes a future request 
   assert.equal([...f.provider.rows.values()].filter(r => r.KIND === 'request').length, 1);
 });
 
+test('fresh tablet workers share the original inbox deadline and still recover verified receipts', async t => {
+  for (const delay of [60_000, 60_001]) {
+    const { f, link, device, next } = await separateWorkers(t);
+    assert.equal(await f.cold().tool(f.tool()), 'waiting');
+    await next(f.ended(), 'waiting');
+    await next(f.hangup(), 'created');
+    const view = () => f.cold().tablet.readResult(device.scope, link);
+    f.state.at += delay;
+    f.state.arrived = f.state.at;
+    const reads = f.state.inboxReads || 0;
+    const result = await view();
+    if (delay === 60_000) {
+      assert.ok(f.state.inboxReads > reads);
+      assert.equal(result.delivery.receivedAt, f.state.arrived);
+      assert.equal(result.delivery.receiptCheckClosed, undefined);
+    } else {
+      assert.equal(f.state.inboxReads || 0, reads);
+      assert.equal(result.delivery.receivedAt, undefined);
+      assert.equal(result.delivery.receiptCheckClosed, true);
+    }
+    const after = f.state.inboxReads;
+    f.state.at++;
+    assert.deepEqual(await view(), result);
+    assert.equal(f.state.inboxReads, after);
+    assert.equal(f.state.submitted.length, 1);
+  }
+});
+
 test('fresh workers reconstruct every event through the protected tablet with one request and one send', async t => {
   const { f, link, device, next } = await separateWorkers(t);
   assert.equal(await f.cold().tool(f.tool()), 'waiting');
@@ -837,13 +1000,15 @@ test('cold receipt readers batch call and mail progress but recheck authority af
   f.state.arrived = f.state.at;
   const effects = f.provider.state;
   const view = () => f.cold({ submit: undefined, ...mailbox(f, true) }).tablet.readResult(device.scope, link);
-  // First receipt and cold replay previously took 83 and 62 ZCQL reads.
+  // First receipt and cold replay previously took 73 and 52 ZCQL reads.
   // Count both stores so moving a lookup cannot disguise a regression.
-  for (const budget of [73, 52]) {
+  for (const budget of [68, 47]) {
     const before = effects.reads + device.state.reads;
+    const routes = f.state.routeChecks;
     const offset = effects.batches.length;
     const result = await view();
     const queries = effects.reads + device.state.reads - before;
+    assert.equal(f.state.routeChecks - routes, 2);
     assert.deepEqual(effects.batches.slice(offset), [5, 4, 4]);
     assert.ok(queries <= budget, 'expected at most ' + budget + ' queries, got ' + queries);
     assert.equal(result.request.callbackNumber, finalNumber);

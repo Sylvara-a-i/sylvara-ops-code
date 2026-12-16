@@ -227,11 +227,15 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
 
   // A GET may rebuild the local projection and verify a prior claim. It
   // cannot create the durable request, submit mail or arm a send attempt.
-  async function recoverResult(scope, link) {
+  async function recoverResult(scope, link, plan) {
     const key = await progress.load(progress.address(link.visitKey, scope.revision), 'assigned');
     if (!key) return false;
-    const { plan, state } = await recover(key);
-    check(plan.route.visitKey === link.visitKey);
+    // readResult just verified this exact active assignment and route.
+    // Bind its original answer here instead of reloading the carrier's full
+    // configuration twice. Settlement and display still recheck authority.
+    const { answer, legRef } = await originalAnswer(null, key);
+    check(answer.visit === link.visitKey && answer.revision === scope.revision && plan.route.visitKey === answer.visit);
+    const state = await progress.hydrate(key, plan, answer, legRef);
     if (!state.created || !state.ended || !state.hangup || !state.intake) return false;
     await settle(key, plan, true);
     return true;
@@ -787,7 +791,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   }
 
   const inspect = receiptOnly || t.watchdog === undefined ? undefined : wire.watchdog({
-    settings: watchdog, connectionId, timeoutMs, now, evaluate, stop, unresolved: voice.unresolved,
+    settings: watchdog, connectionId, timeoutMs, now, evaluate, stop,
+    // An empty worker cache cannot certify that every shared answer has
+    // a signed terminal event. Hold until the full journal is reconciled.
+    unresolved: progress ? () => true : voice.unresolved,
   });
   let tablet;
   if (t.tablet) {

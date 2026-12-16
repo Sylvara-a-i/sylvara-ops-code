@@ -20,6 +20,7 @@ const { parseOutboxRow, targetRow, readbackColumns } = require('../../../../reve
 const { createAnalyticsSyncService } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/service');
 const { MemoryStore, serviceConfig } = require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers');
 const { createTelnyxSettledSourceReader } = require('../../../../revenue-desk-analytics/tools/read-reconciled-free-test-input');
+const { parseReportSummary } = require('../../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/report-summary');
 
 const purpose = 'telnyx_free_test_development_v1';
 const admission = generateKeyPairSync('ed25519');
@@ -212,6 +213,9 @@ const settledSources = (f, input, analyticsStore, readCompleteScope) => createRu
   ...f.host, telnyxTerminal: { ...input, readCompleteScope,
     readSettledSources: createTelnyxSettledSourceReader({ analyticsStore, now: f.host.now }) },
 });
+
+const finalPreparation = (f, input, store, read, prepareForSettlementDigest) =>
+  settledSources(f, { ...input, prepareForSettlementDigest }, store, read);
 
 const preparation = (f, input, prepareForInventoryDigest) => createRuntimeService({
   ...f.host, telnyxTerminal: { ...input, prepareForInventoryDigest },
@@ -1329,11 +1333,177 @@ test('signed intake respects approved geography and service fit through the real
     callbackRequests: 6, settlementDigest: settled.settlementDigest });
   assert.match(settled.settlementDigest, /^[a-f0-9]{64}$/);
   assert.deepEqual(await service.reconcileSettledSources(), settled);
+  const final = await finalPreparation(f, input, batch.store, reads.read, settled.settlementDigest).prepareFinalSources();
+  const { fact } = parseOutboxRow(final.finalResultCandidate, 'development');
+  const summary = parseReportSummary(final.crmSummaryCandidate);
+  assert.equal(final.callbackRequests, 6);
+  for (const [field, key, count] of [
+    ['CALLS_CAPTURED', 'callsCaptured', 8], ['QUALIFIED_OPPORTUNITIES', 'qualifiedOpportunities', 2],
+    ['EXISTING_CUSTOMER_CALLS', 'existingCustomerCalls', 1], ['WRONG_FIT_CALLS', 'outOfAreaOrWrongFitCalls', 2],
+    ['URGENT_REQUESTS', 'urgentRequests', 1], ['OFFICE_FOLLOW_UP_CALLS', 'officeFollowUpCalls', 7],
+  ]) {
+    assert.equal(fact[field], count);
+    assert.equal(summary[key], count);
+  }
+  assert.equal(fact.DURATION_WITHHELD_CALLS, 8);
+  assert.equal(fact.DURATION_EVIDENCE_COMPLETE, false);
+  assert.equal(fact.ANALYSIS_EVIDENCE_COMPLETE, false);
+  assert.equal(fact.WORKFLOW_FAILURE_EVIDENCE_COMPLETE, false);
+  for (const [field, key] of [
+    ['BOOKABLE_OPPORTUNITIES', 'bookableOpportunities'], ['OBSERVED_WORKFLOW_FAILURES', 'observedWorkflowFailures'],
+    ['ACTUAL_AVERAGE_CALL_DURATION_MILLISECONDS', 'actualAverageCallDurationSeconds'],
+    ['RECOMMENDED_COVERAGE_MODE', 'recommendedPaidCoverage'],
+    ['EXPECTED_MONTHLY_CONNECTED_MINUTES_MIN_HUNDREDTHS', 'expectedMonthlyConnectedMinutesMin'],
+    ['EXPECTED_MONTHLY_CONNECTED_MINUTES_MAX_HUNDREDTHS', 'expectedMonthlyConnectedMinutesMax'],
+  ]) {
+    assert.ok(!Object.hasOwn(fact, field));
+    assert.equal(summary[key], null);
+  }
+  assert.deepEqual(summary.sourceVersions, f.calls.map(row => ['c:' + row.CALL_KEY.slice(5), 3]).sort());
+  assert.doesNotMatch(JSON.stringify(final), /callbackRef|requestRef|callbackNumber|water heaters|"66215"|operationKey/);
   assert.doesNotMatch(JSON.stringify(prepared.candidates), /callbackRequested|callbackRef|requestRef|water heaters/);
   assert.equal(batch.tables.get('final_test_result').size, 0);
   assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
   for (const table of ['NOTIFICATION_TABLE', 'ANALYTICS_OUTBOX_TABLE', 'OPERATION_TABLE']) {
     assert.equal(f.rows(table).length, 0);
+  }
+});
+
+async function closedSources(f, indexes) {
+  f.clock.value += 1000;
+  const input = inventoryInput(f, indexes);
+  const proof = await inventory(f, input);
+  const prepared = await preparation(f, input, proof.inventoryDigest).prepareReportSources();
+  const batch = syntheticSync(f);
+  assert.equal(await batch.sync(prepared.candidates), 'Idle');
+  const reads = await analyticsFixture(f, batch.tables);
+  const settled = await settledSources(f, input, batch.store, reads.read).reconcileSettledSources();
+  const service = finalPreparation(f, input, batch.store, reads.read, settled.settlementDigest);
+  return { input, batch, reads, settled, service };
+}
+
+test('final sources recheck the approved closed cohort and match both consumers without any writes', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected(1);
+  await expire(f);
+  f.clock.value += 5000;
+  await intakeService(f).recordIntake();
+  const { batch, reads, settled, service } = await closedSources(f, [1]);
+  const before = structuredClone([f.host.store.rows, batch.store.rows, batch.submissions]);
+  assert.deepEqual(Object.keys(service), ['prepareFinalSources']);
+  await assert.rejects(service.prepareFinalSources({ calls: [] }), { code: 'TELNYX_EVIDENCE_HELD' });
+  const result = await service.prepareFinalSources();
+  const { finalResultCandidate, crmSummaryCandidate, finalSourceDigest } = result;
+  assert.equal(result.status, 'FinalSourcesPreparedReportHeld');
+  assert.equal(result.settlementDigest, settled.settlementDigest);
+  assert.match(finalSourceDigest, /^[a-f0-9]{64}$/);
+  assert.ok(![settled.inventoryDigest, settled.reportSourceDigest, settled.settlementDigest].includes(finalSourceDigest));
+  assert.ok([result, finalResultCandidate, crmSummaryCandidate, crmSummaryCandidate.sourceVersions,
+    ...crmSummaryCandidate.sourceVersions].every(Object.isFrozen));
+  const parsed = parseOutboxRow(finalResultCandidate, 'development');
+  const summary = parseReportSummary(crmSummaryCandidate);
+  assert.equal(finalResultCandidate.RECORD_TYPE, 'final_test_result');
+  assert.equal(parsed.fact.TEST_END_REASON, 'seven_day_limit_reached');
+  assert.equal(parsed.fact.TEST_ENDED_AT, f.deployment.STOPPED_AT);
+  assert.equal(parsed.fact.SOURCE_MODIFIED_AT, f.calls[0].UPDATED_AT);
+  assert.ok(parsed.fact.SOURCE_MODIFIED_AT > parsed.fact.TEST_ENDED_AT);
+  assert.equal(summary.testEndReason, 'Seven-Day Limit Reached');
+  assert.equal(summary.testStatus, 'Completed');
+  assert.equal(summary.testStartAt, parsed.fact.TEST_STARTED_AT);
+  assert.equal(summary.testEndAt, parsed.fact.TEST_ENDED_AT);
+  assert.equal(summary.deploymentId, f.deployment.DEPLOYMENT_ID);
+  f.clock.value += 60000;
+  const repeat = await service.prepareFinalSources();
+  assert.equal(repeat.finalSourceDigest, finalSourceDigest);
+  assert.equal(repeat.finalResultCandidate.OUTBOX_KEY, finalResultCandidate.OUTBOX_KEY);
+  assert.deepEqual(repeat.crmSummaryCandidate, summary);
+  assert.deepEqual(reads.reads, Array(3).fill(['deployment', 'call', 'final_test_result']).flat());
+  assert.deepEqual([f.host.store.rows, batch.store.rows, batch.submissions], before);
+  assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
+  // Only the synthetic harness imports this candidate. Its presence alone
+  // must block the pre-final reader from producing another candidate.
+  assert.equal(await batch.sync([finalResultCandidate]), 'Idle');
+  assert.deepEqual([...batch.tables.get('final_test_result').values()], [targetRow(parsed)]);
+  await assert.rejects(service.prepareFinalSources(), { code: 'TELNYX_EVIDENCE_HELD' });
+});
+
+test('final sources preserve the complete 26-call cohort when two calls settle at the limit', async () => {
+  const f = setup({ approvedZip: true });
+  const indexes = Array.from({ length: 26 }, (_, i) => i + 1);
+  for (const index of indexes.slice(0, 24)) await f.connected(index);
+  await f.admit(25);
+  await f.admit(26);
+  await Promise.all([f.run(25), f.run(26)]);
+  f.clock.value += 1000;
+  for (const index of indexes) await intakeService(f, intakeInput(f, index)).recordIntake();
+  const { service } = await closedSources(f, indexes.toReversed());
+  const result = await service.prepareFinalSources();
+  const { fact } = parseOutboxRow(result.finalResultCandidate, 'development');
+  const summary = parseReportSummary(result.crmSummaryCandidate);
+  assert.equal(fact.CALL_LIMIT, 25);
+  assert.equal(fact.IN_FLIGHT_OVERSHOOT, 1);
+  assert.equal(fact.CALLS_CAPTURED, 26);
+  assert.equal(fact.TEST_END_REASON, 'call_limit_reached');
+  assert.equal(summary.testEndReason, 'Call Limit Reached');
+  assert.equal(summary.callsCaptured, 26);
+  assert.equal(summary.sourceVersions.length, 26);
+  assert.equal(result.callbackRequests, 26);
+});
+
+test('final sources hold mismatched approvals, missing readers, stale imports and changing evidence', async () => {
+  const held = { code: 'TELNYX_EVIDENCE_HELD' };
+  const f = setup();
+  await f.connected(1);
+  await intakeService(f).recordIntake();
+  await expire(f);
+  const { input, batch, reads, settled, service } = await closedSources(f, [1]);
+  const { settlementDigest } = settled;
+  assert.throws(() => reportSources(f, { ...input, prepareForSettlementDigest: settlementDigest }, reads.read), held);
+  assert.throws(() => finalPreparation(f, input, batch.store, reads.read, undefined), held);
+  for (const value of [settled.inventoryDigest, settled.reportSourceDigest, id('different settlement')]) {
+    await assert.rejects(finalPreparation(f, input, batch.store, reads.read, value).prepareFinalSources(), held);
+  }
+  const prior = await service.prepareFinalSources();
+  const [row] = batch.store.rows;
+  row.SYNC_STATUS = 'ReconciliationRequired';
+  await assert.rejects(service.prepareFinalSources(), held);
+  row.SYNC_STATUS = 'Succeeded';
+  reads.data.final_test_result.push(targetRow(parseOutboxRow(prior.finalResultCandidate, 'development')));
+  await assert.rejects(service.prepareFinalSources(), held);
+  reads.data.final_test_result.pop();
+  const changing = finalPreparation(f, input, batch.store, async (...args) => {
+    const result = await reads.read(...args);
+    if (args[1] === 'final_test_result') f.calls[0].UPDATED_AT = new Date(f.clock.value).toISOString();
+    return result;
+  }, settlementDigest);
+  await assert.rejects(changing.prepareFinalSources(), held);
+  assert.equal(f.rows('OPERATION_TABLE').length, 0);
+  assert.equal(f.rows('ANALYTICS_OUTBOX_TABLE').length, 0);
+});
+
+test('final sources distinguish verified zero, missing intake and connections after the report cutoff', async () => {
+  const empty = setup();
+  await expire(empty);
+  const { service } = await closedSources(empty, []);
+  const result = await service.prepareFinalSources();
+  const { fact } = parseOutboxRow(result.finalResultCandidate, 'development');
+  const summary = parseReportSummary(result.crmSummaryCandidate);
+  assert.equal(fact.CALLS_CAPTURED, 0);
+  assert.equal(fact.OFFICE_FOLLOW_UP_CALLS, 0);
+  assert.equal(fact.BOOKABLE_OPPORTUNITIES, 0);
+  assert.equal(fact.SOURCE_MODIFIED_AT, empty.deployment.STOPPED_AT);
+  assert.deepEqual(summary.sourceVersions, []);
+  for (const afterCutoff of [false, true]) {
+    const f = setup();
+    if (afterCutoff) f.clock.value = Date.parse(f.deployment.EXPIRES_AT) - 500;
+    await f.admit(1);
+    await expire(f);
+    await f.run(1);
+    if (afterCutoff) await intakeService(f).recordIntake();
+    const closed = await closedSources(f, [1]);
+    assert.equal(closed.settled.callbackRequests, afterCutoff ? 1 : null);
+    await assert.rejects(closed.service.prepareFinalSources(), { code: 'TELNYX_EVIDENCE_HELD' });
+    assert.equal(closed.batch.tables.get('final_test_result').size, 0);
   }
 });
 
@@ -1373,7 +1543,10 @@ test('a sealed pre-callback intake remains replayable without backfilling an uno
   assert.equal(await batch.sync(prepared.candidates), 'Idle');
   const reads = await analyticsFixture(f, batch.tables);
   assert.equal(reads.data.call[0].OFFICE_FOLLOW_UP_REQUIRED, true);
-  assert.equal((await settledSources(f, input, batch.store, reads.read).reconcileSettledSources()).callbackRequests, null);
+  const settled = await settledSources(f, input, batch.store, reads.read).reconcileSettledSources();
+  assert.equal(settled.callbackRequests, null);
+  await assert.rejects(finalPreparation(f, input, batch.store, reads.read, settled.settlementDigest).prepareFinalSources(),
+    { code: 'TELNYX_EVIDENCE_HELD' });
 });
 
 test('signed intake rejects ZIP approval after admission even if it predates connection', async () => {

@@ -51,6 +51,14 @@ effects and the operator journal were unchanged. Keep the Job unscheduled
 and the original proof closed. Contention, physical disconnection and a
 linked telephone result remain open.
 
+**Visit to call.** The [private host](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#assign-one-telephone-result)
+can bind an approved operator revision across fresh workers in source
+tests. The test begins at the authenticated visit form without a local
+preparation session. An empty carrier list on a shared worker holds for
+journal review. The installed operator still has no telephone assignment
+service. Verify the independent approval reader, live route, timing,
+containment and actual tablet result before acceptance.
+
 **Mail.** The historical self-check had a rendered HTML view and a plain
 text original. The [receipt reader](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence)
 now checks original message content in source. The earlier self-check used
@@ -65,6 +73,13 @@ row cannot settle an ambiguous import. The private callback-request count
 stays unknown if any connected call lacks explicit intent. Keep office
 follow-up and confirmed outcomes separate. Reconcile old candidate keys
 before adopting the closed-cohort timestamp. No new export or sync is enabled.
+
+The [private settlement reader](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md)
+now prepares a CRM summary and final Analytics candidate in memory after
+rechecking the reviewed settlement. Before delivery, qualify the writers,
+verify both final records independently and reconcile a Telnyx call ledger.
+The legacy report reader still excludes these deployments. Keep that
+boundary until the separate readback passes.
 
 **Private operator.** The source from [PR #245](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/245)
 was rebuilt after merge. The reviewed and rebuilt packages matched. Only the

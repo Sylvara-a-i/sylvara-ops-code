@@ -124,6 +124,26 @@ receipt or unresolved intake leaves the count unknown. Office follow-up can
 also include urgent or existing customers who never requested a callback.
 Neither measure establishes an actual callback, a job or revenue.
 
+After private review of the settled cohort, pass its exact `settlementDigest`
+as `prepareForSettlementDigest` with the same independent readers. This
+composition exposes only `prepareFinalSources()`. It repeats the signed
+inventory, full Analytics comparison and settlement checks. Every counted
+call must have signed intake with a known callback choice. An unresolved
+classification can still count. A connection starting after the report
+cutoff remains counted but blocks preparation. Reconcile the timing rather
+than dropping the call. Signed empty journals can support a zero result.
+
+`FinalSourcesPreparedReportHeld` returns a private `final_test_result`
+outbox candidate and a versioned CRM summary in memory. The separate
+`finalSourceDigest` binds both to the reviewed settlement. Keep both
+private, especially the CRM Deal reference. The candidates preserve late
+intake and in-flight overshoot. They withhold unsupported duration, booking,
+workflow-failure and paid projections. No operation is queued. Recheck a
+26-call close, a missing intake and a lost Analytics reply in isolation.
+On conflict, disconnect this reader and retain the evidence. Any approved
+writer, independent final Analytics and CRM readback, trusted private call
+details, report reconciliation and delivery still require separate work.
+
 Before installation, verify separate native signers and a dedicated locked
 partition. Verify the host records the seal at connection, blocks a duplicate
 connection and holds partial or unanswered admissions for reconciliation.
