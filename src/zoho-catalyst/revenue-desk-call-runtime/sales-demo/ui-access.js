@@ -4,17 +4,9 @@ const { createHash, randomBytes } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { check } = require('./ledger');
+const { checkInterval, checkLimit, receiptWindowClosed } = require('./receipt-budget');
 
 const digest = value => createHash('sha256').update(value).digest('hex');
-const checkInterval = 5000;
-const checkLimit = 12;
-
-// The original claim is durable across workers. A restored cache must
-// never start a new receipt window or keep offering an expired action.
-function receiptWindowClosed(claimed, at) {
-  return !Number.isSafeInteger(claimed) || !Number.isSafeInteger(at)
-    || at < claimed || at - claimed > checkInterval * checkLimit;
-}
 
 // Local fixture only. Peer processes must agree that a tablet handed to a
 // visitor has lost its operator session, including after a restart. Only the
@@ -84,4 +76,4 @@ function openTabletAccess({ database, now, keySecret }, sessions) {
   return { sessionFor, present, reserveReceiptCheck, close: () => db.close() };
 }
 
-module.exports = { openTabletAccess, receiptWindowClosed };
+module.exports = { openTabletAccess };

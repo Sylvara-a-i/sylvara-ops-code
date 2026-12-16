@@ -100,9 +100,18 @@ async function reconcile(plan, row, ledger, config) {
   const effects = config.telnyx?.effects;
   const winner = effects && await effects.verifyNotification(row);
   if (effects && row.status !== 'pending') await submissionEvidence(row, config, winner, true);
-  const matches = await bounded(() => readInbox(message.subject, {
-    claimed: row.claimed, operationKey, messageKey, payloadDigest: row.payloadDigest, signal: AbortSignal.timeout(timeoutMs),
-  }), timeoutMs);
+  const slot = config.telnyx?.tablet && await config.beforeInbox(winner);
+  if (config.telnyx?.tablet && !slot) return;
+  const matches = await bounded(() => {
+    // Check the same reservation at the last synchronous point before Mail.
+    if (slot) {
+      const at = now();
+      check(Number.isSafeInteger(at) && at >= slot.at && at <= slot.until);
+    }
+    return readInbox(message.subject, {
+      claimed: row.claimed, operationKey, messageKey, payloadDigest: row.payloadDigest, signal: AbortSignal.timeout(timeoutMs),
+    });
+  }, timeoutMs);
   check(Array.isArray(matches) && matches.length === 1);
   const hit = matches[0];
   exact(hit, ['inboxRef', 'receivedAt', 'from', 'to', 'cc', 'bcc', 'subject', 'content']);

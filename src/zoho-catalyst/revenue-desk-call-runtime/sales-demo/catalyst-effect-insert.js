@@ -7,7 +7,7 @@ const HEX = /^[a-f0-9]{64}$/;
 const OWNER = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const hashes = ['OPERATION_KEY', 'CALL_KEY', 'LEG_KEY', 'RECEIPT_KEY', 'BINDING', 'SEAL'];
 const columns = [...hashes, 'OWNER', 'KIND', 'CONTENT'];
-const kinds = new Set(['admission', 'reservation', 'request', 'notification', 'submission', 'inbox',
+const kinds = new Set(['admission', 'reservation', 'request', 'notification', 'submission', 'inbox', 'inbox_check',
   'office', 'answer', 'answer_receipt', 'call_stop', 'call_progress', 'playback_start', 'gather', 'ai_assistant_start']);
 
 // Only private workers load the effect schema and select this table.

@@ -141,15 +141,25 @@ function createDemo(options = {}) {
 
   // Only reconcile the exact request already owned by this visit. The
   // automated reader cannot dispatch mail or record a human acknowledgment.
-  async function refreshReceipt(plan, row) {
-    if (!access.reserveReceiptCheck(row)) return;
+  async function refreshReceipt(plan, row, confirmVisit) {
+    const shared = config.telnyx?.tablet;
+    if (shared ? typeof confirmVisit !== 'function' : !access.reserveReceiptCheck(row)) return;
+    let closed = false;
     try {
       await reconcile(plan, row, ledger, { keySecret, qaMailbox, mailFrom, readInbox: config.readInbox,
-        telnyx: config.telnyx, timeoutMs, now });
+        telnyx: config.telnyx, timeoutMs, now,
+        async beforeInbox(winner) {
+          const slot = await config.telnyx.effects.reserveInboxCheck(row, winner, now);
+          closed = slot?.closed === true;
+          if (slot?.until === undefined) return null;
+          await confirmVisit();
+          return slot;
+        } });
     } catch {
       // Missing or ambiguous evidence stays unverified. Always re-read the
       // current ledger and session before rendering, even on a failed check.
     }
+    return closed;
   }
 
   async function handle(request) {

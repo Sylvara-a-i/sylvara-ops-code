@@ -19,8 +19,12 @@ const { TARGET_TABLE_NAMES } = require('../../../../revenue-desk-analytics/funct
 const { parseOutboxRow, targetRow, readbackColumns } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/facts');
 const { createAnalyticsSyncService } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/service');
 const { MemoryStore, serviceConfig } = require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers');
-const { createTelnyxSettledSourceReader } = require('../../../../revenue-desk-analytics/tools/read-reconciled-free-test-input');
-const { parseReportSummary } = require('../../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/report-summary');
+const { createTelnyxSettledSourceReader, createTelnyxFinalSourceReader, createTelnyxCrmProjectionReader } =
+  require('../../../../revenue-desk-analytics/tools/read-reconciled-free-test-input');
+const { parseReportSummary, reportSummaryPatch } =
+  require('../../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/report-summary');
+const { PROTECTED_FIELDS } = require('../../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/versioned-report');
+const { reportSummaryIdentity } = require('../lib/crm-report-outbox');
 
 const purpose = 'telnyx_free_test_development_v1';
 const admission = generateKeyPairSync('ed25519');
@@ -1425,6 +1429,122 @@ test('final sources recheck the approved closed cohort and match both consumers 
   assert.equal(await batch.sync([finalResultCandidate]), 'Idle');
   assert.deepEqual([...batch.tables.get('final_test_result').values()], [targetRow(parsed)]);
   await assert.rejects(service.prepareFinalSources(), { code: 'TELNYX_EVIDENCE_HELD' });
+});
+
+async function importedSources() {
+  const f = setup({ approvedZip: true });
+  await f.connected(1);
+  await expire(f);
+  f.clock.value += 1000;
+  await intakeService(f).recordIntake();
+  const { input, batch, service } = await closedSources(f, [1]);
+  const { finalSourceDigest, finalResultCandidate, crmSummaryCandidate: summary } = await service.prepareFinalSources();
+  assert.equal(await batch.sync([finalResultCandidate]), 'Idle');
+  const reads = await analyticsFixture(f, batch.tables);
+  const { config, now } = f.host;
+  const { operationKey, operationFingerprint } = reportSummaryIdentity(config, summary);
+  const at = new Date(now()).toISOString();
+  const operation = { ROWID: '995', OPERATION_VERSION: 4, OPERATION_KEY: operationKey,
+    OPERATION_FINGERPRINT: operationFingerprint, ACTION: 'sync_report_summary', CRM_DEAL_ID: summary.dealId,
+    SOURCE_ENVIRONMENT: config.environment, SOURCE_REVISION: config.sourceRevision, STATUS: 'completed',
+    OPERATION_PAYLOAD_JSON: JSON.stringify(summary), LAST_OUTCOME: 'report_summary_readback_confirmed',
+    CREATED_AT: at, UPDATED_AT: at };
+  f.rows('OPERATION_TABLE').push(operation);
+  const crm = { testCompletedStatusValue: 'Completed', reportMutableStageValue: 'Test Live', accountId: '500000001' };
+  const deal = { id: summary.dealId, Account_Name: { id: crm.accountId }, Stage: crm.reportMutableStageValue,
+    Deployment_Record_ID: summary.deploymentId, Configuration_Version: summary.configurationVersion,
+    ...Object.fromEntries(PROTECTED_FIELDS.map(field => [field, null])), ...reportSummaryPatch(crm, summary) };
+  const guard = { schemaVersion: 1, accountId: crm.accountId, dealId: deal.id,
+    deploymentId: summary.deploymentId, configurationVersion: summary.configurationVersion,
+    confirmedOperationKey: operationKey, inflightOperationKey: null };
+  const observations = [];
+  const readCrmProjection = createTelnyxCrmProjectionReader({ ...crm, now,
+    async readDeal(key, { signal }) {
+      assert.equal(key, deal.id);
+      assert.ok(signal instanceof AbortSignal && !signal.aborted);
+      observations.push(key);
+      return { deal, bindingVerified: true, observedAt: now() };
+    },
+    async readReportGuard(binding) {
+      assert.deepEqual(Object.keys(binding).sort(), ['accountId', 'configurationVersion', 'dealId', 'deploymentId']);
+      return guard;
+    },
+  });
+  const options = { ...input, readCompleteScope: reads.read, readCrmProjection,
+    readSettledSources: createTelnyxFinalSourceReader({ analyticsStore: batch.store, now }),
+    reconcileForFinalSourceDigest: finalSourceDigest };
+  const review = overrides => createRuntimeService({ ...f.host, telnyxTerminal: { ...options, ...overrides } });
+  return { f, batch, reads, deal, guard, operation, options, observations, review };
+}
+
+test('post-import review binds exact Analytics, confirmed CRM guard and fresh Deal without publishing', async () => {
+  const { f, batch, reads, options, observations, review } = await importedSources();
+  const service = review();
+  const held = { code: 'TELNYX_EVIDENCE_HELD' };
+  const before = structuredClone([f.host.store.rows, batch.store.rows, batch.submissions]);
+  assert.deepEqual(Object.keys(service), ['reconcileFinalSources']);
+  assert.throws(() => review({ prepareForSettlementDigest: id('other') }), held);
+  await assert.rejects(service.reconcileFinalSources({}), held);
+  await assert.rejects(review({ reconcileForFinalSourceDigest: id('other') }).reconcileFinalSources(), held);
+  assert.equal(observations.length, 0);
+  reads.reads.length = 0;
+  const result = await service.reconcileFinalSources();
+  assert.equal(result.status, 'FinalSourcesReconciledReportHeld');
+  assert.equal(result.connectedCalls, 1);
+  assert.equal(result.finalSourceDigest, options.reconcileForFinalSourceDigest);
+  assert.match(result.finalReadbackDigest, /^[a-f0-9]{64}$/);
+  assert.deepEqual(reads.reads, ['deployment', 'call', 'final_test_result']);
+  assert.equal(observations.length, 2);
+  assert.ok(Object.isFrozen(result));
+  assert.doesNotMatch(JSON.stringify(result), /dealId|Candidate|readCrm|operationKey|callDetails/);
+  assert.deepEqual(await service.reconcileFinalSources(), result);
+  assert.deepEqual([f.host.store.rows, batch.store.rows, batch.submissions], before);
+  assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
+});
+
+test('final readback rejects changed history, extra final, uncertain operation and stale or superseded CRM', async () => {
+  const { batch, reads, deal, guard, operation, options, review } = await importedSources();
+  const held = { code: 'TELNYX_EVIDENCE_HELD' };
+  const check = async (object, field, value) => {
+    const saved = object[field];
+    object[field] = value;
+    await assert.rejects(review().reconcileFinalSources(), held, field);
+    object[field] = saved;
+  };
+  const [final] = reads.data.final_test_result;
+  await check(reads.data, 'final_test_result', []);
+  await check(reads.data, 'final_test_result', [final, final]);
+  await check(final, 'PAYLOAD_HASH', id('wrong'));
+  await check(batch.store.rows.find(row => row.RECORD_TYPE === 'call'), 'POLL_COUNT', 99);
+  await check(operation, 'OPERATION_FINGERPRINT', id('changed'));
+  await check(operation, 'STATUS', 'reconciliation_required');
+  await check(operation, 'OPERATION_VERSION', 2);
+  await check(operation, 'CREATED_AT', JSON.parse(operation.OPERATION_PAYLOAD_JSON).testEndAt);
+  const latestSource = Math.max(...batch.store.rows.filter(row => ['deployment', 'call'].includes(row.RECORD_TYPE))
+    .map(row => Date.parse(row.RECONCILED_AT)));
+  await check(operation, 'CREATED_AT', new Date(latestSource - 1).toISOString());
+  await check(guard, 'inflightOperationKey', id('busy'));
+  await check(guard, 'confirmedOperationKey', id('replaced'));
+  await check(deal, 'Configuration_Version', 'stale');
+  await check(deal, 'Account_Name', { id: '500000002' });
+  await check(deal, 'Test_Calls_Reaching_Route', 0);
+  await check(deal, 'Test_Actual_Avg_Call_Duration_Seconds', 0);
+  await check(deal, 'Subscription_Status', 'active');
+  const stale = async (...args) => ({ ...await options.readCrmProjection(...args), observedAt: 0 });
+  await assert.rejects(review({ readCrmProjection: stale }).reconcileFinalSources(), held);
+  const changed = async (...args) => {
+    if (args[1] === 'final_test_result') {
+      const row = batch.store.rows.find(item => item.RECORD_TYPE === 'final_test_result');
+      row.POLL_COUNT = Number(row.POLL_COUNT) + 1;
+    }
+    return options.readCompleteScope(...args);
+  };
+  await assert.rejects(review({ readCompleteScope: changed }).reconcileFinalSources(), held);
+  const readCompleteScope = async (...args) => {
+    if (args[1] === 'final_test_result') operation.OPERATION_VERSION++;
+    return options.readCompleteScope(...args);
+  };
+  await assert.rejects(review({ readCompleteScope }).reconcileFinalSources(), held);
 });
 
 test('final sources preserve the complete 26-call cohort when two calls settle at the limit', async () => {

@@ -4,9 +4,10 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { installOfflineGuard } = require('../../../../revenue-desk-release/test/helpers/offline-guard');
 const guard = installOfflineGuard();
-const { createReconciledFreeTestInputReader } = require('../../../tools/read-reconciled-free-test-input');
+const { createReconciledFreeTestInputReader, createTelnyxSettledSourceReader,
+  createTelnyxFinalSourceReader } = require('../../../tools/read-reconciled-free-test-input');
 const { createReconciledReportFixture } = require('./helpers/reconciled-report-fixture');
-const { checkpointKey, createOutboxRow, parseOutboxRow, targetRow } = require('../lib/facts');
+const { checkpointKey, createOutboxRow, makeBatchKey, parseOutboxRow, targetRow } = require('../lib/facts');
 const { buildFreeTestReport } = require('../../../tools/build-free-test-report');
 
 test.after(() => { guard.restore(); assert.deepEqual(guard.blocked, []); });
@@ -26,6 +27,120 @@ function changeLatestFact(fixture, type, patch) {
   for (const key of ['PAYLOAD_JSON', 'PAYLOAD_HASH', 'OUTBOX_KEY', 'SOURCE_MODIFIED_AT']) row[key] = changed[key];
   fixture.imported.get(type).set(row.RECORD_KEY, targetRow(parseOutboxRow(row, 'development')));
 }
+
+// Unlike the legacy reader, the Telnyx path approves the final only after
+// every initial source has finished import, independent readback and sync.
+async function sequentialImports() {
+  const f = await createReconciledReportFixture({ reconcile: false });
+  const rows = f.analyticsStore.rows;
+  const [pending] = rows.splice(rows.findIndex(row => row.RECORD_TYPE === 'final_test_result'), 1);
+  rows.forEach((row, index) => { row.ROWID = String(index + 1); });
+  await f.reconcileAnalytics();
+  const { fact } = parseOutboxRow(pending, 'development');
+  await f.analyticsStore.ensureOutbox(createOutboxRow('final_test_result', fact, new Date(f.now()).toISOString()));
+  await f.reconcileAnalytics();
+  return f;
+}
+
+test('post-import history requires exactly one settled final and preserves every original version', async () => {
+  const f = await sequentialImports();
+  const options = { signal: new AbortController().signal };
+  const before = createTelnyxSettledSourceReader(f);
+  const after = createTelnyxFinalSourceReader(f);
+  const rows = f.analyticsStore.rows;
+  const [final] = rows.splice(rows.findIndex(row => row.RECORD_TYPE === 'final_test_result'), 1);
+  const base = await before(f.scope, options);
+  assert.equal(Object.hasOwn(base, 'baseSettledAt'), false);
+  const baseSettledAt = Math.max(...rows.filter(row => ['deployment', 'call'].includes(row.RECORD_TYPE))
+    .map(row => Date.parse(row.RECONCILED_AT)));
+  await assert.rejects(after(f.scope, options), REJECTED);
+  rows.push(final);
+  await assert.rejects(before(f.scope, options), REJECTED);
+  const result = await after(f.scope, options);
+  assert.equal(result.baseSettledAt, baseSettledAt);
+  assert.equal(result.historyDigest, base.historyDigest);
+  assert.deepEqual(result.latest, base.latest);
+  assert.deepEqual(result.final, [final.OUTBOX_KEY, final.PAYLOAD_HASH]);
+  assert.notEqual(result.fullHistoryDigest, result.historyDigest);
+  const createdAt = final.CREATED_AT;
+  final.CREATED_AT = new Date(baseSettledAt - 1).toISOString();
+  await assert.rejects(after(f.scope, options), REJECTED);
+  final.CREATED_AT = createdAt;
+  const previous = rows.filter(row => row.RECORD_TYPE === 'deployment')
+    .sort((a, b) => a.SOURCE_MODIFIED_AT.localeCompare(b.SOURCE_MODIFIED_AT))[0];
+  previous.POLL_COUNT = Number(previous.POLL_COUNT) + 1;
+  const changed = await after(f.scope, options);
+  assert.deepEqual(changed.latest, base.latest);
+  assert.notEqual(changed.historyDigest, base.historyDigest);
+  assert.notEqual(changed.fullHistoryDigest, result.fullHistoryDigest);
+  const prior = structuredClone(final);
+  changeLatestFact(f, 'final_test_result', {
+    SOURCE_MODIFIED_AT: new Date(Date.parse(final.SOURCE_MODIFIED_AT) + 1000).toISOString(),
+  });
+  rows.push(prior);
+  await assert.rejects(after(f.scope, options), REJECTED);
+  rows.pop();
+  final.SYNC_STATUS = 'ReconciliationRequired';
+  await assert.rejects(after(f.scope, options), REJECTED);
+});
+
+test('a successful final needs its own verified one-row import, readback and ordered checkpoint', async () => {
+  const f = await sequentialImports();
+  const options = { signal: new AbortController().signal };
+  const after = createTelnyxFinalSourceReader(f);
+  const final = f.analyticsStore.rows.find(row => row.RECORD_TYPE === 'final_test_result');
+  const call = f.analyticsStore.rows.find(row => row.RECORD_TYPE === 'call');
+  const original = structuredClone(final);
+  const earlier = '2000-01-01T00:00:00.000Z';
+  const later = new Date(f.now() + 1000).toISOString();
+  for (const patch of [
+    { BATCH_KEY: null, PROVIDER_JOB_ID: null, READBACK_JOB_ID: null, READBACK_WATERMARK: null },
+    { BATCH_KEY: call.BATCH_KEY }, { BATCH_KEY: 'f'.repeat(64) }, { ATTEMPT_COUNT: 0 },
+    { PROVIDER_JOB_ID: '12' }, { READBACK_JOB_ID: 'bad' }, { READBACK_WATERMARK: null },
+    { EXPECTED_ROW_COUNT: 2, ACCEPTED_ROW_COUNT: 2, READBACK_ROW_COUNT: 2 },
+    { READBACK_WATERMARK: earlier }, { RECONCILED_AT: earlier },
+    { SUBMITTED_AT: earlier, LAST_ATTEMPT_AT: earlier }, { LAST_ATTEMPT_AT: null },
+    { CREATED_AT: later }, { UPDATED_AT: earlier, NEXT_ATTEMPT_AT: earlier },
+    { UPDATED_AT: later, NEXT_ATTEMPT_AT: later }, { NEXT_ATTEMPT_AT: later },
+  ]) {
+    Object.assign(final, patch);
+    await assert.rejects(after(f.scope, options), REJECTED, Object.keys(patch).join(','));
+    Object.assign(final, original);
+  }
+  assert.deepEqual((await after(f.scope, options)).final, [original.OUTBOX_KEY, original.PAYLOAD_HASH]);
+});
+
+test('pre-final batches require exact source membership, common job IDs and the latest watermark', async () => {
+  const f = await createReconciledReportFixture({
+    analyses: [{ issue_summary: 'Synthetic first call' }, { issue_summary: 'Synthetic second call' }],
+  });
+  const options = { signal: new AbortController().signal };
+  const before = createTelnyxSettledSourceReader(f);
+  const rows = f.analyticsStore.rows;
+  rows.splice(rows.findIndex(row => row.RECORD_TYPE === 'final_test_result'), 1);
+  const batch = rows.filter(row => row.RECORD_TYPE === 'call')
+    .sort((a, b) => a.SOURCE_MODIFIED_AT.localeCompare(b.SOURCE_MODIFIED_AT));
+  const [first, last] = batch;
+  assert.ok(first.SOURCE_MODIFIED_AT < last.SOURCE_MODIFIED_AT);
+  const batchKey = makeBatchKey(batch.map(row => ({ ...row, ATTEMPT_COUNT: Number(row.ATTEMPT_COUNT) - 1 })));
+  for (const row of batch) {
+    Object.assign(row, { BATCH_KEY: batchKey, EXPECTED_ROW_COUNT: 2, ACCEPTED_ROW_COUNT: 2, READBACK_ROW_COUNT: 2,
+      READBACK_WATERMARK: last.SOURCE_MODIFIED_AT, PROVIDER_JOB_ID: last.PROVIDER_JOB_ID,
+      READBACK_JOB_ID: last.READBACK_JOB_ID, LAST_ATTEMPT_AT: last.LAST_ATTEMPT_AT,
+      SUBMITTED_AT: last.SUBMITTED_AT, RECONCILED_AT: last.RECONCILED_AT, UPDATED_AT: last.UPDATED_AT,
+      NEXT_ATTEMPT_AT: last.NEXT_ATTEMPT_AT });
+  }
+  assert.equal((await before(f.scope, options)).latest.length, 3);
+  for (const field of ['PROVIDER_JOB_ID', 'READBACK_JOB_ID']) {
+    first[field] = '90001';
+    await assert.rejects(before(f.scope, options), REJECTED);
+    first[field] = last[field];
+  }
+  first.READBACK_WATERMARK = first.SOURCE_MODIFIED_AT;
+  await assert.rejects(before(f.scope, options), REJECTED);
+  rows.splice(rows.indexOf(first), 1);
+  await assert.rejects(before(f.scope, options), REJECTED);
+});
 
 test('reader builds the existing gated report from actual terminal and Analytics service transitions', async () => {
   const f = await createReconciledReportFixture();
