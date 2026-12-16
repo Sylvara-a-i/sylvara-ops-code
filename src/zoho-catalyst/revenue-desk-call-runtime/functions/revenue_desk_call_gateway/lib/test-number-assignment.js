@@ -14,6 +14,12 @@ function held(condition) {
     'Protected test number inventory is unavailable.', { httpStatus: 503 });
 }
 
+// Both the approved route and its activation sign the deployment ID. Reserve
+// this namespace before the first call, independently of mutable call rows.
+function isTelnyxDeployment(id) {
+  return typeof id === 'string' && id.startsWith('telnyx_dev_v1_');
+}
+
 /** Operator-owned configuration only; never called with a form or HTTP body.
  * Deployment's unique number hash remains the durable, non-recycling owner.
  * Changing this document cannot erase a retained deployment's reservation. */
@@ -41,6 +47,7 @@ function loadTestNumberAssignments(env, { sourceRevision, operatorIdHash, number
   const entries = document.assignments.map(entry => {
     held(exact(entry, ['dealId', 'journeyId', 'clientId', 'deploymentId', 'phoneNumber'])
       && ['dealId', 'journeyId', 'clientId', 'deploymentId'].every(key => typeof entry[key] === 'string' && ID.test(entry[key]))
+      && !isTelnyxDeployment(entry.deploymentId)
       && typeof entry.phoneNumber === 'string' && PHONE.test(entry.phoneNumber) && entry.phoneNumber !== qaPhoneNumber);
     const journey = JSON.stringify([entry.dealId, entry.journeyId]);
     held(!phones.has(entry.phoneNumber) && !deployments.has(entry.deploymentId) && !journeys.has(journey));
@@ -51,6 +58,9 @@ function loadTestNumberAssignments(env, { sourceRevision, operatorIdHash, number
 }
 
 function assignedTestPhoneNumber(config, deployment, { dealId, journeyId } = {}) {
+  // Activation and rollback both select a Retell number here, including QA.
+  invariant(!isTelnyxDeployment(deployment?.DEPLOYMENT_ID),
+    'TEST_NUMBER_ASSIGNMENT_UNAVAILABLE', 'Protected test number assignment is unavailable.', { httpStatus: 409 });
   if (!config.numberAssignmentMode || config.numberAssignmentMode === 'qa_only') return config.retellPhoneNumber;
   invariant(config.numberAssignmentMode === 'approved_inventory' && Array.isArray(config.approvedTestNumbers),
     'TEST_NUMBER_ASSIGNMENT_UNAVAILABLE', 'Protected test number assignment is unavailable.', { httpStatus: 409 });
@@ -63,4 +73,4 @@ function assignedTestPhoneNumber(config, deployment, { dealId, journeyId } = {})
     'TEST_NUMBER_ASSIGNMENT_UNAVAILABLE', 'Protected test number assignment is unavailable.', { httpStatus: 409 });
   return found[0].phoneNumber;
 }
-module.exports = { loadTestNumberAssignments, assignedTestPhoneNumber };
+module.exports = { loadTestNumberAssignments, assignedTestPhoneNumber, isTelnyxDeployment };

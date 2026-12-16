@@ -221,7 +221,16 @@ function buildReviewer(dependencies, {
     requireMatch(deal.Test_Status === "Not Started" && !deal.Test_Start_At && !deal.Test_End_At &&
       !deal.Approved_Configuration_Version && typeof deal.Intake_Submission_ID === "string" &&
       /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(deal.Intake_Submission_ID));
-    return { contact, account, deal };
+    if (!policy) return { contact, account, deal };
+    // Only single-projection reads can retain an unrequested top-level
+    // Owner that the independent Setup reader omits. Keep all selected
+    // fields, including nulls and nested lookups. Hold any other extras.
+    function linked(module, row) {
+      const fields = ["id", ...READ_FIELDS[module]];
+      requireMatch(Object.keys(row).every(name => name === "Owner" || fields.includes(name)));
+      return Object.fromEntries(fields.map(name => [name, row[name]]));
+    }
+    return { contact: linked("Contacts", contact), account: linked("Accounts", account), deal };
   }
 
   async function compare({ includeDecision = false } = {}) {

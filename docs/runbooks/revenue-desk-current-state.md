@@ -12,7 +12,7 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | Priority and owner | Source and boundary | Observed outside tests | Next proof |
 | --- | --- | --- | --- |
 | v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery with injected clients | No qualified receiving line or released assistant | Confirm media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
-| v0.4 · Operator | Private tablet, expiring setup and exact assignment reader | Owner exercised Start, Stop and Clean display on iPad. Verified login redirect on desktop | Confirm fresh sign-in on iPad. Bind one approved call and measure setup, receipt and visible result |
+| v0.4 · Operator | Private tablet, expiring setup and exact assignment reader | Owner confirmed the updated Safari link works and previously exercised Start, Stop and Clean display on iPad. Verified login redirect on desktop | Confirm fresh sign-in and saved bookmark reuse. Bind one approved call and measure setup, receipt and visible result |
 | v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with separate demo alias and independent receipt paths | Verified Development domain and sender. One send-only Connection. No connected mailbox reader or outgoing rule. The owner diagnostic is closed | Qualify grant, key enrollment and signed limited payload for the demo. Keep independent receipt, failure recovery and human acknowledgment as separate gates |
 | v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) support separate sandbox readers | Both read-only Connections reached the intended sandbox in one Development Job. Only Modules and Fields were selected for sandbox population | Establish each grant revision and an approved synthetic fixture. Keep writers, launchers and shared Forms webhooks held pending isolated record checks and approved prefill |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
@@ -91,6 +91,14 @@ The tablet has a read-only projection and the listener has one arrival
 operation. These source changes do not establish the origin of a setup
 event. No registration, protected key installation or signed challenge
 has been verified with Mail.
+
+**Assisted handoff boundaries.** For the single-use Setup reviewer,
+the [linked-record comparison](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#one-acceptance-sequence-after-separate-approval)
+uses the independently selected CRM fields. Synthetic checks distinguish
+extra owner metadata from a missing field or modified nested lookup.
+The legacy controller rejects a reserved Telnyx deployment before approval,
+activation or rollback, even on replay. Neither source check proves that
+an inactive Journey is authorized or that a Telnyx route can be restored.
 
 The [Form 2 sender](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md#development-email-verification)
 has a separate project, permission and proof lifecycle. Its one-attempt
@@ -238,8 +246,14 @@ and Private Safari. The confirmed user was enabled. Desktop login with an
 existing session still worked. The installed first client forwarded even
 a signed-out visitor directly to the protected page. The revised
 [launcher](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-client/index.html)
-checks access before navigating. Require a fresh physical iPad sign-in
-and bookmark reopen before accepting this path.
+checks access before navigating. The [Development update](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/273)
+installed only the two web client files. Version history showed 1.0.1
+active and 1.0.0 retained. A signed-out read matched the reviewed HTML,
+and the protected page still returned 401. The existing desktop session
+opened Prepare from the new bookmark. Function metadata and both journals
+were unchanged. The operator confirmed that the new link worked in Safari.
+That report did not distinguish a fresh login from an active session.
+Verify fresh sign-in and a saved bookmark reopen before acceptance.
 
 The [operator rebuild](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/248)
 matched the reviewed package. Development readback showed the operator

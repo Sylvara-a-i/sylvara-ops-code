@@ -28,6 +28,7 @@ test('protected inventory rejects duplicate, stale, malformed and QA-reserved as
   const a = createStagingFixture(), b = createStagingFixture(1);
   for (const mutate of [d => { d.assignments[1].phoneNumber = d.assignments[0].phoneNumber; },
     d => { d.assignments[1].deploymentId = d.assignments[0].deploymentId; },
+    d => { d.assignments[0].deploymentId = 'telnyx_dev_v1_synthetic'; },
     d => { d.assignments[1].dealId = d.assignments[0].dealId; d.assignments[1].journeyId = d.assignments[0].journeyId; },
     d => { d.assignments[0].phoneNumber = QA; }, d => { d.assignments[0].clientId = 123; },
     d => { d.environment = 'production'; }, d => { d.sourceRevision = 'f'.repeat(40); },
@@ -104,6 +105,32 @@ test('inventory mode cannot invoke historical number-changing successor', async 
   await assert.rejects(service.succeed({}), {code:'TEST_NUMBER_REASSIGNMENT_HELD'});
 });
 
+
+test('a reserved Telnyx deployment never selects a Retell number, including rollback', async () => {
+  const { a, config } = providerFixture();
+  const deploymentId = 'telnyx_dev_v1_synthetic';
+  const deployment = { ...a.request.deployment, DEPLOYMENT_ID: deploymentId };
+  const binding = { deployment,
+    configurationVersion: { ...a.request.configurationRow, DEPLOYMENT_ID: deploymentId },
+    routeFingerprint: a.request.intent.route_fingerprint };
+  const matching = { ...config.approvedTestNumbers[0], deploymentId };
+  for (const numberAssignmentMode of [undefined, 'qa_only', 'approved_inventory']) {
+    const settings = { ...config, numberAssignmentMode, retellPhoneNumber: matching.phoneNumber,
+      approvedTestNumbers: [matching] };
+    let authorizations = 0, requests = 0;
+    const provider = createRetellRouteProvider(settings, {
+      authorization: async () => { authorizations++; return 'Bearer synthetic'; },
+      fetchImpl: async () => { requests++; throw new Error('unexpected Retell request'); },
+    });
+    assert.throws(() => assignedTestPhoneNumber(settings, deployment), { code: 'TEST_NUMBER_ASSIGNMENT_UNAVAILABLE' });
+    await assert.rejects(provider.verifyActiveRoute(binding), { code: 'TEST_NUMBER_ASSIGNMENT_UNAVAILABLE' });
+    const result = await provider.disableRoute(binding);
+    assert.equal(result.status, 'manual_rollback_required');
+    assert.equal(result.failureCode, 'TEST_NUMBER_ASSIGNMENT_UNAVAILABLE');
+    assert.equal(authorizations, 0);
+    assert.equal(requests, 0);
+  }
+});
 
 test('inventory rollback clears and independently reads back only its exact isolated assigned number', async () => {
   const {a,b,provider,requests}=providerFixture();

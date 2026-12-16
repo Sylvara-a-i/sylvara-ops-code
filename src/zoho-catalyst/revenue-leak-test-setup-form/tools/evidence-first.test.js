@@ -682,6 +682,8 @@ async function privateFixture(t, ledger, isolated) {
         return Response.json({ __composite_requests: responses });
       },
     };
+    state.readTransport = { readAuthorizationProvider: crmTransport.readAuthorizationProvider,
+      fetchImpl: crmTransport.fetchImpl };
     const options = {
       reviewerPrincipalHash, projectHash, crmTransport,
       readClosure: async () => {
@@ -1487,6 +1489,46 @@ test("single-use verifies both Connections and every live record before spending
   assert.equal(f.state.writes.length + f.rows.Proofs.length + f.journal.events.length, 0);
 });
 
+async function inspectSetup(f) {
+  const { createCrmReader } = require("../functions/revenue_leak_test_setup_form/lib/crm-client");
+  const { deploymentEnvironment, crmApiBaseUrl, crmOrganizationHash, outboundTimeoutMs, outboundMaxBytes } = f.deps.config;
+  const reader = createCrmReader({ deploymentEnvironment, crmApiBaseUrl, crmOrganizationHash,
+    outboundTimeoutMs, outboundMaxBytes }, f.state.readTransport);
+  return {
+    contact: await reader.getRecord("Contacts", contactId),
+    account: await reader.getRecord("Accounts", accountId),
+    deal: await reader.getRecord("Deals", dealId),
+  };
+}
+
+test("single-use verifies the same selected CRM image as the independent Setup reader", async t => {
+  const f = await preIssueFixture(t);
+  f.state.live.contact.Owner = { name: "Unselected" };
+  f.state.live.account.Owner = { name: "Unselected" };
+  const read = await inspectSetup(f);
+  assert.deepEqual(read, f.existing);
+  assert.equal(fingerprintSnapshot(read, f.deps.config.workflowKeyMaterial), f.deps.pins.preimageDigest);
+  assert.equal(await f.issue(), "staged");
+  assert.equal(f.rows.Sessions.length, 1);
+  assert.equal(f.state.writes.length, 0);
+});
+
+test("single-use signs the full reader projection and checks nested lookups again in staging", async t => {
+  const f = await singleFixture(t);
+  f.state.live.contact.Owner = { name: "Unselected" };
+  f.state.live.account.Owner = { name: "Unselected" };
+  await f.commit();
+  assert.equal(f.state.writes.length, 1);
+  const original = f.options.readCurrentContext;
+  f.options.readCurrentContext = async challenge => ({
+    ...await original(challenge), context: await inspectSetup(f),
+  });
+  assert.equal((await f.readSource()).signedAuthorizationVerified, true);
+  f.state.live.contact.Account_Name.name = "Changed";
+  await assert.rejects(f.readSource, unavailable);
+  assert.equal(f.state.writes.length, 1);
+});
+
 test("single-use checks the pinned assisted session around native conversion before Issue", async t => {
   for (const change of [
     s => s.form1.rows.pop(),
@@ -1580,6 +1622,11 @@ for (const [reason, change] of Object.entries({
   "production writer": f => f.state.productionRole = "writer",
   "rotated writer": f => { f.state.onWriteOrg = () => { f.state.writerBinding.versionHash = "8".repeat(64); }; },
   "changed Contact": f => f.state.live.contact.Decision_Authority = null,
+  "unexpected Contact field": f => f.state.live.contact.Other_Field = "Unselected",
+  "unexpected Account field": f => f.state.live.account.Extra = null,
+  "missing Contact field": f => delete f.state.live.contact.Title,
+  "missing null Account field": f => delete f.state.live.account.Other_Service_Details,
+  "changed nested Account lookup": f => f.state.live.account.Primary_Contact.name = "Changed",
   "changed Account without a modified time change": f => f.state.live.account.Legal_Business_Name = "Changed",
   "changed Journey": f => f.state.live.deal.Intake_Submission_ID += "2",
   "incomplete Deal projection": f => delete f.state.live.deal.Test_Status,

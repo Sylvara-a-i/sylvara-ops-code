@@ -302,6 +302,30 @@ function revise(row, change) {
   row.REVISION_KEY = createHash('sha256').update(JSON.stringify(['visit', row.OPERATION_KEY, row.CONTENT])).digest('hex');
 }
 
+// The signed display path and page controls can contain the same four
+// digits as the callback. Ignore only their exact opaque values when
+// looking for those digits. Check all other leaks against the raw page.
+function assertNoRequest(html, otherLeaks) {
+  assert.doesNotMatch(html, otherLeaks);
+  const opaque = /( href="\/server\/demo_operator\/display\/| data-(?:watch|clear)="|<input type="hidden" name="proof" value=")[a-f0-9]{64}"/g;
+  const content = html.replace(opaque, '$1"');
+  assert.doesNotMatch(content, /0109/);
+}
+
+test('callback privacy checks distinguish opaque controls from leaked digits', () => {
+  const ref = 'a'.repeat(60) + '0109';
+  const control = '<a href="/server/demo_operator/display/' + ref + '">Clean display</a>';
+  const other = /Slow drain|check-office/;
+  assertNoRequest(control + '<body data-watch="' + ref + '" data-clear="' + ref + '">'
+    + '<input type="hidden" name="proof" value="' + ref + '">', other);
+  for (const leak of ['0109', '+12025550109', 'Slow drain', 'check-office',
+    '<span title="' + ref + '">', '<span data-href="/server/demo_operator/display/' + ref + '">',
+    '<a href="/server/demo_operator/display/0109">']) {
+    assert.throws(() => assertNoRequest(control + leak, other), { code: 'ERR_ASSERTION' });
+  }
+  assert.throws(() => assertNoRequest(control, /href=/), { code: 'ERR_ASSERTION' });
+});
+
 async function officeVisit() {
   const { company, NOW, keySecret, finalNumber } = require('./demo-fixture');
   const { linkFor } = require('./tablet-binding');
@@ -519,7 +543,7 @@ test('the stored GET and inbox POST cannot select another browser, operator, ass
     const response = await s.visit(path, null, { cookie: header });
     assert.equal(response.statusCode, 409);
     assert.equal(response.headers['Set-Cookie'], undefined);
-    assert.doesNotMatch(response.body, /Harbor|Slow drain|0109|href=/);
+    assertNoRequest(response.body, /Harbor|Slow drain|href=/);
   }
   s.user.user_id = '20';
   assert.equal((await submit()).statusCode, 409);
@@ -567,7 +591,7 @@ test('plain tablet views recheck the assignment and visit even for a waiting res
         assert.match(response.body, /Harbor Plumbing/);
         if (view === '/request') checkPath(response, 'Check for request');
       } else {
-        assert.doesNotMatch(response.body, /Slow drain|0109|Verified ·|check-request|check-office/);
+        assertNoRequest(response.body, /Slow drain|Verified ·|check-request|check-office/);
         if (view === 'display') assert.doesNotMatch(response.body, /Harbor Plumbing/);
         else assert.match(response.body, /verification on hold/);
       }
@@ -605,7 +629,7 @@ test('the final assignment read shares the original deadline and a late reply ca
     release.resolve();
     const response = await pending;
     assert.match(response.body, /No active visit/);
-    assert.doesNotMatch(response.body, /Harbor|Slow drain|0109|Verified ·/);
+    assertNoRequest(response.body, /Harbor|Slow drain|Verified ·/);
     assert.equal(reads, 1);
     assert.deepEqual(s.calls, []);
   } finally {
@@ -650,7 +674,7 @@ test('a deadline crossed during final assignment or journal readback blocks call
       const response = await s.visit(path, post);
       assert.equal(s.time, s.result.linkedUntil);
       assert.ok(s.time < s.scope.visit.expiresAt);
-      assert.doesNotMatch(response.body, /Slow drain|0109|Verified ·|check-request|check-office/);
+      assertNoRequest(response.body, /Slow drain|Verified ·|check-request|check-office/);
       if (endpoint === 'display') assert.doesNotMatch(response.body, /Harbor/);
       if (post) assert.equal(response.statusCode, 409);
       assert.deepEqual(s.calls, []);
@@ -665,8 +689,8 @@ test('an unbounded waiting or captured result cannot authorize display or a foll
   for (const result of [s.waiting, s.result]) {
     for (const linkedUntil of [undefined, String(s.time + 1), s.time, s.scope.visit.expiresAt + 1]) {
       s.readResult = () => ({ ...result, linkedUntil });
-      assert.doesNotMatch((await s.visit(display)).body, /Harbor|Slow drain|0109/);
-      assert.doesNotMatch((await s.visit('/request')).body, /Slow drain|0109|check-request/);
+      assertNoRequest((await s.visit(display)).body, /Harbor|Slow drain/);
+      assertNoRequest((await s.visit('/request')).body, /Slow drain|check-request/);
     }
   }
 });
@@ -689,7 +713,7 @@ test('a result arriving after expiry or replacement cannot display either compan
       };
       const response = await s.visit(path);
       assert.equal(response.statusCode, view === 'display' ? 200 : 409);
-      assert.doesNotMatch(response.body, /Harbor|Beacon|Slow drain|0109|Verified ·|check-request|check-office/);
+      assertNoRequest(response.body, /Harbor|Beacon|Slow drain|Verified ·|check-request|check-office/);
       assert.equal(reads, 1);
       assert.deepEqual(s.calls, []);
     }
@@ -720,7 +744,7 @@ test('manual checks close on expiry, another device replacing the visit or a cha
     };
     const response = await s.visit(path);
     assert.equal(response.statusCode, fault === 'reader unavailable' ? 503 : 409, fault);
-    assert.doesNotMatch(response.body, /Harbor|Beacon|Slow drain|0109|href=|private response/);
+    assertNoRequest(response.body, /Harbor|Beacon|Slow drain|href=|private response/);
     assert.equal(reads, ['replacement', 'expiry'].includes(fault) ? 0 : 1);
     if (['replacement', 'during read'].includes(fault)) {
       assert.match((await s.visit('/prepare')).body, /Beacon Plumbing/);
