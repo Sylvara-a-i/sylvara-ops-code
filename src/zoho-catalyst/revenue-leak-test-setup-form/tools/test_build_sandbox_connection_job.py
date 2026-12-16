@@ -29,7 +29,7 @@ class SandboxJobPackage(unittest.TestCase):
         self.binding = builder.PRIVATE / "test.json"
         self.output = builder.PRIVATE / "job.zip"
         self.pins = {
-            "role": "form1_reader", "deploymentEnvironment": "development",
+            "role": "sandbox_identity", "deploymentEnvironment": "development",
             "expectedCatalystProjectIdSha256": digest("12345"), "expectedPoolIdSha256": digest("67890"),
             "crmOrganizationHash": digest("11111"), "connectionLinkName": "synthetic_grant",
             "runId": "a" * 32, "expiresAt": (datetime.now(timezone.utc) + timedelta(minutes=8))

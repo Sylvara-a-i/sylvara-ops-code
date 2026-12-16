@@ -155,9 +155,30 @@ It deliberately does not update `Pipeline`, `Stage`, `Setup_Access_Issue_Request
 
 ### Independent sandbox check
 
-[The private Job](tools/sandbox-connection-job.js) runs [verifySandboxConnection](tools/verify-sandbox-connection.js) for one reviewed Form 1 or Form 2 Connection. It has no registered target, HTTP endpoint, scheduler or route. The separate package excludes both controllers, record clients, Data Store operations and mail. It shares the Setup client's exact sandbox response check. Verify the grant’s principal and scopes separately. Exclude linked-record writers from the single-Deal path.
+[The private Job](tools/sandbox-connection-job.js) runs [verifySandboxConnection](tools/verify-sandbox-connection.js) for one reviewed identity, Form 1 or Form 2 Connection. It has no registered target, HTTP endpoint, scheduler or route. The separate package excludes both controllers, record clients, Data Store operations and mail. It shares the Setup client's exact sandbox response check. Verify the grant’s principal and scopes separately. Exclude linked-record writers from the single-Deal path.
 
-Pin `deploymentEnvironment` to `development`, `expectedCatalystProjectIdSha256` to the approved project, `connectionLinkName` to the reviewed grant and `crmOrganizationHash` to the independently verified sandbox `zgid` digest. The check permits one organization GET and checks the same credential before and after it. Keep only the role and pass or hold outcome in the restricted review record. Any failure holds that role. A match proves only organization binding at observation time. It grants no record access or issuance approval.
+Pin `deploymentEnvironment` to `development`, `expectedCatalystProjectIdSha256` to the approved project, `connectionLinkName` to the reviewed grant and `crmOrganizationHash` as described below. The check permits one organization GET and checks the same credential before and after a match. Keep only the role and pass or hold outcome in the restricted review record. Any failure holds that role. A match proves only organization binding at observation time. It grants no record access or issuance approval.
+
+#### Establish the sandbox identity first
+
+1. From a fresh CRM sandbox inventory, identify exactly one active sandbox
+   matching the approved name and environment. Use the SHA-256 digest of
+   its decimal `org_id` string as the **candidate** `crmOrganizationHash`.
+   Hold on ambiguity, missing data or a production match. Never use the
+   sandbox resource ID, profile user ID or a value from the response under test.
+2. For `sandbox_identity`, use a dedicated [Catalyst Zoho CRM Connection](https://docs.catalyst.zoho.com/en/cloud-scale/help/connections/establish-default-connection/)
+   in Development with only `ZohoCRM.org.READ`. Confirm the principal, scope
+   and [sandbox organization](https://www.zoho.com/crm/developer/docs/api/v8/auth-request.html)
+   before consenting. Leave all Forms grants untouched. Stop on extra scopes
+   or a missing environment choice.
+3. Follow the smoke check below. Require HTTP 200 from the pinned US sandbox
+   [GET /crm/v8/org](https://www.zoho.com/crm/developer/docs/api/v8/get-org-data.html),
+   exactly one organization with `type=sandbox` and a `zgid` whose digest
+   matches the candidate. A mismatch leaves the sandbox unverified. Never
+   change the expected digest to fit a failed run.
+4. Only after that independent match, use the verified digest for a separate
+   check of each approved Forms Connection. The identity check cannot
+   establish which organization those other grants access.
 
 #### Private Job smoke check
 
@@ -167,13 +188,13 @@ Pin `deploymentEnvironment` to `development`, `expectedCatalystProjectIdSha256` 
    The tests exercise both SDK context shapes, changed credentials, expired
    approvals, malformed replies, project drift and the extracted synthetic ZIP.
 2. Before any native check, independently confirm the owning Development
-   project, Function pool, grant and sandbox identity. Never substitute a
-   sandbox resource ID for the CRM organization identifier. Review the exact
-   principal, access, target, cost and rollback. Do not reuse a consumed run.
+   project, Function pool, grant and applicable candidate or verified digest.
+   Review the exact principal, access, target, cost and rollback.
+   Do not reuse a consumed run.
 3. In the repository's ignored `.codex-tmp` directory, create a private JSON
    file with the four pins above, `expectedPoolIdSha256`, `role`, `runId` and
    `expiresAt`. Use lowercase SHA-256 of each exact decimal ID string.
-   Choose one of `form1_reader`, `form1_writer`, `form2_reader` and
+   Choose one of `sandbox_identity`, `form1_reader`, `form1_writer`, `form2_reader` and
    `form2_deal_writer`. The role records the reviewed grant and cannot
    establish its privileges. Use a fresh random 32-character lowercase hex
    run ID and a UTC ISO timestamp with milliseconds within 15 minutes.

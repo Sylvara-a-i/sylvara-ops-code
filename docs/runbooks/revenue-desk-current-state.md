@@ -13,8 +13,8 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | --- | --- | --- | --- |
 | v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery with injected clients | No qualified receiving line or released assistant | Confirm media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
 | v0.4 · Operator | Private tablet, expiring setup and exact assignment reader | Owner exercised Start, Stop and Clean display on iPad. Verified login redirect on desktop | Confirm fresh sign-in on iPad. Bind one approved call and measure setup, receipt and visible result |
-| v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with independent receipt recovery | Separate owner mailbox diagnostic only. An existing alias is staged in Demo Development. Address confirmation and domain verification are pending | Verify the built-in sender, domain and separate restricted inbox. Qualify one request delivery, lost response, failure and human acknowledgment |
-| v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) clients require a pinned CRM sandbox | Only Modules and Fields selected for sandbox population. Shared Forms webhooks exist. Connection targets unverified | Verify launchers and automation separately, check four grants and organization readbacks, isolate Forms and verify synthetic prefill |
+| v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with independent receipt recovery | Demo Development shows the enrolled domain as verified and authenticated. The staged alias still needs address confirmation. The separate owner diagnostic is closed | Confirm the sender and separate restricted inbox. Qualify one request delivery, lost response, failure and human acknowledgment |
+| v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) clients require a pinned CRM sandbox | A separate organization-only Connection shows Connected in Development. The four Forms grants remain unverified. Only Modules and Fields were selected for sandbox population | Check the sandbox identity and each grant independently. Verify launchers and automation, isolate shared Forms webhooks and verify synthetic prefill |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
 | v0.5 · Reports | [Reporting](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md) reconciles corrections and preserves every supporting call | Five saved Development queries matched the reviewed definitions and source references. Freshness and settled identities remain open | Reconcile the exact cohort, private versions, authenticated delivery, receipt and CRM results |
 | Later · Commercial operations | [Billing reconciliation](../../src/zoho-catalyst/billing-webhook-gateway/README.md) checks account and subscription evidence offline | Test catalog visible. Legacy receiver isolation, metering and Books test access unverified | Contain the legacy sender before matching events. Verify no provisioning, invitations or duplicate accounting effects |
@@ -142,7 +142,14 @@ binds the two provider paths to one Development function. Synthetic signed
 events across fresh workers exercise the request and mailbox readback.
 The adapter is absent from the operator build. Native header preservation,
 provider timing, consent evidence, shared storage and physical disconnect
-remain open. Check the single-attempt operator save separately in Development.
+remain open.
+
+**Operator save after [PR #257](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/257).**
+The rebuilt Development package matched the reviewed build. Direct signed-out
+access returned 401. Desktop Chrome started and stopped one fictional visit.
+The server interval matched the Operations display. Independent storage reads
+found exactly one new linked pair, an idle visit and unchanged proof records.
+Lost acknowledgments remain covered by source tests only.
 
 **Notification ownership in source.** The private telephone runtime binds
 the envelope to the stored request and all delivery observations to the
@@ -195,13 +202,16 @@ sandbox page recorded below. The sandbox detail response names only Modules
 and Fields in its selected settings. Do not infer that Client Scripts,
 functions, Connections or workflows were copied. Check the sandbox itself
 before launching either form. Preserve the sandbox and its change history.
-The [private verifier Job](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/sandbox-connection-job.js)
-has an isolated offline build. It remains uninstalled. A successful run
-could verify only the pinned organization for the selected role.
+The [private verifier Job](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md#establish-the-sandbox-identity-first)
+can compare an inventory candidate against a separate sandbox organization
+read. The owner approved that role alone. The grant screen identified the
+named sandbox and only organization read. Reopening the Connection confirmed
+the scope and Connected status. Require a separate runtime result before
+using the candidate for any Forms role.
 The [private sandbox check](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/verify-sandbox-connection.js)
 can read one pinned Connection's organization without running either
 controller. The grant's principal and effective permissions require separate
-review. No Connection was activated by this source change.
+review. No Forms grant was changed.
 The private Deal-only reviewer checks frozen related records against the
 downstream setup requirements before issuing a session. It also checks
 the three signed contact names against Voice limits before claiming a
