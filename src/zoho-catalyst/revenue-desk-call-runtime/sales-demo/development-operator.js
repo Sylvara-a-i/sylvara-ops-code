@@ -32,11 +32,12 @@ async function form(req, action) {
   let size = 0;
   for await (const chunk of req) {
     size += Buffer.byteLength(chunk);
-    requireState(size <= 4096, 413);
+    requireState(size <= (action === 'lead-review' ? 32768 : 4096), 413);
     chunks.push(Buffer.from(chunk));
   }
   const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
-  const names = action === 'start' ? ['proof', 'companyName', 'hours', 'preset', 'services', 'serviceArea'] : ['proof'];
+  const names = action === 'start' ? ['proof', 'companyName', 'hours', 'preset', 'services', 'serviceArea']
+    : action === 'lead-review' ? ['proof', 'companyName', 'primaryServiceArea', 'hours', 'services'] : ['proof'];
   requireState(params.size === names.length && names.every(key => params.has(key)), 400);
   const values = Object.fromEntries(params);
   requireState(Object.values(values).every(value => !/[\x00-\x1f\x7f\ufffd]/.test(value)), 400);
@@ -230,7 +231,7 @@ async function transportNotice(app, operationKey, operator, now) {
 }
 
 async function handle(req, res, { initialize, binding, env, now = Date.now, readResult, reconcileOffice,
-  insertVisit = insertOperatorOnce }) {
+  insertVisit = insertOperatorOnce, leadVisit }) {
   for (const [key, value] of Object.entries(tabletHeaders)) res.setHeader(key, value);
   try {
     requireState(env.ZC_SECURE?.toLowerCase() !== 'override' && ID.test(binding.job.projectId)
@@ -246,7 +247,9 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const canCheckOffice = typeof reconcileOffice === 'function' && typeof readResult === 'function';
     requireState(path.startsWith('/') && (post ? ['start', 'stop'].includes(page) || (page === 'check-office' && canCheckOffice)
       || (page === 'check-inbox' && typeof readResult === 'function')
-      : req.method === 'GET' && ['prepare', 'request', 'display', 'operations', 'proof', 'sample'].includes(page)), 404);
+      || (leadVisit && ['lead-review', 'lead-continue'].includes(page))
+      : req.method === 'GET' && (['prepare', 'request', 'display', 'operations', 'proof', 'sample'].includes(page)
+        || (leadVisit && page === 'lead-review'))), 404);
     if (post) requireState(req.headers.origin === binding.origin, 403);
 
     // Never substitute the administrator for a missing Catalyst application user.
@@ -265,8 +268,41 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     Object.freeze(app.config);
     const state = ['proof', 'sample'].includes(page) ? null : await current(app, binding.operatorDigest, now);
     const key = cookie(req);
+    // Only the private host can supply a Lead binding after authenticated
+    // exchange. A CRM identifier or a company name in a form is never a selector.
+    const actor = leadVisit && key && state && Object.freeze({ projectId: binding.job.projectId,
+      operator: binding.operatorDigest, browser: hash(JSON.stringify([user.user_id, key])), revision: state.revision,
+      async stillCurrent() {
+        const latest = await current(app, binding.operatorDigest, now);
+        return latest.revision === state.revision && Boolean(latest.visit) === Boolean(state.visit);
+      } });
+    if (page === 'lead-review') {
+      requireState(actor && !state.visit, 409);
+      let result;
+      if (post) {
+        const { proof, ...edits } = await bounded(() => form(req, page), 3500);
+        requireState(HEX.test(proof), 400);
+        const saved = await leadVisit.confirm(actor, proof, edits);
+        const at = now();
+        result = { page: 'prepare', leadDefaults: saved.leadDefaults, leadUntil: saved.leadUntil,
+          proof: challenge(key, user.user_id, state, at) + saved.proof };
+      } else result = { page, ...await leadVisit.review(actor) };
+      requireState(await actor.stillCurrent(), 409);
+      const html = renderTablet({ ...result, basePath: BASE, now: now(), visitRevision: state.revision });
+      res.statusCode = 200;
+      return res.end(html);
+    }
     if (post) {
       const values = await bounded(() => form(req, page), 3500);
+      if (page === 'lead-continue') {
+        requireState(actor && state.visit && HEX.test(values.proof), 409);
+        const next = await leadVisit.continuation(actor, values.proof);
+        requireState(await actor.stillCurrent(), 409);
+        res.statusCode = 200;
+        res.setHeader('Referrer-Policy', 'no-referrer');
+        res.setHeader('Content-Security-Policy', next.policy);
+        return res.end(next.html);
+      }
       if (page === 'check-office' || page === 'check-inbox') {
         requireState(key && state.visit && HEX.test(values.proof), 409);
         const office = page === 'check-office';
@@ -291,9 +327,12 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       }
       const at = now();
       const issuedAt = page === 'start' ? Number.parseInt(values.proof.slice(0, 14), 16) : undefined;
+      const reviewed = page === 'start' && values.proof.length === 142;
+      if (reviewed) requireState(actor && HEX.test(values.proof.slice(78)), 409);
+      const visitProof = reviewed ? values.proof.slice(0, 78) : values.proof;
       requireState(key && (page === 'start') === !state.visit
         && (state.visit || (Number.isSafeInteger(issuedAt) && issuedAt > 0 && issuedAt <= at))
-        && values.proof === challenge(key, user.user_id, state, issuedAt), 409);
+        && visitProof === challenge(key, user.user_id, state, issuedAt), 409);
       // Keep old revisions readable and stoppable. New visits must also
       // pass the exact telephone projection before taking the slot.
       if (page === 'start') requireState(values.companyName === values.companyName.trim()
@@ -302,6 +341,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       const visit = page === 'start' ? { ...configuration(values), expiresAt: at + TTL } : null;
       if (visit) requireState(validateScenario(visit), 400);
       const row = event(state.revision, binding.operatorDigest, visit, at, visit ? at - issuedAt : undefined);
+      if (reviewed) await leadVisit.attach(actor, values.proof.slice(78), row.REVISION_KEY, visit);
       await save(app, binding, state, Object.freeze(row), now, insertVisit);
       res.statusCode = 303;
       res.setHeader('Location', BASE + (visit ? '/request' : '/prepare'));
@@ -356,6 +396,15 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         if (page !== 'display') throw new Refusal('409');
       }
     }
+    let leadProof;
+    if (actor && show && state.visit && page === 'request' && assignment !== 'held') {
+      // An unavailable CRM must never suppress the private result or Stop.
+      try {
+        const token = await leadVisit.continuation(actor);
+        if (HEX.test(token)) leadProof = token;
+      } catch { /* No action for unrelated, expired or unverified visits. */ }
+      requireState(await actor.stillCurrent(), 409);
+    }
     const renderedAt = now();
     // The final journal read may cross the phone deadline while the
     // operator still has time to manage or stop this visit.
@@ -369,11 +418,15 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       displayRef: page === 'request' ? ref : undefined,
       proof: state && challenge(nonce, user.user_id, state, renderedAt), request: show ? request : null, notice,
       setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt,
-      delivery, assignment, linkedUntil, officeProof, checkRef, receiptRef, hasReader: typeof readResult === 'function' });
+      delivery, assignment, linkedUntil, officeProof, checkRef, receiptRef, leadProof, hasReader: typeof readResult === 'function' });
     res.statusCode = 200;
     return res.end(html);
   } catch (error) {
     res.statusCode = error instanceof Refusal ? Number(error.message) : 503;
+    if (res.statusCode === 422) return res.end('This company name needs a separate display name. No Lead was changed.');
+    if (leadVisit && ['/lead-review', '/lead-continue'].some(path => req.url === path || req.url === BASE + path)) {
+      return res.end('Lead not confirmed. Check the original Lead and any prior request before continuing.');
+    }
     return res.end(({ 403: 'Private sign-in required.', 404: 'Unavailable.', 400: 'Check the visit details.',
       413: 'Visit details too long.', 409: 'Visit changed. Open the Visit tab again before continuing.' })[res.statusCode]
       || 'State unconfirmed. Check Operations before taking another action.');

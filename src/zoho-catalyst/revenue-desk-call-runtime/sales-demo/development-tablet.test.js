@@ -17,7 +17,8 @@ const request = intake(visit, { caller_name: 'Alex Sample', customer_type: 'new'
   callback_confirmed: true, issue: 'Slow drain', summary: 'Corrected from (202) 555-0107',
   service_address: '12 Example Lane 00010', zip: '00010', service: 'Drains', urgency: 'routine',
   requested_action: 'callback', sensitive_data_detected: false });
-const render = (page, args = {}) => renderTablet({ now, page, basePath, visit, request, proof: 'private-proof', ...args });
+const render = (page, args = {}) => renderTablet({ now, page, basePath, visit, request, proof: 'private-proof',
+  leadUntil: now + 60000, ...args });
 
 const launchRoot = join(__dirname, 'development-client');
 const landing = readFileSync(join(launchRoot, 'index.html'), 'utf8').replaceAll('\r\n', '\n');
@@ -192,27 +193,31 @@ function browser() {
       replaceChildren(...items) { this.children = items; }, setCustomValidity(message) { this.error = message; } });
     const form = createElement('form');
     const picker = createElement('fieldset');
-    const optionsById = new Map([...html.matchAll(/value="([a-z]+)" data-company="([^"]+)"\s+data-services="([^"]+)"/g)]
+    const optionsById = new Map([...html.matchAll(/value="([a-z]+)" data-company="([^"]*)"\s+data-services="([^"]+)"/g)]
       .map(([, id, company, services]) => [id, { name: 'preset', dataset: { company: company.replaceAll('&amp;', '&'), services } }]));
+    const hint = {};
+    let selected = optionsById.get(/name="preset"[^>]*value="([a-z]+)"[^>]* checked/.exec(html)?.[1]);
     const fields = Object.fromEntries(['companyName', 'services', 'serviceArea', 'hours'].map(name => {
       const value = html.match(new RegExp('name="' + name + '"[^>]*?value="([^"]*)"'))?.[1];
       return [name, Object.assign(createElement('input'), { value, defaultValue: value, parentElement: {} })];
     }));
     form.elements = fields;
-    form.querySelector = selector => selector === '[data-picker]' ? picker : optionsById.get('drain');
+    form.querySelector = selector => selector === '[data-picker]' ? picker : selector === '[data-options]' ? hint : selected;
     picker.querySelector = () => picker;
     form.reportValidity = () => Object.values(fields).every(field => !field.error);
     const document = Object.assign(new EventTarget(), { hidden: false, body, createElement,
-      querySelector: () => html.includes(' data-setup ') ? form : null });
+      querySelector: selector => selector === '[data-business-services]' && html.includes(' data-business-services')
+        ? picker : html.includes(' data-setup ') ? form : null });
     const timers = [];
     runInNewContext(html.split('<script>')[1].split('</script>')[0], {
       document, window, BroadcastChannel: api,
       setTimeout: (fn, delay) => timers.push({ fn, delay }), Date: { now: () => now },
     }, { timeout: 1000 });
-    return { html, body, timers, fields, picker, submit: () => form.dispatchEvent(new Event('submit', { cancelable: true })),
+    return { html, body, timers, fields, picker, hint, submit: () => form.dispatchEvent(new Event('submit', { cancelable: true })),
       select(id) {
+        selected = optionsById.get(id);
         const event = new Event('change');
-        Object.defineProperty(event, 'target', { value: optionsById.get(id) });
+        Object.defineProperty(event, 'target', { value: selected });
         form.dispatchEvent(event);
       },
       hide(hidden = true) {
@@ -223,6 +228,103 @@ function browser() {
   }
   return { open, messages, deliver, channels };
 }
+
+test('Lead review exposes only the four approved fields and clears them when hidden or restored', () => {
+  const leadReview = { companyName: 'New & "Example"', primaryServiceArea: 'West <District>', hours: '',
+    services: 'Repairs, Fixtures', email: 'unrelated@example.invalid' };
+  const { open } = browser();
+  const page = open('lead-review', { leadReview, proof: 'review-only' });
+  assert.equal(tabletHeaders['Cache-Control'], 'private, no-store');
+  assert.match(page.html, /data-business-review="[^"]+" hidden/);
+  assert.equal(page.body.hidden, false);
+  assert.match(page.html, /Review these details with the owner.*selected Lead/);
+  assert.match(page.html, /method="post" action="\/server\/demo\/lead-review" autocomplete="off"/);
+  assert.match(page.html, /name="proof" value="review-only"/);
+  const inputs = [...page.html.matchAll(/<input[^>]+name="([^"]+)"/g)].map(match => match[1]);
+  assert.deepEqual(inputs, ['proof', 'companyName', 'primaryServiceArea', 'hours', 'services']);
+  assert.match(page.html, /<label>Company name \(required\)<input required name="companyName" maxlength="200" value="New &amp; &quot;Example&quot;"/);
+  assert.match(page.html, /<label>Primary service area<input name="primaryServiceArea" maxlength="2000" value="West &lt;District&gt;"/);
+  assert.match(page.html, /<label>Business hours<input name="hours" maxlength="120" value=""/);
+  assert.match(page.html, /<label>Services [^<]+<input name="services" maxlength="255" value="Repairs, Fixtures"/);
+  assert.doesNotMatch(page.html, /unrelated|Pine|Alex Sample|Harbor|<nav|href=|data-return-to|lead-continue|name="preset"/);
+  assert.match(render('lead-review', { leadReview: { companyName: 'Example' } }),
+    /name="primaryServiceArea" maxlength="2000" value=""/);
+  assert.throws(() => render('lead-review', { leadReview, proof: undefined }));
+  assert.throws(() => render('lead-review', { leadReview: { ...leadReview, primaryServiceArea: 'a\nb' } }));
+  for (const event of ['hide', 'leave', 'restore']) {
+    const tab = open('lead-review', { leadReview });
+    tab[event]();
+    assert.equal(tab.body.children.length, 1);
+    assert.match(tab.body.children[0].textContent, /Review closed/);
+  }
+});
+
+test('the review picker submits the approved labels exactly as selected', () => {
+  const { picker } = browser().open('lead-review', { leadReview: { companyName: 'Example', services: 'Drain Cleaning' },
+    serviceChoices: ['Drain Cleaning', 'Fixtures & Faucets'] });
+  const value = {};
+  picker.querySelector = selector => selector === 'input[name=services]' && value;
+  picker.querySelectorAll = selector => selector === 'input:checked' && [{ value: 'Fixtures & Faucets' }];
+  picker.dispatchEvent(new Event('change'));
+  assert.equal(value.value, 'Fixtures & Faucets');
+});
+
+test('business review and preparation clear at the grant deadline, including a slow render', () => {
+  const { open } = browser();
+  const leadReview = { companyName: 'Example', hours: '', services: '', primaryServiceArea: '' };
+  const leadDefaults = { companyName: 'Example', hours: '', services: '', serviceArea: '', preset: '' };
+  for (const page of ['lead-review', 'prepare']) {
+    const options = { visit: null, leadDefaults, leadReview, leadUntil: now + 2000 };
+    for (const leadUntil of [undefined, now]) assert.throws(() => render(page, { ...options, leadUntil }));
+    const tab = open(page, options, undefined, 350);
+    assert.equal(tab.timers[0].delay, 1650);
+    tab.timers[0].fn();
+    assert.equal(tab.body.className, 'closed');
+    assert.equal(open(page, options, undefined, 2000).body.className, 'closed');
+  }
+});
+
+test('Lead preparation preserves unknowns and never replaces business details with the selected scenario', () => {
+  const leadDefaults = { companyName: '', hours: '', services: '', serviceArea: '', preset: '' };
+  const { open } = browser();
+  const blank = open('prepare', { visit: null, leadDefaults });
+  assert.match(blank.html, /Changes here apply only to this 15-minute demonstration/);
+  assert.doesNotMatch(blank.html, /Harbor Plumbing|00010|Mon-Fri|name="preset"[^>]* checked/);
+  assert.match(blank.html, /name="preset"[^>]* required/);
+  blank.select('drain');
+  for (const field of Object.values(blank.fields)) assert.equal(field.value, '');
+  const values = { companyName: 'Example Plumbing', hours: 'Daily', services: 'Drains', serviceArea: '00012', preset: 'drain' };
+  const setup = open('prepare', { visit: null, leadDefaults: values });
+  assert.equal(setup.submit(), true);
+  setup.select('cooling');
+  assert.match(setup.hint.textContent, /Cooling/);
+  for (const [name, field] of Object.entries(setup.fields)) assert.equal(field.value, values[name]);
+  assert.equal(setup.submit(), false);
+  setup.fields.services.value = 'Cooling, Heating';
+  assert.equal(setup.submit(), true);
+  setup.hide();
+  assert.equal(setup.body.className, 'closed');
+  assert.throws(() => render('prepare', { visit: null, leadDefaults: { ...leadDefaults, preset: 'unknown' } }));
+});
+
+test('only an active Request may continue to the selected Lead using a separate POST proof', () => {
+  const args = { leadProof: 'lead-only', leadReview: { companyName: 'Lead-only details' },
+    leadDefaults: { companyName: 'Unrelated setup' } };
+  for (const result of [{ request: null, assignment: 'unassigned' }, { request },
+    { assignment: 'linked', linkedUntil: now + 500, request }]) {
+    const html = render('request', { ...args, ...result });
+    assert.match(html, /method="post" action="\/server\/demo\/lead-continue"><input type="hidden" name="proof" value="lead-only">/);
+    assert.match(html, /Continue to Free-Test Request/);
+    assert.doesNotMatch(html, /Lead-only details|Unrelated setup|href="[^"]*lead/);
+  }
+  for (const page of ['display', 'operations', 'prepare', 'sample', 'proof']) {
+    assert.doesNotMatch(render(page, args), /lead-only|lead-continue|Lead-only details|Unrelated setup|Free-Test Request/);
+  }
+  for (const patch of [{ visit: null }, { visit: { ...visit, expiresAt: now } }, { leadProof: '' },
+    { leadProof: 'private-proof' }, { assignment: 'linked', linkedUntil: now }]) {
+    assert.doesNotMatch(render('request', { ...args, ...patch }), /lead-only|lead-continue|Free-Test Request/);
+  }
+});
 
 test('the live setup script offers only matching services and catches bad ZIPs before POST', () => {
   const { fields, picker, submit, select } = browser().open('prepare', { visit: null, request: null });

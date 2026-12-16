@@ -51,6 +51,15 @@ effects and the operator journal were unchanged. Keep the Job unscheduled
 and the original proof closed. Contention, physical disconnection and a
 linked telephone result remain open.
 
+**Lead-assisted demo.** The optional [business review and handoff](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#review-a-selected-crm-lead)
+is covered by synthetic tests only. CRM metadata showed the existing
+assisted request and setup actions on Leads and Deals respectively. No
+demo action was installed. Verify the proposed hours and services mappings,
+independent sandbox read and update permissions, durable claims, authenticated
+launch and same-record Form 1 handoff on iPad. Do not use the production
+record or the consumed organization checks. The standalone operator and
+assisted Forms remain separate until native acceptance.
+
 **Visit to call.** The [assignment-only worker](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-assignment.js)
 prepares one approved operator revision without granting the tablet
 telephone or Mail commands. Its two stored results are the visit link
