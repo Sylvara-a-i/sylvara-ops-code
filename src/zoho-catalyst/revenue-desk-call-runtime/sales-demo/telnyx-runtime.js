@@ -30,6 +30,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   const { assistantId, assistantVersionId, noticeMediaName, publicKey, request, connectionId,
     noticeVersion, templateRevision, toolSecret, effects } = t;
   const receiptOnly = config.mailReaderOnly === true;
+  const aliasReplay = receiptOnly && config.mailAliasOnly === true;
   if (receiptOnly) {
     check(t.tablet && t.callIndex && !t.watchdog && request === undefined && toolSecret === undefined
       && effects?.projectId === t.tablet.projectId && typeof config.submit === 'undefined');
@@ -41,9 +42,11 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   check((config.mode === 'offline_synthetic_v04' || (receiptOnly && config.mode === 'development_receipt_v04'))
     && ['readRoute', 'readConsent'].every(name => typeof t[name] === 'function')
     && (Object.hasOwn(t, 'callIndex') ? !Object.hasOwn(t, 'readConversation') : typeof t.readConversation === 'function')
-    && typeof effects?.commit === 'function' && typeof effects.verify === 'function'
+    && (aliasReplay || typeof effects?.commit === 'function') && typeof effects.verify === 'function'
     && typeof effects.verifyNotification === 'function');
   if (config.mailAliasOnly === true) {
+    if (aliasReplay) exact(effects, ['projectId', 'readAnsweredCall', 'readProgress', 'readProgressBatch',
+      'verify', 'verifyNotification', 'readAliasArrival']);
     check(t.tablet && typeof effects.readAliasArrival === 'function' && config.readInbox === undefined
       && config.readOffice === undefined && t.tablet.readOffice === undefined);
   } else if (t.tablet) {
@@ -57,7 +60,8 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   const watchdog = t.watchdog && Object.freeze({ ...t.watchdog });
   const handoff = t.tablet && watchdog && createLegReader({ get: watchdog.get, connectionId, timeoutMs });
   if (handoff || receiptOnly) check(effects.projectId === t.tablet.projectId
-    && ['readAnsweredCall', 'recordProgress', 'readProgress', 'readProgressBatch']
+    && (aliasReplay || typeof effects.recordProgress === 'function')
+    && ['readAnsweredCall', 'readProgress', 'readProgressBatch']
       .every(name => typeof effects[name] === 'function'));
   if (handoff) check(['recordAnswer', 'readAnswer', 'stopCall', 'stopReservedLeg', 'requireOpen', 'requireMonitor']
       .every(name => typeof effects[name] === 'function'));

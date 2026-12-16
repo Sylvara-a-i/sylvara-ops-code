@@ -59,7 +59,9 @@ function client({ app, projectId }, name) {
 // Both private writers and the operator pin their table and exact row shape
 // at module load. No caller input can select the destination or columns.
 function tableInsert(name, columns, accepts) {
-  if (name !== 'DemoOperatorEventsV1' && name !== 'DemoVoiceEffectsV1') throw new Error('Invalid Development table.');
+  if (!['DemoOperatorEventsV1', 'DemoVoiceEffectsV1', 'DemoMailEnrollmentV1'].includes(name)) {
+    throw new Error('Invalid Development table.');
+  }
   const fields = Object.freeze([...columns]);
   return async (writer, row) => {
     try {

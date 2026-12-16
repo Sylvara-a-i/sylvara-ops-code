@@ -84,6 +84,14 @@ signed arrival, wrong request, a policy change on restart, withdrawal and
 lost responses. No mailbox grant, live notification, independent delivery
 or office acknowledgment follows from this evidence.
 
+The [enrollment package](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#one-time-mail-enrollment)
+can quarantine one encrypted setup candidate in Development. Synthetic
+tests cover competing registrations, a stalled read and a lost response.
+The tablet has a read-only projection and the listener has one arrival
+operation. These source changes do not establish the origin of a setup
+event. No registration, protected key installation or signed challenge
+has been verified with Mail.
+
 The [Form 2 sender](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md#development-email-verification)
 has a separate project, permission and proof lifecycle. Its one-attempt
 transport is source only. Keep it disabled pending isolated qualification.
@@ -225,7 +233,13 @@ was installed only in Development. Readback showed the registered client,
 the expected redirect and unchanged functions. With an existing session,
 the original login link reached Prepare in the same desktop browser.
 Signed-out access showed the login page and direct Prepare returned 401.
-Repeat after the next fresh sign-in on the physical iPad.
+The operator subsequently reported the same platform denial in regular
+and Private Safari. The confirmed user was enabled. Desktop login with an
+existing session still worked. The installed first client forwarded even
+a signed-out visitor directly to the protected page. The revised
+[launcher](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-client/index.html)
+checks access before navigating. Require a fresh physical iPad sign-in
+and bookmark reopen before accepting this path.
 
 The [operator rebuild](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/248)
 matched the reviewed package. Development readback showed the operator

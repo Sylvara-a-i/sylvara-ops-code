@@ -10,6 +10,15 @@ const { refreshReceipt } = require('./notifications');
 const { current } = require('./development-operator');
 const { findLink } = require('./tablet-binding');
 const { authenticateAliasEvent } = require('./alias-event');
+const { isAliasEffects } = require('./catalyst-effects');
+
+function requireAliasMail(mail) {
+  const fields = ['enabled', 'aliasOnly', 'readerOnly', 'environment', 'dataCenter',
+    'projectId', 'orgId', 'mailFrom', 'qaMailbox'];
+  exact(mail, fields);
+  check(Reflect.ownKeys(mail).length === fields.length && mail.enabled === true
+    && mail.aliasOnly === true && mail.readerOnly === true);
+}
 
 // Keep reservation, proof and encrypted checkpoint writes tied to the
 // verified request. No assignment, command, send or human action is exposed.
@@ -21,16 +30,11 @@ function receiptEffects(store, signal, active, checkInbox, aliasOnly) {
     active();
     return value;
   };
-  return Object.freeze({
+  const reads = {
     projectId: store.projectId,
     readProgress: read(store.readProgress),
     readProgressBatch: read(store.readProgressBatch),
     verifyNotification: read(store.verifyNotification),
-    ...(aliasOnly && { async readAliasArrival(row, winner, parent) {
-      check(!checkInbox && operation && row.operationKey === operation && row.callKey === call && parent === signal);
-      return read(store.readAliasArrival)(row, winner, signal);
-    } }),
-    readInboxClosed: read(store.readInboxClosed),
     async readAnsweredCall(key) {
       check(!call || call === key);
       const result = await read(store.readAnsweredCall)(key);
@@ -45,6 +49,16 @@ function receiptEffects(store, signal, active, checkInbox, aliasOnly) {
       }
       return result;
     },
+  };
+  // Even the receiver's replay is read-only. The arrival write remains
+  // outside the runtime and follows verification of the signed event.
+  if (aliasOnly) return Object.freeze({ ...reads, async readAliasArrival(row, winner, parent) {
+    check(!checkInbox && operation && row.operationKey === operation && row.callKey === call && parent === signal);
+    return read(store.readAliasArrival)(row, winner, signal);
+  } });
+  return Object.freeze({
+    ...reads,
+    readInboxClosed: read(store.readInboxClosed),
     reserveInboxCheck(row, winner, now, parent) {
       active();
       check(checkInbox && operation && row.operationKey === operation && row.callKey === call && parent === signal);
@@ -91,19 +105,21 @@ function createReader(settings, onAlias) {
   const { get, readEvidence } = callIndex;
   check([readRoute, readConsent, readApproval, get, readEvidence].every(fn => typeof fn === 'function')
     && get !== readEvidence && Buffer.isBuffer(callIndex.key) && callIndex.key.length === 32
-    && Object.isFrozen(effects) && effects.projectId === projectId
-    && ['readAnsweredCall', 'readProgress', 'readProgressBatch', 'verify', 'verifyNotification',
-      'reserveInboxCheck', 'readInboxClosed', 'commit', 'recordProgress'].every(name => typeof effects[name] === 'function'));
+    && Object.isFrozen(effects) && effects.projectId === projectId);
   const indexKey = Buffer.from(callIndex.key);
   const sdkConfig = auditor.config;
   const { qaMailbox, mailFrom, audit, inboxAccountId, inboxFolderId, orgId } = mail;
   const aliasOnly = mail.aliasOnly === true;
-  if (aliasOnly) check(typeof effects.readAliasArrival === 'function' && typeof orgId === 'string'
+  if (aliasOnly) check(isAliasEffects(effects, Boolean(onAlias)) && typeof orgId === 'string'
     && /^[1-9]\d{0,29}$/.test(orgId) && mailFrom.toLowerCase() !== qaMailbox.toLowerCase());
-  else check(!onAlias && mail.aliasOnly === undefined);
+  else check(!onAlias && mail.aliasOnly === undefined
+    && ['readAnsweredCall', 'readProgress', 'readProgressBatch', 'verify', 'verifyNotification',
+      'reserveInboxCheck', 'readInboxClosed', 'commit', 'recordProgress'].every(name => typeof effects[name] === 'function'));
   function requireTarget() {
-    if (aliasOnly) exact(mail, ['enabled', 'aliasOnly', 'readerOnly', 'environment', 'dataCenter',
-      'projectId', 'orgId', 'mailFrom', 'qaMailbox']);
+    if (aliasOnly) {
+      check(settings.telnyx === telnyx && telnyx.effects === effects);
+      requireAliasMail(mail);
+    }
     check(settings.enabled === true && env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development'
       && env.ZC_SECURE?.toLowerCase() !== 'override' && binding.origin === origin
       && binding.job.projectId === projectId && binding.operatorDigest === operator
@@ -186,7 +202,8 @@ function createDevelopmentAliasReceiver(settings, signingKey) {
   const { operatorDigest: operator, job: { projectId } } = binding;
   const { mailFrom: from, qaMailbox: to } = mail;
   const { effects, tablet: { auditor } } = telnyx;
-  check(mail.aliasOnly === true && typeof effects.recordAliasArrival === 'function'
+  requireAliasMail(mail);
+  check(isAliasEffects(effects, true) && effects.projectId === projectId
     && Buffer.isBuffer(signingKey) && signingKey.length >= 32 && signingKey.length <= 256
     && [settings.keySecret, settings.eventSecret, telnyx.callIndex.key].every(k => !signingKey.equals(Buffer.from(k))));
   const secret = Buffer.from(signingKey);

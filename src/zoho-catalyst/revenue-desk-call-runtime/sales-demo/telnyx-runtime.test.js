@@ -9,9 +9,9 @@ const { dirname, join } = require('node:path');
 const { catalystSender, originalMail, mailTarget, fixture, company, keySecret, mailFrom, qaMailbox, NOW,
   finalNumber, empty, origin } = require('./demo-fixture');
 const { createZohoMailAdapter } = require('./zoho-mail');
-const { createDevelopmentReceiptReader } = require('./development-receipt-reader');
+const { createDevelopmentReceiptReader, createDevelopmentAliasReceiver } = require('./development-receipt-reader');
 const { createAliasWebhook } = require('./alias-webhook');
-const { createCatalystEffects } = require('./catalyst-effects');
+const { createCatalystEffects, createAliasEffects, createEffectRows } = require('./catalyst-effects');
 const { preparePlan } = require('./evidence');
 const { receptionistTemplate } = require('./telnyx-template');
 
@@ -64,6 +64,7 @@ function cloud() {
     assert.equal(q, 'SELECT * FROM DemoVoiceEffectsV1 WHERE ' + where + ' LIMIT ' + (keys.length + 1));
     const result = keys.reverse().flatMap(key => {
       const row = rows.get(key);
+      state.onRead?.(key);
       if (row?.KIND === 'notification') state.onNotificationRead?.();
       return !row || state.hide || state.hideKind === row.KIND ? []
         : [{ DemoVoiceEffectsV1: state.mismatch ? { ...row, CONTENT: 'changed' } : row }];
@@ -78,7 +79,9 @@ function cloud() {
   } }) };
   const options = { environment: 'development', writer, auditor, table: 'DemoVoiceEffectsV1', keySecret, timeoutMs: 300 };
   const open = () => createCatalystEffects(options, insert);
-  return { options, open, store: open(), state, rows };
+  const { writer: excluded, ...auditOnly } = options;
+  const alias = receiver => receiver ? createAliasEffects(options, insert) : createAliasEffects(auditOnly);
+  return { options, open, alias, store: open(), state, rows };
 }
 
 function mailboxSettings(f, readerOnly) {
@@ -646,7 +649,7 @@ test('two cold Catalyst binders converge on one assignment that cannot be rearme
   assert.deepEqual(f.commands.map(c => c.action), ['answer']);
 });
 
-function receiptHost({ f, device, env }) {
+function receiptHost({ f, device, env }, effects = f.provider.open()) {
   const { readRoute, readConsent, callIndex } = f.telnyx;
   Object.freeze(device.auditor.config);
   return {
@@ -658,7 +661,7 @@ function receiptHost({ f, device, env }) {
     },
     mail: mailboxSettings(f, true),
     telnyx: { assistantId, assistantVersionId, connectionId, model, noticeMediaName, noticeVersion: 'notice-1',
-      templateRevision: 7, readRoute, readConsent, callIndex, effects: f.provider.open(),
+      templateRevision: 7, readRoute, readConsent, callIndex, effects,
       tablet: { auditor: device.auditor, readApproval: () => [device.state.authority] } },
   };
 }
@@ -690,8 +693,8 @@ async function callbackRequest(t, { acceptanceDelay = 0, selection, aliasOnly = 
   return fixture;
 }
 
-function aliasHost(fixture) {
-  const host = receiptHost(fixture);
+function aliasHost(fixture, receiver = false) {
+  const host = receiptHost(fixture, fixture.f.provider.alias(receiver));
   host.mail = { enabled: true, aliasOnly: true, readerOnly: true, environment: 'Development',
     dataCenter: 'US', mailFrom, qaMailbox, ...mailTarget };
   return host;
@@ -712,12 +715,40 @@ function aliasPost(fixture) {
       ...options.req,
     });
     const res = { setHeader() {}, end(value) { this.body = value; } };
-    await createAliasWebhook({ settings: aliasHost(fixture), signingKey, initialize: () => ({ config }),
+    await createAliasWebhook({ settings: aliasHost(fixture, true), signingKey, initialize: () => ({ config }),
       ...options.host })(req, res);
     assert.deepEqual(JSON.parse(res.body), { accepted: res.statusCode === 200 });
     return res.statusCode;
   };
 }
+
+test('cold alias display and listener reject swapped, copied and full worker authority before replay', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true });
+  const { f, device, link } = fixture;
+  const before = f.provider.state.reads;
+  const size = f.provider.rows.size;
+  const host = aliasHost(fixture);
+  const display = host.telnyx.effects;
+  const listener = aliasHost(fixture, true).telnyx.effects;
+  const signingKey = randomBytes(32);
+  const read = createDevelopmentReceiptReader(host);
+  for (const effects of [display, listener, f.provider.open(), Object.freeze({ ...display }),
+    Object.freeze({ ...listener }), Object.freeze({ ...display, submit() {} })]) {
+    host.telnyx.effects = effects;
+    if (effects !== display) assert.throws(() => createDevelopmentReceiptReader(host));
+    if (effects !== listener) assert.throws(() => createDevelopmentAliasReceiver(host, signingKey));
+  }
+  await assert.rejects(read(device.scope, link, AbortSignal.timeout(5000)));
+  for (const extra of [{ outbound: {} }, { audit: {} }, { submit() {} }, { readInbox() {} }, { readerOnly: false }]) {
+    const settings = aliasHost(fixture, true);
+    Object.assign(settings.mail, extra);
+    assert.throws(() => createDevelopmentAliasReceiver(settings, signingKey));
+    settings.telnyx.effects = display;
+    assert.throws(() => createDevelopmentReceiptReader(settings));
+  }
+  assert.equal(f.provider.state.reads, before);
+  assert.equal(f.provider.rows.size, size);
+});
 
 test('one signed alias event survives lost storage reply and restart without any inbox or office action', async t => {
   const fixture = await callbackRequest(t, { aliasOnly: true });
@@ -729,6 +760,7 @@ test('one signed alias event survives lost storage reply and restart without any
   await assert.rejects(reader()(device.scope, link, AbortSignal.timeout(5000), true));
   assert.equal(f.provider.state.reads, before);
   const page = await device.page('/request', reader());
+  assert.equal(f.provider.rows.size, size);
   assert.match(page.body, /Check for update/);
   assert.doesNotMatch(page.body, /Received by Sylvara|check-inbox/);
   const path = /href="([^"]+)">Check for update/.exec(page.body)[1];
@@ -769,18 +801,21 @@ test('a stop or expiry during the last independent pair read prevents a new obse
     const fixture = await callbackRequest(t, { aliasOnly: true });
     const { f, device } = fixture;
     const size = f.provider.rows.size;
-    const settings = aliasHost(fixture);
-    const store = settings.telnyx.effects;
+    const key = f.state.submitted[0].subject.split(' ').at(-1);
+    const arrival = createEffectRows(keySecret).digest('operation', 'alias_arrival', key);
+    let lookups = 0;
     let withdrawn = false;
-    settings.telnyx.effects = Object.freeze({ ...store, recordAliasArrival(...args) {
+    f.provider.state.onRead = operation => {
+      // The first lookup rebuilds the display. The second checks for a
+      // prior arrival immediately before verifying the pair for insertion.
+      if (operation !== arrival || ++lookups !== 2) return;
       f.provider.state.onNotificationRead = () => {
         withdrawn = true;
         if (stop) device.stop();
         else f.state.at += 60001;
       };
-      return store.recordAliasArrival(...args);
-    } });
-    assert.equal(await aliasPost(fixture)({}, { host: { settings } }), 409);
+    };
+    assert.equal(await aliasPost(fixture)(), 409);
     assert.equal(withdrawn, true);
     assert.equal(f.provider.rows.size, size);
     assert.equal(f.state.submitted.length, 1);
