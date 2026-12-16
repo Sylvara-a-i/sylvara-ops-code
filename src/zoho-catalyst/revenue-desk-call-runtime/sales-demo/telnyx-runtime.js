@@ -132,6 +132,9 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
 
   async function disconnect(event, key, exclusiveAnswer = false) {
     if (step(key, 'call.hangup') || step(key, 'hangup')) return;
+    // Historical settlement has no voice command authority. The independent
+    // monitor retains its own containment path for a still-live original leg.
+    if (step(key, 'private_settlement')) return;
     const id = randomUUID();
     if (put(key, 'hangup', { id })) {
       try {
@@ -193,11 +196,33 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     return plan;
   }
 
-  async function recover(key, event) {
+  async function recover(key, event, terminal = false) {
     const { answer, legRef } = await originalAnswer(event, key);
-    const plan = await tablet.recoverAssignment(answer);
-    const state = await progress.hydrate(key, plan, answer, legRef);
+    const { plan, closedAt } = terminal ? await tablet.terminalAssignment(answer, key)
+      : { plan: await tablet.recoverAssignment(answer) };
+    if (closedAt !== undefined && event) {
+      check(event.at <= closedAt && (event.type !== 'call.conversation.created' || event.at < closedAt));
+    }
+    const state = await progress.hydrate(key, plan, answer, legRef, closedAt);
+    if (closedAt !== undefined) put(key, 'private_settlement', closedAt);
     return { plan, state };
+  }
+
+  async function verifySettlement(key, plan) {
+    if (!progress) return;
+    // Confirmation and storage reads can outlive the active assignment.
+    // Never change authority mid-join. Require fresh evidence on redelivery.
+    try {
+      const cutoff = step(key, 'private_settlement');
+      if (cutoff === null) {
+        await tablet.requireAssignment(plan);
+        ledger.active(plan);
+      } else {
+        const { answer } = await originalAnswer(null, key);
+        const fresh = await tablet.terminalAssignment(answer, key);
+        check(fresh.closedAt === cutoff && ledger.isClosed(plan) && isDeepStrictEqual(fresh.plan, plan));
+      }
+    } catch { throw new PendingRead(); }
   }
 
   // A GET may rebuild the local projection and verify a prior claim. It
@@ -418,6 +443,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     // event or separate SIP bridge is constructed for a same-leg conversation.
     const record = (kind, facts) => ledger.observe(plan, mapping,
       { kind, common, facts, digest: evidenceDigest(keySecret, { kind, common, facts }) });
+    await verifySettlement(key, plan);
     check(!step(key, 'blocked'));
     put(key, 'usage', usage);
     const first = record('call_ended', null);
@@ -426,6 +452,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     if (!['created', 'replay'].includes(state)) return state;
     const row = ledger.current(plan);
     if (progress) await progress.requireClear(key);
+    if (!readOnly) await verifySettlement(key, plan);
     if (!readOnly && put(key, 'request_claimed', row.payloadDigest)) {
       await effects.commit('request', mapping.operationKey, row.payloadDigest, row.report);
     } else {
@@ -434,6 +461,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       // original worker's still-unspent right before it commits.
       if (readOnly) put(key, 'request_claimed', row.payloadDigest);
     }
+    if (step(key, 'private_settlement')) return 'private_settlement';
     if (mail && fields.action === 'internal_review') {
       await mail.restore(plan, row);
       if (ledger.current(plan).status) return 'replay';
@@ -470,7 +498,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     try {
       const payload = authenticateTool(wire.verifyTool(request), toolSecret);
       const key = 'call_' + payload.visit_ref;
-      const plan = progress ? (await recover(key)).plan : restoreCall(key);
+      const plan = progress ? (await recover(key, null, true)).plan : restoreCall(key);
       const created = step(key, 'call.conversation.created');
       check(created && !step(key, 'blocked') && step(key, 'started')?.conversation === created.conversation);
       // Only the independent final confirmation can supply a durable phone
@@ -485,7 +513,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       stagedKey = key;
       if (progress) await progress.save(key, 'intake', fields);
       put(key, 'intake', fields);
-      if (progress) await recover(key);
+      if (progress) await recover(key, null, true);
       return await settle(key, plan);
     } catch (error) {
       // An authenticated tool can be the final input. A contradictory final
@@ -512,7 +540,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         // leg even when the original worker cannot complete its journal.
         if (type === 'call.hangup') await effects.stopReservedLeg(stopKey(event), seal('leg', event.legId));
         let restored;
-        try { restored = await recover(key, event); }
+        try {
+          const terminal = ['call.hangup', 'call.conversation.created', 'call.conversation.ended'].includes(type);
+          restored = await recover(key, event, terminal);
+        }
         catch (error) {
           // A signed digit may beat the answer receipt. Inhibit only the
           // reserved leg so a delayed acknowledgment cannot permit playback.
@@ -584,7 +615,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         put(key, type, { ...stamp, normal: payload.hangup_cause === 'normal_clearing' });
         if (progress) {
           await progress.save(key, 'hangup', step(key, type));
-          await recover(key, event);
+          await recover(key, event, true);
         }
         if (step(key, 'blocked') || !step(key, 'call.gather.ended')) return 'stopped';
         return await settle(key, plan);
@@ -608,7 +639,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
           if (progress) await progress.save(key, 'created', { stamp: step(key, type),
             sessionId: event.sessionId, legId: event.legId, conversationId: payload.conversation_id });
         }
-        if (progress) await recover(key, event);
+        if (progress) await recover(key, event, true);
         return await settle(key, plan);
       }
       usable(key, plan);

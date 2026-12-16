@@ -5,6 +5,7 @@
 // can be passed to compare or commit. Nothing in functions/ imports this file.
 const { isDeepStrictEqual: same } = require("node:util");
 const { createReviewSource } = require("./evidence-first");
+const { requireReadyPreimage } = require("./single-use-policy");
 const { createCrmClient, READ_FIELDS } = require("../functions/revenue_leak_test_setup_form/lib/crm-client");
 const { withOperationTimeout } = require("../functions/revenue_leak_test_setup_form/lib/operation-timeout");
 const { createCatalystSessionStore } = require("../functions/revenue_leak_test_setup_form/lib/session-store");
@@ -189,8 +190,7 @@ function buildReviewer(dependencies, {
     });
     await issueRead(reader.preflightWriterOrganization);
     const existing = await preimage(reader, issueRead);
-    const { requireReadyPreimage } = require("./single-use-policy");
-    requireReadyPreimage(existing, policy.scope);
+    requireReadyPreimage(existing, policy.scope, config.form2FieldTeamSizeBands);
     // Another request may have claimed the Deal while CRM was read. Repeat
     // both checks, then revalidate the grant and authority before issuance.
     requireMatch(!await issueRead(() => sessions.readByIssueRequestKey(issueRequestKey)) &&
@@ -216,7 +216,7 @@ function buildReviewer(dependencies, {
     const disclosure = policy && await policy.confirm();
     const id = await closed();
     const existing = await preimage();
-    if (policy) requireMatch(existing.deal.Intake_Submission_ID === policy.scope.journeyId);
+    if (policy) requireReadyPreimage(existing, policy.scope, config.form2FieldTeamSizeBands);
     const evidence = { ...await source.compare(existing), existing, disclosure };
     requireMatch(id === evidence.session.rowId && await closed() === id);
     // For the isolated PUT, bracket both native verification and the
@@ -309,6 +309,11 @@ function buildReviewer(dependencies, {
       if (policy) {
         const { requireSingleUseSetup } = require("./deal-entry-receipt");
         requireSingleUseSetup(existing, evidence.proposed);
+        // Forms accepts 255 characters here. The Voice configuration accepts
+        // 120. Hold the signed submission before spending the unique claim.
+        const { dealUpdate } = evidence.proposed;
+        requireMatch([dealUpdate.Alert_Recipient_Name, dealUpdate.Forwarding_Administrator_Name,
+          dealUpdate.Rollback_Contact_Name].every(name => name.length <= 120));
       }
       const expires = () => Math.min(intent.expiresAt, Date.parse(session.expiresAt),
         Date.parse(revision.handleExpiresAt), claim ? Date.parse(claim.leaseExpiresAt) : Infinity);

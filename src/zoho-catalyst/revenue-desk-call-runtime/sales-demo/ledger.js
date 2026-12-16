@@ -29,11 +29,13 @@ function openLedger(filename, now, verifyPair) {
     }
   }
 
-  function insertVisit(plan, prepared) {
+  function insertVisit(plan, prepared, closed = null) {
     const { visitKey, authorizationId, journeyId, opensAt, expiresAt } = plan.route;
-    check(Number.isSafeInteger(prepared) && opensAt <= prepared && prepared <= now() && now() < expiresAt);
-    check(run('INSERT INTO DemoVisits VALUES (?,?,?,?,?,?,?,?,NULL)', visitKey, plan.owner,
-      plan.lineKey, authorizationId, journeyId, JSON.stringify(plan), prepared, expiresAt) === 1);
+    check(Number.isSafeInteger(prepared) && opensAt <= prepared && prepared <= now() && prepared < expiresAt);
+    check(closed === null ? now() < expiresAt
+      : Number.isSafeInteger(closed) && prepared < closed && closed <= now() && closed <= expiresAt);
+    check(run('INSERT INTO DemoVisits VALUES (?,?,?,?,?,?,?,?,?)', visitKey, plan.owner,
+      plan.lineKey, authorizationId, journeyId, JSON.stringify(plan), prepared, expiresAt, closed) === 1);
   }
 
   function prepare(plan) {
@@ -71,6 +73,14 @@ function openLedger(filename, now, verifyPair) {
     });
   }
 
+  function insertAdmission(visitKey, mapping) {
+    const { callKey, admissionKey, operationKey, carrierCallRef, carrierLegRef, consentReceiptRef } = mapping;
+    return run(`INSERT INTO DemoCalls
+      (visitKey,callKey,admissionKey,operationKey,parent,bridge,receipt,mapping)
+      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`, visitKey, callKey, admissionKey, operationKey,
+    carrierCallRef, carrierLegRef, consentReceiptRef, JSON.stringify(mapping)) === 1;
+  }
+
   function admissions(plan) {
     const { visitKey } = plan.route;
     return {
@@ -78,11 +88,7 @@ function openLedger(filename, now, verifyPair) {
       claim(mapping) {
         return transaction(() => {
           active(plan);
-          const { callKey, admissionKey, operationKey, carrierCallRef, carrierLegRef, consentReceiptRef } = mapping;
-          return run(`INSERT INTO DemoCalls
-            (visitKey,callKey,admissionKey,operationKey,parent,bridge,receipt,mapping)
-            VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`, visitKey, callKey, admissionKey, operationKey,
-          carrierCallRef, carrierLegRef, consentReceiptRef, JSON.stringify(mapping)) === 1;
+          return insertAdmission(visitKey, mapping);
         });
       },
       find(callKey) {
@@ -236,8 +242,7 @@ function openLedger(filename, now, verifyPair) {
     });
   }
 
-  function bindCall(plan, callKey, identity) {
-    active(plan);
+  function cacheCall(plan, callKey, identity) {
     run('INSERT INTO DemoVoiceCalls VALUES (?,?,?) ON CONFLICT DO NOTHING',
       plan.route.visitKey, callKey, identity);
     const row = get('SELECT * FROM DemoVoiceCalls WHERE callKey=?', callKey);
@@ -254,7 +259,10 @@ function openLedger(filename, now, verifyPair) {
     transition: transaction,
     unresolved: () => Boolean(get(`SELECT 1 FROM DemoVoiceCalls c WHERE NOT EXISTS
       (SELECT 1 FROM DemoVoiceSteps s WHERE s.callKey=c.callKey AND s.stage='call.hangup') LIMIT 1`)),
-    bind: (plan, key, identity) => transaction(() => bindCall(plan, key, identity)),
+    bind: (plan, key, identity) => transaction(() => {
+      active(plan);
+      cacheCall(plan, key, identity);
+    }),
     // Install the verified historical facts as one local cache entry. Never
     // reprepare, extend or reopen a visit to make a late event fit.
     restoreAnswer(plan, callKey, answer, storeSteps) {
@@ -262,7 +270,28 @@ function openLedger(filename, now, verifyPair) {
         check(plan.route.visitKey === answer.visit);
         if (!get('SELECT 1 FROM DemoVisits WHERE visitKey=?', answer.visit)) insertVisit(plan, answer.prepared);
         check(active(plan) === answer.prepared);
-        bindCall(plan, callKey, answer.identity);
+        cacheCall(plan, callKey, answer.identity);
+        storeSteps();
+      });
+    },
+    // Only rehydrate an independently verified, already admitted call.
+    // Insert it closed so it cannot displace the new owner of the line.
+    restoreClosed(plan, callKey, answer, closedAt, mapping, storeSteps) {
+      transaction(() => {
+        check(plan.route.visitKey === answer.visit && mapping.callKey === callKey
+          && Number.isSafeInteger(closedAt) && answer.prepared < closedAt
+          && closedAt <= now() && closedAt <= plan.route.expiresAt);
+        if (!get('SELECT 1 FROM DemoVisits WHERE visitKey=?', answer.visit)) {
+          insertVisit(plan, answer.prepared, closedAt);
+        }
+        const saved = visit(plan);
+        check(saved.prepared === answer.prepared && (saved.closed === null || saved.closed === closedAt));
+        if (saved.closed === null) {
+          check(run('UPDATE DemoVisits SET closed=? WHERE visitKey=? AND closed IS NULL', closedAt, answer.visit) === 1);
+        }
+        cacheCall(plan, callKey, answer.identity);
+        insertAdmission(answer.visit, mapping);
+        check(JSON.stringify(admissions(plan).find(callKey)?.mapping) === JSON.stringify(mapping));
         storeSteps();
       });
     },

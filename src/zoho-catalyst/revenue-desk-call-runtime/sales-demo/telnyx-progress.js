@@ -78,7 +78,7 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
     check(await load(call, 'blocked') === null);
   }
 
-  async function hydrate(call, plan, answer, legRef) {
+  async function hydrate(call, plan, answer, legRef, closedAt) {
     const readCommand = async stage => verifyCommand(call, plan, answer, legRef, stage,
       await effects.readProgress({ callKey: call, stage }));
     // A command is single-use even when the response is lost. Missing
@@ -95,6 +95,13 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
       && start.event.at - gather.event.at <= plan.route.keypadWindowMs));
     check(!(created || ended) || start);
     check(!intake || created);
+    if (closedAt !== undefined) {
+      // A signed terminal can arrive late. It cannot manufacture an
+      // admission or extend the time in which the conversation ran.
+      check(start && start.acknowledgedAt < closedAt
+        && (!created || created.stamp.at < closedAt)
+        && (!ended || ended.at <= closedAt) && (!hangup || hangup.at <= closedAt));
+    }
     if (start) {
       const { mapping, started, starting } = start;
       check(mapping.callKey === call && mapping.provider === 'telnyx'
@@ -107,7 +114,7 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
       await effects.verify('admission', answer.visit, mapping.admissionKey, null, mapping);
     }
     await requireClear(call);
-    voice.restoreAnswer(plan, call, answer, () => {
+    const storeSteps = () => {
       put(call, 'call.initiated', { id: answer.eventId, at: answer.initiatedAt, digest: answer.eventDigest,
         identity: answer.identity, release, visit: answer.visit });
       put(call, 'command.answer', { id: answer.owner, binding: answer.binding, at: answer.commandAt });
@@ -133,10 +140,12 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
           payload: { conversation_id: created.conversationId } });
       } else check(!step(call, 'call.conversation.created'));
       check(!step(call, 'blocked'));
-    });
+    };
+    if (closedAt === undefined) voice.restoreAnswer(plan, call, answer, storeSteps);
+    else voice.restoreClosed(plan, call, answer, closedAt, start.mapping, storeSteps);
     if (start) {
       const store = ledger.admissions(plan);
-      if (!store.find(call)) store.claim(start.mapping);
+      if (closedAt === undefined && !store.find(call)) store.claim(start.mapping);
       check(same(store.find(call)?.mapping, start.mapping));
     }
     return { playback, playing, gather, start, created, ended, hangup, intake };

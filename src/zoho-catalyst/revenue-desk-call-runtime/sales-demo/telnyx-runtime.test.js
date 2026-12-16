@@ -246,15 +246,15 @@ async function linkedTablet(f) {
   const config = { projectId: '101', environment: 'Development' };
   const auditor = { config, zcql: () => ({ executeZCQLQuery(sql) {
     assert.ok(sql.startsWith('SELECT * FROM DemoOperatorEventsV1 WHERE '));
-    const key = /WHERE OPERATION_KEY = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
-    const rows = key ? journal.filter(r => r.OPERATION_KEY === key[1])
+    const key = /WHERE (OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
+    const rows = key ? journal.filter(r => r[key[1]] === key[2])
       : journal.filter(r => r.EVENT_KIND === 'visit').slice(-1);
     return rows.map(r => ({ DemoOperatorEventsV1: r }));
   } }) };
   const session = { config, userManagement: () => ({ getCurrentUser: () => ({ status: 'ACTIVE',
     user_id: '11', email_id: email, role_details: { role_name: 'App User' }, is_confirmed: true }) }) };
   const tablet = f.useTablet({ writer, auditor, operator, projectId: scope.projectId,
-    readApproval: () => [state.authority] });
+    readApproval: ref => state.readApproval ? state.readApproval(ref) : [state.authority] });
   const restart = () => f.restart().telnyx.tablet;
   function changeVisit(next) {
     const previous = journal.findLast(row => row.EVENT_KIND === 'visit').REVISION_KEY;
@@ -494,6 +494,118 @@ async function separateWorkers(t) {
   await next(f.packet('conversation.created', 6800, { conversation_id: f.record.conversation }), 'waiting');
   return { ...fixture, next };
 }
+
+async function delayedCall(t, closure, lateTool = false) {
+  const { f, device, link } = await separateWorkers(t);
+  const tool = f.tool();
+  if (!lateTool) assert.equal(await f.cold().tool(tool), 'waiting');
+  const ended = f.ended();
+  const hangup = f.hangup();
+  const { authority } = device.state;
+  const callKey = 'call_' + JSON.parse(tool.body).visit_ref;
+  f.state.at++;
+  const expired = closure === 'expired';
+  const decision = { ...authority, callKey, closedAt: expired ? authority.expiresAt : f.state.at,
+    status: 'verified_settlement' };
+  if (expired) f.state.at = authority.expiresAt + 1;
+  else device.stop();
+  if (closure === 'replacement') {
+    device.changeVisit({ ...device.scope.visit, companyName: 'Meadow Plumbing', expiresAt: f.state.at + 900000 });
+  }
+  device.state.readApproval = ref => ref.callKey ? [decision] : [authority];
+  return { f, device, link, decision, tool, ended, hangup };
+}
+
+test('cold workers settle only the original admitted call after Stop, replacement or expiry', async t => {
+  for (const closure of ['stopped', 'replacement', 'expired']) {
+    for (const reverse of [false, true]) {
+      const { f, device, link, ended, hangup } = await delayedCall(t, closure);
+      const events = reverse ? [hangup, ended] : [ended, hangup];
+      const commands = f.commands.length;
+      assert.equal(await f.cold().receive(events[0]), 'waiting', closure);
+      const peer = f.cold();
+      assert.equal(await peer.receive(events[1]), 'private_settlement', closure);
+      assert.equal(await f.cold().receive(events[1]), 'private_settlement');
+      assert.equal(peer.rows('DemoVisits')[0].visitKey, device.visitKey);
+      assert.ok(peer.rows('DemoVisits')[0].closed);
+      assert.equal(peer.rows('DemoRequests').length, 1);
+      assert.equal(peer.rows('DemoNotifications').length, 0);
+      await assert.rejects(peer.tablet.readResult(device.scope, link));
+      const page = await device.page('/request', f.cold().tablet.readResult);
+      assert.doesNotMatch(page.body, /Fictional slow drain|Alex Sample|5550109/);
+      if (closure === 'replacement') assert.match(page.body, /Meadow Plumbing/);
+      assert.equal([...f.provider.rows.values()].filter(r => r.KIND === 'request').length, 1);
+      assert.equal([...f.provider.rows.values()].some(r => r.KIND === 'notification'), false);
+      assert.equal(f.commands.length, commands);
+      assert.equal(f.state.submitted.length, 0);
+    }
+  }
+});
+
+test('late authenticated intake after both terminal events never opens a send on restart', async t => {
+  const { f, tool, ended, hangup } = await delayedCall(t, 'replacement', true);
+  const peer = f.cold();
+  assert.equal(await peer.receive(ended), 'waiting');
+  assert.equal(await peer.receive(hangup), 'waiting');
+  assert.equal(await peer.tool(tool), 'private_settlement');
+  assert.equal(await f.cold().tool(tool), 'private_settlement');
+  assert.equal([...f.provider.rows.values()].filter(r => r.KIND === 'request').length, 1);
+  assert.equal(f.state.submitted.length, 0);
+});
+
+test('private recovery rejects missing evidence, revoked permission and activity past closure', async t => {
+  for (const fault of ['approval', 'active', 'wrong-call', 'wrong-cutoff', 'removed', 'duplicate',
+    'wrong-link', 'revoked', 'withdrawn', 'late', 'version', 'missing-admission']) {
+    const { f, device, decision, ended, hangup } = await delayedCall(t, 'stopped');
+    const { journal } = device.state;
+    if (fault === 'approval') device.state.readApproval = () => [];
+    if (fault === 'active') delete device.state.readApproval;
+    if (fault === 'wrong-call') decision.callKey = 'call_' + '9'.repeat(64);
+    if (fault === 'wrong-cutoff') decision.closedAt--;
+    if (fault === 'removed') journal.shift();
+    if (fault === 'duplicate') journal.push(journal[0]);
+    if (fault === 'wrong-link') journal[1].CONTENT = JSON.stringify({ ...JSON.parse(journal[1].CONTENT), seal: '0'.repeat(64) });
+    if (fault === 'revoked') decision.status = 'revoked';
+    if (fault === 'withdrawn') f.consent.status = 'withdrawn';
+    if (fault === 'version') f.state.conversationPatch = { assistantVersionId: 'other' };
+    if (fault === 'missing-admission') f.provider.state.hideKind = 'admission';
+    const commands = f.commands.length;
+    await f.cold().receive(ended);
+    const final = fault === 'late' ? f.packet('hangup', 9200, { hangup_cause: 'normal_clearing' }) : hangup;
+    assert.equal(await f.cold().receive(final), 'hold', fault);
+    assert.equal([...f.provider.rows.values()].some(r => r.KIND === 'request'), false, fault);
+    assert.equal(f.commands.length, commands, fault);
+    assert.equal(f.state.submitted.length, 0, fault);
+  }
+});
+
+test('a changed visit or permission during final confirmation cannot persist a fresh request', async t => {
+  for (const fault of ['stopped', 'revoked', 'expired', 'restoring']) {
+    const { f, device } = await separateWorkers(t);
+    await f.cold().tool(f.tool());
+    await f.cold().receive(f.ended());
+    const packet = f.hangup();
+    const peer = f.cold({
+      readConfirmation(callKey) {
+        const { admissionKey } = peer.rows('DemoCalls').find(c => c.callKey === callKey);
+        if (fault === 'stopped') device.stop();
+        if (fault === 'revoked') device.state.authority.status = 'revoked';
+        if (fault === 'expired') f.state.at = device.state.authority.expiresAt;
+        if (fault === 'restoring') device.state.readApproval = () => [];
+        return [{ admissionKey, callbackNumber: f.state.confirmed, confirmedAt: NOW + 8300, status: 'final_confirmed' }];
+      },
+    });
+    assert.equal(await peer.receive(packet), 'hold', fault);
+    assert.equal(peer.rows('DemoRequests').length, 0, fault);
+    assert.equal([...f.provider.rows.values()].some(r => r.KIND === 'request'), false, fault);
+    assert.equal(f.state.submitted.length, 0, fault);
+    if (fault === 'restoring') {
+      delete device.state.readApproval;
+      assert.equal(await f.cold().receive(packet), 'created');
+      assert.equal(f.state.submitted.length, 1);
+    }
+  }
+});
 
 test('a cold worker requires the original private link and preparation for the exact incoming caller', async t => {
   for (const fault of ['caller', 'line', 'unlinked', 'revoked', 'stopped', 'missing', 'damaged', 'stale']) {

@@ -65,7 +65,7 @@ function event(previous, operator, visit, at) {
     EVENT_KIND: 'visit', CONTENT: content };
 }
 
-function decodeVisit(row, operator, now) {
+function visitRecord(row, operator, now) {
   requireState(ID.test(row.ROWID) && row.EVENT_KIND === 'visit'
     && HEX.test(row.OPERATION_KEY) && row.REVISION_KEY === hash(JSON.stringify(['visit', row.OPERATION_KEY, row.CONTENT])));
   const { operator: owner, at, visit } = JSON.parse(row.CONTENT);
@@ -74,6 +74,29 @@ function decodeVisit(row, operator, now) {
     const checked = configuration({ ...visit, services: visit.services.join(','), serviceArea: visit.serviceArea.join(',') });
     requireState(JSON.stringify({ ...checked, expiresAt: at + TTL }) === JSON.stringify(visit));
   }
+  return { revision: row.REVISION_KEY, at, visit };
+}
+
+// The two unique columns identify both sides of one transition. Reading
+// them directly also works after the line has moved to another business.
+async function visitTransition(app, operator, revision, now, timeoutMs) {
+  requireState(HEX.test(revision) && app.config.environment?.toLowerCase() === 'development');
+  async function lookup(column) {
+    const sql = "SELECT * FROM DemoOperatorEventsV1 WHERE " + column + " = '" + revision + "' LIMIT 2";
+    const rows = unwrapRows(await bounded(() => app.zcql().executeZCQLQuery(sql), timeoutMs), EVENTS);
+    if (!rows.length) return null;
+    requireState(rows.length === 1 && rows[0][column] === revision);
+    return visitRecord(rows[0], operator, now);
+  }
+  const [original, next] = await Promise.all([lookup('REVISION_KEY'), lookup('OPERATION_KEY')]);
+  requireState(original?.visit);
+  // A replacement can directly follow an expired visit without an explicit Stop.
+  if (next) requireState(next.at >= original.at && (!next.visit || next.at >= original.visit.expiresAt));
+  return { original, next };
+}
+
+function decodeVisit(row, operator, now) {
+  const { visit } = visitRecord(row, operator, now);
   // Only the authenticated journal can confirm closure. A redirect, a
   // browser parameter or a timed-out Stop response is not a receipt.
   const active = visit?.expiresAt > now();
@@ -95,7 +118,14 @@ async function current(app, operator, now) {
   for (let step = 0; step < 4; step++) {
     requireState(HEX.test(state.revision));
     const successor = await one("SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '" + state.revision + "' LIMIT 2");
-    if (!successor) return state;
+    if (!successor) {
+      if (state.closed === 'stopped') {
+        // A lone Stop row cannot certify which visit was closed.
+        const { next } = await visitTransition(app, operator, state.previousRevision, now, 4500);
+        requireState(next?.revision === state.revision && next.visit === null);
+      }
+      return state;
+    }
     requireState(successor.OPERATION_KEY === state.revision);
     state = decodeVisit(successor, operator, now);
   }
@@ -270,4 +300,4 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
   }
 }
 
-module.exports = { handle, current };
+module.exports = { handle, current, visitTransition };

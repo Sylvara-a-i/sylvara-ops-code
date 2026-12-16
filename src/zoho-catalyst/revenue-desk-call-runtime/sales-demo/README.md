@@ -184,13 +184,20 @@ The trusted host chooses the provider once at construction. With `telnyx` config
 
 ### Independent inspection and containment
 
-Supply a trusted managed `connection` instead of the test `request` function for authenticated readback. Its verified contract requires `enabled`, `environment` set to Development, `connectionId`, `accountRef`, `expiresAt` in milliseconds, `readOnly`, zero `retries` and an authenticated Fetch-compatible `fetch` that honors abort and denies redirects. Require enforcement at the provider. The reader constructs seven fixed-purpose GETs, limits each response to 256 KiB and rejects drift, duplicate JSON members and partial responses. Keep operator credentials and MCP tools outside the application.
+Supply a trusted managed `connection` instead of the test `request` function for authenticated readback. Its verified contract requires `enabled`, `environment` set to Development, `connectionId`, `accountRef`, `expiresAt` in milliseconds, `readOnly`, zero `retries` and an authenticated Fetch-compatible `fetch` that honors abort and denies redirects. Require enforcement at the provider. The reader constructs eight fixed-purpose GETs, limits each response to 256 KiB and rejects drift, duplicate JSON members and partial responses. Keep operator credentials and MCP tools outside the application.
 
 Pass `telnyx.callIndex` instead of `readConversation` for the restart-safe local path. Supply a separate persistent 32-byte Buffer as `key`, a scoped conversation client as `get` and an independent `readEvidence({ callKey, conversationId, terminal }, signal)`. Require exactly one authenticated record binding both identities, observed `assistantId` and `assistantVersionId`, and status `observed` or `ended`. Terminal evidence requires measured `aiDurationMs`. The [earlier schema](https://github.com/team-telnyx/openapi/blob/129679f87127486511c62cfc6f3701903605bc9a/openapi/spec3.json) lacked a quality endpoint. The [current guide](https://developers.telnyx.com/docs/inference/ai-insights/call-quality) describes a post-call record that is unavailable with retention off. Never copy the configured version, mutable metadata or carrier duration into a receipt. Keep admission closed until independent conversation lookup and version evidence are qualified under the approved privacy settings.
 
 Only a signed creation event can populate the index. Store encrypted references and the event stamp together. On each lookup verify the original admission and obtain fresh consent including the bound `callKey` and measured `observedAt`. Require the shorter watchdog deadline until the creation event and the assistant start acknowledgment agree.
 
-Use [createTelnyxRouteReader](telnyx-route.js) for `telnyx.readRoute`. Supply a pinned account reference, private digest key, clock, bounded timeout, managed GET-only client and independently authenticated `readApproval`. The client denies redirects and retries and returns the verified account reference with the HTTP status and parsed body. Compare the grant both before and after reading the sole number, voice settings, voicemail, Call Control application, notice media, current assistant and exact assistant version. Use `routeConfigurationDigest` on separately approved preimages. Preserve neither private instructions nor provider secrets in evidence. Missing, contradictory, expired or multiple records stop admission. A live read must establish the actual response shapes before enabling any route.
+Use [createTelnyxRouteReader](telnyx-route.js) for `telnyx.readRoute`. Supply a pinned account reference, private digest key, clock, bounded timeout, managed GET-only client and independently authenticated `readApproval`. The client denies redirects and retries and returns the verified account reference with the HTTP status and parsed body. Compare the grant both before and after reading the sole number, voice settings, voicemail, Call Control application, notice media, current assistant, exact assistant version and [traffic routing rules](https://developers.telnyx.com/api-reference/assistants/get-canary-deploy). Use `routeConfigurationDigest` version 2 on all eight separately approved resources. Preserve neither private instructions nor provider secrets in evidence. Missing, contradictory, expired or multiple records stop admission. A live read must establish the actual response shapes before enabling any route.
+
+Discard any earlier seven-resource approval. Require the same assistant,
+an empty rules array and ordered creation and update times within the approved
+observation. [Targeted routing](https://developers.telnyx.com/docs/inference/ai-assistants/version-testing-traffic-distribution)
+can change which version handles a caller. Hold on any rule, error, missing
+response or 404. Qualify the disabled response on the approved account.
+This read alone cannot prove per-call version or exclude a concurrent change.
 
 The trusted host may supply `telnyx.watchdog` with an independent account-bound GET client, `maxStepMs` and `maxCallMs`. Invoke `app.telnyx.inspect()` from a separately managed scheduler. There is no timer or HTTP control endpoint here. Compare the [active call listing](https://developers.telnyx.com/api-reference/call-information/list-all-active-calls-for-given-connection) to the saved signed session, leg and control handle and independently read current call status. A retired grant permits only containment of the exact previously authenticated leg. A missed step, revoked authority, visit closure or elapsed duration can take the same one-shot hangup claim as a terminal event. A lost reply never reopens that claim.
 
@@ -234,6 +241,23 @@ revision. It contains keyed references and times. Never store the wire body.
    on another worker. Verify the winning claim time, acceptance and inbox
    evidence independently. A partial result stays pending or held. Confirm
    a conflicting tool submission removes eligibility to show the request.
+6. Deliver signed terminal events in both orders on separate workers after
+   Stop, expiry and replacement. Preserve the previous assignment. The
+   operator and telephone reader both check the original revision and its
+   unique successor directly. Prove one private request for the original
+   business, no new commands, no send and no result on the replacement tablet.
+
+For a closed assignment the trusted tablet approval reader must independently
+authorize private settlement of that one admitted call. The selector adds
+`callKey` and `closedAt` to the original four identifiers. The sole matching
+decision must include those fields, the original owner, Journey, authorization
+and expiry, and status `verified_settlement`. The cutoff is the earlier of
+the original route expiry and the verified Stop. Check that the original
+call was admitted and completed in that window. Recheck approval, consent,
+version and final confirmation before storing a request. An ordinary active
+grant, a failed lookup, or an unrelated new visit cannot grant settlement.
+Keep physical disconnection under the original independent monitor. Missing
+authority or events outside the interval require private reconciliation.
 
 **Hosted use remains closed.** The independent databases in the tests share
 an injected store. Qualify durable event delivery, real storage consistency,
