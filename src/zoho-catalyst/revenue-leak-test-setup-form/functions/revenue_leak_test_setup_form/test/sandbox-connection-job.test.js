@@ -64,7 +64,7 @@ const grant = ["resolve", "synthetic_grant"];
 const read = ["https://sandbox.zohoapis.com/crm/v8/org", "GET", undefined, "error", true];
 
 test("each pinned role permits one organization GET with SDK readback and only a status outcome", async () => {
-  for (const role of ["form1_reader", "form1_writer", "form2_reader", "form2_deal_writer"]) {
+  for (const role of ["sandbox_identity", "form1_reader", "form1_writer", "form2_reader", "form2_deal_writer"]) {
     const f = fixture();
     f.binding.role = role;
     if (role.startsWith("form1")) {
@@ -77,6 +77,21 @@ test("each pinned role permits one organization GET with SDK readback and only a
     await Promise.all([run(f.job, f.context), run(f.job, f.context)]);
     assert.deepEqual(f.events.filter(x => x[0] !== "held"), ["initialize", grant, read, grant, ["matched"]]);
     assert.deepEqual(f.events.filter(x => x[0] === "held"), [["held"]]);
+  }
+});
+
+test("sandbox identity requires a unique sandbox zgid matching the independent inventory candidate", async () => {
+  for (const org of [
+    [{ type: "sandbox", zgid: "99999", id: "11111", primary_zuid: "11111" }],
+    [{ type: "sandbox", org_id: "11111" }],
+    [{ type: "production", zgid: "11111" }],
+    [{ type: "sandbox", zgid: "11111" }, { type: "sandbox", zgid: "99999" }],
+  ]) {
+    const f = fixture();
+    f.binding.role = "sandbox_identity";
+    f.response = { org };
+    await f.create()(f.job, f.context);
+    assert.deepEqual(f.events, ["initialize", grant, read, ["held"]]);
   }
 });
 

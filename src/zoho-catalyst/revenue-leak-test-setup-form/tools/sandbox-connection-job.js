@@ -5,7 +5,7 @@ const { verifySandboxConnection } = require("./verify-sandbox-connection");
 const { destinationDigest } = require("../functions/revenue_leak_test_setup_form/lib/destinations");
 
 const API_ORIGIN = "https://api.catalyst.zoho.com";
-const ROLES = ["form1_reader", "form1_writer", "form2_reader", "form2_deal_writer"];
+const ROLES = ["sandbox_identity", "form1_reader", "form1_writer", "form2_reader", "form2_deal_writer"];
 const PINS = ["deploymentEnvironment", "expectedCatalystProjectIdSha256", "expectedPoolIdSha256",
   "crmOrganizationHash", "connectionLinkName", "role", "runId", "expiresAt"];
 
