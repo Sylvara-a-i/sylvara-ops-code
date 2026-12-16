@@ -274,7 +274,7 @@ function createDemo(options = {}) {
     access = openTabletAccess(config, sessions);
     if (useTelnyx) {
       check(plans.every(plan => plan.route.inboundWebhookUrl === origin + '/admit'));
-      telnyx = require('./telnyx-runtime').createTelnyxRuntime({ config, ledger, restore, refreshReceipt });
+      telnyx = require('./telnyx-runtime').createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt });
       return Object.freeze({ ...disabled, handle, telnyx, close });
     }
     return Object.freeze({ handle, admit, receive, close });

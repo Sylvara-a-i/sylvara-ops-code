@@ -143,7 +143,7 @@ function configurationRow(config, letter, rowId) {
   };
 }
 
-function authorizationRows(deployment, configurationVersion, letter, eventChainSecret) {
+function authorizationRows(deployment, configurationVersion, letter, eventChainSecret, routeReadback = undefined) {
   const suffix = letter.toLowerCase();
   const approvalKey = `approval_${suffix.repeat(64)}`;
   const activationSuffix = letter === 'A' ? 'c' : 'd';
@@ -186,7 +186,7 @@ function authorizationRows(deployment, configurationVersion, letter, eventChainS
     DEPLOYMENT_ID: deployment.DEPLOYMENT_ID,
     CONFIGURATION_VERSION_ID: configurationVersion.CONFIGURATION_VERSION_ID,
     ROUTE_FINGERPRINT: route,
-    ROUTE_READBACK_FINGERPRINT: `readback_${activationSuffix.repeat(64)}`,
+    ROUTE_READBACK_FINGERPRINT: routeReadback ?? `readback_${activationSuffix.repeat(64)}`,
     ROUTE_OBSERVED_AT: routeObservedAt,
     APPROVAL_EVENT_KEY: approvalKey,
     OPERATOR_ID_HASH: `operator_${'e'.repeat(64)}`,

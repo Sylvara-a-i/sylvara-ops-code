@@ -1,5 +1,29 @@
 # Revenue Desk Call Runtime
 
+## Telnyx free-test evidence boundary
+
+The [terminal reader](functions/revenue_desk_call_gateway/lib/telnyx-terminal.js)
+has no registered HTTP, Job or scheduling path. Only a private Development
+composition in dry-run mode can use it. The
+[synthetic checks](functions/revenue_desk_call_gateway/test/telnyx-terminal.test.js)
+exercise distinct admission and terminal signers. The approved activation
+must bind both keys, the route, Journey, deployment and Telnyx configuration.
+An existing Retell activation cannot be reused.
+
+The reader reserves admission, leg, consent and conversation identities and
+counts a connected session once. A partial reservation holds settlement.
+The result stays in `AwaitingAnalysis`. The connected window alone cannot
+supply AI duration, intake, a notification, billable usage or a report.
+There is no automatic retry or transition to paid service.
+
+Before installation, verify separate native signers and a dedicated locked
+partition. Record admitted identities before hangup. Block report closure
+until every admission is reconciled, including a delayed first terminal.
+Race duplicate and conflicting claims on the actual store, test cutoff and
+late settlement, compare the independent call identities and prove no other
+effects. On uncertainty keep the adapter disconnected, preserve partial
+claims and reconcile the deployment and call counters before any recovery.
+
 The Development route controller requires the [CRM sandbox](https://www.zoho.com/crm/developer/docs/api/v8/access-refresh.html) pinned by both assisted Forms. Verify each managed Connection with a separate [organization read](https://www.zoho.com/crm/developer/docs/api/v8/get-org-data.html) before issuing any test. A previously connected credential or a historical production record cannot establish this binding. Keep the separate report sender diagnostic disabled. Its single-read scope does not cover sandbox qualification. These source checks leave telephone activation and the original Journey on hold.
 
 Status: **the immutable source candidate now contains gateway, worker, and private Development route-control targets. Route control implements separate approval, activation, and rollback operations, provider-bounded version/state CAS with exact readback and audit recovery, CRM Blueprint readback, provider ownership verification, and telephony-disabled installation. It is not yet installed or read back. Historical Development parity for gateway and worker revision 288a93c remains valid only within its recorded scope; it does not prove the new target or current release. Production and live traffic remain dark.**

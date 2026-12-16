@@ -310,8 +310,9 @@ function buildReviewer(dependencies, {
         const { requireSingleUseSetup } = require("./deal-entry-receipt");
         requireSingleUseSetup(existing, evidence.proposed);
       }
-      const current = (budget = 0) => requireMatch(evidence.clock() + budget < Math.min(intent.expiresAt, Date.parse(session.expiresAt),
-        Date.parse(revision.handleExpiresAt), claim ? Date.parse(claim.leaseExpiresAt) : Infinity));
+      const expires = () => Math.min(intent.expiresAt, Date.parse(session.expiresAt),
+        Date.parse(revision.handleExpiresAt), claim ? Date.parse(claim.leaseExpiresAt) : Infinity);
+      const current = (budget = 0) => requireMatch(evidence.clock() + budget < expires());
       const locked = async expected => {
         requireMatch(same(await sessions.readActiveByCrmDealId(dealId), expected) &&
           same(await sessions.readByIssueRequestKey(issueRequestKey), expected));
@@ -362,9 +363,26 @@ function buildReviewer(dependencies, {
           current();
           return operation();
         });
+        // One budget covers every audit, read and insert of this operation.
+        // A timed-out Promise can continue, so withdraw dispatch authority too.
+        const journalWrite = async operation => {
+          const start = clock();
+          const deadline = Math.min(start + 5000, expires(), end + 60_000);
+          requireMatch(start < deadline);
+          const controller = new AbortController();
+          try {
+            return await withOperationTimeout(() => {
+              current();
+              requireMatch(clock() < deadline);
+              return operation(Object.freeze({ deadline, signal: controller.signal }));
+            }, deadline - start, { ambiguous: true });
+          } finally {
+            controller.abort();
+          }
+        };
         const dispatch = policy ? dispatchSingleUseSetup : dispatchIsolatedSetup;
         finalize = await dispatch({ config, evidence, intent, clock, read: withinLease, preimage, crm,
-          backend: setupBackend, policy, leaseDeadline: Date.parse(claim.leaseExpiresAt), verify: () => fence(submitting),
+          backend: setupBackend, policy, journalWrite, leaseDeadline: expires(), verify: () => fence(submitting),
           requireDispatchBudget: () => current(config.outboundTimeoutMs),
           arm(check, prepare) { beforeWrite = check; prepareDispatch = prepare; } },
         updates, times);

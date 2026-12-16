@@ -116,7 +116,7 @@ function dispatchSingleUseSetup(options, updates, times) {
 }
 
 async function dispatchOnce({ config, evidence, intent, verify, clock, read, preimage, crm, backend, arm,
-  readDecision, requireDispatchBudget, leaseDeadline }, setup, policy) {
+  readDecision, requireDispatchBudget, leaseDeadline, journalWrite }, setup, policy) {
   const { ACTION, WRITER } = require("./single-use-policy");
   const { journal, receiptKey, readIsolation, writerPrincipalHash } = backend;
   check(typeof writerPrincipalHash === "string" && /^[a-f0-9]{64}$/.test(writerPrincipalHash) &&
@@ -191,7 +191,9 @@ async function dispatchOnce({ config, evidence, intent, verify, clock, read, pre
     if (policy) requireDispatchBudget();
     // A lost acknowledgment, including one before the PUT, spends the claim.
     // A duplicate must never recover dispatch authority by rereading it.
-    check(await read(() => journal.reserveOnce(keys, claim)) === true && same(await history(), [claim]));
+    const acquired = policy ? await journalWrite(window => journal.reserveOnce(keys, claim, leaseDeadline, window))
+      : await read(() => journal.reserveOnce(keys, claim));
+    check(acquired === true && same(await history(), [claim]));
     if (setup) await evidence.reconfirmNative();
     evidence.context(await preimage());
     await fenced();
@@ -256,7 +258,9 @@ async function dispatchOnce({ config, evidence, intent, verify, clock, read, pre
         check(same(await preimage(), observed));
         await fenced(confirm);
       }
-      check(await read(() => journal.appendOnce(keys[0], claim, receipt)) === true);
+      const appended = policy ? await journalWrite(window => journal.appendOnce(keys[0], claim, receipt, window))
+        : await read(() => journal.appendOnce(keys[0], claim, receipt));
+      check(appended === true);
       check(same(await history(), [claim, receipt]) && same(await preimage(), observed));
       await fenced(confirm);
       return Object.freeze({ result: "private_evidence_recorded", authorized: false, voiceReady: false });
@@ -277,4 +281,4 @@ async function dispatchOnce({ config, evidence, intent, verify, clock, read, pre
 }
 
 module.exports = { recordDealEntry, readDealReceipt, dispatchIsolatedSetup, dispatchSingleUseSetup,
-  requireSingleUseSetup, dealLock };
+  requireSingleUseSetup, dealLock, locks };
