@@ -20,8 +20,11 @@ function fixture() {
   const writer = { app: { config }, projectId: config.projectId };
   const auditor = { config, zcql: () => ({ executeZCQLQuery(query) {
     if (state.offline) throw new Error('Unavailable');
-    const [, key] = /^SELECT \* FROM DemoVoiceEffectsV1 WHERE OPERATION_KEY = '([a-f0-9]{64})' LIMIT 2$/.exec(query);
-    return rows.has(key) ? [{ [TABLE]: { ...rows.get(key) } }] : [];
+    const keys = [...query.matchAll(/OPERATION_KEY = '([a-f0-9]{64})'/g)].map(m => m[1]);
+    assert.ok(keys.length === 1 || keys.length === 2);
+    const where = keys.map(key => "OPERATION_KEY = '" + key + "'").join(' OR ');
+    assert.equal(query, 'SELECT * FROM DemoVoiceEffectsV1 WHERE ' + where + ' LIMIT ' + (keys.length + 1));
+    return keys.filter(key => rows.has(key)).map(key => ({ [TABLE]: { ...rows.get(key) } }));
   } }) };
   const open = () => createCatalystEffects({ table: TABLE, environment: 'development', writer, auditor,
     timeoutMs: 500, keySecret: hex('e') }, async (target, row) => {

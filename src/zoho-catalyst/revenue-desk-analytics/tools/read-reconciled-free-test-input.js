@@ -5,7 +5,8 @@ const { canonicalJson, checkpointKey, compareWatermark, makeBatchKey, minimizeFa
 const { REPORT_SOURCE_PAGE_SIZE } = require('../functions/analytics_sync/lib/catalyst-store');
 const { isReportAttemptBudget } = require('../functions/analytics_sync/lib/report-attempt-budget');
 const { checkpointState, checkpointVerificationPatch } = require('../functions/analytics_sync/lib/report-checkpoint-verification');
-const { queryClientCallDetails, queryClientReport } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
+const { queryClientCallDetails, queryClientReport, telnyxDraftSnapshot } =
+  require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
 const { createRuntimeService, loadDeployment } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/runtime-service');
 const { deploymentFact, finalTestResultFact } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/analytics-outbox');
 const { buildFreeTestReport, factRowsetDigest, readbackRowsetDigest } = require('./build-free-test-report');
@@ -130,7 +131,9 @@ function telnyxSourceReader({ analyticsStore, now = Date.now } = {}, withFinal) 
     // the one additional final separately so a superseded final cannot hide.
     const baseRows = rows.filter(row => row.RECORD_TYPE !== 'final_test_result');
     const base = withFinal ? sourceSnapshot(baseRows, scope) : snapshot;
-    const baseSettledAt = Math.max(...baseRows.map(row => Date.parse(row.RECONCILED_AT)));
+    // RECONCILED_AT marks readback while the checkpoint can still be pending.
+    // The Succeeded update is the first time final and CRM work can follow.
+    const baseSettledAt = Math.max(...baseRows.map(row => Date.parse(row.UPDATED_AT)));
     if (withFinal) requireCondition(Date.parse(finals[0].CREATED_AT) >= baseSettledAt
       && finals[0].CREATED_AT >= finals[0].SOURCE_MODIFIED_AT);
     return Object.freeze({ scope, observedAt, historyDigest: sha256(base.fingerprint),
@@ -192,6 +195,42 @@ function checkpointProjection(row, scope, type) {
     last_source_modified_at: row.LAST_SOURCE_MODIFIED_AT, provider_watermark: row.PROVIDER_WATERMARK,
     last_reconciled_at: row.LAST_RECONCILED_AT, stale_after_at: row.STALE_AFTER_AT,
     source_revision: row.SOURCE_REVISION };
+}
+
+function summarizeRows(scope, type, rows, facts) {
+  return { row_count: rows.length,
+    duplicate_record_key_count: rows.length - new Set(rows.map((row) => row.RECORD_KEY)).size,
+    payload_hash_mismatch_count: 0, source_revision: scope.SOURCE_REVISION,
+    rowset_digest: readbackRowsetDigest(type, rows),
+    ...(rows.length ? { latest_source_modified_at: rows.map((row) => row.SOURCE_MODIFIED_AT).sort().at(-1) }
+      : { empty_source_verified: facts[type].length === 0 }) };
+}
+
+function summarizeTypes(facts, readbacks, observations) {
+  return Object.fromEntries(TYPES.map((type) => {
+    const last = [...facts[type]].sort((left, right) => left.SOURCE_MODIFIED_AT.localeCompare(right.SOURCE_MODIFIED_AT)
+      || left.RECORD_KEY.localeCompare(right.RECORD_KEY)).at(-1);
+    return [type, { factDigest: factRowsetDigest(type, facts[type]),
+      readbackDigest: readbacks[type].rowset_digest, rowCount: facts[type].length,
+      lastSourceModifiedAt: last?.SOURCE_MODIFIED_AT ?? null, lastRecordKey: last?.RECORD_KEY ?? null,
+      observedAt: observations[type] }];
+  }));
+}
+
+function reportInput(scope, facts, checkpoints, readbacks, finishedAt) {
+  const evaluatedAt = new Date(finishedAt).toISOString();
+  if (!facts.call.length) readbacks.call.verified_at = evaluatedAt;
+  const evidenceScope = { ENVIRONMENT: scope.ENVIRONMENT, ENGAGEMENT_TYPE: scope.ENGAGEMENT_TYPE,
+    CLIENT_KEY: scope.CLIENT_KEY, DEPLOYMENT_KEY: scope.DEPLOYMENT_KEY, unresolved_v2_outbox_rows: 0,
+    source_call_count: facts.call.length, checkpoints,
+    analytics_readback: { binding_verified: true, partition_isolation_verified: true, record_types: readbacks } };
+  const digest = scopeInventoryDigest([evidenceScope]);
+  return { deployment: facts.deployment[0], calls: facts.call, finalResult: facts.final_test_result[0],
+    evidence: { schema_version: 1, evaluated_at: evaluatedAt, approved_source_revision: scope.SOURCE_REVISION,
+      scope_inventory: { expected_scope_count: 1, catalyst_scope_digest: digest, analytics_scope_digest: digest },
+      scopes: [evidenceScope] },
+    approval: { schema_version: 1, approved_source_revision: scope.SOURCE_REVISION,
+      approved_scope_inventory_digest: digest } };
 }
 
 /** Assemble the existing report gate from canonical and independently read-back
@@ -318,12 +357,7 @@ function createReconciledFreeTestInputReader({ runtimeStore, runtimeConfig, anal
           canonicalJson({ ...fact, PAYLOAD_HASH: sha256(canonicalJson(fact)) })]));
         requireCondition(rows.length === expected.size && rows.every((row) =>
           canonicalJson(row) === expected.get(row.RECORD_KEY)));
-        readbacks[type] = { row_count: rows.length,
-          duplicate_record_key_count: rows.length - new Set(rows.map((row) => row.RECORD_KEY)).size,
-          payload_hash_mismatch_count: 0, source_revision: scope.SOURCE_REVISION,
-          rowset_digest: readbackRowsetDigest(type, rows),
-          ...(rows.length ? { latest_source_modified_at: rows.map((row) => row.SOURCE_MODIFIED_AT).sort().at(-1) }
-            : { empty_source_verified: facts[type].length === 0 }) };
+        readbacks[type] = summarizeRows(scope, type, rows, facts);
       }
       // Provider reads may span several awaits. Reject a moving source cohort,
       // including canonical text edits that leave aggregate counts unchanged.
@@ -353,14 +387,7 @@ function createReconciledFreeTestInputReader({ runtimeStore, runtimeConfig, anal
       // Validate actual equality before any possible checkpoint write. No date
       // substitution or relaxed rendering gate is used to authorize verification.
       buildPrivateCallLedger(freshDetails, facts.call, facts.deployment[0], finishedAt);
-      const recordTypes = Object.fromEntries(TYPES.map((type) => {
-        const last = [...facts[type]].sort((left, right) => left.SOURCE_MODIFIED_AT.localeCompare(right.SOURCE_MODIFIED_AT)
-          || left.RECORD_KEY.localeCompare(right.RECORD_KEY)).at(-1);
-        return [type, { factDigest: factRowsetDigest(type, facts[type]),
-          readbackDigest: readbacks[type].rowset_digest, rowCount: facts[type].length,
-          lastSourceModifiedAt: last?.SOURCE_MODIFIED_AT ?? null, lastRecordKey: last?.RECORD_KEY ?? null,
-          observedAt: observations[type] }];
-      }));
+      const recordTypes = summarizeTypes(facts, readbacks, observations);
       finishedAt = now();
       requireCondition(Number.isSafeInteger(finishedAt) && finishedAt >= at && finishedAt - at <= 300_000);
       const proof = { scope, sourceDigest: sha256(before.fingerprint),
@@ -408,24 +435,139 @@ function createReconciledFreeTestInputReader({ runtimeStore, runtimeConfig, anal
             : observed && checkpointState(observed) === checkpointState(checkpointRows[type]));
         }
       }
-      const evaluatedAt = new Date(finishedAt).toISOString();
-      if (!facts.call.length) readbacks.call.verified_at = evaluatedAt;
-      const evidenceScope = { ENVIRONMENT: scope.ENVIRONMENT, ENGAGEMENT_TYPE: scope.ENGAGEMENT_TYPE,
-        CLIENT_KEY: scope.CLIENT_KEY, DEPLOYMENT_KEY: scope.DEPLOYMENT_KEY, unresolved_v2_outbox_rows: 0,
-        source_call_count: facts.call.length, checkpoints,
-        analytics_readback: { binding_verified: true, partition_isolation_verified: true, record_types: readbacks } };
-      const digest = scopeInventoryDigest([evidenceScope]);
-      const input = { deployment: facts.deployment[0], calls: facts.call, finalResult: facts.final_test_result[0],
-        evidence: { schema_version: 1, evaluated_at: evaluatedAt, approved_source_revision: scope.SOURCE_REVISION,
-          scope_inventory: { expected_scope_count: 1, catalyst_scope_digest: digest, analytics_scope_digest: digest },
-          scopes: [evidenceScope] },
-        approval: { schema_version: 1, approved_source_revision: scope.SOURCE_REVISION,
-          approved_scope_inventory_digest: digest } };
+      const input = reportInput(scope, facts, checkpoints, readbacks, finishedAt);
       buildFreeTestReport(input, finishedAt, freshDetails);
       return { input, callDetails: freshDetails };
     } catch { fail(); }
   };
 }
 
-module.exports = { createReconciledFreeTestInputReader, createTelnyxSettledSourceReader,
+// Separate read-only Development preview. Never return a writer input, a
+// reusable approval or a private detail object to a document/delivery worker.
+function createTelnyxPrivateDraftReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, crm,
+  readCompleteScope, finalSourceDigest, finalReadbackDigest, now = Date.now } = {}) {
+  requireCondition(exactKeys(inventory, ['binding', 'admissionKey', 'terminalKey',
+    'readAdmissionInventory', 'readTerminalInventory'])
+    && [finalSourceDigest, finalReadbackDigest].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))
+    && runtimeConfig?.environment === 'development' && runtimeConfig.mailMode === 'dry_run'
+    && typeof analyticsStore?.getReportCheckpoint === 'function' && typeof analyticsStore.listReportRows === 'function'
+    && typeof now === 'function');
+  const readers = [inventory.readAdmissionInventory, inventory.readTerminalInventory, readCompleteScope,
+    crm?.readDeal, crm?.readReportGuard];
+  requireCondition(readers.every(reader => typeof reader === 'function') && new Set(readers).size === readers.length);
+  const [admission, terminal, , readDeal, readReportGuard] = readers;
+  const pinned = { ...inventory, binding: Object.freeze({ ...inventory.binding }) };
+  const crmConfig = { ...crm };
+  return async function readTelnyxPrivateDraft(options) {
+    try {
+      requireCondition(exactKeys(options, ['budget']) && isReportAttemptBudget(options.budget));
+      const { budget } = options;
+      const readOptions = Object.freeze({ budget, signal: budget.signal });
+      budget.assertActive();
+      const at = now();
+      const checkpoints = {}, originals = {}, readbacks = {}, observations = {};
+      // Retain the same attempt budget through the gateway's shorter per-read
+      // timeout. A timed-out reader must not continue into more provider reads.
+      async function guarded(signal, read) {
+        budget.assertActive();
+        signal.throwIfAborted();
+        signal.addEventListener('abort', budget.close, { once: true });
+        try {
+          const value = await read();
+          budget.assertActive();
+          return value;
+        } finally { signal.removeEventListener('abort', budget.close); }
+      }
+      async function source(read) {
+        budget.consume('source_read');
+        const result = await read();
+        budget.assertActive();
+        return result;
+      }
+      const store = Object.freeze({
+        unique: (...args) => source(() => runtimeStore.unique(...args)),
+        queryBounded: (...args) => source(() => runtimeStore.queryBounded(...args)),
+      });
+      const signed = reader => (ref, signal) => guarded(signal, () => source(() => reader(ref, budget.signal)));
+      const crmRead = reader => (key, { signal }) => guarded(signal, () => source(() =>
+        reader(key, { signal: budget.signal })));
+      const readCrmProjection = createTelnyxCrmProjectionReader({ ...crmConfig, now,
+        readDeal: crmRead(readDeal), readReportGuard: crmRead(readReportGuard) });
+      let pass = 0;
+      const readSettledSources = createTelnyxFinalSourceReader({ now, analyticsStore: {
+        listReportRows: (scope, { signal }) => guarded(signal, async () => {
+          const rows = structuredClone(await analyticsStore.listReportRows(scope, readOptions));
+          for (const type of TYPES) {
+            budget.assertActive();
+            const row = structuredClone(await analyticsStore.getReportCheckpoint(scope, type, readOptions));
+            const last = rows.filter(item => item.RECORD_TYPE === type).sort(compareWatermark).at(-1);
+            requireCondition(last ? row?.LAST_PROVIDER_JOB_ID === last.PROVIDER_JOB_ID
+              && integer(row.LAST_ACCEPTED_ROW_COUNT) === integer(last.ACCEPTED_ROW_COUNT)
+              && row.LAST_SYNC_AT === last.UPDATED_AT && row.METRIC_VERSION === last.METRIC_VERSION
+              : type === 'call' && row === null);
+            if (pass === 0) {
+              originals[type] = row;
+              checkpoints[type] = checkpointProjection(row, scope, type);
+            } else requireCondition(originals[type] === null ? row === null
+              : row && checkpointState(originals[type]) === checkpointState(row));
+          }
+          pass++;
+          return rows;
+        }),
+      } });
+      const service = createRuntimeService({ config: runtimeConfig, store, now, telnyxTerminal: {
+        ...pinned, readAdmissionInventory: signed(admission), readTerminalInventory: signed(terminal),
+        readSettledSources, readCrmProjection, reconcileForFinalSourceDigest: finalSourceDigest,
+        readCompleteScope: (scope, type, { signal }) => guarded(signal, async () => {
+          const observed = structuredClone(await readCompleteScope(scope, type, readOptions));
+          requireCondition(pass === 1 && !Object.hasOwn(observations, type));
+          observations[type] = observed;
+          return observed;
+        }),
+      } });
+      const verified = await service.reconcileFinalSources();
+      budget.assertActive();
+      const finishedAt = now();
+      const { cohort, details } = telnyxDraftSnapshot(verified, finalReadbackDigest, finishedAt);
+      requireCondition(pass === 2 && Number.isSafeInteger(at) && at <= cohort.started && finishedAt - at <= 300_000);
+      const facts = { deployment: [cohort.deployment], call: cohort.calls, final_test_result: [cohort.finalResult] };
+      const scope = cohort.partition;
+      for (const type of TYPES) {
+        // The gateway verified this exact independent export against its
+        // signed inventory. Reuse it for the renderer's own rowset checks.
+        const observed = observations[type];
+        readbacks[type] = summarizeRows(scope, type, observed.rows, facts);
+        observations[type] = observed.observedAt;
+      }
+      const verificationDigest = reportVerificationDigest({ scope, sourceDigest: cohort.fullHistoryDigest,
+        canonicalDigest: sha256(JSON.stringify({ ...details, capturedAt: null })),
+        recordTypes: summarizeTypes(facts, readbacks, observations), checkpoints: originals,
+        verifiedAt: new Date(finishedAt).toISOString() }, finishedAt);
+      // An earlier re-attestation covers all populated partitions at once.
+      // Never borrow a newer deadline from an unrelated or partial review.
+      const populated = Object.values(originals).filter(row => row !== null);
+      const reattested = populated.some(row => row.REPORT_VERIFICATION_DIGEST != null);
+      for (const row of populated) {
+        requireCondition(row.CREATED_AT <= row.LAST_SYNC_AT && row.LAST_SYNC_AT <= row.LAST_RECONCILED_AT
+          && row.LAST_RECONCILED_AT === row.UPDATED_AT && Date.parse(row.UPDATED_AT) <= at
+          && Date.parse(row.STALE_AFTER_AT) > finishedAt);
+        if (reattested) {
+          const interval = Date.parse(row.STALE_AFTER_AT) - Date.parse(row.LAST_RECONCILED_AT);
+          requireCondition(row.REPORT_VERIFICATION_DIGEST === verificationDigest && integer(row.VERSION) > 0
+            && row.LAST_RECONCILED_AT === populated[0].LAST_RECONCILED_AT
+            && row.STALE_AFTER_AT === populated[0].STALE_AFTER_AT && interval >= 300_000 && interval <= 86_400_000);
+        } else requireCondition(row.LAST_RECONCILED_AT === row.LAST_SYNC_AT);
+      }
+      const input = reportInput(scope, facts, checkpoints, readbacks, finishedAt);
+      const html = require('./render-free-test-report').renderFreeTestReport(input, {
+        now: finishedAt, synthetic: true, audience: 'client', callDetails: details,
+        documentRevisionAt: Date.parse(cohort.finalResult.SOURCE_MODIFIED_AT),
+      });
+      budget.assertActive();
+      return Object.freeze({ status: 'PrivateDraftHeld', html });
+    } catch { fail(); }
+  };
+}
+
+module.exports = { createReconciledFreeTestInputReader, createTelnyxSettledSourceReader, createTelnyxPrivateDraftReader,
   createTelnyxFinalSourceReader, createTelnyxCrmProjectionReader };

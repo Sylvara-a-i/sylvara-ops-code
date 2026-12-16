@@ -66,7 +66,8 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     && [app, auditor].every(client => Object.isFrozen(client.config) && client.config?.projectId === projectId
       && client.config.environment?.toLowerCase() === environment));
   const target = Object.freeze({ app, projectId });
-  const { effect, notificationRow, seal, digest, progressRow, callOperation: operationFor } = createEffectRows(keySecret);
+  const { effect, notificationRow, seal, digest, progressRow, checkedRow,
+    callOperation: operationFor } = createEffectRows(keySecret);
   const writerConfig = app.config;
   const auditConfig = auditor.config;
   const lookup = createEffectReader({ auditor, keySecret, timeoutMs });
@@ -84,8 +85,8 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     return row;
   }
 
-  async function commit(kind, key, binding, report = null, evidence = null, readOnly = false) {
-    return persist(effect(kind, key, binding, report, evidence), readOnly);
+  async function commit(kind, key, binding, report = null, evidence = null, readOnly = false, signal) {
+    return persist(effect(kind, key, binding, report, evidence), readOnly, false, signal);
   }
 
   async function envelope({ operationKey, payloadDigest, report, messageKey }) {
@@ -95,8 +96,26 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
 
   const claimRef = row => digest('notification-winner/1', row.ROWID, row.SEAL);
 
-  async function verifyNotification(input) {
-    return claimRef(await storeOrRead(await envelope(input), true));
+  // Only for verifying existing evidence. Never combine an insert with its
+  // independent readback or let this observation authorize a dispatch.
+  async function readPair(expected, companionKey, buildCompanion) {
+    const firstKey = expected.OPERATION_KEY;
+    check(firstKey !== companionKey);
+    const rows = await queryRows('SELECT * FROM ' + TABLE + ' WHERE OPERATION_KEY = '
+      + sqlValue(firstKey) + ' OR OPERATION_KEY = ' + sqlValue(companionKey) + ' LIMIT 3');
+    if (rows.length < 2) throw new EffectPending();
+    check(rows.length === 2 && rows[0].ROWID !== rows[1].ROWID && rows.every(row => isOwner(row.OWNER)));
+    const [first, second] = rows[0].OPERATION_KEY === firstKey ? rows : [rows[1], rows[0]];
+    const primary = matchEffect(expected, checkedRow(firstKey, first));
+    // The winning row's ID and seal are authoritative even after a restart.
+    const companion = matchEffect(buildCompanion(primary), checkedRow(companionKey, second));
+    return { primary, companion };
+  }
+
+  async function verifyNotification({ operationKey, payloadDigest, report, messageKey }) {
+    const { companion } = await readPair(effect('request', operationKey, payloadDigest, report),
+      digest('operation', 'notification', operationKey), request => notificationRow(operationKey, messageKey, request));
+    return claimRef(companion);
   }
 
   // A partial restore may have lost the claim but retained its children.
@@ -163,29 +182,40 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     return won ? owner : null;
   }
 
-  async function reserve(primary, readOnly) {
-    const reserved = await storeOrRead(seal({
+  function reservation(primary) {
+    return seal({
       operation: digest('reserved-leg', primary.LEG_KEY),
       call: digest('reserved-receipt', primary.RECEIPT_KEY),
       kind: 'reservation', owner: primary.OWNER, binding: primary.SEAL,
       content: primary.SEAL, leg: primary.LEG_KEY, receipt: primary.RECEIPT_KEY,
-    }), readOnly);
-    check(reserved.OWNER === primary.OWNER && reserved.ROWID !== primary.ROWID);
-    return reserved;
+    });
+  }
+
+  async function verifiedReservation(row) {
+    const { primary, companion } = await readPair(row, digest('reserved-leg', row.LEG_KEY), reservation);
+    check(companion.OWNER === primary.OWNER);
+    return { primary, companion };
   }
 
   const commandRef = (primary, reserved) => digest(primary.KIND === 'answer' ? 'answer-command/1' : 'progress-command/1',
     projectId, primary.ROWID, primary.SEAL, reserved.ROWID, reserved.SEAL);
 
-  async function persist(row, readOnly, progress = false) {
-    const primary = await storeOrRead(row, readOnly);
+  async function persist(row, readOnly, progress = false, signal) {
+    signal?.throwIfAborted();
+    const paired = row.KIND === 'admission' || COMMANDS.has(row.KIND);
+    if (readOnly && paired) {
+      await verifiedReservation(row);
+      return false;
+    }
+    const primary = await storeOrRead(row, readOnly, signal);
     const won = !readOnly && primary.OWNER === row.OWNER;
     // Development permits only two unique varchar columns. Reserve the
     // operation and call first. Only that insert's owner may attempt the
     // companion reservation. A partial pair stays spent and needs review.
-    if ((won || readOnly) && (row.KIND === 'admission' || COMMANDS.has(row.KIND))) {
-      const reserved = await reserve(primary, readOnly);
-      if (won && (primary.KIND === 'answer' || progress)) {
+    if (won && paired) {
+      const reserved = await storeOrRead(reservation(primary), false, signal);
+      check(reserved.OWNER === primary.OWNER && reserved.ROWID !== primary.ROWID);
+      if (primary.KIND === 'answer' || progress) {
         // Only this worker can record the acknowledgment. Expiry or capacity
         // failure leaves the durable command spent, never eligible for replay.
         const now = performance.now();
@@ -213,9 +243,9 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
   }
 
   async function verifyCommand(action, callKey, command) {
-    const primary = await storeOrRead(commandRow({ ...command, action, callKey }, command.owner), true);
+    const { primary, companion } = await verifiedReservation(commandRow({ ...command, action, callKey }, command.owner));
     check(primary.OWNER === command.owner);
-    return commandRef(primary, await reserve(primary, true));
+    return commandRef(primary, companion);
   }
 
   async function answerRow(callKey, legRef, answer) {
@@ -320,7 +350,8 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     return Object.freeze(Object.fromEntries(entries));
   }
 
-  async function recordProgress({ callKey, stage, content, command = null }) {
+  async function recordProgress({ callKey, stage, content, command = null }, signal) {
+    signal?.throwIfAborted();
     const value = checkedProgress(stage, content, command);
     const operation = callOperation('progress/' + stage, callKey);
     let reference;
@@ -334,7 +365,8 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
       if (prior) return prior;
     }
     const candidate = progressRow(operation, value, value.command?.owner ?? randomUUID(), reference);
-    const row = await insertAndRead(candidate);
+    signal?.throwIfAborted();
+    const row = await insertAndRead(candidate, signal);
     if (value.command || row.OWNER === candidate.OWNER) check(row.SEAL === candidate.SEAL);
     // Independent encryptions of the same facts can differ. Return the actual
     // winner, including to a racing observer, for the caller to decrypt/check.
@@ -367,10 +399,7 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
   // worker's call. A partial claim needs independent containment.
   async function requireMonitor({ visitKey, callKey, legRef, command, playing }) {
     const action = playing ? 'playback_start' : 'answer';
-    const row = await storeOrRead(commandRow({ action, visitKey, callKey, legRef,
-      binding: command.binding }, command.id), true);
-    check(row.OWNER === command.id);
-    await reserve(row, true);
+    await verifyCommand(action, callKey, { visitKey, legRef, binding: command.binding, owner: command.id });
     if (!playing) check(!(await exists('SELECT * FROM ' + TABLE + ' WHERE OPERATION_KEY = '
       + sqlValue(digest('command', 'playback_start', visitKey)) + ' LIMIT 2')));
   }
@@ -388,13 +417,19 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     if (beforeBindingCall) check(!(await callRecordExists('answer_receipt', beforeBindingCall)));
   }
 
-  async function insertAndRead(row) {
+  async function insertAndRead(row, signal) {
     requireTarget();
     let outcome;
+    let attempted = false;
     try {
-      outcome = await bounded(() => insert(target, row), timeoutMs);
-    } catch {
-      // An ambiguous insert can still be resolved by an independent read.
+      outcome = await bounded(() => {
+        signal?.throwIfAborted();
+        attempted = true;
+        return insert(target, row);
+      }, timeoutMs);
+    } catch (error) {
+      if (!attempted) throw error;
+      // Once issued, reconcile an ambiguous insert even after cancellation.
       outcome = 'unknown';
     }
     const actual = await read(row.OPERATION_KEY);
@@ -405,12 +440,14 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     return actual;
   }
 
-  async function storeOrRead(row, readOnly) {
-    const { OPERATION_KEY: operation, KIND: kind, BINDING: binding, CONTENT: content,
-      CALL_KEY: call, LEG_KEY: leg, RECEIPT_KEY: receipt } = row;
-    const actual = readOnly ? await read(operation) : await insertAndRead(row);
-    check(actual.KIND === kind && actual.BINDING === binding && actual.CONTENT === content
-      && actual.CALL_KEY === call && actual.LEG_KEY === leg && actual.RECEIPT_KEY === receipt);
+  async function storeOrRead(row, readOnly, signal) {
+    return matchEffect(row, readOnly ? await read(row.OPERATION_KEY) : await insertAndRead(row, signal));
+  }
+
+  function matchEffect(row, actual) {
+    check(actual.OPERATION_KEY === row.OPERATION_KEY && actual.KIND === row.KIND
+      && actual.BINDING === row.BINDING && actual.CONTENT === row.CONTENT
+      && actual.CALL_KEY === row.CALL_KEY && actual.LEG_KEY === row.LEG_KEY && actual.RECEIPT_KEY === row.RECEIPT_KEY);
     return actual;
   }
   return Object.freeze({ projectId, commit, claimCommand, claimNotification, verifyNotification,

@@ -94,7 +94,14 @@ function createEffectRows(keySecret) {
       leg: value.command?.legRef ?? digest('other-leg', operation), receipt: digest('other-receipt', operation) });
   }
 
-  return Object.freeze({ effect, notificationRow, seal, digest, progressRow, callOperation });
+  function checkedRow(operationKey, row) {
+    check(row.OPERATION_KEY === operationKey && typeof row.ROWID === 'string' && /^[1-9][0-9]{0,29}$/.test(row.ROWID)
+      && row.SEAL === digest('seal', operationKey, row.KIND, row.BINDING, row.CONTENT, row.OWNER,
+        row.CALL_KEY, row.LEG_KEY, row.RECEIPT_KEY));
+    return row;
+  }
+
+  return Object.freeze({ effect, notificationRow, seal, digest, progressRow, callOperation, checkedRow });
 }
 
 // Read one exact operation without constructing a writer or a dispatch claim.
@@ -102,7 +109,7 @@ function createEffectRows(keySecret) {
 function createEffectReader({ auditor, keySecret, timeoutMs }) {
   check(typeof auditor?.zcql === 'function'
     && Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
-  const { digest } = createEffectRows(keySecret);
+  const { checkedRow } = createEffectRows(keySecret);
 
   return async function read(operationKey) {
     check(typeof operationKey === 'string' && KEY.test(operationKey));
@@ -113,11 +120,7 @@ function createEffectReader({ auditor, keySecret, timeoutMs }) {
     const rows = unwrapRows(result, TABLE);
     if (!rows.length) throw new EffectPending();
     check(rows.length === 1);
-    const [row] = rows;
-    check(row.OPERATION_KEY === operationKey && typeof row.ROWID === 'string' && /^[1-9][0-9]{0,29}$/.test(row.ROWID)
-      && row.SEAL === digest('seal', operationKey, row.KIND, row.BINDING, row.CONTENT, row.OWNER,
-        row.CALL_KEY, row.LEG_KEY, row.RECEIPT_KEY));
-    return row;
+    return checkedRow(operationKey, rows[0]);
   };
 }
 

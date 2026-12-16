@@ -20,7 +20,8 @@ function createReceiptBudget({ projectId, timeoutMs, digest, seal, callOperation
   const bindingFor = key => digest('inbox-budget/1', projectId, key);
   const selector = key => 'BINDING = ' + sqlValue(bindingFor(key));
 
-  async function reserveInboxCheck({ operationKey, messageKey, callKey, claimed }, winner, now) {
+  async function reserveInboxCheck({ operationKey, messageKey, callKey, claimed }, winner, now, signal) {
+    signal?.throwIfAborted();
     check(typeof operationKey === 'string' && /^(?:demo_)?[a-f0-9]{64}$/.test(operationKey)
       && [winner, messageKey].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))
       && !receiptWindowClosed(claimed, now()));
@@ -32,6 +33,7 @@ function createReceiptBudget({ projectId, timeoutMs, digest, seal, callOperation
     const where = [selector(operationKey), ...settled.map(key => 'OPERATION_KEY = ' + sqlValue(key))];
     const history = await queryRows('SELECT * FROM ' + TABLE + ' WHERE ' + where.join(' OR ')
       + ' LIMIT ' + (checkLimit + 1));
+    signal?.throwIfAborted();
     if (history.some(row => settled.includes(row.OPERATION_KEY))) return { closed: true };
     check(history.length <= checkLimit);
     const byKey = new Map(history.map(row => [row.OPERATION_KEY, row]));
@@ -68,7 +70,9 @@ function createReceiptBudget({ projectId, timeoutMs, digest, seal, callOperation
     // insert or a suspended worker must not compress two checks into one burst.
     const until = Math.min(at + timeoutMs, claimed + windowMs);
     const candidate = record(key(history.length), randomUUID(), at, until);
-    const observed = await insertAndRead(candidate);
+    const observed = await insertAndRead(candidate, signal);
+    // A reservation can commit during cancellation. It remains spent.
+    signal?.throwIfAborted();
     if (observed.OWNER !== candidate.OWNER) return null;
     check(Object.keys(candidate).every(field => observed[field] === candidate[field]));
     return { at, until, closed: history.length + 1 === checkLimit || until + checkInterval > claimed + windowMs };

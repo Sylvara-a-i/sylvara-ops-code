@@ -228,17 +228,19 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
 
   // A GET may rebuild the local projection and verify a prior claim. It
   // cannot create the durable request, submit mail or arm a send attempt.
-  async function recoverResult(scope, link, plan) {
+  async function recoverResult(scope, link, plan, signal) {
     const key = await progress.load(progress.address(link.visitKey, scope.revision), 'assigned');
+    signal?.throwIfAborted();
     if (!key) return false;
     // readResult just verified this exact active assignment and route.
     // Bind its original answer here instead of reloading the carrier's full
     // configuration twice. Settlement and display still recheck authority.
     const { answer, legRef } = await originalAnswer(null, key);
+    signal?.throwIfAborted();
     check(answer.visit === link.visitKey && answer.revision === scope.revision && plan.route.visitKey === answer.visit);
-    const state = await progress.hydrate(key, plan, answer, legRef);
+    const state = await progress.hydrate(key, plan, answer, legRef, undefined, signal);
     if (!state.created || !state.ended || !state.hangup || !state.intake) return false;
-    await settle(key, plan, true);
+    await settle(key, plan, true, signal);
     return true;
   }
 
@@ -416,7 +418,8 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     return info;
   }
 
-  async function settle(key, plan, readOnly = false) {
+  async function settle(key, plan, readOnly = false, signal) {
+    signal?.throwIfAborted();
     check(!step(key, 'blocked'));
     const started = step(key, 'started');
     const created = step(key, 'call.conversation.created');
@@ -429,7 +432,9 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     const { mapping } = ledger.admissions(plan).find(key);
     check(mapping.provider === 'telnyx' && mapping.admissionKey === started.admissionKey);
     const info = await verifyConversation(key, created.conversation, true);
+    signal?.throwIfAborted();
     const confirmed = await read(config.readConfirmation, key);
+    signal?.throwIfAborted();
     exact(confirmed, ['admissionKey', 'callbackNumber', 'confirmedAt', 'status']);
     const { callbackRef, ...details } = fields;
     check(confirmed.admissionKey === mapping.admissionKey && confirmed.status === 'final_confirmed'
@@ -449,6 +454,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     const record = (kind, facts) => ledger.observe(plan, mapping,
       { kind, common, facts, digest: evidenceDigest(keySecret, { kind, common, facts }) });
     await verifySettlement(key, plan);
+    signal?.throwIfAborted();
     check(!step(key, 'blocked'));
     put(key, 'usage', usage);
     const first = record('call_ended', null);
@@ -462,13 +468,14 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       await effects.commit('request', mapping.operationKey, row.payloadDigest, row.report);
     } else {
       await effects.verify('request', mapping.operationKey, row.payloadDigest, row.report);
+      signal?.throwIfAborted();
       // A GET can cache an already verified request, never take the
       // original worker's still-unspent right before it commits.
       if (readOnly) put(key, 'request_claimed', row.payloadDigest);
     }
     if (step(key, 'private_settlement')) return 'private_settlement';
     if (mail && fields.action === 'internal_review') {
-      await mail.restore(plan, row);
+      await mail.restore(plan, row, signal);
       if (ledger.current(plan).status) return 'replay';
     }
     if (readOnly) return 'replay';

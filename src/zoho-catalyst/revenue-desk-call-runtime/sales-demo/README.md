@@ -161,6 +161,14 @@ proof. A surviving reservation also blocks a replacement send claim.
 The standalone rehearsal keeps its local counter and cannot acquire a
 linked check.
 
+The operator closes each linked result or office lookup after 4.5 seconds.
+This bounds the callback inside the handler. Measure the whole page separately.
+Propagate its signal through any host wrapper. The inbox and office adapters
+receive a combined signal for that lookup and the shorter transport timeout.
+An expired lookup cannot start another reservation or save a late observation.
+An insert already issued may finish. Read back its outcome and keep its slot
+spent. A timeout never confirms delivery or office action.
+
 Before connecting a hosted reader, run two authorized checks together.
 Verify one winner, one lookup and no extra message. Check withdrawal
 during reservation, a lost insert reply, an incomplete chain, the cutoff
@@ -423,13 +431,20 @@ Within one result lookup, reuse the verified assignment only for the
 matching original answer and revision. Check the route again before
 display. Measure both checks and all independent reads on fresh workers.
 
-Before connecting the private worker to the tablet, verify both query sizes
-on the exact Development table. Use a mixture of known synthetic keys and
-absent keys. Check each returned identity, including matches at both ends
-of the query. Confirm an empty lookup and verify that the table did not
-change. Then measure complete cold receipt and repeat reads with the SDK,
-including approval, consent and provider calls. An isolated query timing
-cannot establish the end-to-end operator deadline.
+For a read-only ownership check, request both immutable rows in one lookup
+with a limit of three. Authenticate the two distinct records even when they
+arrive in reverse order. Reconstruct the reservation or notification from
+the original stored winner. Missing, repeated or unrelated records hold the
+check. Each claim still requires its own insert and independent readback.
+
+Development queries for two, four and five keys returned the expected
+synthetic record types, including partial and empty results. The projection
+excluded message and request content. Before connecting the private worker,
+test full row decoding and ownership with the actual SDK and separate roles.
+Measure complete cold and repeat reads, including approval, consent and
+provider calls. Delay a Mail read and an office check past the callback
+deadline. Confirm no new effect, then inspect issued reservations and any
+in-flight insert independently before resuming.
 
 #### First worker handoff
 

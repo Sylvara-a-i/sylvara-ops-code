@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { generateKeyPairSync, sign } = require('node:crypto');
 const { canonicalJson, sha256, deploymentFact, callFact, createOutboxRow } = require('../lib/analytics-outbox');
 const { createRuntimeService, loadDeployment, resolverMetadata } = require('../lib/runtime-service');
-const { queryClientReport } = require('../lib/reporting');
+const { queryClientReport, isClientCallDetails, isTelnyxDraftDetails, telnyxDraftSnapshot } = require('../lib/reporting');
 const { projectRawUsageEvidence } = require('../lib/raw-usage-evidence');
 const { createCatalystStore } = require('../lib/catalyst-store');
 const { keyedDigest } = require('../lib/security');
@@ -19,8 +19,14 @@ const { TARGET_TABLE_NAMES } = require('../../../../revenue-desk-analytics/funct
 const { parseOutboxRow, targetRow, readbackColumns } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/facts');
 const { createAnalyticsSyncService } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/service');
 const { MemoryStore, serviceConfig } = require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers');
-const { createTelnyxSettledSourceReader, createTelnyxFinalSourceReader, createTelnyxCrmProjectionReader } =
+const { createTelnyxSettledSourceReader, createTelnyxFinalSourceReader, createTelnyxCrmProjectionReader,
+  createTelnyxPrivateDraftReader } =
   require('../../../../revenue-desk-analytics/tools/read-reconciled-free-test-input');
+const { createReportAttemptBudget, REPORT_ATTEMPT_MAXIMUMS } =
+  require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-attempt-budget');
+const { createReportCheckpointReattestor } =
+  require('../../../../revenue-desk-analytics/tools/reattest-report-checkpoints');
+const { factRowsetDigest, readbackRowsetDigest } = require('../../../../revenue-desk-analytics/tools/build-free-test-report');
 const { parseReportSummary, reportSummaryPatch } =
   require('../../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/report-summary');
 const { PROTECTED_FIELDS } = require('../../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/versioned-report');
@@ -1431,14 +1437,18 @@ test('final sources recheck the approved closed cohort and match both consumers 
   await assert.rejects(service.prepareFinalSources(), { code: 'TELNYX_EVIDENCE_HELD' });
 });
 
-async function importedSources() {
+async function importedSources(empty = false) {
   const f = setup({ approvedZip: true });
-  await f.connected(1);
+  if (!empty) await f.connected(1);
   await expire(f);
   f.clock.value += 1000;
-  await intakeService(f).recordIntake();
-  const { input, batch, service } = await closedSources(f, [1]);
-  const { finalSourceDigest, finalResultCandidate, crmSummaryCandidate: summary } = await service.prepareFinalSources();
+  if (!empty) await intakeService(f).recordIntake();
+  const sources = await closedSources(f, empty ? [] : [1]);
+  return importFinal(f, sources, await sources.service.prepareFinalSources());
+}
+
+async function importFinal(f, { input, batch }, prepared) {
+  const { finalSourceDigest, finalResultCandidate, crmSummaryCandidate: summary } = prepared;
   assert.equal(await batch.sync([finalResultCandidate]), 'Idle');
   const reads = await analyticsFixture(f, batch.tables);
   const { config, now } = f.host;
@@ -1458,7 +1468,7 @@ async function importedSources() {
     deploymentId: summary.deploymentId, configurationVersion: summary.configurationVersion,
     confirmedOperationKey: operationKey, inflightOperationKey: null };
   const observations = [];
-  const readCrmProjection = createTelnyxCrmProjectionReader({ ...crm, now,
+  const crmReaders = { ...crm, now,
     async readDeal(key, { signal }) {
       assert.equal(key, deal.id);
       assert.ok(signal instanceof AbortSignal && !signal.aborted);
@@ -1469,13 +1479,178 @@ async function importedSources() {
       assert.deepEqual(Object.keys(binding).sort(), ['accountId', 'configurationVersion', 'dealId', 'deploymentId']);
       return guard;
     },
-  });
+  };
+  const readCrmProjection = createTelnyxCrmProjectionReader(crmReaders);
   const options = { ...input, readCompleteScope: reads.read, readCrmProjection,
     readSettledSources: createTelnyxFinalSourceReader({ analyticsStore: batch.store, now }),
     reconcileForFinalSourceDigest: finalSourceDigest };
   const review = overrides => createRuntimeService({ ...f.host, telnyxTerminal: { ...options, ...overrides } });
-  return { f, batch, reads, deal, guard, operation, options, observations, review };
+  const draft = { runtimeStore: f.host.store, runtimeConfig: config, analyticsStore: batch.store,
+    readCompleteScope: reads.read, inventory: input, crm: crmReaders, finalSourceDigest, now };
+  return { f, batch, reads, deal, guard, operation, options, observations, review, draft };
 }
+
+const draftHeld = { code: 'DRAFT_RECONCILIATION_REQUIRED' };
+async function preview(draft, limits = {}, signal) {
+  const budget = createReportAttemptBudget({ signal, timeoutMs: 10000,
+    limits: { ...REPORT_ATTEMPT_MAXIMUMS, ...limits } });
+  try {
+    const result = await createTelnyxPrivateDraftReader(draft)({ budget });
+    return { result, used: budget.snapshot() };
+  } finally { budget.close(); }
+}
+
+test('Telnyx private draft renders exact held synthetic ledger including a verified empty cohort', async () => {
+  for (const empty of [false, true]) {
+    const { f, batch, draft, review, reads } = await importedSources(empty);
+    const { finalReadbackDigest } = await review().reconcileFinalSources();
+    const before = structuredClone([f.host.store.rows, batch.store.rows, batch.submissions, batch.store.checkpoints]);
+    reads.reads.length = 0;
+    const { result, used } = await preview({ ...draft, finalReadbackDigest });
+    assert.deepEqual(Object.keys(result), ['status', 'html']);
+    assert.equal(result.status, 'PrivateDraftHeld');
+    assert.match(result.html, /Private Review Draft - Not for delivery/);
+    assert.match(result.html, /Synthetic Demo — No Live Calls/);
+    assert.doesNotMatch(result.html, /telnyx_dev_v1_|call_[0-9a-f]|client_A|400000001|[0-9a-f]{64}/);
+    assert.match(result.html, empty ? /callback \(0\)/ : /callback \(1\)/);
+    if (empty) assert.doesNotMatch(result.html, /C-0001/);
+    else {
+      assert.match(result.html, /C-0001/);
+      assert.match(result.html, /Withheld — sensitive-data minimization/);
+      assert.match(result.html, /Observed trigger<\/th><td>Unknown/);
+    }
+    assert.deepEqual(reads.reads, ['deployment', 'call', 'final_test_result']);
+    assert.equal(used.analytics_read, 6);
+    assert.ok(used.source_read > 12);
+    assert.equal(used.checkpoint_write + used.workdrive_write + used.report_run_write, 0);
+    assert.deepEqual([f.host.store.rows, batch.store.rows, batch.submissions, batch.store.checkpoints], before);
+    assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
+  }
+});
+
+test('Telnyx private draft details require a fresh original result, never a copy, replay or ordinary writer', async () => {
+  const { f, review } = await importedSources();
+  const result = await review().reconcileFinalSources();
+  const read = (proof, digest = result.finalReadbackDigest, at = f.host.now()) => telnyxDraftSnapshot(proof, digest, at);
+  assert.throws(() => read(structuredClone(result)));
+  const { cohort, details } = read(result);
+  assert.throws(() => read(result));
+  assert.equal(isClientCallDetails(details), false);
+  assert.equal(isTelnyxDraftDetails(details, cohort.deployment, cohort.finalResult), true);
+  assert.equal(isTelnyxDraftDetails(structuredClone(details), cohort.deployment, cohort.finalResult), false);
+  assert.equal(isTelnyxDraftDetails(details, { ...cohort.deployment, CLIENT_KEY: id('other') }, cohort.finalResult), false);
+  assert.equal(isTelnyxDraftDetails(details, cohort.deployment, { ...cohort.finalResult, CALLS_CAPTURED: 2 }), false);
+  const [row] = details.rows;
+  assert.ok([cohort, cohort.deployment, cohort.finalResult, details, details.rows, row, row.fact].every(Object.isFrozen));
+  assert.deepEqual({ ...row, fact: undefined }, { fact: undefined, sourceVersion: 3,
+    callerIntent: null, coverageTrigger: null, issueSummary: null, contentWithheld: true });
+  for (const field of ['WORKFLOW_FAILURE_CODE', 'BOOKABLE_OPPORTUNITY', 'NOTIFICATION_STATE', 'DURATION_MILLISECONDS']) {
+    assert.equal(Object.hasOwn(row.fact, field), false);
+  }
+  for (const [digest, offset] of [[id('wrong'), 0], [undefined, -1], [undefined, 300001]]) {
+    const proof = await review().reconcileFinalSources();
+    assert.throws(() => read(proof, digest, f.host.now() + offset), { code: 'REPORT_RECONCILIATION_REQUIRED' });
+  }
+});
+
+test('Telnyx private draft holds an unapproved or changed history, checkpoint or provider partition', async () => {
+  const { f, batch, review, draft, deal, reads } = await importedSources();
+  const { finalReadbackDigest } = await review().reconcileFinalSources();
+  const run = overrides => preview({ ...draft, finalReadbackDigest, ...overrides });
+  await assert.rejects(run({ finalReadbackDigest: id('other') }), draftHeld);
+  await assert.rejects(run({ finalSourceDigest: id('wrong') }), draftHeld);
+  await assert.rejects(run({ inventory: { ...draft.inventory, binding: { ...draft.inventory.binding,
+    deploymentId: 'deployment_A' } } }), draftHeld);
+  const latest = batch.store.rows.find(row => row.RECORD_TYPE === 'final_test_result');
+  const changed = async (row, field, value) => {
+    const original = row[field];
+    row[field] = value;
+    await assert.rejects(run(), draftHeld, field);
+    row[field] = original;
+  };
+  await changed(latest, 'POLL_COUNT', 3);
+  await changed(deal, 'Test_Calls_Reaching_Route', 0);
+  await changed(reads.data, 'call', []);
+  const checkpoint = [...batch.store.checkpoints.values()].find(item => item.RECORD_TYPE === 'call');
+  await changed(checkpoint, 'LAST_PROVIDER_JOB_ID', '90001');
+  await changed(checkpoint, 'LAST_ACCEPTED_ROW_COUNT', 2);
+  await changed(checkpoint, 'STALE_AFTER_AT', new Date(f.host.now() - 1).toISOString());
+  await changed(checkpoint, 'LAST_RECONCILED_AT', new Date(f.host.now() + 1).toISOString());
+  await changed(checkpoint, 'CREATED_AT', new Date(Date.parse(checkpoint.LAST_SYNC_AT) + 1).toISOString());
+  await changed(checkpoint, 'CREATED_AT', new Date(f.host.now() + 1).toISOString());
+  await changed(checkpoint, 'UPDATED_AT', new Date(f.host.now() + 1).toISOString());
+  await changed(checkpoint, 'UPDATED_AT', new Date(Date.parse(checkpoint.LAST_RECONCILED_AT) - 1).toISOString());
+  const original = structuredClone(checkpoint);
+  const verifiedAt = new Date(f.host.now()).toISOString();
+  Object.assign(checkpoint, { REPORT_VERIFICATION_DIGEST: id('unrelated'), LAST_RECONCILED_AT: verifiedAt,
+    UPDATED_AT: verifiedAt, VERSION: checkpoint.VERSION + 1 });
+  await assert.rejects(run(), draftHeld);
+  delete checkpoint.REPORT_VERIFICATION_DIGEST;
+  Object.assign(checkpoint, original);
+  await assert.rejects(run({ readCompleteScope: async (...args) => {
+    if (args[1] === 'call') checkpoint.VERSION++;
+    return reads.read(...args);
+  } }), draftHeld);
+});
+
+test('Telnyx private draft accepts only an exact complete checkpoint re-attestation from the same cohort', async () => {
+  const { f, batch, review, draft, reads } = await importedSources();
+  const { now } = f.host;
+  f.clock.value += 7_200_001;
+  const verified = await review().reconcileFinalSources();
+  const { finalReadbackDigest } = verified;
+  const run = () => preview({ ...draft, finalReadbackDigest });
+  await assert.rejects(run(), draftHeld);
+  const { cohort, details } = telnyxDraftSnapshot(verified, finalReadbackDigest, now());
+  const { partition: scope, fullHistoryDigest: sourceDigest } = cohort;
+  const recordTypes = {}, checkpoints = {};
+  for (const [type, facts] of Object.entries({ deployment: [cohort.deployment], call: cohort.calls,
+    final_test_result: [cohort.finalResult] })) {
+    checkpoints[type] = await batch.store.getReportCheckpoint(scope, type);
+    const observed = await reads.read(scope, type);
+    recordTypes[type] = { observedAt: observed.observedAt, rowCount: facts.length,
+      factDigest: factRowsetDigest(type, facts), readbackDigest: readbackRowsetDigest(type, observed.rows),
+      lastSourceModifiedAt: facts[0].SOURCE_MODIFIED_AT, lastRecordKey: facts[0].RECORD_KEY };
+  }
+  const reattest = createReportCheckpointReattestor({ analyticsStore: batch.store, now, freshnessMs: 600_000 });
+  await reattest({ scope, sourceDigest, checkpoints, recordTypes, verifiedAt: new Date(now()).toISOString(),
+    canonicalDigest: sha256(JSON.stringify({ ...details, capturedAt: null })) });
+  assert.equal((await run()).result.status, 'PrivateDraftHeld');
+  const row = batch.store.checkpoints.get(checkpoints.call.CHECKPOINT_KEY);
+  const saved = structuredClone(row);
+  for (const change of [{ REPORT_VERIFICATION_DIGEST: id('other') }, { STALE_AFTER_AT: new Date(now() + 500_000).toISOString() },
+    { LAST_RECONCILED_AT: new Date(now() - 1).toISOString(), UPDATED_AT: new Date(now() - 1).toISOString() }]) {
+    Object.assign(row, change);
+    await assert.rejects(run(), draftHeld);
+    Object.assign(row, saved);
+  }
+  Object.assign(row, checkpoints.call);
+  delete row.REPORT_VERIFICATION_DIGEST;
+  await assert.rejects(run(), draftHeld);
+});
+
+test('Telnyx private draft shares its bounded attempt and stops subsequent reads after cancellation', async () => {
+  const { draft, review, reads, observations } = await importedSources();
+  const { finalReadbackDigest } = await review().reconcileFinalSources();
+  const approved = { ...draft, finalReadbackDigest };
+  const reader = createTelnyxPrivateDraftReader(approved);
+  reads.reads.length = 0;
+  observations.length = 0;
+  await assert.rejects(reader({ budget: {} }), draftHeld);
+  await assert.rejects(preview(approved, { source_read: 1 }), draftHeld);
+  assert.deepEqual(reads.reads, []);
+  await assert.rejects(preview(approved, { analytics_read: 1 }), draftHeld);
+  assert.deepEqual(reads.reads, []);
+  const controller = new AbortController();
+  const readCompleteScope = async (...args) => {
+    const observed = await reads.read(...args);
+    controller.abort();
+    return observed;
+  };
+  await assert.rejects(preview({ ...approved, readCompleteScope }, {}, controller.signal), draftHeld);
+  assert.deepEqual(reads.reads, ['deployment']);
+  assert.deepEqual(observations, []);
+});
 
 test('post-import review binds exact Analytics, confirmed CRM guard and fresh Deal without publishing', async () => {
   const { f, batch, reads, options, observations, review } = await importedSources();
@@ -1520,8 +1695,11 @@ test('final readback rejects changed history, extra final, uncertain operation a
   await check(operation, 'STATUS', 'reconciliation_required');
   await check(operation, 'OPERATION_VERSION', 2);
   await check(operation, 'CREATED_AT', JSON.parse(operation.OPERATION_PAYLOAD_JSON).testEndAt);
-  const latestSource = Math.max(...batch.store.rows.filter(row => ['deployment', 'call'].includes(row.RECORD_TYPE))
-    .map(row => Date.parse(row.RECONCILED_AT)));
+  const sources = batch.store.rows.filter(row => ['deployment', 'call'].includes(row.RECORD_TYPE));
+  const latestSource = Math.max(...sources.map(row => Date.parse(row.UPDATED_AT)));
+  const pending = Math.max(...sources.map(row => Date.parse(row.RECONCILED_AT)));
+  assert.ok(pending < latestSource);
+  await check(operation, 'CREATED_AT', new Date(pending).toISOString());
   await check(operation, 'CREATED_AT', new Date(latestSource - 1).toISOString());
   await check(guard, 'inflightOperationKey', id('busy'));
   await check(guard, 'confirmedOperationKey', id('replaced'));
@@ -1547,7 +1725,7 @@ test('final readback rejects changed history, extra final, uncertain operation a
   await assert.rejects(review({ readCompleteScope }).reconcileFinalSources(), held);
 });
 
-test('final sources preserve the complete 26-call cohort when two calls settle at the limit', async () => {
+test('final sources and the private draft preserve all 26 calls when two settle at the limit', async () => {
   const f = setup({ approvedZip: true });
   const indexes = Array.from({ length: 26 }, (_, i) => i + 1);
   for (const index of indexes.slice(0, 24)) await f.connected(index);
@@ -1556,8 +1734,8 @@ test('final sources preserve the complete 26-call cohort when two calls settle a
   await Promise.all([f.run(25), f.run(26)]);
   f.clock.value += 1000;
   for (const index of indexes) await intakeService(f, intakeInput(f, index)).recordIntake();
-  const { service } = await closedSources(f, indexes.toReversed());
-  const result = await service.prepareFinalSources();
+  const sources = await closedSources(f, indexes.toReversed());
+  const result = await sources.service.prepareFinalSources();
   const { fact } = parseOutboxRow(result.finalResultCandidate, 'development');
   const summary = parseReportSummary(result.crmSummaryCandidate);
   assert.equal(fact.CALL_LIMIT, 25);
@@ -1568,6 +1746,16 @@ test('final sources preserve the complete 26-call cohort when two calls settle a
   assert.equal(summary.callsCaptured, 26);
   assert.equal(summary.sourceVersions.length, 26);
   assert.equal(result.callbackRequests, 26);
+  const { draft, review } = await importFinal(f, sources, result);
+  const { finalReadbackDigest } = await review().reconcileFinalSources();
+  const { result: held, used } = await preview({ ...draft, finalReadbackDigest });
+  assert.equal(held.status, 'PrivateDraftHeld');
+  assert.match(held.html, /1 already-admitted call.*above the 25-call limit/);
+  assert.match(held.html, /callback \(26\)/);
+  assert.deepEqual([...new Set(held.html.match(/C-\d{4}/g))].sort(),
+    indexes.map(index => 'C-' + String(index).padStart(4, '0')));
+  assert.equal(used.analytics_read, 6);
+  assert.equal(used.report_run_write + used.workdrive_write + used.checkpoint_write, 0);
 });
 
 test('final sources hold mismatched approvals, missing readers, stale imports and changing evidence', async () => {

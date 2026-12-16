@@ -7,6 +7,7 @@ const { deduplicateCalls } = require('../functions/analytics_sync/lib/daily-roll
 const { buildCrmReportBaseline } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/crm-report-baseline');
 const { evaluateFreeTestReportGate } = require('./evaluate-dashboard-pre-render-gate');
 const { buildPrivateCallLedger } = require('./build-private-call-ledger');
+const { isTelnyxDraftDetails } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
 const { buildOpportunityValue, SCOPE_FIELDS } = require('./opportunity-value');
 
 function requireCondition(condition, code) {
@@ -203,8 +204,10 @@ function buildFreeTestReport(input, now = Date.now(), privateCallDetails = null,
     missingNotificationEvidenceCalls: handled.filter((call) => !Object.hasOwn(call, 'NOTIFICATION_STATE')).length,
     inboxDeliveryVerifiedCalls: null, businessAcknowledgmentCalls: null, completedCallbackCalls: null,
   };
+  const telnyxDraft = isTelnyxDraftDetails(privateCallDetails, deployment, final);
+  requireCondition(!telnyxDraft || opportunityReview === null, 'REPORT_RECONCILIATION_REQUIRED');
   const callDetails = privateCallDetails === null ? null
-    : buildPrivateCallLedger(privateCallDetails, calls, deployment, now);
+    : buildPrivateCallLedger(privateCallDetails, calls, deployment, now, final);
   let opportunityValue = null;
   if (callDetails !== null) {
     const derived = buildOpportunityValue({ calls,
@@ -238,7 +241,8 @@ function buildFreeTestReport(input, now = Date.now(), privateCallDetails = null,
     duringTest: {
       startedAtUtc: final.TEST_STARTED_AT, endedAtUtc: final.TEST_ENDED_AT,
       endReason: final.TEST_END_REASON, coverage: deployment.COVERAGE_MODE || null,
-      callsCaptured: handled.length, unhandledAttempts: calls.length - handled.length,
+      callsCaptured: handled.length, unhandledAttempts: telnyxDraft ? null : calls.length - handled.length,
+      ...(telnyxDraft ? { callbackRequests: privateCallDetails.callbackRequests } : {}),
       callLimit: final.CALL_LIMIT, inFlightOvershoot: final.IN_FLIGHT_OVERSHOOT ?? null, callMix,
       outcomeDetail: [...supportedOutcomes].map((outcome) => ({
         outcome, calls: handled.filter((call) => call.OUTCOME === outcome).length,

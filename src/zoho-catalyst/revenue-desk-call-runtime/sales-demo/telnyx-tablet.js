@@ -255,12 +255,15 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     return link;
   }
 
-  async function readResult(scope, link) {
+  async function readResult(scope, link, signal) {
+    signal?.throwIfAborted();
     if (recoverResult) {
       const original = await recoverAssignment({ visit: link.visitKey, revision: scope.revision });
+      signal?.throwIfAborted();
       check(linkFor(scope, original, keySecret).CONTENT === JSON.stringify(link));
-      if (!await recoverResult(scope, link, original)) return null;
+      if (!await recoverResult(scope, link, original, signal)) return null;
     }
+    signal?.throwIfAborted();
     const plan = await approved(scope, link.visitKey);
     check(linkFor(scope, plan, keySecret).CONTENT === JSON.stringify(link));
     const confirmLink = async () => {
@@ -270,12 +273,15 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     const confirmVisit = async () => {
       // This lookup already has an exact sealed revision. Recheck the
       // original link and grant, then the active journal after both reads.
+      signal?.throwIfAborted();
       await confirmLink();
       await approved(scope, link.visitKey);
       const head = await current(tablet.auditor, operator, now);
+      signal?.throwIfAborted();
       check(head.revision === scope.revision && isDeepStrictEqual(head.visit, scope.visit));
     };
     await confirmLink();
+    signal?.throwIfAborted();
     const row = ledger.current(plan);
     if (!row || (!row.conflict && !row.report)) return null;
     const key = row.callKey;
@@ -294,6 +300,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
       ? { status: 'held' } : await delivery(plan, row, config, accepted);
     // The protected index rechecks admission, the paired reservation and
     // revocable consent. Never accept the unindexed conversation fallback.
+    signal?.throwIfAborted();
     const observation = await verifyConversation(key, created.conversation, true);
     check(usage && observation.aiDurationMs === usage.aiDurationMs);
     let observed = row;
@@ -302,21 +309,25 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
       await confirmVisit();
       checksClosed = await refreshReceipt(plan, row, async () => {
         await verifyRoute(plan);
+        signal?.throwIfAborted();
         const fresh = await verifyConversation(key, created.conversation, true);
         check(fresh.aiDurationMs === usage.aiDurationMs);
         await confirmVisit();
         if (progress) await progress.requireClear(key);
         check(!step(key, 'blocked') && isDeepStrictEqual(ledger.current(plan), row));
-      });
+      }, signal);
+      signal?.throwIfAborted();
       observed = ledger.current(plan);
       check(isDeepStrictEqual({ ...row, inboxRef: observed.inboxRef, receivedAt: observed.receivedAt }, { ...observed }));
       if (observed.inboxRef) status = await delivery(plan, observed, config, accepted);
-      if (mail && observed.inboxRef) await mail.saveInbox(plan, observed);
+      if (mail && observed.inboxRef) await mail.saveInbox(plan, observed, signal);
+      signal?.throwIfAborted();
       const latest = await verifyConversation(key, created.conversation, true);
       check(latest.aiDurationMs === usage.aiDurationMs);
     }
     await confirmVisit();
     if (progress) await progress.requireClear(key);
+    signal?.throwIfAborted();
     check(!step(key, 'blocked') && isDeepStrictEqual(ledger.current(plan), observed));
     const request = JSON.parse(row.report);
     check(request.callbackConfirmed === true && request.confirmedAt >= created.at
@@ -332,21 +343,23 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
   // The host injects this separately from the GET reader, after the signed
   // Operations form has selected the same visit and verified receipt.
   const readOffice = tablet.readOffice;
-  async function reconcileOffice(scope, link, expectedReceivedAt) {
+  async function reconcileOffice(scope, link, expectedReceivedAt, signal) {
     check(Number.isSafeInteger(expectedReceivedAt) && expectedReceivedAt > 0);
-    const result = await readResult(scope, link);
+    const result = await readResult(scope, link, signal);
     check(result?.delivery.receivedAt === expectedReceivedAt && !result.delivery.acknowledgedAt);
     const plan = await approved(scope, link.visitKey);
     const row = ledger.current(plan);
     check(row?.receivedAt === expectedReceivedAt && !row.officeRef);
     const confirm = async () => {
+      signal?.throwIfAborted();
       const key = row.callKey;
       const evidence = await verifyConversation(key, step(key, 'call.conversation.created').conversation, true);
       check(evidence.aiDurationMs === step(key, 'usage').aiDurationMs);
       await progress.requireClear(key);
       check(await requireAssignment(plan) === scope.revision && !step(key, 'blocked'));
     };
-    const found = await mail.reconcileOffice(plan, row, readOffice, confirm);
+    const found = await mail.reconcileOffice(plan, row, readOffice, confirm, signal);
+    signal?.throwIfAborted();
     check(await requireAssignment(plan) === scope.revision);
     return found;
   }

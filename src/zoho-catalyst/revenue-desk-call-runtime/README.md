@@ -163,11 +163,13 @@ full Analytics partition, and a confirmed, idle CRM guard for the same
 completed operation. Repeat with an extra final, a changed historical row
 and a superseded guard. All three must hold without any write or retry.
 `FinalSourcesReconciledReportHeld` returns only counts, status and digests.
-It grants no report or delivery authority. Approved writers, hosted reader
-qualification and trusted Telnyx call details are still required. The
-existing `reporting.js` snapshot reader excludes Telnyx. A digest cannot
-substitute for its authenticated per-call detail snapshot or for the
-separate report reconciliation, review and delivery gates.
+It grants no report or delivery authority. The regular `reporting.js`
+snapshot reader still excludes Telnyx. A separate [private Development
+reader](../revenue-desk-analytics/LOCAL-REPORTING-V1.md#telnyx-development-preview)
+can render a synthetic review draft from a fresh, verified cohort. The
+original in-memory result can supply that cohort once. A copied receipt
+or a digest alone cannot supply call details. Hosted readers, writers,
+report review, restoration and delivery still need independent acceptance.
 
 Before installation, verify separate native signers and a dedicated locked
 partition. Verify the host records the seal at connection, blocks a duplicate

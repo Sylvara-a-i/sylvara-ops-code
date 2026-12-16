@@ -75,9 +75,23 @@ and none when all four conditions missed. Independent readback showed no
 state changes. These checks prove lookup behavior only. Qualify hosted
 ownership, read timing and recovery before connecting Mail.
 
+Development also returned the expected record types for paired ownership
+keys, a partial pair and mixed four- and five-key lookups. The all-missing
+lookup returned zero rows. These were metadata projections on existing
+synthetic rows. The operator and effect histories were unchanged. In
+source tests, a linked lookup timeout prevents new receipt or office
+effects and preserves already issued reservations. Measure cold and
+repeat reads on the actual hosted worker before connecting the tablet.
+
 **Reporting.** The five Development fact tables matched all 141 modeled
 column names, types and positions. Metadata cannot establish row freshness
-or completed imports. The private source check now reads all outbox versions
+or completed imports. In the earlier Catalyst Development project the
+39 modeled outbox columns and 23 checkpoint columns matched the expected
+names, types, declared lengths, required flags and uniqueness. The separate
+verification digest column was also present. Keep that project and both
+tables through reconciliation and any approved migration. Verify the older
+mandatory fields on new inserts without rewriting prior records.
+The private source check now reads all outbox versions
 before and after comparing the provider partition. Even a matching provider
 row cannot settle an ambiguous import. The private callback-request count
 stays unknown if any connected call lacks explicit intent. Keep office
@@ -89,10 +103,13 @@ prepares a CRM summary and final Analytics candidate in memory after
 rechecking the reviewed settlement. A separate post-import source check
 compares the complete Analytics history, successful batches and current
 CRM operation, guard and Deal. Both phases have synthetic coverage.
-Before delivery, qualify the writers, verify both records independently
-on the approved deployment and reconcile a trusted Telnyx call ledger.
-The legacy report reader still excludes these deployments. Keep that
-boundary until the separate readback passes.
+The [private Telnyx draft](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md#telnyx-development-preview)
+now uses the reconciled call ledger in source tests. It keeps callback
+requests separate from completed callbacks and preserves an extra call
+that was already in flight at the cutoff. Verify signed inventory, imports,
+the Deal and the private draft on the approved deployment. The legacy
+report writer still excludes these deployments. Customer delivery and
+the CRM results transition remain held.
 
 **Private operator.** The source from [PR #245](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/245)
 was rebuilt after merge. The reviewed and rebuilt packages matched. Only the
