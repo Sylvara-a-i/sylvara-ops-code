@@ -44,7 +44,7 @@ function fixture(t, changes = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'synthetic-demo-'));
   const database = path.join(directory, 'test.demo.sqlite');
   const apps = new Set();
-  const plans = [company('a'), company('b')];
+  const plans = changes.plans ?? [company('a'), company('b')];
   const tokens = {};
   const sessions = ['operator', 'operations', 'other'].map(role => {
     tokens[role] = randomBytes(32).toString('hex');
@@ -93,8 +93,8 @@ function fixture(t, changes = {}) {
   });
   const rows = table => reader.prepare('SELECT * FROM ' + table).all();
   const get = (url = '/', role = 'operations', instance = app) =>
-    instance.handle(new Request(origin + url, { headers: { cookie: '__Host-demo=' + tokens[role] } }));
-  async function post(action, index = 0, role = 'operations', instance = app, from = origin, edits = {}) {
+    instance.handle(new Request(config.origin + url, { headers: { cookie: '__Host-demo=' + tokens[role] } }));
+  async function post(action, index = 0, role = 'operations', instance = app, from = config.origin, edits = {}) {
     const html = await (await get(action === 'reconcile' ? '/operations' : '/', role, instance)).text();
     const proof = [...html.matchAll(/name="proof" value="([0-9a-f]+)"/g)][index]?.[1];
     assert.ok(proof);
@@ -106,7 +106,7 @@ function fixture(t, changes = {}) {
         for (const value of [values].flat()) body.append(field, value);
       }
     }
-    return instance.handle(new Request(origin + '/' + action, { method: 'POST', body: body.toString(),
+    return instance.handle(new Request(config.origin + '/' + action, { method: 'POST', body: body.toString(),
       headers: { cookie: '__Host-demo=' + tokens[role], origin: from,
         'content-type': 'application/x-www-form-urlencoded' } }));
   }

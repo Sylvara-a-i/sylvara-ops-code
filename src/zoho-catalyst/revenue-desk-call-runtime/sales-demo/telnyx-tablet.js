@@ -5,22 +5,22 @@ const { bounded } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { notification, submissionEvidence } = require('./notifications');
 const { findLink, linkFor } = require('./tablet-binding');
+const { insertOperatorOnce } = require('./catalyst-insert');
 const { current, visitTransition } = require('./development-operator');
 const { check } = require('./ledger');
 const { selectProfile } = require('./evidence');
 
-const TABLE = 'DemoOperatorEventsV1';
-
 // This is a private preparation step. Successful readback conveys no right
 // to issue a provider command. On ambiguity inspect both keys, never reclaim.
-async function persistLink({ scope, plan, secret, writer, auditor, timeoutMs }) {
+async function persistLink({ scope, plan, secret, writer, auditor, timeoutMs, insertAssignment = insertOperatorOnce }) {
   check(writer && auditor && writer !== auditor && typeof writer.datastore === 'function'
     && Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
   const row = linkFor(scope, plan, secret);
   const prior = await findLink(auditor, scope, timeoutMs);
   if (!prior) {
     check(writer.config?.projectId === scope.projectId && writer.config.environment?.toLowerCase() === 'development');
-    try { await bounded(() => writer.datastore().table(TABLE).insertRow(row), timeoutMs); }
+    const target = Object.freeze({ app: writer, projectId: scope.projectId });
+    try { await bounded(() => insertAssignment(target, row), timeoutMs); }
     catch { /* A lost acknowledgment needs an independent read, not another write. */ }
   }
   const observed = prior || await findLink(auditor, scope, timeoutMs);
@@ -186,7 +186,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     // A partial write without the independent link grants no authority.
     if (progress) await progress.save(progress.address(visitKey, scope.revision), 'prepared', ledger.visit(plan).prepared);
     const link = await persistLink({ scope, plan, secret: keySecret, writer: tablet.writer,
-      auditor: tablet.auditor, timeoutMs });
+      auditor: tablet.auditor, timeoutMs, insertAssignment: tablet.insertAssignment });
     await approved(scope, visitKey);
     await confirmVisit();
     return link;

@@ -39,17 +39,18 @@ function setup() {
       if (match) return rows.filter(r => r[match[1]] === match[2]).map(r => ({ DemoOperatorEventsV1: r }));
       assert.match(sql, /EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1/);
       return rows.length ? [{ DemoOperatorEventsV1: rows.at(state.seed ?? -1) }] : [];
-    } }), datastore: () => ({ table: name => {
-      assert.equal(name, 'DemoOperatorEventsV1');
-      return { insertRow(row) {
-        state.writes++;
-        if (rows.some(r => r.OPERATION_KEY === row.OPERATION_KEY)) throw Error('conflict');
-        rows.push({ ...row, ROWID: String(rows.length + 1) });
-        state.afterInsert?.(rows.at(-1));
-        if (state.lost) throw Error('lost');
-        return rows.at(-1);
-      } };
     } }) };
+  };
+  const insertVisit = (target, row) => {
+    assert.ok(Object.isFrozen(target) && Object.isFrozen(target.app.config) && Object.isFrozen(row));
+    assert.equal(target.app.config, state.config);
+    assert.equal(target.projectId, job.projectId);
+    state.writes++;
+    if (rows.some(r => r.OPERATION_KEY === row.OPERATION_KEY)) return 'duplicate';
+    rows.push({ ...row, ROWID: String(rows.length + 1) });
+    state.afterInsert?.(rows.at(-1));
+    if (state.lost) throw Error('lost');
+    return state.outcome ?? 'success';
   };
   state.visit = async (url, values, headers) => {
     const body = typeof values === 'string' ? values : new URLSearchParams(values).toString();
@@ -57,7 +58,7 @@ function setup() {
       headers: { origin, 'content-type': 'application/x-www-form-urlencoded', cookie: state.cookie, ...headers } });
     const output = { headers: {}, setHeader(key, value) { this.headers[key] = value; },
       end(value = '') { this.body = value; this.token = /name="proof" value="([0-9a-f]+)"/.exec(value)?.[1]; } };
-    await handle(req, output, { initialize, binding, env: state.env, now: () => state.time,
+    await handle(req, output, { initialize, binding, env: state.env, now: () => state.time, insertVisit,
       readResult: state.readResult, reconcileOffice: state.reconcileOffice });
     if (output.headers['Set-Cookie']) state.cookie = output.headers['Set-Cookie'].split(';')[0];
     return output;
@@ -497,6 +498,18 @@ test('missing, damaged and competing readbacks cannot confirm an insert even wit
       assert.match(result.body, /State unconfirmed/);
       assert.equal(s.writes, 1);
     }
+  }
+});
+
+test('an uncertain visit insert requires its exact successor and a conflict cannot claim a matching row', async () => {
+  for (const outcome of ['unknown', 'duplicate', 'malformed']) {
+    const s = setup();
+    s.outcome = outcome;
+    const result = await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
+    assert.equal(result.statusCode, outcome === 'unknown' ? 303 : 503);
+    assert.equal(s.writes, 1);
+    assert.equal(s.rows.length, 1);
+    assert.match((await s.visit('/operations')).body, /Harbor Plumbing/);
   }
 });
 

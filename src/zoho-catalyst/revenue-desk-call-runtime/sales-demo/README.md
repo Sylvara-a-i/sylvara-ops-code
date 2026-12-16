@@ -264,6 +264,38 @@ The trusted host chooses the provider once at construction. With `telnyx` config
 5. The [conversation reader](telnyx-conversation.js) compares the [conversation](https://developers.telnyx.com/api-reference/conversations/get-a-conversation) to the [private call index](telnyx-call-index.js). Require independent per-call version evidence matching the approved release. Reconcile conversation completion and hang-up in either order. [Usage](telnyx-usage.js) requires positive measured AI duration bounded by the connected window. It never creates a charge.
 6. Only a routine in-area request for a callback can trigger the controlled notification. The [Catalyst sender and Zoho Mail reader](zoho-mail.js) require the [separate grants](#mail-and-evidence) above. Read back the exact plaintext content between two complete, stable folder scans. A folder containing 200 or more messages, missing metadata, inconsistent content or multiple matches needs private review. The tablet makes at most twelve automatic checks over a minute. Manual reconciliation never submits mail.
 
+### Catalyst callback qualification
+
+[Advanced I/O](https://docs.catalyst.zoho.com/en/serverless/help/functions/advanced-io/)
+uses a function path. On the US Development host the reviewed application
+event path is `/server/demo_voice/admit`. The assistant and its pinned version
+must both use `/server/demo_voice/final-intake`. Root paths above apply only
+to local rehearsal. Do not send either callback to the private operator.
+The [adapter](telnyx-callbacks.js) is tested with synthetic events only and
+is excluded from the operator archive. No callback function is installed.
+
+1. Bind a dedicated worker to a single Development origin, project, stored
+   visit, independent monitor and call index. The synthetic composition
+   takes its SDK initializer and environment through `telnyx.catalyst`.
+   Pass only its `callback` to the Node request handler. Leave the existing
+   offline mode restriction in place until a separate native review.
+2. On an approved isolated host, check the raw stream, distinct headers,
+   project identity and the exact path Catalyst supplies. Reject a parsed
+   body, duplicate credentials, operator cookie, wrong function or changed
+   signature. Confirm that no voice or mail effect followed any rejection.
+   Never log the body, header values or SDK errors.
+3. Test an approved signed sequence across fresh workers and interrupt the
+   final reply. Match one request, one notification and independent inbox
+   evidence on the assigned visit. A successful
+   [webhook response](https://developers.telnyx.com/docs/voice/programmable-voice/receiving-webhooks)
+   confirms processing of that event only. Measure the full response time
+   against actual provider deadlines. Hold on timeout or missing evidence.
+   If callbacks cannot finish in time, require durable acceptance before
+   acknowledging and qualify recovery before connecting a line.
+4. Contain by closing admission, disconnecting the approved leg under the
+   independent monitor and restoring the reviewed route. Preserve claims
+   for reconciliation. Never replay a command to recover its response.
+
 ### Independent inspection and containment
 
 Supply a trusted managed `connection` instead of the test `request` function for authenticated readback. Its verified contract requires `enabled`, `environment` set to Development, `connectionId`, `accountRef`, `expiresAt` in milliseconds, `readOnly`, zero `retries` and an authenticated Fetch-compatible `fetch` that honors abort and denies redirects. Require enforcement at the provider. The reader constructs eight fixed-purpose GETs, limits each response to 256 KiB and rejects drift, duplicate JSON members and partial responses. Keep operator credentials and MCP tools outside the application.
@@ -348,6 +380,15 @@ disconnect during a shared storage outage. After assignment, a worker cannot
 claim a second disconnect if the original claim is unreadable.
 Disable ingress and restore the prior route on failure. Retain the claims,
 signed evidence and stop markers for independent reconciliation.
+
+Start, Stop and private assignment use the [single-attempt transport](catalyst-insert.js).
+Require a strict administrator SDK app with its project configuration frozen
+after identity verification. The journal stores only an approved visit or
+assignment. Read back the precise predecessor and successor after a lost
+reply. A matching Start alone cannot authorize a telephone command.
+On a failed save, inspect the current visit before any further action.
+Restore the previous operator archive if its SDK cannot make a verified
+insert. Preserve the journal throughout rollback.
 
 The [effect writer](catalyst-effect-insert.js) belongs only in the private
 telephone host. The operator and historical Job packages exclude it.

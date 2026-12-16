@@ -9,6 +9,7 @@ const { check } = require('./ledger');
 const { exact } = require('./evidence');
 const { receptionistTemplate } = require('./telnyx-template');
 const { parseTelnyxJson } = require('./telnyx-wire');
+const { callbackUrls } = require('./telnyx-callbacks');
 
 const digest = s => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
 const segment = s => typeof s === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(s);
@@ -50,8 +51,7 @@ function validateApproval(a, ref, accountRef, now) {
   integer(a.maxCallSeconds, 'duration', 1, 3600);
   identifier(a.noticeVersion, 'notice');
   check(e164(a.testCaller, 'tester') !== e164(a.receivingLine, 'line') && /^\+1\d{10}$/.test(a.receivingLine));
-  const url = new URL(a.webhookUrl);
-  check(url.protocol === 'https:' && a.webhookUrl === url.origin + '/admit');
+  check(a.webhookUrl === callbackUrls(new URL(a.webhookUrl).origin).event);
 }
 
 function validateAssistant(row, a) {
@@ -82,7 +82,7 @@ function validateAssistant(row, a) {
   const hook = row.tools.find(tool => tool.type === 'webhook')?.webhook;
   const expected = receptionistTemplate(a.model).finalTool.webhook;
   check(hook?.name === expected.name && hook.method === expected.method
-    && hook.url === new URL(a.webhookUrl).origin + '/final-intake'
+    && hook.url === callbackUrls(new URL(a.webhookUrl).origin).tool
     && noFields(hook.query_parameters) && noFields(hook.path_parameters) && noFields(hook.preset_query_params)
     && isDeepStrictEqual(hook.preset_body_fields, expected.preset_body_fields)
     && isDeepStrictEqual(hook.body_parameters, expected.body_parameters)

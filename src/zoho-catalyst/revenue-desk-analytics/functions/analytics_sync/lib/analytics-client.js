@@ -49,15 +49,19 @@ function responseData(payload) {
 }
 
 function parseJobId(payload) {
-  const value = String(responseData(payload).jobId || '');
-  invariant(JOB_ID_PATTERN.test(value), 'ANALYTICS_RESPONSE_INVALID',
+  const value = responseData(payload).jobId;
+  invariant(typeof value === 'string' && JOB_ID_PATTERN.test(value), 'ANALYTICS_RESPONSE_INVALID',
     'Zoho Analytics response lacks a valid Job ID.', { ambiguous: true });
   return value;
 }
 
-function parseJobCode(payload) {
+function parseJobCode(payload, expectedJobId) {
   const data = responseData(payload);
-  const code = String(data.jobCode || '');
+  if (expectedJobId !== undefined) {
+    invariant(parseJobId(payload) === expectedJobId, 'ANALYTICS_RESPONSE_INVALID',
+      'Zoho Analytics status belongs to a different job.', { ambiguous: true });
+  }
+  const code = data.jobCode;
   invariant(new Set(['1001', '1002', '1003', '1004', '1005']).has(code),
     'ANALYTICS_RESPONSE_INVALID', 'Zoho Analytics returned an unknown Job code.', { ambiguous: true });
   return { data, code };
@@ -75,14 +79,15 @@ function quoteSqlValue(value) {
   return `'${value.replaceAll("'", "''")}'`;
 }
 
-function parseReadback(bytes) {
+function parseReadback(bytes, jobEnvelope = false) {
   const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   let members = 0;
   // Node 24 exposes the numeric lexeme before JSON rounding could turn a
   // fractional metric into the expected integer. Never coerce such a value.
   const payload = JSON.parse(text, (key, value, context) => {
     if (value && typeof value === 'object' && !Array.isArray(value)) members += Object.keys(value).length;
-    invariant(typeof value !== 'number' || (Number.isSafeInteger(value) && String(value) === context?.source),
+    const verifyNumber = !jobEnvelope || ['totalRowCount', 'successRowCount'].includes(key);
+    invariant(!verifyNumber || typeof value !== 'number' || (Number.isSafeInteger(value) && String(value) === context?.source),
       'ANALYTICS_RESPONSE_INVALID', 'Stored Analytics number is ambiguous.', { ambiguous: true });
     return value;
   });
@@ -288,16 +293,30 @@ function createAnalyticsClient(options) {
       Authorization: authorization,
       'ZANALYTICS-ORGID': provider.organizationId,
     };
-    let response;
+    const controller = new AbortController();
+    let buffer;
     try {
-      response = await withTimeout(
-        () => fetchImpl(url, { ...init, headers }), config.analyticsTimeoutMs,
-        {
-          code: 'ANALYTICS_TIMEOUT',
-          retryable: semantics !== 'write',
-          ambiguous: semantics === 'write',
-        },
-      );
+      buffer = await withTimeout(async () => {
+        const response = await fetchImpl(url, { ...init, headers, redirect: 'error', signal: controller.signal });
+        controller.signal.throwIfAborted();
+        invariant(response && typeof response.status === 'number', 'ANALYTICS_RESPONSE_INVALID',
+          'Zoho Analytics response is unavailable.', { ambiguous: semantics === 'write' });
+        if (!response.ok) {
+          const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+          throw new AnalyticsSyncError('ANALYTICS_HTTP_ERROR',
+            'Zoho Analytics rejected the bounded request.', {
+              retryable: semantics !== 'write' && retryable,
+              ambiguous: semantics === 'write' && retryable,
+            });
+        }
+        invariant(response.status === 200 && !response.headers?.get('content-range'),
+          'ANALYTICS_RESPONSE_INVALID', 'Zoho Analytics response is incomplete.', { ambiguous: true });
+        return Buffer.from(await response.arrayBuffer());
+      }, config.analyticsTimeoutMs, {
+        code: 'ANALYTICS_TIMEOUT',
+        retryable: semantics !== 'write',
+        ambiguous: semantics === 'write',
+      });
     } catch (error) {
       if (error instanceof AnalyticsSyncError) throw error;
       throw new AnalyticsSyncError('ANALYTICS_NETWORK_ERROR',
@@ -306,18 +325,9 @@ function createAnalyticsClient(options) {
           retryable: semantics !== 'write',
           ambiguous: semantics === 'write',
         });
+    } finally {
+      controller.abort();
     }
-    invariant(response && typeof response.status === 'number', 'ANALYTICS_RESPONSE_INVALID',
-      'Zoho Analytics response is unavailable.', { ambiguous: semantics === 'write' });
-    if (!response.ok) {
-      const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
-      throw new AnalyticsSyncError('ANALYTICS_HTTP_ERROR',
-        'Zoho Analytics rejected the bounded request.', {
-          retryable: semantics !== 'write' && retryable,
-          ambiguous: semantics === 'write' && retryable,
-        });
-    }
-    const buffer = Buffer.from(await response.arrayBuffer());
     invariant(buffer.length <= config.responseMaxBytes, 'ANALYTICS_RESPONSE_TOO_LARGE',
       'Zoho Analytics response exceeds the approved size.', { ambiguous: semantics === 'write' });
     if (semantics === 'download') {
@@ -329,7 +339,7 @@ function createAnalyticsClient(options) {
       }
     }
     try {
-      return JSON.parse(buffer.toString('utf8'));
+      return parseReadback(buffer, true);
     } catch {
       invariant(false, 'ANALYTICS_RESPONSE_INVALID',
         'Zoho Analytics response is not valid JSON.', { ambiguous: semantics === 'write' });
@@ -365,12 +375,12 @@ function createAnalyticsClient(options) {
   }
 
   async function pollImport(jobId) {
-    invariant(JOB_ID_PATTERN.test(String(jobId)), 'ANALYTICS_JOB_INVALID',
+    invariant(typeof jobId === 'string' && JOB_ID_PATTERN.test(jobId), 'ANALYTICS_JOB_INVALID',
       'Analytics import Job ID is invalid.');
     const url = `${provider.apiBaseUrl}/restapi/v2/bulk/workspaces/${provider.workspaceId}`
       + `/importjobs/${jobId}`;
     const { data, code } = parseJobCode(await request(url, { method: 'GET' },
-      writeAuthorizationProvider, 'read'));
+      writeAuthorizationProvider, 'read'), jobId);
     if (code === '1001' || code === '1002') return Object.freeze({ state: 'pending' });
     if (code === '1005') return Object.freeze({ state: 'missing' });
     if (code === '1003') return Object.freeze({ state: 'failed' });
@@ -405,19 +415,29 @@ function createAnalyticsClient(options) {
     const exportConfig = { sqlQuery, responseFormat: 'json', keyValueFormat: true, showPersonalCols: false };
     const url = `${provider.apiBaseUrl}/restapi/v2/bulk/workspaces/${provider.workspaceId}`
       + `/data?CONFIG=${encodeURIComponent(JSON.stringify(exportConfig))}`;
-    return { jobId: parseJobId(await request(url, { method: 'GET' },
-      readAuthorizationProvider, 'read')) };
+    // This GET creates an export. A lost response is ambiguous just like an
+    // import POST. Only failure to obtain the Connection precedes dispatch.
+    async function authorizeExport() {
+      try {
+        return await readAuthorizationProvider();
+      } catch (error) {
+        if (!(error instanceof AnalyticsSyncError) || !error.retryable || error.ambiguous) throw error;
+        throw new AnalyticsSyncError('ANALYTICS_EXPORT_NOT_DISPATCHED',
+          'Analytics export authorization is unavailable.', { retryable: true });
+      }
+    }
+    return { jobId: parseJobId(await request(url, { method: 'GET' }, authorizeExport, 'write')) };
   }
 
   async function pollReadback(jobId, recordType) {
     invariant(Object.hasOwn(provider.targets, recordType), 'ANALYTICS_TARGET_INVALID',
       'Analytics readback requires the original record type.');
-    invariant(JOB_ID_PATTERN.test(String(jobId)), 'ANALYTICS_JOB_INVALID',
+    invariant(typeof jobId === 'string' && JOB_ID_PATTERN.test(jobId), 'ANALYTICS_JOB_INVALID',
       'Analytics readback Job ID is invalid.');
     const base = `${provider.apiBaseUrl}/restapi/v2/bulk/workspaces/${provider.workspaceId}`
       + `/exportjobs/${jobId}`;
     const { code } = parseJobCode(await request(base, { method: 'GET' },
-      readAuthorizationProvider, 'read'));
+      readAuthorizationProvider, 'read'), jobId);
     if (code === '1001' || code === '1002') return Object.freeze({ state: 'pending' });
     if (code === '1005') return Object.freeze({ state: 'missing' });
     if (code === '1003') return Object.freeze({ state: 'failed' });

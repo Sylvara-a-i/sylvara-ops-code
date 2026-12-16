@@ -132,6 +132,102 @@ test('an ambiguous submit is quarantined and never blindly replayed', async () =
   assert.equal(submissions, 1);
 });
 
+test('a lost export acknowledgment never creates another export or replays the import', async () => {
+  let imports = 0, exports = 0;
+  const h = harness([outboxRow()], {
+    submitBatch: async () => { imports++; return { jobId: '1001' }; },
+    pollImport: async () => ({ state: 'complete', totalRows: 1, acceptedRows: 1, rejectedRows: 0 }),
+    startReadback: async () => {
+      exports++;
+      throw new AnalyticsSyncError('ANALYTICS_TIMEOUT', 'Job may already exist.', { retryable: true });
+    },
+  });
+  assert.equal((await h.service.run()).state, 'Submitted');
+  h.advance(30000);
+  assert.equal((await h.service.run()).state, 'ReconciliationRequired');
+  assert.equal(h.store.rows[0].LAST_ERROR_CODE, 'ANALYTICS_EXPORT_OUTCOME_UNKNOWN');
+  assert.equal(h.store.rows[0].PROVIDER_JOB_ID, '1001');
+  const restarted = harness(h.store.rows, h.adapter);
+  restarted.advance(360000);
+  assert.equal((await restarted.service.run()).state, 'Idle');
+  assert.deepEqual([imports, exports], [1, 1]);
+  assert.equal(restarted.store.checkpoints.size, 0);
+});
+
+test('a proven pre-export authorization failure keeps the original import poll budget', async () => {
+  let attempts = 0;
+  const h = harness([outboxRow()], {
+    pollImport: async () => ({ state: 'complete', totalRows: 1, acceptedRows: 1, rejectedRows: 0 }),
+    startReadback: async () => {
+      attempts++;
+      throw new AnalyticsSyncError('ANALYTICS_EXPORT_NOT_DISPATCHED', 'Not sent.', { retryable: true });
+    },
+  }, { maxPollCount: 2 });
+  assert.equal((await h.service.run()).state, 'Submitted');
+  h.advance(30000);
+  assert.equal((await h.service.run()).state, 'Submitted');
+  assert.equal(h.store.rows[0].POLL_COUNT, 1);
+  assert.equal(h.store.rows[0].PROVIDER_JOB_ID, '1001');
+  h.advance(30000);
+  assert.equal((await h.service.run()).state, 'ReconciliationRequired');
+  assert.equal(h.store.rows[0].LAST_ERROR_CODE, 'ANALYTICS_POLL_EXHAUSTED');
+  h.advance(30000);
+  assert.equal((await h.service.run()).state, 'Idle');
+  assert.equal(attempts, 2);
+});
+
+test('interrupted export claims and inconsistent siblings cannot restart a job', async () => {
+  const started = { SYNC_STATUS: 'Claimed', LEASE_EXPIRES_AT: '2026-08-24T12:05:59.000Z',
+    PROVIDER_STATE: 'ReadbackStarting', PROVIDER_JOB_ID: '1001', BATCH_KEY: key('7'), REJECTED_ROW_COUNT: 0 };
+  const saved = { SYNC_STATUS: 'Submitted', PROVIDER_STATE: 'ReadbackSubmitted', READBACK_JOB_ID: '2001' };
+  for (const changes of [
+    [{}],
+    [{ SYNC_STATUS: 'Submitted' }],
+    [{ PROVIDER_STATE: 'ReadbackPending' }],
+    [{}, saved],
+    [saved, { ...saved, READBACK_JOB_ID: '2002' }],
+    [saved, { ...saved, PROVIDER_JOB_ID: '1002' }],
+    [{ ...saved, ACCEPTED_ROW_COUNT: 2 }],
+  ]) {
+    const rows = changes.map((patch, i) => {
+      const identity = key(i ? 'e' : 'a');
+      return outboxRow({ ...started, RECORD_KEY: identity, CALL_KEY: identity,
+        EXPECTED_ROW_COUNT: changes.length, ACCEPTED_ROW_COUNT: changes.length, ...patch }, String(i + 1));
+    });
+    const h = harness(rows);
+    const calls = [];
+    for (const method of Object.keys(h.adapter)) h.adapter[method] = async () => calls.push(method);
+    assert.equal((await h.service.run()).state, 'ReconciliationRequired');
+    assert.equal(h.store.rows.every(row => row.LAST_ERROR_CODE === 'ANALYTICS_EXPORT_OUTCOME_UNKNOWN'), true);
+    assert.deepEqual(calls, []);
+    assert.equal(h.store.checkpoints.size, 0);
+  }
+});
+
+test('an acknowledged export survives pending and transient polls without another submission', async () => {
+  const row = outboxRow();
+  const expected = targetRow(parseOutboxRow(row, 'development'));
+  let exports = 0;
+  const polls = [];
+  const h = harness([row], {
+    pollImport: async () => ({ state: 'complete', totalRows: 1, acceptedRows: 1, rejectedRows: 0 }),
+    startReadback: async () => { exports++; return { jobId: '2001' }; },
+    pollReadback: async id => {
+      polls.push(id);
+      if (polls.length === 1) return { state: 'pending' };
+      if (polls.length === 2) throw new AnalyticsSyncError('ANALYTICS_TIMEOUT', 'Poll failed.', { retryable: true });
+      return { state: 'complete', rows: [expected] };
+    },
+  });
+  for (const state of ['Submitted', 'ReadbackSubmitted', 'Submitted', 'Submitted', 'CheckpointPending', 'Succeeded']) {
+    assert.equal((await h.service.run()).state, state);
+    h.advance(30000);
+  }
+  assert.deepEqual(polls, ['2001', '2001', '2001']);
+  assert.equal(exports, 1);
+  assert.equal(h.store.checkpoints.size, 1);
+});
+
 test('definitive retryable submit errors use bounded durable backoff and a new batch claim', async () => {
   let submissions = 0;
   const h = harness([outboxRow()], {

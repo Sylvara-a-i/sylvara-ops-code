@@ -6,6 +6,7 @@ const {
   createAnalyticsClient, normalizeReadback, parseJobCode, quoteSqlIdentifier, quoteSqlValue,
 } = require('../lib/analytics-client');
 const { createConnectionAuthorizationProvider } = require('../lib/connection-boundary');
+const { AnalyticsSyncError } = require('../lib/errors');
 const { TARGET_TABLE_NAMES } = require('../lib/config');
 const { callFact } = require('./helpers');
 const { createOutboxRow, parseOutboxRow, targetRow, readbackColumns } = require('../lib/facts');
@@ -170,11 +171,11 @@ test('official import Job codes and summaries are parsed conservatively', async 
   assert.throws(() => parseJobCode({ status: 'success', data: { jobCode: '1999' } }),
     /unknown Job code/);
   const queue = [
-    response({ status: 'success', data: { jobCode: '1001' } }),
-    response({ status: 'success', data: { jobCode: '1004', jobInfo: {
+    response({ status: 'success', data: { jobId: '1234', jobCode: '1001' } }),
+    response({ status: 'success', data: { jobId: '1234', jobCode: '1004', jobInfo: {
       importSummary: { totalRowCount: '2', successRowCount: '2' },
     } } }),
-    response({ status: 'success', data: { jobCode: '1005' } }),
+    response({ status: 'success', data: { jobId: '1234', jobCode: '1005' } }),
   ];
   const client = createAnalyticsClient({
     config: config(), readAuthorizationProvider: authorization,
@@ -186,12 +187,60 @@ test('official import Job codes and summaries are parsed conservatively', async 
   assert.deepEqual(await client.pollImport('1234'), { state: 'missing' });
 });
 
+test('both polls require the exact original job ID before accepting a summary or downloading', async () => {
+  for (const jobId of [undefined, '2345', 1234, ['1234']]) {
+    let calls = 0;
+    const client = createAnalyticsClient({ config: config(), readAuthorizationProvider: authorization,
+      writeAuthorizationProvider: authorization, fetchImpl: async () => {
+        calls++;
+        return response({ status: 'success', data: { jobId, jobCode: '1004', jobInfo: {
+          importSummary: { totalRowCount: 1, successRowCount: 1 },
+        } } });
+      } });
+    await assert.rejects(client.pollImport('1234'), { code: 'ANALYTICS_RESPONSE_INVALID', ambiguous: true });
+    await assert.rejects(client.pollReadback('1234', 'call'), { code: 'ANALYTICS_RESPONSE_INVALID', ambiguous: true });
+    assert.equal(calls, 2);
+  }
+});
+
+test('export creation distinguishes authorization failure from a lost job acknowledgment', async () => {
+  const { row } = storedCall();
+  let calls = 0;
+  let signal;
+  function client(readAuthorizationProvider, reply) {
+    return createAnalyticsClient({ config: { ...config(), analyticsTimeoutMs: 50 }, readAuthorizationProvider,
+      writeAuthorizationProvider: authorization, fetchImpl: async (_, init) => {
+        calls++;
+        signal = init.signal;
+        assert.equal(init.redirect, 'error');
+        return reply;
+      } });
+  }
+  const unavailable = async () => { throw new AnalyticsSyncError('CONNECTION_TIMEOUT', 'Before fetch.', { retryable: true }); };
+  await assert.rejects(client(unavailable).startReadback('call', [row]),
+    { code: 'ANALYTICS_EXPORT_NOT_DISPATCHED', retryable: true, ambiguous: false });
+  assert.equal(calls, 0);
+  const stalled = { ok: true, status: 200, arrayBuffer: () => new Promise(() => {}) };
+  await assert.rejects(client(authorization, stalled).startReadback('call', [row]),
+    { code: 'ANALYTICS_TIMEOUT', ambiguous: true, retryable: false });
+  assert.equal(signal.aborted, true);
+  assert.equal(calls, 1);
+  for (const reply of [
+    response({ status: 'success', data: { jobId: 1234 } }),
+    new Response('{"status":"success","data":{"jobId":"1234","jobId":"5678"}}'),
+    response({ status: 'success', data: { jobId: '1234' } }, 206),
+  ]) {
+    await assert.rejects(client(authorization, reply).startReadback('call', [row]),
+      { code: 'ANALYTICS_RESPONSE_INVALID', ambiguous: true });
+  }
+});
+
 test('readback export selects the minimized stored values and the exact opaque partition', async () => {
   const requests = [];
   const { row, stored } = storedCall();
   const queue = [
     response({ status: 'success', data: { jobId: '2001' } }),
-    response({ status: 'success', data: { jobCode: '1004' } }),
+    response({ status: 'success', data: { jobId: '2001', jobCode: '1004' } }),
     response([stored]),
   ];
   const client = createAnalyticsClient({
@@ -300,7 +349,7 @@ test('both readback paths reject stored drift, partial projections and ambiguous
     SOURCE_MODIFIED_AT: '2026-08-24T12:05:00.237Z', OFFICE_FOLLOW_UP_REQUIRED: false,
     DURATION_SECONDS: 0, DURATION_MILLISECONDS: 0 });
   function poll(body) {
-    const replies = [response({ status: 'success', data: { jobCode: '1004' } }),
+    const replies = [response({ status: 'success', data: { jobId: '2001', jobCode: '1004' } }),
       new Response(body, { headers: { 'content-type': 'application/json' } })];
     return createAnalyticsClient({ config: f.runtimeConfig, readAuthorizationProvider: authorization,
       writeAuthorizationProvider: authorization, fetchImpl: async () => replies.shift() }).pollReadback('2001', 'call');

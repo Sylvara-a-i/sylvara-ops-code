@@ -60,10 +60,29 @@ function hasCheckpointEvidence(row) {
     || row.READBACK_ROW_COUNT != null || row.READBACK_WATERMARK != null;
 }
 
+function hasReadbackAttempt(row) {
+  return row.READBACK_JOB_ID != null || row.ACCEPTED_ROW_COUNT != null || row.REJECTED_ROW_COUNT != null
+    || ['ReadbackStarting', 'ReadbackSubmitted', 'ReadbackPending'].includes(row.PROVIDER_STATE);
+}
+
+function validJobId(value) {
+  return typeof value === 'string' && /^\d{3,30}$/.test(value);
+}
+
+function canPollReadback(rows, original) {
+  const { PROVIDER_JOB_ID: imported, READBACK_JOB_ID: exported } = original;
+  return validJobId(imported) && validJobId(exported) && rows.every((row) =>
+    ['Submitted', 'Claimed'].includes(row.SYNC_STATUS)
+    && ['ReadbackSubmitted', 'ReadbackPending'].includes(row.PROVIDER_STATE)
+    && row.PROVIDER_JOB_ID === imported && row.READBACK_JOB_ID === exported
+    && row.EXPECTED_ROW_COUNT === rows.length && row.ACCEPTED_ROW_COUNT === rows.length
+    && row.REJECTED_ROW_COUNT === 0);
+}
+
 function verifiedCheckpointBatch(rows) {
   const first = rows[0];
   const watermark = [...rows].sort(compareWatermark).at(-1).SOURCE_MODIFIED_AT;
-  return /^\d{3,30}$/.test(first.PROVIDER_JOB_ID) && /^\d{3,30}$/.test(first.READBACK_JOB_ID)
+  return validJobId(first.PROVIDER_JOB_ID) && validJobId(first.READBACK_JOB_ID)
     && Number.isFinite(Date.parse(first.RECONCILED_AT))
     && new Date(first.RECONCILED_AT).toISOString() === first.RECONCILED_AT
     && rows.every((row) => row.PROVIDER_STATE === FULL_FACT_VERIFIED
@@ -78,7 +97,7 @@ function contiguousEligibleCandidates(rows, first, maximum) {
   for (const row of rows) {
     const eligible = samePartition(row, first)
       && (row.SYNC_STATUS === 'Pending' || row.SYNC_STATUS === 'RetryRequired')
-      && !row.PROVIDER_JOB_ID && !row.READBACK_JOB_ID && !hasCheckpointEvidence(row);
+      && !row.PROVIDER_JOB_ID && !hasReadbackAttempt(row) && !hasCheckpointEvidence(row);
     // Watermark ordering is global within the checkpoint partition. Skipping a
     // different grain here would let later rows repeatedly wait behind it.
     if (!eligible) break;
@@ -180,7 +199,7 @@ function createAnalyticsSyncService(options) {
     return result('TerminalFailure', { claimed: rows.length, failed: rows.length });
   }
 
-  async function deferPoll(rows, rawError, nowMs) {
+  async function deferPoll(rows, rawError, nowMs, resumeImport = false) {
     const error = classified(rawError);
     if (error.ambiguous || !error.retryable) {
       await quarantine(rows, safeErrorCode(error), nowMs);
@@ -194,6 +213,7 @@ function createAnalyticsSyncService(options) {
     }
     await transitionAll(rows, () => ({
       SYNC_STATUS: 'Submitted',
+      ...(resumeImport ? { PROVIDER_STATE: 'ImportPending', ACCEPTED_ROW_COUNT: null, REJECTED_ROW_COUNT: null } : {}),
       POLL_COUNT: nextPoll,
       LAST_ERROR_CODE: safeErrorCode(error),
       NEXT_ATTEMPT_AT: iso(nowMs + config.pollDelayMs),
@@ -214,12 +234,12 @@ function createAnalyticsSyncService(options) {
     try {
       const response = await adapter.submitBatch(invoking[0].RECORD_TYPE,
         invoking.map(targetRow));
-      invariant(response && /^\d{3,30}$/.test(String(response.jobId)),
+      invariant(validJobId(response?.jobId),
         'ANALYTICS_RESPONSE_INVALID', 'Analytics import submission lacks a Job ID.',
         { ambiguous: true });
       await transitionAll(invoking, () => ({
         SYNC_STATUS: 'Submitted',
-        PROVIDER_JOB_ID: String(response.jobId),
+        PROVIDER_JOB_ID: response.jobId,
         PROVIDER_STATE: 'Submitted',
         EXPECTED_ROW_COUNT: invoking.length,
         POLL_COUNT: 0,
@@ -239,27 +259,35 @@ function createAnalyticsSyncService(options) {
       PROVIDER_STATE: 'ReadbackStarting',
       ACCEPTED_ROW_COUNT: summary.acceptedRows,
       REJECTED_ROW_COUNT: summary.rejectedRows,
-      POLL_COUNT: 0,
       UPDATED_AT: nowIso,
     }), false);
+    let response;
     try {
-      const response = await adapter.startReadback(prepared[0].RECORD_TYPE,
+      response = await adapter.startReadback(prepared[0].RECORD_TYPE,
         prepared.map(targetRow));
-      invariant(response && /^\d{3,30}$/.test(String(response.jobId)),
+      invariant(validJobId(response?.jobId),
         'ANALYTICS_RESPONSE_INVALID', 'Analytics readback submission lacks a Job ID.',
-        { retryable: true });
-      await transitionAll(prepared, () => ({
-        SYNC_STATUS: 'Submitted',
-        PROVIDER_STATE: 'ReadbackSubmitted',
-        READBACK_JOB_ID: String(response.jobId),
-        POLL_COUNT: 0,
-        NEXT_ATTEMPT_AT: iso(nowMs + config.pollDelayMs),
-        UPDATED_AT: nowIso,
-      }));
-      return result('ReadbackSubmitted', { claimed: prepared.length, pending: prepared.length });
+        { ambiguous: true });
     } catch (error) {
-      return deferPoll(prepared, error, nowMs);
+      // The export-creation GET allocates a job. Only a proven failure
+      // before dispatch can resume the original bounded import poll.
+      if (error instanceof AnalyticsSyncError && error.code === 'ANALYTICS_EXPORT_NOT_DISPATCHED') {
+        return deferPoll(prepared, error, nowMs, true);
+      }
+      await quarantine(prepared, 'ANALYTICS_EXPORT_OUTCOME_UNKNOWN', nowMs);
+      return result('ReconciliationRequired', { claimed: prepared.length, failed: prepared.length });
     }
+    // A partial durable transition is reconciled on recovery. Never turn a
+    // lost job ID write into another export or overwrite a released sibling.
+    await transitionAll(prepared, () => ({
+      SYNC_STATUS: 'Submitted',
+      PROVIDER_STATE: 'ReadbackSubmitted',
+      READBACK_JOB_ID: response.jobId,
+      POLL_COUNT: 0,
+      NEXT_ATTEMPT_AT: iso(nowMs + config.pollDelayMs),
+      UPDATED_AT: nowIso,
+    }));
+    return result('ReadbackSubmitted', { claimed: prepared.length, pending: prepared.length });
   }
 
   async function pollImport(rows, nowMs) {
@@ -467,7 +495,7 @@ function createAnalyticsSyncService(options) {
       if (candidates.some((row) => row.SYNC_STATUS === 'ReconciliationRequired')) {
         return result('ReconciliationRequired', { examined: candidates.length, failed: candidates.length });
       }
-    } else if (hasCheckpointEvidence(first)) {
+    } else if (hasCheckpointEvidence(first) || hasReadbackAttempt(first)) {
       return result('ReconciliationRequired', { examined: 1, failed: 1 });
     } else {
       candidates = contiguousEligibleCandidates(parsedDue, first, config.maxBatchSize);
@@ -537,7 +565,11 @@ function createAnalyticsSyncService(options) {
         return result('ReconciliationRequired', { claimed: claimed.length, failed: claimed.length });
       }
       outcome = await commitCheckpoint(claimed, nowMs);
-    } else if (claimed.every((row) => row.READBACK_JOB_ID)) {
+    } else if (candidates.some(hasReadbackAttempt) || claimed.some(hasReadbackAttempt)) {
+      if (!canPollReadback(candidates, candidates[0]) || !canPollReadback(claimed, candidates[0])) {
+        await quarantine(claimed, 'ANALYTICS_EXPORT_OUTCOME_UNKNOWN', nowMs);
+        return result('ReconciliationRequired', { claimed: claimed.length, failed: claimed.length });
+      }
       outcome = await pollReadback(claimed, nowMs);
     } else if (claimed.every((row) => row.PROVIDER_JOB_ID)) {
       outcome = await pollImport(claimed, nowMs);
