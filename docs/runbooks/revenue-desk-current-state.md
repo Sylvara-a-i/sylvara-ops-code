@@ -12,9 +12,9 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | Priority and owner | Source and boundary | Observed outside tests | Next proof |
 | --- | --- | --- | --- |
 | v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery with injected clients | No qualified receiving line or released assistant | Confirm media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
-| v0.4 · Operator | Private tablet, expiring setup and exact assignment reader | Development sign-in, visit controls, display isolation and storage proof observed in a desktop browser | Bind one approved telephone visit to a real request on shared storage, then measure the physical iPad |
+| v0.4 · Operator | Private tablet, expiring setup and exact assignment reader | Owner exercised Start, Stop and Clean display on iPad. Verified login redirect on desktop | Confirm fresh sign-in on iPad. Bind one approved call and measure setup, receipt and visible result |
 | v0.4 · Delivery | Request-specific envelope and independent Mail verification | Separate owner mailbox diagnostic only | Qualify distinct managed sender and reader, destination, independent inbox receipt, failure and human acknowledgment |
-| v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) clients require a pinned CRM sandbox | Shared Forms webhooks exist. No verified connection from these clients to the intended sandbox | Independently check the four grants and organization readbacks, isolate the Forms senders and verify synthetic prefill before any submission |
+| v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) clients require a pinned CRM sandbox | One active configuration sandbox listed. Shared Forms webhooks exist. Connection targets unverified | Check the four grants and organization readbacks, isolate the Forms senders and verify synthetic prefill before any submission |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
 | v0.5 · Reports | [Reporting](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md) reconciles corrections and preserves every supporting call | Development health query and five source tables matched. Freshness and settled identities remain open | Reconcile the exact cohort, private versions, authenticated delivery, receipt and CRM results |
 | Later · Commercial operations | [Billing reconciliation](../../src/zoho-catalyst/billing-webhook-gateway/README.md) checks account and subscription evidence offline | Test catalog visible. Legacy receiver isolation, metering and Books test access unverified | Contain the legacy sender before matching events. Verify no provisioning, invitations or duplicate accounting effects |
@@ -42,10 +42,30 @@ One Start succeeded and the stale tab was rejected. The original visit had
 no telephone assignment or current request. Clean display hid the controls.
 One Stop closed the old display. Independent storage readback showed exactly
 the linked Start and Stop, no extra events and an unchanged request proof.
-This tests stale controls. Simultaneous provider claims, real inbox delivery,
-physical iPad behavior and end-to-end telephone acceptance remain open.
+This tests stale controls. Simultaneous provider claims and the end-to-end
+telephone, notification and display workflow remain open.
 
-**CRM boundary.** Both assisted forms, the route controller and the reporting
+The owner subsequently exercised the tablet on an iPad. Screenshots showed
+the unassigned visit and a clean display without controls. Development
+storage independently confirmed the seven Starts and six Stops in sequence,
+each Start with a 15-minute lifetime. The existing proof request did not
+change. These actions do not establish a timed setup or a telephone result.
+
+An active desktop session reproduced the missing landing page after login.
+The [two-file client](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/247)
+was installed only in Development. Readback showed the registered client,
+the expected redirect and unchanged functions. With an existing session,
+the original login link reached Prepare in the same desktop browser.
+Signed-out access showed the login page and direct Prepare returned 401.
+Repeat after the next fresh sign-in on the physical iPad.
+
+**CRM boundary.** The current CRM inventory supersedes the historical empty
+sandbox page recorded below. A configuration sandbox exists. Its presence
+proves neither the copied records nor the target of a managed Connection.
+The [private reviewer](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md)
+now checks fresh linked records and both Connection organizations before
+Issue in source. Keep it unregistered pending review of authority and all
+Voice consumers of the signed receipt. Both assisted forms, the route controller and the reporting
 reader must agree on the same CRM sandbox. The sender and report writer require
 separate organization qualification. A connected grant with organization
 read scope does not identify the destination. Keep the [report sender check](../../src/zoho-catalyst/revenue-desk-analytics/REPORT-DELIVERY-V1.md#disabled-read-only-sender-qualification)
@@ -63,7 +83,12 @@ The [internal health query](../../src/zoho-catalyst/revenue-desk-analytics/tools
 was installed and read back in Analytics Development. The saved result showed
 `0.00K` for all three metrics across five datasets, with no visible refresh
 timestamp. A rounded display cannot establish exact counts, freshness or zero
-binding exceptions. Verify the full-precision aggregates before using a feed.
+binding exceptions. A later metadata read matched all 141 declared columns
+across the five Development tables. Each table reported zero rows in
+metadata. Verify fresh full-precision aggregates and the actual stored
+values before using a feed. Qualify timestamp precision, nulls and typed
+fields with the [readback contract](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md).
+Reconcile old pending checkpoints without replaying imports.
 Shared Forms have enabled webhooks. Verify the downstream CRM
 sandbox identity before submitting anything. Calendar, public scheduling and
 portal activation remain deferred. No prospect or paid service is enabled.

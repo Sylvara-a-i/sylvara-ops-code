@@ -15,8 +15,6 @@ const { scopeInventoryDigest } = require('./evaluate-dashboard-pre-render-gate')
 const TYPES = Object.freeze(['deployment', 'call', 'final_test_result']);
 const SCOPE_KEYS = Object.freeze(['CLIENT_KEY', 'DEPLOYMENT_KEY', 'CONFIGURATION_VERSION',
   'ENGAGEMENT_TYPE', 'ENVIRONMENT', 'SOURCE_REVISION']);
-const READBACK_KEYS = Object.freeze(['RECORD_KEY', 'CLIENT_KEY', 'DEPLOYMENT_KEY', 'ENVIRONMENT',
-  'PAYLOAD_HASH', 'SOURCE_MODIFIED_AT']);
 const MAX_SOURCE_ROWS = TYPES.length * (REPORT_SOURCE_PAGE_SIZE - 1);
 const terminalReconciled = (row) => row && ((row.TEST_STATUS === 'Completed'
   && row.REPORT_RECONCILIATION_STATUS === 'Completed') || (row.TEST_STATUS === 'Stopped'
@@ -192,12 +190,15 @@ function createReconciledFreeTestInputReader({ runtimeStore, runtimeConfig, anal
           && canonicalTime(readback.observedAt) && Date.parse(readback.observedAt) >= at
           && Date.parse(readback.observedAt) <= now()
           && Array.isArray(readback.rows) && readback.rows.length <= MAX_SOURCE_ROWS);
-        const rows = structuredClone(readback.rows);
+        const rows = readback.rows;
         observations[type] = readback.observedAt;
-        requireCondition(rows.every((row) => exactKeys(row, READBACK_KEYS)
-          && ['CLIENT_KEY', 'DEPLOYMENT_KEY', 'ENVIRONMENT'].every((key) => row[key] === scope[key])
-          && /^[a-f0-9]{64}$/.test(row.RECORD_KEY) && /^[a-f0-9]{64}$/.test(row.PAYLOAD_HASH)
-          && canonicalTime(row.SOURCE_MODIFIED_AT)));
+        // Recheck the full minimized values against Catalyst before reducing
+        // them to the existing private rowset receipt. Never trust an adapter
+        // that returns only writer-supplied labels or a self-consistent edit.
+        const expected = new Map(facts[type].map((fact) => [fact.RECORD_KEY,
+          canonicalJson({ ...fact, PAYLOAD_HASH: sha256(canonicalJson(fact)) })]));
+        requireCondition(rows.length === expected.size && rows.every((row) =>
+          canonicalJson(row) === expected.get(row.RECORD_KEY)));
         readbacks[type] = { row_count: rows.length,
           duplicate_record_key_count: rows.length - new Set(rows.map((row) => row.RECORD_KEY)).size,
           payload_hash_mismatch_count: 0, source_revision: scope.SOURCE_REVISION,

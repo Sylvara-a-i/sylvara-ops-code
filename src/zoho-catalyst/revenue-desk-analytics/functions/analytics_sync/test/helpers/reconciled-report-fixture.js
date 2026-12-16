@@ -9,7 +9,6 @@ const { MemoryStore, serviceConfig } = require('../helpers');
 const { createReconciledFreeTestInputReader } = require('../../../../tools/read-reconciled-free-test-input');
 
 const TYPES = ['deployment', 'call', 'final_test_result'];
-const READBACK_KEYS = ['RECORD_KEY', 'CLIENT_KEY', 'DEPLOYMENT_KEY', 'ENVIRONMENT', 'PAYLOAD_HASH', 'SOURCE_MODIFIED_AT'];
 
 async function createReconciledReportFixture({ empty = false, reconcile = true, analyses,
   endedBeforeAnalysis = false, mailBehavior, lateFinalCall = false, inFlightOvershoot = false, stopped = false, crmIdentity } = {}) {
@@ -132,8 +131,7 @@ async function createReconciledReportFixture({ empty = false, reconcile = true, 
   async function readCompleteScope(expectedScope, type) {
     assert.deepEqual(expectedScope, scope);
     assert.ok(TYPES.includes(type));
-    const rows = [...(imported.get(type)?.values() || [])].map((row) =>
-      Object.fromEntries(READBACK_KEYS.map((key) => [key, row[key]])));
+    const rows = structuredClone([...(imported.get(type)?.values() || [])]);
     return { scope: structuredClone(scope), recordType: type, rows,
       complete: true, bindingVerified: true, observedAt: new Date(now()).toISOString() };
   }

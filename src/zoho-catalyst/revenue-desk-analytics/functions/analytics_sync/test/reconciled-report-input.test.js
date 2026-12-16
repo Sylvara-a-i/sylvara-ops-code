@@ -162,6 +162,18 @@ test('partial, stale, extra, cross-client and mismatched provider readbacks cann
   }
 });
 
+test('a stored business field edit blocks the report even when the old digest is retained', async () => {
+  for (const [type, change] of [
+    ['call', { OUTCOME: 'spam' }], ['call', { DURATION_MILLISECONDS: 87543 }],
+    ['deployment', { HANDLED_COUNT: 888 }], ['final_test_result', { CALLS_CAPTURED: 888 }],
+  ]) {
+    const f = await createReconciledReportFixture();
+    const row = [...f.imported.get(type).values()][0];
+    Object.assign(row, change);
+    await assert.rejects(f.readInput(f.identity), REJECTED);
+  }
+});
+
 test('checkpoint or mutable canonical state changing during provider reads invalidates the initial snapshot', async () => {
   for (const change of ['checkpoint', 'canonical']) {
     const f = await createReconciledReportFixture();

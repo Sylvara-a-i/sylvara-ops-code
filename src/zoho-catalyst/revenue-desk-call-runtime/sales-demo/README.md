@@ -33,6 +33,17 @@ open `/server/demo_operator/prepare` in the same signed-in profile. Revert
 to the last verified client version if one exists, or deploy a reviewed
 link-only page with the next version. Never relax function authentication.
 
+### Verify the storage reader
+
+Open Storage proof in the authenticated operator view. Its fixed synthetic
+operation uses the [same bounded lookup](catalyst-effects.js) as a request.
+Require the original project, row, owner, content and seal. A missing,
+duplicate or mismatched result must hold the page without a fallback.
+Compare the original row independently and confirm the visit view still
+contains no sample request. Keep the expired Job inactive. To roll back,
+restore the previous verified operator package only. Retain both tables,
+the web client, the authentication rules and the proof receipt.
+
 ### Assign one telephone result
 
 The [assignment reader](tablet-binding.js) looks up one exact project, operator

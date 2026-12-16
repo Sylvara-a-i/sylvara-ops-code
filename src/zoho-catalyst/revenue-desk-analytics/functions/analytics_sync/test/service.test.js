@@ -31,11 +31,7 @@ test('a call batch reconciles, checkpoints, and materializes its deterministic d
   const expected = targetRow(parseOutboxRow(initial, 'development'));
   const h = harness([initial], {
     pollImport: async () => ({ state: 'complete', totalRows: 1, acceptedRows: 1, rejectedRows: 0 }),
-    pollReadback: async () => ({ state: 'complete', rows: [{
-      RECORD_KEY: expected.RECORD_KEY, CLIENT_KEY: expected.CLIENT_KEY,
-      DEPLOYMENT_KEY: expected.DEPLOYMENT_KEY, ENVIRONMENT: expected.ENVIRONMENT,
-      PAYLOAD_HASH: expected.PAYLOAD_HASH, SOURCE_MODIFIED_AT: expected.SOURCE_MODIFIED_AT,
-    }] }),
+    pollReadback: async () => ({ state: 'complete', rows: [expected] }),
   });
   assert.equal((await h.service.run()).state, 'Submitted');
   h.advance(30000);
@@ -43,6 +39,7 @@ test('a call batch reconciles, checkpoints, and materializes its deterministic d
   h.advance(30000);
   assert.equal((await h.service.run()).state, 'CheckpointPending');
   assert.equal(h.store.rows[0].SYNC_STATUS, 'CheckpointPending');
+  assert.equal(h.store.rows[0].PROVIDER_STATE, 'FullFactVerifiedV1');
   assert.equal(h.store.checkpoints.size, 0);
   const completion = await h.service.run();
   assert.equal(completion.state, 'Succeeded');
@@ -62,6 +59,61 @@ test('a call batch reconciles, checkpoints, and materializes its deterministic d
   assert.equal(daily.fact.QUALIFIED_OPPORTUNITIES, 1);
   assert.equal((await h.service.run()).state, 'Submitted');
   assert.equal(dailyRows[0].SYNC_STATUS, 'Submitted');
+});
+
+test('upgrades hold legacy and mixed checkpoint batches without replay or rollup', async (t) => {
+  const verified = {
+    SYNC_STATUS: 'CheckpointPending', BATCH_KEY: key('7'), PROVIDER_STATE: 'FullFactVerifiedV1',
+    PROVIDER_JOB_ID: '1001', READBACK_JOB_ID: '2001', REJECTED_ROW_COUNT: 0,
+    RECONCILED_AT: '2026-08-24T12:05:59.000Z', READBACK_WATERMARK: '2026-08-24T12:05:00.000Z',
+  };
+  const legacy = { PROVIDER_STATE: 'Reconciled' };
+  const expired = { SYNC_STATUS: 'Claimed', LEASE_EXPIRES_AT: '2026-08-24T12:05:59.000Z' };
+  for (const [name, changes] of [
+    ['legacy pending', [legacy]],
+    ['legacy expired claim', [{ ...legacy, ...expired }]],
+    ['missing marker and jobs', [{ PROVIDER_STATE: null, PROVIDER_JOB_ID: null, READBACK_JOB_ID: null }]],
+    ['mixed marker versions', [{}, legacy]],
+    ['partial readback transition', [{}, { SYNC_STATUS: 'Submitted', PROVIDER_STATE: 'ReadbackSubmitted',
+      READBACK_ROW_COUNT: null, READBACK_WATERMARK: null, RECONCILED_AT: null }]],
+    ['different readback jobs', [{}, { READBACK_JOB_ID: '2002' }]],
+    ['wrong watermark', [{ READBACK_WATERMARK: '2026-08-24T12:04:59.000Z' }]],
+    ['already settled sibling', [{}, { SYNC_STATUS: 'Succeeded', PROVIDER_STATE: 'Succeeded' }]],
+  ]) {
+    await t.test(name, async () => {
+      const rows = changes.map((change, i) => {
+        const identity = key(i ? 'e' : 'a');
+        return outboxRow({ ...verified, RECORD_KEY: identity, CALL_KEY: identity,
+          EXPECTED_ROW_COUNT: changes.length, ACCEPTED_ROW_COUNT: changes.length,
+          READBACK_ROW_COUNT: changes.length, ...change }, String(i + 1));
+      });
+      const h = harness(rows);
+      const calls = [];
+      for (const method of Object.keys(h.adapter)) h.adapter[method] = async () => calls.push(method);
+      for (const method of ['upsertCheckpoint', 'listRollupCalls', 'ensureOutbox']) {
+        h.store[method] = async () => calls.push(method);
+      }
+      assert.equal((await h.service.run()).state, 'ReconciliationRequired');
+      assert.equal((await h.service.run()).state, 'Idle');
+      assert.deepEqual(calls, []);
+      assert.equal(h.store.checkpoints.size, 0);
+      assert.equal(h.store.rows.length, rows.length);
+      for (const [i, row] of h.store.rows.entries()) {
+        if (rows[i].SYNC_STATUS === 'Succeeded') assert.deepEqual(row, rows[i]);
+        else {
+          assert.equal(row.SYNC_STATUS, 'ReconciliationRequired');
+          assert.equal(row.LAST_ERROR_CODE, 'ANALYTICS_FULL_READBACK_REQUIRED');
+        }
+      }
+    });
+  }
+  await t.test('a fully verified expired claim resumes once', async () => {
+    const h = harness([outboxRow({ ...verified, ...expired, EXPECTED_ROW_COUNT: 1,
+      ACCEPTED_ROW_COUNT: 1, READBACK_ROW_COUNT: 1 })]);
+    assert.equal((await h.service.run()).state, 'Succeeded');
+    assert.equal(h.store.checkpoints.size, 1);
+    assert.equal(h.store.rows.filter((row) => row.RECORD_TYPE === 'daily_metric').length, 1);
+  });
 });
 
 test('an ambiguous submit is quarantined and never blindly replayed', async () => {
@@ -273,11 +325,7 @@ test('daily metrics exclude newer source facts that have not reconciled', async 
     pollImport: async () => ({
       state: 'complete', totalRows: 1, acceptedRows: 1, rejectedRows: 0,
     }),
-    pollReadback: async () => ({ state: 'complete', rows: [{
-      RECORD_KEY: expected.RECORD_KEY, CLIENT_KEY: expected.CLIENT_KEY,
-      DEPLOYMENT_KEY: expected.DEPLOYMENT_KEY, ENVIRONMENT: expected.ENVIRONMENT,
-      PAYLOAD_HASH: expected.PAYLOAD_HASH, SOURCE_MODIFIED_AT: expected.SOURCE_MODIFIED_AT,
-    }] }),
+    pollReadback: async () => ({ state: 'complete', rows: [expected] }),
   });
   assert.equal((await h.service.run()).state, 'Submitted');
   h.advance(30000);
@@ -331,6 +379,26 @@ test('import count mismatches, readback mismatches, and checkpoint gaps fail clo
     assert.equal(h.store.rows[0].LAST_ERROR_CODE, 'ANALYTICS_READBACK_MISMATCH');
   });
 
+  await t.test('a stored field edit with the correct original hash cannot advance the checkpoint', async () => {
+    const row = outboxRow({
+      SYNC_STATUS: 'Submitted', BATCH_KEY: key('7'), PROVIDER_JOB_ID: '1005',
+      READBACK_JOB_ID: '2005', PROVIDER_STATE: 'ReadbackSubmitted',
+      EXPECTED_ROW_COUNT: 1, ACCEPTED_ROW_COUNT: 1, REJECTED_ROW_COUNT: 0,
+    });
+    const target = targetRow(parseOutboxRow(row, 'development'));
+    const h = harness([row], {
+      async pollReadback(jobId, type) {
+        assert.equal(jobId, '2005');
+        assert.equal(type, 'call');
+        return { state: 'complete', rows: [{ ...target, OUTCOME: 'spam' }] };
+      },
+    });
+    assert.equal((await h.service.run()).state, 'ReconciliationRequired');
+    assert.equal(h.store.rows[0].LAST_ERROR_CODE, 'ANALYTICS_READBACK_MISMATCH');
+    assert.equal(h.store.checkpoints.size, 0);
+    assert.equal(h.store.rows.length, 1);
+  });
+
   await t.test('older unresolved checkpoint gap', async () => {
     const current = outboxRow({
       RECORD_KEY: key('e'), CALL_KEY: key('e'), SOURCE_MODIFIED_AT: '2026-08-24T12:05:01.000Z',
@@ -343,11 +411,7 @@ test('import count mismatches, readback mismatches, and checkpoint gaps fail clo
       SYNC_STATUS: 'RetryRequired', NEXT_ATTEMPT_AT: '2026-08-24T13:00:00.000Z',
     }, '1');
     const h = harness([older, current], {
-      pollReadback: async () => ({ state: 'complete', rows: [{
-        RECORD_KEY: expected.RECORD_KEY, CLIENT_KEY: expected.CLIENT_KEY,
-        DEPLOYMENT_KEY: expected.DEPLOYMENT_KEY, ENVIRONMENT: expected.ENVIRONMENT,
-        PAYLOAD_HASH: expected.PAYLOAD_HASH, SOURCE_MODIFIED_AT: expected.SOURCE_MODIFIED_AT,
-      }] }),
+      pollReadback: async () => ({ state: 'complete', rows: [expected] }),
     });
     assert.equal((await h.service.run()).state, 'ReconciliationRequired');
     assert.equal(h.store.rows.find((row) => row.ROWID === '2').LAST_ERROR_CODE,

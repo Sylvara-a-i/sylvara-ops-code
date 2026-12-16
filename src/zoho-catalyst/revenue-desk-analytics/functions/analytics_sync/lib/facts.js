@@ -5,6 +5,7 @@ const { invariant } = require('./errors');
 const { RECORD_TYPES, REVISION_PATTERN } = require('./config');
 
 const HASH_PATTERN = /^[a-f0-9]{64}$/;
+const FULL_FACT_VERIFIED = 'FullFactVerifiedV1';
 const SAFE_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const SAFE_ENUM = /^[a-z][a-z0-9_]{0,63}$/;
 const ISO_UTC = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{3})?Z$/;
@@ -356,6 +357,40 @@ function targetRow(parsed) {
   return Object.freeze({ ...parsed.fact, PAYLOAD_HASH: parsed.PAYLOAD_HASH });
 }
 
+// Select the same minimized fields we write, including optional columns.
+// Omitting those could hide stale values left behind by a correction.
+function readbackColumns(recordType) {
+  invariant(RECORD_TYPES.includes(recordType), 'ANALYTICS_TARGET_INVALID',
+    'Analytics record type is invalid.');
+  return [...Object.keys(COMMON), 'PAYLOAD_HASH', ...Object.keys(TYPE_FIELDS[recordType])];
+}
+
+function verifiedTargetRow(recordType, row) {
+  const fields = { ...COMMON, ...TYPE_FIELDS[recordType] };
+  const decoded = {};
+  for (const [field, kind] of Object.entries(fields)) {
+    const base = kind.replace(/^optional_/, '');
+    let value = row[field];
+    if (value !== null) {
+      // Accept canonical scalar text as well as typed JSON. Do not infer a
+      // missing timezone, millisecond precision, empty string, or locale.
+      if (base === 'time') invariant(typeof value === 'string' && /\.\d{3}Z$/.test(value),
+        'FACT_INVALID', 'Stored timestamp must preserve UTC milliseconds.');
+      if (base === 'date') invariant(typeof value === 'string' && DATE_UTC.test(value)
+        && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value,
+      'FACT_INVALID', 'Stored date is invalid.');
+      if (base === 'boolean' && (value === 'true' || value === 'false')) value = value === 'true';
+      if (['one', 'positive', 'nonnegative'].includes(base) && typeof value === 'string'
+        && /^(?:0|[1-9]\d{0,15})$/.test(value)) value = Number(value);
+    }
+    decoded[field] = value;
+  }
+  const fact = minimizeFact(recordType, decoded);
+  const hash = sha256(canonicalJson(fact));
+  invariant(hash === row.PAYLOAD_HASH, 'FACT_INVALID', 'Stored Analytics values disagree with their digest.');
+  return Object.freeze({ ...fact, PAYLOAD_HASH: hash });
+}
+
 /** Reconstruct only client-safe baseline context from an attested deployment fact.
  * Omitted optional metrics mean unknown; the presence/provenance group is what
  * distinguishes that state from an older deployment with no captured baseline.
@@ -448,9 +483,10 @@ function compareWatermark(left, right) {
 }
 
 module.exports = {
+  FULL_FACT_VERIFIED,
   canonicalJson, checkpointKey, checkpointRow, compareWatermark, createOutboxRow,
   makeBatchKey, minimizeFact, outboxKey, parseOutboxRow,
-  sha256, sourceDateUtc, targetRow,
+  sha256, sourceDateUtc, targetRow, readbackColumns, verifiedTargetRow,
   sameLegacyDailyMetricVersion,
   PRETEST_FIELDS, deploymentReportBaseline,
 };

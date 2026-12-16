@@ -600,10 +600,14 @@ async function privateFixture(t, ledger, isolated) {
         const path = new URL(url).pathname.split("/");
         if (options.method === "GET") state.gets++;
         if (path[3] === "org") {
-          if (options.headers.Authorization.includes("SyntheticWrite")) state.onWriteOrg?.();
-          return Response.json({ org: [{ type: "sandbox", zgid: "200000000000001" }] });
+          const writer = options.headers.Authorization.includes("SyntheticWrite");
+          if (writer) state.onWriteOrg?.();
+          const role = writer ? "writer" : "reader";
+          return Response.json({ org: [{ type: state.productionRole === role ? "production" : "sandbox",
+            zgid: "200000000000001" }] });
         }
         if (options.method === "GET") {
+          state.onRecordRead?.(path[3]);
           const record = structuredClone(records[path[3]]);
           assert.equal(record.id, path[4]);
           if (state.writes.length) {
@@ -719,6 +723,7 @@ async function privateFixture(t, ledger, isolated) {
     state.operator = createPrivateReviewer(deps, { ...options, canonicalAdapter: adapter });
     return state.operator.preparation;
   }, Boolean(isolated?.single));
+  if (isolated?.single?.beforeIssue) return { ...f, state };
   await f.prepare();
   if (isolated?.single && !isolated.unsupportedHandling) {
     f.record.body.existingCustomerCallHandling = "Alert + Capture Callback";
@@ -1206,6 +1211,7 @@ async function isolatedFixture(t, journal = fakeJournal(), changeContact = false
     },
   };
   const f = await privateFixture(t, journal, isolated);
+  if (single.beforeIssue) return { ...f, journal };
   const { state, deps } = f;
   const { config, command } = stagingSettings(f);
   const authority = { ...isolated.isolation, environment: "development", active: true, epoch: "f".repeat(64),
@@ -1379,6 +1385,73 @@ test("single-use binds one disclosed 23-field PUT to signed authorization and fr
     assert.ok(!JSON.stringify(journal.events).includes(forbidden));
   }
 });
+
+const issueHeld = /^Error: Single-use preparation held\. Reconcile before proceeding\.$/;
+function preIssueFixture(t) {
+  return isolatedFixture(t, fakeJournal(), false, { beforeIssue: true, grantMode: "minimum" });
+}
+
+test("single-use authenticates Issue before reading either sandbox Connection", async t => {
+  const f = await preIssueFixture(t);
+  await assert.rejects(f.stage.issue(post("/issue", { dealId, issueRequestId },
+    f.deps.config.submissionHeaderSecret), f.existing), issueHeld);
+  assert.equal(f.state.gets + f.state.writes.length + f.rows.Sessions.length, 0);
+});
+
+test("single-use verifies both Connections and every live record before spending Issue", async t => {
+  const f = await preIssueFixture(t);
+  const reads = [];
+  f.state.onRecordRead = module => {
+    assert.equal(f.rows.Sessions.length, 0);
+    reads.push(module);
+  };
+  assert.equal(await f.issue(), "staged");
+  assert.deepEqual(reads, ["Contacts", "Accounts", "Deals", "Deals"]);
+  assert.equal(f.state.gets, 6);
+  assert.equal(f.rows.Sessions.length, 1);
+  assert.equal(f.state.writes.length + f.rows.Proofs.length + f.journal.events.length, 0);
+});
+
+test("single-use stops if a competing session appears during the CRM read", async t => {
+  const first = await preIssueFixture(t);
+  await first.issue();
+  for (const duringRead of [false, true]) {
+    const f = await preIssueFixture(t);
+    const other = structuredClone(first.rows.Sessions[0]);
+    if (duringRead) f.state.onWriteOrg = () => f.rows.Sessions.push(other);
+    else f.rows.Sessions.push(other);
+    await assert.rejects(f.issue, issueHeld);
+    assert.deepEqual(f.rows.Sessions, first.rows.Sessions);
+    assert.equal(f.state.gets, duringRead ? 6 : 0);
+    assert.equal(f.state.writes.length + f.rows.Proofs.length + f.journal.events.length, 0);
+  }
+});
+
+for (const [reason, change] of Object.entries({
+  "production reader": f => f.state.productionRole = "reader",
+  "production writer": f => f.state.productionRole = "writer",
+  "rotated writer": f => { f.state.onWriteOrg = () => { f.state.writerBinding.versionHash = "8".repeat(64); }; },
+  "changed Contact": f => f.state.live.contact.Decision_Authority = null,
+  "changed Account without a modified time change": f => f.state.live.account.Legal_Business_Name = "Changed",
+  "changed Journey": f => f.state.live.deal.Intake_Submission_ID += "2",
+  "incomplete Deal projection": f => delete f.state.live.deal.Test_Status,
+  "revoked authority during CRM reads": f => { f.state.onRecordRead = () => { f.state.authority.revoked = true; }; },
+  "grant drift during CRM reads": f => { f.state.onRecordRead = () => { f.state.grant.administrative = true; }; },
+  "expiry during CRM reads": f => { f.state.onRecordRead = () => { f.current.ms = f.deps.config.oneDealProbe.end; }; },
+})) {
+  test("single-use refuses Issue before any effects on " + reason, async t => {
+    const f = await preIssueFixture(t);
+    change(f);
+    const before = structuredClone(f.rows);
+    await assert.rejects(f.issue, issueHeld);
+    const reads = f.state.gets;
+    assert.ok(reads > 0);
+    await assert.rejects(f.issue, issueHeld);
+    assert.equal(f.state.gets, reads);
+    assert.deepEqual(f.rows, before);
+    assert.equal(f.state.writes.length + f.journal.events.length + f.reads(), 0);
+  });
+}
 
 test("single-use refuses every missing linked answer and unsupported handling before claiming", async t => {
   const { requireReadyPreimage } = singleUse;
@@ -1849,8 +1922,8 @@ test("single-use measures closed review and lease reads independently of later s
   await f.commit();
   mark("finished");
   assert.deepEqual(trace, [
-    ["inspected", 9, 3, 0], ["lease", 17, 6, 0], ["reserved", 22, 6, 0],
-    ["dispatched", 26, 9, 1], ["sealed", 40, 15, 1], ["finished", 44, 15, 1],
+    ["inspected", 15, 3, 0], ["lease", 23, 6, 0], ["reserved", 28, 6, 0],
+    ["dispatched", 32, 9, 1], ["sealed", 46, 15, 1], ["finished", 50, 15, 1],
   ]);
 });
 

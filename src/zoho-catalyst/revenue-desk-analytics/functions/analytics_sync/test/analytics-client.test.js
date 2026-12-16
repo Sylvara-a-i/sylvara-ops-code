@@ -8,7 +8,20 @@ const {
 const { createConnectionAuthorizationProvider } = require('../lib/connection-boundary');
 const { TARGET_TABLE_NAMES } = require('../lib/config');
 const { callFact } = require('./helpers');
-const { createOutboxRow, parseOutboxRow, targetRow } = require('../lib/facts');
+const { createOutboxRow, parseOutboxRow, targetRow, readbackColumns } = require('../lib/facts');
+const model = require('../../../config/analytics-model-contract.json');
+
+function storedCall(overrides = {}) {
+  const row = targetRow(parseOutboxRow(createOutboxRow('call', callFact(overrides),
+    '2026-08-24T12:06:00.000Z'), 'development'));
+  return { row, stored: Object.fromEntries(readbackColumns('call').map((key) => [key, row[key] ?? null])) };
+}
+
+test('the readback projection matches the complete approved schema for each target', () => {
+  for (const [type, fields] of Object.entries(model.record_type_columns)) {
+    assert.deepEqual(readbackColumns(type), [...model.common_columns, ...fields].map((c) => c.COLUMNNAME));
+  }
+});
 
 function response(payload, status = 200) {
   const bytes = Buffer.from(JSON.stringify(payload));
@@ -173,20 +186,13 @@ test('official import Job codes and summaries are parsed conservatively', async 
   assert.deepEqual(await client.pollImport('1234'), { state: 'missing' });
 });
 
-test('readback export selects only opaque partition keys and accepts only six exact columns', async () => {
+test('readback export selects the minimized stored values and the exact opaque partition', async () => {
   const requests = [];
-  const parsed = parseOutboxRow(createOutboxRow('call', callFact(),
-    '2026-08-24T12:06:00.000Z'), 'development');
-  const row = targetRow(parsed);
-  const readback = {
-    RECORD_KEY: row.RECORD_KEY, CLIENT_KEY: row.CLIENT_KEY,
-    DEPLOYMENT_KEY: row.DEPLOYMENT_KEY, ENVIRONMENT: row.ENVIRONMENT,
-    PAYLOAD_HASH: row.PAYLOAD_HASH, SOURCE_MODIFIED_AT: row.SOURCE_MODIFIED_AT,
-  };
+  const { row, stored } = storedCall();
   const queue = [
     response({ status: 'success', data: { jobId: '2001' } }),
     response({ status: 'success', data: { jobCode: '1004' } }),
-    response([readback]),
+    response([stored]),
   ];
   const client = createAnalyticsClient({
     config: config(), readAuthorizationProvider: authorization,
@@ -198,8 +204,11 @@ test('readback export selects only opaque partition keys and accepts only six ex
   assert.match(exportConfig.sqlQuery, /"CLIENT_KEY" = '[a-f0-9]{64}'/);
   assert.match(exportConfig.sqlQuery, /"DEPLOYMENT_KEY" = '[a-f0-9]{64}'/);
   assert.equal(exportConfig.showPersonalCols, false);
-  assert.deepEqual(await client.pollReadback('2001'), { state: 'complete', rows: [readback] });
-  assert.throws(() => normalizeReadback([{ ...readback, TRANSCRIPT: 'synthetic' }]),
+  assert.equal(exportConfig.keyValueFormat, true);
+  assert.equal(exportConfig.sqlQuery.split(' FROM ')[0],
+    'SELECT ' + readbackColumns('call').map(quoteSqlIdentifier).join(','));
+  assert.deepEqual(await client.pollReadback('2001', 'call'), { state: 'complete', rows: [row] });
+  assert.throws(() => normalizeReadback([{ ...stored, TRANSCRIPT: 'synthetic' }], 'call'),
     /unapproved columns/);
   assert.equal(quoteSqlIdentifier('Safe_Table'), '"Safe_Table"');
   assert.equal(quoteSqlValue('safe-value'), "'safe-value'");
@@ -226,14 +235,10 @@ test('Connection boundary accepts exactly one OAuth Authorization header and no 
 
 function completeScopeFixture(overrides = {}) {
   const runtimeConfig = { ...config(), sourceRevision: 'a'.repeat(40), ...overrides };
-  const parsed = parseOutboxRow(createOutboxRow('call', callFact(),
-    '2026-08-24T12:06:00.000Z'), 'development');
-  const fact = targetRow(parsed);
+  const { row: fact, stored: row } = storedCall({ SOURCE_REVISION: runtimeConfig.sourceRevision });
   const scope = { CLIENT_KEY: fact.CLIENT_KEY, DEPLOYMENT_KEY: fact.DEPLOYMENT_KEY,
-    CONFIGURATION_VERSION: 'config_A', ENGAGEMENT_TYPE: 'free_test',
+    CONFIGURATION_VERSION: fact.CONFIGURATION_VERSION, ENGAGEMENT_TYPE: 'free_test',
     ENVIRONMENT: 'development', SOURCE_REVISION: runtimeConfig.sourceRevision };
-  const row = Object.fromEntries(['RECORD_KEY', 'CLIENT_KEY', 'DEPLOYMENT_KEY',
-    'ENVIRONMENT', 'PAYLOAD_HASH', 'SOURCE_MODIFIED_AT'].map((key) => [key, fact[key]]));
   const requests = [];
   function clientFor(payload, { metadata = viewDetails(runtimeConfig, 'call'),
     exportResponse, readAuthorizationProvider = authorization } = {}) {
@@ -248,17 +253,18 @@ function completeScopeFixture(overrides = {}) {
       },
     });
   }
-  return { runtimeConfig, scope, row, requests, clientFor };
+  return { runtimeConfig, scope, row, fact, requests, clientFor };
 }
 
 test('complete partition export reads unknown keys with no key filter and freezes its scope', async () => {
   const f = completeScopeFixture();
   const scope = { ...f.scope };
-  const other = { ...f.row, RECORD_KEY: 'f'.repeat(64) };
-  const pending = f.clientFor([f.row, other]).readCompleteScope(scope, 'call');
+  const other = storedCall({ RECORD_KEY: 'f'.repeat(64), CALL_KEY: 'f'.repeat(64),
+    SOURCE_REVISION: scope.SOURCE_REVISION });
+  const pending = f.clientFor([f.row, other.stored]).readCompleteScope(scope, 'call');
   scope.CLIENT_KEY = 'e'.repeat(64);
   const result = await pending;
-  assert.deepEqual(result, { scope: f.scope, recordType: 'call', rows: [f.row, other],
+  assert.deepEqual(result, { scope: f.scope, recordType: 'call', rows: [f.fact, other.row],
     complete: true, bindingVerified: true, observedAt: '2026-08-24T12:07:00.000Z' });
   assert.equal(Object.isFrozen(result.rows[0]), true);
   assert.equal(Object.isFrozen(result.scope), true);
@@ -285,6 +291,39 @@ test('complete partition proves explicit empty rows and accepts only established
   for (const payload of [[], { data: [] }, { data: { rows: [] } }]) {
     const f = completeScopeFixture();
     assert.deepEqual((await f.clientFor(payload).readCompleteScope(f.scope, 'call')).rows, []);
+  }
+});
+
+test('both readback paths reject stored drift, partial projections and ambiguous representations', async () => {
+  const f = completeScopeFixture();
+  const { stored, row } = storedCall({ SOURCE_REVISION: f.scope.SOURCE_REVISION,
+    SOURCE_MODIFIED_AT: '2026-08-24T12:05:00.237Z', OFFICE_FOLLOW_UP_REQUIRED: false,
+    DURATION_SECONDS: 0, DURATION_MILLISECONDS: 0 });
+  function poll(body) {
+    const replies = [response({ status: 'success', data: { jobCode: '1004' } }),
+      new Response(body, { headers: { 'content-type': 'application/json' } })];
+    return createAnalyticsClient({ config: f.runtimeConfig, readAuthorizationProvider: authorization,
+      writeAuthorizationProvider: authorization, fetchImpl: async () => replies.shift() }).pollReadback('2001', 'call');
+  }
+  const text = { ...stored, DURATION_MILLISECONDS: '0', OFFICE_FOLLOW_UP_REQUIRED: 'false' };
+  assert.deepEqual((await poll(JSON.stringify([text]))).rows, [row]);
+  assert.deepEqual((await f.clientFor([text]).readCompleteScope(f.scope, 'call')).rows, [row]);
+  for (const raw of [
+    ...[{ OUTCOME: 'spam' }, { DURATION_SECONDS: 50 }, { OFFICE_FOLLOW_UP_REQUIRED: true },
+      { DURATION_MILLISECONDS: '0.0' }, { VALUE_MINOR_UNITS: 0 }, { VALUE_CURRENCY: undefined },
+      { STARTED_AT: '2026-08-24T12:00:00Z' }, { SOURCE_MODIFIED_AT: '2026-08-24T12:05:00.237' },
+      { SOURCE_MODIFIED_AT: '2026-08-24T12:05:00.000Z' }, { STARTED_AT: '2026-08-24T12:00:00.000+00:00' },
+    ].map((change) => JSON.stringify([{ ...stored, ...change }])),
+    JSON.stringify([stored]).replace('"SCHEMA_VERSION":1', '"SCHEMA_VERSION":1.' + '0'.repeat(15) + '1'),
+    JSON.stringify([stored]).replace('"OUTCOME":', '"OUTCOME":"spam","OUTCOME":'),
+    JSON.stringify([stored]).replace('"OUTCOME":', '"\\u004fUTCOME":"spam","OUTCOME":'),
+    '{"data":[],"data":' + JSON.stringify([stored]) + '}',
+    JSON.stringify({ data: [stored], more: true }),
+  ]) {
+    const expectedError = { code: 'ANALYTICS_RESPONSE_INVALID' };
+    await assert.rejects(poll(raw), expectedError);
+    const exportResponse = new Response(raw, { headers: { 'content-type': 'application/json' } });
+    await assert.rejects(f.clientFor([], { exportResponse }).readCompleteScope(f.scope, 'call'), expectedError);
   }
 });
 

@@ -129,6 +129,20 @@ Keep each live inventory and the exact candidate list private. A project
 named for a former provider can still host shared business services. A
 table can protect a single earlier effect for its entire lifetime.
 
+**At each replacement** the workstream owner checks dependencies and
+removes the obsolete component as soon as the verified replacement,
+retention rules, recovery path and environment authority permit. Record
+the result and the specific reason for each remaining hold. Keep the
+current operator workflow separate from the historical approval record.
+
+The Development storage proof is an example. The operator uses the
+original row and the immutable job binding. It does not invoke the expired
+Job. Evaluate the installed executable separately from its table. Verify
+all queued and active jobs, schedules, submitters and job-history retention
+before removal. Preserve the original package for evidence, without
+renewing its authority. After removal verify the same proof and unchanged
+visit history, plus the absence of any reporting or mail effect.
+
 | Resource family | Treatment before deletion |
 | --- | --- |
 | Shared intake, routing and call storage | Keep the common runtime. Prove the individual legacy route, job, webhook, internal caller and external origin have been retired. |

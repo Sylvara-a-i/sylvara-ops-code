@@ -18,19 +18,23 @@ function setup() {
   const binding = { origin, job, operatorDigest: createHash('sha256').update(user.email_id).digest('hex'),
     requestId: proof.ROWID, requestOwner: proof.OWNER };
   const rows = [];
-  const state = { time: Date.parse('2026-03-10T00:00:00Z'), scopes: [], writes: 0, rows, proof, binding, user,
+  const state = { time: Date.parse('2026-03-10T00:00:00Z'), scopes: [], queries: [], writes: 0, rows, proof, binding, user,
     env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' }, config: { projectId: '101', environment: 'Development' } };
   const initialize = (_, { scope }) => {
     state.scopes.push(scope);
     if (scope === 'user') return { config: state.config, userManagement: () => ({ getCurrentUser: () => state.user }) };
     return { config: state.config, zcql: () => ({ executeZCQLQuery(sql) {
+      state.queries.push(sql);
+      if (sql.startsWith('SELECT * FROM DemoVoiceEffectsV1 ')) {
+        if (state.readFailure) throw Error('private query failure');
+        return (state.proofs ?? [proof]).map(r => ({ DemoVoiceEffectsV1: r }));
+      }
       if (sql.endsWith("EVENT_KIND = 'mail_self_check' LIMIT 3")) return state.diagnostic || [];
       const match = /WHERE OPERATION_KEY = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
       if (match) return rows.filter(r => r.OPERATION_KEY === match[1]).map(r => ({ DemoOperatorEventsV1: r }));
       assert.match(sql, /EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1/);
       return rows.length ? [{ DemoOperatorEventsV1: rows.at(state.seed ?? -1) }] : [];
     } }), datastore: () => ({ table: name => {
-      if (name === 'DemoVoiceEffectsV1') return { getRow(id) { assert.equal(id, '303'); return proof; } };
       assert.equal(name, 'DemoOperatorEventsV1');
       return { insertRow(row) {
         state.writes++;
@@ -62,6 +66,7 @@ test('private Development only, no administrator data access for invalid identit
     const res = await s.visit('/proof');
     assert.equal(res.statusCode, 403);
     assert.deepEqual(s.scopes, ['user']);
+    assert.deepEqual(s.queries, []);
     assert.doesNotMatch(res.body, /Sample|request/);
   }
   for (const patch of [{ projectId: '102' }, { environment: 'Production' }]) {
@@ -198,8 +203,13 @@ test('decreasing row identifiers and tied timestamps cannot hide the next busine
 
 test('separate proof requires the exact historical request and never claims receipt or acknowledgment', async () => {
   const s = setup();
-  const proof = await s.visit('/proof');
+  const proof = await s.visit('/server/demo_operator/proof');
   assert.equal(proof.statusCode, 200);
+  assert.deepEqual(s.scopes, ['user', 'admin']);
+  assert.deepEqual(s.queries, [
+    "SELECT * FROM DemoVoiceEffectsV1 WHERE OPERATION_KEY = '" + s.proof.OPERATION_KEY + "' LIMIT 2",
+    "SELECT * FROM DemoOperatorEventsV1 WHERE EVENT_KIND = 'mail_self_check' LIMIT 3",
+  ]);
   assert.match(proof.body, /Fictional slow drain/);
   assert.match(proof.body, /Unconfirmed/);
   assert.doesNotMatch(proof.body, /Verified ·|Acknowledged ·|555-0107/);
@@ -212,6 +222,39 @@ test('separate proof requires the exact historical request and never claims rece
   s.proof.CONTENT += ' ';
   assert.equal((await s.visit('/proof')).statusCode, 503);
   assert.equal(s.writes, 0);
+});
+
+test('missing, ambiguous, misbound and unavailable proof reads hold without exposing or retrying a request', async () => {
+  for (const change of [
+    s => { s.proofs = []; },
+    s => { s.proofs = [s.proof, s.proof]; },
+    s => { s.readFailure = true; },
+    s => { s.binding.requestId = '304'; },
+    s => { s.binding.requestOwner = requestRow(s.binding.job).OWNER; },
+    s => { s.proof.SEAL = 'a'.repeat(64); },
+    s => { s.binding.job.poolId = '209'; },
+  ]) {
+    const s = setup();
+    change(s);
+    const res = await s.visit('/proof');
+    assert.equal(res.statusCode, 503);
+    assert.doesNotMatch(res.body, /Fictional slow drain|private query failure|mail_self_check/);
+    assert.equal(s.queries.length, 1);
+    assert.equal(s.writes, 0);
+  }
+});
+
+test('a caller cannot select a historical proof or attach it to the current visit', async () => {
+  const s = setup();
+  for (const [path, body] of [['/proof?requestId=303'], ['/proof', { requestId: '303' }]]) {
+    assert.equal((await s.visit(path, body)).statusCode, 404);
+  }
+  assert.deepEqual(s.queries, []);
+  await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
+  assert.match((await s.visit('/proof')).body, /Fictional slow drain/);
+  assert.doesNotMatch((await s.visit('/request')).body, /Fictional slow drain/);
+  assert.equal(s.queries.filter(sql => sql.includes('DemoVoiceEffectsV1')).length, 1);
+  assert.equal(s.writes, 1);
 });
 
 test('same-account diagnostic is scoped to its historical proof and cannot mark notification received', async () => {

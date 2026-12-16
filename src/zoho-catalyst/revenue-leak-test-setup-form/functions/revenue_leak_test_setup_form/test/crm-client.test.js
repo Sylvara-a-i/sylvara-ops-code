@@ -239,6 +239,24 @@ function clientWithFetch(fetchImpl) {
   });
 }
 
+test("writer preflight reads only the organization and never grants the later dispatch", async () => {
+  const requests = [];
+  const crm = createCrmClient(config(), {
+    readAuthorizationProvider: async () => assert.fail("writer preflight must use its own Connection"),
+    writeAuthorizationProvider: async () => WRITE_AUTHORIZATION,
+    beforeConditionalDispatch: async () => assert.fail("reservation requires a fresh writer check"),
+    fetchImpl: async (url, { method }) => {
+      requests.push([method, new URL(url).pathname]);
+      const type = requests.length === 1 ? "sandbox" : "production";
+      return jsonResponse({ org: [{ type, zgid: SYNTHETIC_ORG_REFERENCE }] });
+    },
+  });
+  await crm.preflightWriterOrganization();
+  await assert.rejects(crm.updateRecord("Contacts", IDS.contact, { First_Name: "Example" },
+    { ifUnmodifiedSince: OLD_TIME }), { publicCode: "connection_organization_mismatch" });
+  assert.deepEqual(requests, [["GET", "/crm/v8/org"], ["GET", "/crm/v8/org"]]);
+});
+
 test("a writer outside the pinned sandbox stops before reservation and dispatch", async () => {
   const expected = { type: "sandbox", zgid: SYNTHETIC_ORG_REFERENCE };
   for (const org of [

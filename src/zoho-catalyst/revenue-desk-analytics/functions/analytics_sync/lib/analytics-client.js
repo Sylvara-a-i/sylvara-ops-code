@@ -4,12 +4,9 @@ const { AnalyticsSyncError, invariant } = require('./errors');
 const { withTimeout } = require('./connection-boundary');
 const { isReportAttemptBudget } = require('./report-attempt-budget');
 const { IMPORT_MATCH_COLUMNS } = require('./config');
+const { readbackColumns, verifiedTargetRow } = require('./facts');
 
 const JOB_ID_PATTERN = /^\d{3,30}$/;
-const READBACK_COLUMNS = Object.freeze([
-  'RECORD_KEY', 'CLIENT_KEY', 'DEPLOYMENT_KEY', 'ENVIRONMENT',
-  'PAYLOAD_HASH', 'SOURCE_MODIFIED_AT',
-]);
 const REPORT_SCOPE_KEYS = Object.freeze([
   'CLIENT_KEY', 'DEPLOYMENT_KEY', 'CONFIGURATION_VERSION', 'ENGAGEMENT_TYPE',
   'ENVIRONMENT', 'SOURCE_REVISION',
@@ -17,22 +14,16 @@ const REPORT_SCOPE_KEYS = Object.freeze([
 
 function exactKeys(value, keys) {
   return value && typeof value === 'object' && !Array.isArray(value)
-    && Object.keys(value).sort().join(',') === [...keys].sort().join(',');
+    && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 }
 
-function completePartitionRows(payload, scope) {
-  // Reject pagination/truncation envelopes instead of silently discarding their
-  // markers. These are the same row shapes accepted by the existing readback.
-  const rows = Array.isArray(payload) ? payload
-    : exactKeys(payload, ['data']) && Array.isArray(payload.data) ? payload.data
-      : exactKeys(payload, ['data']) && exactKeys(payload.data, ['rows'])
-        && Array.isArray(payload.data.rows) ? payload.data.rows : null;
-  invariant(rows && rows.length < 100, 'ANALYTICS_RESPONSE_INVALID',
+function completePartitionRows(payload, scope, recordType) {
+  const normalized = normalizeReadback(payload, recordType);
+  invariant(normalized.length < 100, 'ANALYTICS_RESPONSE_INVALID',
     'Analytics complete partition is missing or exceeds the report bound.');
-  const normalized = normalizeReadback(rows);
   const keys = new Set();
   for (const row of normalized) {
-    invariant(['CLIENT_KEY', 'DEPLOYMENT_KEY', 'ENVIRONMENT'].every((key) => row[key] === scope[key])
+    invariant(REPORT_SCOPE_KEYS.every((key) => row[key] === scope[key])
       && /^[a-f0-9]{64}$/.test(row.RECORD_KEY) && /^[a-f0-9]{64}$/.test(row.PAYLOAD_HASH)
       && Number.isFinite(Date.parse(row.SOURCE_MODIFIED_AT))
       && new Date(row.SOURCE_MODIFIED_AT).toISOString() === row.SOURCE_MODIFIED_AT
@@ -84,24 +75,48 @@ function quoteSqlValue(value) {
   return `'${value.replaceAll("'", "''")}'`;
 }
 
-function normalizeReadback(payload) {
+function parseReadback(bytes) {
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  let members = 0;
+  // Node 24 exposes the numeric lexeme before JSON rounding could turn a
+  // fractional metric into the expected integer. Never coerce such a value.
+  const payload = JSON.parse(text, (key, value, context) => {
+    if (value && typeof value === 'object' && !Array.isArray(value)) members += Object.keys(value).length;
+    invariant(typeof value !== 'number' || (Number.isSafeInteger(value) && String(value) === context?.source),
+      'ANALYTICS_RESPONSE_INVALID', 'Stored Analytics number is ambiguous.', { ambiguous: true });
+    return value;
+  });
+  // Valid JSON has one unquoted colon per member. Duplicate keys, including
+  // escaped aliases, reduce the visible member count before the reviver runs.
+  let quoted = false;
+  for (let i = 0; i < text.length; i += 1) {
+    if (quoted && text[i] === '\\') i += 1;
+    else if (text[i] === '"') quoted = !quoted;
+    else if (!quoted && text[i] === ':') members -= 1;
+  }
+  invariant(members === 0, 'ANALYTICS_RESPONSE_INVALID',
+    'Stored Analytics JSON has duplicate keys.', { ambiguous: true });
+  return payload;
+}
+
+function normalizeReadback(payload, recordType) {
+  const columns = readbackColumns(recordType);
+  // Never drop a pagination or truncation marker, even on an async download.
   const rows = Array.isArray(payload) ? payload
-    : Array.isArray(payload?.data) ? payload.data
-      : Array.isArray(payload?.data?.rows) ? payload.data.rows : null;
+    : exactKeys(payload, ['data']) && Array.isArray(payload.data) ? payload.data
+      : exactKeys(payload, ['data']) && exactKeys(payload.data, ['rows'])
+        && Array.isArray(payload.data.rows) ? payload.data.rows : null;
   invariant(rows && rows.length <= 100, 'ANALYTICS_RESPONSE_INVALID',
     'Zoho Analytics readback rows are invalid.', { ambiguous: true });
   return rows.map((row) => {
-    invariant(row && typeof row === 'object' && !Array.isArray(row)
-      && Object.keys(row).every((key) => READBACK_COLUMNS.includes(key)),
-    'ANALYTICS_RESPONSE_INVALID', 'Zoho Analytics readback contains unapproved columns.',
-    { ambiguous: true });
-    const normalized = {};
-    for (const column of READBACK_COLUMNS) {
-      invariant(typeof row[column] === 'string', 'ANALYTICS_RESPONSE_INVALID',
-        'Zoho Analytics readback row is incomplete.', { ambiguous: true });
-      normalized[column] = row[column];
+    invariant(exactKeys(row, columns), 'ANALYTICS_RESPONSE_INVALID',
+      'Zoho Analytics readback contains missing or unapproved columns.', { ambiguous: true });
+    try {
+      return verifiedTargetRow(recordType, row);
+    } catch {
+      throw new AnalyticsSyncError('ANALYTICS_RESPONSE_INVALID',
+        'Zoho Analytics stored values could not be verified.', { ambiguous: true });
     }
-    return Object.freeze(normalized);
   });
 }
 
@@ -193,7 +208,7 @@ function createAnalyticsClient(options) {
       parentSignal?.addEventListener('abort', cancelParent, { once: true });
       if (parentSignal?.aborted) cancelParent();
     });
-    async function readJson(url) {
+    async function readJson(url, decode = (bytes) => JSON.parse(bytes.toString('utf8'))) {
       controller.signal.throwIfAborted();
       budget?.consume('analytics_read');
       const authorization = await readAuthorizationProvider();
@@ -228,7 +243,7 @@ function createAnalyticsClient(options) {
             'Analytics complete-partition response exceeds the approved size.');
           chunks.push(Buffer.from(value));
         }
-        const payload = JSON.parse(Buffer.concat(chunks, size).toString('utf8'));
+        const payload = decode(Buffer.concat(chunks, size));
         complete = true;
         return payload;
       } finally {
@@ -244,11 +259,11 @@ function createAnalyticsClient(options) {
         const criteria = ['ENVIRONMENT', 'CLIENT_KEY', 'DEPLOYMENT_KEY'].map((key) =>
           `${table}.${quoteSqlIdentifier(key)} = ${quoteSqlValue(snapshot[key])}`).join(' AND ');
         const exportConfig = { responseFormat: 'json', criteria,
-          selectedColumns: [...READBACK_COLUMNS], keyValueFormat: true,
+          selectedColumns: readbackColumns(recordType), keyValueFormat: true,
           showHiddenCols: false, showPersonalCols: false };
         const url = `${provider.apiBaseUrl}/restapi/v2/workspaces/${provider.workspaceId}`
           + `/views/${target.viewId}/data?CONFIG=${encodeURIComponent(JSON.stringify(exportConfig))}`;
-        const rows = completePartitionRows(await readJson(url), snapshot);
+        const rows = completePartitionRows(await readJson(url, parseReadback), snapshot, recordType);
         const observedAt = now();
         invariant(Number.isSafeInteger(observedAt) && observedAt >= 0,
           'ANALYTICS_RESPONSE_INVALID', 'Analytics observation time is invalid.');
@@ -307,7 +322,7 @@ function createAnalyticsClient(options) {
       'Zoho Analytics response exceeds the approved size.', { ambiguous: semantics === 'write' });
     if (semantics === 'download') {
       try {
-        return JSON.parse(buffer.toString('utf8'));
+        return parseReadback(buffer);
       } catch {
         invariant(false, 'ANALYTICS_RESPONSE_INVALID',
           'Zoho Analytics readback is not valid JSON.', { ambiguous: true });
@@ -379,7 +394,7 @@ function createAnalyticsClient(options) {
     invariant(target && Array.isArray(rows) && rows.length >= 1 && rows.length <= config.maxBatchSize,
       'ANALYTICS_BATCH_INVALID', 'Analytics readback batch is invalid.');
     const recordKeys = rows.map((row) => quoteSqlValue(row.RECORD_KEY)).sort().join(',');
-    const columns = READBACK_COLUMNS.map(quoteSqlIdentifier).join(',');
+    const columns = readbackColumns(recordType).map(quoteSqlIdentifier).join(',');
     const sqlQuery = `SELECT ${columns} FROM ${quoteSqlIdentifier(target.table)}`
       + ` WHERE ${quoteSqlIdentifier('ENVIRONMENT')} = ${quoteSqlValue(config.environment)}`
       + ` AND ${quoteSqlIdentifier('CLIENT_KEY')} = ${quoteSqlValue(rows[0].CLIENT_KEY)}`
@@ -387,14 +402,16 @@ function createAnalyticsClient(options) {
       + ` AND ${quoteSqlIdentifier('RECORD_KEY')} IN (${recordKeys})`;
     invariant(Buffer.byteLength(sqlQuery, 'utf8') <= 12000,
       'ANALYTICS_BATCH_INVALID', 'Analytics readback query exceeds the package bound.');
-    const exportConfig = { sqlQuery, responseFormat: 'json', showPersonalCols: false };
+    const exportConfig = { sqlQuery, responseFormat: 'json', keyValueFormat: true, showPersonalCols: false };
     const url = `${provider.apiBaseUrl}/restapi/v2/bulk/workspaces/${provider.workspaceId}`
       + `/data?CONFIG=${encodeURIComponent(JSON.stringify(exportConfig))}`;
     return { jobId: parseJobId(await request(url, { method: 'GET' },
       readAuthorizationProvider, 'read')) };
   }
 
-  async function pollReadback(jobId) {
+  async function pollReadback(jobId, recordType) {
+    invariant(Object.hasOwn(provider.targets, recordType), 'ANALYTICS_TARGET_INVALID',
+      'Analytics readback requires the original record type.');
     invariant(JOB_ID_PATTERN.test(String(jobId)), 'ANALYTICS_JOB_INVALID',
       'Analytics readback Job ID is invalid.');
     const base = `${provider.apiBaseUrl}/restapi/v2/bulk/workspaces/${provider.workspaceId}`
@@ -406,7 +423,7 @@ function createAnalyticsClient(options) {
     if (code === '1003') return Object.freeze({ state: 'failed' });
     const payload = await request(`${base}/data`, { method: 'GET' },
       readAuthorizationProvider, 'download');
-    return Object.freeze({ state: 'complete', rows: Object.freeze(normalizeReadback(payload)) });
+    return Object.freeze({ state: 'complete', rows: Object.freeze(normalizeReadback(payload, recordType)) });
   }
 
   return Object.freeze({ submitBatch, pollImport, startReadback, pollReadback, readCompleteScope });
