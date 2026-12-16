@@ -58,6 +58,13 @@ without repeating the save. Test app switching and interrupted browser
 navigation against the same launch on iPad. The existing assisted request
 and setup actions remain on Leads and Deals respectively.
 
+**Lead action storage.** Development schema readback confirmed two unique
+keys, encrypted content and administrator-only select and insert access
+on the operator table. The [reservation adapter](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#recover-a-reviewed-lead-action)
+passed synthetic contention, lost acknowledgment, restart, key change and
+withdrawal checks. The standalone operator still has no installed Lead
+broker. Hosted reservation and tablet handoff checks remain open.
+
 **Native CRM review.** In a separately approved live CRM trial, the two
 optional Lead fields for hours and services matched the Account types and
 choices. Independent readback confirmed both Account conversion mappings

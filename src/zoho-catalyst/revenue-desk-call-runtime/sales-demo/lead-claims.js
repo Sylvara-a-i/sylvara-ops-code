@@ -1,0 +1,124 @@
+'use strict';
+
+const { randomUUID } = require('node:crypto');
+const { types } = require('node:util');
+const { bounded } = require('../launch-catch-handoff');
+const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
+const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
+const { developmentSdkReady, tableInsert } = require('./catalyst-insert');
+const { EVENTS, HEX, ID, hash, requireState } = require('./visit-journal');
+
+const KIND = 'lead_claim';
+const OWNER = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const COLUMNS = ['OPERATION_KEY', 'REVISION_KEY', 'EVENT_KIND', 'CONTENT'];
+const SETTINGS = ['enabled', 'env', 'projectId', 'writer', 'auditor', 'keySecret', 'timeoutMs'];
+
+function exact(value, fields) {
+  requireState(value && !types.isProxy(value) && Object.getPrototypeOf(value) === Object.prototype
+    && Reflect.ownKeys(value).length === fields.length && fields.every(name =>
+      Object.hasOwn(Object.getOwnPropertyDescriptor(value, name) ?? {}, 'value')));
+}
+
+// Lead actions share the operator table but neither unique column may be
+// supplied directly. Changing the storage seal key cannot open a fresh slot.
+function slot(projectId, key) {
+  requireState(typeof key === 'string' && HEX.test(key));
+  return {
+    OPERATION_KEY: hash(JSON.stringify(['lead-claim/1', projectId, key])),
+    REVISION_KEY: hash(JSON.stringify(['lead-claim-revision/1', projectId, key])),
+    EVENT_KIND: KIND,
+  };
+}
+
+function encode(secret, projectId, keys, owner, content, attempt) {
+  requireState(typeof owner === 'string' && OWNER.test(owner) && typeof attempt === 'string' && OWNER.test(attempt)
+    && typeof content === 'string' && HEX.test(content));
+  const seal = keyedDigest(secret, 'lead-claim-proof/1', [projectId, keys.OPERATION_KEY, keys.REVISION_KEY,
+    owner, content, attempt]);
+  return JSON.stringify({ owner, content, attempt, seal });
+}
+
+// The broker supplies two separate admin apps and an independent storage
+// seal key. createLeadVisit supplies a stable action key, sealed content and random owner.
+function createLeadClaims(settings, { insert, ready = developmentSdkReady } = {}) {
+  if (settings?.enabled !== true) return undefined;
+  exact(settings, SETTINGS);
+  const { env, projectId, writer, auditor, keySecret, timeoutMs } = settings;
+  requireState(typeof projectId === 'string' && ID.test(projectId) && writer && auditor && writer !== auditor
+    && writer.credential !== auditor.credential && typeof auditor.zcql === 'function'
+    && typeof keySecret === 'string' && keySecret.length >= 32
+    && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 3500
+    && typeof ready === 'function' && (insert === undefined || typeof insert === 'function'));
+  const pins = SETTINGS.map(name => settings[name]);
+  const clients = [writer, auditor].map(app => ({ app, config: app.config, credential: app.credential }));
+  function active() {
+    exact(settings, SETTINGS);
+    requireState(SETTINGS.every((name, i) => settings[name] === pins[i])
+      && env?.X_ZOHO_CATALYST_ENVIRONMENT === 'Development' && env.ZC_SECURE?.toLowerCase() !== 'override'
+      && ready() === true && clients.every(({ app, config, credential }) =>
+        app.config === config && Object.isFrozen(config) && config?.projectId === projectId
+        && config.environment?.toLowerCase() === 'development' && app.credential === credential
+        && credential?.strictScope === true && credential.getCurrentUser() === 'admin'));
+  }
+  active();
+
+  async function run(key, item) {
+    const keys = slot(projectId, key);
+    const query = "SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '" + keys.OPERATION_KEY
+      + "' OR REVISION_KEY = '" + keys.REVISION_KEY + "' LIMIT 2";
+    let closed = false;
+    const check = () => { requireState(!closed); active(); };
+    async function read() {
+      check();
+      const result = await auditor.zcql().executeZCQLQuery(query);
+      check();
+      const rows = unwrapRows(result, EVENTS);
+      if (!rows.length) return null;
+      const [row] = rows;
+      requireState(rows.length === 1 && typeof row.ROWID === 'string' && ID.test(row.ROWID)
+        && Object.keys(keys).every(name => row[name] === keys[name])
+        && typeof row.CONTENT === 'string' && row.CONTENT.length <= 300);
+      const { owner, content, attempt } = JSON.parse(row.CONTENT);
+      requireState(row.CONTENT === encode(keySecret, projectId, keys, owner, content, attempt));
+      return { claim: Object.freeze({ key, owner, content }), attempt };
+    }
+    async function execute() {
+      const prior = await read();
+      if (!item) return prior?.claim ?? null;
+      if (prior) return 'duplicate';
+      // A fresh transport nonce distinguishes two competing writes even if
+      // their action owner is identical and both acknowledgments are lost.
+      const attempt = randomUUID();
+      const row = Object.freeze({ ...keys, CONTENT: encode(keySecret, projectId, keys, item.owner, item.content, attempt) });
+      const write = insert ?? tableInsert(EVENTS, COLUMNS, (candidate, app) => {
+        check();
+        return app === writer && COLUMNS.every(name => candidate[name] === row[name]);
+      });
+      check();
+      let outcome = 'unknown';
+      try { outcome = await write(Object.freeze({ app: writer, projectId }), row); }
+      catch { /* A lost acknowledgment permits only independent readback. */ }
+      const winner = await read();
+      requireState(winner);
+      if (outcome === 'duplicate') return 'duplicate';
+      requireState(['success', 'unknown'].includes(outcome) && winner.attempt === attempt
+        && winner.claim.owner === item.owner && winner.claim.content === item.content);
+      return 'inserted';
+    }
+    try { return await bounded(execute, timeoutMs); }
+    catch { throw new Error('Lead action unconfirmed.'); }
+    finally { closed = true; }
+  }
+
+  return Object.freeze({
+    async reserve(item) {
+      exact(item, ['key', 'owner', 'content']);
+      const { key, owner, content } = item;
+      requireState(typeof owner === 'string' && OWNER.test(owner) && typeof content === 'string' && HEX.test(content));
+      return run(key, { owner, content });
+    },
+    receipt: key => run(key),
+  });
+}
+
+module.exports = { createLeadClaims };

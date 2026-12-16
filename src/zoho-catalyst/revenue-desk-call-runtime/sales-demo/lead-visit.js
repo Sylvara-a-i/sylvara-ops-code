@@ -5,6 +5,7 @@ const { isDeepStrictEqual: same } = require('node:util');
 const { bounded } = require('../launch-catch-handoff');
 const { HEX, ID, requireState } = require('./visit-journal');
 const { leadReview, businessPatch, leadDefaults } = require('./lead-business');
+const { createLeadClaims } = require('./lead-claims');
 const { normalizeApprovedCatalystDevelopmentGatewayUrl } =
   require('../../revenue-leak-test-request-form/functions/revenue_leak_test_request_form/lib/destinations');
 
@@ -18,13 +19,20 @@ const policy = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; for
 // The private broker has already exchanged a CRM launch and pinned the operator
 // browser. The tablet never selects a record, a connection or an access URL.
 // This composition is intentionally absent from the standalone operator build.
-function createLeadVisit(settings) {
+function createLeadVisit(settings, claimTransport) {
   if (settings?.enabled !== true) return undefined;
-  const { launch, keySecret, now, authorize, read, audit, reserve, receipt, update, issueOrResume, accessPage } = settings;
+  const { launch, keySecret, now, authorize, read, audit, claims, update, issueOrResume, accessPage } = settings;
   const grant = Object.freeze(structuredClone(launch));
   const choices = Object.freeze(grant.serviceChoices);
   const { projectId, operator, browser, predecessor, launchKey, orgHash, leadId, expiresAt, issuedAt } = grant;
   const check = value => requireState(value, 409);
+  // Never fall back to injected test storage if the configured Catalyst
+  // writer or its independent reader is missing or belongs to another app.
+  const durable = Object.hasOwn(settings, 'claims');
+  if (durable) check(claims?.enabled === true && claims.projectId === projectId
+    && claims.keySecret !== keySecret && !('reserve' in settings) && !('receipt' in settings));
+  else check(claimTransport === undefined);
+  const { reserve, receipt } = durable ? createLeadClaims(claims, claimTransport) : settings;
   check(grant.environment === 'Development' && grant.crmEnvironment === 'sandbox' && grant.module === 'Leads'
     && grant.synthetic === true && grant.automationContained === true && grant.schemaVerified === true
     && Array.isArray(choices) && choices.length > 0 && choices.length <= 100
@@ -42,10 +50,16 @@ function createLeadVisit(settings) {
   const seal = (...parts) => createHmac('sha256', keySecret)
     .update(JSON.stringify(['lead-visit/1', projectId, operator, browser, predecessor, launchKey, target, ...parts]))
     .digest('hex');
+  // A rotated secret or changed binding must not grant another attempt on
+  // the same server-issued launch. The content still authenticates its scope.
+  const actionKey = action => createHash('sha256')
+    .update(JSON.stringify(['lead-action/1', projectId, launchKey, action])).digest('hex');
   const io = work => bounded(work, 3500);
   function current(actor) {
     const at = now();
-    check(settings.enabled === true && same(settings.launch, grant) && Number.isSafeInteger(at)
+    check(settings.enabled === true && settings.claims === claims && settings.keySecret === keySecret
+      && settings.accessPage === accessPage && settings.authorize === authorize
+      && same(settings.launch, grant) && Number.isSafeInteger(at)
       && at >= issuedAt && at < expiresAt && actor.projectId === projectId && actor.operator === operator
       && actor.browser === browser && HEX.test(actor.revision));
   }
@@ -76,7 +90,7 @@ function createLeadVisit(settings) {
   // A timeout or a competing owner is a reconciliation case. Never dispatch twice.
   async function claim(actor, action, content, owner = randomUUID()) {
     await approved(actor);
-    const item = Object.freeze({ key: seal(action), owner, content });
+    const item = Object.freeze({ key: actionKey(action), owner, content });
     check(await io(() => reserve(item)) === 'inserted');
     check(same(await io(() => receipt(item.key)), item));
     await approved(actor);
@@ -91,14 +105,14 @@ function createLeadVisit(settings) {
 
   async function history(started = false) {
     const [attempt, confirmed, visit, form] = await Promise.all(['review', 'confirmed', 'visit', 'form1']
-      .map(action => io(() => receipt(seal(action)))));
+      .map(action => io(() => receipt(actionKey(action)))));
     check(form === null && (started ? visit !== null : visit === null));
     if (!started && attempt === null && confirmed === null) return null;
     const records = [['review', attempt], ['confirmed', confirmed]];
     if (started) records.push(['visit', visit]);
     for (const [action, item] of records) {
       check(item && typeof item.owner === 'string' && typeof item.content === 'string' && HEX.test(item.content)
-        && same(item, { key: seal(action), owner: item.owner, content: item.content }));
+        && same(item, { key: actionKey(action), owner: item.owner, content: item.content }));
     }
     return { attempt, confirmed, visit };
   }
@@ -186,13 +200,16 @@ function createLeadVisit(settings) {
     const expected = seal('form1', actor.revision, row.version, visit.content);
     if (proof === undefined) return expected;
     check(proof === expected);
-    await claim(actor, 'form1', expected);
+    const issued = await claim(actor, 'form1', expected);
     check((await snapshot(actor, audit)).version === row.version);
     await approved(actor);
     // The existing assisted controller alone owns issuance and recovery.
     // No new session on an unknown prior issue or a repeated tablet POST.
     const response = await io(() => issueOrResume(target, row.modifiedTime));
-    current(actor);
+    // Issuance may have succeeded while authority was withdrawn. Keep the
+    // reservation spent and suppress the URL unless access is still current.
+    check(same(await io(() => receipt(issued.key)), issued));
+    await approved(actor);
     const prefix = accessPage + '#journeyToken=';
     check(same(response?.target, target) && ['issued', 'resumed'].includes(response.status)
       && typeof response.accessUrl === 'string' && response.accessUrl.startsWith(prefix)

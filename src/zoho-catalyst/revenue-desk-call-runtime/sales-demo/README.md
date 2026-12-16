@@ -141,6 +141,29 @@ every request. Unbound devices have no review route or continuation action.
    No Form 1 submission, conversion, enrollment or route activation is
    authorized by the demonstration.
 
+#### Recover a reviewed Lead action
+
+The optional sandbox broker can use `createLeadVisit` with `settings.claims`.
+Provide independent Development administrator clients for writing and
+reading, the pinned project and environment, a separate storage key and a
+bounded timeout. Never combine the adapter with custom reservation hooks.
+The standalone operator build does not install this broker.
+
+The existing operator table separates `lead_claim` rows from visits. Each
+launch reserves review, confirmation, visit attachment and Form 1 once.
+Both unique columns derive from the launch and action. Changing a signing
+key cannot reopen the slot. The sealed row contains only random ownership
+values and digests. Keep Lead identifiers, business answers and links out
+of the journal.
+
+Before enabling this path, race two workers and interrupt one insert reply.
+Check one stored winner through the independent reader. Restart between
+steps and verify one correction, one visit and one assisted handoff.
+Withdraw access during issuance and check that the tablet gets no URL.
+If the result is uncertain, inspect the original CRM record and assisted
+session before recovery. Never delete a claim or create a new launch to
+bypass a disputed result.
+
 Containment removes the optional binding and disables the new CRM action.
 Keep the original assisted launcher, saved corrections, reservations and
 disputed results for independent review. Never overwrite a subsequent edit.
