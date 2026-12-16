@@ -1,4 +1,4 @@
-"""Build either the private Development request proof or the operator with a pinned SDK."""
+"""Build a private Development request proof, progress check or operator with a pinned SDK."""
 
 import argparse
 import hashlib
@@ -22,6 +22,8 @@ JOB = "demo_request_proof"
 ENTRY = "sales-demo/development-job/index.js"
 OPERATOR = "demo_operator"
 OPERATOR_ENTRY = "sales-demo/development-operator-entry.js"
+PROGRESS = "demo_progress_check"
+PROGRESS_ENTRY = "sales-demo/development-job/progress.js"
 TRANSPORT = "sales-demo/catalyst-insert.js"
 TRANSPORT_SDK = {
     "zcatalyst-sdk-node/package.json", "zcatalyst-sdk-node/lib/catalyst-app",
@@ -31,21 +33,28 @@ TRANSPORT_SDK = {
 TABLET = "sales-demo/development-tablet.js"
 STYLESHEET = "sales-demo/development-tablet.css"
 GATEWAY = "functions/revenue_desk_call_gateway"
-SOURCES = {
-    ENTRY, "sales-demo/telnyx-intake.js", "sales-demo/ledger.js",
-    "sales-demo/development-mail-proof.js",
-    "sales-demo/evidence.js", "sales-demo/catalyst-effect-records.js",
-    "launch-catch-handoff.js", "launch-phone-admission.js",
+COMMON = {
+    "sales-demo/ledger.js", "sales-demo/catalyst-effect-records.js", "launch-catch-handoff.js",
     f"{GATEWAY}/contracts/revenue-desk-call-contract.json",
     f"{GATEWAY}/contracts/capability-profiles.json",
     *(f"{GATEWAY}/lib/{name}.js" for name in (
         "security", "errors", "validation", "contracts", "report-baseline",
-        "service-area-configuration", "offline-postal-index", "analysis", "catalyst-store",
+        "service-area-configuration", "offline-postal-index", "catalyst-store",
     )),
 }
-OPERATOR_SOURCES = (SOURCES - {ENTRY}) | {
-    OPERATOR_ENTRY, "sales-demo/development-operator.js", "sales-demo/tablet-binding.js", TABLET, STYLESHEET,
-    "sales-demo/visit-scenarios.js", "sales-demo/development-delivery-proof.js", TRANSPORT,
+SOURCES = COMMON | {
+    ENTRY, "sales-demo/telnyx-intake.js", "sales-demo/development-mail-proof.js",
+    "sales-demo/evidence.js", "launch-phone-admission.js", f"{GATEWAY}/lib/analysis.js",
+}
+VISIT_SOURCES = {
+    "sales-demo/visit-journal.js", "sales-demo/tablet-binding.js", "sales-demo/visit-scenarios.js", TRANSPORT,
+}
+OPERATOR_SOURCES = (SOURCES - {ENTRY}) | VISIT_SOURCES | {
+    OPERATOR_ENTRY, "sales-demo/development-operator.js", TABLET, STYLESHEET,
+    "sales-demo/development-delivery-proof.js",
+}
+PROGRESS_SOURCES = COMMON | VISIT_SOURCES | {
+    PROGRESS_ENTRY, "sales-demo/telnyx-progress.js", "sales-demo/catalyst-effect-insert.js",
 }
 
 
@@ -72,7 +81,18 @@ def unique(pairs):
     return dict(pairs)
 
 
-def validate_binding(data, operator=False):
+def package_target(operator, progress):
+    """Keep each entry, private import and reviewed dependency set together."""
+    check(not (operator and progress), "Choose one Development target.")
+    if progress:
+        return PROGRESS, PROGRESS_ENTRY, "./progress-binding.json", PROGRESS_SOURCES
+    if operator:
+        return OPERATOR, OPERATOR_ENTRY, "./operator-binding.json", OPERATOR_SOURCES
+    return JOB, ENTRY, "./binding.json", SOURCES
+
+
+def validate_binding(data, operator=False, progress=False):
+    check(not (operator and progress), "Choose one Development target.")
     if operator:
         check(isinstance(data, dict)
               and set(data) - {"deliveryDigest"} == {"job", "origin", "operatorDigest", "requestId", "requestOwner"}
@@ -85,11 +105,15 @@ def validate_binding(data, operator=False):
               and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
                                data["requestOwner"]), "Invalid operator binding.")
         data = data["job"]
-    check(isinstance(data, dict) and set(data) == {"projectId", "poolId", "expiresAt"}
+    pins = {"operatorDigest", "revision", "stopRevision"} if progress else set()
+    check(isinstance(data, dict) and set(data) == {"projectId", "poolId", "expiresAt"} | pins
           and all(isinstance(v, str) for v in data.values())
           and all(re.fullmatch(r"[1-9][0-9]{0,29}", data[k]) for k in ("projectId", "poolId"))
           and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{3})?Z",
                            data["expiresAt"]), "Invalid binding.")
+    if progress:
+        check(all(re.fullmatch(r"[0-9a-f]{64}", data[key]) for key in pins)
+              and len({data[key] for key in pins}) == len(pins), "Invalid progress binding.")
     until = datetime.fromisoformat(data["expiresAt"][:-1] + "+00:00")
     # The operator authenticates an existing row. The original timestamp is a
     # namespace component and confers no authority to run the Job again.
@@ -98,11 +122,9 @@ def validate_binding(data, operator=False):
               "Binding must expire within the next two hours.")
 
 
-def source_files(operator=False):
+def source_files(operator=False, progress=False):
     """Fail on dependency drift instead of automatically expanding the deployment."""
-    entry = OPERATOR_ENTRY if operator else ENTRY
-    sources = OPERATOR_SOURCES if operator else SOURCES
-    binding = "./operator-binding.json" if operator else "./binding.json"
+    _, entry, binding, sources = package_target(operator, progress)
     files, pending = {}, [entry]
     while pending:
         name = pending.pop()
@@ -117,7 +139,8 @@ def source_files(operator=False):
             if name == entry:
                 check(imports.count(binding) == 1, "Missing or duplicate private binding.")
             if name == TRANSPORT:
-                check(operator and {dep for dep in imports if dep.startswith("zcatalyst-sdk-node/")} == TRANSPORT_SDK,
+                check((operator or progress)
+                      and {dep for dep in imports if dep.startswith("zcatalyst-sdk-node/")} == TRANSPORT_SDK,
                       "Unreviewed SDK transport dependency.")
             if name == TABLET:
                 check("join(__dirname, 'development-tablet.css')" in js, "Stale stylesheet dependency.")
@@ -136,10 +159,10 @@ def source_files(operator=False):
     return files
 
 
-def add_manifest(files, operator=False):
-    name = OPERATOR if operator else JOB
+def add_manifest(files, operator=False, progress=False):
+    name, entry, _, _ = package_target(operator, progress)
     kind = "advancedio" if operator else "job"
-    entry = OPERATOR_ENTRY if operator else "sales-demo/development-job"
+    entry = entry.removesuffix("/index.js")
     raw = safe(LOCK).read_bytes().replace(b"\r\n", b"\n")
     check(hashlib.sha256(raw).hexdigest() == LOCK_SHA256, "SDK lock changed. Review required.")
     lock = json.loads(raw)
@@ -155,8 +178,8 @@ def add_manifest(files, operator=False):
     return lock
 
 
-def package(files, stage, operator=False):
-    lock = add_manifest(files, operator)
+def package(files, stage, operator=False, progress=False):
+    lock = add_manifest(files, operator, progress)
     for name, content in files.items():
         path = stage / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -195,14 +218,16 @@ def package(files, stage, operator=False):
             path.unlink()  # Smoke-test the filtered temporary package, without binding.
     smoke = ("if (typeof require('./index') !== 'function' || "
              "typeof require('zcatalyst-sdk-node').initialize !== 'function') process.exit(1);")
-    if operator:
+    if operator or progress:
         smoke += f"for (const path of {json.dumps(sorted(TRANSPORT_SDK))}) require(path)"
     run(node, "--no-global-search-paths", "--permission", "--allow-fs-read=*", "-e", smoke)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--operator", action="store_true", help="Build demo_operator instead of the request Job.")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--operator", action="store_true", help="Build demo_operator instead of the request Job.")
+    target.add_argument("--progress", action="store_true", help="Build the private demo_progress_check Job.")
     parser.add_argument("--binding", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
@@ -213,12 +238,13 @@ def main():
     binding = safe(args.binding)
     check(binding.is_file() and binding.stat().st_size <= 1024, "Invalid binding file.")
     data = json.loads(binding.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
-    validate_binding(data, args.operator)
-    files = source_files(args.operator)
+    validate_binding(data, args.operator, args.progress)
+    files = source_files(args.operator, args.progress)
     with tempfile.TemporaryDirectory() as folder:
-        package(files, safe(Path(folder)), args.operator)
-    target = "sales-demo/operator-binding.json" if args.operator else "sales-demo/development-job/binding.json"
-    files[target] = encode(data)
+        package(files, safe(Path(folder)), args.operator, args.progress)
+    _, entry, private_import, _ = package_target(args.operator, args.progress)
+    binding_path = posixpath.normpath(posixpath.join(posixpath.dirname(entry), private_import))
+    files[binding_path] = encode(data)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         for name in sorted(files):
@@ -226,7 +252,7 @@ def main():
             info.create_system = 3
             info.external_attr = 0o100644 << 16
             archive.writestr(info, files[name], compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-    validate_binding(data, args.operator)
+    validate_binding(data, args.operator, args.progress)
     with safe(output).open("xb") as out:
         out.write(buffer.getvalue())
     print(f"Built {len(files)} files. SHA256 {hashlib.sha256(buffer.getvalue()).hexdigest()}")

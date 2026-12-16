@@ -1,5 +1,41 @@
 # Development request storage proof
 
+## Separate encrypted stop check
+
+[Progress check](progress.js) is a separate private Function Job. It verifies
+one operator-confirmed Stop on the fictional Harbor Plumbing drain preset.
+There must be no telephone assignment. The Job uses the same visit reader,
+encrypted progress format and single-attempt insert as the telephone worker.
+It records only a boolean block in a separate rehearsal namespace. That
+namespace is derived from the review packet and is unsuitable for private
+data. The marker cannot represent a telephone call, consent, request or send.
+
+1. Verify included usage, isolated project, pool, table permissions and
+   complete prior journal and effect rows. Pin one exact stopped Start/Stop
+   pair. Keep the original request Job and all earlier effects untouched.
+2. Build with `--progress` and a new private binding with only `projectId`,
+   `poolId`, `operatorDigest`, `revision`, `stopRevision` and `expiresAt`.
+   IDs are decimal strings. The three hashes must be distinct. The UTC
+   deadline is at most two hours away. Require a clean merged rebuild
+   identical to the reviewed package. Keep the archive private.
+3. Install only `demo_progress_check` on Development, with no endpoint,
+   schedule, new credentials or notifications. Verify the host identity,
+   patched Node 24 runtime, role and untouched peer functions. Submit once
+   with zero retries and only `{"mode":"verify_stopped_visit"}`.
+4. Check Job completion and independently read both tables. Require unchanged
+   visit history, all original effects, and exactly one new `call_progress`
+   row. Verify it using `verifyStoredStop(binding, row)` on a fresh process.
+   Record its identity privately. Require no other effects. This proves
+   storage and cold readback only. Separate contention and dispatch checks
+   remain required before a call.
+5. On any mismatch, ambiguous response or failure, stop submissions. A timed
+   out request can still commit. The local attempt guard resets on restart.
+   Never submit again to resolve uncertainty. Retain the full delta, compare
+   both unique keys and let the binding expire. Changing the build deadline
+   cannot change the operation key. Preserve these records on rollback.
+
+## Original synthetic request
+
 This private Node 24 Job has no HTTP trigger. It exercises the same [intake](../telnyx-intake.js) and [row construction](../catalyst-effect-records.js) as the demo. Only a built-in fictional request is eligible. No authorization or billing event is created. Do not treat the synthetic callback flag as caller consent.
 
 ## Prepare

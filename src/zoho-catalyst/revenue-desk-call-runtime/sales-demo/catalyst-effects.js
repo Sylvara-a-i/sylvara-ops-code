@@ -65,7 +65,7 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     && [app, auditor].every(client => Object.isFrozen(client.config) && client.config?.projectId === projectId
       && client.config.environment?.toLowerCase() === environment));
   const target = Object.freeze({ app, projectId });
-  const { effect, notificationRow, seal, digest } = createEffectRows(keySecret);
+  const { effect, notificationRow, seal, digest, progressRow, callOperation: operationFor } = createEffectRows(keySecret);
   const writerConfig = app.config;
   const auditConfig = auditor.config;
   const lookup = createEffectReader({ auditor, keySecret, timeoutMs });
@@ -197,7 +197,7 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
 
   function callOperation(kind, callKey) {
     check(isCall(callKey));
-    return digest('call-operation/1', projectId, kind, callKey);
+    return operationFor(projectId, kind, callKey);
   }
 
   function takePending(action, callKey, owner) {
@@ -252,13 +252,6 @@ function createCatalystEffects({ environment, table, writer, auditor, keySecret,
     const answer = checkedAnswer(input);
     check(row.SEAL === (await answerRow(callKey, legRef, answer)).SEAL);
     return Object.freeze({ legRef, answer });
-  }
-
-  function progressRow(operation, value, owner, reference) {
-    return seal({ operation, kind: 'call_progress', owner,
-      binding: value.command ? reference : digest('observation/1', operation),
-      content: JSON.stringify(value), call: digest('other-call', operation),
-      leg: value.command?.legRef ?? digest('other-leg', operation), receipt: digest('other-receipt', operation) });
   }
 
   async function restoreProgress(callKey, stage, operation, row) {
