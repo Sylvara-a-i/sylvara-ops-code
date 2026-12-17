@@ -14,7 +14,7 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery. A single account-bound reader now covers route, monitor and conversation checks in synthetic tests | No qualified receiving line, worker read grant or released assistant | Verify the extra read permissions, media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
 | v0.4 · Operator | Private tablet, expiring setup and exact assignment reader | Owner confirmed the updated Safari link works and previously exercised Start, Stop and Clean display on iPad. Verified login redirect on desktop | Confirm fresh sign-in and saved bookmark reuse. Bind one approved call and measure setup, receipt and visible result |
 | v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with separate demo alias and independent receipt paths | Verified Development domain and sender. One send-only Connection. Empty restricted enrollment table verified. No connected mailbox reader or outgoing rule. The owner diagnostic is closed | Qualify grant, key enrollment and signed limited payload for the demo. Keep independent receipt, failure recovery and human acknowledgment as separate gates |
-| v0.5 · Assisted onboarding | [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) support separate sandbox readers | Both read-only Connections reached the intended sandbox in one Development Job. Only Modules and Fields were selected for sandbox population | Establish each grant revision and an approved synthetic fixture. Keep writers, launchers and shared Forms webhooks held pending isolated record checks and approved prefill |
+| v0.5 · Assisted onboarding | [Live CRM Lead actions](../../src/zoho-crm/free-revenue-leak-test/README.md#verify-an-assisted-form-1-launch) use the existing assisted request path. [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) sandbox readers remain separate | Revised launcher verified in live CRM. The first saved response still lacks CRM acceptance | Preserve the held response. Use a separately approved fictional Lead and unique address for the next live check. Verify CRM readback, session consumption and iPad behavior |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
 | v0.5 · Reports | [Reporting](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md) reconciles corrections and preserves every supporting call | Five saved Development queries matched the reviewed definitions and source references. Freshness and settled identities remain open | Reconcile the exact cohort, private versions, authenticated delivery, receipt and CRM results |
 | Later · Commercial operations | [Billing reconciliation](../../src/zoho-catalyst/billing-webhook-gateway/README.md) checks account and subscription evidence offline | Test catalog visible. Legacy receiver isolation, metering and Books test access unverified | Contain the legacy sender before matching events. Verify no provisioning, invitations or duplicate accounting effects |
@@ -64,18 +64,19 @@ It rechecks the sandbox and the unconverted Lead on each read. Synthetic
 tests cover review and resumption on the original version. A correction
 needs a separately verified successor version. The revised Lead launcher
 checks selection and navigation around issuance and gives separate recovery
-instructions for an uncertain issue and an unconfirmed open. Neither
-change is installed. Keep the existing session closed and require a fresh
-approved fixture, field and connection checks before hosted verification.
+instructions for an uncertain issue and an unconfirmed open. Only the
+launcher was installed in live CRM. The reader remains uninstalled.
 
 **Sandbox field check.** In the configuration-only CRM sandbox, the Lead
 field list included Company and Primary Service Area. Neither Normal
 Business Hours nor Services Handled appeared in the list or among the
 seven unused Standard layout fields. Accounts showed the destination
 fields as a small multiline field and a multiselect. The live field and
-conversion results below apply only to the live organization. Preserve
-the sandbox until an approved sync can bring in both definitions and
-mappings. Verify API names, service choices and mappings before testing.
+conversion results below apply only to the live organization. The owner
+selected live CRM for the assisted Lead trial. The sandbox was left
+unchanged. Its field differences do not block that trial. Both separate
+read-only Connections previously reached the intended sandbox in a
+Development Job. Neither grants access to the live Lead.
 
 **Lead action storage.** Development schema readback confirmed two unique
 keys, encrypted content and administrator-only select and insert access
@@ -137,6 +138,15 @@ only on the intended Lead. Those were the two configured unique fields.
 Follow the [private uniqueness and replay checks](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md#assisted-submission-checks).
 Preserve the original response and both Leads. Do not resubmit, reissue
 or convert. The physical iPad handoff remains open.
+
+**Live launcher update.** After [PR #294](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/294),
+the existing **Start Free-Test Request** script on Leads was updated in
+place. Fresh editor readback matched the reviewed source with the original
+private destination. Independent CRM reads confirmed both Lead buttons
+retained their Administrator and Standard layout restrictions. The original
+fictional Lead, intake identifier and recent timeline were unchanged. No
+link was issued or form submitted during the update. The earlier desktop
+test does not establish navigation on this revision.
 
 **Assisted evidence in source.** The sandbox-only controller requires an
 exact CRM result for a repeated submitting claim and cannot dispatch the
