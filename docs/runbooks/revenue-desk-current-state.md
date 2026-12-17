@@ -643,6 +643,14 @@ At 99 observed admissions the bounded reader blocks new reservations.
 Simultaneous admissions can still saturate the last space and require
 reconciliation. Native terminal evidence remains unverified.
 
+The [private stop reader](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#telnyx-free-test-evidence-boundary)
+can preserve a single admission hold for the Development After Hours Only
+deployment. In synthetic tests, competing stops and a lost response converge
+on the same hold. Previously admitted calls can settle. A fresh, independent
+observation must match the original handling before restoration can be
+recorded. No carrier command runs. Verify the actual cutoff at connection,
+the physical route and the CRM closeout before releasing a report.
+
 Connected calls stay unresolved until the private intake reader
 matches a signed request and independent final callback confirmation. The
 new call version preserves the original count and invalidates stale Analytics

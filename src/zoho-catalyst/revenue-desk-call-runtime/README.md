@@ -26,6 +26,28 @@ the same seal while still eligible. It grants no second connection.
 After the last deployment read, check terminal absence and recheck the
 clock before returning a seal.
 
+For a separate private After Hours Only stop check, bind the digest of
+the original handling and the distinct operator and observer public keys
+to the route evidence before approval. Keep these signers separate from
+the admission and terminal signers. Never substitute a new route digest
+on an existing approval.
+
+1. Call `holdAdmissions()` on the private stop reader. Verify a single
+   authenticated stop receipt on independent readback. A repeated stop
+   must return the same held state. Reconcile an uncertain write before
+   continuing. A stop is permanent for that deployment.
+2. Check that new and replayed admissions cannot return a seal. Settle
+   calls already admitted. Keep the report on hold, including after expiry.
+3. Call `observeRestoration()` only after the originating provider restores
+   the original handling. Require a new signed observation tied to that
+   stop and matching the original route with forwarding inactive.
+
+These methods have no carrier or CRM write path. A matching observation
+cannot close the deployment, release a report or prove physical routing.
+Before live testing, qualify the original route capture and independent
+signers, enforce the stop at the point of connection, prove restoration
+on the originating line and reconcile the final lifecycle state.
+
 The bounded reader requires fewer than 100 entries in each complete
 journal. At 99 observed admissions, including partial reservations, hold
 fresh admissions before the first write. Continue eligible duplicate

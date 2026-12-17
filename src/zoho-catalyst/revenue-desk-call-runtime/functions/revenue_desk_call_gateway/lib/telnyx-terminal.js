@@ -109,6 +109,9 @@ function createTerminalReader(input, runtime) {
   const { EVENT_RECEIPT_TABLE: receipts, CANONICAL_CALL_TABLE: calls } = config.tables;
   const { admissionKey, terminalKey, readAdmission, readTerminal, admissionRef } = input;
   const { readAdmissionInventory, readTerminalInventory, readCompleteScope, readSettledSources } = input;
+  const stopOnly = Object.hasOwn(input, 'operatorKey');
+  if (stopOnly) exact(input, ['binding', 'admissionKey', 'terminalKey', 'operatorKey',
+    'observerKey', 'originalRoute', 'readStop', 'readRestoration']);
   const compareSources = Object.hasOwn(input, 'readCompleteScope');
   const verifySettlement = Object.hasOwn(input, 'readSettledSources');
   if (verifySettlement) requireEvidence(compareSources && typeof readSettledSources === 'function'
@@ -152,11 +155,11 @@ function createTerminalReader(input, runtime) {
     && pin.purpose === PURPOSE && pin.projectId === config.projectId && pin.sourceRevision === config.sourceRevision
     && runtime.isTelnyxDeployment(pin.deploymentId) && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(pin.deploymentId)
     && [pin.routeEvidenceRef, pin.accountRef, pin.assistantRef, pin.authorizationRef, pin.noticeRef].every(digest)
-    && (inventoryOnly
+    && (stopOnly || (inventoryOnly
       ? [readAdmissionInventory, readTerminalInventory].every(reader => typeof reader === 'function')
         && readAdmissionInventory !== readTerminalInventory
       : digest(admissionRef) && [readAdmission, readTerminal].every(reader => typeof reader === 'function')
-        && readAdmission !== readTerminal)
+        && readAdmission !== readTerminal))
     && [admissionKey, terminalKey].every(key => key instanceof KeyObject && key.type === 'public'
       && key.asymmetricKeyType === 'ed25519') && !admissionKey.equals(terminalKey));
   const scope = sha256(canonicalJson(pin));
@@ -182,7 +185,7 @@ function createTerminalReader(input, runtime) {
     // advances it again. Recovery and a separate stop can advance it further.
     const minimumCountVersion = activation.expectedDeploymentVersion + 1 + d.handledCount;
     requireEvidence(d.countVersion >= minimumCountVersion);
-    if (inventoryOnly) return Object.freeze({ ...d, minimumCountVersion });
+    if (inventoryOnly || stopOnly) return Object.freeze({ ...d, minimumCountVersion });
     verifyWindow(d, admission);
     return d;
   }
@@ -196,6 +199,9 @@ function createTerminalReader(input, runtime) {
 
   const seal = (domain, ...values) => keyedDigest(config.eventSecret, PURPOSE + '/' + domain, values);
   const keyFor = (kind, ref) => 'tel_' + seal(kind, pin.accountRef, ref);
+  // Secret rotation must not move the one admission cutoff. A mismatched
+  // authenticator still holds the receipt for independent reconciliation.
+  const stopKey = 'tel_' + sha256(JSON.stringify([PURPOSE, 'operator-stop', pin.projectId, pin.deploymentId]));
   const find = key => store.unique(receipts, 'EVENT_KEY', key);
   const matches = (row, expected) => RECEIPT_FIELDS.every(column => row?.[column] === expected[column]);
   const ownerKinds = ['session', 'leg', 'consent'];
@@ -231,6 +237,95 @@ function createTerminalReader(input, runtime) {
       // A lost reply and an ownership conflict both require independent readback.
     }
     return immutable(await find(expected.EVENT_KEY), expected);
+  }
+
+  // This receipt closes admission only. It is never a completed rollback,
+  // a provider instruction, a customer report authorization or a CRM change.
+  const holdRow = facts => receipt({ callKey: null, correlationId: null }, 'operator_stop',
+    stopKey, facts, new Date(facts.recordedAt).toISOString());
+
+  async function readHold() {
+    const [row, all] = await Promise.all([find(stopKey), store.queryBounded(receipts,
+      'DEPLOYMENT_ID', pin.deploymentId, 'RECEIVED_AT', 2, { RECEIPT_KIND: 'telnyx_operator_stop' })]);
+    requireEvidence(isDeepStrictEqual(all, row === null ? [] : [row]));
+    if (row !== null) stopped(row);
+    return row;
+  }
+
+  function stopped(row) {
+    const facts = stored(row?.EVENT_DATA_JSON);
+    exact(facts, ['scope', 'challenge', 'action', 'observedAt', 'recordedAt']);
+    requireEvidence(facts.scope === scope && facts.action === 'stop_admissions' && digest(facts.challenge)
+      && Number.isSafeInteger(facts.observedAt) && Number.isSafeInteger(facts.recordedAt)
+      && facts.observedAt <= facts.recordedAt && facts.recordedAt <= now()
+      && row.RECEIVED_AT === new Date(facts.recordedAt).toISOString());
+    immutable(row, holdRow(facts));
+  }
+
+  function stopReader() {
+    const { operatorKey, observerKey, originalRoute, readStop, readRestoration } = input;
+    const keys = [operatorKey, observerKey];
+    requireEvidence(keys.every(key => key instanceof KeyObject && key.type === 'public'
+      && key.asymmetricKeyType === 'ed25519') && digest(originalRoute)
+      && typeof readStop === 'function' && typeof readRestoration === 'function' && readStop !== readRestoration);
+    const refs = keys.map(key => sha256(key.export({ format: 'der', type: 'spki' })));
+    // The activation already covers routeEvidenceRef. Only a new approval
+    // can pin a previous route and both independent verifier identities.
+    requireEvidence(new Set([...signerRefs, ...refs]).size === 4
+      && pin.routeEvidenceRef === sha256(JSON.stringify([PURPOSE, 'after-hours-stop/1', originalRoute, ...refs])));
+
+    async function observe(reader, key, kind, fields, extra = {}) {
+      const start = now();
+      const reference = { scope, challenge: sha256(randomUUID()), ...extra };
+      const facts = await signedRead(reader, key, kind, [...Object.keys(reference), 'observedAt', ...fields],
+        reference, config.platformTimeoutMs);
+      const end = now();
+      requireEvidence(Object.entries(reference).every(([name, value]) => value === facts[name])
+        && Number.isSafeInteger(facts.observedAt) && start <= facts.observedAt && facts.observedAt <= end
+        && end - start <= config.maxSignatureAgeMs);
+      return facts;
+    }
+
+    async function holdAdmissions(...args) {
+      requireEvidence(!args.length);
+      const d = await approvedDeployment();
+      requireEvidence(d.coverageMode === 'AfterHoursOnly');
+      if (await readHold() === null) {
+        activeAt(d, now());
+        const facts = await observe(readStop, operatorKey, 'operator_stop', ['action']);
+        requireEvidence(facts.action === 'stop_admissions');
+        const current = await approvedDeployment();
+        const recordedAt = now();
+        activeAt(current, recordedAt);
+        requireEvidence(recordedAt >= facts.observedAt && recordedAt - facts.observedAt <= config.maxSignatureAgeMs);
+        // Concurrent signed stops carry different challenges. Report only
+        // the verified held state, never ownership or permission to act.
+        const candidate = holdRow({ ...facts, recordedAt });
+        let reply;
+        try { reply = await store.insertUnique(receipts, 'EVENT_KEY', candidate, RECEIPT_FIELDS); }
+        catch { /* Verify the winner after a conflict or lost reply. Never retry. */ }
+        const winner = await readHold();
+        requireEvidence(winner !== null && (!reply || isDeepStrictEqual(reply.row, winner)));
+        if (reply?.inserted) immutable(winner, candidate);
+      }
+      return Object.freeze({ status: 'AdmissionsHeld' });
+    }
+
+    async function observeRestoration(...args) {
+      requireEvidence(!args.length && (await approvedDeployment()).coverageMode === 'AfterHoursOnly');
+      const owner = await readHold();
+      requireEvidence(owner !== null);
+      const stopRef = seal('operator-stop-owner', owner.ROWID, owner.PAYLOAD_FINGERPRINT);
+      const facts = await observe(readRestoration, observerKey, 'restoration', ['originalRoute', 'forwarding'], { stopRef });
+      requireEvidence(facts.originalRoute === originalRoute && facts.forwarding === 'inactive'
+        && facts.observedAt >= timestamp(owner.RECEIVED_AT));
+      await approvedDeployment();
+      const fresh = await readHold();
+      const age = now() - facts.observedAt;
+      requireEvidence(isDeepStrictEqual(owner, fresh) && age >= 0 && age <= config.maxSignatureAgeMs);
+      return Object.freeze({ status: 'OriginalHandlingObserved' });
+    }
+    return Object.freeze({ holdAdmissions, observeRestoration });
   }
 
   async function readEntry() {
@@ -306,13 +401,17 @@ function createTerminalReader(input, runtime) {
     const group = (kind, limit = JOURNAL_LIMIT) => store.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId,
       'RECEIVED_AT', limit, { RECEIPT_KIND: kind });
     // One page of receipts can truncate even before the 25th connected call.
-    const [legacy, inbound, events, conversations, proofs, intakes, requests, ...owners] = await Promise.all([
+    // A hold can overlap a legitimate sealed admission. Check the hold at
+    // admission and report boundaries. Let exact signed terminals settle
+    // without using client timestamps to order concurrent writes.
+    const [hold, legacy, inbound, events, conversations, proofs, intakes, requests, ...owners] = await Promise.all([
+      readHold(),
       group('provider_event', 1), group('inbound_resolution', 1), group('telnyx_terminal'),
       group('telnyx_conversation'), group('telnyx_admission'),
       group('telnyx_intake'), group('telnyx_request'),
       ...ownerKinds.map(kind => group('telnyx_' + kind)),
     ]);
-    requireEvidence(rows.length < JOURNAL_LIMIT && !legacy.length && !inbound.length
+    requireEvidence((!admitting || hold === null) && rows.length < JOURNAL_LIMIT && !legacy.length && !inbound.length
       && [events, conversations, proofs, intakes, requests, ...owners].every(groupRows => groupRows.length < JOURNAL_LIMIT
         && groupRows.every(row => row.SOURCE_ENVIRONMENT === config.environment
           && row.SOURCE_REVISION === config.sourceRevision && stored(row.EVENT_DATA_JSON)?.scope === scope
@@ -376,7 +475,7 @@ function createTerminalReader(input, runtime) {
     const current = await live(entry);
     // A hangup during deployment readback consumes the admission without
     // advancing the counter. Check time again after the last I/O.
-    requireEvidence(!await find(terminalEventKey));
+    requireEvidence(await find(stopKey) === null && !await find(terminalEventKey));
     assertLive(entry, current);
     return Object.freeze({ status: 'AdmissionRecorded', duplicate, admissionSeal });
   }
@@ -1056,6 +1155,7 @@ function createTerminalReader(input, runtime) {
         JSON.stringify(identities), canonicalJson(deployment)) });
     return compareSources || prepareSources ? reportSources(d, deploymentRow, deployment, before, started, result) : result;
   }
+  if (stopOnly) return stopReader();
   if (intakeOnly) return Object.freeze({ recordIntake });
   if (reconcileFinal) return Object.freeze({ reconcileFinalSources: reconcileInventory });
   if (prepareFinal) return Object.freeze({ prepareFinalSources: reconcileInventory });
