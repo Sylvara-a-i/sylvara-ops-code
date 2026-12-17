@@ -70,7 +70,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   if (Object.hasOwn(t, 'callIndex')) {
     check(Buffer.isBuffer(t.callIndex?.key)
       && [keySecret, eventSecret, ...(receiptOnly ? [] : [toolSecret])].every(secret => !t.callIndex.key.equals(Buffer.from(secret))));
-    index = createTelnyxCallIndex({ settings: t.callIndex, voice, seal, step, callKey,
+    index = createTelnyxCallIndex({ settings: t.callIndex, voice, seal, step, callKey, identity,
       authorize: verifyAdmission, timeoutMs });
   }
   const progress = (handoff || receiptOnly) && createProgress({ effects, seal, release, step, put, voice, ledger,

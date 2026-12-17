@@ -12,7 +12,7 @@ const token = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.tes
 // Only the authenticated creation event can supply the initial references.
 // Keep the control handle, webhook body and turn history out of the index.
 // A separate key protects the minimum needed to repeat the two private reads.
-function createTelnyxCallIndex({ settings, voice, seal, step, callKey, authorize, timeoutMs }) {
+function createTelnyxCallIndex({ settings, voice, seal, step, callKey, identity, authorize, timeoutMs }) {
   exact(settings, ['key', 'get', 'readEvidence']);
   check(Buffer.isBuffer(settings.key) && settings.key.length === 32 && typeof settings.get === 'function');
   const key = Buffer.from(settings.key);
@@ -97,7 +97,18 @@ function createTelnyxCallIndex({ settings, voice, seal, step, callKey, authorize
         if (event) validate(id, refs, true);
         else check(isDeepStrictEqual(load(id), refs));
       } catch { return [null]; }
-      return [{ callKey: id, conversationId: refs.conversationId, consentStatus: status }];
+      // Optional provider metadata can contradict a signed event, but it
+      // cannot supply the original leg. Compare the control handle against
+      // its existing seal without adding the handle to the durable index.
+      function matchesCall(metadata) {
+        if (Object.hasOwn(metadata, 'call_session_id') && metadata.call_session_id !== refs.sessionId) return false;
+        if (Object.hasOwn(metadata, 'call_leg_id') && metadata.call_leg_id !== refs.legId) return false;
+        if (!Object.hasOwn(metadata, 'call_control_id')) return true;
+        const controlId = metadata.call_control_id;
+        return typeof controlId === 'string' && /^[A-Za-z0-9:_-]{1,512}$/.test(controlId)
+          && identity({ sessionId: refs.sessionId, legId: refs.legId, controlId }) === step(id, 'call.initiated')?.identity;
+      }
+      return [{ callKey: id, conversationId: refs.conversationId, consentStatus: status, matchesCall }];
     }
     return createConversationReader({ lookup, request, readEvidence, timeoutMs })(ref);
   }

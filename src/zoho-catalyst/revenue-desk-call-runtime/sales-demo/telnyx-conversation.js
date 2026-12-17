@@ -18,13 +18,13 @@ function createConversationReader({ lookup, request, readEvidence, timeoutMs }) 
     const binding = bindings[0];
     const id = binding?.conversationId;
     if (binding?.callKey !== callKey || typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)
-      || binding.consentStatus !== 'verified_active') return [null];
+      || binding.consentStatus !== 'verified_active' || typeof binding.matchesCall !== 'function') return [null];
     const path = '/v2/ai/conversations/' + id;
     signal.throwIfAborted();
     const response = await bounded(() => request({ method: 'GET', path, signal }), timeoutMs);
     if (response?.status !== 200 || signal.aborted) return [];
     const row = response.body?.data;
-    if (row?.id !== id || !row.metadata?.assistant_id || response.body.error
+    if (row?.id !== id || !row.metadata?.assistant_id || binding.matchesCall(row.metadata) !== true || response.body.error
       || (response.body.errors != null && (!Array.isArray(response.body.errors) || response.body.errors.length))) return [null];
 
     // The published conversation schema permits custom metadata. It cannot

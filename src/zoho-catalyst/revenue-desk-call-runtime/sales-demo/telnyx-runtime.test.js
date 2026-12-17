@@ -3016,6 +3016,38 @@ test('a conflicting final confirmation stays held even when the tool is the last
   empty(f);
 });
 
+test('conversation call references must agree with the signed leg before the first index write', async t => {
+  for (const metadataPatch of [{ call_control_id: 'v3:synthetic-other' }, { call_control_id: null },
+    { call_leg_id: 'leg-b' }, { call_session_id: 'session-b' }]) {
+    const f = await setup(t);
+    await f.notice();
+    assert.equal(await f.send('gather.ended', 6700, f.gathered()), 'started');
+    f.state.metadataPatch = metadataPatch;
+    assert.equal(await f.send('conversation.created', 6800, { conversation_id: f.record.conversation }), 'hold');
+    assert.ok(!f.rows('DemoVoiceSteps').some(row => row.stage === 'conversation_lookup'));
+    empty(f);
+  }
+});
+
+test('a recovered conversation rejects a different control handle even with valid version evidence', async t => {
+  for (const changed of [true, false]) {
+    const f = await setup(t);
+    const original = 'v3:synthetic-' + f.record.leg;
+    f.state.metadataPatch = { call_control_id: original, call_session_id: f.record.session,
+      call_leg_id: f.record.leg, assistant_version_id: assistantVersionId };
+    await f.admit();
+    assert.equal(await f.app.telnyx.tool(f.tool()), 'waiting');
+    await f.app.telnyx.receive(f.ended());
+    f.stop(f.app);
+    if (changed) f.state.metadataPatch.call_control_id = 'v3:synthetic-other';
+    const worker = f.restart();
+    assert.equal(await worker.telnyx.receive(f.hangup()), changed ? 'hold' : 'created');
+    assert.equal(f.rows('DemoRequests').length, changed ? 0 : 1);
+    assert.equal(f.state.submitted.length, changed ? 0 : 1);
+    assert.ok(!JSON.stringify(f.rows('DemoVoiceSteps')).includes(original));
+  }
+});
+
 test('metadata cannot certify the per-call version, ownership or measured AI usage', async t => {
   for (const patch of [{ missingProof: true }, { doubleProof: true },
     { metadataPatch: { assistant_version_id: 'other' } }, { conversationPatch: { aiDurationMs: 0 } },
