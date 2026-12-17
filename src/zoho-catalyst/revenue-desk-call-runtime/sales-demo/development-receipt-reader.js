@@ -9,7 +9,7 @@ const { createZohoMailAdapter } = require('./zoho-mail');
 const { refreshReceipt } = require('./notifications');
 const { current } = require('./development-operator');
 const { findLink } = require('./tablet-binding');
-const { authenticateAliasEvent } = require('./alias-event');
+const { createAliasVerifier } = require('./alias-challenge');
 const { isAliasEffects } = require('./catalyst-effects');
 
 function requireAliasMail(mail) {
@@ -196,32 +196,38 @@ function createDevelopmentReceiptReader(settings) {
 
 // Separate from the operator. A signed event can only corroborate the
 // already linked, active request after the full read-only replay succeeds.
-function createDevelopmentAliasReceiver(settings, signingKey) {
+function createDevelopmentAliasReceiver(settings, qualification) {
   if (settings?.enabled !== true) return undefined;
   const { binding, mail, telnyx, now, timeoutMs } = settings;
   const { operatorDigest: operator, job: { projectId } } = binding;
   const { mailFrom: from, qaMailbox: to } = mail;
   const { effects, tablet: { auditor } } = telnyx;
   requireAliasMail(mail);
-  check(isAliasEffects(effects, true) && effects.projectId === projectId
-    && Buffer.isBuffer(signingKey) && signingKey.length >= 32 && signingKey.length <= 256
-    && [settings.keySecret, settings.eventSecret, telnyx.callIndex.key].every(k => !signingKey.equals(Buffer.from(k))));
-  const secret = Buffer.from(signingKey);
-  return async function receive(raw, rawHeaders, signal) {
-    const match = authenticateAliasEvent({ raw, rawHeaders, secret, from, to, now: now() });
-    signal.throwIfAborted();
+  check(isAliasEffects(effects, true) && effects.projectId === projectId);
+  const { origin } = binding;
+  const verifier = createAliasVerifier({ qualification, auditor, projectId, origin, mailFrom: from,
+    qaMailbox: to, now, separateKeys: [settings.keySecret, settings.eventSecret, telnyx.callIndex.key].map(k => Buffer.from(k)) });
+  function active(signal) {
+    verifier.active(signal);
     check(settings.enabled === true && settings.telnyx === telnyx && telnyx.effects === effects
       && telnyx.tablet.auditor === auditor && binding === settings.binding && binding.job.projectId === projectId
-      && binding.operatorDigest === operator && settings.mail === mail && mail.mailFrom === from && mail.qaMailbox === to);
+      && binding.origin === origin && binding.operatorDigest === operator && settings.now === now
+      && settings.mail === mail && mail.mailFrom === from && mail.qaMailbox === to);
+    requireAliasMail(mail);
+  }
+  return async function receive(raw, rawHeaders, signal) {
+    active(signal);
+    const match = await verifier.authenticate(raw, rawHeaders, signal);
+    active(signal);
     let recorded = false;
     const read = createReader(settings, async (row, hangupAt, expiresAt, confirmVisit) => {
       const { observedAt } = match({ claimed: row.claimed, operationKey: row.operationKey, expiresAt });
       const confirm = async () => {
         await confirmVisit();
+        active(signal);
         const at = now();
         check(observedAt >= hangupAt && Number.isSafeInteger(at) && at >= observedAt && at < expiresAt
-          && at - row.claimed <= 60000 && settings.enabled === true && settings.telnyx === telnyx
-          && telnyx.effects === effects && settings.mail === mail && settings.now === now);
+          && at - row.claimed <= 60000);
       };
       const winner = await effects.verifyNotification(row);
       check(await effects.recordAliasArrival(row, winner, observedAt, signal, confirm) === observedAt);
@@ -234,7 +240,7 @@ function createDevelopmentAliasReceiver(settings, signingKey) {
     check(link);
     const result = await read(scope, link, signal);
     check(result.delivery?.aliasOnly && recorded);
-    signal.throwIfAborted();
+    active(signal);
   };
 }
 

@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createHmac, generateKeyPairSync, randomBytes, sign } = require('node:crypto');
+const { createHash, createHmac, generateKeyPairSync, randomBytes, randomUUID, sign } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { IncomingMessage } = require('node:http');
 const { PassThrough, Readable } = require('node:stream');
@@ -12,6 +12,7 @@ const { catalystSender, originalMail, mailTarget, fixture, company, keySecret, m
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { createDevelopmentReceiptReader, createDevelopmentAliasReceiver } = require('./development-receipt-reader');
 const { createAliasWebhook } = require('./alias-webhook');
+const { createAliasChallenge, challengeReference, reviewDigest } = require('./alias-challenge');
 const { createCatalystEffects, createAliasEffects, createAssignmentEffects, createEffectRows } = require('./catalyst-effects');
 const { createDevelopmentAssignment } = require('./development-assignment');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
@@ -952,14 +953,54 @@ function aliasHost(fixture, receiver = false) {
   return host;
 }
 
-function aliasPost(fixture) {
+// Run the actual signed challenge before the receipt callback. Only the
+// synthetic registration, key reader and provider storage are supplied here.
+async function qualifiedAlias() {
+  const digest = (...args) => createHash('sha256').update(JSON.stringify(args)).digest('hex');
+  const binding = { origin: devOrigin, projectId: '101', enrollmentId: digest('enrollment'),
+    challengeId: digest('challenge'), ruleDigest: digest('rule'), opensAt: NOW - 60000, expiresAt: NOW };
+  const source = { ROWID: '1', OWNER: randomUUID(), CONTENT: randomBytes(384).toString('base64url'),
+    OPERATION_KEY: digest('demo-mail-registration/1', '101', binding.enrollmentId) };
+  const operation = digest('demo-mail-challenge/1', '101', binding.enrollmentId);
+  const candidate = { signingKey: randomBytes(32), proofKey: randomBytes(32), mailFrom, qaMailbox };
+  binding.enrollmentDigest = reviewDigest(binding, source, candidate);
+  const rows = [source], keys = [];
+  const qualification = { binding, observedRuleDigest: binding.ruleDigest, async readCandidate(signal) {
+    signal.throwIfAborted();
+    const signingKey = Buffer.from(candidate.signingKey), proofKey = Buffer.from(candidate.proofKey);
+    keys.push(signingKey, proofKey);
+    return { ...candidate, signingKey, proofKey };
+  } };
+  const query = "SELECT * FROM DemoMailEnrollmentV1 WHERE OPERATION_KEY = '" + source.OPERATION_KEY
+    + "' OR OPERATION_KEY = '" + operation + "' LIMIT 3";
+  const read = () => rows.map(row => ({ DemoMailEnrollmentV1: { ...row } }));
+  const challenge = createAliasChallenge({ settings: { enabled: true, binding, timeoutMs: 4500,
+    env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' } }, version: '24.22.1', ready: () => true,
+    now: () => NOW - 1, readCandidate: qualification.readCandidate, initialize: () => ({
+      config: { projectId: '101', environment: 'Development' },
+      credential: { strictScope: true, getCurrentUser: () => 'admin' },
+      zcql: () => ({ executeZCQLQuery(sql) { assert.equal(sql, query); return read(); } }),
+    }), async insert(_, row) { rows.push({ ...row, ROWID: '2' }); return 'success'; } });
+  const raw = Buffer.from(JSON.stringify({ subject: 'Demo internal QA request ' + challengeReference(binding),
+    fromAddress: mailFrom, toAddress: qaMailbox, receivedTime: NOW - 500 }));
+  const request = Object.assign(Readable.from([raw]), { method: 'POST', url: '/arrival', rawHeaders: [
+    'host', new URL(devOrigin).host, 'x-zc-projectid', '101', 'x-zc-environment', 'Development',
+    'content-type', 'application/json', 'x-hook-signature', createHmac('sha256', candidate.signingKey).update(raw).digest('base64'),
+  ] });
+  const response = { setHeader() {}, end() {} };
+  await challenge(request, response);
+  assert.equal(response.statusCode, 200);
+  return { qualification, rows, keys, candidate, query, read };
+}
+
+function aliasPost(fixture, reviewed = qualifiedAlias()) {
   const { config, f } = fixture;
-  const signingKey = randomBytes(32);
   const { subject } = f.state.submitted[0];
   const event = { subject, fromAddress: mailFrom, toAddress: qaMailbox, receivedTime: f.state.at };
   return async function post(patch = {}, options = {}) {
+    const { qualification, candidate, query, read, keys } = await reviewed;
     const raw = Buffer.from(JSON.stringify({ ...event, ...patch }));
-    const signature = createHmac('sha256', signingKey).update(raw).digest('base64');
+    const signature = createHmac('sha256', options.signingKey ?? candidate.signingKey).update(raw).digest('base64');
     const req = Object.assign(Readable.from([raw.subarray(0, 4), raw.subarray(4)]), {
       method: 'POST', url: '/server/demo_mail/arrival',
       rawHeaders: ['host', new URL(devOrigin).host, 'x-zc-projectid', '101', 'x-zc-environment', 'Development',
@@ -967,12 +1008,80 @@ function aliasPost(fixture) {
       ...options.req,
     });
     const res = { setHeader() {}, end(value) { this.body = value; } };
-    await createAliasWebhook({ settings: aliasHost(fixture, true), signingKey, initialize: () => ({ config }),
+    const settings = aliasHost(fixture, true);
+    const { auditor } = settings.telnyx.tablet;
+    settings.telnyx.tablet.auditor = { config: auditor.config, zcql: () => ({ executeZCQLQuery(sql) {
+      if (sql === query) return options.read ? options.read(req) : read();
+      return auditor.zcql().executeZCQLQuery(sql);
+    } }) };
+    await createAliasWebhook({ settings, qualification, initialize: () => ({ config }),
       ...options.host })(req, res);
+    assert.ok(keys.every(key => key.every(byte => byte === 0)));
     assert.deepEqual(JSON.parse(res.body), { accepted: res.statusCode === 200 });
     return res.statusCode;
   };
 }
+
+test('a bare signing key cannot enable an alias receipt even on a linked visit', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true });
+  const settings = aliasHost(fixture, true);
+  const signingKey = randomBytes(32);
+  assert.throws(() => createAliasWebhook({ settings, signingKey, initialize: () => ({ config: fixture.config }) }));
+  assert.throws(() => createDevelopmentAliasReceiver(settings, signingKey));
+});
+
+test('arrival needs a closed reviewed challenge and fresh independent evidence for both slots', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true });
+  const { f, device } = fixture;
+  const proof = await qualifiedAlias();
+  const { rows, qualification, candidate, read } = proof;
+  const post = aliasPost(fixture, proof);
+  const size = f.provider.rows.size;
+  let lookups = 0;
+  assert.equal(await post({}, { signingKey: randomBytes(32), read() { lookups++; return read(); } }), 409);
+  assert.equal(lookups, 0);
+  let wipedOnAbort = false;
+  assert.equal(await post({}, { read(req) {
+    req.emit('aborted');
+    wipedOnAbort = proof.keys.every(key => key.every(byte => byte === 0));
+    return read();
+  } }), 409);
+  assert.equal(wipedOnAbort, true);
+  const currentRule = qualification.observedRuleDigest;
+  assert.equal(await post({}, { read() { qualification.observedRuleDigest = '0'.repeat(64); return read(); } }), 409);
+  qualification.observedRuleDigest = currentRule;
+  const originalKey = candidate.signingKey;
+  candidate.signingKey = randomBytes(32);
+  assert.equal(await post({}, { read() { originalKey.copy(proof.keys.at(-2)); return read(); } }), 409);
+  candidate.signingKey = originalKey;
+  for (const change of [
+    () => [], () => [rows[0]], () => [rows[1]], () => [...rows, rows[1]],
+    () => [{ ...rows[0], ROWID: '3' }, rows[1]], () => [rows[0], { ...rows[1], CONTENT: 'f'.repeat(64) }],
+  ]) {
+    assert.equal(await post({}, { read: () => change().map(DemoMailEnrollmentV1 => ({ DemoMailEnrollmentV1 })) }), 409);
+  }
+  const settings = aliasHost(fixture, true);
+  const early = { ...qualification, binding: { ...qualification.binding, opensAt: f.state.at, expiresAt: f.state.at + 1000 } };
+  assert.equal(await post({}, { host: { qualification: early }, read() { lookups++; return read(); } }), 409);
+  assert.equal(lookups, 0);
+  for (const patch of [{ observedRuleDigest: '0'.repeat(64) }, { binding: { ...qualification.binding, projectId: '202' } },
+    { binding: { ...qualification.binding, origin: 'https://other.development.catalystserverless.com' } }]) {
+    assert.throws(() => createDevelopmentAliasReceiver(settings, { ...qualification, ...patch }));
+  }
+  const original = { ...candidate };
+  for (const patch of [{ signingKey: randomBytes(32) }, { proofKey: randomBytes(32) },
+    { mailFrom: qaMailbox }, { qaMailbox: mailFrom }]) {
+    Object.assign(candidate, patch);
+    assert.equal(await post(), 409);
+    Object.assign(candidate, original);
+  }
+  assert.equal(f.provider.rows.size, size);
+  const reader = createDevelopmentReceiptReader(aliasHost(fixture));
+  assert.doesNotMatch((await device.page('/request', reader)).body, /Received by Sylvara/);
+  assert.equal(await post(), 200);
+  assert.match((await device.page('/request', reader)).body, /Received by Sylvara/);
+  assert.equal(f.state.submitted.length, 1);
+});
 
 test('cold alias display and listener reject swapped, copied and full worker authority before replay', async t => {
   const fixture = await callbackRequest(t, { aliasOnly: true });
@@ -982,19 +1091,19 @@ test('cold alias display and listener reject swapped, copied and full worker aut
   const host = aliasHost(fixture);
   const display = host.telnyx.effects;
   const listener = aliasHost(fixture, true).telnyx.effects;
-  const signingKey = randomBytes(32);
+  const { qualification } = await qualifiedAlias();
   const read = createDevelopmentReceiptReader(host);
   for (const effects of [display, listener, f.provider.open(), Object.freeze({ ...display }),
     Object.freeze({ ...listener }), Object.freeze({ ...display, submit() {} })]) {
     host.telnyx.effects = effects;
     if (effects !== display) assert.throws(() => createDevelopmentReceiptReader(host));
-    if (effects !== listener) assert.throws(() => createDevelopmentAliasReceiver(host, signingKey));
+    if (effects !== listener) assert.throws(() => createDevelopmentAliasReceiver(host, qualification));
   }
   await assert.rejects(read(device.scope, link, AbortSignal.timeout(5000)));
   for (const extra of [{ outbound: {} }, { audit: {} }, { submit() {} }, { readInbox() {} }, { readerOnly: false }]) {
     const settings = aliasHost(fixture, true);
     Object.assign(settings.mail, extra);
-    assert.throws(() => createDevelopmentAliasReceiver(settings, signingKey));
+    assert.throws(() => createDevelopmentAliasReceiver(settings, qualification));
     settings.telnyx.effects = display;
     assert.throws(() => createDevelopmentReceiptReader(settings));
   }
@@ -1103,7 +1212,7 @@ test('a setup POST, different request, unsigned data, revoked visit or wrong pro
     { extra: ['X-Hook-Secret', 'untrusted'] }, { extra: ['x-hook-signature', 'duplicate'] },
     { extra: ['Cookie', 'unexpected'] }, { req: { method: 'GET' } }, { req: { body: {} } },
     { req: { url: '/arrival?other=true' } }, { req: { rawTrailers: ['x-extra', 'trailer'] } },
-    { host: { signingKey: randomBytes(32) } },
+    { signingKey: randomBytes(32) },
     { host: { initialize: () => ({ config: { projectId: '102', environment: 'Development' } }) } },
   ]) assert.equal(await post({}, options), 409);
   for (const patch of [{ fromAddress: qaMailbox }, { content: 'full mail' }, { receivedTime: f.state.at + 1 }]) {
