@@ -23,14 +23,41 @@ admission, monitored handoff and exact handled count. It reserves the session,
 leg and consent, then seals the independently verified admission receipt.
 The first reservation blocks even a zero-call report. A duplicate can recover
 the same seal while still eligible. It grants no second connection.
+After the last deployment read, check terminal absence and recheck the
+clock before returning a seal.
 
-The independent connection record must carry that seal. At hangup,
+The bounded reader requires fewer than 100 entries in each complete
+journal. At 99 observed admissions, including partial reservations, hold
+fresh admissions before the first write. Continue eligible duplicate
+lookups and terminal settlement. Concurrent fresh admissions can still
+observe the same last space. If they saturate a page, hold the cohort
+for reconciliation. Never truncate a page or clear an owner to proceed.
+
+The independent terminal record must carry that seal. For a connected call,
 `settle()` requires the original signed decision and every durable owner,
 checks that admission completed by connection time and reserves the
 conversation. It cannot create a missing admission. Pre-cutoff admissions
 can settle late through the same 168-hour and 25-call counter. Intake stays
 in `AwaitingAnalysis`. No duration estimate, notification, billing, automatic
 retry, report projection or paid transition follows from this evidence.
+
+**Disconnect before connection.** The independent terminal signer must
+positively attest `disconnected_before_connection` for the exact admission
+digest, seal, session and leg. The existing signed fields and domains stay
+unchanged. Require a disconnect time at or after admission commitment and
+no later than observation. The conversation reference, connection and
+conversation end times and AI duration must all be explicitly null.
+Missing telemetry, timeouts, a generic hangup or zero duration cannot
+establish that the caller never connected. Hold these cases for review.
+
+On that attestation, `settle()` records one completed receipt using the
+same unique terminal key as a connected outcome. This consumes the
+admission without creating a conversation, call, request, usage or
+notification. Read the exact winner after a lost reply. Reject conflicting
+outcomes, a repeated admission and late intake. Preserve both journals
+for operator review if the observations disagree. The status is an
+internal evidence requirement. The native ability to establish it remains
+unverified. Keep the private composition disabled outside approved tests.
 
 **Late intake.** A separate private composition exposes only `recordIntake()`.
 Pass the original single-call binding and readers plus `readIntake` and
@@ -82,8 +109,11 @@ must independently enumerate its entire closed journal for that activation,
 including unresolved admissions. Sign the scope, fresh challenge, cutoff,
 observation time, count and ordered entry digest. The two complete journals
 must agree with the immutable owners, canonical calls, counter order and stop
-evidence before returning `InventoryVerifiedReportHeld`. A genuine zero
-requires both signed empty journals. Preserve late settlements and disclose
+evidence before returning `InventoryVerifiedReportHeld`. Zero admissions
+requires two signed empty journals. Zero connections with admissions
+requires a verified pre-connection disconnect for every admission. Both
+journals and the private digest include every admission. Only connections
+enter the 25-call count, overshoot and report call rows. Preserve late settlements and disclose
 in-flight overshoot. A pending admission, partial read, inconsistent cutoff
 or changed deployment holds reconciliation. This check never completes an
 intake, establishes a commercial result or releases a report.

@@ -467,7 +467,15 @@ after the limit. A late 25th call cannot move the end in CRM or Analytics
 past expiry. Keep prior manual and earlier limit stops. The isolated
 [Telnyx reader](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#telnyx-free-test-evidence-boundary)
 reserves the original synthetic admission before connection and checks a separate
-terminal signature. Calls stay unresolved until the private intake reader
+terminal signature. A signed disconnect before connection can close an
+admission without a counted call, usage or request. A missing event or
+ambiguous hangup still holds the cohort. Both closed journals must include
+every admission, while CRM and Analytics count only verified connections.
+At 99 observed admissions the bounded reader blocks new reservations.
+Simultaneous admissions can still saturate the last space and require
+reconciliation. Native terminal evidence remains unverified.
+
+Connected calls stay unresolved until the private intake reader
 matches a signed request and independent final callback confirmation. The
 new call version preserves the original count and invalidates stale Analytics
 preparation. No native signers, delivery or report have been qualified. The reserved Development
