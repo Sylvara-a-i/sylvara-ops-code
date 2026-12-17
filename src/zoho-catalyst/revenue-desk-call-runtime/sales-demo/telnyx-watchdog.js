@@ -49,7 +49,9 @@ function createLegReader({ get, connectionId, timeoutMs }) {
 // redelivery never extend these windows. No timer is installed by importing
 // the module, and a monitor cannot originate, answer, transfer or start AI.
 function createWatchdog({ settings, connectionId, timeoutMs, now, evaluate, stop, unresolved }) {
-  exact(settings, ['get', 'maxCallMs', 'maxStepMs']);
+  const managed = Object.hasOwn(settings, 'requireCurrent');
+  exact(settings, ['get', 'maxCallMs', 'maxStepMs', ...(managed ? ['requireCurrent'] : [])]);
+  if (managed) check(typeof settings.requireCurrent === 'function');
   const { get, maxCallMs, maxStepMs } = settings;
   check(Number.isSafeInteger(maxCallMs) && maxCallMs > 0 && maxCallMs <= 15 * 60_000
     && Number.isSafeInteger(maxStepMs) && maxStepMs > 0 && maxStepMs < maxCallMs);
@@ -63,10 +65,12 @@ function createWatchdog({ settings, connectionId, timeoutMs, now, evaluate, stop
       const checkCall = await evaluate(leg);
       if (!await reader.alive(leg)) return 'hold';
       const deadline = await checkCall({ maxCallMs, maxStepMs });
+      settings.requireCurrent?.();
       if (deadline === null) return 'hold';
       if (now() < deadline) return 'watching';
       if (!await reader.alive(leg)) return 'hold';
       const current = await checkCall({ maxCallMs, maxStepMs });
+      settings.requireCurrent?.();
       if (current === null) return 'hold';
       if (now() < current) return 'watching';
       await stop(leg);

@@ -133,8 +133,8 @@ function validateResources(resources, a, keySecret) {
     preConsentMediaIsolated: a.preConsentMediaIsolated });
 }
 
-// Only inspect() constructs paths. Keep this transport private so a caller
-// cannot turn the host's managed connection into an arbitrary Telnyx client.
+// Only the fixed route queries and scoped readers below can construct paths.
+// Never hand the underlying authenticated transport to the voice adapters.
 function managedReader(connection, accountRef, now) {
   const { connectionId, fetch, expiresAt } = connection;
   check(segment(connectionId) && typeof fetch === 'function' && fetch !== globalThis.fetch);
@@ -146,7 +146,7 @@ function managedReader(connection, accountRef, now) {
       && unixMillis(now(), 'time') < unixMillis(expiresAt, 'expiry'));
   }
   current();
-  return async ({ method, path, signal }) => {
+  async function get({ method, path, signal }) {
     current();
     signal.throwIfAborted();
     check(method === 'GET');
@@ -169,12 +169,16 @@ function managedReader(connection, accountRef, now) {
         check(size <= 256 * 1024);
         chunks.push(value);
       }
+      signal.throwIfAborted();
       current();
-      return { accountRef, status: 200, body: parseTelnyxJson(Buffer.concat(chunks)) };
+      const body = parseTelnyxJson(Buffer.concat(chunks));
+      check(isPlainObject(body) && noItems(body.errors) && body.error == null);
+      return { accountRef, status: 200, body };
     } finally {
       if (reader) void reader.cancel().catch(() => {});
     }
-  };
+  }
+  return { get, current };
 }
 
 /**
@@ -186,9 +190,11 @@ function managedReader(connection, accountRef, now) {
 function createTelnyxRouteReader({ accountRef, keySecret, request, connection, readApproval, now, timeoutMs }) {
   identifier(accountRef, 'account reference');
   integer(timeoutMs, 'timeout', 1, 5000);
+  let managed;
   if (connection !== undefined) {
     check(connection && request === undefined && typeof now === 'function');
-    request = managedReader(connection, accountRef, now);
+    managed = managedReader(connection, accountRef, now);
+    request = managed.get;
   }
   check(typeof keySecret === 'string' && keySecret.length >= 32 && typeof now === 'function'
     && typeof request === 'function' && typeof readApproval === 'function' && request !== readApproval);
@@ -199,7 +205,9 @@ function createTelnyxRouteReader({ accountRef, keySecret, request, connection, r
     const ref = Object.freeze({ routeId: identifier(input.routeId, 'route'), visitKey: input.visitKey });
     async function approval() {
       signal.throwIfAborted();
+      managed?.current();
       const rows = await readApproval(ref, signal);
+      managed?.current();
       signal.throwIfAborted();
       check(Array.isArray(rows) && rows.length === 1);
       const a = structuredClone(rows[0]);
@@ -245,4 +253,60 @@ function createTelnyxRouteReader({ accountRef, keySecret, request, connection, r
   };
 }
 
-module.exports = { createTelnyxRouteReader, routeConfigurationDigest };
+// One account-scoped read grant for the full worker. A receipt-only worker
+// must never inherit a call monitor. Provider metadata cannot supply consent,
+// the pre-start release lock or independent per-call version evidence.
+function bindTelnyxReadback({ telnyx, mode, mailReaderOnly, keySecret, now, timeoutMs }) {
+  check(mode === 'offline_synthetic_v04' && mailReaderOnly === undefined
+    && !Object.hasOwn(telnyx, 'readRoute') && !Object.hasOwn(telnyx, 'readConversation'));
+  const { readback, callIndex, watchdog, ...worker } = telnyx;
+  exact(readback, ['connection', 'accountRef', 'readApproval']);
+  exact(callIndex, ['key', 'readEvidence']);
+  exact(watchdog, ['maxStepMs', 'maxCallMs']);
+  const { connection, accountRef, readApproval } = readback;
+  const { connectionId, assistantId, assistantVersionId } = worker;
+  const roles = [connection?.fetch, worker.request, readApproval, worker.readConsent, callIndex.readEvidence];
+  check(roles.every(fn => typeof fn === 'function') && new Set(roles).size === roles.length
+    && [connectionId, assistantId, assistantVersionId].every(segment));
+  const { get, current } = managedReader(connection, accountRef, now);
+  // Consent, revision and approval reads can finish after revocation. Keep
+  // the same pinned connection throughout, including the last command check.
+  function guarded(read) {
+    return async (ref, signal) => {
+      current();
+      const rows = await read(ref, signal);
+      current();
+      return rows;
+    };
+  }
+  const request = worker.request;
+  worker.request = input => {
+    check(input.method === 'POST');
+    // The signed command handler still owns the leg. Losing read access
+    // must not suppress its one-shot containment command.
+    if (!/^\/v2\/calls\/(?:[a-zA-Z0-9_-]|%3A){1,512}\/actions\/hangup$/.test(input.path)) current();
+    return request(input);
+  };
+  worker.readConsent = guarded(worker.readConsent);
+  worker.readRoute = createTelnyxRouteReader({ accountRef, keySecret, now, timeoutMs, request: get,
+    readApproval: guarded(async (ref, signal) => {
+      const rows = await readApproval(ref, signal);
+      check(Array.isArray(rows) && rows.length === 1 && rows[0]?.connectionId === connectionId
+        && rows[0].assistantId === assistantId && rows[0].assistantVersionId === assistantVersionId);
+      return rows;
+    }) });
+  function scoped(allowed) {
+    return ({ method, path, signal }) => {
+      check(typeof path === 'string' && allowed(path));
+      return get({ method, path, signal });
+    };
+  }
+  worker.watchdog = { ...watchdog, requireCurrent: current,
+    get: scoped(path => path === '/v2/connections/' + connectionId + '/active_calls'
+    || /^\/v2\/calls\/(?:[a-zA-Z0-9_-]|%3A){1,512}$/.test(path)) };
+  worker.callIndex = { key: callIndex.key, readEvidence: guarded(callIndex.readEvidence),
+    get: scoped(path => /^\/v2\/ai\/conversations\/[a-zA-Z0-9_-]{1,128}$/.test(path)) };
+  return worker;
+}
+
+module.exports = { bindTelnyxReadback, createTelnyxRouteReader, routeConfigurationDigest };

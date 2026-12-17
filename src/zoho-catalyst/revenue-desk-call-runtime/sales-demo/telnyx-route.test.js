@@ -2,8 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { generateKeyPairSync, sign } = require('node:crypto');
-const { createTelnyxRouteReader, routeConfigurationDigest } = require('./telnyx-route');
+const { generateKeyPairSync, randomBytes, randomUUID, sign } = require('node:crypto');
+const { bindTelnyxReadback, createTelnyxRouteReader, routeConfigurationDigest } = require('./telnyx-route');
 const { receptionistTemplate } = require('./telnyx-template');
 const { preparePlan } = require('./evidence');
 const { company, fixture, NOW, keySecret, origin } = require('./demo-fixture');
@@ -131,6 +131,203 @@ function managed(f, transform = response => response) {
     } };
   return { ...options, connection };
 }
+
+function worker(f) {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const { connection, readApproval } = managed(f);
+  const commands = [];
+  const proofs = [];
+  let admission;
+  const telnyx = { publicKey, assistantId: 'agent', assistantVersionId: 'release-7',
+    toolSecret: 'synthetic-offline-only-tool-access-token', model: template.model, connectionId: 'app',
+    noticeVersion: route.noticeVersion, noticeMediaName: 'notice.wav', templateRevision: 7,
+    readback: { connection, accountRef, readApproval },
+    watchdog: { maxStepMs: 10000, maxCallMs: 60000 },
+    callIndex: { key: randomBytes(32), readEvidence(ref) {
+      proofs.push(ref);
+      return [{ ...ref, assistantId: 'agent', assistantVersionId: 'release-7', status: 'observed' }];
+    } },
+    readConsent(details) {
+      return [{ ...details, observedAt: f.state.at, status: 'verified_active', noticeVersion: route.noticeVersion,
+        receiptRef: 'receipt-a', preConsentAudio: 'discarded', fullHistory: true, playbackStartedAt: NOW + 200,
+        playbackCompletedAt: NOW + 5300, gatherOpenedAt: NOW + 5350, digits: [{ at: NOW + 5500, releasedAt: NOW + 5600,
+          digit: '1', held: false, buffered: false }] }];
+    },
+    effects: { claimCommand: () => randomUUID(), claimNotification: () => null,
+      verifyNotification() { assert.fail('unexpected notification'); },
+      commit(...args) { assert.equal(args[0], 'admission'); assert.equal(admission, undefined); admission = args; return true; },
+      verify(...args) { assert.deepEqual(args, admission); } },
+    request({ method, path, body }) {
+      assert.equal(method, 'POST');
+      commands.push({ path, body });
+      return { status: 200, body: { data: { result: 'ok', conversation_id: 'conversation-a' } } };
+    } };
+  return { telnyx, connection, commands, privateKey, proofs };
+}
+
+test('managed worker rejects mixed transports, foreign approvals and cross-purpose GETs before I/O', async () => {
+  const f = setup();
+  const { telnyx, connection } = worker(f);
+  const config = { mode: 'offline_synthetic_v04', keySecret, timeoutMs: 300, now: f.options.now, telnyx };
+  for (const patch of [{ readRoute: f.read }, { readConversation: () => [] }, { request: connection.fetch },
+    { callIndex: { ...telnyx.callIndex, get: f.options.request } }, { watchdog: { ...telnyx.watchdog, get: f.options.request } }]) {
+    assert.throws(() => bindTelnyxReadback({ ...config, telnyx: { ...telnyx, ...patch } }));
+  }
+  assert.throws(() => bindTelnyxReadback({ ...config, mailReaderOnly: true }));
+  const bound = bindTelnyxReadback(config);
+  assert.equal(Object.hasOwn(bound, 'readback'), false);
+  f.approval.connectionId = 'other';
+  assert.deepEqual(await bound.readRoute(ref), []);
+  const signal = AbortSignal.timeout(500);
+  for (const [reader, path] of [[bound.watchdog, '/v2/connections/other/active_calls'],
+    [bound.watchdog, '/v2/calls/a/actions/answer'], [bound.watchdog, '/v2/ai/conversations/a'],
+    [bound.callIndex, '/v2/calls/v3%3Aa'], [bound.callIndex, '/v2/ai/conversations/a%2Fmessages']]) {
+    assert.throws(() => reader.get({ method: 'GET', path, signal }));
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+test('the managed connection must remain current at command dispatch and on direct route approval', async () => {
+  const f = setup();
+  const { telnyx, commands, connection } = worker(f);
+  const bound = bindTelnyxReadback({ mode: 'offline_synthetic_v04', keySecret, timeoutMs: 300, now: f.options.now, telnyx });
+  const command = action => bound.request({ method: 'POST', path: '/v2/calls/v3%3Asynthetic/actions/' + action, body: {} });
+  f.state.at = connection.expiresAt;
+  for (const action of ['answer', 'playback_start', 'gather', 'ai_assistant_start']) {
+    await assert.rejects(async () => command(action));
+  }
+  assert.equal(commands.length, 0);
+  await command('hangup');
+  assert.equal(commands.length, 1);
+
+  const direct = setup();
+  const config = managed(direct);
+  const read = config.readApproval;
+  config.readApproval = async (...args) => {
+    const rows = await read(...args);
+    if (direct.calls.length === 8) config.connection.enabled = false;
+    return rows;
+  };
+  assert.deepEqual(await createTelnyxRouteReader(config)(ref), []);
+  assert.equal(direct.calls.length, 8);
+});
+
+test('the monitor must recheck the grant after its final asynchronous evaluation', async () => {
+  const { createWatchdog } = require('./telnyx-watchdog');
+  const f = setup();
+  const { telnyx, connection } = worker(f);
+  const bound = bindTelnyxReadback({ mode: 'offline_synthetic_v04', keySecret, timeoutMs: 300, now: f.options.now, telnyx });
+  const leg = { record_type: 'call', call_session_id: 'session', call_leg_id: 'leg', call_control_id: 'control' };
+  f.paths['/v2/connections/app/active_calls'] = { data: [leg], meta: { total_items: 1 } };
+  f.paths['/v2/calls/control'] = { data: { ...leg, is_alive: true } };
+  const inspect = createWatchdog({ settings: bound.watchdog, connectionId: 'app', timeoutMs: 300, now: f.options.now,
+    evaluate: async () => async () => { connection.enabled = false; return NOW + 1; },
+    stop: () => assert.fail('unexpected command'), unresolved: () => false });
+  assert.equal(await inspect(), 'hold');
+  assert.equal(connection.enabled, false);
+});
+
+async function signedWorker(t, configure) {
+  const f = setup();
+  const desk = fixture(t);
+  const candidate = worker(f);
+  configure?.(candidate);
+  const { telnyx, commands, privateKey } = candidate;
+  const app = desk.start({ telnyx });
+  assert.equal((await desk.post('prepare', 0, 'operations', app)).status, 303);
+  const leg = { call_session_id: 'session-a', call_leg_id: 'leg-a', call_control_id: 'v3:synthetic' };
+  const active = '/v2/connections/app/active_calls';
+  const status = '/v2/calls/v3%3Asynthetic';
+  const conversation = '/v2/ai/conversations/conversation-a';
+  f.paths[active] = { data: [{ record_type: 'call', ...leg }], meta: { total_items: 1, next: null, previous: null } };
+  f.paths[status] = { data: { record_type: 'call', ...leg, is_alive: true } };
+  f.paths[conversation] = { data: { id: 'conversation-a', metadata: { assistant_id: 'agent' } } };
+  async function send(type, ms, fields = {}) {
+    const at = f.state.at = desk.state.at = NOW + ms;
+    const body = Buffer.from(JSON.stringify({ data: { id: randomUUID(), record_type: 'event', event_type: 'call.' + type,
+      occurred_at: new Date(at).toISOString(), payload: { ...leg, connection_id: 'app', ...fields } } }));
+    const timestamp = String(Math.floor(at / 1000));
+    const signature = sign(null, Buffer.concat([Buffer.from(timestamp + '|'), body]), privateKey);
+    const headers = new Headers({ 'telnyx-timestamp': timestamp, 'telnyx-signature-ed25519': signature.toString('base64') });
+    return app.telnyx.receive({ body, headers });
+  }
+  const initiate = () => send('initiated', 10, { direction: 'incoming', from: route.testCaller, to: route.receivingLine });
+  async function gather() {
+    assert.equal(await initiate(), 'observed');
+    assert.equal(await send('answered', 100), 'observed');
+    assert.equal(await send('playback.started', 200), 'observed');
+    assert.equal(await send('playback.ended', 5300, { media_name: 'notice.wav', overlay: false, status: 'completed' }), 'observed');
+    assert.equal(await send('dtmf.received', 5500, { digit: '1' }), 'observed');
+    return send('gather.ended', 6700, { digits: '1', status: 'valid', gather_id: commands.at(-1).body.gather_id });
+  }
+  return { ...candidate, app, desk, f, status, send, initiate, gather };
+}
+
+test('reader revoked during final route approval cannot answer the signed leg', async t => {
+  const { initiate, commands, connection } = await signedWorker(t, ({ telnyx, connection }) => {
+    const read = telnyx.readback.readApproval;
+    let checks = 0;
+    telnyx.readback.readApproval = async (...args) => {
+      const rows = await read(...args);
+      // The initial route and the claimed answer each check approval before and after the GETs.
+      if (++checks === 4) connection.enabled = false;
+      return rows;
+    };
+  });
+  assert.equal(await initiate(), 'hold');
+  assert.equal(connection.enabled, false);
+  assert.deepEqual(commands.map(c => c.path.split('/').at(-1)), ['hangup']);
+});
+
+test('reader revoked during the last consent check prevents AI start and permits containment', async t => {
+  const { gather, commands, connection } = await signedWorker(t, ({ telnyx, connection }) => {
+    const read = telnyx.readConsent;
+    let checks = 0;
+    telnyx.readConsent = async (...args) => {
+      const rows = await read(...args);
+      if (++checks === 2) connection.enabled = false;
+      return rows;
+    };
+  });
+  assert.equal(await gather(), 'hold');
+  assert.equal(connection.enabled, false);
+  assert.deepEqual(commands.map(c => c.path.split('/').at(-1)), ['answer', 'playback_start', 'gather', 'hangup']);
+});
+
+test('reader revoked during monitor evidence cannot report an active watch', async t => {
+  const { app, gather, send, proofs, connection } = await signedWorker(t, ({ telnyx, connection, proofs }) => {
+    const read = telnyx.callIndex.readEvidence;
+    telnyx.callIndex.readEvidence = async (...args) => {
+      const rows = await read(...args);
+      if (proofs.length === 2) connection.enabled = false;
+      return rows;
+    };
+  });
+  assert.equal(await gather(), 'started');
+  assert.equal(await send('conversation.created', 6800, { conversation_id: 'conversation-a' }), 'waiting');
+  assert.equal(await app.telnyx.inspect(), 'hold');
+  assert.equal(connection.enabled, false);
+  assert.equal(proofs.length, 2);
+});
+
+test('signed admission, private conversation and monitor share one bounded Development reader', async t => {
+  const { f, desk, app, connection, commands, proofs, gather, send, status } = await signedWorker(t);
+  assert.equal(await gather(), 'started');
+  assert.equal(proofs.length, 0);
+  assert.equal(await send('conversation.created', 6800, { conversation_id: 'conversation-a' }), 'waiting');
+  assert.equal(await app.telnyx.inspect(), 'watching');
+  assert.equal(proofs.length, 2);
+  assert.ok(proofs.every(ref => ref.conversationId === 'conversation-a' && !ref.terminal));
+  assert.deepEqual(new Set(f.calls.map(c => c.path)), new Set(Object.keys(f.paths)));
+  f.paths[status].errors = [{ code: 'partial' }];
+  assert.equal(await app.telnyx.inspect(), 'hold');
+  const count = f.calls.length;
+  connection.enabled = false;
+  assert.equal(await app.telnyx.inspect(), 'hold');
+  assert.equal(f.calls.length, count);
+  assert.deepEqual(commands.map(c => c.path.split('/').at(-1)), ['answer', 'playback_start', 'gather', 'ai_assistant_start']);
+  assert.equal(desk.state.submitted.length, 0);
+});
 
 test('a managed route connection reads only the approved resources and never accepts broader access', async () => {
   const f = setup();

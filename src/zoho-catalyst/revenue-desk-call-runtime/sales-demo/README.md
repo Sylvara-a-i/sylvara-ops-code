@@ -700,6 +700,29 @@ is excluded from the operator archive. No callback function is installed.
 
 ### Independent inspection and containment
 
+For the full `createDemo` worker, set `telnyx.readback` to
+`{ connection, accountRef, readApproval }`, `telnyx.callIndex` to
+`{ key, readEvidence }` and `telnyx.watchdog` to `{ maxStepMs, maxCallMs }`.
+Omit `readRoute`, `readConversation` and both custom `get` callbacks in this mode.
+The same managed reader handles the eight route checks, the dedicated
+application's [active calls](https://developers.telnyx.com/api-reference/call-information/list-all-active-calls-for-given-connection),
+the owned call's status and the
+[indexed conversation](https://developers.telnyx.com/api-reference/conversations/get-a-conversation).
+An inventory-only approval for numbers, applications and assistants does
+not include these extra reads. Confirm each permission separately and
+keep the worker disconnected if the provider cannot restrict the grant.
+Keep command submission, approval, consent and version evidence independent.
+The receipt-only worker retains its separate restricted interface.
+
+Run `node --test sales-demo/telnyx-route.test.js` from the call runtime.
+Under a separately approved Development test, verify the authenticated account,
+read-only scope and response shapes before connecting the worker. Require
+independent consent and observed version proof even when the conversation
+contains metadata. Confirm a revoked reader stops new reads and leaves the
+monitor on hold. Restore the prior route using the independently verified
+carrier procedure if monitoring is unavailable. This wiring remains inside
+the synthetic mode gate and installs no connection, listener or timer.
+
 Supply a trusted managed `connection` instead of the test `request` function for authenticated readback. Its verified contract requires `enabled`, `environment` set to Development, `connectionId`, `accountRef`, `expiresAt` in milliseconds, `readOnly`, zero `retries` and an authenticated Fetch-compatible `fetch` that honors abort and denies redirects. Require enforcement at the provider. The reader constructs eight fixed-purpose GETs, limits each response to 256 KiB and rejects drift, duplicate JSON members and partial responses. Keep operator credentials and MCP tools outside the application.
 
 Pass `telnyx.callIndex` instead of `readConversation` for the restart-safe local path. Supply a separate persistent 32-byte Buffer as `key`, a scoped conversation client as `get` and an independent `readEvidence({ callKey, conversationId, terminal }, signal)`. Require exactly one authenticated record binding both identities, observed `assistantId` and `assistantVersionId`, and status `observed` or `ended`. Terminal evidence requires measured `aiDurationMs`. The [earlier schema](https://github.com/team-telnyx/openapi/blob/129679f87127486511c62cfc6f3701903605bc9a/openapi/spec3.json) lacked a quality endpoint. The [current guide](https://developers.telnyx.com/docs/inference/ai-insights/call-quality) describes a post-call record that is unavailable with retention off. Never copy the configured version, mutable metadata or carrier duration into a receipt. Keep admission closed until independent conversation lookup and version evidence are qualified under the approved privacy settings.
