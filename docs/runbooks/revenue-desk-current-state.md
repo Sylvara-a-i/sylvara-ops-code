@@ -216,6 +216,13 @@ and limits diagnostics to a fixed stage label. It has no send path.
 Installation and an additional Job need separate approval. Confirm the
 existing managed identity can read its running Job without a new grant.
 
+**Demo notification ownership.** Synthetic restart and competing worker
+checks cover lost assignment after request storage. The worker spends
+the notification reservation before that decision so renewed access
+cannot release a previously held message. A reservation without send
+evidence remains unresolved. The hosted failure and recovery checks
+remain open. No real message was sent.
+
 **Demo alias arrival.** The Mail configuration screen offered an exact
 Delivered To, sender, subject prefix, all-conditions matching and limited
 data. No rule was saved. The Development inventory contains the operator

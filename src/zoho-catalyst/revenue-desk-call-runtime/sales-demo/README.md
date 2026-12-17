@@ -241,6 +241,23 @@ answer prevents the call. Stop after admission permits private settlement of
 an existing request without a new send. This requires a coupled host. A browser
 cannot terminate a physical call by itself.
 
+For a shared worker, verify the request and reserve notification ownership
+before the last assignment decision that can settle the request privately.
+If approval is lost or unreadable there, leave the reservation spent. No
+local send attempt or shared mail progress is recorded. After recording a
+send attempt, recheck the carrier and the shared call veto, then the tablet
+assignment. A stop at that point can leave an attempt without an outcome.
+These are separate checks. A later stop cannot recall an in-flight message.
+
+For an isolated test, withdraw the assignment after request storage and
+restore access before redelivering the same terminal event to a fresh worker.
+Also race a second worker against a denied winner. Verify one request, one
+spent reservation and no dispatch, acceptance or receipt. Repeat with
+route withdrawal during reservation and an operator stop during the last
+shared read. A reservation alone cannot establish delivery. Preserve the
+records for review. Do not
+clear a reservation to retry. Disable the worker on an unexpected send.
+
 The authenticated operator can consume the private `readResult` function.
 It rechecks approval, the call index, consent, terminal facts, the persisted
 request and available Mail evidence, then checks the operator revision again.

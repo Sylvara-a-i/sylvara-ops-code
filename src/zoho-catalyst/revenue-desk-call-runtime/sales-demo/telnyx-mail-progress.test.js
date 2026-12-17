@@ -114,6 +114,7 @@ function fixture(t, response = 'accepted') {
     return { current, mail, progress, step, ledger,
       restore: () => mail.restore(plan, current()),
       send: () => notifyOnce(plan, current(), ledger, config, {
+        confirmAssignment: async () => true,
         beforeSend: winner => mail.beforeSend(plan, current(), winner),
         afterSend: winner => mail.afterSend(plan, current(), winner),
         recordAcceptance: accepted => put(callKey, 'mail_accepted', accepted),

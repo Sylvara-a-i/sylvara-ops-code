@@ -24,7 +24,9 @@ function notification(plan, row, config) {
   return Object.freeze({ operationKey, messageKey, message });
 }
 
-async function notifyOnce(plan, row, ledger, config, { beforeSend, afterSend, recordAcceptance } = {}) {
+async function notifyOnce(plan, row, ledger, config, {
+  confirmAssignment, beforeSend, afterSend, recordAcceptance,
+} = {}) {
   const { timeoutMs, now, submit } = config;
   check(!config.mailReaderOnly && typeof submit === 'function');
   const packet = notification(plan, row, config);
@@ -33,6 +35,7 @@ async function notifyOnce(plan, row, ledger, config, { beforeSend, afterSend, re
   // A recovering worker must never create its own pending timestamp before
   // shared ownership. A loser keeps its cache empty for the winner's facts.
   const sharedFirst = effects && typeof beforeSend === 'function' && typeof afterSend === 'function';
+  if (sharedFirst) check(typeof confirmAssignment === 'function');
   if (sharedFirst && !ledger.voice.mailAvailable(plan, row)) return;
   let token = sharedFirst ? null : ledger.claim(plan, row, messageKey);
   if (!sharedFirst && !token) return;
@@ -46,6 +49,10 @@ async function notifyOnce(plan, row, ledger, config, { beforeSend, afterSend, re
   const winner = authorize && await authorize();
   if (effects) check(typeof winner === 'string' && /^[a-f0-9]{64}$/.test(winner));
   if (sharedFirst) {
+    // Only the durable winner decides whether this request can leave the
+    // private ledger. Losing the assignment spends the claim without recording
+    // a send attempt. A new worker cannot inherit that decision and send.
+    if (await confirmAssignment() !== true) return 'private_settlement';
     token = ledger.claim(plan, row, messageKey);
     if (!token) return;
   }
