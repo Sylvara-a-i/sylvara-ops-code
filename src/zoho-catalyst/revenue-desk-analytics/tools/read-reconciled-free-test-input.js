@@ -442,10 +442,61 @@ function createReconciledFreeTestInputReader({ runtimeStore, runtimeConfig, anal
   };
 }
 
+// The private reader verifies the fixed review source independently. Its
+// approved digest pins the exact review JSON (including nested field order)
+// to the final CRM, Analytics and signed inventory readback. Never give the
+// reader the expected digest, membership list or values to echo back.
+function createTelnyxOpportunityReviewReader({ readOpportunityReview, finalReadbackDigest,
+  opportunityReviewDigest, now = Date.now } = {}) {
+  requireCondition(typeof readOpportunityReview === 'function' && typeof now === 'function'
+    && [finalReadbackDigest, opportunityReviewDigest].every(value =>
+      typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)));
+  return async function readReview(budget) {
+    let abort;
+    try {
+      requireCondition(isReportAttemptBudget(budget));
+      budget.consume('source_read');
+      const requested = now();
+      requireCondition(Number.isSafeInteger(requested));
+      budget.assertActive();
+      const cancelled = new Promise((_, reject) => {
+        abort = () => reject(new Error('DRAFT_RECONCILIATION_REQUIRED'));
+        budget.signal.addEventListener('abort', abort, { once: true });
+      });
+      const result = structuredClone(await Promise.race([
+        Promise.resolve().then(() => {
+          budget.assertActive();
+          return readOpportunityReview(Object.freeze({ signal: budget.signal }));
+        }), cancelled,
+      ]));
+      budget.assertActive();
+      const evidence = result?.review;
+      requireCondition(exactKeys(result, ['bindingVerified', 'observedAt', 'finalReadbackDigest', 'review'])
+        && result.bindingVerified === true && result.finalReadbackDigest === finalReadbackDigest
+        && Number.isSafeInteger(result.observedAt) && result.observedAt >= requested && result.observedAt <= now()
+        && canonicalTime(evidence?.review?.reviewedAt)
+        && Date.parse(evidence.review.reviewedAt) <= result.observedAt
+        && sha256(canonicalJson({ purpose: 'telnyx-opportunity-review-v1', finalReadbackDigest,
+          review: evidence })) === opportunityReviewDigest);
+      return evidence;
+    } catch { fail(); }
+    finally { if (abort) budget.signal.removeEventListener('abort', abort); }
+  };
+}
+
+// A private review is usable only during this synchronous render of this
+// exact gateway snapshot. A copied review or a caller-supplied object cannot
+// be joined to a genuine Telnyx ledger by calling the renderer directly.
+const draftReviews = new WeakMap();
+function isTelnyxDraftReview(details, review) {
+  return draftReviews.has(details) && draftReviews.get(details) === review;
+}
+
 // Separate read-only Development preview. Never return a writer input, a
 // reusable approval or a private detail object to a document/delivery worker.
 function createTelnyxPrivateDraftReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, crm,
-  readCompleteScope, finalSourceDigest, finalReadbackDigest, now = Date.now } = {}) {
+  readCompleteScope, finalSourceDigest, finalReadbackDigest, readOpportunityReview = null,
+  opportunityReviewDigest = null, now = Date.now } = {}) {
   requireCondition(exactKeys(inventory, ['binding', 'admissionKey', 'terminalKey',
     'readAdmissionInventory', 'readTerminalInventory'])
     && [finalSourceDigest, finalReadbackDigest].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))
@@ -454,6 +505,13 @@ function createTelnyxPrivateDraftReader({ runtimeStore, runtimeConfig, analytics
     && typeof now === 'function');
   const readers = [inventory.readAdmissionInventory, inventory.readTerminalInventory, readCompleteScope,
     crm?.readDeal, crm?.readReportGuard];
+  const readReview = readOpportunityReview === null && opportunityReviewDigest === null ? null
+    : createTelnyxOpportunityReviewReader({ readOpportunityReview, finalReadbackDigest, opportunityReviewDigest, now });
+  if (readReview) {
+    requireCondition(![analyticsStore.listReportRows, analyticsStore.getReportCheckpoint,
+      runtimeStore?.unique, runtimeStore?.queryBounded].includes(readOpportunityReview));
+    readers.push(readOpportunityReview);
+  }
   requireCondition(readers.every(reader => typeof reader === 'function') && new Set(readers).size === readers.length);
   const [admission, terminal, , readDeal, readReportGuard] = readers;
   const pinned = { ...inventory, binding: Object.freeze({ ...inventory.binding }) };
@@ -465,6 +523,10 @@ function createTelnyxPrivateDraftReader({ runtimeStore, runtimeConfig, analytics
       const readOptions = Object.freeze({ budget, signal: budget.signal });
       budget.assertActive();
       const at = now();
+      // Pin the review before the complete fresh reconciliation. Nothing
+      // asynchronous may amend its membership or values after that fence.
+      const opportunityReview = readReview ? await readReview(budget) : null;
+      budget.assertActive();
       const checkpoints = {}, originals = {}, readbacks = {}, observations = {};
       // Retain the same attempt budget through the gateway's shorter per-read
       // timeout. A timed-out reader must not continue into more provider reads.
@@ -559,15 +621,21 @@ function createTelnyxPrivateDraftReader({ runtimeStore, runtimeConfig, analytics
         } else requireCondition(row.LAST_RECONCILED_AT === row.LAST_SYNC_AT);
       }
       const input = reportInput(scope, facts, checkpoints, readbacks, finishedAt);
-      const html = require('./render-free-test-report').renderFreeTestReport(input, {
-        now: finishedAt, synthetic: true, audience: 'client', callDetails: details,
-        documentRevisionAt: Date.parse(cohort.finalResult.SOURCE_MODIFIED_AT),
-      });
-      budget.assertActive();
-      return Object.freeze({ status: 'PrivateDraftHeld', html });
+      if (opportunityReview) {
+        requireCondition(populated.every(row => row.LAST_SYNC_AT <= opportunityReview.review.reviewedAt));
+        draftReviews.set(details, opportunityReview);
+      }
+      try {
+        const html = require('./render-free-test-report').renderFreeTestReport(input, {
+          now: finishedAt, synthetic: true, audience: 'client', callDetails: details, opportunityReview,
+          documentRevisionAt: Date.parse(opportunityReview?.review.reviewedAt ?? cohort.finalResult.SOURCE_MODIFIED_AT),
+        });
+        budget.assertActive();
+        return Object.freeze({ status: 'PrivateDraftHeld', html });
+      } finally { draftReviews.delete(details); }
     } catch { fail(); }
   };
 }
 
 module.exports = { createReconciledFreeTestInputReader, createTelnyxSettledSourceReader, createTelnyxPrivateDraftReader,
-  createTelnyxFinalSourceReader, createTelnyxCrmProjectionReader };
+  createTelnyxFinalSourceReader, createTelnyxCrmProjectionReader, createTelnyxOpportunityReviewReader, isTelnyxDraftReview };
