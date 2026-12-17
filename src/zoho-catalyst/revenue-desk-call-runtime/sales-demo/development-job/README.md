@@ -95,7 +95,13 @@ source prefixes the reason with the last checkpoint reached.
 The suffix `metadata_headers` denotes a malformed map or inaccessible
 property. `header_unknown`, `header_binding` and `header_missing` distinguish
 an unrecognized field, an incomplete identity pair and a missing host
-counterpart. `header_case` denotes casing or ambiguity. `header_type` covers
+counterpart. `header_case` denotes a noncanonical or ambiguous host field.
+`header_duplicate` denotes repeated invocation names after ASCII case
+comparison. For an SDK mirror, accept a single spelling only if it maps to
+a known, unique, lowercase host field with the exact same type and value.
+The [field name convention](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.1)
+does not authorize custom scheduler headers. Never pass the mirror to the SDK.
+`header_type` covers
 a missing data value, empty or unsupported host value, or incompatible
 types. `header_mismatch` indicates conflicting values of the same type. Never
 publish or log header names or values to investigate a hold.

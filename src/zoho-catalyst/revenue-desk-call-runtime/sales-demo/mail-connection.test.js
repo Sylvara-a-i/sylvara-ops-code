@@ -129,11 +129,50 @@ test('CLI-style invocation still requires the original scheduler record and matc
   }
 });
 
+test('a single case variant can only mirror an exact SDK context field on each invocation surface', async () => {
+  for (const surface of ['meta', 'nested']) {
+    const f = fixture();
+    f.context.headers['x-zc-user-type'] = 'admin';
+    f.details.job_meta_details = structuredClone(f.meta);
+    const headers = { 'X-ZC-ProjectId': '11', 'X-ZC-Environment': 'Development', 'x-Zc-User-Type': 'admin' };
+    const meta = surface === 'meta' ? f.meta : f.details.job_meta_details;
+    meta.headers = Object.freeze({ ...headers });
+    const before = structuredClone(f.context.headers);
+    await f.invoke();
+    assert.deepEqual(f.state.closes, [['pass']]);
+    assert.deepEqual(f.state.jobs, [['77']]);
+    assert.equal(f.state.reads.length, 1);
+    assert.deepEqual(f.context.headers, before);
+    assert.deepEqual(meta.headers, headers);
+    assert.deepEqual(f.state.reports, []);
+  }
+});
+
+test('case matching cannot cover duplicate identities, non-ASCII lookalikes or changed values', async () => {
+  for (const [label, fields] of [
+    ['header_duplicate', { 'x-ZC-Environment': 'Development' }],
+    ['header_duplicate', { 'x-zc-environment': 'Production' }],
+    ['header_unknown', { 'x-zc-project-\u212aey': 'synthetic' }],
+    ['header_mismatch', { 'X-ZC-Environment': 'Production' }],
+    ['header_mismatch', { 'X-ZC-ProjectId': '12' }],
+    ['header_type', { 'X-ZC-ProjectId': 11 }],
+  ]) {
+    const f = fixture();
+    f.context.headers['x-zc-project-key'] = 'synthetic';
+    f.meta.headers = { 'X-ZC-ProjectId': '11', 'X-ZC-Environment': 'Development', ...fields };
+    await f.invoke();
+    assert.deepEqual(f.state.reports, [['MAIL_CHECK_HELD/initial_' + label]]);
+    assert.deepEqual(f.state.closes, [['hold']]);
+    assert.equal(f.state.initialized, 0);
+    assert.equal(f.state.reads.length, 0);
+  }
+});
+
 test('reject unverified, ambiguous or foreign invocation headers without reading the scheduler', async () => {
   for (const [label, change] of [
     ['header_mismatch', f => { f.meta.headers['x-zc-admin-cred-token'] = synthetic(); }],
     ['header_case', f => { f.context.headers['X-ZC-ADMIN-CRED-TOKEN'] = synthetic(); }],
-    ['header_case', f => { f.meta.headers['X-ZC-ENVIRONMENT'] = 'Development'; }],
+    ['header_duplicate', f => { f.meta.headers['X-ZC-ENVIRONMENT'] = 'Development'; }],
     ['header_type', f => { f.meta.headers['x-zc-projectid'] = 11; }],
     ['header_type', f => { f.meta.headers['x-zc-user-type'] = f.context.headers['x-zc-user-type'] = ''; }],
     ['header_type', f => {
