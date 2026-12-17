@@ -221,7 +221,7 @@ function assignmentControls({ config, plans, progress, verifyRoute, requireHost,
  * independent approval reader. Never infer a permit from name, recent use,
  * caller number, or an operator's editable setup fields.
  */
-function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConversation, step, refreshReceipt,
+function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConversation, step, refreshReceipt, verifyRequestCallback,
   recoverResult, progress, mail }) {
   const { now, keySecret, timeoutMs, telnyx: { tablet, effects } } = config;
   const { operator, projectId } = tablet;
@@ -293,13 +293,16 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
 
   // The current setup is a revocation check only. It can never choose the
   // business for a call. Require its sealed link to the exact original plan.
-  async function requireAssignment(plan) {
+  async function requireAssignment(plan, afterApproval) {
     const head = await current(tablet.auditor, operator, now);
     check(head.visit);
     const scope = { operator, projectId, ...head };
     const link = await findLink(tablet.auditor, scope, timeoutMs);
     check(link && linkFor(scope, plan, keySecret).CONTENT === JSON.stringify(link));
     await approved(scope, link.visitKey);
+    // Check the callback after the grant, then the journal again in case
+    // the operator stopped or replaced the visit while that read was pending.
+    if (afterApproval) await afterApproval();
     const fresh = await current(tablet.auditor, operator, now);
     check(fresh.visit && fresh.revision === head.revision);
     // An active setup can outlast its telephone assignment.
@@ -357,14 +360,16 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
       check(isDeepStrictEqual(actual, link));
     };
     const confirmVisit = async () => {
-      // This lookup already has an exact sealed revision. Recheck the
-      // original link and grant, then the active journal after both reads.
+      // Require the stored request's exact final callback after the grant.
+      // A previous delivery remains historical evidence if the grant drifts.
       signal?.throwIfAborted();
       await confirmLink();
       await approved(scope, link.visitKey);
+      await verifyRequestCallback(row, signal);
       const head = await current(tablet.auditor, operator, now);
       signal?.throwIfAborted();
       check(head.revision === scope.revision && isDeepStrictEqual(head.visit, scope.visit));
+      ledger.active(plan);
     };
     await confirmLink();
     signal?.throwIfAborted();

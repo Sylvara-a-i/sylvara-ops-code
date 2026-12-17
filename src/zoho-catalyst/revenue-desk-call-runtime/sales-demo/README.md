@@ -262,9 +262,18 @@ For a shared worker, verify the request and reserve notification ownership
 before the last assignment decision that can settle the request privately.
 If approval is lost or unreadable there, leave the reservation spent. No
 local send attempt or shared mail progress is recorded. After recording a
-send attempt, recheck the carrier and the shared call veto, then the tablet
-assignment. A stop at that point can leave an attempt without an outcome.
-These are separate checks. A later stop cannot recall an in-flight message.
+send attempt, recheck tablet approval, final callback, notification owner,
+carrier, shared veto and current tablet journal. A stop at that point can
+leave an attempt without an outcome. A later stop cannot recall a message
+already in flight.
+
+Independent reads cannot prove all of these facts at one instant. A change
+after the last read may escape detection. Before native use, qualify a
+provider-side immutable final confirmation receipt bound to the admitted
+call, corrected number and confirmation time. A current tablet result and
+alias arrival each require a fresh match to the stored request. If a later
+read disagrees, preserve historical delivery evidence and withhold the
+current result. Never resend to resolve a disagreement.
 
 For an isolated test, withdraw the assignment after request storage and
 restore access before redelivering the same terminal event to a fresh worker.
@@ -444,13 +453,22 @@ The historical self-check and Form 2 do not use this flow.
    Pin the US project, organization, managed connection, sole email creation
    scope, verified sender and domain, recipient and exact visit. Only the
    winning worker may submit. After resolving the connection, recheck the
-   winner, current route, sensitive intake status, tablet assignment, request
-   and expiry before one [Catalyst Mail request](https://docs.catalyst.zoho.com/en/api/code-reference/cloud-scale/mail/send-email/).
+   final callback confirmation, winner, current route, sensitive intake status,
+   tablet assignment, request and expiry before one
+   [Catalyst Mail request](https://docs.catalyst.zoho.com/en/api/code-reference/cloud-scale/mail/send-email/).
    These reads cannot withdraw a request already in flight. Hold an uncertain
    outcome for independent review. Do not retry it. Acceptance proves no
    inbox delivery. Keep the sender out of the tablet and no-send Job.
    No deployed worker uses this transport. A test message requires separate
    authorization and a verified receiving path.
+
+   During isolated acceptance, change the independently confirmed number or
+   confirmation time while checking the visit, storing the request and resolving
+   the Mail connection. Require the same admission, final number, time and
+   confirmation status before dispatch. A missing observation before the claim
+   can recover on exact redelivery. A changed observation must hold the request.
+   Once a claim exists, a fresh worker may read it but cannot send again.
+   Verify these checks within the original deadlines on the installed worker.
 2. Keep the [callback](alias-webhook.js) off until there is an isolated
    Development handler and approved one-time enrollment. [Zoho Mail](https://www.zoho.com/mail/help/dev-platform/webhook.html)
    expects HTTP 200 when saving a rule and sends the signing key on the first
