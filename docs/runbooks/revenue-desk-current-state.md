@@ -207,6 +207,13 @@ operator history, voice and enrollment rows were preserved. This checks
 server expiry and desktop privacy. It does not measure foreground timer
 accuracy, physical iPad behavior, routing, notification or call latency.
 
+**Telnyx conversation identity.** The original signed call and the
+[provider conversation](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/telnyx-call-index.js)
+must agree on any supplied control, session and leg identifiers. After a
+synthetic restart, changing the control ID previously allowed a request.
+It now holds before a request or notification. Verify this on the approved
+route alongside the independent consent and assistant release checks.
+
 **Visit to call.** The [assignment-only worker](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-assignment.js)
 prepares one approved operator revision without granting the tablet
 telephone or Mail commands. Its two stored results are the visit link
@@ -658,6 +665,13 @@ on the same hold. Previously admitted calls can settle. A fresh, independent
 observation must match the original handling before restoration can be
 recorded. No carrier command runs. Verify the actual cutoff at connection,
 the physical route and the CRM closeout before releasing a report.
+
+A separate [automatic restoration check](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#restoration-after-an-automatic-cutoff)
+now compares signed evidence of the original handling with the exact
+closed inventory after expiry or the call limit. A manual stop committed
+during the final notification read blocks that result. The 26-call test
+preserves the extra in-flight call through private draft preparation.
+No report, CRM update or route change follows from this observation.
 
 Connected calls stay unresolved until the private intake reader
 matches a signed request and independent final callback confirmation. The
