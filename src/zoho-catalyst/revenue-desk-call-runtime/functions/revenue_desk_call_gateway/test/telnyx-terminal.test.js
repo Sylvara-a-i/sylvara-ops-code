@@ -42,7 +42,7 @@ function signed(kind, facts, key) {
     key.privateKey).toString('hex') }];
 }
 
-function setup({ historical = false, legacyId = false, approvedZip = false,
+function setup({ historical = false, legacyId = false, approvedZip = false, routeEvidenceRef,
   zipConfirmedAt = '2026-08-20T11:30:00.000Z' } = {}) {
   const { config, store, clock } = runtimeFixture();
   clock.value = NOW - 5000;
@@ -66,7 +66,7 @@ function setup({ historical = false, legacyId = false, approvedZip = false,
       purpose, projectId: config.projectId, sourceRevision: config.sourceRevision,
       clientId: selected.CLIENT_ID, deploymentId: selected.DEPLOYMENT_ID,
       configurationVersionId: selected.ACTIVE_CONFIGURATION_VERSION_ID, journeyId: 'journey_' + company.toLowerCase(),
-      activationEventKey: selected.ACTIVATION_EVENT_KEY, routeEvidenceRef: id('route-' + company),
+      activationEventKey: selected.ACTIVATION_EVENT_KEY, routeEvidenceRef: routeEvidenceRef ?? id('route-' + company),
       accountRef: id('account'), assistantRef: id('assistant'), authorizationRef: id('authority'),
       noticeRef: id('notice'), ...pin,
     };
@@ -2512,4 +2512,159 @@ test('signed intake requires the sealed receipt and analyzed call together at in
     await assert.rejects(inventory(f, inventoryInput(f, [1])), { code: 'TELNYX_EVIDENCE_HELD' });
     assert.deepEqual(f.host.store.rows, before);
   }
+});
+
+function stopFixture() {
+  const operator = generateKeyPairSync('ed25519');
+  const observer = generateKeyPairSync('ed25519');
+  const originalRoute = id('original after-hours handling');
+  const keys = [operator, observer].map(pair => sha256(pair.publicKey.export({ format: 'der', type: 'spki' })));
+  const routeEvidenceRef = id(JSON.stringify([purpose, 'after-hours-stop/1', originalRoute, ...keys]));
+  const f = setup({ routeEvidenceRef });
+  const { binding, admissionKey, terminalKey } = f.candidate();
+  const readStop = async (reference, changes = {}) => signed('operator_stop',
+    { ...reference, action: 'stop_admissions', observedAt: f.clock.value, ...changes }, operator);
+  const readRestoration = async (reference, changes = {}) => signed('restoration',
+    { ...reference, originalRoute, forwarding: 'inactive', observedAt: f.clock.value, ...changes }, observer);
+  const control = (overrides = {}) => createRuntimeService({ ...f.host, telnyxTerminal: {
+    binding, admissionKey, terminalKey, operatorKey: operator.publicKey, observerKey: observer.publicKey,
+    originalRoute, readStop: ref => readStop(ref), readRestoration: ref => readRestoration(ref), ...overrides,
+  } });
+  return { f, control, readStop, readRestoration };
+}
+
+test('private stop blocks new and replayed admissions while prior calls settle without releasing a report', async () => {
+  const { f, control } = stopFixture();
+  await f.admit(1);
+  f.clock.value += 10;
+  const before = structuredClone(f.deployment);
+  const service = control();
+  assert.deepEqual(Object.keys(service).sort(), ['holdAdmissions', 'observeRestoration']);
+  await assert.rejects(service.observeRestoration(), evidenceHeld);
+  assert.deepEqual(await service.holdAdmissions(), { status: 'AdmissionsHeld' });
+  assert.deepEqual(await control().holdAdmissions(), { status: 'AdmissionsHeld' });
+  assert.deepEqual(f.deployment, before);
+  await assert.rejects(f.admit(2), evidenceHeld);
+  await assert.rejects(f.admit(1), evidenceHeld);
+  assert.equal(f.receipts.length, 5);
+  assert.deepEqual(await control().observeRestoration(), { status: 'OriginalHandlingObserved' });
+  assert.deepEqual(await f.run(1), { status: 'ConnectedIntakeHeld', duplicate: false });
+  assert.equal((await f.run(1)).duplicate, true);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  await expire(f);
+  await assert.rejects(inventory(f, inventoryInput(f, [1])), evidenceHeld);
+  assert.equal(f.rows('OPERATION_TABLE').length + f.rows('NOTIFICATION_TABLE').length, 0);
+});
+
+test('private stop is pinned to the approved route and separate operator and observer keys', async () => {
+  const { f, control, readStop } = stopFixture();
+  const held = async options => control(options).holdAdmissions();
+  for (const change of [{ operatorKey: admission.publicKey }, { observerKey: terminal.publicKey },
+    { originalRoute: id('replacement') }, { binding: setup().candidate().binding },
+    { readStop: async () => [] }, { readStop: ref => readStop(ref, { scope: id('another deployment') }) },
+    { readStop: ref => readStop(ref, { observedAt: f.clock.value - 1 }) },
+    { readStop: ref => readStop(ref, { action: 'resume' }) }]) {
+    await assert.rejects(held(change), evidenceHeld);
+  }
+  assert.equal(f.receipts.length, 0);
+});
+
+test('private stop requires a fresh, matching independent observation even on replay', async () => {
+  const { f, control, readRestoration } = stopFixture();
+  await control().holdAdmissions();
+  let prior;
+  const reader = async ref => prior ??= await readRestoration(ref);
+  await control({ readRestoration: reader }).observeRestoration();
+  await assert.rejects(control({ readRestoration: reader }).observeRestoration(), evidenceHeld);
+  for (const changes of [{ originalRoute: id('different') }, { forwarding: 'active' }, { stopRef: id('prior') },
+    { scope: id('other') }, { observedAt: f.clock.value - 1 }, { observedAt: f.clock.value + 1 }]) {
+    await assert.rejects(control({ readRestoration: ref => readRestoration(ref, changes) }).observeRestoration(),
+      evidenceHeld);
+  }
+  f.receipts[0].PAYLOAD_FINGERPRINT = id('wrong');
+  await assert.rejects(control().observeRestoration(), evidenceHeld);
+  await assert.rejects(control().holdAdmissions(), evidenceHeld);
+  await assert.rejects(f.admit(1), evidenceHeld);
+  assert.equal(f.receipts.length, 1);
+});
+
+test('private stop recovers a lost write reply through ownership readback without a second insert', async () => {
+  const { f, control } = stopFixture();
+  const insert = f.host.store.insertUnique.bind(f.host.store);
+  let writes = 0;
+  f.host.store.insertUnique = async (...args) => {
+    writes++;
+    await insert(...args);
+    throw new Error('response lost');
+  };
+  await control().holdAdmissions();
+  await control().holdAdmissions();
+  assert.equal(writes, 1);
+  assert.equal(f.receipts.length, 1);
+});
+
+test('private stop cannot strand a sealed admission during delayed persistence or in the same tick', async () => {
+  for (const delay of [0, 1]) {
+    const { f, control } = stopFixture();
+    const insert = f.host.store.insertUnique.bind(f.host.store);
+    f.host.store.insertUnique = async (...args) => {
+      if (args[2].RECEIPT_KIND === 'telnyx_operator_stop') {
+        f.clock.value += delay;
+        assert.equal((await f.admit(1)).status, 'AdmissionRecorded');
+      }
+      return insert(...args);
+    };
+    await control().holdAdmissions();
+    await assert.rejects(f.admit(2), evidenceHeld);
+    assert.equal((await f.run(1)).status, 'ConnectedIntakeHeld');
+    assert.equal(f.deployment.HANDLED_COUNT, 1);
+  }
+});
+
+test('private stop interrupts admission before the final seal can be returned', async () => {
+  const { f, control } = stopFixture();
+  const insert = f.host.store.insertUnique.bind(f.host.store);
+  f.host.store.insertUnique = async (...args) => {
+    const result = await insert(...args);
+    if (args[2].RECEIPT_KIND === 'telnyx_admission') await control().holdAdmissions();
+    return result;
+  };
+  await assert.rejects(f.admit(1), evidenceHeld);
+  await assert.rejects(f.admit(1), evidenceHeld);
+  await assert.rejects(f.run(1), evidenceHeld);
+  assert.equal(f.deployment.HANDLED_COUNT + f.calls.length, 0);
+});
+
+test('private stop survives a new event secret and detects changed receipt ownership', async () => {
+  const { f, control } = stopFixture();
+  await control().holdAdmissions();
+  const changed = { ...f.host.config, eventSecret: 'z'.repeat(50) };
+  await assert.rejects(createRuntimeService({ ...f.host, config: changed, telnyxTerminal: f.candidate(1) }).admit(),
+    evidenceHeld);
+  f.receipts[0].EVENT_KEY = 'tel_' + id('changed');
+  await assert.rejects(f.admit(1), evidenceHeld);
+  await assert.rejects(control().holdAdmissions(), evidenceHeld);
+  await assert.rejects(control().observeRestoration(), evidenceHeld);
+  assert.equal(f.receipts.length, 1);
+});
+
+test('private stop rejects a restoration readback when the clock retreats during its final lookup', async () => {
+  const { f, control, readRestoration } = stopFixture();
+  await control().holdAdmissions();
+  const unique = f.host.store.unique.bind(f.host.store);
+  await assert.rejects(control({ readRestoration: ref => {
+    f.host.store.unique = async (...args) => {
+      if (args[2] === f.receipts[0].EVENT_KEY) f.clock.value -= 1;
+      return unique(...args);
+    };
+    return readRestoration(ref);
+  } }).observeRestoration(), evidenceHeld);
+});
+
+test('private stop resolves concurrent signed requests to a single durable hold', async () => {
+  const { f, control } = stopFixture();
+  const results = await Promise.all([control().holdAdmissions(), control().holdAdmissions()]);
+  assert.deepEqual(results.map(r => r.status), ['AdmissionsHeld', 'AdmissionsHeld']);
+  assert.equal(f.receipts.length, 1);
+  await assert.rejects(f.admit(1), evidenceHeld);
 });
