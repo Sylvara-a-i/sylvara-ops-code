@@ -463,6 +463,25 @@ outbox row and accepted the nested due-work predicate. Changing only the
 seventh condition excluded a known match. These read-only observations
 do not establish the required legacy field mapping or authorize a write.
 
+**Development outbox hold.** A fresh read confirmed the 39 modeled fields
+alongside the older columns. The older status defaults to pending. The
+[new insertion check](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#check-whether-the-outbox-can-accept-a-new-row)
+rejected a local projection of all 71 observed column definitions before
+any data query. A synthetic v2-only control passed. The call, daily metric
+and conversion writers require a verified target on each new insert. Keep
+the existing table intact and the import disabled. Reconcile its existing
+v2 ownership and older consumers before approving a mapping or migration.
+No hosted readiness Job, import or schema change was performed for this check.
+
+**Recovery query.** Read-only Development status queries confirmed the
+ordinary due-work predicate found pending work. At the same cutoff the
+bounded [recovery filter](../../src/zoho-catalyst/revenue-desk-analytics/functions/analytics_sync/lib/catalyst-store.js)
+found no matching issued work. The observed v2 rows were held by the
+older workflow, including rows pending in the current one. Other schema
+versions remain present. Keep both status fields distinct. No message
+payload was selected. Only synthetic tests covered a positive recovery
+behind a full page and a changed provider Job during claim.
+
 The private source check now reads all outbox versions
 before and after comparing the provider partition. Even a matching provider
 row cannot settle an ambiguous import. The private callback-request count

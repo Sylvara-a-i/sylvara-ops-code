@@ -75,10 +75,12 @@ class MemoryStore {
     this.readinessCalls = 0;
   }
 
-  async listDue(environment, nowIso, limit) {
+  async listDue(environment, nowIso, limit, recoveryOnly = false) {
     const dueStatuses = new Set(['Pending', 'RetryRequired', 'Submitted', 'CheckpointPending']);
     return this.rows.filter((row) => Number(row.ROW_SCHEMA_VERSION) === 2
       && row.ENVIRONMENT === environment
+      && (!recoveryOnly || (row.BATCH_KEY != null && (row.PROVIDER_JOB_ID != null
+        || row.PROVIDER_STATE === 'Submitting' || row.READBACK_JOB_ID != null)))
       && ((dueStatuses.has(row.SYNC_STATUS) && row.NEXT_ATTEMPT_AT <= nowIso)
         || (row.SYNC_STATUS === 'Claimed' && row.LEASE_EXPIRES_AT <= nowIso)))
       .sort(compareWatermark).slice(0, limit).map((row) => ({ ...row }));
@@ -194,6 +196,11 @@ class MemoryStore {
         { ...candidate, VERSION: current ? current.VERSION + 1 : 0 });
     }
     return { ...this.checkpoints.get(candidate.CHECKPOINT_KEY) };
+  }
+
+  async requireOutboxSchema() {
+    // This fixture has only the v2 row shape. Physical schema cases use the SDK adapter.
+    return true;
   }
 
   async readiness() {

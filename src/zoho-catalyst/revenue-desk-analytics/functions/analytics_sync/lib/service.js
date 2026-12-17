@@ -481,18 +481,32 @@ function createAnalyticsSyncService(options) {
 
   async function run() {
     const nowMs = now();
-    const nowIso = iso(nowMs);
-    const due = await store.listDue(config.environment, nowIso, config.maxBatchSize);
+    const due = await store.listDue(config.environment, iso(nowMs), config.maxBatchSize);
     if (due.length === 0) return result('Idle');
+    return processDue(due, nowMs, false);
+  }
+
+  async function processDue(due, nowMs, recoveryOnly) {
+    const nowIso = iso(nowMs);
     const parsedDue = due.map((row) => parseOutboxRow(row, config.environment));
     const first = parsedDue[0];
+    if (recoveryOnly) {
+      invariant(first.BATCH_KEY && (first.PROVIDER_JOB_ID || first.READBACK_JOB_ID
+        || first.PROVIDER_STATE === 'Submitting'),
+      'OUTBOX_SCHEMA_UNVERIFIED', 'No issued Analytics operation was found.');
+    }
     let candidates;
     let batchKey = first.BATCH_KEY;
     let outboxOwnershipConflict = false;
     if (batchKey) {
       candidates = (await store.listBatch(config.environment, batchKey))
         .map((row) => parseOutboxRow(row, config.environment));
-      if (candidates.some((row) => row.SYNC_STATUS === 'ReconciliationRequired')) {
+      // A newer view of an issued batch must never turn a poll into a
+      // fresh submission, even when the physical table is compatible.
+      const original = candidates.find(row => row.OUTBOX_KEY === first.OUTBOX_KEY);
+      if (!original || original.PROVIDER_JOB_ID !== first.PROVIDER_JOB_ID
+        || original.PROVIDER_STATE !== first.PROVIDER_STATE || original.READBACK_JOB_ID !== first.READBACK_JOB_ID
+        || candidates.some((row) => row.SYNC_STATUS === 'ReconciliationRequired')) {
         return result('ReconciliationRequired', { examined: candidates.length, failed: candidates.length });
       }
     } else if (hasCheckpointEvidence(first) || hasReadbackAttempt(first)) {
@@ -513,6 +527,24 @@ function createAnalyticsSyncService(options) {
       && candidates.every((row) => samePartition(row, candidates[0]))
       && new Set(candidates.map(providerMatchIdentity)).size === candidates.length,
     'OUTBOX_BATCH_INVALID', 'Analytics batch crosses a client or deployment partition.');
+    // A successful call import can still strand the daily metric. Check
+    // before taking new work, without blocking readback or reconciliation
+    // of an existing provider operation when the physical table changes.
+    const newImport = candidates.every(row => !row.PROVIDER_JOB_ID
+      && row.PROVIDER_STATE !== 'Submitting' && !hasReadbackAttempt(row) && !hasCheckpointEvidence(row));
+    if (!outboxOwnershipConflict && newImport) {
+      invariant(!recoveryOnly, 'OUTBOX_SCHEMA_UNVERIFIED', 'Recovery cannot start a new import.');
+      try {
+        await store.requireOutboxSchema();
+      } catch (error) {
+        if (!(error instanceof AnalyticsSyncError) || error.code !== 'OUTBOX_SCHEMA_UNVERIFIED') throw error;
+        const recovery = await store.listDue(config.environment, nowIso, 1, true);
+        if (!recovery.length) throw error;
+        // Only one additional lookup, before any claim. Keep the normal
+        // batch, ownership, lease and ordering checks for the issued Job.
+        return processDue(recovery, nowMs, true);
+      }
+    }
     const leaseOwner = randomBytes(16).toString('hex');
     const leaseToken = randomBytes(32).toString('hex');
     const claimState = {
@@ -538,6 +570,12 @@ function createAnalyticsSyncService(options) {
       return result('Contention', {
         examined: candidates.length, claimed: claimed.length, contention: 1,
       });
+    }
+    invariant(claimed.every((row, index) => row.OUTBOX_KEY === candidates[index].OUTBOX_KEY),
+      'OUTBOX_BATCH_INVALID', 'Claim readback returned a different outbox owner.');
+    if (claimed.some((row, index) => row.PROVIDER_JOB_ID !== candidates[index].PROVIDER_JOB_ID)) {
+      await quarantine(claimed, 'ANALYTICS_BATCH_STATE_CONFLICT', nowMs);
+      return result('ReconciliationRequired', { claimed: claimed.length, failed: claimed.length });
     }
     if (claimed.some((row) => row.PROVIDER_STATE === 'Submitting' && !row.PROVIDER_JOB_ID)) {
       await quarantine(claimed, 'ANALYTICS_SUBMISSION_OUTCOME_UNKNOWN', nowMs);
@@ -573,7 +611,7 @@ function createAnalyticsSyncService(options) {
       outcome = await pollReadback(claimed, nowMs);
     } else if (claimed.every((row) => row.PROVIDER_JOB_ID)) {
       outcome = await pollImport(claimed, nowMs);
-    } else if (claimed.every((row) => !row.PROVIDER_JOB_ID && !row.READBACK_JOB_ID)) {
+    } else if (newImport && !recoveryOnly && claimed.every((row) => !row.PROVIDER_JOB_ID && !row.READBACK_JOB_ID)) {
       const last = [...claimed].sort(compareWatermark).at(-1);
       if (await store.hasOlderUnresolved(last, batchKey)) {
         const priorByKey = new Map(candidates.map((row) => [row.OUTBOX_KEY, row]));

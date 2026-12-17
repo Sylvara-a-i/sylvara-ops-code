@@ -18,6 +18,41 @@ Before replacing the current function:
 
 If the live source cannot be exported or a behavior cannot be classified, stop with the current function disabled or unchanged. Do not infer behavior from module names.
 
+### Check whether the outbox can accept a new row
+
+Before any controlled import, compare the exact Development table with
+[the v2 contract](config/datastore-schema.json). Selecting the modeled
+columns can succeed even when an insert would fail or start a legacy sync.
+The current outbox adapters require all 39 v2 fields, physically nullable,
+with only `OUTBOX_KEY` unique. They allow the four Catalyst system fields.
+An extra column, a duplicate or differently cased name, missing metadata,
+or an unverified constraint blocks new work. Check types, lengths, data
+classification and actual grants separately. A column check cannot prove
+ownership, freeze the schema or qualify the hosted insert.
+
+The Development readiness Job reads outbox column metadata before its two
+projection queries. Include that extra read in the approved allocation.
+The active Job also checks before claiming a new import, and rechecks before
+a new daily-metric insert. The call and conversion adapters check before
+their own physical outbox inserts. Each separately deployed function must
+be verified on the same target. Retain exact-owner recovery and polling
+of existing operations. A schema refusal means that insert was never
+attempted. It says nothing about earlier CRM, Billing or import effects.
+When a schema hold blocks a due import, allow one additional due lookup
+for an existing provider operation, followed by its normal batch checks.
+Verify with a one-row limit and an older pending row ahead of an issued
+Job. Only the issued Job may progress. Its disappearance during a claim
+requires reconciliation. Include this extra read in the active Job budget.
+
+On `OUTBOX_SCHEMA_UNVERIFIED`, keep producers and schedules disabled.
+Review the older required fields, pending defaults, existing keys and
+consumers together. Do not populate dummy values, redirect one writer to a
+second table, relax a constraint, or remove old columns or rows. Before a
+change, require a reviewed data-preserving migration or a proved inert
+mapping and independent evidence of a single owner for each logical key.
+After resolution verify a fresh read, a controlled insert, exact replay,
+lost-response recovery and absence of work in any older queue.
+
 ## Additive v2 Migration Gate
 
 1. Read the exact Development project and environment identity through the least-sensitive path.

@@ -17,7 +17,14 @@ function literal(statement, column) {
   return statement.match(new RegExp(`${column} = '([^']*)'`))?.[1];
 }
 
-function fakeApp(initialRows = []) {
+function outboxColumns() {
+  const table = require('../../../config/datastore-schema.json').tables.find(item => item.api_name === OUTBOX);
+  return table.columns.map(column => ({
+    column_name: column.api_name, is_mandatory: column.mandatory, is_unique: column.unique,
+  }));
+}
+
+function fakeApp(initialRows = [], getAllColumns = outboxColumns) {
   const rows = initialRows.map((row, index) => ({ ROWID: String(index + 1), ...row }));
   return {
     rows,
@@ -46,6 +53,7 @@ function fakeApp(initialRows = []) {
       table: (table) => {
         assert.equal(table, OUTBOX);
         return {
+          getAllColumns,
           insertRow: async (candidate) => {
             if (rows.some((row) => row.OUTBOX_KEY === candidate.OUTBOX_KEY)) {
               throw new Error('Synthetic provider unique-key conflict.');
@@ -100,7 +108,7 @@ function schedulingStore(t, rows) {
   db.exec(`CREATE TABLE ${OUTBOX} (ROWID INTEGER PRIMARY KEY, ROW_SCHEMA_VERSION, ENVIRONMENT,
     RECORD_TYPE, CLIENT_KEY, DEPLOYMENT_KEY, RECORD_KEY, SOURCE_MODIFIED_AT, OUTBOX_KEY,
     BATCH_KEY, SYNC_STATUS, NEXT_ATTEMPT_AT, LEASE_EXPIRES_AT, LEASE_OWNER, LEASE_TOKEN,
-    UPDATED_AT, CLAIM_COUNT, FENCE_VERSION)`);
+    UPDATED_AT, CLAIM_COUNT, FENCE_VERSION, PROVIDER_JOB_ID, PROVIDER_STATE, READBACK_JOB_ID)`);
   const columns = db.prepare(`PRAGMA table_info(${OUTBOX})`).all().map(column => column.name);
   const insert = db.prepare(`INSERT INTO ${OUTBOX} VALUES (${columns.map(() => '?').join(',')})`);
   for (const row of rows) insert.run(...columns.map(name => row[name] ?? null));
@@ -111,6 +119,22 @@ function schedulingStore(t, rows) {
   } }) });
   return { durable, statements };
 }
+
+test('issued work uses the due and lease filters before applying its own page limit', async t => {
+  const pending = outboxRow();
+  const inFlight = { RECORD_KEY: key('e'), CALL_KEY: key('e'), BATCH_KEY: key('8'),
+    PROVIDER_JOB_ID: '2033', SYNC_STATUS: 'Submitted' };
+  const rows = [
+    pending,
+    outboxRow({ ...inFlight, SYNC_STATUS: 'Claimed', LEASE_EXPIRES_AT: '2026-08-30T00:00:00.000Z' }, '2'),
+    outboxRow({ ...inFlight, NEXT_ATTEMPT_AT: '2026-08-30T00:00:00.000Z' }, '3'),
+    outboxRow({ ...inFlight, SYNC_STATUS: 'Succeeded' }, '4'),
+    outboxRow({ ...inFlight, CALL_KEY: key('f'), RECORD_KEY: key('f') }, '5'),
+  ];
+  const { durable } = schedulingStore(t, rows);
+  assert.equal((await durable.listDue('development', pending.CREATED_AT, 1))[0].ROWID, 1);
+  assert.deepEqual((await durable.listDue('development', pending.CREATED_AT, 1, true)).map(row => row.ROWID), [5]);
+});
 
 test('an earlier held or unknown v2 fact blocks progress outside the due page', async (t) => {
   const last = outboxRow({ CALL_KEY: key('e'), RECORD_KEY: key('e') }, '2');
@@ -402,6 +426,54 @@ test('qualification on either ownership lookup before or after claim holds the b
     assert.equal(submissions, 0);
     assert.equal(memory.checkpoints.size, 0);
   }
+});
+
+test('a readable v2 projection cannot hide an incompatible outbox insert or an older queue', async () => {
+  const row = candidate();
+  const guard = { code: 'OUTBOX_SCHEMA_UNVERIFIED', ambiguous: false };
+  for (const change of [
+    columns => columns.push({ column_name: 'SyncKey', is_mandatory: true, is_unique: true }),
+    columns => columns.push({ column_name: 'Status', is_mandatory: true, is_unique: false, default_value: 'Pending' }),
+    columns => columns.push({ ...columns[0], column_name: 'outbox_key' }),
+    columns => { columns.push({ column_name: 'ROWID' }, { column_name: 'ROWID' }); },
+    columns => { columns.length++; },
+    columns => columns.shift(),
+    columns => { columns.find(c => c.column_name === 'OUTBOX_KEY').is_unique = false; },
+    columns => { columns.find(c => c.column_name === 'CLIENT_KEY').is_unique = true; },
+    columns => { columns.find(c => c.column_name === 'BATCH_KEY').is_mandatory = true; },
+    () => { throw new Error('synthetic provider detail'); },
+  ]) {
+    const app = fakeApp([], () => { const columns = outboxColumns(); change(columns); return columns; });
+    app.zcql = () => ({ executeZCQLQuery: async () => [] });
+    const durable = store(app);
+    await assert.rejects(durable.readiness(), guard);
+    await assert.rejects(durable.ensureOutbox(row), guard);
+    assert.equal(app.rows.length, 0);
+  }
+});
+
+test('readiness accepts the declared outbox fields with or without Catalyst system columns', async () => {
+  for (const system of [[], ['ROWID', 'CREATORID', 'CREATEDTIME', 'MODIFIEDTIME']]) {
+    const app = fakeApp([], () => [...outboxColumns(), ...system.map(column_name => ({ column_name }))]);
+    const reads = [];
+    app.zcql = () => ({ executeZCQLQuery: async query => { reads.push(query); return []; } });
+    assert.deepEqual(await store(app).readiness(), { tableCount: 2, rowSchemaVersion: 2 });
+    assert.equal(reads.length, 2);
+    assert.equal(app.rows.length, 0);
+  }
+});
+
+test('outbox insertion rechecks the physical columns while an exact replay stays readable', async () => {
+  let reads = 0;
+  const app = fakeApp([], () => ++reads === 1 ? outboxColumns() : []);
+  const durable = store(app);
+  const first = await durable.ensureOutbox(candidate());
+  assert.deepEqual(await durable.ensureOutbox(candidate()), first);
+  assert.equal(reads, 1);
+  await assert.rejects(durable.ensureOutbox(candidate({ SOURCE_MODIFIED_AT: '2026-08-24T12:05:01.000Z' })),
+    { code: 'OUTBOX_SCHEMA_UNVERIFIED' });
+  assert.equal(reads, 2);
+  assert.equal(app.rows.length, 1);
 });
 
 test('Catalyst store rejects same-watermark payload conflict and permits later correction', async () => {

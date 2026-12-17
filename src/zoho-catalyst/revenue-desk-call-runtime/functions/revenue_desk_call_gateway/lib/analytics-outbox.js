@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { invariant } = require('./errors');
+const { RevenueDeskError, invariant } = require('./errors');
 const { keyedDigest } = require('./security');
 const { CONTRACT, COVERAGE_MODE_TO_LABEL } = require('./contracts');
 const { validateReportBaseline } = require('./report-baseline');
@@ -436,6 +436,8 @@ async function ensureOutboxRow(store, config, recordType, fact, createdAt) {
   try {
     insertResult = await store.insertUnique(table, 'OUTBOX_KEY', expected, OUTBOX_IMMUTABLE);
   } catch (error) {
+    // No write was attempted. A later concurrent owner cannot clear this schema hold.
+    if (error instanceof RevenueDeskError && error.code === 'OUTBOX_SCHEMA_UNVERIFIED') throw error;
     insertError = error;
   }
   if (insertResult) requireOutboxSyncStatus(insertResult.row);
