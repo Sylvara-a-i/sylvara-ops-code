@@ -430,7 +430,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     }
     const html = renderTablet({ page, basePath: BASE, now: renderedAt, visit: show ? state?.visit : null,
       visitRevision: show ? state?.revision : undefined, previousRevision: show ? state?.previousRevision : undefined,
-      closed: page === 'prepare' ? state.closed : undefined,
+      closed: show ? state?.closed : undefined,
       displayRef: page === 'request' ? ref : undefined,
       proof: state && challenge(nonce, user.user_id, state, renderedAt), request: show ? request : null, notice,
       setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt,

@@ -13,6 +13,13 @@ The local composition has a disabled Telnyx candidate and separate historical Re
 3. **To present** open Request and choose Clean display. It hides the controls while the operator stays signed in. Keep the device in your hands. The display link requires both the original browser cookie and the same active visit. A hidden display clears its details. Refresh it to recheck that visit. After stopping A and starting B, reopening A's old display must show a closed screen. A generic display bookmark cannot select a company.
 4. **To finish** return to the operator screen, stop the visit, then confirm Operations shows no active visit. A stale form must reload. After an unconfirmed action check Operations and the stored revisions before doing anything else. Storage proof and the sample report are separate examples and never stand in for a current request.
 
+**Expiry and Stop check.** Timed screens start hidden and count page load time
+against the deadline. A missing or invalid browser clock clears the details.
+If the Stop redirect is lost, open Operations or Request once. A confirmed
+Stop clears the previous visit's display in browsers with BroadcastChannel
+support. Verify a newer visit stays visible. Without that support, hide or
+close the old display yourself. Never repeat Stop to refresh a screen.
+
 **Setup check.** The [scenario list](visit-scenarios.js) fixes the required
 service and offers additional services for that trade. Switch scenarios
 before Start and verify the custom company name stays in place. Try a

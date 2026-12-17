@@ -87,15 +87,20 @@ if (form) {
 }
 // Only clear a tab. Returning requires a fresh authenticated GET.
 const lifetime = Number(document.body.dataset.lifetime);
+const display = document.body.hasAttribute('data-display');
+const { watch, clear, returnTo } = document.body.dataset;
 if (lifetime > 0 || form || review) {
-  // Deduct the full navigation time conservatively. A slow response must
-  // not extend the shorter telephone authorization or flash a stale result.
+  // Every timed screen starts hidden. Deduct the full navigation time
+  // before revealing even an unassigned visit. An unknown age expires it.
   const linked = document.body.hasAttribute('data-linked');
-  const remaining = linked || review || fromLead
-    ? Math.max(0, lifetime - Math.ceil(window.performance?.now?.() ?? lifetime)) : lifetime;
+  let remaining = 0;
+  if (lifetime > 0) {
+    try {
+      const elapsed = window.performance?.now?.();
+      if (Number.isFinite(elapsed) && elapsed >= 0) remaining = Math.max(0, lifetime - Math.ceil(elapsed));
+    } catch { /* Keep the expiry immediate if the clock is unavailable. */ }
+  }
   const end = lifetime > 0 ? Date.now() + remaining : Infinity;
-  const display = document.body.hasAttribute('data-display');
-  const { watch, clear, returnTo } = document.body.dataset;
   let listener;
   let cleared = false;
   const clearVisit = (message, expired = false) => {
@@ -117,7 +122,7 @@ if (lifetime > 0 || form || review) {
   };
   const expire = () => clearVisit(linked ? 'Request view expired.' : 'Visit expired.', true);
   const checkVisibility = () => {
-    if (Date.now() >= end) expire();
+    if ((lifetime > 0 && remaining === 0) || Date.now() >= end) expire();
     else if (document.hidden) clearVisit('Visit hidden.');
   };
   window.addEventListener('pagehide', () => clearVisit('Visit hidden.'));
@@ -126,24 +131,24 @@ if (lifetime > 0 || form || review) {
   });
   document.addEventListener('visibilitychange', checkVisibility);
   if (remaining > 0) setTimeout(expire, remaining);
-  // Target only the exact predecessor. A delayed page cannot clear a newer
-  // visit. Visibility and expiry safeguards work without channel support.
-  if (typeof BroadcastChannel === 'function') {
+  if (watch && typeof BroadcastChannel === 'function') {
     try {
-      if (watch) {
-        listener = new BroadcastChannel('sylvara-visit-' + watch);
-        listener.onmessage = event => {
-          if (event.data === 'clear') clearVisit('Visit changed.');
-        };
-      }
-      if (!display && clear) {
-        const sender = new BroadcastChannel('sylvara-visit-' + clear);
-        try { sender.postMessage('clear'); } finally { sender.close(); }
-      }
-    } catch {}
+      listener = new BroadcastChannel('sylvara-visit-' + watch);
+      listener.onmessage = event => {
+        if (event.data === 'clear') clearVisit('Visit changed.');
+      };
+    } catch { /* Visibility and expiry still clear this screen. */ }
   }
   checkVisibility();
-  if (linked || review || fromLead) document.body.hidden = false;
+  if (lifetime > 0) document.body.hidden = false;
+}
+// A fresh operator read can recover a lost Stop redirect even on an empty
+// screen. A delayed broadcast can blank only the confirmed predecessor.
+if (!display && clear && typeof BroadcastChannel === 'function') {
+  try {
+    const sender = new BroadcastChannel('sylvara-visit-' + clear);
+    try { sender.postMessage('clear'); } finally { sender.close(); }
+  } catch { /* Other tabs retain their own visibility and expiry guards. */ }
 }`;
 
 const digest = value => createHash('sha256').update(value).digest('base64');
@@ -418,8 +423,9 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   const returnTo = business ? (!review && typeof leadRef === 'string' && /^[a-f0-9]{64}$/.test(leadRef)
     ? base + '/lead-prepare/' + leadRef : undefined) : linkedPage ? recheck?.returnTo : base + '/prepare';
   const interactive = active || page === 'prepare' || review;
-  const watch = interactive && !review ? channelAttribute('watch', visitRevision) : '';
-  const clear = watch && !display && (active || closed === 'stopped') && previousRevision !== visitRevision
+  const stopped = !visit && closed === 'stopped' && ['prepare', 'operations', 'request'].includes(page);
+  const watch = (interactive || stopped) && !review ? channelAttribute('watch', visitRevision) : '';
+  const clear = watch && !display && (active || stopped) && previousRevision !== visitRevision
     ? channelAttribute('clear', previousRevision) : '';
   let body;
   if (review) {
@@ -461,18 +467,18 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
     .filter(([path]) => path !== 'proof').map(([path, label]) =>
     `<a href="${base}/${path}"${page === path ? ' aria-current="page"' : ''}>${label}</a>`).join('') + '</nav>';
   const status = notice && !display && page !== 'sample' ? `<p role="status" class="warning">${escape(notice)}</p>` : '';
-  const privatePage = review ? ' data-business-review="Review closed. Reopen the selected Lead in Zoho CRM." hidden'
-    : page === 'prepare' && !active && leadDefaults ? ' data-business-setup hidden'
-      : active && linked ? ' data-linked hidden' : '';
+  const privatePage = review ? ' data-business-review="Review closed. Reopen the selected Lead in Zoho CRM."'
+    : business ? ' data-business-setup' : active && linked ? ' data-linked' : '';
+  const expiry = lifetime ? ` data-lifetime="${Math.min(lifetime, 2147483647)}"${privatePage} hidden` : '';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="format-detection" content="telephone=no,address=no,email=no">
     <title>${review ? 'Review business details' : display ? 'Current visit' : pages[page]} · Sylvara Revenue Desk</title>
-    <style>${css}</style></head><body${display ? ' data-display' : ''}${lifetime ? ' data-lifetime="' + Math.min(lifetime, 2147483647) + '"' : ''}${privatePage}${watch}${clear}${interactive && !display && returnTo ? ' data-return-to="' + returnTo + '"' : ''}>
+    <style>${css}</style></head><body${display ? ' data-display' : ''}${expiry}${watch}${clear}${interactive && !display && returnTo ? ' data-return-to="' + returnTo + '"' : ''}>
     <header><div class="wrap"><div class="brand">Sylvara<span>Revenue Desk</span></div>
       <span class="tag">Development</span>${nav}</div></header>
     <main class="wrap">${status}${body}</main>
-    ${interactive ? '<script>' + script + '</script>' : ''}</body></html>`;
+    ${interactive || clear ? '<script>' + script + '</script>' : ''}</body></html>`;
 }
 
 module.exports = { renderTablet, tabletHeaders, validAliasProjection };
