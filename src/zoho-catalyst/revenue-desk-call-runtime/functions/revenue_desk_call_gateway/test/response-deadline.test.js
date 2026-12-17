@@ -137,7 +137,11 @@ test('a late resolved inbound receipt remains an explicit terminal reconciliatio
     .filter((row) => row.RECORD_TYPE === 'final_test_result').length, 0);
 });
 
-test('a late committed receipt and concurrent provider retry submit and process exactly once', async () => {
+test('a late committed receipt and concurrent provider retry submit and process exactly once', async t => {
+  // Advance the deadline only after the first receipt is durable. CPU
+  // contention must not turn the independent retry into a second timeout.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let elapsed = 0;
   const env = environment();
   const config = loadConfig(env, { artifactSourceRevision: SOURCE_REVISION });
   const store = new RuntimeMemoryStore(config);
@@ -165,6 +169,7 @@ test('a late committed receipt and concurrent provider retry submit and process 
   let firstServiceCompleted;
   const firstCompletion = new Promise((resolve) => { firstServiceCompleted = resolve; });
   const listener = createRequestListener({
+    monotonicNow: () => elapsed,
     catalystSdk: { initialize() { return app; } },
     environment: env,
     now: () => NOW,
@@ -202,6 +207,8 @@ test('a late committed receipt and concurrent provider retry submit and process 
 
   const firstInvocation = invoke(listener, request);
   await firstInsertBarrier;
+  elapsed = 20;
+  t.mock.timers.tick(elapsed);
   const timedOut = await firstInvocation;
   assert.equal(timedOut.status, 503);
   assert.equal(timedOut.body.code, 'RETELL_RESPONSE_DEADLINE_EXCEEDED');

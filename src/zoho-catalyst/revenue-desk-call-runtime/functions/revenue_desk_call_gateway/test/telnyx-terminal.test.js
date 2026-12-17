@@ -1379,9 +1379,8 @@ test('signed intake respects approved geography and service fit through the real
   }
 });
 
-async function closedSources(f, indexes) {
+async function closedSources(f, indexes, input = inventoryInput(f, indexes)) {
   f.clock.value += 1000;
-  const input = inventoryInput(f, indexes);
   const proof = await inventory(f, input);
   const prepared = await preparation(f, input, proof.inventoryDigest).prepareReportSources();
   const batch = syntheticSync(f);
@@ -1787,6 +1786,247 @@ test('final sources hold mismatched approvals, missing readers, stale imports an
   await assert.rejects(changing.prepareFinalSources(), held);
   assert.equal(f.rows('OPERATION_TABLE').length, 0);
   assert.equal(f.rows('ANALYTICS_OUTBOX_TABLE').length, 0);
+});
+
+const disconnected = Object.freeze({ status: 'disconnected_before_connection', conversationRef: null,
+  connectedAt: null, conversationEndedAt: null, aiDurationMs: null });
+const evidenceHeld = { code: 'TELNYX_EVIDENCE_HELD' };
+
+// Build a complete independent journal, including admissions that never
+// acquired a conversation. Never infer that outcome from the local rows.
+function disconnectJournal(f, indexes, hungUp = indexes) {
+  return inventoryInput({ ...f, candidate: (i, changes) =>
+    f.candidate(i, hungUp.includes(i) ? { ...changes, ended: disconnected } : changes) }, indexes);
+}
+
+test('pre-connection journal reserves no 100th admission while preserving eligible replays and settlement', async () => {
+  const f = setup();
+  const first = await f.admit();
+  for (let i = 2; i <= 99; i += 1) await f.admit(i);
+  const insert = f.host.store.insertUnique.bind(f.host.store);
+  let writes = 0;
+  f.host.store.insertUnique = async (...args) => {
+    writes += 1;
+    return insert(...args);
+  };
+  await assert.rejects(f.admit(100), evidenceHeld);
+  assert.equal(writes, 0);
+  assert.equal(f.receipts.length, 99 * 4);
+  assert.deepEqual(await f.admit(), { ...first, duplicate: true });
+  // Disjoint incomplete admissions occupy two places even though every
+  // individual group now has fewer than 99 rows.
+  const tail = f.receipts.splice(-8);
+  f.receipts.push(tail[0], tail[5]);
+  await assert.rejects(f.admit(100), evidenceHeld);
+  assert.equal(writes, 0);
+  f.receipts.splice(-2, 2, ...tail);
+  assert.deepEqual(await f.run(1, { ended: disconnected }), { status: 'DisconnectedBeforeConnection', duplicate: false });
+  assert.equal(writes, 1);
+  assert.equal(f.deployment.HANDLED_COUNT, 0);
+});
+
+test('pre-connection admission rechecks hangup after deployment readback and time after the final lookup', async () => {
+  for (const interruption of ['disconnect', 'stale', 'expiry']) {
+    const f = setup();
+    await f.admit();
+    const { store, config } = f.host;
+    const unique = store.unique.bind(store);
+    let reads = 0;
+    let interrupted = false;
+    store.unique = async (table, column, key) => {
+      const result = await unique(table, column, key);
+      if (interrupted) return result;
+      if (table === config.tables.DEPLOYMENT_TABLE && ++reads === 2 && interruption === 'disconnect') {
+        interrupted = true;
+        await f.run(1, { ended: disconnected });
+      } else if (reads === 2 && table === config.tables.EVENT_RECEIPT_TABLE && key.startsWith('tel_')) {
+        interrupted = true;
+        f.clock.value = interruption === 'expiry' ? Date.parse(f.deployment.EXPIRES_AT)
+          : f.clock.value + config.maxSignatureAgeMs + 1;
+      }
+      return result;
+    };
+    await assert.rejects(f.admit(), interruption === 'expiry' ? { code: 'CONFIGURATION_UNAVAILABLE' } : evidenceHeld);
+    assert.equal(interrupted, true);
+    assert.equal(f.receipts.length, interruption === 'disconnect' ? 5 : 4);
+    assert.equal(f.calls.length + f.deployment.HANDLED_COUNT, 0);
+  }
+});
+
+test('pre-connection settlement needs an explicit signed disposition for the committed admission', async () => {
+  const f = setup();
+  await assert.rejects(f.run(1, { ended: disconnected }), evidenceHeld);
+  assert.equal(f.receipts.length, 0);
+  // Commit later than the signed admission to distinguish the two clocks.
+  await f.admit();
+  const committed = f.clock.value;
+  for (const patch of [
+    { status: 'not_connected' }, { status: 'unknown' }, { status: 'connected_ended' },
+    { conversationRef: id('other') }, { connectedAt: committed }, { conversationEndedAt: committed },
+    { aiDurationMs: 0 }, { aiDurationMs: 1 }, { disconnectedAt: null }, { disconnectedAt: committed - 1 },
+    { disconnectedAt: committed + 10000 }, { sessionRef: id('other') }, { legRef: id('other') },
+    { admissionDigest: id('other') }, { admissionSeal: id('other') }, { detail: 'unexpected' },
+  ]) await assert.rejects(f.run(1, { ended: { ...disconnected, disconnectedAt: committed, ...patch } }), evidenceHeld);
+  const [record] = await f.candidate(1, { ended: { ...disconnected, disconnectedAt: committed } }).readTerminal();
+  for (const readTerminal of [
+    () => [], () => [record, record], () => signed('terminal', record.facts, admission),
+    () => [{ ...record, facts: { ...record.facts, disconnectedAt: committed + 1 } }],
+  ]) await assert.rejects(f.run(1, { sources: { readTerminal } }), evidenceHeld);
+  assert.equal(f.receipts.length, 4);
+  assert.equal(f.calls.length + f.deployment.HANDLED_COUNT, 0);
+});
+
+test('pre-connection receipt recovers a lost reply and blocks re-admission, late intake and contradictory evidence', async () => {
+  const f = setup();
+  await f.admit();
+  const before = structuredClone(f.deployment);
+  const insert = f.host.store.insertUnique.bind(f.host.store);
+  let attempts = 0;
+  f.host.store.insertUnique = async (...args) => {
+    attempts += 1;
+    await insert(...args);
+    throw new Error('lost reply');
+  };
+  const recovered = { status: 'DisconnectedBeforeConnection', duplicate: true };
+  assert.deepEqual(await f.run(1, { ended: disconnected }), recovered);
+  const snapshot = structuredClone(f.host.store.rows);
+  f.clock.value += 1;
+  assert.deepEqual(await f.run(1, { ended: disconnected }), recovered);
+  await assert.rejects(f.admit(), evidenceHeld);
+  await assert.rejects(f.run(), evidenceHeld);
+  await assert.rejects(f.run(1, { ended: { ...disconnected, disconnectedAt: NOW } }), evidenceHeld);
+  await assert.rejects(intakeService(f).recordIntake(), evidenceHeld);
+  await assert.rejects(intakeService(f, { ...intakeInput(f),
+    readTerminal: f.candidate(1, { ended: disconnected }).readTerminal }).recordIntake(), evidenceHeld);
+  assert.equal(attempts, 1);
+  assert.equal(f.receipts.length, 5);
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(f.deployment, before);
+  assert.deepEqual(f.host.store.rows, snapshot);
+});
+
+test('pre-connection and connected outcomes compete for one admission key before any conversation claim', async () => {
+  for (const first of ['connected_ended', disconnected.status, 'duplicate']) {
+    const f = setup();
+    await f.admit();
+    const insert = f.host.store.insertUnique.bind(f.host.store);
+    const arrived = Promise.withResolvers();
+    const committed = Promise.withResolvers();
+    f.host.store.insertUnique = async (...args) => {
+      const row = args[2];
+      if (row.RECEIPT_KIND !== 'telnyx_terminal' || first === 'duplicate') return insert(...args);
+      if (row.EVENT_TYPE === first) {
+        await arrived.promise;
+        const result = await insert(...args);
+        committed.resolve();
+        return result;
+      }
+      arrived.resolve();
+      await committed.promise;
+      return insert(...args);
+    };
+    const outcomes = await Promise.allSettled([f.run(1, { ended: disconnected }),
+      f.run(1, first === 'duplicate' ? { ended: disconnected } : {})]);
+    if (first === 'duplicate') {
+      assert.deepEqual(outcomes.map(result => result.value.duplicate).sort(), [false, true]);
+    } else {
+      assert.equal(outcomes.filter(result => result.status === 'rejected').length, 1);
+      assert.equal(outcomes[first === 'connected_ended' ? 1 : 0].status, 'fulfilled');
+    }
+    const connected = Number(first === 'connected_ended');
+    assert.equal(f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_terminal').length, 1);
+    assert.equal(f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_conversation').length, connected);
+    assert.equal(f.calls.length, connected);
+    assert.equal(f.deployment.HANDLED_COUNT, connected);
+    assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+  }
+});
+
+test('pre-connection hangups require a complete stable journal and cannot bypass a missing restoration', async () => {
+  const f = setup();
+  await f.admit();
+  await f.run(1, { ended: disconnected });
+  await expire(f);
+  const input = disconnectJournal(f, [1]);
+  const result = await inventory(f, input);
+  assert.equal(result.connectedCalls + result.inFlightOvershoot, 0);
+  const cached = await input.readTerminalInventory({ scope: id(canonicalJson(input.binding)), challenge: id('old'),
+    stoppedAt: f.deployment.STOPPED_AT, stopReason: f.deployment.STOP_REASON });
+  for (const invalid of [inventoryInput(f), inventoryInput(f, [1]), disconnectJournal(f, [2]),
+    { ...input, readTerminalInventory: () => cached }]) await assert.rejects(inventory(f, invalid), evidenceHeld);
+  const receipt = f.receipts.at(-1);
+  for (const patch of [{ STATUS: 'Pending' }, { RECEIPT_VERSION: 2 }, { EVENT_TYPE: 'connected_ended' },
+    ...['LEASE_TOKEN', 'LEASE_EXPIRES_AT', 'LAST_ERROR_CODE', 'NEXT_ATTEMPT_AT',
+      'JOB_REFERENCE', 'ENQUEUED_AT'].map(field => ({ [field]: 'unexpected worker state' })),
+    { ROWID: f.receipts[0].ROWID },
+    { RECEIVED_AT: f.deployment.STOPPED_AT, PROCESSED_AT: f.deployment.STOPPED_AT }]) {
+    f.receipts[f.receipts.length - 1] = { ...receipt, ...patch };
+    await assert.rejects(inventory(f, input), evidenceHeld);
+  }
+  f.receipts.pop();
+  await assert.rejects(inventory(f, input), evidenceHeld);
+  f.receipts.push(receipt);
+  assert.deepEqual(await inventory(f, input), result);
+  const stopped = setup();
+  await stopped.admit();
+  await stopped.run(1, { ended: disconnected });
+  Object.assign(stopped.deployment, { TEST_STATUS: 'Stopped', STOP_REASON: 'operator_requested',
+    STOPPED_AT: new Date(stopped.clock.value).toISOString(), GO_LIVE_APPROVAL_STATUS: 'Revoked',
+    COUNT_VERSION: stopped.deployment.COUNT_VERSION + 1 });
+  await assert.rejects(inventory(stopped, disconnectJournal(stopped, [1])), { code: 'REPORT_RECONCILIATION_REQUIRED' });
+});
+
+test('pre-connection hangups never trigger the 25-call cutoff or inflate in-flight overshoot', async () => {
+  const f = setup();
+  for (let i = 1; i <= 24; i += 1) await f.connected(i);
+  await f.admit(25);
+  await f.run(25, { ended: disconnected });
+  assert.equal(f.deployment.TEST_STATUS, 'Live');
+  assert.equal(f.deployment.HANDLED_COUNT, 24);
+  await f.admit(26);
+  await f.admit(27);
+  await f.run(26);
+  assert.equal(f.deployment.STOP_REASON, 'call_limit_reached');
+  await assert.rejects(f.admit(28));
+  await f.run(27, { ended: disconnected });
+  const ids = Array.from({ length: 27 }, (_, i) => i + 1);
+  const proof = await inventory(f, disconnectJournal(f, ids, [25, 27]));
+  assert.equal(proof.connectedCalls, 25);
+  assert.equal(proof.inFlightOvershoot, 0);
+  await assert.rejects(inventory(f, disconnectJournal(f, ids, [26, 27])), evidenceHeld);
+});
+
+test('pre-connection settlement after expiry reaches a private draft with only the connected cohort', async () => {
+  for (const mixed of [false, true]) {
+    const f = setup({ approvedZip: true });
+    if (mixed) {
+      await f.connected(1);
+      await intakeService(f).recordIntake();
+    }
+    await f.admit(2);
+    await expire(f);
+    const indexes = mixed ? [1, 2] : [2];
+    const input = disconnectJournal(f, indexes, [2]);
+    await assert.rejects(inventory(f, input), evidenceHeld);
+    f.clock.value += 1000;
+    await f.run(2, { ended: disconnected });
+    const sources = await closedSources(f, indexes, input);
+    const count = Number(mixed);
+    assert.equal(sources.batch.tables.get('call').size, count);
+    assert.equal(sources.settled.callbackRequests, count);
+    const prepared = await sources.service.prepareFinalSources();
+    const { fact } = parseOutboxRow(prepared.finalResultCandidate, 'development');
+    assert.equal(fact.CALLS_CAPTURED, count);
+    assert.equal(fact.OFFICE_FOLLOW_UP_CALLS, count);
+    assert.equal(parseReportSummary(prepared.crmSummaryCandidate).sourceVersions.length, count);
+    const { review, draft } = await importFinal(f, sources, prepared);
+    const { finalReadbackDigest } = await review().reconcileFinalSources();
+    const { result } = await preview({ ...draft, finalReadbackDigest });
+    assert.equal(result.status, 'PrivateDraftHeld');
+    assert.match(result.html, mixed ? /callback \(1\)/ : /No connected calls/);
+    assert.doesNotMatch(result.html, /C-0002|disconnected_before_connection/);
+    assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+  }
 });
 
 test('final sources distinguish verified zero, missing intake and connections after the report cutoff', async () => {

@@ -16,6 +16,8 @@ const { assertStoppedReportEvidence } = require('./route-control-service');
 const { assertExecutionTimingSupported, assertNotificationHandoffReady, isPlainObject } = require('./validation');
 
 const PURPOSE = 'telnyx_free_test_development_v1';
+const DISCONNECTED = 'disconnected_before_connection';
+const JOURNAL_LIMIT = 100; // A full page cannot prove completeness.
 // Keep the exact verified cohort out of receipts and out of serializable
 // results. Only a successful, in-process final read can provide this proof.
 const privateCohorts = new WeakMap();
@@ -83,7 +85,7 @@ async function signedRead(reader, key, kind, fields, reference, timeoutMs, entry
   const record = await boundedRead(async signal => {
     const rows = await reader(Object.freeze(reference), signal);
     requireEvidence(Array.isArray(rows) && rows.length === 1);
-    if (entryFields) requireEvidence(Array.isArray(rows[0]?.entries) && rows[0].entries.length < 100);
+    if (entryFields) requireEvidence(Array.isArray(rows[0]?.entries) && rows[0].entries.length < JOURNAL_LIMIT);
     return structuredClone(rows[0]);
   }, timeoutMs);
   exact(record, entryFields ? ['facts', 'signature', 'entries'] : ['facts', 'signature']);
@@ -95,7 +97,7 @@ async function signedRead(reader, key, kind, fields, reference, timeoutMs, entry
   if (!entryFields) return facts;
   // Each journal signs its entire ordered inventory, including a true empty
   // result. A list from the caller or a truncated read is never the inventory.
-  requireEvidence(Array.isArray(entries) && entries.length < 100 && facts.count === entries.length);
+  requireEvidence(Array.isArray(entries) && entries.length < JOURNAL_LIMIT && facts.count === entries.length);
   for (const entry of entries) flatFacts(entry, entryFields);
   requireEvidence(facts.entriesDigest === sha256(JSON.stringify(entries.map(entry => sha256(canonicalJson(entry))))));
   return { facts, entries };
@@ -200,16 +202,17 @@ function createTerminalReader(input, runtime) {
 
   function receipt(binding, kind, key, data, at) {
     const terminal = kind === 'terminal';
+    const pending = terminal && data.status !== DISCONNECTED;
     const evidence = canonicalJson(data);
     return {
       EVENT_KEY: key, RECEIPT_KIND: 'telnyx_' + kind,
-      EVENT_TYPE: terminal ? 'connected_ended' : kind === 'admission' ? 'admitted'
+      EVENT_TYPE: terminal ? (pending ? 'connected_ended' : DISCONNECTED) : kind === 'admission' ? 'admitted'
         : kind === 'intake' ? 'intake_verified' : kind + '_owner',
       CALL_KEY: binding.callKey, CORRELATION_ID: binding.correlationId, DEPLOYMENT_ID: pin.deploymentId,
       EVENT_DATA_JSON: evidence, PAYLOAD_FINGERPRINT: seal('evidence', evidence),
       SOURCE_ENVIRONMENT: config.environment, SOURCE_REVISION: config.sourceRevision,
-      STATUS: terminal ? 'Pending' : 'Completed', RECEIPT_VERSION: 1, ATTEMPT_COUNT: terminal ? 0 : 1,
-      RECEIVED_AT: at, PROCESSED_AT: terminal ? null : at, NEXT_ATTEMPT_AT: null, LAST_ERROR_CODE: null,
+      STATUS: pending ? 'Pending' : 'Completed', RECEIPT_VERSION: 1, ATTEMPT_COUNT: pending ? 0 : 1,
+      RECEIVED_AT: at, PROCESSED_AT: pending ? null : at, NEXT_ATTEMPT_AT: null, LAST_ERROR_CODE: null,
       JOB_REFERENCE: null, ENQUEUED_AT: null, LEASE_TOKEN: null, LEASE_EXPIRES_AT: null,
     };
   }
@@ -253,12 +256,16 @@ function createTerminalReader(input, runtime) {
 
   async function live(entry) {
     const d = await approvedDeployment(entry.admission);
+    assertLive(entry, d);
+    return d;
+  }
+
+  function assertLive(entry, d) {
     const at = now();
     activeAt(d, at);
     assertNotificationHandoffReady(d.configuration, { now: at });
     requireEvidence(d.handledCount === entry.admission.handledCount && at >= entry.admission.admittedAt
       && at - entry.admission.admittedAt <= config.maxSignatureAgeMs);
-    return d;
   }
 
   // Bind the durable creation time and every unique row into the admission.
@@ -295,18 +302,18 @@ function createTerminalReader(input, runtime) {
   // Never adopt an existing demo or Retell cohort, even with a matching
   // telephone line. The whole bounded Development partition must agree.
   async function isolated(d, admitting = false) {
-    const rows = await store.queryBounded(calls, 'DEPLOYMENT_ID', d.deploymentId, 'UPDATED_AT', 100);
-    const group = (kind, limit) => store.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId,
+    const rows = await store.queryBounded(calls, 'DEPLOYMENT_ID', d.deploymentId, 'UPDATED_AT', JOURNAL_LIMIT);
+    const group = (kind, limit = JOURNAL_LIMIT) => store.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId,
       'RECEIVED_AT', limit, { RECEIPT_KIND: kind });
     // One page of receipts can truncate even before the 25th connected call.
     const [legacy, inbound, events, conversations, proofs, intakes, requests, ...owners] = await Promise.all([
-      group('provider_event', 1), group('inbound_resolution', 1), group('telnyx_terminal', 100),
-      group('telnyx_conversation', 100), group('telnyx_admission', 100),
-      group('telnyx_intake', 100), group('telnyx_request', 100),
-      ...ownerKinds.map(kind => group('telnyx_' + kind, 100)),
+      group('provider_event', 1), group('inbound_resolution', 1), group('telnyx_terminal'),
+      group('telnyx_conversation'), group('telnyx_admission'),
+      group('telnyx_intake'), group('telnyx_request'),
+      ...ownerKinds.map(kind => group('telnyx_' + kind)),
     ]);
-    requireEvidence(rows.length < 100 && !legacy.length && !inbound.length
-      && [events, conversations, proofs, intakes, requests, ...owners].every(groupRows => groupRows.length < 100
+    requireEvidence(rows.length < JOURNAL_LIMIT && !legacy.length && !inbound.length
+      && [events, conversations, proofs, intakes, requests, ...owners].every(groupRows => groupRows.length < JOURNAL_LIMIT
         && groupRows.every(row => row.SOURCE_ENVIRONMENT === config.environment
           && row.SOURCE_REVISION === config.sourceRevision && stored(row.EVENT_DATA_JSON)?.scope === scope
           && row.PAYLOAD_FINGERPRINT === seal('evidence', row.EVENT_DATA_JSON)
@@ -335,10 +342,19 @@ function createTerminalReader(input, runtime) {
     requireEvidence(args.length === 0);
     const entry = await readEntry();
     const d = await live(entry);
-    await isolated(d, true);
+    const snapshot = await isolated(d, true);
+    const terminalEventKey = keyFor('admission', entry.admission.admissionRef);
+    requireEvidence(!await find(terminalEventKey));
     const existing = await Promise.all([entry.proofKey, ...entry.ownerKeys].map(find));
     const duplicate = existing.some(Boolean);
     if (!duplicate) {
+      // A partial reservation still occupies journal space, even if no
+      // single owner group contains all admissions. This read is not a lock.
+      const groups = [snapshot.proofs, ...snapshot.owners, snapshot.events,
+        snapshot.conversations, snapshot.intakes, snapshot.requests];
+      const reserved = new Set(groups.flat().map(row => stored(row.EVENT_DATA_JSON).admissionDigest));
+      requireEvidence(groups.every(group => group.length + 1 < JOURNAL_LIMIT)
+        && reserved.size + 1 < JOURNAL_LIMIT && !reserved.has(entry.admissionDigest));
       // Publish a session marker first. A crash here keeps even a zero-call
       // report open. Another process must never fill in partial reservations.
       const observedAt = new Date(now()).toISOString();
@@ -357,7 +373,11 @@ function createTerminalReader(input, runtime) {
     }
     const { admissionSeal } = await original(entry, d);
     requireEvidence((await readEntry()).admissionDigest === entry.admissionDigest);
-    await live(entry);
+    const current = await live(entry);
+    // A hangup during deployment readback consumes the admission without
+    // advancing the counter. Check time again after the last I/O.
+    requireEvidence(!await find(terminalEventKey));
+    assertLive(entry, current);
     return Object.freeze({ status: 'AdmissionRecorded', duplicate, admissionSeal });
   }
 
@@ -366,16 +386,26 @@ function createTerminalReader(input, runtime) {
   function terminalFacts(entry, deployment, { committedAt, admissionSeal }, terminal) {
     const { admission, admissionDigest, callKey, correlationId } = entry;
     const { connectedAt, conversationEndedAt, disconnectedAt, aiDurationMs } = terminal;
-    const window = Math.min(conversationEndedAt, disconnectedAt) - connectedAt;
     requireEvidence(terminal.admissionDigest === admissionDigest && terminal.admissionSeal === admissionSeal
-      && terminal.status === 'connected_ended'
       && terminal.sessionRef === admission.sessionRef && terminal.legRef === admission.legRef
-      && digest(terminal.conversationRef) && [connectedAt, conversationEndedAt, disconnectedAt].every(Number.isSafeInteger)
-      && connectedAt >= committedAt && window > 0 && Math.max(conversationEndedAt, disconnectedAt) <= now()
-      && (aiDurationMs === null || (Number.isSafeInteger(aiDurationMs) && aiDurationMs > 0 && aiDurationMs <= window)));
-
+      && Number.isSafeInteger(disconnectedAt) && disconnectedAt >= committedAt && disconnectedAt <= now());
     const eventKey = keyFor('admission', admission.admissionRef);
     const evidence = { scope, admissionDigest, admissionSeal, terminalDigest: sha256(canonicalJson(terminal)) };
+    // Only an affirmative terminal attestation can close an unconnected
+    // admission. Missing timing or an absent conversation is never enough.
+    if (terminal.status === DISCONNECTED) {
+      requireEvidence(terminal.conversationRef === null && connectedAt === null
+        && conversationEndedAt === null && aiDurationMs === null);
+      return { eventKey, disconnectedReceipt: observedAt => receipt(entry, 'terminal', eventKey,
+        { ...evidence, status: DISCONNECTED, observedAt }, observedAt) };
+    }
+    const window = Math.min(conversationEndedAt, disconnectedAt) - connectedAt;
+    requireEvidence(digest(terminal.conversationRef)
+      && terminal.status === 'connected_ended'
+      && [connectedAt, conversationEndedAt].every(Number.isSafeInteger)
+      && connectedAt >= committedAt && window > 0 && conversationEndedAt <= now()
+      && (aiDurationMs === null || (Number.isSafeInteger(aiDurationMs) && aiDurationMs > 0 && aiDurationMs <= window)));
+
     const at = new Date(now()).toISOString();
     const event = receipt(entry, 'terminal', eventKey, evidence, at);
     const conversation = receipt(entry, 'conversation', keyFor('conversation', terminal.conversationRef), evidence, at);
@@ -407,6 +437,20 @@ function createTerminalReader(input, runtime) {
         && row.PROCESSING_STATE === (intake ? 'Analyzed' : 'AwaitingAnalysis') && typeof row.HANDLED_RECORDED === 'boolean');
     }
     return { event, conversation, canonical, checkCall };
+  }
+
+  function verifyDisconnected(pair, terminal, row, observedBy) {
+    const received = timestamp(row?.RECEIVED_AT);
+    immutable(row, pair.disconnectedReceipt(row.RECEIVED_AT));
+    const workerFields = ['LEASE_TOKEN', 'LEASE_EXPIRES_AT', 'LAST_ERROR_CODE',
+      'NEXT_ATTEMPT_AT', 'JOB_REFERENCE', 'ENQUEUED_AT'];
+    requireEvidence(received >= terminal.disconnectedAt && received <= observedBy
+      && workerFields.every(field => row[field] === null));
+  }
+
+  function noConnectedWork(snapshot, callKey) {
+    requireEvidence([snapshot.rows, snapshot.conversations, snapshot.requests, snapshot.intakes]
+      .every(group => !group.some(row => row.CALL_KEY === callKey)));
   }
 
   // The original counted version establishes the cutoff window even when
@@ -474,6 +518,7 @@ function createTerminalReader(input, runtime) {
     const terminal = await signedRead(readTerminal, terminalKey, 'terminal', TERMINAL,
       { scope, admissionRef, admissionDigest }, config.platformTimeoutMs);
     const pair = terminalFacts(entry, deployment, proof, terminal);
+    requireEvidence(terminal.status === 'connected_ended');
     const key = keyFor('intake', admissionRef);
     const readCall = () => store.unique(calls, 'CALL_KEY', callKey);
     const [initial, settled, conversation, prior] = await Promise.all([
@@ -577,14 +622,37 @@ function createTerminalReader(input, runtime) {
     const terminal = await signedRead(readTerminal, terminalKey, 'terminal', TERMINAL,
       { scope, admissionRef, admissionDigest }, config.platformTimeoutMs);
     const pair = terminalFacts(entry, deployment, proof, terminal);
-    const { event, conversation, canonical, checkCall } = pair;
-    const eventKey = event.EVENT_KEY;
     async function verifyAdmission() {
       requireEvidence((await readEntry()).admissionDigest === admissionDigest);
       const current = await approvedDeployment(admission);
       requireEvidence((await original(entry, current)).admissionSeal === admissionSeal);
       return current;
     }
+    const snapshot = await isolated(await verifyAdmission());
+    const existing = await store.unique(calls, 'CALL_KEY', callKey);
+    if (terminal.status === DISCONNECTED) {
+      // Connected and disconnected outcomes contend for the SAME unique
+      // admission key. A conflicting outcome can never claim a conversation.
+      requireEvidence(!existing);
+      noConnectedWork(snapshot, callKey);
+      const prior = await find(pair.eventKey);
+      let acknowledgment;
+      if (!prior) {
+        const candidate = pair.disconnectedReceipt(new Date(now()).toISOString());
+        try { acknowledgment = await store.insertUnique(receipts, 'EVENT_KEY', candidate, RECEIPT_FIELDS); }
+        catch { /* Reconcile the winning disposition. Never retry an ambiguous insert. */ }
+      }
+      const winner = await find(pair.eventKey);
+      verifyDisconnected(pair, terminal, winner, now());
+      if (acknowledgment) requireEvidence(isDeepStrictEqual(acknowledgment.row, winner));
+      if (prior) requireEvidence(isDeepStrictEqual(prior, winner));
+      const current = await isolated(await verifyAdmission());
+      noConnectedWork(current, callKey);
+      requireEvidence(isDeepStrictEqual(current.events.filter(row => row.CALL_KEY === callKey), [winner]));
+      return Object.freeze({ status: 'DisconnectedBeforeConnection', duplicate: acknowledgment?.inserted !== true });
+    }
+    const { event, conversation, canonical, checkCall } = pair;
+    const eventKey = event.EVENT_KEY;
     async function verifyConversation() {
       immutable(await find(conversation.EVENT_KEY), conversation);
     }
@@ -596,8 +664,6 @@ function createTerminalReader(input, runtime) {
       requireEvidence((await verifyAdmission()).countedCallKeys.includes(callKey));
       return Object.freeze({ status: intake ? 'IntakeVerifiedReportHeld' : 'ConnectedIntakeHeld', duplicate });
     }
-    await isolated(await verifyAdmission());
-    const existing = await store.unique(calls, 'CALL_KEY', callKey);
     const prior = await find(eventKey);
     const owner = await find(conversation.EVENT_KEY);
     if (Number(existing?.CALL_VERSION) === 3) {
@@ -663,12 +729,14 @@ function createTerminalReader(input, runtime) {
   async function inventoryRows(d) {
     const snapshot = await isolated(d, true);
     const { rows, events, conversations, proofs, intakes, requests, owners } = snapshot;
-    const groups = [events, conversations, proofs, ...owners];
-    requireEvidence([rows, ...groups].every(group => group.length === d.handledCount
-        && group.every(row => /^[1-9][0-9]*$/.test(String(row.ROWID))))
+    const receiptRows = [events, conversations, proofs, ...owners, intakes, requests].flat();
+    // Every admission has a terminal owner. Only connected admissions have
+    // a conversation, canonical call and a slot in the handled counter.
+    requireEvidence(rows.length === d.handledCount && conversations.length === d.handledCount
+      && proofs.length >= d.handledCount && [events, ...owners].every(group => group.length === proofs.length)
+      && [...rows, ...receiptRows].every(row => /^[1-9][0-9]*$/.test(String(row.ROWID)))
       && intakes.length === requests.length
-      && new Set([...groups.flat(), ...intakes, ...requests].map(row => String(row.ROWID))).size
-        === groups.length * d.handledCount + intakes.length + requests.length
+      && new Set(receiptRows.map(row => String(row.ROWID))).size === receiptRows.length
       && new Set(rows.map(row => String(row.ROWID))).size === d.handledCount
       && !(await store.queryBounded(config.tables.NOTIFICATION_TABLE, 'DEPLOYMENT_ID',
         pin.deploymentId, 'UPDATED_AT', 1)).length);
@@ -804,7 +872,7 @@ function createTerminalReader(input, runtime) {
       urgentRequests: count(call => call.URGENCY_CLASS === 'urgent'),
       officeFollowUpCalls: count(call => call.OFFICE_FOLLOW_UP_REQUIRED),
       // Neither carrier time nor AI time satisfies the existing duration
-      // contract. Only an empty verified cohort proves zero bookable calls.
+      // contract. Only zero verified connections prove zero bookable calls.
       bookableOpportunities: facts.length ? null : 0, actualAverageCallDurationSeconds: null,
       durationEvidenceComplete: false, durationWithheldCalls: facts.length, legacySchemaCallsWithheld: 0,
       structuredAnalysisComplete: false, workflowFailureEvidenceComplete: false, observedWorkflowFailures: null,
@@ -922,7 +990,7 @@ function createTerminalReader(input, runtime) {
     ]);
     for (const { facts } of [admissions, terminals]) {
       requireEvidence(Object.keys(reference).every(key => facts[key] === reference[key])
-        && facts.status === 'closed_complete' && facts.count === d.handledCount
+        && facts.status === 'closed_complete' && facts.count === before.proofs.length
         && Number.isSafeInteger(facts.observedAt) && facts.observedAt >= started && facts.observedAt <= now());
     }
     const after = await inventoryRows(d);
@@ -947,11 +1015,18 @@ function createTerminalReader(input, runtime) {
       const entry = entryFrom(admission);
       verifyWindow(d, admission);
       const terminal = byAdmission.get(entry.admissionDigest);
-      requireEvidence(remaining.delete(entry.callKey) && terminal
-        && Math.max(terminal.conversationEndedAt, terminal.disconnectedAt) <= terminals.facts.observedAt);
+      requireEvidence(terminal && terminal.disconnectedAt <= terminals.facts.observedAt);
       const proof = verifyOriginal(entry, d, take(proofs, entry.proofKey),
         entry.ownerKeys.map((key, i) => take(owners[i], key)));
       const pair = terminalFacts(entry, d, proof, terminal);
+      if (terminal.status === DISCONNECTED) {
+        noConnectedWork(after, entry.callKey);
+        const settled = take(events, pair.eventKey);
+        verifyDisconnected(pair, terminal, settled, started);
+        identities.push([entry.callKey, settled.PAYLOAD_FINGERPRINT]);
+        continue;
+      }
+      requireEvidence(remaining.delete(entry.callKey) && terminal.conversationEndedAt <= terminals.facts.observedAt);
       const { event, conversation } = pair;
       immutable(take(conversations, conversation.EVENT_KEY), conversation);
       const settled = take(events, event.EVENT_KEY);
@@ -975,8 +1050,8 @@ function createTerminalReader(input, runtime) {
     // Independent of signer ordering and the one-time read challenge. No
     // report, delivery or financial authority is granted by this comparison.
     identities.sort(([a], [b]) => a < b ? -1 : 1);
-    const result = Object.freeze({ status: 'InventoryVerifiedReportHeld', connectedCalls: identities.length,
-      inFlightOvershoot: Math.max(0, identities.length - d.callLimit),
+    const result = Object.freeze({ status: 'InventoryVerifiedReportHeld', connectedCalls: windows.size,
+      inFlightOvershoot: Math.max(0, windows.size - d.callLimit),
       inventoryDigest: seal('inventory', scope, d.stoppedAt, d.stopReason, d.countVersion,
         JSON.stringify(identities), canonicalJson(deployment)) });
     return compareSources || prepareSources ? reportSources(d, deploymentRow, deployment, before, started, result) : result;
