@@ -48,6 +48,11 @@ function challengeScope(binding) {
   };
 }
 
+function challengeQuery({ registration, operation }) {
+  return 'SELECT * FROM ' + TABLE + " WHERE OPERATION_KEY = '" + registration
+    + "' OR OPERATION_KEY = '" + operation + "' LIMIT 3";
+}
+
 function candidatePin(binding, candidate) {
   exact(candidate, ['signingKey', 'proofKey', 'mailFrom', 'qaMailbox']);
   const { signingKey, proofKey, mailFrom, qaMailbox } = candidate;
@@ -105,6 +110,60 @@ function verifyChallengeProof({ binding, rows, candidate } = {}) {
   finally { wipe(candidate); }
 }
 
+// The delivery host supplies the independently reviewed rule and a protected
+// reader for disposable keys. A signing key alone cannot authorize a receipt.
+// Authenticate the original bytes before querying either enrollment slot.
+function createAliasVerifier({ qualification, auditor, projectId, origin, mailFrom, qaMailbox, now, separateKeys }) {
+  const fields = ['binding', 'observedRuleDigest', 'readCandidate'];
+  exact(qualification, fields);
+  const { binding, observedRuleDigest, readCandidate } = qualification;
+  const scope = challengeScope(binding);
+  const pins = Object.freeze({ ...binding });
+  const config = auditor.config;
+  const query = challengeQuery(scope);
+  check(pins.projectId === projectId && pins.origin === origin && observedRuleDigest === pins.ruleDigest
+    && typeof readCandidate === 'function' && typeof now === 'function' && typeof auditor.zcql === 'function');
+  function active(signal) {
+    signal.throwIfAborted();
+    const at = now();
+    check(Number.isSafeInteger(at) && at >= pins.expiresAt && auditor.config === config
+      && Object.isFrozen(config) && config.projectId === projectId && config.environment?.toLowerCase() === 'development'
+      && qualification.binding === binding && qualification.observedRuleDigest === observedRuleDigest
+      && qualification.readCandidate === readCandidate && FIELDS.every(name => binding[name] === pins[name]));
+    return at;
+  }
+  async function authenticate(raw, rawHeaders, signal) {
+    const receivedAt = active(signal);
+    const candidate = await readCandidate(signal);
+    const discard = () => wipe(candidate);
+    try {
+      signal.addEventListener('abort', discard, { once: true });
+      active(signal);
+      const pin = candidatePin(pins, candidate);
+      check(candidate.mailFrom === mailFrom && candidate.qaMailbox === qaMailbox
+        && separateKeys.every(key => !candidate.signingKey.equals(key) && !candidate.proofKey.equals(key)));
+      const match = authenticateAliasEvent({ raw, rawHeaders, secret: candidate.signingKey,
+        from: mailFrom, to: qaMailbox, now: receivedAt });
+      active(signal);
+      const rows = unwrapRows(await auditor.zcql().executeZCQLQuery(query), TABLE);
+      active(signal);
+      // The same key must authenticate the event and the reviewed registration,
+      // including across the asynchronous evidence read.
+      check(candidatePin(pins, candidate) === pin && verifyChallengeProof({ binding: pins, rows, candidate }));
+      return claim => {
+        check(claim.claimed >= pins.expiresAt);
+        return match(claim);
+      };
+    } catch {
+      throw new Error('Mail arrival verification unavailable.');
+    } finally {
+      signal.removeEventListener('abort', discard);
+      discard();
+    }
+  }
+  return Object.freeze({ authenticate, active });
+}
+
 // Discard both buffers before the first SDK operation, even when a
 // dependency stalls or the callback deadline fires during key retrieval.
 function inspect(candidate, binding, active, raw, rawHeaders, operation, reference) {
@@ -133,8 +192,7 @@ function createAliasChallenge({ settings, readCandidate, initialize, ready = dev
   const runtime = /^24\.(\d+)\.(\d+)$/.exec(version);
   check(runtime && (+runtime[1] > 22 || (+runtime[1] === 22 && +runtime[2] >= 1))
     && [readCandidate, initialize, ready, insert, now].every(fn => typeof fn === 'function'));
-  const query = 'SELECT * FROM ' + TABLE + " WHERE OPERATION_KEY = '" + registration
-    + "' OR OPERATION_KEY = '" + operation + "' LIMIT 3";
+  const query = challengeQuery({ registration, operation });
   let spent = false;
 
   return createArrival({ origin, projectId, env, timeoutMs, open(req, signal) {
@@ -191,4 +249,4 @@ function createAliasChallenge({ settings, readCandidate, initialize, ready = dev
   } });
 }
 
-module.exports = { createAliasChallenge, challengeReference, reviewDigest, verifyChallengeProof };
+module.exports = { createAliasChallenge, challengeReference, reviewDigest, verifyChallengeProof, createAliasVerifier };

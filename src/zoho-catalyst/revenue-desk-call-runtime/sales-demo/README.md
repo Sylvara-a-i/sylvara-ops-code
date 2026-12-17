@@ -516,6 +516,21 @@ handler. Never extend the window or clear a claim for a retry.
    without resending. Even a valid proof only qualifies this test. A demo
    arrival still needs the original visit, request and send claim.
 
+For a separately approved demo, pass the reviewed challenge `binding`,
+independently observed `observedRuleDigest` and protected `readCandidate`
+function together as the callback's `qualification`. The callback rejects
+a bare key. It authenticates the original event, then independently reads
+both enrollment slots through the pinned Development auditor and checks
+the sealed proof before looking up the visit. The challenge must have
+closed before the original notification claim. The reader supplies fresh
+disposable buffers for each event and honors cancellation. The tablet
+receives no enrollment keys or inbox authority.
+
+This verifies the saved rule digest supplied by the operator. It cannot
+observe later Mail rule edits. Withdraw the listener on changes to the
+rule, keys or mailbox. Keep it disabled until protected key retrieval,
+the actual limited payload and native readback have passed.
+
 #### Independent inbox receipt
 
 1. Before any submission verify the US Development organization and project,
