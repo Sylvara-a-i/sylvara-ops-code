@@ -94,6 +94,83 @@ function createCrmClient(settings, providers = {}) {
 // A prefill inspection must not inherit the assisted writer, journey
 // initialization, or the full client's secondary Deals module.
 function createCrmReader(settings, providers) {
+  return createReader(settings, providers);
+}
+
+// Only the private broker may supply this independently reviewed sandbox
+// approval. A record ID or an operator's online session alone cannot grant it.
+const BUSINESS_FIELDS = Object.freeze(["Company", "Primary_Service_Area", "Normal_Business_Hours",
+  "Services_Handled", "Modified_Time", "Converted__s", "Entry_Offer", "Free_Test_Contact_Consent",
+  "Intake_Submission_ID"]);
+
+function sameLead(actual, target) {
+  return plain(actual) && Reflect.ownKeys(actual).length === 3 &&
+    ["orgHash", "module", "leadId"].every(key => Object.hasOwn(actual, key) && actual[key] === target[key]);
+}
+
+function conflictingReviewResult(value) {
+  return value?.error != null || value?.code != null || value?.status != null || value?.errors != null ||
+    (value?.info != null && value.info.more_records !== false);
+}
+
+function createLeadBusinessReader(settings, providers, approval, now = Date.now) {
+  const pin = structuredClone(approval);
+  const { target, modifiedTime, issuedAt, expiresAt, serviceChoices: choices } = pin ?? {};
+  const modified = parseCrmReceiptTime(modifiedTime);
+  function matches() {
+    return approval?.synthetic === true && approval.unconverted === true && approval.schemaVerified === true &&
+      approval.automationContained === true && sameLead(approval.target, target) &&
+      settings?.crmOrganizationHash === target.orgHash && settings.deploymentEnvironment === "development" &&
+      settings.crmApiBaseUrl === CRM_API_BASE_URL && approval.modifiedTime === modifiedTime &&
+      approval.issuedAt === issuedAt && approval.expiresAt === expiresAt &&
+      Array.isArray(approval.serviceChoices) && approval.serviceChoices.length === choices.length &&
+      choices.every((s, i) => s === approval.serviceChoices[i]);
+  }
+  if (typeof now !== "function" || target?.module !== "Leads" || typeof target.orgHash !== "string" ||
+      modified === null || !Number.isSafeInteger(issuedAt) || modified > issuedAt ||
+      !Number.isSafeInteger(expiresAt) || expiresAt <= issuedAt || expiresAt - issuedAt > 30 * 60_000 ||
+      !Array.isArray(choices) || !choices.length || choices.length > 100 || new Set(choices).size !== choices.length ||
+      !Array.from(choices).every(s => typeof s === "string" && s.length && s.length <= 120 &&
+        s.trim() === s && !/[,<>\p{C}]/u.test(s)) || !matches()) {
+    fail("Lead review approval is incomplete", { publicCode: "configuration_invalid" });
+  }
+  normalizeCrmRecordId(target.leadId);
+  Object.freeze(target);
+  function current() {
+    const at = now();
+    if (!Number.isSafeInteger(at) || at < issuedAt || at >= expiresAt || !matches()) {
+      fail("Lead review approval changed", { status: 409, publicCode: "context_conflict" });
+    }
+  }
+  current();
+  function project(row) {
+    current();
+    const { Company, Primary_Service_Area, Normal_Business_Hours, Services_Handled: services } = row;
+    const text = (value, limit) => typeof value === "string" && value.trim() === value &&
+      [...value].length <= limit && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\ufffd<>]/u.test(value);
+    // Require the native boolean. Absence of conversion targets or a false
+    // display flag alone does not establish that a Lead is unconverted.
+    if (!BUSINESS_FIELDS.every(name => Object.hasOwn(row, name)) || row.Modified_Time !== modifiedTime ||
+        row.Converted__s !== false || (Object.hasOwn(row, "$converted") && row.$converted !== false) ||
+        [row.Converted_Account, row.Converted_Contact, row.Converted_Deal, row.Converted_Date_Time].some(v => v != null) ||
+        (row.$converted_detail != null && (!plain(row.$converted_detail) || Object.keys(row.$converted_detail).length)) ||
+        row.Entry_Offer !== null || row.Intake_Submission_ID !== null || row.Free_Test_Contact_Consent !== false ||
+        !Company || !text(Company, 200) ||
+        (Primary_Service_Area !== null && !text(Primary_Service_Area, 2000)) ||
+        (Normal_Business_Hours !== null && !text(Normal_Business_Hours, 120)) ||
+        (services !== null && (!Array.isArray(services) || services.length > choices.length ||
+          new Set(services).size !== services.length || !services.every(s => choices.includes(s)) ||
+          !text(services.join(", "), 255)))) {
+      fail("Lead business review is unavailable", { status: 409, publicCode: "context_conflict" });
+    }
+    const fields = Object.freeze({ Company, Primary_Service_Area, Normal_Business_Hours,
+      Services_Handled: services === null ? null : Object.freeze(services) });
+    return Object.freeze({ target, environment: "sandbox", unconverted: true, eligible: true, modifiedTime, fields });
+  }
+  return createReader(settings, providers, { target, current, project });
+}
+
+function createReader(settings, providers, business) {
   const keys = ["deploymentEnvironment", "crmApiBaseUrl", "crmOrganizationHash", "outboundTimeoutMs", "outboundMaxBytes"];
   const { readAuthorizationProvider, fetchImpl } = providers ?? {};
   if (!plain(settings) || Reflect.ownKeys(settings).length !== keys.length ||
@@ -106,11 +183,11 @@ function createCrmReader(settings, providers) {
       typeof fetchImpl !== "function" || typeof readAuthorizationProvider !== "function") {
     fail("CRM reader configuration is invalid", { publicCode: "configuration_invalid" });
   }
-  return buildClient(settings, { readAuthorizationProvider, fetchImpl }, true);
+  return buildClient(settings, { readAuthorizationProvider, fetchImpl }, true, business);
 }
 
 function buildClient(settings, { readAuthorizationProvider, writeAuthorizationProvider,
-  fetchImpl = globalThis.fetch, onDiagnostic }, readerOnly) {
+  fetchImpl = globalThis.fetch, onDiagnostic }, readerOnly, business) {
   const { crmApiBaseUrl, crmOrganizationHash, outboundTimeoutMs, outboundMaxBytes } = settings ?? {};
   const config = Object.freeze({ crmApiBaseUrl, crmOrganizationHash, outboundTimeoutMs, outboundMaxBytes });
   if (config.crmApiBaseUrl !== CRM_API_BASE_URL ||
@@ -156,7 +233,7 @@ function buildClient(settings, { readAuthorizationProvider, writeAuthorizationPr
   async function verifiedAuthorization(write, diagnosticStage, preflight = false) {
     const credential = await resolveAuthorization(write, diagnosticStage);
     const digest = crypto.createHash("sha256").update(credential).digest("hex");
-    if (preflight || verified.get(write) !== digest) {
+    if (business || preflight || verified.get(write) !== digest) {
       // Explicit checks and credential changes invalidate the previous grant,
       // including when verification fails or the original header reappears.
       verified.delete(write);
@@ -184,6 +261,7 @@ function buildClient(settings, { readAuthorizationProvider, writeAuthorizationPr
   }
 
   async function send(url, options, credential, sideEffecting, diagnosticStage) {
+    business?.current();
     try {
       const result = await requestJson(url, {
         ...options,
@@ -193,6 +271,9 @@ function buildClient(settings, { readAuthorizationProvider, writeAuthorizationPr
         maximumBytes: config.outboundMaxBytes,
         sideEffecting,
       }, fetchImpl);
+      if (business && [result.json, result.json?.org?.[0], result.json?.data?.[0]].some(conflictingReviewResult)) {
+        fail("Lead review requires a complete response");
+      }
       const diagnostic = report(diagnosticStage, {
         httpStatus: result.status,
         providerCode: result.json?.data?.[0]?.code ?? result.json?.code,
@@ -241,7 +322,7 @@ function buildClient(settings, { readAuthorizationProvider, writeAuthorizationPr
     }
     const selectedId = normalizeCrmRecordId(recordId);
     const url = new URL(`${config.crmApiBaseUrl}/${selectedModule}/${selectedId}`);
-    url.searchParams.set("fields", READ_FIELDS.join(","));
+    url.searchParams.set("fields", (business ? BUSINESS_FIELDS : READ_FIELDS).join(","));
     const result = await request(url.toString(), {
       method: "GET",
       headers: { Accept: "application/json" },
@@ -257,6 +338,7 @@ function buildClient(settings, { readAuthorizationProvider, writeAuthorizationPr
     }
     const row = result.json.data[0];
     modifiedTime(row.Modified_Time, result.diagnostic);
+    if (business) return business.project(row);
     if (!readerOnly) return Object.freeze({ ...row });
     if (!READ_FIELDS.every(field => Object.hasOwn(row, field))) {
       fail("CRM record projection is incomplete");
@@ -268,6 +350,13 @@ function buildClient(settings, { readAuthorizationProvider, writeAuthorizationPr
     await verifiedAuthorization(false, null, true);
   }
 
+  if (business) return async function read(target) {
+    business.current();
+    if (!sameLead(target, business.target)) {
+      fail("Lead target changed", { status: 409, publicCode: "context_conflict" });
+    }
+    return getRecord("Leads", business.target.leadId);
+  };
   if (readerOnly) return Object.freeze({ getRecord, preflightReaderOrganization });
 
   async function preflightAssistedWrite() {
@@ -445,4 +534,4 @@ function buildClient(settings, { readAuthorizationProvider, writeAuthorizationPr
   });
 }
 
-module.exports = { CrmClientError, READ_FIELDS, createCrmClient, createCrmReader };
+module.exports = { CrmClientError, READ_FIELDS, createCrmClient, createCrmReader, createLeadBusinessReader };

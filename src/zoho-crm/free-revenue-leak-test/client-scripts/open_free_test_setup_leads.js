@@ -1,10 +1,10 @@
 /**
  * Owning workflow: CRM record-bound assisted Form 1 launch.
- * Trigger: Administrator-restricted Leads `Open Free-Test Setup` Client Script button.
+ * Trigger: Administrator-restricted Leads `Start Free-Test Request` Client Script button.
  * Security: The server-side CRM function validates the Catalyst response. This
  * browser boundary independently validates its versioned result and exact URL
  * grammar before using Zoho's supported external-navigation API.
- * Failure: No navigation, retry, response logging, or sensitive error output.
+ * Failure: Give stage-specific guidance without retrying or exposing the link.
  */
 
 const expectedModule = "Leads";
@@ -12,15 +12,37 @@ const functionApiName = "open_free_test_setup_zdk";
 const accessUrlPrefix = "{{FORM1_ACCESS_PUBLIC_URL}}#journeyToken=";
 const recordIdPattern = /^[1-9][0-9]{9,29}$/;
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
+const afterRequest = "Check open tabs and reconcile the original Lead. Do not request another link.";
+let failureMessage = "No link was requested. Reopen the intended Lead and check CRM navigation.";
 let loaderVisible = false;
 let acceptedAccessUrl = "";
+let recordId = "";
 
-try {
-  const moduleApiName = typeof $Page.module === "string" ? $Page.module.trim() : "";
-  const recordId = typeof $Page.record_id === "string" ? $Page.record_id.trim() : "";
-  if (moduleApiName !== expectedModule || !recordIdPattern.test(recordId)) {
+// CRM can change the selected record during a loader or issuer call.
+// Discard a mismatched result even if the original Lead is selected again.
+function requireLaunchContext() {
+  if (
+    typeof $Page.module !== "string" || $Page.module.trim() !== expectedModule ||
+    typeof $Page.record_id !== "string" || $Page.record_id.trim() !== recordId ||
+    typeof $Client.openURL !== "function"
+  ) {
     throw new Error("invalid_page_context");
   }
+}
+
+function requireIssuer() {
+  requireLaunchContext();
+  if (typeof ZDK.Apps.CRM.Functions.execute !== "function") {
+    throw new Error("invalid_issuer_context");
+  }
+}
+
+try {
+  recordId = typeof $Page.record_id === "string" ? $Page.record_id.trim() : "";
+  if (!recordIdPattern.test(recordId)) {
+    throw new Error("invalid_lead");
+  }
+  requireIssuer();
 
   // The CRM Lead button binds both named inputs from a Map. A plain object
   // reached Deluge with both values empty during the synthetic check.
@@ -31,11 +53,15 @@ try {
   ZDK.Client.showLoader({
     type: "page",
     template: "spinner",
-    message: "Preparing secure Free-Test Setup access...",
+    message: "Opening Free-Test Request...",
   });
   loaderVisible = true;
 
+  requireIssuer();
+  // The server can issue a link even if the call throws or returns an unusable response.
+  failureMessage = "A link may have been issued. " + afterRequest;
   const response = ZDK.Apps.CRM.Functions.execute(functionApiName, parameters);
+  requireLaunchContext();
   if (
     response === null ||
     typeof response !== "object" ||
@@ -80,6 +106,7 @@ try {
     throw new Error("invalid_access_url");
   }
 
+  failureMessage = "Link issued. Opening the form is unconfirmed. " + afterRequest;
   acceptedAccessUrl = accessUrl;
 } catch (error) {
   acceptedAccessUrl = "";
@@ -95,16 +122,13 @@ try {
 
 if (acceptedAccessUrl !== "") {
   try {
+    requireLaunchContext();
     $Client.openURL(acceptedAccessUrl);
   } catch (error) {
-    ZDK.Client.showMessage(
-      "Free-Test Setup could not be opened. No automatic retry was attempted.",
-      { type: "error" },
-    );
+    acceptedAccessUrl = "";
   }
-} else {
-  ZDK.Client.showMessage(
-    "Free-Test Setup could not be opened. No automatic retry was attempted.",
-    { type: "error" },
-  );
+}
+
+if (acceptedAccessUrl === "") {
+  ZDK.Client.showMessage(failureMessage, { type: "error" });
 }
