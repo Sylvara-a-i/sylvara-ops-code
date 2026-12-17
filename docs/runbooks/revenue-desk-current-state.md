@@ -12,7 +12,7 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | Priority and owner | Source and boundary | Observed outside tests | Next proof |
 | --- | --- | --- | --- |
 | v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery. A single account-bound reader now covers route, monitor and conversation checks in synthetic tests | No qualified receiving line, worker read grant or released assistant | Verify the extra read permissions, media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
-| v0.4 · Operator | Private tablet, timed screens and recovery after a lost Stop redirect | Development package and signed-out denial verified. Owner previously exercised Start, Stop and Clean display on iPad. Delayed loads and Stop recovery tested offline | Verify expiry and recovery on Safari, including a second visit and a stale display. Confirm fresh sign-in and saved bookmark reuse. Bind one approved call and measure setup, receipt and visible result |
+| v0.4 · Operator | Private tablet, timed screens and recovery after a lost Stop redirect | Development package and signed-out denial verified. Owner previously exercised Start, Stop and Clean display on iPad. Desktop Development rejected old Start and Stop links during a second visit. Lost responses tested offline | Verify expiry and recovery on Safari, including a second visit and a stale display. Confirm fresh sign-in and saved bookmark reuse. Bind one approved call and measure setup, receipt and visible result |
 | v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with separate demo alias and independent receipt paths | Verified Development domain and sender. One send-only Connection. Empty restricted enrollment table verified. The no-send Job resolved the existing connection. No connected mailbox reader or outgoing rule. The owner diagnostic is closed | Qualify sender eligibility, key enrollment and signed limited payload for the demo. Keep independent receipt, failure recovery and human acknowledgment as separate gates |
 | v0.5 · Assisted onboarding | [Live CRM Lead actions](../../src/zoho-crm/free-revenue-leak-test/README.md#verify-an-assisted-form-1-launch) use the existing assisted request path. [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) sandbox readers remain separate | Desktop launch, both prefill pages, one saved entry, session consumption and the original Lead update verified for a separate fictional trial | Preserve the earlier duplicate rejection. Verify the iPad handoff separately. Qualification, conversion and signed setup remain open |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
@@ -211,8 +211,16 @@ accuracy, physical iPad behavior, routing, notification or call latency.
 current Request page even after a replacement visit. The [return path](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#rehearse-an-assisted-visit)
 now checks the authenticated operator, browser, page and saved revision.
 Source tests cover a replacement after Start, Stop and an office check.
-Verify both old links on Development and the device separately. Keep the
-landing page bookmark and the original journal.
+After [PR #312](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/312),
+the downloaded Development operator matched all 133 files of the merged
+build. Signed-out Prepare returned 401. The landing bookmark opened Prepare
+in authenticated desktop Chrome. During the second fictional visit, the
+first visit’s Start and Stop links both showed “Visit changed” without
+either business. Its old Clean display showed no active visit. The second
+visit still opened correctly and stopped. Independent readback showed
+one continuous chain of two starts and two stops, no active visit and
+unchanged earlier entries, call effects and Mail enrollment. Repeat on
+the physical iPad. Telephone, office actions and inbox delivery remain open.
 
 **Telnyx conversation identity.** The original signed call and the
 [provider conversation](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/telnyx-call-index.js)
@@ -706,6 +714,14 @@ closed inventory after expiry or the call limit. A manual stop committed
 during the final notification read blocks that result. The 26-call test
 preserves the extra in-flight call through private draft preparation.
 No report, CRM update or route change follows from this observation.
+
+**Admission and restoration.** A signed activation could previously admit a
+call without enough evidence to verify restoration. The private reader now
+checks the original route and four distinct verifiers before reserving or
+replaying a call. Synthetic checks cover all six pairs of reused keys, lost
+settings and settlement of the original sealed call exactly once. Preserve
+the original reader until earlier calls settle. No carrier has restored a
+line in this test.
 
 Connected calls stay unresolved until the private intake reader
 matches a signed request and independent final callback confirmation. The
