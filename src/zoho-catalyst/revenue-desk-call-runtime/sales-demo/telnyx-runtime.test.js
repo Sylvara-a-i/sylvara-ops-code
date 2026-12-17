@@ -12,6 +12,7 @@ const { catalystSender, originalMail, mailTarget, fixture, company, keySecret, m
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { createDevelopmentMailSender } = require('./development-mail-transport');
 const { createDevelopmentReceiptReader, createDevelopmentAliasReceiver } = require('./development-receipt-reader');
+const { createDevelopmentLinkedOperator } = require('./development-linked-operator');
 const { createAliasWebhook } = require('./alias-webhook');
 const { createAliasChallenge, challengeReference, reviewDigest } = require('./alias-challenge');
 const { createCatalystEffects, createAliasEffects, createAssignmentEffects, createEffectRows } = require('./catalyst-effects');
@@ -322,6 +323,7 @@ async function linkedTablet(f, readOffice, selection) {
   } }) };
   const session = { config, userManagement: () => ({ getCurrentUser: () => ({ status: 'ACTIVE',
     user_id: '11', email_id: email, role_details: { role_name: 'App User' }, is_confirmed: true }) }) };
+  const initialize = (_, options) => options.scope === 'user' ? session : auditor;
   if (f.catalyst) {
     Object.freeze(writer.config);
     // Exercise the actual operator form and journal. The callback worker
@@ -332,7 +334,7 @@ async function linkedTablet(f, readOffice, selection) {
         method: values ? 'POST' : 'GET', url: values ? '/start' : '/prepare',
         headers: { origin: devOrigin, 'content-type': 'application/x-www-form-urlencoded',
           cookie: '__Host-sylvara-visit=' + '5'.repeat(64) } });
-      await handle(req, res, { initialize: (_, o) => o.scope === 'user' ? session : auditor,
+      await handle(req, res, { initialize,
         env: f.catalyst.env, now: () => NOW - 1, binding: { job: { projectId: '101' }, operatorDigest: operator, origin: devOrigin },
         insertVisit(_, row) {
           journal.push({ ...row, ROWID: '1' });
@@ -370,13 +372,13 @@ async function linkedTablet(f, readOffice, selection) {
     const req = Object.assign(Readable.from(proof ? ['proof=' + proof] : []), {
       method: proof ? 'POST' : 'GET', url, headers: { origin, 'content-type': 'application/x-www-form-urlencoded',
         cookie: '__Host-sylvara-visit=' + '5'.repeat(64) } });
-    await handle(req, res, { initialize: (_, opts) => opts.scope === 'user' ? session : auditor, reconcileOffice,
+    await handle(req, res, { initialize, reconcileOffice,
         env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' }, now: f.config.now, readResult,
         binding: { job: { projectId: '101' }, operatorDigest: operator, origin } });
     return res;
   };
   const selector = { projectId: scope.projectId, operator, revision: scope.revision };
-  return { state, tablet, page, restart, selector, scope, visitKey, writer, auditor, stop, changeVisit,
+  return { state, tablet, page, restart, selector, scope, visitKey, writer, auditor, stop, changeVisit, initialize,
     insertAssignment: tabletOptions.insertAssignment, readApproval: tabletOptions.readApproval };
 }
 
@@ -1171,6 +1173,106 @@ test('a timely alias arrival remains readable after a late empty lookup without 
   assert.doesNotMatch(damaged.body, /window closed|Received by Sylvara/);
   assert.equal(f.provider.rows.size, size);
   assert.equal(f.state.inboxReads, undefined);
+  assert.equal(f.state.submitted.length, 1);
+});
+
+async function linkedPage(operator, url, method = 'GET') {
+  const req = Object.assign(Readable.from([]), { method, url, headers: {
+    origin: devOrigin, cookie: '__Host-sylvara-visit=' + '5'.repeat(64),
+    'content-type': 'application/x-www-form-urlencoded' } });
+  const res = { headers: {}, setHeader(k, v) { this.headers[k] = v; }, end(body) { this.body = body; } };
+  await operator(req, res);
+  return res;
+}
+
+test('linked operator reopens a corrected request and shows only a matching signed alias observation', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true, deferTerminal: true });
+  const { f, device, post, terminal } = fixture;
+  const transport = { initialize: device.initialize, ready: () => true };
+  const host = aliasHost(fixture);
+  const confirm = host.readConfirmation;
+  let deadline;
+  host.readConfirmation = (key, signal) => { deadline = signal; return confirm(key, signal); };
+  const operator = createDevelopmentLinkedOperator(host, transport);
+  const waiting = await linkedPage(operator, '/server/demo_operator/request');
+  assert.equal(waiting.statusCode, 200);
+  assert.match(waiting.body, /Waiting for a verified request/);
+  const refresh = /href="([^"]+)">Check for request/.exec(waiting.body)[1];
+  assert.equal(await post(terminal), 200);
+  const commands = f.commands.length;
+  const attempts = f.provider.state.attempts.length;
+  const before = new Map(f.provider.rows);
+  const pending = await linkedPage(operator, refresh);
+  assert.equal(pending.statusCode, 200);
+  assert.equal(deadline.aborted, true); // The existing operator owns the lookup lifetime.
+  assert.match(pending.body, /Confirmed callback/);
+  assert.ok(pending.body.includes(finalNumber));
+  assert.doesNotMatch(pending.body, /555-?0107|Received by Sylvara|check-inbox|check-office/);
+  assert.deepEqual(f.provider.rows, before);
+  assert.equal(f.provider.state.attempts.length, attempts);
+  const display = /href="(\/server\/demo_operator\/display\/[a-f0-9]{64})"/.exec(pending.body)[1];
+  assert.equal(await aliasPost(fixture)(), 200);
+  const restart = createDevelopmentLinkedOperator(aliasHost(fixture), transport);
+  const observed = await linkedPage(restart, display);
+  assert.equal(observed.statusCode, 200);
+  assert.ok(observed.body.includes(finalNumber));
+  assert.match(observed.body, /Received by Sylvara/);
+  assert.match(observed.body, /Demo mailbox only/);
+  assert.doesNotMatch(observed.body, /555-?0107|Verified ·|Acknowledged ·|check-inbox|check-office/);
+  f.provider.state.unavailable = true;
+  assert.match((await linkedPage(restart, '/request')).body, /verification on hold/);
+  assert.match((await linkedPage(restart, '/prepare')).body, /Stop/);
+  f.provider.state.unavailable = false;
+  f.state.confirmation.result.callbackNumber = '+12025550107';
+  assert.match((await linkedPage(restart, '/request')).body, /verification on hold/);
+  assert.doesNotMatch((await linkedPage(restart, display)).body, /Fictional slow drain|Received by Sylvara|5550109/);
+  assert.match((await linkedPage(restart, '/prepare')).body, /Stop/);
+  device.stop();
+  assert.equal((await linkedPage(restart, refresh)).statusCode, 409);
+  assert.doesNotMatch((await linkedPage(restart, display)).body, /Fictional slow drain|Received by Sylvara|5550109/);
+  assert.deepEqual([...f.provider.rows.values()].filter(row => !before.has(row.OPERATION_KEY)).map(row => row.KIND),
+    ['alias_arrival']);
+  assert.equal(f.commands.length, commands);
+  assert.deepEqual(f.provider.state.attempts.slice(attempts), ['alias_arrival']);
+  assert.equal(f.state.inboxReads, undefined);
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('linked operator requires a reader-only alias role, Development transport and the original App User', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true });
+  const { device, f } = fixture;
+  const host = aliasHost(fixture);
+  const transport = { initialize: device.initialize, ready: () => true };
+  assert.equal(createDevelopmentLinkedOperator({ enabled: false }), undefined);
+  for (const invalid of [receiptHost(fixture), aliasHost(fixture, true),
+    { ...host, telnyx: { ...host.telnyx, effects: Object.freeze({ ...host.telnyx.effects }) } },
+    { ...host, readResult() {} }, { ...host, submit() {} }, { ...host, reconcileOffice() {} }]) {
+    assert.throws(() => createDevelopmentLinkedOperator(invalid, transport));
+  }
+  const reads = f.provider.state.reads;
+  const scopes = [];
+  const initialize = (_, options) => {
+    scopes.push(options.scope);
+    return { config: device.auditor.config, userManagement: () => ({ getCurrentUser: () => ({
+      status: 'ACTIVE', user_id: '22', email_id: 'other@example.invalid', role_details: { role_name: 'App User' },
+      is_confirmed: true }) }) };
+  };
+  const unavailable = createDevelopmentLinkedOperator(host, { initialize, ready: () => false });
+  assert.equal((await linkedPage(unavailable, '/request')).statusCode, 503);
+  assert.deepEqual(scopes, []);
+  const other = createDevelopmentLinkedOperator(host, { initialize, ready: () => true });
+  assert.equal((await linkedPage(other, '/request')).statusCode, 403);
+  assert.deepEqual(scopes, ['user']);
+  host.enabled = false;
+  assert.equal((await linkedPage(other, '/prepare')).statusCode, 503);
+  assert.deepEqual(scopes, ['user']);
+  host.enabled = true;
+  const operator = createDevelopmentLinkedOperator(host, transport);
+  for (const path of ['/admit', '/final-intake', '/arrival', '/check-office']) {
+    assert.equal((await linkedPage(operator, path, 'POST')).statusCode, 404);
+  }
+  assert.match((await linkedPage(operator, '/prepare')).body, /Stop/);
+  assert.equal(f.provider.state.reads, reads);
   assert.equal(f.state.submitted.length, 1);
 });
 

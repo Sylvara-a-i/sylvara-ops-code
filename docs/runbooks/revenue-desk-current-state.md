@@ -435,8 +435,13 @@ visit. The journal and effect rows matched the prior observations.
 
 The [isolated receipt reader](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-receipt-reader.js)
 is source only. Synthetic callbacks exercise an authenticated display with
-fresh reconstruction, bounded Mail reads and an independent receipt. The
-installed standalone package has no linked reader. Check the hosted
+fresh reconstruction, bounded Mail reads and an independent receipt.
+The [linked operator](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-linked-operator)
+adds a separate read-only result path in source. A synthetic visit moved
+from waiting to a corrected request and a signed demo alias observation.
+After Stop, the old links exposed no request. This does not establish
+independent inbox delivery or office acknowledgment.
+The installed standalone package has no linked reader. Check the hosted
 deadline, route and receipt on an approved call before enabling that path.
 The linked view now uses the shorter telephone deadline for waiting,
 request, display and office actions. Synthetic tests include expiry during

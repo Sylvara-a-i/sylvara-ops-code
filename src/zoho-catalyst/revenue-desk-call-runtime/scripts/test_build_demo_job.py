@@ -208,6 +208,37 @@ class DevelopmentBuildTests(unittest.TestCase):
             with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
                 builder.source_files(**{mode: True})
 
+    def test_linked_reader_loads_from_only_its_reviewed_files(self):
+        files = builder.linked_reader_files()
+        self.assertIn(builder.RECEIPT_SCHEMA, files)
+        self.assertNotIn(builder.OPERATOR_ENTRY, files)
+        self.assertNotIn(builder.RECEIPT_SCHEMA, builder.source_files(operator=True))
+        self.assertNotIn(builder.LINKED_READER, builder.source_files(operator=True))
+        self.assertFalse(any(name.endswith("-binding.json") for name in files))
+        # A require-only smoke test misses the lazy SQLite dependency.
+        script = """
+            const {createDevelopmentLinkedOperator} = require('./sales-demo/development-linked-operator');
+            const {withReceiptView} = require('./sales-demo/ledger');
+            if (typeof createDevelopmentLinkedOperator !== 'function') process.exit(1);
+            withReceiptView(Date.now, () => false, ledger => {
+                if (ledger.ownerVisit('unassigned') !== undefined) process.exit(1);
+            }).catch(() => process.exit(1));
+        """
+        node, env = builder.build_node()
+        with tempfile.TemporaryDirectory() as folder:
+            for name, content in files.items():
+                path = Path(folder) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+            subprocess.run([node, "--no-global-search-paths", "--permission", "--allow-fs-read=.", "-e", script],
+                           cwd=folder, env=env, check=True, timeout=15)
+
+    def test_reader_rejects_missing_schema_or_unrelated_entry(self):
+        for sources in [builder.LINKED_SOURCES - {builder.RECEIPT_SCHEMA},
+                        builder.LINKED_SOURCES | {builder.OPERATOR_ENTRY}]:
+            with patch.object(builder, "LINKED_SOURCES", sources), self.assertRaises(SystemExit):
+                builder.linked_reader_files()
+
     def test_disjoint_archives_without_installing_sdk_or_running_handlers(self):
         current = current_job()
         enrollment_sources = {

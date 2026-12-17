@@ -331,6 +331,35 @@ proof. A surviving reservation also blocks a replacement send claim.
 The standalone rehearsal keeps its local counter and cannot acquire a
 linked check.
 
+### Private linked operator
+
+For the demo alias, a trusted Development host calls
+`createDevelopmentLinkedOperator(reader)` from the
+[linked operator](development-linked-operator.js). Supply only the reviewed
+reader settings described below, including a writer-free
+`createAliasEffects` store and the independent auditor. Keep the reader
+disabled until its private inputs are qualified. The factory returns no
+handler when disabled. Never load settings from a request. Use the default
+Catalyst transport on the host. The optional transport argument is for
+isolated tests.
+
+Start and Stop keep their existing visit permissions. The tablet cannot
+assign a call, start a conversation, send mail, query an inbox or record a
+human action. The separate signed receiver owns the demo arrival record.
+Refresh the waiting link after the call and reopen Clean display after
+that observation. Verify the final corrected callback and **Received by
+Sylvara** label. Stop the visit and verify that both links hide the request.
+
+Run `python -B scripts/test_build_demo_job.py` from the runtime directory.
+The package test loads the isolated library and opens a disposable receipt
+view from the reviewed schema. The shared replay code also imports
+producer modules. Keep the corresponding command and send credentials
+out of this host. This library has no deployment target. The existing
+`--operator` build remains the standalone practice entry. Before a linked
+deployment, qualify the actual private host, independent evidence sources,
+exact package and cold lookup time. Retain the verified practice archive
+for rollback.
+
 The [private Development reader](development-receipt-reader.js) supplies
 `readResult` only to an authenticated host. Leave it disabled in the
 standalone operator package. Require a reviewed Development binding, the
