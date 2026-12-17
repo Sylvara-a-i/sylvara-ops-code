@@ -42,6 +42,26 @@ cross-application handoff requires separate verification.
 
 ## Verify an assisted Form 1 launch
 
+**Live CRM trial.** Use the approved fictional Lead on the Standard
+layout. Verify the live organization independently. The existing launcher
+uses a Development issuer. Verify its destination and the organization
+reached by the installed writer before issuing anything. Do not redirect a
+sandbox Connection, relax an organization check or change a shared webhook.
+Keep routing, conversion and billing off.
+
+For a new trial, confirm the fixture has no previous intake, offer or
+consent. Check active create and edit rules, including scheduled actions.
+Record any expected internal tasks before submission. If a different trial
+is held, retain both its CRM and Forms evidence. Never clear its intake
+identifier or edit its email to make another test pass.
+
+After a launcher change, reopen the saved source and compare it to the
+reviewed revision with the existing private destination. Verify both
+button profiles, layouts and script associations, then compare the Lead
+and timeline to the pre-change read. This check needs no button execution.
+On a mismatch, stop using the action and restore only the previously
+verified script with its original binding. Never replay an uncertain issue.
+
 **Private operator check.** Before issuing a link, check the intended email
 in the correct CRM organization, including converted Leads. Verify any
 exact match belongs to the selected Lead. If another Lead matches, search
