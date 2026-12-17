@@ -4,8 +4,10 @@
 
 The [private Job](mail-connection.js) checks whether the pinned SDK can
 resolve the one reviewed Development connection into the expected
-authorization header. Its only output is Job success or failure. The Job
-has no email request, inbox query, HTTP handler or data store operation.
+authorization header. The Job returns only success or failure. On a
+handled failure it attempts to record one fixed stage label in Development
+Application Logs. The Job has no email request, inbox query, HTTP handler
+or data store operation.
 Successful resolution alone cannot prove the account, actual grant,
 approved sender, delivery or receipt.
 
@@ -15,16 +17,22 @@ approved sender, delivery or receipt.
    runtime. Do not enable debugging or change a Connection to pass a test.
 2. Use the existing [builder](../../scripts/build-demo-job.py) with only
    `--mail-connection`, `--binding` and `--output`. Keep the JSON and ZIP
-   outside Git. The binding accepts string `projectId`, `poolId` and
-   `connectionLinkName` plus integer UTC milliseconds `opensAt` and
-   `expiresAt`. The interval and remaining lifetime are at most two hours.
+   outside Git. Pin the existing `projectId`, `poolId` and `functionId`
+   as decimal strings, the `connectionLinkName` and a fresh `jobName`
+   starting with a letter and containing at most 20 letters, digits or
+   underscores. Use a unique random suffix. Set `opensAt` and `expiresAt`
+   in integer UTC milliseconds. The interval and remaining lifetime
+   are at most two hours.
    Compare the two builds and confirm the only application files are this
    entry, its private binding and the existing SDK transport guard.
 3. Verify the installed `demo_mail_connection` Job, exact function ID,
-   pool and lack of a public route. Submit one authorized immediate
-   Function Job with zero retries, no callback and only
-   `{"mode":"verify_mail_connection"}`. The SDK can retry a transport read
-   internally. The in-memory latch protects a single worker only.
+   pool and lack of a public route. A fresh approval must cover one
+   immediate Function Job with that exact name, zero retries, no custom
+   headers, no callback and only `{"mode":"verify_mail_connection"}`.
+   This includes a scheduler read of the executing Job and then a
+   connection lookup. The SDK can retry transport reads internally.
+   A name is a correlation check, not a uniqueness guarantee. The
+   in-memory latch protects a single worker only.
 4. Check completion by the original Job ID and confirm project, pool,
    target, retries and no notification. Development reports the original
    Job as its own parent. Reject a different parent or any retry count
@@ -35,6 +43,48 @@ approved sender, delivery or receipt.
    that Job. Leave it unscheduled and let the private interval expire.
    Do not resubmit, enable mail delivery or treat the result as evidence
    of receipt.
+
+### Verify the running Job
+
+The host supplies the Job ID. The pinned SDK uses
+`app.jobScheduling().job().getJob(id)` for
+[Get Job By ID](https://docs.catalyst.zoho.com/en/api/code-reference/job-scheduling/job/get-job/).
+The REST operation lists `ZohoCatalyst.job.READ`. The Job uses its
+existing SDK identity. Do not expand the Mail connection or grant
+additional permissions. Whether the deployed worker can read its own
+record while running is unverified.
+
+The authoritative record must show the same running original Job, zero
+retries, the pinned project, pool, Function ID, target name and Job name,
+the exact mode, API origin, no custom headers and no external destination.
+Missing invocation metadata cannot replace this mandatory read. Reject
+conflicting invocation fields. Only known SDK header names with matching
+values in the explicit host context can appear on the invocation.
+The scheduler itself must report an empty custom header map.
+
+Both reads share the existing deadline. A failed scheduler read, timeout,
+unexpected status or incomplete binding holds the check before the
+connection lookup. Reconcile the final result independently even when
+the in-process check succeeded.
+
+### Diagnose a held check
+
+[Job Functions](https://docs.catalyst.zoho.com/en/serverless/help/functions/job-functions/)
+support [application logging](https://docs.catalyst.zoho.com/en/devops/help/logs/pushing-to-logs/).
+For an approved check on this revision, filter the existing private
+Development Application Logs by function, execution window and
+`MAIL_CHECK_HELD/`. Keep only the constant label if the match is unique.
+Do not enable debugging, inspect secrets or export raw logs. If the label
+is absent or ambiguous the cause remains unknown.
+
+The label identifies the failed check, not the underlying cause.
+`metadata_headers` or `metadata_route` can indicate conflicting invocation
+metadata. The CLI's local Job adapter constructs its own metadata.
+`scheduler` and `scheduler_timeout` identify issues during the read.
+`scheduler_identity` and `scheduler_metadata_*` indicate failed checks
+on the returned record. `lookup` and `timeout` cannot establish
+whether the SDK reached the service. `response` indicates an unexpected
+result shape. Preserve the hold and investigate without resubmitting.
 
 ## Separate encrypted stop check
 

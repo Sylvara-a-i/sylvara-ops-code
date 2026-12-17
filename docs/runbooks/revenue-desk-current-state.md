@@ -103,6 +103,28 @@ Follow the [assisted launch checks](../../src/zoho-crm/free-revenue-leak-test/RE
 Keep this test closed. Never direct a sandbox-only worker at the live
 organization.
 
+**Subsequent assisted check.** After the approved Name setting correction,
+desktop Chrome at tablet width preserved spelling, the corrected company
+and the three service-area ZIP codes including leading zeroes on page two.
+A separate approved correction on the same response resulted in one
+matching saved Forms entry. That proves Forms persistence only. The
+associated Catalyst session remained submitting without a consumption
+receipt. Independent CRM readback found no corresponding update or
+recorded contact consent. The email already exists on a different Lead
+and the field requires uniqueness. This is a conflict, but the actual
+failure stage remains unverified. Check uniqueness privately before the
+next assisted session and after email changes. Reconcile the original
+submission before recovery. Do not resubmit, reissue, change the other
+Lead or start conversion. The physical iPad handoff remains open.
+
+**Public inquiry and portal.** The public request page loaded but its
+embedded form displayed an unavailable message. Keep public acquisition
+separate from assisted entry. The owner has a private repair guide.
+Creator Development metadata identified five existing customer pages.
+Retain native navigation, dashboard panels and the Billing Portal action.
+Local layouts do not prove installation or customer permissions. Keep
+administrative reports, invitations and customer access off the release path.
+
 **Operator package.** The standalone Development update after PR #277
 matched the reviewed archive file for file. Authentication stayed enabled,
 signed-out reads and submissions were denied, and both stored histories
@@ -153,6 +175,15 @@ the exact hosted failure point remains unknown. The corrected source
 pins the original ID and rejects a different parent or any retry.
 The operator, peer functions, existing rows and schedules were unchanged.
 Keep the first check closed. No message was sent.
+
+The separately approved follow-up after [PR #288](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/288)
+also matched the reviewed build and ended in failure with zero retries.
+The failure stage is unknown. Neither check can be reused. The next
+[source revision](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-job/README.md#verify-the-running-job)
+checks the executing Job through the scheduler before connection lookup
+and limits diagnostics to a fixed stage label. It has no send path.
+Installation and an additional Job need separate approval. Confirm the
+existing managed identity can read its running Job without a new grant.
 
 **Demo alias arrival.** The Mail configuration screen offered an exact
 Delivered To, sender, subject prefix, all-conditions matching and limited

@@ -9,9 +9,11 @@ const synthetic = () => 'Zoho-oauthtoken ' + randomBytes(24).toString('hex');
 const response = () => ({ headers: { Authorization: synthetic() }, parameters: {} });
 
 function fixture() {
-  const binding = { projectId: '11', poolId: '22', connectionLinkName: 'Synthetic_Reader',
+  const binding = { projectId: '11', poolId: '22', functionId: '33', jobName: 'synthetic_mail_01',
+    connectionLinkName: 'Synthetic_Reader',
     opensAt: 1000, expiresAt: 7_201_000 };
-  const state = { now: 1000, closes: [], reads: [], initialized: 0, ready: true, lookup: response };
+  const state = { now: 1000, closes: [], jobs: [], reads: [], reports: [], initialized: 0, ready: true,
+    lookup: response };
   const project = { id: '11', environment: 'development' };
   const pool = { id: 22, type: 'Function' };
   const params = { mode: 'verify_mail_connection' };
@@ -19,6 +21,10 @@ function fixture() {
     target_details: { target_name: 'demo_mail_connection', id: '33' },
     jobpool_id: '22', job_config: { number_of_retries: 0, retry_interval: 0 }, params };
   const details = { job_id: '77', retried_count: null, parent_job_id: '', job_meta_details: meta };
+  const record = { job_id: '77', retried_count: 0, parent_job_id: '77', job_status: 'RUNNING',
+    job_meta_details: structuredClone({ ...meta, id: '99', job_name: binding.jobName,
+      source_details: { source_name: 'API' }, jobpool_details: { ...pool, project_details: project } }) };
+  state.readJob = () => record;
   const job = { getProjectDetails: () => project, getJobpoolDetails: () => pool,
     getJobDetails: () => details, getJobMetaDetails: () => meta, getAllJobParams: () => params };
   const context = { headers: { 'x-zc-projectid': '11', 'x-zc-environment': 'Development' },
@@ -26,12 +32,19 @@ function fixture() {
     closeWithFailure: (...args) => { state.closes.push(['hold', ...args]); } };
   const app = { config: { projectId: '11', environment: 'Development' },
     credential: { strictScope: true, getCurrentUser: () => 'admin' },
+    jobScheduling: () => ({ job: () => ({ getJob(...args) {
+      state.jobs.push(args);
+      assert.ok(Object.isFrozen(app.config));
+      return state.readJob();
+    } }) }),
     connections: () => ({ getConnectionCredentials(...args) {
+      assert.deepEqual(state.jobs, [['77']]);
       state.reads.push(args);
       assert.ok(Object.isFrozen(app.config));
       return state.lookup();
     } }) };
   const options = { binding, version: '24.22.1', now: () => state.now, ready: () => state.ready,
+    report: (...args) => state.reports.push(args),
     env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' },
     initialize(ctx, scope) {
       state.initialized++;
@@ -40,7 +53,7 @@ function fixture() {
       return app;
     } };
   const run = () => createMailConnectionJob(options);
-  return { state, options, binding, job, project, pool, params, app, context, meta, details,
+  return { state, options, binding, job, project, pool, params, app, context, meta, details, record,
     run, invoke: (handler = run()) => handler(job, context) };
 }
 
@@ -60,9 +73,196 @@ test('one private SDK lookup closes with status only for both native pool access
     }
     await f.invoke();
     assert.equal(f.state.initialized, 1);
+    assert.deepEqual(f.state.jobs, [['77']]);
     assert.deepEqual(f.state.reads, [['Synthetic_Reader']]);
     assert.deepEqual(f.state.closes, [['pass']]);
+    assert.deepEqual(f.state.reports, []);
   }
+});
+
+test('only exact running status from REST or the SDK enum qualifies both Job surfaces', async () => {
+  for (const status of ['Running', 'RUNNING', 'running', 'RUNNING ', 'Running\n', ['RUNNING'], null]) {
+    for (const surface of ['details', 'record']) {
+      const f = fixture();
+      f[surface].job_status = status;
+      const accepted = status === 'Running' || status === 'RUNNING';
+      await f.invoke();
+      assert.deepEqual(f.state.closes, [[accepted ? 'pass' : 'hold']]);
+      assert.equal(f.state.reads.length, accepted ? 1 : 0);
+    }
+  }
+});
+
+test('optional execution fields on each metadata surface cannot contradict the original Job', async () => {
+  for (const surface of ['invocation', 'nested', 'scheduler']) {
+    for (const conflict of [null, { job_id: '99' }, { parent_job_id: '99' }, { retried_count: 1 },
+      { project_id: '88' }, { job_status: 'FAILURE' }]) {
+      const f = fixture();
+      f.details.job_meta_details = structuredClone(f.meta);
+      const meta = { invocation: f.meta, nested: f.details.job_meta_details,
+        scheduler: f.record.job_meta_details }[surface];
+      Object.assign(meta, { id: '99', job_id: '77', parent_job_id: '77', project_id: '11',
+        job_status: 'Running', retried_count: 0 }, conflict);
+      await f.invoke();
+      assert.deepEqual(f.state.closes, [[conflict ? 'hold' : 'pass']]);
+      assert.equal(f.state.reads.length, conflict ? 0 : 1);
+    }
+  }
+});
+
+test('CLI-style invocation still requires the original scheduler record and matching host headers', async () => {
+  for (const injected of [false, true]) {
+    const f = fixture();
+    Object.assign(f.details, { parent_job_id: f.details.job_id, retried_count: 0 });
+    // CLI 1.26.0 assembles headers, params and jobpool_details for invocation.
+    // Do not presume this is the exact shape of a hosted Job.
+    f.context.headers['x-zc-admin-cred-token'] = synthetic();
+    const partial = { params: f.params, jobpool_details: { ...f.pool, project_details: f.project } };
+    if (injected) partial.headers = { ...f.context.headers };
+    f.details.job_meta_details = partial;
+    f.job.getJobMetaDetails = () => partial;
+    await f.invoke();
+    assert.deepEqual(f.state.jobs, [['77']]);
+    assert.deepEqual(f.state.reads, [['Synthetic_Reader']]);
+    assert.deepEqual(f.state.closes, [['pass']]);
+    assert.deepEqual(f.state.reports, []);
+  }
+});
+
+test('reject unverified, ambiguous or foreign invocation headers without reading the scheduler', async () => {
+  for (const change of [
+    f => { f.meta.headers['x-zc-admin-cred-token'] = synthetic(); },
+    f => { f.context.headers['X-ZC-ADMIN-CRED-TOKEN'] = synthetic(); },
+    f => { f.meta.headers['x-zc-admin-cred-type'] = 'token'; },
+    f => { f.meta.headers.custom = f.context.headers.custom = 'value'; },
+    f => { delete f.meta.headers['x-zc-projectid']; },
+    f => { Object.defineProperty(f.meta.headers, 'unsafe', { get() { throw Error(); } }); }
+  ]) {
+    const f = fixture();
+    f.context.headers['x-zc-admin-cred-token'] = synthetic();
+    f.meta.headers = { ...f.context.headers };
+    change(f);
+    await f.invoke();
+    assert.equal(f.state.initialized, 0);
+    assert.deepEqual(f.state.jobs, []);
+    assert.deepEqual(f.state.reads, []);
+    assert.deepEqual(f.state.closes, [['hold']]);
+    assert.deepEqual(f.state.reports, [['MAIL_CHECK_HELD/metadata_headers']]);
+  }
+});
+
+test('complete-looking runtime metadata never substitutes for current independent scheduler proof', async () => {
+  for (const alter of [
+    f => { f.state.readJob = () => undefined; },
+    f => { f.record.job_id = '88'; },
+    f => { f.record.job_name = 'other'; },
+    f => { f.record.jobpool_id = '44'; },
+    f => { f.record.parent_job_id = ''; },
+    f => { f.record.retried_count = null; },
+    f => { f.record.retried_count = 1; },
+    f => { f.record.job_status = 'SUCCESS'; },
+    f => { f.record.job_status = 'PENDING'; },
+    f => { f.meta.id = '88'; },
+    f => { f.details.job_meta_details = { id: '88' }; },
+    f => { f.state.readJob = () => { f.details.job_id = '88'; return f.record; }; },
+    f => { f.state.readJob = () => { f.meta.jobpool_id = '99'; return f.record; }; },
+    f => { f.state.readJob = () => { f.app.credential.strictScope = false; return f.record; }; },
+    f => { f.state.readJob = () => { f.state.now += 4500; return f.record; }; }
+  ]) {
+    const f = fixture();
+    alter(f);
+    await f.invoke();
+    assert.deepEqual(f.state.jobs, [['77']]);
+    assert.deepEqual(f.state.reads, []);
+    assert.deepEqual(f.state.closes, [['hold']], String(alter));
+  }
+});
+
+test('require the exact scheduler purpose, source, pool, project and private Function before lookup', async () => {
+  for (const alter of [
+    m => { delete m.id; },
+    m => { m.job_name = 'other'; },
+    m => { delete m.job_name; },
+    m => { m.source_type = 'Cron'; },
+    m => { m.source_details.source_name = 'Cron'; },
+    m => { m.target_type = 'AppSail'; },
+    m => { m.target_details.id = '44'; },
+    m => { m.target_details.target_name = 'other'; },
+    m => { m.target_id = '44'; },
+    m => { delete m.target_details; },
+    m => { m.jobpool_id = '44'; },
+    m => { m.jobpool_details.id = '44'; },
+    m => { m.jobpool_details.type = 'AppSail'; },
+    m => { m.jobpool_details.project_details.id = '44'; },
+    m => { m.jobpool_details.project_details.environment = 'Production'; },
+    m => { delete m.jobpool_details.project_details; },
+    m => { delete m.job_config; },
+    m => { m.job_config.number_of_retries = 1; },
+    m => { m.job_config.retry_interval = 10; },
+    m => { m.url = 'https://invalid.example'; },
+    m => { m.notify_url = 'https://invalid.example'; },
+    m => { m.request_method = 'POST'; },
+    m => { m.request_body = '{}'; },
+    m => { delete m.headers; },
+    (m, f) => { m.headers = { ...f.context.headers }; },
+    m => { m.params.mode = 'other'; },
+    m => { m.params.job_id = '77'; },
+    m => { delete m.params; }
+  ]) {
+    const f = fixture();
+    alter(f.record.job_meta_details, f);
+    await f.invoke();
+    assert.deepEqual(f.state.jobs, [['77']]);
+    assert.deepEqual(f.state.reads, []);
+    assert.deepEqual(f.state.closes, [['hold']], String(alter));
+  }
+});
+
+test('timeout on scheduler read cannot trigger a delayed connection lookup', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture();
+  const pending = Promise.withResolvers();
+  f.state.readJob = () => pending.promise;
+  const invoked = f.invoke();
+  t.mock.timers.tick(4500);
+  await invoked;
+  pending.resolve(f.record);
+  await Promise.resolve();
+  assert.deepEqual(f.state.jobs, [['77']]);
+  assert.deepEqual(f.state.reads, []);
+  assert.deepEqual(f.state.closes, [['hold']]);
+  assert.deepEqual(f.state.reports, [['MAIL_CHECK_HELD/scheduler_timeout']]);
+});
+
+test('Application Logs receive a single constant on failure even for hostile SDK errors', async t => {
+  const reports = [];
+  const log = t.mock.method(console, 'log', (...args) => { reports.push(args); });
+  for (const [stage, change] of [
+    ['job_identity', f => { f.details.parent_job_id = '88'; }],
+    ['metadata_target', f => { f.meta.target_details.target_name = synthetic(); }],
+    ['metadata_policy', f => { f.meta.job_config.number_of_retries = 1; }],
+    ['initialize', f => { f.options.initialize = () => { throw new Error(synthetic()); }; }],
+    ['scheduler', f => { f.state.readJob = async () => { throw new Error(synthetic()); }; }],
+    ['scheduler_identity', f => { f.record.parent_job_id = '88'; }],
+    ['scheduler_metadata_headers', f => { f.record.job_meta_details.headers = { arbitrary: synthetic() }; }],
+    ['lookup', f => { f.state.lookup = async () => { throw { get message() { throw new Error('unsafe'); } }; }; }],
+    ['response', f => { f.state.lookup = () => ({ ...response(), extra: synthetic() }); }],
+    ['window', f => { f.state.lookup = () => { f.state.now += 4500; return response(); }; }]
+  ]) {
+    const f = fixture();
+    delete f.options.report;
+    change(f);
+    await f.invoke();
+    assert.deepEqual(reports.splice(0), [['MAIL_CHECK_HELD/' + stage]]);
+    assert.deepEqual(f.state.closes, [['hold']]);
+  }
+  log.mock.restore();
+  const f = fixture();
+  f.options.report = () => { throw new Error('unavailable'); };
+  f.state.ready = false;
+  await f.invoke();
+  assert.deepEqual(f.state.closes, [['hold']]);
+  assert.deepEqual(f.state.reads, []);
 });
 
 test('direct Catalyst Job may identify itself as parent only on the original attempt', async () => {
@@ -106,6 +306,10 @@ test('no SDK initialization for invalid scope, time, runtime, link, Job or expli
     f => { f.state.now = f.binding.expiresAt; },
     f => { f.binding.projectId = 11; },
     f => { f.binding.poolId = '022'; },
+    f => { f.binding.functionId = 33; },
+    f => { f.binding.jobName = 'extra/path'; },
+    f => { f.binding.jobName = 'x'.repeat(21); },
+    f => { f.binding.jobName = 'x\n'; },
     f => { f.binding.connectionLinkName = 'other/link'; },
     f => { f.binding.extra = true; },
     f => { f.options.version = '24.22.0'; },
@@ -128,6 +332,13 @@ test('no SDK initialization for invalid scope, time, runtime, link, Job or expli
     f => { f.meta.target_details.target_name = 'demo_progress_check'; },
     f => { f.meta.target_name = 'demo_progress_check'; },
     f => { f.meta.target_id = '44'; },
+    f => { f.meta.target_details.id = '44'; },
+    f => { f.meta.job_name = 'other'; },
+    f => { f.details.job_status = 'FAILURE'; },
+    f => { f.details.job_name = 'other'; },
+    f => { f.details.jobpool_id = '44'; },
+    f => { f.details.target_id = '44'; },
+    f => { f.details.job_meta_details = { id: '98', notify_url: 'https://invalid.example' }; },
     f => { f.meta.target_details.id = ''; },
     f => { f.meta.jobpool_id = '99'; },
     f => { f.meta.job_config.number_of_retries = 1; },
@@ -218,6 +429,7 @@ test('concurrent invocations share a worker latch and a timed-out SDK lookup can
   const run = f.run();
   const first = f.invoke(run);
   await f.invoke(run);
+  await Promise.resolve();
   assert.deepEqual(f.state.closes, [['hold']]);
   t.mock.timers.tick(10);
   await first;
@@ -225,4 +437,5 @@ test('concurrent invocations share a worker latch and a timed-out SDK lookup can
   await Promise.resolve();
   assert.deepEqual(f.state.reads, [['Synthetic_Reader']]);
   assert.deepEqual(f.state.closes, [['hold'], ['hold']]);
+  assert.deepEqual(f.state.reports, [['MAIL_CHECK_HELD/attempt'], ['MAIL_CHECK_HELD/timeout']]);
 });
