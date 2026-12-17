@@ -402,6 +402,15 @@ conversion time. A new read may have a later observation time. Verify the
 sandbox module readers, native entry and fresh authority independently
 before any external effect. Keep the original Journey inactive.
 
+The private reviewer now checks the lifetime journal identities and
+tables before requesting a signature. An incompatible or changed
+journal blocks issuance. Synthetic tests cover shared identities,
+reused Connections, missing fields and a revision change during review.
+The separate CRM reader and writer are requirements of this implementation.
+Verify the actual permissions, independent identities and physical table
+bindings before installation. A structural check cannot prove entitlement,
+authorize a signature or grant the single Deal update.
+
 The [paired reader check](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md#verify-both-assisted-readers-without-issuing-either-form)
 uses two separate reviewed Connections and reads only organization metadata.
 The original organization-only check remains closed. Two new reader

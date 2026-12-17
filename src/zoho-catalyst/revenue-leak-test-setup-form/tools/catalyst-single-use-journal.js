@@ -28,6 +28,23 @@ function journalScopeDigest({ pinned, intent, storage, material }) {
   return fingerprintSnapshot({ kind: SLOT, pinned, intent, storage, maxReceiptBytes: MAX_RECEIPT_BYTES }, material);
 }
 
+// Check the lifetime journal's stricter separation before requesting a
+// signature. This structural check grants no access or post-entry approval.
+function requireCompatibleJournalStorage(pinned, storage) {
+  exact(storage, "claimTableHash commitTableHash reader inserter");
+  check(hash(storage.claimTableHash) && hash(storage.commitTableHash) &&
+    storage.claimTableHash !== storage.commitTableHash);
+  for (const binding of [storage.reader, storage.inserter]) {
+    exact(binding, "principalHash connectionHash versionHash");
+  }
+  const connections = [storage.reader, storage.inserter, pinned.reader, pinned.writer];
+  const principals = [...connections.map(item => item.principalHash), pinned.auditorPrincipalHash,
+    pinned.reviewerPrincipalHash];
+  check(principals.every(hash) && new Set(principals).size === principals.length &&
+    connections.every(item => hash(item.connectionHash) && hash(item.versionHash)) &&
+    new Set(connections.map(item => item.connectionHash)).size === connections.length);
+}
+
 function bind({ pinned, intent, storage, material, approvedDigest }) {
   check(pinned.environment === "development" && intent.environment === "development" &&
     pinned.action === ACTION && intent.action === ACTION && hash(pinned.projectHash) &&
@@ -41,18 +58,7 @@ function bind({ pinned, intent, storage, material, approvedDigest }) {
     pinned.end <= intent.issuedAt && intent.issuedAt < intent.expiresAt && intent.expiresAt <= pinned.expiresAt &&
     ["dealId", "journeyId", "projectHash", "sourceRevision", "reviewerPrincipalHash", "issueRequestKey",
       "journeyBindingDigest"].every(field => pinned[field] === intent[field]));
-  exact(storage, "claimTableHash commitTableHash reader inserter");
-  check(hash(storage.claimTableHash) && hash(storage.commitTableHash) &&
-    storage.claimTableHash !== storage.commitTableHash);
-  for (const binding of [storage.reader, storage.inserter]) {
-    exact(binding, "principalHash connectionHash versionHash");
-    check(Object.values(binding).every(hash));
-  }
-  const connections = [storage.reader, storage.inserter, pinned.reader, pinned.writer];
-  const principals = [...connections.map(item => item.principalHash), pinned.auditorPrincipalHash,
-    pinned.reviewerPrincipalHash];
-  check(principals.every(hash) && new Set(principals).size === principals.length &&
-    new Set(connections.map(item => item.connectionHash)).size === connections.length);
+  requireCompatibleJournalStorage(pinned, storage);
   check(hash(approvedDigest) && approvedDigest === journalScopeDigest({ pinned, intent, storage, material }));
   return locks({ crmOrganizationHash: pinned.organizationHash, formIdentityHash: pinned.formIdentityHash }, intent);
 }
@@ -263,4 +269,4 @@ function createHistory(options) {
   try { return build(options, false); } catch { throw held(); }
 }
 
-module.exports = { journalScopeDigest, createJournal, createHistory };
+module.exports = { requireCompatibleJournalStorage, journalScopeDigest, createJournal, createHistory };

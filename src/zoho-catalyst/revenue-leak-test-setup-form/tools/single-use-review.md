@@ -27,6 +27,20 @@ Neither mode admits a shared or administrative writer, an unexplained privilege,
 
 ## Required setup before a native attempt
 
+Supply `singleUseBackend.journalStorage` from the private host before Issue.
+It must contain the two distinct physical table digests `claimTableHash` and
+`commitTableHash`, plus `reader` and `inserter` bindings with `principalHash`,
+`connectionHash` and `versionHash`. The lifetime journal requires six distinct
+principals across its reader and inserter, the CRM reader and writer, the
+reviewer and the auditor. The four Connections must be distinct. An auditor
+who also reads CRM can pass the general grant check but cannot use this journal.
+
+The private reviewer checks this structure before CRM reads and checks for
+changes again before issuing the link. It cannot establish actual permissions
+or table isolation. Independently verify those controls and preserve the same
+manifest for the separate post-entry review below. Any change requires a new
+review. The signed decision and the journal's final binding remain mandatory.
+
 1. Reconcile the exact original Journey and all prior effects. Preserve the private preimage for all [required CRM fields](../functions/revenue_leak_test_setup_form/lib/crm-client.js) including both Deal projections and their common version. Match all relationships. Check the original submission, session, OTP, prefill, quarantine, canonical receipt, journal, approval and deployment state before any new activity.
 2. The seven linked answers identified as missing in the retained handoff require separate owner-confirmed preparation before Prefill. Contact needs `Decision_Authority`. Account needs `Legal_Business_Name`, `Phone_System_Provider`, `Primary_Service_Area`, `Normal_Business_Hours`, `Field_Team_Size_Band` and `Services_Handled`. Verify the supported choices, exclude Other services and freeze both complete projections. The writer cannot fill or correct either record.
 3. Require **Alert + Capture Callback** for both urgent and existing-customer handling. Verify email-only alert routing, an approved monitored recipient, time zone, monitoring acknowledgment, callback expectations and normalized phone values. No mobile alert, transfer, suppressed alert or promised callback. No delivery or call is part of this review.

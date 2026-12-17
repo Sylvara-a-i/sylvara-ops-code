@@ -730,7 +730,7 @@ async function privateFixture(t, ledger, isolated) {
           if (isolated.single.httpBudget) config.outboundTimeoutMs = isolated.single.httpBudget;
           const { crmTransport: transport, ...review } = options;
           const singleUseBackend = singleUseFixtureBackend(deps, existing, rows, state, signingBackend, transport,
-            isolated.single.grantMode);
+            isolated.single);
           state.operator = createSingleUseReviewer(deps, { ...review, canonicalAdapter: adapter, singleUseBackend });
         } else {
           state.operator = createIsolatedReviewer(deps, { ...options, isolatedAdapter: adapter,
@@ -1264,7 +1264,8 @@ async function isolatedFixture(t, journal = fakeJournal(), changeContact = false
 
 const unavailable = /^Error: Private staging evidence unavailable$/;
 
-function singleUseFixtureBackend({ config, pins, now }, existing, rows, state, signing, transport, grantMode) {
+function singleUseFixtureBackend({ config, pins, now }, existing, rows, state, signing, transport,
+  { grantMode, configureJournal }) {
   // The independent inventory deliberately includes broader access outside
   // the code boundary. A bare statement that 23 writes are allowed is invalid.
   const hash = value => createHash("sha256").update(value).digest("hex");
@@ -1300,6 +1301,11 @@ function singleUseFixtureBackend({ config, pins, now }, existing, rows, state, s
     storageDigest: hash("four canonical identities"), verifierKeyHash: state.isolation.verifierKeyHash,
     epoch: state.isolation.epoch, start, end, expiresAt: end + 60_000 };
   pinned.form1ReceiptDigest = assistedForm1Digest(assistedForm1Row(pinned), config.workflowKeyMaterial);
+  const managed = label => ({ principalHash: hash(label), connectionHash: hash(label + " connector"),
+    versionHash: hash(label + " version") });
+  state.journalStorage = { claimTableHash: hash("reserve"), commitTableHash: hash("commit"),
+    reader: managed("journal read"), inserter: managed("journal insert") };
+  configureJournal?.(pinned, state);
   state.auditor = pinned.auditorPrincipalHash;
   const independent = state.independent = {
     pinned: structuredClone(pinned),
@@ -1325,7 +1331,7 @@ function singleUseFixtureBackend({ config, pins, now }, existing, rows, state, s
   state.readerBinding = structuredClone(reader);
   const { form1, conversion, ...readers } = assistedReaders(pinned, now);
   Object.assign(state, { form1, conversion });
-  return { ...signing, ...independent, ...readers, fetchImpl: transport.fetchImpl,
+  return { ...signing, ...independent, ...readers, journalStorage: state.journalStorage, fetchImpl: transport.fetchImpl,
     resolveReader: async () => ({ binding: state.readerBinding, authorization: await transport.readAuthorizationProvider() }),
     resolveWriter: async () => ({ binding: state.writerBinding, authorization: await transport.writeAuthorizationProvider() }),
   };
@@ -1433,8 +1439,40 @@ test("single-use binds one disclosed 23-field PUT to signed authorization and fr
 });
 
 const issueHeld = /^Error: Single-use preparation held\. Reconcile before proceeding\.$/;
-function preIssueFixture(t, beforePin) {
-  return isolatedFixture(t, fakeJournal(), false, { beforeIssue: true, grantMode: "minimum", beforePin });
+function preIssueFixture(t, beforePin, configureJournal) {
+  return isolatedFixture(t, fakeJournal(), false, { beforeIssue: true, grantMode: "minimum", beforePin, configureJournal });
+}
+
+test("single-use journal accepts six distinct principals and four distinct Connections before Issue", async t => {
+  const f = await preIssueFixture(t);
+  const { independent: { pinned }, journalStorage } = f.state;
+  const connections = [pinned.reader, pinned.writer, journalStorage.reader, journalStorage.inserter];
+  assert.equal(new Set([...connections.map(row => row.principalHash), pinned.auditorPrincipalHash,
+    pinned.reviewerPrincipalHash]).size, 6);
+  assert.equal(new Set(connections.map(row => row.connectionHash)).size, 4);
+  assert.equal(await f.issue(), "staged");
+  assert.equal(f.rows.Sessions.length, 1);
+  assert.equal(f.rows.Prefills.length + f.rows.Proofs.length + f.rows.Receipts.length +
+    f.journal.events.length + f.state.writes.length, 0);
+});
+
+for (const [reason, change] of Object.entries({
+  "auditor also acting as the CRM reader": p => { p.auditorPrincipalHash = p.reader.principalHash; },
+  "storage reader acting as auditor": (p, s) => { s.journalStorage.reader.principalHash = p.auditorPrincipalHash; },
+  "inserter acting as reviewer": (p, s) => { s.journalStorage.inserter.principalHash = p.reviewerPrincipalHash; },
+  "shared journal principal": (_, { journalStorage: s }) => { s.inserter.principalHash = s.reader.principalHash; },
+  "reused CRM Connection": (p, s) => { s.journalStorage.reader.connectionHash = p.writer.connectionHash; },
+  "reused journal Connection": (_, { journalStorage: s }) => { s.inserter.connectionHash = s.reader.connectionHash; },
+  "reused physical table": (_, { journalStorage: s }) => { s.commitTableHash = s.claimTableHash; },
+  "missing inserter version": (_, s) => { delete s.journalStorage.inserter.versionHash; },
+  "missing journal manifest": (_, s) => { delete s.journalStorage; },
+})) {
+  test("single-use journal holds before Issue on " + reason, async t => {
+    const f = await preIssueFixture(t, undefined, change);
+    await assert.rejects(f.issue, issueHeld);
+    assert.deepEqual(f.rows, { Sessions: [], Prefills: [], Receipts: [], Proofs: [] });
+    assert.equal(f.state.form1.reads + f.state.gets + f.state.writes.length + f.journal.events.length + f.reads(), 0);
+  });
 }
 
 test("single-use rejects incompatible native conversion pins before Issue", async t => {
@@ -1621,6 +1659,9 @@ for (const [reason, change] of Object.entries({
   "production reader": f => f.state.productionRole = "reader",
   "production writer": f => f.state.productionRole = "writer",
   "rotated writer": f => { f.state.onWriteOrg = () => { f.state.writerBinding.versionHash = "8".repeat(64); }; },
+  "rotated journal reader during CRM reads": f => {
+    f.state.onWriteOrg = () => { f.state.journalStorage.reader.versionHash = "8".repeat(64); };
+  },
   "changed Contact": f => f.state.live.contact.Decision_Authority = null,
   "unexpected Contact field": f => f.state.live.contact.Other_Field = "Unselected",
   "unexpected Account field": f => f.state.live.account.Extra = null,
@@ -2334,11 +2375,7 @@ async function lifetimeFixture(t) {
   const f = await singleFixture(t);
   const { deps, state, current, journal } = f;
   const { pinned } = state.independent;
-  const digest = label => createHash("sha256").update(label).digest("hex");
-  const managed = label => ({ principalHash: digest(label), connectionHash: digest(label + " connector"),
-    versionHash: digest(label + " version") });
-  const storage = { claimTableHash: digest("reserve"), commitTableHash: digest("commit"),
-    reader: managed("journal read"), inserter: managed("journal insert") };
+  const storage = state.journalStorage;
   const scope = structuredClone({ pinned, storage, intent: state.intent });
   const material = deps.config.workflowKeyMaterial;
   const approvedDigest = journalScopeDigest({ ...scope, material });
