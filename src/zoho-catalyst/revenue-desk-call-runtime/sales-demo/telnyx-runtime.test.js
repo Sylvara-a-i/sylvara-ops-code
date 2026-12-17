@@ -2001,7 +2001,9 @@ test('stopping a visit while office evidence loads leaves the verified receipt u
 test('separate workers can settle a late tool after hangup and recover an uncertain send without resending', async t => {
   const { f, link, device, next } = await separateWorkers(t);
   f.state.lost = true;
-  await next(f.hangup(), 'waiting');
+  const hangup = f.hangup();
+  await next(hangup, 'waiting');
+  await next(hangup, 'waiting'); // An admitted call still needs its conversation and intake.
   await next(f.ended(), 'waiting');
   const worker = f.cold();
   assert.equal(await worker.tool(f.tool()), 'created');
@@ -2219,18 +2221,73 @@ test('a cold worker holds the prior answer after a new business takes the tablet
   assert.deepEqual(f.commands.map(c => c.action), ['answer']);
 });
 
-test('a cold worker can halt an answered leg without settling it or duplicating the stop', async t => {
+test('a pre-playback hangup survives a lost reply and cold replay without reopening the answered leg', async t => {
   const { f, init } = await beginHandoff(t);
   assert.equal(await f.app.telnyx.receive(init), 'observed');
   const answer = f.packet('answered', 100);
   const stop = f.packet('hangup', 130, { hangup_cause: 'normal_clearing' });
   const peer = f.cold();
-  assert.equal(await peer.receive(stop), 'hold');
-  assert.equal(await peer.receive(stop), 'hold');
+  const offset = f.provider.state.attempts.length;
+  f.provider.state.lose = true;
+  assert.equal(await peer.receive(stop), 'stopped');
+  f.provider.state.lose = false;
+  const terminal = worker => worker.rows('DemoVoiceSteps').filter(row => row.stage === 'call.hangup');
+  const [stamp] = terminal(peer);
+  assert.equal(JSON.parse(stamp.observation).at, NOW + 130);
+  const saved = await f.provider.open().readProgress({ callKey: stamp.callKey, stage: 'hangup' });
+  assert.ok(saved);
+  for (const worker of [peer, f.cold()]) {
+    assert.equal(await worker.receive(stop), 'replay');
+    assert.deepEqual(terminal(worker), [stamp]);
+    assert.deepEqual(await f.provider.open().readProgress({ callKey: stamp.callKey, stage: 'hangup' }), saved);
+    assert.equal(worker.rows('DemoCalls').length, 0);
+    empty({ rows: worker.rows, state: f.state });
+  }
+  assert.deepEqual(f.provider.state.attempts.slice(offset), ['call_stop', 'call_progress']);
   assert.equal([...f.provider.rows.values()].filter(r => r.KIND === 'call_stop').length, 1);
   assert.equal(await f.cold().receive(answer), 'hold');
-  assert.equal(peer.rows('DemoRequests').length, 0);
   assert.deepEqual(f.commands.map(c => c.action), ['answer']);
+});
+
+test('a pre-playback hangup for another leg cannot close or release the answered leg', async t => {
+  const { f, init } = await beginHandoff(t);
+  assert.equal(await f.app.telnyx.receive(init), 'observed');
+  const offset = f.provider.state.attempts.length;
+  const wrong = f.packet('hangup', 90, { call_leg_id: 'other-leg', hangup_cause: 'normal_clearing' });
+  assert.equal(await f.cold().receive(wrong), 'hold');
+  assert.equal(f.provider.state.attempts.length, offset);
+  assert.equal(await f.cold().receive(f.packet('answered', 100)), 'observed');
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start']);
+});
+
+test('blocked, conflicting and damaged pre-playback hangups stay held across restarts', async t => {
+  for (const fault of ['blocked', 'conflict', 'damaged']) {
+    const { f, init } = await beginHandoff(t);
+    assert.equal(await f.app.telnyx.receive(init), 'observed');
+    const [{ callKey }] = f.rows('DemoVoiceCalls');
+    const original = f.packet('hangup', 130, { hangup_cause: 'normal_clearing' });
+    const store = f.provider.open();
+    if (fault === 'blocked') {
+      await store.stopCall(callKey);
+    } else {
+      assert.equal(await f.cold().receive(original), 'stopped');
+      const terminal = [...f.provider.rows.values()].at(-1);
+      assert.equal(terminal.KIND, 'call_progress');
+      if (fault === 'damaged') terminal.SEAL = '0'.repeat(64);
+      else {
+        const before = await store.readProgress({ callKey, stage: 'hangup' });
+        const conflict = f.packet('hangup', 130, { hangup_cause: 'user_busy' });
+        assert.equal(await f.cold().receive(conflict), 'hold');
+        assert.deepEqual(await store.readProgress({ callKey, stage: 'hangup' }), before);
+      }
+    }
+    const restarted = f.cold();
+    assert.equal(await restarted.receive(original), 'hold', fault);
+    if (fault === 'blocked') assert.equal(await store.readProgress({ callKey, stage: 'hangup' }), null);
+    assert.equal(await f.cold().receive(f.packet('answered', 100)), 'hold');
+    assert.deepEqual(f.commands.map(c => c.action), ['answer']);
+    empty({ rows: restarted.rows, state: f.state });
+  }
 });
 
 test('a cold worker cannot begin notice playback if the tablet stops during its command claim', async t => {

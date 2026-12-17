@@ -18,6 +18,7 @@ Automatic provider fallback is disabled.
 | --- | --- | --- |
 | Prepare | Authenticated operator, approved caller and line, one expiring visit and frozen company selection | Reject stale or competing assignments. Revoke the prior tablet session on handoff. |
 | Answer | Independent route and version readback, no default agent, complete static notice, fresh positive keypad input, media isolation and current consent | Refuse early, repeated, ambiguous or absent consent. End the call and verify the physical leg closed. |
+| Caller hangs up before notice | After the answer command is verified, record one signed hangup on the exact reserved leg. Restart and replay the same event. Confirm a delayed answer cannot start playback. | A stop flag alone cannot prove a hangup. Hold missing answer evidence and conflicting observations. Expect no AI, request or message. |
 | Converse | One session, leg, control identity and approved conversation. The tool records only reviewed fields after a final readback. | Stop on drift or withdrawal. Suppress incomplete or conflicting requests. |
 | Settle | Independently confirmed callback, normal terminal evidence, measured duration and one durable service request | Join delayed evidence to the original visit. Hold unknown results for reconciliation. |
 | Notify | One exclusive claim for an eligible request, controlled submission and matching independent inbox evidence | Never automatically resend. Keep acceptance, delivery, office acknowledgment and follow-up separate. |
