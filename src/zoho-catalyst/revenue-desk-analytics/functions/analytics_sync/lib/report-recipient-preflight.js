@@ -6,6 +6,10 @@ function held(){throw Object.assign(new Error('REPORT_RECIPIENT_PREFLIGHT_HELD')
 function unsubscribed(record){
  return ['Unsubscribed_Mode','Unsubscribed_Time'].some(k=>record?.[k]!==undefined&&record[k]!==null&&record[k]!=='');
 }
+function recipientVerificationCurrent(recipient,at){
+ return Number.isSafeInteger(at)&&Number.isSafeInteger(recipient?.verifiedAt)&&recipient.verifiedAt<=at
+  &&Number.isSafeInteger(recipient.expiresAt)&&at<recipient.expiresAt;
+}
 /** Approved request/setup/follow-up email consent is preflight eligibility,
  * never a claim of comprehensive provider suppression clearance. */
 function qualifyReportRecipient({request,contact,native,now}={}){
@@ -46,4 +50,4 @@ function qualifyReportRecipient({request,contact,native,now}={}){
   contactUnsubscribe:[contact.Unsubscribed_Mode??null,contact.Unsubscribed_Time??null]});
  return {status:'provider_enforcement_pending',consentEvidenceDigest,evidenceDigest};
 }
-module.exports={qualifyReportRecipient,unsubscribed};
+module.exports={qualifyReportRecipient,unsubscribed,recipientVerificationCurrent};

@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const {recipientVerificationCurrent}=require('./report-recipient-preflight');
 const HASH = /^[a-f0-9]{64}$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/;
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -26,8 +27,7 @@ function validateSnapshot(value, at) {
     || typeof x.recipient.address !== 'string' || x.recipient.address.length > 254
     || !/^[^\s@<>;,]+@[^\s@<>;,]+\.[^\s@<>;,]+$/.test(x.recipient.address)
     || !HASH.test(x.recipient.verificationDigest)
-    || !Number.isSafeInteger(x.recipient.verifiedAt) || x.recipient.verifiedAt > at
-    || !Number.isSafeInteger(x.recipient.expiresAt) || x.recipient.expiresAt <= at) fail();
+    || !recipientVerificationCurrent(x.recipient,at)) fail();
   for (const k of ['periodStart','periodEnd']) if (!/^\d{4}-\d{2}-\d{2}$/.test(x.binding[k])
     || !Number.isFinite(Date.parse(x.binding[k])) || new Date(x.binding[k]).toISOString().slice(0,10) !== x.binding[k]) fail();
   if (x.binding.periodEnd < x.binding.periodStart) fail();
@@ -164,6 +164,7 @@ function createReportDeliveryControl({store,readSnapshot,authorize,readSummary,s
     const fresh=validateSnapshot(await readSnapshot({dealId:snapshot.binding.dealId,signal}),now());
     active(signal);if(signal.aborted||!same(fresh,snapshot))fail();
     if(await authorize({dealId:snapshot.binding.dealId,actor,action,signal})!==true)fail();active(signal);
+    if(!recipientVerificationCurrent(snapshot.recipient,now()))fail();
     let proof;
     try {proof=await sender.sendSummary({operationKey:row.key,snapshot,bytes:Buffer.from(bytes),signal});}
     catch {return result(row);}
@@ -189,12 +190,18 @@ function createReportDeliveryControl({store,readSnapshot,authorize,readSummary,s
     const snapshot=await scope(dealId,actor,'resend',signal),at=now();
     const initial=await store.get(initialKey(snapshot),{signal});active(signal);
     if(!initial||initial.state.mode!=='initial'||initial.state.phase!=='provider_accepted')fail();
-    await exact(initial,snapshot);if(signal.aborted)fail();
+    await exact(initial,snapshot);active(signal);
+    if(!recipientVerificationCurrent(snapshot.recipient,now()))fail();
     const key=hash(`report-resend-confirmation-v1\0${crypto.randomBytes(32).toString('hex')}`);
     const state={kind:'report_delivery_v1',mode:'resend',phase:'confirmation',snapshot,
-      claimToken:crypto.randomBytes(32).toString('hex'),createdAt:at,confirmBy:at+900000,
+      claimToken:crypto.randomBytes(32).toString('hex'),createdAt:at,confirmBy:Math.min(at+900000,snapshot.recipient.expiresAt),
       inboxReceipt:'unknown',readReceipt:'unknown',followUp:'unknown'};
     active(signal);const row=await store.insert(key,state,{signal});active(signal);if(!row||!same(row.state,state))fail();
+    // The confirmation exposes a private address. A completed save cannot
+    // extend either permission or justify revealing an expired recipient.
+    if(!recipientVerificationCurrent(snapshot.recipient,now())
+      ||await authorize({dealId,actor,action:'resend',signal})!==true)fail();
+    active(signal);if(!recipientVerificationCurrent(snapshot.recipient,now()))fail();
     return {confirmationId:key,expiresAt:state.confirmBy,recipient:snapshot.recipient.address,
       summary:snapshot.report.summary,manifestSha256:snapshot.report.manifestSha256};
   },signal);}
@@ -203,7 +210,9 @@ function createReportDeliveryControl({store,readSnapshot,authorize,readSummary,s
     const snapshot=await scope(dealId,actor,'resend',signal);let row=await store.get(confirmationId,{signal});
     active(signal);if(!row||row.state.mode!=='resend')fail();await exact(row,snapshot);
     if(row.state.phase!=='confirmation')return recover(row,signal);
-    if(now()>=row.state.confirmBy||!same(row.state.snapshot,snapshot))fail();
+    // A confirmation issued by an older controller can outlast its recipient.
+    const at=now();
+    if(at>=row.state.confirmBy||!recipientVerificationCurrent(snapshot.recipient,at)||!same(row.state.snapshot,snapshot))fail();
     const state={...row.state,phase:'dispatch_started',claimToken:crypto.randomBytes(32).toString('hex')};
     active(signal);const claimed=await store.compareAndSwap(row,state,{signal});active(signal);
     row=claimed||await store.get(row.key,{signal});if(!row)fail();
@@ -216,7 +225,9 @@ function createReportDeliveryControl({store,readSnapshot,authorize,readSummary,s
       ||hash(bytes)!==snapshot.report.summary.documentSha256)fail();
     const fresh=validateSnapshot(await readSnapshot({dealId,signal}),now());active(signal);
     if(!same(fresh,snapshot)||await authorize({dealId,actor,action:'view',signal})!==true)fail();active(signal);
-    return {summary:snapshot.report.summary,manifestSha256:snapshot.report.manifestSha256};
+    if(!recipientVerificationCurrent(snapshot.recipient,now()))fail();
+    return {summary:snapshot.report.summary,manifestSha256:snapshot.report.manifestSha256,
+      recipientExpiresAt:snapshot.recipient.expiresAt};
   },signal);}
   return Object.freeze({initial,prepareResend,confirmResend,view});
 }

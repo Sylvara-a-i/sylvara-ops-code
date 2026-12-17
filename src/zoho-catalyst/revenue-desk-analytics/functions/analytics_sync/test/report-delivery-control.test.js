@@ -54,6 +54,140 @@ test('confirmation expires and changed recipient/revision invalidates pending re
   await assert.rejects(c.confirmResend({...f.req,confirmationId:p.confirmationId,confirmed:true}),{code:'REPORT_DELIVERY_HELD'});assert.equal(f.sends,1);
  }
 });
+test('preparing a resend never reveals a recipient that expired during the initial read or confirmation write',async()=>{
+ const {createReportDeliveryHandlers,PROFILE}=require('../lib/report-delivery-handlers');
+ for(const step of ['get','insert']){
+  const f=fixture(),c=f.control();
+  f.snapshot.recipient.expiresAt=f.options.now()+10;
+  await c.initial(f.req);
+  const {store,readSnapshot,now}=f.options,operation=store[step];
+  store[step]=async(...args)=>{const result=await operation(...args);f.advance(10);return result;};
+  const handlers=createReportDeliveryHandlers({control:c,readSnapshot,readDealForScope:async()=>assert.fail(),
+   systemActor:{kind:'terminal_worker'},now});
+  await assert.rejects(handlers.handle({profile:PROFILE,action:'prepare_resend',dealId:f.req.dealId},
+   {actor:f.req.actor}),{code:'REPORT_DELIVERY_HELD'});
+  assert.equal(f.rows.size,step==='get'?1:2);
+  assert.equal(f.sends,1);
+ }
+});
+test('a resend confirmation ends at the earlier of fifteen minutes and recipient expiry',async()=>{
+ for(const ttl of [10,3600000]){
+  const f=fixture(),c=f.control(),at=f.options.now();
+  f.snapshot.recipient.expiresAt=at+ttl;
+  await c.initial(f.req);
+  const p=await c.prepareResend(f.req);
+  assert.equal(p.expiresAt,at+Math.min(ttl,900000));
+  assert.equal(f.rows.get(p.confirmationId).state.confirmBy,p.expiresAt);
+  assert.equal(p.recipient,f.snapshot.recipient.address);
+  f.advance(p.expiresAt-at-1);
+  assert.equal((await c.confirmResend({...f.req,confirmationId:p.confirmationId,confirmed:true})).status,'provider_accepted');
+  assert.equal(f.sends,2);
+ }
+});
+test('legacy confirmation deadlines preserve valid requests and never extend recipient authority',async()=>{
+ for(const expireDuringRead of [true,false]){
+  const f=fixture(),c=f.control();
+  f.snapshot.recipient.expiresAt=f.options.now()+10;
+  await c.initial(f.req);
+  const p=await c.prepareResend(f.req),req={...f.req,confirmationId:p.confirmationId,confirmed:true};
+  const saved=f.rows.get(p.confirmationId);
+  saved.state.confirmBy=saved.state.createdAt+900000;
+  const get=f.options.store.get;
+  f.options.store.get=async(...args)=>{const row=await get(...args);if(expireDuringRead)f.advance(10);return row;};
+  if(expireDuringRead){
+   await assert.rejects(c.confirmResend(req),{code:'REPORT_DELIVERY_HELD'});
+   assert.equal(f.rows.get(p.confirmationId).state.phase,'confirmation');
+   assert.equal(f.sends,1);
+  }else{
+   assert.equal((await c.confirmResend(req)).status,'provider_accepted');
+   assert.equal(f.sends,2);
+  }
+ }
+});
+test('a lost initial response stays unresolved when the terminal worker returns at recipient expiry',async()=>{
+ const {createReportDeliveryHandlers}=require('../lib/report-delivery-handlers');
+ for(const elapsed of [9,10]){
+  const f=fixture(),{binding,report,recipient}=f.snapshot;
+  recipient.expiresAt=f.options.now()+10;
+  const send=f.sender.sendSummary;
+  f.sender.sendSummary=async request=>{await send(request);throw Error('lost response');};
+  const handlers=createReportDeliveryHandlers({control:f.control(),systemActor:{kind:'terminal_worker'},
+   readSnapshot:f.options.readSnapshot,now:f.options.now,
+   readDealForScope:async()=>({...binding,testStatus:'Completed'})});
+  const scope={clientId:binding.clientId,deploymentId:binding.deploymentId};
+  const pair={status:'report_pair_verified_not_for_delivery',generationKey:report.generationKey,
+   manifestSha256:report.manifestSha256,manifest:{initialDeliveryArtifact:'summary'}};
+  assert.deepEqual(await handlers.afterPair(scope,pair),{status:'delivery_reconciliation_required'});
+  const consumed=structuredClone(f.rows),[claim]=consumed.values();
+  assert.equal(claim.state.phase,'dispatch_started');
+  assert.ok(f.proofs.has(claim.key));
+  f.advance(elapsed);
+  const repeated=await handlers.afterPair(scope,pair);
+  assert.equal(f.sends,1);
+  if(elapsed===10){
+   assert.deepEqual(repeated,{status:'held'});
+   assert.equal(f.lookups,0);
+   assert.deepEqual(f.rows,consumed);
+   assert.equal(deliveryProjection(claim.state).DeliveryStatus,'ReconciliationRequired');
+  }else{
+   assert.deepEqual(repeated,{status:'provider_accepted'});
+   assert.equal(f.lookups,1);
+   assert.equal(f.rows.get(claim.key).state.phase,'provider_accepted');
+  }
+ }
+});
+test('consumed resend reconciles an exact lost response without new dispatch after confirmation expiry',async()=>{
+ const f=fixture(),c=f.control();
+ await c.initial(f.req);
+ const p=await c.prepareResend(f.req),req={...f.req,confirmationId:p.confirmationId,confirmed:true};
+ const send=f.sender.sendSummary;
+ f.sender.sendSummary=async request=>{await send(request);throw Error('lost response');};
+ assert.equal((await c.confirmResend(req)).status,'delivery_reconciliation_required');
+ f.advance(p.expiresAt-f.options.now());
+ assert.equal((await c.confirmResend(req)).status,'provider_accepted');
+ assert.equal(f.lookups,1);
+ assert.equal(f.sends,2);
+});
+test('the original recipient and actor must remain current until the confirmation is released',async()=>{
+ for(const cause of ['expiry','revocation']){
+  const f=fixture();f.snapshot.recipient.expiresAt=f.options.now()+10;
+  await f.control().initial(f.req);
+  let checks=0;
+  f.options.authorize=async()=>{
+   if(++checks===2){
+    if(cause==='revocation')return false;
+    f.advance(10);
+   }
+   return true;
+  };
+  await assert.rejects(f.control().prepareResend(f.req),{code:'REPORT_DELIVERY_HELD'});
+  assert.equal(checks,2);
+  assert.equal(f.sends,1);
+ }
+});
+test('recipient expiry during final authorization holds initial, resend and private view',async()=>{
+ for(const action of ['initial','resend','view']){
+  const f=fixture();
+  f.snapshot.recipient.expiresAt=f.options.now()+10;
+  let dispatch=c=>c[action](f.req);
+  if(action==='resend'){
+   const c=f.control();await c.initial(f.req);
+   const {confirmationId}=await c.prepareResend(f.req);
+   dispatch=control=>control.confirmResend({...f.req,confirmationId,confirmed:true});
+  }
+  let checks=0;
+  f.options.authorize=async()=>{if(++checks===2)f.advance(10);return true;};
+  const c=f.control();
+  await assert.rejects(dispatch(c),{code:'REPORT_DELIVERY_HELD'});
+  assert.equal(checks,2);
+  if(action!=='view'){
+   f.snapshot.recipient.expiresAt+=60000;
+   assert.equal((await dispatch(c)).status,'delivery_reconciliation_required');
+   assert.equal(f.lookups,1);
+  }
+  assert.equal(f.sends,action==='resend'?1:0);
+ }
+});
 test('manual resend requires deliberate confirmation and prior accepted initial send',async()=>{
  const f=fixture(),c=f.control();await assert.rejects(c.prepareResend(f.req),{code:'REPORT_DELIVERY_HELD'});await c.initial(f.req);const p=await c.prepareResend(f.req);
  await assert.rejects(c.confirmResend({...f.req,confirmationId:p.confirmationId,confirmed:false}),{code:'REPORT_DELIVERY_HELD'});assert.equal(f.sends,1);

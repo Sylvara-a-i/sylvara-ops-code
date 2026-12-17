@@ -2,6 +2,7 @@
 const crypto=require('node:crypto');
 const {canonicalJson}=require('./facts');
 const {validateSnapshot,validState}=require('./report-delivery-control');
+const {recipientVerificationCurrent}=require('./report-recipient-preflight');
 const HASH=/^[a-f0-9]{64}$/;
 const FIELDS=Object.freeze(['Test_Report_PDF_URL','Test_Report_Revision','Test_Report_Recipient_Email',
  'Test_Report_Recipient_Verified_At','Test_Report_Delivery_Status']);
@@ -48,7 +49,7 @@ function createReportCrmProjectionWriter({store,readRecords,readProjection,autho
   const bounded=operation=>Promise.race([Promise.resolve().then(()=>{active();return operation();}),cancelled]);
   try{
    active();const selected=await bounded(()=>readProjection({dealId,signal:c.signal}));active();
-   const snapshot=validateSnapshot(selected.snapshot,now()),link=selected.link;
+   const snapshot=validateSnapshot(selected.snapshot,now()),link=structuredClone(selected.link);
    if(snapshot.recipient.verifiedAt%1000!==0||snapshot.binding.dealId!==dealId||!/^[1-9]\d{7,29}$/.test(dealId||''))throw held();
    let url;try{url=new URL(link?.url);}catch{throw held();}
    if(link.access!=='authenticated_private'||link.url.length>450||url.origin!=='https://workdrive.zoho.com'
@@ -111,13 +112,18 @@ function createReportCrmProjectionWriter({store,readRecords,readProjection,autho
    const currentDelivery=await bounded(()=>store.get(deliveryKey,options));active();
    if(canonicalJson({row:currentDelivery})!==canonicalJson({row:delivery}))throw held();
    if(await bounded(()=>authorize({dealId,actor,action:'project',signal:c.signal}))!==true)throw held();active();
-   if(link.expiresAt<=now())throw held();
-   validateSnapshot(selected.snapshot,now());active();
-   dispatched=true;
-   const response=await bounded(()=>fetchImpl(`${b.apiOrigin}/crm/v8/Deals/${dealId}`,{method:'PUT',redirect:'error',signal:c.signal,
-    headers:{Authorization:authorization,Accept:'application/json','Content-Type':'application/json',
-     'If-Unmodified-Since':before.deal.Modified_Time},
-    body:JSON.stringify({data:[{...patch,skip_feature_execution:[{name:'cadences'}]}],trigger:[]})}));active();
+   validateSnapshot(selected.snapshot,now());
+   const body=JSON.stringify({data:[{...patch,skip_feature_execution:[{name:'cadences'}]}],trigger:[]});
+   const response=await bounded(()=>{
+    // bounded queues the operation. Check the original grants inside that
+    // callback so expiry while queued never becomes an ambiguous PUT.
+    const at=now();
+    if(link.expiresAt<=at||!recipientVerificationCurrent(snapshot.recipient,at))throw held();
+    dispatched=true;
+    return fetchImpl(`${b.apiOrigin}/crm/v8/Deals/${dealId}`,{method:'PUT',redirect:'error',signal:c.signal,
+     headers:{Authorization:authorization,Accept:'application/json','Content-Type':'application/json',
+      'If-Unmodified-Since':before.deal.Modified_Time},body});
+   });active();
    if(response.status!==200||!/^application\/json(?:\s*;|$)/i.test(response.headers?.get('content-type')||''))throw held(true);
    reader=response.body?.getReader();if(!reader)throw held(true);let size=0;const chunks=[];
    while(true){const part=await bounded(()=>reader.read());active();if(part.done)break;size+=part.value.byteLength;

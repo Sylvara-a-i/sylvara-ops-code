@@ -15,8 +15,16 @@ function createReportDeliveryStorageReader({reportRunStore:runs,workdrive,readDe
  if(!['summary','supporting'].includes(artifactRole)||!runs||typeof runs.get!=='function'||!workdrive||!['getMetadata','listVersions','downloadVersion'].every(k=>typeof workdrive[k]==='function')
  ||typeof readDestinationBinding!=='function'||typeof now!=='function'||!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>15000)held();
  return async function readSummary({snapshot,signal}={}){
+  // The destination can expire while WorkDrive awaits authorization. Its client
+  // checks this same budget after authorization and before issuing each request.
+  let binding;
+  function accessClock(){
+   const at=now();
+   if(binding&&(at<binding.verifiedAt||at>=binding.expiresAt))held();
+   return at;
+  }
   // Four logical immutable successor reads each require root and current-head queries.
-  const budget=createReportAttemptBudget({signal,timeoutMs,now,limits:{...REPORT_ATTEMPT_MAXIMUMS,
+  const budget=createReportAttemptBudget({signal,timeoutMs,now:accessClock,limits:{...REPORT_ATTEMPT_MAXIMUMS,
    analytics_read:0,source_read:0,checkpoint_write:0,workdrive_read:6,workdrive_write:0,report_run_read:8,report_run_write:0}});
   const options={signal:budget.signal,budget};
   const active=()=>budget.assertActive();
@@ -41,10 +49,10 @@ function createReportDeliveryStorageReader({reportRunStore:runs,workdrive,readDe
     ||i.documentSha256!==ref.documentSha256||i.clientId!==b.clientId||i.deploymentId!==b.deploymentId
     ||i.periodStart!==b.periodStart||i.periodEnd!==b.periodEnd||!Number.isSafeInteger(i.byteLength)||i.byteLength<9||i.byteLength>2*1024*1024
     ||!r||r.status!=='draft_generated_owner_review_required_delivery_not_authorized'||r.documentSha256!==ref.documentSha256||r.parentId!==i.parentId||digest(r)!==ref.receiptSha256)held();
-   const binding=structuredClone(await readDestinationBinding(i.scope,options));active();
+   binding=structuredClone(await readDestinationBinding(i.scope,options));active();
    const validBinding=value=>value&&value.environment==='development'&&value.company==='Sylvara'
     &&value.externalSharing===false&&value.ownerReviewRequired===true&&Number.isSafeInteger(value.verifiedAt)
-    &&value.verifiedAt<=now()&&Number.isSafeInteger(value.expiresAt)&&value.expiresAt>now()
+    &&Number.isSafeInteger(value.expiresAt)
     &&canonicalJson(value.scope)===canonicalJson(i.scope)
     &&['clientId','deploymentId','parentId','organizationId','teamFolderId','writerId','accessApprovalDigest','retentionApprovalDigest','contractQualificationDigest']
     .every(k=>value[k]===i[k]);
@@ -60,6 +68,7 @@ function createReportDeliveryStorageReader({reportRunStore:runs,workdrive,readDe
    const selected=Array.isArray(versions)?versions.filter(v=>v.resourceId===r.resourceId&&v.versionId===r.versionId
     &&v.versionNumber===r.versionNumber&&v.sizeBytes===i.byteLength):[];
    if(selected.length!==1)held();
+   active();
    const bytes=await workdrive.downloadVersion(r.resourceId,{versionId:r.versionId,versionNumber:r.versionNumber},options);active();
    if(!Buffer.isBuffer(bytes)||bytes.length!==i.byteLength||bytes.subarray(0,5).toString()!=='%PDF-'||digest(bytes)!==ref.documentSha256)held();
    const after=await workdrive.getMetadata(r.resourceId,options);active();
@@ -70,6 +79,7 @@ function createReportDeliveryStorageReader({reportRunStore:runs,workdrive,readDe
    const finalDraft=await runs.get(ref.privateReceiptKey,options);active();
    const finalBundle=await runs.get(report.generationKey,options);active();
    if(canonicalJson(finalDraft)!==canonicalJson(draft)||canonicalJson(finalBundle)!==canonicalJson(bundle))held();
+   active();
    return Buffer.from(bytes);
   }catch{held();}finally{budget.close();}
  };

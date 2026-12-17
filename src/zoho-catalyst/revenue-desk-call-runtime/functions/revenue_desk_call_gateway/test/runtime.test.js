@@ -1430,6 +1430,95 @@ test('integration: terminal reconciliation preserves historical final payloads o
   }
 });
 
+test('integration: final reconciliation neither accepts nor requeues qualification rows', async () => {
+  for (const corruptKey of [false, true]) {
+    const { fixture, service, finalRow } = await reconciledTerminalAnalyticsFixture();
+    Object.assign(finalRow, { Status: 'Held', SYNC_STATUS: 'QualificationOnly' });
+    if (corruptKey) finalRow.OUTBOX_KEY = 'd'.repeat(64);
+    const before = structuredClone(fixture.store.rows.get('AnalyticsSyncOutbox'));
+    await assert.rejects(service.reconcileDeployment('deployment_A'), {
+      code: 'DURABLE_IDEMPOTENCY_CONFLICT',
+    });
+    assert.deepEqual(fixture.store.rows.get('AnalyticsSyncOutbox'), before);
+  }
+});
+
+test('integration: a final report cannot rely on a single lookup or an unidentified row', async () => {
+  for (const status of ['Completed', 'Pending']) {
+    for (const missing of ['key', 'identity', 'rowId']) {
+      const { fixture, service, finalRow } = await reconciledTerminalAnalyticsFixture();
+      const { store } = fixture;
+      store.rows.get('RevenueDeskDeployments')[0].REPORT_RECONCILIATION_STATUS = status;
+      if (missing === 'rowId') delete finalRow.ROWID;
+      const before = structuredClone(finalRow);
+      const unique = store.unique.bind(store);
+      const byIdentity = store.uniqueOutboxProviderIdentity.bind(store);
+      store.unique = async (table, column, value) => missing === 'key'
+        && column === 'OUTBOX_KEY' && value === finalRow.OUTBOX_KEY ? null : unique(table, column, value);
+      store.uniqueOutboxProviderIdentity = async (table, identity) => missing === 'identity'
+        && identity.RECORD_TYPE === 'final_test_result' ? null : byIdentity(table, identity);
+      await assert.rejects(service.reconcileDeployment('deployment_A'), {
+        code: 'DURABLE_IDEMPOTENCY_CONFLICT',
+      }, `${status} without ${missing}`);
+      assert.deepEqual(store.rows.get('AnalyticsSyncOutbox')
+        .filter((row) => row.RECORD_TYPE === 'final_test_result'), [before]);
+    }
+  }
+});
+
+test('integration: terminal replay rechecks a missing key once for a concurrent winner', async () => {
+  const { fixture, service, finalRow } = await reconciledTerminalAnalyticsFixture();
+  const unique = fixture.store.unique.bind(fixture.store);
+  let reads = 0;
+  fixture.store.unique = async (table, column, value) => {
+    if (column === 'OUTBOX_KEY' && value === finalRow.OUTBOX_KEY && ++reads === 1) return null;
+    return unique(table, column, value);
+  };
+  assert.equal((await service.reconcileDeployment('deployment_A')).status, 'DeploymentReconciled');
+  assert.equal(reads, 2);
+});
+
+test('integration: a repaired final row needs both current ownership reads before CRM work', async () => {
+  for (const fault of ['missing', 'differentRow', 'qualification', 'staleFence']) {
+    const { fixture, service, finalRow } = await reconciledTerminalAnalyticsFixture();
+    const { store } = fixture;
+    store.rows.get('RevenueDeskDeployments')[0].REPORT_RECONCILIATION_STATUS = 'Pending';
+    store.rows.set('CRMBillingOperations', []);
+    const { OUTBOX_KEY: key, FENCE_VERSION: fence } = finalRow;
+    finalRow.OUTBOX_KEY = 'd'.repeat(64);
+    const byIdentity = store.uniqueOutboxProviderIdentity.bind(store);
+    store.uniqueOutboxProviderIdentity = async (table, identity) => {
+      const row = await byIdentity(table, identity);
+      if (identity.RECORD_TYPE !== 'final_test_result' || row.OUTBOX_KEY !== key) return row;
+      if (fault === 'missing') return null;
+      if (fault === 'differentRow') return { ...row, ROWID: '999999' };
+      if (fault === 'qualification') return { ...row, SYNC_STATUS: 'QualificationOnly' };
+      return { ...row, FENCE_VERSION: fence };
+    };
+    await assert.rejects(service.reconcileDeployment('deployment_A'), {
+      code: fault === 'staleFence' ? 'REPORT_RECONCILIATION_REQUIRED' : 'DURABLE_IDEMPOTENCY_CONFLICT',
+    }, fault);
+    assert.equal(finalRow.OUTBOX_KEY, key);
+    assert.equal(finalRow.FENCE_VERSION, Number(fence) + 1);
+    assert.equal(store.rows.get('CRMBillingOperations').length, 0, fault);
+  }
+});
+
+test('integration: final artifact repair rechecks qualification at mutation time', async () => {
+  const { fixture, service, finalRow } = await reconciledTerminalAnalyticsFixture();
+  finalRow.PAYLOAD_HASH = '0'.repeat(64);
+  const held = { ...finalRow, SYNC_STATUS: 'QualificationOnly', Status: 'Held' };
+  const mutate = fixture.store.mutate.bind(fixture.store);
+  fixture.store.mutate = async (table, ...args) => {
+    if (table === 'AnalyticsSyncOutbox') Object.assign(finalRow, held);
+    return mutate(table, ...args);
+  };
+  await assert.rejects(service.reconcileDeployment('deployment_A'), {
+    code: 'DURABLE_IDEMPOTENCY_CONFLICT',
+  });
+  assert.deepEqual(finalRow, held);
+});
+
 test('integration: final artifact reconciliation never overwrites a divergent payload', async () => {
   const { fixture, service, finalRow } = await reconciledTerminalAnalyticsFixture();
   const divergent = JSON.parse(finalRow.PAYLOAD_JSON);

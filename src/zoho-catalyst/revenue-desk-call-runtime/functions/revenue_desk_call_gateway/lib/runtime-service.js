@@ -22,7 +22,7 @@ const { extractAnalysis, triggerAllowedForMode, makeNotificationPayload } = requ
 const { MAX_CATALYST_TEXT_BYTES } = require('./catalyst-store');
 const {
   OUTBOX_IMMUTABLE, callFact, createOutboxRow, deploymentFact, finalTestResultFact,
-  ensureOutboxRow, sameLegacyReportVersion,
+  ensureOutboxRow, requireOutboxSyncStatus, sameLegacyReportVersion,
 } = require('./analytics-outbox');
 const {
   buildCrmReportSummary, ensureCrmReportSummary, reportSummaryIdentity,
@@ -918,23 +918,37 @@ function createRuntimeService({
       deploymentFact(config, deployment, row), createdAt);
   }
 
-  async function finalTestOutboxOwner(expected) {
-    const exactOwner = await store.unique(
-      config.tables.ANALYTICS_OUTBOX_TABLE, 'OUTBOX_KEY', expected.OUTBOX_KEY,
-    );
-    const identityOwner = await store.uniqueOutboxProviderIdentity(
-      config.tables.ANALYTICS_OUTBOX_TABLE,
-      expected,
-    );
-    invariant(!exactOwner || !identityOwner
-      || (String(exactOwner.ROWID) === String(identityOwner.ROWID)
-        && OUTBOX_IMMUTABLE.every((column) => (
-          String(exactOwner[column]) === String(identityOwner[column])
-        ))),
+  async function finalTestOutboxOwner(expected, priorFence = null) {
+    const table = config.tables.ANALYTICS_OUTBOX_TABLE;
+    let exactOwner = await store.unique(table, 'OUTBOX_KEY', expected.OUTBOX_KEY);
+    let identityOwner = await store.uniqueOutboxProviderIdentity(table, expected);
+    if (!exactOwner && !identityOwner) return null;
+    // A concurrent insert may land between reads. Retry only the missing side.
+    if (!exactOwner) exactOwner = await store.unique(table, 'OUTBOX_KEY', expected.OUTBOX_KEY);
+    else if (!identityOwner) identityOwner = await store.uniqueOutboxProviderIdentity(table, expected);
+    for (const owner of [exactOwner, identityOwner]) {
+      if (!owner) continue;
+      requireOutboxSyncStatus(owner);
+      invariant(/^\d{1,30}$/.test(String(owner.ROWID)), 'DURABLE_IDEMPOTENCY_CONFLICT',
+        'Final Analytics artifact has no durable row identity.', { httpStatus: 409 });
+    }
+    // Only a different stored key explains a missing key lookup. This row
+    // may enter repair but can never prove readiness or a successful repair.
+    if (priorFence === null && !exactOwner && typeof identityOwner.OUTBOX_KEY === 'string'
+      && identityOwner.OUTBOX_KEY !== expected.OUTBOX_KEY) return identityOwner;
+    invariant(exactOwner && identityOwner && String(exactOwner.ROWID) === String(identityOwner.ROWID)
+      && OUTBOX_IMMUTABLE.every((column) => (
+        String(exactOwner[column]) === String(identityOwner[column])
+      )),
     'DURABLE_IDEMPOTENCY_CONFLICT',
     'Final Analytics artifact identities resolve to different durable rows.',
     { httpStatus: 409 });
-    return exactOwner || identityOwner;
+    if (priorFence !== null) {
+      invariant([exactOwner, identityOwner].every((owner) => (
+        Number.isSafeInteger(Number(owner.FENCE_VERSION)) && Number(owner.FENCE_VERSION) > priorFence
+      )), 'REPORT_RECONCILIATION_REQUIRED', 'Final Analytics artifact repair fence did not advance.');
+    }
+    return exactOwner;
   }
 
   async function materializeFinalTestOutbox(deployment, row, report, createdAt) {
@@ -964,12 +978,13 @@ function createRuntimeService({
     const priorFence = Number(existing.FENCE_VERSION);
     invariant(Number.isSafeInteger(priorFence) && priorFence >= 0,
       'REPORT_RECONCILIATION_REQUIRED', 'Final Analytics artifact fence is invalid.');
-    await store.mutate(
+    const repaired = await store.mutate(
       config.tables.ANALYTICS_OUTBOX_TABLE,
       'ROWID',
       String(existing.ROWID),
       'FENCE_VERSION',
       (current) => {
+        requireOutboxSyncStatus(current);
         if (OUTBOX_IMMUTABLE.every((column) => (
           String(current[column]) === String(expected[column])
         ))) return null;
@@ -995,11 +1010,10 @@ function createRuntimeService({
         };
       },
     );
-    const readback = await store.unique(
-      config.tables.ANALYTICS_OUTBOX_TABLE, 'OUTBOX_KEY', expected.OUTBOX_KEY,
-    );
-    invariant(readback && String(readback.ROWID) === String(existing.ROWID)
-      && Number(readback.FENCE_VERSION) > priorFence
+    requireOutboxSyncStatus(repaired);
+    const readback = await finalTestOutboxOwner(expected, priorFence);
+    invariant(readback && String(repaired.ROWID) === String(existing.ROWID)
+      && String(readback.ROWID) === String(existing.ROWID)
       && OUTBOX_IMMUTABLE.every((column) => (
         String(readback[column]) === String(expected[column])
       )), 'REPORT_RECONCILIATION_REQUIRED',

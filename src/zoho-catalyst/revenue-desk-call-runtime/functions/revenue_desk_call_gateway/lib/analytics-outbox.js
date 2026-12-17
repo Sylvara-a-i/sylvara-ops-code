@@ -8,6 +8,10 @@ const { validateReportBaseline } = require('./report-baseline');
 
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 const ROW_ID = /^\d{1,30}$/;
+const OUTBOX_SYNC_STATUSES = new Set([
+  'Pending', 'Claimed', 'Submitted', 'RetryRequired', 'ReconciliationRequired',
+  'CheckpointPending', 'Succeeded', 'TerminalFailure',
+]);
 const OUTBOX_IMMUTABLE = Object.freeze([
   'OUTBOX_KEY', 'ROW_SCHEMA_VERSION', 'RECORD_TYPE',
   'RECORD_KEY', 'CLIENT_KEY',
@@ -392,6 +396,13 @@ function sameRowId(left, right) {
     && String(left.ROWID) === String(right.ROWID);
 }
 
+// Status may advance between reads. Each snapshot must independently be a
+// recognized v2 state. QualificationOnly reserves its key without proving delivery.
+function requireOutboxSyncStatus(row) {
+  invariant(OUTBOX_SYNC_STATUSES.has(row?.SYNC_STATUS), 'DURABLE_IDEMPOTENCY_CONFLICT',
+    'Analytics outbox owner has no recognized sync status.', { httpStatus: 409 });
+}
+
 async function readOutboxOwnership(store, table, expected) {
   let exactOwner = await store.unique(table, 'OUTBOX_KEY', expected.OUTBOX_KEY);
   let identityOwner = await store.uniqueOutboxProviderIdentity(table, expected);
@@ -402,6 +413,7 @@ async function readOutboxOwnership(store, table, expected) {
     if (!identityOwner) identityOwner = await store.uniqueOutboxProviderIdentity(table, expected);
   }
   for (const owner of [exactOwner, identityOwner].filter(Boolean)) {
+    requireOutboxSyncStatus(owner);
     invariant(sameImmutable(owner, expected) || sameLegacyReportVersion(owner, expected), 'DURABLE_IDEMPOTENCY_CONFLICT',
       'Analytics outbox durable binding conflicts.', { httpStatus: 409 });
   }
@@ -426,6 +438,7 @@ async function ensureOutboxRow(store, config, recordType, fact, createdAt) {
   } catch (error) {
     insertError = error;
   }
+  if (insertResult) requireOutboxSyncStatus(insertResult.row);
   const readback = await readOutboxOwnership(store, table, expected);
   if (!readback) {
     if (insertError) throw insertError;
@@ -440,6 +453,6 @@ async function ensureOutboxRow(store, config, recordType, fact, createdAt) {
 
 module.exports = Object.freeze({
   OUTBOX_IMMUTABLE, canonicalJson, createOutboxRow, callFact, deploymentFact, opaqueKeys,
-  finalTestResultFact, sameLegacyReportVersion,
+  finalTestResultFact, requireOutboxSyncStatus, sameLegacyReportVersion,
   ensureOutboxRow, normalizeFactTimestamps, outboxKey, sha256,
 });

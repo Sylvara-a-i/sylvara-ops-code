@@ -35,8 +35,11 @@ verified recipient. It resends only after a provider-accepted initial send. The
 UI retains the same confirmation ID while busy, disables the confirmation button
 after submission, and does not create a fresh confirmation on double tap. Server
 CAS still prevents duplicate dispatch when the same confirmation arrives twice.
-The confirmation expires after15minutes; changed report or recipient requires a
-new confirmation. No live button payload/endpoint is invented in this proposal.
+The confirmation expires after 15 minutes or at recipient expiry, whichever
+comes first. Before displaying the address, recheck the operator's permission
+and the recipient's validity after saving the confirmation. Check the deadline
+again when returning the address to the operator. A changed report or
+recipient requires a new confirmation. No live button endpoint is assumed.
 
 ## Protected construction and standing initial workflow
 
@@ -62,6 +65,34 @@ deployment-wide, excluding report revision and email so corrections cannot send
 again. A conflicting client/Deal binding holds. Unknown or failed dispatch never
 expires or automatically retries. Exact independently correlated provider
 acceptance may reconcile a lost response without another send.
+
+The original WorkDrive destination approval must remain current through version
+selection, download and the final ledger checks before returning bytes. Recipient
+verification must still be current after final authorization and before each
+CRM request for a new send, including Contact and email history reads,
+attachment upload and email dispatch. Each deadline is exclusive.
+
+If only recipient verification expires in transit, current execution authority
+permits recording an upload receipt or send response. Block any further send.
+If execution authority also expires, preserve the last durable state. An upload
+may have only an `upload_started` claim. An `uploaded` receipt cannot establish
+whether CRM accepted a message. Hold either case for separate review.
+
+Two holds need operator review. A consumed claim never authorizes replay.
+
+- **Lost send response.** The terminal worker returns
+  `delivery_reconciliation_required`. Before recipient expiry, an authorized
+  repeat may reconcile exact CRM evidence without sending again. At expiry,
+  the worker returns `held` before the email lookup. The original
+  `dispatch_started` row remains `ReconciliationRequired`. The sender's
+  read-only lookup capability grants no independent access. Preserve the
+  operation and seek separately authorized evidence review.
+- **Expired CRM update.** If the private link expires after the CRM projection
+  claim and before the queued PUT, the writer reports
+  `REPORT_CRM_PROJECTION_HELD` with `ambiguous: false` for that attempt.
+  The `dispatch_claimed` row persists. Renewing the link alone cannot authorize
+  another PUT. A repeat without an exact independent CRM readback stays held.
+  Preserve the claim and review the five CRM fields against the original patch.
 
 authorize must validate actual authenticated owner/system identity and per-Deal
 view/initial/resend permission. readSummary must retrieve the immutable accepted

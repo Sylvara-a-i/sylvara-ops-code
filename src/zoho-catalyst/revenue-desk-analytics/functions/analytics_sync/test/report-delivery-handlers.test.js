@@ -37,6 +37,27 @@ test('view and resend commands use authenticated actor and existing durable doub
  const cmd={profile:PROFILE,action:'confirm_resend',dealId:'deal',confirmationId:prepared.confirmationId,confirmed:true};
  await Promise.all([f.handlers.handle(cmd,context),f.handlers.handle(cmd,context)]);assert.equal(f.sends,2);
 });
+test('resend address is withheld when its deadline is missing or expires on return from control',async()=>{
+ for(const boundary of ['current','expired','missing','invalid']){
+  const f=fixture();
+  await f.handlers.afterPair(f.scope,f.pair);
+  let at=1800000000000;
+  f.snapshot.recipient.expiresAt=at+10;
+  const control={...f.control,async prepareResend(request){
+   const confirmation=await f.control.prepareResend(request);
+   at+=boundary==='expired'?10:9;
+   if(boundary==='missing')delete confirmation.expiresAt;
+   if(boundary==='invalid')confirmation.expiresAt=String(confirmation.expiresAt);
+   return confirmation;
+  }};
+  const handlers=createReportDeliveryHandlers({control,systemActor:f.system,now:()=>at,
+   readDealForScope:async()=>assert.fail(),readSnapshot:async()=>assert.fail()});
+  const result=handlers.handle({profile:PROFILE,action:'prepare_resend',dealId:'deal'},{actor:f.owner});
+  if(boundary==='current')assert.equal((await result).recipient,f.snapshot.recipient.address);
+  else await assert.rejects(result,{code:'REPORT_DELIVERY_HELD'});
+  assert.equal(f.rows.size,2);assert.equal(f.sends,1);
+ }
+});
 test('body cannot override actor, PDF, recipient, sender or select automatic initial mode',async()=>{
  for(const extra of [{actor:{kind:'worker'}},{recipient:'foreign@example.com'},{pdf:'foreign'},{sender:'foreign@example.com'},{deliveryEnabled:true},{autoDeliveryEnabled:true},{projectionEnabled:true},{execution:{deliveryEnabled:true}}]){
   const f=fixture();await assert.rejects(f.handlers.handle({profile:PROFILE,action:'view',dealId:'deal',...extra},{actor:f.owner}));assert.equal(f.reads,0);
@@ -63,7 +84,7 @@ test('corrected pair or recipient never inherits previous PDF acceptance or repe
 
 test('private view link expiring during reattestation is never returned',async()=>{
  let at=1800000000000,views=0;
- const summary={documentSha256:sha('summary')},result={summary,manifestSha256:sha('manifest')};
+ const summary={documentSha256:sha('summary')},result={summary,manifestSha256:sha('manifest'),recipientExpiresAt:at+60000};
  const control={initial:async()=>{},prepareResend:async()=>{},confirmResend:async()=>{},async view(){
   if(++views===2)at+=2000;return result;}};
  const handlers=createReportDeliveryHandlers({control,readDealForScope:async()=>{},readSnapshot:async()=>{},systemActor:{},now:()=>at,
@@ -71,8 +92,39 @@ test('private view link expiring during reattestation is never returned',async()
     expiresAt:at+1000,manifestSha256:result.manifestSha256,documentSha256:summary.documentSha256})});
  await assert.rejects(handlers.handle({profile:PROFILE,action:'view',dealId:'deal'},{actor:{}}),{code:'REPORT_DELIVERY_HELD'});
 });
+test('private view withholds the URL if the link or recipient expires as the handler returns',async()=>{
+ for(const deadline of ['link','recipient'])for(const elapsed of [9,10]){
+  const f=fixture(),url='https://workdrive.zoho.com/file/synthetic';
+  let at=1800000000000,views=0,afterRecheck=false;
+  const expiresAt=at+10;
+  if(deadline==='recipient')f.snapshot.recipient.expiresAt=expiresAt;
+  const control={...f.control,async view(request){
+   const result=await f.control.view(request);
+   if(++views===2)afterRecheck=true;
+   return result;
+  }};
+  const handlers=createReportDeliveryHandlers({control,systemActor:f.system,
+   readDealForScope:async()=>assert.fail(),readSnapshot:async()=>assert.fail(),
+   readPrivateView:async({summary,manifestSha256})=>({url,manifestSha256,documentSha256:summary.documentSha256,
+    access:'authenticated_private',qualificationDigest:sha('qualified'),expiresAt:deadline==='link'?expiresAt:at+60000}),
+   now:()=>{
+    // The private link is valid at the second view. Advance before the outer
+    // deadline race resolves and releases the URL to the operator.
+    if(afterRecheck){afterRecheck=false;queueMicrotask(()=>{at+=elapsed;});}
+    return at;
+   }});
+  const pending=handlers.handle({profile:PROFILE,action:'view',dealId:'deal'},{actor:f.owner});
+  if(elapsed===10)await assert.rejects(pending,{code:'REPORT_DELIVERY_HELD'});
+  else{
+   const view=await pending;
+   assert.equal(view.url,url);
+   assert.deepEqual(Object.keys(view).sort(),['manifestSha256','summary','url']);
+  }
+  assert.equal(views,2);assert.equal(at,expiresAt-10+elapsed);assert.equal(f.sends,0);
+ }
+});
 test('private view resolver deadline cancels pending work without another byte read',async()=>{
- let views=0,release;const result={summary:{documentSha256:sha('PDF')},manifestSha256:sha('manifest')};
+ let views=0,release;const result={summary:{documentSha256:sha('PDF')},manifestSha256:sha('manifest'),recipientExpiresAt:Date.now()+60000};
  const handlers=createReportDeliveryHandlers({control:{initial:async()=>{},prepareResend:async()=>{},confirmResend:async()=>{},async view(){views++;return result;}},
   readDealForScope:async()=>{},readSnapshot:async()=>{},systemActor:{},timeoutMs:10,
   readPrivateView:()=>new Promise(resolve=>{release=()=>resolve({url:'https://workdrive.zoho.com/file/synthetic',access:'authenticated_private',qualificationDigest:sha('qualified'),expiresAt:Date.now()+60000,...result,documentSha256:result.summary.documentSha256});})});

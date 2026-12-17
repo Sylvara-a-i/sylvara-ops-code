@@ -10,6 +10,10 @@ const SAFE_ENUM = /^[a-z][a-z0-9_]{0,63}$/;
 const REVISION = /^[a-f0-9]{40}$/;
 const TABLE_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const ROW_ID = /^\d{1,30}$/;
+const OUTBOX_SYNC_STATUSES = new Set([
+  "Pending", "Claimed", "Submitted", "RetryRequired", "ReconciliationRequired",
+  "CheckpointPending", "Succeeded", "TerminalFailure",
+]);
 const EXPLICIT_ZONE_ISO = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 const OUTBOX_IMMUTABLE = Object.freeze([
   "OUTBOX_KEY", "ROW_SCHEMA_VERSION", "RECORD_TYPE", "RECORD_KEY", "CLIENT_KEY",
@@ -291,7 +295,10 @@ function createAnalyticsOutboxStore(app, config) {
       if (!identityRow) identityRow = await readByProviderIdentity(expected);
     }
     if (!keyRow && !identityRow) return null;
+    // Status can advance between reads. A qualification row or a missing v2
+    // status cannot prove conversion ownership even when the legacy Status matches.
     if (!keyRow || !identityRow || !sameRowId(keyRow, identityRow)
+      || !OUTBOX_SYNC_STATUSES.has(keyRow.SYNC_STATUS) || !OUTBOX_SYNC_STATUSES.has(identityRow.SYNC_STATUS)
       || !immutableMatch(keyRow, expected) || !immutableMatch(identityRow, expected)) {
       fail("Analytics outbox ownership conflicts with the canonical provider identity");
     }
