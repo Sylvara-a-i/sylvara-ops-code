@@ -465,6 +465,14 @@ The historical self-check and Form 2 do not use this flow.
    remove the display. On drift disable the rule and receiver, preserve
    the evidence and reconcile manually. Never replay a send.
 
+   The alias receiver accepts observations through 60 seconds after the
+   original notification claim. On a fresh view after that deadline, an
+   empty verified lookup shows **Demo mailbox window closed** and removes
+   **Check for update**. Review the original message without resending.
+   An unreadable record stays on hold. A later view can still show a timely
+   stored observation. Independent inbox receipt and office acknowledgment
+   remain unverified.
+
 ##### One-time Mail enrollment
 
 The [registration handler](alias-enrollment.js) is a separate, disabled

@@ -595,6 +595,18 @@ test('only the current linked request can show a demo mailbox observation or req
     assert.ok(page.includes('href="' + basePath + '/check-request/' + checkRef + '">Check for update</a>'));
     assert.doesNotMatch(page, /Received by Sylvara|<form|check-inbox|check-office|fetch\(|setInterval\(/);
     assert.doesNotMatch(render('request', { ...pending, checkRef: undefined }), /Check for update|check-inbox/);
+    const closed = { ...pending, request: { ...pending.request, confirmedAt: now - 65_000 },
+      hangupAt: now - 61_000, delivery: { ...pending.delivery, aliasWindowClosed: true } };
+    const conflict = { ...closed, delivery: { ...closed.delivery, sylvaraObservedAt: now - 1000 } };
+    assert.doesNotMatch(render('request', conflict), /Demo mailbox window closed|Received by Sylvara/);
+    for (const view of ['request', 'operations', 'display']) {
+      const html = render(view, closed);
+      assert.match(html, /Demo mailbox window closed\. Review the original message\. Do not resend\./);
+      assert.equal(html.match(/Do not resend/g).length, 1);
+      assert.match(html, /Inbox receipt<\/dt><dd>Unverified/);
+      assert.match(html, /Office acknowledgment<\/dt><dd>Unconfirmed/);
+      assert.doesNotMatch(html, /Check for update|Received by Sylvara|Inbox check window closed|check-request|check-inbox|check-office/);
+    }
     const observed = { ...pending, delivery: { ...pending.delivery, sylvaraObservedAt: now - 1000 } };
     for (const view of ['request', 'operations', 'display']) {
       const html = render(view, observed);

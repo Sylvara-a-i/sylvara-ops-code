@@ -62,15 +62,24 @@ async function delivery(plan, row, config, accepted, signal, checkInbox) {
   }
   if (config.mailAliasOnly) {
     check(!checkInbox && !inboxRef && !officeRef && !receivedAt && !acknowledgedAt);
+    // A lookup started inside the receiver's window cannot prove that the
+    // window closed empty, even if the response arrives after the deadline.
+    const lookupAt = now();
+    check(Number.isSafeInteger(lookupAt) && lookupAt >= claimed);
     const at = await effects.readAliasArrival(row, winner, signal);
+    const readAt = now();
+    check(Number.isSafeInteger(readAt) && readAt >= lookupAt);
     if (row.status === 'failed') {
       check(at === null);
       return result;
     }
     result.aliasOnly = true;
     if (at !== null) {
-      check(Number.isSafeInteger(at) && at >= claimed && at <= now() && at - claimed <= 60000);
+      check(Number.isSafeInteger(at) && at >= claimed && at <= readAt && at - claimed <= 60_000);
       result.sylvaraObservedAt = at;
+    } else if (lookupAt - claimed > 60_000) {
+      // Display only. A later read can still recover a timely stored arrival.
+      result.aliasWindowClosed = true;
     }
     return result;
   }

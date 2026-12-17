@@ -1114,6 +1114,66 @@ test('cold alias display and listener reject swapped, copied and full worker aut
   assert.equal(f.provider.rows.size, size);
 });
 
+test('the demo alias window closes only on a fresh empty lookup more than a minute after the claim', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true, acceptanceDelay: 900 });
+  const { f, device, link } = fixture;
+  const read = () => createDevelopmentReceiptReader(aliasHost(fixture));
+  const size = f.provider.rows.size;
+  const acceptedAt = f.state.at;
+  f.state.at += 60_000 - f.state.acceptanceDelay;
+  const key = f.state.submitted[0].subject.split(' ').at(-1);
+  const arrival = createEffectRows(keySecret).digest('operation', 'alias_arrival', key);
+  f.provider.state.onRead = operation => {
+    if (operation === arrival) f.state.at++;
+  };
+  const open = await device.page('/request', read());
+  delete f.provider.state.onRead;
+  assert.equal(f.state.at, acceptedAt - f.state.acceptanceDelay + 60_001);
+  assert.match(open.body, /Check for update/);
+  assert.doesNotMatch(open.body, /Demo mailbox window closed/);
+  const path = /href="([^"]+)">Check for update/.exec(open.body)[1];
+  const result = await read()(device.scope, link, AbortSignal.timeout(5000));
+  assert.deepEqual(result.delivery, {
+    aliasOnly: true, status: 'accepted', providerAcceptedAt: acceptedAt, aliasWindowClosed: true,
+  });
+  const closed = await device.page(path, read());
+  assert.match(closed.body, /Demo mailbox window closed\. Review the original message\. Do not resend\./);
+  assert.doesNotMatch(closed.body, /check-request|check-inbox|check-office|Received by Sylvara|Verified ·/);
+  assert.equal(await aliasPost(fixture)(), 409);
+  assert.equal(f.provider.rows.size, size);
+  assert.equal(f.state.inboxReads, undefined);
+  assert.equal(f.state.submitted.length, 1);
+  f.provider.state.onRead = operation => {
+    if (operation === arrival) f.state.at--;
+  };
+  await assert.rejects(read()(device.scope, link, AbortSignal.timeout(5000)));
+});
+
+test('a timely alias arrival remains readable after a late empty lookup without repeating delivery', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true, lost: true });
+  const { f, device } = fixture;
+  const view = () => device.page('/request', createDevelopmentReceiptReader(aliasHost(fixture)));
+  f.state.at += 60_000;
+  assert.equal(await aliasPost(fixture)(), 200);
+  f.state.at++;
+  const size = f.provider.rows.size;
+  f.provider.state.hideKind = 'alias_arrival';
+  assert.match((await view()).body, /Demo mailbox window closed/);
+  delete f.provider.state.hideKind;
+  const recovered = await view();
+  assert.match(recovered.body, /Received by Sylvara/);
+  assert.match(recovered.body, /Mail submission<\/dt><dd>Uncertain/);
+  assert.doesNotMatch(recovered.body, /window closed|check-request|check-inbox|check-office|Verified ·/);
+  const record = [...f.provider.rows.values()].find(r => r.KIND === 'alias_arrival');
+  record.CONTENT = String(f.state.at);
+  const damaged = await view();
+  assert.match(damaged.body, /verification on hold/);
+  assert.doesNotMatch(damaged.body, /window closed|Received by Sylvara/);
+  assert.equal(f.provider.rows.size, size);
+  assert.equal(f.state.inboxReads, undefined);
+  assert.equal(f.state.submitted.length, 1);
+});
+
 test('one signed alias event survives lost storage reply and restart without any inbox or office action', async t => {
   const fixture = await callbackRequest(t, { aliasOnly: true });
   const { f, device, link } = fixture;

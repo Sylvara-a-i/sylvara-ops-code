@@ -327,6 +327,14 @@ signed arrival, wrong request, a policy change on restart, withdrawal and
 lost responses. No mailbox grant, live notification, independent delivery
 or office acknowledgment follows from this evidence.
 
+**Alias timing.** The [tablet reader](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#demo-alias-arrival)
+stops offering updates after a verified empty lookup started more than
+60 seconds after the notification claim. A later read can still show a
+timely stored arrival. Synthetic checks distinguish an expired observation
+window from an unreadable result. The installed practice operator has no
+linked reader. Verify the actual receipt path and elapsed time from hangup
+separately before showing delivery to a prospect.
+
 The empty Development enrollment table passed independent readback of
 its unique operation key, owner, mandatory encrypted content and restricted
 permissions. App administrators have read and insert access only. App
