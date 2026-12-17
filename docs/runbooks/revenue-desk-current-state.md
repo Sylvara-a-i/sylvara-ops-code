@@ -295,6 +295,14 @@ histories and absence of schedules were independently verified. No email
 was sent. Keep the completed Job closed. This does not establish sender
 eligibility, submission, alias arrival or independent inbox receipt.
 
+The disabled [Development sender](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-mail-transport.js)
+now checks the winning notification, route, sensitive intake status,
+tablet assignment and original request after the managed connection
+lookup. Synthetic tests stopped dispatch when the route was withdrawn,
+another worker flagged sensitive data or the operator ended the visit.
+The acceptance case intercepted the outbound request. No installed
+package includes this sender. Keep it out of the no-send Job and operator.
+
 **Demo notification ownership.** Synthetic restart and competing worker
 checks cover lost assignment after request storage. The worker spends
 the notification reservation before that decision so renewed access

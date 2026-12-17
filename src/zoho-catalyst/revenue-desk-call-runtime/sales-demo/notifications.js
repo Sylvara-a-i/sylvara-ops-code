@@ -7,6 +7,17 @@ const { identifier, unixMillis } = require('../functions/revenue_desk_call_gatew
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { createDemoMailEnvelope, bounded } = require('../launch-catch-handoff');
 
+// Only the active winning worker can hand this exact packet to the private
+// sender. A restored claim or a copy of the signed message cannot do so.
+const aliasDispatch = new WeakMap();
+
+function takeAliasDispatch(packet, options, visitKey) {
+  const guard = aliasDispatch.get(packet);
+  aliasDispatch.delete(packet);
+  check(guard && guard.options === options && guard.visitKey === visitKey);
+  return guard.recheck;
+}
+
 function notification(plan, row, config) {
   const { keySecret, qaMailbox, mailFrom } = config;
   const { binding } = plan.route;
@@ -25,24 +36,26 @@ function notification(plan, row, config) {
 }
 
 async function notifyOnce(plan, row, ledger, config, {
-  confirmAssignment, beforeSend, afterSend, recordAcceptance,
+  confirmAssignment, beforeSend, confirmDispatch, afterSend, recordAcceptance,
 } = {}) {
   const { timeoutMs, now, submit } = config;
   check(!config.mailReaderOnly && typeof submit === 'function');
   const packet = notification(plan, row, config);
   const { operationKey, messageKey } = packet;
+  const { payloadDigest, report } = row;
   const effects = config.telnyx?.effects;
   // A recovering worker must never create its own pending timestamp before
   // shared ownership. A loser keeps its cache empty for the winner's facts.
   const sharedFirst = effects && typeof beforeSend === 'function' && typeof afterSend === 'function';
+  const guarded = sharedFirst && config.mailAliasOnly === true;
+  if (guarded) check(typeof confirmDispatch === 'function');
   if (sharedFirst) check(typeof confirmAssignment === 'function');
   if (sharedFirst && !ledger.voice.mailAvailable(plan, row)) return;
   let token = sharedFirst ? null : ledger.claim(plan, row, messageKey);
   if (!sharedFirst && !token) return;
   let authorize;
   if (effects) {
-    authorize = await effects.claimNotification({ operationKey, messageKey,
-      payloadDigest: row.payloadDigest, report: row.report });
+    authorize = await effects.claimNotification({ operationKey, messageKey, payloadDigest, report });
     if (authorize === null) return;
     check(typeof authorize === 'function');
   }
@@ -56,6 +69,8 @@ async function notifyOnce(plan, row, ledger, config, {
     token = ledger.claim(plan, row, messageKey);
     if (!token) return;
   }
+  // Pin the new local claim before any subsequent provider lookup.
+  const claimedAt = guarded && ledger.current(plan).claimed;
   // Check for a tablet stop after the final storage round trip.
   if (beforeSend) await beforeSend(winner);
   let receipt = null;
@@ -65,12 +80,28 @@ async function notifyOnce(plan, row, ledger, config, {
     const until = Math.min(claimed.claimed + timeoutMs, plan.route.expiresAt);
     const left = until - now();
     check(claimed.status === 'pending' && claimed.messageKey === messageKey && left > 0 && left <= timeoutMs);
-    const response = await bounded(() => {
+    function pending() {
       ledger.active(plan);
       const live = ledger.current(plan);
       check(live.conflict === 0 && live.status === 'pending' && live.messageKey === messageKey && now() < until);
-      return submit(packet, { signal: AbortSignal.timeout(left), payloadDigest: row.payloadDigest,
-        projectId: effects ? effects.projectId : config.mailProjectId });
+      if (guarded) check(live.operationKey === operationKey && live.claimed === claimedAt
+        && live.payloadDigest === payloadDigest && live.report === report);
+      return live;
+    }
+    const response = await bounded(() => {
+      pending();
+      const options = { signal: AbortSignal.timeout(left), payloadDigest,
+        projectId: effects ? effects.projectId : config.mailProjectId };
+      if (guarded) {
+        aliasDispatch.set(packet, { options: Object.freeze(options), visitKey: plan.route.visitKey,
+          async recheck() {
+            check(await effects.verifyNotification(pending()) === winner);
+            options.signal.throwIfAborted();
+            check(await confirmDispatch() === true);
+            pending();
+          } });
+      }
+      return submit(packet, options);
     }, left);
     exact(response, ['status', 'operationKey', 'messageKey', 'receiptRef']);
     check(now() < until && response.operationKey === operationKey
@@ -80,6 +111,7 @@ async function notifyOnce(plan, row, ledger, config, {
     if (response.status === 'rejected') rejection = identifier(response.receiptRef, 'rejection reference');
     if (response.status === 'accepted') receipt = identifier(response.receiptRef, 'submission reference');
   } catch { /* Reconcile by subject and full envelope. Never issue a second send. */ }
+  finally { aliasDispatch.delete(packet); }
   // Record when the correlated provider response was observed. An audit
   // write may finish later, and neither time is the inbox receipt time.
   ledger.voice.transition(() => {
@@ -206,4 +238,4 @@ async function officeObservation(prior, readOffice, timeoutMs, now, signal) {
   return Object.freeze({ officeRef, acknowledgedAt: ack.at });
 }
 
-module.exports = { notification, notifyOnce, reconcile, refreshReceipt, submissionEvidence, officeObservation };
+module.exports = { notification, notifyOnce, takeAliasDispatch, reconcile, refreshReceipt, submissionEvidence, officeObservation };

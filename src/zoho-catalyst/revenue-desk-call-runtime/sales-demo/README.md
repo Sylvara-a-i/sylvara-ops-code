@@ -428,6 +428,19 @@ The historical self-check and Form 2 do not use this flow.
    release binding prevents switching an existing visit between modes.
    The private tablet uses `readerOnly` and `aliasOnly` with the same
    reviewed sender and destination. It reads the stored result only.
+
+   For a private Development worker use the [single-visit sender](development-mail-transport.js)
+   with an independently reviewed, frozen approval valid for up to 15 minutes.
+   Pin the US project, organization, managed connection, sole email creation
+   scope, verified sender and domain, recipient and exact visit. Only the
+   winning worker may submit. After resolving the connection, recheck the
+   winner, current route, sensitive intake status, tablet assignment, request
+   and expiry before one [Catalyst Mail request](https://docs.catalyst.zoho.com/en/api/code-reference/cloud-scale/mail/send-email/).
+   These reads cannot withdraw a request already in flight. Hold an uncertain
+   outcome for independent review. Do not retry it. Acceptance proves no
+   inbox delivery. Keep the sender out of the tablet and no-send Job.
+   No deployed worker uses this transport. A test message requires separate
+   authorization and a verified receiving path.
 2. Keep the [callback](alias-webhook.js) off until there is an isolated
    Development handler and approved one-time enrollment. [Zoho Mail](https://www.zoho.com/mail/help/dev-platform/webhook.html)
    expects HTTP 200 when saving a rule and sends the signing key on the first
