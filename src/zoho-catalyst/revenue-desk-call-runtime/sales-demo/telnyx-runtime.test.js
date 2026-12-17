@@ -4,7 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createHmac, generateKeyPairSync, randomBytes, sign } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
-const { Readable } = require('node:stream');
+const { IncomingMessage } = require('node:http');
+const { PassThrough, Readable } = require('node:stream');
 const { dirname, join } = require('node:path');
 const { catalystSender, originalMail, mailTarget, fixture, company, keySecret, mailFrom, qaMailbox, NOW,
   finalNumber, empty, origin } = require('./demo-fixture');
@@ -670,10 +671,49 @@ test('private assignment cannot repair an incomplete or conflicting link on rest
     }
     const prior = structuredClone(f.provider.rows);
     await assert.rejects(bind());
+    const read = createDevelopmentReceiptReader(receiptHost(fixture));
+    const request = await device.page('/request', read);
+    assert.match(request.body, /Request verification on hold/);
+    assert.doesNotMatch(request.body, /Waiting for a verified request|Check for request/);
+    const operations = await device.page('/operations', read);
+    assert.match(operations.body, /Request verification on hold/);
+    assert.match(operations.body, /Stop visit/);
+    const display = /href="(\/server\/demo_operator\/display\/[a-f0-9]{64})"/.exec(request.body)[1];
+    assert.match((await device.page(display, read)).body, /No active visit/);
     assert.equal(device.state.inserts, 1);
     assert.deepEqual(f.provider.rows, prior);
     assert.equal(f.commands.length, 0);
+    assert.equal(f.state.submitted.length, 0);
+    assert.equal(f.state.inboxReads || 0, 0);
   }
+});
+
+test('the tablet requires the original preparation receipt before offering a pre-call refresh', async t => {
+  const fixture = await unassignedWorker(t, undefined, true);
+  const { f, device } = fixture;
+  f.state.at += 10;
+  await createDevelopmentAssignment(assignmentHost(fixture, true), device.insertAssignment).bind();
+  const prior = structuredClone(f.provider.rows);
+  const read = createDevelopmentReceiptReader(aliasHost(fixture));
+  const wrongPolicy = createDevelopmentReceiptReader(receiptHost(fixture));
+  const request = await device.page('/request', read);
+  assert.match(request.body, /Waiting for a verified request/);
+  const refresh = /href="(\/server\/demo_operator\/check-request\/[a-f0-9]{64})"/.exec(request.body)[1];
+  assert.match((await device.page('/request', wrongPolicy)).body, /Request verification on hold/);
+  f.state.at = NOW;
+  assert.match((await device.page('/request', read)).body, /Request verification on hold/);
+  f.state.at = NOW + 20;
+  f.provider.state.hideKind = 'call_progress';
+  const held = await device.page(refresh, read);
+  assert.equal(held.statusCode, 503);
+  assert.doesNotMatch(held.body, /Harbor|Waiting for a verified request|Check for request/);
+  delete f.provider.state.hideKind;
+  assert.match((await device.page(refresh, read)).body, /Check for request/);
+  assert.deepEqual(f.provider.rows, prior);
+  assert.equal(device.state.inserts, 1);
+  assert.equal(f.commands.length, 0);
+  assert.equal(f.state.submitted.length, 0);
+  assert.equal(f.state.inboxReads || 0, 0);
 });
 
 test('private assignment holds if the permit expires during the last lookup or approval before insertion', async t => {
@@ -763,12 +803,17 @@ async function callbackFixture(t, selection, aliasOnly) {
   const link = await bind();
   const init = f.packet('initiated', 10, f.initial);
   async function post(packet, { path = '/admit', method = 'POST', headers = {}, duplicates = {},
-    chunks = [packet.body.subarray(0, 4), packet.body.subarray(4)], extra = {} } = {}) {
+    chunks = [packet.body.subarray(0, 4), packet.body.subarray(4)], stream, extra = {} } = {}) {
     const values = { host: new URL(devOrigin).host, 'content-type': 'application/json',
       'x-zc-projectid': '101', 'x-zc-environment': 'Development', ...Object.fromEntries(packet.headers), ...headers };
     const headersDistinct = Object.fromEntries(Object.entries(values).map(([k, v]) => [k, [v]]));
-    const req = Object.assign(Readable.from(chunks), { method, url: path, headers: values,
-      headersDistinct: { ...headersDistinct, ...duplicates }, ...extra });
+    // Exercise Node's actual HTTP byte stream without opening a socket.
+    const req = Object.assign(stream ?? new IncomingMessage(new PassThrough()), { method, url: path,
+      headers: values, headersDistinct: { ...headersDistinct, ...duplicates }, complete: true, rawTrailers: [], ...extra });
+    if (!stream) {
+      for (const chunk of chunks) req.push(chunk);
+      req.push(null);
+    }
     const response = { headers: {}, setHeader(k, v) { this.headers[k] = v; }, end(value) { this.body = value; } };
     const edits = { timeoutMs: 5000 };
     if (aliasOnly) Object.assign(edits, aliasSender(f));
@@ -1286,6 +1331,46 @@ test('the private reader discards each view and cannot reuse successful evidence
   await assert.rejects(read());
   assert.deepEqual(f.provider.rows, before);
   assert.equal(f.state.submitted.length, 1);
+});
+
+test('Catalyst ingress requires an untouched byte stream even if re-encoding would reproduce the signature', async t => {
+  const { f, post, init } = await callbackFixture(t);
+  const before = structuredClone(f.provider.rows);
+  const consumed = new IncomingMessage(new PassThrough());
+  consumed.push(Buffer.concat([Buffer.from(' '), init.body]));
+  consumed.push(null);
+  consumed.read(1);
+  for (const stream of [Readable.from([init.body.toString()]), consumed]) {
+    assert.equal(await post(init, { stream }), 409);
+  }
+  assert.deepEqual(f.provider.rows, before);
+  assert.equal(f.commands.length, 0);
+});
+
+test('Catalyst callback framing must finish without trailers on either signed path', async t => {
+  const { f, post, init } = await callbackFixture(t);
+  const before = structuredClone(f.provider.rows);
+  const headers = { 'transfer-encoding': 'chunked' };
+  for (const edits of [
+    { headers, extra: { complete: false } },
+    { headers: { ...headers, trailer: 'telnyx-timestamp' } },
+    { headers, extra: { rawTrailers: ['Telnyx-Timestamp', 'other'] } },
+  ]) assert.equal(await post(init, edits), 409);
+  assert.deepEqual(f.provider.rows, before);
+  assert.equal(f.commands.length, 0);
+  assert.equal(await post(init, { headers }), 200);
+  assert.deepEqual(f.commands.map(command => command.action), ['answer']);
+
+  const completed = await callbackRequest(t);
+  const tool = completed.f.tool();
+  const saved = structuredClone(completed.f.provider.rows);
+  const stream = new IncomingMessage(new PassThrough());
+  stream.once('end', () => { stream.rawTrailers = ['Authorization', 'other']; });
+  stream.push(tool.body);
+  stream.push(null);
+  assert.equal(await completed.post(tool, { path: '/final-intake', headers, stream }), 409);
+  assert.deepEqual(completed.f.provider.rows, saved);
+  assert.equal(completed.f.state.submitted.length, 1);
 });
 
 test('Catalyst callback holds wrong routes, roles, projects, environments and ambiguous or altered input before effects', async t => {

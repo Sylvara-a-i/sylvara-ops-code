@@ -70,9 +70,16 @@ function catalystCallback({ origin, projectId, env, initialize, runtime, timeout
       const transfer = field(req, 'transfer-encoding', false);
       check(transfer === undefined || (length === undefined && transfer.toLowerCase() === 'chunked'));
       check(length === undefined || (/^[1-9]\d*$/.test(length) && Number(length) <= maximumBytes));
-      check(req.rawBody === undefined && req.body === undefined && !req.readableEncoding);
+      // The signature covers the original body. Never reconstruct it from
+      // decoded chunks or verify only the unread tail of a consumed stream.
+      check(req.rawBody === undefined && req.body === undefined && !req.aborted
+        && req.readableObjectMode === false && req.readableEncoding === null && req.readableDidRead === false
+        && field(req, 'trailer', false) === undefined);
       const body = await readRawBody(req, { maximumBytes, timeoutMs });
-      check(!req.aborted && body.length > 0 && (length === undefined || body.length === Number(length)));
+      // Node supplies rawTrailers at end. They bypass headersDistinct.
+      check(req.complete === true && !req.aborted && req.readableEncoding === null
+        && Array.isArray(req.rawTrailers) && req.rawTrailers.length === 0
+        && body.length > 0 && (length === undefined || body.length === Number(length)));
       const app = initialize(req);
       check(app.config.projectId === projectId && app.config.environment.toLowerCase() === 'development');
       await dispatch(runtime, tool, body, headers);

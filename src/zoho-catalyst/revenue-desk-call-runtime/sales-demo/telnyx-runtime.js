@@ -218,9 +218,17 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   // A GET may rebuild the local projection and verify a prior claim. It
   // cannot create the durable request, submit mail or arm a send attempt.
   async function recoverResult(scope, link, plan, signal) {
-    const key = await progress.load(progress.address(link.visitKey, scope.revision), 'assigned');
+    const address = progress.address(link.visitKey, scope.revision);
+    const key = await progress.load(address, 'assigned');
     signal?.throwIfAborted();
-    if (!key) return false;
+    if (key === null) {
+      // A link can survive a failed preparation write. Only the matching
+      // sealed marker lets the tablet offer a refresh before a call arrives.
+      const prepared = await progress.load(address, 'prepared');
+      signal?.throwIfAborted();
+      check(Number.isSafeInteger(prepared) && prepared >= plan.route.opensAt && prepared <= now());
+      return false;
+    }
     // readResult just verified this exact active assignment and route.
     // Bind its original answer here instead of reloading the carrier's full
     // configuration twice. Settlement and display still recheck authority.
