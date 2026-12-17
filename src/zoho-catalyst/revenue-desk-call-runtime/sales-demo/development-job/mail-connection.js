@@ -52,18 +52,35 @@ const sdkHeaders = new Set([
   'x-zc-admin-cred-type', 'x-zc-admin-cred-token',
 ]);
 
-function checkHeaders(value, host) {
+function checkHeaders(meta, host, mark) {
+  // The scheduler describes custom headers. The invocation may additionally
+  // mirror SDK transport fields. Never evaluate a metadata accessor to tell
+  // them apart, and never put a header name or value in a failure label.
+  const value = Object.getOwnPropertyDescriptor(meta, 'headers')?.value;
   check(value && !types.isProxy(value));
   const keys = Reflect.ownKeys(value);
   exact(value, keys);
   if (!keys.length) return;
-  check(host && keys.includes('x-zc-projectid') && keys.includes('x-zc-environment'));
+  check(host);
+  mark('header_case');
+  check(keys.every(key => typeof key !== 'string' || !sdkHeaders.has(key.toLowerCase()) || key === key.toLowerCase()));
+  mark('header_unknown');
+  check(keys.every(key => sdkHeaders.has(key)));
+  mark('header_binding');
+  check(keys.includes('x-zc-projectid') && keys.includes('x-zc-environment'));
+  const hostKeys = Reflect.ownKeys(host);
   for (const name of keys) {
-    check(sdkHeaders.has(name)
-      && Reflect.ownKeys(host).filter(key => typeof key === 'string' && key.toLowerCase() === name).length === 1);
-    const expected = Object.getOwnPropertyDescriptor(host, name)?.value;
+    mark('header_missing');
+    const matches = hostKeys.filter(key => typeof key === 'string' && key.toLowerCase() === name);
+    check(matches.length);
+    mark('header_case');
+    check(matches.length === 1 && matches[0] === name);
+    mark('header_type');
+    const expected = Object.getOwnPropertyDescriptor(host, name).value;
     check((typeof expected === 'string' && expected.length > 0 || Number.isSafeInteger(expected))
-      && value[name] === expected);
+      && typeof value[name] === typeof expected);
+    mark('header_mismatch');
+    check(value[name] === expected);
   }
 }
 
@@ -112,7 +129,7 @@ function checkMetadata(meta, binding, jobId, pinMeta, mark, host) {
     && (meta.job_status === undefined || running(meta.job_status))
     && (meta.project_id === undefined || idMatches(meta.project_id, binding.projectId)));
   mark('metadata_headers');
-  if (supplied('headers')) checkHeaders(meta.headers, host);
+  if (supplied('headers')) checkHeaders(meta, host, mark);
   mark('metadata_route');
   if (supplied('source_type')) check(meta.source_type === 'API');
   if (Object.hasOwn(meta, 'source_details')) check(meta.source_details.source_name === 'API');
@@ -189,6 +206,9 @@ function createMailConnectionJob({ binding, initialize, env = process.env, now =
   return async function verify(job, context) {
     let timer;
     let stage = 'attempt';
+    // Invocation validation repeats after each read. Distinguish these
+    // checkpoints without logging any information from the provider.
+    let checkpoint = 'initial';
     const mark = name => { stage = name; };
     try {
       // The private package and submission must pin demo_mail_connection with
@@ -210,7 +230,9 @@ function createMailConnectionJob({ binding, initialize, env = process.env, now =
         check(metadataId === id);
       }
       function budget() {
-        const current = checkJob(job, context, binding, mark, pinMeta);
+        const current = checkJob(job, context, binding, name => {
+          mark(name === 'metadata_headers' || name.startsWith('header_') ? checkpoint + '_' + name : name);
+        }, pinMeta);
         mark('invocation');
         invocation ??= current;
         check(current === invocation);
@@ -229,6 +251,7 @@ function createMailConnectionJob({ binding, initialize, env = process.env, now =
       budget();
       mark('initialize');
       const app = initialize(context, { scope: 'admin' });
+      checkpoint = 'initialized';
       const config = Object.freeze(app.config);
       const credential = app.credential;
       function checkApp() {
@@ -250,11 +273,13 @@ function createMailConnectionJob({ binding, initialize, env = process.env, now =
         && running(record.job_status) && record.retried_count === 0);
       checkDetails(record, binding);
       checkMetadata(record.job_meta_details, binding, invocation, pinMeta, name => mark('scheduler_' + name));
+      checkpoint = 'scheduled';
       checkApp();
       mark('lookup');
       const result = await Promise.race([app.connections().getConnectionCredentials(binding.connectionLinkName), deadline]);
       mark('response');
       checkShape(result);
+      checkpoint = 'resolved';
       checkApp();
     } catch {
       return hold(context, stage, report);

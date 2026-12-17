@@ -77,9 +77,29 @@ Development Application Logs by function, execution window and
 Do not enable debugging, inspect secrets or export raw logs. If the label
 is absent or ambiguous the cause remains unknown.
 
-The label identifies the failed check, not the underlying cause.
-`metadata_headers` or `metadata_route` can indicate conflicting invocation
-metadata. The CLI's local Job adapter constructs its own metadata.
+The label identifies the failed check. The CLI's local Job adapter constructs
+its own metadata. An empty custom header map on the [scheduler record](https://docs.catalyst.zoho.com/en/api/code-reference/job-scheduling/job/get-job/)
+does not establish the shape of the invocation headers.
+
+On the earlier revision, `metadata_headers` by itself cannot distinguish
+which repeated check failed. For invocation header failures the revised
+source prefixes the reason with the last checkpoint reached.
+
+| Prefix | Evidence at the time of the hold |
+| --- | --- |
+| `initial_` | Before SDK initialization |
+| `initialized_` | Before scheduler lookup |
+| `scheduled_` | Running scheduler record verified, before connection lookup |
+| `resolved_` | Connection response shape checked, before final success |
+
+The suffix `metadata_headers` denotes a malformed map or inaccessible
+property. `header_unknown`, `header_binding` and `header_missing` distinguish
+an unrecognized field, an incomplete identity pair and a missing host
+counterpart. `header_case` denotes casing or ambiguity. `header_type` covers
+a missing data value, empty or unsupported host value, or incompatible
+types. `header_mismatch` indicates conflicting values of the same type. Never
+publish or log header names or values to investigate a hold.
+
 `scheduler` and `scheduler_timeout` identify issues during the read.
 `scheduler_identity` and `scheduler_metadata_*` indicate failed checks
 on the returned record. `lookup` and `timeout` cannot establish

@@ -130,13 +130,22 @@ test('CLI-style invocation still requires the original scheduler record and matc
 });
 
 test('reject unverified, ambiguous or foreign invocation headers without reading the scheduler', async () => {
-  for (const change of [
-    f => { f.meta.headers['x-zc-admin-cred-token'] = synthetic(); },
-    f => { f.context.headers['X-ZC-ADMIN-CRED-TOKEN'] = synthetic(); },
-    f => { f.meta.headers['x-zc-admin-cred-type'] = 'token'; },
-    f => { f.meta.headers.custom = f.context.headers.custom = 'value'; },
-    f => { delete f.meta.headers['x-zc-projectid']; },
-    f => { Object.defineProperty(f.meta.headers, 'unsafe', { get() { throw Error(); } }); }
+  for (const [label, change] of [
+    ['header_mismatch', f => { f.meta.headers['x-zc-admin-cred-token'] = synthetic(); }],
+    ['header_case', f => { f.context.headers['X-ZC-ADMIN-CRED-TOKEN'] = synthetic(); }],
+    ['header_case', f => { f.meta.headers['X-ZC-ENVIRONMENT'] = 'Development'; }],
+    ['header_type', f => { f.meta.headers['x-zc-projectid'] = 11; }],
+    ['header_type', f => { f.meta.headers['x-zc-user-type'] = f.context.headers['x-zc-user-type'] = ''; }],
+    ['header_type', f => {
+      f.meta.headers['x-zc-user-type'] = 'admin';
+      Object.defineProperty(f.context.headers, 'x-zc-user-type', { get() { throw Error(); } });
+    }],
+    ['header_missing', f => { f.meta.headers['x-zc-admin-cred-type'] = 'token'; }],
+    ['header_unknown', f => { f.meta.headers.custom = f.context.headers.custom = 'value'; }],
+    ['header_unknown', f => { f.meta.headers[Symbol(synthetic())] = true; }],
+    ['header_binding', f => { delete f.meta.headers['x-zc-projectid']; }],
+    ['metadata_headers', f => { Object.defineProperty(f.meta.headers, 'unsafe', { get() { throw Error(); } }); }],
+    ['metadata_headers', f => { f.meta.headers = null; }]
   ]) {
     const f = fixture();
     f.context.headers['x-zc-admin-cred-token'] = synthetic();
@@ -147,7 +156,39 @@ test('reject unverified, ambiguous or foreign invocation headers without reading
     assert.deepEqual(f.state.jobs, []);
     assert.deepEqual(f.state.reads, []);
     assert.deepEqual(f.state.closes, [['hold']]);
-    assert.deepEqual(f.state.reports, [['MAIL_CHECK_HELD/metadata_headers']]);
+    assert.deepEqual(f.state.reports, [['MAIL_CHECK_HELD/initial_' + label]]);
+  }
+});
+
+test('outer header accessors cannot execute on either invocation surface or on scheduler readback', async () => {
+  for (const source of ['meta', 'nested', 'record']) {
+    const f = fixture();
+    f.details.job_meta_details = structuredClone(f.meta);
+    const meta = { meta: f.meta, nested: f.details.job_meta_details, record: f.record.job_meta_details }[source];
+    let touches = 0;
+    Object.defineProperty(meta, 'headers', { get() { touches++; return {}; } });
+    await f.invoke();
+    assert.equal(touches, 0);
+    assert.equal(f.state.jobs.length, source === 'record' ? 1 : 0);
+    assert.deepEqual(f.state.reads, []);
+    assert.deepEqual(f.state.closes, [['hold']]);
+    const prefix = source === 'record' ? 'scheduler' : 'initial';
+    assert.deepEqual(f.state.reports, [['MAIL_CHECK_HELD/' + prefix + '_metadata_headers']]);
+  }
+});
+
+test('late header changes report only the last verified checkpoint and never repeat reads', async () => {
+  for (const checkpoint of ['initialized', 'scheduled', 'resolved']) {
+    const f = fixture();
+    const change = () => { f.meta.headers[synthetic()] = synthetic(); };
+    if (checkpoint === 'initialized') f.options.initialize = () => { change(); return f.app; };
+    if (checkpoint === 'scheduled') f.state.readJob = () => { change(); return f.record; };
+    if (checkpoint === 'resolved') f.state.lookup = () => { change(); return response(); };
+    await f.invoke();
+    assert.deepEqual(f.state.closes, [['hold']]);
+    assert.equal(f.state.jobs.length, checkpoint === 'initialized' ? 0 : 1);
+    assert.equal(f.state.reads.length, checkpoint === 'resolved' ? 1 : 0);
+    assert.deepEqual(f.state.reports, [['MAIL_CHECK_HELD/' + checkpoint + '_header_unknown']]);
   }
 });
 

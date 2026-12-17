@@ -243,12 +243,20 @@ Keep the first check closed. No message was sent.
 
 The separately approved follow-up after [PR #288](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/288)
 also matched the reviewed build and ended in failure with zero retries.
-The failure stage is unknown. Neither check can be reused. The next
+The failure stage is unknown. Neither check can be reused. The
 [source revision](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-job/README.md#verify-the-running-job)
 checks the executing Job through the scheduler before connection lookup
 and limits diagnostics to a fixed stage label. It has no send path.
-Installation and an additional Job need separate approval. Confirm the
-existing managed identity can read its running Job without a new grant.
+
+After [PR #291](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/291),
+the downloaded Development package matched both builds across 108 files.
+One approved Job failed with zero retries. Application Logs showed a
+single `metadata_headers` hold in its execution window. The final scheduler
+record showed no custom headers. Invocation checks repeat, so this label
+cannot establish whether either SDK read ran. The other functions, stored
+rows and schedules were unchanged. No mail was sent. Keep this Job closed.
+The more specific [header diagnostics](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-job/README.md#diagnose-a-held-check)
+are source only. A new installation and Job require separate approval.
 
 **Demo notification ownership.** Synthetic restart and competing worker
 checks cover lost assignment after request storage. The worker spends
