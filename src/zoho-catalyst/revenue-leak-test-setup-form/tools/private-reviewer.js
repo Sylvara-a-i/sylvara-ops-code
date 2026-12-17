@@ -6,6 +6,7 @@
 const { isDeepStrictEqual: same } = require("node:util");
 const { createReviewSource } = require("./evidence-first");
 const { requireReadyPreimage } = require("./single-use-policy");
+const { requireCompatibleJournalStorage } = require("./catalyst-single-use-journal");
 const { createCrmClient, READ_FIELDS } = require("../functions/revenue_leak_test_setup_form/lib/crm-client");
 const { withOperationTimeout } = require("../functions/revenue_leak_test_setup_form/lib/operation-timeout");
 const { createCatalystSessionStore } = require("../functions/revenue_leak_test_setup_form/lib/session-store");
@@ -190,6 +191,10 @@ function buildReviewer(dependencies, {
   }
 
   async function readIssuePreimage(issueRead) {
+    // The general CRM policy may share a reader with the auditor. The
+    // lifetime journal cannot, so check before CRM reads or issuing a link.
+    const journalStorage = structuredClone(setupBackend.journalStorage);
+    requireCompatibleJournalStorage(policy.scope, journalStorage);
     // The closed-review clock starts at the end of the Issue window. Use the
     // earlier deadline and an independent GET-only client for this check.
     const reader = createCrmClient(config, {
@@ -208,6 +213,7 @@ function buildReviewer(dependencies, {
     requireMatch(!await issueRead(() => sessions.readByIssueRequestKey(issueRequestKey)) &&
       !await issueRead(() => sessions.readActiveByCrmDealId(dealId)));
     await issueRead(policy.confirm);
+    requireMatch(same(journalStorage, setupBackend.journalStorage));
     return existing;
   }
 
