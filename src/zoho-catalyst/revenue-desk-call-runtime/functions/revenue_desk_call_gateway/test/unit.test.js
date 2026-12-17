@@ -13,6 +13,7 @@ const { verifyRetellSignature } = require('../lib/security');
 const { validateInboundPayload, validateEventEnvelope, MAX_RETELL_CALL_DURATION_MS } = require('../lib/validation');
 const { extractAnalysis, validateValueEvidence, makeNotificationPayload } = require('../lib/analysis');
 const { CatalystMailAdapter, messageContent } = require('../lib/catalyst-mail');
+const { createCatalystStore } = require('../lib/catalyst-store');
 const { CatalystJobAdapter, assertJobReadback } = require('../lib/catalyst-jobs');
 const { readRawBody } = require('../lib/http');
 const { csvCell } = require('../lib/reporting');
@@ -175,6 +176,153 @@ const OUTBOX_PROVIDER_IDENTITY_COLUMNS = Object.freeze([
 function ownershipError(code) {
   return Object.assign(new Error('Synthetic Analytics ownership failure.'), { code });
 }
+
+function physicalOutbox() {
+  const config = { ...loadConfig(environment()), platformTimeoutMs: 100 };
+  const name = config.tables.ANALYTICS_OUTBOX_TABLE;
+  const schema = require('../../../config/datastore-schema.json').tables.find(t => t.api_name === name);
+  const columns = schema.columns.map(c => ({
+    column_name: c.api_name, is_mandatory: c.mandatory, is_unique: c.unique === true,
+  }));
+  const rows = [];
+  const calls = [];
+  const table = {
+    identifier: name,
+    async getAllColumns() { calls.push('schema'); return columns; },
+    async insertRow(row) {
+      calls.push('write');
+      rows.push({ ...row, ROWID: '1' });
+      return { ROWID: '2' };
+    },
+  };
+  const app = {
+    datastore: () => ({ table(target) { assert.equal(target, name); return table; } }),
+    zcql: () => ({
+      async executeZCQLQuery(sql) {
+        calls.push(sql.includes('WHERE OUTBOX_KEY =') ? 'key' : 'identity');
+        return rows.map(row => ({ [name]: row }));
+      },
+    }),
+  };
+  const at = '2026-08-24T12:06:00.000Z';
+  const fact = analyticsCallFact();
+  const candidate = createOutboxRow('call', fact, at);
+  const store = createCatalystStore(app, config);
+  const ensure = () => ensureOutboxRow(store, config, 'call', fact, at);
+  return { app, config, name, columns, calls, table, candidate, rows, store, ensure };
+}
+
+const rejectedSchema = { code: 'OUTBOX_SCHEMA_UNVERIFIED', ambiguous: false, retryable: false };
+
+test('physical outbox checks only fresh inserts and independently reads the winner after lost responses', async () => {
+  for (const loseResponse of [false, true]) {
+    const f = physicalOutbox();
+    assert.equal(f.columns.length, 39);
+    assert.deepEqual(new Set(Object.keys(f.candidate)), new Set(f.columns.map(c => c.column_name)));
+    if (loseResponse) {
+      for (const name of ['ROWID', 'CREATEDTIME', 'MODIFIEDTIME', 'CREATORID']) {
+        f.columns.push({ column_name: name, is_mandatory: true, is_unique: name === 'ROWID' });
+      }
+      const write = f.table.insertRow;
+      f.table.insertRow = async row => { await write(row); throw new Error('Lost response'); };
+    }
+    const first = await f.ensure();
+    assert.equal(first.inserted, !loseResponse);
+    assert.deepEqual(first.row, { ...f.candidate, ROWID: '1' });
+    assert.deepEqual(f.calls, ['key', 'identity', 'schema', 'write', 'key', 'key', 'identity']);
+    f.calls.length = 0;
+    delete f.table.getAllColumns;
+    assert.deepEqual(await f.ensure(), { inserted: false, row: first.row });
+    assert.deepEqual(f.calls, ['key', 'identity']);
+    assert.equal(f.rows.length, 1);
+  }
+});
+
+test('physical outbox retains ambiguous write recovery and never resubmits in response to a missing owner', async () => {
+  const f = physicalOutbox();
+  f.table.insertRow = async () => { f.calls.push('write'); throw new Error('Response unavailable'); };
+  await assert.rejects(f.ensure(), { code: 'CATALYST_INSERT_FAILED', ambiguous: true, retryable: true });
+  assert.deepEqual(f.calls, ['key', 'identity', 'schema', 'write', 'key', 'key', 'identity']);
+});
+
+test('physical outbox verifies current columns on each new write even after an exact schema passed', async () => {
+  const f = physicalOutbox();
+  await f.store.insert(f.name, f.candidate);
+  f.columns.push({ column_name: 'Status', is_mandatory: false, is_unique: false, default_value: 'Pending' });
+  const next = createOutboxRow('call', analyticsCallFact({
+    RECORD_KEY: 'd'.repeat(64), CALL_KEY: 'd'.repeat(64),
+  }), '2026-08-24T12:06:00.000Z');
+  await assert.rejects(f.store.insert(f.name, next), rejectedSchema);
+  assert.deepEqual(f.calls, ['schema', 'write', 'schema']);
+  assert.equal(f.rows.length, 1);
+});
+
+test('physical outbox blocks incomplete metadata, legacy defaults and conflicting column flags before dispatch', async () => {
+  for (const change of [
+    columns => columns.pop(),
+    columns => columns.push({ ...columns[0] }),
+    columns => columns.push({ ...columns[0], column_name: 'Outbox_Key' }),
+    columns => { columns[1].column_name = 'row_schema_version'; },
+    columns => { columns[0].is_unique = false; },
+    columns => { columns[1].is_unique = true; },
+    columns => { columns[1].is_mandatory = true; },
+    columns => { columns[1].is_mandatory = 'false'; },
+    columns => { delete columns[1].is_unique; },
+    columns => { delete columns[1]; },
+    columns => columns.push({ ...columns[1], column_name: 'Status', default_value: 'Pending' }),
+    columns => columns.push({ ...columns[1], column_name: 'SchemaVersion', default_value: 1 }),
+    columns => columns.push({ ...columns[1], column_name: 'SyncKey', is_mandatory: true }),
+    columns => columns.push({ ...columns[1], column_name: 'EXTRA' }),
+  ]) {
+    const f = physicalOutbox();
+    change(f.columns);
+    await assert.rejects(f.ensure(), rejectedSchema, String(change));
+    assert.deepEqual(f.calls, ['key', 'identity', 'schema']);
+  }
+});
+
+test('physical outbox refuses substituted rows or targets and unavailable or late schema reads', async () => {
+  const bad = physicalOutbox();
+  const { UPDATED_AT, ...rest } = bad.candidate;
+  bad.columns.find(c => c.column_name === 'UPDATED_AT').column_name = 'STATUS';
+  await assert.rejects(bad.store.insert(bad.name, { ...rest, STATUS: UPDATED_AT }), rejectedSchema);
+  await assert.rejects(bad.store.insert(bad.name, { ...bad.candidate, ROW_SCHEMA_VERSION: 1 }), rejectedSchema);
+  assert.equal(bad.rows.length, 0);
+  for (const setup of [
+    f => { delete f.table.getAllColumns; },
+    f => { f.table.getAllColumns = async () => null; },
+    f => { f.table.getAllColumns = async () => { throw new Error('Unavailable'); }; },
+    f => { f.table.identifier = 'Other'; },
+    f => { f.table.getAllColumns = async () => { f.table.identifier = 'Other'; return f.columns; }; },
+  ]) {
+    const f = physicalOutbox();
+    setup(f);
+    await assert.rejects(f.ensure(), rejectedSchema);
+    assert.equal(f.rows.length, 0);
+  }
+  const f = physicalOutbox();
+  let release;
+  f.config.platformTimeoutMs = 15;
+  f.table.getAllColumns = () => new Promise(resolve => { release = resolve; });
+  await assert.rejects(f.ensure(), rejectedSchema);
+  release(f.columns);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.calls, ['key', 'identity']);
+});
+
+test('physical outbox leaves production dark and unrelated Development writes unchanged', async () => {
+  const f = physicalOutbox();
+  const prod = createCatalystStore(f.app, { ...f.config, environment: 'production' });
+  await assert.rejects(prod.insert(f.name, f.candidate), { code: 'PRODUCTION_DARK' });
+  assert.deepEqual(f.calls, []);
+  const other = f.config.tables.EVENT_RECEIPT_TABLE;
+  f.app.datastore = () => ({ table(name) {
+    assert.equal(name, other);
+    return { insertRow: f.table.insertRow };
+  } });
+  await f.store.insert(other, { EVENT_KEY: 'synthetic' });
+  assert.deepEqual(f.calls, ['write']);
+});
 
 function outboxTestStore(initialRows = []) {
   const rows = initialRows.map((row, index) => ({

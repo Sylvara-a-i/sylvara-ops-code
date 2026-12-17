@@ -29,12 +29,13 @@ const FACT_FIELDS = Object.freeze([
 ]);
 
 class AnalyticsOutboxError extends Error {
-  constructor(message, publicCode = "reconciliation_required") {
+  constructor(message, publicCode = "reconciliation_required", { code, ambiguous = true } = {}) {
     super(message);
     this.name = "AnalyticsOutboxError";
     this.publicCode = publicCode;
     this.status = 503;
-    this.ambiguous = true;
+    this.ambiguous = ambiguous;
+    if (code) this.code = code;
   }
 }
 
@@ -232,6 +233,34 @@ function sameRowId(left, right) {
     && String(left.ROWID) === String(right.ROWID);
 }
 
+// Legacy defaults can queue a second workflow even if no legacy field is
+// required. Match only the validated V2 row and Catalyst's system names.
+function insertSchemaMatches(columns, row) {
+  const remaining = new Set(Object.keys(row));
+  const system = new Set(["ROWID", "CREATEDTIME", "MODIFIEDTIME", "CREATORID"]);
+  if (remaining.size !== 39 || !Array.isArray(columns)
+    || columns.length < remaining.size || columns.length > remaining.size + system.size) return false;
+  for (const column of columns) {
+    const name = column?.column_name;
+    // All allowed names are uppercase. Consume each exact name once to
+    // reject duplicates and any case-folded alias, including system fields.
+    if (system.delete(name)) continue;
+    if (!remaining.delete(name) || column.is_mandatory !== false
+      || column.is_unique !== (name === "OUTBOX_KEY")) return false;
+  }
+  return remaining.size === 0;
+}
+
+async function verifyInsertSchema(table, expected, timeoutMs) {
+  try {
+    const columns = await withOperationTimeout(() => table.getAllColumns(), timeoutMs);
+    if (insertSchemaMatches(columns, expected)) return;
+  } catch { /* Never propagate SDK metadata or errors. No insert was attempted. */ }
+  throw new AnalyticsOutboxError("Analytics outbox schema is unverified", "configuration_invalid", {
+    code: "OUTBOX_SCHEMA_UNVERIFIED", ambiguous: false,
+  });
+}
+
 function createAnalyticsOutboxStore(app, config) {
   if (typeof app?.datastore !== "function" || typeof app?.zcql !== "function") {
     fail("Catalyst Analytics outbox interfaces are unavailable", "configuration_invalid");
@@ -310,6 +339,7 @@ function createAnalyticsOutboxStore(app, config) {
     const expected = createOutboxRow(fact, createdAt);
     const existing = await readOwnership(expected);
     if (existing) return Object.freeze({ row: existing, inserted: false });
+    await verifyInsertSchema(table, expected, config.platformOperationTimeoutMs);
     let insertError = null;
     try {
       await withOperationTimeout(

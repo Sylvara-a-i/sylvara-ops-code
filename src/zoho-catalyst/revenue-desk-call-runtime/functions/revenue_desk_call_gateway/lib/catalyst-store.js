@@ -24,6 +24,20 @@ const OUTBOX_PROVIDER_IDENTITY_COLUMNS = Object.freeze([
   'RECORD_TYPE', 'ENVIRONMENT', 'CLIENT_KEY', 'DEPLOYMENT_KEY',
   'RECORD_KEY', 'SOURCE_MODIFIED_AT',
 ]);
+const OUTBOX_TABLE = 'AnalyticsSyncOutbox';
+const SYSTEM_COLUMNS = new Set(['ROWID', 'CREATEDTIME', 'MODIFIEDTIME', 'CREATORID']);
+// Pin the physical contract independently of the proposed row. Matching a
+// legacy payload to a legacy table must never authorize a second sync lane.
+const OUTBOX_V2_COLUMNS = new Set([
+  'OUTBOX_KEY', 'ROW_SCHEMA_VERSION', 'RECORD_TYPE', 'RECORD_KEY', 'CLIENT_KEY',
+  'DEPLOYMENT_KEY', 'CONFIGURATION_VERSION', 'ENGAGEMENT_TYPE', 'ENVIRONMENT',
+  'SOURCE_DATE_UTC', 'PAYLOAD_JSON', 'PAYLOAD_HASH', 'METRIC_VERSION', 'SOURCE_MODIFIED_AT',
+  'SYNC_STATUS', 'BATCH_KEY', 'ATTEMPT_COUNT', 'CLAIM_COUNT', 'POLL_COUNT', 'NEXT_ATTEMPT_AT',
+  'LEASE_OWNER', 'LEASE_TOKEN', 'LEASE_EXPIRES_AT', 'FENCE_VERSION', 'PROVIDER_JOB_ID',
+  'PROVIDER_STATE', 'EXPECTED_ROW_COUNT', 'ACCEPTED_ROW_COUNT', 'REJECTED_ROW_COUNT',
+  'READBACK_JOB_ID', 'READBACK_ROW_COUNT', 'READBACK_WATERMARK', 'LAST_ERROR_CODE',
+  'LAST_ATTEMPT_AT', 'SUBMITTED_AT', 'RECONCILED_AT', 'CREATED_AT', 'UPDATED_AT', 'SOURCE_REVISION',
+]);
 const ORDER_COLUMNS = new Set([
   'CREATED_AT', 'UPDATED_AT', 'RECEIVED_AT', 'NEXT_ATTEMPT_AT',
   'LEASE_EXPIRES_AT', 'LAST_ATTEMPT_AT', 'EXPIRES_AT', 'STOPPED_AT',
@@ -45,6 +59,40 @@ function withTimeout(operation, timeoutMs, ambiguous = false) {
 
 function plain(value) {
   return value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function matchesOutboxSchema(columns, row) {
+  if (row.ROW_SCHEMA_VERSION !== 2 || Object.keys(row).length !== OUTBOX_V2_COLUMNS.size
+    || !Array.isArray(columns) || columns.length < OUTBOX_V2_COLUMNS.size
+    || columns.length > OUTBOX_V2_COLUMNS.size + SYSTEM_COLUMNS.size) return false;
+  const seen = new Set();
+  for (const column of columns) {
+    const name = column?.column_name;
+    if (!plain(column) || typeof name !== 'string' || seen.has(name.toUpperCase())) return false;
+    seen.add(name.toUpperCase());
+    if (SYSTEM_COLUMNS.has(name)) continue;
+    if (!OUTBOX_V2_COLUMNS.has(name) || !Object.hasOwn(row, name)
+      || column.is_mandatory !== false || column.is_unique !== (name === 'OUTBOX_KEY')) return false;
+  }
+  return [...OUTBOX_V2_COLUMNS].every(name => seen.has(name));
+}
+
+async function verifiedOutboxTarget(app, config, table, row) {
+  // Never cache this result. An extra nullable column with a default can
+  // enqueue the same event for a legacy worker even when the insert succeeds.
+  try {
+    if (table === OUTBOX_TABLE && config.tables?.ANALYTICS_OUTBOX_TABLE === OUTBOX_TABLE) {
+      const target = app.datastore().table(table);
+      if (target.identifier === table && typeof target.getAllColumns === 'function') {
+        const columns = await withTimeout(() => target.getAllColumns(), config.platformTimeoutMs);
+        if (target.identifier === table && matchesOutboxSchema(columns, row)) return target;
+      }
+    }
+  } catch {
+    // Unavailable metadata is a definite pre-dispatch failure. Keep provider details private.
+  }
+  throw new RevenueDeskError('OUTBOX_SCHEMA_UNVERIFIED',
+    'Analytics outbox insertion requires verified V2 columns.', { httpStatus: 503 });
 }
 
 function validatePrimitive(value) {
@@ -218,9 +266,11 @@ function createStore(app, config, tables) {
       'Production Data Store writes are disabled.', { httpStatus: 503 });
     tableName(table);
     const normalized = validateRow(row);
+    const target = table === OUTBOX_TABLE || table === config.tables?.ANALYTICS_OUTBOX_TABLE
+      ? await verifiedOutboxTarget(app, config, table, normalized) : null;
     try {
       return await withTimeout(
-        () => app.datastore().table(table).insertRow(normalized), config.platformTimeoutMs, true,
+        () => (target ?? app.datastore().table(table)).insertRow(normalized), config.platformTimeoutMs, true,
       );
     } catch (error) {
       if (error instanceof RevenueDeskError) throw error;
@@ -234,6 +284,7 @@ function createStore(app, config, tables) {
     try {
       await insert(table, row);
     } catch (error) {
+      if (error instanceof RevenueDeskError && error.code === 'OUTBOX_SCHEMA_UNVERIFIED') throw error;
       insertError = error;
     }
     const readback = await unique(table, keyColumn, row[keyColumn]);

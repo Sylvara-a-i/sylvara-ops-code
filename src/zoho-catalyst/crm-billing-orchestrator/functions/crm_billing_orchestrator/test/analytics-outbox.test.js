@@ -12,6 +12,15 @@ const {
 } = require("../lib/analytics-outbox");
 const { loadConfig } = require("../lib/config");
 const { REVISION, baseEnvironment } = require("./helpers");
+const { tables } = require("../../../../revenue-desk-analytics/config/datastore-schema.json");
+
+function outboxColumns() {
+  return tables.find((table) => table.api_name === "AnalyticsSyncOutbox").columns.map(
+    ({ api_name, mandatory, unique }) => ({
+      column_name: api_name, is_mandatory: mandatory, is_unique: unique,
+    }),
+  );
+}
 
 function evidence(overrides = {}) {
   return {
@@ -48,6 +57,7 @@ function memoryApp(initialRows = []) {
     app: {
       datastore() {
         return { table: () => ({
+          getAllColumns: outboxColumns,
           async insertRow(row) {
             if (rows.some((item) => item.OUTBOX_KEY === row.OUTBOX_KEY)) {
               throw Object.assign(new Error("synthetic duplicate"), { code: "DUPLICATE" });
@@ -125,6 +135,70 @@ test("conversion producer converges an exact replay by OUTBOX_KEY", async () => 
   ), true);
 });
 
+test("check the V2 insert schema afresh and never gate recovery on a new metadata lookup", async () => {
+  const config = loadConfig(baseEnvironment(), { artifactRevision: REVISION });
+  const memory = memoryApp();
+  const table = memory.app.datastore().table();
+  memory.app.datastore = () => ({ table: () => table });
+  let reads = 0;
+  table.getAllColumns = async () => {
+    reads++;
+    const system = ["ROWID", "CREATEDTIME", "MODIFIEDTIME", "CREATORID"];
+    return reads === 1
+      ? [...system.map((column_name) => ({ column_name })), ...outboxColumns().reverse()]
+      : [...outboxColumns(), { column_name: "Status", is_mandatory: false, default_value: "Pending" }];
+  };
+  const insert = table.insertRow;
+  let attempts = 0;
+  table.insertRow = async (row) => {
+    attempts++;
+    await insert(row);
+    throw new Error("lost synthetic acknowledgment");
+  };
+  const store = createAnalyticsOutboxStore(memory.app, config);
+  const at = "2026-08-21T15:02:00.000Z";
+  const recovered = await store.ensureConversionStatus(evidence(), at);
+  assert.equal(recovered.inserted, false);
+  assert.deepEqual((await store.ensureConversionStatus(evidence(), at)).row, recovered.row);
+  assert.equal(reads, 1);
+  const newer = evidence({ deal: { Modified_Time: "2026-08-21T15:02:00.000Z" } });
+  await assert.rejects(store.ensureConversionStatus(newer, at), { code: "OUTBOX_SCHEMA_UNVERIFIED", ambiguous: false });
+  assert.equal(reads, 2);
+  assert.equal(attempts, 1);
+  assert.equal(memory.rows.length, 1);
+});
+
+test("unknown, conflicting or legacy metadata blocks new conversion inserts without exposing errors", async () => {
+  const config = loadConfig(baseEnvironment(), { artifactRevision: REVISION });
+  const columns = outboxColumns();
+  const change = (name, patch) => columns.map((item) => item.column_name === name ? { ...item, ...patch } : item);
+  const late = Promise.withResolvers();
+  let attempts = 0;
+  for (const read of [
+    undefined, () => null, () => [], () => columns.slice(1), () => [...columns, null],
+    () => [...columns, columns[0]], () => [...columns, { column_name: "outbox_key" }],
+    () => [...columns, { column_name: "ROWID" }, { column_name: "ROWID" }],
+    () => change("OUTBOX_KEY", { column_name: "outbox_key" }),
+    () => change("OUTBOX_KEY", { is_unique: false }), () => change("RECORD_TYPE", { is_unique: true }),
+    () => change("RECORD_KEY", { is_mandatory: true }), () => change("SYNC_STATUS", { is_mandatory: "false" }),
+    () => [...columns, { column_name: "SyncKey", is_mandatory: true }],
+    () => [...columns, { column_name: "SchemaVersion", is_mandatory: true, default_value: 1 }],
+    () => { throw new Error("sensitive synthetic metadata"); }, () => late.promise,
+  ]) {
+    const memory = memoryApp();
+    memory.app.datastore = () => ({ table: () => ({
+      getAllColumns: read, async insertRow() { attempts++; },
+    }) });
+    const store = createAnalyticsOutboxStore(memory.app, { ...config, platformOperationTimeoutMs: 30 });
+    await assert.rejects(store.ensureConversionStatus(evidence(), "2026-08-21T15:02:00.000Z"),
+      { code: "OUTBOX_SCHEMA_UNVERIFIED", ambiguous: false, message: "Analytics outbox schema is unverified" });
+    assert.equal(memory.statements.length, 2);
+  }
+  late.resolve(columns);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 0);
+});
+
 test("conversion producer converges concurrent exact replays through the unique outbox key", async () => {
   const config = loadConfig(baseEnvironment(), { artifactRevision: REVISION });
   const memory = memoryApp();
@@ -147,6 +221,7 @@ test("conversion producer holds qualification evidence on replay and ambiguous i
     const memory = memoryApp(existing ? [held] : []);
     let inserts = 0;
     memory.app.datastore = () => ({ table: () => ({
+      getAllColumns: outboxColumns,
       async insertRow() {
         inserts += 1;
         memory.rows.push({ ...held });
@@ -297,7 +372,9 @@ test("active conversion rows contain only OUTBOX_KEY for unique identity", () =>
 test("conversion producer rejects unknown insert outcomes and unverified Billing state", async () => {
   const config = loadConfig(baseEnvironment(), { artifactRevision: REVISION });
   const app = {
-    datastore: () => ({ table: () => ({ insertRow: async () => { throw new Error("unknown"); } }) }),
+    datastore: () => ({ table: () => ({
+      getAllColumns: outboxColumns, insertRow: async () => { throw new Error("unknown"); },
+    }) }),
     zcql: () => ({ executeZCQLQuery: async () => [] }),
   };
   const store = createAnalyticsOutboxStore(app, config);

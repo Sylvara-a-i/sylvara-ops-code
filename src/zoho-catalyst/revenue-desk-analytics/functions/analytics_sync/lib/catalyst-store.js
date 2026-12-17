@@ -178,15 +178,20 @@ function createCatalystStore(app, config) {
     return readback;
   }
 
-  async function listDue(environment, nowIso, limit) {
+  async function listDue(environment, nowIso, limit, recoveryOnly = false) {
     invariant(environment === 'development' && Number.isSafeInteger(limit) && limit >= 1
       && limit <= config.maxBatchSize, 'DATASTORE_QUERY_INVALID', 'Analytics due-row query is invalid.');
     const ready = DUE_STATUSES
       .map((status) => `SYNC_STATUS = ${sqlValue(status)}`).join(' OR ');
+    // Apply the filter before LIMIT. A full page of unsubmitted work must
+    // not strand a provider Job behind a blocked physical outbox.
+    const recovery = recoveryOnly ? ' AND BATCH_KEY IS NOT NULL'
+      + " AND (PROVIDER_JOB_ID IS NOT NULL OR PROVIDER_STATE = 'Submitting' OR READBACK_JOB_ID IS NOT NULL)" : '';
     const statement = `SELECT * FROM ${outbox} WHERE ROW_SCHEMA_VERSION = 2`
       + ` AND ENVIRONMENT = ${sqlValue(environment)}`
       + ` AND (((${ready}) AND NEXT_ATTEMPT_AT <= ${sqlValue(nowIso)})`
       + ` OR (SYNC_STATUS = 'Claimed' AND LEASE_EXPIRES_AT <= ${sqlValue(nowIso)}))`
+      + recovery
       + ` ORDER BY SOURCE_MODIFIED_AT ASC, RECORD_KEY ASC LIMIT ${limit}`;
     return query(outbox, statement);
   }
@@ -261,6 +266,35 @@ function createCatalystStore(app, config) {
     return !matches(keyedRows) || !matches(await providerIdentityRows(row));
   }
 
+  // Selecting the v2 columns succeeds even on a mixed table that requires
+  // unrelated v1 values or starts a second queue through a Pending default.
+  // Inspect the physical target before dispatch. Never seed legacy work.
+  async function insertableOutbox() {
+    let table;
+    let columns;
+    try {
+      table = app.datastore().table(outbox);
+      columns = await withTimeout(() => table.getAllColumns(), config.platformTimeoutMs,
+        { code: 'OUTBOX_SCHEMA_UNVERIFIED' });
+    } catch {
+      throw new AnalyticsSyncError('OUTBOX_SCHEMA_UNVERIFIED', 'Outbox column metadata is unavailable.');
+    }
+    const system = new Set(['ROWID', 'CREATORID', 'CREATEDTIME', 'MODIFIEDTIME']);
+    const remaining = new Set(OUTBOX_COLUMNS);
+    invariant(Array.isArray(columns) && columns.length >= remaining.size
+      && columns.length <= remaining.size + system.size,
+    'OUTBOX_SCHEMA_UNVERIFIED', 'Outbox column inventory differs from the v2 insert contract.');
+    for (const column of columns) {
+      const name = column?.column_name;
+      if (system.delete(name)) continue;
+      invariant(remaining.delete(name) && column.is_mandatory === false
+        && column.is_unique === (name === 'OUTBOX_KEY'),
+      'OUTBOX_SCHEMA_UNVERIFIED', 'Outbox columns differ from the v2 insert contract.');
+    }
+    invariant(remaining.size === 0, 'OUTBOX_SCHEMA_UNVERIFIED', 'Outbox column inventory is incomplete.');
+    return table;
+  }
+
   async function ensureOutbox(candidate) {
     parseOutboxRow(candidate, config.environment);
     let current = await unique(outbox, 'OUTBOX_KEY', candidate.OUTBOX_KEY);
@@ -271,8 +305,9 @@ function createCatalystStore(app, config) {
       current = owners[0] || null;
       if (!current) {
         const normalized = validatePatch(candidate, OUTBOX_COLUMNS);
+        const table = await insertableOutbox();
         try {
-          await withTimeout(() => app.datastore().table(outbox).insertRow(normalized),
+          await withTimeout(() => table.insertRow(normalized),
             config.platformTimeoutMs,
             { code: 'DATASTORE_TIMEOUT', retryable: true, ambiguous: true });
         } catch (error) {
@@ -472,6 +507,7 @@ function createCatalystStore(app, config) {
   }
 
   async function readiness() {
+    await insertableOutbox();
     await query(outbox, `SELECT ${OUTBOX_COLUMNS.join(', ')} FROM ${outbox}`
       + ' WHERE ROW_SCHEMA_VERSION = 2 LIMIT 1');
     await query(checkpoint, `SELECT ${CHECKPOINT_COLUMNS.join(', ')} FROM ${checkpoint}`
@@ -575,6 +611,7 @@ function createCatalystStore(app, config) {
   return Object.freeze({
     listDue, listBatch, hasUnresolvedRollupPeer, listRollupCalls, ensureOutbox, claim, patchClaim,
     hasOlderUnresolved, hasOutboxOwnershipConflict, upsertCheckpoint, readiness,
+    async requireOutboxSchema() { await insertableOutbox(); },
     listReportRows, getReportCheckpoint, reattestReportCheckpoint,
   });
 }

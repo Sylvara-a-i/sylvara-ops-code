@@ -26,6 +26,70 @@ function harness(rows, adapterOverrides = {}, configOverrides = {}, onReconciled
   return { store, adapter, service, advance: (milliseconds) => { clock += milliseconds; } };
 }
 
+test('a blocked outbox stops a new import before claiming and still allows an existing import to be polled', async () => {
+  let submits = 0;
+  const h = harness([outboxRow()], { submitBatch: async () => ({ jobId: String(1000 + ++submits) }) });
+  const before = structuredClone(h.store.rows);
+  const requireSchema = h.store.requireOutboxSchema;
+  const reject = async () => { throw new AnalyticsSyncError('OUTBOX_SCHEMA_UNVERIFIED', 'Synthetic mismatch'); };
+  h.store.requireOutboxSchema = reject;
+  await assert.rejects(h.service.run(), { code: 'OUTBOX_SCHEMA_UNVERIFIED' });
+  assert.deepEqual(h.store.rows, before);
+  assert.equal(submits, 0);
+  h.store.requireOutboxSchema = requireSchema;
+  assert.equal((await h.service.run()).state, 'Submitted');
+  h.store.requireOutboxSchema = reject;
+  h.advance(60_000);
+  assert.equal((await h.service.run()).state, 'Submitted');
+  assert.equal(submits, 1);
+});
+
+test('a full blocked page can still poll an issued Job for a different client without importing new work', async () => {
+  let polls = 0;
+  let submissions = 0;
+  const h = harness([outboxRow({ RECORD_KEY: key('f'), CALL_KEY: key('f') })], {
+    submitBatch: async () => ({ jobId: String(1000 + ++submissions) }),
+    pollImport: async () => { polls++; return { state: 'pending' }; },
+  }, { maxBatchSize: 1 });
+  assert.equal((await h.service.run()).state, 'Submitted');
+  const pending = outboxRow({ CLIENT_KEY: key('7') }, '2');
+  h.store.rows.push(structuredClone(pending));
+  h.store.requireOutboxSchema = async () => {
+    throw new AnalyticsSyncError('OUTBOX_SCHEMA_UNVERIFIED', 'Synthetic mismatch');
+  };
+  h.advance(60_000);
+  assert.equal((await h.service.run()).state, 'Submitted');
+  assert.equal(polls, 1);
+  assert.equal(submissions, 1);
+  assert.deepEqual(h.store.rows[1], pending);
+  await assert.rejects(h.service.run(), { code: 'OUTBOX_SCHEMA_UNVERIFIED' });
+  assert.equal(polls, 1);
+});
+
+test('a changed batch cannot turn a poll into a fresh import before claiming', async () => {
+  let submissions = 0;
+  const h = harness([outboxRow()], { submitBatch: async () => ({ jobId: String(1000 + ++submissions) }) });
+  assert.equal((await h.service.run()).state, 'Submitted');
+  h.advance(60_000);
+  const before = structuredClone(h.store.rows);
+  h.store.listBatch = async () => [{ ...before[0], PROVIDER_JOB_ID: null, PROVIDER_STATE: null }];
+  assert.equal((await h.service.run()).state, 'ReconciliationRequired');
+  assert.deepEqual(h.store.rows, before);
+  assert.equal(submissions, 1);
+});
+
+test('recovery never starts another import if a provider Job disappears during a claim', async () => {
+  let submissions = 0;
+  const h = harness([outboxRow()], { submitBatch: async () => ({ jobId: String(1000 + ++submissions) }) });
+  assert.equal((await h.service.run()).state, 'Submitted');
+  h.advance(60_000);
+  const claim = h.store.claim.bind(h.store);
+  h.store.claim = async (...args) => ({ ...await claim(...args), PROVIDER_JOB_ID: null });
+  assert.equal((await h.service.run()).state, 'ReconciliationRequired');
+  assert.equal(h.store.rows[0].LAST_ERROR_CODE, 'ANALYTICS_BATCH_STATE_CONFLICT');
+  assert.equal(submissions, 1);
+});
+
 test('a call batch reconciles, checkpoints, and materializes its deterministic daily metric', async () => {
   const initial = outboxRow();
   const expected = targetRow(parseOutboxRow(initial, 'development'));
