@@ -18,6 +18,19 @@ a provider number. Test both staged and unstaged records. Preserve the
 existing signed history. This fence supplies no Telnyx activation or
 restoration path. Prove each separately before allowing a call.
 
+Before approval, bind the digest of the original After Hours Only handling
+and the operator and observer public keys into the signed route evidence.
+Keep both keys separate from each other and from the admission and terminal
+signers. Never substitute a new route digest on an existing approval.
+
+For `admit()`, supply the same three values as `admissionRestoration` with
+only `originalRoute`, `operatorKey` and `observerKey`. Keep stop and restoration
+readers off this worker. A missing or mismatched binding blocks both new
+and replayed admissions before any reservation. Continue settling previously
+sealed calls with their original evidence even if those pins are unavailable.
+Retain the original reader and runtime revision until all prior admissions settle.
+This check cannot prove that the carrier can restore the originating line.
+
 Call `admit()` before connection. It verifies current approval, the signed
 admission, monitored handoff and exact handled count. It reserves the session,
 leg and consent, then seals the independently verified admission receipt.
@@ -26,11 +39,7 @@ the same seal while still eligible. It grants no second connection.
 After the last deployment read, check terminal absence and recheck the
 clock before returning a seal.
 
-For a separate private After Hours Only stop check, bind the digest of
-the original handling and the distinct operator and observer public keys
-to the route evidence before approval. Keep these signers separate from
-the admission and terminal signers. Never substitute a new route digest
-on an existing approval.
+Use the separate private After Hours Only stop reader for the following checks.
 
 1. Call `holdAdmissions()` on the private stop reader. Verify a single
    authenticated stop receipt on independent readback. A repeated stop

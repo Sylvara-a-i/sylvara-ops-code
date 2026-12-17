@@ -35,6 +35,8 @@ const { reportSummaryIdentity } = require('../lib/crm-report-outbox');
 const purpose = 'telnyx_free_test_development_v1';
 const admission = generateKeyPairSync('ed25519');
 const terminal = generateKeyPairSync('ed25519');
+const operatorVerifier = generateKeyPairSync('ed25519').publicKey;
+const restorationVerifier = generateKeyPairSync('ed25519').publicKey;
 const id = value => sha256(String(value));
 
 function signed(kind, facts, key) {
@@ -43,6 +45,7 @@ function signed(kind, facts, key) {
 }
 
 function setup({ historical = false, legacyId = false, approvedZip = false, routeEvidenceRef,
+  terminalSigner = terminal, operatorKey = operatorVerifier, observerKey = restorationVerifier, originalRoute,
   zipConfirmedAt = '2026-08-20T11:30:00.000Z' } = {}) {
   const { config, store, clock } = runtimeFixture();
   clock.value = NOW - 5000;
@@ -59,6 +62,8 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
   }
   const rows = name => store.rows.get(config.tables[name]);
   const [deployment] = rows('DEPLOYMENT_TABLE');
+  const original = company => originalRoute ?? id('original after-hours handling ' + company);
+  const verifierRefs = [operatorKey, observerKey].map(key => sha256(key.export({ format: 'der', type: 'spki' })));
   function candidate(index = 1, changes = {}) {
     const { company = 'A', pin, admitted, ended } = changes;
     const selected = rows('DEPLOYMENT_TABLE').find(row => row.CLIENT_ID === 'client_' + company);
@@ -66,7 +71,8 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
       purpose, projectId: config.projectId, sourceRevision: config.sourceRevision,
       clientId: selected.CLIENT_ID, deploymentId: selected.DEPLOYMENT_ID,
       configurationVersionId: selected.ACTIVE_CONFIGURATION_VERSION_ID, journeyId: 'journey_' + company.toLowerCase(),
-      activationEventKey: selected.ACTIVATION_EVENT_KEY, routeEvidenceRef: routeEvidenceRef ?? id('route-' + company),
+      activationEventKey: selected.ACTIVATION_EVENT_KEY,
+      routeEvidenceRef: routeEvidenceRef ?? id(JSON.stringify([purpose, 'after-hours-stop/1', original(company), ...verifierRefs])),
       accountRef: id('account'), assistantRef: id('assistant'), authorizationRef: id('authority'),
       noticeRef: id('notice'), ...pin,
     };
@@ -82,9 +88,9 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
       conversationRef: id('conversation' + index), status: 'connected_ended', connectedAt: entry.admittedAt + 1000,
       conversationEndedAt: entry.admittedAt + 3000, disconnectedAt: entry.admittedAt + 4000, aiDurationMs: 1901, ...ended,
     };
-    return { binding, admissionRef, admissionKey: admission.publicKey, terminalKey: terminal.publicKey,
+    return { binding, admissionRef, admissionKey: admission.publicKey, terminalKey: terminalSigner.publicKey,
       readAdmission: async () => signed('admission', entry, admission),
-      readTerminal: async () => signed('terminal', connection, terminal), ...changes.sources };
+      readTerminal: async () => signed('terminal', connection, terminalSigner), ...changes.sources };
   }
   if (approvedZip) {
     const [version] = rows('CONFIGURATION_VERSION_TABLE');
@@ -106,7 +112,7 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
     });
   }
   if (!historical) {
-    const signers = [admission, terminal].map(key => sha256(key.publicKey.export({ format: 'der', type: 'spki' })));
+    const signers = [admission, terminalSigner].map(key => sha256(key.publicKey.export({ format: 'der', type: 'spki' })));
     store.authorizationRows = rows('DEPLOYMENT_TABLE').flatMap((row, index) => {
       const company = index === 0 ? 'A' : 'B';
       const scope = id(canonicalJson(candidate(1, { company }).binding));
@@ -120,21 +126,25 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
   }
   entries.clear();
   const host = { config, store, now: () => clock.value };
-  const reader = (i, changes) => createRuntimeService({ ...host, telnyxTerminal: candidate(i, changes) });
+  function admissionCandidate(i, changes) {
+    return { ...candidate(i, changes), admissionRestoration: {
+      operatorKey, observerKey, originalRoute: original(changes?.company ?? 'A'),
+    } };
+  }
   async function admit(i = 1, changes) {
-    const result = await reader(i, changes).admit();
+    const result = await createRuntimeService({ ...host, telnyxTerminal: admissionCandidate(i, changes) }).admit();
     seals.set((changes?.company || 'A') + i, result.admissionSeal);
     return result;
   }
   async function run(i = 1, changes) {
     clock.value = Math.max(clock.value, snapshot(i, changes?.company).admittedAt + 5000);
-    return reader(i, changes).settle();
+    return createRuntimeService({ ...host, telnyxTerminal: candidate(i, changes) }).settle();
   }
   async function connected(i, changes) {
     await admit(i, changes);
     return run(i, changes);
   }
-  return { host, run, admit, connected, candidate, rows, clock, deployment, calls: rows('CANONICAL_CALL_TABLE'),
+  return { host, run, admit, connected, candidate, admissionCandidate, rows, clock, deployment, calls: rows('CANONICAL_CALL_TABLE'),
     receipts: rows('EVENT_RECEIPT_TABLE') };
 }
 
@@ -324,7 +334,7 @@ test('direct reporting and expiry never project zero calls from orphaned Telnyx 
 
 test('a connected Telnyx hangup consumes one call without inventing intake, duration or dispatch', async () => {
   const f = setup();
-  const service = createRuntimeService({ ...f.host, telnyxTerminal: f.candidate() });
+  const service = createRuntimeService({ ...f.host, telnyxTerminal: f.admissionCandidate() });
   assert.deepEqual(Object.keys(service), ['admit', 'settle']);
   assert.equal(createRuntimeService(f.host).settle, undefined);
   assert.equal(createRuntimeService(f.host).admit, undefined);
@@ -369,7 +379,7 @@ test('a connected Telnyx hangup consumes one call without inventing intake, dura
 
 test('only two independent signed readbacks for one pinned Development admission are accepted', async () => {
   const f = setup();
-  const make = options => createRuntimeService({ ...f.host, telnyxTerminal: f.candidate(), ...options });
+  const make = options => createRuntimeService({ ...f.host, telnyxTerminal: f.admissionCandidate(), ...options });
   assert.throws(() => make({ config: { ...f.host.config, environment: 'production' } }));
   assert.throws(() => make({ mailAdapter: {} }));
   assert.throws(() => make({ telnyxTerminal: { ...f.candidate(), terminalKey: admission.publicKey } }));
@@ -2523,9 +2533,7 @@ function stopFixture({ approvedZip = false } = {}) {
   const operator = generateKeyPairSync('ed25519');
   const observer = generateKeyPairSync('ed25519');
   const originalRoute = id('original after-hours handling');
-  const keys = [operator, observer].map(pair => sha256(pair.publicKey.export({ format: 'der', type: 'spki' })));
-  const routeEvidenceRef = id(JSON.stringify([purpose, 'after-hours-stop/1', originalRoute, ...keys]));
-  const f = setup({ approvedZip, routeEvidenceRef });
+  const f = setup({ approvedZip, originalRoute, operatorKey: operator.publicKey, observerKey: observer.publicKey });
   const { binding, admissionKey, terminalKey } = f.candidate();
   const readStop = async (reference, changes = {}) => signed('operator_stop',
     { ...reference, action: 'stop_admissions', observedAt: f.clock.value, ...changes }, operator);
@@ -2543,6 +2551,67 @@ function stopFixture({ approvedZip = false } = {}) {
   });
   return { f, control, readStop, readRestoration, automatic };
 }
+
+test('admission rejects a signed activation without the original route and four independent verifiers', async () => {
+  for (const changed of [
+    { routeEvidenceRef: id('route-A') }, { terminalSigner: admission },
+    { operatorKey: admission.publicKey }, { observerKey: admission.publicKey }, { operatorKey: terminal.publicKey },
+    { observerKey: terminal.publicKey }, { operatorKey: restorationVerifier },
+  ]) {
+    const f = setup(changed);
+    const before = structuredClone(f.host.store.rows);
+    await assert.rejects(f.admit(), evidenceHeld);
+    assert.deepEqual(f.host.store.rows, before);
+  }
+});
+
+test('losing the public pins on the same reader blocks replay but settles the original seal exactly once', async () => {
+  const f = setup();
+  const input = f.admissionCandidate();
+  let readTerminal;
+  input.readTerminal = (...args) => readTerminal(...args);
+  const service = createRuntimeService({ ...f.host, telnyxTerminal: input });
+  const { admissionSeal } = await service.admit();
+  readTerminal = f.candidate(1, { ended: { admissionSeal } }).readTerminal;
+  delete input.admissionRestoration;
+  await assert.rejects(service.admit(), evidenceHeld);
+  f.clock.value += 5000;
+  assert.deepEqual(await service.settle(), { status: 'ConnectedIntakeHeld', duplicate: false });
+  assert.deepEqual(await service.settle(), { status: 'ConnectedIntakeHeld', duplicate: true });
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+});
+
+test('new and replayed admissions require only the exact public restoration binding before any reservation', async () => {
+  const { f, control } = stopFixture();
+  const source = f.admissionCandidate();
+  const pin = source.admissionRestoration;
+  let reads = 0;
+  const unexpected = () => { reads++; };
+  const extra = Object.defineProperty({ ...pin }, 'readStop', { value: unexpected });
+  const service = change => createRuntimeService({ ...f.host, telnyxTerminal: {
+    ...source, readAdmission: unexpected, ...change,
+  } });
+  for (const replay of [false, true]) {
+    if (replay) assert.equal((await f.admit()).duplicate, false);
+    const before = structuredClone(f.host.store.rows);
+    await assert.rejects(createRuntimeService({ ...f.host, telnyxTerminal: f.candidate() }).admit(), evidenceHeld);
+    for (const admissionRestoration of [undefined, null, {}, extra,
+      { ...pin, originalRoute: id('other') }, { ...pin, observerKey: operatorVerifier },
+      { ...pin, operatorKey: admission.privateKey }, { ...pin, readRestoration: unexpected },
+      { ...pin, operatorKey: pin.observerKey, observerKey: pin.operatorKey },
+    ]) await assert.rejects(service({ admissionRestoration }).admit(), evidenceHeld);
+    await assert.rejects(service({ readStop: unexpected }).admit(), evidenceHeld);
+    assert.equal(reads, 0);
+    assert.deepEqual(f.host.store.rows, before);
+  }
+  assert.equal((await f.admit()).duplicate, true);
+  assert.equal((await control().holdAdmissions()).status, 'AdmissionsHeld');
+  // Settlement uses the original admission seal without any new restoration inputs.
+  assert.equal((await f.run()).status, 'ConnectedIntakeHeld');
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  assert.equal((await control().observeRestoration()).status, 'OriginalHandlingObserved');
+});
 
 test('private stop blocks new and replayed admissions while prior calls settle without releasing a report', async () => {
   const { f, control } = stopFixture();
@@ -2650,7 +2719,7 @@ test('private stop survives a new event secret and detects changed receipt owner
   const { f, control } = stopFixture();
   await control().holdAdmissions();
   const changed = { ...f.host.config, eventSecret: 'z'.repeat(50) };
-  await assert.rejects(createRuntimeService({ ...f.host, config: changed, telnyxTerminal: f.candidate(1) }).admit(),
+  await assert.rejects(createRuntimeService({ ...f.host, config: changed, telnyxTerminal: f.admissionCandidate(1) }).admit(),
     evidenceHeld);
   f.receipts[0].EVENT_KEY = 'tel_' + id('changed');
   await assert.rejects(f.admit(1), evidenceHeld);

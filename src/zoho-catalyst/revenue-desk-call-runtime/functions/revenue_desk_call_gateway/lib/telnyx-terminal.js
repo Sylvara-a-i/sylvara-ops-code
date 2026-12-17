@@ -281,18 +281,21 @@ function createTerminalReader(input, runtime) {
     return facts;
   }
 
-  function restorationReader({ operatorKey, observerKey, originalRoute, readRestoration }) {
+  function verifyRestorationBinding({ operatorKey, observerKey, originalRoute }) {
     const keys = [operatorKey, observerKey];
     requireEvidence(keys.every(key => key instanceof KeyObject && key.type === 'public'
-      && key.asymmetricKeyType === 'ed25519') && digest(originalRoute)
-      && typeof readRestoration === 'function'
-      && ![readAdmissionInventory, readTerminalInventory].includes(readRestoration));
+      && key.asymmetricKeyType === 'ed25519') && digest(originalRoute));
     const refs = keys.map(key => sha256(key.export({ format: 'der', type: 'spki' })));
     // The activation already covers routeEvidenceRef. Only a new approval
     // can pin a previous route and both independent verifier identities.
     requireEvidence(new Set([...signerRefs, ...refs]).size === 4
       && pin.routeEvidenceRef === sha256(JSON.stringify([PURPOSE, 'after-hours-stop/1', originalRoute, ...refs])));
+  }
 
+  function restorationReader({ operatorKey, observerKey, originalRoute, readRestoration }) {
+    verifyRestorationBinding({ operatorKey, observerKey, originalRoute });
+    requireEvidence(typeof readRestoration === 'function'
+      && ![readAdmissionInventory, readTerminalInventory].includes(readRestoration));
     return async (stopRef, earliest) => {
       const facts = await observe(readRestoration, observerKey, 'restoration', ['originalRoute', 'forwarding'], { stopRef });
       requireEvidence(facts.originalRoute === originalRoute && facts.forwarding === 'inactive'
@@ -455,8 +458,20 @@ function createTerminalReader(input, runtime) {
     return { rows, events, conversations, proofs, intakes, requests, owners };
   }
 
+  function admissionFields(value, names) {
+    exact(value, names);
+    requireEvidence(Reflect.ownKeys(value).length === names.length
+      && names.every(name => Object.hasOwn(Object.getOwnPropertyDescriptor(value, name), 'value')));
+  }
+
   async function admit(...args) {
     requireEvidence(args.length === 0);
+    // Check the public pins before any reservation or replay without giving
+    // this worker the stop or restoration readers. Prior calls can still settle.
+    admissionFields(input, ['binding', 'admissionKey', 'terminalKey', 'admissionRef',
+      'readAdmission', 'readTerminal', 'admissionRestoration']);
+    admissionFields(input.admissionRestoration, ['operatorKey', 'observerKey', 'originalRoute']);
+    verifyRestorationBinding(input.admissionRestoration);
     const entry = await readEntry();
     const d = await live(entry);
     const snapshot = await isolated(d, true);
