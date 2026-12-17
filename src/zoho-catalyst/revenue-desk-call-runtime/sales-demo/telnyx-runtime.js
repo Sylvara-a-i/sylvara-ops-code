@@ -525,16 +525,21 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       await verifyCarrier(plan);
       if (progress) await progress.requireClear(key);
       check(!step(key, 'blocked'));
+      // Repeat only these reads after a managed Mail connection lookup.
+      // Never write the winning claim or its progress checkpoint twice.
+      async function confirmDispatch() {
+        await verifyCarrier(plan);
+        if (progress) await progress.requireClear(key);
+        await tablet.requireAssignment(plan);
+        check(!step(key, 'blocked'));
+        return true;
+      }
       const outcome = await notifyOnce(plan, row, ledger, config, {
         confirmAssignment: mail && (() => confirmAssignment(plan)),
+        confirmDispatch: mail && confirmDispatch,
         beforeSend: tablet && (async winner => {
           if (mail) await mail.beforeSend(plan, ledger.current(plan), winner);
-          // Ownership and progress writes can outlive route approval. Finish
-          // the storage reads before the final review of the operator's stop.
-          await verifyCarrier(plan);
-          if (progress) await progress.requireClear(key);
-          await tablet.requireAssignment(plan);
-          check(!step(key, 'blocked'));
+          await confirmDispatch();
         }),
         afterSend: mail && (winner => mail.afterSend(plan, ledger.current(plan), winner)),
         recordAcceptance: accepted => put(key, 'mail_accepted', accepted),

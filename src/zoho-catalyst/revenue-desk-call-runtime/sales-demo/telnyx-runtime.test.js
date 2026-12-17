@@ -10,6 +10,7 @@ const { dirname, join } = require('node:path');
 const { catalystSender, originalMail, mailTarget, fixture, company, keySecret, mailFrom, qaMailbox, NOW,
   finalNumber, empty, origin } = require('./demo-fixture');
 const { createZohoMailAdapter } = require('./zoho-mail');
+const { createDevelopmentMailSender } = require('./development-mail-transport');
 const { createDevelopmentReceiptReader, createDevelopmentAliasReceiver } = require('./development-receipt-reader');
 const { createAliasWebhook } = require('./alias-webhook');
 const { createAliasChallenge, challengeReference, reviewDigest } = require('./alias-challenge');
@@ -803,7 +804,7 @@ async function callbackFixture(t, selection, aliasOnly) {
   const { f, device, bind, watch, env, config } = await unassignedWorker(t, selection, aliasOnly);
   const link = await bind();
   const init = f.packet('initiated', 10, f.initial);
-  async function post(packet, { path = '/admit', method = 'POST', headers = {}, duplicates = {},
+  async function post(packet, { path = '/admit', method = 'POST', headers = {}, duplicates = {}, sender,
     chunks = [packet.body.subarray(0, 4), packet.body.subarray(4)], stream, extra = {} } = {}) {
     const values = { host: new URL(devOrigin).host, 'content-type': 'application/json',
       'x-zc-projectid': '101', 'x-zc-environment': 'Development', ...Object.fromEntries(packet.headers), ...headers };
@@ -817,7 +818,7 @@ async function callbackFixture(t, selection, aliasOnly) {
     }
     const response = { headers: {}, setHeader(k, v) { this.headers[k] = v; }, end(value) { this.body = value; } };
     const edits = { timeoutMs: 5000 };
-    if (aliasOnly) Object.assign(edits, aliasSender(f));
+    if (aliasOnly) Object.assign(edits, aliasSender(f), sender);
     await f.cold(edits).callback(req, response);
     assert.equal(response.headers['cache-control'], 'no-store');
     assert.deepEqual(JSON.parse(response.body), { accepted: response.statusCode === 200 });
@@ -919,7 +920,8 @@ function receiptHost({ f, device, env }, effects = f.provider.open()) {
   };
 }
 
-async function callbackRequest(t, { acceptanceDelay = 0, selection, aliasOnly = false, lost = false } = {}) {
+async function callbackRequest(t, { acceptanceDelay = 0, selection, aliasOnly = false, lost = false,
+  deferTerminal = false } = {}) {
   const fixture = await callbackFixture(t, selection, aliasOnly);
   const { f, device, post, init } = fixture;
   f.state.acceptanceDelay = acceptanceDelay;
@@ -940,6 +942,7 @@ async function callbackRequest(t, { acceptanceDelay = 0, selection, aliasOnly = 
   assert.equal(await post(tool, { path: voiceMount + '/final-intake' }), 200);
   assert.equal(await post(f.ended()), 200);
   const terminal = f.hangup();
+  if (deferTerminal) return { ...fixture, terminal };
   assert.equal(await post(terminal), 200);
   assert.equal(await post(terminal), 200);
   assert.equal(f.state.submitted.length, 1);
@@ -1861,6 +1864,39 @@ function assertNoDispatch(f, worker) {
   assert.ok(!worker.rows('DemoVoiceSteps').some(row => row.stage === 'mail_accepted'));
   assert.ok(!worker.rows('DemoNotifications').some(row => row.status === 'accepted'));
 }
+
+test('the private sender rechecks carrier, remote veto and tablet after SDK lookup without a second claim', async t => {
+  let posts = 0;
+  t.mock.method(require('node:https'), 'request', () => { posts++; throw new Error('Synthetic boundary'); });
+  for (const fault of ['carrier', 'remote', 'tablet', 'none']) {
+    const { f, device, env, post, terminal } = await callbackRequest(t, { aliasOnly: true, deferTerminal: true });
+    let reads = 0;
+    let warning;
+    const app = { config: Object.freeze({ projectId: mailTarget.projectId, environment: 'Development' }),
+      credential: { strictScope: true, getCurrentUser: () => 'admin' },
+      connections: () => ({ async getConnectionCredentials() {
+        reads++;
+        if (fault === 'carrier') f.pin.status = 'withdrawn';
+        if (fault === 'tablet') device.stop();
+        if (fault === 'remote') warning = await post(f.tool({ sensitive_data_detected: true }),
+          { path: voiceMount + '/final-intake' });
+        return { headers: { Authorization: 'Zoho-oauthtoken ' + 'synthetic'.repeat(3) }, parameters: {} };
+      } }) };
+    const sender = createDevelopmentMailSender({ enabled: true, aliasOnly: true, app, keySecret, now: f.config.now,
+      timeoutMs: 5000, approval: Object.freeze({ ...mailTarget, environment: 'Development', dataCenter: 'US',
+        scope: 'ZohoCatalyst.email.CREATE', connectionLinkName: 'synthetic_link', retries: 0, mailFrom, qaMailbox,
+        senderVerified: true, domainVerified: true, builtIn: true, visitKey: device.visitKey,
+        opensAt: NOW, expiresAt: NOW + 120000 }) }, { env, ready: () => true });
+    await post(terminal, { sender });
+    assert.equal(reads, 1, fault);
+    if (fault === 'remote') assert.equal(warning, 409);
+    assert.equal(posts, fault === 'none' ? 1 : 0, fault);
+    assert.equal(f.provider.state.attempts.filter(kind => kind === 'notification').length, 1);
+    const mail = await f.provider.open().readProgressBatch({ callKey: f.state.confirmation.callKey, group: 'mail' });
+    assert.ok(mail.mail_claim);
+    assert.equal(f.state.submitted.length, 0);
+  }
+});
 
 test('carrier withdrawal during notification reservation prevents submission even after route recovery', async t => {
   const { f, next } = await separateWorkers(t);
