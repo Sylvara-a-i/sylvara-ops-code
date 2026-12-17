@@ -57,10 +57,19 @@ record while running is unverified.
 The authoritative record must show the same running original Job, zero
 retries, the pinned project, pool, Function ID, target name and Job name,
 the exact mode, API origin, no custom headers and no external destination.
-Missing invocation metadata cannot replace this mandatory read. Reject
-conflicting invocation fields. Only known SDK header names with matching
-values in the explicit host context can appear on the invocation.
-The scheduler itself must report an empty custom header map.
+The [Function submission contract](https://docs.catalyst.zoho.com/en/api/code-reference/job-scheduling/job/submit-job/submit-function-job/)
+provides parameters for a Function Job. Require an explicit own, empty
+custom header map on the running scheduler record. Missing, aliased,
+inaccessible or nonempty maps hold the check before connection lookup.
+
+Validate the mode, identities, target, pool and retry policy on both
+invocation metadata surfaces wherever supplied. Do not read either
+invocation transport header map. Neither can supply credentials or satisfy
+the independent scheduler check. Use only the [host context](https://docs.catalyst.zoho.com/en/tutorials/birthday-greetings/nodejs/code-job-func/)
+for SDK initialization. Require one canonical host source with explicit
+project and Development identity. Freeze its map in place and pass only
+that reference under its original key. Recheck the same source and key
+at each checkpoint. Never merge or log headers or credential values.
 
 Both reads share the existing deadline. A failed scheduler read, timeout,
 unexpected status or incomplete binding holds the check before the
@@ -81,9 +90,10 @@ The label identifies the failed check. The CLI's local Job adapter constructs
 its own metadata. An empty custom header map on the [scheduler record](https://docs.catalyst.zoho.com/en/api/code-reference/job-scheduling/job/get-job/)
 does not establish the shape of the invocation headers.
 
-On the earlier revision, `metadata_headers` by itself cannot distinguish
-which repeated check failed. For invocation header failures the revised
-source prefixes the reason with the last checkpoint reached.
+The earlier `initial_header_unknown` label identified an unsupported
+invocation field before SDK initialization. It established neither
+scheduler access nor a failed Mail grant. On this revision, a `context`
+hold identifies a failed host check at the indicated checkpoint.
 
 | Prefix | Evidence at the time of the hold |
 | --- | --- |
@@ -92,19 +102,9 @@ source prefixes the reason with the last checkpoint reached.
 | `scheduled_` | Running scheduler record verified, before connection lookup |
 | `resolved_` | Connection response shape checked, before final success |
 
-The suffix `metadata_headers` denotes a malformed map or inaccessible
-property. `header_unknown`, `header_binding` and `header_missing` distinguish
-an unrecognized field, an incomplete identity pair and a missing host
-counterpart. `header_case` denotes a noncanonical or ambiguous host field.
-`header_duplicate` denotes repeated invocation names after ASCII case
-comparison. For an SDK mirror, accept a single spelling only if it maps to
-a known, unique, lowercase host field with the exact same type and value.
-The [field name convention](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.1)
-does not authorize custom scheduler headers. Never pass the mirror to the SDK.
-`header_type` covers
-a missing data value, empty or unsupported host value, or incompatible
-types. `header_mismatch` indicates conflicting values of the same type. Never
-publish or log header names or values to investigate a hold.
+The `scheduler_metadata_headers` hold means the scheduler did not supply
+an unambiguous empty custom header map. Never inspect or publish the
+underlying headers. Keep prior checks closed.
 
 `scheduler` and `scheduler_timeout` identify issues during the read.
 `scheduler_identity` and `scheduler_metadata_*` indicate failed checks

@@ -48,7 +48,10 @@ function fixture() {
     env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' },
     initialize(ctx, scope) {
       state.initialized++;
-      assert.equal(ctx, context);
+      const source = Object.hasOwn(context, 'headers') ? 'headers' : 'catalystHeaders';
+      assert.deepEqual(Reflect.ownKeys(ctx), [source]);
+      assert.equal(ctx[source], context[source]);
+      assert.ok(Object.isFrozen(ctx) && Object.isFrozen(ctx[source]));
       assert.deepEqual(scope, { scope: 'admin' });
       return app;
     } };
@@ -110,7 +113,7 @@ test('optional execution fields on each metadata surface cannot contradict the o
   }
 });
 
-test('CLI-style invocation still requires the original scheduler record and matching host headers', async () => {
+test('CLI-style invocations with or without transport metadata require the original scheduler record', async () => {
   for (const injected of [false, true]) {
     const f = fixture();
     Object.assign(f.details, { parent_job_id: f.details.job_id, retried_count: 0 });
@@ -129,106 +132,107 @@ test('CLI-style invocation still requires the original scheduler record and matc
   }
 });
 
-test('a single case variant can only mirror an exact SDK context field on each invocation surface', async () => {
-  for (const surface of ['meta', 'nested']) {
+test('both invocation transport maps are ignored, even when unavailable or conflicting', async () => {
+  for (const form of ['accessor', 'proxy', 'conflict', 'late']) {
     const f = fixture();
-    f.context.headers['x-zc-user-type'] = 'admin';
     f.details.job_meta_details = structuredClone(f.meta);
-    const headers = { 'X-ZC-ProjectId': '11', 'X-ZC-Environment': 'Development', 'x-Zc-User-Type': 'admin' };
-    const meta = surface === 'meta' ? f.meta : f.details.job_meta_details;
-    meta.headers = Object.freeze({ ...headers });
-    const before = structuredClone(f.context.headers);
+    let touches = 0;
+    const blocked = () => { touches++; throw Error('invocation transport was read'); };
+    for (const meta of [f.meta, f.details.job_meta_details]) {
+      if (form === 'accessor') Object.defineProperty(meta, 'headers', { get: blocked });
+      if (form === 'proxy') meta.headers = new Proxy({}, { get: blocked, ownKeys: blocked });
+      if (form === 'conflict') meta.headers = { 'x-zc-projectid': '22', 'x-zc-environment': 'Production',
+        'x-zc-admin-cred-token': synthetic(), unknown: true };
+    }
+    if (form === 'late') f.state.readJob = () => {
+      Object.defineProperty(f.meta, 'headers', { get: blocked });
+      return f.record;
+    };
     await f.invoke();
+    assert.equal(touches, 0);
     assert.deepEqual(f.state.closes, [['pass']]);
     assert.deepEqual(f.state.jobs, [['77']]);
-    assert.equal(f.state.reads.length, 1);
-    assert.deepEqual(f.context.headers, before);
-    assert.deepEqual(meta.headers, headers);
+    assert.deepEqual(f.state.reads, [['Synthetic_Reader']]);
     assert.deepEqual(f.state.reports, []);
   }
 });
 
-test('case matching cannot cover duplicate identities, non-ASCII lookalikes or changed values', async () => {
-  for (const [label, fields] of [
-    ['header_duplicate', { 'x-ZC-Environment': 'Development' }],
-    ['header_duplicate', { 'x-zc-environment': 'Production' }],
-    ['header_unknown', { 'x-zc-project-\u212aey': 'synthetic' }],
-    ['header_mismatch', { 'X-ZC-Environment': 'Production' }],
-    ['header_mismatch', { 'X-ZC-ProjectId': '12' }],
-    ['header_type', { 'X-ZC-ProjectId': 11 }],
+test('only one canonical own host source with unambiguous SDK fields may initialize', async () => {
+  let touched = false;
+  const getter = { get() { touched = true; throw Error('unexpected getter'); } };
+  for (const change of [
+    c => { c.Headers = c.headers; },
+    c => { c.catalystHeaders = undefined; },
+    c => { c.headers = new Proxy(c.headers, {}); },
+    c => { Object.setPrototypeOf(c, { catalystHeaders: c.headers }); },
+    c => { Object.setPrototypeOf(c.headers, { 'x-zc-projectid': '11' }); },
+    c => { Object.defineProperty(c, 'headers', getter); },
+    c => { Object.defineProperty(c.headers, 'x-zc-user-type', getter); },
+    c => { c.headers['X-ZC-ADMIN-CRED-TOKEN'] = synthetic(); },
+    c => { c.headers['x-zc-project-\u212aey'] = 'synthetic'; },
+    c => { c.headers.adminToken = synthetic(); },
+    c => { c.headers.adminType = 'token'; },
+    c => { c.headers['x-zc-user-type'] = ''; },
+    c => { c.headers['x-zc-user-type'] = ['admin']; }
   ]) {
     const f = fixture();
-    f.context.headers['x-zc-project-key'] = 'synthetic';
-    f.meta.headers = { 'X-ZC-ProjectId': '11', 'X-ZC-Environment': 'Development', ...fields };
-    await f.invoke();
-    assert.deepEqual(f.state.reports, [['MAIL_CHECK_HELD/initial_' + label]]);
-    assert.deepEqual(f.state.closes, [['hold']]);
-    assert.equal(f.state.initialized, 0);
-    assert.equal(f.state.reads.length, 0);
-  }
-});
-
-test('reject unverified, ambiguous or foreign invocation headers without reading the scheduler', async () => {
-  for (const [label, change] of [
-    ['header_mismatch', f => { f.meta.headers['x-zc-admin-cred-token'] = synthetic(); }],
-    ['header_case', f => { f.context.headers['X-ZC-ADMIN-CRED-TOKEN'] = synthetic(); }],
-    ['header_duplicate', f => { f.meta.headers['X-ZC-ENVIRONMENT'] = 'Development'; }],
-    ['header_type', f => { f.meta.headers['x-zc-projectid'] = 11; }],
-    ['header_type', f => { f.meta.headers['x-zc-user-type'] = f.context.headers['x-zc-user-type'] = ''; }],
-    ['header_type', f => {
-      f.meta.headers['x-zc-user-type'] = 'admin';
-      Object.defineProperty(f.context.headers, 'x-zc-user-type', { get() { throw Error(); } });
-    }],
-    ['header_missing', f => { f.meta.headers['x-zc-admin-cred-type'] = 'token'; }],
-    ['header_unknown', f => { f.meta.headers.custom = f.context.headers.custom = 'value'; }],
-    ['header_unknown', f => { f.meta.headers[Symbol(synthetic())] = true; }],
-    ['header_binding', f => { delete f.meta.headers['x-zc-projectid']; }],
-    ['metadata_headers', f => { Object.defineProperty(f.meta.headers, 'unsafe', { get() { throw Error(); } }); }],
-    ['metadata_headers', f => { f.meta.headers = null; }]
-  ]) {
-    const f = fixture();
-    f.context.headers['x-zc-admin-cred-token'] = synthetic();
-    f.meta.headers = { ...f.context.headers };
-    change(f);
+    change(f.context);
     await f.invoke();
     assert.equal(f.state.initialized, 0);
     assert.deepEqual(f.state.jobs, []);
     assert.deepEqual(f.state.reads, []);
     assert.deepEqual(f.state.closes, [['hold']]);
-    assert.deepEqual(f.state.reports, [['MAIL_CHECK_HELD/initial_' + label]]);
+    assert.deepEqual(f.state.reports, [['MAIL_CHECK_HELD/initial_context']]);
+  }
+  assert.equal(touched, false);
+});
+
+test('a replacement host source or a change of source key cannot survive rechecks', async () => {
+  for (const checkpoint of ['initialized', 'scheduled', 'resolved']) {
+    for (const replace of [false, true]) {
+      const f = fixture();
+      const change = () => {
+        if (replace) f.context.headers = { ...f.context.headers };
+        else {
+          f.context.catalystHeaders = f.context.headers;
+          delete f.context.headers;
+        }
+      };
+      if (checkpoint === 'initialized') f.options.initialize = () => { change(); return f.app; };
+      if (checkpoint === 'scheduled') f.state.readJob = () => { change(); return f.record; };
+      if (checkpoint === 'resolved') f.state.lookup = () => { change(); return response(); };
+      await f.invoke();
+      assert.deepEqual(f.state.closes, [['hold']]);
+      assert.equal(f.state.jobs.length, checkpoint === 'initialized' ? 0 : 1);
+      assert.equal(f.state.reads.length, checkpoint === 'resolved' ? 1 : 0);
+      assert.deepEqual(f.state.reports, [['MAIL_CHECK_HELD/' + checkpoint + '_context']]);
+    }
   }
 });
 
-test('outer header accessors cannot execute on either invocation surface or on scheduler readback', async () => {
-  for (const source of ['meta', 'nested', 'record']) {
+test('only an explicit own empty scheduler header map permits lookup', async () => {
+  let touched = false;
+  for (const change of [
+    m => { delete m.headers; },
+    m => { m.headers = null; },
+    m => { m.headers = []; },
+    m => { m.headers = new Proxy({}, {}); },
+    m => { m.headers = { extra: synthetic() }; },
+    m => { m.Headers = {}; },
+    m => { Object.defineProperty(m, 'headers', { enumerable: false }); },
+    m => { Object.defineProperty(m, 'headers', { get() { touched = true; return {}; } }); },
+    m => { Object.defineProperty(m.headers, 'hidden', { value: synthetic() }); },
+    m => { m.headers[Symbol('hidden')] = true; }
+  ]) {
     const f = fixture();
-    f.details.job_meta_details = structuredClone(f.meta);
-    const meta = { meta: f.meta, nested: f.details.job_meta_details, record: f.record.job_meta_details }[source];
-    let touches = 0;
-    Object.defineProperty(meta, 'headers', { get() { touches++; return {}; } });
+    change(f.record.job_meta_details);
     await f.invoke();
-    assert.equal(touches, 0);
-    assert.equal(f.state.jobs.length, source === 'record' ? 1 : 0);
+    assert.deepEqual(f.state.jobs, [['77']]);
     assert.deepEqual(f.state.reads, []);
     assert.deepEqual(f.state.closes, [['hold']]);
-    const prefix = source === 'record' ? 'scheduler' : 'initial';
-    assert.deepEqual(f.state.reports, [['MAIL_CHECK_HELD/' + prefix + '_metadata_headers']]);
+    assert.deepEqual(f.state.reports, [['MAIL_CHECK_HELD/scheduler_metadata_headers']]);
   }
-});
-
-test('late header changes report only the last verified checkpoint and never repeat reads', async () => {
-  for (const checkpoint of ['initialized', 'scheduled', 'resolved']) {
-    const f = fixture();
-    const change = () => { f.meta.headers[synthetic()] = synthetic(); };
-    if (checkpoint === 'initialized') f.options.initialize = () => { change(); return f.app; };
-    if (checkpoint === 'scheduled') f.state.readJob = () => { change(); return f.record; };
-    if (checkpoint === 'resolved') f.state.lookup = () => { change(); return response(); };
-    await f.invoke();
-    assert.deepEqual(f.state.closes, [['hold']]);
-    assert.equal(f.state.jobs.length, checkpoint === 'initialized' ? 0 : 1);
-    assert.equal(f.state.reads.length, checkpoint === 'resolved' ? 1 : 0);
-    assert.deepEqual(f.state.reports, [['MAIL_CHECK_HELD/' + checkpoint + '_header_unknown']]);
-  }
+  assert.equal(touched, false);
 });
 
 test('complete-looking runtime metadata never substitutes for current independent scheduler proof', async () => {
@@ -406,7 +410,6 @@ test('no SDK initialization for invalid scope, time, runtime, link, Job or expli
     f => { f.meta.source_type = 'Cron'; },
     f => { f.meta.notify_url = 'https://invalid.example'; },
     f => { f.meta.url = 'https://invalid.example'; },
-    f => { f.meta.headers = { extra: true }; },
     f => { f.meta.request_body = '{}'; },
     f => { f.meta.target_type = 'AppSail'; },
     f => { f.meta.target_details.target_name = 'demo_progress_check'; },
