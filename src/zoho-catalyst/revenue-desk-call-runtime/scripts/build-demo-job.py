@@ -61,6 +61,20 @@ OPERATOR_SOURCES = (SOURCES - {ENTRY}) | VISIT_SOURCES | {
     OPERATOR_ENTRY, "sales-demo/development-operator.js", TABLET, STYLESHEET,
     "sales-demo/development-delivery-proof.js",
 }
+# The linked reader is a library, never a replacement entry for --operator.
+# It replays the original evidence locally, including the SQLite schema.
+LINKED_READER = "sales-demo/development-linked-operator.js"
+RECEIPT_SCHEMA = "sales-demo/schema.sql"
+LINKED_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
+    LINKED_READER, RECEIPT_SCHEMA, "catalyst-mail.js", f"{GATEWAY}/lib/http.js",
+    *(f"sales-demo/{name}.js" for name in (
+        "alias-arrival", "alias-challenge", "alias-event", "catalyst-effect-insert", "catalyst-effects",
+        "development-receipt-reader", "notifications", "original-notification", "receipt-budget",
+        "telnyx-call-index", "telnyx-callbacks", "telnyx-conversation", "telnyx-mail-progress",
+        "telnyx-progress", "telnyx-runtime", "telnyx-tablet", "telnyx-template", "telnyx-usage",
+        "telnyx-watchdog", "telnyx-wire", "zoho-mail",
+    )),
+}
 PROGRESS_SOURCES = COMMON | VISIT_SOURCES | {
     PROGRESS_ENTRY, "sales-demo/telnyx-progress.js", "sales-demo/catalyst-effect-insert.js",
 }
@@ -198,6 +212,15 @@ def validate_binding(data, operator=False, progress=False, enrollment=False, mai
 def source_files(operator=False, progress=False, enrollment=False, mail_connection=False):
     """Fail on dependency drift instead of automatically expanding the deployment."""
     _, entry, binding, sources = package_target(operator, progress, enrollment, mail_connection)
+    return collect_sources(entry, binding, sources, operator or progress or enrollment or mail_connection)
+
+
+def linked_reader_files():
+    """Check the private reader without granting it a handler, credentials or a deployment target."""
+    return collect_sources(LINKED_READER, None, LINKED_SOURCES, True)
+
+
+def collect_sources(entry, binding, sources, allow_transport):
     files, pending = {}, [entry]
     while pending:
         name = pending.pop()
@@ -209,12 +232,15 @@ def source_files(operator=False, progress=False, enrollment=False, mail_connecti
             js = files[name].decode()
             imports = re.findall(r"""\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)""", js)
             check(len(imports) == len(re.findall(r"\brequire\s*\(", js)), "Dynamic import refused.")
-            if name == entry:
+            if name == entry and binding is not None:
                 check(imports.count(binding) == 1, "Missing or duplicate private binding.")
             if name == TRANSPORT:
-                check((operator or progress or enrollment or mail_connection)
+                check(allow_transport
                       and {dep for dep in imports if dep.startswith("zcatalyst-sdk-node/")} == TRANSPORT_SDK,
                       "Unreviewed SDK transport dependency.")
+            if entry == LINKED_READER and name == "sales-demo/ledger.js":
+                check("join(__dirname, 'schema.sql')" in js, "Stale receipt schema dependency.")
+                pending.append(RECEIPT_SCHEMA)
             if name == TABLET:
                 check("join(__dirname, 'development-tablet.css')" in js, "Stale stylesheet dependency.")
                 pending.append(STYLESHEET)
