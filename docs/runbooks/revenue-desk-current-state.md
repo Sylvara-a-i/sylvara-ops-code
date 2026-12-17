@@ -489,6 +489,15 @@ call and final-result partitions against the same signed cohort and CRM
 source versions. Test fixtures cover zero calls and an in-flight overshoot.
 Native fact publication, CRM readback and private report delivery remain open.
 
+Before rendering, the [report builder](../../src/zoho-catalyst/revenue-desk-analytics/tools/build-free-test-report.js)
+checks the configured 168-hour window and 25-call limit even when both
+source rows agree. A call-limit stop requires at least 25 distinct handled
+calls and a stop before expiry. A time-limit stop must match expiry exactly.
+Calls admitted earlier may settle later. Include verified overshoot without
+moving the cutoff. Unhandled attempts never satisfy the call limit.
+For native acceptance, compare the reported reason and timestamps with
+the restored route and the final connected-call journal before delivery.
+
 The private preparation step now produces minimized deployment and call
 candidates for the reviewed closed cohort. The offline Analytics service
 checks a late 25th call and a 26th in-flight call across a batch boundary.

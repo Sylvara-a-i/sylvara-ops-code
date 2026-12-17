@@ -88,6 +88,40 @@ test('zero-call report requires explicit fresh zero evidence, never an invented 
   assert.throws(() => buildFreeTestReport(f, NOW), { code: 'REPORT_RECONCILIATION_REQUIRED' });
 });
 
+test('only distinct handled calls can support a call-limit stop before expiry', () => {
+  const f = overshootFixture();
+  for (const count of [25, 24]) {
+    for (const call of f.calls.slice(count)) call.HANDLED_RECORDED = false;
+    f.deployment.HANDLED_COUNT = f.finalResult.CALLS_CAPTURED = count;
+    f.finalResult.BOOKABLE_OPPORTUNITIES = f.finalResult.QUALIFIED_OPPORTUNITIES =
+      f.calls.filter(call => call.HANDLED_RECORDED && call.BOOKABLE_OPPORTUNITY).length;
+    f.finalResult.IN_FLIGHT_OVERSHOOT = 0;
+    refreshDigests(f);
+    if (count === 25) assert.equal(buildFreeTestReport(f, NOW).duringTest.unhandledAttempts, 2);
+    else assert.throws(() => buildFreeTestReport(f, NOW), { code: 'REPORT_LIMIT_CONFLICT' });
+  }
+});
+
+test('a matched rowset cannot change the free-test limits or reverse expiry precedence', () => {
+  const early = '2026-08-31T10:00:00.000Z';
+  const limit = fixture();
+  limit.deployment.CALL_LIMIT = limit.finalResult.CALL_LIMIT = 50;
+  const shortened = fixture();
+  shortened.deployment.EXPIRES_AT = shortened.deployment.STOPPED_AT = shortened.finalResult.TEST_ENDED_AT = early;
+  const earlyStop = fixture(true);
+  earlyStop.deployment.STOPPED_AT = earlyStop.finalResult.TEST_ENDED_AT = early;
+  const expired = overshootFixture();
+  expired.deployment.STOPPED_AT = expired.finalResult.TEST_ENDED_AT = END;
+  for (const f of [limit, shortened, earlyStop, expired]) {
+    refreshDigests(f);
+    assert.throws(() => buildFreeTestReport(f, NOW), { code: 'REPORT_LIMIT_CONFLICT' });
+  }
+  // The 25th and later calls may settle after expiry without changing the stop reason.
+  expired.deployment.STOP_REASON = expired.finalResult.TEST_END_REASON = 'seven_day_limit_reached';
+  refreshDigests(expired);
+  assert.equal(buildFreeTestReport(expired, NOW).duringTest.inFlightOvershoot, 2);
+});
+
 test('in-flight overshoot reconciles to unique connected calls without filling absent history', () => {
   const f = overshootFixture();
   assert.equal(buildFreeTestReport(f, NOW).duringTest.inFlightOvershoot, 2);
