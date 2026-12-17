@@ -92,7 +92,8 @@ class DevelopmentBuildTests(unittest.TestCase):
 
     def mail_connection(self):
         now = time_ns() // 1_000_000
-        return {"projectId": "11", "poolId": "22", "connectionLinkName": "synthetic_check",
+        return {"projectId": "11", "poolId": "22", "functionId": "33", "jobName": "synthetic_mail_01",
+                "connectionLinkName": "synthetic_check",
                 "opensAt": now, "expiresAt": now + 300_000}
 
     def test_connection_requires_exact_private_short_lived_binding(self):
@@ -103,6 +104,8 @@ class DevelopmentBuildTests(unittest.TestCase):
             with self.subTest(missing=field), self.assertRaises(SystemExit):
                 builder.validate_binding({k: v for k, v in binding.items() if k != field}, mail_connection=True)
         for change in [{"projectId": 11}, {"poolId": "01"}, {"origin": OPERATOR["origin"]},
+                       {"functionId": 33}, {"functionId": "0"}, {"functionId": "3" * 31},
+                       {"jobName": 42}, {"jobName": "000"}, {"jobName": "x\n"}, {"jobName": "a" * 21},
                        {"connectionLinkName": "other/link"}, {"connectionLinkName": "x\n"},
                        {"connectionLinkName": "x" * 101}, {"opensAt": True}, {"expiresAt": str(start)},
                        {"expiresAt": start}, {"opensAt": start - 1, "expiresAt": start},

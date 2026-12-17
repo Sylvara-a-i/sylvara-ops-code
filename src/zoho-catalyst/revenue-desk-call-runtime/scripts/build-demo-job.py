@@ -152,9 +152,11 @@ def validate_binding(data, operator=False, progress=False, enrollment=False, mai
     package_target(operator, progress, enrollment, mail_connection)
     if mail_connection:
         check(isinstance(data, dict)
-              and set(data) == {"projectId", "poolId", "connectionLinkName", "opensAt", "expiresAt"}
+              and set(data) == {"projectId", "poolId", "functionId", "jobName", "connectionLinkName",
+                                "opensAt", "expiresAt"}
               and all(isinstance(data[k], str) and re.fullmatch(r"[1-9][0-9]{0,29}", data[k])
-                      for k in ("projectId", "poolId"))
+                      for k in ("projectId", "poolId", "functionId"))
+              and isinstance(data["jobName"], str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,19}", data["jobName"])
               and isinstance(data["connectionLinkName"], str)
               and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,99}", data["connectionLinkName"])
               and all(type(data[k]) is int for k in ("opensAt", "expiresAt"))
@@ -289,7 +291,10 @@ def package(files, stage, operator=False, progress=False, enrollment=False, mail
     if operator or progress or enrollment or mail_connection:
         smoke += f"for (const path of {json.dumps(sorted(TRANSPORT_SDK))}) require(path);"
     if mail_connection:
-        # initialize() does not load this service until the first lookup.
+        # Both services are loaded lazily. Use the SDK's current job() method.
+        smoke += ("if (typeof require('zcatalyst-sdk-node/lib/job-scheduling/index').JobScheduling"
+                  ".prototype.job !== 'function' || typeof require('zcatalyst-sdk-node/lib/job-scheduling/job')"
+                  ".default.prototype.getJob !== 'function') process.exit(1);")
         smoke += ("if (typeof require('zcatalyst-sdk-node/lib/connections/connections').Connections"
                   ".prototype.getConnectionCredentials !== 'function') process.exit(1);")
     run(node, "--no-global-search-paths", "--permission", "--allow-fs-read=*", "-e", smoke)
