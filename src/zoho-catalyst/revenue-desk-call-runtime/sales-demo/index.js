@@ -25,7 +25,9 @@ function createDemo(options = {}) {
   const useTelnyx = Object.hasOwn(config, 'telnyx');
   if (useTelnyx) {
     check(config.telnyx && Object.getPrototypeOf(config.telnyx) === Object.prototype);
-    const adapters = { ...config.telnyx };
+    const adapters = Object.hasOwn(config.telnyx, 'readback')
+      ? require('./telnyx-route').bindTelnyxReadback(config)
+      : { ...config.telnyx };
     if (Object.hasOwn(adapters, 'effects')) {
       check(adapters.effects && Object.getPrototypeOf(adapters.effects) === Object.prototype);
       adapters.effects = Object.freeze({ ...adapters.effects });
