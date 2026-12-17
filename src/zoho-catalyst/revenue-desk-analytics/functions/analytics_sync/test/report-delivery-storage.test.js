@@ -4,14 +4,14 @@ const {canonicalJson}=require('../lib/facts');
 const {createReportDeliveryStorageReader}=require('../lib/report-delivery-storage');
 const sha=x=>crypto.createHash('sha256').update(Buffer.isBuffer(x)||typeof x==='string'?x:canonicalJson(x)).digest('hex');
 const clone=x=>structuredClone(x);
-function fixture(){
- let at=1800000000000,downloads=0,reads=0;const bytes=Buffer.from('%PDF-1.7\n synthetic stored summary\n%%EOF\n');
+function fixture({versionId='version_a',versionNumber='1',bytes=Buffer.from('%PDF-1.7\n synthetic stored summary\n%%EOF\n')}={}){
+ let at=1800000000000,downloads=0,reads=0;
  const b={clientId:'client_a',deploymentId:'test_a',dealId:'deal_a',accountId:'account_a',contactId:'contact_a',configurationVersion:'config_a',periodStart:'2026-09-01',periodEnd:'2026-09-08'};
  const generation=sha('summary'),bundleKey=sha('bundle'),scope={environment:'development',clientKey:sha('client'),deploymentKey:sha('test'),configurationVersion:'config_a',sourceRevision:'a'.repeat(40)};
  const binding={...b,scope,environment:'development',company:'Sylvara',externalSharing:false,ownerReviewRequired:true,
   parentId:'reports_a',parentParentId:'clients_a',organizationId:'org_a',teamFolderId:'team_a',writerId:'owner_a',
   accessApprovalDigest:sha('access'),retentionApprovalDigest:sha('retention'),contractQualificationDigest:sha('contract'),verifiedAt:at-1000,expiresAt:at+60000};
- const receipt={resourceId:'file_a',versionId:'version_a',versionNumber:'1',documentSha256:sha(bytes),parentId:'reports_a',status:'draft_generated_owner_review_required_delivery_not_authorized'};
+ const receipt={resourceId:'file_a',versionId,versionNumber,documentSha256:sha(bytes),parentId:'reports_a',status:'draft_generated_owner_review_required_delivery_not_authorized'};
  const ref={generationKey:generation,documentSha256:sha(bytes),privateReceiptKey:sha(`workdrive-draft-v1\0${generation}`),receiptSha256:sha(receipt)};
  const manifest={schemaVersion:1,initialDeliveryArtifact:'summary',supportingAvailability:'private',artifacts:{summary:ref,supporting:{generationKey:sha('supporting')}}};
  const bundle={key:bundleKey,version:1,state:{kind:'report_bundle_v1',phase:'accepted',identity:{...b,configurationVersionId:'config_a'},manifest,manifestSha256:sha(manifest)}};
@@ -19,14 +19,67 @@ function fixture(){
  const rows=new Map([[bundleKey,bundle],[ref.privateReceiptKey,draft]]);
  const parent={id:'reports_a',isFolder:true,parentId:'clients_a',organizationId:'org_a',teamFolderId:'team_a',name:'Reports',sizeBytes:0};
  const meta={id:'file_a',isFolder:false,parentId:'reports_a',organizationId:'org_a',teamFolderId:'team_a',name:draft.state.identity.filename,sizeBytes:bytes.length};
- const versions=[{resourceId:'file_a',versionId:'version_a',versionNumber:'1',sizeBytes:bytes.length}];
- const workdrive={getMetadata:async id=>clone(id==='reports_a'?parent:meta),listVersions:async()=>clone(versions),downloadVersion:async(id,selector)=>{downloads++;assert.equal(id,'file_a');assert.deepEqual(selector,{versionId:'version_a',versionNumber:'1'});return Buffer.from(bytes);}};
+ const versions=[{resourceId:'file_a',versionId,versionNumber,sizeBytes:bytes.length}];
+ const workdrive={getMetadata:async id=>clone(id==='reports_a'?parent:meta),listVersions:async()=>clone(versions),downloadVersion:async(id,selector)=>{downloads++;assert.equal(id,'file_a');assert.deepEqual(selector,{versionId,versionNumber});return Buffer.from(bytes);}};
  const options={reportRunStore:{get:async key=>{reads++;return clone(rows.get(key));}},workdrive,readDestinationBinding:async()=>clone(binding),now:()=>at};
  const snapshot={binding:b,report:{generationKey:bundleKey,manifestSha256:sha(manifest),summary:{role:'summary',...ref}}};
  return {options,snapshot,bytes,bundle,draft,rows,binding,meta,parent,versions,get downloads(){return downloads;},get reads(){return reads;},advance:n=>at+=n,read:()=>createReportDeliveryStorageReader(options)({snapshot})};
 }
 const held=promise=>assert.rejects(promise,error=>error.code==='REPORT_DELIVERY_STORAGE_HELD');
 test('reads only the accepted exact immutable summary and rechecks ledger',async()=>{const f=fixture();assert.deepEqual(await f.read(),f.bytes);assert.equal(f.downloads,1);assert.equal(f.reads,4);assert.equal('upload'in f.options.workdrive,false);});
+test('raw WorkDrive version numbers retain the decimal through receipt selection and exact PDF download',async()=>{
+ const {createWorkDriveClient}=require('../lib/workdrive-client');
+ const apiOrigin='https://www.zohoapis.com',downloadOrigin='https://download.zoho.com';
+ const files=apiOrigin+'/workdrive/api/v1/files/',download=downloadOrigin+'/v1/workdrive/download/file_a?version=';
+ // Equal lengths make an accidental latest-version response detectable only by its bytes.
+ const older=Buffer.from('%PDF-1.7\n synthetic revision 3\n%%EOF\n');
+ const newer=Buffer.from('%PDF-1.7\n synthetic revision 4\n%%EOF\n');
+ assert.equal(older.length,newer.length);
+ const payloads=new Map([[download+'3.0',older],[download+'4.0',newer]]);
+ // Serializing JavaScript numbers would remove the exact selector suffix under test.
+ const versions='{"data":['+
+  '{"type":"versions","attributes":{"resource_id":"file_a","version_id":"rev_four","version_number":4.0,"file_size":'+newer.length+'}},'+
+  '{"type":"versions","attributes":{"resource_id":"file_a","version_id":"rev_three","version_number":3.0,"file_size":'+older.length+'}}]}';
+ function reader(versionId,versionNumber,bytes){
+  const f=fixture({versionId,versionNumber,bytes}),downloads=[];
+  const metadata=m=>Response.json({data:{type:'files',id:m.id,attributes:{
+   name:m.name,is_folder:m.isFolder,parent_id:m.parentId,org_id:m.organizationId,library_id:m.teamFolderId,
+   storage_info:{size_in_bytes:m.sizeBytes}}}});
+  f.options.workdrive=createWorkDriveClient({apiOrigin,downloadOrigin,timeoutMs:1000,now:f.options.now,
+   authorizationProvider:async()=> 'Zoho-oauthtoken synthetic-only',
+   async fetchImpl(url,{method}){
+    assert.equal(method,'GET');
+    if(url===files+'reports_a')return metadata(f.parent);
+    if(url===files+'file_a')return metadata(f.meta);
+    if(url===files+'file_a/versions')return new Response(versions,{headers:{'content-type':'application/vnd.api+json'}});
+    downloads.push(url);
+    const selected=payloads.get(url);
+    return selected?new Response(selected,{headers:{'content-type':'application/pdf'}}):new Response(null,{status:404});
+   }});
+  return {read:f.read,downloads};
+ }
+ for(const [id,number,bytes] of [['rev_three','3.0',older],['rev_four','4.0',newer]]){
+  const f=reader(id,number,bytes);
+  assert.deepEqual(await f.read(),bytes);
+  assert.deepEqual(f.downloads,[download+number]);
+ }
+ for(const number of ['3','4.0']){
+  const f=reader('rev_three',number,older);
+  await held(f.read());
+  assert.deepEqual(f.downloads,[]);
+ }
+ const wrongBytes=reader('rev_three','3.0',older);
+ payloads.set(download+'3.0',newer);
+ await held(wrongBytes.read());
+ assert.deepEqual(wrongBytes.downloads,[download+'3.0']);
+});
+test('changed current file size holds an older approved revision before downloading',async()=>{
+ const f=fixture({versionNumber:'3.0'});
+ f.meta.sizeBytes+=1;
+ await held(f.read());
+ assert.equal(f.downloads,0);
+});
+
 test('destination expires during version selection before the download is admitted',async()=>{
  const f=fixture(),list=f.options.workdrive.listVersions;
  f.binding.expiresAt=f.options.now()+10;
