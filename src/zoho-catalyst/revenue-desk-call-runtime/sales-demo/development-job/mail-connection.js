@@ -62,14 +62,22 @@ function checkHeaders(meta, host, mark) {
   exact(value, keys);
   if (!keys.length) return;
   check(host);
-  mark('header_case');
-  check(keys.every(key => typeof key !== 'string' || !sdkHeaders.has(key.toLowerCase()) || key === key.toLowerCase()));
-  mark('header_unknown');
-  check(keys.every(key => sdkHeaders.has(key)));
+  // Compare ASCII field names only. The SDK receives the unmodified host
+  // context, never this map. Even identical aliases make the mirror ambiguous.
+  const names = new Map();
+  for (const key of keys) {
+    mark('header_unknown');
+    check(typeof key === 'string' && /^[A-Za-z0-9-]+$/.test(key));
+    const name = key.toLowerCase();
+    check(sdkHeaders.has(name));
+    mark('header_duplicate');
+    check(!names.has(name));
+    names.set(name, key);
+  }
   mark('header_binding');
-  check(keys.includes('x-zc-projectid') && keys.includes('x-zc-environment'));
+  check(names.has('x-zc-projectid') && names.has('x-zc-environment'));
   const hostKeys = Reflect.ownKeys(host);
-  for (const name of keys) {
+  for (const [name, key] of names) {
     mark('header_missing');
     const matches = hostKeys.filter(key => typeof key === 'string' && key.toLowerCase() === name);
     check(matches.length);
@@ -78,9 +86,9 @@ function checkHeaders(meta, host, mark) {
     mark('header_type');
     const expected = Object.getOwnPropertyDescriptor(host, name).value;
     check((typeof expected === 'string' && expected.length > 0 || Number.isSafeInteger(expected))
-      && typeof value[name] === typeof expected);
+      && typeof value[key] === typeof expected);
     mark('header_mismatch');
-    check(value[name] === expected);
+    check(value[key] === expected);
   }
 }
 

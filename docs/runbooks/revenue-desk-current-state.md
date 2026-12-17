@@ -255,8 +255,15 @@ single `metadata_headers` hold in its execution window. The final scheduler
 record showed no custom headers. Invocation checks repeat, so this label
 cannot establish whether either SDK read ran. The other functions, stored
 rows and schedules were unchanged. No mail was sent. Keep this Job closed.
-The more specific [header diagnostics](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-job/README.md#diagnose-a-held-check)
-are source only. A new installation and Job require separate approval.
+
+The [PR #299](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/299)
+Development package matched both builds. One new Job failed with zero
+retries at `initial_header_case`, before SDK initialization. The final
+scheduler record had no custom headers. The label covers both a mixed
+spelling and a conflicting alias. It does not identify a particular field
+or establish a Mail grant failure. Keep the Job closed. Verify the
+[unique header comparison](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-job/README.md#diagnose-a-held-check)
+separately with a fresh binding. No email was sent.
 
 **Demo notification ownership.** Synthetic restart and competing worker
 checks cover lost assignment after request storage. The worker spends
