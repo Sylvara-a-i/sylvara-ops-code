@@ -747,6 +747,15 @@ call and final-result partitions against the same signed cohort and CRM
 source versions. Test fixtures cover zero calls and an in-flight overshoot.
 Native fact publication, CRM readback and private report delivery remain open.
 
+**Private report storage.** A read-only [WorkDrive version check](../../src/zoho-catalyst/revenue-desk-analytics/REPORT-DELIVERY-V1.md)
+found two revisions of one historical synthetic PDF. Shortening the
+version number dropped the decimal and the lookup failed. Both exact
+numbers returned distinct PDFs with sizes matching their version records.
+The files retained their version identities on independent readback.
+This was an operator check. The application also requires current metadata,
+an approved digest, private access and an authorized destination. Verify
+them together on the intended report before any release.
+
 Before rendering, the [report builder](../../src/zoho-catalyst/revenue-desk-analytics/tools/build-free-test-report.js)
 checks the configured 168-hour window and 25-call limit even when both
 source rows agree. A call-limit stop requires at least 25 distinct handled

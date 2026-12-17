@@ -66,6 +66,15 @@ again. A conflicting client/Deal binding holds. Unknown or failed dispatch never
 expires or automatically retries. Exact independently correlated provider
 acceptance may reconcile a lost response without another send.
 
+Keep the exact number from the [WorkDrive versions response](https://www.zoho.com/workdrive/developer/docs/api/v1/get-file-versions.html),
+including a trailing decimal. For example, if the raw value is `3.0`,
+[download](https://www.zoho.com/workdrive/developer/docs/api/v1/download-file.html)
+using `version=3.0`. A numeric conversion may produce `3` and fail to find
+that revision. Do not fall back to the latest file or try alternate selectors.
+Require a unique matching resource, version ID, exact number, size and
+approved digest. If the current file size has changed since approval, hold
+the original receipt for reconciliation even if an older revision exists.
+
 The original WorkDrive destination approval must remain current through version
 selection, download and the final ledger checks before returning bytes. Recipient
 verification must still be current after final authorization and before each
