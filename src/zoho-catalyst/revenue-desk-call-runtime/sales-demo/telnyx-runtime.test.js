@@ -1601,6 +1601,127 @@ test('a cold tablet read before request storage never consumes a future request 
   assert.equal([...f.provider.rows.values()].filter(r => r.KIND === 'request').length, 1);
 });
 
+async function assertPrivateRequest(f, workers) {
+  for (const worker of workers) {
+    assertNoDispatch(f, worker);
+    assert.equal(worker.rows('DemoNotifications').length, 0);
+  }
+  // The spent notification reservation is not evidence of a dispatch.
+  const callKey = f.state.confirmation.callKey;
+  assert.deepEqual(await f.provider.open().readProgressBatch({ callKey, group: 'mail' }),
+    { mail_claim: null, mail_result: null, mail_inbox: null, mail_office: null });
+}
+
+test('lost assignment after request storage cannot turn private settlement into a send on cold replay', async t => {
+  const { f, device, next } = await separateWorkers(t);
+  assert.equal(await f.cold().tool(f.tool()), 'waiting');
+  await next(f.ended(), 'waiting');
+  const terminal = f.hangup();
+  const first = f.cold();
+  let denied = false;
+  f.provider.state.pauseAction = 'request';
+  f.provider.state.pauseCommand = () => {
+    device.state.readApproval = () => { denied = true; return []; };
+  };
+  assert.equal(await first.receive(terminal), 'private_settlement');
+  assert.ok(denied);
+  assert.equal(f.state.submitted.length, 0);
+  delete f.provider.state.pauseAction;
+  delete device.state.readApproval;
+  const replay = f.cold();
+  await replay.receive(terminal);
+  await assertPrivateRequest(f, [first, replay]);
+});
+
+test('a competing terminal delivery cannot inherit a notification when its owner loses assignment', async t => {
+  const { f, device, next } = await separateWorkers(t);
+  assert.equal(await f.cold().tool(f.tool()), 'waiting');
+  await next(f.ended(), 'waiting');
+  const terminal = f.hangup();
+  const owner = f.cold();
+  const peer = f.cold();
+  let competing;
+  f.provider.state.pauseAction = 'notification';
+  f.provider.state.pauseCommand = () => {
+    // Restore the grant for the competitor as the owner's final read fails.
+    device.state.readApproval = () => {
+      delete device.state.readApproval;
+      competing = peer.receive(terminal);
+      return [];
+    };
+  };
+  assert.equal(await owner.receive(terminal), 'private_settlement');
+  assert.ok(competing);
+  await competing;
+  const replay = f.cold();
+  await replay.receive(terminal);
+  await assertPrivateRequest(f, [owner, peer, replay]);
+});
+
+function assertNoDispatch(f, worker) {
+  assert.equal(f.state.submitted.length, 0);
+  const rows = [...f.provider.rows.values()];
+  assert.equal(rows.filter(row => row.KIND === 'request').length, 1);
+  assert.equal(rows.filter(row => row.KIND === 'notification').length, 1);
+  assert.ok(!rows.some(row => ['submission', 'inbox', 'alias_arrival', 'office'].includes(row.KIND)));
+  assert.ok(!worker.rows('DemoVoiceSteps').some(row => row.stage === 'mail_accepted'));
+  assert.ok(!worker.rows('DemoNotifications').some(row => row.status === 'accepted'));
+}
+
+test('carrier withdrawal during notification reservation prevents submission even after route recovery', async t => {
+  const { f, next } = await separateWorkers(t);
+  assert.equal(await f.cold().tool(f.tool()), 'waiting');
+  await next(f.ended(), 'waiting');
+  const terminal = f.hangup();
+  const owner = f.cold();
+  f.provider.state.pauseAction = 'notification';
+  f.provider.state.pauseCommand = () => { f.pin.status = 'withdrawn'; };
+  await owner.receive(terminal);
+  assert.equal(f.pin.status, 'withdrawn');
+  assertNoDispatch(f, owner);
+  delete f.provider.state.pauseAction;
+  f.pin.status = 'verified_active';
+  const replay = f.cold();
+  await replay.receive(terminal);
+  assertNoDispatch(f, replay);
+  const mail = await f.provider.open().readProgressBatch({ callKey: f.state.confirmation.callKey, group: 'mail' });
+  assert.equal(mail.mail_result, null);
+});
+
+test('tablet stop during the shared safety read after mail claim prevents submission', async t => {
+  const { f, device, next } = await separateWorkers(t);
+  assert.equal(await f.cold().tool(f.tool()), 'waiting');
+  await next(f.ended(), 'waiting');
+  const terminal = f.hangup();
+  const owner = f.cold();
+  let stopped = false;
+  const { callOperation } = createEffectRows(keySecret);
+  f.provider.state.pauseAction = 'notification';
+  f.provider.state.pauseCommand = () => {
+    const { callKey } = f.state.confirmation;
+    const claim = callOperation(device.scope.projectId, 'progress/mail_claim', callKey);
+    const blocked = callOperation(device.scope.projectId, 'progress/blocked', callKey);
+    // Target the actual shared veto lookup, independent of how many earlier
+    // ownership, carrier or approval checks the worker performs.
+    f.provider.state.onRead = operation => {
+      if (operation !== blocked || !f.provider.rows.has(claim)) return;
+      delete f.provider.state.onRead;
+      device.stop();
+      stopped = true;
+    };
+  };
+  await owner.receive(terminal);
+  assert.equal(stopped, true);
+  assertNoDispatch(f, owner);
+  delete f.provider.state.pauseAction;
+  const replay = f.cold();
+  await replay.receive(terminal);
+  assertNoDispatch(f, replay);
+  const mail = await f.provider.open().readProgressBatch({ callKey: f.state.confirmation.callKey, group: 'mail' });
+  assert.ok(mail.mail_claim);
+  assert.equal(mail.mail_result, null);
+});
+
 test('fresh receipt-only workers share one check and never advance a competing or ambiguous slot', async t => {
   const { f, link, device, next } = await separateWorkers(t);
   await f.cold().tool(f.tool());

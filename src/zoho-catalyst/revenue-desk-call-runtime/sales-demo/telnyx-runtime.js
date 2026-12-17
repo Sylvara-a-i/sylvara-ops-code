@@ -435,6 +435,16 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     return info;
   }
 
+  async function confirmAssignment(plan) {
+    try {
+      await tablet.requireAssignment(plan);
+      return true;
+    } catch {
+      if (!ledger.isClosed(plan)) ledger.closeVisit(plan);
+      return false;
+    }
+  }
+
   async function settle(key, plan, readOnly = false, signal) {
     signal?.throwIfAborted();
     check(!step(key, 'blocked'));
@@ -499,28 +509,29 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     }
     if (readOnly) return 'replay';
     if (ledger.isClosed(plan)) return 'private_settlement';
-    if (tablet) {
-      try { await tablet.requireAssignment(plan); }
-      catch {
-        // A stopped or unprovable visit may settle its admitted request
-        // privately. No later retry may turn that request into a send.
-        if (!ledger.isClosed(plan)) ledger.closeVisit(plan);
-        return 'private_settlement';
-      }
-    }
-    if (row.status === null && fields.action === 'internal_review') {
+    const needsMail = row.status === null && fields.action === 'internal_review';
+    // A local closure cannot stop a second worker. For shared delivery the
+    // assignment check belongs inside the exclusive notification claim.
+    if (tablet && !(mail && needsMail) && !await confirmAssignment(plan)) return 'private_settlement';
+    if (needsMail) {
       await verifyCarrier(plan);
       if (progress) await progress.requireClear(key);
       check(!step(key, 'blocked'));
-      await notifyOnce(plan, row, ledger, config, {
+      const outcome = await notifyOnce(plan, row, ledger, config, {
+        confirmAssignment: mail && (() => confirmAssignment(plan)),
         beforeSend: tablet && (async winner => {
           if (mail) await mail.beforeSend(plan, ledger.current(plan), winner);
-          await tablet.requireAssignment(plan);
+          // Ownership and progress writes can outlive route approval. Finish
+          // the storage reads before the final review of the operator's stop.
+          await verifyCarrier(plan);
           if (progress) await progress.requireClear(key);
+          await tablet.requireAssignment(plan);
+          check(!step(key, 'blocked'));
         }),
         afterSend: mail && (winner => mail.afterSend(plan, ledger.current(plan), winner)),
         recordAcceptance: accepted => put(key, 'mail_accepted', accepted),
       });
+      if (outcome === 'private_settlement') return outcome;
     }
     return state;
   }
