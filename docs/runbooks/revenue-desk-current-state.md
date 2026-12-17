@@ -110,20 +110,32 @@ A separate approved correction on the same response resulted in one
 matching saved Forms entry. That proves Forms persistence only. The
 associated Catalyst session remained submitting without a consumption
 receipt. Independent CRM readback found no corresponding update or
-recorded contact consent. The email already exists on a different Lead
-and the field requires uniqueness. This is a conflict, but the actual
-failure stage remains unverified. Check uniqueness privately before the
-next assisted session and after email changes. Reconcile the original
-submission before recovery. Do not resubmit, reissue, change the other
-Lead or start conversion. The physical iPad handoff remains open.
+recorded contact consent. Development Application Logs correlated the
+same request with a CRM duplicate rejection and a successful readback
+request. The code did not name the conflicting field. Independent CRM
+checks found the submitted email on a different Lead and the intake ID
+only on the intended Lead. Those were the two configured unique fields.
+Follow the [private uniqueness and replay checks](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md#assisted-submission-checks).
+Preserve the original response and both Leads. Do not resubmit, reissue
+or convert. The physical iPad handoff remains open.
+
+**Assisted evidence in source.** The sandbox-only controller requires an
+exact CRM result for a repeated submitting claim and cannot dispatch the
+CRM update again. It has not replaced the earlier hosted revision. The
+private Form 2 staging reader rechecks the consumed Form 1 receipt and
+original conversion before releasing signed evidence. This is an offline
+check. It supplies no write, activation or customer authority.
 
 **Public inquiry and portal.** The public request page loaded but its
 embedded form displayed an unavailable message. Keep public acquisition
 separate from assisted entry. The owner has a private repair guide.
-Creator Development metadata identified five existing customer pages.
-Retain native navigation, dashboard panels and the Billing Portal action.
-Local layouts do not prove installation or customer permissions. Keep
-administrative reports, invitations and customer access off the release path.
+Creator Development operator checks verified the saved Calls & Reports,
+Company Settings and Support layouts and unchanged scripts. Unavailable
+data remains explicit and the write and download controls are disabled.
+The native Overview panels and existing Billing Portal destination were
+preserved. Review legacy discount language before any exposure. Company
+isolation, external identity and data bindings remain unverified. No
+administrative reports, invitations or portal access are required for launch.
 
 **Operator package.** The standalone Development update after PR #277
 matched the reviewed archive file for file. Authentication stayed enabled,

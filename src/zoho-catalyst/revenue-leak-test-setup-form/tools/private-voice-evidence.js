@@ -145,7 +145,7 @@ function createSingleUseStagingReader(options) {
     async readStagingSource(request, context = {}, ...extra) {
       check(!extra.length && same(request, command) &&
         (same(context, {}) || same(context, { expectedDeploymentId: undefined })));
-      return (await verifiedSource(bound)).source;
+      return (await verifiedAssistedSource(bound)).source;
     },
   });
 }
@@ -202,6 +202,22 @@ async function verifyAssistedConversion({ queryAssistedForm1, conversionReader, 
   return { leadId, accountId, contactId, dealId, intakeSubmissionId: journeyId };
 }
 
+// Both paths that release restricted data must verify the original assisted
+// receipt and conversion, then recheck the seal under the same read ticket.
+// The diagnostic above returns only a non-authorizing fingerprint.
+async function verifiedAssistedSource(bound) {
+  try {
+    const { source, context, policy } = await verifiedSource(bound);
+    const nativeConversion = await verifyAssistedConversion(bound, policy, policy.read,
+      Date.parse(source.bundle.session.VERIFIED_AT));
+    const fresh = await readStaging(bound, policy);
+    check(same(source, fresh.source) && same(context, fresh.context));
+    return { source, context, nativeConversion, observedAt: policy.current() };
+  } catch {
+    throw new Error("Private staging evidence unavailable");
+  }
+}
+
 // Local-only consistency pass before a separate manual authorization. Never
 // call the ordinary staging writer, which can also transition the CRM Deal.
 async function prepareSingleUseInactive(options, review) {
@@ -211,13 +227,8 @@ async function prepareSingleUseInactive(options, review) {
     const bound = { ...options, command: structuredClone(options.command),
       pinned: structuredClone(options.pinned), config: structuredClone(options.config) };
     const prepared = await prepareSingleUseForm2Configuration(review, async () => {
-      const { source, context, policy } = await verifiedSource(bound);
-      const nativeConversion = await verifyAssistedConversion(bound, policy, policy.read,
-        Date.parse(source.bundle.session.VERIFIED_AT));
-      const fresh = await readStaging(bound, policy);
-      check(same(source, fresh.source) && same(context, fresh.context));
-      return { crm: { ...context, deal: source.deal }, bundle: source.bundle, observedAt: policy.current(),
-        nativeConversion };
+      const { source, context, nativeConversion, observedAt } = await verifiedAssistedSource(bound);
+      return { crm: { ...context, deal: source.deal }, bundle: source.bundle, observedAt, nativeConversion };
     });
     if (prepared.unresolved.length) {
       return Object.freeze({ ...prepared, status: "blocked", candidate: null, reviewContext: null });

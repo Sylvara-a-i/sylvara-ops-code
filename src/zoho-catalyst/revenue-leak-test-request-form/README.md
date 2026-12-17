@@ -1,6 +1,6 @@
 # RevenueLeakTestRequestForm
 
-This Node.js 24 Advanced I/O function provides the bounded record-assisted lane for Form 1 while preserving the ordinary public Zoho Forms lane. Source is complete; Development installation and authoritative readback remain pending.
+This Node.js 24 Advanced I/O function provides the bounded record-assisted lane for Form 1 while preserving the ordinary public Zoho Forms lane. An older Development installation has handled assisted traffic. The sandbox-only source here requires separate installation and verified readback. See the [current delivery register](../../../docs/runbooks/revenue-desk-current-state.md).
 
 The exact Development routes are:
 
@@ -140,6 +140,30 @@ For a separately authorized installation, install the five routes, session table
 A Forms thank-you page or redirect proves only that Forms captured the entry. After a failed webhook, reconcile the exact entry, Catalyst session, and CRM record before any re-push. A new release does not authorize replaying an older entry against a changed immutable revision or migrating a downstream session; preserve that entry as failed evidence until an approved recovery path exists.
 
 Dependency diagnostics retain only fixed writer-credential, writer-organization, CRM-write, and CRM-readback stages, allowlisted provider codes, and actual HTTP status. Provider messages, arguments, bodies, credentials, and stacks never enter logs. Logging cannot change write/retry behavior. The CRM client's read-only writer preflight performs only credential validation and the existing organization GET; it adds no route or recovery authority, and local CLI behavior does not prove deployed runtime behavior.
+
+## Assisted submission checks
+
+Before issuing an assisted session, privately verify the exact intended email in the
+bound CRM organization, including converted Leads. Recheck before submission if
+the address changes. Include any existing intake ID in the identity review. Check
+full results and compare exact values using the CRM uniqueness settings. An
+unrelated match or an incomplete search puts the visit on hold. Do not send
+search results to Forms or reveal another Lead to a respondent. This operator
+check cannot prevent races. CRM uniqueness and the conditional update still apply.
+
+Only a fresh, version-matched prefill can claim a CRM write. An ordinary duplicate
+callback for a submitting claim may verify the same fingerprint, Journey and full
+CRM result using the original receipt time. An exact match can close the session
+even after the CRM version advances. A mismatch, expired unfinished attempt or
+uncertain result never restores write authority. A reserved recovery belongs to
+its separately authorized recovery path. Do not edit a saved entry to work around
+a duplicate or re-push an older handler that allowed dispatch on replay.
+
+For isolated acceptance, check a unique synthetic address first. Then use a
+synthetic CRM rejection fixture and an interrupted readback after a successful
+write. Verify one initial dispatch, no second dispatch on a repeat, and exactly
+one consumption only for the complete expected result. Check delayed, changed
+and expired callbacks. Preserve the claim if any evidence is missing.
 
 ## Source-bound phone representation
 
