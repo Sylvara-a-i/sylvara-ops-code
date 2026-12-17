@@ -1379,9 +1379,9 @@ test('signed intake respects approved geography and service fit through the real
   }
 });
 
-async function closedSources(f, indexes, input = inventoryInput(f, indexes)) {
+async function closedSources(f, indexes, input = inventoryInput(f, indexes), reviewed = null) {
   f.clock.value += 1000;
-  const proof = await inventory(f, input);
+  const proof = reviewed ?? await inventory(f, input);
   const prepared = await preparation(f, input, proof.inventoryDigest).prepareReportSources();
   const batch = syntheticSync(f);
   assert.equal(await batch.sync(prepared.candidates), 'Idle');
@@ -1725,7 +1725,7 @@ test('final readback rejects changed history, extra final, uncertain operation a
 });
 
 test('final sources and the private draft preserve all 26 calls when two settle at the limit', async () => {
-  const f = setup({ approvedZip: true });
+  const { f, automatic } = stopFixture({ approvedZip: true });
   const indexes = Array.from({ length: 26 }, (_, i) => i + 1);
   for (const index of indexes.slice(0, 24)) await f.connected(index);
   await f.admit(25);
@@ -1733,7 +1733,12 @@ test('final sources and the private draft preserve all 26 calls when two settle 
   await Promise.all([f.run(25), f.run(26)]);
   f.clock.value += 1000;
   for (const index of indexes) await intakeService(f, intakeInput(f, index)).recordIntake();
-  const sources = await closedSources(f, indexes.toReversed());
+  const journal = inventoryInput(f, indexes.toReversed());
+  const reviewed = await automatic(journal).observeAutomaticRestoration();
+  assert.equal(reviewed.status, 'AutomaticRestorationObservedReportHeld');
+  assert.equal(reviewed.inFlightOvershoot, 1);
+  assert.equal(reviewed.connectedCalls, 26);
+  const sources = await closedSources(f, indexes, journal, reviewed);
   const result = await sources.service.prepareFinalSources();
   const { fact } = parseOutboxRow(result.finalResultCandidate, 'development');
   const summary = parseReportSummary(result.crmSummaryCandidate);
@@ -2514,13 +2519,13 @@ test('signed intake requires the sealed receipt and analyzed call together at in
   }
 });
 
-function stopFixture() {
+function stopFixture({ approvedZip = false } = {}) {
   const operator = generateKeyPairSync('ed25519');
   const observer = generateKeyPairSync('ed25519');
   const originalRoute = id('original after-hours handling');
   const keys = [operator, observer].map(pair => sha256(pair.publicKey.export({ format: 'der', type: 'spki' })));
   const routeEvidenceRef = id(JSON.stringify([purpose, 'after-hours-stop/1', originalRoute, ...keys]));
-  const f = setup({ routeEvidenceRef });
+  const f = setup({ approvedZip, routeEvidenceRef });
   const { binding, admissionKey, terminalKey } = f.candidate();
   const readStop = async (reference, changes = {}) => signed('operator_stop',
     { ...reference, action: 'stop_admissions', observedAt: f.clock.value, ...changes }, operator);
@@ -2530,7 +2535,13 @@ function stopFixture() {
     binding, admissionKey, terminalKey, operatorKey: operator.publicKey, observerKey: observer.publicKey,
     originalRoute, readStop: ref => readStop(ref), readRestoration: ref => readRestoration(ref), ...overrides,
   } });
-  return { f, control, readStop, readRestoration };
+  const automatic = (journal = inventoryInput(f), options = {}) => createRuntimeService({
+    ...f.host, telnyxTerminal: { ...journal, automaticRestoration: {
+      operatorKey: operator.publicKey, observerKey: observer.publicKey, originalRoute,
+      readRestoration: ref => readRestoration(ref), ...options,
+    } },
+  });
+  return { f, control, readStop, readRestoration, automatic };
 }
 
 test('private stop blocks new and replayed admissions while prior calls settle without releasing a report', async () => {
@@ -2667,4 +2678,123 @@ test('private stop resolves concurrent signed requests to a single durable hold'
   assert.deepEqual(results.map(r => r.status), ['AdmissionsHeld', 'AdmissionsHeld']);
   assert.equal(f.receipts.length, 1);
   await assert.rejects(f.admit(1), evidenceHeld);
+});
+
+test('automatic restoration covers expiry and late settlement with one signed pass, without a stop write', async () => {
+  const { f, automatic, readRestoration } = stopFixture();
+  await f.admit();
+  await expire(f);
+  let observed = 0;
+  const options = { readRestoration: ref => { observed++; return readRestoration(ref); } };
+  const journal = inventoryInput(f, [1]);
+  const reader = automatic(journal, options);
+  assert.deepEqual(Object.keys(reader), ['observeAutomaticRestoration']);
+  await assert.rejects(reader.observeAutomaticRestoration(), evidenceHeld);
+  assert.equal(observed, 0);
+  await f.run();
+  f.clock.value += 1000;
+  const before = structuredClone(f.host.store.rows);
+  let signedReads = 0;
+  let localInventories = 0;
+  const query = f.host.store.queryBounded.bind(f.host.store);
+  f.host.store.queryBounded = async (...args) => {
+    if (args[5]?.RECEIPT_KIND === 'telnyx_terminal') localInventories++;
+    return query(...args);
+  };
+  const once = callback => (...args) => { signedReads++; return callback(...args); };
+  const result = await automatic({ ...journal,
+    readAdmissionInventory: once(journal.readAdmissionInventory),
+    readTerminalInventory: once(journal.readTerminalInventory) }, options).observeAutomaticRestoration();
+  assert.equal(signedReads, 2);
+  assert.equal(localInventories, 2);
+  assert.equal(observed, 1);
+  assert.deepEqual(result, { status: 'AutomaticRestorationObservedReportHeld',
+    connectedCalls: 1, inFlightOvershoot: 0, inventoryDigest: result.inventoryDigest });
+  const prepared = await preparation(f, journal, result.inventoryDigest).prepareReportSources();
+  assert.equal(prepared.candidates.length, 2);
+  assert.deepEqual(f.host.store.rows, before);
+});
+
+test('automatic restoration requires a pinned independent reader and fresh proof for this activation', async () => {
+  const { f, automatic, readRestoration } = stopFixture();
+  await assert.rejects(automatic().observeAutomaticRestoration(), evidenceHeld);
+  await expire(f);
+  const run = async overrides => automatic(undefined, overrides).observeAutomaticRestoration();
+  for (const change of [{ observerKey: admission.publicKey }, { originalRoute: id('other') }, { readStop: () => {} },
+    { readRestoration: async () => [] }, { readRestoration: ref => readRestoration(ref, { forwarding: 'active' }) },
+    { readRestoration: ref => readRestoration(ref, { originalRoute: id('changed') }) },
+    { readRestoration: ref => readRestoration(ref, { observedAt: f.clock.value - 1 }) }]) {
+    await assert.rejects(run(change), evidenceHeld);
+  }
+  let first;
+  const observeOnce = { readRestoration: ref => first ??= readRestoration(ref) };
+  const empty = await run(observeOnce);
+  assert.equal(empty.connectedCalls, 0);
+  await assert.rejects(run(observeOnce), evidenceHeld);
+  await assert.rejects(createRuntimeService(f.host).reconcileDeployment(f.rows('DEPLOYMENT_TABLE')[1].DEPLOYMENT_ID),
+    { code: 'REPORT_RECONCILIATION_REQUIRED' });
+  const other = inventoryInput(f, [], [], 'B');
+  assert.equal((await automatic(other).observeAutomaticRestoration()).connectedCalls, 0);
+  const { stopRef } = (await first)[0].facts;
+  const replay = automatic(other, { readRestoration: ref => readRestoration(ref, { stopRef }) });
+  await assert.rejects(replay.observeAutomaticRestoration(), evidenceHeld);
+  assert.equal(f.receipts.length, 0);
+});
+
+test('automatic restoration cannot supersede a manual hold or ignore changes during observation', async () => {
+  const manual = stopFixture();
+  await manual.control().holdAdmissions();
+  await expire(manual.f);
+  let observed = false;
+  const reader = manual.automatic(undefined, { readRestoration: ref => {
+    observed = true;
+    return manual.readRestoration(ref);
+  } });
+  await assert.rejects(reader.observeAutomaticRestoration(), evidenceHeld);
+  assert.equal(observed, false);
+  for (const change of [f => { f.deployment.COUNT_VERSION++; }, f => { f.receipts.pop(); },
+    f => { f.clock.value += f.host.config.maxSignatureAgeMs + 1; }, f => { f.clock.value--; }]) {
+    const { f, automatic, readRestoration } = stopFixture();
+    await f.connected();
+    await expire(f);
+    const changed = automatic(inventoryInput(f, [1]), { readRestoration: async ref => {
+      const signed = await readRestoration(ref);
+      change(f);
+      return signed;
+    } });
+    await assert.rejects(changed.observeAutomaticRestoration(), evidenceHeld);
+  }
+});
+
+test('automatic restoration catches a pre-expiry stop committed during the last notification read', async () => {
+  const { f, control, automatic } = stopFixture();
+  const { store, config } = f.host;
+  const insert = store.insertUnique.bind(store);
+  const waiting = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  store.insertUnique = async (...args) => {
+    if (args[2].RECEIPT_KIND === 'telnyx_operator_stop') {
+      waiting.resolve();
+      await release.promise;
+    }
+    return insert(...args);
+  };
+  f.clock.value = Date.parse(f.deployment.EXPIRES_AT) - 1;
+  const hold = control().holdAdmissions();
+  await waiting.promise;
+  await expire(f);
+  const query = store.queryBounded.bind(store);
+  let notifications = 0;
+  store.queryBounded = async (...args) => {
+    if (args[0] === config.tables.NOTIFICATION_TABLE && ++notifications === 2) {
+      release.resolve();
+      assert.deepEqual(await hold, { status: 'AdmissionsHeld' });
+    }
+    return query(...args);
+  };
+  const reader = automatic();
+  await assert.rejects(reader.observeAutomaticRestoration(), evidenceHeld);
+  assert.equal(notifications, 2);
+  assert.equal(f.receipts.length, 1);
+  await assert.rejects(reader.observeAutomaticRestoration(), evidenceHeld);
 });

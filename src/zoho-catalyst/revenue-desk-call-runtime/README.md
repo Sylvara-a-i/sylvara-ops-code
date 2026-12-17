@@ -48,6 +48,33 @@ Before live testing, qualify the original route capture and independent
 signers, enforce the stop at the point of connection, prove restoration
 on the originating line and reconcile the final lifecycle state.
 
+### Restoration after an automatic cutoff
+
+When the 25th count or 168-hour deadline closes an After Hours Only test,
+leave the original cutoff intact. After restoring the originating line,
+use the private Development inventory reader with the additional
+`automaticRestoration` object. Supply only `operatorKey`, `observerKey`,
+`originalRoute` and `readRestoration`. The two public keys and the original
+handling digest must match the activation's existing route evidence.
+No operator stop request or new admission is needed.
+
+Call `observeAutomaticRestoration()` without arguments. One signed pass
+through both closed journals identifies the cohort, including any late
+settlements. The independent observer signs the existing restoration
+response with a fresh challenge and an opaque reference bound to the
+activation, cutoff reason, time and inventory digest. It must observe the
+original handling with test forwarding inactive. Local readback must still
+match after the observation. A prior operator hold, incomplete journal,
+changed deployment or missing proof keeps the check closed.
+
+`AutomaticRestorationObservedReportHeld` returns the existing inventory
+digest, connected count and overshoot. Use that digest for the separate
+private preparation check below. Its normal revalidation still applies.
+The observation cannot change routing, authorize delivery or replace
+physical restoration evidence. This reader performs no writes.
+
+### Admission and terminal journals
+
 The bounded reader requires fewer than 100 entries in each complete
 journal. At 99 observed admissions, including partial reservations, hold
 fresh admissions before the first write. Continue eligible duplicate

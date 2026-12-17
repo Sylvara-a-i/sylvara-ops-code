@@ -129,6 +129,11 @@ function createTerminalReader(input, runtime) {
   if (prepareSources) requireEvidence(!compareSources && digest(expectedInventory));
   const inventoryOnly = compareSources || prepareSources
     || readAdmissionInventory !== undefined || readTerminalInventory !== undefined;
+  const automaticOnly = Object.hasOwn(input, 'automaticRestoration');
+  if (automaticOnly) {
+    requireEvidence(inventoryOnly && !compareSources && !prepareSources);
+    exact(input.automaticRestoration, ['operatorKey', 'observerKey', 'originalRoute', 'readRestoration']);
+  }
   const intakeOnly = ['readIntake', 'readConfirmation', 'postalSnapshot'].some(name => Object.hasOwn(input, name));
   if (intakeOnly) {
     exact(input, ['binding', 'admissionKey', 'terminalKey', 'admissionRef', 'readAdmission', 'readTerminal',
@@ -140,6 +145,7 @@ function createTerminalReader(input, runtime) {
     readConfirmation: input.readConfirmation, postalSnapshot: input.postalSnapshot });
   if (inventoryOnly) exact(input, ['binding', 'admissionKey', 'terminalKey',
     'readAdmissionInventory', 'readTerminalInventory', ...(compareSources ? ['readCompleteScope'] : []),
+    ...(automaticOnly ? ['automaticRestoration'] : []),
     ...(verifySettlement ? ['readSettledSources'] : []),
     ...(prepareFinal ? ['prepareForSettlementDigest'] : []),
     ...(reconcileFinal ? ['reconcileForFinalSourceDigest', 'readCrmProjection'] : []),
@@ -168,6 +174,7 @@ function createTerminalReader(input, runtime) {
   // by presenting a valid Retell activation with a matching phone number.
   const signerRefs = [admissionKey, terminalKey].map(key =>
     sha256(key.export({ format: 'der', type: 'spki' })));
+  const automatic = automaticOnly ? restorationReader(input.automaticRestoration) : null;
 
   async function approvedDeployment(admission) {
     const { deployment: d, activation } = await readDeployment(pin.deploymentId);
@@ -262,29 +269,42 @@ function createTerminalReader(input, runtime) {
     immutable(row, holdRow(facts));
   }
 
-  function stopReader() {
-    const { operatorKey, observerKey, originalRoute, readStop, readRestoration } = input;
+  async function observe(reader, key, kind, fields, extra = {}) {
+    const start = now();
+    const reference = { scope, challenge: sha256(randomUUID()), ...extra };
+    const facts = await signedRead(reader, key, kind, [...Object.keys(reference), 'observedAt', ...fields],
+      reference, config.platformTimeoutMs);
+    const end = now();
+    requireEvidence(Object.entries(reference).every(([name, value]) => value === facts[name])
+      && Number.isSafeInteger(facts.observedAt) && start <= facts.observedAt && facts.observedAt <= end
+      && end - start <= config.maxSignatureAgeMs);
+    return facts;
+  }
+
+  function restorationReader({ operatorKey, observerKey, originalRoute, readRestoration }) {
     const keys = [operatorKey, observerKey];
     requireEvidence(keys.every(key => key instanceof KeyObject && key.type === 'public'
       && key.asymmetricKeyType === 'ed25519') && digest(originalRoute)
-      && typeof readStop === 'function' && typeof readRestoration === 'function' && readStop !== readRestoration);
+      && typeof readRestoration === 'function'
+      && ![readAdmissionInventory, readTerminalInventory].includes(readRestoration));
     const refs = keys.map(key => sha256(key.export({ format: 'der', type: 'spki' })));
     // The activation already covers routeEvidenceRef. Only a new approval
     // can pin a previous route and both independent verifier identities.
     requireEvidence(new Set([...signerRefs, ...refs]).size === 4
       && pin.routeEvidenceRef === sha256(JSON.stringify([PURPOSE, 'after-hours-stop/1', originalRoute, ...refs])));
 
-    async function observe(reader, key, kind, fields, extra = {}) {
-      const start = now();
-      const reference = { scope, challenge: sha256(randomUUID()), ...extra };
-      const facts = await signedRead(reader, key, kind, [...Object.keys(reference), 'observedAt', ...fields],
-        reference, config.platformTimeoutMs);
-      const end = now();
-      requireEvidence(Object.entries(reference).every(([name, value]) => value === facts[name])
-        && Number.isSafeInteger(facts.observedAt) && start <= facts.observedAt && facts.observedAt <= end
-        && end - start <= config.maxSignatureAgeMs);
-      return facts;
-    }
+    return async (stopRef, earliest) => {
+      const facts = await observe(readRestoration, observerKey, 'restoration', ['originalRoute', 'forwarding'], { stopRef });
+      requireEvidence(facts.originalRoute === originalRoute && facts.forwarding === 'inactive'
+        && facts.observedAt >= earliest);
+      return facts.observedAt;
+    };
+  }
+
+  function stopReader() {
+    const { operatorKey, readStop } = input;
+    requireEvidence(typeof readStop === 'function' && readStop !== input.readRestoration);
+    const restoredAt = restorationReader(input);
 
     async function holdAdmissions(...args) {
       requireEvidence(!args.length);
@@ -316,12 +336,10 @@ function createTerminalReader(input, runtime) {
       const owner = await readHold();
       requireEvidence(owner !== null);
       const stopRef = seal('operator-stop-owner', owner.ROWID, owner.PAYLOAD_FINGERPRINT);
-      const facts = await observe(readRestoration, observerKey, 'restoration', ['originalRoute', 'forwarding'], { stopRef });
-      requireEvidence(facts.originalRoute === originalRoute && facts.forwarding === 'inactive'
-        && facts.observedAt >= timestamp(owner.RECEIVED_AT));
+      const observedAt = await restoredAt(stopRef, timestamp(owner.RECEIVED_AT));
       await approvedDeployment();
       const fresh = await readHold();
-      const age = now() - facts.observedAt;
+      const age = now() - observedAt;
       requireEvidence(isDeepStrictEqual(owner, fresh) && age >= 0 && age <= config.maxSignatureAgeMs);
       return Object.freeze({ status: 'OriginalHandlingObserved' });
     }
@@ -1077,6 +1095,7 @@ function createTerminalReader(input, runtime) {
   async function reconcileInventory(...args) {
     requireEvidence(args.length === 0);
     const d = await closedDeployment();
+    if (automatic) requireEvidence(d.testStatus === 'Completed' && d.coverageMode === 'AfterHoursOnly');
     const deploymentRow = structuredClone(d.row);
     const before = structuredClone(await inventoryRows(d));
     const started = now();
@@ -1092,13 +1111,7 @@ function createTerminalReader(input, runtime) {
         && facts.status === 'closed_complete' && facts.count === before.proofs.length
         && Number.isSafeInteger(facts.observedAt) && facts.observedAt >= started && facts.observedAt <= now());
     }
-    const after = await inventoryRows(d);
-    const fresh = await closedDeployment();
-    const finished = now();
-    requireEvidence(isDeepStrictEqual(before, after) && isDeepStrictEqual(deploymentRow, fresh.row)
-      && finished >= Math.max(admissions.facts.observedAt, terminals.facts.observedAt)
-      && finished - started <= config.maxSignatureAgeMs);
-    const { rows, events, conversations, proofs, intakes, requests, owners } = after;
+    const { rows, events, conversations, proofs, intakes, requests, owners } = before;
     const remaining = new Set(d.countedCallKeys);
     const byAdmission = new Map(terminals.entries.map(row => [row.admissionDigest, row]));
     const windows = new Map();
@@ -1119,7 +1132,7 @@ function createTerminalReader(input, runtime) {
         entry.ownerKeys.map((key, i) => take(owners[i], key)));
       const pair = terminalFacts(entry, d, proof, terminal);
       if (terminal.status === DISCONNECTED) {
-        noConnectedWork(after, entry.callKey);
+        noConnectedWork(before, entry.callKey);
         const settled = take(events, pair.eventKey);
         verifyDisconnected(pair, terminal, settled, started);
         identities.push([entry.callKey, settled.PAYLOAD_FINGERPRINT]);
@@ -1153,9 +1166,30 @@ function createTerminalReader(input, runtime) {
       inFlightOvershoot: Math.max(0, windows.size - d.callLimit),
       inventoryDigest: seal('inventory', scope, d.stoppedAt, d.stopReason, d.countVersion,
         JSON.stringify(identities), canonicalJson(deployment)) });
+    let observedAt = Math.max(admissions.facts.observedAt, terminals.facts.observedAt);
+    if (automatic) {
+      // A limit already closed admission. Bind the observation to that exact
+      // closure and the verified cohort without manufacturing an operator stop.
+      const stopRef = seal('automatic-restoration/1', scope, d.activationEventKey, d.stopReason,
+        d.stoppedAt, result.inventoryDigest);
+      const at = now();
+      requireEvidence(at >= observedAt && at - started <= config.maxSignatureAgeMs);
+      observedAt = await automatic(stopRef, at);
+    }
+    // Bracket all signed observations with one pair of complete local reads.
+    const after = await inventoryRows(d);
+    const fresh = await closedDeployment();
+    // A manual stop begun before expiry can commit during the last inventory
+    // lookup without changing the deployment row. Check its owner last.
+    if (automatic) requireEvidence(await readHold() === null);
+    const finished = now();
+    requireEvidence(isDeepStrictEqual(before, after) && isDeepStrictEqual(deploymentRow, fresh.row)
+      && finished >= observedAt && finished - started <= config.maxSignatureAgeMs);
+    if (automatic) return Object.freeze({ ...result, status: 'AutomaticRestorationObservedReportHeld' });
     return compareSources || prepareSources ? reportSources(d, deploymentRow, deployment, before, started, result) : result;
   }
   if (stopOnly) return stopReader();
+  if (automatic) return Object.freeze({ observeAutomaticRestoration: reconcileInventory });
   if (intakeOnly) return Object.freeze({ recordIntake });
   if (reconcileFinal) return Object.freeze({ reconcileFinalSources: reconcileInventory });
   if (prepareFinal) return Object.freeze({ prepareFinalSources: reconcileInventory });
