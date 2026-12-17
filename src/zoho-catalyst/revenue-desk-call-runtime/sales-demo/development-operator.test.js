@@ -609,7 +609,7 @@ test('native visit transitions survive restart, reject old controls and isolate 
   const a = { ...sample, companyName: 'Seabird Plumbing', proof: form.token };
   const start = await s.visit('/server/demo_operator/start', a);
   assert.equal(start.statusCode, 303);
-  assert.equal(start.headers.Location, '/server/demo_operator/request');
+  assert.match(start.headers.Location, /^\/server\/demo_operator\/request\/[a-f0-9]{64}$/);
   assert.equal((await s.visit('/start', a)).statusCode, 409);
   const first = await cleanLink(s);
   assert.match((await s.visit(first)).body, /Seabird Plumbing/);
@@ -642,6 +642,48 @@ test('native visit transitions survive restart, reject old controls and isolate 
   assert.match(expired.body, /The previous visit expired\. No visit is active\./);
   assert.doesNotMatch(expired.body, /Visit stopped|Seabird|Beacon Garage/);
   assert.equal(s.writes, 3);
+});
+
+test('delayed Start and Stop redirects never show a replacement business', async () => {
+  const s = setup();
+  const first = await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
+  const start = first.headers.Location;
+  assert.match((await s.visit(start)).body, /Harbor Plumbing/);
+  const stop = (await s.visit('/stop', { proof: (await s.visit('/prepare')).token })).headers.Location;
+  const closed = await s.visit(stop);
+  assert.match(closed.body, /Visit stopped/);
+  const second = await s.visit('/start', { ...sample, companyName: 'Beacon Plumbing', proof: closed.token });
+  assert.match((await s.visit(second.headers.Location)).body, /Beacon Plumbing/);
+  for (const path of [start, stop]) {
+    const stale = await s.visit(path);
+    assert.equal(stale.statusCode, 409);
+    assert.doesNotMatch(stale.body, /Harbor|Beacon|<form|<nav|href=/);
+    assert.equal(stale.headers.Location, undefined);
+  }
+  assert.equal(s.writes, 3);
+});
+
+test('return paths are read-only and bound to the browser, operator, destination and active lifetime', async () => {
+  const s = setup();
+  const start = await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
+  const path = start.headers.Location;
+  const tag = path.split('/').at(-1);
+  assert.ok(!path.includes(s.rows[0].REVISION_KEY) && !path.includes(s.cookie.split('=')[1]));
+  assert.equal((await s.visit('/stop', { proof: tag })).statusCode, 409);
+  assert.equal((await s.visit(path, { proof: tag })).statusCode, 404);
+  assert.equal((await s.visit(path + '?visit=latest')).statusCode, 404);
+  assert.equal((await s.visit(path.replace('/request/', '/operations/'))).statusCode, 409);
+  assert.doesNotMatch((await s.visit(path.replace('/request/', '/display/'))).body, /Harbor/);
+  for (const cookie of ['', '__Host-sylvara-visit=' + 'b'.repeat(64), s.cookie + '; ' + s.cookie]) {
+    assert.equal((await s.visit(path, null, { cookie })).statusCode, 409);
+  }
+  s.user.user_id = '20';
+  assert.equal((await s.visit(path)).statusCode, 409);
+  s.user.user_id = '10';
+  assert.match((await s.visit(path.replace('/server/demo_operator', ''))).body, /Harbor/);
+  s.time += 900000;
+  assert.equal((await s.visit(path)).statusCode, 409);
+  assert.equal(s.writes, 1);
 });
 
 test('a display reference grants no login or form access and cannot move between browsers or operators', async () => {
@@ -1252,7 +1294,7 @@ test('only Operations can ask the independent office source about a confirmed re
   assert.equal(s.calls.length, 0);
   const checked = await s.visit('/server/demo_operator/check-office', { proof });
   assert.equal(checked.statusCode, 303);
-  assert.equal(checked.headers.Location, '/server/demo_operator/operations');
+  assert.match(checked.headers.Location, /^\/server\/demo_operator\/operations\/[a-f0-9]{64}$/);
   const signal = s.calls[0][3];
   assert.ok(signal instanceof AbortSignal && signal.aborted);
   assert.deepEqual(s.calls, [[s.scope, s.link, s.result.delivery.receivedAt, signal]]);
@@ -1265,6 +1307,21 @@ test('only Operations can ask the independent office source about a confirmed re
   assert.equal((await s.visit('/check-office', { proof })).statusCode, 409);
   assert.equal(s.calls.length, 1);
   assert.equal(s.writes, 1);
+});
+
+test('an office redirect cannot follow a replacement visit or repeat the check', async () => {
+  const s = await officeVisit();
+  const { page, proof } = await s.operations();
+  const checked = await s.visit('/check-office', { proof });
+  assert.equal(checked.statusCode, 303);
+  const stop = await s.visit('/stop', { proof: page.token });
+  const next = await s.visit(stop.headers.Location);
+  assert.equal((await s.visit('/start', { ...sample, companyName: 'Beacon Plumbing', proof: next.token })).statusCode, 303);
+  const stale = await s.visit(checked.headers.Location);
+  assert.equal(stale.statusCode, 409);
+  assert.doesNotMatch(stale.body, /Beacon|Harbor|<nav|<form|Acknowledged/);
+  assert.equal(s.calls.length, 1);
+  assert.equal(s.writes, 3);
 });
 
 test('a rejected office form cannot start a linked inbox lookup', async () => {
@@ -1379,7 +1436,8 @@ test('a verified inbox after a lost send reply permits a check, with no retry on
     };
     const checked = await s.visit('/check-office', { proof });
     assert.equal(checked.statusCode, outcome === false ? 303 : 503);
-    assert.equal(checked.headers.Location, outcome === false ? '/server/demo_operator/operations' : undefined);
+    if (outcome === false) assert.match(checked.headers.Location, /^\/server\/demo_operator\/operations\/[a-f0-9]{64}$/);
+    else assert.equal(checked.headers.Location, undefined);
     assert.doesNotMatch(checked.body, /private response|Acknowledged ·/);
     assert.equal(s.calls.length, 1);
     assert.equal(s.writes, 1);
@@ -1403,14 +1461,14 @@ test('lost Start and Stop responses recover only from the exact saved revision w
   const visit = { ...sample, proof: (await s.visit('/')).token };
   const started = await s.visit('/start', visit);
   assert.equal(started.statusCode, 303);
-  assert.equal(started.headers.Location, '/server/demo_operator/request');
-  assert.match((await s.visit('/request')).body, /Harbor Plumbing/);
+  assert.match(started.headers.Location, /^\/server\/demo_operator\/request\/[a-f0-9]{64}$/);
+  assert.match((await s.visit(started.headers.Location)).body, /Harbor Plumbing/);
   assert.equal((await s.visit('/start', visit)).statusCode, 409);
   const stop = { proof: (await s.visit('/prepare')).token };
   const stopped = await s.visit('/stop', stop);
   assert.equal(stopped.statusCode, 303);
-  assert.equal(stopped.headers.Location, '/server/demo_operator/prepare');
-  assert.match((await s.visit('/prepare')).body, /Visit stopped/);
+  assert.match(stopped.headers.Location, /^\/server\/demo_operator\/prepare\/[a-f0-9]{64}$/);
+  assert.match((await s.visit(stopped.headers.Location)).body, /Visit stopped/);
   assert.equal((await s.visit('/stop', stop)).statusCode, 409);
   assert.equal(s.writes, 2);
   s.rows[1].CONTENT += ' ';

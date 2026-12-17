@@ -20,6 +20,16 @@ Stop clears the previous visit's display in browsers with BroadcastChannel
 support. Verify a newer visit stays visible. Without that support, hide or
 close the old display yourself. Never repeat Stop to refresh a screen.
 
+**Delayed redirects.** Start, Stop and office checks redirect to a page
+bound to that browser, operator, destination and saved visit revision.
+Keep the original landing page as the bookmark. A visit-specific link is
+temporary. In two authenticated tabs, start A and retain its Request link.
+Stop A, retain the confirmation link and start B with a different name.
+Reopen both old links. Each should report a changed visit without showing
+either business. Open Operations directly to confirm B is unchanged.
+Repeat with an office return link only during a qualified receipt check.
+No return link can repeat a submission or select an earlier visit.
+
 **Setup check.** The [scenario list](visit-scenarios.js) fixes the required
 service and offers additional services for that trade. Switch scenarios
 before Start and verify the custom company name stays in place. Try a

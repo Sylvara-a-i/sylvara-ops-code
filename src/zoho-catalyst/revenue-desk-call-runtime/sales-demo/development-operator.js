@@ -190,6 +190,13 @@ function displayRef(key, subject, revision) {
   return createHmac('sha256', key).update(JSON.stringify(['display-v1', subject, revision])).digest('hex');
 }
 
+// A browser can follow a 303 long after another tab has changed the visit.
+// Compare with the authenticated head only. Never look up history by URL.
+function returnPath(page, key, subject, revision) {
+  const ref = createHmac('sha256', key).update(JSON.stringify(['return-v1', page, subject, revision])).digest('hex');
+  return '/' + page + '/' + ref;
+}
+
 async function save(app, binding, state, row, now, insertVisit) {
   const { operatorDigest: operator, job: { projectId } } = binding;
   // Each attempt has a unique event ID, even when two tabs submit identical
@@ -243,7 +250,9 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const display = /^\/display\/([a-f0-9]{64})$/.exec(path);
     const refresh = /^\/check-request\/([a-f0-9]{64})$/.exec(path);
     const resume = /^\/lead-prepare\/([a-f0-9]{64})$/.exec(path);
-    const page = resume ? 'lead-prepare' : refresh ? 'request' : display ? 'display' : path === '/' ? 'prepare' : path.slice(1);
+    const returning = /^\/(request|prepare|operations)\/[a-f0-9]{64}$/.exec(path);
+    const page = returning ? returning[1] : resume ? 'lead-prepare' : refresh ? 'request'
+      : display ? 'display' : path === '/' ? 'prepare' : path.slice(1);
     const post = req.method === 'POST';
     const canCheckOffice = typeof reconcileOffice === 'function' && typeof readResult === 'function';
     requireState(path.startsWith('/') && (post ? ['start', 'stop'].includes(page) || (page === 'check-office' && canCheckOffice)
@@ -269,6 +278,10 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     Object.freeze(app.config);
     const state = ['proof', 'sample'].includes(page) ? null : await current(app, binding.operatorDigest, now);
     const key = cookie(req);
+    if (returning) {
+      requireState(key && path === returnPath(page, key, user.user_id, state.revision)
+        && (page === 'prepare' ? state.closed === 'stopped' : state.visit), 409);
+    }
     // Only the private host can supply a Lead binding after authenticated
     // exchange. A CRM identifier or a company name in a form is never a selector.
     const actor = leadVisit && key && state && Object.freeze({ projectId: binding.job.projectId,
@@ -334,7 +347,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         }
         // Reloading the result after a missing receipt cannot spend another check.
         res.statusCode = 303;
-        res.setHeader('Location', BASE + (office ? '/operations'
+        res.setHeader('Location', BASE + (office ? returnPath('operations', key, user.user_id, scope.revision)
           : '/check-request/' + requestRef(key, user.user_id, scope, link)));
         return res.end();
       }
@@ -360,7 +373,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       if (reviewed) await leadVisit.attach(actor, values.proof.slice(78), row.REVISION_KEY, visit);
       await save(app, binding, state, Object.freeze(row), now, insertVisit);
       res.statusCode = 303;
-      res.setHeader('Location', BASE + (visit ? '/request' : '/prepare'));
+      res.setHeader('Location', BASE + returnPath(visit ? 'request' : 'prepare', key, user.user_id, row.REVISION_KEY));
       return res.end();
     }
     if (refresh) requireState(key && state.visit && typeof readResult === 'function', 409);

@@ -207,6 +207,13 @@ operator history, voice and enrollment rows were preserved. This checks
 server expiry and desktop privacy. It does not measure foreground timer
 accuracy, physical iPad behavior, routing, notification or call latency.
 
+**Operator redirects.** A delayed Start response previously opened the
+current Request page even after a replacement visit. The [return path](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#rehearse-an-assisted-visit)
+now checks the authenticated operator, browser, page and saved revision.
+Source tests cover a replacement after Start, Stop and an office check.
+Verify both old links on Development and the device separately. Keep the
+landing page bookmark and the original journal.
+
 **Telnyx conversation identity.** The original signed call and the
 [provider conversation](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/telnyx-call-index.js)
 must agree on any supplied control, session and leg identifiers. After a
