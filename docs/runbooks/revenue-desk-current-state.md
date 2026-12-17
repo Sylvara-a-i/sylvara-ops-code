@@ -265,6 +265,15 @@ or establish a Mail grant failure. Keep the Job closed. Verify the
 [unique header comparison](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-job/README.md#diagnose-a-held-check)
 separately with a fresh binding. No email was sent.
 
+After [PR #301](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/301)
+the downloaded package matched both reviewed builds. One new Development
+Job stopped at `initial_header_unknown` with zero retries. Neither SDK
+read ran. The final scheduler record had no custom headers. No message
+was sent and the other functions, stored rows and schedules were unchanged.
+Keep this Job closed. The revised check isolates the SDK host context and
+requires the running scheduler record to confirm the original submission
+and absence of custom headers before any connection lookup.
+
 **Demo notification ownership.** Synthetic restart and competing worker
 checks cover lost assignment after request storage. The worker spends
 the notification reservation before that decision so renewed access

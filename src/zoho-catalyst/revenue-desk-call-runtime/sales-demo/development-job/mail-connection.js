@@ -43,53 +43,40 @@ function validateBinding(binding) {
     && expiresAt > opensAt && expiresAt - opensAt <= 7_200_000);
 }
 
-// The scheduler reports custom headers separately. A runtime can place
-// SDK headers on the invocation itself. Never accept a caller-supplied
-// header, inspect a getter or forward any of these values to the SDK.
+// SDK 3.4.0 reads exactly one host source. Pin its identity without copying
+// credential values or passing the Job and invocation metadata into the SDK.
 const sdkHeaders = new Set([
   'x-zc-projectid', 'x-zc-environment', 'x-zc-project-key', 'x-zc-project-domain',
   'x-zc-project-secret-key', 'x-zc-user-type', 'x-zc-user-cred-type', 'x-zc-user-cred-token',
-  'x-zc-admin-cred-type', 'x-zc-admin-cred-token',
+  'x-zc-admin-cred-type', 'x-zc-admin-cred-token', 'x-zc-cookie',
 ]);
 
-function checkHeaders(meta, host, mark) {
-  // The scheduler describes custom headers. The invocation may additionally
-  // mirror SDK transport fields. Never evaluate a metadata accessor to tell
-  // them apart, and never put a header name or value in a failure label.
-  const value = Object.getOwnPropertyDescriptor(meta, 'headers')?.value;
-  check(value && !types.isProxy(value));
-  const keys = Reflect.ownKeys(value);
-  exact(value, keys);
-  if (!keys.length) return;
-  check(host);
-  // Compare ASCII field names only. The SDK receives the unmodified host
-  // context, never this map. Even identical aliases make the mirror ambiguous.
-  const names = new Map();
-  for (const key of keys) {
-    mark('header_unknown');
-    check(typeof key === 'string' && /^[A-Za-z0-9-]+$/.test(key));
-    const name = key.toLowerCase();
-    check(sdkHeaders.has(name));
-    mark('header_duplicate');
-    check(!names.has(name));
-    names.set(name, key);
+function sdkContext(context, binding, pinned) {
+  check(context && !types.isProxy(context));
+  const sources = Object.getOwnPropertyNames(context)
+    .filter(name => ['headers', 'catalystheaders'].includes(name.toLowerCase()));
+  const [source] = sources;
+  check(sources.length === 1 && (source === 'headers' || source === 'catalystHeaders')
+    && !((source === 'headers' ? 'catalystHeaders' : 'headers') in context));
+  const headers = Object.getOwnPropertyDescriptor(context, source).value;
+  check(headers && !types.isProxy(headers)
+    && [null, Object.prototype].includes(Object.getPrototypeOf(headers)));
+  if (pinned) {
+    check(Object.hasOwn(pinned, source) && pinned[source] === headers && Object.isFrozen(headers));
+    return pinned;
   }
-  mark('header_binding');
-  check(names.has('x-zc-projectid') && names.has('x-zc-environment'));
-  const hostKeys = Reflect.ownKeys(host);
-  for (const [name, key] of names) {
-    mark('header_missing');
-    const matches = hostKeys.filter(key => typeof key === 'string' && key.toLowerCase() === name);
-    check(matches.length);
-    mark('header_case');
-    check(matches.length === 1 && matches[0] === name);
-    mark('header_type');
-    const expected = Object.getOwnPropertyDescriptor(host, name).value;
-    check((typeof expected === 'string' && expected.length > 0 || Number.isSafeInteger(expected))
-      && typeof value[key] === typeof expected);
-    mark('header_mismatch');
-    check(value[key] === expected);
+  // Alternate credential properties can override the SDK's canonical fields.
+  check(!('adminType' in headers) && !('adminToken' in headers));
+  for (const name of Object.getOwnPropertyNames(headers)) {
+    if (!sdkHeaders.has(name.toLowerCase())) continue;
+    const field = Object.getOwnPropertyDescriptor(headers, name);
+    check(name === name.toLowerCase() && field.enumerable && Object.hasOwn(field, 'value')
+      && ((typeof field.value === 'string' && field.value.length > 0) || Number.isSafeInteger(field.value)));
   }
+  // The SDK can default a missing environment to Development.
+  check(Object.hasOwn(headers, 'x-zc-projectid') && idMatches(headers['x-zc-projectid'], binding.projectId)
+    && Object.hasOwn(headers, 'x-zc-environment') && development(headers['x-zc-environment']));
+  return Object.freeze({ __proto__: null, [source]: Object.freeze(headers) });
 }
 
 function checkParams(params) {
@@ -118,11 +105,11 @@ function checkDetails(details, binding) {
   if (Object.hasOwn(details, 'jobpool_details')) checkPool(details.jobpool_details, binding, false);
 }
 
-// The local adapter can supply just params, headers and pool details.
-// Require *all* scheduler evidence on the independent read, and reject any
-// contradictory identity or policy on either invocation metadata surface.
-function checkMetadata(meta, binding, jobId, pinMeta, mark, host) {
-  const required = host === undefined;
+// Require the full scheduler record. Check both invocation surfaces for
+// identity and routing conflicts, but never read their transport headers.
+function checkMetadata(meta, binding, jobId, pinMeta, mark, source) {
+  check(source === 'scheduler' || source === 'invocation');
+  const required = source === 'scheduler';
   check(meta && !types.isProxy(meta) && Object.getPrototypeOf(meta) === Object.prototype);
   const supplied = key => required || Object.hasOwn(meta, key);
   mark('metadata_params');
@@ -136,8 +123,13 @@ function checkMetadata(meta, binding, jobId, pinMeta, mark, host) {
     && [undefined, null, 0].includes(meta.retried_count)
     && (meta.job_status === undefined || running(meta.job_status))
     && (meta.project_id === undefined || idMatches(meta.project_id, binding.projectId)));
-  mark('metadata_headers');
-  if (supplied('headers')) checkHeaders(meta, host, mark);
+  if (required) {
+    mark('metadata_headers');
+    const field = Object.getOwnPropertyDescriptor(meta, 'headers');
+    check(field?.enumerable && Object.hasOwn(field, 'value')
+      && Object.getOwnPropertyNames(meta).filter(name => name.toLowerCase() === 'headers').length === 1);
+    exact(field.value, []);
+  }
   mark('metadata_route');
   if (supplied('source_type')) check(meta.source_type === 'API');
   if (Object.hasOwn(meta, 'source_details')) check(meta.source_details.source_name === 'API');
@@ -161,7 +153,7 @@ function checkMetadata(meta, binding, jobId, pinMeta, mark, host) {
   }
 }
 
-function checkJob(job, context, binding, mark, pinMeta) {
+function checkJob(job, binding, mark, pinMeta) {
   mark('params');
   checkParams(job.getAllJobParams());
   mark('job_identity');
@@ -175,22 +167,11 @@ function checkJob(job, context, binding, mark, pinMeta) {
   checkProject(job.getProjectDetails(), binding);
   const pool = typeof job.getJobPoolDetails === 'function' ? job.getJobPoolDetails() : job.getJobpoolDetails();
   checkPool(pool, binding, false);
-  // The SDK can default a missing environment to Development.
-  mark('context');
-  const sources = [context.headers, context.catalystHeaders].filter(value => value !== undefined);
-  check(sources.length === 1);
-  const [headers] = sources;
-  check(headers && !types.isProxy(headers));
-  for (const name of ['x-zc-projectid', 'x-zc-environment']) {
-    check(Object.getOwnPropertyDescriptor(headers, name)?.value !== undefined
-      && Object.getOwnPropertyNames(headers).filter(key => key.toLowerCase() === name).length === 1);
-  }
-  check(idMatches(headers['x-zc-projectid'], binding.projectId) && development(headers['x-zc-environment']));
   mark('metadata_params');
   const meta = job.getJobMetaDetails();
-  checkMetadata(meta, binding, jobId, pinMeta, mark, headers);
+  checkMetadata(meta, binding, jobId, pinMeta, mark, 'invocation');
   if (Object.hasOwn(details, 'job_meta_details') && details.job_meta_details !== meta) {
-    checkMetadata(details.job_meta_details, binding, jobId, pinMeta, mark, headers);
+    checkMetadata(details.job_meta_details, binding, jobId, pinMeta, mark, 'invocation');
   }
   return jobId;
 }
@@ -230,6 +211,7 @@ function createMailConnectionJob({ binding, initialize, env = process.env, now =
       validateBinding(binding);
       const start = now();
       let previous = start;
+      let host;
       let invocation;
       let metadataId;
       function pinMeta(id) {
@@ -238,9 +220,9 @@ function createMailConnectionJob({ binding, initialize, env = process.env, now =
         check(metadataId === id);
       }
       function budget() {
-        const current = checkJob(job, context, binding, name => {
-          mark(name === 'metadata_headers' || name.startsWith('header_') ? checkpoint + '_' + name : name);
-        }, pinMeta);
+        const current = checkJob(job, binding, mark, pinMeta);
+        mark(checkpoint + '_context');
+        host = sdkContext(context, binding, host);
         mark('invocation');
         invocation ??= current;
         check(current === invocation);
@@ -258,7 +240,7 @@ function createMailConnectionJob({ binding, initialize, env = process.env, now =
       }
       budget();
       mark('initialize');
-      const app = initialize(context, { scope: 'admin' });
+      const app = initialize(host, { scope: 'admin' });
       checkpoint = 'initialized';
       const config = Object.freeze(app.config);
       const credential = app.credential;
@@ -280,7 +262,7 @@ function createMailConnectionJob({ binding, initialize, env = process.env, now =
       check(record.job_id === invocation && record.parent_job_id === invocation
         && running(record.job_status) && record.retried_count === 0);
       checkDetails(record, binding);
-      checkMetadata(record.job_meta_details, binding, invocation, pinMeta, name => mark('scheduler_' + name));
+      checkMetadata(record.job_meta_details, binding, invocation, pinMeta, name => mark('scheduler_' + name), 'scheduler');
       checkpoint = 'scheduled';
       checkApp();
       mark('lookup');
