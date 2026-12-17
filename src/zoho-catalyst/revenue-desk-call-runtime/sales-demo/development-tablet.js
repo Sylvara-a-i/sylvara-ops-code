@@ -285,14 +285,18 @@ function configuration(visit, base, proof, end, setupMs) {
 // independent inbox, office or follow-up evidence.
 function validAliasProjection(delivery, request, hangupAt, now) {
   if (delivery?.aliasOnly !== true) {
-    return delivery?.sylvaraObservedAt === undefined && (delivery?.aliasOnly === undefined || delivery.aliasOnly === false);
+    return delivery?.sylvaraObservedAt === undefined && delivery?.aliasWindowClosed === undefined
+      && (delivery?.aliasOnly === undefined || delivery.aliasOnly === false);
   }
-  const { status, providerAcceptedAt, sylvaraObservedAt } = delivery;
+  const { status, providerAcceptedAt, sylvaraObservedAt, aliasWindowClosed } = delivery;
   const confirmed = request?.confirmedAt;
   return ['pending', 'uncertain', 'accepted'].includes(status)
-    && Reflect.ownKeys(delivery).every(key => ['status', 'providerAcceptedAt', 'aliasOnly', 'sylvaraObservedAt'].includes(key))
+    && Reflect.ownKeys(delivery).every(key => ['status', 'providerAcceptedAt', 'aliasOnly',
+      'sylvaraObservedAt', 'aliasWindowClosed'].includes(key))
     && request?.callbackConfirmed === true && instant(confirmed) && confirmed <= now
     && (hangupAt === undefined || (instant(hangupAt) && hangupAt >= confirmed && hangupAt <= now))
+    && (aliasWindowClosed === undefined || (aliasWindowClosed === true
+      && sylvaraObservedAt === undefined && now - (hangupAt ?? confirmed) > 60_000))
     && (status === 'accepted' ? instant(providerAcceptedAt)
       && providerAcceptedAt >= (hangupAt ?? confirmed) && providerAcceptedAt <= now : providerAcceptedAt === undefined)
     && (sylvaraObservedAt === undefined || (instant(sylvaraObservedAt)
@@ -309,7 +313,8 @@ function deliveryPanel(delivery, now, office) {
   const acknowledged = !delivery?.aliasOnly && observed(acknowledgedAt);
   const accepted = ['accepted', 'sent'].includes(status) && observed(providerAcceptedAt);
   const closed = delivery?.receiptCheckClosed === true && !received;
-  const needsReview = ['uncertain', 'pending', 'held'].includes(status) && !received && !closed;
+  const aliasClosed = delivery?.aliasOnly === true && delivery.aliasWindowClosed === true;
+  const needsReview = ['uncertain', 'pending', 'held'].includes(status) && !received && !closed && !aliasClosed;
   const checkOffice = office?.proof && received && acknowledgedAt === undefined
     && ['accepted', 'pending', 'uncertain'].includes(status);
   return `<section class="card delivery"><h2>Notification</h2>
@@ -321,6 +326,7 @@ function deliveryPanel(delivery, now, office) {
       ...(received && observed(office?.hangupAt) ? elapsed('Hang-up to inbox', receivedAt - office.hangupAt) : [])])}
     ${status === 'unclaimed' ? '<p>No notification claim was found for this test request. Sending remains off.</p>' : ''}
     ${closed ? '<p class="warning">Inbox check window closed. Review the original message. Do not resend.</p>' : ''}
+    ${aliasClosed ? '<p class="warning">Demo mailbox window closed. Review the original message. Do not resend.</p>' : ''}
     ${needsReview ? '<p class="warning">Check the original message before any further action. Do not resend.</p>' : ''}
     ${status === 'failed' ? '<p class="warning">Review the delivery failure before attempting recovery.</p>' : ''}
     ${checkOffice ? `<form class="actions" method="post" action="${office.base}/check-office">
@@ -347,7 +353,7 @@ function manualCheck(base, ref, receiptRef, assignment, request, delivery) {
   if (!waiting && !pending) return null;
   const returnTo = base + '/check-request/' + ref;
   if (pending && delivery.aliasOnly === true) {
-    if (delivery.sylvaraObservedAt !== undefined) return null;
+    if (delivery.sylvaraObservedAt !== undefined || delivery.aliasWindowClosed) return null;
     return { returnTo, control: `<a class="button" href="${returnTo}">Check for update</a>` };
   }
   if (pending && (typeof receiptRef !== 'string' || !/^[a-f0-9]{64}$/.test(receiptRef) || receiptRef === ref)) return null;

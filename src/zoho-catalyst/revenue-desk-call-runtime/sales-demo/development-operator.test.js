@@ -872,6 +872,9 @@ test('contradictory or mistimed alias projections stay off the linked display', 
   s.result.hangupAt = at + 500;
   const valid = { aliasOnly: true, status: 'pending', sylvaraObservedAt: s.time };
   for (const change of [{ aliasOnly: false }, { aliasOnly: undefined }, { aliasOnly: 'true' },
+    { aliasWindowClosed: true }, { aliasWindowClosed: 'true', sylvaraObservedAt: undefined },
+    { aliasWindowClosed: true, aliasOnly: undefined, sylvaraObservedAt: undefined },
+    { aliasWindowClosed: true, sylvaraObservedAt: undefined },
     { receivedAt: s.time }, { acknowledgedAt: s.time }, { inboxRef: 'test' }, { officeRef: 'test' },
     { receiptCheckClosed: true }, { status: 'failed' }, { status: 'held' }, { status: 'sent' },
     { status: 'accepted' }, { status: 'accepted', providerAcceptedAt: at },
