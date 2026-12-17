@@ -553,7 +553,7 @@ test('an authenticated revision clears only its predecessor, never a later visit
     assert.equal(recovered.statusCode, 200);
     assert.match(recovered.body, /No active visit/);
     assert.equal(clear(recovered), watch(display));
-    assert.match(recovered.body, /<script>/);
+    assert.match(recovered.body, /<script\b/i);
     assert.equal(s.writes, 2);
   }
   assert.equal(clear(await s.visit(previous)), undefined);

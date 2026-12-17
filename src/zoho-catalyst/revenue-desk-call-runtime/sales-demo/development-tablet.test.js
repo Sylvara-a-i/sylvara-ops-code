@@ -479,10 +479,10 @@ test('a Stop recovered on Request or Operations clears the original display even
     }
     for (const patch of [{ closed: undefined }, { closed: 'expired' }, { previousRevision: undefined },
       { visitRevision: undefined }, { visitRevision: original }]) {
-      assert.doesNotMatch(render(page, { ...recovery, ...patch }), /data-clear=|<script>/);
+      assert.doesNotMatch(render(page, { ...recovery, ...patch }), /data-clear=|<script\b/i);
     }
   }
-  for (const page of ['display', 'proof', 'sample']) assert.doesNotMatch(render(page, recovery), /data-clear=|<script>/);
+  for (const page of ['display', 'proof', 'sample']) assert.doesNotMatch(render(page, recovery), /data-clear=|<script\b/i);
 });
 
 test('hidden, restored and expired screens stay cleared without messaging APIs or background reads', () => {
