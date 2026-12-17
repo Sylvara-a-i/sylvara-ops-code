@@ -138,6 +138,61 @@ test("conversion producer converges concurrent exact replays through the unique 
   assert.equal(results[0].row.OUTBOX_KEY, results[1].row.OUTBOX_KEY);
 });
 
+test("conversion producer holds qualification evidence on replay and ambiguous insert", async () => {
+  const config = loadConfig(baseEnvironment(), { artifactRevision: REVISION });
+  const createdAt = "2026-08-21T15:02:00.000Z";
+  const held = { ...createOutboxRow(conversionStatusFact(config, evidence()), createdAt),
+    ROWID: "1", Status: "Held", SYNC_STATUS: "QualificationOnly" };
+  for (const existing of [true, false]) {
+    const memory = memoryApp(existing ? [held] : []);
+    let inserts = 0;
+    memory.app.datastore = () => ({ table: () => ({
+      async insertRow() {
+        inserts += 1;
+        memory.rows.push({ ...held });
+        throw new Error("ambiguous synthetic write");
+      },
+    }) });
+    const store = createAnalyticsOutboxStore(memory.app, config);
+    await assert.rejects(store.ensureConversionStatus(evidence(), createdAt),
+      (error) => error.publicCode === "reconciliation_required");
+    assert.equal(inserts, existing ? 0 : 1);
+    assert.deepEqual(memory.rows, [held]);
+  }
+});
+
+test("both conversion ownership reads require a recognized v2 status independent of legacy Status", async () => {
+  const config = loadConfig(baseEnvironment(), { artifactRevision: REVISION });
+  const createdAt = "2026-08-21T15:02:00.000Z";
+  const original = { ...createOutboxRow(conversionStatusFact(config, evidence()), createdAt),
+    ROWID: "1", Status: "Held", SYNC_STATUS: "Succeeded" };
+  const valid = ["Pending", "Claimed", "Submitted", "RetryRequired", "ReconciliationRequired",
+    "CheckpointPending", "Succeeded", "TerminalFailure"];
+  for (const status of [...valid, "QualificationOnly", undefined, null, "", "pending", "Unknown", ["Pending"]]) {
+    for (const keyRead of [true, false]) {
+      const memory = memoryApp([original]);
+      const query = memory.app.zcql();
+      memory.app.zcql = () => ({
+        async executeZCQLQuery(statement) {
+          const result = await query.executeZCQLQuery(statement);
+          if (statement.includes(" OUTBOX_KEY = ") === keyRead) {
+            const row = result[0].AnalyticsSyncOutbox;
+            if (status === undefined) delete row.SYNC_STATUS;
+            else row.SYNC_STATUS = status;
+          }
+          return result;
+        },
+      });
+      const store = createAnalyticsOutboxStore(memory.app, config);
+      const attempt = store.ensureConversionStatus(evidence(), createdAt);
+      if (valid.includes(status)) assert.equal((await attempt).inserted, false);
+      else await assert.rejects(attempt, (error) => error.publicCode === "reconciliation_required");
+      assert.equal(memory.statements.length, 2);
+      assert.deepEqual(memory.rows, [original]);
+    }
+  }
+});
+
 test("conversion producer fails closed when one watermark resolves to conflicting payloads", async () => {
   const config = loadConfig(baseEnvironment(), { artifactRevision: REVISION });
   const memory = memoryApp();

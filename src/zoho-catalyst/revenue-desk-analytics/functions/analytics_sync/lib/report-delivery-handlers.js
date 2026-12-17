@@ -26,21 +26,22 @@ function createReportDeliveryHandlers({control,readDealForScope,readSnapshot,sys
     if(!exact(command,keys))held();
     const request={dealId:command.dealId,actor,signal};
     if(command.action==='view') {
-      const result=await control.view(request);
-      if(readPrivateView===null)held();
-      const link=await readPrivateView({...request,...result});
+      const {summary,manifestSha256,recipientExpiresAt}=await control.view(request);
+      if(readPrivateView===null||!Number.isSafeInteger(recipientExpiresAt))held();
+      const link=await readPrivateView({...request,summary,manifestSha256});
       let url;try{url=new URL(link?.url);}catch{held();}
       if(signal?.aborted||link.access!=='authenticated_private'||!HASH.test(link.qualificationDigest)
-        ||link.manifestSha256!==result.manifestSha256||link.documentSha256!==result.summary.documentSha256
+        ||link.manifestSha256!==manifestSha256||link.documentSha256!==summary.documentSha256
         ||!Number.isSafeInteger(link.expiresAt)||link.expiresAt<=now()||link.url.length>450
         ||url.origin!=='https://workdrive.zoho.com'||url.username||url.password
         ||/[\r\n\x00]/.test(link.url))held();
       // Link construction may await provider metadata. Reauthorize and reattest
       // the exact stored bytes again before returning a private opening target.
       const fresh=await control.view(request);
-      if(signal?.aborted||link.expiresAt<=now()||fresh.manifestSha256!==result.manifestSha256
-        ||fresh.summary.documentSha256!==result.summary.documentSha256)held();
-      return {...result,url:link.url};
+      if(signal?.aborted||link.expiresAt<=now()||fresh.manifestSha256!==manifestSha256
+        ||fresh.summary.documentSha256!==summary.documentSha256||!Number.isSafeInteger(fresh.recipientExpiresAt))held();
+      return {summary,manifestSha256,url:link.url,
+        expiresAt:Math.min(link.expiresAt,recipientExpiresAt,fresh.recipientExpiresAt)};
     }
     if(command.action==='prepare_resend')return control.prepareResend(request);
     const delivery=await control.confirmResend({...request,confirmationId:command.confirmationId,confirmed:command.confirmed});
@@ -51,6 +52,7 @@ function createReportDeliveryHandlers({control,readDealForScope,readSnapshot,sys
   }
   async function handle(command,{actor,signal}={}) {
     if(signal!==undefined&&!(signal instanceof AbortSignal))held();
+    const action=command?.action;
     const controller=new AbortController(),started=now(),wall=performance.now()+timeoutMs;
     let rejectDeadline;const deadline=new Promise((_,reject)=>{rejectDeadline=reject;});
     const cancel=()=>{controller.abort();rejectDeadline(Object.assign(new Error('REPORT_DELIVERY_HELD'),{code:'REPORT_DELIVERY_HELD'}));};
@@ -58,7 +60,14 @@ function createReportDeliveryHandlers({control,readDealForScope,readSnapshot,sys
     const timer=setTimeout(cancel,timeoutMs);
     try {
       const result=await Promise.race([handleCommand(command,{actor,signal:controller.signal}),deadline]);
-      if(controller.signal.aborted||now()<started||now()-started>=timeoutMs||performance.now()>=wall)held();
+      const finished=now();
+      if(controller.signal.aborted||!Number.isSafeInteger(finished)||finished<started
+        ||finished-started>=timeoutMs||performance.now()>=wall)held();
+      // A private link or resend address can expire after the final read,
+      // while the handler is awaiting the deadline race. Keep view expiry internal.
+      if((action==='prepare_resend'||action==='view')
+        &&(!Number.isSafeInteger(result?.expiresAt)||finished>=result.expiresAt))held();
+      if(action==='view')return {summary:result.summary,manifestSha256:result.manifestSha256,url:result.url};
       return result;
     } finally {clearTimeout(timer);signal?.removeEventListener('abort',cancel);controller.abort();}
   }

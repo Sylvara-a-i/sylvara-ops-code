@@ -3,10 +3,12 @@
 const crypto=require('node:crypto'),same=require('node:util').isDeepStrictEqual;
 const HASH=/^[a-f0-9]{64}$/,ID=/^[1-9][0-9]{2,29}$/,REF=/^[A-Za-z0-9_-]{1,512}$/;
 const ADDRESS=/^[^\s@<>;,]+@[^\s@<>;,]+\.[^\s@<>;,]+$/;
+const reference=value=>typeof value==='string'&&REF.test(value);
+const noRecipients=value=>value==null||(Array.isArray(value)&&value.length===0);
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex');
 const NAME='7-Day Revenue Leak Test.pdf',MAX_PDF=2*1024*1024;
 const SEND_REJECTIONS=new Set(['NOT_ALLOWED','NO_PERMISSION','INVALID_DATA','MANDATORY_NOT_FOUND','FILE_SIZE_EXCEEDS','LIMIT_EXCEEDED','RECORD_LOCKED']);
-const {unsubscribed}=require('./report-recipient-preflight');
+const {unsubscribed,recipientVerificationCurrent}=require('./report-recipient-preflight');
 function held(ambiguous=false){return Object.assign(new Error('REPORT_CRM_EMAIL_HELD'),{code:'REPORT_CRM_EMAIL_HELD',ambiguous});}
 function projection(s){
  if(s?.kind!=='report_crm_attachment_v1'||!['upload_started','uploaded'].includes(s.phase)
@@ -15,7 +17,7 @@ function projection(s){
   ||!Number.isSafeInteger(s.createdAt)||s.createdAt<0||!Number.isSafeInteger(s.byteLength)||s.byteLength<16||s.byteLength>MAX_PDF
   ||!s.identity||!['clientId','deploymentId'].every(k=>/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(s.identity[k]||''))
   ||!['periodStart','periodEnd'].every(k=>/^\d{4}-\d{2}-\d{2}$/.test(s.identity[k]||''))
-  ||(s.phase==='uploaded'&&(!REF.test(s.fileId||'')||!Number.isSafeInteger(s.acceptedAt)||s.acceptedAt<s.createdAt)))throw held();
+  ||(s.phase==='uploaded'&&(!reference(s.fileId)||!Number.isSafeInteger(s.acceptedAt)||s.acceptedAt<s.createdAt)))throw held();
  return {ClientId:s.identity.clientId,DeploymentId:s.identity.deploymentId,ReportType:'free_test_crm_attachment',
   PeriodStart:s.identity.periodStart,PeriodEnd:s.identity.periodEnd,ReportVersion:'report-crm-attachment-v1',
   GenerationStatus:'DraftGenerated',ApprovalStatus:'StandingInitialDelivery',DeliveryStatus:'NotSent',
@@ -44,16 +46,22 @@ function createReportCrmSender({binding,store,authorizationProvider,fetchImpl=gl
    ||!HASH.test(x.snapshot.report.summary.documentSha256||'')||!(x.signal instanceof AbortSignal))throw held();
   return x;
  }
- async function attempt(x,work){
+ async function attempt(x,purpose,work){
   input(x);const controller=new AbortController(),start=now(),wall=performance.now()+b.timeoutMs;
   let dispatched=false,reader,rejectDeadline;
   const deadline=new Promise((_,reject)=>{rejectDeadline=reject;});
   const cancel=()=>{controller.abort();try{Promise.resolve(reader?.cancel()).catch(()=>{});}catch{}rejectDeadline(held(dispatched));};
   x.signal.addEventListener('abort',cancel,{once:true});if(x.signal.aborted)cancel();const timer=setTimeout(cancel,b.timeoutMs);
   function active(){const at=now();if(controller.signal.aborted||!Number.isSafeInteger(at)||at<start||at>=start+b.timeoutMs
-   ||performance.now()>=wall||at<b.verifiedAt||at>=b.expiresAt)throw held(dispatched);}
+   ||performance.now()>=wall||at<b.verifiedAt||at>=b.expiresAt)throw held(dispatched);return at;}
   async function request(path,{method='GET',body,authorization,allowSendRejection=false}={}){
-   active();if(method==='POST')dispatched=true;
+   const at=active();
+   // Send preparation reads need a current recipient too. Recovery under
+   // current execution authority may only read evidence of an earlier send.
+   if(purpose==='send'){
+    if(!recipientVerificationCurrent(x.snapshot.recipient,at))throw held(dispatched);
+   }else if(purpose!=='reconcile'||method!=='GET')throw held(dispatched);
+   if(method==='POST')dispatched=true;
    const response=await fetchImpl(b.apiOrigin+'/crm/v8'+path,{method,body,redirect:'error',signal:controller.signal,
     headers:{Authorization:authorization,Accept:'application/json','Accept-Encoding':'identity',...(typeof body==='string'?{'Content-Type':'application/json'}:{})}});active();
    if(!([200,201,202].includes(response?.status)||(allowSendRejection&&[400,403].includes(response?.status)))||!/^application\/json(?:\s*;|$)/i.test(response.headers?.get('content-type')||'')
@@ -88,10 +96,11 @@ function createReportCrmSender({binding,store,authorizationProvider,fetchImpl=gl
  const content=x=>'Your 7-Day Revenue Leak Test summary is attached. Reply to discuss the findings.\nDelivery reference: '+x.operationKey+'\nPDF SHA-256: '+x.snapshot.report.summary.documentSha256;
  const proof=(x,id)=>Object.freeze({accepted:true,operationKey:x.operationKey,documentSha256:x.snapshot.report.summary.documentSha256,
   recipientVerificationDigest:x.snapshot.recipient.verificationDigest,messageReferenceDigest:sha(x.snapshot.binding.contactId+'\0'+id),acceptedAt:now()});
- async function sendSummary(x){input(x);if(!Buffer.isBuffer(x.bytes)||x.bytes.length<16||x.bytes.length>MAX_PDF
+ async function sendSummary(x){input(x);if(!recipientVerificationCurrent(x.snapshot.recipient,now())
+  ||!Buffer.isBuffer(x.bytes)||x.bytes.length<16||x.bytes.length>MAX_PDF
   ||!x.bytes.subarray(0,8).toString('ascii').startsWith('%PDF-')||sha(x.bytes)!==x.snapshot.report.summary.documentSha256)throw held();
   const pdf=Buffer.from(x.bytes);
-  return attempt(x,async({active,request,signal})=>{
+  return attempt(x,'send',async({active,request,signal})=>{
    // Current Contact and the latest ten related-email status summaries are
    // a bounded contradiction check, not complete suppression clearance. No
    // body/history absence is promoted to eligibility; Zoho still enforces it.
@@ -111,6 +120,7 @@ function createReportCrmSender({binding,store,authorizationProvider,fetchImpl=gl
    // An existing receipt/claim means this operation already entered transport;
    // recovery is read-only through lookupAcceptance, never another send.
    if(accepted||await store.get(k.claim,{signal})){active();throw held(true);}active();
+   if(!recipientVerificationCurrent(x.snapshot.recipient,now()))throw held();
    const state={kind:'report_crm_attachment_v1',phase:'upload_started',operationKey:x.operationKey,
     documentSha256:sha(pdf),byteLength:pdf.length,recipientVerificationDigest:x.snapshot.recipient.verificationDigest,
     contactId:x.snapshot.binding.contactId,senderDigest:sha(b.fromAddress),createdAt:now(),claimToken:crypto.randomBytes(32).toString('hex'),
@@ -118,7 +128,7 @@ function createReportCrmSender({binding,store,authorizationProvider,fetchImpl=gl
    const claim=await store.insert(k.claim,state,{signal});active();if(!same(claim?.state,state))throw held(true);
    const form=new FormData();form.append('file',new Blob([pdf],{type:'application/pdf'}),NAME);
    const uploaded=await request('/files',{method:'POST',body:form});active();const item=uploaded?.data?.[0];
-   if(uploaded.data?.length!==1||item?.code!=='SUCCESS'||item.status!=='success'||item.details?.name!==NAME||!REF.test(item.details?.id||''))throw held(true);
+   if(!Array.isArray(uploaded.data)||uploaded.data.length!==1||item?.code!=='SUCCESS'||item.status!=='success'||item.details?.name!==NAME||!reference(item.details?.id))throw held(true);
    const receipt={...state,phase:'uploaded',fileId:item.details.id,acceptedAt:now()};projection(receipt);
    const saved=await store.insert(k.receipt,receipt,{signal});active();if(!same(saved?.state,receipt))throw held(true);
    const sent=await request('/Contacts/'+x.snapshot.binding.contactId+'/actions/send_mail',{method:'POST',allowSendRejection:true,body:JSON.stringify({data:[{
@@ -128,32 +138,63 @@ function createReportCrmSender({binding,store,authorizationProvider,fetchImpl=gl
     operationKey:x.operationKey,documentSha256:x.snapshot.report.summary.documentSha256,
     recipientVerificationDigest:x.snapshot.recipient.verificationDigest,rejectedAt:now()});
    const result=sent?.data?.[0];
-   if(sent.data?.length!==1||result?.code!=='SUCCESS'||result.status!=='success'||!REF.test(result.details?.message_id||''))throw held(true);
+   if(!Array.isArray(sent.data)||sent.data.length!==1||result?.code!=='SUCCESS'||result.status!=='success'||!reference(result.details?.message_id))throw held(true);
    return proof(x,result.details.message_id);
   });
  }
- async function lookupAcceptance(x){return attempt(x,async({active,request,signal})=>{
+ // Summaries can omit envelope fields. A field that is present must agree
+ // with the full message, including the absence of any extra recipients.
+ function matchesEnvelope(email,x,detail){
+  return (email.sent===true||(!detail&&email.sent===undefined))
+   &&(email.from?.email===b.fromAddress||(!detail&&email.from===undefined))
+   &&((Array.isArray(email.to)&&email.to.length===1&&email.to[0]?.email===x.snapshot.recipient.address)
+     ||(!detail&&email.to===undefined))
+   &&noRecipients(email.cc)&&noRecipients(email.bcc);
+ }
+ async function lookupAcceptance(x){return attempt(x,'reconcile',async({active,request,signal})=>{
   const k=keys(x),receipt=await store.get(k.receipt,{signal});active();if(!receipt)return null;
   projection(receipt.state);if(receipt.state.phase!=='uploaded'||!matches(receipt.state,x))throw held();
-  const candidates=[],indexes=new Set();let index;
+  const indexes=new Set(),messages=new Set();let index,candidate,complete=false;
   for(let page=0;page<b.maxReconciliationPages;page++){
    const query=new URLSearchParams({type:'sent_from_crm'});if(index)query.set('index',index);
    const list=await request('/Contacts/'+x.snapshot.binding.contactId+'/Emails?'+query);active();
    if(!Array.isArray(list.Emails)||list.Emails.length>10||typeof list.info?.more_records!=='boolean')throw held();
-   for(const email of list.Emails)if(email.subject===subject(x)&&REF.test(email.message_id||''))candidates.push(email.message_id);
-   if(!list.info.more_records){index=null;break;}
-   index=list.info.next_index;if(typeof index!=='string'||index.length>512||indexes.has(index))throw held();indexes.add(index);
+   if(list.info.count!==undefined&&list.info.count!==list.Emails.length)return null;
+   for(const email of list.Emails){
+    const id=email?.message_id;
+    if(typeof id!=='string'||!id.trim()||messages.has(id))return null;
+    messages.add(id);
+    // An unreadable subject could conceal a second copy of this operation.
+    if(typeof email.subject!=='string'||!email.subject.trim())return null;
+    if(email.subject!==subject(x))continue;
+    if(candidate||!reference(id)||!matchesEnvelope(email,x,false))return null;
+    candidate=id;
+   }
+   if(!list.info.more_records){complete=true;break;}
+   index=list.info.next_index;
+   if(typeof index!=='string'||!index.trim()||index.length>512)return null;
+   if(indexes.has(index))throw held();
+   indexes.add(index);
   }
   // Truncated or empty scans cannot prove absence; unknown remains consumed.
-  if(index||candidates.length!==1)return null;
-  const detail=await request('/Contacts/'+x.snapshot.binding.contactId+'/Emails/'+encodeURIComponent(candidates[0]));active();
-  const e=detail?.Emails?.[0];if(detail.Emails?.length!==1||e?.sent!==true||e.subject!==subject(x)||e.content!==content(x)
-   ||e.from?.email!==b.fromAddress||!Array.isArray(e.to)||e.to.length!==1||e.to[0].email!==x.snapshot.recipient.address
-   ||(e.cc?.length||e.bcc?.length)||!Array.isArray(e.attachments)||e.attachments.length!==1
-   ||e.attachments[0].id!==receipt.state.fileId||e.attachments[0].name!==NAME||Number(e.attachments[0].size)!==receipt.state.byteLength)return null;
+  if(!complete||!candidate)return null;
+  const detail=await request('/Contacts/'+x.snapshot.binding.contactId+'/Emails/'+encodeURIComponent(candidate));active();
+  // The ID-bound GET may omit pagination and message_id. Any supplied
+  // evidence must agree that this is the single, complete result.
+  const info=detail?.info;
+  if(info!==undefined&&(!info||typeof info!=='object'||Array.isArray(info)
+   ||(info.count!==undefined&&info.count!==1)
+   ||(info.more_records!==undefined&&info.more_records!==false)))return null;
+  const e=detail?.Emails?.[0];
+  if(!Array.isArray(detail?.Emails)||detail.Emails.length!==1||!e
+   ||(e.message_id!==undefined&&e.message_id!==candidate)||!matchesEnvelope(e,x,true)
+   ||e.subject!==subject(x)||e.content!==content(x)||!Array.isArray(e.attachments)||e.attachments.length!==1)return null;
+  const file=e.attachments[0];
+  if(file?.id!==receipt.state.fileId||file.name!==NAME
+   ||(file.size!==receipt.state.byteLength&&file.size!==String(receipt.state.byteLength)))return null;
   // Exact ZFS/email attachment ID equivalence must be qualified independently;
   // if provider transforms either bytes or body, this deliberately stays held.
-  return proof(x,candidates[0]);
+  return proof(x,candidate);
  });}
  return Object.freeze({sendSummary,lookupAcceptance});
 }

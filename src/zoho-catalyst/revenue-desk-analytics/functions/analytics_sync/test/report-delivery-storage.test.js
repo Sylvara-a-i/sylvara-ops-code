@@ -27,6 +27,36 @@ function fixture(){
 }
 const held=promise=>assert.rejects(promise,error=>error.code==='REPORT_DELIVERY_STORAGE_HELD');
 test('reads only the accepted exact immutable summary and rechecks ledger',async()=>{const f=fixture();assert.deepEqual(await f.read(),f.bytes);assert.equal(f.downloads,1);assert.equal(f.reads,4);assert.equal('upload'in f.options.workdrive,false);});
+test('destination expires during version selection before the download is admitted',async()=>{
+ const f=fixture(),list=f.options.workdrive.listVersions;
+ f.binding.expiresAt=f.options.now()+10;
+ f.options.workdrive.listVersions=async(...args)=>{const versions=await list(...args);f.advance(10);return versions;};
+ await held(f.read());
+ assert.equal(f.downloads,0);
+});
+test('WorkDrive authorization cannot outlive the destination grant before download transport',async()=>{
+ const f=fixture();let authorizations=0,downloads=0;
+ f.binding.expiresAt=f.options.now()+10;
+ const {createWorkDriveClient}=require('../lib/workdrive-client');
+ const client=createWorkDriveClient({apiOrigin:'https://www.zohoapis.com',downloadOrigin:'https://download.zoho.com',
+  timeoutMs:1000,now:f.options.now,
+  authorizationProvider:async()=>{authorizations++;f.advance(10);return 'Zoho-oauthtoken synthetic-only';},
+  fetchImpl:async()=>{downloads++;return new Response(f.bytes,{headers:{'content-type':'application/pdf'}});}});
+ f.options.workdrive.downloadVersion=client.downloadVersion;
+ await held(f.read());
+ assert.equal(authorizations,1);
+ assert.equal(downloads,0);
+});
+test('destination expires during final ledger read and no verified bytes leave storage',async()=>{
+ for(const boundary of [3,4]){
+  const f=fixture(),get=f.options.reportRunStore.get;
+  f.binding.expiresAt=f.options.now()+10;
+  f.options.reportRunStore.get=async(...args)=>{const row=await get(...args);if(f.reads===boundary)f.advance(10);return row;};
+  await held(f.read());
+  assert.equal(f.downloads,1);
+  assert.equal(f.reads,boundary);
+ }
+});
 test('cross-client or deployment bundle cannot dispatch download',async()=>{for(const key of ['clientId','deploymentId']){const f=fixture();f.bundle.state.identity[key]='other';await held(f.read());assert.equal(f.downloads,0);}});
 test('incorrect bundle manifest or receipt hash is held',async()=>{const f=fixture();f.bundle.state.manifestSha256=sha('wrong');await held(f.read());assert.equal(f.downloads,0);const g=fixture();g.draft.state.receipt.versionNumber='2';await held(g.read());assert.equal(g.downloads,0);});
 test('unverified or non-PDF stored draft is held',async()=>{for(const [key,value]of [['phase','upload_started'],['format','html']]){const f=fixture();if(key==='phase')f.draft.state[key]=value;else f.draft.state.identity[key]=value;await held(f.read());assert.equal(f.downloads,0);}});

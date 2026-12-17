@@ -358,6 +358,18 @@ The canonical call-runtime producer creates immutable minimized v2 call/deployme
 
 It does not read raw Retell payloads, audio, transcripts, phone numbers, personal email addresses, names, CRM records, Billing records, or secrets. Each fact is a strict flat allowlist containing opaque SHA-256 client/deployment/call partitions, source and metric versions, bounded classifications, counts, and UTC watermarks. Unknown fields fail closed.
 
+Check the v2 `SYNC_STATUS` on every ownership read, including both the key and
+identity lookups after an uncertain insert. Voice, conversion and Analytics
+recognize `Pending`, `Claimed`, `Submitted`, `RetryRequired`,
+`ReconciliationRequired`, `CheckpointPending`, `Succeeded` and
+`TerminalFailure`. Status can advance between reads. A recognized value
+alone proves neither immutable ownership nor successful import.
+
+Missing or unknown states require reconciliation. A `QualificationOnly`
+row reserves its identity for evidence even if the key and payload match.
+Preserve the row and original key. Never requeue it as an operational fact
+or use the legacy `Status` column to infer v2 eligibility.
+
 The Job processes one bounded client/deployment/record-type partition at a time. It uses an additive `ROW_SCHEMA_VERSION=2` lane, deterministic payload and outbox hashes, durable lease tokens, monotonically increasing fence versions, bounded submit attempts, bounded import/readback polling, exact import counts, and an independent exact key/hash/environment readback before checkpoint advancement. Unknown submission outcomes, missing provider jobs, expired summaries, count mismatches, readback mismatches, and checkpoint gaps enter `ReconciliationRequired`; they are never blindly replayed.
 
 [`lib/daily-rollup.js`](functions/analytics_sync/lib/daily-rollup.js) deduplicates replayed calls, applies only the newest correction, rejects conflicting versions and mixed partitions or dates, counts only handled calls, and withholds incomplete structured evidence. Each verified batch advances the call checkpoint. Before reserving a daily metric, the Job checks for an unresolved call with the same UTC day, partition and source timestamp beyond the batch's last key, including calls outside the current due page. If one exists, the Job completes the verified calls and defers the daily metric and draft trigger. The last verified batch combines the calls using the original source timestamp.

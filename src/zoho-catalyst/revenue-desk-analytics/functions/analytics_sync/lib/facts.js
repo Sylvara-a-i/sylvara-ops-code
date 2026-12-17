@@ -6,6 +6,10 @@ const { RECORD_TYPES, REVISION_PATTERN } = require('./config');
 
 const HASH_PATTERN = /^[a-f0-9]{64}$/;
 const FULL_FACT_VERIFIED = 'FullFactVerifiedV1';
+const OUTBOX_SYNC_STATUSES = new Set([
+  'Pending', 'Claimed', 'Submitted', 'RetryRequired', 'ReconciliationRequired',
+  'CheckpointPending', 'Succeeded', 'TerminalFailure',
+]);
 const SAFE_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const SAFE_ENUM = /^[a-z][a-z0-9_]{0,63}$/;
 const ISO_UTC = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{3})?Z$/;
@@ -300,6 +304,10 @@ function integer(value, field) {
   return parsed;
 }
 
+function isOutboxSyncStatus(status) {
+  return OUTBOX_SYNC_STATUSES.has(status);
+}
+
 function parseOutboxRow(row, environment) {
   invariant(row && typeof row === 'object' && !Array.isArray(row),
     'OUTBOX_INVALID', 'Analytics outbox row is invalid.');
@@ -331,11 +339,7 @@ function parseOutboxRow(row, environment) {
   for (const field of ['NEXT_ATTEMPT_AT', 'CREATED_AT', 'UPDATED_AT']) {
     validateValue('time', row[field], field);
   }
-  const statuses = new Set([
-    'Pending', 'Claimed', 'Submitted', 'RetryRequired', 'ReconciliationRequired',
-    'CheckpointPending', 'Succeeded', 'TerminalFailure',
-  ]);
-  invariant(statuses.has(row.SYNC_STATUS), 'OUTBOX_INVALID',
+  invariant(isOutboxSyncStatus(row.SYNC_STATUS), 'OUTBOX_INVALID',
     'Analytics outbox sync status is invalid.');
   const optionalInteger = (column) => row[column] === null || row[column] === undefined
     ? null : integer(row[column], column);
@@ -485,7 +489,7 @@ function compareWatermark(left, right) {
 module.exports = {
   FULL_FACT_VERIFIED,
   canonicalJson, checkpointKey, checkpointRow, compareWatermark, createOutboxRow,
-  makeBatchKey, minimizeFact, outboxKey, parseOutboxRow,
+  isOutboxSyncStatus, makeBatchKey, minimizeFact, outboxKey, parseOutboxRow,
   sha256, sourceDateUtc, targetRow, readbackColumns, verifiedTargetRow,
   sameLegacyDailyMetricVersion,
   PRETEST_FIELDS, deploymentReportBaseline,

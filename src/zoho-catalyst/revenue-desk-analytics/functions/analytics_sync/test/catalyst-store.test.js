@@ -2,11 +2,13 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { DatabaseSync } = require('node:sqlite');
 const { createCatalystStore } = require('../lib/catalyst-store');
 const { outboxRow } = require('./helpers');
-const { callFact, MemoryStore, key } = require('./helpers');
+const { callFact, MemoryStore, key, serviceConfig } = require('./helpers');
 const { checkpointKey, checkpointRow, createOutboxRow } = require('../lib/facts');
 const { buildDailyMetricFact } = require('../lib/daily-rollup');
+const { createAnalyticsSyncService } = require('../lib/service');
 
 const OUTBOX = 'AnalyticsSyncOutbox';
 const CHECKPOINT = 'AnalyticsSyncCheckpoints';
@@ -89,6 +91,120 @@ function reportReadFixture(respond) {
     tables: { outbox: OUTBOX, checkpoint: CHECKPOINT } });
   return { scope, statements, durable };
 }
+
+// Evaluate the store's actual predicates locally. This does not qualify hosted
+// ZCQL syntax or concurrent update behavior.
+function schedulingStore(t, rows) {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE ${OUTBOX} (ROWID INTEGER PRIMARY KEY, ROW_SCHEMA_VERSION, ENVIRONMENT,
+    RECORD_TYPE, CLIENT_KEY, DEPLOYMENT_KEY, RECORD_KEY, SOURCE_MODIFIED_AT, OUTBOX_KEY,
+    BATCH_KEY, SYNC_STATUS, NEXT_ATTEMPT_AT, LEASE_EXPIRES_AT, LEASE_OWNER, LEASE_TOKEN,
+    UPDATED_AT, CLAIM_COUNT, FENCE_VERSION)`);
+  const columns = db.prepare(`PRAGMA table_info(${OUTBOX})`).all().map(column => column.name);
+  const insert = db.prepare(`INSERT INTO ${OUTBOX} VALUES (${columns.map(() => '?').join(',')})`);
+  for (const row of rows) insert.run(...columns.map(name => row[name] ?? null));
+  const statements = [];
+  const durable = store({ datastore() {}, zcql: () => ({ async executeZCQLQuery(sql) {
+    statements.push(sql);
+    return db.prepare(sql).all();
+  } }) });
+  return { durable, statements };
+}
+
+test('an earlier held or unknown v2 fact blocks progress outside the due page', async (t) => {
+  const last = outboxRow({ CALL_KEY: key('e'), RECORD_KEY: key('e') }, '2');
+  const batch = key('f');
+  for (const status of ['QualificationOnly', 'Unexpected', null, 'TerminalFailure', 'Succeeded']) {
+    const earlier = outboxRow({ SYNC_STATUS: status, NEXT_ATTEMPT_AT: '2026-08-30T12:05:00.000Z' });
+    const { durable } = schedulingStore(t, [earlier, last]);
+    assert.deepEqual((await durable.listDue('development', last.CREATED_AT, 1)).map(row => row.ROWID), [2]);
+    assert.equal(await durable.hasOlderUnresolved(last, batch), status !== 'Succeeded', status);
+  }
+  const { durable } = schedulingStore(t, [
+    outboxRow({ SYNC_STATUS: 'QualificationOnly', CLIENT_KEY: key('f') }),
+    outboxRow({ ROW_SCHEMA_VERSION: 1 }, '3'),
+  ]);
+  assert.equal(await durable.hasOlderUnresolved(last, batch), false);
+  for (const status of ['Claimed', 'Succeeded', 'Pending', 'QualificationOnly', 'Unexpected', null]) {
+    const earlier = outboxRow({ BATCH_KEY: batch, SYNC_STATUS: status });
+    const sameBatch = schedulingStore(t, [earlier, last]);
+    assert.equal(await sameBatch.durable.hasOlderUnresolved(last, batch),
+      status !== 'Succeeded' && status !== 'Claimed', status);
+  }
+});
+
+test('recovery cannot import or checkpoint beyond an earlier failure in the same batch', async (t) => {
+  const batch = key('f');
+  const failed = outboxRow({ BATCH_KEY: batch, SYNC_STATUS: 'TerminalFailure' });
+  const pending = outboxRow({ BATCH_KEY: batch, RECORD_KEY: key('e'), CALL_KEY: key('e') }, '2');
+  const checkpoint = {
+    ...pending, SYNC_STATUS: 'CheckpointPending', PROVIDER_STATE: 'FullFactVerifiedV1',
+    PROVIDER_JOB_ID: '1001', READBACK_JOB_ID: '2001', EXPECTED_ROW_COUNT: 1,
+    ACCEPTED_ROW_COUNT: 1, REJECTED_ROW_COUNT: 0, READBACK_ROW_COUNT: 1,
+    READBACK_WATERMARK: pending.SOURCE_MODIFIED_AT, RECONCILED_AT: pending.CREATED_AT,
+  };
+  for (const [later, expectedState, expectedError] of [
+    [pending, 'OrderedWait', 'ANALYTICS_ORDERED_WAIT'],
+    [checkpoint, 'ReconciliationRequired', 'ANALYTICS_CHECKPOINT_GAP'],
+  ]) {
+    const memory = new MemoryStore([failed, later]);
+    const { durable } = schedulingStore(t, memory.rows);
+    // Use the real recovery and ordering predicates with the full synthetic payloads.
+    memory.listBatch = async (...args) => (await durable.listBatch(...args))
+      .map((row) => ({ ...memory.rows.find(item => item.OUTBOX_KEY === row.OUTBOX_KEY) }));
+    memory.hasOlderUnresolved = (...args) => schedulingStore(t, memory.rows).durable.hasOlderUnresolved(...args);
+    let submissions = 0;
+    const service = createAnalyticsSyncService({
+      store: memory, config: serviceConfig(), now: () => Date.parse(later.CREATED_AT),
+      adapter: { async submitBatch() { submissions += 1; return { jobId: '1001' }; } },
+    });
+    assert.equal((await service.run()).state, expectedState);
+    assert.equal(memory.rows[1].LAST_ERROR_CODE, expectedError);
+    assert.deepEqual(memory.rows[0], failed);
+    assert.equal(submissions, 0);
+    assert.equal(memory.checkpoints.size, 0);
+    assert.equal(memory.rows.length, 2);
+  }
+});
+
+test('batch recovery checks the full bound before dropping terminal rows', async (t) => {
+  const batch = key('f');
+  const rows = Array.from({ length: 26 }, (_, index) => {
+    const id = index.toString(16).padStart(64, '0');
+    return outboxRow({ BATCH_KEY: batch, RECORD_KEY: id, CALL_KEY: id,
+      SYNC_STATUS: index === 0 ? 'Succeeded' : 'Submitted' }, String(index + 1));
+  });
+  const full = schedulingStore(t, rows.slice(0, 25));
+  assert.equal((await full.durable.listBatch('development', batch)).length, 24);
+  const overflow = schedulingStore(t, rows);
+  await assert.rejects(overflow.durable.listBatch('development', batch), { code: 'OUTBOX_BATCH_INVALID' });
+});
+
+test('only eligible statuses or an expired lease can become Claimed', async (t) => {
+  const nowIso = outboxRow().CREATED_AT;
+  const state = { nowIso, batchKey: key('e'), leaseOwner: 'worker',
+    leaseToken: key('f'), leaseExpiresIso: '2026-08-24T12:07:00.000Z' };
+  for (const status of ['QualificationOnly', 'Unexpected', null, undefined, 'ReconciliationRequired',
+    'Succeeded', 'TerminalFailure', 'Claimed']) {
+    const row = outboxRow({ SYNC_STATUS: status, LEASE_EXPIRES_AT: state.leaseExpiresIso });
+    const { durable, statements } = schedulingStore(t, [row]);
+    await assert.rejects(durable.claim(row, state), {
+      code: status === 'Claimed' ? 'OUTBOX_CLAIM_BUSY' : 'OUTBOX_CLAIM_INVALID',
+    });
+    assert.deepEqual(statements, []);
+  }
+  for (const status of ['Pending', 'RetryRequired', 'Submitted', 'CheckpointPending', 'Claimed']) {
+    const row = outboxRow({ SYNC_STATUS: status, LEASE_EXPIRES_AT: status === 'Claimed' ? nowIso : null });
+    const { durable } = schedulingStore(t, [row]);
+    const [due] = await durable.listDue('development', nowIso, 1);
+    assert.equal(due.SYNC_STATUS, status);
+    const owned = await durable.claim(due, state);
+    assert.equal(owned.SYNC_STATUS, 'Claimed');
+    assert.equal(owned.FENCE_VERSION, row.FENCE_VERSION + 1);
+    assert.equal(await durable.claim(due, { ...state, leaseToken: key('a') }), null);
+  }
+});
 
 test('pending rollup peer lookup covers the exact day and timestamp beyond the due page', async () => {
   const seed = outboxRow();
@@ -224,6 +340,68 @@ test('Catalyst store exact and concurrent replays converge by OUTBOX_KEY', async
   assert.equal(app.rows.length, 1);
   assert.equal(first.ROWID, second.ROWID);
   assert.equal(first.OUTBOX_KEY, row.OUTBOX_KEY);
+});
+
+// Simulate a different snapshot on one lookup while preserving the exact
+// ROWID and all immutable fields. Never change the durable fixture itself.
+function changeObservedStatus(app, readNumber, status) {
+  const query = app.zcql();
+  let reads = 0;
+  app.zcql = () => ({
+    async executeZCQLQuery(statement) {
+      const result = await query.executeZCQLQuery(statement);
+      if (++reads === readNumber) {
+        if (status === undefined) delete result[0][OUTBOX].SYNC_STATUS;
+        else result[0][OUTBOX].SYNC_STATUS = status;
+      }
+      return result;
+    },
+  });
+}
+
+test('materialization holds untrusted status on the original, exact-key or provider-identity read', async () => {
+  for (const status of ['QualificationOnly', 'Unexpected', null, undefined]) {
+    for (const readNumber of [1, 2, 3]) {
+      const original = candidate();
+      const app = fakeApp([original]);
+      changeObservedStatus(app, readNumber, status);
+      await assert.rejects(store(app).ensureOutbox(original), { code: 'DURABLE_OWNERSHIP_AMBIGUOUS' });
+      assert.deepEqual(app.rows, [{ ...original, ROWID: '1' }]);
+    }
+  }
+});
+
+test('independent operational status changes preserve exact ownership and completed replays', async () => {
+  const original = candidate();
+  for (const status of ['Pending', 'Claimed', 'Submitted', 'RetryRequired', 'ReconciliationRequired',
+    'CheckpointPending', 'Succeeded', 'TerminalFailure']) {
+    for (const readNumber of [2, 3]) {
+      const completed = { ...original, SYNC_STATUS: 'Succeeded', ROWID: '1' };
+      const app = fakeApp([completed]);
+      changeObservedStatus(app, readNumber, status);
+      assert.deepEqual(await store(app).ensureOutbox(original), completed);
+      assert.deepEqual(app.rows, [completed]);
+    }
+  }
+});
+
+test('qualification on either ownership lookup before or after claim holds the batch without import', async () => {
+  for (const readNumber of [1, 2, 3, 4]) {
+    const row = outboxRow();
+    const app = fakeApp([row]);
+    changeObservedStatus(app, readNumber, 'QualificationOnly');
+    const memory = new MemoryStore([row]);
+    memory.hasOutboxOwnershipConflict = store(app).hasOutboxOwnershipConflict;
+    let submissions = 0;
+    const service = createAnalyticsSyncService({
+      store: memory, config: serviceConfig(), now: () => Date.parse(row.CREATED_AT),
+      adapter: { async submitBatch() { submissions += 1; return { jobId: '1001' }; } },
+    });
+    assert.equal((await service.run()).state, 'ReconciliationRequired');
+    assert.equal(memory.rows[0].LAST_ERROR_CODE, 'ANALYTICS_OUTBOX_OWNERSHIP_CONFLICT');
+    assert.equal(submissions, 0);
+    assert.equal(memory.checkpoints.size, 0);
+  }
 });
 
 test('Catalyst store rejects same-watermark payload conflict and permits later correction', async () => {

@@ -102,6 +102,38 @@ test('link or recipient expiring during final actor authorization cannot dispatc
 });
 
 
+test('the queued CRM write checks the link and recipient at the actual dispatch boundary',async()=>{
+ for(const deadline of ['link','recipient'])for(const elapsed of [9,10]){
+  const f=fixture();
+  let at=f.options.now(),authorized=false;
+  const expiresAt=at+10;
+  if(deadline==='link')f.link.expiresAt=expiresAt;
+  else f.snapshot.recipient.expiresAt=expiresAt;
+  f.options.authorize=async()=>{authorized=true;return true;};
+  f.options.now=()=>{
+   // Advance after the actor check but before the queued transport runs.
+   if(authorized){authorized=false;queueMicrotask(()=>{at+=elapsed;});}
+   return at;
+  };
+  if(elapsed===10){
+   await assert.rejects(f.write(),{code:'REPORT_CRM_PROJECTION_HELD',ambiguous:false});
+   assert.equal(f.puts,0);
+   assert.equal([...f.rows.values()][0].state.phase,'dispatch_claimed');
+   const consumed=clone(f.rows);
+   // A renewed link cannot release a consumed claim, even when this process
+   // observed zero PUTs. The next invocation can only verify exact readback.
+   if(deadline==='link')f.link.expiresAt=at+30000;
+   await assert.rejects(f.write(),{code:'REPORT_CRM_PROJECTION_HELD'});
+   assert.equal(f.puts,0);
+   assert.deepEqual(f.rows,consumed);
+  }else{
+   assert.deepEqual(await f.write(),{status:'verified'});
+   assert.equal(f.puts,1);
+  }
+  assert.equal(at,expiresAt-10+elapsed);
+ }
+});
+
 test('exact terminal rejection projects Failed once and malformed failure cannot project',async()=>{
  for(const corrupt of [false,true]){
   const f=fixture(),at=f.options.now(),key=hash('report-initial-delivery-v1\0'+f.snapshot.binding.deploymentId);

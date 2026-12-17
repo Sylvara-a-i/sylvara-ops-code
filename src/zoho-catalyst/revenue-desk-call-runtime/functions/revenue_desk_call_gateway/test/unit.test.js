@@ -254,6 +254,62 @@ test('unit: Analytics producer rejects conflicting facts at one source watermark
   assert.equal(Object.hasOwn(existing, 'STATUS'), false);
 });
 
+test('unit: qualification rows never establish Analytics ownership on replay or ambiguous insert', async () => {
+  const config = { tables: { ANALYTICS_OUTBOX_TABLE: 'AnalyticsSyncOutbox' } };
+  const fact = analyticsCallFact();
+  const at = '2026-08-24T12:06:00.000Z';
+  const held = { ...createOutboxRow('call', fact, at), ROWID: '1',
+    Status: 'Held', SYNC_STATUS: 'QualificationOnly' };
+  for (const existing of [true, false]) {
+    const store = outboxTestStore(existing ? [held] : []);
+    store.insertUnique = async () => {
+      store.insertCalls += 1;
+      store.rows.push({ ...held });
+      throw ownershipError('CATALYST_INSERT_FAILED');
+    };
+    await assert.rejects(ensureOutboxRow(store, config, 'call', fact, at),
+      { code: 'DURABLE_IDEMPOTENCY_CONFLICT' });
+    assert.equal(store.insertCalls, existing ? 0 : 1);
+    assert.deepEqual(store.rows, [held]);
+  }
+});
+
+test('unit: both Analytics ownership reads require a recognized v2 status independent of legacy Status', async () => {
+  const config = { tables: { ANALYTICS_OUTBOX_TABLE: 'AnalyticsSyncOutbox' } };
+  const fact = analyticsCallFact();
+  const at = '2026-08-24T12:06:00.000Z';
+  const original = { ...createOutboxRow('call', fact, at), ROWID: '1', Status: 'Held', SYNC_STATUS: 'Succeeded' };
+  const valid = ['Pending', 'Claimed', 'Submitted', 'RetryRequired', 'ReconciliationRequired',
+    'CheckpointPending', 'Succeeded', 'TerminalFailure'];
+  for (const status of [...valid, 'QualificationOnly', undefined, null, '', 'pending', 'Unknown', ['Pending']]) {
+    for (const method of ['unique', 'uniqueOutboxProviderIdentity']) {
+      const store = outboxTestStore([original]);
+      const observed = { ...original, SYNC_STATUS: status };
+      if (status === undefined) delete observed.SYNC_STATUS;
+      store[method] = async () => observed;
+      const attempt = ensureOutboxRow(store, config, 'call', fact, at);
+      if (valid.includes(status)) assert.equal((await attempt).inserted, false);
+      else await assert.rejects(attempt, { code: 'DURABLE_IDEMPOTENCY_CONFLICT' });
+      assert.equal(store.insertCalls, 0);
+      assert.deepEqual(store.rows, [original]);
+    }
+  }
+});
+
+test('unit: later matching Analytics reads cannot erase an invalid insert readback', async () => {
+  const store = outboxTestStore();
+  const insert = store.insertUnique.bind(store);
+  store.insertUnique = async (...args) => {
+    const result = await insert(...args);
+    delete result.row.SYNC_STATUS;
+    return result;
+  };
+  await assert.rejects(ensureOutboxRow(store, { tables: { ANALYTICS_OUTBOX_TABLE: 'AnalyticsSyncOutbox' } },
+    'call', analyticsCallFact(), '2026-08-24T12:06:00.000Z'), { code: 'DURABLE_IDEMPOTENCY_CONFLICT' });
+  assert.equal(store.insertCalls, 1);
+  assert.equal(store.rows[0].SYNC_STATUS, 'Pending');
+});
+
 test('unit: concurrent conflicting Analytics facts cannot both own one source version', async () => {
   const store = concurrentUniqueStore();
   const config = { tables: { ANALYTICS_OUTBOX_TABLE: 'AnalyticsSyncOutbox' } };

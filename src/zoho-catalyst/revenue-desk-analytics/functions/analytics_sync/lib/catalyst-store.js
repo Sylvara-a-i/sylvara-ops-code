@@ -2,7 +2,8 @@
 
 const { AnalyticsSyncError, invariant } = require('./errors');
 const { withTimeout } = require('./connection-boundary');
-const { checkpointKey, compareWatermark, FULL_FACT_VERIFIED, parseOutboxRow, sameLegacyDailyMetricVersion } = require('./facts');
+const { checkpointKey, compareWatermark, FULL_FACT_VERIFIED, isOutboxSyncStatus,
+  parseOutboxRow, sameLegacyDailyMetricVersion } = require('./facts');
 const { isReportAttemptBudget } = require('./report-attempt-budget');
 const { checkpointState, checkpointVerificationPatch } = require('./report-checkpoint-verification');
 const { IMPORT_MATCH_COLUMNS, TARGET_TABLE_NAMES } = require('./config');
@@ -11,6 +12,7 @@ const ROW_ID_PATTERN = /^\d{1,30}$/;
 const COLUMN_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
 const MAX_STATEMENT_BYTES = 65536;
 const MAX_TEXT_BYTES = 10000;
+const DUE_STATUSES = Object.freeze(['Pending', 'RetryRequired', 'Submitted', 'CheckpointPending']);
 const TERMINAL_STATUSES = new Set(['Succeeded', 'TerminalFailure']);
 const REPORT_RECORD_TYPES = Object.freeze(['deployment', 'call', 'final_test_result']);
 // A saturated page cannot prove a complete report history. Stay within the
@@ -179,7 +181,7 @@ function createCatalystStore(app, config) {
   async function listDue(environment, nowIso, limit) {
     invariant(environment === 'development' && Number.isSafeInteger(limit) && limit >= 1
       && limit <= config.maxBatchSize, 'DATASTORE_QUERY_INVALID', 'Analytics due-row query is invalid.');
-    const ready = ['Pending', 'RetryRequired', 'Submitted', 'CheckpointPending']
+    const ready = DUE_STATUSES
       .map((status) => `SYNC_STATUS = ${sqlValue(status)}`).join(' OR ');
     const statement = `SELECT * FROM ${outbox} WHERE ROW_SCHEMA_VERSION = 2`
       + ` AND ENVIRONMENT = ${sqlValue(environment)}`
@@ -248,15 +250,15 @@ function createCatalystStore(app, config) {
   }
 
   async function hasOutboxOwnershipConflict(row) {
+    // Status can change between reads. Every independent snapshot must still
+    // be operational. QualificationOnly reserves an identity without owning it.
+    if (!isOutboxSyncStatus(row.SYNC_STATUS)) return true;
+    const matches = (owners) => owners.length === 1 && isOutboxSyncStatus(owners[0].SYNC_STATUS)
+      && sameRowId(owners[0], row)
+      && OUTBOX_IMMUTABLE.every((column) => same(owners[0][column], row[column]));
     const keyedRows = await query(outbox, `SELECT * FROM ${outbox}`
       + ` WHERE OUTBOX_KEY = ${sqlValue(row.OUTBOX_KEY)} LIMIT 2`);
-    if (keyedRows.length !== 1
-      || !sameRowId(keyedRows[0], row)
-      || !OUTBOX_IMMUTABLE.every((column) => same(keyedRows[0][column], row[column]))) return true;
-    const identityRows = await providerIdentityRows(row);
-    return identityRows.length !== 1
-      || !sameRowId(identityRows[0], row)
-      || !OUTBOX_IMMUTABLE.every((column) => same(identityRows[0][column], row[column]));
+    return !matches(keyedRows) || !matches(await providerIdentityRows(row));
   }
 
   async function ensureOutbox(candidate) {
@@ -283,6 +285,8 @@ function createCatalystStore(app, config) {
     }
     invariant(current, 'OUTBOX_WRITE_AMBIGUOUS',
       'Analytics outbox insert could not be read back.', { ambiguous: true });
+    invariant(isOutboxSyncStatus(current.SYNC_STATUS), 'DURABLE_OWNERSHIP_AMBIGUOUS',
+      'Analytics outbox owner has no recognized sync status.');
     parseOutboxRow(current, config.environment);
     invariant(OUTBOX_IMMUTABLE.every((column) => same(current[column], candidate[column]))
       || sameLegacyDailyMetricVersion(current, candidate),
@@ -294,7 +298,10 @@ function createCatalystStore(app, config) {
 
   async function claim(row, claimState) {
     const now = Date.parse(claimState.nowIso);
-    invariant(Number.isFinite(now) && (!row.BATCH_KEY || row.BATCH_KEY === claimState.batchKey),
+    // Batch recovery can bypass the due query. Never promote a held, terminal
+    // or unknown state to Claimed, even when its version still matches.
+    invariant(Number.isFinite(now) && (DUE_STATUSES.includes(row.SYNC_STATUS) || row.SYNC_STATUS === 'Claimed')
+      && (!row.BATCH_KEY || row.BATCH_KEY === claimState.batchKey),
       'OUTBOX_CLAIM_INVALID', 'Analytics claim is invalid.');
     if (row.SYNC_STATUS === 'Claimed') {
       invariant(Date.parse(row.LEASE_EXPIRES_AT) <= now, 'OUTBOX_CLAIM_BUSY',
@@ -339,9 +346,8 @@ function createCatalystStore(app, config) {
   }
 
   async function hasOlderUnresolved(first, batchKey) {
-    const status = ['Pending', 'Claimed', 'Submitted', 'RetryRequired',
-      'ReconciliationRequired', 'CheckpointPending', 'TerminalFailure']
-      .map((value) => `SYNC_STATUS = ${sqlValue(value)}`).join(' OR ');
+    // Only success closes an earlier fact. Exempt peers claimed for this
+    // operation, never a failed row filtered out of a recovered batch.
     const earlier = `(SOURCE_MODIFIED_AT < ${sqlValue(first.SOURCE_MODIFIED_AT)}`
       + ` OR (SOURCE_MODIFIED_AT = ${sqlValue(first.SOURCE_MODIFIED_AT)}`
       + ` AND RECORD_KEY < ${sqlValue(first.RECORD_KEY)}))`;
@@ -350,8 +356,9 @@ function createCatalystStore(app, config) {
       + ` AND RECORD_TYPE = ${sqlValue(first.RECORD_TYPE)}`
       + ` AND CLIENT_KEY = ${sqlValue(first.CLIENT_KEY)}`
       + ` AND DEPLOYMENT_KEY = ${sqlValue(first.DEPLOYMENT_KEY)}`
-      + ` AND (${status}) AND ${earlier}`
-      + ` AND (BATCH_KEY IS NULL OR BATCH_KEY != ${sqlValue(batchKey)}) LIMIT 1`);
+      + ` AND (SYNC_STATUS IS NULL OR SYNC_STATUS != 'Succeeded') AND ${earlier}`
+      + ` AND (BATCH_KEY IS NULL OR BATCH_KEY != ${sqlValue(batchKey)}`
+      + " OR SYNC_STATUS IS NULL OR SYNC_STATUS != 'Claimed') LIMIT 1");
     return rows.length > 0;
   }
 

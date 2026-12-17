@@ -5,7 +5,8 @@ const sha=x=>crypto.createHash('sha256').update(x).digest('hex');
 function fixture(){
  let at=1800000000000;const requests=[],rows=new Map(),bytes=Buffer.from('%PDF-1.7\n synthetic summary\n%%EOF\n');
  const snapshot={binding:{clientId:'synthetic',deploymentId:'test',contactId:'19000003',periodStart:'2027-01-01',periodEnd:'2027-01-07'},
-  report:{summary:{role:'summary',documentSha256:sha(bytes)}},recipient:{contactId:'19000003',address:'owner@example.invalid',verificationDigest:sha('recipient')}};
+  report:{summary:{role:'summary',documentSha256:sha(bytes)}},recipient:{contactId:'19000003',address:'owner@example.invalid',verificationDigest:sha('recipient'),
+   verifiedAt:at-1000,expiresAt:at+10000}};
  const contact={id:snapshot.binding.contactId,Email:snapshot.recipient.address,Email_Opt_Out:false};
  const history={Emails:[],info:{more_records:false}};
  const binding={environment:'development',provider:'crm_native',apiOrigin:'https://sandbox.zohoapis.com',crmOrganizationSha256:sha('606'),
@@ -35,9 +36,67 @@ test('CRM native transport preserves upload receipt and one Contact/org sender',
  assert.ok([...f.rows.values()].some(x=>x.fileId==='synthetic_zfs'));
  await assert.rejects(createReportCrmSender(f.options).sendSummary(f.request));assert.equal(f.requests.filter(x=>x.init.method==='POST').length,2);
 });
+test('array-valued upload or send identifiers cannot prove provider acceptance',async()=>{
+ for(const [step,key] of [[0,'id'],[1,'message_id']]){
+  const f=fixture(),details=f.replies[step].data[0].details;
+  details[key]=[details[key]];
+  const sender=createReportCrmSender(f.options);
+  await assert.rejects(sender.sendSummary(f.request),{ambiguous:true});
+  await assert.rejects(sender.sendSummary(f.request));
+  assert.equal(f.requests.filter(r=>r.init.method==='POST').length,step+1);
+ }
+});
 test('concurrent repeats dispatch upload/send once',async()=>{
  const f=fixture(),sender=createReportCrmSender(f.options);const results=await Promise.allSettled([sender.sendSummary(f.request),sender.sendSummary(f.request)]);
  assert.equal(results.filter(x=>x.status==='fulfilled').length,1);assert.equal(f.requests.filter(x=>x.init.method==='POST').length,2);
+});
+test('missing, future or expired recipient verification holds before CRM access or upload claim',async()=>{
+ for(const changed of [{verifiedAt:undefined},{expiresAt:null},{verifiedAt:1800000000001},{expiresAt:1800000000000}]){
+  const f=fixture();Object.assign(f.request.snapshot.recipient,changed);
+  await assert.rejects(createReportCrmSender(f.options).sendSummary(f.request),{code:'REPORT_CRM_EMAIL_HELD'});
+  assert.equal(f.requests.length,0);assert.equal(f.rows.size,0);
+ }
+});
+test('recipient expiry during authorization or Contact lookup prevents the next CRM read',async()=>{
+ for(const stage of ['authorization','contact']){
+  const f=fixture(),authorize=f.options.authorizationProvider,fetch=f.options.fetchImpl;
+  f.request.snapshot.recipient.expiresAt=f.options.now()+10;
+  if(stage==='authorization'){
+   f.options.authorizationProvider=async()=>{const value=await authorize();f.advance(10);return value;};
+  }else{
+   f.options.fetchImpl=async(...args)=>{const response=await fetch(...args);f.advance(10);return response;};
+  }
+  await assert.rejects(createReportCrmSender(f.options).sendSummary(f.request),
+   {code:'REPORT_CRM_EMAIL_HELD',ambiguous:false});
+  assert.deepEqual(f.requests.map(r=>r.init.method),stage==='authorization'?[]:['GET']);
+  assert.equal(f.rows.size,0);
+ }
+});
+test('recipient expiry while reserving upload leaves the claim and prevents the first CRM write',async()=>{
+ const f=fixture(),insert=f.options.store.insert.bind(f.options.store);
+ f.request.snapshot.recipient.expiresAt=f.options.now()+10;
+ f.options.store.insert=async(...args)=>{const claim=await insert(...args);f.advance(10);return claim;};
+ await assert.rejects(createReportCrmSender(f.options).sendSummary(f.request),{code:'REPORT_CRM_EMAIL_HELD'});
+ assert.equal(f.requests.filter(r=>r.init.method==='POST').length,0);
+ assert.deepEqual([...f.rows.values()].map(r=>r.phase),['upload_started']);
+});
+test('recipient expiry during upload preserves the receipt but never sends or repeats the upload',async()=>{
+ const f=fixture(),fetch=f.options.fetchImpl;
+ f.request.snapshot.recipient.expiresAt=f.options.now()+10;
+ f.options.fetchImpl=async(...args)=>{const response=await fetch(...args);if(args[0].endsWith('/files'))f.advance(10);return response;};
+ const sender=createReportCrmSender(f.options);
+ await assert.rejects(sender.sendSummary(f.request),{code:'REPORT_CRM_EMAIL_HELD',ambiguous:true});
+ assert.deepEqual([...f.rows.values()].map(r=>r.phase),['upload_started','uploaded']);
+ f.request.snapshot.recipient.expiresAt+=60000;
+ await assert.rejects(sender.sendSummary(f.request));
+ assert.equal(f.requests.filter(r=>r.init.method==='POST').length,1);
+});
+test('recipient expiry after dispatch does not discard provider acceptance',async()=>{
+ const f=fixture(),fetch=f.options.fetchImpl;
+ f.request.snapshot.recipient.expiresAt=f.options.now()+10;
+ f.options.fetchImpl=async(...args)=>{const response=await fetch(...args);if(args[0].endsWith('/actions/send_mail'))f.advance(10);return response;};
+ const proof=await createReportCrmSender(f.options).sendSummary(f.request);
+ assert.equal(proof.accepted,true);assert.equal(proof.acceptedAt,f.request.snapshot.recipient.expiresAt);
 });
 test('invalid binding or artifact never dispatches',async()=>{
  for(const mutate of [f=>f.options.binding.provider='mail',f=>f.options.binding.apiOrigin='https://mail.zoho.com',
@@ -72,11 +131,97 @@ test('reconciliation paginates Contact CRM emails and requires exact body/attach
    mode==='truncated'?{Emails:[],info:{more_records:true,next_index:'last'}}:{Emails:[{...sent,sent:true,attachments:[{id:'synthetic_zfs',name:'7-Day Revenue Leak Test.pdf',size:String(f.request.bytes.length)}]}]});
   if(mode==='recipient')f.replies[2].Emails[0].to=[{email:'other@example.invalid'}];
   if(mode==='attachment')f.replies[2].Emails[0].attachments[0].id='different';
+  // Expiry blocks a new send but does not erase an already dispatched operation.
+  f.advance(10000);
   const result=await sender.lookupAcceptance(f.request);assert.equal(result?.accepted===true,mode==='exact');
   assert.equal(f.requests.filter(x=>x.init.method==='POST').length,2);
   assert.ok(f.requests[5].url.includes('index=opaque_index'));}
 });
-test('malformed pagination/response, multiple matches and changed source hold',async()=>{
+async function uncertainDelivery(){
+ const f=fixture();f.replies[1]={data:[]};
+ await assert.rejects(createReportCrmSender(f.options).sendSummary(f.request),{ambiguous:true});
+ const sent=JSON.parse(f.requests[3].init.body).data[0];
+ const candidate={subject:sent.subject,message_id:'synthetic_message',sent:true,to:sent.to};
+ const detail={...sent,sent:true,cc:null,bcc:null,
+  attachments:[{id:'synthetic_zfs',name:'7-Day Revenue Leak Test.pdf',size:String(f.request.bytes.length)}]};
+ f.advance(10000);
+ return {...f,candidate,detail};
+}
+async function reconcile(f,emails,expected,detailInfo){
+ const sender=createReportCrmSender(f.options);
+ f.replies.push(...emails,{Emails:[f.detail],info:detailInfo});
+ const result=await sender.lookupAcceptance(f.request);
+ assert.equal(result?.accepted===true,expected);
+ assert.equal(f.requests.filter(r=>r.init.method==='POST').length,2);
+ assert.deepEqual([...f.rows.values()].map(r=>r.phase),['upload_started','uploaded']);
+}
+test('a final page still claiming more records cannot authorize recovery with an empty cursor',async()=>{
+ for(const next_index of ['', ' ', 'next']){
+  const f=await uncertainDelivery();f.options.binding.maxReconciliationPages=1;
+  await reconcile(f,[{Emails:[f.candidate],info:{more_records:true,next_index}}],false);
+  assert.equal(f.requests.length,5);
+ }
+});
+test('duplicate pages, incomplete counts and unidentifiable matches cannot prove uniqueness',async()=>{
+ for(const change of ['missing_id','array_id','second_id','mismatched_count','overlap']){
+  const f=await uncertainDelivery(),other={subject:'Other request',message_id:'other'};
+  const first={Emails:[other],info:{more_records:true,next_index:'opaque_index'}};
+  const last={Emails:[f.candidate],info:{more_records:false}};
+  if(change==='missing_id')last.Emails.push({...f.candidate,message_id:null});
+  if(change==='array_id')f.candidate.message_id=['synthetic_message'];
+  if(change==='second_id')last.Emails.push({...f.candidate,message_id:'second'});
+  if(change==='mismatched_count')last.info.count=2;
+  if(change==='overlap')last.Emails.push(other);
+  await reconcile(f,[first,last],false);
+  assert.equal(f.requests.length,6);
+ }
+});
+test('a second message with an unclassifiable subject cannot prove a unique send',async()=>{
+ for(const subject of [undefined,null,'',' ',['invalid subject type']]){
+  const f=await uncertainDelivery();
+  const other={message_id:'second',subject};
+  await reconcile(f,[{Emails:[f.candidate,other],info:{more_records:false,count:2}}],false);
+  assert.equal(f.requests.length,5);
+ }
+});
+test('CRM message detail may omit pagination but must identify one complete result when supplied',async()=>{
+ for(const [info,accepted] of [
+  [undefined,true],[{count:1,more_records:false},true],[{count:1},true],
+  [{count:2},false],[{count:'1'},false],[{more_records:true},false],
+  [{more_records:'false'},false],[null,false],[[],false],
+ ]){
+  const f=await uncertainDelivery();
+  await reconcile(f,[{Emails:[f.candidate],info:{more_records:false}}],accepted,info);
+  assert.equal(f.requests.length,6);
+ }
+});
+test('matching CRM list and detail identities cannot contradict the one-recipient operation',async()=>{
+ const other={email:'other@example.invalid'};
+ for(const mismatch of [{from:other},{to:[other]},{to:[{email:'owner@example.invalid'},other]},
+  {cc:other},{bcc:'wrong'},{cc:[other]},{sent:false}]){
+  for(const target of ['detail','candidate']){
+   const f=await uncertainDelivery();Object.assign(f[target],mismatch);
+   await reconcile(f,[{Emails:[f.candidate],info:{more_records:false}}],false);
+  }
+ }
+});
+test('detail identity may be omitted on the exact GET but must match when supplied',async()=>{
+ for(const id of ['synthetic_message',undefined,'other_message',null,['synthetic_message']]){
+  const f=await uncertainDelivery();
+  if(id!==undefined)Object.assign(f.detail,{message_id:id,cc:[],bcc:[]});
+  await reconcile(f,[{Emails:[f.candidate],info:{more_records:false,count:1,next_index:null}}],
+   id===undefined||id==='synthetic_message');
+  assert.ok(f.requests.at(-1).url.endsWith('/Emails/synthetic_message'));
+ }
+});
+test('CRM attachment length must be the exact integer or decimal string',async()=>{
+ for(const shape of ['number','string','array','exponent']){
+  const f=await uncertainDelivery(),size=f.request.bytes.length;
+  f.detail.attachments[0].size={number:size,string:String(size),array:[size],exponent:size+'e0'}[shape];
+  await reconcile(f,[{Emails:[f.candidate],info:{more_records:false}}],['number','string'].includes(shape));
+ }
+});
+test('changed source cannot reuse the previous receipt',async()=>{
  const f=fixture();await createReportCrmSender(f.options).sendSummary(f.request);f.request.snapshot.report.summary.documentSha256=sha('changed');
  await assert.rejects(createReportCrmSender(f.options).lookupAcceptance(f.request));assert.equal(f.requests.filter(x=>x.init.method==='POST').length,2);
 });
@@ -126,5 +271,33 @@ test('protected execution expiry after authorization or upload blocks the next p
   assert.equal(f.requests.filter(x=>x.init.method==='POST').length,stage==='upload'?1:0);
   assert.equal(f.rows.size,stage==='upload'?1:0);const count=f.requests.length;
   await assert.rejects(sender.sendSummary(f.request));assert.equal(f.requests.length,count);
+ }
+});
+
+test('simultaneous recipient and execution expiry leaves the last durable claim for review without replay',async()=>{
+ const {protectedDeliveryExecution}=require('../../../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/report-bootstrap-binding');
+ for(const endpoint of ['/files','/actions/send_mail']){
+  const f=fixture(),clock=f.options.now,at=clock(),expiresAt=at+100;
+  f.request.snapshot.recipient.expiresAt=expiresAt;
+  const b={verifiedAt:at-1000,expiresAt,reporting:{enabled:false},delivery:{enabled:true,
+   claimQualification:{mechanism:'unique_insert_successor_v1',status:'qualified',evidenceDigest:sha('storage'),expiresAt},
+   execution:{deliveryEnabled:true,autoDeliveryEnabled:false,projectionEnabled:false,
+    qualification:{status:'qualified',evidenceDigest:sha('accepted execution'),verifiedAt:at-1000,expiresAt}}}};
+  f.options.now=protectedDeliveryExecution(b,{role:'controller',now:clock}).assertActive;
+  const fetch=f.options.fetchImpl;
+  f.options.fetchImpl=async(...args)=>{
+   const response=await fetch(...args);
+   if(args[0].endsWith(endpoint))f.advance(100);
+   return response;
+  };
+  const sender=createReportCrmSender(f.options);
+  await assert.rejects(sender.sendSummary(f.request),{code:'REPORT_CRM_EMAIL_HELD',ambiguous:true});
+  assert.deepEqual([...f.rows.values()].map(r=>r.phase),
+   endpoint==='/files'?['upload_started']:['upload_started','uploaded']);
+  const count=f.requests.length;
+  assert.equal(count,endpoint==='/files'?3:4);
+  await assert.rejects(sender.sendSummary(f.request));
+  await assert.rejects(sender.lookupAcceptance(f.request));
+  assert.equal(f.requests.length,count);
  }
 });
