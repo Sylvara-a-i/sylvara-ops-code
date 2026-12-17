@@ -89,6 +89,47 @@ host must pin the approved record. Reject missing fields and a changed
 credential. Do not initialize a Journey or use an ordinary Lead read to
 prove a conversion. Keep the issue and writer preflights separate.
 
+#### Read the business details for a private demo
+
+`createLeadBusinessReader(settings, providers, approval, now)` uses the
+same Development read-only configuration as `createCrmReader`. It returns
+one server-side `read(target)` function for a private
+[Lead review](../revenue-desk-call-runtime/sales-demo/lead-visit.js).
+There is no installed broker, new route or grant. Never give the browser
+the target, approval or raw CRM result.
+
+1. The trusted broker must verify the exact synthetic sandbox Lead,
+   unconverted state, contained automations and effective field metadata.
+   Check Company, Primary Service Area, Normal Business Hours and Services
+   Handled against the [four-field mapping](../revenue-desk-call-runtime/sales-demo/lead-business.js).
+   Confirm the multiselect choices and conversion mappings in that sandbox.
+   A production field snapshot or an organization check alone is insufficient.
+2. Bind `approval.target` to the exact `orgHash`, module `Leads` and
+   `leadId`. Pin the original `modifiedTime`, `serviceChoices` and a
+   window of at most 30 minutes using `issuedAt` and `expiresAt` in
+   milliseconds. Set `synthetic`, `unconverted`, `schemaVerified` and
+   `automationContained` only from that review. Keep the host's independent
+   authorization, review and audit reads separate.
+3. Each read checks the sandbox organization and exact Lead again. Require
+   the native `Converted__s` boolean to be false, consent false, and offer
+   and intake ID explicitly null. Only the four business fields cross into
+   the review alongside its private binding and version. Optional nulls
+   remain unset.
+
+The original `Modified_Time` pin permits initial inspection and resuming an
+unchanged Lead only. After a correction, hold confirmation and resumption
+until a separate reader is bound to the independently verified successor
+version of the same Lead. Verify the approved field changes and original
+action receipt before allowing that reader. Never advance the original
+pin from a write response or replay a correction to obtain a new version.
+
+Run `node --test test/crm-client.test.js` from the function directory.
+For an approved hosted check, verify only the expected organization and
+field-selected Lead GETs. Independently compare the original Lead and
+timeline afterward. If a permission, field, approval or result is uncertain,
+withhold the review and disconnect this optional reader. Preserve all
+existing links and sessions. This reader cannot issue, update or submit.
+
 #### Check one approved synthetic Lead
 
 The [private Job](tools/sandbox-lead-job.js) is source only. It requires its

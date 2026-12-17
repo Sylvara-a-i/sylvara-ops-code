@@ -58,6 +58,25 @@ without repeating the save. Test app switching and interrupted browser
 navigation against the same launch on iPad. The existing assisted request
 and setup actions remain on Leads and Deals respectively.
 
+The [sandbox business reader](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md#read-the-business-details-for-a-private-demo)
+selects the four business values plus eligibility and version evidence.
+It rechecks the sandbox and the unconverted Lead on each read. Synthetic
+tests cover review and resumption on the original version. A correction
+needs a separately verified successor version. The revised Lead launcher
+checks selection and navigation around issuance and gives separate recovery
+instructions for an uncertain issue and an unconfirmed open. Neither
+change is installed. Keep the existing session closed and require a fresh
+approved fixture, field and connection checks before hosted verification.
+
+**Sandbox field check.** In the configuration-only CRM sandbox, the Lead
+field list included Company and Primary Service Area. Neither Normal
+Business Hours nor Services Handled appeared in the list or among the
+seven unused Standard layout fields. Accounts showed the destination
+fields as a small multiline field and a multiselect. The live field and
+conversion results below apply only to the live organization. Preserve
+the sandbox until an approved sync can bring in both definitions and
+mappings. Verify API names, service choices and mappings before testing.
+
 **Lead action storage.** Development schema readback confirmed two unique
 keys, encrypted content and administrator-only select and insert access
 on the operator table. The [reservation adapter](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#recover-a-reviewed-lead-action)

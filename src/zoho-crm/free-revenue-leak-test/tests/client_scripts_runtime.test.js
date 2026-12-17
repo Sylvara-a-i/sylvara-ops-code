@@ -8,7 +8,11 @@ const vm = require('node:vm');
 
 const packageRoot = path.resolve(__dirname, '..');
 const recordId = '10000000001';
-const errorMessage = 'Free-Test Setup could not be opened. No automatic retry was attempted.';
+const leadRecovery = {
+  beforeRequest: 'No link was requested. Reopen the intended Lead and check CRM navigation.',
+  unconfirmed: 'A link may have been issued. Check open tabs and reconcile the original Lead. Do not request another link.',
+  issued: 'Link issued. Opening the form is unconfirmed. Check open tabs and reconcile the original Lead. Do not request another link.',
+};
 const dealRecovery = {
   beforeRequest: 'No link was requested. Reopen the intended Deal in CRM, then tap Open Free-Test Setup.',
   unconfirmed: 'Link issuance is unconfirmed. Stay on this Deal and ask an admin to check Setup Access Status and Setup Access Issued At before retrying.',
@@ -19,6 +23,7 @@ const dealRecovery = {
 const scripts = [
   {
     name: 'Lead assisted Form 1 launcher',
+    recovery: leadRecovery,
     source: 'open_free_test_setup_leads.js',
     module: 'Leads',
     functionName: 'open_free_test_setup_zdk',
@@ -90,6 +95,7 @@ function runClientScript(config, overrides = {}) {
           if (overrides.showLoaderError) {
             throw new Error('synthetic_show_loader_error');
           }
+          overrides.afterShow?.(sandbox);
         },
         hideLoader() {
           events.push('hideLoader');
@@ -97,6 +103,7 @@ function runClientScript(config, overrides = {}) {
           if (overrides.hideLoaderError) {
             throw new Error('synthetic_hide_loader_error');
           }
+          overrides.afterHide?.(sandbox);
         },
         showMessage(message, options) {
           events.push('showMessage');
@@ -128,6 +135,7 @@ function runClientScript(config, overrides = {}) {
               if (overrides.executeError) {
                 throw new Error('synthetic_execute_error');
               }
+              overrides.afterExecute?.(sandbox);
               return response;
             },
           },
@@ -161,7 +169,7 @@ function runClientScript(config, overrides = {}) {
   return { calls, events, unhandledError };
 }
 
-function assertOneSafeError(result, message = errorMessage) {
+function assertOneSafeError(result, message) {
   assert.equal(result.unhandledError, null);
   assert.deepEqual(result.calls.open, []);
   assert.deepEqual(result.calls.messages, [[message, { type: 'error' }]]);
@@ -179,6 +187,64 @@ test('Lead launcher preserves the full string ID and module in one named paramet
     parameters: [['record_id', id], ['crm_module', 'Leads']],
   }]);
   assert.equal(result.calls.open.length, 1);
+});
+
+test('Lead launcher requires navigation and issuance before starting', () => {
+  const lead = scripts.find(config => config.module === 'Leads');
+  for (const missingApi of [{missingOpen: true}, {missingExecute: true}]) {
+    const result = runClientScript(lead, missingApi);
+    assertOneSafeError(result, leadRecovery.beforeRequest);
+    assert.deepEqual(result.events, ['showMessage']);
+  }
+});
+
+test('Lead launcher stops before issuance if the loader changes the selection or removes an API', () => {
+  const lead = scripts.find(config => config.module === 'Leads');
+  for (const afterShow of [
+    ({$Page}) => { $Page.record_id = '10000000002'; },
+    ({$Page}) => { $Page.module = 'Contacts'; },
+    ({$Client}) => { delete $Client.openURL; },
+    ({ZDK}) => { delete ZDK.Apps.CRM.Functions.execute; },
+  ]) {
+    const result = runClientScript(lead, {afterShow});
+    assertOneSafeError(result, leadRecovery.beforeRequest);
+    assert.deepEqual(result.events, ['showLoader', 'hideLoader', 'showMessage']);
+  }
+});
+
+test('Lead launcher distinguishes selection changes before and after link validation', () => {
+  const lead = scripts.find(config => config.module === 'Leads');
+  for (const change of [{record_id: '10000000002'}, {module: 'Contacts'}]) {
+    const switchSelection = ({$Page}) => Object.assign($Page, change);
+    for (const [hooks, expectedMessage] of [
+      [{
+        afterExecute: switchSelection,
+        // Restoring the original selection cannot rescue an already mismatched result.
+        afterHide: ({$Page}) => Object.assign($Page, {module: lead.module, record_id: recordId}),
+      }, leadRecovery.unconfirmed],
+      [{afterHide: switchSelection}, leadRecovery.issued],
+    ]) {
+      const result = runClientScript(lead, hooks);
+      assertOneSafeError(result, expectedMessage);
+      assert.deepEqual(result.events, ['showLoader', 'execute', 'hideLoader', 'showMessage']);
+      assert.deepEqual(result.calls.execute, [{functionName: lead.functionName, parameters: lead.parameters}]);
+    }
+  }
+});
+
+test('Lead launcher gives one safe message even if navigation disappears or cleanup fails', () => {
+  const lead = scripts.find(config => config.module === 'Leads');
+  const loseNavigation = ({$Client}) => { delete $Client.openURL; };
+  for (const [hooks, expectedMessage] of [
+    [{afterExecute: loseNavigation}, leadRecovery.unconfirmed],
+    [{afterHide: loseNavigation}, leadRecovery.issued],
+    [{executeError: true, hideLoaderError: true}, leadRecovery.unconfirmed],
+    [{response: null, hideLoaderError: true}, leadRecovery.unconfirmed],
+  ]) {
+    const result = runClientScript(lead, hooks);
+    assertOneSafeError(result, expectedMessage);
+    assert.deepEqual(result.events, ['showLoader', 'execute', 'hideLoader', 'showMessage']);
+  }
 });
 
 for (const config of scripts) {
@@ -206,7 +272,7 @@ for (const config of scripts) {
       { recordId: '10000000001?x=1' },
     ]) {
       const result = runClientScript(config, overrides);
-      assertOneSafeError(result, config.recovery?.beforeRequest);
+      assertOneSafeError(result, config.recovery.beforeRequest);
       assert.deepEqual(result.calls.execute, []);
       assert.deepEqual(result.calls.loader, []);
     }
@@ -214,7 +280,7 @@ for (const config of scripts) {
 
   test(`${config.name} contains provider execution and UI API failures`, () => {
     const executeFailure = runClientScript(config, { executeError: true });
-    assertOneSafeError(executeFailure, config.recovery?.unconfirmed);
+    assertOneSafeError(executeFailure, config.recovery.unconfirmed);
     assert.equal(executeFailure.calls.execute.length, 1);
     assert.deepEqual(
       executeFailure.calls.loader.map(([operation]) => operation),
@@ -222,11 +288,11 @@ for (const config of scripts) {
     );
 
     const showLoaderFailure = runClientScript(config, { showLoaderError: true });
-    assertOneSafeError(showLoaderFailure, config.recovery?.beforeRequest);
+    assertOneSafeError(showLoaderFailure, config.recovery.beforeRequest);
     assert.deepEqual(showLoaderFailure.calls.execute, []);
 
     const hideLoaderFailure = runClientScript(config, { hideLoaderError: true });
-    assertOneSafeError(hideLoaderFailure, config.recovery?.issued);
+    assertOneSafeError(hideLoaderFailure, config.recovery.issued);
     assert.equal(hideLoaderFailure.calls.execute.length, 1);
 
     const openFailure = runClientScript(config, { openError: true, confirm: false });
@@ -234,11 +300,13 @@ for (const config of scripts) {
     assert.deepEqual(openFailure.calls.open, [`${config.prefix}${'A'.repeat(43)}`]);
     assert.equal(openFailure.calls.execute.length, 1);
     assert.deepEqual(openFailure.calls.logs, []);
-    if (config.recovery) {
+    if (config.recovery.prompt) {
       assert.deepEqual(openFailure.calls.confirmations, [[config.recovery.prompt, 'Open same link', 'Stay on Deal']]);
       assert.deepEqual(openFailure.calls.messages, []);
     } else {
-      assert.deepEqual(openFailure.calls.messages, [[errorMessage, { type: 'error' }]]);
+      assert.deepEqual(openFailure.calls.confirmations, []);
+      assert.deepEqual(openFailure.calls.messages, [[leadRecovery.issued, { type: 'error' }]]);
+      assert.deepEqual(openFailure.events, ['showLoader', 'execute', 'hideLoader', 'openURL', 'showMessage']);
     }
   });
 
@@ -279,7 +347,7 @@ for (const config of scripts) {
 
     for (const responseCase of malformedResponses) {
       const result = runClientScript(config, { response: responseCase });
-      assertOneSafeError(result, config.recovery?.unconfirmed);
+      assertOneSafeError(result, config.recovery.unconfirmed);
       assert.equal(result.calls.execute.length, 1);
       assert.deepEqual(result.calls.loader.map(([operation]) => operation), ['show', 'hide']);
     }

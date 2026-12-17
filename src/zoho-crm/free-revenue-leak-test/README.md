@@ -42,6 +42,15 @@ cross-application handoff requires separate verification.
 
 ## Verify an assisted Form 1 launch
 
+**Private operator check.** Before issuing a link, check the intended email
+in the correct CRM organization, including converted Leads. Verify any
+exact match belongs to the selected Lead. If another Lead matches, search
+coverage is uncertain or a prior submission remains unresolved, stop and
+reconcile privately. Repeat the check before submission if the address
+changes in Forms. Keep email addresses, search results and unrelated
+records off the shared display and out of logs. The launcher does no
+email lookup.
+
 1. Before an approved test, check the exact Lead, administrator profile,
    saved script, issuer revision, CRM organization and destination. Record
    the current Journey and session state privately. The **Start Free-Test
@@ -49,6 +58,9 @@ cross-application handoff requires separate verification.
 2. Launch once. Match the CRM timeline to the same Lead and the session's
    Journey, record version, prefill count and consumed handle. If the page
    fails to open, reconcile these records before taking any recovery action.
+   The launcher checks navigation and the selected Lead before issuance,
+   on return and immediately before opening the form. A detected change
+   discards the result. The launcher never retries or asks to reopen a link.
    Keep credential URLs and form values out of logs and screenshots.
 3. Compare spelling and capitalization on the form with the confirmed CRM
    values. The [Zoho Forms Input Text Case setting](https://help.zoho.com/portal/en/kb/forms/field-types/field-properties/articles/field-properties)
@@ -63,6 +75,20 @@ cross-application handoff requires separate verification.
    Hours and services stay on the Lead. Do not invent contact information,
    grant consent or submit to finish a prefill check. Confirm the same
    behavior on the physical iPad before relying on this handoff in a visit.
+
+### If Start Free-Test Request does not open the form
+
+| Message | Meaning and next step |
+| --- | --- |
+| No link was requested | The launcher stopped before calling the issuer. Check the intended Lead, administrator access and CRM navigation. |
+| A link may have been issued | The launcher called the issuer but could not validate the response for the original Lead. Treat the request as unresolved. |
+| Link issued | The launcher validated the link but could not confirm that the form opened. A tab may already exist. |
+
+After either issuance outcome, check open tabs privately. Match the
+original Lead's CRM timeline to its Catalyst Journey and session before
+using any existing form. Do not request another link. If the original
+Lead or session cannot be verified, stop and leave the case for review.
+Apply the same steps if no tab appears and CRM shows no error.
 
 ## Current Journey-Core Profile
 
