@@ -12,9 +12,9 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | Priority and owner | Source and boundary | Observed outside tests | Next proof |
 | --- | --- | --- | --- |
 | v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery. A single account-bound reader now covers route, monitor and conversation checks in synthetic tests | No qualified receiving line, worker read grant or released assistant | Verify the extra read permissions, media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
-| v0.4 · Operator | Private tablet, timed screens and recovery after a lost Stop redirect | Owner confirmed the updated Safari link works and previously exercised Start, Stop and Clean display on iPad. Verified login redirect on desktop. Delayed loads and Stop recovery tested offline | Verify expiry and recovery on Safari, including a second visit and a stale display. Confirm fresh sign-in and saved bookmark reuse. Bind one approved call and measure setup, receipt and visible result |
+| v0.4 · Operator | Private tablet, timed screens and recovery after a lost Stop redirect | Development package and signed-out denial verified. Owner previously exercised Start, Stop and Clean display on iPad. Delayed loads and Stop recovery tested offline | Verify expiry and recovery on Safari, including a second visit and a stale display. Confirm fresh sign-in and saved bookmark reuse. Bind one approved call and measure setup, receipt and visible result |
 | v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with separate demo alias and independent receipt paths | Verified Development domain and sender. One send-only Connection. Empty restricted enrollment table verified. No connected mailbox reader or outgoing rule. The owner diagnostic is closed | Qualify grant, key enrollment and signed limited payload for the demo. Keep independent receipt, failure recovery and human acknowledgment as separate gates |
-| v0.5 · Assisted onboarding | [Live CRM Lead actions](../../src/zoho-crm/free-revenue-leak-test/README.md#verify-an-assisted-form-1-launch) use the existing assisted request path. [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) sandbox readers remain separate | Revised launcher verified in live CRM. The first saved response still lacks CRM acceptance | Preserve the held response. Use a separately approved fictional Lead and unique address for the next live check. Verify CRM readback, session consumption and iPad behavior |
+| v0.5 · Assisted onboarding | [Live CRM Lead actions](../../src/zoho-crm/free-revenue-leak-test/README.md#verify-an-assisted-form-1-launch) use the existing assisted request path. [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) sandbox readers remain separate | Desktop launch, both prefill pages, one saved entry, session consumption and the original Lead update verified for a separate fictional trial | Preserve the earlier duplicate rejection. Verify the iPad handoff separately. Qualification, conversion and signed setup remain open |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
 | v0.5 · Reports | [Reporting](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md) reconciles corrections and preserves every supporting call | Five saved Development queries matched the reviewed definitions and source references. Freshness and settled identities remain open | Reconcile the exact cohort, private versions, authenticated delivery, receipt and CRM results |
 | Later · Commercial operations | [Billing reconciliation](../../src/zoho-catalyst/billing-webhook-gateway/README.md) checks account and subscription evidence offline | Test catalog visible. Legacy receiver isolation, metering and Books test access unverified | Contain the legacy sender before matching events. Verify no provisioning, invitations or duplicate accounting effects |
@@ -148,6 +148,23 @@ fictional Lead, intake identifier and recent timeline were unchanged. No
 link was issued or form submitted during the update. The earlier desktop
 test does not establish navigation on this revision.
 
+**Separate assisted trial.** On a new approved fictional Lead, the same
+administrator action loaded four defaults. Independent CRM readback
+confirmed one service-area correction. Reload the Lead if the displayed
+value stays stale. One launch produced one matching session and prefill.
+Desktop Forms preserved the intended spelling and all three corrected ZIP
+codes including their leading zeros. Page two requested a visual challenge.
+Forms rejected the first CAPTCHA. After expiry the company was absent
+from All Entries, the session had no submission claim and the Lead had
+no consent or contact update.
+
+One approved reopening preserved the original intake ID. The desktop
+submission produced one saved entry. Catalyst consumed the same session
+row and CRM marked the same Lead **Free Test Requested**. The corrected
+ZIP codes, contact details, consent and After Hours Only choice matched
+on readback. No conversion or activation followed. Leave the earlier
+duplicate-email trial on hold. Do not repeat the accepted submission.
+
 **Assisted evidence in source.** The sandbox-only controller requires an
 exact CRM result for a repeated submitting claim and cannot dispatch the
 CRM update again. It has not replaced the earlier hosted revision. The
@@ -171,6 +188,13 @@ matched the reviewed archive file for file. Authentication stayed enabled,
 signed-out reads and submissions were denied, and both stored histories
 were unchanged. Authenticated desktop preview accepted company punctuation
 and round-the-clock hours. The package has no CRM writer or phone routing.
+
+After [PR #297](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/297),
+both builds and the downloaded Development operator matched across all
+133 files. Only the operator and tablet modules changed from the verified
+rollback archive. Signed-out Prepare and empty Start returned 401. The
+peer functions, storage permissions, histories and schedules were unchanged.
+Test lost Stop responses and stale displays on physical Safari separately.
 
 **Visit to call.** The [assignment-only worker](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-assignment.js)
 prepares one approved operator revision without granting the tablet

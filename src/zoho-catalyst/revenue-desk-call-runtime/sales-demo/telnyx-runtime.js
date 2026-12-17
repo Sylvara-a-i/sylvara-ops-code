@@ -597,7 +597,9 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
           if (type === 'call.dtmf.received') await effects.stopReservedLeg(stopKey(event), seal('leg', event.legId));
           throw error;
         }
-        if (!restored.state.playback && type !== 'call.dtmf.received') return 'hold';
+        // A caller can hang up after the verified answer but before playback.
+        // The leg veto alone is not the signed terminal observation.
+        if (!restored.state.playback && type !== 'call.dtmf.received' && type !== 'call.hangup') return 'hold';
         if (type === 'call.playback.ended' && !restored.state.playing) return 'hold';
         if (type === 'call.gather.ended' && !restored.state.gather) return 'hold';
         if (['call.conversation.created', 'call.conversation.ended'].includes(type)
@@ -631,6 +633,8 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         at, digest: seal('event', JSON.stringify(payload)) };
       if (prior) {
         check(prior.id === stamp.id && prior.at === at && prior.digest === stamp.digest);
+        // No completed consent gather means there is no request to settle.
+        if (type === 'call.hangup' && !step(key, 'call.gather.ended')) return 'replay';
         if (type === 'call.conversation.ended') await disconnect(event, key);
         if (['call.hangup', 'call.conversation.ended', 'call.conversation.created'].includes(type)
           && !step(key, 'blocked')) {
