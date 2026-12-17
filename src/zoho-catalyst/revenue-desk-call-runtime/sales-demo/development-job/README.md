@@ -26,7 +26,9 @@ approved sender, delivery or receipt.
    `{"mode":"verify_mail_connection"}`. The SDK can retry a transport read
    internally. The in-memory latch protects a single worker only.
 4. Check completion by the original Job ID and confirm project, pool,
-   target, retries and no notification. Verify the other functions, data
+   target, retries and no notification. Development reports the original
+   Job as its own parent. Reject a different parent or any retry count
+   above zero. Verify the other functions, data
    and schedules are unchanged. Keep only sanitized metadata. Never copy
    an authorization header into the console, a log or a receipt.
 5. On a timeout, discrepancy or unknown submission, hold and reconcile

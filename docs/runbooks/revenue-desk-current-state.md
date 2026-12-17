@@ -144,10 +144,20 @@ metadata, expiry and response handling. Runtime resolution, effective
 permissions, sender approval and an independently verified notification
 are separate evidence requirements.
 
+The first Development Mail Job package matched the reviewed build file
+for file. Independent Job readback showed failure with zero retries.
+Both that record and a prior successful Development Job identify the
+original Job as its own parent. The first guard rejected this shape in
+synthetic reproduction. The failure returned no stage information, so
+the exact hosted failure point remains unknown. The corrected source
+pins the original ID and rejects a different parent or any retry.
+The operator, peer functions, existing rows and schedules were unchanged.
+Keep the first check closed. No message was sent.
+
 **Demo alias arrival.** The Mail configuration screen offered an exact
 Delivered To, sender, subject prefix, all-conditions matching and limited
 data. No rule was saved. The Development inventory contains the operator
-and two proof functions. It has no Mail callback or call producer.
+and three private verification Jobs. It has no Mail callback or call producer.
 The [alias receiver](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#demo-alias-arrival)
 and linked tablet projection are source only. Synthetic verification covers
 signed arrival, wrong request, a policy change on restart, withdrawal and
