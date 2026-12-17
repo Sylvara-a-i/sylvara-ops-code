@@ -783,6 +783,14 @@ Only a signed creation event can populate the index. Store encrypted references 
 
 Use [createTelnyxRouteReader](telnyx-route.js) for `telnyx.readRoute`. Supply a pinned account reference, private digest key, clock, bounded timeout, managed GET-only client and independently authenticated `readApproval`. The client denies redirects and retries and returns the verified account reference with the HTTP status and parsed body. Compare the grant both before and after reading the sole number, voice settings, voicemail, Call Control application, notice media, current assistant, exact assistant version and [traffic routing rules](https://developers.telnyx.com/api-reference/assistants/get-canary-deploy). Use `routeConfigurationDigest` version 2 on all eight separately approved resources. Preserve neither private instructions nor provider secrets in evidence. Missing, contradictory, expired or multiple records stop admission. A live read must establish the actual response shapes before enabling any route.
 
+If the [conversation metadata](https://developers.telnyx.com/api-reference/conversations/list-conversations)
+includes a call control ID, compare it with the original signed call identity
+at creation and on every recovered lookup. Reject a different session, leg
+or control ID, including a malformed value. Keep the control handle out of
+the index. Missing optional metadata cannot replace the independent evidence
+above. During isolated acceptance verify one matching read, then a conflicting
+read after restart. Expect no new request or notification on conflict.
+
 Discard any earlier seven-resource approval. Require the same assistant,
 an empty rules array and ordered creation and update times within the approved
 observation. [Targeted routing](https://developers.telnyx.com/docs/inference/ai-assistants/version-testing-traffic-distribution)
