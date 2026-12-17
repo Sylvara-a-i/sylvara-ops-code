@@ -546,7 +546,17 @@ test('an authenticated revision clears only its predecessor, never a later visit
   const ops = await s.visit('/operations');
   assert.equal(watch(ops), watch(request));
   assert.equal((await s.visit('/stop', { proof: watch(ops) })).statusCode, 409);
-  await s.visit('/stop', { proof: ops.token });
+  assert.equal((await s.visit('/stop', { proof: ops.token })).statusCode, 303);
+  // Lose the redirect and recover through a fresh authenticated read, without posting Stop again.
+  for (const path of ['/operations', '/request']) {
+    const recovered = await s.visit(path);
+    assert.equal(recovered.statusCode, 200);
+    assert.match(recovered.body, /No active visit/);
+    assert.equal(clear(recovered), watch(display));
+    assert.match(recovered.body, /<script\b/i);
+    assert.equal(s.writes, 2);
+  }
+  assert.equal(clear(await s.visit(previous)), undefined);
   const stopped = await s.visit('/prepare');
   assert.equal(clear(stopped), watch(display));
   assert.notEqual(watch(stopped), watch(display));

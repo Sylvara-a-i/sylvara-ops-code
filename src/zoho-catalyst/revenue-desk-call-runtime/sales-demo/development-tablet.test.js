@@ -184,11 +184,11 @@ function browser() {
     const attributes = html.match(/<body([^>]*)>/)[1];
     const dataset = Object.fromEntries([...attributes.matchAll(/data-([a-z-]+)="([^"]+)"/g)]
       .map(([, key, value]) => [key.replace(/-([a-z])/g, (_, c) => c.toUpperCase()), value]));
-    const body = { dataset, children: [{ textContent: 'Visible visit' }],
+    const body = { dataset, hidden: attributes.includes(' hidden'), children: [{ textContent: 'Visible visit' }],
       hasAttribute: name => attributes.includes(' ' + name),
       replaceChildren(...items) { this.children = items; }, append(item) { this.children.push(item); } };
     const window = new EventTarget();
-    window.performance = { now: () => elapsed };
+    window.performance = { now: typeof elapsed === 'function' ? elapsed : () => elapsed };
     const createElement = tag => Object.assign(new EventTarget(), { tag, append(...items) { this.children = items; },
       replaceChildren(...items) { this.children = items; }, setCustomValidity(message) { this.error = message; } });
     const form = createElement('form');
@@ -459,6 +459,32 @@ test('replacement, same-visit refresh and an unconfirmed closure have distinct e
   assert.equal(replacement.body.children[0].textContent, 'Visible visit');
 });
 
+test('a Stop recovered on Request or Operations clears the original display even if a new visit opens first', () => {
+  const original = 'a'.repeat(64), stop = 'b'.repeat(64), next = 'c'.repeat(64);
+  const recovery = { visit: null, request: null, closed: 'stopped', visitRevision: stop, previousRevision: original };
+  for (const page of ['request', 'operations']) {
+    const { open, deliver, messages, channels } = browser();
+    const old = open('display', { visitRevision: original });
+    const recovered = open(page, recovery);
+    assert.match(recovered.html, /No active visit/);
+    assert.equal(messages.length, 1);
+    assert.equal(channels.size, 1); // Recovery only broadcasts, with no retained listener.
+    const fresh = open('display', { visitRevision: next, previousRevision: stop });
+    deliver(messages[0]);
+    assert.match(old.body.children[0].textContent, /^Visit changed/);
+    assert.equal(fresh.body.children[0].textContent, 'Visible visit');
+    assert.equal(messages.length, 1);
+    for (const api of [null, class Disabled { constructor() { throw new Error('unavailable'); } }]) {
+      assert.match(open(page, recovery, api).html, /No active visit/);
+    }
+    for (const patch of [{ closed: undefined }, { closed: 'expired' }, { previousRevision: undefined },
+      { visitRevision: undefined }, { visitRevision: original }]) {
+      assert.doesNotMatch(render(page, { ...recovery, ...patch }), /data-clear=|<script\b/i);
+    }
+  }
+  for (const page of ['display', 'proof', 'sample']) assert.doesNotMatch(render(page, recovery), /data-clear=|<script\b/i);
+});
+
 test('hidden, restored and expired screens stay cleared without messaging APIs or background reads', () => {
   for (const api of [null, class Disabled { constructor() { throw new Error('unavailable'); } }]) {
     const { open } = browser();
@@ -483,6 +509,34 @@ test('hidden, restored and expired screens stay cleared without messaging APIs o
     const form = open('prepare', { visit: null, visitRevision: 'a'.repeat(64) }, api);
     form.restore();
     assert.equal(form.body.className, 'closed');
+  }
+});
+
+test('unlinked visits start hidden without JavaScript and spend navigation time before appearing', () => {
+  const { open } = browser();
+  const options = { visit: { ...visit, expiresAt: now + 500 }, request: null, assignment: 'unassigned' };
+  for (const page of ['prepare', 'operations', 'request', 'display']) {
+    assert.match(render(page, options), /<body[^>]*data-lifetime="500" hidden/);
+    const visible = open(page, options, null, 100.1);
+    assert.equal(visible.body.hidden, false);
+    assert.deepEqual(visible.timers.map(timer => timer.delay), [399]);
+    const expired = open(page, options, null, 1000);
+    assert.equal(expired.body.hidden, false);
+    assert.match(expired.body.children[0].textContent, /^Visit expired/);
+    assert.equal(expired.timers.length, 0);
+  }
+  assert.doesNotMatch(render('prepare', { visit: null }), /<body[^>]* hidden/);
+});
+
+test('missing or invalid elapsed time cannot reveal linked or unlinked private details', () => {
+  const { open } = browser();
+  for (const elapsed of [NaN, Infinity, -1, '0', null, () => undefined, () => { throw new Error('clock unavailable'); }]) {
+    for (const options of [{ assignment: 'linked', linkedUntil: now + 5000 }, { assignment: 'unassigned', request: null }]) {
+      const tab = open('display', options, null, elapsed);
+      assert.equal(tab.body.hidden, false);
+      assert.match(tab.body.children[0].textContent, /expired/);
+      assert.equal(tab.timers.length, 0);
+    }
   }
 });
 
@@ -513,7 +567,7 @@ test('linked views expire at the telephone deadline including page load time', (
   pending.timers[0].fn();
   assert.equal(pending.body.children.length, 1);
   const setup = open('prepare', { assignment: 'linked', linkedUntil }, null, 5000);
-  assert.deepEqual(setup.timers.map(timer => timer.delay), [72000]);
+  assert.deepEqual(setup.timers.map(timer => timer.delay), [67000]);
 });
 
 test('the unassigned clean view explains a practice setup and never shows operator controls', () => {
