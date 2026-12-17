@@ -966,7 +966,7 @@ test("concurrent reissue keeps one version-fenced winner and one durable journey
   assert.equal(selected.adapter.rows[0].LAST_OUTCOME, "reissued");
 });
 
-test("exact crash retry resumes while a stale CRM edit remains fenced", async () => {
+test("a claimed submission with no verified CRM result cannot resume dispatch after a crash", async () => {
   const selected = fixture();
   const prepared = await prepare(selected);
   const session = await selected.dependencies.sessionStore.readByPrefillId(prepared.prefillId);
@@ -977,10 +977,74 @@ test("exact crash retry resumes while a stale CRM edit remains fenced", async ()
   await selected.dependencies.sessionStore.beginSubmission(
     session, fingerprint, selected.records.get(RECORD_ID).Modified_Time,
   );
-  const resumed = await submit(selected, prepared);
-  assert.equal(resumed.body.replayed, true);
-  assert.equal(selected.events.filter(([name]) => name === "update").length, 1);
+  const original = { ...selected.adapter.rows[0] };
+  for (const time of [NOW, Date.parse(original.EXPIRES_AT) + 1]) {
+    selected.setNow(time);
+    await assert.rejects(() => submit(selected, prepared), (error) =>
+      error.status === 409 && error.publicCode === "submission_in_progress" && error.ambiguous);
+    assert.deepEqual(selected.adapter.rows[0], original);
+  }
+  assert.equal(selected.events.filter(([name]) => name === "update").length, 0);
+});
 
+test("a rejected CRM update cannot be retried by the same or an edited Forms callback", async () => {
+  const selected = fixture();
+  const prepared = await prepare(selected);
+  let attempts = 0;
+  selected.dependencies.crmClient.completeAssistedSubmission = async () => {
+    attempts++;
+    throw new Error("synthetic duplicate rejection");
+  };
+  await assert.rejects(() => submit(selected, prepared));
+  const original = { ...selected.adapter.rows[0] };
+  assert.equal(original.STATUS, "submitting");
+  selected.setNow(Date.parse(original.EXPIRES_AT) + 1);
+  await assert.rejects(() => submit(selected, prepared), { publicCode: "submission_in_progress" });
+  await assert.rejects(() => submit(selected, prepared, "submission_001", {
+    formData: formData({ email: "edited@example.invalid" }),
+  }), { publicCode: "submission_conflict" });
+  await assert.rejects(() => submit(selected, prepared, "submission_002"),
+    { publicCode: "submission_conflict" });
+  assert.equal(attempts, 1);
+  assert.deepEqual(selected.adapter.rows[0], original);
+});
+
+test("readback after lost completion uses the original claim time and checks the whole CRM result", async () => {
+  for (const outcome of ["matched", "partial", "other_journey", "recovery", "revoked"]) {
+    const selected = fixture();
+    const prepared = await prepare(selected);
+    const crm = selected.dependencies.crmClient;
+    const write = crm.completeAssistedSubmission;
+    const record = selected.records.get(RECORD_ID);
+    crm.completeAssistedSubmission = async (...args) => {
+      await write(...args);
+      record.Modified_Time = "2026-08-29T12:00:01.000Z";
+      throw new Error("synthetic lost readback");
+    };
+    await assert.rejects(() => submit(selected, prepared));
+    const row = selected.adapter.rows[0];
+    assert.equal(row.STATUS, "submitting");
+    selected.setNow(Date.parse(row.EXPIRES_AT) + 1);
+    if (outcome === "partial") record.Free_Test_Contact_Consent = false;
+    if (outcome === "other_journey") record.Intake_Submission_ID = "journey_synthetic_002";
+    if (outcome === "recovery") row.LAST_OUTCOME = `r1_${"a".repeat(40)}_00000000000040008000000000000000`;
+    if (outcome === "revoked") row.REVOKED_AT = new Date(NOW).toISOString();
+    const original = { ...row };
+    if (outcome === "matched") {
+      assert.deepEqual((await submit(selected, prepared)).body, { ok: true, replayed: true });
+      assert.equal(row.STATUS, "consumed");
+      for (const key of ["SUBMISSION_CLAIM_ID", "SUBMISSION_FINGERPRINT", "SUBMISSION_STARTED_AT"]) {
+        assert.equal(row[key], original[key]);
+      }
+    } else {
+      await assert.rejects(() => submit(selected, prepared), (error) => error.status === 409, outcome);
+      assert.deepEqual(row, original);
+    }
+    assert.equal(selected.events.filter(([name]) => name === "update").length, 1);
+  }
+});
+
+test("a stale CRM edit remains fenced before an initial submission", async () => {
   const stale = fixture();
   const stalePrepared = await prepare(stale);
   stale.records.get(RECORD_ID).Modified_Time = "2026-08-29T12:01:00.000Z";

@@ -434,7 +434,7 @@ test("a local Connection timeout is not reported as a provider HTTP response", a
 
 test("CRM write rejection keeps safe diagnostics without retrying or leaking its payload", async () => {
   const privateText = "synthetic-private-write-canary";
-  for (const code of ["INVALID_DATA", privateText]) {
+  for (const code of ["INVALID_DATA", "DUPLICATE_DATA", privateText]) {
     let puts = 0;
     const diagnostics = [];
     const crm = fixture(async (url, options) => {
@@ -452,7 +452,7 @@ test("CRM write rejection keeps safe diagnostics without retrying or leaking its
       assert.equal(error.publicCode, "reconciliation_required");
       assert.equal(error.ambiguous, true);
       assert.deepEqual(error.diagnostic, {
-        stage: "crm_write", httpStatus: 400, providerCode: code === "INVALID_DATA" ? code : null,
+        stage: "crm_write", httpStatus: 400, providerCode: code === privateText ? null : code,
       });
       assert.equal(JSON.stringify(error).includes(privateText), false);
       return true;

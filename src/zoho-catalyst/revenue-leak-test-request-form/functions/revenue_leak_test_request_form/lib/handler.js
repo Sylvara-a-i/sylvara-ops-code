@@ -384,6 +384,11 @@ async function submit(body, dependencies) {
     normalizedFormData,
     dependencies.config.tokenPepper,
   );
+  if (session.revokedAt || (session.status === "submitting" && session.lastOutcome !== "submission_started")) {
+    throw new ControllerError("Assisted claim is unavailable for ordinary submission", {
+      status: 409, publicCode: "session_state_invalid",
+    });
+  }
   if (session.status === "consumed") {
     await dependencies.sessionStore.beginSubmission(session, fingerprint);
     return response(200, { ok: true, replayed: true }, "submission", "replayed");
@@ -393,37 +398,30 @@ async function submit(body, dependencies) {
     session.recordId,
   );
   dependencies.crmClient.assertJourney(record, session.journeyId);
-  if (dependencies.crmClient.recordVersion(record) !== session.crmRecordVersion) {
+  const version = dependencies.crmClient.recordVersion(record);
+  if (session.status === "prefilled" && version !== session.crmRecordVersion) {
     throw new ControllerError("CRM record changed after prefill", {
       status: 409,
       publicCode: "record_stale",
     });
   }
-  const ownership = await dependencies.sessionStore.beginSubmission(
-    session,
-    fingerprint,
-    dependencies.crmClient.recordVersion(record),
-  );
+  const ownership = await dependencies.sessionStore.beginSubmission(session, fingerprint, version);
   const patch = buildCrmPatch(canonicalFormData, dependencies.config.assistedConstants, {
     journeyId: ownership.row.journeyId,
     submittedAt: ownership.row.submissionStartedAt,
   });
-  if (ownership.replayed && dependencies.crmClient.recordMatches(record, patch)) {
+  // A prior dispatch may have committed and advanced Modified_Time. Only the
+  // complete original patch can settle that claim. An unchanged version is
+  // never permission to dispatch again, even after a crash or rejection.
+  if (ownership.replayed) {
+    if (!dependencies.crmClient.recordMatches(record, patch)) {
+      throw new ControllerError("Submission requires independent reconciliation", {
+        status: 409, publicCode: "submission_in_progress", ambiguous: true,
+      });
+    }
     await dependencies.sessionStore.consume(ownership.row, fingerprint);
     return response(200, { ok: true, replayed: true }, "submission", "replayed");
   }
-  if (ownership.replayed &&
-      dependencies.crmClient.recordVersion(record) !== ownership.row.crmRecordVersion) {
-    const error = new Error("Submission ownership is already in progress");
-    error.publicCode = "submission_in_progress";
-    error.status = 409;
-    error.ambiguous = true;
-    throw error;
-  }
-  // A matching durable claim with an unchanged authoritative CRM version is a
-  // crash-safe resume, not a new submission. Reuse the original conditional
-  // write boundary; provider version fencing prevents concurrent retries from
-  // applying the patch more than once.
   await dependencies.crmClient.completeAssistedSubmission(
     ownership.row.crmModule,
     record,
@@ -431,7 +429,7 @@ async function submit(body, dependencies) {
     ownership.row.crmRecordVersion,
   );
   const completed = await dependencies.sessionStore.consume(ownership.row, fingerprint);
-  const replayed = ownership.replayed || completed.replayed;
+  const replayed = completed.replayed;
   return response(200, { ok: true, replayed },
     "submission", replayed ? "replayed" : "submitted");
 }

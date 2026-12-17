@@ -1880,12 +1880,15 @@ for (const [reason, change] of Object.entries({
 test("single-use private staging interface returns the bound initial Voice source only before transition", async t => {
   const { createSingleUseStagingReader } = require("./private-voice-evidence");
   const f = await singleFixture(t);
+  const { form1 } = inactivePreparation(f);
   const { command } = f.options;
   const reader = createSingleUseStagingReader(f.options);
   assert.deepEqual(Object.keys(reader), ["readStagingSource"]);
   await assert.rejects(() => reader.readStagingSource(command), unavailable);
+  assert.equal(form1.reads, 0);
   await f.commit();
   const verified = await reader.readStagingSource(structuredClone(command), { expectedDeploymentId: undefined });
+  assert.equal(form1.reads, 2);
   assert.equal(verified.deal.Modified_Time, f.state.live.deal.Modified_Time);
   assert.equal(verified.priorApproval, null);
   assert.equal(verified.bundle.session.VERIFIED_AT, f.rows.Sessions[0].VERIFIED_AT);
@@ -1898,6 +1901,37 @@ test("single-use private staging interface returns the bound initial Voice sourc
   f.state.staging.manualTransitionPending = false;
   await assert.rejects(() => reader.readStagingSource(command), unavailable);
   assert.equal(f.state.writes.length, 1);
+});
+
+test("single-use private Voice source withholds the bundle when the original assisted receipt changes", async t => {
+  const { createSingleUseStagingReader } = require("./private-voice-evidence");
+  const f = await singleFixture(t);
+  await f.commit();
+  const withoutLineage = createSingleUseStagingReader(f.options);
+  const { form1 } = inactivePreparation(f);
+  const reader = createSingleUseStagingReader(f.options);
+  await reader.readStagingSource(f.options.command);
+  form1.rows[0].REVOKED_AT = new Date(f.current.ms).toISOString();
+  await assert.rejects(() => reader.readStagingSource(f.options.command), unavailable);
+  assert.equal(form1.reads, 3);
+  await assert.rejects(() => withoutLineage.readStagingSource(f.options.command), unavailable);
+  assert.equal(f.state.writes.length, 1);
+});
+
+test("single-use private Voice source rejects conversion, claim or authorization drift before returning", async t => {
+  const { createSingleUseStagingReader } = require("./private-voice-evidence");
+  for (const drift of ["conversion", "claim", "authorization"]) {
+    const f = await singleFixture(t);
+    await f.commit();
+    inactivePreparation(f, (conversion, form1) => {
+      if (drift === "conversion") conversion.dealId = "1000000002";
+      if (drift === "claim") form1.rows[0].SUBMISSION_CLAIM_ID = "10000000-0000-4000-8000-000000000003";
+      if (drift === "authorization") f.state.staging.revoked = true;
+    });
+    const reader = createSingleUseStagingReader(f.options);
+    await assert.rejects(() => reader.readStagingSource(f.options.command), unavailable, drift);
+    assert.equal(f.state.writes.length, 1);
+  }
 });
 
 test("single-use rejects a late signing decision or lost independent CRM read before final append", async t => {
