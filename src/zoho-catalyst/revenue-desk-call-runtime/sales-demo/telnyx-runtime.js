@@ -198,21 +198,26 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     return { plan, state };
   }
 
-  async function verifySettlement(key, plan) {
+  async function verifySettlement(key, plan, expected) {
     if (!progress) return;
     // Confirmation and storage reads can outlive the active assignment.
     // Never change authority mid-join. Require fresh evidence on redelivery.
+    let observed;
+    const reread = expected && (async () => { observed = await finalConfirmation(key); });
     try {
       const cutoff = step(key, 'private_settlement');
       if (cutoff === null) {
-        await tablet.requireAssignment(plan);
+        await tablet.requireAssignment(plan, reread);
         ledger.active(plan);
       } else {
         const { answer } = await originalAnswer(null, key);
         const fresh = await tablet.terminalAssignment(answer, key);
         check(fresh.closedAt === cutoff && ledger.isClosed(plan) && isDeepStrictEqual(fresh.plan, plan));
+        if (reread) await reread();
       }
     } catch { throw new PendingRead(); }
+    // A different confirmation is a contradiction, not a missing approval.
+    if (expected) check(isDeepStrictEqual(expected, observed));
   }
 
   // A GET may rebuild the local projection and verify a prior claim. It
@@ -453,6 +458,22 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     }
   }
 
+  async function finalConfirmation(key, signal) {
+    signal?.throwIfAborted();
+    const observed = await read(config.readConfirmation, key);
+    signal?.throwIfAborted();
+    exact(observed, ['admissionKey', 'callbackNumber', 'confirmedAt', 'status']);
+    // A reader may reuse a mutable result. Snapshot all four scalar fields.
+    return Object.freeze({ ...observed });
+  }
+
+  async function verifyRequestCallback(row, signal) {
+    const { callbackNumber, confirmedAt } = JSON.parse(row.report);
+    const { admissionKey } = step(row.callKey, 'started');
+    check(isDeepStrictEqual(await finalConfirmation(row.callKey, signal),
+      { admissionKey, callbackNumber, confirmedAt, status: 'final_confirmed' }));
+  }
+
   async function settle(key, plan, readOnly = false, signal) {
     signal?.throwIfAborted();
     check(!step(key, 'blocked'));
@@ -468,14 +489,15 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     check(mapping.provider === 'telnyx' && mapping.admissionKey === started.admissionKey);
     const info = await verifyConversation(key, created.conversation, true);
     signal?.throwIfAborted();
-    const confirmed = await read(config.readConfirmation, key);
-    signal?.throwIfAborted();
-    exact(confirmed, ['admissionKey', 'callbackNumber', 'confirmedAt', 'status']);
+    const confirmed = await finalConfirmation(key, signal);
     const { callbackRef, ...details } = fields;
     check(confirmed.admissionKey === mapping.admissionKey && confirmed.status === 'final_confirmed'
       && typeof confirmed.callbackNumber === 'string' && seal('callback', key, confirmed.callbackNumber) === callbackRef
       && unixMillis(confirmed.confirmedAt, 'confirmation') >= created.at
       && confirmed.confirmedAt <= Math.min(ended.at, hangup.at));
+    async function reconfirm() {
+      check(isDeepStrictEqual(confirmed, await finalConfirmation(key, signal)));
+    }
     const duration = info.aiDurationMs;
     const usage = projectTelnyxUsage({ callKey: key, visitKey: plan.route.visitKey, conversationRef: created.conversation,
       configurationVersion: plan.route.binding.configurationVersion, aiDurationMs: duration,
@@ -488,7 +510,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     // event or separate SIP bridge is constructed for a same-leg conversation.
     const record = (kind, facts) => ledger.observe(plan, mapping,
       { kind, common, facts, digest: evidenceDigest(keySecret, { kind, common, facts }) });
-    await verifySettlement(key, plan);
+    await verifySettlement(key, plan, !readOnly && confirmed);
     if (progress && !readOnly) await progress.requireClear(key);
     signal?.throwIfAborted();
     check(!step(key, 'blocked'));
@@ -498,7 +520,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     const state = record('call_analyzed', report);
     if (!['created', 'replay'].includes(state)) return state;
     const row = ledger.current(plan);
-    if (!readOnly) await verifySettlement(key, plan);
+    if (!readOnly) {
+      if (progress) await verifySettlement(key, plan, confirmed);
+      else await reconfirm();
+    }
     if (progress) await progress.requireClear(key);
     check(!step(key, 'blocked'));
     if (!readOnly && put(key, 'request_claimed', row.payloadDigest)) {
@@ -522,25 +547,31 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     // assignment check belongs inside the exclusive notification claim.
     if (tablet && !(mail && needsMail) && !await confirmAssignment(plan)) return 'private_settlement';
     if (needsMail) {
+      await reconfirm();
       await verifyCarrier(plan);
       if (progress) await progress.requireClear(key);
       check(!step(key, 'blocked'));
       // Repeat only these reads after a managed Mail connection lookup.
       // Never write the winning claim or its progress checkpoint twice.
+      let dispatchOwner;
       async function confirmDispatch() {
-        await verifyCarrier(plan);
-        if (progress) await progress.requireClear(key);
-        await tablet.requireAssignment(plan);
+        await tablet.requireAssignment(plan, async () => {
+          await reconfirm();
+          if (mail) check(await effects.verifyNotification(ledger.current(plan)) === dispatchOwner);
+          await verifyCarrier(plan);
+          if (progress) await progress.requireClear(key);
+        });
         check(!step(key, 'blocked'));
         return true;
       }
       const outcome = await notifyOnce(plan, row, ledger, config, {
         confirmAssignment: mail && (() => confirmAssignment(plan)),
         confirmDispatch: mail && confirmDispatch,
-        beforeSend: tablet && (async winner => {
+        beforeSend: tablet ? async winner => {
           if (mail) await mail.beforeSend(plan, ledger.current(plan), winner);
+          dispatchOwner = winner;
           await confirmDispatch();
-        }),
+        } : reconfirm,
         afterSend: mail && (winner => mail.afterSend(plan, ledger.current(plan), winner)),
         recordAcceptance: accepted => put(key, 'mail_accepted', accepted),
       });
@@ -860,7 +891,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   if (t.tablet) {
     check(index);
     tablet = tabletReader({ config, ledger, plans, restore, verifyRoute: verifyCarrier, verifyConversation, step,
-      refreshReceipt, recoverResult: progress && recoverResult, progress, mail });
+      refreshReceipt, verifyRequestCallback, recoverResult: progress && recoverResult, progress, mail });
   }
   // Only a readResult projection is available to the receipt worker. It may
   // persist a verified inbox observation, never bind a visit or drive a call.

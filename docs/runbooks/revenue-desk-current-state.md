@@ -229,6 +229,16 @@ synthetic restart, changing the control ID previously allowed a request.
 It now holds before a request or notification. Verify this on the approved
 route alongside the independent consent and assistant release checks.
 
+**Final callback.** In synthetic tests a correction during the Mail
+connection lookup previously reached the sender with the older number.
+The [call worker](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/telnyx-runtime.js)
+now rechecks the call, final number, confirmation time and status when
+saving and notifying. A changed confirmation also holds a new alias
+observation and the current tablet view. Preserve previous delivery
+evidence and any spent send claim. The practice operator has no call
+reader. Qualify an immutable provider confirmation on the original leg
+and measure the complete path before connecting it.
+
 **Visit to call.** The [assignment-only worker](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-assignment.js)
 prepares one approved operator revision without granting the tablet
 telephone or Mail commands. Its two stored results are the visit link

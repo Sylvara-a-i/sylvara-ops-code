@@ -274,7 +274,7 @@ async function setup(t, useMail = false, watchdog, catalyst) {
         const result = { admissionKey: mapping.admissionKey, callbackNumber: state.confirmed,
           confirmedAt: record.start + 8300, status: 'final_confirmed' };
         state.confirmation = { callKey, result: { ...result } };
-        return [result];
+        return state.readConfirmation ? state.readConfirmation(result) : [result];
       }, ...edits });
     return { ...worker.telnyx, rows, ...(worker.callback && { callback: worker.callback }) };
   }
@@ -1220,6 +1220,32 @@ test('an alias arrival after a lost send response cannot promote the submission,
   assert.equal(f.state.submitted.length, 1);
 });
 
+test('a corrected callback holds alias arrival and display without erasing an earlier observation', async t => {
+  for (const existing of [false, true]) {
+    const fixture = await callbackRequest(t, { aliasOnly: true });
+    const { f, device, link } = fixture;
+    const post = aliasPost(fixture);
+    if (existing) assert.equal(await post(), 200);
+    const key = f.state.submitted[0].subject.split(' ').at(-1);
+    const arrival = createEffectRows(keySecret).digest('operation', 'alias_arrival', key);
+    let reads = 0;
+    // The display reads the arrival first. A new arrival then checks it
+    // independently just before the conditional insert.
+    f.provider.state.onRead = operation => {
+      if (operation === arrival && ++reads === (existing ? 1 : 2)) {
+        f.state.confirmation.result.callbackNumber = '+12025550107';
+      }
+    };
+    if (existing) {
+      const reader = createDevelopmentReceiptReader(aliasHost(fixture));
+      await assert.rejects(reader(device.scope, link, AbortSignal.timeout(5000), false));
+    } else assert.equal(await post(), 409);
+    assert.equal(f.state.confirmation.result.callbackNumber, '+12025550107');
+    assert.equal([...f.provider.rows.values()].filter(row => row.KIND === 'alias_arrival').length, Number(existing));
+    assert.equal(f.state.submitted.length, 1);
+  }
+});
+
 test('a stop or expiry during the last independent pair read prevents a new observation', async t => {
   for (const stop of [false, true]) {
     const fixture = await callbackRequest(t, { aliasOnly: true });
@@ -1925,10 +1951,103 @@ function assertNoDispatch(f, worker) {
   assert.ok(!worker.rows('DemoNotifications').some(row => row.status === 'accepted'));
 }
 
+test('a correction during request preparation cannot authorize a stale request or cold dispatch', async t => {
+  for (const boundary of ['local', 'shared']) {
+    const { f, device, next } = await separateWorkers(t);
+    await f.cold().tool(f.tool());
+    await next(f.ended(), 'waiting');
+    let confirmation;
+    let checks = 0;
+    // Reusing a mutable reader result must not change the original snapshot.
+    f.state.readConfirmation = row => [confirmation ??= row];
+    device.state.readApproval = () => {
+      if (confirmation && ++checks === (boundary === 'local' ? 1 : 2)) {
+        if (boundary === 'local') confirmation.callbackNumber = '+12025550107';
+        else confirmation.confirmedAt++;
+      }
+      return [device.state.authority];
+    };
+    const worker = f.cold();
+    const packet = f.hangup();
+    assert.equal(await worker.receive(packet), 'hold', boundary);
+    assert.equal(checks, boundary === 'local' ? 1 : 2);
+    if (boundary === 'local') assert.equal(worker.rows('DemoRequests').length, 0);
+    delete f.state.readConfirmation;
+    delete device.state.readApproval;
+    assert.equal(await f.cold().receive(packet), 'hold');
+    assert.ok(!f.provider.state.attempts.some(kind => ['request', 'notification', 'submission'].includes(kind)));
+    assert.equal(f.state.submitted.length, 0);
+  }
+});
+
+test('a changed confirmation after request or notification storage never dispatches on replay', async t => {
+  for (const boundary of ['request', 'notification']) {
+    const { f, next } = await separateWorkers(t);
+    await f.cold().tool(f.tool());
+    await next(f.ended(), 'waiting');
+    f.provider.state.pauseAction = boundary;
+    f.provider.state.pauseCommand = () => { f.state.confirmed = '+12025550107'; };
+    const packet = f.hangup();
+    const worker = f.cold();
+    assert.equal(await worker.receive(packet), 'hold', boundary);
+    delete f.provider.state.pauseAction;
+    f.state.confirmed = finalNumber;
+    await worker.receive(packet);
+    await f.cold().receive(packet);
+    const attempts = f.provider.state.attempts;
+    assert.equal(attempts.filter(kind => kind === 'request').length, 1);
+    assert.equal(attempts.filter(kind => kind === 'notification').length, boundary === 'notification' ? 1 : 0);
+    assert.equal(attempts.includes('submission'), false);
+    assert.equal(f.state.submitted.length, 0);
+  }
+});
+
+test('cold recovery before a notification claim must match the originally stored confirmation', async t => {
+  for (const changed of [false, true]) {
+    const { f, next } = await separateWorkers(t);
+    await f.cold().tool(f.tool());
+    await next(f.ended(), 'waiting');
+    f.provider.state.pauseAction = 'request';
+    f.provider.state.pauseCommand = () => { f.state.readConfirmation = () => []; };
+    const terminal = f.hangup();
+    assert.equal(await f.cold().receive(terminal), 'hold');
+    assert.equal(f.provider.state.attempts.includes('notification'), false);
+    delete f.provider.state.pauseAction;
+    delete f.state.readConfirmation;
+    if (changed) f.state.readConfirmation = row => [{ ...row, confirmedAt: row.confirmedAt + 1 }];
+    await f.cold().receive(terminal);
+    delete f.state.readConfirmation;
+    await f.cold().receive(terminal);
+    assert.equal([...f.provider.rows.values()].filter(row => row.KIND === 'request').length, 1);
+    assert.equal(f.state.submitted.length, changed ? 0 : 1);
+    assert.equal(f.provider.state.attempts.filter(kind => kind === 'notification').length, changed ? 0 : 1);
+  }
+});
+
+test('a correction during the last tablet approval after claiming mail prevents a stale send', async t => {
+  const { f, device, next } = await separateWorkers(t);
+  await f.cold().tool(f.tool());
+  await next(f.ended(), 'waiting');
+  let approvals = 0;
+  device.state.readApproval = () => {
+    if (f.provider.state.attempts.includes('notification') && ++approvals === 2) f.state.confirmed = '+12025550107';
+    return [device.state.authority];
+  };
+  const terminal = f.hangup();
+  assert.equal(await f.cold().receive(terminal), 'hold');
+  assert.equal(approvals, 2);
+  delete device.state.readApproval;
+  f.state.confirmed = finalNumber;
+  await f.cold().receive(terminal);
+  assert.equal(f.provider.state.attempts.filter(kind => kind === 'notification').length, 1);
+  assert.equal(f.state.submitted.length, 0);
+});
+
 test('the private sender rechecks carrier, remote veto and tablet after SDK lookup without a second claim', async t => {
   let posts = 0;
   t.mock.method(require('node:https'), 'request', () => { posts++; throw new Error('Synthetic boundary'); });
-  for (const fault of ['carrier', 'remote', 'tablet', 'none']) {
+  for (const fault of ['carrier', 'remote', 'tablet', 'number', 'approval', 'timestamp', 'missing',
+    'owner', 'late', 'stoppedDuringRead', 'none']) {
     const { f, device, env, post, terminal } = await callbackRequest(t, { aliasOnly: true, deferTerminal: true });
     let reads = 0;
     let warning;
@@ -1936,6 +2055,19 @@ test('the private sender rechecks carrier, remote veto and tablet after SDK look
       credential: { strictScope: true, getCurrentUser: () => 'admin' },
       connections: () => ({ async getConnectionCredentials() {
         reads++;
+        if (fault === 'number') f.state.confirmed = '+12025550107';
+        if (fault === 'approval') device.state.readApproval = () => {
+          f.state.confirmed = '+12025550107';
+          return [device.state.authority];
+        };
+        if (fault === 'timestamp') f.state.readConfirmation = row => [{ ...row, confirmedAt: row.confirmedAt + 1 }];
+        if (fault === 'missing') f.state.readConfirmation = () => [];
+        if (fault === 'stoppedDuringRead') f.state.readConfirmation = row => { device.stop(); return [row]; };
+        if (fault === 'owner') f.state.readConfirmation = row => {
+          f.provider.state.hideKind = 'notification';
+          return [row];
+        };
+        if (fault === 'late') f.state.readConfirmation = row => { f.state.at += 5000; return [row]; };
         if (fault === 'carrier') f.pin.status = 'withdrawn';
         if (fault === 'tablet') device.stop();
         if (fault === 'remote') warning = await post(f.tool({ sensitive_data_detected: true }),
@@ -1954,6 +2086,14 @@ test('the private sender rechecks carrier, remote veto and tablet after SDK look
     assert.equal(f.provider.state.attempts.filter(kind => kind === 'notification').length, 1);
     const mail = await f.provider.open().readProgressBatch({ callKey: f.state.confirmation.callKey, group: 'mail' });
     assert.ok(mail.mail_claim);
+    if (['number', 'approval', 'timestamp', 'missing', 'owner', 'late'].includes(fault)) {
+      delete f.state.readConfirmation;
+      delete device.state.readApproval;
+      delete f.provider.state.hideKind;
+      f.state.confirmed = finalNumber;
+      await post(terminal);
+      assert.equal(f.provider.state.attempts.filter(kind => kind === 'notification').length, 1);
+    }
     assert.equal(f.state.submitted.length, 0);
   }
 });
@@ -2133,6 +2273,24 @@ test('fresh workers reconstruct every event through the protected tablet with on
     /Alex Sample|Example Lane|555010|Harbor|synthetic-leg|session-a|leg-a|turn history|private fixture/);
   device.stop();
   await assert.rejects(view());
+});
+
+test('a correction during the final tablet approval holds an otherwise verified cold result', async t => {
+  const { f, link, device, next } = await separateWorkers(t);
+  await f.cold().tool(f.tool());
+  await next(f.ended(), 'waiting');
+  await next(f.hangup(), 'created');
+  let approvals = 0;
+  let reads = 0;
+  f.state.readConfirmation = row => { reads++; return [row]; };
+  device.state.readApproval = () => {
+    if (reads && ++approvals === 3) f.state.confirmed = '+12025550107';
+    return [device.state.authority];
+  };
+  await assert.rejects(f.cold().tablet.readResult(device.scope, link));
+  assert.equal(approvals, 3);
+  assert.equal(f.state.submitted.length, 1);
+  assert.equal(f.provider.state.attempts.filter(kind => kind === 'request').length, 1);
 });
 
 test('cold receipt readers batch call and mail progress but recheck authority after each read', async t => {
