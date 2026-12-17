@@ -118,6 +118,16 @@ function buildFreeTestReport(input, now = Date.now(), privateCallDetails = null,
   requireCondition(handled.length === final.CALLS_CAPTURED
     && handled.length === deployment.HANDLED_COUNT
     && final.CALL_LIMIT === deployment.CALL_LIMIT, 'REPORT_TOTALS_CONFLICT');
+  // Matching rowsets can still describe an impossible cutoff. The runtime
+  // gives expiry precedence, even when admitted calls settle above the limit.
+  requireCondition(final.CALL_LIMIT === runtimeContract.handled_call_limit
+    && Date.parse(deployment.EXPIRES_AT) - Date.parse(deployment.ACTUAL_START_AT)
+      === runtimeContract.test_duration_days * 86_400_000, 'REPORT_LIMIT_CONFLICT');
+  if (deployment.STOP_REASON === 'call_limit_reached') requireCondition(
+    handled.length >= final.CALL_LIMIT && deployment.STOPPED_AT < deployment.EXPIRES_AT,
+    'REPORT_LIMIT_CONFLICT');
+  if (deployment.STOP_REASON === 'seven_day_limit_reached') requireCondition(
+    deployment.STOPPED_AT === deployment.EXPIRES_AT, 'REPORT_LIMIT_CONFLICT');
   // Reconcile supplied overshoot evidence, but do not enrich historical facts
   // that predate this optional field from the displayed totals alone.
   if (Object.hasOwn(final, 'IN_FLIGHT_OVERSHOOT')) requireCondition(
