@@ -128,6 +128,17 @@ from the intake itself. Pass the approved postal snapshot when resolving
 coverage. A missing decision cannot qualify a job. Reject coverage
 confirmed after admission.
 
+For a new cohort, pin `requestKindRequired: true` in the admission binding.
+Both readers must attest the same `requestKind` on the final request.
+`new_service_request` can qualify even for a returning caller.
+`existing_job_follow_up` and `unknown` cannot contribute a new opportunity.
+Do not remove the flag on replay or infer intent from customer history.
+Preserve existing signed cohorts under their original scope. The CRM
+existing-customer count describes one outcome category, not every returning
+caller. Track urgency, requested callbacks and office work separately.
+Keep raw intent out of Analytics. These facts cannot prove a booking,
+recovered job, completed callback or revenue.
+
 The unique request owner and per-admission receipt select the projection.
 One versioned update advances the counted call from version 2 to 3 without
 touching its count or terminal timing. The receipt preserves the original
@@ -143,6 +154,31 @@ and the two independent source journals. Withhold reporting and have the
 operator compare the signed source revisions before approving any repair.
 Neither arrival order nor a repeated event resolves contradictory evidence.
 
+For competing signed classifications of one admission, the worker records
+one `telnyx_dispute` receipt with keyed commitments. Both inventory reads
+reject a disputed deployment. Verify this by racing two final decisions,
+dropping the acknowledgment, replaying the winning terminal and checking
+that the original count survives while report preparation remains blocked.
+If the dispute write itself cannot be verified, stop report processing and
+reconcile both source journals manually. A missing row cannot prove agreement.
+
+**Connected calls without a request.** Use a separate `recordDisposition()`
+composition with the original admission and terminal readers plus
+`readDisposition` and `readDispositionConfirmation`. The terminal and admission
+signers must independently attest the same fresh challenge, exact connected
+call, conversation, admission and terminal evidence. Require both decisions
+to say `no_request_final`, outcome `caller_abandoned` or `spam`, requested
+action `none` and the same explicit office follow-up (`none` or `review`).
+Silence, an empty transcript and missing callback evidence do not qualify.
+
+This decision competes for the same unique intake receipt. It advances
+the counted call to version 3 without creating a request or a notification.
+A concurrent request owner or contradictory evidence holds reconciliation.
+Preserve the original evidence and stop the affected workers. Test one
+request, one abandonment requiring review and one spam call together.
+Require three captures, one requested callback, one potential new job
+and two office follow-ups when the request also needs follow-up.
+
 For a closed test, repeat with delayed intake, two calls claiming the same
 request, a lost reply and a changed owner. Require one projection and the
 same total calls. A changed inventory invalidates earlier preparation.
@@ -154,8 +190,9 @@ has been qualified by these synthetic tests.
 During a controlled settlement check, deliver the terminal event while
 late intake advances the counted call from version 2 to version 3.
 Repeat on a duplicate after expiry. Both paths must verify the original
-count window. Accept version 3 only with its matching intake and request
-evidence. Require one connected call, one intake and no notification.
+count window. Require the signed version 3 receipt and, for a service
+request, the matching request owner. Require one connected call, one
+analysis receipt and no notification from settlement.
 Only the acknowledged insert winner reports a new intake. A lost reply
 can establish recovery by readback, without a fresh insert. Conflicting
 receipts or invalid count times require reconciliation.
