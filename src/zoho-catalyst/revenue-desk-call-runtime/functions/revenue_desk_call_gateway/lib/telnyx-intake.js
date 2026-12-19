@@ -2,18 +2,38 @@
 
 const { canonicalJson } = require('./analytics-outbox');
 const { assertOutcomeUrgencyConsistency } = require('./analysis');
+const { CONTRACT } = require('./contracts');
 const { serviceAreaDecision } = require('./service-area-tool');
 const { invariant } = require('./errors');
 
-// The protected request remains with the intake service. Only its opaque
-// identity and the final callback commitment cross both signing boundaries.
-const COMMON = ['scope', 'admissionDigest', 'admissionSeal', 'terminalDigest', 'conversationRef',
-  'challenge', 'observedAt', 'status', 'requestRef', 'callbackRef', 'confirmedAt'];
+// Keep protected request details with the intake service. Both signers
+// attest its opaque identity, final callback and, when enabled, request kind.
+const OBSERVATION = ['scope', 'admissionDigest', 'admissionSeal', 'terminalDigest', 'conversationRef',
+  'challenge', 'observedAt', 'status'];
+const COMMON = [...OBSERVATION, 'requestRef', 'callbackRef', 'confirmedAt'];
 const INTAKE = [...COMMON, 'service', 'zip', 'addressKind', 'customerType', 'urgency', 'requestedAction', 'capturedAt'];
+const REQUEST_KINDS = new Set(CONTRACT.optional_handoff_analysis.request_kind.values);
+const DISPOSITION = [...OBSERVATION, 'outcome', 'requestedAction', 'officeFollowUp'];
+const NON_REQUESTS = ['caller_abandoned', 'spam'];
 const PROJECTION = ['outcome', 'customerType', 'urgency', 'officeFollowUpRequired'];
 
 function check(ok) {
   invariant(ok, 'TELNYX_EVIDENCE_HELD', 'Telnyx intake is unavailable or inconsistent.', { httpStatus: 409 });
+}
+
+function eligibleOutcome({ customerType, requestedAction, requestKind, urgency }) {
+  // Only the legacy scope permits an absent field. Retain its original
+  // outcome on replay and never add a request kind to those receipts.
+  const legacy = requestKind === undefined;
+  if (legacy && customerType === 'existing') return 'existing_customer';
+  if (requestKind === 'existing_job_follow_up') {
+    return customerType === 'existing' ? 'existing_customer' : 'unresolved';
+  }
+  if (requestedAction === 'information') return 'other_general_inquiry';
+  if (requestedAction === 'callback' && (legacy || requestKind === 'new_service_request')) {
+    return urgency === 'urgent' ? 'urgent_potential_job' : 'potential_job';
+  }
+  return 'unresolved';
 }
 
 function classify(configuration, intake, postalSnapshot) {
@@ -32,11 +52,7 @@ function classify(configuration, intake, postalSnapshot) {
   let outcome = 'unresolved';
   if (unsupported) outcome = 'unsupported_service';
   else if (area.status === 'ineligible') outcome = 'out_of_area';
-  else if (supported && area.status === 'eligible') {
-    if (customerType === 'existing') outcome = 'existing_customer';
-    else if (requestedAction === 'callback') outcome = urgency === 'urgent' ? 'urgent_potential_job' : 'potential_job';
-    else if (requestedAction === 'information') outcome = 'other_general_inquiry';
-  }
+  else if (supported && area.status === 'eligible') outcome = eligibleOutcome(intake);
   assertOutcomeUrgencyConsistency(outcome, urgency, 'TELNYX_EVIDENCE_HELD');
   const callbackRequested = requestedAction === 'callback';
   return { outcome, customerType, urgency, callbackRequested, officeFollowUpRequired: callbackRequested
@@ -45,19 +61,31 @@ function classify(configuration, intake, postalSnapshot) {
 
 // Challenges prove fresh observation, not a different business result on
 // each replay. Never put addresses, phone numbers or provider IDs in the row.
-async function verifiedIntake({ input, reference, terminal, terminalDigest, configuration,
-  signedRead, seal, started, now, maxAge, timeout }) {
-  const [request, confirmation] = await Promise.all([
-    signedRead(input.readIntake, input.terminalKey, 'intake', INTAKE, reference, timeout),
-    signedRead(input.readConfirmation, input.admissionKey, 'confirmation', COMMON, reference, timeout),
+async function verifiedPair({ input, reference, terminal, terminalDigest, signedRead, started, now, maxAge, timeout },
+  source, reviewer) {
+  const rows = await Promise.all([
+    signedRead(source.read, input.terminalKey, source.kind, source.fields, reference, timeout),
+    signedRead(reviewer.read, input.admissionKey, reviewer.kind, reviewer.fields, reference, timeout),
   ]);
   const end = now();
   check(end >= started && end - started <= maxAge);
-  for (const row of [request, confirmation]) {
+  for (const row of rows) {
     check(Number.isSafeInteger(row.observedAt) && row.observedAt >= started && row.observedAt <= end
       && Object.entries(reference).every(([name, value]) => row[name] === value)
       && row.admissionSeal === terminal.admissionSeal && row.terminalDigest === terminalDigest
       && row.conversationRef === terminal.conversationRef);
+  }
+  return rows;
+}
+
+async function verifiedIntake(context) {
+  const { input, terminal, configuration, requestKindRequired, seal } = context;
+  const withIntent = fields => requestKindRequired ? [...fields, 'requestKind'] : fields;
+  const [request, confirmation] = await verifiedPair(context,
+    { read: input.readIntake, kind: 'intake', fields: withIntent(INTAKE) },
+    { read: input.readConfirmation, kind: 'confirmation', fields: withIntent(COMMON) });
+  if (requestKindRequired) {
+    check(REQUEST_KINDS.has(request.requestKind) && request.requestKind === confirmation.requestKind);
   }
   check(request.status === 'complete' && confirmation.status === 'confirmed_final'
     && ['requestRef', 'callbackRef'].every(name => typeof request[name] === 'string'
@@ -69,10 +97,33 @@ async function verifiedIntake({ input, reference, terminal, terminalDigest, conf
   const { challenge, observedAt, ...stable } = request;
   return { requestDigest: seal('intake-request', request.requestRef),
     intakeDigest: seal('confirmed-intake', canonicalJson(stable)),
+    ...(requestKindRequired ? { requestKind: request.requestKind } : {}),
     ...classify(configuration, request, input.postalSnapshot) };
 }
 
+// A completed conversation with no request still counts. Both sources must
+// attest the same final decision, including absence of a callback request.
+// A short call, incomplete analysis or missing confirmation proves none of it.
+async function verifiedDisposition(context) {
+  const { input, seal } = context;
+  const [source, reviewer] = await verifiedPair(context,
+    { read: input.readDisposition, kind: 'disposition', fields: DISPOSITION },
+    { read: input.readDispositionConfirmation, kind: 'disposition_confirmation', fields: DISPOSITION });
+  check([source, reviewer].every(row => row.status === 'no_request_final' && row.requestedAction === 'none')
+    && NON_REQUESTS.includes(source.outcome) && source.outcome === reviewer.outcome
+    && ['none', 'review'].includes(source.officeFollowUp) && source.officeFollowUp === reviewer.officeFollowUp);
+  const { challenge, observedAt, ...stable } = source;
+  return { intakeDigest: seal('confirmed-disposition', canonicalJson(stable)), noRequest: true,
+    outcome: source.outcome, callbackRequested: false, officeFollowUpRequired: source.officeFollowUp === 'review' };
+}
+
 function projection(data) {
+  if (data.noRequest === true) {
+    check(NON_REQUESTS.includes(data.outcome) && data.callbackRequested === false
+      && typeof data.officeFollowUpRequired === 'boolean');
+    return { noRequest: true, outcome: data.outcome, callbackRequested: false,
+      officeFollowUpRequired: data.officeFollowUpRequired };
+  }
   const fields = Object.fromEntries(PROJECTION.map(name => [name, data[name]]));
   // Historical receipts attest follow-up only. An urgent or existing customer
   // can require an office review without having requested a callback.
@@ -80,7 +131,11 @@ function projection(data) {
     check(typeof data.callbackRequested === 'boolean');
     fields.callbackRequested = data.callbackRequested;
   }
+  if (Object.hasOwn(data, 'requestKind')) {
+    check(REQUEST_KINDS.has(data.requestKind) && typeof data.callbackRequested === 'boolean');
+    fields.requestKind = data.requestKind;
+  }
   return fields;
 }
 
-module.exports = { verifiedIntake, projection };
+module.exports = { verifiedIntake, verifiedDisposition, projection };

@@ -1,5 +1,23 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — call outcomes and reporting
+
+**Voice and reporting owners.** Keep new private cohorts on the
+[signed request and disposition contract](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#admission-and-terminal-journals).
+The synthetic three-call case covers one intake, one abandonment requiring
+review and one spam call. Expect three captures, one new opportunity,
+one requested callback, two office follow-ups and zero notifications.
+The twelve-call case covers three potential jobs including two from
+returning customers, nine requested callbacks and eleven office follow-ups.
+Any verified contradictory classification must hold the report, even after
+a restart. Keep the original terminal count for settlement.
+
+**Release gate.** These are source checks. No native outcome signer,
+customer activation or report delivery is established. Keep both releases
+on hold. The receiving line still needs proof that early digits cannot
+carry into consent, prior media remains isolated and the exact assistant
+version is independently observable on the call.
+
 ## December 17, 2026 — engineering roadmap and release checklist
 
 **Neither release is accepted.** Use this register for handoff. The integration
@@ -738,8 +756,9 @@ settings and settlement of the original sealed call exactly once. Preserve
 the original reader until earlier calls settle. No carrier has restored a
 line in this test.
 
-Connected calls stay unresolved until the private intake reader
-matches a signed request and independent final callback confirmation. The
+Connected calls stay unresolved until the private reader matches a signed
+request and independent final callback confirmation or verifies two matching
+final decisions of abandonment or spam with no request. The
 new call version preserves the original count and invalidates stale Analytics
 preparation. No native signers, delivery or report have been qualified. The reserved Development
 deployments reject legacy routing and hold reports even if an owner row is lost.

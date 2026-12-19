@@ -45,6 +45,7 @@ function signed(kind, facts, key) {
 }
 
 function setup({ historical = false, legacyId = false, approvedZip = false, routeEvidenceRef,
+  requestKindRequired = false,
   terminalSigner = terminal, operatorKey = operatorVerifier, observerKey = restorationVerifier, originalRoute,
   zipConfirmedAt = '2026-08-20T11:30:00.000Z' } = {}) {
   const { config, store, clock } = runtimeFixture();
@@ -74,7 +75,7 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
       activationEventKey: selected.ACTIVATION_EVENT_KEY,
       routeEvidenceRef: routeEvidenceRef ?? id(JSON.stringify([purpose, 'after-hours-stop/1', original(company), ...verifierRefs])),
       accountRef: id('account'), assistantRef: id('assistant'), authorizationRef: id('authority'),
-      noticeRef: id('notice'), ...pin,
+      noticeRef: id('notice'), ...(requestKindRequired ? { requestKindRequired: true } : {}), ...pin,
     };
     const admissionRef = id('admission' + index);
     const entry = {
@@ -1279,6 +1280,7 @@ function intakeInput(f, index = 1, { intake, confirmation, capture } = {}) {
 const intakeService = (f, telnyxTerminal = intakeInput(f)) => createRuntimeService({ ...f.host, telnyxTerminal });
 const intakeReceipts = f => f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_intake');
 const requestOwners = f => f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_request');
+const disputes = f => f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_dispute');
 
 test('signed intake respects approved geography and service fit through the real Analytics rollup', async () => {
   const f = setup({ approvedZip: true });
@@ -2083,6 +2085,242 @@ test('pre-connection settlement after expiry reaches a private draft with only t
   }
 });
 
+function dispositionInput(f, index = 1, { shared, source, reviewer, capture } = {}) {
+  const candidate = f.candidate(index);
+  const read = (kind, key, changes) => async (reference, signal) => {
+    const [{ facts: ended }] = await candidate.readTerminal();
+    assert.ok(Object.isFrozen(reference) && signal instanceof AbortSignal && !signal.aborted);
+    assert.deepEqual(reference, { scope: id(canonicalJson(candidate.binding)),
+      admissionDigest: ended.admissionDigest, challenge: reference.challenge });
+    assert.match(reference.challenge, /^[a-f0-9]{64}$/);
+    const result = signed(kind, { ...reference, observedAt: f.clock.value, admissionSeal: ended.admissionSeal,
+      terminalDigest: id(canonicalJson(ended)), conversationRef: ended.conversationRef, status: 'no_request_final',
+      outcome: 'caller_abandoned', requestedAction: 'none', officeFollowUp: 'review', ...shared, ...changes }, key);
+    if (capture) capture[kind] = result;
+    return result;
+  };
+  return { ...candidate, readDisposition: read('disposition', terminal, source),
+    readDispositionConfirmation: read('disposition_confirmation', admission, reviewer) };
+}
+
+test('signed dispositions settle mixed connected calls through private review without adding requests', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected(1);
+  await intakeService(f).recordIntake();
+  await f.connected(2);
+  const record = () => intakeService(f, dispositionInput(f, 2)).recordDisposition();
+  const results = await Promise.all([record(), record()]);
+  assert.ok(results.every(row => row.status === 'DispositionVerifiedReportHeld'));
+  assert.deepEqual(results.map(row => row.duplicate).sort(), [false, true]);
+  assert.deepEqual(await f.run(2), { status: 'DispositionVerifiedReportHeld', duplicate: true });
+  await f.connected(3);
+  await expire(f);
+  f.clock.value += 1000;
+  const spam = dispositionInput(f, 3, { shared: { outcome: 'spam', officeFollowUp: 'none' } });
+  assert.deepEqual(await intakeService(f, spam).recordDisposition(),
+    { status: 'DispositionVerifiedReportHeld', duplicate: false });
+  assert.equal(f.deployment.HANDLED_COUNT, 3);
+  assert.equal(requestOwners(f).length, 1);
+  assert.equal(intakeReceipts(f).length, 3);
+  for (const row of f.calls.slice(1)) {
+    assert.equal(row.CALL_VERSION, 3);
+    const canonical = JSON.parse(row.CANONICAL_CALL_JSON);
+    assert.equal(canonical.noRequest, true);
+    assert.equal(canonical.callbackRequested, false);
+    assert.equal(canonical.officeFollowUpRequired, canonical.outcome === 'caller_abandoned');
+    const receipt = intakeReceipts(f).find(item => item.CALL_KEY === row.CALL_KEY);
+    assert.equal(receipt.EVENT_TYPE, 'disposition_verified');
+    assert.doesNotMatch(row.CANONICAL_CALL_JSON + receipt.EVENT_DATA_JSON,
+      /requestDigest|requestOwner|callbackRef|conversationRef|challenge|customerType|urgency|transcript/);
+  }
+  const sources = await closedSources(f, [1, 2, 3]);
+  assert.equal(sources.settled.callbackRequests, 1);
+  const [day] = sources.batch.tables.get('daily_metric').values();
+  assert.equal(day.UNRESOLVED_CALLS, 1);
+  assert.equal(day.SPAM_CALLS, 1);
+  const prepared = await sources.service.prepareFinalSources();
+  const { fact } = parseOutboxRow(prepared.finalResultCandidate, 'development');
+  const summary = parseReportSummary(prepared.crmSummaryCandidate);
+  assert.equal(fact.CALLS_CAPTURED, 3);
+  assert.equal(fact.QUALIFIED_OPPORTUNITIES, 1);
+  assert.equal(fact.OFFICE_FOLLOW_UP_CALLS, 2);
+  assert.match(summary.dataConfidenceNotes, /signed call outcomes/);
+  assert.equal(summary.callsCaptured, 3);
+  assert.equal(summary.qualifiedOpportunities, 1);
+  assert.equal(summary.officeFollowUpCalls, 2);
+  const { review, draft } = await importFinal(f, sources, prepared);
+  const { finalReadbackDigest } = await review().reconcileFinalSources();
+  const { result } = await preview({ ...draft, finalReadbackDigest });
+  assert.equal(result.status, 'PrivateDraftHeld');
+  assert.match(result.html, /callback \(1\)/);
+  assert.match(result.html, /C-0003/);
+  assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+  assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
+});
+
+test('signed dispositions preserve one captured call and an explicit zero callback count', async () => {
+  const f = setup();
+  await f.connected();
+  await expire(f);
+  f.clock.value += 1000;
+  await intakeService(f, dispositionInput(f)).recordDisposition();
+  const sources = await closedSources(f, [1]);
+  const result = await sources.service.prepareFinalSources();
+  assert.equal(result.callbackRequests, 0);
+  const { fact } = parseOutboxRow(result.finalResultCandidate, 'development');
+  assert.equal(fact.CALLS_CAPTURED, 1);
+  assert.equal(fact.QUALIFIED_OPPORTUNITIES, 0);
+  assert.equal(fact.OFFICE_FOLLOW_UP_CALLS, 1);
+  assert.equal(requestOwners(f).length, 0);
+  assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+});
+
+test('signed dispositions require two fresh independent final decisions for the exact counted terminal', async () => {
+  const f = setup();
+  await f.admit();
+  const record = input => intakeService(f, input).recordDisposition();
+  await assert.rejects(record(dispositionInput(f)), evidenceHeld);
+  await f.run();
+  const input = dispositionInput(f);
+  const before = structuredClone(f.host.store.rows);
+  assert.deepEqual(Object.keys(intakeService(f, input)), ['recordDisposition']);
+  assert.throws(() => intakeService(f, { ...input, readDispositionConfirmation: input.readDisposition }), evidenceHeld);
+  assert.throws(() => intakeService(f, { ...input, ...intakeInput(f) }), evidenceHeld);
+  await assert.rejects(intakeService(f, input).recordDisposition({ outcome: 'spam' }), evidenceHeld);
+  const other = id('another');
+  for (const shared of [
+    { requestedAction: null }, { requestedAction: 'callback' }, { status: 'partial' }, { outcome: 'unresolved' },
+    { outcome: 'potential_job' }, { officeFollowUp: null }, { transcript: 'unexpected' }, { requestRef: other },
+    { scope: other }, { challenge: other }, { admissionDigest: other }, { admissionSeal: other },
+    { terminalDigest: other }, { conversationRef: other }, { observedAt: f.clock.value - 1 },
+  ]) await assert.rejects(record(dispositionInput(f, 1, { shared })), evidenceHeld);
+  for (const reviewer of [{ outcome: 'spam' }, { officeFollowUp: 'none' }, { requestedAction: 'callback' },
+    { status: 'unconfirmed' }, { observedAt: f.clock.value + 1 }]) {
+    await assert.rejects(record(dispositionInput(f, 1, { reviewer })), evidenceHeld);
+  }
+  await assert.rejects(record({ ...input, readDisposition: async () => [] }), evidenceHeld);
+  for (const [kind, key] of [['disposition_confirmation', terminal], ['confirmation', admission]]) {
+    await assert.rejects(record({ ...input, readDispositionConfirmation: async (...args) =>
+      signed(kind, (await input.readDispositionConfirmation(...args))[0].facts, key) }), evidenceHeld);
+  }
+  assert.deepEqual(f.host.store.rows, before);
+  const capture = {};
+  await record(dispositionInput(f, 1, { capture }));
+  const after = structuredClone(f.host.store.rows);
+  await assert.rejects(record({ ...input, readDisposition: async () => capture.disposition,
+    readDispositionConfirmation: async () => capture.disposition_confirmation }), evidenceHeld);
+  assert.deepEqual(f.host.store.rows, after);
+  await assert.rejects(record(dispositionInput(f, 1, { shared: { outcome: 'spam' } })), evidenceHeld);
+  await assert.rejects(intakeService(f).recordIntake(), evidenceHeld);
+  assert.equal(disputes(f).length, 1);
+  await expire(f);
+  await assert.rejects(inventory(f, inventoryInput(f, [1])), evidenceHeld);
+});
+
+test('a signed no-request decision after intake holds the report across lost acknowledgment and restart', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected();
+  await intakeService(f).recordIntake();
+  await expire(f);
+  const original = structuredClone(intakeReceipts(f));
+  const input = inventoryInput(f, [1]);
+  assert.equal((await inventory(f, input)).connectedCalls, 1);
+  const store = f.host.store;
+  const insert = store.insertUnique.bind(store);
+  let attempts = 0;
+  store.insertUnique = async (...args) => {
+    if (args[2].RECEIPT_KIND !== 'telnyx_dispute') return insert(...args);
+    attempts++;
+    await insert(...args);
+    throw new Error('dispute acknowledgment lost');
+  };
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(intakeService(f, dispositionInput(f)).recordDisposition(), evidenceHeld);
+    await assert.rejects(inventory(f, input), evidenceHeld);
+  }
+  assert.equal(attempts, 1);
+  assert.equal(disputes(f).length, 1);
+  assert.deepEqual(intakeReceipts(f), original);
+  assert.equal((await f.run(1)).duplicate, true);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+});
+
+test('two competing signed dispositions keep the winning call but withhold the disputed report', async () => {
+  const f = setup();
+  await f.connected();
+  const results = await Promise.allSettled([{}, { outcome: 'spam', officeFollowUp: 'none' }]
+    .map(shared => intakeService(f, dispositionInput(f, 1, { shared })).recordDisposition()));
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  assert.equal(results.find(result => result.status === 'rejected').reason.code, evidenceHeld.code);
+  assert.equal(disputes(f).length, 1);
+  assert.equal(intakeReceipts(f).length, 1);
+  assert.equal(requestOwners(f).length, 0);
+  await expire(f);
+  await assert.rejects(inventory(f, inventoryInput(f, [1])), evidenceHeld);
+});
+
+test('signed dispositions recover only the original receipt across an interrupted promotion', async () => {
+  const f = setup();
+  await f.connected();
+  const record = () => intakeService(f, dispositionInput(f)).recordDisposition();
+  const store = f.host.store;
+  const mutate = store.mutate.bind(store);
+  store.mutate = async () => { throw new Error('interrupted before promotion'); };
+  await assert.rejects(record(), evidenceHeld);
+  store.mutate = mutate;
+  const original = structuredClone(intakeReceipts(f));
+  assert.equal(original.length, 1);
+  assert.equal(f.calls[0].CALL_VERSION, 2);
+  // An invalid claim does not dispute a verified decision. Two matching
+  // signed sources for another outcome would deliberately hold inventory.
+  await assert.rejects(intakeService(f, intakeInput(f, 1, {
+    confirmation: { status: 'unconfirmed' },
+  })).recordIntake(), evidenceHeld);
+  assert.equal(disputes(f).length, 0);
+  assert.deepEqual(await record(), { status: 'DispositionVerifiedReportHeld', duplicate: true });
+  assert.deepEqual(intakeReceipts(f), original);
+  assert.equal(requestOwners(f).length, 0);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  await expire(f);
+  const input = inventoryInput(f, [1]);
+  assert.equal((await inventory(f, input)).connectedCalls, 1);
+  intakeReceipts(f)[0].EVENT_DATA_JSON = intakeReceipts(f)[0].EVENT_DATA_JSON.replace('caller_abandoned', 'spam');
+  await assert.rejects(inventory(f, input), evidenceHeld);
+  await assert.rejects(record(), evidenceHeld);
+});
+
+test('signed dispositions hold a concurrent request claim even if the claim reply was lost', async () => {
+  const f = setup({ approvedZip: true });
+  await f.connected();
+  const store = f.host.store;
+  const insert = store.insertUnique.bind(store);
+  store.insertUnique = async (...args) => {
+    if (args[2].RECEIPT_KIND === 'telnyx_intake') {
+      store.insertUnique = async (...other) => {
+        if (other[2].RECEIPT_KIND === 'telnyx_intake') throw new Error('request receipt interrupted');
+        await insert(...other);
+        throw new Error('claim reply lost');
+      };
+      await assert.rejects(intakeService(f).recordIntake(), evidenceHeld);
+      store.insertUnique = insert;
+    }
+    return insert(...args);
+  };
+  const record = () => intakeService(f, dispositionInput(f)).recordDisposition();
+  await assert.rejects(record(), evidenceHeld);
+  assert.equal(intakeReceipts(f).length, 1);
+  assert.equal(requestOwners(f).length, 1);
+  assert.equal(f.calls[0].CALL_VERSION, 2);
+  assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+  await expire(f);
+  const before = structuredClone(f.host.store.rows);
+  await assert.rejects(record(), evidenceHeld);
+  await assert.rejects(intakeService(f).recordIntake(), evidenceHeld);
+  await assert.rejects(inventory(f, inventoryInput(f, [1])), evidenceHeld);
+  assert.deepEqual(f.host.store.rows, before);
+});
+
 test('final sources distinguish verified zero, missing intake and connections after the report cutoff', async () => {
   const empty = setup();
   await expire(empty);
@@ -2107,6 +2345,137 @@ test('final sources distinguish verified zero, missing intake and connections af
     await assert.rejects(closed.service.prepareFinalSources(), { code: 'TELNYX_EVIDENCE_HELD' });
     assert.equal(closed.batch.tables.get('final_test_result').size, 0);
   }
+});
+
+function intentInput(f, index, requestKind, intake = {}) {
+  return intakeInput(f, index, { intake: { ...intake, requestKind }, confirmation: { requestKind } });
+}
+
+test('signed request kind separates new work from follow-up in Analytics, CRM and the draft', async () => {
+  const f = setup({ approvedZip: true, requestKindRequired: true });
+  const cases = [
+    ['existing', 'new_service_request', {}, 'potential_job'],
+    ['existing', 'new_service_request', { urgency: 'urgent' }, 'urgent_potential_job'],
+    ['existing', 'existing_job_follow_up', {}, 'existing_customer'],
+    ['new', 'existing_job_follow_up', {}, 'unresolved'],
+    ['existing', 'unknown', {}, 'unresolved'],
+    ['new', 'unknown', {}, 'unresolved'],
+    ['new', 'new_service_request', { requestedAction: 'information' }, 'other_general_inquiry'],
+    ['existing', 'new_service_request', { requestedAction: 'none' }, 'unresolved'],
+    ['existing', 'new_service_request', { zip: '66212' }, 'out_of_area'],
+    ['existing', 'new_service_request', { service: 'septic pumping' }, 'unsupported_service'],
+    ['new', 'new_service_request', {}, 'potential_job'],
+  ];
+  const indexes = cases.map((_, index) => index + 1);
+  for (const index of indexes) {
+    const [customerType, requestKind, intake, outcome] = cases[index - 1];
+    await f.connected(index);
+    const input = intentInput(f, index, requestKind, { customerType, ...intake });
+    await intakeService(f, input).recordIntake();
+    const call = JSON.parse(f.calls.at(-1).CANONICAL_CALL_JSON);
+    const receipt = JSON.parse(intakeReceipts(f).at(-1).EVENT_DATA_JSON);
+    assert.equal(call.requestKind, requestKind);
+    assert.equal(receipt.requestKind, requestKind);
+    assert.equal(call.customerType, customerType);
+    assert.equal(call.outcome, outcome);
+    assert.equal(call.callbackRequested, (intake.requestedAction ?? 'callback') === 'callback');
+    assert.equal(call.officeFollowUpRequired, outcome !== 'other_general_inquiry');
+    assert.equal(Object.hasOwn(call, 'bookableOpportunity'), false);
+  }
+  await f.connected(12);
+  await intakeService(f, dispositionInput(f, 12)).recordDisposition();
+  assert.equal(Object.hasOwn(JSON.parse(f.calls.at(-1).CANONICAL_CALL_JSON), 'requestKind'), false);
+  await expire(f);
+  const sources = await closedSources(f, [...indexes, 12]);
+  assert.equal(sources.settled.callbackRequests, 9);
+  const final = await sources.service.prepareFinalSources();
+  const { fact } = parseOutboxRow(final.finalResultCandidate, 'development');
+  const summary = parseReportSummary(final.crmSummaryCandidate);
+  for (const [metric, field, count] of [
+    ['CALLS_CAPTURED', 'callsCaptured', 12], ['QUALIFIED_OPPORTUNITIES', 'qualifiedOpportunities', 3],
+    ['EXISTING_CUSTOMER_CALLS', 'existingCustomerCalls', 1], ['WRONG_FIT_CALLS', 'outOfAreaOrWrongFitCalls', 2],
+    ['URGENT_REQUESTS', 'urgentRequests', 1], ['OFFICE_FOLLOW_UP_CALLS', 'officeFollowUpCalls', 11],
+  ]) {
+    assert.equal(fact[metric], count);
+    assert.equal(summary[field], count);
+  }
+  assert.doesNotMatch(JSON.stringify([final, sources.reads.data.call]),
+    /requestKind|new_service_request|existing_job_follow_up/);
+  const { draft, review } = await importFinal(f, sources, final);
+  const { finalReadbackDigest } = await review().reconcileFinalSources();
+  const { result } = await preview({ ...draft, finalReadbackDigest });
+  assert.equal(result.status, 'PrivateDraftHeld');
+  assert.match(result.html, /Potential new-job calls not yet grouped: 3/);
+  assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+});
+
+test('signed request kind is fixed by the original activation and cannot upgrade a legacy receipt', async () => {
+  const f = setup({ approvedZip: true });
+  await assert.rejects(f.admit(1, { pin: { requestKindRequired: true } }), evidenceHeld);
+  assert.equal(f.receipts.length, 0);
+  await f.connected();
+  const intake = { customerType: 'existing' };
+  const legacy = () => intakeService(f, intakeInput(f, 1, { intake })).recordIntake();
+  await legacy();
+  const before = structuredClone(f.host.store.rows);
+  assert.equal(f.calls[0].OUTCOME, 'existing_customer');
+  assert.doesNotMatch(f.calls[0].CANONICAL_CALL_JSON + intakeReceipts(f)[0].EVENT_DATA_JSON, /requestKind/);
+  const rich = intentInput(f, 1, 'new_service_request', intake);
+  await assert.rejects(intakeService(f, rich).recordIntake(), evidenceHeld);
+  rich.binding.requestKindRequired = true;
+  await assert.rejects(intakeService(f, rich).recordIntake(), evidenceHeld);
+  assert.deepEqual(await legacy(), { status: 'IntakeVerifiedReportHeld', duplicate: true });
+  assert.deepEqual(f.host.store.rows, before);
+});
+
+test('signed request kind cannot fall back to the old payload or use one-sided or invalid intent', async () => {
+  const f = setup({ approvedZip: true, requestKindRequired: true });
+  await f.connected();
+  const before = structuredClone(f.host.store.rows);
+  const plain = intakeInput(f);
+  const valid = intentInput(f, 1, 'new_service_request');
+  const changed = intentInput(f, 1, 'existing_job_follow_up');
+  const record = input => intakeService(f, input).recordIntake();
+  for (const input of [plain, { ...valid, readConfirmation: plain.readConfirmation },
+    { ...valid, readIntake: plain.readIntake }, { ...valid, readConfirmation: changed.readConfirmation },
+    ...[null, 'new', 'unknown ', 'NEW_SERVICE_REQUEST'].map(kind => intentInput(f, 1, kind))]) {
+    await assert.rejects(record(input), evidenceHeld);
+  }
+  for (const invalid of [false, null, 'true', 1]) {
+    const binding = { ...valid.binding, requestKindRequired: invalid };
+    assert.throws(() => intakeService(f, { ...valid, binding }), evidenceHeld);
+  }
+  delete plain.binding.requestKindRequired;
+  await assert.rejects(record(plain), evidenceHeld);
+  assert.deepEqual(f.host.store.rows, before);
+  await record(valid);
+  await expire(f);
+  const input = inventoryInput(f, [1]);
+  delete input.binding.requestKindRequired;
+  await assert.rejects(inventory(f, input), evidenceHeld);
+  assert.equal((await inventory(f, inventoryInput(f, [1]))).connectedCalls, 1);
+});
+
+test('signed request kind disputes retain one owner even for equal outcomes', async () => {
+  const f = setup({ approvedZip: true, requestKindRequired: true });
+  await f.connected();
+  const kinds = ['new_service_request', 'existing_job_follow_up'];
+  const record = kind => intakeService(f, intentInput(f, 1, kind, { zip: '66212' })).recordIntake();
+  const results = await Promise.allSettled(kinds.map(record));
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  assert.equal(results.find(result => result.status === 'rejected').reason.code, evidenceHeld.code);
+  assert.equal(requestOwners(f).length, 1);
+  assert.equal(intakeReceipts(f).length, 1);
+  assert.equal(f.calls[0].OUTCOME, 'out_of_area');
+  const winner = kinds[results.findIndex(result => result.status === 'fulfilled')];
+  assert.equal(JSON.parse(f.calls[0].CANONICAL_CALL_JSON).requestKind, winner);
+  const before = structuredClone(f.host.store.rows);
+  await assert.rejects(record(kinds.find(kind => kind !== winner)), evidenceHeld);
+  assert.equal((await record(winner)).duplicate, true);
+  assert.deepEqual(f.host.store.rows, before);
+  assert.equal(disputes(f).length, 1);
+  await expire(f);
+  await assert.rejects(inventory(f, inventoryInput(f, [1])), evidenceHeld);
 });
 
 test('signed intake never turns an unconfirmed ZIP into a qualified opportunity', async () => {
@@ -2220,8 +2589,9 @@ test('signed intake rejects premature, malformed, mismatched or replayed evidenc
   const settled = structuredClone(f.host.store.rows);
   await assert.rejects(intakeService(f, { ...candidate, readIntake: async () => capture.intake,
     readConfirmation: async () => capture.confirmation }).recordIntake(), held);
-  await assert.rejects(intakeService(f, intakeInput(f, 1, { intake: { urgency: 'urgent' } })).recordIntake(), held);
   assert.deepEqual(f.host.store.rows, settled);
+  await assert.rejects(intakeService(f, intakeInput(f, 1, { intake: { urgency: 'urgent' } })).recordIntake(), held);
+  assert.equal(disputes(f).length, 1);
 });
 
 test('signed intake cannot attribute one request to two distinct connected calls', async () => {
@@ -2386,7 +2756,7 @@ test('signed intake allows only one of two competing classifications for the sam
   assert.equal(intakeReceipts(f).length, 1);
   assert.equal(f.calls[0].OUTCOME, results[0].status === 'fulfilled' ? 'potential_job' : 'urgent_potential_job');
   await expire(f);
-  assert.equal((await inventory(f, inventoryInput(f, [1]))).connectedCalls, 1);
+  await assert.rejects(inventory(f, inventoryInput(f, [1])), evidenceHeld);
 });
 
 test('terminal readback accepts a verified intake that wins during first settlement or late redelivery', async () => {
@@ -2543,7 +2913,7 @@ test('signed intake resumes only the committed projection after an interrupted c
   assert.deepEqual(intakeReceipts(f), [owner]);
   assert.equal(f.calls[0].CALL_VERSION, 3);
   assert.equal(f.calls[0].OUTCOME, 'potential_job');
-  assert.equal((await inventory(f, input)).connectedCalls, 1);
+  await assert.rejects(inventory(f, input), evidenceHeld);
 });
 
 test('signed intake requires the sealed receipt and analyzed call together at inventory readback', async () => {
