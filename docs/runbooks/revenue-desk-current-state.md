@@ -3,12 +3,23 @@
 ## December 19, 2026 — call outcomes and reporting
 
 **Demo owner.** The [private reader check](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-job/README.md#read-the-existing-request-in-two-isolated-views)
-uses a separate package for an idle Development Job. Keep the existing
-progress test closed. Installation, the one-run scheduler check and two
-reads of the original request still need independent authorization and
-readback. A pass would establish only this storage path. The deployed
-practice tablet still needs an approved telephone assignment and real
-delivery evidence. The [keypad cases](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#reject-a-misleading-keypad-summary)
+from [PR #319](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/319)
+passed once in Development. All 159 installed files matched the build.
+The scheduler confirmed one successful Job with zero scheduled retries.
+One worker verified its execution identity, opened and closed two separate
+in-memory views and read the same fictional request twice. Neither read
+found a stored delivery claim. The linked modules loaded without enabling
+the tablet to display a telephone result.
+
+**Restoration verified.** The restored package matched all 126 original
+files. Authentication, memory, peer functions, three table contents and
+schedules were unchanged. No Job remained active. Keep the progress and
+reader authorizations closed. This check cannot establish cross-worker
+recovery, historical email delivery or tablet latency.
+
+**Next proof.** The practice tablet still needs an approved telephone
+assignment, a request from that call and independently verified receipt.
+The [keypad cases](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#reject-a-misleading-keypad-summary)
 exercise refusal and inconsistent callback history with synthetic events.
 Keep the current collection policy until the provider can prove complete
 input history, release timing and media isolation.
