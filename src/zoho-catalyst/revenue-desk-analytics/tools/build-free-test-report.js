@@ -215,7 +215,9 @@ function buildFreeTestReport(input, now = Date.now(), privateCallDetails = null,
     inboxDeliveryVerifiedCalls: null, businessAcknowledgmentCalls: null, completedCallbackCalls: null,
   };
   const telnyxDraft = isTelnyxDraftDetails(privateCallDetails, deployment, final);
-  requireCondition(!telnyxDraft || opportunityReview === null, 'REPORT_RECONCILIATION_REQUIRED');
+  requireCondition(!telnyxDraft || opportunityReview === null
+    || require('./read-reconciled-free-test-input').isTelnyxDraftReview(privateCallDetails, opportunityReview),
+  'REPORT_RECONCILIATION_REQUIRED');
   const callDetails = privateCallDetails === null ? null
     : buildPrivateCallLedger(privateCallDetails, calls, deployment, now, final);
   let opportunityValue = null;

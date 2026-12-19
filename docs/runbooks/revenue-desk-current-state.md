@@ -752,6 +752,14 @@ call and final-result partitions against the same signed cohort and CRM
 source versions. Test fixtures cover zero calls and an in-flight overshoot.
 Native fact publication, CRM readback and private report delivery remain open.
 
+**Repeat opportunities.** The [private Development preview](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md#telnyx-development-preview)
+can join one reviewed grouping to a freshly reconciled call set. In a
+synthetic test, two eligible calls and two requested callbacks yielded one
+reviewed group only with matching evidence. Preserve raw call totals.
+An unreviewed repeat is not a second confirmed opportunity. The review
+source still needs independent qualification. No delivery, completed
+callback, recovered job or revenue is established by this check.
+
 **Private report storage.** A read-only [WorkDrive version check](../../src/zoho-catalyst/revenue-desk-analytics/REPORT-DELIVERY-V1.md)
 found two revisions of one historical synthetic PDF. Shortening the
 version number dropped the decimal and the lookup failed. Both exact

@@ -1537,6 +1537,45 @@ test('Telnyx private draft renders exact held synthetic ledger including a verif
   }
 });
 
+test('Telnyx groups repeats only for a current private review without changing raw call outcomes', async () => {
+  const f = setup({ approvedZip: true });
+  const callbackRef = id('one protected callback');
+  for (const i of [1, 2]) {
+    await f.connected(i);
+    f.clock.value += 1000;
+    await intakeService(f, intakeInput(f, i, { intake: { callbackRef }, confirmation: { callbackRef } })).recordIntake();
+  }
+  await expire(f);
+  const sources = await closedSources(f, [1, 2]);
+  const final = await sources.service.prepareFinalSources();
+  assert.equal(final.crmSummaryCandidate.qualifiedOpportunities, 2);
+  const { draft, review } = await importFinal(f, sources, final);
+  const verified = await review().reconcileFinalSources();
+  const { finalReadbackDigest } = verified;
+  const { cohort } = telnyxDraftSnapshot(verified, finalReadbackDigest, f.host.now());
+  const baseline = await preview({ ...draft, finalReadbackDigest });
+  assert.match(baseline.result.html, /Potential new-job calls not yet grouped: 2/);
+  const evidence = { schemaVersion: 1, methodId: 'contractor-documented-opportunity-value', methodVersion: 1,
+    scope: cohort.partition, callRowsetDigest: factRowsetDigest('call', cohort.calls),
+    review: { status: 'reviewed', reviewedAt: new Date(f.host.now()).toISOString(), reviewerReference: id('operator') },
+    groups: [{ groupKey: id('group'), callKeys: cohort.calls.map(call => call.CALL_KEY),
+      reviewStatus: 'qualified', knownJobValue: null, averageJobValue: null }] };
+  const run = (packet, approved = packet) => preview({ ...draft, finalReadbackDigest,
+    opportunityReviewDigest: sha256(JSON.stringify({ finalReadbackDigest, purpose: 'telnyx-opportunity-review-v1', review: approved })),
+    readOpportunityReview: async () => ({ finalReadbackDigest, bindingVerified: true, observedAt: f.host.now(), review: packet }) });
+  const { result, used } = await run(evidence);
+  assert.equal(result.status, 'PrivateDraftHeld');
+  assert.equal(used.source_read, baseline.used.source_read + 1);
+  assert.match(result.html, /<dt>Potential New-Job Calls<\/dt><dd>2<\/dd>/);
+  assert.match(result.html, /<dt>Reviewed Opportunity Groups<\/dt><dd>1<\/dd>/);
+  assert.match(result.html, /C-0001, C-0002/);
+  assert.match(result.html, /callback \(2\)/);
+  assert.doesNotMatch(result.html, /[0-9a-f]{64}|\$0/);
+  await assert.rejects(run({ ...evidence, groups: [] }, evidence), draftHeld);
+  await assert.rejects(run({ ...evidence, callRowsetDigest: id('stale') }), draftHeld);
+  await assert.rejects(run({ ...evidence, groups: [...evidence.groups, { ...evidence.groups[0], groupKey: id('repeat') }] }), draftHeld);
+});
+
 test('Telnyx private draft details require a fresh original result, never a copy, replay or ordinary writer', async () => {
   const { f, review } = await importedSources();
   const result = await review().reconcileFinalSources();

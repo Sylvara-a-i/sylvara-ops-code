@@ -8,6 +8,9 @@ const guard = installOfflineGuard();
 const { buildFreeTestReport, factRowsetDigest } = require('../../../tools/build-free-test-report');
 const { renderFreeTestReport } = require('../../../tools/render-free-test-report');
 const { METHOD_ID, METHOD_VERSION, SCOPE_FIELDS } = require('../../../tools/opportunity-value');
+const { createTelnyxOpportunityReviewReader, createTelnyxPrivateDraftReader,
+  isTelnyxDraftReview } = require('../../../tools/read-reconciled-free-test-input');
+const { createReportAttemptBudget, REPORT_ATTEMPT_MAXIMUMS } = require('../lib/report-attempt-budget');
 const { privateCallLedgerFixture } = require('./helpers/private-call-ledger-fixture');
 
 test.after(() => { guard.restore(); assert.deepEqual(guard.blocked, []); });
@@ -23,6 +26,96 @@ function reviewFor(input, now) {
         effectiveDate: new Date(now).toISOString().slice(0, 10) }, averageJobValue: null }],
   };
 }
+
+const finalReadbackDigest = key('verified final readback');
+const reviewPin = (review, digest = finalReadbackDigest) => crypto.createHash('sha256')
+  .update(JSON.stringify({ finalReadbackDigest: digest, purpose: 'telnyx-opportunity-review-v1', review })).digest('hex');
+const held = { code: 'DRAFT_RECONCILIATION_REQUIRED', message: 'DRAFT_RECONCILIATION_REQUIRED' };
+
+async function readReview(now, review, readOpportunityReview, options = {}) {
+  const read = createTelnyxOpportunityReviewReader({ now: () => now, readOpportunityReview,
+    finalReadbackDigest, opportunityReviewDigest: reviewPin(review), ...options });
+  const budget = createReportAttemptBudget({ timeoutMs: 1000, limits: REPORT_ATTEMPT_MAXIMUMS });
+  try {
+    return await read(budget);
+  } finally {
+    assert.equal(budget.snapshot().source_read, 1);
+    budget.close();
+  }
+}
+
+test('private Telnyx review pins one exact snapshot without authorizing a direct Telnyx render', async () => {
+  const { input, snapshot, now } = await privateCallLedgerFixture([{}, {}, {}, { outcome: 'spam' }]);
+  const review = reviewFor(input, now);
+  const eligible = input.calls.filter(call => call.OUTCOME === 'potential_job');
+  assert.equal(eligible.length, 3);
+  review.groups[0].callKeys = eligible.slice(0, 2).map(call => call.CALL_KEY);
+  const pinned = await readReview(now, review, async options => {
+    assert.deepEqual(Object.keys(options), ['signal']);
+    assert.ok(options.signal instanceof AbortSignal && !options.signal.aborted);
+    return { bindingVerified: true, observedAt: now, finalReadbackDigest, review };
+  });
+  review.groups[0].callKeys.push(eligible[2].CALL_KEY);
+  review.groups[0].knownJobValue.amountMinorUnits *= 3;
+  assert.equal(isTelnyxDraftReview(snapshot, pinned), false);
+  // Exercise the same value projection with an independently trusted ordinary
+  // ledger. Only the gateway's signed final read can supply a Telnyx ledger.
+  const report = buildFreeTestReport(input, now, snapshot, pinned);
+  assert.equal(report.duringTest.callsCaptured, 4);
+  assert.equal(report.opportunityValue.qualifiedCallCount, 3);
+  assert.equal(report.opportunityValue.reviewedGroupCount, 1);
+  assert.equal(report.opportunityValue.ungroupedQualifiedCallCount, 1);
+  assert.equal(report.opportunityValue.subtotals[0].amountMinorUnits, 12500);
+  pinned.groups[0].callKeys.push(input.calls.find(call => call.OUTCOME === 'spam').CALL_KEY);
+  assert.throws(() => buildFreeTestReport(input, now, snapshot, pinned), { code: 'OPPORTUNITY_MEMBER_INELIGIBLE' });
+});
+
+test('a configured private Telnyx review holds on missing, stale, unverified or changed evidence', async () => {
+  const { input, now } = await privateCallLedgerFixture();
+  const review = reviewFor(input, now);
+  const verified = { bindingVerified: true, observedAt: now, finalReadbackDigest, review };
+  for (const result of [null, { ...verified, review: null }, { ...verified, bindingVerified: false },
+    { ...verified, observedAt: now - 1 }, { ...verified, observedAt: now + 1 },
+    { ...verified, finalReadbackDigest: key('other deployment') }, { ...verified, ignored: true },
+    { ...verified, review: { ...review, groups: [] } }]) {
+    await assert.rejects(readReview(now, review, async () => result), held);
+  }
+  const future = { ...review, review: { ...review.review, reviewedAt: new Date(now + 1).toISOString() } };
+  await assert.rejects(readReview(now, future, async () => ({ ...verified, review: future })), held);
+  await assert.rejects(readReview(now, review, async () => verified,
+    { opportunityReviewDigest: reviewPin(review, key('other readback')) }), held);
+  await assert.rejects(readReview(now, review, async () => { throw new Error('private source failure'); }), held);
+});
+
+test('Telnyx review configuration requires distinct paired readers and observes the shared cancellation', async () => {
+  const readOpportunityReview = async () => {};
+  const config = { runtimeConfig: { environment: 'development', mailMode: 'dry_run' },
+    analyticsStore: { getReportCheckpoint() {}, listReportRows() {} },
+    inventory: { binding: {}, admissionKey: null, terminalKey: null,
+      readAdmissionInventory() {}, readTerminalInventory() {} },
+    crm: { readDeal() {}, readReportGuard() {} }, readCompleteScope() {},
+    finalSourceDigest: key('source'), finalReadbackDigest };
+  const opportunityReviewDigest = key('review');
+  for (const overrides of [{ readOpportunityReview }, { opportunityReviewDigest },
+    { readOpportunityReview: config.crm.readDeal, opportunityReviewDigest },
+    { readOpportunityReview: config.analyticsStore.getReportCheckpoint, opportunityReviewDigest }]) {
+    assert.throws(() => createTelnyxPrivateDraftReader({ ...config, ...overrides }), held);
+  }
+  const controller = new AbortController();
+  const budget = createReportAttemptBudget({ signal: controller.signal, timeoutMs: 1000, limits: REPORT_ATTEMPT_MAXIMUMS });
+  try {
+    const draft = createTelnyxPrivateDraftReader({ ...config, opportunityReviewDigest,
+      readOpportunityReview({ signal }) {
+        assert.equal(signal, budget.signal);
+        controller.abort();
+        return new Promise(() => {});
+      } });
+    await assert.rejects(draft({ budget }), held);
+    assert.equal(budget.signal.aborted, true);
+    assert.equal(budget.snapshot().source_read, 1);
+    assert.equal(budget.snapshot().analytics_read, 0);
+  } finally { budget.close(); }
+});
 
 test('private client report joins opportunity groups using document-local call references only', async () => {
   const { input, snapshot, now } = await privateCallLedgerFixture();

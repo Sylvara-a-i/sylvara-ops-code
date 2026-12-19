@@ -74,6 +74,27 @@ The draft uses the signed, minimized calls from that pass. Keep request
 text withheld and distinguish callback intent from an office follow-up flag,
 delivery, acknowledgment and completed work.
 
+To review repeat calls, supply both `readOpportunityReview({ signal })`
+and a separately approved `opportunityReviewDigest`, or omit both. The
+independent reader returns only `bindingVerified`, `observedAt` in epoch
+milliseconds, `finalReadbackDigest` and the existing opportunity `review`
+packet. Verify the private source and reviewer before attesting that
+binding. Do not allow a browser or report request to select the evidence.
+Pin the SHA-256 of UTF-8 JSON in this exact order, without whitespace.
+
+```js
+JSON.stringify({ finalReadbackDigest, purpose: 'telnyx-opportunity-review-v1', review })
+```
+
+Preserve the original nested field order. Use the exact settled call set,
+including ineligible calls, for the rowset digest. Review after the last
+successful import. The reader spends one source read before a fresh
+reconciliation. Missing or changed evidence holds a configured review.
+Without a review, display ungrouped potential calls. A shared number alone
+does not establish a common job. Two eligible calls may form one reviewed
+group while the CRM and Analytics call classifications and callback
+requests stay at two. Neither figure establishes a job or earned revenue.
+
 Verify a genuinely empty cohort, one call and two simultaneous completions
 at 24 calls. The last case must retain all 26 calls and disclose the one
 above the cutoff. Repeat with a changed Deal, a missing call, a pending
