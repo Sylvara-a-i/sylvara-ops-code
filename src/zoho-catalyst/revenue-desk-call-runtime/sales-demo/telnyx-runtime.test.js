@@ -3223,6 +3223,39 @@ test('wrong, missing, repeated, held and buffered keys and expired authority nev
   }
 });
 
+test('a single 1 in the gather summary cannot override incomplete or conflicting keypad evidence', async t => {
+  // A provider can summarize a gather with just the accepted digit. Keep
+  // the independently observed press history separate from that summary.
+  for (const scenario of ['21', '11', '1#', 'incomplete', 'timeout', 'invalid']) {
+    const f = await setup(t);
+    await f.notice();
+    const summary = f.gathered();
+    const [press] = f.consent.digits;
+    if (scenario === 'incomplete') f.consent.fullHistory = false;
+    else if (scenario === 'timeout' || scenario === 'invalid') summary.status = scenario;
+    else if (scenario === '21') {
+      f.consent.digits.unshift({ ...press, digit: '2', at: NOW + 5400, releasedAt: NOW + 5450 });
+    } else {
+      f.consent.digits.push({ ...press, digit: scenario[1], at: NOW + 5700, releasedAt: NOW + 5800 });
+    }
+    assert.equal(await f.send('gather.ended', 6700, summary), 'hold', scenario);
+    assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'gather', 'hangup'], scenario);
+    assert.ok(!f.provider.state.attempts.includes('admission'), scenario);
+    empty(f);
+  }
+});
+
+test('a refused digit survives restart even when a later gather reports only a valid 1', async t => {
+  const f = await setup(t);
+  await f.notice();
+  assert.equal(await f.send('dtmf.received', 5400, { digit: '2' }), 'hold');
+  const peer = f.restart();
+  assert.equal(await peer.telnyx.receive(f.packet('gather.ended', 6700, f.gathered())), 'hold');
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'gather', 'hangup']);
+  assert.ok(!f.provider.state.attempts.includes('admission'));
+  empty(f);
+});
+
 test('two workers, hangup first, late intake, ambiguous mail and restart never duplicate the effect', async t => {
   const f = await setup(t, true);
   await f.notice();

@@ -2,6 +2,17 @@
 
 ## December 19, 2026 — call outcomes and reporting
 
+**Demo owner.** The [private reader check](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-job/README.md#read-the-existing-request-in-two-isolated-views)
+uses a separate package for an idle Development Job. Keep the existing
+progress test closed. Installation, the one-run scheduler check and two
+reads of the original request still need independent authorization and
+readback. A pass would establish only this storage path. The deployed
+practice tablet still needs an approved telephone assignment and real
+delivery evidence. The [keypad cases](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#reject-a-misleading-keypad-summary)
+exercise refusal and inconsistent callback history with synthetic events.
+Keep the current collection policy until the provider can prove complete
+input history, release timing and media isolation.
+
 **Voice and reporting owners.** Keep new private cohorts on the
 [signed request and disposition contract](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#admission-and-terminal-journals).
 The synthetic three-call case covers one intake, one abandonment requiring
