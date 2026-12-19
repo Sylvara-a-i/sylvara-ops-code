@@ -24,7 +24,8 @@ approved sender, delivery or receipt.
    in integer UTC milliseconds. The interval and remaining lifetime
    are at most two hours.
    Compare the two builds and confirm the only application files are this
-   entry, its private binding and the existing SDK transport guard.
+   entry, its private binding, the [Job identity checks](job-identity.js)
+   and the existing SDK transport guard. Keep the reader out of this ZIP.
 3. Verify the installed `demo_mail_connection` Job, exact function ID,
    pool and lack of a public route. A fresh approval must cover one
    immediate Function Job with that exact name, zero retries, no custom
@@ -111,6 +112,41 @@ underlying headers. Keep prior checks closed.
 on the returned record. `lookup` and `timeout` cannot establish
 whether the SDK reached the service. `response` indicates an unexpected
 result shape. Preserve the hold and investigate without resubmitting.
+
+## Read the existing request in two isolated views
+
+[The reader check](reader.js) is a separate private build for an idle
+`demo_progress_check` Development Job. It checks that the linked modules
+load with no active handler, the worker opens and closes two independent
+in-memory SQLite views and the same stored fictional request still has
+no send claim. It cannot establish a call, a linked assignment, a mailbox
+receipt, a tablet response time or permission to activate the reader.
+
+1. Verify included usage, one authenticated Development Job, its larger
+   Function pool, no scheduled or in-flight work, no active visit, the
+   original unclaimed request and unchanged tables. Preserve the installed
+   ZIP and compare every file against the reviewed rollback archive.
+   Keep the original progress action closed.
+2. Use a new private JSON binding with only `projectId`, `poolId`,
+   `functionId` (decimal strings), `jobName` (unique, starting with a
+   letter, up to 20 letters, digits or underscores), `opensAt` and
+   `expiresAt` (UTC milliseconds, at most two hours apart), and the
+   historical `job`, `requestId` and `requestOwner` from the reviewed
+   operator. The nested Job must have expired on the same project and pool.
+   Run the [builder](../../scripts/build-demo-job.py) with only
+   `--reader`, `--binding` and `--output`. Compare two clean builds.
+3. For an approved test, replace only the idle Job code. Verify every
+   installed file, target, runtime and unchanged permissions before one
+   immediate Job with exactly `{"mode":"verify_reader"}`, no retries, no
+   extra headers and no callback. The scheduler read and two SELECTs share
+   4.5 seconds from the handler start. A transport retry or in-flight read
+   may outlive a timeout. The process latch is local to one worker.
+4. Independently verify the original Job result, zero retries and identical
+   history. An error or lost response ends the attempt. Reconcile the Job
+   and any fixed `READER_CHECK_HELD` stage privately. Do not resubmit.
+   Restore the verified prior package after the Job finishes. Confirm
+   file equality, authentication, settings, peer functions, records and
+   schedules. An expired package never authorizes another run.
 
 ## Separate encrypted stop check
 

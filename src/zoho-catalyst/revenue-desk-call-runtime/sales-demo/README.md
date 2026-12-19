@@ -201,6 +201,11 @@ contains no sample request. Keep the expired Job inactive. To roll back,
 restore the previous verified operator package only. Retain both tables,
 the web client, the authentication rules and the proof receipt.
 
+The separate [read-only Job](development-job/README.md#read-the-existing-request-in-two-isolated-views)
+checks the historical unclaimed request twice in one worker. It must leave the
+tablet and stored evidence unchanged. A successful check does not link a
+visit to a call. Verify the actual assignment separately.
+
 ### Assign one telephone result
 
 The [assignment reader](tablet-binding.js) looks up one exact project, operator
@@ -751,6 +756,24 @@ The trusted host chooses the provider once at construction. With `telnyx` config
 4. Configure the final tool for POST `/final-intake` with a protected header and preset visit reference. Check the [provider signature](https://developers.telnyx.com/docs/edge-compute/guides/ai-assistant-backend) on the unmodified bytes before parsing the exact [intake fields](telnyx-intake.js). Require both credentials. Only the independent final confirmation can provide a durable callback number. An earlier number is removed from narrative text. The tool supplies no tenant, destination, route, permission or charge. Respond with an opaque acknowledgment. Tool responses can be logged even when conversation retention is off.
 5. The [conversation reader](telnyx-conversation.js) compares the [conversation](https://developers.telnyx.com/api-reference/conversations/get-a-conversation) to the [private call index](telnyx-call-index.js). Require independent per-call version evidence matching the approved release. Reconcile conversation completion and hang-up in either order. [Usage](telnyx-usage.js) requires positive measured AI duration bounded by the connected window. It never creates a charge.
 6. Only a routine in-area request for a callback can trigger the controlled notification. The [Catalyst sender and Zoho Mail reader](zoho-mail.js) require the [separate grants](#mail-and-evidence) above. Read back the exact plaintext content between two complete, stable folder scans. A folder containing 200 or more messages, missing metadata, inconsistent content or multiple matches needs private review. The tablet makes at most twelve automatic checks over a minute. Manual reconciliation never submits mail.
+
+### Reject a misleading keypad summary
+
+Use a separate [gather](https://developers.telnyx.com/api-reference/call-commands/gather)
+after completed playback. Leave the terminator empty. Accept every keypad
+symbol for observation and allow a second digit to expose a repeat. The only
+acceptable result is one fresh, released `1` with complete independent
+history. Limiting collection to the first approved digit could hide a
+refusal or repeat. Neither the [gather result](https://developers.telnyx.com/api-reference/callbacks/call-gather-ended)
+nor a [digit event](https://developers.telnyx.com/api-reference/callbacks/call-dtmf-received)
+establishes the complete history.
+
+In isolated tests, present an apparently valid result after `21`, `11`,
+`1#` or an incomplete history. Also present `1` with timeout or invalid
+status. Restart after a refused digit and deliver a late valid summary.
+Expect one hangup command and no assistant, request or notification.
+Before any hosted trial, compare the full collection and callback latency
+with the admission deadline. Never extend a visit to accept late input.
 
 ### Sensitive intake stop
 

@@ -25,6 +25,7 @@ OPERATOR = "demo_operator"
 OPERATOR_ENTRY = "sales-demo/development-operator-entry.js"
 PROGRESS = "demo_progress_check"
 PROGRESS_ENTRY = "sales-demo/development-job/progress.js"
+READER_ENTRY = "sales-demo/development-job/reader.js"
 ENROLLMENT = "demo_mail"
 ENROLLMENT_ENTRY = "sales-demo/alias-enrollment.js"
 MAIL_CONNECTION = "demo_mail_connection"
@@ -32,7 +33,8 @@ MAIL_CONNECTION_ENTRY = "sales-demo/development-job/mail-connection.js"
 DEVELOPMENT_ORIGIN = re.compile(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
                                 r"\.development\.catalystserverless\.com")
 TRANSPORT = "sales-demo/catalyst-insert.js"
-MAIL_CONNECTION_SOURCES = {MAIL_CONNECTION_ENTRY, TRANSPORT}
+JOB_IDENTITY = "sales-demo/development-job/job-identity.js"
+MAIL_CONNECTION_SOURCES = {MAIL_CONNECTION_ENTRY, JOB_IDENTITY, TRANSPORT}
 TRANSPORT_SDK = {
     "zcatalyst-sdk-node/package.json", "zcatalyst-sdk-node/lib/catalyst-app",
     "zcatalyst-sdk-node/lib/utils/api-request", "zcatalyst-sdk-node/lib/utils/credential",
@@ -107,9 +109,11 @@ def unique(pairs):
     return dict(pairs)
 
 
-def package_target(operator, progress, enrollment=False, mail_connection=False):
+def package_target(operator, progress, enrollment=False, mail_connection=False, reader=False):
     """Keep each entry, private import and reviewed dependency set together."""
-    check(sum((operator, progress, enrollment, mail_connection)) <= 1, "Choose one Development target.")
+    check(sum((operator, progress, enrollment, mail_connection, reader)) <= 1, "Choose one Development target.")
+    if reader:
+        return PROGRESS, READER_ENTRY, "./reader-binding.json", LINKED_SOURCES | {READER_ENTRY, JOB_IDENTITY}
     if mail_connection:
         return MAIL_CONNECTION, MAIL_CONNECTION_ENTRY, "./mail-connection-binding.json", MAIL_CONNECTION_SOURCES
     if enrollment:
@@ -162,23 +166,30 @@ def validate_enrollment(data):
           "Enrollment must expire within the next two hours.")
 
 
-def validate_binding(data, operator=False, progress=False, enrollment=False, mail_connection=False):
-    package_target(operator, progress, enrollment, mail_connection)
-    if mail_connection:
+def validate_binding(data, operator=False, progress=False, enrollment=False, mail_connection=False, reader=False):
+    package_target(operator, progress, enrollment, mail_connection, reader)
+    if mail_connection or reader:
+        common = {"projectId", "poolId", "functionId", "jobName", "opensAt", "expiresAt"}
+        extra = {"job", "requestId", "requestOwner"} if reader else {"connectionLinkName"}
         check(isinstance(data, dict)
-              and set(data) == {"projectId", "poolId", "functionId", "jobName", "connectionLinkName",
-                                "opensAt", "expiresAt"}
+              and set(data) == common | extra
               and all(isinstance(data[k], str) and re.fullmatch(r"[1-9][0-9]{0,29}", data[k])
                       for k in ("projectId", "poolId", "functionId"))
               and isinstance(data["jobName"], str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,19}", data["jobName"])
-              and isinstance(data["connectionLinkName"], str)
-              and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,99}", data["connectionLinkName"])
               and all(type(data[k]) is int for k in ("opensAt", "expiresAt"))
               and 0 < data["opensAt"] < data["expiresAt"] <= data["opensAt"] + 7_200_000,
-              "Invalid Mail connection binding.")
+              "Invalid Development check binding.")
         check(0 < data["expiresAt"] - time_ns() // 1_000_000 <= 7_200_000,
-              "Mail connection check must expire within the next two hours.")
-        return
+              ("Reader" if reader else "Mail connection") + " check must expire within the next two hours.")
+        if mail_connection:
+            check(isinstance(data["connectionLinkName"], str)
+                  and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,99}", data["connectionLinkName"]),
+                  "Invalid Mail connection binding.")
+            return
+        check_start = data["opensAt"]
+        check(isinstance(data["job"], dict)
+              and all(data["job"].get(k) == data[k] for k in ("projectId", "poolId")),
+              "Unrelated historical request.")
     if enrollment:
         return validate_enrollment(data)
     if operator:
@@ -187,10 +198,12 @@ def validate_binding(data, operator=False, progress=False, enrollment=False, mai
               and all(isinstance(data[k], str) for k in data if k != "job")
               and ("deliveryDigest" not in data or re.fullmatch(r"[0-9a-f]{64}", data["deliveryDigest"]))
               and DEVELOPMENT_ORIGIN.fullmatch(data["origin"])
-              and re.fullmatch(r"[0-9a-f]{64}", data["operatorDigest"])
-              and re.fullmatch(r"[1-9][0-9]{0,29}", data["requestId"])
+              and re.fullmatch(r"[0-9a-f]{64}", data["operatorDigest"]), "Invalid operator binding.")
+    if operator or reader:
+        check(isinstance(data["requestId"], str) and re.fullmatch(r"[1-9][0-9]{0,29}", data["requestId"])
+              and isinstance(data["requestOwner"], str)
               and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
-                               data["requestOwner"]), "Invalid operator binding.")
+                               data["requestOwner"]), "Invalid request binding.")
         data = data["job"]
     pins = {"operatorDigest", "revision", "stopRevision"} if progress else set()
     check(isinstance(data, dict) and set(data) == {"projectId", "poolId", "expiresAt"} | pins
@@ -202,17 +215,19 @@ def validate_binding(data, operator=False, progress=False, enrollment=False, mai
         check(all(re.fullmatch(r"[0-9a-f]{64}", data[key]) for key in pins)
               and len({data[key] for key in pins}) == len(pins), "Invalid progress binding.")
     until = datetime.fromisoformat(data["expiresAt"][:-1] + "+00:00")
-    # The operator authenticates an existing row. The original timestamp is a
+    # The operator and reader authenticate an existing row. The original timestamp is a
     # namespace component and confers no authority to run the Job again.
-    if not operator:
+    if reader:
+        check(until < datetime.fromtimestamp(check_start / 1000, timezone.utc), "Expected a closed request Job.")
+    elif not operator:
         check(timedelta(0) < until - datetime.now(timezone.utc) <= timedelta(hours=2),
               "Binding must expire within the next two hours.")
 
 
-def source_files(operator=False, progress=False, enrollment=False, mail_connection=False):
+def source_files(operator=False, progress=False, enrollment=False, mail_connection=False, reader=False):
     """Fail on dependency drift instead of automatically expanding the deployment."""
-    _, entry, binding, sources = package_target(operator, progress, enrollment, mail_connection)
-    return collect_sources(entry, binding, sources, operator or progress or enrollment or mail_connection)
+    _, entry, binding, sources = package_target(operator, progress, enrollment, mail_connection, reader)
+    return collect_sources(entry, binding, sources, operator or progress or enrollment or mail_connection or reader)
 
 
 def linked_reader_files():
@@ -238,7 +253,7 @@ def collect_sources(entry, binding, sources, allow_transport):
                 check(allow_transport
                       and {dep for dep in imports if dep.startswith("zcatalyst-sdk-node/")} == TRANSPORT_SDK,
                       "Unreviewed SDK transport dependency.")
-            if entry == LINKED_READER and name == "sales-demo/ledger.js":
+            if entry in (LINKED_READER, READER_ENTRY) and name == "sales-demo/ledger.js":
                 check("join(__dirname, 'schema.sql')" in js, "Stale receipt schema dependency.")
                 pending.append(RECEIPT_SCHEMA)
             if name == TABLET:
@@ -258,8 +273,8 @@ def collect_sources(entry, binding, sources, allow_transport):
     return files
 
 
-def add_manifest(files, operator=False, progress=False, enrollment=False, mail_connection=False):
-    name, entry, _, _ = package_target(operator, progress, enrollment, mail_connection)
+def add_manifest(files, operator=False, progress=False, enrollment=False, mail_connection=False, reader=False):
+    name, entry, _, _ = package_target(operator, progress, enrollment, mail_connection, reader)
     kind = "advancedio" if operator or enrollment else "job"
     entry = entry.removesuffix("/index.js")
     raw = safe(LOCK).read_bytes().replace(b"\r\n", b"\n")
@@ -277,8 +292,8 @@ def add_manifest(files, operator=False, progress=False, enrollment=False, mail_c
     return lock
 
 
-def package(files, stage, operator=False, progress=False, enrollment=False, mail_connection=False):
-    lock = add_manifest(files, operator, progress, enrollment, mail_connection)
+def package(files, stage, operator=False, progress=False, enrollment=False, mail_connection=False, reader=False):
+    lock = add_manifest(files, operator, progress, enrollment, mail_connection, reader)
     for name, content in files.items():
         path = stage / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -314,15 +329,19 @@ def package(files, stage, operator=False, progress=False, enrollment=False, mail
             path.unlink()  # Smoke-test the filtered temporary package, without binding.
     smoke = ("if (typeof require('./index') !== 'function' || "
              "typeof require('zcatalyst-sdk-node').initialize !== 'function') process.exit(1);")
-    if operator or progress or enrollment or mail_connection:
+    if operator or progress or enrollment or mail_connection or reader:
         smoke += f"for (const path of {json.dumps(sorted(TRANSPORT_SDK))}) require(path);"
-    if mail_connection:
+    if mail_connection or reader:
         # Both services are loaded lazily. Use the SDK's current job() method.
         smoke += ("if (typeof require('zcatalyst-sdk-node/lib/job-scheduling/index').JobScheduling"
                   ".prototype.job !== 'function' || typeof require('zcatalyst-sdk-node/lib/job-scheduling/job')"
                   ".default.prototype.getJob !== 'function') process.exit(1);")
+    if mail_connection:
         smoke += ("if (typeof require('zcatalyst-sdk-node/lib/connections/connections').Connections"
                   ".prototype.getConnectionCredentials !== 'function') process.exit(1);")
+    if reader:
+        smoke += ("if (typeof require('zcatalyst-sdk-node/lib/zcql/zcql').ZCQL"
+                  ".prototype.executeZCQLQuery !== 'function') process.exit(1);")
     run(node, "--no-global-search-paths", "--permission", "--allow-fs-read=*", "-e", smoke)
 
 
@@ -331,6 +350,7 @@ def main():
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--operator", action="store_true", help="Build demo_operator instead of the request Job.")
     target.add_argument("--progress", action="store_true", help="Build the private demo_progress_check Job.")
+    target.add_argument("--reader", action="store_true", help="Build a read-only check on demo_progress_check.")
     target.add_argument("--enrollment", action="store_true", help="Build the private demo_mail enrollment function.")
     target.add_argument("--mail-connection", action="store_true", help="Build only the private no-send Mail Job.")
     parser.add_argument("--binding", required=True, type=Path)
@@ -343,7 +363,7 @@ def main():
     binding = safe(args.binding)
     check(binding.is_file() and binding.stat().st_size <= 1024, "Invalid binding file.")
     data = json.loads(binding.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
-    modes = (args.operator, args.progress, args.enrollment, args.mail_connection)
+    modes = (args.operator, args.progress, args.enrollment, args.mail_connection, args.reader)
     validate_binding(data, *modes)
     files = source_files(*modes)
     with tempfile.TemporaryDirectory() as folder:

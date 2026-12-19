@@ -118,6 +118,26 @@ class DevelopmentBuildTests(unittest.TestCase):
     def test_connection_expiry_during_packaging_leaves_no_archive(self):
         self.assert_expiry("--mail-connection", self.mail_connection(), "Mail connection check must expire")
 
+    def reader_binding(self):
+        start = time_ns() // 1_000_000
+        return {"projectId": "11", "poolId": "22", "functionId": "44", "jobName": "synthetic_reader",
+                "opensAt": start, "expiresAt": start + 300_000, "job": JOB, "requestId": OPERATOR["requestId"],
+                "requestOwner": OPERATOR["requestOwner"]}
+
+    def test_reader_pins_a_closed_request_and_a_new_window(self):
+        binding = self.reader_binding()
+        builder.validate_binding(binding, reader=True)
+        for key in binding:
+            with self.subTest(missing=key), self.assertRaises(SystemExit):
+                builder.validate_binding({k: v for k, v in binding.items() if k != key}, reader=True)
+        for change in [{"functionId": "00"}, {"requestId": 33}, {"requestOwner": "unknown"},
+                       {"jobName": ""}, {"job": current_job()}, {"job": dict(JOB, poolId="23")},
+                       {"job": dict(JOB, projectId="12")}, {"job": dict(JOB, extra=True)},
+                       {"deliveryDigest": "b" * 64}, {"connectionLinkName": "unused"}, {"opensAt": True}]:
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                builder.validate_binding({**binding, **change}, reader=True)
+        self.assert_expiry("--reader", binding, "Reader check must expire")
+
     def test_enrollment_expiry_during_packaging_leaves_no_archive(self):
         self.assert_expiry("--enrollment", self.enrollment(), "Enrollment must expire")
 
@@ -179,7 +199,7 @@ class DevelopmentBuildTests(unittest.TestCase):
             builder.validate_binding(OPERATOR, progress=True)
 
     def test_targets_are_mutually_exclusive(self):
-        for pair in combinations(("--operator", "--progress", "--enrollment", "--mail-connection"), 2):
+        for pair in combinations(("--operator", "--progress", "--enrollment", "--mail-connection", "--reader"), 2):
             args = ["builder", *pair, "--binding", "unused", "--output", "unused.zip"]
             with patch.object(sys, "argv", args), patch.object(sys, "stderr"), self.assertRaises(SystemExit) as raised:
                 builder.main()
@@ -204,7 +224,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                         builder.MAIL_CONNECTION_SOURCES - {builder.TRANSPORT}]:
             with patch.object(builder, "MAIL_CONNECTION_SOURCES", sources), self.assertRaises(SystemExit):
                 builder.source_files(mail_connection=True)
-        for mode in ("operator", "progress", "enrollment", "mail_connection"):
+        for mode in ("operator", "progress", "enrollment", "mail_connection", "reader"):
             with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
                 builder.source_files(**{mode: True})
 
@@ -249,7 +269,8 @@ class DevelopmentBuildTests(unittest.TestCase):
         cases = [
             ("--mail-connection", self.mail_connection(), "demo_mail_connection", "job",
              "sales-demo/development-job/mail-connection-binding.json", "sales-demo/development-job/mail-connection.js",
-             {"sales-demo/development-job/mail-connection.js", "sales-demo/catalyst-insert.js"}),
+             {"sales-demo/development-job/mail-connection.js", "sales-demo/development-job/job-identity.js",
+              "sales-demo/catalyst-insert.js"}),
             ("--enrollment", self.enrollment(), "demo_mail", "advancedio", "sales-demo/enrollment-binding.json",
              "sales-demo/alias-enrollment.js", enrollment_sources),
             ("--operator", OPERATOR, "demo_operator", "advancedio", "sales-demo/operator-binding.json",
@@ -257,11 +278,14 @@ class DevelopmentBuildTests(unittest.TestCase):
             ("--progress", {**current, **PINS}, "demo_progress_check", "job",
              "sales-demo/development-job/progress-binding.json", "sales-demo/development-job/progress.js",
              builder.PROGRESS_SOURCES),
+            ("--reader", self.reader_binding(), "demo_progress_check", "job",
+             "sales-demo/development-job/reader-binding.json", "sales-demo/development-job/reader.js",
+             builder.LINKED_SOURCES | {builder.READER_ENTRY, builder.JOB_IDENTITY}),
             (None, current, "demo_request_proof", "job", "sales-demo/development-job/binding.json",
              "sales-demo/development-job", builder.SOURCES),
         ]
         for switch, binding, name, kind, target, entry, sources in cases:
-            with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
+            with self.subTest(name=name, switch=switch), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 source, output = root / "binding.json", root / "test.zip"
                 source.write_bytes(builder.encode(binding))
@@ -283,6 +307,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                     operator, progress = switch == "--operator", switch == "--progress"
                     enrollment = switch == "--enrollment"
                     connection = switch == "--mail-connection"
+                    reader = switch == "--reader"
                     self.assertEqual(names, sources | {
                         "index.js", "package.json", "package-lock.json", "catalyst-config.json", target,
                     })
@@ -297,28 +322,31 @@ class DevelopmentBuildTests(unittest.TestCase):
                     self.assertEqual(json.loads(archive.read("package.json"))["name"], name)
                     self.assertEqual(builder.ENTRY in names, switch is None)
                     self.assertEqual("sales-demo/alias-enrollment.js" in names, enrollment)
-                    self.assertEqual("sales-demo/alias-event.js" in names, enrollment)
+                    self.assertEqual("sales-demo/alias-event.js" in names, enrollment or reader)
                     self.assertEqual(builder.MAIL_CONNECTION_ENTRY in names, connection)
+                    self.assertEqual(builder.JOB_IDENTITY in names, connection or reader)
+                    self.assertEqual(builder.PROGRESS_ENTRY in names, progress)
+                    self.assertEqual(builder.OPERATOR_ENTRY in names, operator)
                     self.assertEqual("sales-demo/catalyst-effect-records.js" in names, not (enrollment or connection))
-                    self.assertNotIn("sales-demo/catalyst-effects.js", names)
-                    self.assertNotIn("sales-demo/development-mail.js", names)
-                    self.assertNotIn("sales-demo/zoho-mail.js", names)
-                    for isolated in ("alias-review", "alias-arrival", "alias-challenge", "alias-webhook"):
+                    for isolated in ("development-mail", "development-mail-transport", "alias-review", "alias-webhook"):
                         self.assertNotIn(f"sales-demo/{isolated}.js", names)
-                    self.assertNotIn("sales-demo/telnyx-runtime.js", names)
-                    self.assertNotIn("sales-demo/telnyx-wire.js", names)
-                    for key in (builder.PROGRESS_ENTRY, "sales-demo/catalyst-effect-insert.js",
-                                "sales-demo/telnyx-progress.js"):
-                        self.assertEqual(key in names, progress)
+                    # The reader loads the shared replay library without any other handler or binding.
+                    for key in (builder.READER_ENTRY, builder.LINKED_READER, builder.RECEIPT_SCHEMA,
+                                "sales-demo/catalyst-effects.js", "sales-demo/zoho-mail.js",
+                                "sales-demo/alias-arrival.js", "sales-demo/alias-challenge.js",
+                                "sales-demo/telnyx-runtime.js", "sales-demo/telnyx-wire.js"):
+                        self.assertEqual(key in names, reader)
+                    for key in ("sales-demo/catalyst-effect-insert.js", "sales-demo/telnyx-progress.js"):
+                        self.assertEqual(key in names, progress or reader)
                     self.assertEqual(builder.TRANSPORT in names, switch is not None)
                     for key in ("sales-demo/visit-journal.js", "sales-demo/tablet-binding.js"):
-                        self.assertEqual(key in names, operator or progress)
+                        self.assertEqual(key in names, operator or progress or reader)
                     for key in ("sales-demo/development-mail-proof.js", "sales-demo/telnyx-intake.js",
                                 "launch-phone-admission.js"):
-                        self.assertEqual(key in names, operator or switch is None)
-                    for key in (builder.OPERATOR_ENTRY, builder.TABLET, builder.STYLESHEET,
+                        self.assertEqual(key in names, operator or reader or switch is None)
+                    for key in (builder.TABLET, builder.STYLESHEET,
                                 "sales-demo/development-operator.js", "sales-demo/development-delivery-proof.js"):
-                        self.assertEqual(key in names, operator)
+                        self.assertEqual(key in names, operator or reader)
 
 
 if __name__ == "__main__":
