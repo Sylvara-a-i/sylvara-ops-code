@@ -3362,8 +3362,9 @@ test('automatic restoration cannot supersede a manual hold or ignore changes dur
   }
 });
 
-test('automatic restoration catches a pre-expiry stop committed during the last notification read', async () => {
-  const { f, control, automatic } = stopFixture();
+async function stopAcrossExpiry(lateCall = false) {
+  const { f, control, automatic } = stopFixture({ approvedZip: lateCall });
+  if (lateCall) await f.admit();
   const { store, config } = f.host;
   const insert = store.insertUnique.bind(store);
   const waiting = Promise.withResolvers();
@@ -3379,18 +3380,74 @@ test('automatic restoration catches a pre-expiry stop committed during the last 
   const hold = control().holdAdmissions();
   await waiting.promise;
   await expire(f);
-  const query = store.queryBounded.bind(store);
-  let notifications = 0;
-  store.queryBounded = async (...args) => {
-    if (args[0] === config.tables.NOTIFICATION_TABLE && ++notifications === 2) {
-      release.resolve();
-      assert.deepEqual(await hold, { status: 'AdmissionsHeld' });
-    }
-    return query(...args);
-  };
+  if (lateCall) {
+    await f.run();
+    f.clock.value += 1000;
+    await intakeService(f).recordIntake();
+  }
+  // The hold changes a receipt, not the deployment. Commit during the
+  // last inventory query after the reader already looked up the stop key.
+  async function expectHeld(pass, run) {
+    const query = store.queryBounded.bind(store);
+    let notifications = 0;
+    store.queryBounded = async (...args) => {
+      if (args[0] === config.tables.NOTIFICATION_TABLE && ++notifications === pass) {
+        release.resolve();
+        assert.deepEqual(await hold, { status: 'AdmissionsHeld' });
+      }
+      return query(...args);
+    };
+    const before = structuredClone(f.deployment);
+    await assert.rejects(run(), evidenceHeld);
+    assert.equal(notifications, pass);
+    assert.equal(f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_operator_stop').length, 1);
+    assert.deepEqual(f.deployment, before);
+    await assert.rejects(run(), evidenceHeld);
+  }
+  return { f, automatic, expectHeld };
+}
+
+test('automatic restoration catches a pre-expiry stop committed during the last notification read', async () => {
+  const { f, automatic, expectHeld } = await stopAcrossExpiry();
   const reader = automatic();
-  await assert.rejects(reader.observeAutomaticRestoration(), evidenceHeld);
-  assert.equal(notifications, 2);
+  await expectHeld(2, () => reader.observeAutomaticRestoration());
   assert.equal(f.receipts.length, 1);
-  await assert.rejects(reader.observeAutomaticRestoration(), evidenceHeld);
+});
+
+test('a stop crossing expiry invalidates the final inventory even after automatic restoration', async t => {
+  for (const phase of ['empty inventory', 'late intake', 'prepare sources']) {
+    await t.test(phase, async () => {
+      const late = phase !== 'empty inventory';
+      const { f, automatic, expectHeld } = await stopAcrossExpiry(late);
+      const input = inventoryInput(f, late ? [1] : []);
+      const proof = await automatic(input).observeAutomaticRestoration();
+      assert.equal(proof.connectedCalls, late ? 1 : 0);
+      await expectHeld(2, phase === 'prepare sources'
+        ? () => preparation(f, input, proof.inventoryDigest).prepareReportSources()
+        : () => inventory(f, input));
+      assert.equal(f.rows('ANALYTICS_OUTBOX_TABLE').length, 0);
+    });
+  }
+});
+
+test('a stop crossing expiry during the last local check invalidates Analytics and CRM proof', async t => {
+  for (const phase of ['compare', 'settle', 'prepare final', 'reconcile final']) {
+    await t.test(phase, async () => {
+      const { f, expectHeld } = await stopAcrossExpiry(true);
+      const sources = await closedSources(f, [1]);
+      const { input, batch, reads, service } = sources;
+      if (phase === 'reconcile final') {
+        const { review } = await importFinal(f, sources, await service.prepareFinalSources());
+        await expectHeld(3, () => review().reconcileFinalSources());
+      } else if (phase === 'prepare final') {
+        await expectHeld(3, () => service.prepareFinalSources());
+      } else if (phase === 'settle') {
+        await expectHeld(3, () => settledSources(f, input, batch.store, reads.read).reconcileSettledSources());
+      } else {
+        await expectHeld(3, () => reportSources(f, input, reads.read).reconcileReportSources());
+      }
+      assert.equal(f.deployment.HANDLED_COUNT, 1);
+      assert.equal(f.calls[0].CALL_VERSION, 3);
+    });
+  }
 });

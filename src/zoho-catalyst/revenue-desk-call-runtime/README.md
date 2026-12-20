@@ -92,6 +92,15 @@ private preparation check below. Its normal revalidation still applies.
 The observation cannot change routing, authorize delivery or replace
 physical restoration evidence. This reader performs no writes.
 
+For a controlled Development check, start a manual stop just before
+expiry and delay its receipt until the last local inventory read. Test
+an empty cohort and a previously admitted call with late intake. Repeat
+after the Analytics and CRM comparisons. A confirmed stop must withhold
+inventory approval, prepared rows and final results even with an earlier
+restoration observation. If the stop read is uncertain, preserve the
+original receipt and journals, hold submission and reconcile the stop
+independently. Never clear it or replay an earlier approval.
+
 ### Admission and terminal journals
 
 The bounded reader requires fewer than 100 entries in each complete
