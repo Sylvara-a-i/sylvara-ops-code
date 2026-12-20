@@ -14,6 +14,8 @@ const TABLE = 'DemoVoiceEffectsV1';
 const KEY = /^[a-f0-9]{64}$/;
 const TYPES = new Set(['admission', 'request', 'submission', 'inbox', 'office']);
 class EffectPending extends Error {}
+// A completed empty lookup is distinct from a failed or ambiguous read.
+class EffectMissing extends EffectPending {}
 
 function officeReference(value) {
   const ref = identifier(value, 'office reference');
@@ -118,10 +120,10 @@ function createEffectReader({ auditor, keySecret, timeoutMs }) {
     try { result = await bounded(() => auditor.zcql().executeZCQLQuery(query), timeoutMs); }
     catch { throw new EffectPending(); }
     const rows = unwrapRows(result, TABLE);
-    if (!rows.length) throw new EffectPending();
+    if (!rows.length) throw new EffectMissing();
     check(rows.length === 1);
     return checkedRow(operationKey, rows[0]);
   };
 }
 
-module.exports = { createEffectReader, createEffectRows, EffectPending, TABLE, officeReference };
+module.exports = { createEffectReader, createEffectRows, EffectPending, EffectMissing, TABLE, officeReference };

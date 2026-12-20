@@ -280,7 +280,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     return { plan, closedAt };
   }
 
-  async function recoverIncoming(caller, line, at) {
+  async function incomingVisit(caller, line, at) {
     const head = await current(tablet.auditor, operator, now);
     check(head.visit);
     const link = await findLink(tablet.auditor, { operator, projectId, ...head }, timeoutMs);
@@ -290,8 +290,22 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     check(plan.route.testCaller === caller && plan.route.receivingLine === line);
     const address = progress.address(visit, head.revision);
     const prepared = await progress.load(address, 'prepared');
-    check(Number.isSafeInteger(prepared) && prepared <= at && !await progress.load(address, 'assigned'));
-    return { plan, visit, prepared };
+    check(Number.isSafeInteger(prepared) && prepared <= at);
+    return { plan, visit, prepared, assigned: await progress.load(address, 'assigned') };
+  }
+
+  async function recoverIncoming(caller, line, at) {
+    const { assigned, ...original } = await incomingVisit(caller, line, at);
+    check(assigned === null);
+    return original;
+  }
+
+  // The answer receipt may appear during this lookup. A matching link
+  // can support redelivery, never a new admission or an answer command.
+  async function pendingAnswerVisit(caller, line, at, key) {
+    const { visit, assigned } = await incomingVisit(caller, line, at);
+    check(assigned === null || assigned === key);
+    return visit;
   }
 
   // The current setup is a revocation check only. It can never choose the
@@ -468,7 +482,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
   }
 
   return Object.freeze({ bind, readResult, requireAssignment, recoverAssignment,
-    ...(progress ? { recoverIncoming, terminalAssignment } : {}),
+    ...(progress ? { recoverIncoming, pendingAnswerVisit, terminalAssignment } : {}),
     ...(mail && !config.mailReaderOnly && typeof readOffice === 'function' ? { reconcileOffice } : {}) });
 }
 
