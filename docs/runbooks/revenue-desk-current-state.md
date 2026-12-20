@@ -1,5 +1,17 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Distinguish a disconnect from a verified request
+
+**Source tested.** The tablet owner added a [same-visit check](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#rehearse-an-assisted-visit)
+after a normal signed hang-up. Pending intake and an empty first confirmation
+require a current assignment, no conflicting evidence and no request or
+notification claim. A delayed check prompts review. Clean display omits
+timing, recovery guidance and incomplete requests.
+
+**Held.** The installed practice version has no telephone reader. Observe
+an approved linked call and time the first visible iPad request and
+verified receipt separately. A manual refresh cannot resend a message.
+
 ## December 20, 2026 — Reconcile keypad input with the original Gather
 
 **Source tested.** The voice owner updated [carrier event handling](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#recover-an-early-answer-or-a-delayed-confirmation)

@@ -362,12 +362,15 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
       check(now() < linkedUntil && linkedUntil <= scope.visit.expiresAt);
       return { revision: scope.revision, linkedUntil };
     };
-    const waiting = plan => Object.freeze({ ...displayScope(plan), request: null });
+    const waiting = (plan, pendingHangupAt) => Object.freeze({ ...displayScope(plan), request: null,
+      ...(pendingHangupAt === undefined ? {} : { pendingHangupAt }) });
+    let recovered;
     if (recoverResult) {
       const original = await recoverAssignment({ visit: link.visitKey, revision: scope.revision });
       signal?.throwIfAborted();
       check(linkFor(scope, original, keySecret).CONTENT === JSON.stringify(link));
-      if (!await recoverResult(scope, link, original, signal)) return waiting(original);
+      recovered = await recoverResult(scope, link, original, signal);
+      if (!recovered.ready) return waiting(original, recovered.pendingHangupAt);
     }
     signal?.throwIfAborted();
     const plan = await approved(scope, link.visitKey);
@@ -391,7 +394,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     await confirmLink();
     signal?.throwIfAborted();
     const row = ledger.current(plan);
-    if (!row || (!row.conflict && !row.report)) return waiting(plan);
+    if (!row || (!row.conflict && !row.report)) return waiting(plan, recovered?.hangupAt);
     const key = row.callKey;
     const created = step(key, 'call.conversation.created');
     const ended = step(key, 'call.conversation.ended');

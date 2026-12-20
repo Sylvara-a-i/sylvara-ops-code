@@ -4818,13 +4818,52 @@ test('stopping a visit while office evidence loads leaves the verified receipt u
   assert.equal(rows.filter(r => r.KIND === 'office').length, 0);
 });
 
+test('the tablet waits for an absent first confirmation only while the outcome is provably unclaimed', async t => {
+  const { f, device, link, next } = await separateWorkers(t);
+  assert.equal(await f.cold().tool(f.tool()), 'waiting');
+  await next(f.ended(), 'waiting');
+  const terminal = f.hangup();
+  f.state.readConfirmation = () => [];
+  await next(terminal, 'hold');
+  const read = () => f.cold({ submit: undefined, ...mailbox(f, true) }).tablet.readResult(device.scope, link);
+  assert.equal((await read()).pendingHangupAt, f.state.at);
+  f.provider.state.outcomesUnavailable = true;
+  await assert.rejects(read());
+  delete f.provider.state.outcomesUnavailable;
+  f.state.readConfirmation = () => { throw new Error('unavailable'); };
+  await assert.rejects(read());
+  assert.equal(f.state.submitted.length, 0);
+  delete f.state.readConfirmation;
+  await next(terminal, 'created');
+  f.state.readConfirmation = () => [];
+  await assert.rejects(read());
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('a contradictory conversation timeline cannot appear as a pending disconnect', async t => {
+  const { f, device, link, next } = await separateWorkers(t);
+  await next(f.hangup(), 'waiting');
+  await next(f.packet('conversation.ended', 6800, { assistant_id: assistantId,
+    conversation_id: f.record.conversation }), 'waiting');
+  await assert.rejects(f.cold().tablet.readResult(device.scope, link));
+  assert.equal(f.state.submitted.length, 0);
+});
+
 test('separate workers can settle a late tool after hangup and recover an uncertain send without resending', async t => {
   const { f, link, device, next } = await separateWorkers(t);
   f.state.lost = true;
   const hangup = f.hangup();
   await next(hangup, 'waiting');
   await next(hangup, 'waiting'); // An admitted call still needs its conversation and intake.
+  const pending = f.cold({ submit: undefined, ...mailbox(f, true) });
+  const rows = structuredClone(f.provider.rows);
+  const waiting = { revision: device.scope.revision, linkedUntil: device.state.authority.expiresAt,
+    request: null, pendingHangupAt: Date.parse(JSON.parse(hangup.body).data.occurred_at) };
+  assert.deepEqual(await pending.tablet.readResult(device.scope, link), waiting);
+  assert.deepEqual(f.provider.rows, rows);
+  assert.equal(f.state.submitted.length, 0);
   await next(f.ended(), 'waiting');
+  assert.deepEqual(await pending.tablet.readResult(device.scope, link), waiting);
   const worker = f.cold();
   assert.equal(await worker.tool(f.tool()), 'created');
   assert.equal(await f.cold().tool(f.tool()), 'replay');

@@ -338,7 +338,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       const prepared = await progress.load(address, 'prepared');
       signal?.throwIfAborted();
       check(Number.isSafeInteger(prepared) && prepared >= plan.route.opensAt && prepared <= now());
-      return false;
+      return { ready: false };
     }
     // readResult just verified this exact active assignment and route.
     // Bind its original answer here instead of reloading the carrier's full
@@ -347,9 +347,33 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     signal?.throwIfAborted();
     check(answer.visit === link.visitKey && answer.revision === scope.revision && plan.route.visitKey === answer.visit);
     const state = await progress.hydrate(key, plan, answer, legRef, undefined, signal);
-    if (!state.created || !state.ended || !state.hangup || !state.intake) return false;
-    await settle(key, plan, { readOnly: true, signal });
-    return true;
+    if (!state.hangup) return { ready: false };
+    // A verified disconnect can precede late intake or conversation evidence.
+    // It never proves that a request exists or permits a notification.
+    const { at, normal } = state.hangup;
+    check(normal === true && state.start && Number.isSafeInteger(at)
+      && at > state.start.command.at && at <= now() && at < plan.route.expiresAt
+      && (!state.created || (at > state.created.stamp.at
+        && (!state.ended || state.ended.at > state.created.stamp.at))));
+    if (state.created && state.ended && state.intake) {
+      try {
+        await settle(key, plan, { readOnly: true, signal });
+        return { ready: true, hangupAt: at };
+      } catch (error) {
+        // Only an empty first confirmation can still be in flight. A
+        // failed request readback or conflicting confirmation stays held.
+        if (!(error instanceof ConfirmationPending)) throw error;
+      }
+    }
+    signal?.throwIfAborted();
+    const fresh = await tablet.recoverAssignment({ visit: link.visitKey, revision: scope.revision });
+    check(isDeepStrictEqual(fresh, plan));
+    signal?.throwIfAborted();
+    await effects.requireUnclaimedRequest(state.start.mapping.operationKey, key);
+    await progress.requireClear(key);
+    ledger.active(plan);
+    check(!step(key, 'blocked') && !step(key, 'request_claimed'));
+    return { ready: false, pendingHangupAt: at };
   }
 
   // Host-only continuation for late independent confirmation. The operator,

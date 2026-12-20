@@ -358,15 +358,19 @@ function deliveryPanel(delivery, now, { base, proof, hangupAt, display = false }
     </section>`;
 }
 
-function emptyRequest(assignment, operations = false) {
+function emptyRequest(assignment, operations = false, pendingMs) {
+  const disconnected = assignment === 'waiting' && Number.isSafeInteger(pendingMs) && pendingMs >= 0;
+  const timing = disconnected && operations ? facts(elapsed('Hang-up to this check', pendingMs)) : '';
   const messages = {
     unassigned: 'No telephone assignment for this visit. Starting a visit saves the setup. Only a verified call can create a request.',
-    waiting: 'Waiting for a verified request.',
+    waiting: !disconnected ? 'Waiting for a verified request.'
+      : pendingMs <= 30000 ? 'Call ended. Check for a verified request without calling again.'
+        : 'Call ended over 30 seconds ago. Review this visit. Do not redial or resend.',
     held: 'Review the original records. Do not repeat the call or resend a notification.',
   };
   const detail = Object.hasOwn(messages, assignment) ? messages[assignment]
     : operations ? 'No notification to reconcile.' : 'There is no service request to show here.';
-  return `<section class="card empty"><h2>${operations ? 'No current request' : 'No verified request'}</h2><p>${detail}</p></section>`;
+  return `<section class="card empty"><h2>${operations ? 'No current request' : 'No verified request'}</h2><p>${detail}</p>${timing}</section>`;
 }
 
 function manualCheck(base, ref, receiptRef, assignment, request, delivery) {
@@ -386,8 +390,8 @@ function manualCheck(base, ref, receiptRef, assignment, request, delivery) {
   return { returnTo, control };
 }
 
-function requestPanel(report, delivery, now, callbackLabel, assignment, display = false) {
-  if (!report) return emptyRequest(assignment);
+function requestPanel(report, delivery, now, callbackLabel, assignment, display = false, pendingMs) {
+  if (!report) return emptyRequest(assignment, false, display ? undefined : pendingMs);
   const fit = choice({ in_area: 'In service area', unsupported_service: 'Service unavailable',
     out_of_area: 'Outside service area' }, report.fit);
   const action = choice({ callback: 'Call back', information: 'Provide information', none: 'No action requested' }, report.requestedAction);
@@ -444,7 +448,7 @@ function channelAttribute(name, revision) {
 // Authentication, record ownership and receipt verification belong to the
 // host. Never fall back from an empty visit to a standalone synthetic record.
 function renderTablet({ page, basePath = '', proof, officeProof, displayRef, checkRef, receiptRef, assignmentPath, managePath, hasReader, visit, closed, request,
-  delivery, notice, setupMs, hangupAt, assignment, linkedUntil, visitRevision, previousRevision,
+  delivery, notice, setupMs, hangupAt, pendingHangupAt, assignment, linkedUntil, visitRevision, previousRevision,
   leadReview, leadDefaults, leadProof, leadUntil, leadRef, reviewPath, serviceChoices, now = Date.now() }) {
   const review = page === 'lead-review';
   if (typeof basePath !== 'string' || !/^(?:\/[A-Za-z0-9_-]+)*\/?$/.test(basePath)
@@ -460,6 +464,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   const business = review || (page === 'prepare' && !active && leadDefaults !== undefined);
   if (business && (!instant(leadUntil) || leadUntil <= now)) throw new Error('Business review expired.');
   const lifetime = business ? leadUntil - now : active ? visibleUntil - now : 0;
+  const pendingMs = active && !display && !request && instant(pendingHangupAt) ? now - pendingHangupAt : undefined;
   if (!validAliasProjection(delivery, request, hangupAt, now)
     || (delivery?.aliasOnly && (!active || !linked || assignment !== 'linked'))) delivery = { status: 'held' };
   // An assignment verifies a visit association, never the current carrier route.
@@ -492,7 +497,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   } else if (page === 'operations') {
     body = introduction('Internal only', 'Operations', 'Only the current visit is shown.' + routing)
       + (active ? `<div class="split">${configuration(visit, base, proof, end, setupMs)}
-          ${request ? deliveryPanel(delivery, now, { base, proof: officeProof, hangupAt }) : emptyRequest(assignment, true)}</div>`
+          ${request ? deliveryPanel(delivery, now, { base, proof: officeProof, hangupAt }) : emptyRequest(assignment, true, pendingMs)}</div>`
         : `<section class="card"><h2>No active visit</h2><a href="${base}/prepare">Prepare a visit</a></section>`)
       + `<div class="actions"><a href="${base}/proof">Storage proof</a>Historical test only</div>`;
   } else if (page === 'prepare') {
@@ -510,7 +515,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
       : 'Keep the iPad with you. Clean display hides controls while you stay signed in.') + routing)
       + (practice ? `<section class="card empty"><h2>Practice setup only</h2>
           <p>This visit shows the business setup. A service request appears only after a verified call.</p></section>`
-        : requestPanel(request, delivery, now, 'Confirmed callback', display && assignment === 'held' ? undefined : assignment, display))
+        : requestPanel(request, delivery, now, 'Confirmed callback', display && assignment === 'held' ? undefined : assignment, display, pendingMs))
       + (!display && !request && assignment === 'unassigned' ? practiceGuide(visit) : '')
       + (display ? '' : `<div class="actions">${assignmentUrl
         ? `<a class="button" href="${assignmentUrl}">Check assignment</a>` : ''}${recheck?.control ?? ''}${link}${continueLead}
