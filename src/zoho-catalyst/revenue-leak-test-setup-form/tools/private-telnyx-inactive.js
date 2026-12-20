@@ -49,23 +49,31 @@ function identity(config, command) {
   return { legacy, deploymentId, deploymentKey, claimKey, configurationVersionId, evidenceRevision };
 }
 
+// Keep both provider namespaces and the physical ownership keys in every
+// read, including reconciliation after the first version is stored.
+function ownershipQueries(ids, readback = false) {
+  const { legacy, deploymentId, deploymentKey, claimKey, configurationVersionId: version } = ids;
+  const byDeployment = "DEPLOYMENT_ID = '" + deploymentId + "' OR DEPLOYMENT_ID = '" + legacy + "'";
+  const byVersion = "CONFIGURATION_VERSION_ID = '" + version + "'";
+  return {
+    events: "SELECT ROWID FROM RevenueDeskEventReceipts WHERE " + byVersion + " OR EVENT_KEY = '" + claimKey +
+      "' OR " + byDeployment + " LIMIT 1",
+    configurations: "SELECT ROWID FROM RevenueDeskConfigurationVersions WHERE " + byVersion + " OR " + byDeployment +
+      (readback ? " LIMIT 2" : " LIMIT 1"),
+    deployments: "SELECT ROWID FROM RevenueDeskDeployments WHERE DEPLOYMENT_KEY = '" + deploymentKey + "' OR " +
+      byDeployment + " OR ACTIVE_CONFIGURATION_VERSION_ID = '" + version +
+      "' OR APPROVED_CONFIGURATION_VERSION_ID = '" + version + "' LIMIT 1",
+  };
+}
+
 // Both reads surround the native conversion. Existing evidence validation
 // requires an empty Journey history. Broaden that veto to all matching events,
 // either provider's pending claim, and partial configuration/deployment rows.
 // A post-claim review permits only the original signed receipt, verified
 // independently under the same version and both deployment namespaces.
 function ownershipReader(app, config, ids, guard, claim) {
-  const { legacy, deploymentId, deploymentKey, claimKey, configurationVersionId: version } = ids;
-  const byDeployment = "DEPLOYMENT_ID = '" + deploymentId + "' OR DEPLOYMENT_ID = '" + legacy + "'";
-  const byVersion = "CONFIGURATION_VERSION_ID = '" + version + "'";
-  const events = "SELECT ROWID FROM RevenueDeskEventReceipts WHERE " + byVersion + " OR EVENT_KEY = '" + claimKey +
-    "' OR " + byDeployment + " LIMIT 1";
-  const statements = [
-    "SELECT ROWID FROM RevenueDeskConfigurationVersions WHERE " + byVersion + " OR " + byDeployment + " LIMIT 1",
-    "SELECT ROWID FROM RevenueDeskDeployments WHERE DEPLOYMENT_KEY = '" + deploymentKey + "' OR " + byDeployment +
-      " OR ACTIVE_CONFIGURATION_VERSION_ID = '" + version + "' OR APPROVED_CONFIGURATION_VERSION_ID = '" + version +
-      "' LIMIT 1",
-  ];
+  const { configurationVersionId: version } = ids;
+  const { events, configurations, deployments } = ownershipQueries(ids);
   const timeout = config.platformTimeoutMs;
   return Object.freeze({
     async queryBounded(...args) {
@@ -79,7 +87,8 @@ function ownershipReader(app, config, ids, guard, claim) {
         return rows;
       }, timeout);
       guard(timeout);
-      const [kinds] = await Promise.all([claim ? claim.readKinds() : absent(events), ...statements.map(absent)]);
+      const [kinds] = await Promise.all([claim ? claim.readKinds() : absent(events),
+        absent(configurations), absent(deployments)]);
       guard();
       // The caller asks only for Journey control history. A verified
       // inactive claim has its own kind and is never a prior approval.
@@ -222,4 +231,5 @@ async function readClaimedTelnyxConfiguration(options, host, access, archive, ..
   } catch { held(); }
 }
 
-module.exports = { createTelnyxInactiveReader, telnyxClaimIdentity: identity, readClaimedTelnyxConfiguration };
+module.exports = { createTelnyxInactiveReader, telnyxClaimIdentity: identity, readClaimedTelnyxConfiguration,
+  ownershipQueries };

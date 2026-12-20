@@ -1,5 +1,22 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Store one inactive configuration
+
+The setup owner added a [separately authorized insert](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#store-the-reviewed-inactive-configuration-once)
+for an inactive configuration bound to the original signed claim. Recovery
+uses the archived attempt with both writers disabled. A second full read
+must confirm the same row, matching values and no activation. A missing
+audit flag on encrypted data stops the operation before submission.
+
+Development accepted the exact read-only projection and inactive filter
+for an absent synthetic key. Nine synthetic cases passed with sanitized
+Development column metadata. This establishes query syntax and schema
+compatibility only. No row was inserted and no route was activated.
+
+Verify the separate Select and Insert permissions and independent archive
+on a disposable Development Journey first. The original CRM organization
+is outside the paired grants. Keep the original Journey on hold.
+
 ## December 20, 2026 — Private phone and tablet reads
 
 The demo owner connected the [managed visit readers](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#managed-read-access-for-one-visit).
