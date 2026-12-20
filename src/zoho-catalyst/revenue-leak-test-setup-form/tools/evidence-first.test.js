@@ -2314,13 +2314,21 @@ async function claimFixture(t) {
   }, async readAccess(request) {
     const observation = { ...request, observedAt: f.current.ms, storage: structuredClone(access.storage), active: true,
       readerSelectOnly: true, writerInsertOnly: true, uniqueEventKey: true, singleAttempt: true, routeInactive: true };
+    if (request.mode === "review") {
+      assert.equal(Object.hasOwn(request, "archivedRowId"), false);
+      Object.assign(observation, { archivedRowId: script.archivedRowId, writerDisabled: true });
+    }
     script.authority?.(observation);
     return observation;
   } };
   const user = () => ({ strictScope: true, getCurrentUser: () => "user", getCurrentUserType: () => "user" });
   const sql = app.zcql().executeZCQLQuery;
   app.zcql = () => ({ async executeZCQLQuery(statement) {
+    if (statement.startsWith("SELECT ROWID FROM " + name) && statement.endsWith(" LIMIT 2")) {
+      return db.prepare(statement).all().map(row => ({ [name]: { ROWID: String(row.ROWID) } }));
+    }
     if (!statement.startsWith("SELECT ROWID, EVENT_KEY,")) return sql(statement);
+    assert.doesNotMatch(statement, / OR /);
     const rows = db.prepare(statement).all().map(row => ({ [name]: { ...row, ROWID: String(row.ROWID),
       ATTEMPT_COUNT: String(row.ATTEMPT_COUNT) } }));
     script.readback?.(rows);
@@ -2378,6 +2386,106 @@ async function claimFixture(t) {
   };
   return { ...x, access, writer, begin, db, stage };
 }
+
+async function claimedProposal(t) {
+  const { readClaimedTelnyxConfiguration } = require("./private-telnyx-inactive");
+  const x = await claimFixture(t);
+  const { ticket, signature, send } = await x.begin();
+  const { rowId } = await send();
+  x.script.archivedRowId = rowId;
+  const archive = { ticket, signature, rowId };
+  x.writer.credential = null;
+  x.script.queries.length = 0;
+  return { ...x, archive, project: (...extra) =>
+    readClaimedTelnyxConfiguration(x.options, x.host, x.access, archive, ...extra) };
+}
+
+test("claimed Telnyx proposal projects the exact inactive schema under a fresh read after expiry", async t => {
+  const { configurationSnapshotFingerprint } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/approval-control");
+  const { f, stage, project, archive, host, script, create, db } = await claimedProposal(t);
+  await assert.rejects(create().read(), telnyxHold);
+  const result = await project();
+  const { configurationRow: row } = result;
+  assert.deepEqual(row, {
+    CONFIGURATION_VERSION_ID: stage.configurationVersionId, DEPLOYMENT_ID: stage.deploymentId,
+    CONFIGURATION_VERSION: stage.configurationVersionId, CONFIGURATION_JSON: stage.configurationJson,
+    ENGAGEMENT_TYPE: "free_test", CAPABILITY_PROFILE: "call_gap_monitor_v1", PLAN_TIER: stage.planTier,
+    DEPLOYMENT_STATUS: "Not Started", GO_LIVE_APPROVAL_STATUS: "Not Ready", LIMIT_POLICY: stage.limitPolicy,
+    BILLING_MODE: "none", NUMBER_OWNERSHIP: "unassigned", ENVIRONMENT: "development",
+    STATUS: "Inactive", APPROVAL_STATUS: "Not Ready", SOURCE_REVISION: stage.sourceRevision,
+    SOURCE_ENVIRONMENT: "development", CREATED_AT: new Date(archive.ticket.issuedAt).toISOString(), ACTIVATED_AT: null,
+  });
+  assert.deepEqual(result, { status: "inactive_configuration_projected", claimRowId: archive.rowId,
+    proposal: stage.fingerprint, configurationRow: row, configurationFingerprint: configurationSnapshotFingerprint(row),
+    approved: false, active: false, providerVerified: false, deploymentAuthorized: false, manualTransitionPending: true });
+  assert.ok(Object.isFrozen(row) && Object.isFrozen(result));
+  f.current.ms += 120_000;
+  assert.ok(f.current.ms > archive.ticket.expiresAt);
+  await assert.rejects(project(), telnyxHold);
+  Object.assign(host.grants, { reviewedAt: new Date(f.current.ms).toISOString(),
+    expiresAt: new Date(f.current.ms + 60_000).toISOString() });
+  await assert.rejects(project(), telnyxHold);
+  Object.assign(f.state.staging, { issuedAt: f.current.ms, expiresAt: f.current.ms + 30_000 });
+  assert.deepEqual(await project(), result);
+  assert.equal(script.posts, 1);
+  assert.equal(f.state.writes.length, 1);
+  assert.equal(f.state.live.deal.Deployment_Record_ID, null);
+  for (const table of ["RevenueDeskConfigurationVersions", "RevenueDeskDeployments"]) {
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM " + table).get().n, 0);
+  }
+});
+
+test("claimed Telnyx proposal rejects any second ownership row or replaced physical claim", async t => {
+  const { configurationDeploymentId } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-staging-service");
+  const { stage, project, db, archive, script } = await claimedProposal(t);
+  const legacy = configurationDeploymentId(dealId, stage.journeyId);
+  for (const [table, column, key] of [
+    ["EventReceipts", "DEPLOYMENT_ID", legacy],
+    ["EventReceipts", "DEPLOYMENT_ID", stage.deploymentId],
+    ["EventReceipts", "CONFIGURATION_VERSION_ID", stage.configurationVersionId],
+    ["ConfigurationVersions", "DEPLOYMENT_ID", legacy],
+    ["ConfigurationVersions", "CONFIGURATION_VERSION_ID", stage.configurationVersionId],
+    ["Deployments", "DEPLOYMENT_KEY", stage.deploymentKey],
+    ["Deployments", "ACTIVE_CONFIGURATION_VERSION_ID", stage.configurationVersionId],
+  ]) {
+    db.exec("SAVEPOINT extra");
+    db.prepare("INSERT INTO RevenueDesk" + table + " (" + column + ") VALUES (?)").run(key);
+    await assert.rejects(project(), telnyxHold);
+    db.exec("ROLLBACK TO extra; RELEASE extra");
+  }
+  script.readback = rows => rows.push(rows[0]);
+  await assert.rejects(project(), telnyxHold);
+  delete script.readback;
+  db.exec("UPDATE RevenueDeskEventReceipts SET ROWID=88");
+  await assert.rejects(project(), telnyxHold);
+  archive.rowId = "88";
+  await assert.rejects(project(), telnyxHold);
+  assert.equal(script.posts, 1);
+});
+
+test("claimed Telnyx proposal requires current grants, original tenant and unmodified signed evidence", async t => {
+  for (const change of [
+    x => { x.archive.signature = "a".repeat(128); },
+    x => { x.options.pinned.organizationHash = "c".repeat(64); },
+    x => { x.host.grants.form1_reader.scopes.pop(); },
+    x => { x.host.grants.form2_reader.scopes.pop(); },
+    x => { x.host.review.callbackExpectation = "Other handling."; },
+    x => { x.form1.rows[0].REVOKED_AT = modified; },
+    x => { x.f.rows.Proofs[0].STATUS = "verified"; },
+    x => { x.script.authority = observed => { delete observed.readerSelectOnly; }; },
+    x => { x.script.authority = observed => { observed.writerDisabled = false; }; },
+    x => { x.script.authority = observed => { observed.active = x.script.queries.length < 4; }; },
+    x => { x.script.read = (sql, i) => { if (i === 4) x.f.state.staging.revoked = true; return []; }; },
+  ]) {
+    const x = await claimedProposal(t);
+    change(x);
+    await assert.rejects(x.project(), telnyxHold);
+    assert.equal(x.script.posts, 1);
+    assert.equal(x.f.state.writes.length, 1);
+  }
+});
 
 test("Telnyx claim verifies its own lost response, retains a minimal row and reconciles after expiry", async t => {
   const { f, stage, begin, script, db } = await claimFixture(t);

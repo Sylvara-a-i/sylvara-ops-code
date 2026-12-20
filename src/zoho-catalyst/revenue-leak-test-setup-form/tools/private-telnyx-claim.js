@@ -81,15 +81,18 @@ function bind(options, host, access, writer) {
     last = at;
     return at;
   }
-  async function confirm(ticket, mode) {
+  async function confirm(ticket, mode, archivedRowId) {
     const challenge = randomUUID();
     const before = guard(timeout);
     const request = { challenge, mode, action: ACTION, scope, attempt: ticket.attempt };
     const result = await withOperationTimeout(() => readAccess({ ...request }), timeout);
     const { observedAt } = result;
+    // The independent reviewer retrieves the original physical ID from the
+    // retained decision. Do not supply a value it can merely echo back.
+    const archive = mode === "review" ? { archivedRowId, writerDisabled: true } : {};
     check(Number.isSafeInteger(observedAt) && before <= observedAt && observedAt <= guard() &&
       same(result, { ...request, observedAt, storage, active: true, readerSelectOnly: true,
-        writerInsertOnly: true, uniqueEventKey: true, singleAttempt: true, routeInactive: true }));
+        writerInsertOnly: true, uniqueEventKey: true, singleAttempt: true, routeInactive: true, ...archive }));
   }
   function receipt(ticket, signature) {
     const { proposal, attempt, issuedAt, expiresAt } = ticket;
@@ -108,14 +111,23 @@ function bind(options, host, access, writer) {
       STATUS: "Claimed", RECEIPT_VERSION: 0, ATTEMPT_COUNT: 1, RECEIVED_AT: new Date(issuedAt).toISOString(),
       SOURCE_REVISION: sourceRevision, SOURCE_ENVIRONMENT: "development" };
   }
-  async function readback(ticket, row) {
-    await confirm(ticket, "read");
-    const sql = "SELECT ROWID, " + Object.keys(row).join(", ") + " FROM " + TABLE +
-      " WHERE EVENT_KEY = '" + ids.claimKey + "' LIMIT 2";
-    const rows = await withOperationTimeout(() => {
+  async function readback(ticket, row, archivedRowId) {
+    const mode = archivedRowId ? "review" : "read";
+    await confirm(ticket, mode, archivedRowId);
+    const select = sql => withOperationTimeout(() => {
       guard(timeout);
       return app.zcql().executeZCQLQuery(sql);
     }, timeout);
+    const byKey = " FROM " + TABLE + " WHERE EVENT_KEY = '" + ids.claimKey + "'";
+    if (archivedRowId) {
+      // Only inspect identifiers across both provider namespaces. Never
+      // pull a competing event payload into the private reviewer.
+      const owners = await select("SELECT ROWID" + byKey +
+        " OR CONFIGURATION_VERSION_ID = '" + ids.configurationVersionId + "' OR DEPLOYMENT_ID = '" +
+        ids.deploymentId + "' OR DEPLOYMENT_ID = '" + ids.legacy + "' LIMIT 2");
+      check(same(owners, [{ [TABLE]: { ROWID: archivedRowId } }]));
+    }
+    const rows = await select("SELECT ROWID, " + Object.keys(row).join(", ") + byKey + " LIMIT 2");
     // SDK 3.4.0 wraps rows by table. Only BigInt columns have two wire forms.
     const actual = structuredClone(rows);
     const copy = actual[0][TABLE];
@@ -124,8 +136,9 @@ function bind(options, host, access, writer) {
     for (const k of ["RECEIPT_VERSION", "ATTEMPT_COUNT"]) {
       if (copy[k] === String(row[k])) copy[k] = row[k];
     }
-    check(same(actual, [{ [TABLE]: { ROWID, ...row } }]));
-    await confirm(ticket, "read");
+    check((!archivedRowId || archivedRowId === ROWID) && same(actual, [{ [TABLE]: { ROWID, ...row } }]));
+    await confirm(ticket, mode, archivedRowId);
+    if (archivedRowId) return actual.map(record => record[TABLE].RECEIPT_KIND);
     return Object.freeze({ status: "inactive_claim_verified", rowId: ROWID, proposal: ticket.proposal,
       approved: false, active: false, deploymentAuthorized: false });
   }
@@ -239,4 +252,15 @@ async function reconcileTelnyxClaim(options, host, access, ticket, signature) {
   } catch { throw held(); }
 }
 
-module.exports = { claimMessage, openTelnyxClaim, reconcileTelnyxClaim };
+// A new review can inspect a historical signature, but only with its first
+// independently retained row identity. Bind once across both evidence reads.
+function createClaimReview(options, host, access, archive) {
+  const { ticket, signature, rowId } = structuredClone(archive);
+  check(same(archive, { ticket, signature, rowId }) && typeof rowId === "string" && /^[1-9][0-9]{0,29}$/.test(rowId));
+  const { receipt, readback } = bind(options, host, access);
+  const row = receipt(ticket, signature);
+  return Object.freeze({ rowId, proposal: ticket.proposal, createdAt: row.RECEIVED_AT,
+    readKinds: () => readback(ticket, row, rowId) });
+}
+
+module.exports = { claimMessage, openTelnyxClaim, reconcileTelnyxClaim, createClaimReview };
