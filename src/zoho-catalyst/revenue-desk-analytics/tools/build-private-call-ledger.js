@@ -1,6 +1,6 @@
 'use strict';
 
-const { isClientCallDetails, isTelnyxDraftDetails } =
+const { isClientCallDetails, telnyxDraftCallbackRequests } =
   require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
 const { minimizeFact, canonicalJson } = require('../functions/analytics_sync/lib/facts');
 
@@ -14,7 +14,8 @@ function requireCondition(condition, code) {
  * reader. The store supplied to that reader remains an application trust boundary.
  */
 function buildPrivateCallLedger(snapshot, calls, deployment, now, finalResult = null) {
-  requireCondition(isClientCallDetails(snapshot) || isTelnyxDraftDetails(snapshot, deployment, finalResult),
+  const callbackRequests = telnyxDraftCallbackRequests(snapshot, deployment, finalResult);
+  requireCondition(isClientCallDetails(snapshot) || callbackRequests !== null,
     'REPORT_DETAILS_SOURCE_REQUIRED');
   const captured = Date.parse(snapshot.capturedAt);
   requireCondition(Number.isFinite(captured) && captured <= now && now - captured <= 300_000,
@@ -45,6 +46,7 @@ function buildPrivateCallLedger(snapshot, calls, deployment, now, finalResult = 
     callerIntent: row.callerIntent, issueSummary: row.issueSummary,
     contentWithheld: row.contentWithheld,
     outcome: row.fact.OUTCOME, urgency: row.fact.URGENCY_CLASS ?? null,
+    ...(callbackRequests ? { callbackRequested: callbackRequests[row.fact.CALL_KEY] } : {}),
     officeFollowUpRequired: row.fact.OFFICE_FOLLOW_UP_REQUIRED ?? null,
     notificationState: row.fact.NOTIFICATION_STATE ?? null,
     // A flag or provider-accepted alert is not evidence of human completion.

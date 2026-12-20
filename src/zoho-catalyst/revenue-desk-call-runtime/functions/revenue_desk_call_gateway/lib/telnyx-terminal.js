@@ -1094,8 +1094,17 @@ function createTerminalReader(input, runtime) {
     // Count-only calls stay unresolved. Intake contributes verified
     // classifications only, never a duration estimate or recovered value.
     requireEvidence(timestamp(deploymentRow.UPDATED_AT) <= started);
-    const facts = before.rows.map(row => normalizeFactTimestamps('call',
-      callFact(config, row, stored(row.CANONICAL_CALL_JSON))));
+    // Capture the signed choice before facts are sorted for export. The call
+    // key joins it to the private draft without adding a column to Analytics.
+    const callbackRequestsByKey = Object.create(null);
+    const facts = before.rows.map(row => {
+      const canonical = stored(row.CANONICAL_CALL_JSON);
+      const fact = normalizeFactTimestamps('call', callFact(config, row, canonical));
+      requireEvidence(!Object.hasOwn(callbackRequestsByKey, fact.CALL_KEY)
+        && (canonical.callbackRequested !== true || fact.OFFICE_FOLLOW_UP_REQUIRED === true));
+      callbackRequestsByKey[fact.CALL_KEY] = canonical.callbackRequested;
+      return fact;
+    });
     requireEvidence([deployment, ...facts].every(fact => Date.parse(fact.SOURCE_MODIFIED_AT) <= started
       && fact.SOURCE_MODIFIED_AT >= (fact.ENDED_AT || fact.STOPPED_AT)));
     const versions = before.rows.map(row => ['c:' + row.CALL_KEY.slice('call_'.length), Number(row.CALL_VERSION)])
@@ -1128,7 +1137,7 @@ function createTerminalReader(input, runtime) {
     const calls = await comparePartition(partition, 'call', facts, started);
     const reportSourceDigest = seal('report-sources', result.inventoryDigest, JSON.stringify(sourceSet),
       JSON.stringify(deployments), JSON.stringify(calls));
-    const requests = before.rows.map(row => stored(row.CANONICAL_CALL_JSON).callbackRequested);
+    const requests = Object.values(callbackRequestsByKey);
     const callbackRequests = requests.every(value => typeof value === 'boolean')
       ? requests.filter(Boolean).length : null;
     const settled = verifySettlement && Object.freeze({ ...result, status: 'AnalyticsSourcesSettledReportHeld', reportSourceDigest,
@@ -1161,6 +1170,7 @@ function createTerminalReader(input, runtime) {
         finalReadbackDigest: seal('final-source-readback', expectedFinal, history.fullHistoryDigest, crmDigest) });
       privateCohorts.set(verified, Object.freeze({ partition, started, finished, finalResult,
         fullHistoryDigest: history.fullHistoryDigest, deployment: Object.freeze(deployment),
+        callbackRequestsByKey: Object.freeze(callbackRequestsByKey),
         calls: Object.freeze(facts.map(fact => Object.freeze(fact))) }));
       return verified;
     }

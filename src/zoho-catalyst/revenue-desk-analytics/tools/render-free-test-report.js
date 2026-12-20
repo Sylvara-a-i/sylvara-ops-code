@@ -70,6 +70,7 @@ ${details.length === 0 ? '<p>No observed calls in the reconciled test.</p>' : de
       ['Caller request', call.contentWithheld ? 'Withheld — sensitive-data minimization' : unknown(call.callerIntent)],
       ['Issue summary', call.contentWithheld ? 'Withheld — sensitive-data minimization' : unknown(call.issueSummary)],
       ['Outcome', titleCase(call.outcome)], ['Urgency', call.urgency === null ? 'Unknown' : titleCase(call.urgency)],
+      ...(Object.hasOwn(call, 'callbackRequested') ? [['Callback requested', call.callbackRequested ? 'Yes' : 'No']] : []),
       ['Flagged for Office Follow-Up', call.officeFollowUpRequired === null ? 'Unknown' : call.officeFollowUpRequired ? 'Yes' : 'No'],
       ['Office alert', notification(call.notificationState)],
       ['Inbox Receipt', unknown(call.inboxDelivery)],
