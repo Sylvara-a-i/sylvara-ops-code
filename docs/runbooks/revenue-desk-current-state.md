@@ -1,5 +1,16 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Bind demo workers to the current Catalyst invocation
+
+**Source tested.** The voice owner updated [five Development entries](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#assemble-separate-development-functions)
+to create clients from the current callback or Job. The private resolver
+supplies configuration without receiving request headers. Tests cover
+a reused client, conflicting identifiers and cross-role credentials.
+
+**Held.** The installed practice app is unchanged. These clients share
+project authority. Independently qualify the readers, managed grants,
+runtime and scheduler before installing workers or testing a call or send.
+
 ## December 20, 2026 — Recheck the owner before releasing a report
 
 **Source tested.** The reporting owner added a [private PDF response](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#private-owner-pdf-response-source-only)

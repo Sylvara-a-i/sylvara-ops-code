@@ -1698,6 +1698,17 @@ python -B src/zoho-catalyst/revenue-desk-call-runtime/scripts/build-demo-job.py 
   builder checks syntax without running this private code. Never embed
   keys, credentials, event data or signed customer material. Keep the
   adapter, binding, archives and digest record outside Git and CI.
+- For assignment, voice, both voice Jobs and Mail arrival, omit all
+  prebuilt administrator clients. Return frozen descriptors. A supplied
+  writer contains only `projectId`, the voice Mail sender only `approval`,
+  and the carrier inventory grant only `connectionId`, `expiresAt` and
+  `grantDigest`. Preserve the command approval fields without `app`.
+  Rebuild the private adapter and pin its new digest before use. The
+  [entry helper](development-invocation.js) uses the current Catalyst
+  request or Job to create each client. These clients share project
+  administrator authority. Distinct instances do not prove independent
+  grants. Keep the separate read identities and verify connection
+  privileges, project and environment before any external effect.
 - For voice, return the frozen [worker settings](development-voice-settings.js)
   for one signed visit, including both Jobs. The entry owns the SDK,
   environment and clock. Keep separate identities for the receipt,
@@ -1715,6 +1726,10 @@ python -B src/zoho-catalyst/revenue-desk-call-runtime/scripts/build-demo-job.py 
   establishes receipt at the controlled alias only.
 
 Before installation, inspect each manifest and digest independently.
+With synthetic inputs, check that each entry refuses stale clients,
+the wrong project and an ambiguous host before any effect. At the
+first approved hosted check, compare the provider's project, Job and
+connection identities independently. Stop on a mismatch.
 Qualify the SDK, exact privileges, simultaneous Job capacity and private
 readers in Development. Prove the two Mail callbacks never coexist.
 To contain a failure, close admission first, preserve monitoring until
