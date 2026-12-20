@@ -52,6 +52,33 @@ async function findLink(reader, scope, timeoutMs) {
   check(reader.config.projectId === scope.projectId && reader.config.environment?.toLowerCase() === 'development');
   const sql = "SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '" + key + "' LIMIT 2";
   const rows = unwrapRows(await bounded(() => reader.zcql().executeZCQLQuery(sql), timeoutMs), TABLE);
+  return decodeLink(rows, key);
+}
+
+// The successor and assignment have different unique operation keys. Keep
+// the third slot to detect duplicates, and never use provider row order.
+async function linkAndSuccessor(reader, scope, timeoutMs) {
+  const key = selector(scope);
+  const { revision, projectId } = scope;
+  const { config } = reader;
+  function requireTarget() {
+    check(reader.config === config && config.projectId === projectId
+      && config.environment?.toLowerCase() === 'development');
+  }
+  requireTarget();
+  check(key !== revision);
+  const sql = "SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '" + revision
+    + "' OR OPERATION_KEY = '" + key + "' LIMIT 3";
+  const rows = unwrapRows(await bounded(() => reader.zcql().executeZCQLQuery(sql), timeoutMs), TABLE);
+  requireTarget();
+  check(rows.length <= 2 && new Set(rows.map(row => row.ROWID)).size === rows.length
+    && new Set(rows.map(row => row.OPERATION_KEY)).size === rows.length
+    && rows.every(row => row.OPERATION_KEY === revision || row.OPERATION_KEY === key));
+  const successor = rows.find(row => row.OPERATION_KEY === revision);
+  return { successor, link: decodeLink(rows.filter(row => row.OPERATION_KEY === key), key) };
+}
+
+function decodeLink(rows, key) {
   if (!rows.length) return null;
   const [row] = rows;
   check(rows.length === 1 && row.EVENT_KIND === 'telephone_visit' && row.OPERATION_KEY === key
@@ -64,4 +91,4 @@ async function findLink(reader, scope, timeoutMs) {
   return Object.freeze({ visitKey, seal });
 }
 
-module.exports = { findLink, linkFor };
+module.exports = { findLink, linkAndSuccessor, linkFor };

@@ -320,7 +320,14 @@ async function linkedTablet(f, readOffice, selection, { startVisit = true } = {}
     state.reads++;
     assert.ok(sql.startsWith('SELECT * FROM DemoOperatorEventsV1 WHERE '));
     state.onLookup?.(sql);
+    const pair = /WHERE OPERATION_KEY = '([a-f0-9]{64})' OR OPERATION_KEY = '([a-f0-9]{64})' LIMIT 3$/.exec(sql);
+    if (pair) {
+      assert.notEqual(pair[1], pair[2]);
+      const rows = journal.filter(r => r.OPERATION_KEY === pair[1] || r.OPERATION_KEY === pair[2]);
+      return rows.slice(0, 3).map(r => ({ DemoOperatorEventsV1: r }));
+    }
     const key = /WHERE (OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
+    if (!key) assert.equal(sql, "SELECT * FROM DemoOperatorEventsV1 WHERE EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1");
     const rows = key ? journal.filter(r => r[key[1]] === key[2])
       : journal.filter(r => r.EVENT_KIND === 'visit').slice(-1);
     return rows.map(r => ({ DemoOperatorEventsV1: r }));
@@ -898,6 +905,76 @@ test('hosted bindings recover original time without extending it or admitting pr
   f.state.at = device.state.authority.expiresAt;
   await assert.rejects(bind());
   assert.deepEqual(f.provider.rows, snapshot);
+});
+
+test('the active journal reads the unique successor and sealed link together and rejects uncertain results', async t => {
+  const { currentWithLink } = require('./development-operator');
+  const { f, device, bind } = await unassignedWorker(t);
+  const expected = await bind();
+  const { auditor, selector: { operator, projectId, revision }, state } = device;
+  const lookup = (reader = auditor) => currentWithLink(reader, operator, projectId, f.config.now, 500, revision);
+  const [visit, link] = state.journal;
+  const sql = [];
+  state.onLookup = query => sql.push(query);
+  assert.deepEqual((await lookup()).link, expected);
+  assert.deepEqual(sql, [
+    "SELECT * FROM DemoOperatorEventsV1 WHERE EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1",
+    "SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '" + revision
+      + "' OR OPERATION_KEY = '" + link.OPERATION_KEY + "' LIMIT 3",
+  ]);
+  for (const rows of [
+    [], [link, { ...link, ROWID: '9' }], [link, visit], [link, visit, visit],
+    [{ ...link, REVISION_KEY: hash('wrong reverse') }], [{ ...link, EVENT_KIND: 'visit' }],
+    [{ ...link, CONTENT: link.CONTENT + ' ' }], [link, { ...visit, ROWID: link.ROWID, OPERATION_KEY: revision }],
+  ]) {
+    const reader = { config: auditor.config, zcql: () => ({ executeZCQLQuery(query) {
+      return query === sql[1] ? rows : auditor.zcql().executeZCQLQuery(query);
+    } }) };
+    await assert.rejects(lookup(reader));
+  }
+  state.onLookup = query => {
+    if (query === sql[1]) f.state.at = device.scope.visit.expiresAt;
+  };
+  await assert.rejects(lookup());
+});
+
+test('a tied journal head cannot keep the old link after a Stop and immediate replacement', async t => {
+  const { currentWithLink } = require('./development-operator');
+  const { linkFor } = require('./tablet-binding');
+  const { f, device, bind } = await unassignedWorker(t);
+  await bind();
+  const { auditor, scope, state } = device;
+  const [first] = state.journal;
+  first.ROWID = '900';
+  f.state.at = JSON.parse(first.CONTENT).at;
+  let reverse = false;
+  const reader = { config: auditor.config, zcql: () => ({ executeZCQLQuery(query) {
+    // Equal creation timestamps can return the earlier visit as the seed.
+    if (query.includes('ORDER BY CREATEDTIME')) return [first];
+    const rows = auditor.zcql().executeZCQLQuery(query);
+    return reverse ? rows.reverse() : rows;
+  } }) };
+  const lookup = revision => currentWithLink(reader, scope.operator, scope.projectId, f.config.now, 500, revision);
+  state.onLookup = query => {
+    if (query.includes(' OR OPERATION_KEY = ')) {
+      delete state.onLookup;
+      device.stop();
+    }
+  };
+  await assert.rejects(lookup());
+  device.changeVisit(scope.visit);
+  const revision = state.journal.at(-1).REVISION_KEY;
+  await assert.rejects(lookup()); // A successor cannot inherit its predecessor's link.
+  const plan = preparePlan(f.config.plans[0], keySecret, scope.visit);
+  const nextKey = hash('another assigned test');
+  const link = linkFor({ ...scope, revision }, { ...plan, route: { ...plan.route, visitKey: nextKey } }, keySecret);
+  state.journal.push({ ...link, ROWID: '5' });
+  for (reverse of [false, true]) {
+    const current = await lookup();
+    assert.equal(current.scope.revision, revision);
+    assert.equal(current.link.visitKey, nextKey);
+    await assert.rejects(lookup(scope.revision));
+  }
 });
 
 test('incomplete Catalyst assignment stays held after lost writes, Stop or withdrawn authority', async t => {

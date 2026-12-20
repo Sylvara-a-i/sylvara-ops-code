@@ -5,7 +5,7 @@ const { bounded } = require('../launch-catch-handoff');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { readDevelopmentProof } = require('./development-delivery-proof');
 const { renderTablet, tabletHeaders, validAliasProjection } = require('./development-tablet');
-const { findLink } = require('./tablet-binding');
+const { findLink, linkAndSuccessor } = require('./tablet-binding');
 const { boundedInsert, insertOperatorOnce } = require('./catalyst-insert');
 const { companyPattern, hoursPattern } = require('./evidence');
 const { validateScenario, demoCompany, demoHours, demoArea } = require('./visit-scenarios');
@@ -65,6 +65,18 @@ function decodeVisit(row, operator, now) {
 }
 
 async function current(app, operator, now) {
+  return (await readJournal(app, operator, now)).state;
+}
+
+// A telephone worker needs both facts at the beginning of its check. It
+// still reads the journal independently after approval and before acting.
+async function currentWithLink(app, operator, projectId, now, timeoutMs, revision) {
+  const { state, link } = await readJournal(app, operator, now, { projectId, timeoutMs, revision });
+  requireState(link && state.visit?.expiresAt > now());
+  return { scope: { operator, projectId, ...state }, link };
+}
+
+async function readJournal(app, operator, now, phone) {
   async function one(sql) {
     const rows = unwrapRows(await io(() => app.zcql().executeZCQLQuery(sql)), EVENTS);
     requireState(rows.length <= 1);
@@ -77,14 +89,20 @@ async function current(app, operator, now) {
   let state = row ? decodeVisit(row, operator, now) : { revision: hash('visit-v1:' + operator), visit: null };
   for (let step = 0; step < 4; step++) {
     requireState(HEX.test(state.revision));
-    const successor = await one("SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '" + state.revision + "' LIMIT 2");
+    // A tied head may precede the expected visit. Walk past it without
+    // looking up another visit's link. Never carry a link across revisions.
+    const includeLink = phone && state.visit && (phone.revision === undefined || phone.revision === state.revision);
+    const { successor, link } = includeLink
+      ? await linkAndSuccessor(app, { operator, projectId: phone.projectId, revision: state.revision },
+        Math.min(4500, phone.timeoutMs))
+      : { successor: await one("SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '" + state.revision + "' LIMIT 2") };
     if (!successor) {
       if (state.closed === 'stopped') {
         // A lone Stop row cannot certify which visit was closed.
         const { next } = await visitTransition(app, operator, state.previousRevision, now, 4500);
         requireState(next?.revision === state.revision && next.visit === null);
       }
-      return state;
+      return { state, link };
     }
     requireState(successor.OPERATION_KEY === state.revision);
     state = decodeVisit(successor, operator, now);
@@ -544,4 +562,4 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
   }
 }
 
-module.exports = { handle, current, visitTransition };
+module.exports = { handle, current, currentWithLink, visitTransition };
