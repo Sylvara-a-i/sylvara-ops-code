@@ -186,8 +186,9 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     return plan;
   }
 
-  async function recover(key, event, terminal = false) {
+  async function recover(key, event, terminal = false, target) {
     const { answer, legRef } = await originalAnswer(event, key);
+    if (target) check(answer.visit === target.visitKey && answer.revision === target.revision);
     const { plan, closedAt } = terminal ? await tablet.terminalAssignment(answer, key)
       : { plan: await tablet.recoverAssignment(answer) };
     if (closedAt !== undefined && event) {
@@ -242,8 +243,45 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     check(answer.visit === link.visitKey && answer.revision === scope.revision && plan.route.visitKey === answer.visit);
     const state = await progress.hydrate(key, plan, answer, legRef, undefined, signal);
     if (!state.created || !state.ended || !state.hangup || !state.intake) return false;
-    await settle(key, plan, true, signal);
+    await settle(key, plan, { readOnly: true, signal });
     return true;
+  }
+
+  // Host-only continuation for late independent confirmation. The operator,
+  // callbacks and caller cannot provide a call ID, intake, or send decision.
+  // Both the assignment and the answer must point back to this exact visit.
+  async function reconcileTerminal(selector) {
+    let settling, requireTarget;
+    try {
+      exact(selector, ['projectId', 'operator', 'revision', 'visitKey']);
+      const { projectId, operator, revision, visitKey } = selector;
+      const { env } = t.catalyst;
+      const { auditor } = t.tablet;
+      const pin = auditor.config;
+      requireTarget = () => check(t.catalyst.env === env && env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development'
+        && env.ZC_SECURE?.toLowerCase() !== 'override' && t.tablet.auditor === auditor && auditor.config === pin
+        && Object.isFrozen(pin) && pin.environment?.toLowerCase() === 'development'
+        && pin.projectId === projectId && projectId === effects.projectId && t.tablet.projectId === projectId
+        && operator === t.tablet.operator);
+      requireTarget();
+      check([revision, visitKey].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)));
+      const key = await progress.load(progress.address(visitKey, revision), 'assigned');
+      check(typeof key === 'string' && /^call_[a-f0-9]{64}$/.test(key));
+      const { plan, state } = await recover(key, null, true, { visitKey, revision });
+      requireTarget();
+      if (!state.created || !state.ended || !state.hangup || !state.intake) return 'waiting';
+      settling = key;
+      return await settle(key, plan, { requireTarget });
+    } catch (error) {
+      // Incomplete reads can be checked again. Once joined, conflicting
+      // evidence must stop later callbacks just as it does on redelivery.
+      if (settling && !(error instanceof PendingRead || error instanceof EffectPending)) {
+        try { requireTarget(); }
+        catch { return 'hold'; } // Never write a veto to a different project.
+        await block(settling);
+      }
+      return 'hold';
+    }
   }
 
   async function checkLeg(event) {
@@ -474,7 +512,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       { admissionKey, callbackNumber, confirmedAt, status: 'final_confirmed' }));
   }
 
-  async function settle(key, plan, readOnly = false, signal) {
+  async function settle(key, plan, { readOnly = false, signal, requireTarget } = {}) {
     signal?.throwIfAborted();
     check(!step(key, 'blocked'));
     const started = step(key, 'started');
@@ -526,6 +564,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     }
     if (progress) await progress.requireClear(key);
     check(!step(key, 'blocked'));
+    requireTarget?.();
     if (!readOnly && put(key, 'request_claimed', row.payloadDigest)) {
       await effects.commit('request', mapping.operationKey, row.payloadDigest, row.report);
     } else {
@@ -551,6 +590,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       await verifyCarrier(plan);
       if (progress) await progress.requireClear(key);
       check(!step(key, 'blocked'));
+      requireTarget?.();
       // Repeat only these reads after a managed Mail connection lookup.
       // Never write the winning claim or its progress checkpoint twice.
       let dispatchOwner;
@@ -562,6 +602,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
           if (progress) await progress.requireClear(key);
         });
         check(!step(key, 'blocked'));
+        requireTarget?.();
         return true;
       }
       const outcome = await notifyOnce(plan, row, ledger, config, {
@@ -901,7 +942,8 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   // Only a readResult projection is available to the receipt worker. It may
   // persist a verified inbox observation, never bind a visit or drive a call.
   if (receiptOnly) return Object.freeze({ tablet: Object.freeze({ readResult: tablet.readResult }) });
-  return Object.freeze({ receive, tool, ...(inspect ? { inspect } : {}), ...(tablet ? { tablet } : {}) });
+  return Object.freeze({ receive, tool, ...(inspect ? { inspect } : {}), ...(tablet ? { tablet } : {}),
+    ...(handoff && t.catalyst ? { reconcileTerminal } : {}) });
 }
 
 module.exports = { createTelnyxRuntime };
