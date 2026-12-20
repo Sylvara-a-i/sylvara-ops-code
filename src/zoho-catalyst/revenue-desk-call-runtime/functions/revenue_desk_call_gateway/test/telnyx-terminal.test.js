@@ -728,6 +728,53 @@ test('the same counter closes at 25 or expiry and holds incomplete intake during
   }
 });
 
+for (const replay of [false, true]) {
+  test(`the 25th count during the blocker lookup withholds a ${replay ? 'replayed' : 'new'} seal`, async () => {
+    const f = setup();
+    for (let i = 1; i <= 24; i += 1) await f.connected(i);
+    await f.admit(25);
+    if (replay) await f.admit(26);
+    const { store } = f.host;
+    const blocked = store.hasTelnyxAdmissionBlocker;
+    store.hasTelnyxAdmissionBlocker = async (...keys) => {
+      await f.run(25);
+      return blocked(...keys);
+    };
+    await assert.rejects(f.admit(26), evidenceHeld);
+    const cutoff = f.deployment.STOPPED_AT;
+    assert.equal(f.deployment.STOP_REASON, 'call_limit_reached');
+    assert.equal(f.deployment.HANDLED_COUNT, 25);
+    assert.equal(f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_admission').length, 26);
+    store.hasTelnyxAdmissionBlocker = blocked;
+    await assert.rejects(f.admit(26), { code: 'CONFIGURATION_UNAVAILABLE' });
+    // Only a seal actually returned before closure can support late settlement.
+    if (replay) {
+      assert.equal((await f.run(26)).duplicate, false);
+      assert.equal((await f.run(26)).duplicate, true);
+      assert.equal(f.deployment.HANDLED_COUNT, 26);
+      assert.equal(f.deployment.STOPPED_AT, cutoff);
+    } else {
+      await assert.rejects(f.run(26), evidenceHeld);
+      assert.equal(f.calls.length, 25);
+    }
+  });
+}
+
+test('a seal tied with the 25th count has no independent proof of earlier ownership', async () => {
+  const f = setup();
+  for (let i = 1; i <= 24; i += 1) await f.connected(i);
+  await f.admit(25);
+  f.clock.value += 5000;
+  await f.admit(26);
+  const recorded = f.receipts.at(-1).PROCESSED_AT;
+  await f.run(25);
+  assert.equal(f.deployment.STOPPED_AT, recorded);
+  await assert.rejects(f.run(26), evidenceHeld);
+  assert.equal(f.deployment.HANDLED_COUNT, 25);
+  const refs = Array.from({ length: 26 }, (_, i) => i + 1);
+  await assert.rejects(inventory(f, inventoryInput(f, refs)), evidenceHeld);
+});
+
 test('a true zero needs independent current signed empties and never closes a client report', async () => {
   const f = setup();
   const input = inventoryInput(f);
@@ -1976,6 +2023,30 @@ test('pre-connection admission rechecks hangup after deployment readback and tim
     assert.equal(interrupted, true);
     assert.equal(f.receipts.length, interruption === 'disconnect' ? 5 : 4);
     assert.equal(f.calls.length + f.deployment.HANDLED_COUNT, 0);
+  }
+});
+
+test('the deployment read after the blocker lookup must match and finish before expiry', async () => {
+  for (const change of ['missing', 'version', 'expiry']) {
+    const f = setup();
+    const { store, config } = f.host;
+    const blocked = store.hasTelnyxAdmissionBlocker;
+    const unique = store.unique.bind(store);
+    store.hasTelnyxAdmissionBlocker = async (...keys) => {
+      const result = await blocked(...keys);
+      store.unique = async (...args) => {
+        const row = await unique(...args);
+        if (args[0] !== config.tables.DEPLOYMENT_TABLE) return row;
+        if (change === 'missing') return null;
+        if (change === 'version') return { ...row, COUNT_VERSION: row.COUNT_VERSION + 1 };
+        f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+        return row;
+      };
+      return result;
+    };
+    await assert.rejects(f.admit(), change === 'expiry' ? { code: 'CONFIGURATION_UNAVAILABLE' } : evidenceHeld);
+    assert.equal(f.receipts.length, 4);
+    assert.equal(f.deployment.HANDLED_COUNT + f.calls.length, 0);
   }
 });
 

@@ -428,6 +428,8 @@ function createTerminalReader(input, runtime) {
     const data = proofData(entry, owners, at);
     immutable(proof, receipt(entry, 'admission', entry.proofKey, data, at));
     const committedAt = Date.parse(at);
+    // A seal and a count cutoff in the same millisecond do not establish
+    // which committed first. Keep that admission held for reconciliation.
     requireEvidence(committedAt < Date.parse(deployment.expiresAt)
       && (!deployment.stoppedAt || committedAt < Date.parse(deployment.stoppedAt)));
     return { committedAt, admissionSeal: seal('committed', proof.ROWID, proof.PAYLOAD_FINGERPRINT) };
@@ -527,9 +529,13 @@ function createTerminalReader(input, runtime) {
     const { admissionSeal } = await original(entry, d);
     requireEvidence((await readEntry()).admissionDigest === entry.admissionDigest);
     const current = await live(entry);
-    // Observe the operator stop and hangup together at the last lookup.
-    // The carrier still needs to enforce the cutoff at connection time.
+    // The 25th count closes the deployment without a stop receipt. Bracket
+    // the combined stop/hangup decision with the exact same deployment
+    // (including COUNT_VERSION). The carrier must still gate connection.
+    const before = structuredClone(current.row);
     requireEvidence(await store.hasTelnyxAdmissionBlocker(stopKey, terminalEventKey) === false);
+    const after = await store.unique(config.tables.DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', pin.deploymentId);
+    requireEvidence(isDeepStrictEqual(before, after));
     assertLive(entry, current);
     return Object.freeze({ status: 'AdmissionRecorded', duplicate, admissionSeal });
   }
