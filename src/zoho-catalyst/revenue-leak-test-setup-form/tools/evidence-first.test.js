@@ -2548,7 +2548,7 @@ async function configurationFixture(t) {
       tableHash: access.tableHash, archivedVersionRowId: script.archivedVersionRowId, ...script.approved,
       claimRowId: archive.rowId, active: true, readerSelectOnly: true, writerInsertOnly: true,
       exclusiveWriter: true, singleAttempt: true, routeInactive: true };
-    if (request.mode === "recover") result.writerDisabled = true;
+    if (request.mode === "recover" || request.mode === "review") result.writerDisabled = true;
     script.authority?.(result);
     return result;
   } };
@@ -2566,6 +2566,113 @@ async function configurationFixture(t) {
   }
   return { ...x, version: script, versionAccess: access, versionWriter: writer, begin, expected };
 }
+
+async function storedConfiguration(t) {
+  const { reviewStoredTelnyxConfiguration } = require("./private-telnyx-inactive");
+  const x = await configurationFixture(t);
+  const operation = await x.begin();
+  const saved = await operation.send();
+  x.version.archivedVersionRowId = saved.configurationRowId;
+  x.versionWriter.credential = null;
+  const verify = (...extra) => reviewStoredTelnyxConfiguration(x.options, x.host, x.access,
+    x.archive, x.versionAccess, operation.ticket, operation.signature, ...extra);
+  return { ...x, operation, saved, verify };
+}
+
+test("stored Telnyx version requires current assisted evidence even after storage recovery", async t => {
+  const { f, host, version, form1, reads, verify, saved, db, project, create, operation, script } =
+    await storedConfiguration(t);
+  const expected = { ...saved, status: "inactive_configuration_revalidated" };
+  const counts = [form1.reads, reads.length];
+  const observed = await verify();
+  assert.deepEqual(observed, expected);
+  assert.ok(Object.isFrozen(observed));
+  assert.deepEqual([form1.reads - counts[0], reads.length - counts[1]], [4, 18]);
+  await assert.rejects(verify(saved.configurationRowId), telnyxHold);
+  await assert.rejects(create().read(), telnyxHold);
+  await assert.rejects(project(), telnyxHold);
+  f.current.ms += 120_000;
+  assert.ok(f.current.ms > operation.ticket.expiresAt);
+  assert.deepEqual(await operation.recover(), saved);
+  await assert.rejects(verify(), telnyxHold);
+  Object.assign(host.grants, { reviewedAt: new Date(f.current.ms).toISOString(),
+    expiresAt: new Date(f.current.ms + 60_000).toISOString() });
+  await assert.rejects(verify(), telnyxHold);
+  Object.assign(f.state.staging, { issuedAt: f.current.ms, expiresAt: f.current.ms + 30_000 });
+  assert.deepEqual(await verify(), expected);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM RevenueDeskDeployments").get().n, 0);
+  assert.deepEqual([script.posts, version.posts, f.state.writes.length], [1, 1, 1]);
+  assert.equal(f.state.live.deal.Deployment_Record_ID, null);
+});
+
+test("stored Telnyx version rejects changed authorization, CRM dependencies or physical owners", async t => {
+  const { configurationDeploymentId } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-staging-service");
+  for (const [name, change] of Object.entries({
+    "missing version archive": x => { x.version.archivedVersionRowId = null; },
+    "missing claim archive": x => { x.script.archivedRowId = null; },
+    "version writer enabled": x => { x.version.authority = result => { result.writerDisabled = false; }; },
+    "claim writer enabled": x => { x.script.authority = result => { result.writerDisabled = false; }; },
+    "signature replaced": x => { x.operation.signature = "0".repeat(128); },
+    "withdrawn staging": x => { x.f.state.staging.revoked = true; },
+    "Form 1 revoked": x => { x.form1.rows[0].REVOKED_AT = modified; },
+    "Lead changed": x => { x.conversion.dealId = contactId; },
+    "linked record changed": x => { x.f.state.live.contact.Decision_Authority = "Changed"; },
+    "Deal advanced": x => { x.f.state.live.deal.Stage = "Test Authorized"; },
+    "changed review": x => { x.host.review.callbackExpectation = "Changed office instruction."; },
+    "configuration replaced": x => { x.db.exec("UPDATE RevenueDeskConfigurationVersions SET ROWID=21"); },
+    "claim replaced": x => { x.db.exec("UPDATE RevenueDeskEventReceipts SET ROWID=38"); },
+    "activated": x => { x.db.exec("UPDATE RevenueDeskConfigurationVersions SET ACTIVATED_AT='earlier'"); },
+    "other provider": x => {
+      x.db.prepare("INSERT INTO RevenueDeskConfigurationVersions (DEPLOYMENT_ID) VALUES (?)")
+        .run(configurationDeploymentId(dealId, x.stage.journeyId));
+    },
+    "deployment exists": x => {
+      x.db.prepare("INSERT INTO RevenueDeskDeployments (DEPLOYMENT_KEY) VALUES (?)").run(x.stage.deploymentKey);
+    },
+  })) {
+    await t.test(name, async child => {
+      const x = await storedConfiguration(child);
+      change(x);
+      await assert.rejects(x.verify(), telnyxHold);
+      assert.deepEqual([x.script.posts, x.version.posts, x.f.state.writes.length], [1, 1, 1]);
+    });
+  }
+});
+
+test("stored Telnyx version rechecks current authority and owners after the last approval observation", async t => {
+  for (const fault of ["withdrawn", "expired", "different ticket", "activated", "deployment", "duplicate",
+    "Deal advanced", "Form 1 revoked", "claim replaced", "claim deployment", "claim revocation"]) {
+    await t.test(fault, async child => {
+      const x = await storedConfiguration(child);
+      let observations = 0;
+      const claim = fault.startsWith("claim ");
+      const last = claim ? 12 : 4;
+      const authority = claim ? x.script : x.version;
+      authority.authority = state => {
+        if (state.mode !== "review" || ++observations !== last) return;
+        if (fault === "claim replaced") x.db.exec("UPDATE RevenueDeskEventReceipts SET ROWID=38");
+        if (fault === "claim revocation") x.f.state.staging.revoked = true;
+        if (fault === "Deal advanced") x.f.state.live.deal.Stage = "Test Authorized";
+        if (fault === "Form 1 revoked") x.form1.rows[0].REVOKED_AT = modified;
+        if (fault === "withdrawn") x.f.state.staging.revoked = true;
+        if (fault === "expired") x.f.current.ms = x.f.state.staging.expiresAt;
+        if (fault === "different ticket") x.f.state.staging.expiresAt++;
+        if (fault === "activated") x.db.exec("UPDATE RevenueDeskConfigurationVersions SET ACTIVATED_AT='changed'");
+        if (fault === "deployment" || fault === "claim deployment") {
+          x.db.prepare("INSERT INTO RevenueDeskDeployments (DEPLOYMENT_KEY) VALUES (?)").run(x.stage.deploymentKey);
+        }
+        if (fault === "duplicate") {
+          x.db.prepare("INSERT INTO RevenueDeskConfigurationVersions (DEPLOYMENT_ID) VALUES (?)")
+            .run(x.stage.deploymentId);
+        }
+      };
+      await assert.rejects(x.verify(), telnyxHold);
+      assert.equal(observations, last);
+      assert.deepEqual([x.script.posts, x.version.posts, x.f.state.writes.length], [1, 1, 1]);
+    });
+  }
+});
 
 test("Telnyx version stores the exact inactive row once and recovers after expiry without a writer", async t => {
   const { version, expected, f, begin, script, db, versionWriter, options } = await configurationFixture(t);

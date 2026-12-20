@@ -71,24 +71,25 @@ function ownershipQueries(ids, readback = false) {
 // either provider's pending claim, and partial configuration/deployment rows.
 // A post-claim review permits only the original signed receipt, verified
 // independently under the same version and both deployment namespaces.
-function ownershipReader(app, config, ids, guard, claim) {
+function ownershipReader(app, config, ids, guard, claim, stored) {
   const { configurationVersionId: version } = ids;
-  const { events, configurations, deployments } = ownershipQueries(ids);
+  const { events, configurations, deployments } = ownershipQueries(ids, Boolean(stored));
+  const expected = stored ? [{ [TABLES.CONFIGURATION_VERSION_TABLE]: { ROWID: stored.configurationRowId } }] : [];
   const timeout = config.platformTimeoutMs;
   return Object.freeze({
     async queryBounded(...args) {
       if (!same(args, [TABLES.EVENT_RECEIPT_TABLE, "CONFIGURATION_VERSION_ID", version,
         "RECEIVED_AT", 100, { RECEIPT_KIND }])) held();
-      const absent = sql => withOperationTimeout(async () => {
+      const inspect = (sql, allowed = []) => withOperationTimeout(async () => {
         guard(timeout);
         const rows = await app.zcql().executeZCQLQuery(sql);
         guard();
-        if (!same(rows, [])) held();
+        if (!same(rows, allowed)) held();
         return rows;
       }, timeout);
       guard(timeout);
-      const [kinds] = await Promise.all([claim ? claim.readKinds() : absent(events),
-        absent(configurations), absent(deployments)]);
+      const [kinds] = await Promise.all([claim ? claim.readKinds() : inspect(events),
+        inspect(configurations, expected), inspect(deployments)]);
       guard();
       // The caller asks only for Journey control history. A verified
       // inactive claim has its own kind and is never a prior approval.
@@ -103,7 +104,7 @@ function createTelnyxInactiveReader(options, host) {
   return createReader(options, host);
 }
 
-function createReader(options, host, claim) {
+function createReader(options, host, claim, archived) {
   try {
     const { app, connectionApp, checkRuntime, fetchImpl } = host;
     const { config, command, pinned } = structuredClone({ config: options.config,
@@ -136,8 +137,7 @@ function createReader(options, host, claim) {
     }
     const readers = createPrivateAssistedReaders({ app, connectionApp, review: grants, config, pinned,
       checkRuntime: guard, fetchImpl, now });
-    const staging = { ...options, config, command, pinned, now, ...readers,
-      store: ownershipReader(app, config, ids, guard, claim) };
+    const staging = { ...options, config, command, pinned, now, ...readers };
     return Object.freeze({
       async read(...args) {
         if (busy || closed || args.length > 1 ||
@@ -145,7 +145,12 @@ function createReader(options, host, claim) {
         busy = true;
         try {
           guard();
-          const prepared = await prepareSingleUseInactive(staging, { ...review, deploymentId: ids.deploymentId });
+          const stored = archived && await archived.read();
+          if (archived) guard();
+          const prepare = owner => prepareSingleUseInactive({
+            ...staging, store: ownershipReader(app, config, ids, guard, owner, stored),
+          }, { ...review, deploymentId: ids.deploymentId });
+          const prepared = await prepare(claim);
           guard();
           const { candidate, evidenceFingerprint, reviewContext } = prepared;
           const profile = CAPABILITY_PROFILES.get(CONTRACT.capability_profile);
@@ -173,6 +178,17 @@ function createReader(options, host, claim) {
             deploymentAuthorized: false, manualTransitionPending: true };
           const fingerprint = fingerprintSnapshot({ stage, review }, config.eventChainSecret);
           if ((prior && prior !== fingerprint) || (args.length && args[0] !== fingerprint)) held();
+          if (archived) {
+            const row = inactiveRow(stage, claim.createdAt);
+            if (stored.claimRowId !== claim.rowId ||
+                configurationSnapshotFingerprint(row) !== stored.configurationFingerprint) held();
+            await archived.confirm(row, stored, async owner => {
+              guard();
+              if (!same(prepared, await prepare(owner))) held();
+            });
+            guard();
+            return Object.freeze({ ...stored, status: "inactive_configuration_revalidated" });
+          }
           prior = fingerprint;
           return Object.freeze({ ...stage, fingerprint });
         } catch {
@@ -231,5 +247,16 @@ async function readClaimedTelnyxConfiguration(options, host, access, archive, ..
   } catch { held(); }
 }
 
+// Only this separate entry can admit one installed version. Neither the
+// caller nor the signed configuration supplies its physical row ID.
+async function reviewStoredTelnyxConfiguration(options, host, original, archive, access, ticket, signature, ...extra) {
+  try {
+    if (extra.length) held();
+    const { createStoredReview } = require("./private-telnyx-claim");
+    const current = createStoredReview(options, host, original, archive, access, ticket, signature);
+    return await createReader(current.options, host, current.claim, current).read(current.claim.proposal);
+  } catch { held(); }
+}
+
 module.exports = { createTelnyxInactiveReader, telnyxClaimIdentity: identity, readClaimedTelnyxConfiguration,
-  ownershipQueries };
+  reviewStoredTelnyxConfiguration, ownershipQueries };
