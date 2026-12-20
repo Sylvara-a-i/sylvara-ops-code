@@ -68,6 +68,8 @@ OPERATOR_SOURCES = (SOURCES - {ENTRY}) | VISIT_SOURCES | {
 LINKED_READER = "sales-demo/development-linked-operator.js"
 LINKED_ENTRY = "sales-demo/development-linked-operator-entry.js"
 PRIVATE_DISPLAY = "sales-demo/private-display-host.js"
+PRIVATE_LEAD = "sales-demo/private-lead-host.js"
+LEAD_SELECTION = "sales-demo/lead-selection.js"
 ALIAS_HOST = "sales-demo/development-alias-host.js"
 ASSIGNMENT_HOST = "sales-demo/development-assignment.js"
 VOICE_HOST = "sales-demo/development-voice-host.js"
@@ -262,9 +264,14 @@ def validate_binding(data, operator=False, progress=False, enrollment=False, mai
               and re.fullmatch(r"[a-f0-9]{64}", data["hostSha256"]), "Invalid private worker binding.")
         return
     if linked_operator:
-        check(isinstance(data, dict) and set(data) == {"operator", "hostSha256"}
+        check(isinstance(data, dict) and set(data) - {"savedLead"} == {"operator", "hostSha256"}
               and isinstance(data["hostSha256"], str) and re.fullmatch(r"[0-9a-f]{64}", data["hostSha256"]),
               "Expected a private operator and a reviewed host digest.")
+        if "savedLead" in data:
+            saved = data["savedLead"]
+            check(isinstance(saved, dict) and set(saved) == {"hostSha256", "receiptKeySha256", "eventKeySha256"}
+                  and all(isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin) for pin in saved.values())
+                  and len({data["hostSha256"], *saved.values()}) == 4, "Invalid saved Lead binding.")
         return validate_binding(data["operator"], operator=True)
     if mail_connection or reader:
         common = {"projectId", "poolId", "functionId", "jobName", "opensAt", "expiresAt"}
@@ -323,9 +330,12 @@ def validate_binding(data, operator=False, progress=False, enrollment=False, mai
 
 
 def source_files(operator=False, progress=False, enrollment=False, mail_connection=False, reader=False,
-                 linked_operator=False, worker=None):
+                 linked_operator=False, worker=None, *, saved_lead=False):
     """Fail on dependency drift instead of automatically expanding the deployment."""
     _, entry, binding, sources = package_target(operator, progress, enrollment, mail_connection, reader, linked_operator, worker)
+    if saved_lead:
+        check(linked_operator, "Saved Lead selection requires the linked operator.")
+        sources = sources | {LEAD_SELECTION}
     return collect_sources(entry, binding, sources,
                            operator or progress or enrollment or mail_connection or reader or linked_operator or bool(worker))
 
@@ -337,7 +347,7 @@ def private_display_host(digest):
 
 def private_source(path, digest, methods, sdk=False):
     path = safe(path)
-    label = "display" if methods == ("resolveReader",) else "worker"
+    label = {("resolveReader",): "display", ("resolveSelection",): "saved Lead"}.get(methods, "worker")
     check(path.is_file() and 0 < path.stat().st_size <= 65536, f"Missing reviewed private {label} host.")
     raw = path.read_bytes()
     check(hashlib.sha256(raw).hexdigest() == digest, f"Private {label} host differs from the reviewed source.")
@@ -448,8 +458,14 @@ def collect_sources(entry, binding, sources, allow_transport):
             if name == entry and binding is not None:
                 check(imports.count(binding) == 1, "Missing or duplicate private binding.")
             if name == entry == LINKED_ENTRY:
-                check(imports.count("./private-display-host.js") == 1, "Missing or duplicate private display host.")
-                imports.remove("./private-display-host.js")
+                for private in ("./private-display-host.js", "./private-lead-host.js"):
+                    check(imports.count(private) == 1, "Missing or duplicate private operator host.")
+                    imports.remove(private)
+                # Both private modules are bound separately after the public
+                # assembly. Only the saved-Lead variant ships the resolver.
+                check(imports.count("./lead-selection") == 1, "Missing or duplicate saved Lead selector.")
+                if LEAD_SELECTION not in sources:
+                    imports.remove("./lead-selection")
             if name == PRIVATE_LOADER:
                 for private in ("./private-worker.js", "./private-deployment.json"):
                     check(imports.count(private) == 1, "Missing or duplicate private dependency.")
@@ -579,8 +595,13 @@ def main():
     if args.worker:
         modes += (args.worker,)
     validate_binding(data, *modes)
-    files = source_files(*modes)
+    saved_lead = args.linked_operator and "savedLead" in data
+    files = source_files(*modes, saved_lead=saved_lead)
     host = private_display_host(data["hostSha256"]) if args.linked_operator else None
+    if saved_lead:
+        check(binding.is_relative_to(PRIVATE), "Keep the saved Lead binding outside the source tree.")
+        lead_host = private_source(PRIVATE / "linked-operator" / "private-lead-host.js",
+                                   data["savedLead"]["hostSha256"], ("resolveSelection",), sdk=True)
     if args.worker:
         check(binding.is_relative_to(PRIVATE), "Keep the worker binding outside the source tree.")
         verify_worker_source(files, data["sourceRevision"])
@@ -597,6 +618,8 @@ def main():
     else:
         if host is not None:
             files[PRIVATE_DISPLAY] = host
+        if saved_lead:
+            files[PRIVATE_LEAD] = lead_host
         _, entry, private_import, _ = package_target(*modes)
         binding_path = posixpath.normpath(posixpath.join(posixpath.dirname(entry), private_import))
     files[binding_path] = encode(data)

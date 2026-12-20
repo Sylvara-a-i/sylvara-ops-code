@@ -636,6 +636,69 @@ class DevelopmentBuildTests(unittest.TestCase):
                 });
             """)
 
+    def test_saved_lead_is_a_separate_opt_in_for_the_linked_operator_only(self):
+        display = b"module.exports = Object.freeze({ resolveReader() { throw Error(); } });"
+        lead = b"module.exports = Object.freeze({ resolveSelection() { throw Error(); } });"
+        saved = {"hostSha256": hashlib.sha256(lead).hexdigest(), "receiptKeySha256": "1" * 64,
+                 "eventKeySha256": "2" * 64}
+        binding = {"operator": OPERATOR, "hostSha256": hashlib.sha256(display).hexdigest(), "savedLead": saved}
+        for value in [None, {}, dict(saved, issue=True), dict(saved, receiptKeySha256=None),
+                      dict(saved, hostSha256=binding["hostSha256"]), dict(saved, eventKeySha256="1" * 64),
+                      dict(saved, hostSha256="A" * 64)]:
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                builder.validate_binding(dict(binding, savedLead=value), linked_operator=True)
+        for mode in ({"reader": True}, {"operator": True}, {"worker": "demo_assign_visit"}):
+            with self.assertRaises(SystemExit):
+                builder.source_files(**mode, saved_lead=True)
+        self.assertNotIn(builder.LEAD_SELECTION, builder.source_files(linked_operator=True))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, output = root / "binding.json", root / "test.zip"
+            source.write_bytes(builder.encode(binding))
+            hosts = root / "linked-operator"
+            hosts.mkdir()
+            (hosts / "private-display-host.js").write_bytes(display)
+            private = hosts / "private-lead-host.js"
+            args = ["builder", "--linked-operator", "--binding", str(source), "--output", str(output)]
+
+            def manifest(files, stage, *modes):
+                self.assertTrue(files.keys().isdisjoint({builder.PRIVATE_LEAD, builder.PRIVATE_DISPLAY}))
+                builder.add_manifest(files, *modes)
+
+            with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
+                    patch.object(builder, "package", manifest):
+                with self.assertRaisesRegex(SystemExit, "Missing reviewed private saved Lead"):
+                    builder.main()
+                private.write_bytes(lead + b" ")
+                with self.assertRaisesRegex(SystemExit, "differs from"):
+                    builder.main()
+                extra = lead + b"require('./writer');"
+                private.write_bytes(extra)
+                source.write_bytes(builder.encode(dict(binding, savedLead=dict(
+                    saved, hostSha256=hashlib.sha256(extra).hexdigest()))))
+                with self.assertRaisesRegex(SystemExit, "Unexpected private saved Lead dependency"):
+                    builder.main()
+                self.assertFalse(output.exists())
+                private.write_bytes(lead)
+                source.write_bytes(builder.encode(binding))
+                builder.main()
+            with zipfile.ZipFile(output) as archive:
+                files = {name: archive.read(name) for name in archive.namelist()}
+            self.assertEqual(files.keys(), builder.LINKED_SOURCES | {
+                builder.LEAD_SELECTION, builder.PRIVATE_LEAD, builder.PRIVATE_DISPLAY, builder.LINKED_ENTRY,
+                "index.js", "package-lock.json", "package.json", "catalyst-config.json",
+                "sales-demo/linked-operator-binding.json"})
+            self.assertEqual(files[builder.PRIVATE_LEAD], lead)
+            self.assertEqual(files[builder.PRIVATE_DISPLAY], display)
+            self.assertEqual(json.loads(files["sales-demo/linked-operator-binding.json"]), binding)
+            self.smoke_library(files, """
+                const assert = require('node:assert/strict');
+                assert.equal(typeof require('./index'), 'function');
+                assert.equal(typeof require('./sales-demo/lead-selection').createSavedLeadSelection, 'function');
+                assert.ok(!require.cache[require.resolve('./sales-demo/private-lead-host.js')]);
+                assert.ok(!require.cache[require.resolve('./sales-demo/private-display-host.js')]);
+            """)
+
     def test_reader_rejects_missing_schema_or_unrelated_entry(self):
         with patch.object(builder, "FORM1_VALIDATOR", "unapproved"):
             with self.assertRaisesRegex(SystemExit, "Stale Form 1 gateway dependency"):

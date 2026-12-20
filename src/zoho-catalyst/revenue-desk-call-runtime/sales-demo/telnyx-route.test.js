@@ -653,6 +653,11 @@ test('unsafe route, tool or privacy settings cannot be accepted even when includ
     r => r.version.tools[1].webhook.preset_query_params = { destination: 'elsewhere' },
     r => r.assistant.tools[1].webhook.headers = [], r => r.version.tools[1].webhook.preset_body_fields = {},
     r => r.assistant.tools[1].webhook.body_parameters.additionalProperties = true,
+    r => {
+      const body = r.assistant.tools[1].webhook.body_parameters;
+      body.required = Object.keys(body.properties);
+    },
+    r => r.version.tools[1].webhook.body_parameters.required = ['callback_confirmed'],
   ]) {
     const f = setup();
     change(f.resources);

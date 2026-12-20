@@ -1,5 +1,26 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Reopen the same visit and honor early refusal
+
+The demo owner connected [saved Lead selection](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#optional-saved-lead-on-the-same-operator)
+to the optional linked iPad build. The operator can check a pending
+assignment without starting another visit. A separate telephone reader
+can display a result after the CRM review window closes. Practice and
+telephone-only builds remain available.
+
+**Source checks.** Refusal and sensitive input can stop intake before
+personal details. A request still needs all twelve fields. One bounded
+read can recover a delayed confirmation in the original settlement Job.
+Tests covered expired visits, replacement businesses, revoked authority
+and a missing confirmation. The lookup cannot create evidence.
+
+**Installation and acceptance held.** Validate the selected browser,
+independent readers and new assistant revision on the approved build.
+Include any carrier announcement in [notice testing](revenue-desk-telnyx-qualification.md).
+Verify the original caller, call cutoff, consent, independent callback,
+mailbox arrival and actual iPad result before release. Preserve the
+practice installation and retain the original claims on recovery.
+
 ## December 20, 2026 — Carry the saved iPad visit through delivery
 
 The demo owner connected the [saved business review](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#carry-the-saved-business-to-the-call)

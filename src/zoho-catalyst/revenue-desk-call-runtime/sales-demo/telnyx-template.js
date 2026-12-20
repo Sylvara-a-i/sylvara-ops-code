@@ -36,7 +36,7 @@ function freezeTree(value) {
 // Review material only. The private destination, managed authorization,
 // safety wording, voice and instructions need a separate installation review.
 const contract = freezeTree({
-  revision: 'sales_demo_v04_telnyx_1',
+  revision: 'sales_demo_v04_telnyx_2',
   enabled: false,
   mode: 'offline_synthetic_v04',
   modelFallback: false,
@@ -49,7 +49,8 @@ const contract = freezeTree({
     missingConfiguration: 'stop' },
   privacy: { recording: false, transcriptRetention: false, crossCallMemory: false, messageHistoryUpdates: false,
     conversationMessageEvents: false, postConversationProcessing: false, sensitiveData: 'stop_without_submission' },
-  intake: { timing: 'once_after_final_readback', callback: 'independent_final_confirmation',
+  intake: { timing: 'immediate_stop_or_once_after_final_readback', positiveFields: fields,
+    callback: 'independent_final_confirmation',
     correction: 'discard_prior_number_and_reconfirm', conflictingSubmission: 'hold',
     incomplete: 'hold_without_guessing', qualification: 'server_checks_service_and_zip',
     urgent: 'urgent_unresolved', immediateDanger: 'stop_intake_use_separately_approved_safety_procedure',
@@ -65,9 +66,10 @@ const contract = freezeTree({
       // Telnyx injects presets separately. The model cannot select a visit,
       // company, destination or route. The server still authenticates the call.
       preset_body_fields: { visit_ref: '{{visit_ref}}' },
-      // Preserve negative answers. The server rejects unsafe submissions
-      // instead of forcing the model to assert a confirmation it never heard.
-      body_parameters: { type: 'object', additionalProperties: false, properties, required: fields },
+      // A stop can precede any personal details. Only the two safety flags
+      // are unconditional here. The server requires every field for intake.
+      body_parameters: { type: 'object', additionalProperties: false, properties,
+        required: ['callback_confirmed', 'sensitive_data_detected'] },
     },
   },
 });

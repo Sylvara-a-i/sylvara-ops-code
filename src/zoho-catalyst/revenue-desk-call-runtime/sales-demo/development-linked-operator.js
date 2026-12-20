@@ -7,6 +7,7 @@ const { createDevelopmentReceiptReader } = require('./development-receipt-reader
 const { createSavedLeadVisit } = require('./lead-saved-visit');
 const { exact } = require('./evidence');
 const { check } = require('./ledger');
+const { hash, HEX } = require('./visit-journal');
 
 const sdk = Object.freeze({
   ready: developmentSdkReady,
@@ -19,12 +20,26 @@ const sdk = Object.freeze({
 function createDevelopmentLinkedOperator(reader, transport = sdk) {
   if (reader?.enabled !== true) return undefined;
   if (Object.hasOwn(reader, 'resolveReader')) {
-    exact(reader, ['enabled', 'binding', 'env', 'now', 'resolveReader']);
-    const { resolveReader } = reader;
-    const custom = Object.hasOwn(transport, 'insertVisit');
-    exact(transport, ['ready', 'initialize', ...(custom ? ['insertVisit'] : [])]);
+    const saved = Object.hasOwn(reader, 'savedLead');
+    const names = ['enabled', 'binding', 'env', 'now', 'resolveReader', ...(saved ? ['resolve', 'savedLead'] : [])];
+    exact(reader, names);
+    const { resolveReader, savedLead } = reader;
     check(typeof resolveReader === 'function' && typeof reader.now === 'function'
-      && (!custom || typeof transport.insertVisit === 'function'));
+      && resolveReader !== reader.resolve && (saved || !Object.hasOwn(transport, 'insertClaim')));
+    const claims = claimTransport(transport);
+    let resolveLead;
+    if (saved) {
+      exact(savedLead, ['hostSha256', 'receiptKeySha256', 'eventKeySha256']);
+      const { receiptKeySha256, eventKeySha256 } = savedLead;
+      check(Object.isFrozen(savedLead) && Object.values(savedLead).every(pin => typeof pin === 'string' && HEX.test(pin))
+        && new Set(Object.values(savedLead)).size === 3);
+      // Unlike a fixed reader, the lazy reader and the saved Lead may never
+      // be loaded together. Compare each against the same immutable key pins.
+      resolveLead = savedLeadResolver(reader, names, claims, lead => {
+        check(reader.savedLead === savedLead && !Object.hasOwn(lead.launch, 'form1')
+          && new Set([hash(lead.keySecret), hash(lead.claims.keySecret), receiptKeySha256, eventKeySha256]).size === 4);
+      });
+    }
     const { ready, insertVisit } = transport;
     // Resolve only for an authenticated, assigned visit. An expired reader
     // must never disable Stop or turn a failed lookup into a practice visit.
@@ -40,6 +55,8 @@ function createDevelopmentLinkedOperator(reader, transport = sdk) {
         const readback = target?.telnyx?.readback;
         check(reader.resolveReader === resolveReader && readback?.grant
           && isDeepStrictEqual(readback.selector, selector));
+        if (saved) check(reader.savedLead === savedLead && hash(target.keySecret) === savedLead.receiptKeySha256
+          && hash(target.eventSecret) === savedLead.eventKeySha256);
         selected = bindDisplay(reader, target, ready).readResult;
         return selected(scope, link, signal, false);
       }
@@ -47,7 +64,7 @@ function createDevelopmentLinkedOperator(reader, transport = sdk) {
         check(reader.resolveReader === resolveReader);
         selected.requireCurrent();
       };
-      return { readResult, insertVisit };
+      return { readResult, insertVisit, resolveLead };
     });
   }
   exact(transport, ['ready', 'initialize']);
@@ -106,11 +123,15 @@ function createDevelopmentResolvedOperator(host, transport = sdk, reader) {
   if (host?.enabled !== true) return undefined;
   const names = ['enabled', 'env', 'binding', 'now', 'resolve'];
   exact(host, names);
+  const { separate, readResult } = bindDisplay(host, reader, transport.ready);
+  const resolveLead = savedLeadResolver(host, names, claimTransport(transport), separate);
+  return operator(host, transport, { resolveLead, readResult, insertVisit: transport.insertVisit });
+}
+
+function savedLeadResolver(host, names, claims, separate) {
   const { env, binding, now, resolve } = host;
   const { origin, operatorDigest, job: { projectId } } = binding;
   check(typeof now === 'function' && typeof resolve === 'function');
-  const claims = claimTransport(transport);
-  const { separate, readResult } = bindDisplay(host, reader, transport.ready);
   function current() {
     exact(host, names);
     check(host.enabled === true && host.env === env && host.now === now && host.resolve === resolve
@@ -118,7 +139,7 @@ function createDevelopmentResolvedOperator(host, transport = sdk, reader) {
       && binding.operatorDigest === operatorDigest && env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development'
       && env.ZC_SECURE?.toLowerCase() !== 'override');
   }
-  async function resolveLead(scope, signal, predecessor) {
+  return async function resolveLead(scope, signal, predecessor) {
     current();
     // After Start, scope.revision is the active visit. The launch is still
     // indexed by its original predecessor, including on a cold worker.
@@ -136,8 +157,7 @@ function createDevelopmentResolvedOperator(host, transport = sdk, reader) {
     }
     assertCurrent();
     return { visit: createSavedLeadVisit(lead, claims), assertCurrent };
-  }
-  return operator(host, transport, { resolveLead, readResult, insertVisit: transport.insertVisit });
+  };
 }
 
 function operator(host, { ready, initialize }, capabilities) {

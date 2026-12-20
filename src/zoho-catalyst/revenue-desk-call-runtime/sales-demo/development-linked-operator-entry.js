@@ -1,6 +1,5 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { createDevelopmentLinkedOperator } = require('./development-linked-operator');
@@ -8,25 +7,29 @@ const { createAliasEffects } = require('./catalyst-effects');
 const { TABLE } = require('./catalyst-effect-records');
 const { exact } = require('./evidence');
 const { check } = require('./ledger');
+const { hash, HEX } = require('./visit-journal');
 
 // Only the reviewed private assembly supplies this file. It receives
 // neither the HTTP request nor an administrator client. Stop and unlinked
 // visits need no account lookup, even if the receipt host is unavailable.
 function privateHost(digest) {
   const bytes = readFileSync(join(__dirname, 'private-display-host.js'));
-  check(createHash('sha256').update(bytes).digest('hex') === digest);
+  check(hash(bytes) === digest);
   const host = require('./private-display-host.js');
   exact(host, ['resolveReader']);
   check(Object.isFrozen(host) && typeof host.resolveReader === 'function');
   return host;
 }
 
-async function resolve(binding, digest, req, selector, signal) {
+// Check separation against deployment pins on both paths. A display read must
+// work after the CRM review expires, without resolving another Lead or key.
+async function resolve(binding, digest, req, selector, signal, saved) {
   const source = await privateHost(digest).resolveReader(selector, signal);
   signal.throwIfAborted();
   exact(source, ['enabled', 'timeoutMs', 'keySecret', 'eventSecret', 'plans', 'readConfirmation',
     'mail', 'telnyx', 'effectAuditor']);
   const { effectAuditor, telnyx, ...reader } = source;
+  if (saved) check(hash(reader.keySecret) === saved.receiptKeySha256 && hash(reader.eventSecret) === saved.eventKeySha256);
   const { readback, tablet } = telnyx;
   const { grant } = readback;
   exact(grant, ['connectionId', 'expiresAt', 'grantDigest']);
@@ -52,12 +55,56 @@ async function resolve(binding, digest, req, selector, signal) {
     readback: Object.freeze({ ...readback, grant: Object.freeze({ ...grant, app }) }) } };
 }
 
+async function resolveSaved(binding, saved, req, scope, signal, predecessor) {
+  // There is no continuation or issuer in this package. Never consult the
+  // Lead host on Request, even for a visit previously started from a Lead.
+  check(scope.revision === predecessor && ['lead-review', 'lead-prepare', 'start'].includes(scope.action));
+  signal.throwIfAborted();
+  check(hash(readFileSync(join(__dirname, 'private-lead-host.js'))) === saved.hostSha256);
+  const host = require('./private-lead-host.js');
+  exact(host, ['resolveSelection']);
+  check(Object.isFrozen(host) && typeof host.resolveSelection === 'function');
+  const source = await host.resolveSelection(scope, signal, predecessor);
+  signal.throwIfAborted();
+  const names = ['enabled', 'review', 'authorize', 'read', 'audit', 'auditor', 'keySecret',
+    'claimKey', 'selectionKey', 'timeoutMs'];
+  exact(source, names);
+  check(Object.isFrozen(source) && Reflect.ownKeys(source).length === names.length
+    && names.every(name => Object.hasOwn(Object.getOwnPropertyDescriptor(source, name), 'value')));
+  const { review, authorize, read, audit, auditor, keySecret, claimKey, selectionKey, timeoutMs } = source;
+  const { launch } = review;
+  const secrets = [keySecret, claimKey, selectionKey];
+  check(source.enabled === true && !Object.hasOwn(launch, 'form1')
+    && secrets.every(key => typeof key === 'string' && key.length >= 32)
+    && new Set([...secrets.map(hash), saved.receiptKeySha256, saved.eventKeySha256]).size === 5);
+  const writer = require('zcatalyst-sdk-node').initialize(req, { scope: 'admin' });
+  Object.freeze(writer.config);
+  const { projectId } = scope;
+  check(writer.config.projectId === projectId && writer.config.environment.toLowerCase() === 'development'
+    && writer.credential.strictScope === true && writer.credential.getCurrentUser() === 'admin'
+    && writer !== auditor && writer.credential !== auditor.credential);
+  const common = { enabled: true, env: process.env };
+  const { createSavedLeadSelection } = require('./lead-selection');
+  const selection = createSavedLeadSelection({ ...common, now: Date.now, review, authorize, auditor,
+    claimKey, selectionKey, timeoutMs });
+  const claims = Object.freeze({ ...common, projectId, writer, auditor, keySecret: claimKey, timeoutMs });
+  const lead = Object.freeze({ ...common, now: Date.now, binding, launch, keySecret, authorize, read, audit, claims });
+  return selection.resolver(lead)(scope, signal, predecessor);
+}
+
 module.exports = async function linkedOperator(req, res) {
   try {
-    const { operator, hostSha256 } = require('./linked-operator-binding.json');
+    const config = require('./linked-operator-binding.json');
+    const { operator, hostSha256 } = config;
+    const enabled = Object.hasOwn(config, 'savedLead');
+    exact(config, ['operator', 'hostSha256', ...(enabled ? ['savedLead'] : [])]);
+    const saved = enabled && Object.freeze({ ...config.savedLead });
+    check(typeof hostSha256 === 'string' && HEX.test(hostSha256) && (!saved || !Object.values(saved).includes(hostSha256)));
     const binding = Object.freeze({ ...operator, job: Object.freeze({ ...operator.job }) });
     const handler = createDevelopmentLinkedOperator({ enabled: true, binding, env: process.env, now: Date.now,
-      resolveReader: (selector, signal) => resolve(binding, hostSha256, req, selector, signal) });
+      ...(enabled ? { savedLead: saved,
+        resolve: (scope, signal, previous) => resolveSaved(binding, saved, req, scope, signal, previous) } : {}),
+      resolveReader: (selector, signal) => resolve(binding, hostSha256, req, selector, signal, saved) });
     return await handler(req, res);
   } catch {
     res.setHeader('Cache-Control', 'no-store');

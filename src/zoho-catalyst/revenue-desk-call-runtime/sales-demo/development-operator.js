@@ -541,10 +541,14 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     // practice independent of CRM until the operator explicitly asks.
     const reviewPath = resolveLead && page === 'prepare' && !state.visit
       ? returnPath('lead-review', nonce, user.user_id, state.revision) : undefined;
+    // Start can finish before the private assignment Job. Reopen only the
+    // same browser's Start revision. This GET cannot assign a phone line.
+    const assignmentPath = page === 'request' && assignment === 'unassigned' && typeof readResult === 'function'
+      ? returnPath('request', nonce, user.user_id, state.revision) : undefined;
     const html = renderTablet({ page, basePath: BASE, now: renderedAt, visit: show ? state?.visit : null, reviewPath,
       visitRevision: show ? state?.revision : undefined, previousRevision: show ? state?.previousRevision : undefined,
       closed: show ? state?.closed : undefined,
-      displayRef: page === 'request' ? ref : undefined,
+      displayRef: page === 'request' ? ref : undefined, assignmentPath,
       proof: state && challenge(nonce, user.user_id, state, renderedAt), request: show ? request : null, notice,
       setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt,
       delivery, assignment, linkedUntil, officeProof, checkRef, receiptRef, leadProof, hasReader: typeof readResult === 'function' });
