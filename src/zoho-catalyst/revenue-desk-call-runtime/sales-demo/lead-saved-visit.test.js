@@ -3,7 +3,9 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Readable } = require('node:stream');
-const { createDevelopmentSavedLeadOperator } = require('./development-linked-operator');
+const { randomUUID } = require('node:crypto');
+const { createDevelopmentSavedLeadOperator, createDevelopmentResolvedOperator } = require('./development-linked-operator');
+const { createSavedForm1Authority, savedForm1Decision } = require('./lead-form1-authority');
 const { createSavedLeadVisit } = require('./lead-saved-visit');
 const { createAliasEffects, TABLE } = require('./catalyst-effects');
 const { company, keySecret, mailFrom, qaMailbox } = require('./demo-fixture');
@@ -66,6 +68,20 @@ function fixture(t, second = false) {
     if (sql.includes("EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1")) {
       state.onVisitRead?.();
       found = state.rows.filter(r => r.EVENT_KIND === 'visit').slice(-1);
+    } else if (sql.includes('OPERATION_KEY IN (')) {
+      const match = /^SELECT \* FROM DemoOperatorEventsV1 WHERE OPERATION_KEY IN \(([^)]+)\) OR REVISION_KEY IN \(([^)]+)\) LIMIT 5$/.exec(sql);
+      if (!match) refuse('unexpected approval read');
+      function keys(list, size) {
+        const values = list.split(',');
+        if (new Set(values).size !== size || values.length !== size
+          || !values.every(value => /^'[a-f0-9]{64}'$/.test(value))) refuse('invalid approval selection');
+        return values.map(value => value.slice(1, -1));
+      }
+      const operations = keys(match[1], 8);
+      const revisions = keys(match[2], 7);
+      state.snapshots = (state.snapshots ?? 0) + 1;
+      state.onSnapshot?.();
+      found = state.rows.filter(r => operations.includes(r.OPERATION_KEY) || revisions.includes(r.REVISION_KEY)).slice(0, 5);
     } else {
       const filters = [...sql.matchAll(/(OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})'/g)];
       if (!filters.length || !sql.startsWith('SELECT * FROM DemoOperatorEventsV1 WHERE ')) refuse('unexpected storage read');
@@ -304,37 +320,174 @@ async function approvedVisit(t, other = false) {
   return { ...f, request, token, post };
 }
 
-test('the authenticated tablet and the separate Form 1 worker agree on one unexchanged session', async t => {
+async function reviewedBridge(t) {
   const { fixture: issuer } =
     require('../../revenue-leak-test-request-form/functions/revenue_leak_test_request_form/test/saved-lead-fixture');
   const { createLeadClaims } = require('./lead-claims');
-  const { lead, transport, state, post, row, page } = await approvedVisit(t);
+  const f = fixture(t);
+  authorizeForm(f);
+  const { lead, transport, state, row, page, prepare } = f;
+  const handler = createDevelopmentResolvedOperator({ enabled: true, env: lead.env, binding: lead.binding,
+    now: lead.now, resolve: () => lead }, transport);
+  const { proof } = await prepare(handler);
+  const started = await page('/start', { ...start, proof }, undefined, handler);
+  assert.equal(started.statusCode, 303);
+  const revision = state.rows[1].REVISION_KEY;
+  const visitClaim = JSON.parse(state.rows[0].CONTENT).content;
+  const permission = { purpose: 'assisted_form1', status: 'verified_active', launch: structuredClone(lead.launch),
+    revision, visitClaim, issuedAt: state.at, expiresAt: state.at + 120000 };
   const worker = issuer(lead.launch, gateway);
   worker.record = row;
   const attempts = createLeadClaims(lead.claims, { ready: transport.ready, insert: transport.insertClaim });
   worker.options.attempts = attempts;
-  worker.options.readAuthority = async ref => {
-    const slot = key => hash(JSON.stringify(['lead-action/1', ref.projectId, ref.launchKey, key]));
-    const visit = await attempts.receipt(slot('visit'));
-    const claim = await attempts.receipt(slot('form1'));
-    if (!claim || visit?.content !== state.authority.visitClaim) return [];
-    return [{ permit: worker.options.permit, permission: state.authority, claim }];
+  const review = { owner: randomUUID(), permit: structuredClone(worker.options.permit), permission };
+  const settings = { enabled: true, env: lead.env, auditor: f.app(), review, keySecret: lead.keySecret,
+    claimKey: lead.claims.keySecret, decisionKey: hash('review'), authorize: lead.authorize, now: lead.now, timeoutMs: 3000 };
+  const record = act => attempts.reserve(savedForm1Decision(review, settings.decisionKey, act));
+  const authority = () => createSavedForm1Authority(settings, transport.ready);
+  const reader = authority();
+  worker.options.readAuthority = async (ref, signal) => {
+    await state.beforeWorker?.();
+    return authority().readAuthority(ref, signal);
   };
   const client = worker.open();
   lead.read = client.read;
   lead.audit = client.audit;
+  lead.form1.readApproval = reader.readApproval;
   lead.form1.issueOrResume = client.issueOrResume;
   lead.form1.verifyIssued = worker.open().verifyIssued;
-  const result = await post();
+  const button = async () => action((await page('/request', undefined, undefined, handler)).body);
+  const post = proof => page('/lead-continue', { proof }, undefined, handler);
+  const ref = { projectId, launchKey: lead.launch.launchKey, approvalId: lead.launch.form1.approvalId };
+  return { ...f, worker, record, button, post, settings, reader, ref, handler };
+}
+
+test('the resolved tablet and the separate Form 1 worker agree on one independently approved session', async t => {
+  const { state, worker, row, button, post, record, reader, ref } = await reviewedBridge(t);
+  assert.equal(await button(), undefined);
+  assert.equal(await record('approve'), 'inserted');
+  assert.equal(await record('approve'), 'duplicate');
+  assert.deepEqual(await reader.readAuthority(ref, new AbortController().signal), []);
+  const proof = await button();
+  assert.match(proof, /^[a-f0-9]{64}$/);
+  const result = await post(proof);
   assert.equal(result.statusCode, 200);
   const token = /#journeyToken=([\w-]{43})/.exec(result.body)?.[1];
   assert.ok(isValidToken(token));
   assert.equal(result.headers['Referrer-Policy'], 'no-referrer');
   assert.ok(!JSON.stringify([state.rows, worker.rows]).includes(token));
   assert.equal(worker.rows[0].INTAKE_SUBMISSION_ID, row.Intake_Submission_ID);
-  assert.equal((await post()).statusCode, 409);
-  assert.doesNotMatch((await page('/request')).body, /journeyToken|lead-continue/);
+  assert.equal((await post(proof)).statusCode, 409);
+  assert.equal(await button(), undefined);
+  assert.ok(state.snapshots >= 5);
   assert.deepEqual([worker.puts, worker.inserts, worker.rows.length], [1, 1, 1]);
+});
+
+test('a withdrawal, Stop or changed authority during the worker lookup prevents the first write', async t => {
+  for (const change of ['withdraw', 'stop', 'changed permit', 'lost decision']) {
+    const { state, worker, record, button, post, page, handler, settings } = await reviewedBridge(t);
+    assert.equal(await record('approve'), 'inserted');
+    const proof = await button();
+    assert.ok(proof);
+    let interrupted = false;
+    state.beforeWorker = async () => {
+      state.beforeWorker = undefined;
+      if (change === 'withdraw') {
+        assert.equal(await record('withdraw'), 'inserted');
+      } else if (change === 'stop') {
+        const manage = await page('/prepare', undefined, undefined, handler);
+        const stop = await page('/stop', { proof: manage.proof }, undefined, handler);
+        assert.equal(stop.statusCode, 303);
+      } else if (change === 'changed permit') {
+        settings.review.permit.formIdentityHash = hash('changed');
+      } else {
+        state.rows.splice(2, 1);
+      }
+      interrupted = true;
+    };
+    const result = await post(proof);
+    assert.ok(interrupted, change);
+    assert.ok(result.statusCode >= 400);
+    assert.doesNotMatch(result.body, /journeyToken/);
+    assert.ok((await post(proof)).statusCode >= 400);
+    assert.deepEqual([worker.puts, worker.inserts], [0, 0]);
+  }
+});
+
+test('the final visit read cannot release a link after approval or ownership disappears', async t => {
+  for (const change of ['withdraw', 'missing claim']) {
+    const { state, worker, record, button, post, lead } = await reviewedBridge(t);
+    assert.equal(await record('approve'), 'inserted');
+    const proof = await button();
+    assert.ok(proof);
+    const verify = lead.form1.verifyIssued;
+    let observed = false;
+    lead.form1.verifyIssued = async (...args) => {
+      const response = await verify(...args);
+      if (change === 'withdraw') {
+        assert.equal(await record('withdraw'), 'inserted');
+        const withdrawal = state.rows.pop();
+        state.onVisitRead = () => {
+          state.onVisitRead = undefined;
+          state.rows.push(withdrawal);
+          observed = true;
+        };
+      } else {
+        state.onVisitRead = () => {
+          state.onVisitRead = undefined;
+          state.rows.splice(3, 1);
+          observed = true;
+        };
+      }
+      return response;
+    };
+    const result = await post(proof);
+    assert.ok(observed);
+    assert.ok(result.statusCode >= 400, change);
+    assert.doesNotMatch(result.body, /journeyToken|href=/);
+    assert.ok((await post(proof)).statusCode >= 400);
+    assert.deepEqual([worker.puts, worker.inserts, worker.rows.length], [1, 1, 1]);
+  }
+});
+
+test('approval reads reject duplicate, mismatched and expired evidence on both unique keys', async t => {
+  const { state, settings, reader, ref, record, button, worker } = await reviewedBridge(t);
+  const selected = { ...ref, operator, revision: settings.review.permission.revision };
+  const read = () => reader.readApproval(selected);
+  const unavailable = /Saved visit approval unavailable/;
+  assert.equal(createSavedForm1Authority(), undefined);
+  assert.throws(() => createSavedForm1Authority({ ...settings, decisionKey: settings.keySecret }, () => true));
+  assert.throws(() => savedForm1Decision(settings.review, settings.decisionKey, 'renew'));
+  assert.equal(await record('approve'), 'inserted');
+  assert.ok(await button());
+  const [visitClaim, visit, decision] = state.rows;
+  for (const conflict of [visitClaim, visit, decision, { ...decision, ROWID: '444', OPERATION_KEY: hash('other') },
+    { ...decision, ROWID: '444', REVISION_KEY: hash('other') }]) {
+    state.rows.push({ ...conflict });
+    await assert.rejects(read(), unavailable);
+    state.rows.pop();
+  }
+  await assert.rejects(reader.readApproval({ ...selected, operator: hash('other') }), unavailable);
+  await assert.rejects(reader.readAuthority({ ...ref, projectId: '888' }, new AbortController().signal), unavailable);
+  await assert.rejects(reader.readAuthority(ref, AbortSignal.abort()), unavailable);
+  const before = await read();
+  before[0].launch.saved.fields.Company = 'Other';
+  assert.deepEqual(await read(), [settings.review.permission]);
+  state.onSnapshot = () => { state.at = settings.review.permission.expiresAt; };
+  await assert.rejects(read(), unavailable);
+  assert.equal(await button(), undefined);
+  assert.deepEqual([worker.puts, worker.inserts], [0, 0]);
+});
+
+test('approval lookup that finishes after its deadline never starts the journal read', async t => {
+  const { state, settings, ref } = await reviewedBridge(t);
+  const selected = { ...ref, operator, revision: settings.review.permission.revision };
+  const { promise, resolve } = Promise.withResolvers();
+  const late = createSavedForm1Authority({ ...settings, timeoutMs: 5, authorize: () => promise }, () => true);
+  await assert.rejects(late.readApproval(selected), /Saved visit approval unavailable/);
+  resolve(true);
+  await new Promise(done => setImmediate(done));
+  assert.equal(state.snapshots, undefined);
 });
 
 test('Form 1 is separately approved for one original visit. GET and Clean display never issue', async t => {

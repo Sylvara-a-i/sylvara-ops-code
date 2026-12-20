@@ -38,6 +38,18 @@ function encode(secret, projectId, keys, owner, content, attempt) {
   return JSON.stringify({ owner, content, attempt, seal });
 }
 
+// Use the same row checks for individual receipts and the private
+// multi-key visit read. A hit on just one unique index is a conflict.
+function openClaim(row, projectId, keySecret, key) {
+  const keys = slot(projectId, key);
+  requireState(typeof row.ROWID === 'string' && ID.test(row.ROWID)
+    && Object.keys(keys).every(name => row[name] === keys[name])
+    && typeof row.CONTENT === 'string' && row.CONTENT.length <= 300);
+  const { owner, content, attempt } = JSON.parse(row.CONTENT);
+  requireState(row.CONTENT === encode(keySecret, projectId, keys, owner, content, attempt));
+  return { claim: Object.freeze({ key, owner, content }), attempt };
+}
+
 // The broker supplies two separate admin apps and an independent storage
 // seal key. createLeadVisit supplies a stable action key, sealed content and random owner.
 function createLeadClaims(settings, { insert, ready = developmentSdkReady } = {}) {
@@ -74,13 +86,8 @@ function createLeadClaims(settings, { insert, ready = developmentSdkReady } = {}
       check();
       const rows = unwrapRows(result, EVENTS);
       if (!rows.length) return null;
-      const [row] = rows;
-      requireState(rows.length === 1 && typeof row.ROWID === 'string' && ID.test(row.ROWID)
-        && Object.keys(keys).every(name => row[name] === keys[name])
-        && typeof row.CONTENT === 'string' && row.CONTENT.length <= 300);
-      const { owner, content, attempt } = JSON.parse(row.CONTENT);
-      requireState(row.CONTENT === encode(keySecret, projectId, keys, owner, content, attempt));
-      return { claim: Object.freeze({ key, owner, content }), attempt };
+      requireState(rows.length === 1);
+      return openClaim(rows[0], projectId, keySecret, key);
     }
     async function execute() {
       const prior = await read();
@@ -121,4 +128,4 @@ function createLeadClaims(settings, { insert, ready = developmentSdkReady } = {}
   });
 }
 
-module.exports = { createLeadClaims };
+module.exports = { createLeadClaims, claimSlot: slot, openClaim };
