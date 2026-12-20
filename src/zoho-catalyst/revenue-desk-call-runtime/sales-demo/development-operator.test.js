@@ -1090,6 +1090,64 @@ function checkPath(page, label) {
   return match[1];
 }
 
+function requestControls(page) {
+  assert.equal(page.statusCode, 200);
+  const path = /data-manage="(\/server\/demo_operator\/manage\/[a-f0-9]{64})"/.exec(page.body)?.[1];
+  const proof = /action="\/server\/demo_operator\/stop"><input type="hidden" name="proof" value="([a-f0-9]{64})"/.exec(page.body)?.[1];
+  assert.ok(path && proof && page.body.includes('href="' + path + '">Manage visit</a>'));
+  assert.match(page.body, /Visit ends /);
+  return { path, proof };
+}
+
+test('Request can confirm Stop but its old tab cannot manage, view or stop a replacement visit', async () => {
+  for (const linked of [false, true]) {
+    const s = linked ? await officeVisit() : setup();
+    if (!linked) await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
+    const { path, proof } = requestControls(await s.visit('/request'));
+    const clean = await cleanLink(s);
+    assert.doesNotMatch((await s.visit(clean)).body, /data-manage|\/manage\/|Visit ends|Stop visit|<form/);
+    assert.equal((await s.visit(path)).token, proof);
+    assert.equal((await s.visit(path, { proof })).statusCode, 404);
+    assert.equal((await s.visit(path.replace('/manage/', '/prepare/'))).statusCode, 409);
+    assert.equal((await s.visit(path, undefined, { cookie: '' })).statusCode, 409);
+    assert.equal((await s.visit('/stop', { proof: path.split('/').at(-1) })).statusCode, 409);
+    const stopped = await s.visit('/stop', { proof });
+    assert.equal(stopped.statusCode, 303);
+    const closed = await s.visit(stopped.headers.Location);
+    assert.match(closed.body, /Visit stopped\. No visit is active\./);
+    assert.equal((await s.visit(path)).statusCode, 409);
+    const next = await s.visit('/start', { ...sample, companyName: 'Beacon Plumbing', proof: closed.token });
+    assert.equal(next.statusCode, 303);
+    for (const stale of [await s.visit(path), await s.visit('/stop', { proof })]) {
+      assert.equal(stale.statusCode, 409);
+      assert.doesNotMatch(stale.body, /Beacon|Harbor|<form/);
+    }
+    assert.doesNotMatch((await s.visit(clean)).body, /Beacon|Harbor|<form/);
+    assert.match((await s.visit(next.headers.Location)).body, /Beacon Plumbing/);
+    assert.equal(s.writes, 3);
+  }
+});
+
+test('a waiting Request can reach Prepare after its telephone deadline without opening any result', async () => {
+  const s = await officeVisit();
+  s.readResult = () => s.waiting;
+  const { path, proof } = requestControls(await s.visit('/request'));
+  let reads = 0;
+  s.readResult = () => { reads++; };
+  s.time = s.waiting.linkedUntil;
+  const active = await s.visit(path);
+  assert.equal(active.token, proof);
+  assert.match(active.body, /Stop visit/);
+  s.time = s.scope.visit.expiresAt;
+  const expired = await s.visit(path);
+  assert.match(expired.body, /The previous visit expired\. No visit is active\./);
+  assert.doesNotMatch(expired.body, /Stop visit|Confirmed callback|data-manage|Check for request/);
+  assert.ok(!expired.body.includes(s.result.request.callbackNumber));
+  assert.equal((await s.visit('/stop', { proof })).statusCode, 409);
+  assert.equal(reads, 0);
+  assert.equal(s.writes, 1);
+});
+
 test('unassigned Request reopens its own revision as the private Job finishes, without dispatch or mailbox checks', async () => {
   const s = await officeVisit();
   const pending = s.rows.shift();
@@ -1163,7 +1221,8 @@ test('a linked alias update reopens stored evidence only and never confirms inde
   const first = await s.visit('/request');
   const path = checkPath(first, 'Check for update');
   const display = await cleanLink(s);
-  assert.doesNotMatch(first.body, /Received by Sylvara|check-inbox|check-office|<form/);
+  assert.doesNotMatch(first.body, /Received by Sylvara|check-inbox|check-office/);
+  assert.deepEqual(first.body.match(/<form[^>]*>/g), ['<form method="post" action="/server/demo_operator/stop">']);
   const proof = path.split('/').at(-1);
   const count = checks.length;
   for (const action of ['/check-inbox', '/check-office', '/stop']) {
@@ -1184,7 +1243,7 @@ test('a linked alias update reopens stored evidence only and never confirms inde
     if (url === display) assert.doesNotMatch(page.body, /href=|<form|<button|<nav|data-return-to|Do not resend/);
     if (url === path) {
       const back = /data-return-to="([^"]+)"/.exec(page.body)[1];
-      assert.equal(back, '/server/demo_operator/prepare');
+      assert.equal(back, requestControls(page).path);
       const prior = checks.length;
       const manage = await s.visit(back);
       assert.match(manage.body, /Stop visit/);
@@ -1281,7 +1340,7 @@ test('only a separate receipt POST can request an inbox lookup within the same l
   const received = await s.visit(path);
   assert.match(received.body, /Inbox receipt<\/dt><dd>Verified ·[\s\S]*Unconfirmed/);
   assert.doesNotMatch(received.body, /check-request|check-office|check-inbox/);
-  assert.match(received.body, /data-return-to="\/server\/demo_operator\/prepare"/);
+  assert.ok(received.body.includes('data-return-to="' + requestControls(received).path + '"'));
   assert.equal(reads.filter(Boolean).length, 1);
   const count = reads.length;
   for (const proof of [tag, receipt]) {
