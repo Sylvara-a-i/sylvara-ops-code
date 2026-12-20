@@ -3509,16 +3509,20 @@ test('two cold workers with the same approval can only submit one batch', async 
   assert.equal((await service({}, true).verifyQueuedSources()).pending, 3);
 });
 
-test('the pinned Catalyst client transmits one JSON batch even if the socket fails after acceptance', async t => {
+function captureOutboxTransport(t, { app, rows }, authenticate) {
   const { Writable } = require('node:stream');
   const { AuthorizedHttpClient } = require('zcatalyst-sdk-node/lib/utils/api-request');
-  const { app, service, rows, state } = await pendingHandoff(2);
   // Exercise actual SDK framing and retry behavior. No credential or
   // network is used. The table double still supplies the reviewed schema.
   app.credential.getCurrentUserType = app.credential.switchUser = () => 'admin';
-  app.authenticateRequest = request => { request.origin = 'https://fixture.invalid'; };
+  app.authenticateRequest = request => {
+    request.origin = 'https://fixture.invalid';
+    return authenticate?.();
+  };
   app.datastore().table().requester = new AuthorizedHttpClient(app);
   const requests = [];
+  let finish;
+  const finished = new Promise(resolve => { finish = resolve; });
   t.mock.method(require('node:http'), 'request', () => assert.fail('unexpected HTTP request'));
   t.mock.method(require('node:https'), 'request', options => {
     requests.push(options);
@@ -3527,13 +3531,24 @@ test('the pinned Catalyst client transmits one JSON batch even if the socket fai
       write(chunk, encoding, done) { chunks.push(chunk); done(); },
       final(done) {
         const bytes = Buffer.concat(chunks);
-        assert.equal(options.headers['Content-Length'], String(bytes.length));
-        for (const row of JSON.parse(bytes)) rows.push({ ...row, ROWID: String(100 + rows.length) });
+        if (bytes.length) {
+          assert.equal(options.headers['Content-Length'], String(bytes.length));
+          for (const row of JSON.parse(bytes)) rows.push({ ...row, ROWID: String(100 + rows.length) });
+        }
+        finish(bytes.length);
         done(Object.assign(new Error('lost reply'), { code: 'ECONNRESET' }));
       },
     });
   });
+  return { requests, finished };
+}
+
+test('the pinned Catalyst client transmits one JSON batch even if the socket fails after acceptance', async t => {
+  const phase = await pendingHandoff(2);
+  const { service, rows, state } = phase;
+  const { requests, finished } = captureOutboxTransport(t, phase);
   assert.equal((await service().enqueueReportSources()).pending, 3);
+  assert.ok(await finished > 0);
   assert.equal(state.reservations, 1);
   assert.equal(requests.length, 1);
   const [request] = requests;
@@ -3541,6 +3556,82 @@ test('the pinned Catalyst client transmits one JSON batch even if the socket fai
   assert.equal(request.headers['Content-Type'], 'application/json');
   assert.match(request.path, /\/project\/[^/]+\/table\/AnalyticsSyncOutbox\/row$/);
   assert.deepEqual(rows.map(row => row.RECORD_TYPE), ['deployment', 'call', 'call']);
+});
+
+test('the SDK cannot pull a pending batch after withdrawal or inventory drift during login', async t => {
+  for (const reason of ['permission', 'owner', 'scope', 'inventory', 'stop', 'claim', 'expiry', 'concurrent']) {
+    await t.test(reason, async child => {
+      const phase = await pendingHandoff(1, { holdStop: reason === 'stop', manualStop: reason === 'claim' });
+      const { f, app, service, state, rows, stop, journal, inventoryDigest } = phase;
+      const { candidates } = reason === 'concurrent'
+        ? await preparation(f, journal, inventoryDigest).prepareReportSources() : {};
+      const { requests, finished } = captureOutboxTransport(child, phase, () => {
+        assert.equal(state.reservations, 1);
+        if (reason === 'permission') state.approved = false;
+        if (reason === 'owner') state.owner = id('other');
+        if (reason === 'scope') app.credential.strictScope = false;
+        if (reason === 'inventory') f.rows('CANONICAL_CALL_TABLE')[0].CALL_VERSION++;
+        if (reason === 'stop') f.receipts.push(stop);
+        if (reason === 'claim') f.receipts.find(row => row.RECEIPT_KIND === 'control_claim').STATUS = 'Pending';
+        if (reason === 'expiry') f.clock.value += f.host.config.maxSignatureAgeMs + 1;
+        if (reason === 'concurrent') rows.push(...candidates.map((row, i) => ({ ...row, ROWID: String(i + 1) })));
+      });
+      await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+      assert.equal(await finished, 0);
+      assert.equal(requests.length, 1);
+      assert.equal(rows.length, reason === 'concurrent' ? 2 : 0);
+      assert.equal(state.reservations, 1);
+    });
+  }
+});
+
+test('a delayed SDK login or stalled final permission check cannot outlive the outbox timeout', async t => {
+  for (const reason of ['login', 'inventory', 'permission']) {
+    await t.test(reason, { timeout: 5000 }, async child => {
+      const phase = await pendingHandoff();
+      const { f, app, service, state, rows } = phase;
+      const store = createCatalystStore(app, { ...f.host.config, platformTimeoutMs: 60 });
+      f.host.store.insertTelnyxOutboxOnce = store.insertTelnyxOutboxOnce;
+      let resume;
+      const paused = new Promise(resolve => { resume = resolve; });
+      let waiting = false;
+      const { requests, finished } = captureOutboxTransport(child, phase, () => {
+        if (reason === 'login') { waiting = true; return paused; }
+      });
+      const query = f.host.store.queryBounded.bind(f.host.store);
+      f.host.store.queryBounded = async (...args) => {
+        if (reason === 'inventory' && requests.length && args[0] === f.host.config.tables.CANONICAL_CALL_TABLE) {
+          waiting = true;
+          await paused;
+        }
+        return query(...args);
+      };
+      const authority = [];
+      const writer = service({ authorize: async ref => {
+        if (requests.length) authority.push(ref.signal);
+        if (reason === 'permission' && requests.length) {
+          waiting = true;
+          await paused;
+        }
+        return !ref.batchOwner || ref.batchOwner === state.owner;
+      } });
+      try {
+        await assert.rejects(writer.enqueueReportSources(), evidenceHeld);
+        assert.equal(waiting, true);
+        // The SDK must close even if the active read never cooperates.
+        if (reason !== 'login') assert.equal(await finished, 0);
+        if (reason === 'permission') assert.equal(authority[0].aborted, true);
+      } finally { resume(); }
+      assert.equal(await finished, 0);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(authority.length, reason === 'permission' ? 1 : 0);
+      assert.equal(requests.length, 1);
+      assert.equal(state.reservations, 1);
+      assert.deepEqual(rows, []);
+      await assert.rejects(writer.enqueueReportSources(), evidenceHeld);
+      assert.equal(state.reservations, 1);
+    });
+  }
 });
 
 test('a handoff cannot split an oversized cohort, repeat a key or mix deployments', async () => {
@@ -3610,7 +3701,7 @@ test('handoff checks the full cohort after metadata and reads pending status aft
   const store = f.host.store;
   const query = store.queryBounded.bind(store);
   store.queryBounded = async (...args) => {
-    if (state.attempts === 1 && args[0] === f.host.config.tables.CANONICAL_CALL_TABLE) {
+    if (rows.length && args[0] === f.host.config.tables.CANONICAL_CALL_TABLE) {
       rows[0].SYNC_STATUS = 'Claimed';
     }
     return query(...args);

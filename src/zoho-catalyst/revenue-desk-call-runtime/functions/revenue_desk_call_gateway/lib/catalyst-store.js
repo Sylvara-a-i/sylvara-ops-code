@@ -329,7 +329,9 @@ function createStore(app, config, tables) {
   async function telnyxOutboxTarget(rows) {
     const project = app.config;
     const credential = app.credential;
-    const bound = () => !readOnly && config.mailMode === 'dry_run'
+    const revision = config.sourceRevision;
+    const bound = () => !readOnly && config.environment === 'development'
+      && config.mailMode === 'dry_run' && config.sourceRevision === revision
       && config.tables?.ANALYTICS_OUTBOX_TABLE === OUTBOX_TABLE
       && project === app.config && Object.isFrozen(project) && project?.projectId === config.projectId
       && project?.environment?.toLowerCase() === 'development' && credential === app.credential
@@ -348,8 +350,10 @@ function createStore(app, config, tables) {
     'TELNYX_EVIDENCE_HELD', 'Development batch changed.');
     const target = await verifiedOutboxTarget(app, config, tableName(OUTBOX_TABLE), first);
     const requester = target.requester;
+    const send = requester?.send;
     const stillBound = () => bound() && target.identifier === OUTBOX_TABLE
-      && requester === target.requester && requester?.app === app && typeof requester.send === 'function';
+      && requester === target.requester && requester?.app === app
+      && typeof send === 'function' && requester.send === send;
     invariant(stillBound(), 'TELNYX_EVIDENCE_HELD', 'Development handoff changed.');
     return { data, requester, stillBound };
   }
@@ -364,22 +368,45 @@ function createStore(app, config, tables) {
   // SDK 3.4.0 uses the same array body for insertRow and insertRows but
   // retries JSON writes on socket errors. Stream once, then verify each
   // owner independently. A partial commit must never trigger a second POST.
-  async function insertTelnyxOutboxOnce(rows, beforeDispatch) {
+  async function insertTelnyxOutboxOnce(rows, reserve, verify) {
     const { data, requester, stillBound } = await telnyxOutboxTarget(rows);
     const bytes = Buffer.from(JSON.stringify(data));
     invariant(bytes.length <= MAX_OUTBOX_BATCH_BYTES, 'TELNYX_EVIDENCE_HELD', 'Development batch is too large.');
+    invariant(typeof reserve === 'function' && typeof verify === 'function' && reserve !== verify
+      && await reserve() === true && stillBound(),
+    'TELNYX_EVIDENCE_HELD', 'Development handoff changed.');
+    // SDK authentication can finish after the caller has timed out. Expire
+    // the one-shot body as well as the awaiting promise. A late pull must
+    // error so SDK 3.4.0 ends the pipe without transmitting a pending row.
+    const timeoutMs = config.platformTimeoutMs;
+    const deadline = performance.now() + timeoutMs;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const closed = new Promise(resolve => signal.addEventListener('abort', () => resolve(false), { once: true }));
+    let released = false;
+    const permitted = () => !signal.aborted && performance.now() < deadline && stillBound();
+    const body = Readable.from((async function* () {
+      // A stalled authority reader must not leave an open SDK request.
+      invariant(permitted() && await Promise.race([verify(signal, permitted), closed]) === true && permitted(),
+        'TELNYX_EVIDENCE_HELD', 'Development handoff changed.');
+      released = true;
+      yield bytes;
+    })());
     const request = {
       method: 'POST', path: '/table/' + OUTBOX_TABLE + '/row', catalyst: true, user: 'user',
-      type: 'raw', data: Readable.from([bytes]),
+      type: 'raw', data: body,
       headers: { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) },
     };
-    invariant(typeof beforeDispatch === 'function' && await beforeDispatch() === true && stillBound(),
-      'TELNYX_EVIDENCE_HELD', 'Development handoff changed.');
     try {
-      await withTimeout(() => requester.send(request), config.platformTimeoutMs, true);
+      await withTimeout(() => requester.send(request), timeoutMs, true);
     } catch {
+      // A concurrent exact row cannot rescue a rejected pre-dispatch check.
+      invariant(released, 'TELNYX_EVIDENCE_HELD', 'Development handoff changed.');
       throw new RevenueDeskError('OUTBOX_WRITE_AMBIGUOUS', 'Outbox insert requires readback.', { ambiguous: true });
+    } finally {
+      controller.abort();
     }
+    invariant(released, 'TELNYX_EVIDENCE_HELD', 'Development handoff changed.');
   }
 
   async function conditionalUpdate(table, rowId, patch, expected) {

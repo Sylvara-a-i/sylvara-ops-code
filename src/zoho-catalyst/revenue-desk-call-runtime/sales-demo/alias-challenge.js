@@ -258,7 +258,9 @@ function createAliasChallenge({ settings, readCandidate, initialize, ready = dev
       check(!spent);
       spent = true;
       let outcome = 'unknown';
-      try { outcome = await insert(Object.freeze({ app, projectId }), proof); }
+      try {
+        outcome = await insert(Object.freeze({ app, projectId }), proof, () => { verify(); return true; });
+      }
       catch { /* Reconcile only the exact winning row. Never retry a missing response. */ }
       await read(proof);
       check(outcome === 'success' || outcome === 'unknown');

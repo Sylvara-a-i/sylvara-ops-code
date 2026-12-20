@@ -99,7 +99,9 @@ function createEnrollment({ binding, initialize, now = Date.now, ready = develop
       active();
       spent = true;
       let outcome = 'unknown';
-      try { outcome = await insert(Object.freeze({ app, projectId }), row); }
+      try {
+        outcome = await insert(Object.freeze({ app, projectId }), row, () => { active(); return true; });
+      }
       catch { /* No retry. Only the complete persisted candidate can reconcile a lost response. */ }
       const saved = await read();
       check(['success', 'unknown'].includes(outcome) && saved.length === 1

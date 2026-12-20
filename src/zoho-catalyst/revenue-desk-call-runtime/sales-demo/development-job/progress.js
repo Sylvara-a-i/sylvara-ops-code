@@ -8,7 +8,7 @@ const { unwrapRows } = require('../../functions/revenue_desk_call_gateway/lib/ca
 const { check } = require('../ledger');
 const { hash, HEX, ID, visitTransition } = require('../visit-journal');
 const { findLink } = require('../tablet-binding');
-const { developmentSdkReady } = require('../catalyst-insert');
+const { boundedInsert, developmentSdkReady } = require('../catalyst-insert');
 const { insertEffectOnce } = require('../catalyst-effect-insert');
 const { createEffectRows, TABLE } = require('../catalyst-effect-records');
 const { progressCodec } = require('../telnyx-progress');
@@ -98,11 +98,11 @@ function createProgressJob({ binding, initialize, now = Date.now, ready = develo
       const candidate = proof.create();
       // Never retry on a timeout. Even on a successful transport the operator
       // must confirm the complete table delta with an independent principal.
-      const result = await bounded(() => {
-        budget();
-        check(app.config === config);
-        return insert(Object.freeze({ app, projectId }), candidate);
-      }, budget());
+      const result = await boundedInsert({ bounded, insert, target: Object.freeze({ app, projectId }),
+        row: candidate, timeoutMs: budget(), requireCurrent() {
+          budget();
+          check(app.config === config);
+        } });
       check(result === 'success');
       const actual = await rows();
       check(actual.length === 1 && actual[0].SEAL === candidate.SEAL && proof.verify(actual[0]));

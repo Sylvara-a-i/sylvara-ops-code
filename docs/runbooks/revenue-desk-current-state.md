@@ -1,5 +1,25 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Expiry during Catalyst login
+
+The delivery owner reproduced a late insert with the installed SDK and
+an isolated network substitute. Authentication finished after the worker
+had timed out. The earlier implementation could still transmit the row.
+
+The demo checks its deadline and current host at the first request body
+read. This covers visit links, preparation, progress, service requests and
+Mail setup. The assisted Form 1 worker rechecks the original reservations
+and permission. The reporting worker checks the same call set and batch
+owner before releasing any pending Analytics rows. A response lost after
+dispatch still requires independent readback. No path may repeat its
+reservation on a late response.
+
+The isolated tests observed zero payload bytes after the cutoff. A
+request opening alone proves neither a write nor delivery. Before use,
+measure authorization and storage latency in Development. Confirm the
+original reader sees no late row after withdrawal, one exact row after a
+lost reply and no second dispatch. Keep existing deployments unchanged.
+
 ## December 20, 2026 — One inactive Journey claim
 
 The setup owner added a [separately signed claim](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#claim-the-inactive-journey)

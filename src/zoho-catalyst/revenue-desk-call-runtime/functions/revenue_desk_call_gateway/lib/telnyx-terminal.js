@@ -1333,7 +1333,7 @@ function createTerminalReader(input, runtime) {
     // Bracket all signed observations with one pair of complete local reads.
     await recheckClosedInventory(d, deploymentRow, before, started, observedAt);
     if (enqueue) return {
-      result, started, observedAt, deploymentRow, hold: before.hold,
+      result, started, observedAt, deploymentRow, before,
       candidates: await reportSources(d, deploymentRow, deployment, before, started, observedAt, result),
       recheck: () => recheckClosedInventory(d, deploymentRow, before, started, observedAt),
     };
@@ -1358,7 +1358,7 @@ function createTerminalReader(input, runtime) {
       requireEvidence(!args.length && (!write || !attempted));
       if (write) attempted = true;
       let grant = reference;
-      const { candidates, result, started, observedAt, deploymentRow, hold, recheck } = await reconcileInventory();
+      const { candidates, result, started, observedAt, deploymentRow, before, recheck } = await reconcileInventory();
       const expected = new Map(candidates.map(row => [row.OUTBOX_KEY, row]));
       requireEvidence(expected.size === result.connectedCalls + 1 && expected.size < JOURNAL_LIMIT);
       const owners = new Map();
@@ -1395,7 +1395,7 @@ function createTerminalReader(input, runtime) {
           await store.unique(config.tables.DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', pin.deploymentId)));
         requireEvidence(!(await store.queryBounded(receipts, 'DEPLOYMENT_ID', pin.deploymentId,
           'RECEIVED_AT', 1, { RECEIPT_KIND: 'telnyx_dispute' })).length
-          && isDeepStrictEqual(await readHold(), hold));
+          && isDeepStrictEqual(await readHold(), before.hold));
         const end = now();
         requireEvidence(end >= at && end - started <= config.maxSignatureAgeMs);
         return true;
@@ -1429,6 +1429,32 @@ function createTerminalReader(input, runtime) {
             await inspect(false);
             requireEvidence(missing.every(row => !owners.has(row.OUTBOX_KEY)));
             return current();
+          }, async (signal, permitted) => {
+            // The full review brackets the write. After SDK login, recheck
+            // mutable state in one parallel pass, then read the same grant
+            // under the remaining send deadline. Never reserve it again.
+            const at = now();
+            requireEvidence(at >= observedAt && at - started <= config.maxSignatureAgeMs && permitted());
+            const [row, dispute, hold, records, notifications, claims] = await Promise.all([
+              store.unique(config.tables.DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', pin.deploymentId),
+              store.queryBounded(receipts, 'DEPLOYMENT_ID', pin.deploymentId,
+                'RECEIVED_AT', 1, { RECEIPT_KIND: 'telnyx_dispute' }),
+              readHold(),
+              store.queryBounded(calls, 'DEPLOYMENT_ID', pin.deploymentId, 'UPDATED_AT', JOURNAL_LIMIT),
+              store.queryBounded(config.tables.NOTIFICATION_TABLE, 'DEPLOYMENT_ID', pin.deploymentId, 'UPDATED_AT', 1),
+              manual ? store.queryBounded(receipts, 'DEPLOYMENT_ID', pin.deploymentId,
+                'RECEIVED_AT', 2, { RECEIPT_KIND: 'control_claim' }) : [],
+              inspect(false),
+            ]);
+            requireEvidence(isDeepStrictEqual(row, deploymentRow) && !dispute.length
+              && isDeepStrictEqual(hold, before.hold) && isDeepStrictEqual(records, before.rows)
+              && !notifications.length && (!manual || isDeepStrictEqual(claims, [before.claim]))
+              && missing.every(item => !owners.has(item.OUTBOX_KEY)));
+            const checked = now();
+            requireEvidence(checked >= at && checked - started <= config.maxSignatureAgeMs && permitted());
+            requireEvidence(await authorize({ ...grant, signal }) === true);
+            const end = now();
+            return end >= checked && end - started <= config.maxSignatureAgeMs;
           });
         } catch (error) {
           // A concurrent owner cannot clear a pre-dispatch denial. Only
