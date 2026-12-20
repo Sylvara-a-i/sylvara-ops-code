@@ -6,15 +6,7 @@ const { bounded } = require('../launch-catch-handoff');
 const { HEX, ID, requireState } = require('./visit-journal');
 const { leadReview, businessPatch, leadDefaults } = require('./lead-business');
 const { createLeadClaims } = require('./lead-claims');
-const { normalizeApprovedCatalystDevelopmentGatewayUrl } =
-  require('../../revenue-leak-test-request-form/functions/revenue_leak_test_request_form/lib/destinations');
-
-// Finish the same-origin POST before navigating to Form 1. A cross-origin
-// form redirect may be refused by the tablet's form-action 'self' policy.
-// Only the fixed gateway grammar and a checked fragment can reach this page.
-const navigate = "location.replace(document.querySelector('a').href);";
-const policy = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; script-src 'sha256-"
-  + createHash('sha256').update(navigate).digest('base64') + "'";
+const { form1Navigation } = require('./lead-form1-navigation');
 
 // The private broker has already exchanged a CRM launch and pinned the operator
 // browser. The tablet never selects a record, a connection or an access URL.
@@ -43,10 +35,10 @@ function createLeadVisit(settings, claimTransport) {
     && typeof keySecret === 'string' && keySecret.length >= 32
     && Number.isSafeInteger(issuedAt) && Number.isSafeInteger(expiresAt) && issuedAt > 0
     && expiresAt > issuedAt && expiresAt - issuedAt <= 30 * 60 * 1000
-    && normalizeApprovedCatalystDevelopmentGatewayUrl(accessPage)
     && [now, authorize, read, audit, reserve, receipt, update, issueOrResume].every(fn => typeof fn === 'function')
     && read !== audit && reserve !== receipt);
   const target = Object.freeze({ orgHash, module: 'Leads', leadId });
+  const navigate = form1Navigation(accessPage, target);
   const seal = (...parts) => createHmac('sha256', keySecret)
     .update(JSON.stringify(['lead-visit/1', projectId, operator, browser, predecessor, launchKey, target, ...parts]))
     .digest('hex');
@@ -210,13 +202,7 @@ function createLeadVisit(settings, claimTransport) {
     // reservation spent and suppress the URL unless access is still current.
     check(same(await io(() => receipt(issued.key)), issued));
     await approved(actor);
-    const prefix = accessPage + '#journeyToken=';
-    check(same(response?.target, target) && ['issued', 'resumed'].includes(response.status)
-      && typeof response.accessUrl === 'string' && response.accessUrl.startsWith(prefix)
-      && /^[A-Za-z0-9_-]{43}$/.test(response.accessUrl.slice(prefix.length)));
-    return { policy, html: '<!doctype html><html lang="en"><meta charset="utf-8">'
-      + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Opening Free-Test Request</title>'
-      + '<a rel="noreferrer" href="' + response.accessUrl + '">Open Free-Test Request</a><script>' + navigate + '</script></html>' };
+    return { ...navigate(response), assertCurrent: () => current(actor) };
   }
 
   return Object.freeze({ review, confirm, resume, attach, continuation });

@@ -99,8 +99,9 @@ When CRM has already saved corrections, use the private
 [saved Lead handoff](lead-saved-visit.js). It verifies the saved record
 and fills Prepare. Corrections belong in CRM. A change there requires a
 new review of the saved version. Edits to the fictional demo scenario
-remain local to that visit. Keep the separate assisted Form 1 action
-on the same CRM record. This host cannot update CRM or issue a form.
+remain local to that visit. By default this host only prepares the visit.
+It has no CRM update connection. The optional Form 1 step below delegates
+to the existing assisted issuer under separate authority.
 
 The [authenticated host](development-linked-operator.js) exposes
 `createDevelopmentSavedLeadOperator(lead, transport, reader)` for synthetic
@@ -122,6 +123,40 @@ and actual reader permissions still require separate qualification.
 3. Withdraw the launch and verify that Stop still works. Disable the private
    host to contain a fault. Preserve disputed claims and use the standalone
    practice app for rehearsal. Never repoint these readers at a live Lead.
+
+#### Continue to Form 1 from the same saved Lead
+
+For a separately approved synthetic launch, bind `launch.form1` to an
+opaque approval ID (`approvalId`) and the SHA-256 digest of the exact
+approved access page (`destinationDigest`) **before Start**. The private
+host supplies `form1` with `enabled: true`, `accessPage`, `readApproval`
+and `issueOrResume`. Without this opt-in, leave both settings absent.
+Never add Form 1 authority to a running read-only visit.
+
+The independent reader receives the project, operator, active revision,
+launch key and approval ID. It must return one current `assisted_form1`
+approval with status `verified_active`, the exact original launch,
+revision, stored visit claim and a validity window inside the launch.
+Only the authenticated Request view can show Continue. Checking eligibility
+has no issuance effect. Clean display never includes the control.
+
+On POST the operator rechecks both CRM readers and reserves the same
+durable Form 1 action slot used by the correction workflow. The issuer
+receives only the trusted target and saved modification time. It must
+independently verify the exact saved fields, modification time and Journey
+and reconcile earlier issuance. The existing Issue endpoint alone cannot
+provide that guarantee. Do not map its response by echoing the target.
+Return only the same target, `issued` or `resumed` status and the access
+URL. The [navigation step](lead-form1-navigation.js) shares the Form 1
+gateway validator. The token travels only in a fragment after a final
+visit, ownership and approval check. A prior intake ID already present at
+review belongs to the existing recovery workflow.
+
+Test double taps, changed Leads, Stop while the issuer responds and a
+lost response. One attempt may reach the issuer. A disputed outcome
+requires private reconciliation before another action. Do not use Issue
+as a lookup. Keep this feature disabled until the actual broker, issuer,
+session recovery and iPad transition have been verified separately.
 
 ### Review a selected CRM Lead
 
@@ -403,6 +438,24 @@ GET checks as the worker for eight route resources and the indexed
 conversation. It cannot inspect other calls. Keep independent consent,
 tablet approval, version evidence and final confirmation readers.
 The signed arrival listener and inbox reconciler cannot use this grant.
+
+The [signed arrival receiver](development-receipt-reader.js) can use its
+own managed read-only Telnyx connection with `development_alias_v04`
+approval. Supply the same fixed route and conversation lookup interface
+as the display, with a separate Mail key reader and the restricted arrival
+store. Verify the signed Mail event before any carrier lookup. The listener
+rechecks its original grant and the active visit before recording the
+arrival and verifies them again after readback. It has no call command,
+Mail send or inbox read authority. Keep it uninstalled until the Mail
+registration, limited payload and signing key handling are qualified.
+
+In Development, test one approved arrival followed by a duplicate and a
+cold iPad read. Require one arrival record, no additional notification,
+and only the **Received by Sylvara** indicator. Test Stop, withdrawal and
+grant replacement before storage. If authority changes after insertion,
+hold the result and reconcile the original record without another send.
+The indicator does not establish independent mailbox delivery or human
+acknowledgment.
 
 During isolated acceptance, withdraw the route approval while conversation
 evidence is loading. The reader compares the original approval again

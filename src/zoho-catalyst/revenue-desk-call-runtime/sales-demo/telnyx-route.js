@@ -251,7 +251,8 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
       check(isDeepStrictEqual(a, await approval(deadline)));
     }
     await recheckApproval(signal);
-    if (mode === 'development_receipt_v04' || mode === 'development_assignment_v04') {
+    if (mode === 'development_receipt_v04' || mode === 'development_assignment_v04'
+      || mode === 'development_alias_v04') {
       return [Object.freeze({ result, approvalUntil: a.expiresAt, recheckApproval })];
     }
     return [result];
@@ -327,10 +328,15 @@ function accountReaders(settings, mode, independent) {
       get: scoped(path => /^\/v2\/ai\/conversations\/[a-zA-Z0-9_-]{1,128}$/.test(path)) } };
 }
 
-function bindReceiptReadback(settings) {
+function bindReceiptReadback(settings, readCandidate) {
   const { telnyx, readConfirmation } = settings;
-  const { current, readRoute, readConsent, callIndex } = accountReaders(settings, 'development_receipt_v04',
-    [readConfirmation, telnyx.tablet.readApproval]);
+  const roles = [readConfirmation, telnyx.tablet.readApproval];
+  // A display approval must never qualify a callback writer. The listener's
+  // key reader must also be separate from every route and evidence reader.
+  const listener = readCandidate !== undefined;
+  if (listener) roles.push(readCandidate);
+  const mode = listener ? 'development_alias_v04' : 'development_receipt_v04';
+  const { current, readRoute, readConsent, callIndex } = accountReaders(settings, mode, roles);
   return Object.freeze({ current, readRoute, readConsent, callIndex, expiresAt: telnyx.readback.connection.expiresAt });
 }
 

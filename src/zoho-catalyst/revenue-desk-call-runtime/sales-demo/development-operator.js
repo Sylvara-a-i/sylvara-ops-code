@@ -324,6 +324,9 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         requireState(actor && state.visit && HEX.test(values.proof), 409);
         const next = await leadVisit.continuation(actor, values.proof);
         requireState(await actor.stillCurrent(), 409);
+        // The issuer grant can expire sooner than the visit, even during
+        // this last journal lookup. Do not await anything before disclosure.
+        next.assertCurrent();
         res.statusCode = 200;
         res.setHeader('Referrer-Policy', 'no-referrer');
         res.setHeader('Content-Security-Policy', next.policy);

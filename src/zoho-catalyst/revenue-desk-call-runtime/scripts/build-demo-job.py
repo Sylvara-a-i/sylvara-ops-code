@@ -67,8 +67,12 @@ OPERATOR_SOURCES = (SOURCES - {ENTRY}) | VISIT_SOURCES | {
 # It replays the original evidence locally, including the SQLite schema.
 LINKED_READER = "sales-demo/development-linked-operator.js"
 RECEIPT_SCHEMA = "sales-demo/schema.sql"
+FORM1_NAVIGATION = "sales-demo/lead-form1-navigation.js"
+FORM1_VALIDATOR = "revenue-leak-test-request-form/functions/revenue_leak_test_request_form/lib/destinations"
+PACKAGED_VALIDATOR = "sales-demo/lead-form1-gateway.js"
 LINKED_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
-    LINKED_READER, RECEIPT_SCHEMA, "catalyst-mail.js", f"{GATEWAY}/lib/http.js",
+    LINKED_READER, RECEIPT_SCHEMA, FORM1_NAVIGATION, PACKAGED_VALIDATOR,
+    "catalyst-mail.js", f"{GATEWAY}/lib/http.js",
     *(f"sales-demo/{name}.js" for name in (
         "alias-arrival", "alias-challenge", "alias-event", "catalyst-effect-insert", "catalyst-effects",
         "development-receipt-reader", "lead-business", "lead-claims", "lead-saved-visit",
@@ -236,6 +240,18 @@ def linked_reader_files():
     return collect_sources(LINKED_READER, None, LINKED_SOURCES, True)
 
 
+def linked_source(name):
+    # Share Form 1's exact gateway validator without packaging the issuer,
+    # accepting arbitrary sibling imports or putting ../ in an archive path.
+    source = RUNTIME.parent / (FORM1_VALIDATOR + ".js") if name == PACKAGED_VALIDATOR else RUNTIME / name
+    data = safe(source).read_bytes().replace(b"\r\n", b"\n")
+    if name == FORM1_NAVIGATION:
+        dependency = f"require('../../{FORM1_VALIDATOR}')".encode()
+        check(data.count(dependency) == 1, "Stale Form 1 gateway dependency.")
+        data = data.replace(dependency, b"require('./lead-form1-gateway')")
+    return data
+
+
 def collect_sources(entry, binding, sources, allow_transport):
     files, pending = {}, [entry]
     while pending:
@@ -243,7 +259,7 @@ def collect_sources(entry, binding, sources, allow_transport):
         if name in files:
             continue
         check(name in sources, "Unreviewed Development dependency.")
-        files[name] = safe(RUNTIME / name).read_bytes().replace(b"\r\n", b"\n")
+        files[name] = linked_source(name)
         if name.endswith(".js"):
             js = files[name].decode()
             imports = re.findall(r"""\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)""", js)

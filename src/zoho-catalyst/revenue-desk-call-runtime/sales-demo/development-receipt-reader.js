@@ -83,8 +83,9 @@ function receiptEffects(store, signal, active, checkInbox, aliasOnly) {
 // Private host composition only. Supply the returned function as readResult
 // to the authenticated operator. Never load these dependencies from an HTTP
 // request or install the telephone listener in the operator.
-function createReader(settings, onAlias) {
+function createReader(settings, readCandidate) {
   if (settings?.enabled !== true) return undefined;
+  const listener = readCandidate !== undefined;
   exact(settings, ['enabled', 'env', 'binding', 'now', 'timeoutMs', 'keySecret', 'eventSecret', 'plans',
     'readConfirmation', 'mail', 'telnyx']);
   const { env, binding, now, timeoutMs, keySecret, eventSecret, readConfirmation, mail, telnyx } = settings;
@@ -104,10 +105,10 @@ function createReader(settings, onAlias) {
     noticeVersion, templateRevision } = telnyx;
   const release = { assistantId, assistantVersionId, connectionId, model, noticeMediaName, noticeVersion, templateRevision };
   exact(tablet, ['auditor', 'readApproval']);
-  // This grant can show a stored result. The arrival listener and inbox
-  // reconciler require separate review before inheriting any new access.
-  if (managed) check(mail.aliasOnly === true && !onAlias);
-  const account = managed ? bindReceiptReadback(settings) : null;
+  // Pin the connection before accepting a webhook. A receiver has its own
+  // approval purpose, never an inbox grant or the display's authority.
+  if (managed) check(mail.aliasOnly === true);
+  const account = managed ? bindReceiptReadback(settings, readCandidate) : null;
   const { readRoute, readConsent, callIndex } = account ?? telnyx;
   exact(callIndex, ['key', 'get', 'readEvidence']);
   const { auditor, readApproval } = tablet;
@@ -119,9 +120,9 @@ function createReader(settings, onAlias) {
   const sdkConfig = auditor.config;
   const { qaMailbox, mailFrom, audit, inboxAccountId, inboxFolderId, orgId } = mail;
   const aliasOnly = mail.aliasOnly === true;
-  if (aliasOnly) check(isAliasEffects(effects, Boolean(onAlias)) && typeof orgId === 'string'
+  if (aliasOnly) check(isAliasEffects(effects, listener) && typeof orgId === 'string'
     && /^[1-9]\d{0,29}$/.test(orgId) && mailFrom.toLowerCase() !== qaMailbox.toLowerCase());
-  else check(!onAlias && mail.aliasOnly === undefined
+  else check(!listener && mail.aliasOnly === undefined
     && ['readAnsweredCall', 'readProgress', 'readProgressBatch', 'verify', 'verifyNotification',
       'reserveInboxCheck', 'readInboxClosed', 'commit', 'recordProgress'].every(name => typeof effects[name] === 'function'));
   function requireTarget() {
@@ -154,8 +155,9 @@ function createReader(settings, onAlias) {
     createDemoMailEnvelope({ keySecret, qaMailbox, mailFrom, binding: route.binding }, route.visitKey);
   }
 
-  async function readResult(scope, link, signal, checkInbox = false) {
-    check(typeof checkInbox === 'boolean' && !(aliasOnly && checkInbox) && signal instanceof AbortSignal
+  async function readResult(scope, link, signal, checkInbox = false, recordArrival) {
+    check((listener ? typeof recordArrival === 'function' : recordArrival === undefined)
+      && typeof checkInbox === 'boolean' && !(aliasOnly && checkInbox) && signal instanceof AbortSignal
       && scope.projectId === projectId && scope.operator === operator);
     const { route } = selectLinkedPlan(plans, keySecret, scope.visit, link.visitKey);
     check(route.expiresAt <= scope.visit.expiresAt);
@@ -192,6 +194,23 @@ function createReader(settings, onAlias) {
       }
       return rows;
     }
+    async function recheckGrant() {
+      active();
+      if (account) {
+        check(typeof confirmGrant === 'function');
+        await confirmGrant(signal);
+        active();
+      }
+    }
+    // recordAliasArrival calls this guard before insert and after storage
+    // readback. Verify the original grant, then recheck the visit in case
+    // Stop was pressed during that lookup. Keep each match request-local.
+    const onAlias = listener ? (row, hangupAt, expiresAt, confirmVisit) =>
+      recordArrival(row, hangupAt, Math.min(expiresAt, visibleUntil), async () => {
+        await recheckGrant();
+        await confirmVisit();
+        active();
+      }) : undefined;
     const config = { mode: 'development_receipt_v04', now, timeoutMs, keySecret, eventSecret,
       readConfirmation: guarded(readConfirmation), qaMailbox, mailFrom, mailReaderOnly: true,
       mailProjectId: projectId, mailAliasOnly: aliasOnly, onAlias,
@@ -210,13 +229,10 @@ function createReader(settings, onAlias) {
       const reader = createTelnyxRuntime({ config, ledger, plans, restore,
         refreshReceipt: (...args) => refreshReceipt(config, ledger, ...args) });
       const result = await reader.tablet.readResult(scope, link, signal, checkInbox);
-      active();
-      if (!account) return result;
       // A withdrawal during replay must suppress the result even if the
       // connection still works. Compare the original grant, never renew it.
-      check(typeof confirmGrant === 'function');
-      await confirmGrant(signal);
-      active();
+      await recheckGrant();
+      if (!account) return result;
       return Object.freeze({ ...result, linkedUntil: Math.min(result.linkedUntil, visibleUntil) });
     });
   }
@@ -243,8 +259,10 @@ function createDevelopmentAliasReceiver(settings, qualification) {
   const { origin } = binding;
   const verifier = createAliasVerifier({ qualification, auditor, projectId, origin, mailFrom: from,
     qaMailbox: to, now, separateKeys: [settings.keySecret, settings.eventSecret, telnyx.callIndex.key].map(k => Buffer.from(k)) });
+  const read = createReader(settings, qualification.readCandidate);
   function active(signal) {
     verifier.active(signal);
+    read.requireCurrent?.();
     check(settings.enabled === true && settings.telnyx === telnyx && telnyx.effects === effects
       && telnyx.tablet.auditor === auditor && binding === settings.binding && binding.job.projectId === projectId
       && binding.origin === origin && binding.operatorDigest === operator && settings.now === now
@@ -256,7 +274,7 @@ function createDevelopmentAliasReceiver(settings, qualification) {
     const match = await verifier.authenticate(raw, rawHeaders, signal);
     active(signal);
     let recorded = false;
-    const read = createReader(settings, async (row, hangupAt, expiresAt, confirmVisit) => {
+    const recordArrival = async (row, hangupAt, expiresAt, confirmVisit) => {
       const { observedAt } = match({ claimed: row.claimed, operationKey: row.operationKey, expiresAt });
       const confirm = async () => {
         await confirmVisit();
@@ -268,13 +286,13 @@ function createDevelopmentAliasReceiver(settings, qualification) {
       const winner = await effects.verifyNotification(row);
       check(await effects.recordAliasArrival(row, winner, observedAt, signal, confirm) === observedAt);
       recorded = true;
-    });
+    };
     const head = await current(auditor, operator, now);
     check(head.visit);
     const scope = { projectId, operator, revision: head.revision, visit: head.visit };
     const link = await findLink(auditor, scope, timeoutMs);
     check(link);
-    const result = await read(scope, link, signal);
+    const result = await read(scope, link, signal, false, recordArrival);
     check(result.delivery?.aliasOnly && recorded);
     active(signal);
   };

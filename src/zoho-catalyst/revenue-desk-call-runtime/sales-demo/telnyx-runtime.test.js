@@ -1154,7 +1154,7 @@ function aliasPost(fixture, reviewed = qualifiedAlias()) {
       ...options.req,
     });
     const res = { setHeader() {}, end(value) { this.body = value; } };
-    const settings = aliasHost(fixture, true);
+    const settings = options.settings ?? aliasHost(fixture, true);
     const { auditor } = settings.telnyx.tablet;
     settings.telnyx.tablet.auditor = { config: auditor.config, zcql: () => ({ executeZCQLQuery(sql) {
       if (sql === query) return options.read ? options.read(req) : read();
@@ -1447,18 +1447,24 @@ test('managed assignment rechecks the same account and grant after storage reads
   }
 });
 
-function managedDisplay(fixture) {
-  const { device, f, link } = fixture;
-  const host = aliasHost(fixture);
+function managedReceipt(fixture, listener) {
+  const { f, link } = fixture;
+  const host = aliasHost(fixture, listener);
   const { callIndex } = host.telnyx;
   const conversation = '/v2/ai/conversations/' + f.record.conversation;
-  const { source, queries, connection } = managedRoute(host, link.visitKey, 'development_receipt_v04', conversation);
+  const mode = listener ? 'development_alias_v04' : 'development_receipt_v04';
+  const target = managedRoute(host, link.visitKey, mode, conversation);
   host.telnyx.callIndex = { key: callIndex.key, readEvidence: callIndex.readEvidence };
-  const open = () => createDevelopmentLinkedOperator(host, { initialize: device.initialize, ready: () => true });
-  return { host, source, queries, connection, conversation, open };
+  return { ...target, conversation };
 }
 
-test('managed display checks the dedicated route and indexed conversation on a cold linked read without writes', async t => {
+function managedDisplay(fixture) {
+  const target = managedReceipt(fixture, false);
+  const open = () => createDevelopmentLinkedOperator(target.host, { initialize: fixture.device.initialize, ready: () => true });
+  return { ...target, open };
+}
+
+test('a managed arrival records once and a cold managed display verifies the route and conversation without writes', async t => {
   const fixture = await callbackRequest(t, { aliasOnly: true, deferTerminal: true });
   const { f, post, terminal } = fixture;
   const initial = managedDisplay(fixture);
@@ -1470,9 +1476,17 @@ test('managed display checks the dedicated route and indexed conversation on a c
   assert.ok(pending.body.includes(finalNumber));
   assert.doesNotMatch(pending.body, /555-?0107|Received by Sylvara/);
   const display = /href="(\/server\/demo_operator\/display\/[a-f0-9]{64})"/.exec(pending.body)[1];
-  assert.equal(await aliasPost(fixture)(), 200);
-  const attempts = f.provider.state.attempts.length;
+  const receiver = managedReceipt(fixture, true);
+  const before = f.provider.state.attempts.length;
   const commands = f.commands.length;
+  const postArrival = aliasPost(fixture);
+  assert.equal(await postArrival({}, { settings: receiver.host }), 200);
+  assert.deepEqual(new Set(receiver.queries.map(q => q.path)),
+    new Set([...Object.keys(receiver.source.paths), receiver.conversation]));
+  assert.ok(receiver.queries.every(q => q.init.signal.aborted));
+  assert.equal(await postArrival({}, { settings: managedReceipt(fixture, true).host }), 200);
+  assert.deepEqual(f.provider.state.attempts.slice(before), ['alias_arrival']);
+  const attempts = f.provider.state.attempts.length;
   const { open, source, queries, conversation, connection } = managedDisplay(fixture);
   const operator = open();
   const result = await linkedPage(operator, display);
@@ -1492,6 +1506,81 @@ test('managed display checks the dedicated route and indexed conversation on a c
   assert.equal(f.commands.length, commands);
   assert.equal(f.provider.state.attempts.length, attempts);
   assert.equal(f.state.submitted.length, 1);
+});
+
+test('managed arrival requires its own approved purpose and independent readers before any carrier lookup', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true });
+  const { f } = fixture;
+  const before = f.provider.state.attempts.length;
+  const reviewed = await qualifiedAlias();
+  const post = aliasPost(fixture, reviewed);
+  const display = managedDisplay(fixture);
+  await assert.rejects(createDevelopmentReceiptReader(display.host)(
+    fixture.device.scope, fixture.link, AbortSignal.timeout(5000), false, () => {}));
+  display.source.approval.mode = 'development_alias_v04';
+  assert.match((await linkedPage(display.open(), '/request')).body, /verification on hold/);
+  assert.equal(display.queries.length, 0);
+  for (const mode of ['development_receipt_v04', 'development_assignment_v04', 'offline_synthetic_v04']) {
+    const { host, source, queries } = managedReceipt(fixture, true);
+    source.approval.mode = mode;
+    assert.equal(await post({}, { settings: host }), 409);
+    assert.equal(queries.length, 0);
+  }
+  for (const change of [
+    t => { t.readRoute = () => []; }, t => { t.callIndex.get = () => {}; },
+    t => { t.request = () => {}; }, t => { t.watchdog = {}; },
+    t => { t.readback.readApproval = reviewed.qualification.readCandidate; },
+    t => { t.readback.connection.readOnly = false; },
+  ]) {
+    const { host, queries } = managedReceipt(fixture, true);
+    change(host.telnyx);
+    assert.throws(() => createDevelopmentAliasReceiver(host, reviewed.qualification));
+    assert.equal(queries.length, 0);
+  }
+  const unsigned = managedReceipt(fixture, true);
+  assert.equal(await post({}, { settings: unsigned.host, signingKey: randomBytes(32) }), 409);
+  assert.equal(unsigned.queries.length, 0);
+  assert.equal(f.provider.state.attempts.length, before);
+});
+
+test('managed arrival rechecks the original approval and visit at the last storage boundary', async t => {
+  for (const fault of ['revoked', 'renewed', 'swapped', 'expired', 'stopped', 'after_insert']) {
+    const fixture = await callbackRequest(t, { aliasOnly: true, lost: true });
+    const { f, device } = fixture;
+    const { host, source, connection } = managedReceipt(fixture, true);
+    const key = f.state.submitted[0].subject.split(' ').at(-1);
+    const arrival = createEffectRows(keySecret).digest('operation', 'alias_arrival', key);
+    const before = f.provider.state.attempts.length;
+    const commands = f.commands.length;
+    let changed = false, reads = 0;
+    if (fault === 'after_insert') {
+      f.provider.state.pauseAction = 'alias_arrival';
+      f.provider.state.pauseCommand = () => { source.state.rows = []; changed = true; };
+    } else {
+      source.approval.expiresAt = f.state.at + 100;
+      const readApproval = host.telnyx.readback.readApproval;
+      host.telnyx.readback.readApproval = (...args) => {
+        if (fault === 'stopped' && reads === 2 && !changed) {
+          device.stop();
+          changed = true;
+        }
+        return readApproval(...args);
+      };
+      f.provider.state.onRead = operation => {
+        if (operation !== arrival || ++reads !== 2 || fault === 'stopped') return;
+        changed = true;
+        if (fault === 'revoked') source.state.rows = [];
+        if (fault === 'renewed') source.approval.expiresAt++;
+        if (fault === 'swapped') host.telnyx.readback.connection = { ...connection };
+        if (fault === 'expired') f.state.at = source.approval.expiresAt;
+      };
+    }
+    assert.equal(await aliasPost(fixture)({}, { settings: host }), 409, fault);
+    assert.equal(changed, true, fault);
+    assert.deepEqual(f.provider.state.attempts.slice(before), fault === 'after_insert' ? ['alias_arrival'] : [], fault);
+    assert.equal(f.state.submitted.length, 1);
+    assert.equal(f.commands.length, commands);
+  }
 });
 
 test('managed waiting and result pages expire at the earliest grant even if the visit remains open', async t => {
