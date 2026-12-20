@@ -172,8 +172,16 @@ counts remain unchanged.
 `read-reconciled-free-test-input.js` now assembles the report input from the
 canonical runtime and Analytics stores. It requires current terminal deployment
 and final-result facts, settled source history, exact checkpoints and independent
-readback for all three record types. Completed tests require completed terminal
-reconciliation. A manually closed Stopped test retains Stopped/NotRequired and
+readback for all three record types. For a Completed test, the reader rebuilds
+the CRM summary from the counted call keys and their current source versions.
+It checks the exact confirmed CRM operation in Catalyst before and after the
+Analytics export and again after any checkpoint refresh. A missing, changed or
+unconfirmed operation blocks the draft, CRM report link update and delivery,
+even with matching counts and an accepted WorkDrive pair. The reader never
+replays a CRM write. This checks stored confirmation and leaves independent
+native verification of current CRM fields and delivery as separate gates.
+
+A manually closed Stopped test retains Stopped/NotRequired and
 must additionally re-prove the signed rollback, settled inbound/call/notification
 history, and exact completed CRM summary/final-outbox artifacts on every source
 pass. This does not add Stopped tests to the automatic completed-test scan. The private ledger remains a

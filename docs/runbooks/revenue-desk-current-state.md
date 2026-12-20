@@ -1,5 +1,23 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — delayed confirmation and report delivery
+
+**Both releases remain on hold.** The following changes are source and
+synthetic regression evidence. Keep the installed practice screen, the
+completed one-time reader check and the original assisted submission intact.
+
+| Owner | Verified behavior | Required before acceptance |
+| --- | --- | --- |
+| v0.4 · Voice | [Private recovery](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/324) can finish the original visit when confirmation arrives late. Competing workers leave one request and one send. A changed operator is rejected. A closed visit needs separate authority and cannot send. | Qualify the receiving line, consent, release and independent confirmation. Exercise a restart, delayed proof, an uncertain submission and a second business on the actual route and iPad. |
+| v0.4 · Mail | [Restricted readback](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/325) selects the registration, claim and proof for one enrollment. Development metadata matches the expected fields. Neither current role is read-only. | Independently verify an isolated reader, signing key handling, the actual limited payload and receipt time. Keep the alias indicator separate from independently verified inbox delivery and human acknowledgment. |
+| v0.5 · Reporting | [Completed-test reconciliation](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md) checks the stored CRM operation against the exact calls and source versions before and after Analytics export and after any refresh. Drift holds the draft, CRM link and send. | Verify the same signed Journey, activation, restoration, native CRM fields, Analytics totals, WorkDrive versions, restricted access and actual receipt. |
+
+**Onboarding owner.** Keep the signed setup and activation separate.
+The existing CRM account has no verified independent writer and reader.
+Do not duplicate an administrator connection to stand in for that pair.
+Keep deployment and all new provider effects off until the corresponding
+access checks, recovery plan and scoped approval are in place.
+
 ## December 19, 2026 — private tablet, Mail and report checks
 
 **Source only.** The [private linked operator](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-linked-operator)

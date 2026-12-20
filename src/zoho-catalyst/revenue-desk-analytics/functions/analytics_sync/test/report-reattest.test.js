@@ -109,6 +109,22 @@ test('a concurrent canonical change during durable verification blocks the resul
   await assert.rejects(reader(f)(f.identity), REJECTED);
 });
 
+test('a checkpoint refresh cannot release a report after CRM confirmation changed', async () => {
+  const f = await createReconciledReportFixture();
+  expired(f);
+  const refresh = createReportCheckpointReattestor({ analyticsStore: f.analyticsStore,
+    now: f.now, freshnessMs: 7_200_000 });
+  const operation = f.runtime.store.rows.get(f.runtime.config.tables.OPERATION_TABLE)
+    .find(row => row.ACTION === 'sync_report_summary');
+  const read = reader(f, { async reattestCheckpoints(...args) {
+    const result = await refresh(...args);
+    operation.LAST_OUTCOME = 'terminal_report_ready';
+    return result;
+  } });
+  await assert.rejects(read(f.identity), REJECTED);
+  assert.equal(operation.LAST_OUTCOME, 'terminal_report_ready');
+});
+
 test('one budget covers expired re-attestation and a second review pass without replenishing requests', async () => {
   const f = await createReconciledReportFixture();
   expired(f);

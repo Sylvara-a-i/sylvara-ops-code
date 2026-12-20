@@ -158,6 +158,48 @@ test('reader builds the existing gated report from actual terminal and Analytics
     'The source history must retain older deployment versions.');
 });
 
+test('completed status and matching Analytics counts cannot replace exact CRM call and version confirmation', async () => {
+  const f = await createReconciledReportFixture({ analyses: [{}, {}] });
+  const operations = f.runtime.store.rows.get(f.runtime.config.tables.OPERATION_TABLE);
+  const operation = operations.find(row => row.ACTION === 'sync_report_summary');
+  const original = structuredClone(operation);
+  const summary = JSON.parse(operation.OPERATION_PAYLOAD_JSON);
+  assert.equal(summary.sourceVersions.length, 2);
+  const changedVersion = structuredClone(summary);
+  changedVersion.sourceVersions[0][1]++;
+  const changedCall = structuredClone(summary);
+  changedCall.sourceVersions[0][0] = 'c:' + '0'.repeat(64);
+  for (const patch of [
+    { OPERATION_PAYLOAD_JSON: JSON.stringify(changedCall) },
+    { OPERATION_PAYLOAD_JSON: JSON.stringify(changedVersion) },
+    { OPERATION_FINGERPRINT: 'f'.repeat(64) }, { ACTION: 'other' }, { CRM_DEAL_ID: '12345678' },
+    { SOURCE_ENVIRONMENT: 'production' }, { SOURCE_REVISION: '0'.repeat(40) },
+    { STATUS: 'pending' }, { LAST_OUTCOME: 'terminal_report_ready' },
+    { OPERATION_VERSION: 1 }, { UPDATED_AT: new Date(f.now() + 1).toISOString() },
+  ]) {
+    Object.assign(operation, patch);
+    await assert.rejects(f.readInput(f.identity), REJECTED, Object.keys(patch).join(','));
+    Object.assign(operation, original);
+  }
+  assert.ok(await f.readInput(f.identity));
+  operations.splice(operations.indexOf(operation), 1);
+  await assert.rejects(f.readInput(f.identity), REJECTED);
+  assert.equal(operations.length, 0, 'the reader must never recreate the missing operation');
+});
+
+test('an otherwise identical CRM confirmation moving during Analytics export holds the draft', async () => {
+  const f = await createReconciledReportFixture();
+  const operation = f.runtime.store.rows.get(f.runtime.config.tables.OPERATION_TABLE)
+    .find(row => row.ACTION === 'sync_report_summary');
+  const reader = createReconciledFreeTestInputReader({ ...f.readerOptions,
+    async readCompleteScope(scope, type) {
+      if (type === 'call') operation.OPERATION_VERSION++;
+      return f.readCompleteScope(scope, type);
+    } });
+  await assert.rejects(reader(f.identity), REJECTED);
+  assert.ok(await f.readInput(f.identity), 'a fresh attempt may reconcile the stable confirmation');
+});
+
 test('source processing waits for real Analytics transitions and then becomes ready', async () => {
   const f = await createReconciledReportFixture({ reconcile: false });
   assert.equal(await f.readInput(f.identity), null);

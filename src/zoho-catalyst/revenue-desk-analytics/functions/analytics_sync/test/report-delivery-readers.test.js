@@ -219,6 +219,20 @@ test('integrated unknown conditional projection recovers by exact readback befor
  assert.equal(x.sends,1);assert.equal(x.puts,2);assert.equal(x.records.deal.Test_Report_Delivery_Status,'Provider Accepted');
 });
 
+test('an accepted WorkDrive pair loses eligibility if its CRM call confirmation no longer matches',async()=>{
+ const x=await deliveryIntegration();
+ const operation=x.f.runtime.store.rows.get(x.f.runtime.config.tables.OPERATION_TABLE)
+  .find(row=>row.ACTION==='sync_report_summary');
+ const original=operation.OPERATION_PAYLOAD_JSON,summary=JSON.parse(original);
+ summary.sourceVersions[0][1]++;
+ operation.OPERATION_PAYLOAD_JSON=JSON.stringify(summary);
+ assert.equal((await x.handlers.afterPair(x.f.identity,x.pair)).status,'held');
+ assert.equal(x.puts,0);assert.equal(x.sends,0);assert.equal(x.d.uploads.length,2);
+ operation.OPERATION_PAYLOAD_JSON=original;
+ assert.equal((await x.handlers.afterPair(x.f.identity,x.pair)).status,'provider_accepted');
+ assert.equal(x.sends,1);assert.equal(x.d.uploads.length,2);
+});
+
 test('integrated stored byte, version, privacy and recipient failures hold before any send or CRM PUT',async()=>{
  for(const mutate of [x=>{[...x.d.resources.values()][0].bytes[10]^=1;},
   x=>{[...x.d.resources.values()][0].versions[0].versionId='foreign_version';},

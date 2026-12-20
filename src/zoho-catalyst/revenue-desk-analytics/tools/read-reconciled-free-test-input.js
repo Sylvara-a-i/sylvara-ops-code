@@ -9,6 +9,8 @@ const { queryClientCallDetails, queryClientReport, telnyxDraftSnapshot } =
   require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
 const { createRuntimeService, loadDeployment } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/runtime-service');
 const { deploymentFact, finalTestResultFact } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/analytics-outbox');
+const { buildCrmReportSummary, reportSummaryIdentity, REPORT_SUMMARY_ACTION } =
+  require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/crm-report-outbox');
 const { buildFreeTestReport, factRowsetDigest, readbackRowsetDigest } = require('./build-free-test-report');
 const { buildPrivateCallLedger } = require('./build-private-call-ledger');
 const { reportVerificationDigest } = require('./reattest-report-checkpoints');
@@ -233,6 +235,26 @@ function reportInput(scope, facts, checkpoints, readbacks, finishedAt) {
       approved_scope_inventory_digest: digest } };
 }
 
+// Rebuild the exact operation from counted calls and their source versions.
+// The deployment status can survive a lost or superseded CRM confirmation.
+// Never queue a replacement or ask the dispatcher to retry from a report read.
+async function completedCrmConfirmation(store, config, deployment, report, at) {
+  const summary = buildCrmReportSummary(config, deployment, report);
+  const identity = reportSummaryIdentity(config, summary);
+  const op = await store.unique(config.tables.OPERATION_TABLE, 'OPERATION_KEY', identity.operationKey);
+  requireCondition(op?.OPERATION_KEY === identity.operationKey
+    && op.OPERATION_FINGERPRINT === identity.operationFingerprint
+    && op.ACTION === REPORT_SUMMARY_ACTION && op.CRM_DEAL_ID === summary.dealId
+    && op.SOURCE_ENVIRONMENT === config.environment && op.SOURCE_REVISION === config.sourceRevision
+    && op.OPERATION_PAYLOAD_JSON === JSON.stringify(summary)
+    && op.STATUS === 'completed' && op.LAST_OUTCOME === 'report_summary_readback_confirmed'
+    && /^[1-9][0-9]*$/.test(String(op.ROWID)) && integer(op.OPERATION_VERSION) >= 3
+    && canonicalTime(op.CREATED_AT) && canonicalTime(op.UPDATED_AT)
+    && op.CREATED_AT <= op.UPDATED_AT && Date.parse(op.UPDATED_AT) <= at);
+  return sha256(canonicalJson({ key: op.OPERATION_KEY, row: op.ROWID, version: op.OPERATION_VERSION,
+    createdAt: op.CREATED_AT, updatedAt: op.UPDATED_AT }));
+}
+
 /** Assemble the existing report gate from canonical and independently read-back
  * records. This trusted application boundary accepts no caller-supplied report
  * facts, completeness assertion, approval packet, or serialized private ledger.
@@ -299,6 +321,7 @@ function createReconciledFreeTestInputReader({ runtimeStore, runtimeConfig, anal
         before.rows.filter((row) => row.RECORD_TYPE === type).map((row) => row.fact)]));
       if (!facts.deployment.length || !facts.final_test_result.length) return null;
       requireCondition(facts.deployment.length === 1 && facts.final_test_result.length === 1);
+      let confirmation;
       async function assertCanonicalFacts(row, atMs) {
         assertActive();
         // Stopped rows intentionally keep NotRequired. Their manual closeout
@@ -324,6 +347,11 @@ function createReconciledFreeTestInputReader({ runtimeStore, runtimeConfig, anal
         const canonicalFinal = finalTestResultFact(runtimeConfig, deployment, row, report);
         requireCondition(canonicalJson(minimizeFact('deployment', canonicalDeployment)) === canonicalJson(facts.deployment[0])
           && canonicalJson(minimizeFact('final_test_result', canonicalFinal)) === canonicalJson(facts.final_test_result[0]));
+        if (row.TEST_STATUS === 'Completed') {
+          const current = await completedCrmConfirmation(canonicalStore, runtimeConfig, deployment, report, at);
+          requireCondition(confirmation === undefined || confirmation === current);
+          confirmation = current;
+        }
       }
       await assertCanonicalFacts(terminal, at);
       const checkpoints = {};
