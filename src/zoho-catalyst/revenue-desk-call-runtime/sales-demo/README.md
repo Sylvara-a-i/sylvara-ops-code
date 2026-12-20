@@ -130,7 +130,8 @@ For a separately approved synthetic launch, bind `launch.form1` to an
 opaque approval ID (`approvalId`) and the SHA-256 digest of the exact
 approved access page (`destinationDigest`) **before Start**. The private
 host supplies `form1` with `enabled: true`, `accessPage`, `readApproval`
-and `issueOrResume`. Without this opt-in, leave both settings absent.
+and distinct `issueOrResume` and `verifyIssued` capabilities. Without this
+opt-in, leave both settings absent.
 Never add Form 1 authority to a running read-only visit.
 
 The independent reader receives the project, operator, active revision,
@@ -146,11 +147,23 @@ receives only the trusted target and saved modification time. It must
 independently verify the exact saved fields, modification time and Journey
 and reconcile earlier issuance. The existing Issue endpoint alone cannot
 provide that guarantee. Do not map its response by echoing the target.
-Return only the same target, `issued` or `resumed` status and the access
-URL. The [navigation step](lead-form1-navigation.js) shares the Form 1
+The [private Form 1 worker](../../revenue-leak-test-request-form/README.md#continue-from-a-saved-visit)
+checks the original grant and the two storage owners. It returns only
+the same target, `issued` or `resumed` status and the access URL.
+After the journal check, repeat the authorization read and require its
+read-only verifier to establish the same status and link. Verify the
+visit again immediately before disclosure. The [navigation step](lead-form1-navigation.js) shares the Form 1
 gateway validator. The token travels only in a fragment after a final
 visit, ownership and approval check. A prior intake ID already present at
-review belongs to the existing recovery workflow.
+review needs separate reconciliation. Only an approved recovery of this
+worker's original operation can open the same unexchanged link.
+
+The operator caps issuance at 12 seconds, verification at six, and both
+within 25 seconds of starting the request. These are ceilings within
+the [Advanced I/O limit](https://docs.catalyst.zoho.com/en/serverless/help/functions/advanced-io/).
+Measure cold starts, approval reads and both database round trips before
+enabling. Keep CRM write access, the issuance key and the worker out of
+the operator package. Never forward browser data as a trusted approval.
 
 Test double taps, changed Leads, Stop while the issuer responds and a
 lost response. One attempt may reach the issuer. A disputed outcome

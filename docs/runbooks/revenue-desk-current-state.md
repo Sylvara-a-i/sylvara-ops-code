@@ -1,5 +1,24 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — saved visit recovery and final Stop
+
+**Both releases remain on hold.** The following source checks used
+synthetic inputs. No worker, route or subscription was enabled.
+
+| Owner | Evidence | Next check |
+| --- | --- | --- |
+| v0.4 · Operator | [Continue](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#continue-to-form-1-from-the-same-saved-lead) checks the active visit and separately verifies the issued link before displaying it. | Qualify the private bridge, credentials, simultaneous taps, cold start and actual device handoff. Preserve standalone rehearsal. |
+| v0.5 · Onboarding | [Private Form 1](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md#continue-from-a-saved-visit) separates first issue, finishing a reconciled initialization and reopening the same untouched session. Development metadata matched all 33 application fields and both unique keys. The test insert matched their types and widths. | Verify the two missing sandbox fields, effective reader and writer access and original row evidence. Hold any uncertain effect for reconciliation. Never replay the desktop trial. |
+| v0.5 · Voice and reports | [Final Stop checks](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/332) cover a withdrawal during final inventory, late settlement and release for [reporting](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/331). | Prove the final provider read, route restoration, settled identities and private delivery on the same authorized Journey. |
+
+The operator table retained two unique keys and administrator select
+and insert access. The Form 1 administrator can also update sessions.
+Neither app user role had table permissions. A read-only check of the
+earlier fictional Lead's timeline distinguished the correction, intake
+initialization and later submission. One actor appeared throughout.
+This corroborates the historical sequence only. Neither metadata nor
+that history establishes an independent reviewer or a new installation.
+
 ## December 19, 2026 — demo handoff and report ownership
 
 **Both releases remain on hold.** The [private operator changes](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/330)

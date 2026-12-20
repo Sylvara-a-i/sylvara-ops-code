@@ -241,6 +241,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
   insertVisit = insertOperatorOnce, leadVisit }) {
   for (const [key, value] of Object.entries(tabletHeaders)) res.setHeader(key, value);
   try {
+    const startedAt = now();
     requireState(env.ZC_SECURE?.toLowerCase() !== 'override' && ID.test(binding.job.projectId)
       && /^https:\/\/[a-z0-9-]+\.development\.catalystserverless\.com$/.test(binding.origin)
       && HEX.test(binding.operatorDigest)
@@ -322,11 +323,11 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       const values = await bounded(() => form(req, page), 3500);
       if (page === 'lead-continue') {
         requireState(actor && state.visit && HEX.test(values.proof), 409);
-        const next = await leadVisit.continuation(actor, values.proof);
+        const next = await leadVisit.continuation(actor, values.proof, startedAt);
         requireState(await actor.stillCurrent(), 409);
-        // The issuer grant can expire sooner than the visit, even during
-        // this last journal lookup. Do not await anything before disclosure.
-        next.assertCurrent();
+        // The session or its grant can change during the last journal read.
+        // Finish the private readback before exposing the approved link.
+        await next.assertCurrent();
         res.statusCode = 200;
         res.setHeader('Referrer-Policy', 'no-referrer');
         res.setHeader('Content-Security-Policy', next.policy);

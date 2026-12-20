@@ -4,7 +4,8 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { Readable } = require("node:stream");
 const test = require("node:test");
-const { READ_FIELDS, createCrmClient, createCrmReader, createLeadBusinessReader } = require("../lib/crm-client");
+const { READ_FIELDS, createCrmClient, createCrmReader, createLeadBusinessReader,
+  createSavedJourneyClient, savedJourneyId } = require("../lib/crm-client");
 const { createConnectionAuthorizationProvider } = require("../lib/connection-boundary");
 
 const RECORD_ID = "4000000001";
@@ -242,6 +243,162 @@ test("sandbox business review checks the grant and authorization again around bo
   assert.equal(f.calls.length, 1);
 });
 
+function savedHandoff() {
+  const f = demoLead();
+  const calls = [];
+  const saved = structuredClone({ target: f.target, environment: "sandbox", unconverted: true,
+    eligible: true, modifiedTime: f.approval.modifiedTime, fields: f.fields });
+  const after = { ...saved, modifiedTime: "2026-08-29T06:59:01-05:00", journeyId: savedJourneyId(f.target) };
+  const ack = { status: "success", code: "SUCCESS", details: { id: RECORD_ID, Modified_Time: after.modifiedTime } };
+  const writerToken = "Zoho-oauthtoken " + "w".repeat(32);
+  const providers = {
+    readAuthorizationProvider: async () => "Zoho-oauthtoken " + f.token,
+    async fetchImpl(url, options) {
+      const writer = options.headers.Authorization === writerToken;
+      calls.push({ url, options, writer });
+      if (url.endsWith("/org")) {
+        if (writer) f.writerChecked?.();
+        return response(200, { org: [writer ? f.writerOrg : f.org] });
+      }
+      if (options.method !== "PUT") return response(200, f.result);
+      f.commit();
+      return f.reply();
+    },
+  };
+  const client = (writer = true, options = {}) => createSavedJourneyClient(readerSettings, {
+    ...providers, ...(writer ? { writeAuthorizationProvider: async () => f.writerToken } : {}), ...options,
+  }, f.approval, () => f.at);
+  return Object.assign(f, { saved, after, client, writerToken, writerOrg: { ...f.org }, ack, traffic: calls,
+    commit: () => Object.assign(f.row, { Intake_Submission_ID: after.journeyId, Modified_Time: after.modifiedTime }),
+    reply: () => response(200, { data: [ack] }),
+    writes: () => calls.filter(call => call.options.method === "PUT") });
+}
+
+test("a separate saved Journey reader exposes only the selected blank or initialized Lead", async () => {
+  const f = savedHandoff();
+  const audit = f.client(false);
+  assert.ok(Object.isFrozen(audit));
+  assert.deepEqual(Object.keys(audit).sort(), ["readInitialized", "readSaved"]);
+  assert.deepEqual(await audit.readSaved(), f.saved);
+  await assert.rejects(audit.readInitialized());
+  f.commit();
+  await assert.rejects(audit.readSaved());
+  await assert.rejects(f.reader()(f.target));
+  // A separately reviewed recovery may be later than the original save.
+  f.approval.modifiedTime = f.after.modifiedTime;
+  f.approval.issuedAt = ++f.at;
+  const current = await f.client(false).readInitialized();
+  assert.deepEqual(current, f.after);
+  assert.ok(Object.isFrozen(current) && Object.isFrozen(current.fields.Services_Handled));
+  for (const patch of [{ Converted__s: true }, { Entry_Offer: "changed" }, { Free_Test_Contact_Consent: true },
+    { Intake_Submission_ID: RACE_WINNER }, { Modified_Time: f.saved.modifiedTime },
+    { Modified_Time: "2026-08-29T06:59:02-05:00" }, { id: RECORD_ID + "0" }]) {
+    f.result.data = [{ ...f.row, ...patch }];
+    await assert.rejects(f.client(false).readInitialized());
+  }
+  assert.deepEqual(f.writes(), []);
+});
+
+test("saved Journey access is confined to the approved Lead before resolving either connection", async () => {
+  const f = savedHandoff();
+  for (const patch of [{ module: "Deals" }, { orgHash: "" }, { leadId: "missing" }, { agent: true }]) {
+    assert.throws(() => savedJourneyId({ ...f.target, ...patch }));
+  }
+  assert.throws(() => f.client(true, { onDiagnostic: () => {} }));
+  assert.throws(() => f.client(true, { writeAuthorizationProvider: null }));
+  let checks = 0;
+  const client = f.client(true, { readAuthorizationProvider: () => { checks++; return f.writerToken; } });
+  f.approval.automationContained = false;
+  await assert.rejects(client.readSaved());
+  await assert.rejects(client.readInitialized());
+  await assert.rejects(client.initialize(f.saved, () => true));
+  assert.equal(checks, 0);
+  assert.deepEqual(f.traffic, []);
+});
+
+test("a fresh initialization admits the same whole second and rejects a stale version even with a matching reply", async () => {
+  const f = savedHandoff();
+  f.approval.issuedAt = f.at += 450;
+  assert.deepEqual(await f.client().initialize(f.saved, () => true), f.after);
+  const stale = savedHandoff();
+  stale.approval.issuedAt = stale.at += 1000;
+  await assert.rejects(stale.client().initialize(stale.saved, () => true), {
+    publicCode: "reconciliation_required", ambiguous: true,
+  });
+  assert.equal(stale.writes().length, 1);
+});
+
+test("one saved-Lead attempt sets only its canonical Journey under the original version and suppresses automation", async () => {
+  const f = savedHandoff();
+  const writer = f.client();
+  assert.ok(Object.isFrozen(writer));
+  assert.deepEqual(Object.keys(writer).sort(), ["initialize", "readInitialized", "readSaved"]);
+  const approve = async () => {
+    assert.ok(f.traffic.at(-1).writer && f.traffic.at(-1).url.endsWith("/org"));
+    return true;
+  };
+  const first = writer.initialize(f.saved, approve);
+  await assert.rejects(writer.initialize(f.saved, approve));
+  assert.deepEqual(await first, f.after);
+  assert.deepEqual(f.traffic.map(c => [c.options.method, c.writer]), [
+    ["GET", false], ["GET", false], ["GET", true], ["PUT", true], ["GET", false], ["GET", false],
+  ]);
+  const [{ url, options }] = f.writes();
+  assert.equal(url, readerSettings.crmApiBaseUrl + "/Leads/" + RECORD_ID);
+  assert.equal(options.redirect, "error");
+  assert.equal(options.headers["If-Unmodified-Since"], f.saved.modifiedTime);
+  assert.deepEqual(JSON.parse(options.body), { data: [{ id: RECORD_ID, Intake_Submission_ID: f.after.journeyId }],
+    trigger: [], skip_feature_execution: [{ name: "cadences" }] });
+  assert.deepEqual(await f.client(false).readInitialized(), f.after);
+});
+
+test("saved initialization holds on a stale snapshot, earlier Journey, grant drift or lost authority before dispatch", async () => {
+  for (const change of [
+    f => { f.row.Company = "Different"; }, f => { f.row.Modified_Time = f.after.modifiedTime; },
+    f => { f.saved.target.leadId += "1"; }, f => { f.row.Intake_Submission_ID = f.after.journeyId; },
+    f => { f.writerOrg.type = "production"; }, f => { f.writerOrg.zgid = "123"; },
+    f => { f.writerChecked = () => { f.writerToken += "X"; }; },
+    f => { f.approve = async () => false; }, f => { f.approve = async () => "true"; },
+    f => { f.approve = async () => { f.at = f.approval.expiresAt; return true; }; },
+    f => { f.approve = async () => { f.approval.automationContained = false; return true; }; },
+    f => { f.approve = async () => { f.saved.fields.Company += " changed"; return true; }; },
+  ]) {
+    const f = savedHandoff();
+    const writer = f.client();
+    change(f);
+    await assert.rejects(writer.initialize(f.saved, f.approve ?? (() => true)));
+    assert.deepEqual(f.writes(), []);
+  }
+});
+
+test("a missing acknowledgement, conflicting response or changed poststate requires reconciliation after one PUT", async () => {
+  for (const reply of [
+    () => { throw new Error("synthetic lost acknowledgement"); },
+    f => response(412, { data: [f.ack] }), f => response(200, { data: [f.ack, f.ack] }),
+    f => response(200, { data: [f.ack], error: "failed" }),
+    f => response(200, { data: [{ ...f.ack, status: "error" }] }),
+    f => response(200, { data: [{ ...f.ack, details: { id: RECORD_ID + "0" } }] }),
+    f => response(200, { data: [{ ...f.ack, details: { id: RECORD_ID, Modified_Time: f.saved.modifiedTime } }] }),
+    ...[{ Intake_Submission_ID: RACE_WINNER }, { Company: "Other" }, { Modified_Time: MODIFIED },
+      { Converted__s: true }, { Services_Handled: null }, { Primary_Service_Area: "00020" },
+      { Normal_Business_Hours: "Closed" }].map(patch => f => {
+      Object.assign(f.row, patch);
+      return response(200, { data: [f.ack] });
+    }),
+  ]) {
+    const f = savedHandoff();
+    f.reply = () => reply(f);
+    const writer = f.client();
+    await assert.rejects(writer.initialize(f.saved, () => true), {
+      publicCode: "reconciliation_required", ambiguous: true,
+    });
+    await assert.rejects(writer.initialize(f.saved, () => true));
+    assert.equal(f.writes().length, 1);
+    assert.equal(f.traffic.at(-1).options.method, "GET");
+    assert.equal(f.traffic.at(-1).writer, false);
+  }
+});
+
 test("the reader requires exactly one pinned sandbox before accessing a Lead", async () => {
   const expected = { type: "sandbox", zgid: ZGID };
   for (const org of [
@@ -343,6 +500,7 @@ test("blank CRM journey is initialized once with a version-fenced write and exac
   });
   const result = await crm.getOrInitializeJourney("Leads", RECORD_ID);
   assert.match(result.journeyId, /^f1a_[a-f0-9]{40}$/);
+  assert.equal(result.journeyId, savedJourneyId(demoLead().target));
   assert.equal(result.initialized, true);
   assert.equal(requests.filter(({ options }) => options.method === "PUT").length, 1);
 });

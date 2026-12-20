@@ -121,6 +121,8 @@ test("builds the same stamped single-file artifact twice without mutating the ch
   const firstArtifact = fs.readFileSync(fixture.outputA, "utf8");
   const secondArtifact = fs.readFileSync(fixture.outputB, "utf8");
   assert.equal(firstArtifact, secondArtifact);
+  // Private issuance runs separately. Do not include its SDK transport in the web controller.
+  assert.doesNotMatch(firstArtifact, /createSavedForm1Handoff|createSavedSessionInsert|zcatalyst-sdk-node\/lib\//);
   assert.match(firstArtifact, new RegExp(fixture.revision));
   assert.doesNotMatch(firstArtifact, new RegExp(sentinel));
   assert.equal(fs.readFileSync(fixture.sourceRevision, "utf8"), initialRevisionTemplate);
