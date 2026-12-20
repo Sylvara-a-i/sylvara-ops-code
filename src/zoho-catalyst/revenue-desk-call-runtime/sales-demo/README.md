@@ -581,6 +581,12 @@ handler. Never extend the window or clear a claim for a retry.
    independent proof key. Choose a future window of at most 60 seconds.
    The result pins a new random challenge to that registration. Protect the
    binding and subject until the test. The review does not install keys.
+   For a separately approved automated test, use `reviewAliasChallengeSend`
+   in place of the ordinary review. Align the start to a whole UTC second
+   so a second-resolution send time can still fall inside the window.
+   Supply a separate sender key and verify the US Development organization,
+   connection, sole email creation scope, built-in service, domain, sender
+   and zero retries. Pass only the resulting binding to the receiver.
 3. The [challenge handler](alias-challenge.js) is source only and disabled
    by default. Its protected reader must honor the abort signal and
    supply fresh signing and proof key buffers and the reviewed addresses. Keep
@@ -592,12 +598,31 @@ handler. Never extend the window or clear a claim for a retry.
    `challengeReference(binding)`. The callback checks the signed bytes,
    address pair, reference, time and stored registration before attempting
    one insert. The proof contains no message, address or signing key.
+   The [private challenge sender](alias-challenge-send.js) is excluded from
+   every deployment package. A dedicated host can use
+   `createDevelopmentChallengeSender` from the [Mail transport](development-mail-transport.js)
+   with the frozen approval and binding, sender key, strict Development app,
+   separate auditor, clock and timeout. Explicitly enable only the alias
+   role. Call the returned function once without arguments. The claim
+   belongs to the enrollment, even if someone prepares a different challenge.
+   After credential lookup the sender must see that same claim and original
+   registration and no proof. A missing reply may still mean the message
+   was sent. Keep the claim, disable the sender and reconcile without retry.
+   Never send a second message manually.
 5. Withdraw the handler and independently read both slots again. Run
    `verifyChallengeProof` with the original binding, complete rows and
    fresh disposable candidate buffers. Missing, extra, conflicting or
    unverifiable evidence keeps delivery disabled. Reconcile any uncertainty
    without resending. Even a valid proof only qualifies this test. A demo
    arrival still needs the original visit, request and send claim.
+   For the automated path, also run `verifyAliasChallengeArrival` after
+   expiry. Independently select only the registration, sender claim and
+   signed proof keys with a limit of four. Require three distinct matching
+   records, the original approval and binding, sender key, verified rule
+   digest and fresh disposable candidate keys. Check the proof against
+   just its two original records. A signed arrival can resolve whether the
+   test reached the alias even if submission status remains uncertain.
+   Keep delivery off if the limited payload or timestamp order is unclear.
 
 For a separately approved demo, pass the reviewed challenge `binding`,
 independently observed `observedRuleDigest` and protected `readCandidate`
