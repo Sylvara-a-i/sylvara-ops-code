@@ -8,6 +8,7 @@ const { createDevelopmentSavedLeadOperator, createDevelopmentResolvedOperator } 
 const { createSavedForm1Authority, savedForm1Decision } = require('./lead-form1-authority');
 const { createSavedLeadVisit } = require('./lead-saved-visit');
 const { createAliasEffects, TABLE } = require('./catalyst-effects');
+const { createDevelopmentReceiptReader } = require('./development-receipt-reader');
 const { company, keySecret, mailFrom, qaMailbox } = require('./demo-fixture');
 const { hash } = require('./visit-journal');
 const { createLeadBusinessReader } =
@@ -183,7 +184,10 @@ test('the private handoff rejects mismatched browser, project, identity and extr
 });
 
 test('an optional alias result reader must belong to the same private operator, project, origin and clock', async t => {
-  const { lead, open, prepare, app, page, state } = fixture(t);
+  const { lead, open, prepare, app, page, state, transport } = fixture(t);
+  let selected = lead;
+  const host = { enabled: true, env: lead.env, binding: lead.binding, now: lead.now, resolve: () => selected };
+  const resolved = result => createDevelopmentResolvedOperator(host, transport, result);
   const plan = company('a');
   plan.companyName = start.companyName;
   plan.hours = start.hours;
@@ -200,10 +204,30 @@ test('an optional alias result reader must belong to the same private operator, 
       callIndex: { key: Buffer.from(hash('index'), 'hex'), get: unused, readEvidence: () => unused() } } };
   for (const patch of [{ operatorDigest: hash('other') }, { job: { projectId: '303' } },
     { origin: 'https://other.development.catalystserverless.com' }]) {
-    assert.throws(() => open({ ...reader, binding: { ...reader.binding, ...patch } }));
+    const changed = { ...reader, binding: { ...reader.binding, ...patch } };
+    for (const create of [open, resolved]) assert.throws(() => create(changed));
   }
-  for (const patch of [{ now: Date.now }, { keySecret: lead.keySecret }, { env: { ...lead.env } },
-    { mail: { ...reader.mail, aliasOnly: false } }]) assert.throws(() => open({ ...reader, ...patch }));
+  for (const patch of [{ now: Date.now }, { env: { ...lead.env } }, { mail: { ...reader.mail, aliasOnly: false } }]) {
+    for (const create of [open, resolved]) assert.throws(() => create({ ...reader, ...patch }));
+  }
+  assert.throws(() => open({ ...reader, keySecret: lead.keySecret }));
+  const perRequest = resolved(reader);
+  const review = () => page('/lead-review', undefined, undefined, perRequest);
+  assert.equal((await review()).statusCode, 303);
+  const before = state.reads.length;
+  for (const key of [reader.keySecret, reader.eventSecret]) {
+    selected = { ...lead, keySecret: key };
+    assert.equal((await review()).statusCode, 409);
+    selected = { ...lead, claims: { ...lead.claims, keySecret: key } };
+    assert.equal((await review()).statusCode, 409);
+  }
+  assert.equal(state.reads.length, before);
+  selected = lead;
+  const pinned = createDevelopmentReceiptReader(reader);
+  pinned.requireCurrent();
+  reader.mail.enabled = false;
+  assert.throws(() => pinned.requireCurrent());
+  reader.mail.enabled = true;
   const handler = open(reader);
   const { proof } = await prepare(handler);
   const started = await page('/start', { ...start, proof }, undefined, handler);
@@ -319,6 +343,19 @@ async function approvedVisit(t, other = false) {
   const post = (proof = token, headers, handler) => page('/lead-continue', { proof }, headers, handler);
   return { ...f, request, token, post };
 }
+
+test('a Form 1 offer expiring during final visit readback disappears without closing Request', async t => {
+  const { state, page } = await approvedVisit(t);
+  state.onApproval = () => {
+    let reads = 0;
+    state.onVisitRead = () => { if (++reads === 2) state.at = state.authority.expiresAt; };
+  };
+  const request = await page('/request');
+  assert.equal(state.at, state.authority.expiresAt);
+  assert.equal(request.statusCode, 200);
+  assert.equal(action(request.body), undefined);
+  assert.equal(state.issues.length, 0);
+});
 
 async function reviewedBridge(t) {
   const { fixture: issuer } =

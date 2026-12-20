@@ -113,13 +113,24 @@ alias result reader must share the operator, project, origin, environment
 and clock. Use independent signing and storage keys. The launch broker
 and actual reader permissions still require separate qualification.
 
-For a host serving repeated requests use `createDevelopmentResolvedOperator`
+For repeated requests use `createDevelopmentResolvedOperator(host, transport, reader)`
 with the approved Development environment, binding, clock and private
 `resolve(scope, signal)` function. Authenticate first. Resolve exactly one
 saved Lead configuration for that project, operator, browser, revision and
-action. Never look up the most recent Lead. A failed lookup hides Continue
-and holds the handoff. Normal practice, clean display and Stop remain
-available. This factory does not install a resolver or a result reader.
+action. Never look up the most recent Lead. Supply the optional alias-only
+reader separately at host startup. Check its keys against each resolved Lead.
+Neither the browser nor the selected Lead controls the telephone assignment.
+The installed practice entry point does not mount these private capabilities.
+
+On Request, delay the CRM lookup beyond its deadline. Verify the request
+still appears with Continue hidden. Withdraw telephone approval during
+the lookup and verify the result is held. A visit with no assignment
+must remain unassigned until a separate binding is verified. Repeat on
+a cold worker with a corrected callback, duplicate hangup and one matching
+signed alias event. Only the demo mailbox indicator should appear. Clean
+display must skip CRM and hide Continue. Stop must close the old display
+even during a CRM outage. If any check fails, retain the standalone
+practice entry point and reconcile the visit without resending.
 
 1. Sign in first. Verify the selected operator, browser, project and prior
    visit revision. An authenticated GET of `/lead-review` should redirect

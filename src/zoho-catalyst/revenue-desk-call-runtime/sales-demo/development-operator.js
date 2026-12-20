@@ -136,11 +136,17 @@ function requestRef(key, subject, scope, link, inbox = false) {
     scope.operator, scope.revision, link.visitKey, link.seal])).digest('hex');
 }
 
-async function linkedRequest(app, binding, state, readResult, now, check) {
+async function linkedRequest(app, binding, state, readResult, now, check, prepareOffer) {
   const scope = Object.freeze({ projectId: binding.job.projectId, operator: binding.operatorDigest, revision: state.revision,
     visit: Object.freeze({ ...state.visit, services: Object.freeze([...state.visit.services]),
       serviceArea: Object.freeze([...state.visit.serviceArea]) }) });
-  const link = await findLink(app, scope, 3500);
+  let link = await findLink(app, scope, 3500);
+  if (!link && !check && prepareOffer) {
+    await prepareOffer();
+    // A telephone assignment can arrive during CRM readback.
+    if (readResult) link = await findLink(app, scope, 3500);
+    prepareOffer = undefined;
+  }
   if (!link && !check) return { assignment: 'unassigned' };
   requireState(link && state.visit.expiresAt > now(), 409);
   const checkInbox = check?.inbox === true;
@@ -152,6 +158,10 @@ async function linkedRequest(app, binding, state, readResult, now, check) {
   }
   // Installing the tablet does not enable the telephone host.
   requireState(typeof readResult === 'function');
+  // Validate the browser's refresh reference first. Finish optional CRM
+  // work before observing the call so it cannot outlive receipt approval.
+  await prepareOffer?.();
+  requireState(state.visit.expiresAt > now(), 409);
   const result = await linkedIo(async signal => {
     const observed = await readResult(scope, link, signal, checkInbox);
     signal.throwIfAborted();
@@ -307,18 +317,20 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         checkLead?.();
         return unchanged;
       } });
-    async function selectLead() {
+    async function selectLead(deadline) {
       if (!resolveLead) return;
       checkActor();
       const { projectId, operator, browser, revision } = actor;
       const scope = Object.freeze({ projectId, operator, browser, revision, action: page });
       try {
-        const selected = await linkedIo(signal => resolveLead(scope, signal,
+        const selected = await linkedIo(signal => resolveLead(scope, deadline ? AbortSignal.any([signal, deadline]) : signal,
           state.visit ? state.previousRevision : revision), 3500);
+        deadline?.throwIfAborted();
         checkLead = () => {
           try { selected.assertCurrent(); } catch { throw new Refusal('409'); }
         };
         requireState(selected.visit && await actor.stillCurrent(), 409);
+        deadline?.throwIfAborted();
         leadVisit = selected.visit;
       } catch { throw new Refusal('409'); }
     }
@@ -436,10 +448,25 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     // A legacy bare URL, missing cookie or changed visit always returns a
     // neutral view. A stale screen may never select the latest business.
     let show = page !== 'display' || Boolean(key && ref && display?.[1] === ref);
+    let leadProof, offerUntil;
+    async function prepareOffer() {
+      // A slow or unavailable optional handoff must leave time for the
+      // verified request. This GET cannot reserve or issue a session.
+      try {
+        const token = await linkedIo(async signal => {
+          await selectLead(signal);
+          signal.throwIfAborted();
+          const preview = Object.freeze({ ...actor, signal, limitOffer: until => { offerUntil = until; } });
+          return leadVisit.continuation(preview);
+        }, 3500);
+        if (HEX.test(token)) leadProof = token;
+      } catch { /* Keep the result available without Continue. */ }
+    }
     if (show && state?.visit && ['request', 'operations', 'display'].includes(page)) {
       try {
         const linked = await linkedRequest(app, binding, state, readResult, now,
-          refresh && { key, subject: user.user_id, ref: refresh[1] });
+          refresh && { key, subject: user.user_id, ref: refresh[1] },
+          actor && page === 'request' ? prepareOffer : undefined);
         if (page === 'request' && linked.link) {
           checkRef = requestRef(nonce, user.user_id, linked.scope, linked.link);
           if (linked.request && !linked.delivery.aliasOnly) receiptRef = requestRef(nonce, user.user_id, linked.scope, linked.link, true);
@@ -464,24 +491,16 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
           notice = 'Request verification on hold. Check the original visit before taking further action.';
         }
       }
-      const after = await current(app, binding.operatorDigest, now);
-      if (after.revision !== state.revision || !after.visit || after.visit.expiresAt <= now()) {
+      if (!await sameVisit() || state.visit.expiresAt <= now()) {
         show = false;
         if (page !== 'display') throw new Refusal('409');
       }
     }
-    let leadProof;
-    if (actor && show && state.visit && page === 'request' && assignment !== 'held') {
-      // An unavailable CRM must never suppress the private result or Stop.
-      try {
-        await selectLead();
-        const token = await leadVisit.continuation(actor);
-        if (HEX.test(token)) leadProof = token;
-      } catch { /* No action for unrelated, expired or unverified visits. */ }
-      requireState(await sameVisit(), 409);
+    if (leadProof) {
       try { checkLead?.(); } catch { leadProof = undefined; }
     }
     const renderedAt = now();
+    if (assignment === 'held' || (offerUntil !== undefined && renderedAt >= offerUntil)) leadProof = undefined;
     if (linkedUntil !== undefined) readResult.requireCurrent?.();
     // The final journal read may cross the phone deadline while the
     // operator still has time to manage or stop this visit.

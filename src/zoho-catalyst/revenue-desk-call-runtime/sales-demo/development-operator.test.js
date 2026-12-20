@@ -256,6 +256,28 @@ test('timed-out resolution or a changed journal cannot arm a late Lead review', 
   }
 });
 
+test('a slow optional Lead lookup is cancelled before it can change a completed Request', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { s, calls, lead } = await resolvedFixture();
+  const entered = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  s.lookup = () => { entered.resolve(); return pending.promise; };
+  const ready = await s.visit('/prepare');
+  assert.equal((await s.visit('/start', { ...sample, proof: ready.token })).statusCode, 303);
+  const rendering = s.visit('/request');
+  await entered.promise;
+  t.mock.timers.tick(3500);
+  const request = await rendering;
+  assert.equal(request.statusCode, 200);
+  assert.doesNotMatch(request.body, /lead-continue/);
+  assert.equal(calls[0].signal.aborted, true);
+  pending.resolve(lead);
+  const manage = await s.visit('/prepare');
+  assert.equal((await s.visit('/stop', { proof: manage.token })).statusCode, 303);
+  assert.equal(s.writes, 2);
+  assert.equal(calls.length, 1);
+});
+
 test('resolver outage cannot disable practice, clean display or Stop, or expose Continue', async () => {
   const { s, calls } = await resolvedFixture();
   s.lookup = () => { throw new Error('private failure'); };

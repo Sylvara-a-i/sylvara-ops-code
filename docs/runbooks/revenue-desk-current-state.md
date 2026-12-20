@@ -1,5 +1,20 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — linked visit and telephone result
+
+**v0.4 remains on hold.** Development metadata identified an authenticated
+Node 24 operator. The [combined host](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#prepare-from-an-already-corrected-lead)
+is source only. The operator tests connect a saved Lead to one visit,
+a corrected request and a signed demo mailbox observation. They also
+cover a cold worker, CRM outage, expiry, withdrawn approval and Stop.
+These tests used synthetic data.
+
+The operator owner must still qualify the private CRM reads, telephone
+assignment, consent and independent Mail evidence on the actual iPad.
+Keep practice available. An alias observation alone cannot establish
+independent inbox delivery, office acknowledgment or permission to start
+the free test.
+
 ## December 19, 2026 — visit approval and the 25th connection
 
 **Both releases remain on hold.** The Development console accepted
