@@ -1,5 +1,34 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — saved Lead, line assignment and Stop
+
+**v0.4 and v0.5 remain on hold.** The changes below are source with
+synthetic coverage. The installed practice screen and the original
+assisted response stay in place. No new reader Job, email, call,
+submission, route change or data migration was used to verify them.
+
+| Owner | What passed | Next acceptance check |
+| --- | --- | --- |
+| v0.4 · Voice | [Line assignment](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/327) verifies the same approved line and release before linking and again before publishing readiness. A changed grant or Stop prevents publication. | Verify the actual receiving line, consent, assistant release and independent caller confirmation. Time a cold iPad read and one verified delivery. |
+| v0.4 · Operator | [Saved Lead preparation](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/328) binds the selected test record and current revision to one operator and browser. Two Starts produce one visit. A stale tab cannot display a replacement company. | Bind the private broker and two qualified CRM readers. Check correction in CRM, refresh, Start, Stop, a second company and the same-Lead Form 1 handoff on iPad. Keep issuance separate. |
+| v0.5 · Call control | [Final admission](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md) checks Stop and hangup in one bounded read for new and repeated events. An uncertain result withholds clearance. | Exercise simultaneous Stop, hangup, expiry and the call limit on the hosted route. Verify carrier enforcement at connection time, settlement and restoration. |
+
+**Reporting owner.** Read-only Development metadata matched all 160
+modeled fields across six call and reporting tables. The shared outbox
+also has 28 older fields. Seventeen are required, eleven have no declared
+default and an older status defaults to pending. Replaying the 71 field
+names and constraint flags against the call adapter stopped before the
+local insert. The 39-field control reached the local test double.
+No stored rows or actual provider writes were tested.
+
+Keep the [outbox checks](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#check-whether-the-outbox-can-accept-a-new-row)
+in place. Assess the [successor option](../adr/0008-single-key-analytics-outbox-fence.md)
+with all three writers together. Preserve historical data and reconcile
+outstanding work before cutover. Do not add placeholder values or run
+two independent writers for the same event. The Development demo claim
+keys and shared operation fields also matched their expected metadata.
+Ownership under contention and hosted access still require separate proof.
+
 ## December 19, 2026 — delayed confirmation and report delivery
 
 **Both releases remain on hold.** The following changes are source and

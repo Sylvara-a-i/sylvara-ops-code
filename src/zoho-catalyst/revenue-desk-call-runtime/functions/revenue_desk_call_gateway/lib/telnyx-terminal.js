@@ -486,7 +486,7 @@ function createTerminalReader(input, runtime) {
   }
 
   async function admit(...args) {
-    requireEvidence(args.length === 0);
+    requireEvidence(args.length === 0 && typeof store.hasTelnyxAdmissionBlocker === 'function');
     // Check the public pins before any reservation or replay without giving
     // this worker the stop or restoration readers. Prior calls can still settle.
     admissionFields(input, ['binding', 'admissionKey', 'terminalKey', 'admissionRef',
@@ -527,9 +527,9 @@ function createTerminalReader(input, runtime) {
     const { admissionSeal } = await original(entry, d);
     requireEvidence((await readEntry()).admissionDigest === entry.admissionDigest);
     const current = await live(entry);
-    // A hangup during deployment readback consumes the admission without
-    // advancing the counter. Check time again after the last I/O.
-    requireEvidence(await find(stopKey) === null && !await find(terminalEventKey));
+    // Observe the operator stop and hangup together at the last lookup.
+    // The carrier still needs to enforce the cutoff at connection time.
+    requireEvidence(await store.hasTelnyxAdmissionBlocker(stopKey, terminalEventKey) === false);
     assertLive(entry, current);
     return Object.freeze({ status: 'AdmissionRecorded', duplicate, admissionSeal });
   }

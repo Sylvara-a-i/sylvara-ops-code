@@ -232,6 +232,27 @@ function createStore(app, config, tables) {
     return rows[0] || null;
   }
 
+  // A stop and a terminal receipt are independent owners. Reading one and
+  // then the other leaves a window for the first owner to change unnoticed.
+  async function hasTelnyxAdmissionBlocker(stopKey, terminalKey) {
+    const table = tableName(config.tables.EVENT_RECEIPT_TABLE);
+    invariant(stopKey !== terminalKey && [stopKey, terminalKey].every(key =>
+      typeof key === 'string' && /^tel_[a-f0-9]{64}$/.test(key)),
+    'INVALID_DATASTORE_QUERY', 'Telnyx receipt keys are invalid.', { httpStatus: 503 });
+    const statement = `SELECT EVENT_KEY FROM ${table} WHERE EVENT_KEY = ${sqlValue(stopKey)}`
+      + ` OR EVENT_KEY = ${sqlValue(terminalKey)} LIMIT 1`;
+    try {
+      const result = await withTimeout(
+        () => app.zcql().executeZCQLQuery(statement), config.platformTimeoutMs,
+      );
+      return unwrapRows(result, table).length !== 0;
+    } catch (error) {
+      if (error instanceof RevenueDeskError) throw error;
+      throw new RevenueDeskError('CATALYST_QUERY_FAILED', 'Catalyst query failed.',
+        { cause: error, httpStatus: 503, retryable: true });
+    }
+  }
+
   async function uniqueOutboxProviderIdentity(table, identity) {
     tableName(table);
     invariant(table === config.tables.ANALYTICS_OUTBOX_TABLE && plain(identity),
@@ -374,7 +395,7 @@ function createStore(app, config, tables) {
   }
 
   return Object.freeze({
-    query, queryBounded, unique, uniqueOutboxProviderIdentity,
+    query, queryBounded, unique, hasTelnyxAdmissionBlocker, uniqueOutboxProviderIdentity,
     insert, insertUnique, conditionalUpdate, mutate, readiness,
   });
 }
