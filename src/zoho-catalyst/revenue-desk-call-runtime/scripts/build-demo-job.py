@@ -101,9 +101,16 @@ CALL_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
 }
 VOICE_COMMANDS = "sales-demo/development-voice-commands.js"
 VOICE_PERMIT = "sales-demo/development-voice-permit.js"
+TERMINAL_HANDOFF = "sales-demo/development-terminal-handoff.js"
 VOICE_HOST_SOURCES = CALL_SOURCES | {
     VOICE_HOST, VOICE_MAIL, VOICE_COMMANDS, VOICE_PERMIT, TELNYX_HEADER, TELNYX_INVENTORY,
+    TERMINAL_HANDOFF,
 }
+# Only the private settlement worker may resolve its executing Job.
+# Keep it out of the public callback and all historical diagnostic entries.
+TERMINAL_JOB = "sales-demo/development-job/terminal.js"
+TERMINAL_IDENTITY = "sales-demo/development-job/terminal-identity.js"
+TERMINAL_JOB_SOURCES = VOICE_HOST_SOURCES | {TERMINAL_JOB, TERMINAL_IDENTITY, JOB_IDENTITY}
 REPLAY_SOURCES = CALL_SOURCES | {
     "sales-demo/alias-arrival.js", "sales-demo/alias-challenge.js", "sales-demo/alias-event.js",
     "sales-demo/development-receipt-reader.js", TELNYX_HEADER, TELNYX_INVENTORY,
@@ -287,6 +294,11 @@ def voice_host_files():
     return collect_sources(VOICE_HOST, None, VOICE_HOST_SOURCES, True)
 
 
+def terminal_job_files():
+    """Collect the separate settlement library without a trigger, manifest or private binding."""
+    return collect_sources(TERMINAL_JOB, None, TERMINAL_JOB_SOURCES, True)
+
+
 def voice_mail_source(data):
     # The transport ends with a separate challenge sender and its lazy imports.
     # Remove only that reviewed suffix. Check all remaining imports as usual.
@@ -317,7 +329,7 @@ def collect_sources(entry, binding, sources, allow_transport):
             continue
         check(name in sources, "Unreviewed Development dependency.")
         files[name] = linked_source(name)
-        if entry == VOICE_HOST and name == VOICE_MAIL:
+        if entry in (VOICE_HOST, TERMINAL_JOB) and name == VOICE_MAIL:
             files[name] = voice_mail_source(files[name])
         if name.endswith(".js"):
             js = files[name].decode()
@@ -330,7 +342,7 @@ def collect_sources(entry, binding, sources, allow_transport):
                       and {dep for dep in imports if dep.startswith("zcatalyst-sdk-node/")} == TRANSPORT_SDK,
                       "Unreviewed SDK transport dependency.")
             if name == "sales-demo/ledger.js" and entry in (
-                    LINKED_READER, READER_ENTRY, ALIAS_HOST, ASSIGNMENT_HOST, VOICE_HOST):
+                    LINKED_READER, READER_ENTRY, ALIAS_HOST, ASSIGNMENT_HOST, VOICE_HOST, TERMINAL_JOB):
                 check("join(__dirname, 'schema.sql')" in js, "Stale receipt schema dependency.")
                 pending.append(RECEIPT_SCHEMA)
             if name == TABLET:

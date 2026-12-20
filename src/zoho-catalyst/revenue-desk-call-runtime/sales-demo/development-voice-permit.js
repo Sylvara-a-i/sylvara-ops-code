@@ -53,10 +53,20 @@ function voicePermitProposal(settings, review) {
   const withdrawal = Object.freeze({ EVENT_KIND: 'voice_withdrawn', OPERATION_KEY: permit.REVISION_KEY,
     REVISION_KEY: digest('withdrawn', permit.REVISION_KEY), CONTENT: 'withdrawn' });
   const a = mail.approval;
+  // Old grants never authorize a scheduler or the additional storage reads.
+  const extra = [];
+  if (Object.hasOwn(settings, 'terminal')) {
+    const job = settings.terminal;
+    exact(job, ['projectId', 'poolId', 'functionId', 'jobName', 'opensAt', 'expiresAt']);
+    check(Object.isFrozen(job) && job.projectId === projectId && job.opensAt === opensAt
+      && job.expiresAt === expiresAt && [job.poolId, job.functionId].every(id => typeof id === 'string' && ID.test(id))
+      && typeof job.jobName === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,19}$/.test(job.jobName));
+    extra.push(['demo_terminal_check', 'settle_visit', job.poolId, job.functionId, job.jobName]);
+  }
   const commitment = digest('decision', [review.sourceRevision, review.decisionDigest, permit, terms, origin,
     providerKey(t.publicKey), t.assistantId, t.assistantVersionId, t.model, t.templateRevision, t.noticeMediaName, t.noticeVersion,
     grant.connectionId, grant.expiresAt, grant.grantDigest, t.commands.expiresAt,
-    a.orgId, a.connectionLinkName, a.mailFrom, a.qaMailbox]);
+    a.orgId, a.connectionLinkName, a.mailFrom, a.qaMailbox, ...extra]);
   return Object.freeze({ terms, permit, withdrawal, message: 'sylvara-development-voice-v1/' + commitment });
 }
 

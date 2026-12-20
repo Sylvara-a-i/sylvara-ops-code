@@ -5722,3 +5722,209 @@ test('the office deadline stops a delayed check and cannot convert a late observ
   assert.equal(peer.rows('DemoNotifications')[0].officeRef, null);
   assert.equal(f.state.submitted.length, 1);
 });
+
+// The Job and signed callback open independent workers against the same
+// synthetic assignment and effect journal. The scheduler supplies identity.
+function settlementJob({ settings }, f) {
+  const { createTerminalJob } = require('./development-job/terminal');
+  const { projectId, poolId, functionId, jobName } = settings.terminal;
+  const project = { id: projectId, environment: 'Development' };
+  const pool = { id: poolId, type: 'Function' };
+  const params = { mode: 'settle_visit' };
+  const meta = { params, source_type: 'API', target_type: 'Function', jobpool_id: poolId,
+    job_config: { number_of_retries: 0 }, target_details: { id: functionId, target_name: 'demo_terminal_check' } };
+  const details = { job_id: '77', parent_job_id: '77', retried_count: null, job_meta_details: meta };
+  const job = { getAllJobParams: () => params, getProjectDetails: () => project, getJobpoolDetails: () => pool,
+    getJobMetaDetails: () => meta, getJobDetails: () => details };
+  const record = { job_id: '77', parent_job_id: '77', retried_count: 0, job_status: 'RUNNING',
+    job_meta_details: { ...structuredClone(meta), id: '99', job_name: jobName, headers: {},
+      jobpool_details: { ...pool, project_details: project }, source_details: { source_name: 'API' } } };
+  const state = { record, reads: 0, closes: [], remaining: 120000 };
+  const context = { headers: { 'x-zc-projectid': projectId, 'x-zc-environment': 'Development' },
+    getRemainingExecutionTimeMs: () => state.remaining,
+    closeWithSuccess(...args) { state.closes.push(['success', ...args]); },
+    closeWithFailure(...args) { state.closes.push(['failure', ...args]); } };
+  const app = { config: { projectId, environment: 'Development' },
+    credential: { strictScope: true, getCurrentUser: () => 'admin', getCurrentUserType: () => 'admin' },
+    jobScheduling: () => ({ job: () => ({ getJob(id) {
+      assert.equal(id, record.job_id);
+      state.reads++;
+      state.onRead?.(state.reads);
+      return structuredClone(record);
+    } }) }) };
+  const handler = createTerminalJob(settings, { ready: () => true, insert: f.provider.insert, version: '24.24.0',
+    initialize(host, options) {
+      assert.equal(host.headers, context.headers);
+      assert.deepEqual(options, { scope: 'admin' });
+      return app;
+    } });
+  return Object.assign(state, { run: () => handler(job, context) });
+}
+
+async function settlementFixture(t) {
+  const worker = await unassignedWorker(t, undefined, true);
+  const voice = privateVoice(worker);
+  const client = managedInventory(worker, voice, 'development_voice_v04');
+  voice.settings.terminal = Object.freeze({ projectId: '101', poolId: '22', functionId: '33',
+    jobName: 'test_settlement', opensAt: NOW, expiresAt: NOW + 120000 });
+  const decision = signedDecision(voice);
+  captureVoiceTransport(t, worker.f, undefined, [client]);
+  worker.voice = voice.open();
+  const { f, init, post } = await callbackFixture(t, undefined, true, worker);
+  const scheduler = settlementJob(voice, f);
+  const { projectId, visitKey, revision } = voice.settings.selector;
+  const address = 'call_' + keyedDigest(keySecret, 'telnyx-demo-v1', ['demo-progress/1', 'visit', projectId, visitKey, revision]);
+  const { callOperation } = createEffectRows(keySecret);
+  const owner = callOperation(projectId, 'progress/terminal_worker', address);
+  const assigned = callOperation(projectId, 'progress/assigned', address);
+  async function start() {
+    // Wait for independent readback of the worker claim and the first poll
+    // of an unassigned visit. No callback can start this Job on demand.
+    const poll = Promise.withResolvers();
+    f.provider.state.onRead = key => {
+      if (key === assigned && f.provider.rows.has(owner)) poll.resolve(true);
+    };
+    const done = scheduler.run();
+    t.after(async () => { scheduler.remaining = 0; await done; });
+    assert.equal(await Promise.race([poll.promise, done]), true);
+    delete f.provider.state.onRead;
+    assert.ok(!f.provider.rows.has(assigned));
+    return { done };
+  }
+  return { f, voice, decision, scheduler, start, init, post, owner };
+}
+
+async function beforeAssistant(t) {
+  const fixture = await settlementFixture(t);
+  const { start, post, init, f } = fixture;
+  const { done } = await start();
+  assert.equal(await post(init), 200);
+  assert.equal(await post(f.packet('answered', 100)), 200);
+  assert.equal(await post(f.packet('playback.started', 200, noticeStart)), 200);
+  assert.equal(await post(f.packet('playback.ended', 5300, f.playback)), 200);
+  assert.equal(await post(f.packet('dtmf.received', 5500, { digit: '1' })), 200);
+  return { ...fixture, done };
+}
+
+async function pendingSettlement(t, last) {
+  const fixture = await beforeAssistant(t);
+  const { f, voice, post } = fixture;
+  assert.equal(await post(f.packet('gather.ended', 6700, f.gathered())), 200);
+  assert.equal(await post(f.packet('conversation.created', 6800, { conversation_id: f.record.conversation })), 200);
+  const events = { intake: f.tool(), ended: f.ended(), hangup: f.hangup() };
+  const deliver = name => post(events[name], { voice: voice.open(), path: name === 'intake' ? '/final-intake' : '/admit' });
+  for (const name of Object.keys(events)) if (name !== last) assert.equal(await deliver(name), 200);
+  assert.equal(f.state.submitted.length, 0);
+  assert.ok(!f.provider.state.attempts.includes('request'));
+  const admission = [...f.provider.rows.values()].find(row => row.KIND === 'admission');
+  const pickup = createEffectRows(keySecret).callOperation(voice.settings.selector.projectId,
+    'progress/terminal_pickup', 'call_' + admission.CALL_KEY);
+  assert.ok(!f.provider.rows.has(pickup));
+  return { ...fixture, pickup, finish: () => deliver(last) };
+}
+
+test('a signed terminal Job must own the visit before answer and still own it at assistant dispatch', async t => {
+  for (const fault of ['missing', 'wrong Job', 'missing claim at consent']) {
+    await t.test(fault, async child => {
+      if (fault === 'missing claim at consent') {
+        const { f, scheduler, done, owner, post } = await beforeAssistant(child);
+        scheduler.remaining = 0;
+        await done;
+        assert.deepEqual(scheduler.closes, [['failure']]);
+        assert.ok(f.provider.rows.delete(owner));
+        assert.equal(await post(f.packet('gather.ended', 6700, f.gathered())), 409);
+        assert.deepEqual(f.commands.map(row => row.action), ['answer', 'playback_start', 'gather', 'hangup']);
+        assert.equal(f.state.submitted.length, 0);
+        return;
+      }
+      const { f, scheduler, init, post } = await settlementFixture(child);
+      if (fault === 'wrong Job') {
+        scheduler.record.job_meta_details.job_name = 'other_visit';
+        await scheduler.run();
+        assert.deepEqual(scheduler.closes, [['failure']]);
+      }
+      assert.ok([409, 503].includes(await post(init)));
+      assert.deepEqual(f.commands, []);
+      assert.ok(!f.provider.state.attempts.some(kind => ['request', 'notification'].includes(kind)));
+      assert.equal(f.state.submitted.length, 0);
+    });
+  }
+});
+
+test('the signed terminal Job alone settles one call in any final delivery order', async t => {
+  for (const last of ['hangup', 'ended', 'intake']) {
+    await t.test(last + ' last', async child => {
+      const { f, voice, scheduler, done, finish, pickup } = await pendingSettlement(child, last);
+      assert.equal(await finish(), 200);
+      await done;
+      assert.deepEqual(scheduler.closes, [['success']]);
+      assert.ok(f.provider.rows.has(pickup));
+      assert.ok(scheduler.reads >= 2);
+      const reads = scheduler.reads;
+      await scheduler.run();
+      assert.deepEqual(scheduler.closes, [['success'], ['failure']]);
+      assert.equal(scheduler.reads, reads);
+      const duplicate = settlementJob(voice, f);
+      await duplicate.run();
+      assert.deepEqual(duplicate.closes, [['failure']]);
+      assert.equal(await finish(), 200);
+      assert.equal(await voice.open().reconcileTerminal(), 'replay');
+      for (const kind of ['request', 'notification']) {
+        assert.equal(f.provider.state.attempts.filter(k => k === kind).length, 1);
+      }
+      assert.equal(f.state.submitted.length, 1);
+    });
+  }
+});
+
+test('an incomplete handoff cannot fall back to an inline request or Mail send', async t => {
+  for (const fault of ['lost worker', 'lost tool worker', 'expired', 'withdrawn']) {
+    await t.test(fault, async child => {
+      const tool = fault === 'lost tool worker';
+      const { f, voice, decision, scheduler, done, finish, pickup } = await pendingSettlement(child, tool ? 'intake' : 'hangup');
+      if (fault.startsWith('lost')) {
+        scheduler.remaining = 0;
+        await done;
+      } else {
+        scheduler.onRead = count => {
+          if (count !== 2) return;
+          if (fault === 'expired') f.state.at = voice.settings.terminal.expiresAt;
+          else decision.withdraw();
+        };
+      }
+      assert.equal(await finish(), tool || fault === 'expired' ? 409 : 503);
+      await done;
+      assert.deepEqual(scheduler.closes, [['failure']]);
+      assert.ok(!f.provider.rows.has(pickup));
+      if (fault === 'expired' || fault === 'withdrawn') assert.equal(scheduler.reads, 2);
+      else assert.equal(await voice.open().reconcileTerminal(), 'hold');
+      assert.ok(!f.provider.state.attempts.some(kind => ['request', 'notification'].includes(kind)));
+      assert.equal(f.state.submitted.length, 0);
+    });
+  }
+});
+
+test('signed terminal Job pickup does not override later withdrawal before a request or Mail send', async t => {
+  for (const edge of ['request', 'Mail', 'request owner', 'Mail owner', 'Mail scheduler']) {
+    await t.test(edge, async child => {
+      const { f, decision, done, finish, pickup, owner, scheduler } = await pendingSettlement(child, 'hangup');
+      let withdrawn = false;
+      function withdraw() {
+        if (!f.provider.rows.has(pickup) || withdrawn) return;
+        if (edge.endsWith('owner')) assert.ok(f.provider.rows.delete(owner));
+        else if (edge.endsWith('scheduler')) scheduler.record.job_status = 'FAILED';
+        else decision.withdraw();
+        withdrawn = true;
+      }
+      const request = edge.startsWith('request');
+      if (request) decision.onQuery = withdraw;
+      else f.state.mailLookup = withdraw;
+      await finish();
+      await done;
+      assert.ok(f.provider.rows.has(pickup));
+      assert.equal(withdrawn, true);
+      assert.equal(f.provider.state.attempts.filter(kind => kind === 'request').length, request ? 0 : 1);
+      assert.equal(f.state.submitted.length, 0);
+    });
+  }
+});

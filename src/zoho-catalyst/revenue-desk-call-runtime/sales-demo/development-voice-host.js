@@ -14,6 +14,7 @@ const { createTelnyxRuntime } = require('./telnyx-runtime');
 const { callbackUrls, catalystCallback } = require('./telnyx-callbacks');
 const { bindVoiceReadback } = require('./telnyx-route');
 const { signedVoicePermit, voiceTerms } = require('./development-voice-permit');
+const { terminalHandoff } = require('./development-terminal-handoff');
 
 const mode = 'development_voice_v04';
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -28,7 +29,7 @@ function pin(object, fields) {
 // Only a private host can supply these capabilities. The HTTP function receives
 // the callback alone. The independent monitor and the late-confirmation job
 // invoke their respective functions without any caller-selected arguments.
-function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, insert } = {}) {
+function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, insert, worker } = {}) {
   if (settings?.enabled !== true) return undefined;
   const { env, origin, selector, now, timeoutMs, keySecret, eventSecret, plans, readConfirmation,
     writer, auditor, mail, telnyx, initialize } = settings;
@@ -36,6 +37,8 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
   const { tablet, commands, readback: source, callIndex, watchdog } = telnyx;
   const managed = Object.hasOwn(source, 'grant');
   const signed = Object.hasOwn(settings, 'permit');
+  const scheduled = Object.hasOwn(settings, 'terminal');
+  check((!scheduled || signed) && (!worker || (scheduled && Object.isFrozen(worker))));
   // A deployed host must independently read the signed decision. Injected
   // readers belong only to offline transports and cannot rescue a bad grant.
   check(signed ? managed : ready !== developmentSdkReady);
@@ -48,7 +51,8 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
     'noticeVersion', 'model', 'templateRevision', 'toolSecret', 'publicKey'];
   const pins = [
     pin(settings, ['enabled', 'env', 'origin', 'selector', 'now', 'timeoutMs', 'keySecret', 'eventSecret',
-      'plans', 'readConfirmation', signed ? 'permit' : 'readPermit', 'writer', 'auditor', 'mail', 'telnyx', 'initialize']),
+      'plans', 'readConfirmation', signed ? 'permit' : 'readPermit', 'writer', 'auditor', 'mail', 'telnyx', 'initialize',
+      ...(scheduled ? ['terminal'] : [])]),
     pin(selector, ['projectId', 'operator', 'visitKey', 'revision']),
     pin(telnyx, [...releaseFields, 'tablet', 'readback', 'readConsent', 'commands', 'callIndex', 'watchdog']),
     pin(tablet, ['auditor', 'readApproval']),
@@ -99,6 +103,7 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
   check([writer.app, mail.app, commands.app].every(client => client !== auditor && client !== tablet.auditor));
   const permit = voiceTerms(settings);
   function requireHost(disconnecting = false) {
+    worker?.verify();
     pins.forEach(requirePin => requirePin());
     if (!disconnecting) {
       pinReader();
@@ -153,7 +158,7 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
     const account = bindVoiceReadback({ mode, now, timeoutMs, keySecret, readConfirmation,
       telnyx: { ...telnyx, readback, request } });
     const effects = createCatalystEffects({ environment: 'development', table: 'DemoVoiceEffectsV1',
-      writer, auditor, keySecret, timeoutMs }, insert);
+      writer, auditor, keySecret, timeoutMs }, insert, worker && requireHost);
     // An expired Mail window must not strand an admitted leg. Monitoring
     // never needs a sender. Late callbacks can still record terminal facts.
     const delivery = monitor || now() >= expiresAt
@@ -162,7 +167,9 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
         { env, ready });
     const config = { mode, now, timeoutMs, keySecret, eventSecret, readConfirmation, mailFrom, qaMailbox, ...delivery,
       telnyx: { ...Object.fromEntries(releaseFields.map(key => [key, telnyx[key]])), ...account,
-        effects, requirePermit, catalyst: { env }, tablet: { projectId, operator, auditor: tablet.auditor,
+        effects, requirePermit, catalyst: { env },
+        ...(scheduled && !monitor ? { terminal: terminalHandoff(settings, requirePermit, worker) } : {}),
+        tablet: { projectId, operator, auditor: tablet.auditor,
           readApproval(ref) {
             requireHost();
             check(ref.visitKey === visitKey && ref.revision === revision);
@@ -176,6 +183,12 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
     });
   }
 
+  if (worker) return Object.freeze({
+    async settleVisit(...args) {
+      check(!args.length);
+      return run(runtime => runtime.settleVisit());
+    },
+  });
   return Object.freeze({
     async callback(req, res) {
       try {
