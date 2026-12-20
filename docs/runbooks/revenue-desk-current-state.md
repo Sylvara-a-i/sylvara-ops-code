@@ -1,5 +1,24 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Recheck the original inactive claim
+
+The setup owner added a [read-only review](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#recheck-an-existing-claim-before-configuration-review)
+of an already claimed Journey. It requires the original signed ticket,
+independently archived row identity, a disabled writer and fresh access.
+A conflicting claim under either provider, stale evidence or an existing
+deployment stops the review. The original pre-claim path still requires
+empty history. No second reservation is made.
+
+The resulting proposal is inactive and has no assigned number. Development
+metadata matched the names, types, sizes, required flags and uniqueness of
+all 19 application columns, including encrypted configuration storage.
+Synthetic tests verified rejection of changed ownership and revoked access.
+
+Keep the original Journey on hold. Confirm the original CRM organization,
+current signer evidence, separate effective permissions and independent
+readback on a disposable Journey before any storage decision. No form,
+configuration row, CRM state, deployment, billing or routing was changed.
+
 ## December 20, 2026 — Verify the line before linking a visit
 
 The demo owner isolated the [private assignment library](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-assignment-inventory.js).

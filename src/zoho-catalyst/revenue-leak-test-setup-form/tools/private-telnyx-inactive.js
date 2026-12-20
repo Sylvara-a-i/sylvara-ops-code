@@ -12,6 +12,11 @@ const { isTelnyxDeployment } =
 const { keyedDigest } = require("../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/security");
 const { CONTRACT, CAPABILITY_PROFILES } =
   require("../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/contracts");
+const { configurationSnapshotFingerprint } =
+  require("../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/approval-control");
+const { validateConfigurationVersionRow } =
+  require("../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/configuration-version");
+const schema = require("../../revenue-desk-call-runtime/config/datastore-schema.json");
 const { prepareSingleUseInactive } = require("./private-voice-evidence");
 const { createPrivateAssistedReaders, bindAssistedScope } = require("./private-assisted-readers");
 const { validatePins } = require("./sandbox-reader-job");
@@ -47,14 +52,15 @@ function identity(config, command) {
 // Both reads surround the native conversion. Existing evidence validation
 // requires an empty Journey history. Broaden that veto to all matching events,
 // either provider's pending claim, and partial configuration/deployment rows.
-// No caller-controlled SQL, dynamic table, payload read or write capability.
-function ownershipReader(app, config, ids, guard) {
+// A post-claim review permits only the original signed receipt, verified
+// independently under the same version and both deployment namespaces.
+function ownershipReader(app, config, ids, guard, claim) {
   const { legacy, deploymentId, deploymentKey, claimKey, configurationVersionId: version } = ids;
   const byDeployment = "DEPLOYMENT_ID = '" + deploymentId + "' OR DEPLOYMENT_ID = '" + legacy + "'";
   const byVersion = "CONFIGURATION_VERSION_ID = '" + version + "'";
+  const events = "SELECT ROWID FROM RevenueDeskEventReceipts WHERE " + byVersion + " OR EVENT_KEY = '" + claimKey +
+    "' OR " + byDeployment + " LIMIT 1";
   const statements = [
-    "SELECT ROWID FROM RevenueDeskEventReceipts WHERE " + byVersion + " OR EVENT_KEY = '" + claimKey +
-      "' OR " + byDeployment + " LIMIT 1",
     "SELECT ROWID FROM RevenueDeskConfigurationVersions WHERE " + byVersion + " OR " + byDeployment + " LIMIT 1",
     "SELECT ROWID FROM RevenueDeskDeployments WHERE DEPLOYMENT_KEY = '" + deploymentKey + "' OR " + byDeployment +
       " OR ACTIVE_CONFIGURATION_VERSION_ID = '" + version + "' OR APPROVED_CONFIGURATION_VERSION_ID = '" + version +
@@ -65,14 +71,19 @@ function ownershipReader(app, config, ids, guard) {
     async queryBounded(...args) {
       if (!same(args, [TABLES.EVENT_RECEIPT_TABLE, "CONFIGURATION_VERSION_ID", version,
         "RECEIVED_AT", 100, { RECEIPT_KIND }])) held();
-      const observations = await Promise.all(statements.map(sql => withOperationTimeout(async () => {
+      const absent = sql => withOperationTimeout(async () => {
         guard(timeout);
         const rows = await app.zcql().executeZCQLQuery(sql);
         guard();
         if (!same(rows, [])) held();
         return rows;
-      }, timeout)));
-      return observations[0];
+      }, timeout);
+      guard(timeout);
+      const [kinds] = await Promise.all([claim ? claim.readKinds() : absent(events), ...statements.map(absent)]);
+      guard();
+      // The caller asks only for Journey control history. A verified
+      // inactive claim has its own kind and is never a prior approval.
+      return kinds.filter(kind => kind === RECEIPT_KIND);
     },
   });
 }
@@ -80,6 +91,10 @@ function ownershipReader(app, config, ids, guard) {
 // Private read-only composition. The proposal stays in this host. Its digest
 // identifies the exact material for separate review, never permission to use it.
 function createTelnyxInactiveReader(options, host) {
+  return createReader(options, host);
+}
+
+function createReader(options, host, claim) {
   try {
     const { app, connectionApp, checkRuntime, fetchImpl } = host;
     const { config, command, pinned } = structuredClone({ config: options.config,
@@ -113,7 +128,7 @@ function createTelnyxInactiveReader(options, host) {
     const readers = createPrivateAssistedReaders({ app, connectionApp, review: grants, config, pinned,
       checkRuntime: guard, fetchImpl, now });
     const staging = { ...options, config, command, pinned, now, ...readers,
-      store: ownershipReader(app, config, ids, guard) };
+      store: ownershipReader(app, config, ids, guard, claim) };
     return Object.freeze({
       async read(...args) {
         if (busy || closed || args.length > 1 ||
@@ -164,4 +179,47 @@ function createTelnyxInactiveReader(options, host) {
   }
 }
 
-module.exports = { createTelnyxInactiveReader, telnyxClaimIdentity: identity };
+// This projects an unassigned version only. The signed proposal creation
+// time stays stable across fresh reviews. No provider write time is inferred.
+function inactiveRow(stage, createdAt) {
+  const row = Object.freeze({
+    CONFIGURATION_VERSION_ID: stage.configurationVersionId, DEPLOYMENT_ID: stage.deploymentId,
+    CONFIGURATION_VERSION: stage.configurationVersionId, CONFIGURATION_JSON: stage.configurationJson,
+    ENGAGEMENT_TYPE: stage.engagementType, CAPABILITY_PROFILE: stage.capabilityProfile, PLAN_TIER: stage.planTier,
+    DEPLOYMENT_STATUS: "Not Started", GO_LIVE_APPROVAL_STATUS: "Not Ready",
+    LIMIT_POLICY: stage.limitPolicy, BILLING_MODE: stage.billingMode, NUMBER_OWNERSHIP: "unassigned",
+    ENVIRONMENT: stage.environment, STATUS: "Inactive", APPROVAL_STATUS: "Not Ready",
+    SOURCE_REVISION: stage.sourceRevision, SOURCE_ENVIRONMENT: stage.environment,
+    CREATED_AT: createdAt, ACTIVATED_AT: null,
+  });
+  const table = schema.tables.find(t => t.api_name === TABLES.CONFIGURATION_VERSION_TABLE);
+  if (!same(table.required_unique_columns, ["CONFIGURATION_VERSION_ID"]) ||
+      !same(table.required_pii_ephi_columns, ["CONFIGURATION_JSON"]) ||
+      !same(Object.keys(row).sort(), table.columns.map(c => c.api_name).sort())) held();
+  for (const { api_name: name, type, max_length: max, mandatory, unique } of table.columns) {
+    if (mandatory !== (name !== "ACTIVATED_AT") || unique !== (name === "CONFIGURATION_VERSION_ID") ||
+        type !== (name === "CONFIGURATION_JSON" ? "encrypted_text" : "varchar") ||
+        !Number.isSafeInteger(max) || (mandatory && (typeof row[name] !== "string" || !row[name] ||
+          Buffer.byteLength(row[name], "utf8") > max))) held();
+  }
+  validateConfigurationVersionRow(row, { expectedEnvironment: "development", expectedSourceRevision: stage.sourceRevision,
+    expectedDeploymentId: stage.deploymentId });
+  return row;
+}
+
+async function readClaimedTelnyxConfiguration(options, host, access, archive, ...extra) {
+  try {
+    if (extra.length) held();
+    // Resolve after module initialization. The original claim opener uses
+    // the ordinary empty-history reader and cannot supply a claim override.
+    const { createClaimReview } = require("./private-telnyx-claim");
+    const claim = createClaimReview(options, host, access, archive);
+    const stage = await createReader(options, host, claim).read(claim.proposal);
+    const configurationRow = inactiveRow(stage, claim.createdAt);
+    return Object.freeze({ status: "inactive_configuration_projected", claimRowId: claim.rowId,
+      proposal: claim.proposal, configurationRow, configurationFingerprint: configurationSnapshotFingerprint(configurationRow),
+      approved: false, active: false, providerVerified: false, deploymentAuthorized: false, manualTransitionPending: true });
+  } catch { held(); }
+}
+
+module.exports = { createTelnyxInactiveReader, telnyxClaimIdentity: identity, readClaimedTelnyxConfiguration };
