@@ -1,14 +1,18 @@
 'use strict';
 
+const { KeyObject } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { analyticsHost, parseTargets } = require('../functions/analytics_sync/lib/config');
-const { ARTIFACT_OUTBOX_TABLE } = require('../functions/analytics_sync/lib/source-revision');
+const { canonicalJson, sha256 } = require('../functions/analytics_sync/lib/facts');
+const { ARTIFACT_OUTBOX_TABLE, ARTIFACT_SOURCE_REVISION } = require('../functions/analytics_sync/lib/source-revision');
 const { createCatalystStore } = require('../functions/analytics_sync/lib/catalyst-store');
 const { createConnectionAuthorizationProvider } = require('../functions/analytics_sync/lib/connection-boundary');
 const { createAnalyticsClient } = require('../functions/analytics_sync/lib/analytics-client');
 const { createWorkDriveClient } = require('../functions/analytics_sync/lib/workdrive-client');
 const { createReportSuccessorStore } = require('../functions/analytics_sync/lib/report-successor-store');
 const { createReportCheckpointReattestor } = require('./reattest-report-checkpoints');
-const { createDurableReportComposition } = require('./create-durable-report-composition');
+const { createDurableReportComposition, createTelnyxReviewArchive } = require('./create-durable-report-composition');
+const { createTelnyxCrmProjectionReader } = require('./read-reconciled-free-test-input');
 const { attachTerminalReportDelivery } = require('../functions/analytics_sync/lib/report-delivery-handlers');
 const { createManagedPdfRenderer, validatePdfRendererBinding } = require('../functions/analytics_sync/lib/native-pdf-renderer');
 
@@ -21,15 +25,79 @@ const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value
  * references; this module neither invents references nor provisions credentials.
  * Only the Analytics reader is reachable: its import authorization always fails.
  */
-function createReportingFactory({ analyticsConfig, workdriveBinding, acceptance,
+function createReportingFactory(options) { return prepareReporting(options); }
+
+/** Private worker construction only. There is no job/route parameter, standalone
+ * document input, injected provider client or delivery callback on this path.
+ * Independent journal, CRM and signed approval readers remain host obligations.
+ */
+function createManagedTelnyxReviewArchive({ app, runtimeConfig, analyticsConfig, workdriveBinding,
+  acceptance, pdfBinding, inventory, crm, reviewKey, readArchiveReview, readOpportunityReview = null,
+  ...extra } = {}) {
+  const project = app?.config;
+  const scope = inventory?.binding;
+  const restoration = inventory?.automaticRestoration ?? inventory?.manualRestoration;
+  const approval = acceptance?.archive;
+  if (Object.keys(extra).length || !pdfBinding || !scope || !restoration || !approval
+    || !/^[a-f0-9]{40}$/.test(ARTIFACT_SOURCE_REVISION)
+    || runtimeConfig?.sourceRevision !== ARTIFACT_SOURCE_REVISION
+    || !Object.isFrozen(runtimeConfig) || !Object.isFrozen(runtimeConfig.tables)
+    || runtimeConfig.environment !== 'development' || runtimeConfig.mailMode !== 'dry_run'
+    || !Number.isSafeInteger(runtimeConfig.platformTimeoutMs)
+    || runtimeConfig.platformTimeoutMs < 250 || runtimeConfig.platformTimeoutMs > 5000
+    || !(reviewKey instanceof KeyObject) || reviewKey.type !== 'public' || reviewKey.asymmetricKeyType !== 'ed25519'
+    || approval.reviewKeySha256 !== sha256(reviewKey.export({ type: 'spki', format: 'der' }))
+    || approval.scopeSha256 !== sha256(canonicalJson(scope))
+    || !digest(approval.finalSourceDigest) || !digest(approval.finalReadbackDigest)
+    || (readOpportunityReview === null ? approval.opportunityReviewDigest != null : !digest(approval.opportunityReviewDigest))
+    || typeof readArchiveReview !== 'function'
+    || [inventory.readAdmissionInventory, inventory.readTerminalInventory, restoration.readRestoration,
+      readOpportunityReview, crm?.readDeal, crm?.readReportGuard].includes(readArchiveReview)) fail();
+
+  // Resolve the single gateway dependency in the stamped worker. Do not
+  // import a second runtime from a checkout or trust a caller's table map.
+  const { APPROVED_TABLES } = require('revenue_desk_call_gateway/lib/config');
+  const { assertArtifactSourceRevision } = require('revenue_desk_call_gateway/lib/source-revision');
+  const { createCatalystStore: createGatewayStore } = require('revenue_desk_call_gateway/lib/catalyst-store');
+  const { createRuntimeService } = require('revenue_desk_call_gateway/lib/runtime-service');
+  assertArtifactSourceRevision(ARTIFACT_SOURCE_REVISION);
+  if (!isDeepStrictEqual(runtimeConfig.tables, APPROVED_TABLES)) fail();
+  // Workers do not load the inbound HTTP configuration. Keep the gateway's
+  // signature ceiling without importing credentials for a phone listener.
+  const maxSignatureAgeMs = runtimeConfig.maxSignatureAgeMs ?? 300000;
+  if (!Number.isSafeInteger(maxSignatureAgeMs) || maxSignatureAgeMs < 1 || maxSignatureAgeMs > 300000) fail();
+  const runtime = Object.freeze({ ...runtimeConfig, maxSignatureAgeMs });
+  const active = () => {
+    if (!project || app.config !== project || project.projectId !== runtime.projectId
+      || project.environment !== 'Development') fail();
+    return Date.now();
+  };
+  active();
+  const { unique, queryBounded, queryTelnyxReportGroup } = createGatewayStore(app, runtime);
+  const configuration = scope.configurationVersionId;
+  const runtimeStore = Object.freeze({ queryBounded, queryTelnyxReportGroup,
+    async unique(table, ...args) {
+      const row = await unique(table, ...args);
+      if (table === runtime.tables.DEPLOYMENT_TABLE && row?.ACTIVE_CONFIGURATION_VERSION_ID !== configuration) fail();
+      return row;
+    } });
+  // Validate the original reader identities, signed route and CRM contract
+  // before even an attempt claim. Neither constructor performs an I/O operation.
+  createRuntimeService({ config: runtime, store: runtimeStore, now: active, telnyxTerminal: inventory });
+  createTelnyxCrmProjectionReader({ ...crm, now: active });
+  return prepareReporting({ analyticsConfig, workdriveBinding, acceptance, pdfBinding,
+    readOpportunityReview, now: active }, { inventory, crm, reviewKey, readArchiveReview })(app, runtime, runtimeStore);
+}
+
+function prepareReporting({ analyticsConfig, workdriveBinding, acceptance,
   readDestinationBinding, readOpportunityReview = null, now = Date.now,
-  fetchImpl = globalThis.fetch, synthetic = false, pdfRenderer, pdfBinding, deliveryFactory = null } = {}) {
+  fetchImpl = globalThis.fetch, synthetic = false, pdfRenderer, pdfBinding, deliveryFactory = null } = {}, archive = null) {
   if (deliveryFactory !== null && typeof deliveryFactory !== 'function') fail();
   if ((pdfRenderer && pdfBinding) || (!pdfRenderer && !pdfBinding)) fail();
   const nativeBinding = pdfBinding ? validatePdfRendererBinding(pdfBinding) : null;
   const rendererMetadata = pdfRenderer || nativeBinding;
   if (!analyticsConfig || !workdriveBinding || !acceptance
-    || typeof readDestinationBinding !== 'function' || typeof now !== 'function'
+    || (!archive && typeof readDestinationBinding !== 'function') || typeof now !== 'function'
     || typeof fetchImpl !== 'function' || typeof synthetic !== 'boolean'
     || (!nativeBinding && typeof rendererMetadata.render !== 'function')
     || typeof rendererMetadata.version !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,79}$/.test(rendererMetadata.version)
@@ -50,6 +118,8 @@ function createReportingFactory({ analyticsConfig, workdriveBinding, acceptance,
     return at;
   };
   const reference = value => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,99}$/.test(value);
+  if (archive && (!reference(storage.readConnectionReference) || new Set([storage.connectionReference,
+    storage.readConnectionReference, config.provider?.readConnection, nativeBinding.connectionReference]).size !== 4)) fail();
   if (config.environment !== 'development' || config.catalystEnvironment !== 'Development'
     || !/^[a-f0-9]{40}$/.test(config.sourceRevision) || !/^[0-9]{3,30}$/.test(config.expectedProjectId)
     || config.tables?.outbox !== ARTIFACT_OUTBOX_TABLE || config.tables?.checkpoint !== 'AnalyticsSyncCheckpoints'
@@ -90,11 +160,36 @@ function createReportingFactory({ analyticsConfig, workdriveBinding, acceptance,
       config.provider.readConnection, config.platformTimeoutMs);
     const adapter = createAnalyticsClient({ config, readAuthorizationProvider,
       writeAuthorizationProvider: async () => fail(), fetchImpl, now: assertAccepted });
-    const workdrive = createWorkDriveClient({ authorizationProvider: createConnectionAuthorizationProvider(app,
-      storage.connectionReference, config.platformTimeoutMs), apiOrigin: storage.apiOrigin,
-    downloadOrigin: storage.downloadOrigin, timeoutMs: storage.timeoutMs, fetchImpl, now: assertAccepted });
+    const drive = connection => createWorkDriveClient({ authorizationProvider: createConnectionAuthorizationProvider(app,
+      connection, config.platformTimeoutMs), apiOrigin: storage.apiOrigin,
+      downloadOrigin: storage.downloadOrigin, timeoutMs: storage.timeoutMs, fetchImpl, now: assertAccepted });
+    const workdrive = drive(storage.connectionReference);
     const reportRunStore = createReportSuccessorStore({ app, environment: config.environment,
       timeoutMs: config.platformTimeoutMs });
+    if (archive) {
+      const { getReportCheckpoint, listReportRows } = analyticsStore;
+      const { finalSourceDigest, finalReadbackDigest, opportunityReviewDigest } = approved.archive;
+      const { inventory, crm, reviewKey, readArchiveReview } = archive;
+      const execute = createTelnyxReviewArchive({ reportRunStore, reviewKey,
+        workdrive: Object.freeze({ ...drive(storage.readConnectionReference), upload: workdrive.upload }),
+        packet: { runtimeStore, runtimeConfig, analyticsStore: { getReportCheckpoint, listReportRows },
+          readCompleteScope: adapter.readCompleteScope, inventory, crm, finalSourceDigest, finalReadbackDigest,
+          readOpportunityReview, opportunityReviewDigest, pdfRenderer: runtimeRenderer, now: assertAccepted },
+        async readArchiveReview(challenge, signal) {
+          assertAccepted();
+          const receipt = structuredClone(await readArchiveReview(challenge, signal));
+          assertAccepted();
+          if (receipt?.facts?.approval?.destination?.contractQualificationDigest !== approved.workdriveContractDigest) fail();
+          // The archive verifies the signature, nonce, stage and both rebuilt
+          // identities. A matching WorkDrive contract alone grants nothing.
+          return receipt;
+        } });
+      return Object.freeze(async function archiveForReview(...args) {
+        // Leave the full bounded attempt inside the approved installation window.
+        if (args.length || approved.expiresAt - assertAccepted() < 120000) fail();
+        return execute();
+      });
+    }
     const reattestCheckpoints = createReportCheckpointReattestor({ analyticsStore, now: assertAccepted, freshnessMs: config.staleAfterMs });
     const reconcile = createDurableReportComposition({ runtimeStore, runtimeConfig, analyticsStore,
       readCompleteScope: adapter.readCompleteScope, readOpportunityReview, reportRunStore, workdrive,
@@ -145,4 +240,4 @@ function createReportingFactory({ analyticsConfig, workdriveBinding, acceptance,
   };
 }
 
-module.exports = { createReportingFactory };
+module.exports = { createReportingFactory, createManagedTelnyxReviewArchive };

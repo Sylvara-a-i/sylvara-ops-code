@@ -51,8 +51,11 @@ function git(args, cwd) {
   assert.equal(result.status, 0, result.stderr); return result.stdout.trim();
 }
 function copyTrackedSource(repository, destination) {
-  const names = git(['ls-files', '--cached', '-z', '--', 'src/zoho-catalyst/revenue-desk-call-runtime',
-    'src/zoho-catalyst/revenue-desk-analytics'], repository).split('\0').filter(Boolean);
+  const names = git(['ls-files', '--cached', '-z', '--',
+    'src/zoho-catalyst/revenue-desk-call-runtime',
+    'src/zoho-catalyst/revenue-desk-analytics',
+    'src/zoho-catalyst/crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/report-summary.js',
+  ], repository).split('\0').filter(Boolean);
   assert.ok(names.length > 0);
   for (const name of names) {
     const bytes = regularFile(repository, name);

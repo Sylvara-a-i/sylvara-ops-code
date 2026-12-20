@@ -4,17 +4,12 @@ const crypto = require("node:crypto");
 const { isExpiryClosurePredecessor } = require("./expiry-closure");
 const { isReportSummaryPreWrite } = require("./idempotency");
 const {
-  ReportSummaryError, isNewerReport, reportSummaryPatch, validateReportOperation,
+  PROTECTED_FIELDS, ReportSummaryError, isNewerReport, reportSummaryPatch, validateReportOperation,
   reportCrmPatchMatches: patchMatches,
 } = require("./report-summary");
 
 const CONFIRMED = "report_summary_readback_confirmed";
 const WRITE_ACK = "report_write_acknowledged";
-const PROTECTED_FIELDS = Object.freeze([
-  "Results_Review_At", "Subscription_Acceptance_Status", "Subscription_Accepted_At",
-  "Subscription_Acceptance_Version", "Subscription_Start_Date", "Subscription_Status",
-  "Billing_Customer_ID", "Billing_Subscription_ID", "Plan",
-]);
 
 function fail() {
   throw new ReportSummaryError("Terminal report revision requires reconciliation", {

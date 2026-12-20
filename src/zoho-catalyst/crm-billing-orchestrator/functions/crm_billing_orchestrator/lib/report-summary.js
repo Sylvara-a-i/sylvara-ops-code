@@ -5,6 +5,13 @@ const crypto = require("node:crypto");
 const REPORT_SUMMARY_ACTION = "sync_report_summary";
 const REPORT_SUMMARY_DOMAIN = "sylvara.crm-report-summary.v3";
 const REPORT_SUMMARY_SCHEMA_VERSION = 3;
+// The isolated report reader and the versioned CRM writer must agree on
+// fields that remain untouched. This module has no CRM write dependencies.
+const PROTECTED_FIELDS = Object.freeze([
+  "Results_Review_At", "Subscription_Acceptance_Status", "Subscription_Accepted_At",
+  "Subscription_Acceptance_Version", "Subscription_Start_Date", "Subscription_Status",
+  "Billing_Customer_ID", "Billing_Subscription_ID", "Plan",
+]);
 const REPORT_SUMMARY_DOMAINS = Object.freeze({
   1: "sylvara.crm-report-summary.v1",
   2: "sylvara.crm-report-summary.v2",
@@ -299,6 +306,7 @@ module.exports = {
   REPORT_SUMMARY_DOMAIN,
   REPORT_SUMMARY_DOMAINS,
   REPORT_SUMMARY_SCHEMA_VERSION,
+  PROTECTED_FIELDS,
   SUMMARY_FIELDS,
   REVISION_FIELDS,
   ReportSummaryError,
