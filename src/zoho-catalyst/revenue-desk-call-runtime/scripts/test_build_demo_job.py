@@ -1,6 +1,7 @@
 """Offline boundary checks for the private Catalyst Development packages."""
 
 import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -199,7 +200,8 @@ class DevelopmentBuildTests(unittest.TestCase):
             builder.validate_binding(OPERATOR, progress=True)
 
     def test_targets_are_mutually_exclusive(self):
-        for pair in combinations(("--operator", "--progress", "--enrollment", "--mail-connection", "--reader"), 2):
+        for pair in combinations(("--operator", "--progress", "--enrollment", "--mail-connection", "--reader",
+                                  "--linked-operator"), 2):
             args = ["builder", *pair, "--binding", "unused", "--output", "unused.zip"]
             with patch.object(sys, "argv", args), patch.object(sys, "stderr"), self.assertRaises(SystemExit) as raised:
                 builder.main()
@@ -224,7 +226,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                         builder.MAIL_CONNECTION_SOURCES - {builder.TRANSPORT}]:
             with patch.object(builder, "MAIL_CONNECTION_SOURCES", sources), self.assertRaises(SystemExit):
                 builder.source_files(mail_connection=True)
-        for mode in ("operator", "progress", "enrollment", "mail_connection", "reader"):
+        for mode in ("operator", "progress", "enrollment", "mail_connection", "reader", "linked_operator"):
             with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
                 builder.source_files(**{mode: True})
 
@@ -396,6 +398,26 @@ class DevelopmentBuildTests(unittest.TestCase):
             assert.deepEqual(Reflect.ownKeys(mail), ['createDevelopmentMailSender']);
         """)
 
+    def test_monitor_job_has_its_own_entry_and_no_settlement_handler(self):
+        files = builder.monitor_job_files()
+        self.assertEqual(files, builder.monitor_job_files())
+        self.assertEqual(files.keys(), builder.MONITOR_JOB_SOURCES)
+        private = {builder.MONITOR_JOB, builder.TERMINAL_IDENTITY, builder.JOB_IDENTITY}
+        self.assertEqual(files.keys() - builder.voice_host_files().keys(), private)
+        self.assertNotIn(builder.TERMINAL_JOB, files)
+        self.assertNotIn(builder.MONITOR_JOB, builder.terminal_job_files())
+        self.smoke_library(files, """
+            const assert = require('node:assert/strict');
+            const monitor = require('./sales-demo/development-job/monitor');
+            assert.deepEqual(Reflect.ownKeys(monitor), ['createMonitorJob']);
+            assert.equal(monitor.createMonitorJob(), undefined);
+            assert.equal(monitor.createMonitorJob({enabled: true, terminal: {}}), undefined);
+        """)
+        for sources in (builder.MONITOR_JOB_SOURCES - {builder.TERMINAL_IDENTITY},
+                        builder.MONITOR_JOB_SOURCES | {builder.TERMINAL_JOB}):
+            with patch.object(builder, "MONITOR_JOB_SOURCES", sources), self.assertRaises(SystemExit):
+                builder.monitor_job_files()
+
     def test_terminal_job_refuses_missing_verifiers_or_an_extra_job(self):
         for missing in (builder.TERMINAL_IDENTITY, builder.JOB_IDENTITY, builder.TERMINAL_HANDOFF,
                         builder.VOICE_HOST, builder.TRANSPORT, builder.RECEIPT_SCHEMA):
@@ -437,6 +459,68 @@ class DevelopmentBuildTests(unittest.TestCase):
             }).catch(() => process.exit(1));
         """
         self.smoke_library(files, script)
+
+    def test_linked_operator_requires_a_separate_pinned_host_and_keeps_the_practice_build(self):
+        raw = b"module.exports = Object.freeze({ resolveReader() { throw Error('unavailable'); } });"
+        binding = {"operator": OPERATOR, "hostSha256": hashlib.sha256(raw).hexdigest()}
+        for invalid in (OPERATOR, dict(binding, hostSha256="z" * 64), dict(binding, hostPath="other.js"),
+                        dict(binding, operator=dict(OPERATOR, origin="https://example.invalid"))):
+            with self.assertRaises(SystemExit):
+                builder.validate_binding(invalid, linked_operator=True)
+        with self.assertRaises(SystemExit):
+            builder.validate_binding(binding, operator=True)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, output = root / "binding.json", root / "test.zip"
+            host = root / "linked-operator" / "private-display-host.js"
+            source.write_bytes(builder.encode(binding))
+            args = ["builder", "--linked-operator", "--binding", str(source), "--output", str(output)]
+
+            def manifest(files, stage, *modes):
+                self.assertNotIn(builder.PRIVATE_DISPLAY, files)
+                builder.add_manifest(files, *modes)
+
+            with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
+                    patch.object(builder, "package", manifest):
+                with self.assertRaisesRegex(SystemExit, "Missing reviewed"):
+                    builder.main()
+                host.parent.mkdir()
+                host.write_bytes(raw + b" ")
+                with self.assertRaisesRegex(SystemExit, "differs from"):
+                    builder.main()
+                self.assertFalse(output.exists())
+                for content in (b"require('./other')", b"require(name)", b"import('node:process')"):
+                    host.write_bytes(raw + content)
+                    with self.assertRaisesRegex(SystemExit, "Unexpected private display"):
+                        builder.private_display_host(hashlib.sha256(raw + content).hexdigest())
+                host.write_bytes(raw)
+                builder.main()
+            with zipfile.ZipFile(output) as archive:
+                files = {name: archive.read(name) for name in archive.namelist()}
+            self.assertEqual(files.keys(), builder.LINKED_SOURCES | {
+                builder.PRIVATE_DISPLAY, builder.LINKED_ENTRY, "index.js", "package-lock.json",
+                "package.json", "catalyst-config.json", "sales-demo/linked-operator-binding.json"})
+            self.assertEqual(files[builder.PRIVATE_DISPLAY], raw)
+            self.assertEqual(json.loads(files["sales-demo/linked-operator-binding.json"]), binding)
+            self.assertEqual(json.loads(files["catalyst-config.json"])["deployment"],
+                             {"name": "demo_operator", "type": "advancedio", "stack": "node24"})
+            self.assertIn(builder.LINKED_ENTRY.encode(), files["index.js"])
+            self.assertTrue(files.keys().isdisjoint({builder.OPERATOR_ENTRY, builder.VOICE_MAIL, builder.ALIAS_HOST,
+                                                     builder.READER_ENTRY, builder.VOICE_COMMANDS, builder.TERMINAL_JOB}))
+            for mode in ({"operator": True}, {"reader": True}, {"mail_connection": True}):
+                self.assertTrue(builder.source_files(**mode).keys().isdisjoint(
+                    {builder.PRIVATE_DISPLAY, builder.LINKED_ENTRY}))
+            self.smoke_library(files, """
+                const assert = require('node:assert/strict');
+                const entry = require('./index');
+                assert.equal(typeof entry, 'function');
+                const res = { setHeader() {}, end(body) { this.body = body; } };
+                entry({ method: 'GET', url: '/request' }, res).then(() => {
+                    assert.equal(res.statusCode, 503);
+                    assert.equal(res.body, 'Operator unavailable.');
+                    assert.ok(!require.cache[require.resolve('./sales-demo/private-display-host.js')]);
+                });
+            """)
 
     def test_reader_rejects_missing_schema_or_unrelated_entry(self):
         with patch.object(builder, "FORM1_VALIDATOR", "unapproved"):

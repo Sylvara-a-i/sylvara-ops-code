@@ -20,8 +20,10 @@ const CALL_PROGRESS = ['playback', 'playing', 'gather', 'digit', 'started', 'cre
 const MAIL_PROGRESS = ['mail_claim', 'mail_result', 'mail_inbox', 'mail_office'];
 const TERMINAL_PROGRESS = ['created', 'ended', 'hangup', 'intake'];
 const VISIT_PROGRESS = ['prepared', 'assigned'];
-const WORKER_PROGRESS = new Set(['terminal_worker', 'terminal_answer', 'terminal_start', 'terminal_pickup']);
-const PROGRESS = new Set([...CALL_PROGRESS, ...MAIL_PROGRESS, ...VISIT_PROGRESS, 'blocked', 'disconnect',
+const WORKER_REPLIES = new Set(['terminal_answer', 'terminal_start', 'monitor_answer', 'monitor_start']);
+const WORKER_PROGRESS = new Set(['terminal_worker', 'terminal_pickup', 'monitor_worker', ...WORKER_REPLIES]);
+const MONITOR_FACTS = new Set(['monitor_leg', 'monitor_hangup']);
+const PROGRESS = new Set([...CALL_PROGRESS, ...MAIL_PROGRESS, ...VISIT_PROGRESS, 'blocked', 'disconnect', ...MONITOR_FACTS,
   ...WORKER_PROGRESS]);
 const COMMAND_FIELDS = ['visitKey', 'legRef', 'binding', 'owner'];
 const ANSWER_KEYS = ['visit', 'identity', 'release', 'revision', 'eventId', 'eventDigest', 'binding'];
@@ -502,7 +504,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
   }
 
   async function readProgress({ callKey, stage }) {
-    check(PROGRESS.has(stage) && !(aliasOnly && WORKER_PROGRESS.has(stage)));
+    check(PROGRESS.has(stage) && !(aliasOnly && (WORKER_PROGRESS.has(stage) || MONITOR_FACTS.has(stage))));
     const operation = callOperation('progress/' + stage, callKey);
     // An unconfirmed privacy block can also close the session. Check both
     // in one read. Normal hangup stops only the physical leg, a separate key.
@@ -664,7 +666,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     catch (error) {
       // An acknowledged command may already be visible to the callback.
       // Recover a transient audit outage once, without another insert.
-      if ((stage !== 'terminal_answer' && stage !== 'terminal_start') || outcome === 'duplicate'
+      if (!WORKER_REPLIES.has(stage) || outcome === 'duplicate'
         || !(error instanceof EffectPending) || error instanceof EffectMissing) throw error;
       signal?.throwIfAborted();
       actual = await read(row.OPERATION_KEY);

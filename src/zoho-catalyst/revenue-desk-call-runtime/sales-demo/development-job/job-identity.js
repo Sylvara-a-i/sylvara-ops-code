@@ -8,6 +8,7 @@ const modes = Object.freeze({
   demo_mail_connection: 'verify_mail_connection',
   demo_progress_check: 'verify_reader',
   demo_terminal_check: 'settle_visit',
+  demo_call_watch: 'watch_visit',
 });
 const validId = id => typeof id === 'string' && /^[1-9][0-9]{0,29}$/.test(id);
 const idMatches = (id, expected) => (typeof id === 'string' || Number.isSafeInteger(id)) && String(id) === expected;

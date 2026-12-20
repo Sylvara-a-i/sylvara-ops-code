@@ -1,5 +1,6 @@
 'use strict';
 
+const { isDeepStrictEqual } = require('node:util');
 const { developmentSdkReady } = require('./catalyst-insert');
 const { handle } = require('./development-operator');
 const { createDevelopmentReceiptReader } = require('./development-receipt-reader');
@@ -17,6 +18,38 @@ const sdk = Object.freeze({
 // retains authenticated Start and Stop and owns the linked lookup deadline.
 function createDevelopmentLinkedOperator(reader, transport = sdk) {
   if (reader?.enabled !== true) return undefined;
+  if (Object.hasOwn(reader, 'resolveReader')) {
+    exact(reader, ['enabled', 'binding', 'env', 'now', 'resolveReader']);
+    const { resolveReader } = reader;
+    const custom = Object.hasOwn(transport, 'insertVisit');
+    exact(transport, ['ready', 'initialize', ...(custom ? ['insertVisit'] : [])]);
+    check(typeof resolveReader === 'function' && typeof reader.now === 'function'
+      && (!custom || typeof transport.insertVisit === 'function'));
+    const { ready, insertVisit } = transport;
+    // Resolve only for an authenticated, assigned visit. An expired reader
+    // must never disable Stop or turn a failed lookup into a practice visit.
+    return operator(reader, transport, () => {
+      let selected;
+      async function readResult(scope, link, signal, checkInbox) {
+        signal.throwIfAborted();
+        check(!checkInbox && !selected && reader.resolveReader === resolveReader);
+        const { projectId, operator, revision } = scope;
+        const selector = Object.freeze({ projectId, operator, revision, visitKey: link.visitKey });
+        const target = await resolveReader(selector, signal);
+        signal.throwIfAborted();
+        const readback = target?.telnyx?.readback;
+        check(reader.resolveReader === resolveReader && readback?.grant
+          && isDeepStrictEqual(readback.selector, selector));
+        selected = bindDisplay(reader, target, ready).readResult;
+        return selected(scope, link, signal, false);
+      }
+      readResult.requireCurrent = () => {
+        check(reader.resolveReader === resolveReader);
+        selected.requireCurrent();
+      };
+      return { readResult, insertVisit };
+    });
+  }
   exact(transport, ['ready', 'initialize']);
   check(reader.mail?.aliasOnly === true);
   // The receipt factory verifies the branded writer-free alias store. No
@@ -114,7 +147,8 @@ function operator(host, { ready, initialize }, capabilities) {
   return async function linkedOperator(req, res) {
     try {
       check(host.enabled === true && ready() === true);
-      return await handle(req, res, { initialize, env, binding, now, ...capabilities });
+      const local = typeof capabilities === 'function' ? capabilities() : capabilities;
+      return await handle(req, res, { initialize, env, binding, now, ...local });
     } catch {
       res.setHeader('Cache-Control', 'no-store');
       res.statusCode = 503;

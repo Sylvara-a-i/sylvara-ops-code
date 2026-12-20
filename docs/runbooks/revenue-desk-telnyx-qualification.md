@@ -37,7 +37,12 @@ accepts injected clients and uses a local telephone journal. The Development
 tablet has private Hosted Authentication and durable operator visits.
 The telephone host still needs raw webhook ingress, shared durable call and
 event state, revocation, an independent call index, an
-authorized confirmation path and a scheduled disconnect monitor. Qualify
+authorized confirmation path and a scheduled disconnect monitor.
+The [independent monitor](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#independent-call-monitor)
+and [linked display](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#connecting-the-display)
+have optional Development source. Neither is evidence of installation.
+Verify simultaneous Job capacity, peak request rates, total costs and a
+carrier cutoff independent of both Jobs before connecting a call. Qualify
 the unique inserts with independent contenders, readback and one observed
 business effect. Exercise a lost reply, worker restart, delayed callbacks,
 missed webhooks and immediate containment on the actual host. Do not promote

@@ -615,6 +615,51 @@ the new read bindings on drift and retain the previous practice install.
 
 #### Connecting the display
 
+The [linked entry](development-linked-operator-entry.js) is an optional
+Development build of the same authenticated `demo_operator` function.
+Keep `--operator` as the independent practice build and retain its verified
+archive for rollback. The linked build needs a separately reviewed private
+host. No active host, account grant, call or Mail evidence is supplied here.
+
+1. Qualify a dedicated read-only Telnyx connection and independent readers
+   for the operator journal and call effects. Verify actual access and
+   separation from writers. When SDK credentials are exposed, they must
+   be distinct strict-user credentials. Privately confirm the underlying
+   principals and effective permissions even for custom readers.
+   The SDK uses project admin scope for managed
+   connection access. Filtering the response cannot prove restricted access.
+2. Stage only the reviewed host source at
+   `.codex-tmp/linked-operator/private-display-host.js` under the repository
+   root. Keep credentials, plans and other private settings in protected
+   runtime storage outside the package. The host exports a frozen object
+   with one method, `resolveReader(selector, signal)`. It receives only the
+   current project, operator, revision and visit key after authentication
+   and a telephone assignment lookup. Honor cancellation. Resolve against
+   an independent decision. Never construct an approval from the selector.
+3. Return a frozen object containing `enabled`, `timeoutMs`, `keySecret`,
+   `eventSecret`, `plans` (one approved catalog entry), `readConfirmation`,
+   the reader-only alias `mail` settings, `effectAuditor` and frozen `telnyx`
+   settings. Use the managed grant format above with frozen `readback`,
+   selector and grant. Omit `grant.app` and `telnyx.effects`. The entry adds
+   the SDK connection client and writer-free alias store. The independent
+   host must supply the tablet auditor, current tablet and route approvals,
+   conversation access decision, consent history, handling version and
+   duration evidence, and final callback confirmation. Missing or withdrawn
+   evidence must withhold the result.
+4. Use `python -B scripts/build-demo-job.py --linked-operator --binding <private-json> --output <private-zip>`
+   from the runtime directory. Supply exactly `operator` (the existing
+   operator binding) and `hostSha256` (the independently reviewed lowercase
+   SHA-256 of the exact host bytes). Use a new output path in `.codex-tmp`.
+   The builder requires the matching file and checks syntax without running
+   it. Inspect the full assembly and attest the host separately. A matching
+   digest establishes file identity only.
+5. Before installation, verify that a missing host or mismatched digest
+   prevents packaging. In isolated Development check signed-out denial,
+   an unassigned practice visit, a linked call and an expired reader on a
+   cold worker. An unavailable reader must hide the clean result and leave
+   authenticated **Stop** available. Reopen the old display after Stop and
+   confirm that it shows no business details.
+
 For the demo alias, a trusted Development host calls
 `createDevelopmentLinkedOperator(reader)` from the
 [linked operator](development-linked-operator.js). Supply only the reviewed
@@ -698,8 +743,8 @@ Run `python -B scripts/test_build_demo_job.py` from the runtime directory.
 The package test loads the isolated library and opens a disposable receipt
 view from the reviewed schema. The shared replay code also imports
 producer modules. Keep the corresponding command and send credentials
-out of this host. This library has no deployment target. The existing
-`--operator` build remains the standalone practice entry. Before a linked
+out of this host. The library alone has no deployment target. Only the
+opt-in build above adds the linked operator entry. Before a linked
 deployment, qualify the actual private host, independent evidence sources,
 exact package and cold lookup time. Retain the verified practice archive
 for rollback.
@@ -1497,6 +1542,47 @@ call, repeat withdrawal from a second session during authorization, before
 request creation and during Mail login. Verify no new affected action,
 exactly one applicable disconnect and no resend on a cold worker. Keep
 the original tablet package and the private sign-in separate.
+
+#### Independent call monitor
+
+The private Development monitor is source only. No Job is scheduled by
+this library. A monitored call requires two distinct prestarted Jobs
+and a separate carrier cutoff. A single callback process cannot supply
+either of those protections.
+
+1. Qualify two concurrent Function Jobs and the complete cost and request
+   limits before scheduling anything. Add a frozen `monitor` binding to the
+   same signed decision as `terminal` below. Use the same project and time
+   window but separate function IDs and unique Job names. Previous decisions
+   cannot enable the monitor. Use `monitor_job_files()` and bind
+   `createMonitorJob(settings, { initialize })` to `demo_call_watch` in a
+   separately reviewed private assembly. Set only mode `watch_visit` in
+   the Job parameters. Require API invocation with zero retries, no custom
+   headers and no notification URL. Disable automatic resubmission.
+2. Verify both workers on the original visit before answering. Each
+   confirms the same reserved Answer and later assistant start independently
+   within the callback deadline. The monitor checks the active leg again
+   after seeing the start command. A missing or late reply leaves the
+   command held. Replaying the event cannot authorize it again.
+3. The monitor inspects at most 600 times with at least 500 ms between
+   polls. Budget for storage and scheduler reads, active calls, call status,
+   configuration and conversation checks in addition to normal callbacks.
+   Measure the combined peak and elapsed time on the approved route.
+   Check rate limits and explicit cost limits before admission. A slow or
+   missing read can delay containment. Never rely on polling alone.
+4. Test a stopped settlement worker, lost Answer, incomplete playback,
+   withdrawn permission and a foreign leg. The original encrypted reservation
+   permits one disconnect of the verified leg after an unanswered step
+   expires. Missing intermediate evidence may require the full call
+   deadline. Neither a successful disconnect response nor an empty listing
+   proves closure. Require a matching signed hangup and independent absence.
+   A separate containment receipt can close the watch on an incomplete or
+   blocked call. It cannot qualify a request, notification or charge.
+5. On uncertainty, stop admission, restore the prior route, confirm the
+   original call's physical closure independently and reconcile both Jobs
+   and the command claim. Never replay an uncertain hangup. Preserve the
+   practice build and both audit trails. Prove the hard carrier limit with
+   both workers unavailable before any prospect demonstration.
 
 #### Private settlement after the call
 
