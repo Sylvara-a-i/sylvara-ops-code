@@ -1,5 +1,16 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Show pending restoration at either limit
+
+**Source tested.** The free-test owner added a [private operator handoff](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#prepare-the-operator-to-restore-the-line)
+for the 25th connected call or the 168-hour deadline. A quiet line gets
+a proposed UTC check. The observed cutoff gives the same pending action
+after a lost count response, late hangup or repeated check.
+
+**Held.** Qualify one isolated schedule, monitored operator receipt and
+independent original-line readback in Development. No schedule, alert,
+route change or automatic restoration was installed.
+
 ## December 20, 2026 — End the visit from Request
 
 **Source tested.** The tablet owner added the visit deadline and Stop to

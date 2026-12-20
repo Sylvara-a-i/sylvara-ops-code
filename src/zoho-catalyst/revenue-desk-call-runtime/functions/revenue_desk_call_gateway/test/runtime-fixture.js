@@ -143,7 +143,8 @@ function configurationRow(config, letter, rowId) {
   };
 }
 
-function authorizationRows(deployment, configurationVersion, letter, eventChainSecret, routeReadback = undefined) {
+function authorizationRows(deployment, configurationVersion, letter, eventChainSecret, routeReadback = undefined,
+  actualStartAt = '2026-08-20T12:00:00.000Z') {
   const suffix = letter.toLowerCase();
   const approvalKey = `approval_${suffix.repeat(64)}`;
   const activationSuffix = letter === 'A' ? 'c' : 'd';
@@ -151,8 +152,7 @@ function authorizationRows(deployment, configurationVersion, letter, eventChainS
   const route = routeFingerprint(routeFromRows(deployment, configurationVersion));
   const approvedAt = '2026-08-20T11:50:00.000Z';
   const routeObservedAt = '2026-08-20T11:59:00.000Z';
-  const actualStartAt = '2026-08-20T12:00:00.000Z';
-  const expiresAt = '2026-08-27T12:00:00.000Z';
+  const expiresAt = new Date(Date.parse(actualStartAt) + 168 * 3600_000).toISOString();
   Object.assign(deployment, {
     APPROVED_CONFIGURATION_VERSION_ID: configurationVersion.CONFIGURATION_VERSION_ID,
     APPROVAL_EVENT_KEY: approvalKey,

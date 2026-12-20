@@ -133,8 +133,13 @@ function createTerminalReader(input, runtime) {
   if (stopOnly) exact(input, ['binding', 'admissionKey', 'terminalKey', 'operatorKey',
     'observerKey', 'originalRoute', 'readStop', 'readRestoration']);
   const cutoffOnly = Object.hasOwn(input, 'automaticCutoff');
+  const includeManualRestoration = Object.hasOwn(input, 'includeManualRestoration');
+  if (includeManualRestoration) {
+    requireEvidence(Object.getOwnPropertyDescriptor(input, 'includeManualRestoration').value === true);
+  }
   if (cutoffOnly) {
-    admissionFields(input, ['binding', 'admissionKey', 'terminalKey', 'automaticCutoff']);
+    admissionFields(input, ['binding', 'admissionKey', 'terminalKey', 'automaticCutoff',
+      ...(includeManualRestoration ? ['includeManualRestoration'] : [])]);
     admissionFields(input.automaticCutoff, ['operatorKey', 'observerKey', 'originalRoute']);
   }
   const handlingOnly = Object.hasOwn(input, 'cutoffHandling');
@@ -232,6 +237,7 @@ function createTerminalReader(input, runtime) {
   const signerRefs = [admissionKey, terminalKey].map(key =>
     sha256(key.export({ format: 'der', type: 'spki' })));
   const restoredAt = automaticOnly || manual ? restorationReader(restoration) : null;
+  if (includeManualRestoration && !cutoffOnly) verifyAdmissionPins();
 
   async function approvedDeployment(admission) {
     const { deployment: d, activation } = await readDeployment(pin.deploymentId);
@@ -252,7 +258,7 @@ function createTerminalReader(input, runtime) {
     if (cutoffOnly || handlingOnly) return Object.freeze({ ...d, minimumCountVersion, activation });
     if (inventoryOnly || stopOnly) return Object.freeze({ ...d, minimumCountVersion });
     verifyWindow(d, admission);
-    return d;
+    return includeManualRestoration ? Object.freeze({ ...d, minimumCountVersion, activation }) : d;
   }
 
   function verifyWindow(d, admission) {
@@ -530,14 +536,19 @@ function createTerminalReader(input, runtime) {
       && names.every(name => Object.hasOwn(Object.getOwnPropertyDescriptor(value, name), 'value')));
   }
 
+  function verifyAdmissionPins() {
+    admissionFields(input, ['binding', 'admissionKey', 'terminalKey', 'admissionRef',
+      'readAdmission', 'readTerminal', 'admissionRestoration',
+      ...(includeManualRestoration ? ['includeManualRestoration'] : [])]);
+    admissionFields(input.admissionRestoration, ['operatorKey', 'observerKey', 'originalRoute']);
+    verifyRestorationBinding(input.admissionRestoration);
+  }
+
   async function admit(...args) {
     requireEvidence(args.length === 0 && typeof store.hasTelnyxAdmissionBlocker === 'function');
     // Check the public pins before any reservation or replay without giving
     // this worker the stop or restoration readers. Prior calls can still settle.
-    admissionFields(input, ['binding', 'admissionKey', 'terminalKey', 'admissionRef',
-      'readAdmission', 'readTerminal', 'admissionRestoration']);
-    admissionFields(input.admissionRestoration, ['operatorKey', 'observerKey', 'originalRoute']);
-    verifyRestorationBinding(input.admissionRestoration);
+    verifyAdmissionPins();
     const entry = await readEntry();
     const d = await live(entry);
     const snapshot = await isolated(d, true);
@@ -899,8 +910,16 @@ function createTerminalReader(input, runtime) {
       // completion. Verify the observed revision against its own evidence.
       const intake = Number(row?.CALL_VERSION) === 3 ? await find(keyFor('intake', admissionRef)) : null;
       countedWindow(entry, terminal, pair, receipt, row, intake, now(), await originalRequest(intake));
-      requireEvidence((await verifyAdmission()).countedCallKeys.includes(callKey));
-      return Object.freeze({ status: intake ? analysisStatus(intake) : 'ConnectedIntakeHeld', duplicate });
+      const started = now();
+      const current = await verifyAdmission();
+      requireEvidence(current.countedCallKeys.includes(callKey));
+      const result = { status: intake ? analysisStatus(intake) : 'ConnectedIntakeHeld', duplicate };
+      if (includeManualRestoration && current.testStatus === 'Completed') {
+        requireEvidence(current.row.ROWID === deployment.row.ROWID
+          && isDeepStrictEqual(current.activation, deployment.activation));
+        result.manualRestoration = (await automaticCutoffResult(started, current, admission)).manualRestoration;
+      }
+      return Object.freeze(result);
     }
     const prior = await find(eventKey);
     const owner = await find(conversation.EVENT_KEY);
@@ -958,7 +977,10 @@ function createTerminalReader(input, runtime) {
   async function checkAutomaticCutoff(...args) {
     requireEvidence(!args.length);
     const started = now();
-    const before = await approvedDeployment();
+    return automaticCutoffResult(started, await approvedDeployment());
+  }
+
+  async function automaticCutoffResult(started, before, admission) {
     requireEvidence(/^[1-9][0-9]*$/.test(String(before.row.ROWID))
       && before.coverageMode === 'AfterHoursOnly' && !before.rollbackClaimActive
       && ['Live', 'Completed'].includes(before.testStatus));
@@ -987,7 +1009,7 @@ function createTerminalReader(input, runtime) {
         // An ambiguous write can only converge by reading the actual winner.
       }
     }
-    const after = await approvedDeployment();
+    const after = await approvedDeployment(admission);
     requireEvidence(after.row.ROWID === before.row.ROWID && after.coverageMode === 'AfterHoursOnly'
       && isDeepStrictEqual(after.activation, before.activation)
       && !after.rollbackClaimActive && after.countVersion - before.countVersion >= after.handledCount - before.handledCount
@@ -997,12 +1019,33 @@ function createTerminalReader(input, runtime) {
     requireEvidence(at >= started && at - started <= config.maxSignatureAgeMs);
     if (live && !due && after.testStatus === 'Live') {
       activeAt(after, at);
-      return Object.freeze({ status: 'AutomaticCutoffNotDue', expiresAt: after.expiresAt });
+      const { expiresAt } = after;
+      if (!includeManualRestoration) return Object.freeze({ status: 'AutomaticCutoffNotDue', expiresAt });
+      // The Catalyst console accepts whole seconds. Never schedule a quiet
+      // line's only check early. Admission still closes at the exact instant.
+      const utc = new Date(Math.ceil(timestamp(expiresAt) / 1000) * 1000).toISOString();
+      const suffix = sha256(JSON.stringify([PURPOSE, 'cutoff-schedule/1', scope])).slice(0, 16);
+      const operatorSchedule = Object.freeze({
+        status: 'ScheduleUnverified', type: 'OneTime', timeZone: 'UTC',
+        date: utc.slice(0, 10), time: utc.slice(11, 19),
+        cronName: 'rdc' + suffix, jobName: 'rdj' + suffix, mode: 'automatic_cutoff', retries: 0,
+      });
+      return Object.freeze({ status: 'AutomaticCutoffNotDue', expiresAt, operatorSchedule });
     }
     requireAutomaticClosure(after);
     requireEvidence(live ? after.countVersion > before.countVersion
       : after.stoppedAt === before.stoppedAt && after.stopReason === before.stopReason);
+    // The cutoff row is the work item. Re-read it after a lost reply without
+    // dispatching anything. Late counts and key rotation cannot create a
+    // second request for this activation or prove restoration.
+    const manualRestoration = includeManualRestoration && Object.freeze({
+      status: 'ManualRestorationRequired', action: 'restore_original_handling',
+      instruction: 'Check the original line now. Restore its approved handling if needed, then verify test forwarding is off.',
+      requestId: sha256(JSON.stringify([PURPOSE, 'manual-restoration/1', scope])),
+      activationRef: scope, stoppedAt: after.stoppedAt, stopReason: after.stopReason,
+    });
     return Object.freeze({ status: 'AutomaticCutoffRestorationRequired',
+      ...(manualRestoration ? { manualRestoration } : {}),
       stoppedAt: after.stoppedAt, stopReason: after.stopReason, connectedCalls: after.handledCount,
       inFlightOvershoot: Math.max(0, after.handledCount - after.callLimit) });
   }
