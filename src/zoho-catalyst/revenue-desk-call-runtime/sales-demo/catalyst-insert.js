@@ -20,10 +20,22 @@ function snapshot(row, columns) {
   return copy;
 }
 
+// A node24 manifest and a patched build machine do not establish the
+// running Function's patch. Previously deployed workers can be older.
+function supportedRuntime() {
+  const version = process.versions?.node;
+  const parts = typeof version === 'string' && /^24\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(version);
+  if (!parts) return false;
+  const minor = Number(parts[1]);
+  const patch = Number(parts[2]);
+  return Number.isSafeInteger(minor) && Number.isSafeInteger(patch)
+    && (minor > 22 || (minor === 22 && patch >= 1));
+}
+
 // Apply the same transport checks before authenticating a tablet GET and
 // immediately before a write. The SDK caches its effective origin on load.
 function developmentSdkReady() {
-  if (process.env.X_ZOHO_CATALYST_ENVIRONMENT !== 'Development'
+  if (!supportedRuntime() || process.env.X_ZOHO_CATALYST_ENVIRONMENT !== 'Development'
     || process.env.ZC_SECURE?.toLowerCase() === 'override'
     || Object.hasOwn(process.env, 'X_ZOHO_CATALYST_REQ_RETRY')
     || process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' || process.env.NODE_DEBUG

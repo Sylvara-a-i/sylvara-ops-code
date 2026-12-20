@@ -358,6 +358,13 @@ function watchdogReader(scoped, connectionId) {
     || /^\/v2\/calls\/(?:[a-zA-Z0-9_-]|%3A){1,512}$/.test(path));
 }
 
+function callAction(path) {
+  check(typeof path === 'string');
+  const action = /^\/v2\/calls\/(?:[a-zA-Z0-9_-]|%3A){1,512}\/actions\/(answer|playback_start|gather|ai_assistant_start|hangup)$/.exec(path)?.[1];
+  check(action);
+  return action;
+}
+
 // The private host binds a fresh reader for each signed event. Only the
 // runtime owns the leg and command claim. The sender rechecks the original
 // approval again after any asynchronous credential lookup, before dispatch.
@@ -390,8 +397,8 @@ function bindVoiceReadback(settings) {
   }
   async function send({ method, path, body, signal }, beforePost) {
     check(method === 'POST' && typeof path === 'string' && signal instanceof AbortSignal && !signal.aborted);
-    const action = /^\/v2\/calls\/(?:[a-zA-Z0-9_-]|%3A){1,512}\/actions\/(answer|playback_start|gather|ai_assistant_start|hangup)$/.exec(path)?.[1];
-    check(action && isPlainObject(body));
+    const action = callAction(path);
+    check(isPlainObject(body));
     const packet = { method, path, body: structuredClone(body), signal };
     // Withdrawal must not strand a verified live leg. The runtime has
     // already consumed the exclusive disconnect claim for this hangup.
@@ -443,4 +450,4 @@ function bindTelnyxReadback(settings) {
 }
 
 module.exports = { bindTelnyxReadback, bindReceiptReadback, bindAssignmentReadback, bindVoiceReadback,
-  createTelnyxRouteReader, routeConfigurationDigest };
+  createTelnyxRouteReader, routeConfigurationDigest, callAction };

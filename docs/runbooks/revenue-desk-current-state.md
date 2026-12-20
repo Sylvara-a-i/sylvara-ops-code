@@ -1,5 +1,20 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Voice commands and expiry
+
+The demo owner connected the [private sender](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-command-connection)
+to the signed worker. A synthetic test revealed that a cold monitor
+could fail when Mail closed. It now checks the original leg independently.
+Two inspections after expiry sent one simulated disconnect. A changed
+grant, lost response or ambiguous reply cannot authorize a second send.
+
+The Development console offered header placement for a custom service.
+No such service was installed. The command connection, scoped access,
+approved line, deployed runtime version, physical disconnect and delivery
+remain unverified. Leave the practice operator and the read-only grant
+unchanged. The package check used three separate libraries and fake
+responses. No account credential was used or created for a command.
+
 ## December 20, 2026 — Assisted setup to inactive Telnyx review
 
 The setup owner connected the [private handoff review](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#review-the-inactive-telnyx-handoff)

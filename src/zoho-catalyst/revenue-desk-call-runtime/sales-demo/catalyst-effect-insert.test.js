@@ -21,7 +21,7 @@ const duplicate = { status: 'failure', data: { error_code: 'DUPLICATE_VALUE', me
 
 // Execute the installed SDK and the adapter together, with no network, host
 // configuration, token files, telemetry or real credentials in the VM.
-function fixture({ env = {}, version, environment = 'Development', freeze = true, scope, debug = false,
+function fixture({ env = {}, version, nodeVersion = '24.22.1', environment = 'Development', freeze = true, scope, debug = false,
   reply = wire => wire.respond(200, success) } = {}) {
   const requests = [];
   const forbidden = () => { throw new Error('Forbidden offline operation.'); };
@@ -73,7 +73,9 @@ function fixture({ env = {}, version, environment = 'Development', freeze = true
     [path.join(sdk, 'lib/utils/logger.js'), { LOGGER: { debug() {}, fine: forbidden, warn() {},
       logOptions: { enable_debug: debug, enable_fine: false } } }],
   ]);
-  const context = vm.createContext({ Buffer, process: { env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development', ...env } } });
+  const context = vm.createContext({ Buffer, process: {
+    versions: { node: nodeVersion }, env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development', ...env },
+  } });
   // A real transport failure shares the SDK's realm for its instanceof check.
   const transportError = new vm.Script("() => new Error('Synthetic transport loss.')").runInContext(context);
   function load(filename) {
@@ -128,6 +130,20 @@ sdkTest('the operator checks SDK destination and diagnostics before authenticati
     assert.equal(f.entered(), !Object.keys(options).length);
     if (!f.entered()) assert.equal(res.statusCode, 503);
     assert.equal(f.requests.length, 0);
+  }
+});
+
+sdkTest('the installed Node patch gates both operator entry and shared writes before any request', async () => {
+  for (const nodeVersion of [null, ['24.22.1'], '24.019.0', '24.022.1', '24.22.01', '24.22.1-rc.1',
+    '24.19.0', '24.21.99', '24.22.0', '22.23.4', '25.0.0', '24.22.1', '24.22.2', '24.24.0']) {
+    const allowed = ['24.22.1', '24.22.2', '24.24.0'].includes(nodeVersion);
+    const f = fixture({ nodeVersion });
+    const res = { setHeader() {}, end() {} };
+    await f.operator({ method: 'GET', url: '/prepare' }, res);
+    assert.equal(f.entered(), allowed);
+    if (!allowed) assert.equal(res.statusCode, 503);
+    assert.equal(await f.insert(), allowed ? 'success' : 'unknown');
+    assert.equal(f.requests.length, allowed ? 1 : 0);
   }
 });
 

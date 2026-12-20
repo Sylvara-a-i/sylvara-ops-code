@@ -1488,6 +1488,8 @@ function privateVoice(fixture) {
   const selector = { ...device.selector, visitKey: device.visitKey };
   const mode = 'development_voice_v04';
   const { connection, source } = managedRoute(host, device.visitKey, mode, '/v2/ai/conversations/' + f.record.conversation);
+  // The read and command grants must survive admission expiry for containment.
+  connection.expiresAt = NOW + 180000;
   const fetch = connection.fetch;
   connection.fetch = async (url, init) => {
     const path = url.slice('https://api.telnyx.com'.length);
@@ -1507,15 +1509,18 @@ function privateVoice(fixture) {
     } }) };
   const { accountRef } = host.telnyx.readback;
   const { maxCallMs, maxStepMs } = watch.settings;
+  const commandGrant = keyedDigest(keySecret, 'development-voice-grant-v1',
+    ['101', accountRef, 'voice_sender', NOW + 180000, 'Bearer ' + 'synthetic'.repeat(3)]);
   const permit = { ...selector, mode, accountRef, connectionId, commandConnection: 'voice_sender',
-    opensAt: NOW, expiresAt: approval.expiresAt, maxCallMs, maxStepMs, status: 'verified_active',
+    commandGrant, opensAt: NOW, expiresAt: approval.expiresAt, maxCallMs, maxStepMs, status: 'verified_active',
     internalOnly: true, costApproved: true, monitorReady: true, restorationReady: true };
+  const commandApp = { ...app, connections: () => ({ async getConnectionCredentials(link) {
+    assert.equal(link, 'voice_sender');
+    f.state.commandLookup?.();
+    return { headers: { Authorization: 'Bearer ' + 'synthetic'.repeat(3) }, parameters: {} };
+  } }) };
   const commands = { environment: 'Development', accountRef, connectionId: permit.commandConnection,
-    retries: 0, expiresAt: NOW + 180000, async prepare(signal) {
-      signal.throwIfAborted();
-      f.state.commandLookup?.();
-      return f.telnyx.request;
-    } };
+    retries: 0, expiresAt: NOW + 180000, app: commandApp, grantDigest: commandGrant };
   const { writer, auditor } = f.provider.options;
   const settings = { enabled: true, env, selector, origin: devOrigin, initialize: f.catalyst.initialize,
     now: f.config.now, timeoutMs: 5000, keySecret, eventSecret: f.config.eventSecret, plans: f.config.plans,
@@ -1544,10 +1549,26 @@ function privateVoice(fixture) {
   return { settings, permit, source, open };
 }
 
-function captureVoiceMail(t, f) {
+function captureVoiceTransport(t, f) {
   t.mock.method(require('node:https'), 'request', (url, init, receive) => {
     const request = new (require('node:events').EventEmitter)();
     request.end = body => {
+      const target = new URL(url);
+      if (target.origin === 'https://api.telnyx.com') {
+        assert.equal(target.search, '');
+        assert.equal(init.method, 'POST');
+        assert.equal(init.agent, false);
+        assert.equal(init.headers.Authorization, 'Bearer ' + 'synthetic'.repeat(3));
+        assert.equal(init.headers['Content-Length'], body.length);
+        assert.equal(init.signal.aborted, false);
+        const packet = { path: target.pathname, body: JSON.parse(body) };
+        f.telnyx.request(packet).then(reply => receive(Object.assign(
+          Readable.from([Buffer.from(JSON.stringify(reply.body))]),
+          { statusCode: reply.status, complete: true, headersDistinct: { 'content-type': ['application/json'] } }
+        ))).catch(error => request.emit('error', error));
+        return;
+      }
+      assert.equal(target.origin, 'https://api.catalyst.zoho.com');
       const sender = catalystSender({}, data => {
         f.state.submitted.push(data);
         if (f.state.lost) return request.emit('error', new Error('synthetic lost acknowledgment'));
@@ -1565,6 +1586,7 @@ test('private Development voice has no fallback for missing authorization, wrong
   assert.equal(createDevelopmentVoiceHost(), undefined);
   const worker = await unassignedWorker(t, undefined, true);
   const { f, init, post } = await callbackFixture(t, undefined, true, worker);
+  captureVoiceTransport(t, f);
   const { settings, open, permit } = privateVoice(worker);
   const { telnyx, writer } = settings;
   const edits = [
@@ -1574,12 +1596,20 @@ test('private Development voice has no fallback for missing authorization, wrong
     { auditor: writer.app }, { readPermit: settings.readConfirmation },
     { telnyx: { ...telnyx, request: f.telnyx.request } },
     { telnyx: { ...telnyx, commands: { ...telnyx.commands, retries: 1 } } },
+    { telnyx: { ...telnyx, commands: { ...telnyx.commands, expiresAt: permit.expiresAt } } },
+    { telnyx: { ...telnyx, commands: { ...telnyx.commands, grantDigest: null } } },
+    { telnyx: { ...telnyx, commands: { ...telnyx.commands, prepare: f.telnyx.request } } },
+    { telnyx: { ...telnyx, commands: { ...telnyx.commands, connectionId: 'synthetic_link' } } },
     { telnyx: { ...telnyx, commands: { ...telnyx.commands, connectionId: telnyx.readback.connection.connectionId } } },
   ];
   for (const edit of edits) {
     assert.throws(() => createDevelopmentVoiceHost({ ...settings, ...edit }, { ready: () => true }));
   }
   const voice = open();
+  const validUntil = telnyx.readback.connection.expiresAt;
+  telnyx.readback.connection.expiresAt = permit.expiresAt;
+  assert.throws(open);
+  telnyx.readback.connection.expiresAt = validUntil;
   const start = f.provider.state.attempts.length;
   permit.monitorReady = false;
   assert.equal(await post(init, { voice }), 409);
@@ -1593,7 +1623,7 @@ test('private Development voice has no fallback for missing authorization, wrong
 test('a private Development voice worker joins signed calls, multipart submission and cold alias display', async t => {
   const worker = await unassignedWorker(t, { companyName: 'Harbor West Plumbing' }, true);
   const { f } = worker;
-  captureVoiceMail(t, f);
+  captureVoiceTransport(t, f);
   const { open } = privateVoice(worker);
   const listener = open();
   assert.deepEqual(Object.keys(listener), ['callback', 'inspect', 'reconcileTerminal']);
@@ -1633,6 +1663,7 @@ test('private Development voice requires a live leg, original consent, permit an
   for (const fault of ['consent', 'approval', 'leg', 'late', 'stop', 'route', 'cost', 'reader']) {
     const worker = await unassignedWorker(t, undefined, true);
     const { open, permit, source, settings } = privateVoice(worker);
+    captureVoiceTransport(t, worker.f);
     worker.voice = open();
     const { f, init, post, device, watch } = await callbackFixture(t, undefined, true, worker);
     assert.equal(await post(init), 200);
@@ -1662,6 +1693,7 @@ test('private Development voice monitor can contain a revoked visit after a rest
   for (const reason of ['permit', 'route', 'stop']) {
     const worker = await unassignedWorker(t, undefined, true);
     const { open, permit, source } = privateVoice(worker);
+    captureVoiceTransport(t, worker.f);
     worker.voice = open();
     const { f, init, post, device } = await callbackFixture(t, undefined, true, worker);
     assert.equal(await post(init), 200);
@@ -1675,12 +1707,25 @@ test('private Development voice monitor can contain a revoked visit after a rest
   }
 });
 
+test('private Development voice retains one disconnect across permit expiry and cold inspection', async t => {
+  const worker = await unassignedWorker(t, undefined, true);
+  const { open, permit } = privateVoice(worker);
+  captureVoiceTransport(t, worker.f);
+  worker.voice = open();
+  const { f, init, post } = await callbackFixture(t, undefined, true, worker);
+  assert.equal(await post(init), 200);
+  f.state.at = permit.expiresAt;
+  await open().inspect();
+  await open().inspect();
+  assert.deepEqual(f.commands.map(row => row.action), ['answer', 'hangup']);
+});
+
 test('private Development voice checks final consent and withdrawal after the permit and sender lookups', async t => {
   for (const fault of ['stop', 'consent', 'mail', 'mailPermit', 'loss']) {
     await t.test(fault, async child => {
       const worker = await unassignedWorker(child, undefined, true);
       const { f, device } = worker;
-      captureVoiceMail(child, f);
+      captureVoiceTransport(child, f);
       const { open, settings, permit } = privateVoice(worker);
       const saved = settings.readPermit;
       let settling = false;
