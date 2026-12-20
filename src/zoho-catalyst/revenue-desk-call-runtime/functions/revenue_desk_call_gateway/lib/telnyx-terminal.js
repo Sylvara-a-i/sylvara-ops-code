@@ -137,6 +137,11 @@ function createTerminalReader(input, runtime) {
     admissionFields(input, ['binding', 'admissionKey', 'terminalKey', 'automaticCutoff']);
     admissionFields(input.automaticCutoff, ['operatorKey', 'observerKey', 'originalRoute']);
   }
+  const handlingOnly = Object.hasOwn(input, 'cutoffHandling');
+  if (handlingOnly) {
+    admissionFields(input, ['binding', 'admissionKey', 'terminalKey', 'cutoffHandling']);
+    admissionFields(input.cutoffHandling, ['operatorKey', 'observerKey', 'originalRoute', 'readRestoration']);
+  }
   const compareSources = Object.hasOwn(input, 'readCompleteScope');
   const verifySettlement = Object.hasOwn(input, 'readSettledSources');
   if (verifySettlement) requireEvidence(compareSources && typeof readSettledSources === 'function'
@@ -213,7 +218,7 @@ function createTerminalReader(input, runtime) {
     && pin.purpose === PURPOSE && pin.projectId === config.projectId && pin.sourceRevision === config.sourceRevision
     && runtime.isTelnyxDeployment(pin.deploymentId) && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(pin.deploymentId)
     && [pin.routeEvidenceRef, pin.accountRef, pin.assistantRef, pin.authorizationRef, pin.noticeRef].every(digest)
-    && (stopOnly || cutoffOnly || (inventoryOnly
+    && (stopOnly || cutoffOnly || handlingOnly || (inventoryOnly
       ? [readAdmissionInventory, readTerminalInventory].every(reader => typeof reader === 'function')
         && readAdmissionInventory !== readTerminalInventory
       : digest(admissionRef) && [readAdmission, readTerminal].every(reader => typeof reader === 'function')
@@ -244,7 +249,7 @@ function createTerminalReader(input, runtime) {
     // advances it again. Recovery and a separate stop can advance it further.
     const minimumCountVersion = activation.expectedDeploymentVersion + 1 + d.handledCount;
     requireEvidence(d.countVersion >= minimumCountVersion);
-    if (cutoffOnly) return Object.freeze({ ...d, minimumCountVersion, activation });
+    if (cutoffOnly || handlingOnly) return Object.freeze({ ...d, minimumCountVersion, activation });
     if (inventoryOnly || stopOnly) return Object.freeze({ ...d, minimumCountVersion });
     verifyWindow(d, admission);
     return d;
@@ -1013,6 +1018,33 @@ function createTerminalReader(input, runtime) {
           && cutoff < timestamp(d.expiresAt))));
   }
 
+  // Check the originating line immediately, even while a previously admitted
+  // call is still open. This proof cannot satisfy a settled inventory review.
+  function cutoffHandlingReader() {
+    const observeRoute = restorationReader(input.cutoffHandling);
+    async function closedSnapshot() {
+      const d = await approvedDeployment();
+      requireAutomaticClosure(d);
+      requireEvidence(d.coverageMode === 'AfterHoursOnly' && /^[1-9][0-9]*$/.test(String(d.row.ROWID))
+        && await readHold() === null);
+      return structuredClone({ row: d.row, activation: d.activation });
+    }
+    async function observeCutoffHandling(...args) {
+      requireEvidence(!args.length);
+      const started = now();
+      const before = await closedSnapshot();
+      const { ROWID, STOP_REASON, STOPPED_AT } = before.row;
+      const stopRef = seal('automatic-handling/1', scope, pin.activationEventKey, ROWID, STOP_REASON, STOPPED_AT);
+      const observedAt = await observeRoute(stopRef, Math.max(started, timestamp(STOPPED_AT)));
+      const after = await closedSnapshot();
+      const finished = now();
+      requireEvidence(isDeepStrictEqual(before, after) && finished >= observedAt
+        && finished - started <= config.maxSignatureAgeMs);
+      return Object.freeze({ status: 'OriginalHandlingObserved' });
+    }
+    return Object.freeze({ observeCutoffHandling });
+  }
+
   async function closedDeployment() {
     const d = await approvedDeployment();
     if (d.testStatus === 'Stopped') {
@@ -1640,6 +1672,7 @@ function createTerminalReader(input, runtime) {
     verifyRestorationBinding(input.automaticCutoff);
     return Object.freeze({ checkAutomaticCutoff });
   }
+  if (handlingOnly) return cutoffHandlingReader();
   if (stopOnly) return stopReader();
   if (inspectImport) return Object.freeze({ inspectImportedFinal: reconcileInventory });
   if (automaticOnly && !reconcileFinal) return Object.freeze({ observeAutomaticRestoration: reconcileInventory });

@@ -5,7 +5,7 @@ const { canonicalJson, checkpointKey, compareWatermark, makeBatchKey, minimizeFa
 const { REPORT_SOURCE_PAGE_SIZE } = require('../functions/analytics_sync/lib/catalyst-store');
 const { isReportAttemptBudget } = require('../functions/analytics_sync/lib/report-attempt-budget');
 const { checkpointState, checkpointVerificationPatch } = require('../functions/analytics_sync/lib/report-checkpoint-verification');
-const { queryClientCallDetails, queryClientReport, telnyxDraftSnapshot } =
+const { queryClientCallDetails, queryClientReport, telnyxCheckpointProjection, telnyxDraftSnapshot } =
   require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
 const { createRuntimeService, loadDeployment } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/runtime-service');
 const { deploymentFact, finalTestResultFact } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/analytics-outbox');
@@ -537,7 +537,15 @@ function takeTelnyxPacketSources(receipt) {
 }
 
 function createTelnyxPrivateDraftReader(options) {
-  return telnyxReader(options, false);
+  return telnyxReader(options, 'draft');
+}
+
+// The first read establishes what an independent owner may review. It must
+// never supply its own digest to the document reader or release a cohort.
+function createTelnyxFinalInspectionReader(options) {
+  requireCondition(exactKeys(options, ['runtimeStore', 'runtimeConfig', 'analyticsStore', 'inventory',
+    'crm', 'readCompleteScope', 'finalSourceDigest', 'now']));
+  return telnyxReader(options, 'inspect');
 }
 
 // Separate, private Development composition. A pair needs signed restoration
@@ -549,18 +557,19 @@ function createTelnyxPrivatePacketReader(options) {
     requireCondition(Object.isFrozen(runtimeConfig) &&
       isNativePdfRendererForProject(pdfRenderer, runtimeConfig?.projectId));
   }
-  return telnyxReader(options, true, pdfRenderer);
+  return telnyxReader(options, 'packet', pdfRenderer);
 }
 
 function telnyxReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, crm,
   readCompleteScope, finalSourceDigest, finalReadbackDigest, readOpportunityReview = null,
-  opportunityReviewDigest = null, now = Date.now } = {}, packet, pdfRenderer = null) {
+  opportunityReviewDigest = null, now = Date.now } = {}, mode, pdfRenderer = null) {
   const manual = Object.hasOwn(inventory ?? {}, 'manualRestoration');
-  const automatic = packet && !manual;
+  const automatic = mode !== 'draft' && !manual;
+  const digests = mode === 'inspect' ? [finalSourceDigest] : [finalSourceDigest, finalReadbackDigest];
   requireCondition(exactKeys(inventory, ['binding', 'admissionKey', 'terminalKey',
     'readAdmissionInventory', 'readTerminalInventory', ...(manual ? ['manualRestoration'] : []),
     ...(automatic ? ['automaticRestoration'] : [])])
-    && [finalSourceDigest, finalReadbackDigest].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))
+    && digests.every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))
     && runtimeConfig?.environment === 'development' && runtimeConfig.mailMode === 'dry_run'
     && typeof analyticsStore?.getReportCheckpoint === 'function' && typeof analyticsStore.listReportRows === 'function'
     && typeof now === 'function');
@@ -622,7 +631,7 @@ function telnyxReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, 
       const store = Object.freeze({
         unique: (...args) => source(() => runtimeStore.unique(...args)),
         queryBounded: (...args) => source(() => runtimeStore.queryBounded(...args)),
-        ...(packet && typeof runtimeStore.queryTelnyxReportGroup === 'function' ? {
+        ...(mode !== 'draft' && typeof runtimeStore.queryTelnyxReportGroup === 'function' ? {
           queryTelnyxReportGroup: (...args) => source(() => runtimeStore.queryTelnyxReportGroup(...args)),
         } : {}),
       });
@@ -670,7 +679,9 @@ function telnyxReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, 
       const verified = await service.reconcileFinalSources();
       budget.assertActive();
       const finishedAt = now();
-      const { cohort, details } = telnyxDraftSnapshot(verified, finalReadbackDigest, finishedAt);
+      const { cohort, details, canonicalDigest } = mode === 'inspect'
+        ? telnyxCheckpointProjection(verified, finishedAt)
+        : telnyxDraftSnapshot(verified, finalReadbackDigest, finishedAt);
       requireCondition(pass === 2 && Number.isSafeInteger(at) && at <= cohort.started && finishedAt - at <= 300_000);
       const facts = { deployment: [cohort.deployment], call: cohort.calls, final_test_result: [cohort.finalResult] };
       const scope = cohort.partition;
@@ -682,7 +693,7 @@ function telnyxReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, 
         observations[type] = observed.observedAt;
       }
       const verificationDigest = reportVerificationDigest({ scope, sourceDigest: cohort.fullHistoryDigest,
-        canonicalDigest: sha256(JSON.stringify({ ...details, capturedAt: null })),
+        canonicalDigest: canonicalDigest ?? sha256(JSON.stringify({ ...details, capturedAt: null })),
         recordTypes: summarizeTypes(facts, readbacks, observations), checkpoints: originals,
         verifiedAt: new Date(finishedAt).toISOString() }, finishedAt);
       // An earlier re-attestation covers all populated partitions at once.
@@ -700,6 +711,11 @@ function telnyxReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, 
             && row.STALE_AFTER_AT === populated[0].STALE_AFTER_AT && interval >= 300_000 && interval <= 86_400_000);
         } else requireCondition(row.LAST_RECONCILED_AT === row.LAST_SYNC_AT);
       }
+      if (mode === 'inspect') {
+        const { status, connectedCalls, inFlightOvershoot, finalReadbackDigest } = verified;
+        requireCondition(status === 'FinalSourcesReconciledReportHeld');
+        return Object.freeze({ status, connectedCalls, inFlightOvershoot, finalSourceDigest, finalReadbackDigest });
+      }
       const input = reportInput(scope, facts, checkpoints, readbacks, finishedAt);
       if (opportunityReview) {
         requireCondition(populated.every(row => row.LAST_SYNC_AT <= opportunityReview.review.reviewedAt));
@@ -710,7 +726,7 @@ function telnyxReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, 
           now: finishedAt, synthetic: true, audience: 'client', callDetails: details, opportunityReview,
           documentRevisionAt: Date.parse(opportunityReview?.review.reviewedAt ?? cohort.finalResult.SOURCE_MODIFIED_AT),
         };
-        if (packet) {
+        if (mode === 'packet') {
           packetInputs.set(input, Object.freeze({ details, review: opportunityReview, budget, pdfRenderer,
             revisionAt: options.documentRevisionAt, finalReadbackDigest, opportunityReviewDigest }));
           const { prepareFreeTestDocument } = require('./prepare-free-test-draft');
@@ -734,5 +750,5 @@ function telnyxReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, 
 }
 
 module.exports = { createReconciledFreeTestInputReader, createTelnyxSettledSourceReader, createTelnyxPrivateDraftReader,
-  createTelnyxPrivatePacketReader, takeTelnyxPacketSources, telnyxPacketContext,
+  createTelnyxFinalInspectionReader, createTelnyxPrivatePacketReader, takeTelnyxPacketSources, telnyxPacketContext,
   createTelnyxFinalSourceReader, createTelnyxCrmProjectionReader, createTelnyxOpportunityReviewReader, isTelnyxDraftReview };

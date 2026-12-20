@@ -1635,6 +1635,55 @@ async function preview(draft, limits = {}, signal) {
   } finally { budget.close(); }
 }
 
+test('final inspection reads signed restoration, settled Analytics and CRM without authorizing a packet', async t => {
+  const { createTelnyxFinalInspectionReader } =
+    require('../../../../revenue-desk-analytics/tools/read-reconciled-free-test-input');
+  for (const [count, manual] of [[0, false], [25, false], [1, true]]) await t.test(
+    (manual ? 'operator Stop' : 'automatic') + ' with ' + count + ' connections', async child => {
+      const { f, bind, rows, sources, prepared, inventory } = await summaryHandoff(child, count, manual);
+      await bind().stageSummary();
+      const { draft, guard, reads, batch } = await importFinal(f, sources, prepared, rows[0]);
+      const options = { ...draft, inventory };
+      const unchanged = () => structuredClone([f.host.store.rows, batch.store.rows, batch.store.checkpoints, batch.submissions]);
+      const before = unchanged();
+      const inspect = createTelnyxFinalInspectionReader(options);
+      const run = async reader => {
+        const budget = packetBudget();
+        try { return await reader({ budget }); }
+        finally { budget.close(); }
+      };
+      reads.reads.length = 0;
+      const result = await run(inspect);
+      assert.deepEqual(reads.reads, ['deployment', 'call', 'final_test_result']);
+      assert.deepEqual(result, { status: 'FinalSourcesReconciledReportHeld', connectedCalls: count, inFlightOvershoot: 0,
+        finalSourceDigest: prepared.finalSourceDigest, finalReadbackDigest: result.finalReadbackDigest });
+      assert.match(result.finalReadbackDigest, /^[a-f0-9]{64}$/);
+      assert.throws(() => telnyxDraftSnapshot(result, result.finalReadbackDigest, draft.now()));
+      assert.throws(() => createTelnyxFinalInspectionReader({ ...options, finalReadbackDigest: result.finalReadbackDigest }), draftHeld);
+      assert.throws(() => createTelnyxPrivatePacketReader(options), draftHeld);
+      const packet = createTelnyxPrivatePacketReader({ ...options, finalReadbackDigest: result.finalReadbackDigest });
+      assert.equal((await run(packet)).status, 'PrivatePacketSourcesHeld');
+      const checkpoint = [...batch.store.checkpoints.values()].find(row => row.RECORD_TYPE === 'deployment');
+      const originalCheckpoint = structuredClone(checkpoint);
+      for (const patch of [{ LAST_RECORD_KEY: id('wrong watermark') }, {
+        REPORT_VERIFICATION_DIGEST: id('unrelated'), VERSION: Number(checkpoint.VERSION) + 1,
+        STALE_AFTER_AT: new Date(Date.parse(checkpoint.STALE_AFTER_AT) + 60000).toISOString(),
+      }]) {
+        Object.assign(checkpoint, patch);
+        await assert.rejects(run(inspect), draftHeld);
+        delete checkpoint.REPORT_VERIFICATION_DIGEST;
+        Object.assign(checkpoint, originalCheckpoint);
+      }
+      const original = guard.confirmedOperationKey;
+      guard.confirmedOperationKey = id('superseding operation');
+      await assert.rejects(run(inspect), draftHeld);
+      guard.confirmedOperationKey = original;
+      reads.data.final_test_result[0].PAYLOAD_HASH = id('changed since inspection');
+      await assert.rejects(run(packet), draftHeld);
+      assert.deepEqual(unchanged(), before);
+    });
+});
+
 test('Telnyx private draft renders exact held synthetic ledger including a verified empty cohort', async () => {
   for (const empty of [false, true]) {
     const { f, batch, draft, review, reads } = await importedSources(empty);
@@ -5405,13 +5454,113 @@ test('private cutoff holds an unconfirmed expiry, changed deployment or overlapp
   }
 });
 
+function cutoffHandling({ f, cutoffInput, restoration }, changes = {}, extra = {}) {
+  const { binding, admissionKey, terminalKey } = cutoffInput;
+  return createRuntimeService({ ...f.host, telnyxTerminal: {
+    binding, admissionKey, terminalKey, cutoffHandling: { ...restoration, ...changes }, ...extra,
+  } });
+}
+
+test('cutoff handling is read-only and needs a confirmed closure and a fresh independent observation', async () => {
+  const fixture = stopFixture();
+  const { f, cutoff, cutoffInput, readRestoration } = fixture;
+  let first;
+  const check = cutoffHandling(fixture, { readRestoration: ref => first ??= readRestoration(ref) });
+  assert.deepEqual(Object.keys(check), ['observeCutoffHandling']);
+  assert.throws(() => cutoffHandling(fixture, { observerKey: admission.publicKey }), evidenceHeld);
+  assert.throws(() => cutoffHandling(fixture, { originalRoute: id('other') }), evidenceHeld);
+  assert.throws(() => cutoffHandling(fixture, {}, cutoffInput), evidenceHeld);
+  assert.throws(() => cutoffHandling(fixture, {}, inventoryInput(f)), evidenceHeld);
+  f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+  await assert.rejects(check.observeCutoffHandling(), evidenceHeld);
+  assert.equal(first, undefined);
+  assert.equal(f.deployment.TEST_STATUS, 'Live');
+  await cutoff().checkAutomaticCutoff();
+  const before = structuredClone(f.host.store.rows);
+  await assert.rejects(check.observeCutoffHandling(f.deployment.DEPLOYMENT_ID), evidenceHeld);
+  assert.deepEqual(await check.observeCutoffHandling(), { status: 'OriginalHandlingObserved' });
+  await assert.rejects(check.observeCutoffHandling(), evidenceHeld);
+  for (const changes of [{ forwarding: 'active' }, { originalRoute: id('other') }, { stopRef: id('other') },
+    { observedAt: f.clock.value - 1 }]) {
+    await assert.rejects(cutoffHandling(fixture, {
+      readRestoration: ref => readRestoration(ref, changes),
+    }).observeCutoffHandling(), evidenceHeld);
+  }
+  assert.deepEqual(f.host.store.rows, before);
+});
+
+test('cutoff handling can be checked on call 25 without treating a pending admission as settled', async () => {
+  const fixture = stopFixture();
+  const { f, automatic, cutoff, readRestoration } = fixture;
+  const indexes = Array.from({ length: 26 }, (_, i) => i + 1);
+  for (const i of indexes.slice(0, 24)) await f.connected(i);
+  await f.admit(25);
+  await f.admit(26);
+  await f.run(25);
+  assert.equal((await cutoff().checkAutomaticCutoff()).stopReason, 'call_limit_reached');
+  const journal = inventoryInput(f, indexes);
+  let early;
+  const before = structuredClone(f.host.store.rows);
+  const check = cutoffHandling(fixture, { readRestoration: ref => early = readRestoration(ref) });
+  assert.deepEqual(await check.observeCutoffHandling(), { status: 'OriginalHandlingObserved' });
+  await assert.rejects(automatic(journal).observeAutomaticRestoration(), evidenceHeld);
+  assert.deepEqual(f.host.store.rows, before);
+  await assert.rejects(f.admit(27), evidenceHeld);
+  await f.run(26);
+  await assert.rejects(automatic(journal, { readRestoration: () => early }).observeAutomaticRestoration(), evidenceHeld);
+  const [previous] = await early;
+  let final;
+  const result = await automatic(journal, { readRestoration: ref => {
+    final = ref;
+    return readRestoration(ref);
+  } }).observeAutomaticRestoration();
+  assert.notEqual(final.stopRef, previous.facts.stopRef);
+  assert.equal(result.connectedCalls, 26);
+  assert.equal(result.inFlightOvershoot, 1);
+  assert.equal(result.status, 'AutomaticRestorationObservedReportHeld');
+});
+
+test('cutoff handling holds a concurrent operator Stop, changed activation, physical row or clock drift', async () => {
+  for (const fault of ['stop', 'activation', 'row', 'stale']) {
+    const fixture = stopFixture();
+    const { f, cutoff, control, readRestoration } = fixture;
+    await control().holdAdmissions();
+    const stop = f.receipts.pop();
+    f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+    await cutoff().checkAutomaticCutoff();
+    let observations = 0;
+    const check = cutoffHandling(fixture, { readRestoration: async ref => {
+      observations++;
+      const proof = await readRestoration(ref);
+      if (fault === 'stop') f.receipts.push(stop);
+      if (fault === 'row') f.deployment.ROWID = '777';
+      if (fault === 'stale') f.clock.value += f.host.config.maxSignatureAgeMs + 1;
+      if (fault === 'activation') {
+        const { store, config } = f.host;
+        const activation = store.authorizationRows.find(row => row.EVENT_KEY === f.deployment.ACTIVATION_EVENT_KEY);
+        const data = JSON.parse(activation.EVENT_DATA_JSON);
+        data.controlBinding.idempotencyKey = '00000000-0000-4000-8000-000000000099';
+        activation.EVENT_DATA_JSON = JSON.stringify(data);
+        activation.PAYLOAD_FINGERPRINT = authorizationReceiptFingerprint(config.authorizationEventSecret,
+          activation.EVENT_DATA_JSON);
+      }
+      return proof;
+    } });
+    await assert.rejects(check.observeCutoffHandling(), evidenceHeld);
+    if (fault === 'stop') await assert.rejects(check.observeCutoffHandling(), evidenceHeld);
+    assert.equal(observations, 1);
+  }
+});
+
 test('automatic restoration covers expiry and late settlement with one signed pass, without a stop write', async () => {
-  const { f, automatic, readRestoration, cutoff } = stopFixture();
+  const fixture = stopFixture();
+  const { f, automatic, readRestoration, cutoff } = fixture;
   await f.admit();
   f.clock.value = Date.parse(f.deployment.EXPIRES_AT) + 5000;
   const closed = await cutoff().checkAutomaticCutoff();
   assert.equal(closed.stoppedAt, f.deployment.EXPIRES_AT);
   assert.equal(closed.connectedCalls, 0);
+  assert.deepEqual(await cutoffHandling(fixture).observeCutoffHandling(), { status: 'OriginalHandlingObserved' });
   let observed = 0;
   const options = { readRestoration: ref => { observed++; return readRestoration(ref); } };
   const journal = inventoryInput(f, [1]);

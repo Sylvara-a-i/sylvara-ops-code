@@ -1,5 +1,18 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Check the original line and inspect the final import
+
+**Source tested.** The free-test owner added an [immediate read of original handling](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#check-the-original-line-before-the-last-call-settles)
+after automatic cutoff. An admitted call may still settle. The reporting
+owner added a [separate final inspection](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#inspect-the-final-import-before-authorizing-an-archive)
+after settlement, renewed route observation, Analytics and CRM confirmation.
+It returns counts and digests for review. The later archive repeats the
+checks and requires independent authorization.
+
+**Held.** Neither operation changes a route or releases a document. Verify
+the actual originating line, signed restoration, exact settled calls,
+import and CRM guard in the approved environment before private review.
+
 ## December 20, 2026 — Bind demo workers to the current Catalyst invocation
 
 **Source tested.** The voice owner updated [five Development entries](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#assemble-separate-development-functions)
