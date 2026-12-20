@@ -5,7 +5,8 @@ const assert = require('node:assert/strict');
 const { generateKeyPairSync, sign } = require('node:crypto');
 const { canonicalJson, sha256, deploymentFact, callFact, createOutboxRow } = require('../lib/analytics-outbox');
 const { createRuntimeService, loadDeployment, resolverMetadata } = require('../lib/runtime-service');
-const { queryClientReport, isClientCallDetails, isTelnyxDraftDetails, telnyxDraftSnapshot } = require('../lib/reporting');
+const { queryClientReport, isClientCallDetails, isTelnyxDraftDetails, telnyxDraftSnapshot,
+  telnyxDraftCallbackRequests } = require('../lib/reporting');
 const { projectRawUsageEvidence } = require('../lib/raw-usage-evidence');
 const { createCatalystStore } = require('../lib/catalyst-store');
 const { keyedDigest } = require('../lib/security');
@@ -1524,9 +1525,10 @@ test('Telnyx private draft renders exact held synthetic ledger including a verif
     assert.match(result.html, /Synthetic Demo — No Live Calls/);
     assert.doesNotMatch(result.html, /telnyx_dev_v1_|call_[0-9a-f]|client_A|400000001|[0-9a-f]{64}/);
     assert.match(result.html, empty ? /callback \(0\)/ : /callback \(1\)/);
-    if (empty) assert.doesNotMatch(result.html, /C-0001/);
+    if (empty) assert.doesNotMatch(result.html, /C-0001|Callback requested/);
     else {
       assert.match(result.html, /C-0001/);
+      assert.match(result.html, /Callback requested<\/th><td>Yes/);
       assert.match(result.html, /Withheld — sensitive-data minimization/);
       assert.match(result.html, /Observed trigger<\/th><td>Unknown/);
     }
@@ -1537,6 +1539,50 @@ test('Telnyx private draft renders exact held synthetic ledger including a verif
     assert.deepEqual([f.host.store.rows, batch.store.rows, batch.submissions, batch.store.checkpoints], before);
     assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
   }
+});
+
+test('Telnyx private draft keeps equal-time callback choices on the signed calls across reordered reads', async () => {
+  const f = setup({ approvedZip: true });
+  await f.admit(1);
+  await f.admit(2);
+  await f.run(1);
+  await f.run(2);
+  assert.equal(f.calls[0].STARTED_AT, f.calls[1].STARTED_AT);
+  // Both calls require follow-up and have the same outcome. Store updates
+  // run in reverse display order, so an index join would swap the choices.
+  const [first, second] = [1, 2].sort((a, b) => f.calls[a - 1].CALL_KEY.localeCompare(f.calls[b - 1].CALL_KEY));
+  for (const index of [second, first]) {
+    f.clock.value += 1000;
+    await intakeService(f, intakeInput(f, index, { intake: { customerType: 'existing',
+      requestedAction: index === first ? 'information' : 'callback' } })).recordIntake();
+  }
+  assert.ok(f.calls[second - 1].UPDATED_AT < f.calls[first - 1].UPDATED_AT);
+  await expire(f);
+  const sources = await closedSources(f, [1, 2], inventoryInput(f, [2, 1], [1, 2]));
+  const prepared = await sources.service.prepareFinalSources();
+  const { review, draft, reads } = await importFinal(f, sources, prepared);
+  const verified = await review().reconcileFinalSources();
+  const { finalReadbackDigest } = verified;
+  assert.equal(verified.callbackRequests, 1);
+  assert.doesNotMatch(JSON.stringify([sources.settled, prepared, verified, reads.data]), /callbackRequestsByKey|callbackRequested/);
+  const render = () => preview({ ...draft, finalReadbackDigest });
+  const { result } = await render();
+  const records = result.html.split('<section class="call-detail">').slice(1);
+  assert.equal(records.length, 2);
+  for (const record of records) {
+    assert.match(record, /Outcome<\/th><td>Existing Customer/);
+    assert.match(record, /Flagged for Office Follow-Up<\/th><td>Yes/);
+    assert.match(record, /Completed Follow-Up<\/th><td>Unknown/);
+  }
+  assert.match(records[0], /C-0001.*Callback requested<\/th><td>No/);
+  assert.match(records[1], /C-0002.*Callback requested<\/th><td>Yes/);
+  // The same total cannot legitimize a different assignment.
+  for (const row of f.calls) {
+    const canonical = JSON.parse(row.CANONICAL_CALL_JSON);
+    canonical.callbackRequested = !canonical.callbackRequested;
+    row.CANONICAL_CALL_JSON = JSON.stringify(canonical);
+  }
+  await assert.rejects(render(), draftHeld);
 });
 
 test('Telnyx groups repeats only for a current private review without changing raw call outcomes', async () => {
@@ -1591,6 +1637,11 @@ test('Telnyx private draft details require a fresh original result, never a copy
   assert.equal(isTelnyxDraftDetails(details, { ...cohort.deployment, CLIENT_KEY: id('other') }, cohort.finalResult), false);
   assert.equal(isTelnyxDraftDetails(details, cohort.deployment, { ...cohort.finalResult, CALLS_CAPTURED: 2 }), false);
   const [row] = details.rows;
+  const callbacks = telnyxDraftCallbackRequests(details, cohort.deployment, cohort.finalResult);
+  assert.ok(Object.isFrozen(callbacks));
+  assert.equal(callbacks[row.fact.CALL_KEY], true);
+  assert.equal(telnyxDraftCallbackRequests(structuredClone(details), cohort.deployment, cohort.finalResult), null);
+  assert.doesNotMatch(JSON.stringify([cohort, details]), /callbackRequested|callbackRequestsByKey/);
   assert.ok([cohort, cohort.deployment, cohort.finalResult, details, details.rows, row, row.fact].every(Object.isFrozen));
   assert.deepEqual({ ...row, fact: undefined }, { fact: undefined, sourceVersion: 3,
     callerIntent: null, coverageTrigger: null, issueSummary: null, contentWithheld: true });
@@ -1807,6 +1858,7 @@ test('final sources and the private draft preserve all 26 calls when two settle 
   assert.equal(held.status, 'PrivateDraftHeld');
   assert.match(held.html, /1 already-admitted call.*above the 25-call limit/);
   assert.match(held.html, /callback \(26\)/);
+  assert.equal(held.html.match(/Callback requested<\/th><td>Yes/g).length, 26);
   assert.deepEqual([...new Set(held.html.match(/C-\d{4}/g))].sort(),
     indexes.map(index => 'C-' + String(index).padStart(4, '0')));
   assert.equal(used.analytics_read, 6);
@@ -2154,6 +2206,10 @@ test('signed dispositions settle mixed connected calls through private review wi
   assert.equal(result.status, 'PrivateDraftHeld');
   assert.match(result.html, /callback \(1\)/);
   assert.match(result.html, /C-0003/);
+  const records = result.html.split('<section class="call-detail">').slice(1);
+  assert.match(records[0], /Callback requested<\/th><td>Yes/);
+  assert.match(records[1], /Caller Abandoned.*Callback requested<\/th><td>No.*Office Follow-Up<\/th><td>Yes/);
+  assert.match(records[2], /Spam.*Callback requested<\/th><td>No.*Office Follow-Up<\/th><td>No/);
   assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
   assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'AwaitingSettlement');
 });

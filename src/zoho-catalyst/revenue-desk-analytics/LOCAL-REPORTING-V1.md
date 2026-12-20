@@ -74,6 +74,20 @@ The draft uses the signed, minimized calls from that pass. Keep request
 text withheld and distinguish callback intent from an office follow-up flag,
 delivery, acknowledgment and completed work.
 
+Each connected call in this preview shows **Callback requested** from
+the signed intake or final no-request decision. The private reader joins
+that choice on the opaque call key before sorting. A missing choice,
+changed assignment or mismatch with the total holds the draft. The
+in-memory lookup leaves Analytics columns, CRM summaries, serialized
+detail rows and checkpoint digests unchanged.
+
+For the synthetic check, give two existing customers the same start
+time and flag both calls for office review. Record a callback request
+only on the second call and process its intake first. Verify **No** on
+the first record, **Yes** on the second and **Unknown** for completed
+follow-up on both. Swapping those choices in storage without matching
+signed evidence must withhold the draft even when the total stays one.
+
 To review repeat calls, supply both `readOpportunityReview({ signal })`
 and a separately approved `opportunityReviewDigest`, or omit both. The
 independent reader returns only `bindingVerified`, `observedAt` in epoch

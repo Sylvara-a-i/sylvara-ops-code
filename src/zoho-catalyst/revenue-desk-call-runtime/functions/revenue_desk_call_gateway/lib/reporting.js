@@ -22,11 +22,16 @@ const telnyxDraftSnapshots = new WeakMap();
 // A private Telnyx preview cannot authorize the ordinary draft writer. Keep
 // separate provenance and never reconstruct missing request text or triggers.
 function telnyxDraftSnapshot(result, approvedReadbackDigest, asOfMs) {
-  const cohort = require('./telnyx-terminal').takeTelnyxDraftCohort(result);
+  const proof = require('./telnyx-terminal').takeTelnyxDraftCohort(result);
+  const { callbackRequestsByKey, ...cohort } = proof;
   const { partition, calls, started, finished } = cohort;
   invariant(result.finalReadbackDigest === approvedReadbackDigest && Number.isSafeInteger(asOfMs)
     && asOfMs >= finished && asOfMs - started <= 300_000,
   'REPORT_RECONCILIATION_REQUIRED', 'Telnyx draft requires a fresh approved readback.');
+  invariant(Object.keys(callbackRequestsByKey).length === calls.length
+    && calls.every(fact => typeof callbackRequestsByKey[fact.CALL_KEY] === 'boolean')
+    && calls.filter(fact => callbackRequestsByKey[fact.CALL_KEY]).length === result.callbackRequests,
+  'REPORT_RECONCILIATION_REQUIRED', 'Callback choices must match the verified call set.');
   const rows = calls.map(fact => Object.freeze({
     // Final reconciliation requires version 3 signed intake on every call.
     fact, sourceVersion: 3, callerIntent: null, issueSummary: null, coverageTrigger: null, contentWithheld: true,
@@ -36,14 +41,20 @@ function telnyxDraftSnapshot(result, approvedReadbackDigest, asOfMs) {
     clientKey: partition.CLIENT_KEY, deploymentKey: partition.DEPLOYMENT_KEY,
     configurationVersionId: partition.CONFIGURATION_VERSION, sourceRevision: partition.SOURCE_REVISION,
     callbackRequests: result.callbackRequests, rows: Object.freeze(rows) });
-  telnyxDraftSnapshots.set(details, cohort);
-  return Object.freeze({ cohort, details });
+  telnyxDraftSnapshots.set(details, proof);
+  return Object.freeze({ cohort: Object.freeze(cohort), details });
+}
+
+// Keep choices in the original in-memory proof. Serialized detail rows and
+// the existing checkpoint verification digest retain their historical shape.
+function telnyxDraftCallbackRequests(snapshot, deployment, finalResult) {
+  const proof = telnyxDraftSnapshots.get(snapshot);
+  return proof && isDeepStrictEqual(proof.deployment, deployment)
+    && isDeepStrictEqual(proof.finalResult, finalResult) ? proof.callbackRequestsByKey : null;
 }
 
 function isTelnyxDraftDetails(snapshot, deployment, finalResult) {
-  const proof = telnyxDraftSnapshots.get(snapshot);
-  return Boolean(proof && isDeepStrictEqual(proof.deployment, deployment)
-    && isDeepStrictEqual(proof.finalResult, finalResult));
+  return telnyxDraftCallbackRequests(snapshot, deployment, finalResult) !== null;
 }
 
 const DAY_MS = 86_400_000;
@@ -682,4 +693,4 @@ function reportToCsv(report) {
 }
 
 module.exports = { queryClientPortalCallCandidates, queryClientReport, queryClientCallDetails, isClientCallDetails,
-  telnyxDraftSnapshot, isTelnyxDraftDetails, reportToCsv, csvCell };
+  telnyxDraftSnapshot, isTelnyxDraftDetails, telnyxDraftCallbackRequests, reportToCsv, csvCell };
