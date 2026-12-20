@@ -575,6 +575,51 @@ class DevelopmentBuildTests(unittest.TestCase):
         """
         self.smoke_library(files, script)
 
+    def test_only_linked_builds_require_one_reviewed_revision(self):
+        for target, revisions in (("--operator", ["a" * 40]), ("--linked-operator", []),
+                                  ("--linked-operator", ["main"]), ("--linked-operator", ["a" * 39]),
+                                  ("--linked-operator", ["a" * 40, "b" * 40])):
+            args = ["builder", target, "--binding", "unused.json", "--output", "unused.zip"]
+            for revision in revisions:
+                args.extend(["--revision", revision])
+            with self.subTest(args=args), patch.object(sys, "argv", args), self.assertRaisesRegex(SystemExit, "--revision"):
+                builder.main()
+
+    def test_linked_pin_checks_shared_sources_and_relocates_only_the_reviewed_import(self):
+        revision = "a" * 40
+        head = subprocess.CompletedProcess([], 0, stdout=revision.encode())
+        original = f"require('../../{builder.FORM1_VALIDATOR}')".encode()
+        navigation = builder.FORM1_NAVIGATION
+        validator = builder.PACKAGED_VALIDATOR
+        route = "sales-demo/telnyx-route.js"
+        for saved in (False, True):
+            files = builder.source_files(linked_operator=True, saved_lead=saved)
+            originals = {name: (builder.RUNTIME / name).read_bytes() for name in files if name != validator}
+            originals[validator] = (builder.RUNTIME.parent / (builder.FORM1_VALIDATOR + ".js")).read_bytes()
+            self.assertIn(original, originals[navigation])
+            self.assertNotIn(original, files[navigation])
+            self.assertIn(b"require('./lead-form1-gateway')", files[navigation])
+
+            def verify(packaged):
+                payloads = [originals[name] for name in packaged] + [Path(builder.__file__).read_bytes(),
+                                                                   builder.LOCK.read_bytes()]
+                blobs = b"".join(f"{revision} blob {len(payload)}\n".encode() + payload + b"\n" for payload in payloads)
+                batch = subprocess.CompletedProcess([], 0, stdout=blobs)
+                with patch.object(subprocess, "run", side_effect=[head, batch]) as run:
+                    builder.verify_worker_source(packaged, revision)
+                requests = run.call_args.kwargs["input"].decode().splitlines()
+                self.assertIn(f"{revision}:./../{builder.FORM1_VALIDATOR}.js", requests)
+                self.assertNotIn(f"{revision}:./{validator}", requests)
+                self.assertEqual(len(requests), len(files) + 2)
+
+            verify(files)
+            for name in [navigation, validator, route] + ([builder.LEAD_SELECTION] if saved else []):
+                with self.subTest(saved=saved, name=name), self.assertRaisesRegex(SystemExit, "differ"):
+                    verify({**files, name: files[name] + b"\n// changed\n"})
+            originals[navigation] = originals[navigation].replace(original, b"require('./other')")
+            with self.assertRaisesRegex(SystemExit, "Stale Form 1"):
+                verify(files)
+
     def test_linked_operator_requires_a_separate_pinned_host_and_keeps_the_practice_build(self):
         raw = b"module.exports = Object.freeze({ resolveReader() { throw Error('unavailable'); } });"
         binding = {"operator": OPERATOR, "hostSha256": hashlib.sha256(raw).hexdigest()}
@@ -589,14 +634,14 @@ class DevelopmentBuildTests(unittest.TestCase):
             source, output = root / "binding.json", root / "test.zip"
             host = root / "linked-operator" / "private-display-host.js"
             source.write_bytes(builder.encode(binding))
-            args = ["builder", "--linked-operator", "--binding", str(source), "--output", str(output)]
+            args = ["builder", "--linked-operator", "--revision", "a" * 40, "--binding", str(source), "--output", str(output)]
 
             def manifest(files, stage, *modes):
                 self.assertNotIn(builder.PRIVATE_DISPLAY, files)
                 builder.add_manifest(files, *modes)
 
             with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
-                    patch.object(builder, "package", manifest):
+                    patch.object(builder, "package", manifest), patch.object(builder, "verify_worker_source") as pin:
                 with self.assertRaisesRegex(SystemExit, "Missing reviewed"):
                     builder.main()
                 host.parent.mkdir()
@@ -609,7 +654,11 @@ class DevelopmentBuildTests(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, "Unexpected private display"):
                         builder.private_display_host(hashlib.sha256(raw + content).hexdigest())
                 host.write_bytes(raw)
+                pin.reset_mock()
                 builder.main()
+                pin.assert_called_once()
+                self.assertEqual(pin.call_args.args[1], "a" * 40)
+                self.assertNotIn(builder.LEAD_SELECTION, pin.call_args.args[0])
             with zipfile.ZipFile(output) as archive:
                 files = {name: archive.read(name) for name in archive.namelist()}
             self.assertEqual(files.keys(), builder.LINKED_SOURCES | {
@@ -660,14 +709,14 @@ class DevelopmentBuildTests(unittest.TestCase):
             hosts.mkdir()
             (hosts / "private-display-host.js").write_bytes(display)
             private = hosts / "private-lead-host.js"
-            args = ["builder", "--linked-operator", "--binding", str(source), "--output", str(output)]
+            args = ["builder", "--linked-operator", "--revision", "b" * 40, "--binding", str(source), "--output", str(output)]
 
             def manifest(files, stage, *modes):
                 self.assertTrue(files.keys().isdisjoint({builder.PRIVATE_LEAD, builder.PRIVATE_DISPLAY}))
                 builder.add_manifest(files, *modes)
 
             with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
-                    patch.object(builder, "package", manifest):
+                    patch.object(builder, "package", manifest), patch.object(builder, "verify_worker_source") as pin:
                 with self.assertRaisesRegex(SystemExit, "Missing reviewed private saved Lead"):
                     builder.main()
                 private.write_bytes(lead + b" ")
@@ -682,7 +731,11 @@ class DevelopmentBuildTests(unittest.TestCase):
                 self.assertFalse(output.exists())
                 private.write_bytes(lead)
                 source.write_bytes(builder.encode(binding))
+                pin.reset_mock()
                 builder.main()
+                pin.assert_called_once()
+                self.assertEqual(pin.call_args.args[1], "b" * 40)
+                self.assertIn(builder.LEAD_SELECTION, pin.call_args.args[0])
             with zipfile.ZipFile(output) as archive:
                 files = {name: archive.read(name) for name in archive.namelist()}
             self.assertEqual(files.keys(), builder.LINKED_SOURCES | {

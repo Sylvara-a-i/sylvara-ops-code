@@ -1,5 +1,16 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Keep the linked iPad build on the reviewed revision
+
+**Source tested.** The tablet owner added a required build revision for
+both linked display variants. The [builder](../../src/zoho-catalyst/revenue-desk-call-runtime/scripts/build-demo-job.py)
+checks shared voice code, any relocated Form 1 dependency, the packaging
+script and SDK lock against the requested commit.
+
+**Held.** This changes future linked packages only. Retain the installed
+practice operator until the independent reader and exact private host
+are verified. A matching source package cannot authorize a call.
+
 ## December 20, 2026 — Check the original line and inspect the final import
 
 **Source tested.** The free-test owner added an [immediate read of original handling](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#check-the-original-line-before-the-last-call-settles)

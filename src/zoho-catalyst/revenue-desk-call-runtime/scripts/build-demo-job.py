@@ -416,15 +416,20 @@ def verify_worker_source(files, revision):
     git = ["git", "--no-replace-objects", "-C", str(RUNTIME)]
     head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, timeout=10)
     check(head.stdout.strip() == revision.encode(), "Checkout differs from the reviewed revision.")
-    requests = "".join(f"{revision}:./{name}\n" for name in inputs)
-    batch = subprocess.run([*git, "cat-file", "--batch"], input=requests.encode(), check=True,
+    # The linked package renames one shared validator. Read the original
+    # blob from the same commit, never a look-alike in the demo directory.
+    requests = []
+    for name in inputs:
+        original = f"../{FORM1_VALIDATOR}.js" if name == PACKAGED_VALIDATOR else name
+        requests.append(f"{revision}:./{original}\n")
+    batch = subprocess.run([*git, "cat-file", "--batch"], input="".join(requests).encode(), check=True,
                            capture_output=True, timeout=20)
     stream = io.BytesIO(batch.stdout)
     for name, packaged in inputs.items():
         header = stream.readline().split()
         check(len(header) == 3 and header[1] == b"blob" and header[2].isdigit(),
               "Untracked or missing worker input.")
-        content = stream.read(int(header[2])).replace(b"\r\n", b"\n")
+        content = normalized_source(name, stream.read(int(header[2])))
         if name == VOICE_MAIL:
             content = voice_mail_source(content)
         check(stream.read(1) == b"\n" and content == packaged.replace(b"\r\n", b"\n"),
@@ -432,16 +437,21 @@ def verify_worker_source(files, revision):
     check(not stream.read(), "Unexpected worker input.")
 
 
-def linked_source(name):
-    # Share Form 1's exact gateway validator without packaging the issuer,
-    # accepting arbitrary sibling imports or putting ../ in an archive path.
-    source = RUNTIME.parent / (FORM1_VALIDATOR + ".js") if name == PACKAGED_VALIDATOR else RUNTIME / name
-    data = safe(source).read_bytes().replace(b"\r\n", b"\n")
+def normalized_source(name, data):
+    """Apply the same reviewed import relocation to checkout and revision bytes."""
+    data = data.replace(b"\r\n", b"\n")
     if name == FORM1_NAVIGATION:
         dependency = f"require('../../{FORM1_VALIDATOR}')".encode()
         check(data.count(dependency) == 1, "Stale Form 1 gateway dependency.")
         data = data.replace(dependency, b"require('./lead-form1-gateway')")
     return data
+
+
+def linked_source(name):
+    # Share Form 1's exact gateway validator without packaging the issuer,
+    # accepting arbitrary sibling imports or putting ../ in an archive path.
+    source = RUNTIME.parent / (FORM1_VALIDATOR + ".js") if name == PACKAGED_VALIDATOR else RUNTIME / name
+    return normalized_source(name, safe(source).read_bytes())
 
 
 def collect_sources(entry, binding, sources, allow_transport):
@@ -584,9 +594,15 @@ def main():
     target.add_argument("--reader", action="store_true", help="Build a read-only check on demo_progress_check.")
     target.add_argument("--enrollment", action="store_true", help="Build the private demo_mail enrollment function.")
     target.add_argument("--mail-connection", action="store_true", help="Build only the private no-send Mail Job.")
+    parser.add_argument("--revision", action="append", help="Reviewed 40-character commit for --linked-operator only.")
     parser.add_argument("--binding", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    if args.linked_operator:
+        check(args.revision and len(args.revision) == 1 and re.fullmatch(r"[a-f0-9]{40}", args.revision[0]),
+              "Supply one reviewed --revision for --linked-operator.")
+    else:
+        check(args.revision is None, "--revision applies only to --linked-operator.")
     output = safe(args.output)
     check(output.is_relative_to(PRIVATE) and output.resolve().is_relative_to(PRIVATE.resolve())
           and output.parent.is_dir() and re.fullmatch(r"[\w.-]+\.zip", output.name)
@@ -600,6 +616,8 @@ def main():
     validate_binding(data, *modes)
     saved_lead = args.linked_operator and "savedLead" in data
     files = source_files(*modes, saved_lead=saved_lead)
+    if args.linked_operator:
+        verify_worker_source(files, args.revision[0])
     host = private_display_host(data["hostSha256"]) if args.linked_operator else None
     if saved_lead:
         check(binding.is_relative_to(PRIVATE), "Keep the saved Lead binding outside the source tree.")

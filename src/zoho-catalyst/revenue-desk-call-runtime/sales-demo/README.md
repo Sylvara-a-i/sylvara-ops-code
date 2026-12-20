@@ -734,16 +734,23 @@ host. No active host, account grant, call or Mail evidence is supplied here.
    conversation access decision, consent history, handling version and
    duration evidence, and final callback confirmation. Missing or withdrawn
    evidence must withhold the result.
-4. Use `python -B scripts/build-demo-job.py --linked-operator --binding <private-json> --output <private-zip>`
-   from the runtime directory. For telephone results alone supply exactly
+4. Use `python -B scripts/build-demo-job.py --linked-operator --revision <reviewed-commit> --binding <private-json> --output <private-zip>`
+   from the runtime directory. Use the full lowercase commit reviewed for
+   the workers. Both linked variants check the current checkout, packaged
+   source, builder and SDK lock against it. The saved Lead build checks
+   the original shared Form 1 validator and the one relocated import.
+   Keep this build revision separate from the visit revision. The practice
+   `--operator` command is unchanged. For telephone results alone supply exactly
    `operator` (the existing
    operator binding) and `hostSha256` (the independently reviewed lowercase
    SHA-256 of the exact host bytes). Use a new output path in `.codex-tmp`.
    The builder requires the matching file and checks syntax without running
    it. Inspect the full assembly and attest the host separately. A matching
    digest establishes file identity only.
-5. Before installation, verify that a missing host or mismatched digest
-   prevents packaging. In isolated Development check signed-out denial,
+5. Before installation, verify that a missing host, mismatched digest
+   or changed source prevents packaging. If any check fails, retain the
+   existing practice app and rebuild from the reviewed commit. In isolated
+   Development check signed-out denial,
    an unassigned practice visit, a linked call and an expired reader on a
    cold worker. An unavailable reader must hide the clean result and leave
    authenticated **Stop** available. Reopen the old display after Stop and
