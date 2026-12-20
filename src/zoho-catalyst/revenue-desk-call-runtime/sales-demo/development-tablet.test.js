@@ -584,6 +584,30 @@ test('the unassigned clean view explains a practice setup and never shows operat
   assert.doesNotMatch(render('prepare', { request: null, hasReader: true }), /Telephone routing is/);
 });
 
+test('only Operations measures hang-up to demo mailbox independently of send confirmation', () => {
+  const hangupAt = now - 65_000;
+  const base = { assignment: 'linked', linkedUntil: now + 5000, hangupAt,
+    request: { ...request, confirmedAt: hangupAt - 1000, callbackConfirmed: true } };
+  for (const ms of [0, 60_000, 60_001]) {
+    const delivery = { aliasOnly: true, status: 'uncertain', sylvaraObservedAt: hangupAt + ms };
+    const linked = { ...base, delivery };
+    const label = 'Hang-up to demo mailbox</dt><dd>' + (ms / 1000).toFixed(3) + ' s';
+    const html = render('operations', linked);
+    assert.ok(html.includes(label));
+    assert.match(html, /Inbox receipt<\/dt><dd>Unverified/);
+    assert.match(html, /Office acknowledgment<\/dt><dd>Unconfirmed/);
+    assert.doesNotMatch(html, /Hang-up to inbox/);
+    for (const page of ['request', 'display', 'prepare', 'sample', 'proof']) {
+      assert.doesNotMatch(render(page, linked), /Hang-up to demo mailbox/);
+    }
+    assert.doesNotMatch(render('operations', { ...linked, hangupAt: undefined }), /Hang-up to demo mailbox/);
+  }
+  for (const sylvaraObservedAt of [hangupAt - 1, now + 1, undefined]) {
+    const delivery = { aliasOnly: true, status: 'pending', sylvaraObservedAt };
+    assert.doesNotMatch(render('operations', { ...base, delivery }), /Hang-up to demo mailbox/);
+  }
+});
+
 test('only the current linked request can show a demo mailbox observation or request a stored update', () => {
   const checkRef = 'd'.repeat(64);
   const options = { assignment: 'linked', linkedUntil: now + 5000, checkRef, receiptRef: 'e'.repeat(64),

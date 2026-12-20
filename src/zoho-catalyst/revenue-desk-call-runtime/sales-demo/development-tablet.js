@@ -329,6 +329,8 @@ function deliveryPanel(delivery, now, office) {
       ['Inbox receipt', received ? 'Verified · ' + time(receivedAt) : 'Unverified'],
       ['Office acknowledgment', acknowledged ? 'Acknowledged · ' + time(acknowledgedAt) : 'Unconfirmed'],
       ['Human follow-up', 'Unverified'],
+      ...(alias && observed(office?.hangupAt)
+        ? elapsed('Hang-up to demo mailbox', delivery.sylvaraObservedAt - office.hangupAt) : []),
       ...(received && observed(office?.hangupAt) ? elapsed('Hang-up to inbox', receivedAt - office.hangupAt) : [])])}
     ${status === 'unclaimed' ? '<p>No notification claim was found for this test request. Sending remains off.</p>' : ''}
     ${closed ? '<p class="warning">Inbox check window closed. Review the original message. Do not resend.</p>' : ''}

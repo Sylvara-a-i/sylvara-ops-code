@@ -1,5 +1,19 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — private demo mailbox arrival
+
+The delivery owner prepared the [private arrival library](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-linked-operator).
+An isolated package test used synthetic signed metadata, lost the insert
+reply, then processed a duplicate on a fresh worker. One arrival remained
+and a fresh display read it without another send. Withdrawing authority
+during the challenge check prevented any new effect. Only Operations shows
+hang-up to demo mailbox timing. Independent inbox delivery and an office
+response still require their own evidence.
+
+No handler, Mail rule or key was installed. Keep the practice operator
+unchanged. Verify a protected reader, closed registration, actual limited
+payload, provider clocks and a cold iPad read before enabling this path.
+
 ## December 20, 2026 — shared Analytics checkpoints
 
 The reporting owner added [two checks before a new import](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#shared-checkpoint-ownership-during-a-successor-import).
