@@ -85,6 +85,8 @@ function validateAssistant(row, a) {
   const hook = row.tools.find(tool => tool.type === 'webhook')?.webhook;
   const expected = receptionistTemplate(a.model).finalTool.webhook;
   check(hook?.name === expected.name && hook.method === expected.method
+    // The assistant must wait for the final intake response before moving on.
+    && (!Object.hasOwn(hook, 'async') || hook.async === false)
     && typeof hook.description === 'string' && hook.description.trim().length > 0
     && hook.url === callbackUrls(new URL(a.webhookUrl).origin).tool
     && noFields(hook.query_parameters) && noFields(hook.path_parameters) && noFields(hook.preset_query_params)
@@ -122,11 +124,20 @@ function validateResources(resources, a, keySecret) {
     && ['audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp3'].includes(media.content_type.toLowerCase())
     && time(media.updated_at) <= a.observedAt
     && (media.expires_at === null || time(media.expires_at) > a.expiresAt));
-  const currentTool = validateAssistant(assistant, a);
-  const pinnedTool = validateAssistant(version, a);
-  // The full route digest pins both resources but does not prove they agree.
-  check(currentTool.description === pinnedTool.description
-    && isDeepStrictEqual(currentTool.headers, pinnedTool.headers));
+  validateAssistant(assistant, a);
+  validateAssistant(version, a);
+  // The digest pins both reads but could pin a contradictory pair. Compare
+  // the effective speech and call settings, ignoring labels and timestamps.
+  // Both tools are unique by type. Their response order is immaterial.
+  const tool = (row, type) => {
+    const value = row.tools.find(item => item.type === type);
+    // Omitted and explicitly false are both the synchronous contract.
+    return type === 'webhook' ? { ...value, webhook: { async: false, ...value.webhook } } : value;
+  };
+  const settings = ['instructions', 'greeting', 'llm_api_key_ref', 'voice_settings', 'transcription',
+    'interruption_settings', 'telephony_settings', 'privacy_settings'];
+  check(settings.every(key => isDeepStrictEqual(assistant[key], version[key]))
+    && ['webhook', 'hangup'].every(type => isDeepStrictEqual(tool(assistant, type), tool(version, type))));
   // Caller-specific or default rules can override the main version even
   // when both assistant reads match. Only an explicit empty list qualifies.
   exact(canary, ['assistant_id', 'rules', 'created_at', 'updated_at']);
@@ -157,13 +168,13 @@ function managedReader(connection, accountRef, now) {
       && unixMillis(now(), 'time') < unixMillis(expiresAt, 'expiry'));
   }
   current();
-  async function get({ method, path, signal }) {
+  async function get({ method, path, signal, end }) {
     current();
     signal.throwIfAborted();
-    check(method === 'GET');
+    check(method === 'GET' && (end === undefined || performance.now() < end));
     const url = 'https://api.telnyx.com' + path;
     const response = await connection.fetch(url, { method: 'GET', redirect: 'error',
-      headers: { accept: 'application/json' }, cache: 'no-store', signal });
+      headers: { accept: 'application/json' }, cache: 'no-store', signal, ...(end === undefined ? {} : { end }) });
     const reader = response?.body?.getReader();
     try {
       check(reader && response.status === 200 && !response.redirected
@@ -183,6 +194,7 @@ function managedReader(connection, accountRef, now) {
       signal.throwIfAborted();
       current();
       const body = parseTelnyxJson(Buffer.concat(chunks));
+      check(end === undefined || performance.now() < end);
       check(isPlainObject(body) && noItems(body.errors) && body.error == null);
       return { accountRef, status: 200, body };
     } finally {
@@ -240,8 +252,8 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
     async function approval(deadline, until) {
       deadline.throwIfAborted();
       managed?.current();
-      const rows = mode === 'development_assignment_v04'
-        ? await readApproval(ref, deadline, until) : await readApproval(ref, deadline);
+      const rows = mode === 'offline_synthetic_v04'
+        ? await readApproval(ref, deadline) : await readApproval(ref, deadline, until);
       managed?.current();
       deadline.throwIfAborted();
       check(Array.isArray(rows) && rows.length === 1);
@@ -351,10 +363,11 @@ function accountReaders(settings, mode, independent) {
   const { current, readRoute, client, guarded } = accountRoute(settings, mode,
     [telnyx.readConsent, callIndex.readEvidence, ...independent]);
   function scoped(allowed) {
-    return ({ method, path, signal }) => {
+    return ({ method, path, signal, end }) => {
+      const until = Math.min(end ?? Infinity, performance.now() + settings.timeoutMs);
       current();
-      check(typeof path === 'string' && allowed(path));
-      return client.get({ method, path, signal });
+      check(typeof path === 'string' && allowed(path) && performance.now() < until);
+      return client.get({ method, path, signal, end: until });
     };
   }
   return { current, scoped, readRoute, readConsent: guarded(telnyx.readConsent),

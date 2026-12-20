@@ -1577,14 +1577,16 @@ function privateVoice(fixture) {
   return { settings, permit, source, open };
 }
 
-function captureVoiceTransport(t, f, inventory) {
+function captureVoiceTransport(t, f, inventory, accounts = []) {
   t.mock.method(require('node:https'), 'request', (url, init, receive) => {
     const request = new (require('node:events').EventEmitter)();
     request.end = body => {
       const target = new URL(url);
       if (target.origin === 'https://api.telnyx.com') {
-        if (init.method === 'GET' && inventory) {
+        if (init.method === 'GET') {
           assert.equal(body, undefined);
+          const client = accounts.findLast(item => item.header === init.headers.Authorization);
+          if (client) return client.respond(url, init, receive).catch(error => request.emit('error', error));
           return inventory.reply(url, init, receive);
         }
         assert.equal(target.search, '');
@@ -1652,13 +1654,63 @@ test('private Development voice has no fallback for missing authorization, wrong
   assert.deepEqual(f.commands, []);
 });
 
+// Stand in only for the SDK grant and the remote service. Exercise the
+// actual HTTPS transport, including fresh lookups on a cold display.
+function managedInventory(fixture, target, mode) {
+  const { device } = fixture;
+  const host = target.settings ?? target.host;
+  const { accountRef, readApproval, connection } = host.telnyx.readback;
+  const selector = Object.freeze({ ...device.selector, visitKey: device.visitKey });
+  const link = 'reader_' + mode;
+  const header = 'Bearer ' + mode + '_synthetic';
+  const { expiresAt } = connection;
+  const grantDigest = keyedDigest(keySecret, mode + '/inventory-v1',
+    [selector.projectId, accountRef, link, expiresAt, header]);
+  const app = { config: Object.freeze({ projectId: selector.projectId, environment: 'Development' }),
+    credential: { strictScope: true, getCurrentUser: () => 'admin', getCurrentUserType: () => 'admin' },
+    connections: () => ({ async getConnectionCredentials(name) {
+      assert.equal(name, link);
+      client.logins++;
+      await client.duringLogin?.();
+      return { headers: { Authorization: client.header }, parameters: {} };
+    } }) };
+  const grant = Object.freeze({ app, connectionId: link, expiresAt, grantDigest });
+  const inventory = { ...selector, accountRef, mode, applicationId: connectionId, connectionId: link,
+    expiresAt, grantDigest, providerEnforced: true, readOnly: true };
+  const client = { header, inventory, logins: 0, paths: [], accesses: [],
+    async respond(url, init, receive) {
+      const path = url.slice('https://api.telnyx.com/'.length);
+      assert.equal(url, 'https://api.telnyx.com/' + path);
+      assert.equal(init.agent, false);
+      assert.equal(init.method, 'GET');
+      assert.deepEqual(init.headers, { Authorization: header, Accept: 'application/json' });
+      init.signal.throwIfAborted();
+      client.paths.push(path);
+      const response = await connection.fetch(url, { ...init, cache: 'no-store', redirect: 'error' });
+      client.onReply?.();
+      receive(Object.assign(Readable.fromWeb(response.body), { statusCode: response.status,
+        complete: client.complete ?? true, headersDistinct: { 'content-type': ['application/json'] } }));
+    } };
+  target.source.approval.inventory = inventory;
+  host.telnyx.readback = Object.freeze({ accountRef, readApproval, selector, grant, readAccess(ref, signal) {
+    signal.throwIfAborted();
+    assert.deepEqual(ref, { mode, visitKey: selector.visitKey, resource: ref.resource });
+    client.accesses.push(ref.resource);
+    if (client.revoked) return [];
+    return [{ status: 'verified_active', resource: ref.resource, inventory, expiresAt }];
+  } });
+  return client;
+}
+
 test('a private Development voice worker joins signed calls, multipart submission and cold alias display', async t => {
   const worker = await unassignedWorker(t, { companyName: 'Harbor West Plumbing' }, true);
   const { f } = worker;
   const inventory = assignmentInventory(worker);
   worker.bind = inventory.bind;
-  captureVoiceTransport(t, f, inventory);
-  const { open } = privateVoice(worker);
+  const voice = privateVoice(worker);
+  const { open } = voice;
+  const clients = [managedInventory(worker, voice, 'development_voice_v04')];
+  captureVoiceTransport(t, f, inventory, clients);
   const listener = open();
   assert.deepEqual(Object.keys(listener), ['callback', 'inspect', 'reconcileTerminal']);
   assert.ok(Object.isFrozen(listener));
@@ -1681,19 +1733,38 @@ test('a private Development voice worker joins signed calls, multipart submissio
   assert.equal(f.provider.state.attempts.filter(kind => kind === 'notification').length, 1);
   assert.deepEqual(f.commands.map(row => row.action), ['answer', 'playback_start', 'gather', 'ai_assistant_start', 'hangup']);
   assert.equal(f.rows('DemoVisits').length, 0);
-  const waiting = await linkedPage(managedDisplay(fixture).open(), '/request');
+  function display() {
+    const target = managedDisplay(fixture);
+    clients.push(managedInventory(fixture, target, 'development_receipt_v04'));
+    return target.open();
+  }
+  const waiting = await linkedPage(display(), '/request');
   assert.ok(waiting.body.includes(finalNumber));
   assert.doesNotMatch(waiting.body, /555-?0107|Received by Sylvara/);
   const postArrival = aliasPost(fixture);
-  const receipt = () => postArrival({}, { settings: managedReceipt(fixture, true).host,
-    arrivalHost: createDevelopmentAliasHost });
+  const receipt = () => {
+    const target = managedReceipt(fixture, true);
+    clients.push(managedInventory(fixture, target, 'development_alias_v04'));
+    return postArrival({}, { settings: target.host, arrivalHost: createDevelopmentAliasHost });
+  };
   assert.equal(await receipt(), 200);
   assert.equal(await receipt(), 200);
-  const result = await linkedPage(managedDisplay(fixture).open(), '/request');
+  const result = await linkedPage(display(), '/request');
   assert.match(result.body, /Received by Sylvara/);
   assert.match(result.body, /Harbor West Plumbing/);
   assert.doesNotMatch(result.body, /Acknowledged ·|Verified ·/);
   assert.equal(f.provider.state.attempts.filter(kind => kind === 'alias_arrival').length, 1);
+  assert.equal(clients.length, 5);
+  for (const client of clients) {
+    const { mode, visitKey } = client.inventory;
+    const singles = client.paths.filter(path => /^(v2\/ai\/conversations|v2\/calls|v2\/connections)\//.test(path));
+    assert.ok(singles.length > 0);
+    assert.equal(client.logins, (client.paths.length - singles.length) / 8 + singles.length);
+    for (const path of singles) {
+      if (mode !== 'development_voice_v04') assert.equal(path, 'v2/ai/conversations/' + f.record.conversation);
+      assert.ok(client.accesses.includes(keyedDigest(keySecret, mode + '/read-v1', [visitKey, path.slice(3)])));
+    }
+  }
 });
 
 test('private Development voice requires a live leg, original consent, permit and assignment after command lookup', async t => {
@@ -1729,8 +1800,10 @@ test('private Development voice requires a live leg, original consent, permit an
 test('private Development voice monitor can contain a revoked visit after a restart without another answer', async t => {
   for (const reason of ['permit', 'route', 'stop']) {
     const worker = await unassignedWorker(t, undefined, true);
-    const { open, permit, source } = privateVoice(worker);
-    captureVoiceTransport(t, worker.f);
+    const voice = privateVoice(worker);
+    const { open, permit, source } = voice;
+    const client = managedInventory(worker, voice, 'development_voice_v04');
+    captureVoiceTransport(t, worker.f, undefined, [client]);
     worker.voice = open();
     const { f, init, post, device } = await callbackFixture(t, undefined, true, worker);
     assert.equal(await post(init), 200);
@@ -1741,6 +1814,8 @@ test('private Development voice monitor can contain a revoked visit after a rest
     assert.equal(await open().inspect(), 'hold');
     assert.equal(await open().inspect(), 'hold');
     assert.deepEqual(f.commands.map(row => row.action), ['answer', 'hangup'], reason);
+    assert.ok(client.paths.includes('v2/connections/' + connectionId + '/active_calls'));
+    assert.ok(client.paths.some(path => path.startsWith('v2/calls/')));
   }
 });
 
@@ -1987,6 +2062,83 @@ function managedDisplay(fixture) {
   const open = () => createDevelopmentLinkedOperator(target.host, { initialize: fixture.device.initialize, ready: () => true });
   return { ...target, open };
 }
+
+test('managed inventory withholds the request when the account, visit or read access changes', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true });
+  const { f } = fixture;
+  const before = f.provider.state.attempts.length;
+  for (const reason of ['purpose', 'visit', 'truncated', 'rotation', 'version drift', 'withdrawn',
+    'late withdrawal', 'stalled']) {
+    await t.test(reason, async child => {
+      const display = managedDisplay(fixture);
+      const client = managedInventory(fixture, display, 'development_receipt_v04');
+      captureVoiceTransport(child, f, undefined, [client]);
+      if (reason === 'purpose') client.inventory.mode = 'development_voice_v04';
+      if (reason === 'visit') client.inventory.visitKey = 'a'.repeat(64);
+      if (reason === 'truncated') client.complete = false;
+      if (reason === 'rotation') client.header += '_rotated';
+      let tick = 0;
+      child.mock.method(performance, 'now', () => tick);
+      client.duringLogin = () => {
+        if (reason === 'version drift') display.host.telnyx.assistantVersionId = 'other-version';
+        if (!client.accesses.length) return;
+        if (reason === 'withdrawn') client.revoked = true;
+        if (reason === 'stalled') tick += display.host.timeoutMs + 1;
+      };
+      client.onReply = () => {
+        if (reason === 'late withdrawal' && client.accesses.length) client.revoked = true;
+      };
+      const page = await linkedPage(display.open(), '/request');
+      assert.ok(!page.body.includes(finalNumber));
+      assert.doesNotMatch(page.body, /Received by Sylvara|Fictional slow drain/);
+      if (['purpose', 'visit', 'rotation', 'version drift'].includes(reason)) assert.equal(client.paths.length, 0);
+      if (reason === 'truncated') assert.equal(client.paths.length, 8);
+      if (['withdrawn', 'late withdrawal', 'stalled'].includes(reason)) {
+        assert.ok(client.accesses.length > 0);
+        assert.equal(client.paths.includes(display.conversation.slice(1)), reason === 'late withdrawal');
+      }
+      assert.equal(f.provider.state.attempts.length, before);
+    });
+  }
+});
+
+test('managed visit monitor includes pre-login work in the original read deadline', async t => {
+  const worker = await unassignedWorker(t, undefined, true);
+  const voice = privateVoice(worker);
+  const client = managedInventory(worker, voice, 'development_voice_v04');
+  captureVoiceTransport(t, worker.f, undefined, [client]);
+  const monitor = voice.open();
+  let tick = 0;
+  t.mock.method(performance, 'now', () => {
+    const value = tick;
+    if (!tick) tick = voice.settings.timeoutMs * 0.6;
+    return value;
+  });
+  client.duringLogin = () => { tick += voice.settings.timeoutMs * 0.6; };
+  assert.equal(await monitor.inspect(), 'hold');
+  assert.equal(client.logins, 1);
+  assert.equal(client.paths.length, 0);
+  assert.equal(worker.f.commands.length, 0);
+});
+
+test('managed visit monitor cannot read with the command key or a substituted access reader', async t => {
+  const worker = await unassignedWorker(t, undefined, true);
+  const voice = privateVoice(worker);
+  const client = managedInventory(worker, voice, 'development_voice_v04');
+  captureVoiceTransport(t, worker.f, undefined, [client]);
+  const { telnyx } = voice.settings;
+  const grant = telnyx.readback;
+  telnyx.readback = Object.freeze({ ...grant, readAccess: telnyx.readConsent });
+  assert.throws(voice.open);
+  telnyx.readback = grant;
+  const commands = telnyx.commands;
+  commands.grantDigest = keyedDigest(keySecret, 'development-voice-grant-v1',
+    ['101', commands.accountRef, commands.connectionId, commands.expiresAt, client.header]);
+  assert.equal(await voice.open().inspect(), 'hold');
+  assert.equal(client.logins, 1);
+  assert.equal(client.paths.length, 0);
+  assert.equal(worker.f.commands.length, 0);
+});
 
 test('a managed arrival records once and a cold managed display verifies the route and conversation without writes', async t => {
   const fixture = await callbackRequest(t, { aliasOnly: true, deferTerminal: true });

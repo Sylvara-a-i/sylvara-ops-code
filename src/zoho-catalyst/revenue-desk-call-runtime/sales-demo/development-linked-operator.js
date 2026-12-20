@@ -21,7 +21,7 @@ function createDevelopmentLinkedOperator(reader, transport = sdk) {
   check(reader.mail?.aliasOnly === true);
   // The receipt factory verifies the branded writer-free alias store. No
   // listener, inbox credentials or office actions belong to the operator.
-  const readResult = createDevelopmentReceiptReader(reader);
+  const readResult = createDevelopmentReceiptReader(reader, transport.ready);
   check(typeof readResult === 'function');
   return operator(reader, transport, { readResult });
 }
@@ -35,7 +35,7 @@ function claimTransport(transport) {
 
 // The host owns the alias-only reader. Lead resolution must never choose
 // the telephone account, mailbox or the signing keys used for receipts.
-function bindDisplay(host, reader) {
+function bindDisplay(host, reader, ready) {
   if (reader === undefined) return {};
   const { keySecret, eventSecret } = reader;
   function current() {
@@ -46,7 +46,7 @@ function bindDisplay(host, reader) {
       && reader.keySecret === keySecret && reader.eventSecret === eventSecret);
   }
   current();
-  const read = createDevelopmentReceiptReader(reader);
+  const read = createDevelopmentReceiptReader(reader, ready);
   check(typeof read === 'function');
   function separate(lead) {
     check(![lead.keySecret, lead.claims.keySecret].some(key => key === keySecret || key === eventSecret));
@@ -62,7 +62,7 @@ function bindDisplay(host, reader) {
 function createDevelopmentSavedLeadOperator(lead, transport = sdk, reader) {
   if (lead?.enabled !== true) return undefined;
   const leadVisit = createSavedLeadVisit(lead, claimTransport(transport));
-  const { separate, readResult } = bindDisplay(lead, reader);
+  const { separate, readResult } = bindDisplay(lead, reader, transport.ready);
   separate?.(lead);
   return operator(lead, transport, { leadVisit, readResult, insertVisit: transport.insertVisit });
 }
@@ -77,7 +77,7 @@ function createDevelopmentResolvedOperator(host, transport = sdk, reader) {
   const { origin, operatorDigest, job: { projectId } } = binding;
   check(typeof now === 'function' && typeof resolve === 'function');
   const claims = claimTransport(transport);
-  const { separate, readResult } = bindDisplay(host, reader);
+  const { separate, readResult } = bindDisplay(host, reader, transport.ready);
   function current() {
     exact(host, names);
     check(host.enabled === true && host.env === env && host.now === now && host.resolve === resolve

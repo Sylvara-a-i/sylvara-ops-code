@@ -495,6 +495,54 @@ test('routing readback cannot be omitted, change since approval or interpret a 4
   assert.deepEqual(await f.read(ref), []);
 });
 
+test('both reviewed intake tools must wait for the server response', async () => {
+  for (const value of [false, true, 'false', 0, null, {}]) {
+    const { approval, resources, read } = setup();
+    for (const row of [resources.assistant, resources.version]) row.tools[1].webhook.async = value;
+    approval.configurationDigest = routeConfigurationDigest(keySecret, resources);
+    assert.equal((await read(ref)).length, value === false ? 1 : 0);
+  }
+  const { approval, resources, read } = setup();
+  resources.version.tools[1].webhook.async = false;
+  approval.configurationDigest = routeConfigurationDigest(keySecret, resources);
+  assert.equal((await read(ref)).length, 1);
+});
+
+test('a fresh review cannot pair different call behavior under the same assistant version ID', async () => {
+  for (const change of [
+    row => { row.instructions = 'Other synthetic instructions'; },
+    row => { row.greeting = 'Other synthetic greeting'; },
+    row => { row.llm_api_key_ref = 'other-fixture'; },
+    row => { row.voice_settings = { voice: 'other-voice' }; },
+    row => { row.transcription = { model: 'other-model' }; },
+    row => { row.interruption_settings = { enable: false }; },
+    row => { row.telephony_settings.time_limit_secs = 45; },
+    row => { row.privacy_settings.in_transit_data_locality = true; },
+    row => { row.tools[0].hangup = { description: 'Different synthetic stop behavior' }; },
+    row => { row.tools[1].timeout_ms = 2000; },
+    row => { row.tools[1].webhook.async = true; },
+  ]) {
+    const { approval, resources, read } = setup();
+    change(resources.version);
+    approval.configurationDigest = routeConfigurationDigest(keySecret, resources);
+    assert.deepEqual(await read(ref), []);
+  }
+});
+
+test('version labels, timestamps and inline tool order can differ without changing call behavior', async () => {
+  const { approval, resources, read } = setup();
+  for (const row of [resources.assistant, resources.version]) {
+    row.greeting = 'Synthetic greeting';
+    row.voice_settings = { voice: 'synthetic-voice' };
+    row.tools[0].hangup = { description: 'Synthetic stop' };
+  }
+  resources.version.version_name = 'Synthetic review';
+  resources.version.version_created_at = updated_at;
+  resources.version.tools.reverse();
+  approval.configurationDigest = routeConfigurationDigest(keySecret, resources);
+  assert.equal((await read(ref)).length, 1);
+});
+
 test('unsafe route, tool or privacy settings cannot be accepted even when included in a review digest', async () => {
   for (const change of [
     r => r.number.status = 'pending', r => r.number.phone_number = route.testCaller,

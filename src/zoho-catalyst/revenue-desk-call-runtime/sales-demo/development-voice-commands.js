@@ -58,7 +58,7 @@ function postOnce(path, body, authorization, signal, action) {
 
 // Only the voice host binds this private transport. The signed wire builds the
 // action-specific JSON. Bind those bytes before looking up the credential.
-function bindVoiceCommands(commands, now, keySecret) {
+function bindVoiceCommands(commands, now, keySecret, timeoutMs = 5000) {
   const { app, connectionId, expiresAt, accountRef, grantDigest } = commands;
   const { config, credential, connections } = app;
   const attempted = new Set();
@@ -87,20 +87,24 @@ function bindVoiceCommands(commands, now, keySecret) {
       attempted.add(id);
       const bytes = Buffer.from(JSON.stringify(body));
       check(bytes.length <= 8192);
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(Math.min(expiresAt - current(), 5000))]);
+      const budget = Math.min(expiresAt - current(), timeoutMs, 5000);
+      const end = performance.now() + budget;
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(budget)]);
+      function withinBudget() {
+        deadline.throwIfAborted();
+        current();
+        check(performance.now() < end);
+      }
       const authorization = bearer(await app.connections().getConnectionCredentials(connectionId));
-      deadline.throwIfAborted();
-      current();
+      withinBudget();
       // Reusing a connection name after rotation must not redirect an
       // outstanding permit to another key. Never learn the pin on first use.
       check(grantDigest === keyedDigest(keySecret, 'development-voice-grant-v1',
         [config.projectId, accountRef, connectionId, expiresAt, authorization]));
       await verifyClaim();
-      current();
-      deadline.throwIfAborted();
+      withinBudget();
       const reply = await postOnce(path, bytes, authorization, deadline, action);
-      deadline.throwIfAborted();
-      current();
+      withinBudget();
       return reply;
     } catch {
       throw new Error('Voice command outcome unavailable.');
