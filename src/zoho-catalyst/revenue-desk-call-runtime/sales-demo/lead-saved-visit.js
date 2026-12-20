@@ -28,18 +28,10 @@ function savedVisitKeys(grant, keySecret) {
   return { seal, slot, proof: seal('start') };
 }
 
-// CRM owns corrections. The trusted host supplies a separately approved,
-// already-saved version and two independent read-only clients. Neither the
-// browser nor a write response may select a record or advance its version.
-function createSavedLeadVisit(settings, claimTransport) {
-  if (settings?.enabled !== true) return undefined;
-  const names = ['enabled', 'env', 'binding', 'now', 'launch', 'keySecret', 'authorize', 'read', 'audit', 'claims'];
-  const optIn = Object.hasOwn(settings.launch, 'form1');
-  if (optIn) names.push('form1');
-  exact(settings, names);
-  const pins = names.map(name => settings[name]);
-  const { env, binding, now, keySecret, authorize, read, audit, claims } = settings;
-  const grant = structuredClone(settings.launch);
+// The independent selection reviewer and the tablet accept the same
+// immutable launch shape before either can reserve an action.
+function savedLaunchDefaults(grant) {
+  const optIn = Object.hasOwn(grant, 'form1');
   exact(grant, ['environment', 'crmEnvironment', 'projectId', 'operator', 'browser', 'predecessor', 'launchKey',
     'issuedAt', 'expiresAt', 'synthetic', 'automationContained', 'schemaVerified', 'serviceChoices', 'saved',
     ...(optIn ? ['form1'] : [])]);
@@ -50,10 +42,7 @@ function createSavedLeadVisit(settings, claimTransport) {
   const check = valid => requireState(valid, 409);
   check(grant.environment === 'Development' && grant.crmEnvironment === 'sandbox'
     && grant.synthetic === true && grant.automationContained === true && grant.schemaVerified === true
-    && typeof projectId === 'string' && ID.test(projectId) && projectId === binding.job.projectId
-    && operator === binding.operatorDigest && claims?.enabled === true && claims.projectId === projectId
-    && claims.env === env && typeof keySecret === 'string' && keySecret.length >= 32 && keySecret !== claims.keySecret
-    && [now, authorize, read, audit].every(fn => typeof fn === 'function') && new Set([authorize, read, audit]).size === 3
+    && typeof projectId === 'string' && ID.test(projectId)
     && [operator, browser, predecessor, launchKey, target.orgHash].every(value => typeof value === 'string' && HEX.test(value))
     && saved.environment === 'sandbox' && saved.eligible === true && saved.unconverted === true
     && target.module === 'Leads' && typeof target.leadId === 'string' && /^[1-9]\d{9,29}$/.test(target.leadId)
@@ -66,6 +55,33 @@ function createSavedLeadVisit(settings, claimTransport) {
       && name === name.trim() && !/[,<>\p{C}]/u.test(name)));
   const defaults = leadDefaults(saved.fields);
   check(defaults.companyName && (saved.fields.Services_Handled ?? []).every(name => serviceChoices.includes(name)));
+  if (optIn) {
+    exact(grant.form1, ['approvalId', 'destinationDigest']);
+    check([grant.form1.approvalId, grant.form1.destinationDigest].every(value => typeof value === 'string' && HEX.test(value)));
+  }
+  return defaults;
+}
+
+// CRM owns corrections. The trusted host supplies a separately approved,
+// already-saved version and two independent read-only clients. Neither the
+// browser nor a write response may select a record or advance its version.
+function createSavedLeadVisit(settings, claimTransport) {
+  if (settings?.enabled !== true) return undefined;
+  const names = ['enabled', 'env', 'binding', 'now', 'launch', 'keySecret', 'authorize', 'read', 'audit', 'claims'];
+  const optIn = Object.hasOwn(settings.launch, 'form1');
+  if (optIn) names.push('form1');
+  exact(settings, names);
+  const pins = names.map(name => settings[name]);
+  const { env, binding, now, keySecret, authorize, read, audit, claims } = settings;
+  const grant = structuredClone(settings.launch);
+  const defaults = savedLaunchDefaults(grant);
+  const { projectId, operator, browser, predecessor, launchKey, issuedAt, expiresAt, saved } = grant;
+  const { target } = saved;
+  const check = valid => requireState(valid, 409);
+  check(projectId === binding.job.projectId && operator === binding.operatorDigest
+    && claims?.enabled === true && claims.projectId === projectId && claims.env === env
+    && typeof keySecret === 'string' && keySecret.length >= 32 && keySecret !== claims.keySecret
+    && [now, authorize, read, audit].every(fn => typeof fn === 'function') && new Set([authorize, read, audit]).size === 3);
   // The opt-in must be part of the original sealed launch, before Start.
   // Installing an issuer later cannot upgrade a read-only visit.
   const form = optIn ? settings.form1 : {};
@@ -74,9 +90,7 @@ function createSavedLeadVisit(settings, claimTransport) {
   let navigate;
   if (optIn) {
     exact(form, formFields);
-    exact(grant.form1, ['approvalId', 'destinationDigest']);
-    check(form.enabled === true && typeof grant.form1.approvalId === 'string' && HEX.test(grant.form1.approvalId)
-      && grant.form1.destinationDigest === hash(accessPage)
+    check(form.enabled === true && grant.form1.destinationDigest === hash(accessPage)
       && [readApproval, issueOrResume, verifyIssued].every(fn => typeof fn === 'function')
       && new Set([authorize, read, audit, readApproval, issueOrResume, verifyIssued]).size === 6);
     navigate = form1Navigation(accessPage, target);
@@ -258,7 +272,15 @@ function createSavedLeadVisit(settings, claimTransport) {
     });
   }
 
-  return Object.freeze({ review: prepare, resume: prepare, attach, continuation, confirm() { check(false); } });
+  // Observe a late withdrawal and a competing Start together after the
+  // last tablet journal read. No CRM query is needed at this boundary.
+  async function assertIdle(actor) {
+    current(actor);
+    check(await io(() => authorize(structuredClone(grant))) === true);
+    current(actor);
+  }
+
+  return Object.freeze({ review: prepare, resume: prepare, attach, continuation, assertIdle, confirm() { check(false); } });
 }
 
-module.exports = { createSavedLeadVisit, savedVisitKeys };
+module.exports = { createSavedLeadVisit, savedLaunchDefaults, savedVisitKeys };

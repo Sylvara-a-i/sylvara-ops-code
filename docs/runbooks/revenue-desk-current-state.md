@@ -1,5 +1,22 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — one reviewed Lead per idle visit
+
+**v0.4 and v0.5 remain on hold.** The operator and onboarding owners
+connected the [selection reader](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#verify-a-saved-lead-selection)
+to synthetic saved Lead and assisted Form 1 checks. A competing selection
+cannot replace the original approval. Withdrawal during the last idle
+check held the preview or Start. Losing the selection during the final
+worker lookup prevented the first CRM write.
+
+The Development console accepted all three read-only lookup shapes with
+fictional keys and returned no matches. For the combined approval read,
+five valid rows and a sixth conflicting row supersede the earlier four
+and five. Verify real matches through the deployed SDK, independent
+permissions, the original CRM selection and physical iPad handoff.
+The practice entry point remains separate. No grant, hosted installation
+or additional submission resulted.
+
 ## December 19, 2026 — read-only conversion and Deal checks
 
 **v0.5 remains on hold.** The onboarding owner connected the

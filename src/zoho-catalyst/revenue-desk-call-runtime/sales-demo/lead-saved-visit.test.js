@@ -6,6 +6,8 @@ const { Readable } = require('node:stream');
 const { randomUUID } = require('node:crypto');
 const { createDevelopmentSavedLeadOperator, createDevelopmentResolvedOperator } = require('./development-linked-operator');
 const { createSavedForm1Authority, savedForm1Decision } = require('./lead-form1-authority');
+const { createLeadClaims } = require('./lead-claims');
+const { createSavedLeadSelection, savedLeadDecision } = require('./lead-selection');
 const { createSavedLeadVisit } = require('./lead-saved-visit');
 const { createAliasEffects, TABLE } = require('./catalyst-effects');
 const { createDevelopmentReceiptReader } = require('./development-receipt-reader');
@@ -70,7 +72,7 @@ function fixture(t, second = false) {
       state.onVisitRead?.();
       found = state.rows.filter(r => r.EVENT_KIND === 'visit').slice(-1);
     } else if (sql.includes('OPERATION_KEY IN (')) {
-      const match = /^SELECT \* FROM DemoOperatorEventsV1 WHERE OPERATION_KEY IN \(([^)]+)\) OR REVISION_KEY IN \(([^)]+)\) LIMIT 5$/.exec(sql);
+      const match = /^SELECT \* FROM DemoOperatorEventsV1 WHERE OPERATION_KEY IN \(([^)]+)\) OR REVISION_KEY IN \(([^)]+)\) LIMIT ([26])$/.exec(sql);
       if (!match) refuse('unexpected approval read');
       function keys(list, size) {
         const values = list.split(',');
@@ -78,11 +80,16 @@ function fixture(t, second = false) {
           || !values.every(value => /^'[a-f0-9]{64}'$/.test(value))) refuse('invalid approval selection');
         return values.map(value => value.slice(1, -1));
       }
-      const operations = keys(match[1], 8);
-      const revisions = keys(match[2], 7);
-      state.snapshots = (state.snapshots ?? 0) + 1;
-      state.onSnapshot?.();
-      found = state.rows.filter(r => operations.includes(r.OPERATION_KEY) || revisions.includes(r.REVISION_KEY)).slice(0, 5);
+      const selection = match[3] === '2';
+      const idle = selection && match[1].includes("'" + launch.predecessor + "'");
+      const operations = keys(match[1], selection ? (idle ? 3 : 2) : 10);
+      const revisions = keys(match[2], selection ? 2 : 9);
+      if (selection) state.onSelection?.();
+      else {
+        state.snapshots = (state.snapshots ?? 0) + 1;
+        state.onSnapshot?.();
+      }
+      found = state.rows.filter(r => operations.includes(r.OPERATION_KEY) || revisions.includes(r.REVISION_KEY)).slice(0, Number(match[3]));
     } else {
       const filters = [...sql.matchAll(/(OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})'/g)];
       if (!filters.length || !sql.startsWith('SELECT * FROM DemoOperatorEventsV1 WHERE ')) refuse('unexpected storage read');
@@ -357,29 +364,191 @@ test('a Form 1 offer expiring during final visit readback disappears without clo
   assert.equal(state.issues.length, 0);
 });
 
+function selectionFor({ lead, transport, app }, owner = randomUUID()) {
+  const review = { owner, launch: structuredClone(lead.launch) };
+  const settings = { enabled: true, env: lead.env, auditor: app(), review, now: lead.now,
+    claimKey: lead.claims.keySecret, selectionKey: hash('selection'), authorize: lead.authorize, timeoutMs: 3000 };
+  const open = () => createSavedLeadSelection(settings, transport.ready);
+  const handler = () => createDevelopmentResolvedOperator({ enabled: true, env: lead.env, binding: lead.binding,
+    now: lead.now, resolve: open().resolver(lead) }, transport);
+  const attempts = createLeadClaims(lead.claims, { ready: transport.ready, insert: transport.insertClaim });
+  const record = act => attempts.reserve(savedLeadDecision(review, settings.selectionKey, act));
+  return { settings, open, handler, record, attempts };
+}
+
+test('one saved Lead wins across browsers and workers, without writing a CRM identifier or reading a losing Lead', async t => {
+  const f = fixture(t);
+  const a = selectionFor(f);
+  const other = fixture(t, true);
+  const b = selectionFor({ ...f, lead: { ...f.lead, launch: other.lead.launch } });
+  const review = (host, headers) => f.page('/lead-review', undefined, headers, host.handler());
+  assert.equal((await review(a)).statusCode, 409);
+  assert.equal(await a.record('select'), 'inserted');
+  assert.equal(await b.record('select'), 'duplicate');
+  assert.equal((await review(b)).statusCode, 409);
+  assert.equal((await review(a, { cookie: '__Host-sylvara-visit=' + hash('different') })).statusCode, 409);
+  assert.equal((await review(selectionFor(f))).statusCode, 409);
+  assert.equal(f.state.reads.length, 0);
+  for (const value of [f.lead.launch.saved.target.leadId, f.lead.launch.browser, f.lead.launch.launchKey, 'Harbor']) {
+    assert.ok(!JSON.stringify(f.state.rows).includes(value));
+  }
+  const { proof, url } = await f.prepare(a.handler());
+  const cold = selectionFor(f, a.settings.review.owner);
+  const begun = await f.page('/start', { ...start, proof }, undefined, cold.handler());
+  assert.equal(begun.statusCode, 303);
+  assert.equal((await f.page(url, undefined, undefined, a.handler())).statusCode, 409);
+  assert.equal(await a.record('withdraw'), 'inserted');
+  const manage = await f.page('/prepare', undefined, undefined, cold.handler());
+  assert.equal((await f.page('/stop', { proof: manage.proof }, undefined, cold.handler())).statusCode, 303);
+  assert.equal((await review(a)).statusCode, 409);
+  assert.equal(f.state.rows.filter(row => row.EVENT_KIND === 'visit').length, 2);
+});
+
+test('a missing selection, partial index conflict, withdrawal or changed saved version holds the preview', async t => {
+  const f = fixture(t);
+  const a = selectionFor(f);
+  const { settings, open, handler, record } = a;
+  const { state, page, lead } = f;
+  const review = () => page('/lead-review', undefined, undefined, handler());
+  assert.equal(createSavedLeadSelection(), undefined);
+  assert.throws(() => createSavedLeadSelection({ ...settings, selectionKey: settings.claimKey }, () => true));
+  assert.throws(() => open().resolver({ ...lead, read: lead.authorize }));
+  assert.throws(() => open().resolver({ ...lead, keySecret: settings.selectionKey }));
+  assert.throws(() => savedLeadDecision(settings.review, settings.selectionKey, 'renew'));
+  assert.equal(await record('select'), 'inserted');
+  const row = state.rows[0];
+  for (const patch of [{ CONTENT: '{}' }, { OPERATION_KEY: hash('conflict') }, { REVISION_KEY: hash('conflict') }]) {
+    state.rows[0] = { ...row, ...patch };
+    assert.equal((await review()).statusCode, 409);
+  }
+  state.rows[0] = row;
+  state.rows.push({ ...row, ROWID: '333' });
+  assert.equal((await review()).statusCode, 409);
+  state.rows.pop();
+  const changed = structuredClone(lead.launch);
+  changed.saved.fields.Company = 'Meadow Plumbing';
+  await assert.rejects(open().authorize(changed));
+  await assert.rejects(open().authorize(lead.launch, AbortSignal.abort()));
+  assert.equal(state.reads.length, 0);
+  assert.equal(await record('withdraw'), 'inserted');
+  const veto = state.rows.pop();
+  state.onAudit = () => state.rows.push(veto);
+  const denied = await review();
+  assert.ok(denied.statusCode >= 400);
+  assert.doesNotMatch(denied.body, /Harbor|Meadow/);
+  assert.equal(await record('select'), 'duplicate');
+  assert.equal((await review()).statusCode, 409);
+  assert.deepEqual(state.reads, ['read', 'audit']);
+});
+
+test('withdrawal during Start consumes the visit claim without publishing a visit', async t => {
+  const f = fixture(t);
+  const { handler, record } = selectionFor(f);
+  assert.equal(await record('select'), 'inserted');
+  const { proof } = await f.prepare(handler());
+  assert.equal(await record('withdraw'), 'inserted');
+  const veto = f.state.rows.pop();
+  f.state.onClaim = () => f.state.rows.push(veto);
+  const begin = () => f.page('/start', { ...start, proof }, undefined, handler());
+  assert.ok((await begin()).statusCode >= 400);
+  assert.equal((await begin()).statusCode, 409);
+  assert.deepEqual(f.state.rows.map(row => row.EVENT_KIND), ['lead_claim', 'lead_claim', 'lead_claim']);
+});
+
+test('replacing the private host during a read or Start cannot disclose a Lead or save the visit', async t => {
+  for (const changed of ['enabled', 'authorize', 'audit', 'launch', 'review', 'start']) {
+    const f = fixture(t);
+    const { handler, record, settings } = selectionFor(f);
+    assert.equal(await record('select'), 'inserted');
+    const { proof, url } = await f.prepare(handler());
+    const startNow = changed === 'start';
+    f.state[startNow ? 'onClaim' : 'onAudit'] = () => {
+      if (changed === 'review') settings.enabled = false;
+      else if (changed === 'launch') f.lead.launch = structuredClone(f.lead.launch);
+      else if (changed === 'enabled' || startNow) f.lead.enabled = false;
+      else f.lead[changed] = () => true;
+    };
+    const result = await f.page(startNow ? '/start' : url, startNow ? { ...start, proof } : undefined, undefined, handler());
+    assert.ok(result.statusCode >= 400, changed);
+    assert.doesNotMatch(result.body, /Harbor/);
+    assert.equal(f.state.rows.filter(r => r.EVENT_KIND === 'visit').length, 0);
+  }
+});
+
+test('the final idle check includes a competing Start and a withdrawal after the last visit lookup', async t => {
+  for (const submit of [true, false]) {
+    for (const withdraw of [true, false]) {
+      const f = fixture(t);
+      const { handler, record } = selectionFor(f);
+      assert.equal(await record('select'), 'inserted');
+      const { proof, url } = await f.prepare(handler());
+      assert.equal(await record('withdraw'), 'inserted');
+      const veto = f.state.rows.pop();
+      const conflict = withdraw ? veto : { ...veto, OPERATION_KEY: f.lead.launch.predecessor, REVISION_KEY: hash('peer') };
+      let visits = 0;
+      f.state.onVisitRead = () => {
+        if (++visits === (submit ? 6 : 5)) f.state.onSelection = () => {
+          f.state.onSelection = undefined;
+          f.state.rows.push(conflict);
+        };
+      };
+      const result = await f.page(submit ? '/start' : url, submit ? { ...start, proof } : undefined, undefined, handler());
+      assert.ok(f.state.rows.includes(conflict));
+      assert.equal(result.statusCode, 409);
+      assert.doesNotMatch(result.body, /Harbor/);
+      assert.equal(f.state.rows.filter(r => r.EVENT_KIND === 'visit').length, 0);
+    }
+  }
+});
+
+test('late, replaced and cancelled selection checks cannot release a saved launch', async t => {
+  const f = fixture(t);
+  const { settings, open, record } = selectionFor(f);
+  const { state, lead } = f;
+  assert.equal(await record('select'), 'inserted');
+  const pending = Promise.withResolvers();
+  const late = createSavedLeadSelection({ ...settings, timeoutMs: 5, authorize: () => pending.promise }, () => true);
+  let count = 0;
+  state.onSelection = () => { count++; };
+  await assert.rejects(late.authorize(lead.launch));
+  pending.resolve(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(count, 0);
+  const read = open().authorize;
+  const controller = new AbortController();
+  state.onSelection = () => controller.abort();
+  await assert.rejects(read(lead.launch, controller.signal));
+  state.onSelection = () => { settings.auditor.credential = f.app().credential; };
+  await assert.rejects(read(lead.launch));
+  state.onSelection = () => { state.at = lead.launch.expiresAt; };
+  await assert.rejects(open().authorize(lead.launch));
+});
+
 async function reviewedBridge(t) {
   const { fixture: issuer } =
     require('../../revenue-leak-test-request-form/functions/revenue_leak_test_request_form/test/saved-lead-fixture');
-  const { createLeadClaims } = require('./lead-claims');
   const f = fixture(t);
   authorizeForm(f);
   const { lead, transport, state, row, page, prepare } = f;
-  const handler = createDevelopmentResolvedOperator({ enabled: true, env: lead.env, binding: lead.binding,
-    now: lead.now, resolve: () => lead }, transport);
+  const selection = selectionFor(f);
+  assert.equal(await selection.record('select'), 'inserted');
+  const handler = selection.handler();
   const { proof } = await prepare(handler);
   const started = await page('/start', { ...start, proof }, undefined, handler);
   assert.equal(started.statusCode, 303);
-  const revision = state.rows[1].REVISION_KEY;
-  const visitClaim = JSON.parse(state.rows[0].CONTENT).content;
+  const revision = state.rows[2].REVISION_KEY;
+  const visitClaim = JSON.parse(state.rows[1].CONTENT).content;
   const permission = { purpose: 'assisted_form1', status: 'verified_active', launch: structuredClone(lead.launch),
     revision, visitClaim, issuedAt: state.at, expiresAt: state.at + 120000 };
   const worker = issuer(lead.launch, gateway);
   worker.record = row;
-  const attempts = createLeadClaims(lead.claims, { ready: transport.ready, insert: transport.insertClaim });
+  const { attempts } = selection;
   worker.options.attempts = attempts;
   const review = { owner: randomUUID(), permit: structuredClone(worker.options.permit), permission };
   const settings = { enabled: true, env: lead.env, auditor: f.app(), review, keySecret: lead.keySecret,
-    claimKey: lead.claims.keySecret, decisionKey: hash('review'), authorize: lead.authorize, now: lead.now, timeoutMs: 3000 };
+    claimKey: lead.claims.keySecret, decisionKey: hash('review'), authorize: lead.authorize,
+    selectionKey: selection.settings.selectionKey, selectionOwner: selection.settings.review.owner,
+    now: lead.now, timeoutMs: 3000 };
   const record = act => attempts.reserve(savedForm1Decision(review, settings.decisionKey, act));
   const authority = () => createSavedForm1Authority(settings, transport.ready);
   const reader = authority();
@@ -396,7 +565,7 @@ async function reviewedBridge(t) {
   const button = async () => action((await page('/request', undefined, undefined, handler)).body);
   const post = proof => page('/lead-continue', { proof }, undefined, handler);
   const ref = { projectId, launchKey: lead.launch.launchKey, approvalId: lead.launch.form1.approvalId };
-  return { ...f, worker, record, button, post, settings, reader, ref, handler };
+  return { ...f, worker, record, button, post, settings, reader, ref, handler, selection };
 }
 
 test('the resolved tablet and the separate Form 1 worker agree on one independently approved session', async t => {
@@ -421,8 +590,8 @@ test('the resolved tablet and the separate Form 1 worker agree on one independen
 });
 
 test('a withdrawal, Stop or changed authority during the worker lookup prevents the first write', async t => {
-  for (const change of ['withdraw', 'stop', 'changed permit', 'lost decision']) {
-    const { state, worker, record, button, post, page, handler, settings } = await reviewedBridge(t);
+  for (const change of ['withdraw', 'withdraw selection', 'stop', 'changed permit', 'lost decision']) {
+    const { state, worker, record, button, post, page, handler, settings, selection } = await reviewedBridge(t);
     assert.equal(await record('approve'), 'inserted');
     const proof = await button();
     assert.ok(proof);
@@ -431,6 +600,8 @@ test('a withdrawal, Stop or changed authority during the worker lookup prevents 
       state.beforeWorker = undefined;
       if (change === 'withdraw') {
         assert.equal(await record('withdraw'), 'inserted');
+      } else if (change === 'withdraw selection') {
+        assert.equal(await selection.record('withdraw'), 'inserted');
       } else if (change === 'stop') {
         const manage = await page('/prepare', undefined, undefined, handler);
         const stop = await page('/stop', { proof: manage.proof }, undefined, handler);
@@ -438,7 +609,7 @@ test('a withdrawal, Stop or changed authority during the worker lookup prevents 
       } else if (change === 'changed permit') {
         settings.review.permit.formIdentityHash = hash('changed');
       } else {
-        state.rows.splice(2, 1);
+        state.rows.splice(3, 1);
       }
       interrupted = true;
     };
@@ -451,9 +622,32 @@ test('a withdrawal, Stop or changed authority during the worker lookup prevents 
   }
 });
 
+test('the final worker snapshot sees selection withdrawal or loss before the first CRM write', async t => {
+  for (const withdraw of [true, false]) {
+    const { state, worker, selection, record, button, post } = await reviewedBridge(t);
+    assert.equal(await record('approve'), 'inserted');
+    const proof = await button();
+    assert.equal(await selection.record('withdraw'), 'inserted');
+    const veto = state.rows.pop();
+    let observed = false;
+    state.beforeWorker = () => {
+      state.onSnapshot = () => {
+        state.onSnapshot = undefined;
+        if (withdraw) state.rows.push(veto);
+        else state.rows.shift();
+        observed = true;
+      };
+    };
+    const result = await post(proof);
+    assert.ok(observed && result.statusCode >= 400);
+    assert.deepEqual([worker.puts, worker.inserts], [0, 0]);
+    assert.doesNotMatch(result.body, /journeyToken/);
+  }
+});
+
 test('the final visit read cannot release a link after approval or ownership disappears', async t => {
-  for (const change of ['withdraw', 'missing claim']) {
-    const { state, worker, record, button, post, lead } = await reviewedBridge(t);
+  for (const change of ['withdraw', 'withdraw selection', 'missing claim', 'missing selection']) {
+    const { state, worker, record, button, post, lead, selection } = await reviewedBridge(t);
     assert.equal(await record('approve'), 'inserted');
     const proof = await button();
     assert.ok(proof);
@@ -461,8 +655,9 @@ test('the final visit read cannot release a link after approval or ownership dis
     let observed = false;
     lead.form1.verifyIssued = async (...args) => {
       const response = await verify(...args);
-      if (change === 'withdraw') {
-        assert.equal(await record('withdraw'), 'inserted');
+      if (change.startsWith('withdraw')) {
+        const reserve = change === 'withdraw' ? record : selection.record;
+        assert.equal(await reserve('withdraw'), 'inserted');
         const withdrawal = state.rows.pop();
         state.onVisitRead = () => {
           state.onVisitRead = undefined;
@@ -472,7 +667,7 @@ test('the final visit read cannot release a link after approval or ownership dis
       } else {
         state.onVisitRead = () => {
           state.onVisitRead = undefined;
-          state.rows.splice(3, 1);
+          state.rows.splice(change === 'missing selection' ? 0 : 4, 1);
           observed = true;
         };
       }
@@ -497,7 +692,7 @@ test('approval reads reject duplicate, mismatched and expired evidence on both u
   assert.throws(() => savedForm1Decision(settings.review, settings.decisionKey, 'renew'));
   assert.equal(await record('approve'), 'inserted');
   assert.ok(await button());
-  const [visitClaim, visit, decision] = state.rows;
+  const [, visitClaim, visit, decision] = state.rows;
   for (const conflict of [visitClaim, visit, decision, { ...decision, ROWID: '444', OPERATION_KEY: hash('other') },
     { ...decision, ROWID: '444', REVISION_KEY: hash('other') }]) {
     state.rows.push({ ...conflict });

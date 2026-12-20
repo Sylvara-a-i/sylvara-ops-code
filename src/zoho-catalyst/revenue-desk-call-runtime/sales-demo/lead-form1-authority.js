@@ -8,6 +8,7 @@ const { developmentSdkReady } = require('./catalyst-insert');
 const { exact } = require('./evidence');
 const { leadDefaults } = require('./lead-business');
 const { claimSlot, openClaim } = require('./lead-claims');
+const { savedLeadDecision } = require('./lead-selection');
 const { savedVisitKeys } = require('./lead-saved-visit');
 const { EVENTS, HEX, ID, requireState: check, visitRecord } = require('./visit-journal');
 
@@ -57,17 +58,19 @@ function savedForm1Decision(review, decisionKey, action) {
 
 function createSavedForm1Authority(settings, ready = developmentSdkReady) {
   if (settings?.enabled !== true) return undefined;
-  const fields = ['enabled', 'env', 'auditor', 'review', 'keySecret', 'claimKey', 'decisionKey', 'authorize', 'now', 'timeoutMs'];
+  const fields = ['enabled', 'env', 'auditor', 'review', 'keySecret', 'claimKey', 'decisionKey', 'selectionKey',
+    'selectionOwner', 'authorize', 'now', 'timeoutMs'];
   exact(settings, fields);
   const pins = fields.map(name => settings[name]);
   const { env, auditor, keySecret, claimKey, decisionKey, authorize, now, timeoutMs } = settings;
+  const { selectionOwner, selectionKey } = settings;
   const review = structuredClone(settings.review);
   validate(review);
   const { permission, permit } = review;
   const { launch, revision, issuedAt, expiresAt, visitClaim } = permission;
   const { projectId, predecessor, launchKey, operator, form1: { approvalId } } = launch;
   const { config, credential } = auditor;
-  check(new Set([keySecret, claimKey, decisionKey]).size === 3
+  check(new Set([keySecret, claimKey, decisionKey, selectionKey]).size === 4
     && [keySecret, claimKey, decisionKey].every(k => typeof k === 'string' && k.length >= 32)
     && [authorize, now, ready].every(fn => typeof fn === 'function')
     && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 3500);
@@ -76,12 +79,19 @@ function createSavedForm1Authority(settings, ready = developmentSdkReady) {
   const ref = { projectId, launchKey, approvalId };
   const slots = ['visit', 'form1', 'review', 'confirmed', 'form1-approve', 'form1-withdraw']
     .map(name => ({ name, key: slot(name), ...claimSlot(projectId, slot(name)) }));
+  // An earlier selection read cannot see a withdrawal arriving between
+  // authorization and the final permission snapshot in the issuing worker.
+  const original = { owner: selectionOwner, launch };
+  const selected = savedLeadDecision(original, selectionKey, 'select');
+  const veto = savedLeadDecision(original, selectionKey, 'withdraw');
+  slots.push({ name: 'selected', key: selected.key, ...claimSlot(projectId, selected.key) },
+    { name: 'withdrawn', key: veto.key, ...claimSlot(projectId, veto.key) });
   // Two predicates keep this within Catalyst's five-condition limit.
   // Both unique varchar keys are plain digests. Never filter the encrypted payload.
   const list = values => values.map(value => "'" + value + "'").join(',');
   const query = 'SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY IN ('
     + list([predecessor, revision, ...slots.map(s => s.OPERATION_KEY)]) + ') OR REVISION_KEY IN ('
-    + list([revision, ...slots.map(s => s.REVISION_KEY)]) + ') LIMIT 5';
+    + list([revision, ...slots.map(s => s.REVISION_KEY)]) + ') LIMIT 6';
 
   function current(signal) {
     const at = now();
@@ -96,9 +106,9 @@ function createSavedForm1Authority(settings, ready = developmentSdkReady) {
   current();
 
   function evidence(rows, worker, expectedClaim) {
-    // At most four valid rows can coexist. A successor (including Stop),
+    // At most five valid rows can coexist. A successor (including Stop),
     // withdrawal, duplicate, or any competing correction is a hard refusal.
-    check(rows.length <= 4 && new Set(rows.map(row => row.ROWID)).size === rows.length);
+    check(rows.length <= 5 && new Set(rows.map(row => row.ROWID)).size === rows.length);
     const found = new Map();
     let visit;
     for (const row of rows) {
@@ -108,11 +118,12 @@ function createSavedForm1Authority(settings, ready = developmentSdkReady) {
         continue;
       }
       const entry = slots.find(s => s.OPERATION_KEY === row.OPERATION_KEY);
-      check(entry && ['visit', 'form1', 'form1-approve'].includes(entry.name) && !found.has(entry.name));
+      check(entry && ['selected', 'visit', 'form1', 'form1-approve'].includes(entry.name) && !found.has(entry.name));
       found.set(entry.name, openClaim(row, projectId, claimKey, entry.key).claim);
     }
     const start = found.get('visit');
-    check(start && start.content === visitClaim && start.content === seal('visit', start.owner, revision, proof)
+    check(same(found.get('selected'), selected)
+      && start && start.content === visitClaim && start.content === seal('visit', start.owner, revision, proof)
       && visit?.visit && visit.at >= launch.issuedAt && visit.at <= issuedAt && expiresAt <= visit.visit.expiresAt
       && visit.visit.companyName === leadDefaults(launch.saved.fields).companyName);
     if (!found.has('form1-approve')) return [];

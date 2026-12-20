@@ -336,6 +336,14 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         leadVisit = selected.visit;
       } catch { throw new Refusal('409'); }
     }
+    async function requireIdleSelection() {
+      if (!resolveLead) return;
+      try {
+        await leadVisit.assertIdle(actor);
+        checkActor();
+        checkLead();
+      } catch { throw new Refusal('409'); }
+    }
     if (page === 'lead-review' || resume) {
       requireState(actor && !state.visit, 409);
       await selectLead();
@@ -346,6 +354,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         saved = await leadVisit.confirm(actor, proof, edits);
       } else saved = await (resume ? leadVisit.resume(actor) : leadVisit.review(actor));
       requireState(await actor.stillCurrent(), 409);
+      await requireIdleSelection();
       // The URL is a comparison value only. A second tab can replace the
       // active CRM launch. Never display its details through an older link.
       let result = { page, ...saved };
@@ -428,7 +437,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       if (reviewed) {
         await selectLead();
         await leadVisit.attach(actor, values.proof.slice(78), row.REVISION_KEY, visit);
-        checkLead?.();
+        await requireIdleSelection();
       }
       await save(app, binding, state, Object.freeze(row), now, insertVisit);
       res.statusCode = 303;
