@@ -4,8 +4,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { generateKeyPairSync } = require('node:crypto');
+const { generateKeyPairSync, sign } = require('node:crypto');
+const { EventEmitter } = require('node:events');
 const { stageReportPackage } = require('./helpers/cold-report-package');
+const { fixture: sdkFixture } = require('./helpers/report-run-sdk-fixture');
+const { createReportRunTransport } = require('../lib/report-run-transport');
 const { sha256, canonicalJson } = require('../lib/facts');
 const { TARGET_TABLE_NAMES } = require('../lib/config');
 const REQUIRED = { code: 'REPORTING_BINDING_REQUIRED' };
@@ -75,13 +78,235 @@ function archiveFixture() {
   return { input, effects, statements };
 }
 
-function stagedArchive(t, gatewayRevision = 'a'.repeat(40), factory = 'createManagedTelnyxReviewArchive') {
+function stagedArchive(t, gatewayRevision = 'a'.repeat(40), factory = 'createManagedTelnyxReviewArchive', setup) {
   const stage = stageReportPackage('a'.repeat(40));
   t.after(() => stage.restore());
   const stamp = path.join(stage.gateway, 'lib/source-revision.js');
   fs.writeFileSync(stamp, fs.readFileSync(stamp, 'utf8').replace('__REVENUE_DESK_SOURCE_REVISION__', gatewayRevision));
+  setup?.(stage);
   return require(path.join(stage.analytics, 'tools/create-reporting-factory'))[factory];
 }
+
+// Keep the reader, signature checks and final attempt reread real. Only
+// replace the provider boundaries inside this temporary cold package.
+function ownerResponseFixture(t) {
+  const { input: { app, acceptance, workdriveBinding } } = archiveFixture();
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const { projectId } = app.config;
+  const origin = 'https://example.development.catalystserverless.com';
+  const owner = { user_id: '12', email_id: 'Owner@example.invalid', status: 'ACTIVE',
+    is_confirmed: true, role_details: { role_name: 'App User' } };
+  const ownerSha256 = sha256(canonicalJson({ email: 'owner@example.invalid', userId: owner.user_id }));
+  const identity = { environment: 'development', clientId: 'client_A', deploymentId: 'telnyx_dev_v1_A',
+    sourceRevision: acceptance.sourceRevision, configurationVersionId: 'revision_A',
+    periodStart: '2026-09-01', periodEnd: '2026-09-08' };
+  const scope = { ...identity, configurationVersion: identity.configurationVersionId };
+  const destination = { ...identity, company: 'Sylvara', externalSharing: false, ownerReviewRequired: true,
+    parentId: 'folder', parentParentId: 'root', organizationId: 'org', writerId: 'writer', teamFolderId: 'team',
+    accessApprovalDigest: sha256('access'), retentionApprovalDigest: sha256('retention'),
+    contractQualificationDigest: acceptance.workdriveContractDigest, scope,
+    verifiedAt: acceptance.verifiedAt, expiresAt: acceptance.expiresAt };
+  const hash = value => sha256(canonicalJson(value));
+  const pdf = role => {
+    const value = { rendererVersion: 'free-test-packet-v1.' + role + '.pdf.synthetic', sourceGenerationKey: sha256(role) };
+    return { ...value, generationKey: sha256('free-test-client-pdf-v2\0' + canonicalJson(value)) };
+  };
+  const summary = pdf('summary'), supporting = pdf('supporting');
+  const bytes = Buffer.from('%PDF-1.7 synthetic summary only');
+  const resourceId = 'summary';
+  const receipt = { status: 'telnyx_private_review_archive_only', documentSha256: sha256(bytes),
+    parentId: destination.parentId, resourceId, versionId: 'version', versionNumber: 1 };
+  const privateReceiptKey = sha256('workdrive-draft-v1\0' + summary.generationKey);
+  const bundle = { ...identity, rendererVersion: 'free-test-pair-v1', artifacts: { summary, supporting },
+    reviewSnapshotSha256: sha256('review'), sourceGenerationKey: hash({ purpose: 'telnyx-private-pair-v1',
+      summary: summary.sourceGenerationKey, supporting: supporting.sourceGenerationKey }) };
+  const manifest = { schemaVersion: 1, initialDeliveryArtifact: 'summary', supportingAvailability: 'private',
+    reviewSnapshotSha256: bundle.reviewSnapshotSha256, sourceGenerationKey: bundle.sourceGenerationKey,
+    artifacts: { supporting, summary: { generationKey: summary.generationKey, documentSha256: receipt.documentSha256,
+      privateReceiptKey, receiptSha256: hash(receipt) } } };
+  const manifestSha256 = hash(manifest);
+  const prefix = 'telnyx-development-review-archive-v1\0';
+  const attemptKey = sha256(prefix + 'report-attempt-v1\0' + canonicalJson(identity));
+  const lastGenerationKey = sha256(prefix + 'report-pdf-pair-v1\0' + canonicalJson(bundle));
+  const attempt = { kind: 'report_attempt_v1', phase: 'verified', identity, lastGenerationKey };
+  const filename = 'free-test-' + summary.generationKey + '.pdf';
+  const records = new Map([
+    [attemptKey, attempt],
+    [lastGenerationKey, { kind: 'report_bundle_v1', phase: 'accepted', identity: bundle, manifest, manifestSha256 }],
+    [privateReceiptKey, { kind: 'workdrive_draft_v1', phase: 'verified', receipt, identity: {
+      ...destination, ...summary, documentSha256: receipt.documentSha256, filename, byteLength: bytes.length, format: 'pdf' } }]
+  ]);
+  acceptance.ownerSummary = { identity, projectId, ownerSha256, manifestSha256,
+    ownerKeySha256: sha256(publicKey.export({ type: 'spki', format: 'der' })) };
+  const approval = { purpose: 'telnyx-development-owner-summary-v1', projectId, ownerSha256,
+    role: 'summary', manifestSha256, identitySha256: hash(identity), destination };
+  const effects = [];
+  let user, change;
+  const session = sdkFixture({ credentialType: 'user', providerTransport({ path, method, payload, principal }) {
+    effects.push('auth');
+    assert.equal(path, '/project-user/current');
+    assert.equal(method, 'GET');
+    assert.equal(payload, null);
+    assert.equal(principal, 'user');
+    return { status: user ? 200 : 403, data: user };
+  } });
+  t.after(() => session.restore());
+  const options = { origin, acceptance, workdriveBinding, ownerKey: publicKey, async readOwnerReview(ref) {
+    effects.push(ref.stage);
+    change(ref.stage);
+    const facts = { ...ref, observedAt: Date.now(), approval };
+    return { facts, signature: sign(null, Buffer.from(approval.purpose + '\0' + canonicalJson(facts)),
+      privateKey).toString('hex') };
+  } };
+  const create = stagedArchive(t, undefined, 'createManagedTelnyxOwnerSummaryResponse', stage => {
+    const sdk = require(path.join(stage.controller, 'node_modules/zcatalyst-sdk-node'));
+    const lib = name => require(path.join(stage.analytics, 'functions/analytics_sync/lib', name));
+    t.mock.method(sdk, 'initialize', (req, { scope }) => {
+      effects.push(scope);
+      return scope === 'admin' ? app : session.app;
+    });
+    const store = lib('report-successor-store');
+    t.mock.method(store, 'createReportSuccessorStore', () => ({
+      storageRevision: store.REPORT_SUCCESSOR_REVISION, async get(key) {
+        if (effects.includes('disconnected')) effects.push('late-read');
+        if (key === attemptKey) {
+          if (effects.includes('attempt')) change('final-attempt');
+          effects.push('attempt');
+        }
+        return { key, storageRevision: store.REPORT_SUCCESSOR_REVISION, state: structuredClone(records.get(key)) };
+      } }));
+    t.mock.method(lib('workdrive-client'), 'createWorkDriveClient', () => ({
+      async getMetadata(id) {
+        if (effects.includes('disconnected')) effects.push('late-read');
+        const base = { id, organizationId: destination.organizationId, teamFolderId: destination.teamFolderId };
+        return id === resourceId ? { ...base, isFolder: false, name: filename, sizeBytes: bytes.length,
+          parentId: destination.parentId } : { ...base, isFolder: true, parentId: destination.parentParentId };
+      },
+      async listVersions() { return [{ ...receipt, sizeBytes: bytes.length }]; },
+      async downloadVersion(id, selector, { signal }) {
+        change('downloading');
+        effects.push(signal.aborted ? 'cancelled' : 'bytes');
+        return bytes; // Even a late transport result must not start another read.
+      }
+    }));
+  });
+  const previous = process.env.X_ZOHO_CATALYST_ENVIRONMENT;
+  process.env.X_ZOHO_CATALYST_ENVIRONMENT = 'Development';
+  t.after(() => {
+    if (previous === undefined) delete process.env.X_ZOHO_CATALYST_ENVIRONMENT;
+    else process.env.X_ZOHO_CATALYST_ENVIRONMENT = previous;
+  });
+  const respond = create(options);
+  async function open({ request = {}, patch = {}, drift, revoke, rerun = false, disconnect = false } = {}) {
+    effects.length = 0;
+    user = { ...owner, ...patch };
+    attempt.phase = 'verified';
+    change = stage => {
+      if (stage === drift) user = revoke ? { ...user, ...revoke } : null;
+      if (stage === 'return' && rerun) attempt.phase = 'working';
+      if (stage === 'downloading' && disconnect) {
+        effects.push('disconnected');
+        response.emit('close');
+      }
+    };
+    const headers = {};
+    const response = Object.assign(new EventEmitter(), { setHeader(name, value) { headers[name] = value; },
+      end(body) { effects.push('end'); this.body = body; } });
+    await respond({ method: 'POST', url: '/', headers: { origin, 'content-length': '0' }, ...request }, response);
+    return { status: response.statusCode, body: response.body, headers, effects: [...effects] };
+  }
+  return { open, bytes, origin, create, options };
+}
+
+test('private owner response serves only the signed summary with fresh user checks and no cache or link', async t => {
+  const { open, bytes, create, options } = ownerResponseFixture(t);
+  const result = await open();
+  assert.deepEqual(result.effects, ['user', 'auth', 'admin', 'begin', 'auth', 'attempt', 'download', 'auth',
+    'bytes', 'return', 'attempt', 'auth', 'end']);
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.body, bytes);
+  assert.equal(result.headers['Content-Type'], 'application/pdf');
+  assert.equal(result.headers['Content-Length'], String(bytes.length));
+  assert.equal(result.headers['Content-Disposition'], 'inline; filename="Sylvara-review.pdf"');
+  assert.equal(result.headers['Referrer-Policy'], 'no-referrer');
+  assert.equal(result.headers['X-Frame-Options'], 'DENY');
+  assert.equal(result.headers['Cross-Origin-Resource-Policy'], 'same-origin');
+  assert.match(result.headers['Cache-Control'], /no-store/);
+  assert.equal(result.headers.Location, undefined);
+  for (const field of ['role', 'app', 'initialize', 'readSummary']) {
+    assert.throws(() => create({ ...options, [field]: blocked }), REQUIRED);
+  }
+});
+
+test('owner response withholds bytes for links, changed users, lost access and a superseding archive', async t => {
+  const { open, origin } = ownerResponseFixture(t);
+  async function held(input) {
+    const result = await open(input);
+    assert.equal(result.status, 403);
+    assert.equal(result.body, undefined);
+    assert.equal(result.headers['Content-Type'], undefined);
+    assert.match(result.headers['Cache-Control'], /no-store/);
+    return result.effects;
+  }
+  for (const request of [{ method: 'GET' }, { url: '/?role=supporting' }, { headers: { origin: 'null', 'content-length': '0' } },
+    { headers: { origin, 'content-length': '0', 'sec-fetch-site': 'cross-site' } },
+    { headers: { origin, 'content-length': '1' } }, { headers: { origin, 'content-length': '0', range: 'bytes=0-4' } }]) {
+    assert.deepEqual(await held({ request }), ['end']);
+  }
+  for (const patch of [{ user_id: '13' }, { email_id: 'other@example.invalid' }, { is_confirmed: false },
+    { role_details: { role_name: 'Admin' } }, { status: 'PENDING' }]) {
+    assert.deepEqual(await held({ patch }), ['user', 'auth', 'end']);
+  }
+  assert.equal((await held({ drift: 'download', revoke: { user_id: '13' } })).includes('bytes'), false);
+  assert.equal((await held({ drift: 'return', revoke: { status: 'DISABLED' } })).includes('bytes'), true);
+  assert.deepEqual((await held({ drift: 'return' })).slice(-4), ['return', 'attempt', 'auth', 'end']);
+  assert.deepEqual((await held({ drift: 'final-attempt', revoke: { status: 'DISABLED' } })).slice(-5),
+    ['bytes', 'return', 'attempt', 'auth', 'end']);
+  assert.deepEqual((await held({ rerun: true })).slice(-3), ['return', 'attempt', 'end']);
+  process.env.X_ZOHO_CATALYST_ENVIRONMENT = 'Production';
+  assert.deepEqual(await held({}), ['end']);
+});
+
+test('a disconnected owner cancels the WorkDrive download before any further read or response', async t => {
+  const { open } = ownerResponseFixture(t);
+  const result = await open({ disconnect: true });
+  assert.deepEqual(result.effects, ['user', 'auth', 'admin', 'begin', 'auth', 'attempt', 'download', 'auth',
+    'disconnected', 'cancelled']);
+  assert.equal(result.status, undefined);
+  assert.equal(result.body, undefined);
+  assert.equal(result.headers['Content-Type'], undefined);
+});
+
+test('owner authentication never retries, cancels stalled transport and keeps diagnostic output unchanged', async t => {
+  const principalData = { user_id: '12', email_id: 'Owner@example.invalid', status: 'ACTIVE',
+    is_confirmed: true, role_details: { role_name: 'App User', role_id: '14' } };
+  const session = sdkFixture({ credentialType: 'user', principalData });
+  t.after(() => session.restore());
+  const { currentPrincipal, assertCurrentOwner } = createReportRunTransport({ app: session.app });
+  const expected = sha256(canonicalJson({ email: 'owner@example.invalid', userId: '12' }));
+  const held = { code: 'REPORT_RUN_RECONCILIATION_REQUIRED' };
+  assert.deepEqual(await currentPrincipal(), { userId: '12', roleId: '14', roleName: 'App User', status: 'ACTIVE' });
+  assert.equal(await assertCurrentOwner(expected), undefined);
+  session.mode = 'network_error';
+  await assert.rejects(assertCurrentOwner(expected), held);
+  assert.equal(session.clientCalls, 3);
+  session.mode = 'stall';
+  const controller = new AbortController();
+  const waiting = assertCurrentOwner(expected, { signal: controller.signal });
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort();
+  await assert.rejects(waiting, held);
+  assert.equal(session.clientCalls, 4);
+  assert.ok(session.created.at(-1).destroyed);
+  let resume;
+  const delay = new Promise(resolve => { resume = resolve; });
+  t.mock.method(session.app, 'authenticateRequest', () => delay);
+  const short = createReportRunTransport({ app: session.app, timeoutMs: 15 });
+  await assert.rejects(short.assertCurrentOwner(expected), held);
+  resume();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(session.clientCalls, 4);
+});
 
 test('cold owner reader requires separate signed access before touching storage or resolving credentials', async t => {
   const create = stagedArchive(t, undefined, 'createManagedTelnyxOwnerSummary');
