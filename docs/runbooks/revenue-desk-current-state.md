@@ -1,5 +1,19 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Present the sample without operator controls
+
+**Source tested.** The [tablet sample](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#rehearse-an-assisted-visit)
+opens directly from the signed-in operator menu. It has a fixed fictional
+week with separate counts for calls, qualified new requests, callback
+requests and confirmed callbacks. The sample uses no administrative
+client, visit query, personal data or action controls. Synthetic checks
+compared the response before and during a visit and rejected a different
+operator or an attempted submission.
+
+**Development check.** Confirm the installed package, required sign-in,
+sample layout at both tablet orientations and safe return through Back.
+Keep the practice build isolated from calls, CRM and Mail.
+
 ## December 20, 2026 — Close a quiet free test
 
 **Source tested.** A private job can now check [one After Hours Only test](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#restoration-after-an-automatic-cutoff)
