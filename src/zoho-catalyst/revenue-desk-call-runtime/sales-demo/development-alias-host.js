@@ -40,6 +40,8 @@ function createDevelopmentAliasHost(host, transport = sdk) {
   const { settings, qualification, writer, auditor } = host;
   const { now, telnyx, keySecret, timeoutMs } = settings;
   const { ready, initialize, insert } = transport;
+  const grant = telnyx?.readback?.grant;
+  if (grant) check(grant.app !== writer.app && grant.app !== auditor);
   const pins = [host, transport, settings, telnyx, telnyx?.tablet, writer, qualification].map(pin);
   const roles = [ready, initialize, insert, qualification.readCandidate];
   check(roles.every(fn => typeof fn === 'function') && new Set(roles).size === roles.length
@@ -66,7 +68,7 @@ function createDevelopmentAliasHost(host, transport = sdk) {
       check(ready() === true);
       return initialize(request);
     },
-  });
+  }, ready);
 }
 
 module.exports = { createDevelopmentAliasHost };

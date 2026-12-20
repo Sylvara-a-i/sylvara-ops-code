@@ -575,6 +575,46 @@ linked check.
 
 ### Private linked operator
 
+#### Managed read access for one visit
+
+The [inventory client](development-telnyx-inventory.js) supports a separate
+managed Development connection for each of the voice worker, arrival
+listener and linked display. Pass a frozen `telnyx.readback` containing
+`accountRef`, `selector`, `grant`, `readApproval` and `readAccess`. Freeze
+the project, operator, revision and visit key in the selector. The grant
+pins the private SDK app, connection name, expiry and credential digest.
+Each purpose requires independent review of the effective account scope.
+Never use the command credential as a reader.
+
+| Purpose | Authorized evidence beyond the eight route checks |
+| --- | --- |
+| `development_voice_v04` | Indexed conversation, dedicated application active calls and the verified leg |
+| `development_alias_v04` | Indexed conversation for the signed arrival |
+| `development_receipt_v04` | Indexed conversation for the authenticated display |
+
+The independent route decision must include the exact inventory binding.
+For a single additional GET, `readAccess` must resolve the protected
+resource digest against the authorized application or verified call
+index. Require one current decision for that purpose, inventory, visit
+and resource with a finite expiry. Never issue a decision by copying the
+request. Read the same decision before and after credential lookup and
+after receiving the complete response. Keep inspection and disconnect
+permission available during containment even after route withdrawal.
+The practice operator has no inventory client.
+
+At the [assistant start boundary](https://developers.telnyx.com/api-reference/call-commands/start-ai-assistant),
+verify that the current and pinned assistant agree on speech, tools,
+privacy and telephone behavior. Hold an [asynchronous intake tool](https://developers.telnyx.com/docs/inference/ai-assistants/async-tools).
+The matching reads cannot lock a mutable release. Require separate proof
+of which version can start before admitting a call.
+
+Test withdrawal during login and response delivery. A partial response,
+changed release or elapsed deadline must withhold the request. After a
+restart, verify a stopped visit can only end its original leg. Withdraw
+the new read bindings on drift and retain the previous practice install.
+
+#### Connecting the display
+
 For the demo alias, a trusted Development host calls
 `createDevelopmentLinkedOperator(reader)` from the
 [linked operator](development-linked-operator.js). Supply only the reviewed

@@ -78,8 +78,9 @@ PACKAGED_VALIDATOR = "sales-demo/lead-form1-gateway.js"
 # The binder reuses the visit journal and route checks. Review this list
 # separately so expanding a call worker cannot add a sender to the binder.
 TELNYX_HEADER = "sales-demo/development-telnyx-header.js"
+TELNYX_INVENTORY = "sales-demo/development-telnyx-inventory.js"
 ASSIGNMENT_HOST_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
-    TELNYX_HEADER, "sales-demo/development-assignment-inventory.js",
+    TELNYX_HEADER, TELNYX_INVENTORY, "sales-demo/development-assignment-inventory.js",
     ASSIGNMENT_HOST, RECEIPT_SCHEMA, f"{GATEWAY}/lib/http.js",
     *(f"sales-demo/{name}.js" for name in (
         "catalyst-effect-insert", "catalyst-effects", "notifications", "receipt-budget",
@@ -99,10 +100,10 @@ CALL_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
     )),
 }
 VOICE_COMMANDS = "sales-demo/development-voice-commands.js"
-VOICE_HOST_SOURCES = CALL_SOURCES | {VOICE_HOST, VOICE_MAIL, VOICE_COMMANDS, TELNYX_HEADER}
+VOICE_HOST_SOURCES = CALL_SOURCES | {VOICE_HOST, VOICE_MAIL, VOICE_COMMANDS, TELNYX_HEADER, TELNYX_INVENTORY}
 REPLAY_SOURCES = CALL_SOURCES | {
     "sales-demo/alias-arrival.js", "sales-demo/alias-challenge.js", "sales-demo/alias-event.js",
-    "sales-demo/development-receipt-reader.js",
+    "sales-demo/development-receipt-reader.js", TELNYX_HEADER, TELNYX_INVENTORY,
 }
 LINKED_SOURCES = REPLAY_SOURCES | {
     LINKED_READER, FORM1_NAVIGATION, PACKAGED_VALIDATOR,

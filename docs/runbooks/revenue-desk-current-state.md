@@ -1,5 +1,23 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Private phone and tablet reads
+
+The demo owner connected the [managed visit readers](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#managed-read-access-for-one-visit).
+The voice worker can check the original call after withdrawal. The
+arrival listener and display cannot inspect active lines. Disagreement
+between the two assistant definitions or asynchronous intake stops the
+handoff. Login and response time count against the same read deadline.
+
+Separate local packages exercised a signed synthetic call, one service
+request, one submission and one alias arrival after duplicate delivery.
+A truncated response or withdrawn permission withheld the tablet result.
+No connection, function, user, role or line was installed or changed.
+
+Keep telephone access disabled until the independent read scope, timely
+monitor, original release, physical consent, delivery and restoration
+are proven. A signed-in human reviewer can test supervised reads only.
+The unattended roles still need separately verified permission.
+
 ## December 20, 2026 — Recheck the original inactive claim
 
 The setup owner added a [read-only review](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#recheck-an-existing-claim-before-configuration-review)

@@ -11,9 +11,10 @@ function createLegReader({ get, connectionId, timeoutMs }) {
   check(typeof get === 'function' && typeof connectionId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(connectionId));
   const path = '/v2/connections/' + connectionId + '/active_calls';
   async function read(path) {
+    const end = performance.now() + timeoutMs;
     const signal = AbortSignal.timeout(timeoutMs);
-    const response = await bounded(() => get({ method: 'GET', path, signal }), timeoutMs);
-    check(!signal.aborted && response?.status === 200);
+    const response = await bounded(() => get({ method: 'GET', path, signal, end }), timeoutMs);
+    check(!signal.aborted && performance.now() < end && response?.status === 200);
     return response.body;
   }
 

@@ -54,6 +54,24 @@ function fixture(t) {
   return { state, commands, app, packet, send, controller };
 }
 
+test('a stalled command may neither dispatch late nor retry a late reply', async t => {
+  for (const stage of ['lookup', 'claim', 'response']) {
+    await t.test(stage, async child => {
+      const { state, send } = fixture(child);
+      let elapsed = 0;
+      child.mock.method(performance, 'now', () => elapsed);
+      state.credentials = () => { elapsed = stage === 'lookup' ? 2000 : 1400; return credentials(); };
+      state.beforePost = () => { if (stage === 'claim') elapsed += 600; };
+      state.afterPost = () => { elapsed += 600; };
+      await assert.rejects(send(), held);
+      await assert.rejects(send(), held);
+      assert.equal(state.lookups, 1);
+      assert.equal(state.checks, stage === 'lookup' ? 0 : 1);
+      assert.equal(state.sent.length, stage === 'response' ? 1 : 0);
+    });
+  }
+});
+
 test('one approved voice request binds the pre-lookup bytes and omits unrelated response details', async t => {
   const { state, packet, send } = fixture(t);
   const expected = Buffer.from(JSON.stringify(packet.body));

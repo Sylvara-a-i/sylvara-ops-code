@@ -294,6 +294,8 @@ class DevelopmentBuildTests(unittest.TestCase):
         for library in (builder.linked_reader_files(), builder.alias_host_files(), builder.voice_host_files()):
             self.assertNotIn(builder.ASSIGNMENT_HOST, library)
             self.assertNotIn("sales-demo/development-assignment-inventory.js", library)
+            self.assertIn(builder.TELNYX_INVENTORY, library)
+            self.assertIn(builder.TELNYX_HEADER, library)
         self.smoke_library(files, """
             const assert = require('node:assert/strict');
             const library = require('./sales-demo/development-assignment');
@@ -385,6 +387,8 @@ class DevelopmentBuildTests(unittest.TestCase):
         self.assertNotIn(builder.OPERATOR_ENTRY, files)
         self.assertNotIn(builder.RECEIPT_SCHEMA, builder.source_files(operator=True))
         self.assertNotIn(builder.LINKED_READER, builder.source_files(operator=True))
+        self.assertNotIn(builder.TELNYX_INVENTORY, builder.source_files(operator=True))
+        self.assertNotIn(builder.TELNYX_HEADER, builder.source_files(operator=True))
         self.assertFalse(any(name.endswith("-binding.json") for name in files))
         # A require-only smoke test misses the lazy SQLite dependency.
         script = """

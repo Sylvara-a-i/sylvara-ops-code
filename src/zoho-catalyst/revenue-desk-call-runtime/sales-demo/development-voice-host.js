@@ -9,6 +9,7 @@ const { developmentSdkReady } = require('./catalyst-insert');
 const { createCatalystEffects } = require('./catalyst-effects');
 const { createDevelopmentMailSender } = require('./development-mail-transport');
 const { bindVoiceCommands } = require('./development-voice-commands');
+const { bindInventory } = require('./development-telnyx-inventory');
 const { createTelnyxRuntime } = require('./telnyx-runtime');
 const { callbackUrls, catalystCallback } = require('./telnyx-callbacks');
 const { bindVoiceReadback } = require('./telnyx-route');
@@ -31,7 +32,11 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
   const { env, origin, selector, now, timeoutMs, keySecret, eventSecret, plans, readConfirmation,
     readPermit, writer, auditor, mail, telnyx, initialize } = settings;
   const { projectId, operator, visitKey, revision } = selector;
-  const { tablet, commands, readback, callIndex, watchdog } = telnyx;
+  const { tablet, commands, readback: source, callIndex, watchdog } = telnyx;
+  const managed = Object.hasOwn(source, 'grant');
+  const inventory = managed ? bindInventory(settings, source.selector, mode, ready, requireHost,
+    [readConfirmation, readPermit, telnyx.readConsent, callIndex.readEvidence]) : null;
+  const readback = inventory?.readback ?? source;
   const { opensAt, expiresAt, mailFrom, qaMailbox } = mail.approval;
   const releaseFields = ['assistantId', 'assistantVersionId', 'connectionId', 'noticeMediaName',
     'noticeVersion', 'model', 'templateRevision', 'toolSecret', 'publicKey'];
@@ -49,6 +54,11 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
     pin(writer, ['app', 'projectId']),
   ];
   const urls = callbackUrls(origin);
+  if (managed) {
+    check(isDeepStrictEqual(source.selector, selector)
+      && ![writer.app, auditor, mail.app, commands.app].includes(source.grant.app)
+      && source.grant.connectionId !== mail.approval.connectionLinkName);
+  }
   const pinReader = pin(readback.connection, ['enabled', 'environment', 'accountRef', 'connectionId',
     'expiresAt', 'readOnly', 'retries', 'fetch']);
   check(urls.catalyst && [operator, visitKey, revision].every(hex)
@@ -87,7 +97,10 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
     monitorReady: true, restorationReady: true });
   function requireHost(disconnecting = false) {
     pins.forEach(requirePin => requirePin());
-    if (!disconnecting) pinReader();
+    if (!disconnecting) {
+      pinReader();
+      inventory?.current();
+    }
     check(env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development' && env.ZC_SECURE?.toLowerCase() !== 'override'
       && (!env.X_ZOHO_CATALYST_IS_LOCAL || env.X_ZOHO_CATALYST_IS_LOCAL === 'false')
       && (!env.ZC_LOG_LVL || env.ZC_LOG_LVL === 'NONE') && !env.DEBUG && ready() === true
@@ -96,7 +109,7 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
       && isDeepStrictEqual(plans, catalog) && indexKey.equals(callIndex.key));
   }
   requireHost();
-  const sendCommand = bindVoiceCommands(commands, now, keySecret);
+  const sendCommand = bindVoiceCommands(commands, now, keySecret, timeoutMs);
 
   // A separate, revocable authorization is required even if the route exists.
   // Neither an active tablet session nor the managed GET grant can supply it.
@@ -135,7 +148,7 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
   async function run(operation, monitor = false) {
     requireHost();
     const account = bindVoiceReadback({ mode, now, timeoutMs, keySecret, readConfirmation,
-      telnyx: { ...telnyx, request } });
+      telnyx: { ...telnyx, readback, request } });
     const effects = createCatalystEffects({ environment: 'development', table: 'DemoVoiceEffectsV1',
       writer, auditor, keySecret, timeoutMs }, insert);
     // An expired Mail window must not strand an admitted leg. Monitoring
