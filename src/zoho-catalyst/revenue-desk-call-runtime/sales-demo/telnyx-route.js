@@ -56,6 +56,49 @@ function validateApproval(a, ref, accountRef, now, mode) {
   check(a.webhookUrl === callbackUrls(new URL(a.webhookUrl).origin).event);
 }
 
+// Telnyx substitutes only referenced variables. Unknown names can be left
+// unresolved or sourced from SIP headers. Allow non-identifying system values
+// but never a caller number, call-control ID or arbitrary extra visit input.
+function publicSystemVariable(name) {
+  if (/^telnyx_(?:conversation_channel|current_(?:time|time_of_day|date|weekday|month|day|year))$/.test(name)) return true;
+  const zoned = /^telnyx_current_time(?:_of_day)?_([A-Za-z0-9_+/-]+)$/.exec(name);
+  const formatted = /^telnyx_current_time\s*\|\s*date:\s*"[^"{}]+"(?:\s*,\s*"([A-Za-z0-9_+/-]+)")?$/.exec(name);
+  if (!zoned && !formatted) return false;
+  const timeZone = (zoned || formatted)[1];
+  if (timeZone) new Intl.DateTimeFormat('en', { timeZone }); // Unknown zones leave a literal placeholder.
+  return true;
+}
+
+function validatePersonalization(row, variables, webhook) {
+  const referenced = new Set();
+  function collect(text) {
+    check(typeof text === 'string' && !/visit_ref/i.test(text));
+    const rest = text.replace(/\{\{([^{}]+)\}\}/g, (token, expression, offset) => {
+      check(text[offset - 1] !== '{' && text[offset + token.length] !== '}');
+      const name = expression.trim();
+      if (variables.includes(name)) referenced.add(name);
+      else check(publicSystemVariable(name));
+      return '';
+    });
+    check(!rest.includes('{{') && !rest.includes('}}'));
+  }
+  collect(row.greeting);
+  check(referenced.has('company_name'));
+  collect(row.instructions);
+  check(variables.every(name => referenced.has(name)));
+  // A tool can speak filler messages as well as supply model descriptions.
+  // Only the already verified, server-injected preset may carry the reference.
+  function checkText(value) {
+    if (value === webhook.preset_body_fields || value === webhook.headers) return;
+    if (typeof value === 'string') collect(value);
+    else if (value && typeof value === 'object') {
+      for (const field of Object.values(value)) checkText(field);
+    }
+  }
+  // A filler message must not satisfy a missing instruction above.
+  checkText([row.description, row.voice_settings, row.telephony_settings.voicemail_detection, row.tools]);
+}
+
 function validateAssistant(row, a) {
   const t = row.telephony_settings;
   const profile = row.messaging_settings?.default_messaging_profile_id;
@@ -91,7 +134,8 @@ function validateAssistant(row, a) {
     && row.tools.some(tool => tool.type === 'hangup'));
   const tool = row.tools.find(item => item.type === 'webhook');
   const hook = tool?.webhook;
-  const expected = receptionistTemplate(a.model).finalTool.webhook;
+  const template = receptionistTemplate(a.model);
+  const expected = template.finalTool.webhook;
   check(hook?.name === expected.name && hook.method === expected.method
     // The assistant must wait for the final intake response before moving on.
     && (!Object.hasOwn(hook, 'async') || hook.async === false)
@@ -103,6 +147,9 @@ function validateAssistant(row, a) {
     && Array.isArray(hook.headers) && hook.headers.length === 1
     && hook.headers[0].name === 'Authorization' && typeof hook.headers[0].value === 'string'
     && /^Bearer \{\{#integration_secret\}\}[a-zA-Z0-9_-]{1,128}\{\{\/integration_secret\}\}$/.test(hook.headers[0].value));
+  if (a.mode !== 'development_receipt_v04' && a.mode !== 'development_alias_v04') {
+    validatePersonalization(row, template.identity.businessVariables, hook);
+  }
   return tool;
 }
 
