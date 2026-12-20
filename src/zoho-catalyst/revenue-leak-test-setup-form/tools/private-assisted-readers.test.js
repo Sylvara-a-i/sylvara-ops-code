@@ -55,19 +55,24 @@ function fixture() {
     Account_Name: { id: accountId }, Contact_Name: { id: contactId },
     Modified_Time: stamp(0), Intake_Submission_ID: journeyId, Owner: { name: "Unrequested" } }] } };
   const state = { at: start, active: true, reads: [], credentials: [], selects: [], rows: [{ [TABLE]: row }] };
-  const app = {
-    config: Object.freeze({ projectId: "505", environment: "Development" }),
+  const target = Object.freeze({ projectId: "505", environment: "Development" });
+  const connectionApp = { config: target,
+    credential: { strictScope: true, getCurrentUser: () => "admin", getCurrentUserType: () => "admin" },
     connections: () => ({ async getConnectionCredentials(name) {
       state.credentials.push(name);
       return { headers: { Authorization: "Zoho-oauthtoken " + hash(name) }, parameters: {} };
     } }),
+  };
+  const app = { config: target,
+    credential: { strictScope: true, getCurrentUser: () => "user", getCurrentUserType: () => "user" },
     zcql: () => ({ async executeZCQLQuery(sql) {
       state.selects.push(sql);
       state.onSelect?.();
       return structuredClone(state.rows);
     } }),
   };
-  const options = { app, config, review, pinned, now: () => state.at, checkRuntime: () => state.active ? 30_000 : 0,
+  const options = { app, connectionApp, config, review, pinned, now: () => state.at,
+    checkRuntime: () => state.active ? 30_000 : 0,
     async fetchImpl(url, init) {
       assert.equal(init.method, "GET");
       assert.equal(init.redirect, "error");
@@ -107,6 +112,12 @@ test("identity-only pins, scope changes, grant aliases and the wrong project sto
   for (const mutate of [
     o => { o.app.config = { ...o.app.config }; },
     o => { o.app.config = Object.freeze({ ...o.app.config, environment: "Production" }); },
+    o => { o.connectionApp = o.app; },
+    o => { o.connectionApp.config = Object.freeze({ ...o.app.config, projectId: "506" }); },
+    o => { o.connectionApp.credential.strictScope = false; },
+    o => { o.connectionApp.credential.getCurrentUser = () => "user"; },
+    o => { o.app.credential.getCurrentUserType = () => "admin"; },
+    o => { o.app.credential.strictScope = false; },
     o => { o.pinned.projectHash = hash("another"); },
     o => { o.review.expectedCatalystProjectIdSha256 = hash("another"); },
     o => { o.review.crmOrganizationHash = hash("another"); },
@@ -155,7 +166,8 @@ test("withdrawal, changed SDK identity and an expired review discard in-flight r
     f => { f.state.at += 600_000; },
     f => { f.state.at -= 1; },
     f => { f.options.app.config = Object.freeze({ ...f.options.app.config }); },
-    f => { f.options.app.connections = () => ({}); },
+    f => { f.options.connectionApp.connections = () => ({}); },
+    f => { f.options.connectionApp.credential = { ...f.options.connectionApp.credential }; },
     f => { f.options.app.zcql = () => ({}); },
   ]) {
     for (const stage of ["onSelect", "onRecord"]) {
@@ -188,8 +200,8 @@ test("a changed second session, conversion target or oversized provider record w
 
 test("a credential lookup losing authority cannot dispatch an organization or record request", async () => {
   const f = fixture();
-  const connections = f.options.app.connections();
-  f.options.app.connections = () => ({ async getConnectionCredentials(name) {
+  const connections = f.options.connectionApp.connections();
+  f.options.connectionApp.connections = () => ({ async getConnectionCredentials(name) {
     const result = await connections.getConnectionCredentials(name);
     f.state.active = false;
     return result;

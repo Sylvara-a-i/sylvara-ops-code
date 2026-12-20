@@ -94,13 +94,28 @@ Check the field projections and actual API budget before a hosted trial.
 Do not point this adapter at a live Deal or give it a writer.
 
 For the combined private path, use
-[`createPrivateAssistedReaders`](private-assisted-readers.js) with a trusted
-Development app, frozen SDK configuration, the original signed scope,
+[`createPrivateAssistedReaders`](private-assisted-readers.js) with two
+trusted Development app instances, frozen SDK configurations, the original signed scope,
 the complete reviewed connection identities and a fresh runtime check.
 The host must verify the same project, function pool, invocation and
 withdrawal status every time and supply the remaining authorized time
 in milliseconds. Identity-only checks do not establish physical grant
 versions or the effective users. Fail closed without these proofs.
+
+SDK 3.4.0 uses user scope for ZCQL and admin scope for managed Connection
+lookups. Supply a strict user `app` for the table reads. Bind a separate
+strict admin `connectionApp` to the same project inside the protected
+connection host for the two reviewed CRM lookups only. The admin SDK
+identity may have wider access than these two operations. Independently
+verify that reach and the isolation of the private host before use. Never
+grant the table reviewer admin access or reuse an implicit default app.
+
+SDK 3.4.0 initializes a mutable project configuration. Before binding any
+of these clients, independently verify the Development project, service
+origin, effective identity and permitted operations for each. Then freeze
+each verified client’s `config` object in the host, including the separate
+receipt writer if present. Leave the SDK service cache mutable. A frozen
+configuration alone proves neither identity nor permission.
 
 Pass the three returned readers to `prepareSingleUseInactive` with the
 independent staging inputs. They can read only the original consumed
@@ -127,7 +142,7 @@ original decision for reconciliation. No new submission or update is needed.
 
 Use [createTelnyxInactiveReader](private-telnyx-inactive.js) only inside
 the private Development host. Supply the original signed staging options
-and a separate `{ app, grants, checkRuntime, fetchImpl, review }`. The
+and a separate `{ app, connectionApp, grants, checkRuntime, fetchImpl, review }`. The
 host verifies the runtime revision, project, read-only access and expiry.
 Pin the three existing Voice tables, the original Form 2 evidence revision
 and the current Voice revision separately. Use the After Hours Only
@@ -152,12 +167,50 @@ holds the handoff. Reconcile the original records before continuing.
 
 The proposal uses the original Journey's claim and deployment keys, reserves
 no row and grants no route, notification or CRM authority. Negative reads
-cannot exclude a concurrent writer. The next controller must independently
-review approval, recheck ownership, durably claim once and verify readback
-before the manual transition. Preserve the existing Retell restrictions.
+cannot exclude a concurrent writer. Require the separately reviewed claim
+below before storing any configuration. Preserve the existing Retell restrictions.
 Require separate carrier assignment, restoration and activation evidence.
 This module has no registered endpoint and is outside the ordinary Form 2
 package. Check the packaged private host and actual read budget before use.
+
+## Claim the inactive Journey
+
+The [private claim](private-telnyx-claim.js) has no installed handler. An
+insert consumes the original Journey's shared provider key permanently.
+Never use the original key to test the transport. A verified claim grants
+no configuration write, CRM transition, notification, billing or routing.
+
+1. In a private host bind the same verified Development project and
+   reviewed revision. Require two distinct strict users for the receipt
+   table, an independent Select reviewer and an Insert-only writer.
+   Confirm the unique mandatory event key, absence of competing writers,
+   no update or deletion, and the reviewer's visibility of the writer's
+   encrypted row. Verify the SDK build, expected origin, disabled debug
+   logging and zero automatic retries, including the job and transport.
+2. Bind `access` outside the request. Pin a separate owner verification
+   key and `storage` with its public key hash, both effective principal
+   hashes and the inventory hash covering grants, schema and runtime.
+   `readAccess` must independently authenticate the current role, attempt,
+   review scope, withdrawal state and observation time on each challenge.
+   A matching caller-supplied object cannot establish access.
+3. Call `openTelnyxClaim(options, host, access, writer, proposal.fingerprint)`.
+   Independently review the exact configuration and operation. Sign only
+   `claimMessage(ticket)` for this fresh random attempt. Archive that
+   ticket and signature privately before invoking `claim(signature)` once.
+   Never log these inputs. The worker checks the assisted evidence again,
+   verifies the physical key and rechecks authority before releasing the
+   single streamed insert. JSON insert helpers can retry on socket errors.
+4. On a missing or uncertain reply, use only `reconcileTelnyxClaim(options,
+   host, access, ticket, signature)` with fresh read access to the original
+   row. Recovery requires no writer or managed CRM connection. A missing,
+   changed or ambiguous row stays on hold. Do not re-sign or repeat.
+   For containment withdraw the writer and preserve all evidence.
+
+Before installation, test two independently authorized contenders in
+isolated Development with a disposable synthetic Journey. Require a
+single winner, one rejection, exact independent readback, lost-response
+recovery after restart and no downstream action. Verify the actual
+permission split and body timing. SQLite coverage alone is insufficient.
 
 ## Single-use Development storage candidate
 
