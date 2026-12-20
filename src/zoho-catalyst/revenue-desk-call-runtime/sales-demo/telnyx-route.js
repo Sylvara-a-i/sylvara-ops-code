@@ -339,8 +339,12 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
       check(performance.now() < until);
     }
     await recheckApproval(signal);
+    if (mode === 'development_voice_v04') {
+      return [Object.freeze({ result, approvalUntil: a.expiresAt, recheckApproval,
+        firstCommandBudgetMs: a.firstCommandBudgetMs })];
+    }
     if (mode === 'development_receipt_v04' || mode === 'development_assignment_v04'
-      || mode === 'development_alias_v04' || mode === 'development_voice_v04') {
+      || mode === 'development_alias_v04') {
       return [Object.freeze({ result, approvalUntil: a.expiresAt, recheckApproval })];
     }
     return [result];
@@ -451,18 +455,33 @@ function callAction(path) {
 // runtime owns the leg and command claim. The sender rechecks the original
 // approval again after any asynchronous credential lookup, before dispatch.
 function bindVoiceReadback(settings) {
+  // The host binds once per callback before it reads the HTTP body. Count
+  // that time even if the wall clock stalls during grant or worker checks.
+  const started = performance.now();
   const { telnyx, mode, now, timeoutMs, readConfirmation } = settings;
   const { connectionId, request, watchdog, tablet } = telnyx;
   check(mode === 'development_voice_v04' && settings.mailReaderOnly === undefined
     && !Object.hasOwn(telnyx, 'readRoute') && !Object.hasOwn(telnyx, 'readConversation'));
   exact(watchdog, ['maxStepMs', 'maxCallMs']);
   const account = accountReaders(settings, mode, [request, readConfirmation, tablet.readApproval]);
+  const openedAt = unixMillis(now(), 'time');
+  let initiatedAt;
   let grant;
   let held = false;
   function current() {
     account.current();
     check(!held && settings.mode === mode && settings.telnyx === telnyx && telnyx.request === request
       && (!grant || unixMillis(now(), 'time') < grant.approvalUntil));
+  }
+  function requireAnswerWindow(at) {
+    current();
+    const observed = unixMillis(now(), 'time');
+    check(grant && Number.isSafeInteger(at) && at >= 0 && at <= observed && openedAt <= observed);
+    // The signed initiation includes delivery delay before the callback.
+    // Neither a repeated route read nor a newer timestamp can buy more time.
+    initiatedAt ??= at;
+    check(at === initiatedAt && observed - at < grant.firstCommandBudgetMs
+      && Math.max(0, openedAt - at) + (performance.now() - started) < grant.firstCommandBudgetMs);
   }
   async function readRoute(ref, signal) {
     try {
@@ -494,6 +513,7 @@ function bindVoiceReadback(settings) {
         await bounded(() => grant.recheckApproval(deadline), timeoutMs);
         deadline.throwIfAborted();
         current();
+        if (action === 'answer') requireAnswerWindow(initiatedAt);
       } catch {
         held = true;
         throw new Error('Voice approval unavailable.');
@@ -504,7 +524,7 @@ function bindVoiceReadback(settings) {
     current();
     return request(packet, recheck, beforePost);
   }
-  return Object.freeze({ current, readRoute, readConsent: account.readConsent,
+  return Object.freeze({ current, requireAnswerWindow, readRoute, readConsent: account.readConsent,
     callIndex: Object.freeze(account.callIndex), request: send,
     // A withdrawn route prohibits new work. Only the independent GET
     // permission is needed to confirm a live leg for containment.

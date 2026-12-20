@@ -1905,6 +1905,7 @@ function managedInventory(fixture, target, mode) {
     signal.throwIfAborted();
     assert.deepEqual(ref, { mode, visitKey: selector.visitKey, resource: ref.resource });
     client.accesses.push(ref.resource);
+    client.duringAccess?.();
     if (client.revoked) return [];
     return [{ status: 'verified_active', resource: ref.resource, inventory, expiresAt }];
   } });
@@ -2154,6 +2155,48 @@ test('private Development voice requires a live leg, original consent, permit an
     assert.equal(f.commands.some(row => row.action === 'ai_assistant_start'), false, fault);
     assert.equal(f.commands.filter(row => row.action === 'hangup').length, 1, fault);
     assert.equal(f.state.submitted.length, 0);
+  }
+});
+
+test('managed Answer keeps the signed first-command budget through body, login and final permit', async t => {
+  for (const phase of ['delivery', 'body', 'login', 'permit', 'within budget']) {
+    await t.test(phase, async child => {
+      const worker = await unassignedWorker(child, undefined, true);
+      const { f, init, post } = await callbackFixture(child, undefined, true, worker);
+      const voice = privateVoice(worker);
+      const budget = 1500; // Shorter than both the watchdog step and provider timer.
+      voice.source.approval.firstCommandBudgetMs = budget;
+      const client = managedInventory(worker, voice, 'development_voice_v04');
+      const decision = signedDecision(voice);
+      captureVoiceTransport(child, f, undefined, [client]);
+      let elapsed = 0, checked = false;
+      child.mock.method(performance, 'now', () => elapsed);
+      if (phase === 'delivery') f.state.at += budget;
+      const stream = new IncomingMessage(new PassThrough());
+      stream._read = () => {
+        if (phase === 'body') elapsed += budget;
+        stream.push(init.body);
+        stream.push(null);
+      };
+      f.state.commandLookup = () => {
+        f.state.commandLookup = undefined;
+        if (phase === 'login') f.state.at += budget;
+        if (phase === 'within budget') f.state.at += budget - 1;
+        if (phase === 'permit') decision.onQuery = () => {
+          // The second permit read follows the last assignment read.
+          if (checked) elapsed = budget;
+          checked = true;
+        };
+      };
+      const allowed = phase === 'within budget';
+      assert.equal(await post(init, { voice: voice.open(), stream }), allowed ? 200 : 409);
+      if (phase === 'permit') assert.equal(elapsed, budget);
+      assert.deepEqual(f.commands.map(row => row.action), [allowed ? 'answer' : 'hangup']);
+      const commands = structuredClone(f.commands);
+      assert.equal(await post(init, { voice: voice.open() }), 409);
+      assert.deepEqual(f.commands, commands);
+      assert.equal(f.state.submitted.length, 0);
+    });
   }
 });
 
@@ -2731,11 +2774,8 @@ test('managed visit monitor includes pre-login work in the original read deadlin
   captureVoiceTransport(t, worker.f, undefined, [client]);
   const monitor = voice.open();
   let tick = 0;
-  t.mock.method(performance, 'now', () => {
-    const value = tick;
-    if (!tick) tick = voice.settings.timeoutMs * 0.6;
-    return value;
-  });
+  t.mock.method(performance, 'now', () => tick);
+  client.duringAccess = () => { tick += voice.settings.timeoutMs * 0.6; };
   client.duringLogin = () => { tick += voice.settings.timeoutMs * 0.6; };
   assert.equal(await monitor.inspect(), 'hold');
   assert.equal(client.logins, 1);

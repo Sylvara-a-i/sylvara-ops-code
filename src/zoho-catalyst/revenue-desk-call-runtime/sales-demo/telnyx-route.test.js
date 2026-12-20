@@ -218,6 +218,7 @@ test('a missing, malformed or changed timing approval cannot dispatch a voice co
     const f = voiceFixture();
     const reader = f.bind();
     assert.equal((await reader.readRoute(ref)).length, 1);
+    reader.requireAnswerWindow(NOW);
     f.approval[key]--;
     await assert.rejects(reader.request(f.packet('answer')));
     assert.deepEqual(f.commands, []);
@@ -243,7 +244,8 @@ test('Development voice pins one purpose, one account and separate command and e
   assert.deepEqual(f.calls, []);
   const reader = f.bind();
   assert.ok(Object.isFrozen(reader) && Object.isFrozen(reader.callIndex) && Object.isFrozen(reader.watchdog));
-  assert.deepEqual(Object.keys(reader).sort(), ['callIndex', 'current', 'readConsent', 'readRoute', 'request', 'watchdog']);
+  assert.deepEqual(Object.keys(reader).sort(),
+    ['callIndex', 'current', 'readConsent', 'readRoute', 'request', 'requireAnswerWindow', 'watchdog']);
   assert.throws(() => reader.watchdog.get({ method: 'GET', path: '/v2/connections/other/active_calls' }));
   assert.throws(() => reader.callIndex.get({ method: 'GET', path: '/v2/calls/call' }));
   await assert.rejects(reader.request(f.packet('answer')));
@@ -257,6 +259,8 @@ test('Development voice rechecks the pinned approval before handoff and again af
     const [result] = await reader.readRoute(ref);
     assert.equal(result.visitKey, ref.visitKey);
     assert.equal(result.recheckApproval, undefined);
+    assert.equal(result.firstCommandBudgetMs, undefined);
+    if (action === 'answer') reader.requireAnswerWindow(NOW);
     assert.equal(f.calls.length, 8);
     assert.equal(f.observations.length, 2);
     f.state.beforeSend = () => assert.equal(f.observations.length, 3);
@@ -264,6 +268,32 @@ test('Development voice rechecks the pinned approval before handoff and again af
     await reader.request({ path, body, ...rest });
     assert.equal(f.observations.length, 4);
     assert.deepEqual(f.commands, [{ path, body }]);
+  }
+});
+
+test('Answer requires the original initiation and cannot reset the budget by refreshing approval', async t => {
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  for (const fault of ['missing initiation', 'elapsed during login', 'within budget']) {
+    const f = voiceFixture();
+    const reader = f.bind();
+    assert.equal((await reader.readRoute(ref)).length, 1);
+    if (fault !== 'missing initiation') {
+      // Some of the budget was already spent delivering the event.
+      reader.requireAnswerWindow(NOW - 1000);
+      assert.throws(() => reader.requireAnswerWindow(NOW));
+      elapsed += f.approval.firstCommandBudgetMs - 1001;
+      assert.equal((await reader.readRoute(ref)).length, 1);
+      if (fault === 'elapsed during login') f.state.beforeSend = () => { elapsed++; };
+    }
+    const answer = reader.request(f.packet('answer'));
+    if (fault === 'within budget') {
+      await answer;
+      assert.equal(f.commands.length, 1);
+    } else {
+      await assert.rejects(answer);
+      assert.deepEqual(f.commands, []);
+    }
   }
 });
 

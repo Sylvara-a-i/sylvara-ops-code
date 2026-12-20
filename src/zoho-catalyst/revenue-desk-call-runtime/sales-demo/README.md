@@ -1485,9 +1485,20 @@ timer. Its duration must fit within the approved call limit.
 The demo accepts whole seconds from 1 through 30 for the event timer.
 Omitted, null and zero values leave the response window unproven.
 Use a fresh approval for the reviewed deployment. Do not patch an old
-decision or expose either budget on the tablet. These checks compare
-configuration only. [Measure delivery](../../../../docs/runbooks/revenue-desk-telnyx-qualification.md#verify-response-times)
+decision or expose the budgets on the tablet.
+
+Before Answer the Development voice handler checks both the age of the
+signed initiation and elapsed processing time, including the body read
+and any prior delivery delay. It checks again after credential and permit
+lookups. At the cutoff it withholds Answer. Refreshing the approval cannot
+restart that clock. A separate containment check may still end the leg.
+This local dispatch rule cannot prove when the carrier received a command.
+[Measure delivery](../../../../docs/runbooks/revenue-desk-telnyx-qualification.md#verify-response-times)
 on the actual route, including the separate synchronous tool deadline.
+During isolated qualification, confirm a delayed initiation never answers,
+starts the assistant or opens intake. Verify the leg closed independently.
+On disagreement, withdraw the route, restore prior handling and reconcile
+the original command record before any new test.
 
 1. Bind a dedicated worker to a single Development origin, project, stored
    visit, independent monitor and call index. The synthetic composition
