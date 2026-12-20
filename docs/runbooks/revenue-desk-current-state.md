@@ -1,5 +1,20 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Private iPad visit recovery
+
+The demo operator now gives a safe way back to the [saved landing page](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#rehearse-an-assisted-visit)
+if a visit changed or a save could not be confirmed. Check Operations
+from the bookmark before taking another action. Never resubmit to learn
+the outcome. Clean display asks for the tablet back without exposing
+controls, links, or details from either business.
+
+**Source tested.** Synthetic tests covered old links across two businesses,
+damaged visit data and uncertain writes. The practice build keeps the
+original authentication and visit format. Verify the installed files,
+authenticated Prepare screen and Safari behavior separately. If checks
+fail, stop rehearsal and restore the verified prior practice package.
+Telephone, CRM handoff and customer acceptance remain separate.
+
 ## December 20, 2026 — Free-test calls connecting during Stop
 
 The reporting reader checks when a call connected as well as when it was

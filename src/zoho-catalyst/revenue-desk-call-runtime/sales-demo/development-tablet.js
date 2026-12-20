@@ -504,4 +504,17 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
     ${interactive || clear ? '<script>' + script + '</script>' : ''}</body></html>`;
 }
 
-module.exports = { renderTablet, tabletHeaders, validAliasProjection };
+// A lost POST response may already have changed the visit. The old screen
+// must not offer a retry, link to a successor, or reveal either business.
+function renderVisitRecovery(status, display) {
+  const heading = status === 409 ? 'Visit changed' : 'State unconfirmed';
+  const guidance = display ? 'Please return the iPad to the operator.'
+    : 'Do not repeat the action. Reopen your saved Sylvara bookmark and check Operations for the current visit.';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <title>${heading} · Sylvara</title><style>${css}</style></head>
+    <body class="closed"><main class="wrap"><section class="card"><h1>${heading}</h1>
+    <p>${guidance}</p></section></main></body></html>`;
+}
+
+module.exports = { renderTablet, renderVisitRecovery, tabletHeaders, validAliasProjection };

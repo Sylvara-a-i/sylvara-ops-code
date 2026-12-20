@@ -4,7 +4,7 @@ const { createHmac, randomBytes, randomUUID } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { readDevelopmentProof } = require('./development-delivery-proof');
-const { renderTablet, tabletHeaders, validAliasProjection } = require('./development-tablet');
+const { renderTablet, renderVisitRecovery, tabletHeaders, validAliasProjection } = require('./development-tablet');
 const { findLink, linkAndSuccessor } = require('./tablet-binding');
 const { boundedInsert, insertOperatorOnce } = require('./catalyst-insert');
 const { companyPattern, hoursPattern } = require('./evidence');
@@ -560,9 +560,12 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     if (hasLead && /^\/(?:server\/demo_operator\/)?lead-(?:review(?:\/[a-f0-9]{64})?|continue|prepare\/[a-f0-9]{64})$/.test(req.url)) {
       return res.end('Lead not confirmed. Check the original Lead and any prior request before continuing.');
     }
+    if (res.statusCode === 409 || res.statusCode === 503) {
+      const display = /^\/(?:server\/demo_operator\/)?display(?:\/|$)/.test(req.url);
+      return res.end(renderVisitRecovery(res.statusCode, display));
+    }
     return res.end(({ 403: 'Private sign-in required.', 404: 'Unavailable.', 400: 'Check the visit details.',
-      413: 'Visit details too long.', 409: 'Visit changed. Open the Visit tab again before continuing.' })[res.statusCode]
-      || 'State unconfirmed. Check Operations before taking another action.');
+      413: 'Visit details too long.' })[res.statusCode] || 'Unavailable.');
   }
 }
 
