@@ -592,8 +592,10 @@ handler. Never extend the window or clear a claim for a retry.
 
 1. After the enrollment window closes, verify that the enrollment handler
    is withdrawn. Read back the exact saved Mail rule, aliases and limited
-   fields independently. Query both operation keys for this enrollment
-   with room for a third row. Require exactly one wrapped registration.
+   fields independently. For the manual path query registration and
+   proof with room for a third row. For the automated path use the
+   [independent reader](alias-readback.js) below. Both paths require
+   exactly one wrapped registration before any challenge.
 2. Run [the private review](alias-review.js) outside Catalyst. Supply the
    original enrollment binding, complete rows, observed rule digest, pinned
    RSA private key object, two addresses and a fresh disposable copy of an
@@ -642,6 +644,38 @@ handler. Never extend the window or clear a claim for a retry.
    just its two original records. A signed arrival can resolve whether the
    test reached the alias even if submission status remains uncertain.
    Keep delivery off if the limited payload or timestamp order is unclear.
+
+#### Read the automated challenge independently
+
+Use `readAliasChallengeRows({ enabled: true, reader, approval, now, timeoutMs })`
+in a private review process. Freeze a separately approved read window with
+`phase`, `projectId`, `enrollmentId`, `readerRef`, `writerRef`, `opensAt` and
+`expiresAt`. Identify distinct principals by their verified 64-character
+hex digests. Connection names cannot prove separation. Use a millisecond
+clock and a timeout of at most five seconds.
+
+Pass a narrow reader with the Development environment, exact project,
+`principalRef`, table, verified `readOnly` flag, expiry and bound SDK
+`executeZCQLQuery` method. Verify that authority independently before
+constructing the reader. The helper cannot inspect a Zoho grant. It
+selects only the row ID, operation key, owner and content for the three
+derived keys, with room for a fourth result. Never log those rows.
+
+* After withdrawing enrollment, `registration` must return only the
+  registration. Pass the frozen rows directly to `reviewAliasChallengeSend`.
+* After closing the challenge, `arrival` must return the registration,
+  sender claim and signed proof. Supply the rows to
+  `verifyAliasChallengeArrival` with the original binding and approval.
+  A missing or conflicting result holds delivery without resending.
+
+The installed roles provide no independent read-only principal. A possible
+[table permission](https://docs.catalyst.zoho.com/en/cloud-scale/help/data-store/scopes-and-permissions/)
+is Select alone on the enrollment table for an isolated reviewer using
+[explicit user scope](https://docs.catalyst.zoho.com/en/sdk/nodejs/v2/overview/).
+Before using it, verify actual role membership, visibility of the intended
+writer's rows, lack of unrelated access and the encrypted column's returned
+format. Reject implicit or administrator scope. Keep the existing tablet
+role unchanged. The reviewer is excluded from deployment.
 
 For a separately approved demo, pass the reviewed challenge `binding`,
 independently observed `observedRuleDigest` and protected `readCandidate`
