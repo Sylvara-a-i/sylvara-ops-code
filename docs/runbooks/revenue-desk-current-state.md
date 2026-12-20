@@ -1,5 +1,23 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Reopen an approved private summary after restart
+
+The reporting owner connected [private owner retrieval](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#reopen-the-archived-summary-for-private-owner-review)
+to the packaged worker. It checks the approved company, period, configuration,
+archive manifest, private folder, exact WorkDrive version and PDF bytes.
+A separate signer must confirm access before opening, downloading and
+returning the summary. No customer link, render, upload or CRM change.
+
+**Source checks.** A cold reader returned only the expected summary.
+Access changes, a substituted supporting document and a new run that
+started during the final authorization all withheld the old document.
+After any failure preserve the original archive and attempt history.
+
+**Hosted review pending.** Verify the private owner session, separate
+signers and read-only connection with the real Development storage and
+renderer. Measure the full read window before approving use. Neither
+private PDF is eligible for customer delivery.
+
 ## December 20, 2026 — Reopen the same visit and honor early refusal
 
 The demo owner connected [saved Lead selection](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#optional-saved-lead-on-the-same-operator)

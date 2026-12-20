@@ -391,6 +391,42 @@ readable and the customer selection path rejects each archive receipt.
   storage, native rendering or an upload. Keep hosted invocation withheld
   until those prerequisites and a bounded attempt are approved.
 
+#### Reopen the archived summary for private owner review
+
+Use `createManagedTelnyxOwnerSummary` in the same stamped package only
+after independent authorization of a private Development owner session.
+No installed endpoint exposes this operation. The trusted host must
+authenticate the owner and verify current access on every challenge.
+Never put a signing key, request-provided selector or expected answer
+in that host's review request.
+
+1. Pin the approved archive's exact attempt identity in
+   `acceptance.ownerSummary.identity` with its environment, client ID,
+   deployment ID, configuration version ID, source revision and period
+   start and end. Pin `projectId`, `ownerSha256`, `manifestSha256` (the
+   independently reviewed archive evidence digest) and `ownerKeySha256`
+   in the same owner policy. The Ed25519 public key's SPKI DER digest
+   must differ from `acceptance.archive.reviewKeySha256`. Reconfirm
+   contract, private folder access, retention and grant expiry. Only the
+   separate WorkDrive read connection is resolved.
+2. Provide the trusted `readOwnerReview` and public `ownerKey` alongside
+   the app, accepted installation and WorkDrive binding. Sign fresh
+   challenge, stage, observation time and approval facts with the
+   `telnyx-development-owner-summary-v1` purpose prefix, a NUL and
+   canonical facts JSON. Approval binds that purpose, project, owner,
+   canonical identity digest, manifest digest, `summary` role and exact
+   current destination. Recheck at `begin`, `download` and `return`.
+   After the last signed reply, reread the verified attempt. A new
+   archive run or a changed or expired decision withholds all bytes.
+3. Call the returned function with no arguments. Budget 15 seconds,
+   three signed decisions, 12 successor queries and six WorkDrive reads.
+   It returns only the verified PDF bytes. Keep them in the authenticated
+   review session. Never log, cache or forward them. A failed read
+   leaves the archive intact. Check the same manifest after a cold start,
+   revoked access, a missing version and a substituted supporting file.
+   No render, upload, share, email or CRM operation is authorized.
+   Customer delivery remains closed to both archive receipts.
+
 #### Shared checkpoint ownership during a successor import
 
 Budget two additional bounded reads of `AnalyticsSyncCheckpoints` and

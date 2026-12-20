@@ -10,6 +10,7 @@ const { createConnectionAuthorizationProvider } = require('../functions/analytic
 const { createAnalyticsClient } = require('../functions/analytics_sync/lib/analytics-client');
 const { createWorkDriveClient } = require('../functions/analytics_sync/lib/workdrive-client');
 const { createReportSuccessorStore } = require('../functions/analytics_sync/lib/report-successor-store');
+const { createArchiveOwnerSummaryReader } = require('../functions/analytics_sync/lib/report-delivery-storage');
 const { createReportCheckpointReattestor } = require('./reattest-report-checkpoints');
 const { createDurableReportComposition, createTelnyxReviewArchive } = require('./create-durable-report-composition');
 const { createTelnyxCrmProjectionReader } = require('./read-reconciled-free-test-input');
@@ -26,6 +27,40 @@ const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value
  * Only the Analytics reader is reachable: its import authorization always fails.
  */
 function createReportingFactory(options) { return prepareReporting(options); }
+
+/** Separate private owner session. No upload connection is resolved, and
+ * no renderer, delivery handler or record writer reaches the returned reader.
+ */
+function createManagedTelnyxOwnerSummary({ app, workdriveBinding, acceptance, ownerKey, readOwnerReview,
+  ...extra } = {}) {
+  const project = app?.config;
+  const approved = structuredClone(acceptance);
+  const storage = structuredClone(workdriveBinding);
+  const review = approved?.ownerSummary;
+  if (Object.keys(extra).length || !project || !storage || !review
+    || approved.environment !== 'development' || !/^[a-f0-9]{40}$/.test(ARTIFACT_SOURCE_REVISION)
+    || approved.sourceRevision !== ARTIFACT_SOURCE_REVISION || review.identity?.sourceRevision !== approved.sourceRevision
+    || !Number.isSafeInteger(approved.verifiedAt) || !Number.isSafeInteger(approved.expiresAt)
+    || approved.verifiedAt < 0 || !digest(approved.schemaDigest) || !digest(approved.releaseCompositionDigest)
+    || ![storage.readConnectionReference, storage.connectionReference].every(value =>
+      typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,99}$/.test(value))
+    || storage.readConnectionReference === storage.connectionReference) fail();
+  function active() {
+    const now = Date.now();
+    if (now < approved.verifiedAt || now >= approved.expiresAt || app.config !== project
+      || project.environment !== 'Development' || project.projectId !== review.projectId) fail();
+    return now;
+  }
+  active();
+  const { get, storageRevision } = createReportSuccessorStore({ app, environment: 'development' });
+  const { getMetadata, listVersions, downloadVersion } = createWorkDriveClient({
+    authorizationProvider: createConnectionAuthorizationProvider(app, storage.readConnectionReference, 3000),
+    apiOrigin: storage.apiOrigin, downloadOrigin: storage.downloadOrigin, timeoutMs: storage.timeoutMs, now: active });
+  return createArchiveOwnerSummaryReader({ reportRunStore: { get, storageRevision },
+    workdrive: { getMetadata, listVersions, downloadVersion }, ownerKey, readOwnerReview, now: active,
+    policy: { ...review, archiveKeySha256: approved.archive?.reviewKeySha256,
+      workdriveContractDigest: approved.workdriveContractDigest } });
+}
 
 /** Private worker construction only. There is no job/route parameter, standalone
  * document input, injected provider client or delivery callback on this path.
@@ -240,4 +275,4 @@ function prepareReporting({ analyticsConfig, workdriveBinding, acceptance,
   };
 }
 
-module.exports = { createReportingFactory, createManagedTelnyxReviewArchive };
+module.exports = { createReportingFactory, createManagedTelnyxReviewArchive, createManagedTelnyxOwnerSummary };

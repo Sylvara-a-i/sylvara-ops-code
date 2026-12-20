@@ -34,7 +34,7 @@ const { createWorkDriveDraftFixture } =
   require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers/workdrive-draft-fixture');
 const { fixture: reportRuns } =
   require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers/report-successor-fixture');
-const { createReportDeliveryStorageReader } =
+const { createReportDeliveryStorageReader, createArchiveOwnerSummaryReader } =
   require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-delivery-storage');
 const { createNativePdfRenderer, VERSION: PDF_VERSION } =
   require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/native-pdf-renderer');
@@ -3931,6 +3931,110 @@ test('private review archive consumes only fresh independent authorization for t
     assert.ok(![...x.runs.rows.values()].some(row => row.ReportType === 'free_test_report_pair'
       && row.GenerationStatus === 'DraftGenerated'));
   }
+});
+
+test('private owner pickup reopens only the exact summary bytes from the durable archive after restart', async t => {
+  const { f, bind, rows, sources, prepared, inventory } = await summaryHandoff(t, 0);
+  await bind().stageSummary();
+  const { review, draft } = await importFinal(f, sources, prepared, rows[0]);
+  const { finalReadbackDigest } = await review().reconcileFinalSources();
+  const archive = await archiveFixture({ ...draft, inventory, finalReadbackDigest });
+  const { evidenceDigest } = await archive.execute();
+  const { drive, runs, sends } = archive;
+  const saved = [...runs.rows.values()].map(row => JSON.parse(row.ReportPayloadJson));
+  const attempt = saved.find(r => r.state.kind === 'report_attempt_v1' && r.state.phase === 'verified');
+  const { identity } = attempt.state;
+  const manifest = saved.find(r => r.state.manifestSha256 === evidenceDigest).state.manifest;
+  const reviewer = generateKeyPairSync('ed25519');
+  const fingerprint = key => sha256(key.export({ format: 'der', type: 'spki' }));
+  const policy = { identity, manifestSha256: evidenceDigest, projectId: draft.runtimeConfig.projectId,
+    ownerSha256: id('private owner'), ownerKeySha256: fingerprint(reviewer.publicKey),
+    archiveKeySha256: fingerprint(archive.input.reviewKey), workdriveContractDigest: drive.binding.contractQualificationDigest };
+  const approved = { purpose: 'telnyx-development-owner-summary-v1', projectId: policy.projectId, role: 'summary',
+    identitySha256: sha256(canonicalJson(identity)), manifestSha256: evidenceDigest,
+    ownerSha256: policy.ownerSha256, destination: drive.binding };
+  const { getMetadata, listVersions, downloadVersion } = drive.workdrive;
+  const downloads = [], stages = [];
+  const input = { policy, ownerKey: reviewer.publicKey, now: draft.now,
+    workdrive: { getMetadata, listVersions, downloadVersion(resource, ...args) {
+      downloads.push(resource);
+      return downloadVersion(resource, ...args);
+    } },
+    async readOwnerReview(ref, signal, decision = approved) {
+      assert.deepEqual(Object.keys(ref).sort(), ['challenge', 'stage']);
+      assert.equal(signal.aborted, false);
+      stages.push(ref.stage);
+      const facts = { ...ref, observedAt: draft.now(), approval: decision };
+      return { facts, signature: sign(null, Buffer.from(decision.purpose + '\0' + canonicalJson(facts)),
+        reviewer.privateKey).toString('hex') };
+    } };
+  const open = overrides => createArchiveOwnerSummaryReader({ ...input, reportRunStore: runs.make(), ...overrides });
+  const hold = { code: 'REPORT_DELIVERY_STORAGE_HELD' };
+  const before = runs.queries.length;
+  const pickup = open();
+  assert.equal(Object.isFrozen(pickup), true);
+  await assert.rejects(pickup({ role: 'supporting' }), hold);
+  assert.equal(runs.queries.length, before);
+  const bytes = await pickup();
+  assert.ok(Buffer.isBuffer(bytes));
+  assert.equal(sha256(bytes), manifest.artifacts.summary.documentSha256);
+  assert.notEqual(sha256(bytes), manifest.artifacts.supporting.documentSha256);
+  assert.deepEqual(stages, ['begin', 'download', 'return']);
+  assert.equal(runs.queries.length - before, 12);
+  bytes.fill(0);
+  assert.equal(sha256(await open()()), manifest.artifacts.summary.documentSha256);
+  assert.deepEqual(downloads, ['synthetic_resource_1', 'synthetic_resource_1']);
+  const downloaded = Buffer.from(drive.resources.get('synthetic_resource_1').bytes);
+  const privateCopy = await open({ workdrive: { ...input.workdrive, downloadVersion: async () => downloaded },
+    readOwnerReview(ref, signal) {
+      if (ref.stage === 'return') downloaded.fill(0);
+      return input.readOwnerReview(ref, signal);
+    } })();
+  assert.equal(sha256(privateCopy), manifest.artifacts.summary.documentSha256);
+  assert.throws(() => open({ policy: { ...policy, role: 'supporting' } }), hold);
+  assert.throws(() => open({ policy: { ...policy, identity: { ...identity, clientId: null } } }), hold);
+  assert.throws(() => open({ ownerKey: archive.input.reviewKey,
+    policy: { ...policy, ownerKeySha256: policy.archiveKeySha256 } }), hold);
+  await assert.rejects(open({ readOwnerReview: archive.input.readArchiveReview })(), hold);
+  for (const change of [{ role: 'supporting' }, { projectId: 'other' }, { ownerSha256: id('other') },
+    { identitySha256: id('other') }, { manifestSha256: id('other') },
+    { destination: { ...drive.binding, parentId: 'different' } },
+    { destination: { ...drive.binding, externalSharing: true } }]) {
+    await assert.rejects(open({ readOwnerReview: (ref, signal) =>
+      input.readOwnerReview(ref, signal, { ...approved, ...change }) })(), hold);
+  }
+  const changedDecision = { ...approved, destination: { ...drive.binding, expiresAt: drive.binding.expiresAt - 1 } };
+  for (const stage of ['download', 'return']) {
+    const before = downloads.length;
+    await assert.rejects(open({ readOwnerReview: (ref, signal) =>
+      input.readOwnerReview(ref, signal, ref.stage === stage ? changedDecision : approved) })(), hold);
+    assert.equal(downloads.length, before + Number(stage === 'return'));
+  }
+  let first;
+  await assert.rejects(open({ async readOwnerReview(...args) {
+    first ??= await input.readOwnerReview(...args);
+    return first;
+  } })(), hold);
+  await assert.rejects(open({ workdrive: { ...input.workdrive, listVersions: async () => [] } })(), hold);
+  await assert.rejects(open({ workdrive: { ...input.workdrive,
+    downloadVersion: async () => drive.resources.get('synthetic_resource_2').bytes } })(), hold);
+  await assert.rejects(open({ timeoutMs: 20, readOwnerReview: () => new Promise(() => {}) })(), hold);
+  assert.equal(runs.writes.length, 14);
+  const rival = runs.make();
+  const verified = await rival.get(attempt.key);
+  let replacement;
+  await assert.rejects(open({ async readOwnerReview(ref, signal) {
+    if (ref.stage === 'return') {
+      replacement = await rival.compareAndSwap(verified, { ...verified.state, phase: 'working',
+        owner: require('node:crypto').randomUUID(), failures: verified.state.failures + 1,
+        nextAttemptAt: draft.now() + 125000 });
+    }
+    return input.readOwnerReview(ref, signal);
+  } })(), hold);
+  assert.equal(replacement.state.phase, 'working');
+  assert.equal(runs.writes.length, 15); // Only the competing archive's new claim.
+  assert.equal(drive.uploads.length, 2);
+  assert.equal(sends.length, 2);
 });
 
 test('private review archive reconciles a lost upload exactly once and never repeats uncertain rendering', async t => {
