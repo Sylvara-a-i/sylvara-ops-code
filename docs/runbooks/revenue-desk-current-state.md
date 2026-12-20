@@ -19,8 +19,23 @@ When request checks expire, the operator can reopen Prepare for that visit
 without reviving a stale result. Tests cover Back, replacement and an
 expired Stop. Clean display has no operator controls.
 
-**Held.** Verify the new package in Development and repeat the timed
-physical iPad exercises. No change to telephony, permissions or delivery.
+**Installed in Development.** The practice operator from
+[PR #400](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/400)
+was built from merged revision `161500d`. Two builds matched. An
+independent download matched all 133 files. Authentication stayed
+required and the three background jobs were unchanged. The previous
+practice package remains available for rollback.
+
+**Observed in Chrome.** One fictional visit showed the deadline and Stop
+on Request at 768 × 1024 and 1024 × 768 without horizontal scrolling.
+Clean display showed the practice explanation and no controls. Back hid
+the visit. Open Prepare returned to the same setup. Stop on Request
+returned to Prepare with confirmation. Operations showed no active visit.
+The old Manage link showed Visit changed without business details. An
+independent journal read confirmed one Start and its one Stop.
+
+**Held.** Repeat the timed exercises on a physical iPad. Routing stayed
+off. A practice visit cannot prove call intake or notification delivery.
 
 ## December 20, 2026 — Check demo personalization before answering
 
