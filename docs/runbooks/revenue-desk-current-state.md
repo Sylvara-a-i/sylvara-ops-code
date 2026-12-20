@@ -1,5 +1,16 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — End the visit from Request
+
+**Source tested.** The tablet owner added the visit deadline and Stop to
+the [operator's Request screen](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#rehearse-an-assisted-visit).
+When request checks expire, the operator can reopen Prepare for that visit
+without reviving a stale result. Tests cover Back, replacement and an
+expired Stop. Clean display has no operator controls.
+
+**Held.** Verify the new package in Development and repeat the timed
+physical iPad exercises. No change to telephony, permissions or delivery.
+
 ## December 20, 2026 — Check demo personalization before answering
 
 **Source tested.** The voice owner updated the [assistant contract](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#confirm-the-configured-business-before-answering)

@@ -88,7 +88,7 @@ if (form) {
 // Only clear a tab. Returning requires a fresh authenticated GET.
 const lifetime = Number(document.body.dataset.lifetime);
 const display = document.body.hasAttribute('data-display');
-const { watch, clear, returnTo } = document.body.dataset;
+const { watch, clear, returnTo, manage } = document.body.dataset;
 if (lifetime > 0 || form || review) {
   // Every timed screen starts hidden. Deduct the full navigation time
   // before revealing even an unassigned visit. An unknown age expires it.
@@ -104,31 +104,38 @@ if (lifetime > 0 || form || review) {
   let listener;
   let cleared = false;
   const clearVisit = (message, expired = false) => {
-    if (cleared && !((linked || fromLead) && expired)) return;
+    if (cleared && !((linked || fromLead || manage) && expired)) return;
     cleared = true;
     const heading = document.createElement('h1');
     heading.textContent = review || (display ? message + ' Use Back to return.' : message);
     document.body.replaceChildren(heading);
     document.body.className = 'closed';
     form = null;
-    if (!display && returnTo && !(fromLead && expired) && (!linked || !expired || returnTo.endsWith('/prepare'))) {
+    // Once a check expires, discard it even if this page was already hidden.
+    const target = expired && manage ? manage : returnTo;
+    const prepare = target && (target === manage || target.endsWith('/prepare'));
+    if (!display && target && !(fromLead && expired) && (!linked || !expired || prepare)) {
       const link = document.createElement('a');
       link.className = 'button';
-      link.href = returnTo;
-      link.textContent = fromLead ? 'Resume setup'
-        : linked && returnTo.endsWith('/prepare') ? 'Open Prepare' : 'Check current visit';
+      link.href = target;
+      link.textContent = fromLead ? 'Resume setup' : prepare ? 'Open Prepare' : 'Check current visit';
       document.body.append(link);
     }
     listener?.close();
   };
-  const expire = () => clearVisit(linked ? 'Request view expired.' : 'Visit expired.', true);
+  const expire = () => clearVisit(linked && manage ? 'Request view expired. Check whether the visit still needs to be stopped.'
+    : linked ? 'Request view expired.' : 'Visit expired.', true);
   const checkVisibility = () => {
     if ((lifetime > 0 && remaining === 0) || Date.now() >= end) expire();
     else if (document.hidden) clearVisit('Visit hidden.');
   };
   window.addEventListener('pagehide', () => clearVisit('Visit hidden.'));
   window.addEventListener('pageshow', event => {
-    if (event.persisted) clearVisit('Visit hidden.');
+    if (event.persisted) {
+      // The browser can restore a page before its suspended timer runs.
+      checkVisibility();
+      clearVisit('Visit hidden.');
+    }
   });
   document.addEventListener('visibilitychange', checkVisibility);
   if (remaining > 0) setTimeout(expire, remaining);
@@ -278,13 +285,17 @@ function elapsed(label, ms) {
   return Number.isSafeInteger(ms) && ms >= 0 ? [[label, (ms / 1000).toFixed(3) + ' s']] : [];
 }
 
+function stopForm(base, proof) {
+  return `<form method="post" action="${base}/stop">${proofField(proof)}<button class="stop" type="submit">Stop visit</button></form>`;
+}
+
 function configuration(visit, base, proof, end, setupMs) {
   return `<section class="card"><div class="heading"><h2>Visit details</h2>
     <span class="tag">Ends ${escape(time(end))}</span></div>
     ${facts([['Business', visit.companyName], ['Hours', visit.hours], ['Services', visit.services.join(', ')],
       ['Service ZIP codes', visit.serviceArea.join(', ')], ...elapsed('Prepare to Start · server', setupMs)])}
     <div class="actions"><a class="button" href="${base}/request">View request</a>
-      <form method="post" action="${base}/stop">${proofField(proof)}<button class="stop" type="submit">Stop visit</button></form>
+      ${stopForm(base, proof)}
     </div></section>`;
 }
 
@@ -432,7 +443,7 @@ function channelAttribute(name, revision) {
 
 // Authentication, record ownership and receipt verification belong to the
 // host. Never fall back from an empty visit to a standalone synthetic record.
-function renderTablet({ page, basePath = '', proof, officeProof, displayRef, checkRef, receiptRef, assignmentPath, hasReader, visit, closed, request,
+function renderTablet({ page, basePath = '', proof, officeProof, displayRef, checkRef, receiptRef, assignmentPath, managePath, hasReader, visit, closed, request,
   delivery, notice, setupMs, hangupAt, assignment, linkedUntil, visitRevision, previousRevision,
   leadReview, leadDefaults, leadProof, leadUntil, leadRef, reviewPath, serviceChoices, now = Date.now() }) {
   const review = page === 'lead-review';
@@ -458,11 +469,13 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   const assignmentUrl = active && page === 'request' && hasReader === true && assignment === 'unassigned' && !request
     && typeof assignmentPath === 'string' && /^\/request\/[a-f0-9]{64}$/.test(assignmentPath)
     ? base + assignmentPath : undefined;
+  const manage = active && page === 'request' && typeof managePath === 'string' && /^\/manage\/[a-f0-9]{64}$/.test(managePath)
+    ? base + managePath : undefined;
   // Back from Clean display can restore an already blanked Request.
   // Without a pending, visit-bound GET, offer only explicit navigation
   // to Prepare. Never recover a cached result or replay a submission.
   const returnTo = business ? (!review && typeof leadRef === 'string' && /^[a-f0-9]{64}$/.test(leadRef)
-    ? base + '/lead-prepare/' + leadRef : undefined) : recheck?.returnTo ?? assignmentUrl ?? base + '/prepare';
+    ? base + '/lead-prepare/' + leadRef : undefined) : recheck?.returnTo ?? assignmentUrl ?? manage ?? base + '/prepare';
   const interactive = active || page === 'prepare' || review;
   const stopped = !visit && closed === 'stopped' && ['prepare', 'operations', 'request'].includes(page);
   const watch = (interactive || stopped) && !review ? channelAttribute('watch', visitRevision) : '';
@@ -501,7 +514,8 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
       + (!display && !request && assignment === 'unassigned' ? practiceGuide(visit) : '')
       + (display ? '' : `<div class="actions">${assignmentUrl
         ? `<a class="button" href="${assignmentUrl}">Check assignment</a>` : ''}${recheck?.control ?? ''}${link}${continueLead}
-        <a href="${base}/prepare">Manage visit</a></div>`);
+        <a href="${manage ?? base + '/prepare'}">Manage visit</a></div>
+        <div class="bar"><span class="tag">Visit ends ${escape(time(end))}</span>${stopForm(base, proof)}</div>`);
   } else {
     body = introduction('Visit closed', 'No active visit', 'There is no current request to display.');
   }
@@ -516,7 +530,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="format-detection" content="telephone=no,address=no,email=no">
     <title>${review ? 'Review business details' : display ? 'Current visit' : pages[page]} · Sylvara Revenue Desk</title>
-    <style>${css}</style></head><body${display ? ' data-display' : ''}${expiry}${watch}${clear}${interactive && !display && returnTo ? ' data-return-to="' + returnTo + '"' : ''}>
+    <style>${css}</style></head><body${display ? ' data-display' : ''}${expiry}${watch}${clear}${manage ? ' data-manage="' + manage + '"' : ''}${interactive && !display && returnTo ? ' data-return-to="' + returnTo + '"' : ''}>
     <header><div class="wrap"><div class="brand">Sylvara<span>Revenue Desk</span></div>
       <span class="tag">Development</span>${nav}</div></header>
     <main class="wrap">${status}${body}</main>

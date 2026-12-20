@@ -281,8 +281,9 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const display = /^\/display\/([a-f0-9]{64})$/.exec(path);
     const refresh = /^\/check-request\/([a-f0-9]{64})$/.exec(path);
     const resume = /^\/lead-prepare\/([a-f0-9]{64})$/.exec(path);
-    const returning = /^\/(request|prepare|operations|lead-review)\/[a-f0-9]{64}$/.exec(path);
-    const page = returning ? returning[1] : resume ? 'lead-prepare' : refresh ? 'request'
+    const returning = /^\/(request|prepare|manage|operations|lead-review)\/[a-f0-9]{64}$/.exec(path);
+    const manage = returning?.[1] === 'manage';
+    const page = manage ? 'prepare' : returning ? returning[1] : resume ? 'lead-prepare' : refresh ? 'request'
       : display ? 'display' : path === '/' ? 'prepare' : path.slice(1);
     const post = req.method === 'POST';
     const openSaved = returning?.[1] === 'lead-review';
@@ -324,8 +325,11 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const state = page === 'proof' ? null : await current(app, binding.operatorDigest, now);
     const key = cookie(req);
     if (returning) {
-      requireState(key && path === returnPath(page, key, user.user_id, state.revision)
-        && (openSaved ? !state.visit : page === 'prepare' ? state.closed === 'stopped' : state.visit), 409);
+      // A phone deadline can precede visit expiry. Allow the same Start
+      // revision to reach Prepare without reading a result or selecting a successor.
+      requireState(key && path === returnPath(returning[1], key, user.user_id, state.revision)
+        && (manage ? state.visit || state.closed === 'expired'
+          : openSaved ? !state.visit : page === 'prepare' ? state.closed === 'stopped' : state.visit), 409);
     }
     // Only the private host can supply a Lead binding after authenticated
     // exchange. A CRM identifier or a company name in a form is never a selector.
@@ -555,10 +559,12 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     // same browser's Start revision. This GET cannot assign a phone line.
     const assignmentPath = page === 'request' && assignment === 'unassigned' && typeof readResult === 'function'
       ? returnPath('request', nonce, user.user_id, state.revision) : undefined;
+    const managePath = page === 'request' && state.visit
+      ? returnPath('manage', nonce, user.user_id, state.revision) : undefined;
     const html = renderTablet({ page, basePath: BASE, now: renderedAt, visit: show ? state?.visit : null, reviewPath,
       visitRevision: show ? state?.revision : undefined, previousRevision: show ? state?.previousRevision : undefined,
       closed: show ? state?.closed : undefined,
-      displayRef: page === 'request' ? ref : undefined, assignmentPath,
+      displayRef: page === 'request' ? ref : undefined, assignmentPath, managePath,
       proof: state && challenge(nonce, user.user_id, state, renderedAt), request: show ? request : null, notice,
       setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt,
       delivery, assignment, linkedUntil, officeProof, checkRef, receiptRef, leadProof, hasReader: typeof readResult === 'function' });

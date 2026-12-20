@@ -210,11 +210,13 @@ function browser() {
       querySelector: selector => selector === '[data-business-services]' && html.includes(' data-business-services')
         ? picker : html.includes(' data-setup ') ? form : null });
     const timers = [];
+    let clock = now;
     runInNewContext(html.split('<script>')[1].split('</script>')[0], {
       document, window, BroadcastChannel: api,
-      setTimeout: (fn, delay) => timers.push({ fn, delay }), Date: { now: () => now },
+      setTimeout: (fn, delay) => timers.push({ fn, delay }), Date: { now: () => clock },
     }, { timeout: 1000 });
     return { html, body, timers, fields, picker, hint, preview, submit: () => form.dispatchEvent(new Event('submit', { cancelable: true })),
+      advance(ms) { clock += ms; },
       edit(name, value) {
         fields[name].value = value;
         const event = new Event('input');
@@ -561,13 +563,46 @@ test('linked views expire at the telephone deadline including page load time', (
       assert.doesNotMatch(render(page, { ...options, linkedUntil: bad }), /Pine|Alex|0109|data-lifetime/);
     }
   }
-  const pending = open('request', { assignment: 'waiting', linkedUntil, request: null, checkRef: 'a'.repeat(64) });
-  pending.hide();
-  assert.match(pending.body.children[1].href, /check-request/);
-  pending.timers[0].fn();
-  assert.equal(pending.body.children.length, 1);
   const setup = open('prepare', { assignment: 'linked', linkedUntil }, null, 5000);
   assert.deepEqual(setup.timers.map(timer => timer.delay), [67000]);
+});
+
+test('Request expires to a manual visit check, discarding any pending assignment, result or receipt action', () => {
+  const { open } = browser();
+  const managePath = '/manage/' + 'b'.repeat(64);
+  const checkRef = 'c'.repeat(64), linkedUntil = now + 5000;
+  for (const state of [
+    { assignment: 'unassigned', request: null },
+    { assignment: 'unassigned', request: null, hasReader: true, assignmentPath: '/request/' + 'a'.repeat(64) },
+    { assignment: 'waiting', linkedUntil, checkRef, request: null },
+    { assignment: 'linked', linkedUntil, checkRef, receiptRef: 'd'.repeat(64), delivery: { status: 'pending' } },
+  ]) {
+    const options = { ...state, managePath };
+    for (const hidden of [false, true]) {
+      const tab = open('request', options);
+      assert.match(tab.html, /Visit ends [^<]*12:01:12/);
+      assert.match(tab.html, /action="\/server\/demo\/stop"><input type="hidden" name="proof" value="private-proof">/);
+      assert.ok(tab.html.includes('href="' + basePath + managePath + '">Manage visit</a>'));
+      if (hidden) {
+        tab.hide();
+        if (state.checkRef) assert.match(tab.body.children[1].href, /check-request/);
+        if (state.assignmentPath) assert.equal(tab.body.children[1].href, basePath + state.assignmentPath);
+      }
+      if (hidden) tab.advance(tab.timers[0].delay);
+      else tab.timers[0].fn();
+      tab.restore();
+      assert.equal(tab.body.children.length, 2);
+      assert.match(tab.body.children[0].textContent, state.linkedUntil ? /still needs to be stopped/ : /^Visit expired/);
+      assert.equal(tab.body.children[1].textContent, 'Open Prepare');
+      assert.equal(tab.body.children[1].href, basePath + managePath);
+    }
+    const clean = open('display', options);
+    assert.doesNotMatch(clean.html, /data-manage|\/manage\/|Visit ends|Stop visit|private-proof|<form|<a /);
+    clean.hide();
+    clean.timers[0].fn();
+    assert.equal(clean.body.children.length, 1);
+    assert.doesNotMatch(clean.body.children[0].textContent, /stopped|Prepare/);
+  }
 });
 
 test('Check assignment is a visit-specific manual action on the active connected operator screen only', () => {
@@ -637,7 +672,8 @@ test('only the current linked request can show a demo mailbox observation or req
       ...(status === 'accepted' && { providerAcceptedAt: now }) } };
     const page = render('request', pending);
     assert.ok(page.includes('href="' + basePath + '/check-request/' + checkRef + '">Check for update</a>'));
-    assert.doesNotMatch(page, /Received by Sylvara|<form|check-inbox|check-office|fetch\(|setInterval\(/);
+    assert.doesNotMatch(page, /Received by Sylvara|check-inbox|check-office|fetch\(|setInterval\(/);
+    assert.deepEqual(page.match(/<form[^>]*>/g), ['<form method="post" action="' + basePath + '/stop">']);
     const waiting = render('display', pending);
     assert.match(waiting, /Demo mailbox<\/dt><dd>Awaiting receipt/);
     assert.doesNotMatch(waiting, /Received by Sylvara|Do not resend|original message|Check for update/);
