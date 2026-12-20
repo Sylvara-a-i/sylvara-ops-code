@@ -2067,12 +2067,11 @@ function inactivePreparation(f, onConversionRead) {
   return { review, conversion, form1, run: () => prepareSingleUseInactive(f.options, review) };
 }
 
-test("paired read-only CRM grants reach inactive preparation after the single V3 update", async t => {
-  const { createPrivateAssistedReaders } = require("./private-assisted-readers");
+async function pairedPreparation(t) {
   const { CRM_API_BASE_URL } =
     require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/crm-client");
   const f = await singleFixture(t);
-  const { run, form1, conversion } = inactivePreparation(f);
+  const { run, form1, conversion, review: interpretation } = inactivePreparation(f);
   await f.commit();
   const { pinned, config, crm, queryAssistedForm1 } = f.options;
   const reads = [], credentials = [];
@@ -2094,7 +2093,7 @@ test("paired read-only CRM grants reach inactive preparation after the single V3
       credentials.push(name);
       return { headers: { Authorization: "Zoho-oauthtoken " + hash(name) }, parameters: {} };
     } }) };
-  const pair = createPrivateAssistedReaders({ app, review, pinned, now: f.deps.now, checkRuntime: () => 30_000,
+  const settings = { app, review, pinned, now: f.deps.now, checkRuntime: () => 30_000,
     config: { ...config, crmOrganizationId: organization, crmApiBaseUrl: CRM_API_BASE_URL },
     async fetchImpl(url, options) {
       assert.equal(options.method, "GET");
@@ -2112,7 +2111,14 @@ test("paired read-only CRM grants reach inactive preparation after the single V3
       reads.push("deal");
       return Response.json({ data: [await crm.getDeal(dealId)] });
     },
-  });
+  };
+  return { f, settings, reads, credentials, run, form1, conversion, interpretation };
+}
+
+test("paired read-only CRM grants reach inactive preparation after the single V3 update", async t => {
+  const { createPrivateAssistedReaders } = require("./private-assisted-readers");
+  const { f, settings, reads, credentials, run, form1, conversion } = await pairedPreparation(t);
+  const pair = createPrivateAssistedReaders(settings);
   Object.assign(f.options, pair);
   const result = await run();
   assert.equal(result.status, "prepared_local_only");
@@ -2123,6 +2129,157 @@ test("paired read-only CRM grants reach inactive preparation after the single V3
   assert.deepEqual(reads, ["org", "org", "deal", "org", "org", "lead", "org", "org", "deal"]);
   conversion.dealId = contactId;
   await assert.rejects(run, unavailable);
+});
+
+async function telnyxPreparation(t) {
+  const { createTelnyxInactiveReader } = require("./private-telnyx-inactive");
+  const { f, settings, reads, form1, conversion, interpretation } = await pairedPreparation(t);
+  const { app, config, checkRuntime, fetchImpl, review: grants } = settings;
+  const { deploymentId, ...review } = interpretation;
+  const host = { app, checkRuntime, fetchImpl, grants, review };
+  Object.assign(config, { sourceRevision: "b".repeat(40), tables: {
+    EVENT_RECEIPT_TABLE: "RevenueDeskEventReceipts", DEPLOYMENT_TABLE: "RevenueDeskDeployments",
+    CONFIGURATION_VERSION_TABLE: "RevenueDeskConfigurationVersions" } });
+  const options = { ...f.options, config };
+  const script = { queries: [] };
+  const query = app.zcql().executeZCQLQuery;
+  app.zcql = () => ({ async executeZCQLQuery(sql) {
+    if (sql.includes("FROM RevenueLeakTestRequestFormSessions ")) return query(sql);
+    assert.match(sql, /^SELECT ROWID FROM RevenueDesk(EventReceipts|Deployments|ConfigurationVersions) WHERE .* LIMIT 1$/);
+    script.queries.push(sql);
+    return script.read ? script.read(sql, script.queries.length) : [];
+  } });
+  return { f, host, script, options, conversion, form1, reads, create: () => createTelnyxInactiveReader(options, host) };
+}
+
+const telnyxHold = /^Error: Inactive Telnyx handoff unavailable$/;
+test("inactive Telnyx proposal binds signed assisted setup and can only reread the same inactive Journey", async t => {
+  const { f, create, form1, reads, script } = await telnyxPreparation(t);
+  const reader = create();
+  const proposal = await reader.read();
+  assert.equal(proposal.kind, "telnyx-after-hours-inactive-v1");
+  assert.equal(proposal.dealId, dealId);
+  assert.equal(proposal.journeyId, f.options.command.journeyId);
+  assert.equal(proposal.configurationVersionId, f.options.command.configurationVersionId);
+  assert.equal(proposal.coverageMode, "AfterHoursOnly");
+  assert.equal(proposal.durationHours, 168);
+  assert.equal(proposal.callLimit, 25);
+  assert.equal(proposal.billingMode, "none");
+  assert.equal(proposal.sourceRevision, "b".repeat(40));
+  assert.equal(proposal.form2SourceRevision, f.options.pinned.sourceRevision);
+  assert.match(proposal.deploymentId, /^telnyx_dev_v1_[0-9a-f]{64}$/);
+  assert.match(proposal.fingerprint, /^[a-f0-9]{64}$/);
+  assert.ok(Object.isFrozen(proposal));
+  const snapshot = JSON.parse(proposal.configurationJson);
+  assert.equal(snapshot.deploymentId, proposal.deploymentId);
+  assert.equal(snapshot.configurationVersion, proposal.configurationVersionId);
+  assert.equal(snapshot.approved, false);
+  assert.equal(snapshot.notificationRecipient.approved, false);
+  assert.equal(proposal.providerVerified, false);
+  assert.equal(proposal.deploymentAuthorized, false);
+  assert.equal(proposal.active, false);
+  assert.equal(form1.reads, 2);
+  assert.equal(reads.length, 9);
+  assert.equal(script.queries.length, 6);
+  assert.ok(script.queries.every(sql => sql.includes(proposal.deploymentId) && sql.includes("cfgdeploy_")));
+  assert.ok(script.queries.some(sql => sql.includes(proposal.claimKey)));
+  assert.ok(script.queries.some(sql => sql.includes(proposal.deploymentKey)));
+  assert.deepEqual(await reader.read(proposal.fingerprint), proposal);
+  assert.deepEqual(await create().read(proposal.fingerprint), proposal);
+  const { createRouteControlService, ROLLBACK_REASONS } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/route-control-service");
+  const forbidden = new Proxy({}, { get: () => assert.fail("legacy operation") });
+  const legacy = createRouteControlService({ config: f.options.config, store: forbidden, crm: forbidden, provider: forbidden });
+  const command = { ...f.options.command, deploymentId: proposal.deploymentId };
+  for (const action of ["approve", "activate", "rollback"]) {
+    await assert.rejects(legacy[action](action === "rollback"
+      ? { ...command, reason: [...ROLLBACK_REASONS][0] } : command), { code: "CONTROL_PRECONDITION_FAILED" });
+  }
+  assert.equal(f.state.writes.length, 1);
+  assert.equal(f.state.live.deal.Deployment_Record_ID, null);
+});
+
+test("Telnyx proposal holds existing claims and partial rows in either deployment namespace", async t => {
+  const { DatabaseSync } = require("node:sqlite");
+  const { configurationDeploymentId } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-staging-service");
+  const { create, script, f } = await telnyxPreparation(t);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec("CREATE TABLE RevenueDeskEventReceipts (EVENT_KEY, DEPLOYMENT_ID, CONFIGURATION_VERSION_ID);" +
+    "CREATE TABLE RevenueDeskConfigurationVersions (DEPLOYMENT_ID, CONFIGURATION_VERSION_ID);" +
+    "CREATE TABLE RevenueDeskDeployments (DEPLOYMENT_ID, DEPLOYMENT_KEY, ACTIVE_CONFIGURATION_VERSION_ID," +
+    " APPROVED_CONFIGURATION_VERSION_ID)");
+  script.read = sql => db.prepare(sql).all();
+  const stage = await create().read();
+  const originalId = configurationDeploymentId(dealId, stage.journeyId);
+  for (const [table, column, key] of [
+    ["EventReceipts", "EVENT_KEY", stage.claimKey],
+    ["EventReceipts", "DEPLOYMENT_ID", originalId],
+    ["EventReceipts", "CONFIGURATION_VERSION_ID", stage.configurationVersionId],
+    ["ConfigurationVersions", "DEPLOYMENT_ID", stage.deploymentId],
+    ["ConfigurationVersions", "DEPLOYMENT_ID", originalId],
+    ["Deployments", "DEPLOYMENT_KEY", stage.deploymentKey],
+    ["Deployments", "ACTIVE_CONFIGURATION_VERSION_ID", stage.configurationVersionId],
+    ["Deployments", "APPROVED_CONFIGURATION_VERSION_ID", stage.configurationVersionId],
+  ]) {
+    db.exec("SAVEPOINT fixture");
+    db.prepare("INSERT INTO RevenueDesk" + table + " (" + column + ") VALUES (?)").run(key);
+    await assert.rejects(create().read(stage.fingerprint), telnyxHold);
+    db.exec("ROLLBACK TO fixture; RELEASE fixture");
+  }
+  script.queries.length = 0;
+  script.read = (sql, index) => index === 6 ? [{ ROWID: "81" }] : [];
+  await assert.rejects(create().read(stage.fingerprint), telnyxHold);
+  assert.equal(script.queries.length, 6);
+  assert.equal(f.state.writes.length, 1);
+});
+
+test("Telnyx proposal requires a fresh signed setup, consumed request and independent inactive read", async t => {
+  for (const change of [
+    x => { x.form1.rows[0].REVOKED_AT = modified; },
+    x => { x.conversion.accountId = contactId; },
+    x => { x.f.state.staging.revoked = true; },
+    x => { x.f.state.live.deal.Deployment_Record_ID = "other"; },
+    x => { x.f.rows.Proofs[0].STATUS = "verified"; },
+    x => { x.f.current.ms += 60_000; },
+    x => { x.script.read = () => null; },
+    x => { x.script.read = () => { throw new Error("private error"); }; },
+    x => { x.script.read = (_, index) => { if (index === 6) x.f.state.staging.active = false; return []; }; },
+  ]) {
+    const x = await telnyxPreparation(t);
+    const reader = x.create();
+    const proposal = await reader.read();
+    x.script.queries.length = 0;
+    change(x);
+    await assert.rejects(reader.read(proposal.fingerprint), telnyxHold);
+    assert.equal(x.f.state.writes.length, 1);
+  }
+});
+
+test("Telnyx proposal refuses caller identity, drift, overlap and a stale review after restart", async t => {
+  const { create, options, host, script } = await telnyxPreparation(t);
+  const reader = create();
+  const pending = reader.read();
+  await assert.rejects(reader.read(), telnyxHold);
+  const proposal = await pending;
+  await assert.rejects(create().read({ deploymentId: proposal.deploymentId }), telnyxHold);
+  for (const key of ["deploymentId", "approved", "providerTiming", "routeEvidenceRef"]) {
+    host.review[key] = "untrusted";
+    assert.throws(create, telnyxHold);
+    delete host.review[key];
+  }
+  assert.equal(script.queries.length, 6);
+  host.review.callbackExpectation = "Different office review instructions.";
+  await assert.rejects(reader.read(), telnyxHold);
+  await assert.rejects(create().read(proposal.fingerprint), telnyxHold);
+  const revised = await create().read();
+  assert.notEqual(revised.fingerprint, proposal.fingerprint);
+  assert.equal(revised.deploymentId, proposal.deploymentId);
+  assert.equal(revised.deploymentKey, proposal.deploymentKey);
+  assert.equal(revised.claimKey, proposal.claimKey);
+  options.config.tables.EVENT_RECEIPT_TABLE = "OtherTable";
+  assert.throws(create, telnyxHold);
 });
 
 test("single-use only prepares inactive Voice from the actual unchanged related records and V3 write order", async t => {
