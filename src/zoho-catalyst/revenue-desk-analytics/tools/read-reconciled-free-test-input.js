@@ -525,14 +525,25 @@ function isTelnyxDraftReview(details, review) {
 function createTelnyxPrivateDraftReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, crm,
   readCompleteScope, finalSourceDigest, finalReadbackDigest, readOpportunityReview = null,
   opportunityReviewDigest = null, now = Date.now } = {}) {
+  const manual = Object.hasOwn(inventory ?? {}, 'manualRestoration');
   requireCondition(exactKeys(inventory, ['binding', 'admissionKey', 'terminalKey',
-    'readAdmissionInventory', 'readTerminalInventory'])
+    'readAdmissionInventory', 'readTerminalInventory', ...(manual ? ['manualRestoration'] : [])])
     && [finalSourceDigest, finalReadbackDigest].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))
     && runtimeConfig?.environment === 'development' && runtimeConfig.mailMode === 'dry_run'
     && typeof analyticsStore?.getReportCheckpoint === 'function' && typeof analyticsStore.listReportRows === 'function'
     && typeof now === 'function');
   const readers = [inventory.readAdmissionInventory, inventory.readTerminalInventory, readCompleteScope,
     crm?.readDeal, crm?.readReportGuard];
+  // A manual Stop must survive the last independent observation, including
+  // a cold render. A previous observation cannot authorize this attempt.
+  let restoration;
+  if (manual) {
+    requireCondition(exactKeys(inventory.manualRestoration, ['operatorKey', 'observerKey', 'originalRoute', 'readRestoration']));
+    restoration = Object.freeze({ ...inventory.manualRestoration });
+    requireCondition(![analyticsStore.listReportRows, analyticsStore.getReportCheckpoint,
+      runtimeStore?.unique, runtimeStore?.queryBounded].includes(restoration.readRestoration));
+    readers.push(restoration.readRestoration);
+  }
   const readReview = readOpportunityReview === null && opportunityReviewDigest === null ? null
     : createTelnyxOpportunityReviewReader({ readOpportunityReview, finalReadbackDigest, opportunityReviewDigest, now });
   if (readReview) {
@@ -607,6 +618,7 @@ function createTelnyxPrivateDraftReader({ runtimeStore, runtimeConfig, analytics
       } });
       const service = createRuntimeService({ config: runtimeConfig, store, now, telnyxTerminal: {
         ...pinned, readAdmissionInventory: signed(admission), readTerminalInventory: signed(terminal),
+        ...(manual ? { manualRestoration: { ...restoration, readRestoration: signed(restoration.readRestoration) } } : {}),
         readSettledSources, readCrmProjection, reconcileForFinalSourceDigest: finalSourceDigest,
         readCompleteScope: (scope, type, { signal }) => guarded(signal, async () => {
           const observed = structuredClone(await readCompleteScope(scope, type, readOptions));

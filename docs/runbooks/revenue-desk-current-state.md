@@ -1,5 +1,20 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — manual Stop through the private report
+
+**v0.5 remains on hold.** The reporting owner verified the
+[manual closure path](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#reporting-after-an-operator-stop)
+with synthetic zero-call and two-call tests. Both reached a private draft
+after independent restoration checks. Delayed settlement, duplicate
+attempts, lost responses and replaced evidence were tested. A seal tied
+with the stop cannot be counted as a pre-stop admission.
+
+The Voice owner still needs an approved Telnyx activation and rollback
+producer and physical restoration evidence. The reporting owner still
+needs compatible hosted storage, a durable reservation, independent
+CRM readback and private delivery. No import, record change or release
+is authorized by these tests.
+
 ## December 19, 2026 — reporting after automatic restoration
 
 **v0.5 remains on hold.** The [private reporting handoff](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#stage-a-restored-test-for-analytics)
