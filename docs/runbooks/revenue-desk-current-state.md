@@ -1,5 +1,40 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Recheck the Mail arrival before writing
+
+**Source tested.** The demo receiver rechecks the original time limit
+and locally visible authority after SDK sign-in. A late observation, an
+expired approval or a disabled connection cannot start a write. The
+on-time case remained valid. A remote Stop during sign-in may first
+appear on readback. Hold any uncertain record for reconciliation.
+
+**Still open.** Verify the independent reviewer and actual signed
+arrival in Development. The [demo indicator](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md)
+cannot establish a contractor inbox receipt or human acknowledgment.
+No permissions or messages changed.
+
+## December 20, 2026 — Early playback and assistant events
+
+**Source tested.** The demo worker briefly checks for the original
+command receipt when a signed start event arrives first. A second worker
+must recover the same visit and live call within the original deadline.
+Synthetic tests covered both event types, a delayed reply, duplicates,
+missing ownership, Stop and expiry. No command was repeated.
+
+**Development check outstanding.** Measure [event order and storage delay](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#recover-an-early-answer-or-a-delayed-confirmation)
+on the isolated line. A reply that arrives after the last check stays
+held. Keep the previous worker available and the line disabled until
+consent, recovery and delivery pass.
+
+**Observed separately in Development.** One fictional practice visit
+kept the edited company name when the scenario changed. In Chrome the
+clean display showed the practice visit before expiry and hid it without
+a refresh. A browser observation timed out across the transition, so
+the exact screen clearing time is unknown. Reopening the display and
+request links showed no company. Operations returned to idle. The
+independent journal read found one new start and a 15-minute lifetime.
+Physical iPad timing and a verified request remain open.
+
 ## December 20, 2026 — Private iPad visit recovery
 
 The demo operator now gives a safe way back to the [saved landing page](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#rehearse-an-assisted-visit)

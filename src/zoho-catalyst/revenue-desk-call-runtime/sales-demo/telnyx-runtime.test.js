@@ -186,6 +186,7 @@ async function setup(t, useMail = false, watchdog, catalyst) {
       const action = path.split('/').at(-1);
       commands.push({ action, body });
       if (action === 'answer') await state.pauseAnswer?.();
+      if (action === 'playback_start') await state.pausePlayback?.();
       if (action === 'ai_assistant_start') await state.pauseStart?.();
       if (action === state.loseCommand) throw new Error('ambiguous');
       return { status: 200, body: { data: { result: 'ok', conversation_id: record.conversation } } };
@@ -1108,6 +1109,107 @@ test('the carrier may redeliver a signed answer only while its matching claim is
   await post(answer());
   assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start']);
 });
+
+async function pendingReceipt(t, playback) {
+  const fixture = await callbackFixture(t);
+  const { f, post, init } = fixture;
+  assert.equal(await post(init), 200);
+  if (!playback) {
+    assert.equal(await post(f.packet('answered', 100)), 200);
+    assert.equal(await post(f.packet('playback.started', 200, noticeStart)), 200);
+    assert.equal(await post(f.packet('playback.ended', 5300, f.playback)), 200);
+    assert.equal(await post(f.packet('dtmf.received', 5500, { digit: '1' })), 200);
+  }
+  const sent = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  f.state[playback ? 'pausePlayback' : 'pauseStart'] = () => { sent.resolve(); return reply.promise; };
+  const trigger = playback ? f.packet('answered', 100) : f.packet('gather.ended', 6700, f.gathered());
+  const owner = post(trigger);
+  assert.equal(await Promise.race([sent.promise, owner]), undefined, 'command was not dispatched');
+  const event = (patch = {}) => playback ? f.packet('playback.started', 200, { ...noticeStart, ...patch })
+    : f.packet('conversation.created', 6800, { conversation_id: f.record.conversation, ...patch });
+  const action = playback ? 'playback_start' : 'ai_assistant_start';
+  const key = 'call_' + keyedDigest(f.config.eventSecret, 'telnyx-session/1', [f.record.session]);
+  const operation = createEffectRows(keySecret).callOperation('101', playback ? 'progress/playback' : 'progress/started', key);
+  return { ...fixture, owner, action, event, release: reply.resolve, operation };
+}
+
+for (const playback of [true, false]) {
+  const stage = playback ? 'playback' : 'assistant';
+  test('a cold signed ' + stage + ' callback can observe its in-flight command receipt exactly once', async t => {
+    const { f, owner, action, post, event, release, operation } = await pendingReceipt(t, playback);
+    const packet = event();
+    // The response cannot reach the dispatching worker until after the
+    // second worker has seen both an incomplete snapshot and a missing receipt.
+    let reads = 0;
+    f.provider.state.onRead = key => {
+      if (key === operation && ++reads === 2) release();
+    };
+    assert.equal(await post(packet), 200);
+    delete f.provider.state.onRead;
+    assert.ok(reads >= 3);
+    assert.equal(await owner, 200);
+    assert.equal(await post(packet), 200);
+    if (playback) {
+      assert.equal(await post(f.packet('playback.ended', 5300, f.playback)), 200);
+      assert.equal(f.commands.filter(c => c.action === 'gather').length, 1);
+    } else {
+      assert.equal(await post(f.tool(), { path: '/final-intake' }), 200);
+      assert.equal(await post(f.ended()), 200);
+      assert.equal(await post(f.hangup()), 200);
+      assert.equal(f.state.submitted.length, 1);
+    }
+    assert.equal(f.commands.filter(c => c.action === action).length, 1);
+  });
+
+  test('a slow ' + stage + ' recovery cannot extend the original callback budget', async t => {
+    const { f, owner, action, post, event, release, operation } = await pendingReceipt(t, playback);
+    const tick = performance.now.bind(performance);
+    let reads = 0;
+    f.provider.state.onRead = key => {
+      if (key !== operation) return;
+      if (++reads === 2) release();
+      // The original worker reads back its write, then the waiting
+      // callback reads the receipt and reconstructs the whole call.
+      if (reads === 5) t.mock.method(performance, 'now', () => tick() + 5000);
+    };
+    assert.equal(await post(event()), 409);
+    delete f.provider.state.onRead;
+    assert.ok(reads >= 5);
+    assert.equal(await owner, 200);
+    assert.equal(f.commands.filter(c => c.action === action).length, 1);
+    empty(f);
+  });
+
+  test('an early ' + stage + ' callback cannot replace a receipt, command pair or active visit', async t => {
+    for (const fault of ['missing', 'pair', 'mismatch', 'stop', 'expired']) {
+      const { f, device, watch, owner, action, post, event, release, operation } = await pendingReceipt(t, playback);
+      const mismatch = playback ? { media_name: 'different.wav' } : { assistant_id: 'different' };
+      const packet = event(fault === 'mismatch' ? mismatch : {});
+      if (fault === 'pair') {
+        const claim = [...f.provider.rows.values()].find(row => row.KIND === action);
+        const pair = [...f.provider.rows.values()].find(row => row.KIND === 'reservation' && row.OWNER === claim.OWNER);
+        f.provider.rows.delete(pair.OPERATION_KEY);
+      }
+      let reads = 0;
+      f.provider.state.onRead = key => {
+        if (key !== operation || ++reads !== 2 || (fault !== 'stop' && fault !== 'expired')) return;
+        if (fault === 'stop') device.stop();
+        else f.state.at += watch.settings.maxCallMs;
+        release();
+      };
+      assert.equal(await post(packet), 409, fault);
+      delete f.provider.state.onRead;
+      if (fault === 'pair' || fault === 'mismatch') assert.equal(reads, 1);
+      if (fault === 'missing') assert.equal(reads, 4);
+      assert.equal(f.state.conversationReads, undefined);
+      release();
+      await owner;
+      assert.equal(f.commands.filter(c => c.action === action).length, 1);
+      empty(f);
+    }
+  });
+}
 
 test('the answer receipt can precede its visit link but a late or unavailable lookup cannot request a retry', async t => {
   const { f, init, post, watch } = await callbackFixture(t);
@@ -3269,6 +3371,35 @@ test('a corrected callback holds alias arrival and display without erasing an ea
     } else assert.equal(await post(), 409);
     assert.equal(f.state.confirmation.result.callbackNumber, '+12025550107');
     assert.equal([...f.provider.rows.values()].filter(row => row.KIND === 'alias_arrival').length, Number(existing));
+    assert.equal(f.state.submitted.length, 1);
+  }
+});
+
+test('the alias receiver checks the original window and grant at first body pull after login', async t => {
+  for (const fault of ['boundary', 'late', 'expired', 'withdrawn']) {
+    const fixture = await callbackRequest(t, { aliasOnly: true });
+    const { f } = fixture;
+    const { host, source, connection } = managedReceipt(fixture, true);
+    const post = aliasPost(fixture);
+    const before = f.provider.state.attempts.length;
+    if (fault === 'expired') source.approval.expiresAt = f.state.at + 1;
+    if (fault === 'boundary' || fault === 'late') f.state.at += 59_999;
+    let pulls = 0;
+    const arrivalHost = (target, transport) => createDevelopmentAliasHost(target, {
+      ...transport, async insert(writer, row, beforeWrite) {
+        // Model the SDK consuming the body only after its asynchronous login.
+        await Promise.resolve();
+        pulls++;
+        if (fault === 'withdrawn') connection.enabled = false;
+        else f.state.at += fault === 'late' ? 2 : 1;
+        if (beforeWrite() !== true) throw new Error('Body withheld');
+        return transport.insert(writer, row);
+      },
+    });
+    const allowed = fault === 'boundary';
+    assert.equal(await post({}, { settings: host, arrivalHost }), allowed ? 200 : 409, fault);
+    assert.equal(pulls, 1, fault);
+    assert.deepEqual(f.provider.state.attempts.slice(before), allowed ? ['alias_arrival'] : [], fault);
     assert.equal(f.state.submitted.length, 1);
   }
 });

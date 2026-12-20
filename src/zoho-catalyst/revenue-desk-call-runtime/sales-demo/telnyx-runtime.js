@@ -1,6 +1,7 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const { isDeepStrictEqual } = require('node:util');
 const { check } = require('./ledger');
 const { lineKey, variables, evidenceDigest, exact } = require('./evidence');
@@ -76,7 +77,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     && ['readAnsweredCall', 'readProgress', 'readProgressBatch']
       .every(name => typeof effects[name] === 'function'));
   if (handoff) check(['recordAnswer', 'readAnswer', 'stopCall', 'stopReservedLeg', 'requireOpen', 'requireMonitor',
-    'requireStartReservation']
+    'requireStartReservation', 'requirePlaybackReservation']
       .every(name => typeof effects[name] === 'function'));
   const { seal, release, verifyCarrier } = assignmentRelease(config, read);
   const identity = event => seal('identity', connectionId, event.sessionId, event.legId, event.controlId);
@@ -198,8 +199,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     const { answer } = await originalAnswer(event, key);
     check(now() < answer.initiatedAt + watchdog.maxStepMs);
     const plan = await tablet.recoverAssignment(answer);
-    check((!Object.hasOwn(event.payload, 'from') || event.payload.from === plan.route.testCaller)
-      && (!Object.hasOwn(event.payload, 'to') || event.payload.to === plan.route.receivingLine));
+    requireEndpoints(event.payload, plan);
     await checkLeg(event);
     check(now() < answer.initiatedAt + watchdog.maxStepMs);
     voice.restoreAnswer(plan, key, answer, () => {
@@ -232,6 +232,61 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     const state = await progress.hydrate(key, plan, answer, legRef, closedAt);
     if (closedAt !== undefined) put(key, 'private_settlement', closedAt);
     return { plan, state };
+  }
+
+  function requireEndpoints(payload, plan) {
+    check((!Object.hasOwn(payload, 'from') || payload.from === plan.route.testCaller)
+      && (!Object.hasOwn(payload, 'to') || payload.to === plan.route.receivingLine));
+  }
+
+  // The provider can start playback or a conversation before the command
+  // owner saves its reply. Wait only on the original immutable pair, then
+  // recover the whole call again. A reservation alone never advances it.
+  async function awaitAcceptance(key, event, { plan, state }, received) {
+    const { payload } = event;
+    const playback = event.type === 'call.playback.started';
+    const stage = playback ? 'playback' : 'started';
+    requireEndpoints(payload, plan);
+    if (playback) check(payload.media_name === noticeMediaName && payload.overlay === false);
+    else {
+      check(state.gather && (!payload.assistant_id || payload.assistant_id === assistantId));
+      identifier(payload.conversation_id, 'conversation');
+    }
+    const until = deadline(key, plan, watchdog);
+    const end = Math.min(received + timeoutMs, performance.now() + (until - now()));
+    function remaining() {
+      const ms = Math.floor(Math.min(until - now(), end - performance.now()));
+      check(ms > 0);
+      return ms;
+    }
+    async function stillLive() {
+      await bounded(() => checkLeg(event), remaining());
+      if (development) {
+        const budget = remaining();
+        await bounded(() => t.requirePermit(AbortSignal.timeout(budget), true), budget);
+      }
+      remaining();
+    }
+    const ref = { visitKey: plan.route.visitKey, callKey: key, legRef: seal('leg', event.legId) };
+    const claim = await bounded(() => playback ? effects.requirePlaybackReservation(ref)
+      : effects.requireStartReservation(ref), remaining());
+    await stillLive();
+    for (const pause of [0, 60, 140]) {
+      if (pause) {
+        check(remaining() > pause);
+        await delay(pause);
+      }
+      const receipt = await bounded(() => progress.load(key, stage), remaining());
+      if (receipt === null) continue;
+      check(receipt.command.id === claim.owner && receipt.command.binding === claim.binding
+        && receipt.command.at <= event.at);
+      const fresh = await bounded(() => recover(key, event), remaining());
+      check(isDeepStrictEqual(fresh.plan, plan)
+        && isDeepStrictEqual(receipt, playback ? fresh.state.playback : fresh.state.start));
+      await stillLive();
+      return fresh;
+    }
+    throw new PendingRead();
   }
 
   async function verifySettlement(key, plan, expected) {
@@ -775,6 +830,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
 
   async function receive(request, delivery = false) {
     let event, key, plan;
+    const received = performance.now();
     try {
       event = wire.verify(request);
       const { payload, type, at, id } = event;
@@ -798,6 +854,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         try {
           const terminal = ['call.hangup', 'call.conversation.created', 'call.conversation.ended'].includes(type);
           restored = await recover(key, event, terminal);
+          if (delivery && ((type === 'call.playback.started' && !restored.state.playback)
+            || (type === 'call.conversation.created' && !restored.state.start))) {
+            restored = await awaitAcceptance(key, event, restored, received);
+          }
         }
         catch (error) {
           // The normal path must reject a blocked or incomplete assignment.
@@ -844,8 +904,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         check(saved.identity === identity(event));
         plan = restoreCall(key);
       }
-      check((!Object.hasOwn(payload, 'from') || payload.from === plan.route.testCaller)
-        && (!Object.hasOwn(payload, 'to') || payload.to === plan.route.receivingLine));
+      requireEndpoints(payload, plan);
       // Both ends of the measured interval must identify the same named,
       // non-overlay notice before a worker may persist or replay either.
       if (type === 'call.playback.started' || type === 'call.playback.ended') {
