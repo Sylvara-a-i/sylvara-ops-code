@@ -1,5 +1,20 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — read-only conversion and Deal checks
+
+**v0.5 remains on hold.** The onboarding owner connected the
+[paired CRM readers](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#read-the-converted-lead-and-the-inactive-deal)
+to a synthetic signed Form 2 sequence. The reviewed conversion reached
+an inactive candidate. Changing the target, losing a grant, rotating
+either connection mid-read or delaying the Deal credential held the result.
+The ordinary control client retains its separate writer requirement.
+
+Verify both effective principals and the approved field access in the
+same isolated test organization. Check the real read budget, single-use
+journal, native entry and CRM result before staging. The new reader
+cannot verify a production Deal. No live record, permission, configuration
+or call route changed.
+
 ## December 19, 2026 — Safari landing and saved Lead review
 
 **v0.4 remains on hold.** The operator owner checked the

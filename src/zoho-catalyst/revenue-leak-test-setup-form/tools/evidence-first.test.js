@@ -2048,6 +2048,7 @@ function assistedReaders(pinned, now, onConversionRead) {
   }
   const conversionReader = createConfigurationConversionReader({ now: () => form1.observedAt ?? now(),
     crm: { getNativeConversion } });
+  form1.getNativeConversion = getNativeConversion;
   return { conversion, form1, form1DestinationSha256: row.FORM_IDENTITY_HASH, queryAssistedForm1, conversionReader };
 }
 
@@ -2064,6 +2065,45 @@ function inactivePreparation(f, onConversionRead) {
   Object.assign(f.options, readers);
   return { review, conversion, form1, run: () => prepareSingleUseInactive(f.options, review) };
 }
+
+test("paired read-only CRM grants reach inactive preparation after the single V3 update", async t => {
+  const { createForm2VoiceReaders, CRM_API_BASE_URL } =
+    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/crm-client");
+  const f = await singleFixture(t);
+  const { run, form1, conversion } = inactivePreparation(f);
+  await f.commit();
+  const { pinned, config, crm } = f.options;
+  const reads = [];
+  const organization = "200000000000001";
+  const grant = name => ({ connectionLinkName: name, authorization: async () => "Zoho-oauthtoken " + name });
+  const pair = createForm2VoiceReaders({ ...config, crmOrganizationId: organization, crmApiBaseUrl: CRM_API_BASE_URL }, {
+    leadId: pinned.leadId, dealId, journeyId: pinned.journeyId, now: f.deps.now,
+    leadReader: grant("synthetic_lead"), dealReader: grant("synthetic_deal"),
+    async fetchImpl(url, options) {
+      assert.equal(options.method, "GET");
+      assert.equal(options.redirect, "error");
+      const path = url.split("?")[0];
+      if (path === CRM_API_BASE_URL + "/org") {
+        return { status: 200, json: async () => ({ org: [{ type: "sandbox", zgid: organization }] }) };
+      }
+      if (path === CRM_API_BASE_URL + "/Leads") {
+        reads.push("lead");
+        return { status: 200, json: () => form1.getNativeConversion(new URL(url).searchParams.get("ids")) };
+      }
+      assert.equal(path, CRM_API_BASE_URL + "/Deals/" + dealId);
+      reads.push("deal");
+      return { status: 200, json: async () => ({ data: [await crm.getDeal(dealId)] }) };
+    },
+  });
+  Object.assign(f.options, pair);
+  const result = await run();
+  assert.equal(result.status, "prepared_local_only");
+  assert.equal(result.candidate.approved, false);
+  assert.equal(result.deploymentAuthorized, false);
+  assert.ok(reads.includes("lead") && reads.includes("deal"));
+  conversion.dealId = contactId;
+  await assert.rejects(run, unavailable);
+});
 
 test("single-use only prepares inactive Voice from the actual unchanged related records and V3 write order", async t => {
   const { prepareFreeTestConfiguration } =
