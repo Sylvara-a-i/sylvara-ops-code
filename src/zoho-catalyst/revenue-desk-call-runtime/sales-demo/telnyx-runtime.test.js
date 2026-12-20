@@ -1702,6 +1702,142 @@ function managedInventory(fixture, target, mode) {
   return client;
 }
 
+function signedDecision(voice) {
+  const { voicePermitProposal } = require('./development-voice-permit');
+  const { settings } = voice;
+  const owner = generateKeyPairSync('ed25519');
+  const review = Object.freeze({ sourceRevision: '1'.repeat(40), decisionDigest: hash('synthetic-internal-decision') });
+  const { message, permit, withdrawal } = voicePermitProposal(settings, review);
+  assert.deepEqual(voice.permit, voicePermitProposal(settings, review).terms);
+  const CONTENT = sign(null, Buffer.from(message), owner.privateKey).toString('base64url');
+  const state = { rows: [{ ...permit, CONTENT, ROWID: '871' }], lookups: 0 };
+  state.withdraw = () => state.rows.push({ ...withdrawal, ROWID: '870' });
+  const auditor = {
+    config: Object.freeze({ environment: 'Development', projectId: settings.selector.projectId }),
+    credential: { strictScope: true, getCurrentUser: () => 'user', getCurrentUserType: () => 'user' },
+    zcql: () => ({ async executeZCQLQuery(sql) {
+      state.lookups++;
+      const prefix = 'SELECT ROWID, OPERATION_KEY, REVISION_KEY, EVENT_KIND, CONTENT FROM DemoOperatorEventsV1'
+        + " WHERE OPERATION_KEY = '" + permit.OPERATION_KEY + "' OR OPERATION_KEY = '" + withdrawal.OPERATION_KEY + "'";
+      const dispatch = sql === prefix + " OR OPERATION_KEY = '" + settings.selector.revision + "' LIMIT 2";
+      if (!dispatch) assert.equal(sql, prefix + ' LIMIT 2');
+      await state.onQuery?.();
+      if (dispatch && state.stopped) return [...state.rows, { EVENT_KIND: 'visit' }];
+      return state.rows.map(row => ({ DemoOperatorEventsV1: { ...row } }));
+    } }),
+  };
+  delete settings.readPermit;
+  settings.permit = Object.freeze({ review, publicKey: owner.publicKey, auditor, rowId: '871' });
+  return state;
+}
+
+test('signed voice decision binds reviewed terms and an independently retained physical row', async t => {
+  const { createDevelopmentVoiceHost } = require('./development-voice-host');
+  const { signedVoicePermit } = require('./development-voice-permit');
+  const worker = await unassignedWorker(t, undefined, true);
+  const voice = privateVoice(worker);
+  const { settings } = voice;
+  managedInventory(worker, voice, 'development_voice_v04');
+  assert.throws(() => createDevelopmentVoiceHost(settings));
+  const state = signedDecision(voice);
+  const [row] = state.rows;
+  const { permit, telnyx, mail } = settings;
+  const ref = Object.freeze({ ...settings.selector });
+  const read = (config = settings) => signedVoicePermit(config)(ref, AbortSignal.timeout(5000));
+  assert.deepEqual(await read(), [voice.permit]);
+  const raw = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('base64');
+  assert.deepEqual(await read({ ...settings, telnyx: { ...telnyx, publicKey: raw } }), [voice.permit]);
+  assert.throws(() => createDevelopmentVoiceHost({ ...settings, readPermit: () => [voice.permit] },
+    { ready: () => true }));
+  assert.throws(() => signedVoicePermit({ ...settings, permit: Object.freeze({ ...permit, publicKey }) }));
+  assert.throws(() => signedVoicePermit({ ...settings, permit: Object.freeze({ ...permit, publicKey: privateKey }) }));
+  for (const change of [
+    { selector: { ...ref, revision: '2'.repeat(64) } },
+    { telnyx: { ...telnyx, assistantVersionId: 'different' } },
+    { telnyx: { ...telnyx, publicKey: generateKeyPairSync('ed25519').publicKey } },
+    { telnyx: { ...telnyx, watchdog: { ...telnyx.watchdog, maxCallMs: 1 } } },
+    { mail: { ...mail, approval: { ...mail.approval, qaMailbox: 'changed@example.invalid' } } },
+    { permit: Object.freeze({ ...permit, review: Object.freeze({ ...permit.review, decisionDigest: hash('other') }) }) },
+    { permit: Object.freeze({ ...permit, review: Object.freeze({ ...permit.review, sourceRevision: 'b'.repeat(40) }) }) },
+  ]) await assert.rejects(read({ ...settings, ...change }));
+  for (const rows of [[], [row, row], [{ ...row, ROWID: '880' }], [{ ...row, CONTENT: 'A'.repeat(86) }],
+    [{ ...row, EVENT_KIND: 'visit' }], [{ ...row, REVISION_KEY: hash('second') }]]) {
+    state.rows = rows;
+    await assert.rejects(read());
+  }
+  state.rows = [row];
+  const controller = new AbortController();
+  state.onQuery = () => controller.abort();
+  await assert.rejects(signedVoicePermit(settings)(ref, controller.signal));
+  state.onQuery = () => { permit.auditor.credential.strictScope = false; };
+  await assert.rejects(read());
+  const count = state.lookups;
+  await assert.rejects(read());
+  assert.equal(state.lookups, count);
+});
+
+test('signed voice withdrawal during command lookup leaves only one disconnect across cold workers', async t => {
+  const worker = await unassignedWorker(t, undefined, true);
+  const voice = privateVoice(worker);
+  const client = managedInventory(worker, voice, 'development_voice_v04');
+  const decision = signedDecision(voice);
+  captureVoiceTransport(t, worker.f, undefined, [client]);
+  worker.voice = voice.open();
+  const { f, init, post } = await callbackFixture(t, undefined, true, worker);
+  assert.equal(await post(init), 200);
+  assert.equal(await voice.open().inspect(), 'watching');
+  f.state.commandLookup = () => {
+    f.state.commandLookup = undefined;
+    decision.withdraw();
+  };
+  assert.equal(await post(f.packet('answered', 100)), 409);
+  assert.equal(await voice.open().inspect(), 'hold');
+  assert.deepEqual(f.commands.map(row => row.action), ['answer', 'hangup']);
+  assert.equal(f.state.submitted.length, 0);
+  assert.ok(decision.lookups > 1);
+});
+
+test('signed voice rechecks withdrawal and Stop after tablet authorization, before external effects', async t => {
+  for (const edge of ['assistant', 'request', 'notification', 'stop']) {
+    await t.test(edge, async child => {
+      const worker = await unassignedWorker(child, undefined, true);
+      const { f, device } = worker;
+      const voice = privateVoice(worker);
+      const client = managedInventory(worker, voice, 'development_voice_v04');
+      const decision = signedDecision(voice);
+      captureVoiceTransport(child, f, undefined, [client]);
+      worker.voice = voice.open();
+      function withdrawAtTablet() {
+        device.state.readApproval = () => {
+          if (edge === 'stop') decision.stopped = true;
+          else if (decision.rows.length === 1) decision.withdraw();
+          return [device.state.authority];
+        };
+      }
+      if (edge === 'assistant') {
+        const { init, post } = await callbackFixture(child, undefined, true, worker);
+        assert.equal(await post(init), 200);
+        assert.equal(await post(f.packet('answered', 100)), 200);
+        assert.equal(await post(f.packet('playback.started', 200, noticeStart)), 200);
+        assert.equal(await post(f.packet('playback.ended', 5300, f.playback)), 200);
+        assert.equal(await post(f.packet('dtmf.received', 5500, { digit: '1' })), 200);
+        f.state.commandLookup = () => { f.state.commandLookup = null; withdrawAtTablet(); };
+        assert.equal(await post(f.packet('gather.ended', 6700, f.gathered())), 409);
+        assert.deepEqual(f.commands.map(row => row.action), ['answer', 'playback_start', 'gather', 'hangup']);
+      } else {
+        const { post, terminal } = await callbackRequest(child, { worker, aliasOnly: true, deferTerminal: true });
+        if (edge === 'request') decision.onQuery = withdrawAtTablet;
+        else f.state.mailLookup = withdrawAtTablet;
+        await post(terminal);
+        assert.equal(f.provider.state.attempts.filter(kind => kind === 'request').length, edge === 'request' ? 0 : 1);
+        await post(terminal, { voice: voice.open() });
+      }
+      assert.equal(edge === 'stop' ? decision.stopped : decision.rows.length === 2, true);
+      assert.equal(f.state.submitted.length, 0);
+    });
+  }
+});
+
 test('a private Development voice worker joins signed calls, multipart submission and cold alias display', async t => {
   const worker = await unassignedWorker(t, { companyName: 'Harbor West Plumbing' }, true);
   const { f } = worker;
@@ -1710,6 +1846,7 @@ test('a private Development voice worker joins signed calls, multipart submissio
   const voice = privateVoice(worker);
   const { open } = voice;
   const clients = [managedInventory(worker, voice, 'development_voice_v04')];
+  const decision = signedDecision(voice);
   captureVoiceTransport(t, f, inventory, clients);
   const listener = open();
   assert.deepEqual(Object.keys(listener), ['callback', 'inspect', 'reconcileTerminal']);
@@ -1718,6 +1855,7 @@ test('a private Development voice worker joins signed calls, multipart submissio
   await assert.rejects(listener.reconcileTerminal({}));
   worker.voice = listener;
   const fixture = await callbackRequest(t, { worker, aliasOnly: true, deferTerminal: true });
+  assert.ok(decision.lookups > 1);
   assert.equal(inventory.lookups, 2);
   const paths = Object.keys(inventory.source.paths);
   assert.deepEqual(inventory.requests.sort(), [...paths, ...paths].sort());

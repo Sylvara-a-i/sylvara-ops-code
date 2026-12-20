@@ -1,5 +1,21 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — One revocable phone approval
+
+The demo owner connected a [signed decision for one visit](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#one-signed-internal-voice-visit)
+to the private voice worker. It checks the original row and release again
+before starting the assistant, saving a new request or submitting Mail.
+Withdrawal during the last tablet lookup previously allowed an action to
+start. Synthetic regression checks now withhold each affected action and
+preserve the original disconnect across restarts.
+
+The Development console accepted the three-key permit, withdrawal and Stop
+query with absent synthetic keys. It returned no records. A separate
+offline SDK check verified the strict user request. Neither observation
+establishes real visibility across writers. Require independent readback
+of all three records before use. No real permit, function installation,
+call, message or access change occurred.
+
 ## December 20, 2026 — Store one inactive configuration
 
 The setup owner added a [separately authorized insert](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#store-the-reviewed-inactive-configuration-once)

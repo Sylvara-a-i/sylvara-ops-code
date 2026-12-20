@@ -341,6 +341,7 @@ class DevelopmentBuildTests(unittest.TestCase):
             self.assertNotIn(name, files)
         for library in (builder.alias_host_files(), builder.linked_reader_files()):
             self.assertNotIn(builder.VOICE_HOST, library)
+            self.assertNotIn(builder.VOICE_PERMIT, library)
             self.assertNotIn(builder.VOICE_COMMANDS, library)
             self.assertNotIn(builder.VOICE_MAIL, library)
         original = builder.linked_source(builder.VOICE_MAIL)
@@ -364,6 +365,7 @@ class DevelopmentBuildTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "Unexpected Mail challenge export"):
                 builder.voice_mail_source(modified)
         for sources in (builder.VOICE_HOST_SOURCES - {builder.RECEIPT_SCHEMA},
+                        builder.VOICE_HOST_SOURCES - {builder.VOICE_PERMIT},
                         builder.VOICE_HOST_SOURCES - {builder.VOICE_COMMANDS},
                         builder.VOICE_HOST_SOURCES - {builder.VOICE_MAIL},
                         builder.VOICE_HOST_SOURCES | {"sales-demo/alias-challenge-send.js"}):
