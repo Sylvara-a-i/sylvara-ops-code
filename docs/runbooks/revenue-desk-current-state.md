@@ -1,5 +1,18 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Capture the assisted conversion for review
+
+The setup owner added a [private read before Form 2 review](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md).
+It reads the same consumed Form 1 record before and after checking the
+original Lead conversion and linked, inactive After-Hours Deal. It returns
+only the receipt digest and conversion time. The independent reviewer
+must still approve both values and the full preimage before Issue.
+
+Development schema review found the expected Form 1 projection. This
+does not establish an independent restricted reader or a matching
+submission. No form, conversion, Deal write, signature or activation
+occurred in this check. Keep issuance closed pending actual readback.
+
 ## December 20, 2026 — Shorten pickup without losing the Stop check
 
 The demo owner removed one repeated visit lookup before the first
