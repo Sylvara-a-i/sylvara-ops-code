@@ -1,5 +1,18 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Verify separate Telnyx response windows
+
+The demo owner reproduced a missing or inadequate event timer passing
+route review even after the application was pinned. The private reader
+now checks first command, event reply and intake tool against separate
+approved budgets. Omitted settings, a nested tool timeout, a window
+with no headroom and changed approval held synthetic dispatch.
+
+The [carrier checklist](revenue-desk-telnyx-qualification.md#verify-response-times)
+separates configuration from actual elapsed time. The synchronous intake
+tool and physical disconnect have independent deadlines. No hosted timing,
+route change or call occurred. Keep telephone admission disabled.
+
 ## December 20, 2026 — Recheck signed setup after storage
 
 The setup owner added a [private stored review](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#recheck-the-saved-version-before-a-manual-transition).

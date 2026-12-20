@@ -1,6 +1,6 @@
 # Revenue Desk · Telnyx and Zoho qualification sequence
 
-**Scope as of December 15, 2026.** This is an engineering candidate. The
+**Scope as of December 20, 2026.** This is an engineering candidate. The
 [release contract](../product/free-revenue-leak-test-release-contract.md)
 controls release acceptance. No resource removal, provider action, customer
 traffic or financial effect is enabled by this document.
@@ -17,6 +17,7 @@ Automatic provider fallback is disabled.
 | Step | Required observation | Stop or recovery |
 | --- | --- | --- |
 | Prepare | Authenticated operator, approved caller and line, one expiring visit and frozen company selection | Reject stale or competing assignments. Revoke the prior tablet session on handoff. |
+| Response times | [Independent timing review](#verify-response-times) of the first command, each event response and the intake tool on the pinned route | Withhold the visit on an unknown deadline, inadequate margin or changed approval. Preserve spent commands. |
 | Answer | Independent route and version readback, no default agent, complete static notice, fresh positive keypad input, media isolation and current consent | Refuse early, repeated, ambiguous or absent consent. End the call and verify the physical leg closed. |
 | Caller hangs up before notice | After the answer command is verified, record one signed hangup on the exact reserved leg. Restart and replay the same event. Confirm a delayed answer cannot start playback. | A stop flag alone cannot prove a hangup. Hold missing answer evidence and conflicting observations. Expect no AI, request or message. |
 | Converse | One session, leg, control identity and approved conversation. The tool records only reviewed fields after a final readback. | Stop on drift or withdrawal. Suppress incomplete or conflicting requests. |
@@ -50,6 +51,33 @@ For device acceptance, time preparation, hang-up to visible request and
 hang-up to inbox arrival. Repeat with distinct fictional companies on the
 same deployment. Verify all negative cases and restore prestate. A separate
 review must cover the actual prospect setting before any prospect call.
+
+### Verify response times
+
+Read the dedicated [Call Control application](https://developers.telnyx.com/api-reference/call-control-applications/retrieve-a-call-control-application)
+under the same account and revision as the rest of the route. Keep the
+following clocks separate.
+
+| Clock | Evidence to retain privately |
+| --- | --- |
+| First command | Enabled timer and explicit `first_command_timeout_secs`. Confirm when the inbound countdown starts and ends on this route. Measure delivery through carrier acceptance of the answer. |
+| Voice events | Explicit `webhook_timeout_secs` and the actual delivery and redelivery policy. Measure from each event delivery through the provider observing the HTTP reply, including worker pickup when required. |
+| Assistant tool | Verify [tool-level `timeout_ms`](https://github.com/team-telnyx/telnyx-python/blob/master/src/telnyx/types/ai/webhook_tool_param.py#L116-L126) on the current and pinned assistant. Check the effective synchronous reply deadline independently. Do not assume the tool follows Voice event retries. |
+| Physical call | Verify the independent monitor, actual disconnect and hard carrier cutoff separately. A callback timer cannot establish any of these. |
+
+Before a first isolated call, review conservative end-to-end budgets
+with margin for startup, network, storage, scheduling and response transit.
+Require explicit positive timers. A [nullable setting](https://developers.telnyx.com/api-reference/call-control-applications/create-a-call-control-application)
+or an example from the API cannot establish the effective window. Record
+the approved budgets in the private [route review](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#catalyst-callback-qualification).
+Never derive a timing approval from a local fixture.
+
+During separately approved qualification compare cold, warm and concurrent
+delivery on the same release. Record elapsed times and outcomes without
+retaining payloads, headers or caller details. Confirm a delayed reply
+cannot create another command, request or send. Hold on a missed budget
+or unknown timing. Do not lengthen a call, acknowledge unfinished work
+or enable fallback to make a test pass.
 
 ### Carrier evidence before a direct call
 

@@ -82,7 +82,8 @@ function validateAssistant(row, a) {
   // A library tool can change independently of the reviewed assistant.
   check(Array.isArray(row.tools) && row.tools.length === 2 && row.tools.every(tool => tool.shared === false)
     && row.tools.some(tool => tool.type === 'hangup'));
-  const hook = row.tools.find(tool => tool.type === 'webhook')?.webhook;
+  const tool = row.tools.find(item => item.type === 'webhook');
+  const hook = tool?.webhook;
   const expected = receptionistTemplate(a.model).finalTool.webhook;
   check(hook?.name === expected.name && hook.method === expected.method
     // The assistant must wait for the final intake response before moving on.
@@ -95,7 +96,7 @@ function validateAssistant(row, a) {
     && Array.isArray(hook.headers) && hook.headers.length === 1
     && hook.headers[0].name === 'Authorization' && typeof hook.headers[0].value === 'string'
     && /^Bearer \{\{#integration_secret\}\}[a-zA-Z0-9_-]{1,128}\{\{\/integration_secret\}\}$/.test(hook.headers[0].value));
-  return hook;
+  return tool;
 }
 
 function validateResources(resources, a, keySecret) {
@@ -117,15 +118,27 @@ function validateResources(resources, a, keySecret) {
     && empty(application.inbound.sip_subdomain)
     && empty(application.outbound?.outbound_voice_profile_id)
     && application.redact_dtmf_debug_logging === true && application.first_command_timeout === true);
-  integer(application.first_command_timeout_secs, 'initial timeout', 1, a.maxCallSeconds);
+  const initial = integer(application.first_command_timeout_secs, 'initial timeout', 1, a.maxCallSeconds);
+  const intake = validateAssistant(assistant, a);
+  validateAssistant(version, a);
+  // First command and HTTP delivery use separate carrier timers. Require
+  // explicit headroom for new calls, leaving prior receipt reviews intact.
+  if (a.mode !== 'development_receipt_v04' && a.mode !== 'development_alias_v04') {
+    const webhook = integer(application.webhook_timeout_secs, 'webhook timeout', 1, 30);
+    // The synchronous assistant tool has its own timeout in milliseconds.
+    // Both complete tool definitions must also match below.
+    check(!Object.hasOwn(intake.webhook, 'timeout_ms'));
+    const toolMs = integer(intake.timeout_ms, 'intake timeout', 1, a.maxCallSeconds * 1000);
+    integer(a.intakeReplyBudgetMs, 'intake reply budget', 1, toolMs - 1);
+    integer(a.firstCommandBudgetMs, 'first command budget', 1, initial * 1000 - 1);
+    integer(a.eventReplyBudgetMs, 'event reply budget', 1, webhook * 1000 - 1);
+  }
   // Named playback only supports WAV and MP3. A media name can be an
   // arbitrary label, so also require the separately reviewed notice bytes.
   check(media.media_name === a.noticeMediaName && typeof media.content_type === 'string'
     && ['audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp3'].includes(media.content_type.toLowerCase())
     && time(media.updated_at) <= a.observedAt
     && (media.expires_at === null || time(media.expires_at) > a.expiresAt));
-  validateAssistant(assistant, a);
-  validateAssistant(version, a);
   // The digest pins both reads but could pin a contradictory pair. Compare
   // the effective speech and call settings, ignoring labels and timestamps.
   // Both tools are unique by type. Their response order is immaterial.

@@ -87,12 +87,14 @@ function receptionistTemplate(model) {
 // The provider needs a description and a destination in addition to the
 // public schema. Keep the reviewed wording and secret reference private.
 // This constructs a candidate only. It has no provider client or credentials.
-function finalIntakeTool({ model, origin, description, integrationSecretName }) {
+function finalIntakeTool({ model, origin, description, integrationSecretName, timeoutMs }) {
   const { webhook } = receptionistTemplate(model).finalTool;
+  check(Number.isSafeInteger(timeoutMs) && timeoutMs > 0);
   check(typeof description === 'string' && description.trim().length > 0
     && typeof integrationSecretName === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(integrationSecretName));
   const value = 'Bearer {{#integration_secret}}' + integrationSecretName + '{{/integration_secret}}';
-  return freezeTree({ type: 'webhook', webhook: { ...webhook, description, url: callbackUrls(origin).tool,
+  // Telnyx can store a nested timeout without applying it to the request.
+  return freezeTree({ type: 'webhook', timeout_ms: timeoutMs, webhook: { ...webhook, description, url: callbackUrls(origin).tool,
     headers: [{ name: 'Authorization', value }] } });
 }
 

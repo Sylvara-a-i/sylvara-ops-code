@@ -14,7 +14,7 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
   const ref = { routeId: route.routeId, visitKey: route.visitKey };
   const updated_at = new Date(route.routeModifiedAt).toISOString();
   const tool = finalIntakeTool({ model: template.model, origin: new URL(route.inboundWebhookUrl).origin,
-    description: 'Synthetic intake fixture', integrationSecretName: 'fixture' });
+    description: 'Synthetic intake fixture', integrationSecretName: 'fixture', timeoutMs: 5000 });
   const agent = {
     id: 'agent', version_id: 'release-7', model: template.model, instructions: 'synthetic fixture',
     enabled_features: ['telephony'], telephony_settings: { supports_unauthenticated_web_calls: false, disable_dtmf: true,
@@ -34,7 +34,7 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
     application: { record_type: 'call_control_application', id: connectionId, active: true, updated_at,
       webhook_event_url: route.inboundWebhookUrl, webhook_api_version: '2', webhook_event_failover_url: null,
       inbound: { channel_limit: 1 }, first_command_timeout: true, first_command_timeout_secs: 5,
-      redact_dtmf_debug_logging: true },
+      webhook_timeout_secs: 10, redact_dtmf_debug_logging: true },
     media: { media_name: noticeMediaName, updated_at, content_type: 'audio/wav', expires_at: null },
     assistant: agent, version: structuredClone(agent),
     canary: { assistant_id: agent.id, rules: [], created_at: updated_at, updated_at },
@@ -46,6 +46,7 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
     noticeBytesVerified: true, testCallerVerified: true, immutableRelease: true, canaryDisabled: true,
     toolAuthVerified: true, withdrawalVerified: true, preConsentMediaIsolated: true,
     crossCallMemory: false, autoAnswerAgent: false, fallback: false, maxCallSeconds: 90,
+    firstCommandBudgetMs: 3000, eventReplyBudgetMs: 6000, intakeReplyBudgetMs: 2500,
     numberId: 'number', connectionId, receivingLine: route.receivingLine, testCaller: route.testCaller,
     webhookUrl: route.inboundWebhookUrl, templateDigest: template.digest,
     configurationDigest: routeConfigurationDigest(keySecret, resources) };

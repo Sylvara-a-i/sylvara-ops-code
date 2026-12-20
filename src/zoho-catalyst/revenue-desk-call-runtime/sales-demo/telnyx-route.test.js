@@ -16,8 +16,14 @@ const updated_at = new Date(route.routeModifiedAt).toISOString();
 
 test('the private final tool adds reviewed provider fields without changing the public schema', () => {
   const input = { model: template.model, origin: 'https://example.development.catalystserverless.com',
-    description: 'Synthetic intake fixture', integrationSecretName: 'fixture' };
+    description: 'Synthetic intake fixture', integrationSecretName: 'fixture', timeoutMs: 5000 };
   const tool = finalIntakeTool(input);
+  assert.equal(tool.timeout_ms, input.timeoutMs);
+  assert.equal(Object.hasOwn(tool.webhook, 'timeout_ms'), false);
+  assert.equal(template.finalTool.timeout_ms, undefined);
+  for (const timeoutMs of [undefined, null, 0, -1, 0.5, '5000', Infinity]) {
+    assert.throws(() => finalIntakeTool({ ...input, timeoutMs }));
+  }
   assert.equal(tool.webhook.url, input.origin + '/server/demo_voice/final-intake');
   assert.equal(tool.webhook.description, input.description);
   assert.deepEqual(tool.webhook.headers, [{ name: 'Authorization',
@@ -143,6 +149,80 @@ function voiceFixture() {
     path: '/v2/calls/v3%3Asynthetic/actions/' + action, body: { command_id: randomUUID() }, signal });
   return { ...f, options, bind, telnyx, connection, commands, packet };
 }
+
+test('a reviewed application must fit both the first command and event reply budgets', async () => {
+  for (const [first, webhook, accepted] of [
+    [4, 7, true], [4, 30, true], [3, 7, false], [2, 30, false], [10, 6, false], [10, 1, false],
+    ...[undefined, null, 0, -1, 6.9, '10', 31].map(value => [5, value, false]),
+  ]) {
+    const f = voiceFixture();
+    const app = f.resources.application;
+    app.first_command_timeout_secs = first;
+    if (webhook === undefined) delete app.webhook_timeout_secs;
+    else app.webhook_timeout_secs = webhook;
+    f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+    const reader = f.bind();
+    assert.equal((await reader.readRoute(ref)).length, accepted ? 1 : 0, String([first, webhook]));
+    if (!accepted) await assert.rejects(reader.request(f.packet('answer')));
+    assert.deepEqual(f.commands, []);
+  }
+});
+
+test('both assistant versions require one effective synchronous tool window before voice use', async () => {
+  for (const [timeout, nested, accepted] of [
+    [2501, false, true], [2500, false, false], [1000, false, false], [5000, true, false],
+    [undefined, true, false], [undefined, false, false], [null, false, false], [0, false, false],
+    ['5000', false, false], [4000.5, false, false], [90001, false, false],
+  ]) {
+    const f = voiceFixture();
+    for (const row of [f.resources.assistant, f.resources.version]) {
+      const tool = row.tools.find(t => t.type === 'webhook');
+      if (timeout === undefined) delete tool.timeout_ms;
+      else tool.timeout_ms = timeout;
+      if (nested) tool.webhook.timeout_ms = 5000;
+    }
+    f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+    const reader = f.bind();
+    assert.equal((await reader.readRoute(ref)).length, accepted ? 1 : 0, String([timeout, nested]));
+    if (!accepted) await assert.rejects(reader.request(f.packet('answer')));
+    assert.deepEqual(f.commands, []);
+  }
+});
+
+test('old receipt reviews remain readable without granting another assignment', async () => {
+  const { bindAssignmentReadback, bindReceiptReadback } = require('./telnyx-route');
+  for (const purpose of ['assignment', 'receipt', 'alias']) {
+    const f = voiceFixture();
+    f.approval.mode = 'development_' + purpose + '_v04';
+    delete f.approval.eventReplyBudgetMs;
+    delete f.approval.firstCommandBudgetMs;
+    delete f.approval.intakeReplyBudgetMs;
+    for (const row of [f.resources.assistant, f.resources.version]) delete row.tools[1].timeout_ms;
+    delete f.resources.application.webhook_timeout_secs;
+    f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+    const reader = purpose === 'assignment' ? bindAssignmentReadback(f.options, () => {})
+      : bindReceiptReadback(f.options, purpose === 'alias' ? () => {} : undefined);
+    assert.equal((await reader.readRoute(ref)).length, purpose === 'assignment' ? 0 : 1);
+    assert.deepEqual(f.commands, []);
+  }
+});
+
+test('a missing, malformed or changed timing approval cannot dispatch a voice command', async () => {
+  for (const key of ['firstCommandBudgetMs', 'eventReplyBudgetMs', 'intakeReplyBudgetMs']) {
+    for (const value of [undefined, null, '2500', 0, -10, 1.5, Number.MAX_SAFE_INTEGER]) {
+      const f = voiceFixture();
+      if (value === undefined) delete f.approval[key];
+      else f.approval[key] = value;
+      assert.deepEqual(await f.bind().readRoute(ref), []);
+    }
+    const f = voiceFixture();
+    const reader = f.bind();
+    assert.equal((await reader.readRoute(ref)).length, 1);
+    f.approval[key]--;
+    await assert.rejects(reader.request(f.packet('answer')));
+    assert.deepEqual(f.commands, []);
+  }
+});
 
 test('Development voice pins one purpose, one account and separate command and evidence readers', async () => {
   const f = voiceFixture();
