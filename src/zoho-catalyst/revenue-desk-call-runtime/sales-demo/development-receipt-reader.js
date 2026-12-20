@@ -238,7 +238,9 @@ function createReader(settings, readCandidate) {
   }
   // The operator must still read the assignment and visit after replay.
   // Allow it to recheck access after those awaits, without exposing a client.
-  if (account) readResult.requireCurrent = requireTarget;
+  // The final visit read can outlast an alias permission even when the
+  // telephone evidence came from injected readers.
+  if (aliasOnly) readResult.requireCurrent = requireTarget;
   return Object.freeze(readResult);
 }
 

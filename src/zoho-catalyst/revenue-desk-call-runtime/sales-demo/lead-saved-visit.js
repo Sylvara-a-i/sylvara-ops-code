@@ -89,6 +89,7 @@ function createSavedLeadVisit(settings, claimTransport) {
   const io = work => bounded(work, 3500);
 
   function current(actor, revision = predecessor) {
+    actor.signal?.throwIfAborted();
     exact(settings, names);
     const at = now();
     check(names.every((name, index) => settings[name] === pins[index]) && same(settings.launch, grant)
@@ -102,6 +103,7 @@ function createSavedLeadVisit(settings, claimTransport) {
   async function approved(actor, revision = predecessor) {
     current(actor, revision);
     check(await io(() => authorize(structuredClone(grant))) === true);
+    actor.signal?.throwIfAborted();
     check(await io(() => actor.stillCurrent()) === true);
     current(actor, revision);
   }
@@ -190,7 +192,10 @@ function createSavedLeadVisit(settings, claimTransport) {
       return { proof: seal('form1', revision, visit.content, from, until), permission: rows[0] };
     }
     const first = await verifyAction();
-    if (token === undefined) return first.proof;
+    if (token === undefined) {
+      actor.limitOffer?.(first.permission.expiresAt);
+      return first.proof;
+    }
     check(token === first.proof);
     const owner = randomUUID();
     const claim = Object.freeze({ key: slot('form1'), owner, content: seal('form1-attempt', owner, token) });

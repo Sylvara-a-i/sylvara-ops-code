@@ -12,7 +12,8 @@ const { catalystSender, originalMail, mailTarget, fixture, company, keySecret, m
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { createDevelopmentMailSender } = require('./development-mail-transport');
 const { createDevelopmentReceiptReader, createDevelopmentAliasReceiver } = require('./development-receipt-reader');
-const { createDevelopmentLinkedOperator } = require('./development-linked-operator');
+const { createDevelopmentLinkedOperator, createDevelopmentResolvedOperator } = require('./development-linked-operator');
+const { hash } = require('./visit-journal');
 const { createAliasWebhook } = require('./alias-webhook');
 const { createAliasChallenge, challengeReference, reviewDigest } = require('./alias-challenge');
 const { createCatalystEffects, createAliasEffects, createAssignmentEffects, createEffectRows } = require('./catalyst-effects');
@@ -283,7 +284,7 @@ async function setup(t, useMail = false, watchdog, catalyst) {
     admit, tool, initial, ended, hangup, consent, result, restart: (edits = {}) => f.start({ ...overrides, ...edits }) };
 }
 
-async function linkedTablet(f, readOffice, selection) {
+async function linkedTablet(f, readOffice, selection, { startVisit = true } = {}) {
   const { createHash } = require('node:crypto');
   const { handle } = require('./development-operator');
   const email = 'owner@example.invalid';
@@ -324,8 +325,8 @@ async function linkedTablet(f, readOffice, selection) {
   const session = { config, userManagement: () => ({ getCurrentUser: () => ({ status: 'ACTIVE',
     user_id: '11', email_id: email, role_details: { role_name: 'App User' }, is_confirmed: true }) }) };
   const initialize = (_, options) => options.scope === 'user' ? session : auditor;
-  if (f.catalyst) {
-    Object.freeze(writer.config);
+  if (f.catalyst) Object.freeze(writer.config);
+  if (f.catalyst && startVisit) {
     // Exercise the actual operator form and journal. The callback worker
     // has no local login, form handler or prepared DemoVisits row.
     const start = async values => {
@@ -552,12 +553,12 @@ function aliasSender(f) {
   }) };
 }
 
-async function unassignedWorker(t, selection, aliasOnly) {
+async function unassignedWorker(t, selection, aliasOnly, options) {
   const config = { projectId: '101', environment: 'Development' };
   const env = { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' };
   const watch = monitor();
   const f = await setup(t, true, watch.settings, { initialize: () => ({ config }), env });
-  const device = await linkedTablet(f, undefined, selection);
+  const device = await linkedTablet(f, undefined, selection, options);
   const bind = () => f.cold(aliasOnly ? aliasSender(f) : {}).tablet.bind(device.selector, device.visitKey);
   return { f, device, bind, watch, env, config };
 }
@@ -802,8 +803,8 @@ test('private assignment rechecks carrier and approval after the last progress l
   }
 });
 
-async function callbackFixture(t, selection, aliasOnly) {
-  const { f, device, bind, watch, env, config } = await unassignedWorker(t, selection, aliasOnly);
+async function callbackFixture(t, selection, aliasOnly, worker) {
+  const { f, device, bind, watch, env, config } = worker ?? await unassignedWorker(t, selection, aliasOnly);
   const link = await bind();
   const init = f.packet('initiated', 10, f.initial);
   async function post(packet, { path = '/admit', method = 'POST', headers = {}, duplicates = {}, sender,
@@ -923,8 +924,8 @@ function receiptHost({ f, device, env }, effects = f.provider.open()) {
 }
 
 async function callbackRequest(t, { acceptanceDelay = 0, selection, aliasOnly = false, lost = false,
-  deferTerminal = false } = {}) {
-  const fixture = await callbackFixture(t, selection, aliasOnly);
+  deferTerminal = false, worker } = {}) {
+  const fixture = await callbackFixture(t, selection, aliasOnly, worker);
   const { f, device, post, init } = fixture;
   f.state.acceptanceDelay = acceptanceDelay;
   f.state.lost = lost;
@@ -1317,8 +1318,9 @@ test('a timely alias arrival remains readable after a late empty lookup without 
   assert.equal(f.state.submitted.length, 1);
 });
 
-async function linkedPage(operator, url, method = 'GET') {
-  const req = Object.assign(Readable.from([]), { method, url, headers: {
+async function linkedPage(operator, url, method = 'GET', data) {
+  const body = data ? [new URLSearchParams(data).toString()] : [];
+  const req = Object.assign(Readable.from(body), { method, url, headers: {
     origin: devOrigin, cookie: '__Host-sylvara-visit=' + '5'.repeat(64),
     'content-type': 'application/x-www-form-urlencoded' } });
   const res = { headers: {}, setHeader(k, v) { this.headers[k] = v; }, end(body) { this.body = body; } };
@@ -1674,6 +1676,137 @@ test('managed display discards late evidence and rechecks the grant after the la
   assert.equal(connection.enabled, false);
   assert.equal(expired.statusCode, 503);
   assert.doesNotMatch(expired.body, /5550109|Fictional slow drain|Received by Sylvara/);
+});
+
+// Exercise the real saved-Lead reservation and operator journal before the
+// private binder sees a revision. Only CRM, approvals and storage are fixtures.
+async function savedLeadTablet(t) {
+  const worker = await unassignedWorker(t, undefined, true, { startVisit: false });
+  const { f, device, env } = worker;
+  const { journal, authority } = device.state;
+  const { projectId, operator, visit } = device.scope;
+  const { binding, now } = aliasHost(worker);
+  const target = { orgHash: hash('synthetic-org'), module: 'Leads', leadId: '1010101010' };
+  const fields = { Company: visit.companyName, Normal_Business_Hours: visit.hours,
+    Services_Handled: ['Drain Cleaning', 'Fixtures & Faucets'], Primary_Service_Area: visit.serviceArea.join(', ') };
+  const accessPage = 'https://request.development.catalystserverless.com/start/' + 'x'.repeat(32);
+  const launch = { projectId, operator, browser: hash(JSON.stringify(['11', '5'.repeat(64)])),
+    predecessor: hash('visit-v1:' + operator), launchKey: hash('saved-visit'), issuedAt: NOW - 1, expiresAt: NOW + 600000,
+    environment: 'Development', crmEnvironment: 'sandbox', synthetic: true, automationContained: true,
+    schemaVerified: true, serviceChoices: [...fields.Services_Handled], saved: { target, environment: 'sandbox',
+      eligible: true, unconverted: true, modifiedTime: '2026-03-09T00:00:00+00:00', fields },
+    form1: { approvalId: hash('separate-approval'), destinationDigest: hash(accessPage) } };
+  const app = () => ({ config: device.auditor.config, credential: { strictScope: true, getCurrentUser: () => 'admin' },
+    zcql: () => ({ executeZCQLQuery(sql) {
+      const [, operation, revision] = /^SELECT \* FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '([a-f0-9]{64})' OR REVISION_KEY = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
+      return journal.filter(r => r.OPERATION_KEY === operation || r.REVISION_KEY === revision)
+        .map(row => ({ DemoOperatorEventsV1: { ...row } }));
+    } }) });
+  const claims = { enabled: true, env, projectId, keySecret: hash('lead-storage'), writer: app(), auditor: app(), timeoutMs: 3000 };
+  const crm = { audits: 0, issues: 0 };
+  const lead = { enabled: true, env, binding, now, launch, claims, keySecret: hash('lead-visit'),
+    authorize: grant => grant.launchKey === launch.launchKey, read: () => structuredClone(launch.saved),
+    async audit() {
+      crm.audits++;
+      await crm.duringAudit?.();
+      return structuredClone(launch.saved);
+    },
+    form1: { enabled: true, accessPage, readApproval: () => [crm.approval],
+      issueOrResume() { crm.issues++; }, verifyIssued() { crm.issues++; } } };
+  const host = { enabled: true, env, binding, now, resolve(scope, signal) {
+    signal.throwIfAborted();
+    return scope.browser === launch.browser ? lead : null;
+  } };
+  function insert(kind, ref, row) {
+    assert.equal(ref.projectId, projectId);
+    assert.equal(row.EVENT_KIND, kind);
+    if (journal.some(r => r.OPERATION_KEY === row.OPERATION_KEY || r.REVISION_KEY === row.REVISION_KEY)) return 'duplicate';
+    journal.push({ ...row, ROWID: String(journal.length + 1) });
+    return 'success';
+  }
+  const transport = { initialize: device.initialize, ready: () => true,
+    insertClaim: (ref, row) => insert('lead_claim', ref, row), insertVisit: (ref, row) => insert('visit', ref, row) };
+  const page = (url, data) => linkedPage(createDevelopmentResolvedOperator(host, transport, aliasHost(worker)),
+    url, data ? 'POST' : 'GET', data);
+  const proof = html => /name="proof" value="([0-9a-f]+)"/.exec(html)[1];
+  f.state.at = NOW - 1;
+  const review = await page('/lead-review');
+  assert.equal(review.statusCode, 303);
+  const form = await page(review.headers.Location);
+  assert.match(form.body, /value="Harbor Plumbing" readonly/);
+  const start = await page('/start', { proof: proof(form.body), companyName: visit.companyName, hours: visit.hours,
+    preset: visit.preset, services: visit.services.join(', '), serviceArea: visit.serviceArea.join(', ') });
+  assert.equal(start.statusCode, 303);
+  assert.deepEqual(journal.map(row => row.EVENT_KIND), ['lead_claim', 'visit']);
+  assert.deepEqual(JSON.parse(journal[1].CONTENT).visit, visit);
+  f.state.at = NOW;
+  const revision = journal[1].REVISION_KEY;
+  device.scope.revision = device.selector.revision = authority.revision = revision;
+  crm.approval = { purpose: 'assisted_form1', status: 'verified_active', launch: structuredClone(launch),
+    revision, visitClaim: JSON.parse(journal[0].CONTENT).content, issuedAt: NOW, expiresAt: NOW + 120000 };
+  worker.bind = managedAssignment(worker).bind;
+  return { worker, crm, page, proof, request: start.headers.Location };
+}
+
+test('resolved Lead action expires during the telephone read without hiding the active assignment', async t => {
+  const { worker, crm, page, request } = await savedLeadTablet(t);
+  const { f } = worker;
+  await worker.bind();
+  crm.approval.expiresAt = NOW + 1000;
+  assert.match((await page(request)).body, /lead-continue/);
+  f.provider.state.onRead = () => { f.state.at = crm.approval.expiresAt; };
+  const crossed = await page(request);
+  assert.equal(f.state.at, crm.approval.expiresAt);
+  assert.match(crossed.body, /Waiting for a verified request/);
+  assert.doesNotMatch(crossed.body, /lead-continue/);
+  assert.equal(crm.issues, 0);
+  assert.equal(f.state.submitted.length, 0);
+});
+
+test('resolved saved Lead keeps one call and alias receipt across workers, CRM outage, withdrawal and Stop', async t => {
+  const { worker, crm, page, proof, request } = await savedLeadTablet(t);
+  assert.match((await page(request)).body, /No telephone assignment/);
+  const fixture = await callbackRequest(t, { worker, aliasOnly: true, deferTerminal: true });
+  const { f, device, post, terminal } = fixture;
+  const waiting = await page(request);
+  assert.match(waiting.body, /Waiting for a verified request/);
+  const refresh = /href="([^"]+)">Check for request/.exec(waiting.body)[1];
+  assert.equal(await post(terminal), 200);
+  assert.equal(await post(terminal), 200);
+  const pending = await page(refresh);
+  assert.ok(pending.body.includes(finalNumber));
+  assert.doesNotMatch(pending.body, /Received by Sylvara|555-?0107/);
+  const display = /href="(\/server\/demo_operator\/display\/[a-f0-9]{64})"/.exec(pending.body)[1];
+  assert.equal(await aliasPost(fixture)(), 200);
+  const observed = await page(request);
+  assert.match(observed.body, /Received by Sylvara/);
+  assert.match(observed.body, /lead-continue/);
+  const audits = crm.audits;
+  const clean = await page(display);
+  assert.ok(clean.body.includes(finalNumber));
+  assert.match(clean.body, /Received by Sylvara/);
+  assert.match(clean.body, /Demo mailbox only/);
+  assert.doesNotMatch(clean.body, /lead-continue|journeyToken|Verified ·|Acknowledged ·|check-inbox|check-office/);
+  assert.equal(crm.audits, audits);
+  crm.duringAudit = () => { throw Error('CRM unavailable'); };
+  const outage = await page(request);
+  assert.ok(crm.audits > audits);
+  assert.ok(outage.body.includes(finalNumber));
+  assert.match(outage.body, /Received by Sylvara/);
+  assert.doesNotMatch(outage.body, /lead-continue|Free-Test Request|CRM unavailable/);
+  crm.duringAudit = () => { device.state.authority.status = 'revoked'; };
+  const withdrawn = await page(request);
+  assert.equal(device.state.authority.status, 'revoked');
+  assert.match(withdrawn.body, /verification on hold/);
+  assert.doesNotMatch(withdrawn.body, /lead-continue|Received by Sylvara|5550109/);
+  const manage = await page('/prepare');
+  assert.equal((await page('/stop', { proof: proof(manage.body) })).statusCode, 303);
+  assert.equal((await page(refresh)).statusCode, 409);
+  assert.doesNotMatch((await page(display)).body, /Harbor Plumbing|Received by Sylvara|5550109/);
+  assert.deepEqual(device.state.journal.map(row => row.EVENT_KIND), ['lead_claim', 'visit', 'telephone_visit', 'visit']);
+  assert.equal(crm.issues, 0);
+  assert.equal(f.state.submitted.length, 1);
+  assert.equal(f.state.inboxReads, undefined);
 });
 
 test('linked operator reopens a corrected request and shows only a matching signed alias observation', async t => {

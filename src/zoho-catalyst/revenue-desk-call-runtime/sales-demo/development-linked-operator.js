@@ -33,27 +33,43 @@ function claimTransport(transport) {
   return { ready: transport.ready, insert: transport.insertClaim };
 }
 
-// A saved CRM review can run without a telephone or a mailbox. If a private
-// result reader is also supplied it must belong to this very same operator.
+// The host owns the alias-only reader. Lead resolution must never choose
+// the telephone account, mailbox or the signing keys used for receipts.
+function bindDisplay(host, reader) {
+  if (reader === undefined) return {};
+  const { keySecret, eventSecret } = reader;
+  function current() {
+    check(host.enabled === true && reader.enabled === true && reader.mail?.aliasOnly === true && reader.env === host.env
+      && reader.now === host.now && reader.binding.origin === host.binding.origin
+      && reader.binding.job.projectId === host.binding.job.projectId
+      && reader.binding.operatorDigest === host.binding.operatorDigest
+      && reader.keySecret === keySecret && reader.eventSecret === eventSecret);
+  }
+  current();
+  const read = createDevelopmentReceiptReader(reader);
+  check(typeof read === 'function');
+  function separate(lead) {
+    check(![lead.keySecret, lead.claims.keySecret].some(key => key === keySecret || key === eventSecret));
+  }
+  async function readResult(...args) {
+    current();
+    return read(...args);
+  }
+  readResult.requireCurrent = () => { current(); read.requireCurrent?.(); };
+  return { separate, readResult };
+}
+
 function createDevelopmentSavedLeadOperator(lead, transport = sdk, reader) {
   if (lead?.enabled !== true) return undefined;
   const leadVisit = createSavedLeadVisit(lead, claimTransport(transport));
-  let readResult;
-  if (reader !== undefined) {
-    check(reader?.enabled === true && reader.mail?.aliasOnly === true && reader.env === lead.env
-      && reader.now === lead.now && reader.binding.origin === lead.binding.origin
-      && reader.binding.job.projectId === lead.binding.job.projectId
-      && reader.binding.operatorDigest === lead.binding.operatorDigest
-      && ![lead.keySecret, lead.claims.keySecret].some(key => [reader.keySecret, reader.eventSecret].includes(key)));
-    readResult = createDevelopmentReceiptReader(reader);
-    check(typeof readResult === 'function');
-  }
+  const { separate, readResult } = bindDisplay(lead, reader);
+  separate?.(lead);
   return operator(lead, transport, { leadVisit, readResult, insertVisit: transport.insertVisit });
 }
 
 // Resolve only after the operator has authenticated this request. Keep the
 // capability local to this invocation, even when the host serves two tablets.
-function createDevelopmentResolvedOperator(host, transport = sdk) {
+function createDevelopmentResolvedOperator(host, transport = sdk, reader) {
   if (host?.enabled !== true) return undefined;
   const names = ['enabled', 'env', 'binding', 'now', 'resolve'];
   exact(host, names);
@@ -61,6 +77,7 @@ function createDevelopmentResolvedOperator(host, transport = sdk) {
   const { origin, operatorDigest, job: { projectId } } = binding;
   check(typeof now === 'function' && typeof resolve === 'function');
   const claims = claimTransport(transport);
+  const { separate, readResult } = bindDisplay(host, reader);
   function current() {
     exact(host, names);
     check(host.enabled === true && host.env === env && host.now === now && host.resolve === resolve
@@ -74,6 +91,7 @@ function createDevelopmentResolvedOperator(host, transport = sdk) {
     check(!signal.aborted && lead?.enabled === true);
     function assertCurrent() {
       current();
+      separate?.(lead);
       const at = now();
       check(lead.enabled === true && lead.env === env && lead.now === now && lead.binding.origin === origin
         && lead.binding.job.projectId === projectId && lead.binding.operatorDigest === operatorDigest
@@ -84,7 +102,7 @@ function createDevelopmentResolvedOperator(host, transport = sdk) {
     assertCurrent();
     return { visit: createSavedLeadVisit(lead, claims), assertCurrent };
   }
-  return operator(host, transport, { resolveLead, insertVisit: transport.insertVisit });
+  return operator(host, transport, { resolveLead, readResult, insertVisit: transport.insertVisit });
 }
 
 function operator(host, { ready, initialize }, capabilities) {
