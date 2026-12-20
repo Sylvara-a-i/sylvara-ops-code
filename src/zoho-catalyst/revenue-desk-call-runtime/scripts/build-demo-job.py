@@ -85,7 +85,8 @@ CALL_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
         "telnyx-watchdog", "telnyx-wire", "zoho-mail",
     )),
 }
-VOICE_HOST_SOURCES = CALL_SOURCES | {VOICE_HOST, VOICE_MAIL}
+VOICE_COMMANDS = "sales-demo/development-voice-commands.js"
+VOICE_HOST_SOURCES = CALL_SOURCES | {VOICE_HOST, VOICE_MAIL, VOICE_COMMANDS}
 REPLAY_SOURCES = CALL_SOURCES | {
     "sales-demo/alias-arrival.js", "sales-demo/alias-challenge.js", "sales-demo/alias-event.js",
     "sales-demo/development-receipt-reader.js",

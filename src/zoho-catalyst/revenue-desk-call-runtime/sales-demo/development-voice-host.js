@@ -8,6 +8,7 @@ const { exact, preparePlan, restorePlan, verifyPair } = require('./evidence');
 const { developmentSdkReady } = require('./catalyst-insert');
 const { createCatalystEffects } = require('./catalyst-effects');
 const { createDevelopmentMailSender } = require('./development-mail-transport');
+const { bindVoiceCommands } = require('./development-voice-commands');
 const { createTelnyxRuntime } = require('./telnyx-runtime');
 const { callbackUrls, catalystCallback } = require('./telnyx-callbacks');
 const { bindVoiceReadback } = require('./telnyx-route');
@@ -40,7 +41,7 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
     pin(selector, ['projectId', 'operator', 'visitKey', 'revision']),
     pin(telnyx, [...releaseFields, 'tablet', 'readback', 'readConsent', 'commands', 'callIndex', 'watchdog']),
     pin(tablet, ['auditor', 'readApproval']),
-    pin(commands, ['environment', 'accountRef', 'connectionId', 'retries', 'expiresAt', 'prepare']),
+    pin(commands, ['environment', 'accountRef', 'connectionId', 'retries', 'expiresAt', 'app', 'grantDigest']),
     pin(readback, ['accountRef', 'connection', 'readApproval']),
     pin(callIndex, ['key', 'readEvidence']),
     pin(watchdog, ['maxStepMs', 'maxCallMs']),
@@ -58,26 +59,30 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
     && [keySecret, eventSecret].every(k => typeof k === 'string' && k.length >= 32) && keySecret !== eventSecret
     && Array.isArray(plans) && plans.length === 1 && Buffer.isBuffer(callIndex.key) && callIndex.key.length === 32);
   const roles = [readConfirmation, readPermit, telnyx.readConsent, tablet.readApproval, readback.readApproval,
-    readback.connection.fetch, callIndex.readEvidence, commands.prepare];
+    readback.connection.fetch, callIndex.readEvidence];
   check(roles.every(fn => typeof fn === 'function' && fn !== globalThis.fetch) && new Set(roles).size === roles.length
     && typeof initialize === 'function' && typeof now === 'function' && typeof ready === 'function'
     && commands.environment === 'Development' && commands.accountRef === readback.accountRef
-    && typeof commands.connectionId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(commands.connectionId)
+    && typeof commands.connectionId === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,99}$/.test(commands.connectionId)
+    && commands.connectionId !== mail.approval.connectionLinkName
     && commands.connectionId !== readback.connection.connectionId && commands.retries === 0
     && readback.connection.enabled === true && readback.connection.environment === 'Development'
     && readback.connection.readOnly === true && readback.connection.retries === 0
     && readback.connection.accountRef === readback.accountRef
-    && Number.isSafeInteger(commands.expiresAt) && commands.expiresAt >= expiresAt);
+    // Leave time to observe and terminate a leg admitted near closing.
+    && [commands.expiresAt, readback.connection.expiresAt].every(end =>
+      Number.isSafeInteger(end) && end >= expiresAt + watchdog.maxCallMs + timeoutMs)
+    && hex(commands.grantDigest));
   const catalog = structuredClone(plans);
   const plan = preparePlan(catalog[0], keySecret);
   check(plan.route.inboundWebhookUrl === urls.event && opensAt >= plan.route.opensAt && expiresAt <= plan.route.expiresAt);
   createDemoMailEnvelope({ keySecret, mailFrom, qaMailbox, binding: plan.route.binding }, visitKey);
   const indexKey = Buffer.from(callIndex.key);
-  const clients = [writer.app, auditor, tablet.auditor, mail.app];
+  const clients = [writer.app, auditor, tablet.auditor, mail.app, commands.app];
   const targets = clients.map(client => client.config);
-  check(writer.app !== auditor && writer.app !== tablet.auditor && mail.app !== auditor && mail.app !== tablet.auditor);
+  check([writer.app, mail.app, commands.app].every(client => client !== auditor && client !== tablet.auditor));
   const permit = Object.freeze({ ...selector, mode, accountRef: readback.accountRef, connectionId: telnyx.connectionId,
-    commandConnection: commands.connectionId, opensAt, expiresAt, maxCallMs: watchdog.maxCallMs,
+    commandConnection: commands.connectionId, commandGrant: commands.grantDigest, opensAt, expiresAt, maxCallMs: watchdog.maxCallMs,
     maxStepMs: watchdog.maxStepMs, status: 'verified_active', internalOnly: true, costApproved: true,
     monitorReady: true, restorationReady: true });
   function requireHost(disconnecting = false) {
@@ -91,6 +96,7 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
       && isDeepStrictEqual(plans, catalog) && indexKey.equals(callIndex.key));
   }
   requireHost();
+  const sendCommand = bindVoiceCommands(commands, now, keySecret);
 
   // A separate, revocable authorization is required even if the route exists.
   // Neither an active tablet session nor the managed GET grant can supply it.
@@ -111,31 +117,33 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
     requireHost(disconnecting);
     signal.throwIfAborted();
     check(now() < commands.expiresAt);
-    const post = await commands.prepare(signal);
-    check(typeof post === 'function' && post !== globalThis.fetch && !roles.includes(post));
     // The wire verifies the signed leg and the shared store owns each claim.
     // A stop while fetching credentials still vetoes every new action. Keep
     // the already claimed disconnect available for the independent monitor.
-    if (!disconnecting) {
-      await recheck();
-      await requirePermit(signal);
-      await beforePost(signal);
-      check(now() < expiresAt && now() >= opensAt);
-    }
-    requireHost(disconnecting);
-    signal.throwIfAborted();
-    check(now() < commands.expiresAt);
-    return post(packet);
+    return sendCommand(packet, async () => {
+      if (!disconnecting) {
+        await recheck();
+        await requirePermit(signal);
+        await beforePost(signal);
+        check(now() < expiresAt && now() >= opensAt);
+      }
+      requireHost(disconnecting);
+      signal.throwIfAborted();
+    });
   }
 
-  async function run(operation) {
+  async function run(operation, monitor = false) {
     requireHost();
     const account = bindVoiceReadback({ mode, now, timeoutMs, keySecret, readConfirmation,
       telnyx: { ...telnyx, request } });
     const effects = createCatalystEffects({ environment: 'development', table: 'DemoVoiceEffectsV1',
       writer, auditor, keySecret, timeoutMs }, insert);
-    const delivery = createDevelopmentMailSender({ enabled: true, aliasOnly: true, ...mail, keySecret, now, timeoutMs },
-      { env, ready });
+    // An expired Mail window must not strand an admitted leg. Monitoring
+    // never needs a sender. Late callbacks can still record terminal facts.
+    const delivery = monitor || now() >= expiresAt
+      ? { mailAliasOnly: true, mailProjectId: projectId, submit() { throw new Error('Delivery closed.'); } }
+      : createDevelopmentMailSender({ enabled: true, aliasOnly: true, ...mail, keySecret, now, timeoutMs },
+        { env, ready });
     const config = { mode, now, timeoutMs, keySecret, eventSecret, readConfirmation, mailFrom, qaMailbox, ...delivery,
       telnyx: { ...Object.fromEntries(releaseFields.map(key => [key, telnyx[key]])), ...account,
         effects, requirePermit, catalyst: { env }, tablet: { projectId, operator, auditor: tablet.auditor,
@@ -162,7 +170,7 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
     },
     async inspect(...args) {
       check(!args.length);
-      return run(runtime => runtime.inspect());
+      return run(runtime => runtime.inspect(), true);
     },
     async reconcileTerminal(...args) {
       check(!args.length);

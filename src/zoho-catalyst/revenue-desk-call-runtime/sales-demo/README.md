@@ -1340,10 +1340,9 @@ Before installing or spending any test allowance, verify all of these.
 
 1. Match the frozen plan, caller, line and release to the assigned visit.
    Use a dedicated `development_voice_v04` read approval. Keep its managed
-   account reader separate from the command connection. The latter must
-   expose only `prepare(signal)` returning a single-attempt sender bound
-   to the approved Telnyx account and API origin. Honor the abort signal.
-   Never follow redirects or repeat a command after a timeout.
+   account reader separate from the [command sender](#private-command-connection).
+   The sender uses a dedicated managed connection and a fixed provider
+   origin. Never follow redirects or repeat a command after a timeout.
 2. Bind `readPermit` to a separate, revocable internal test decision covering
    the selector, account, connections, cost, time bounds, monitor and
    restoration plan. It must return exactly one verified record. Keep
@@ -1368,6 +1367,48 @@ Before installing or spending any test allowance, verify all of these.
 On a discrepancy, withdraw new admissions, independently confirm physical
 disconnect, restore prior handling and retain every claim for reconciliation.
 The prior practice package remains available without carrier or Mail access.
+
+#### Private command connection
+
+The [transport](development-voice-commands.js) belongs only in the
+isolated voice package. The host accepts a managed Catalyst client in
+`telnyx.commands.app` in place of the original test callback. Keep
+`environment`, `accountRef`, `connectionId`, `retries` (zero), `expiresAt`
+and `grantDigest` pinned. Use a distinct connection link for commands,
+separate from both the account reader and Mail. Never extend a read-only
+grant to issue commands.
+
+1. Independently review the exact provider account, effective
+   [key restrictions](https://developers.telnyx.com/docs/iam/credentials/scoped-keys)
+   and coverage of the approved call controls. If enforceable limits or
+   account identity are unknown, keep the connection absent. No purchase,
+   key creation, call or provider change is authorized by this guide.
+2. After separate approval, qualify a Development
+   [custom service](https://docs.catalyst.zoho.com/en/cloud-scale/help/connections/establish-custom-connection/)
+   with the API Key **Header** option. The default Query String option
+   is unsuitable. Require a single Authorization header in the
+   [documented bearer format](https://developers.telnyx.com/docs/voice/programmable-voice/sending-commands)
+   and no parameters. Verify the actual SDK return shape privately. Never
+   record the value. A selectable option proves no effective grant.
+3. Have the reviewer bind the preapproved credential using the transport's
+   keyed digest over project, account reference, connection link, expiry
+   and complete authorization value. Pin that result independently as
+   `commandGrant` on the visit permit. Do not learn the binding from a call.
+   A replaced credential needs a fresh review. Verify the installed Node 24
+   patch against the [Catalyst advisory](https://docs.catalyst.zoho.com/en/announcements/2026/node-security-update/)
+   and the SDK lock before any operation.
+4. Both grants must last through the admission cutoff plus maximum call
+   duration and a command timeout. Measure monitor cadence and allow extra
+   time for status confirmation and manual restoration. Start a controlled
+   call near cutoff, let Mail expire and run two independent inspections.
+   Verify one hangup, actual disconnection and the signed terminal event.
+   If any evidence is missing, restore handling independently and withhold
+   acceptance. Do not infer disconnection from command acceptance.
+5. Keep the original command claim after an unknown reply. The provider's
+   [duplicate window](https://developers.telnyx.com/docs/voice/programmable-voice/voice-api-webhooks)
+   is finite. Test redelivery after that window and check for zero repeated
+   commands. Reconcile against signed call evidence. No general outbound
+   dialing, transfer or credential endpoint is included.
 
 ### Storage and hosting boundary
 
