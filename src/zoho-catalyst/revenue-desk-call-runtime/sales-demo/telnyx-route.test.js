@@ -11,7 +11,7 @@ const { company, fixture, NOW, keySecret, origin } = require('./demo-fixture');
 const template = receptionistTemplate('openai/gpt-5.4-mini');
 const route = preparePlan(company('a'), keySecret).route;
 const ref = { routeId: route.routeId, visitKey: route.visitKey };
-const { routeFixture: setup, accountRef, canaryPath } = require('./telnyx-route-fixture');
+const { routeFixture: setup, isolatedRoute, accountRef, canaryPath } = require('./telnyx-route-fixture');
 const updated_at = new Date(route.routeModifiedAt).toISOString();
 
 test('the private final tool adds reviewed provider fields without changing the public schema', () => {
@@ -516,6 +516,71 @@ test('route inspection holds on body ambiguity, rate limits, redirects or lost c
   const f = setup();
   const config = managed(f, r => { config.connection.readOnly = false; return r; });
   assert.deepEqual(await createTelnyxRouteReader(config)(ref), []);
+});
+
+test('approved defaults add exactly four managed GETs without retrieving the messaging profile', async () => {
+  const expected = await setup().read(ref);
+  assert.equal(expected.length, 1);
+  for (const pages of [0, 1]) {
+    const f = isolatedRoute();
+    for (const path of f.lists) f.paths[path].meta.total_pages = pages;
+    assert.deepEqual(await createTelnyxRouteReader(managed(f))(ref), expected);
+    assert.deepEqual(f.observations, [ref, ref]);
+    assert.equal(f.calls.length, 12);
+    assert.deepEqual(f.calls.map(c => c.path).sort(), Object.keys(f.paths).sort());
+  }
+});
+
+test('both default IDs and independent exclusion are required before any additional read', async () => {
+  for (const change of [
+    d => delete d.texmlAppId, d => delete d.messagingProfileId, d => d.texmlAppId = '../other',
+    d => d.messagingProfileId = 'profile?query', d => d.alternateIngressExcluded = false,
+    d => delete d.alternateIngressExcluded, d => d.unexpected = true,
+  ]) {
+    const f = isolatedRoute();
+    change(f.approval.isolatedDefaults);
+    assert.deepEqual(await f.read(ref), []);
+    assert.equal(f.calls.length, 0);
+  }
+  const f = isolatedRoute();
+  delete f.approval.isolatedDefaults;
+  delete f.resources.texml;
+  f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+  assert.deepEqual(await f.read(ref), []);
+  assert.equal(f.calls.length, 8);
+});
+
+test('both assistant reads must match the approved defaults and the inactive TeXML application', async () => {
+  for (const change of [
+    r => r.assistant.telephony_settings.default_texml_app_id = '987654321',
+    r => delete r.version.telephony_settings.default_texml_app_id,
+    r => r.version.messaging_settings.default_messaging_profile_id = 'bbbbbbbb-bbbb-4ccc-8ddd-111111111111',
+    r => delete r.assistant.messaging_settings, r => r.texml.active = true, r => delete r.texml.active,
+    r => r.texml.id = '987654321', r => r.texml.record_type = 'call_control_application',
+    r => r.texml.inbound.sip_subdomain = 'alternate', r => r.texml.outbound.outbound_voice_profile_id = 'profile',
+    r => r.texml.voice_fallback_url = origin,
+  ]) {
+    const f = isolatedRoute();
+    change(f.resources);
+    f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+    assert.deepEqual(await f.read(ref), []);
+  }
+  const f = isolatedRoute();
+  f.resources.texml.friendly_name = 'Changed after approval';
+  assert.deepEqual(await f.read(ref), []);
+});
+
+test('each alternate route list must independently prove an empty first and only page', async () => {
+  for (const path of isolatedRoute().lists) {
+    for (const change of [
+      row => row.data.push({ id: 'assigned' }), row => delete row.data, row => delete row.meta,
+      row => row.meta.page_number = 2, row => row.meta.total_pages = 2, row => row.meta.total_results = 1,
+    ]) {
+      const f = isolatedRoute();
+      change(f.paths[path]);
+      assert.deepEqual(await f.read(ref), [], path);
+    }
+  }
 });
 
 test('no endpoint is queried on unknown, stale, unbound or unsupported permission', async () => {

@@ -516,7 +516,7 @@ must identify the same inventory permission, operator, visit and revision.
 Never supply a credential through a visit. On rotation, withdraw the
 approval and review a fresh binding.
 
-Allow one SDK credential lookup per group of eight reads. The SDK can
+Allow one SDK credential lookup per approved group of reads. The SDK can
 repeat its own Catalyst lookup on network loss. The reader never retries a
 Telnyx request or follows a redirect. Time spent checking the host and
 loading credentials counts against the same deadline as the reads.
@@ -526,7 +526,8 @@ If the deadline expires after dispatch, discard the late results.
 Verify the dedicated number, voice and voicemail settings, application,
 notice, assistant, exact version and traffic distribution before inserting
 the link and again before publishing its preparation time. Each pass
-requires eight fixed GET requests. Check the original grant across both
+requires eight base GETs plus the [default checks](#assistant-defaults)
+when explicitly approved. Check the original grant across both
 writes and read the operator journal after checking the grant. A completed
 replay verifies the route again without creating another link. Test a Stop
 during approval, a withdrawn grant, number forwarding and missing evidence
@@ -658,7 +659,7 @@ pins the private SDK app, connection name, expiry and credential digest.
 Each purpose requires independent review of the effective account scope.
 Never use the command credential as a reader.
 
-| Purpose | Authorized evidence beyond the eight route checks |
+| Purpose | Authorized evidence beyond the approved route checks |
 | --- | --- |
 | `development_voice_v04` | Indexed conversation, dedicated application active calls and the verified leg |
 | `development_alias_v04` | Indexed conversation for the signed arrival |
@@ -772,7 +773,7 @@ For a managed alias display, supply `telnyx.readback` with the approved
 protected index key and `readEvidence` in `telnyx.callIndex`. Omit
 `readRoute`, `callIndex.get`, watchdog and commands. The reader requires
 a distinct `development_receipt_v04` approval. It uses the same bounded
-GET checks as the worker for eight route resources and the indexed
+GET checks as the worker for the approved route resources and the indexed
 conversation. It cannot inspect other calls. Keep independent consent,
 tablet approval, version evidence and final confirmation readers.
 The signed arrival listener and inbox reconciler cannot use this grant.
@@ -822,7 +823,7 @@ off the prospect display and separate from independent inbox timing.
 
 During isolated acceptance, withdraw the route approval while conversation
 evidence is loading. The reader compares the original approval again
-without repeating the eight provider reads. Separately revoke the connection
+without repeating the provider reads. Separately revoke the connection
 during the last visit lookup. Both tests must hide the request. Test a shorter route
 approval and a shorter connection lifetime separately. The earlier limit
 must clear both waiting and result views. Test a second visit and a cold
@@ -1492,7 +1493,7 @@ For the full `createDemo` worker, set `telnyx.readback` to
 `{ connection, accountRef, readApproval }`, `telnyx.callIndex` to
 `{ key, readEvidence }` and `telnyx.watchdog` to `{ maxStepMs, maxCallMs }`.
 Omit `readRoute`, `readConversation` and both custom `get` callbacks in this mode.
-The same managed reader handles the eight route checks, the dedicated
+The same managed reader handles the approved route checks, the dedicated
 application's [active calls](https://developers.telnyx.com/api-reference/call-information/list-all-active-calls-for-given-connection),
 the owned call's status and the
 [indexed conversation](https://developers.telnyx.com/api-reference/conversations/get-a-conversation).
@@ -1512,13 +1513,39 @@ monitor on hold. Restore the prior route using the independently verified
 carrier procedure if monitoring is unavailable. This wiring remains inside
 the synthetic mode gate and installs no connection, listener or timer.
 
-Supply a trusted managed `connection` instead of the test `request` function for authenticated readback. Its verified contract requires `enabled`, `environment` set to Development, `connectionId`, `accountRef`, `expiresAt` in milliseconds, `readOnly`, zero `retries` and an authenticated Fetch-compatible `fetch` that honors abort and denies redirects. Require enforcement at the provider. The reader constructs eight fixed-purpose GETs, limits each response to 256 KiB and rejects drift, duplicate JSON members and partial responses. Keep operator credentials and MCP tools outside the application.
+Supply a trusted managed `connection` instead of the test `request` function for authenticated readback. Its verified contract requires `enabled`, `environment` set to Development, `connectionId`, `accountRef`, `expiresAt` in milliseconds, `readOnly`, zero `retries` and an authenticated Fetch-compatible `fetch` that honors abort and denies redirects. Require enforcement at the provider. The reader constructs only the approved fixed-purpose GETs, limits each response to 256 KiB and rejects drift, duplicate JSON members and partial responses. Keep operator credentials and MCP tools outside the application.
 
 Pass `telnyx.callIndex` instead of `readConversation` for the restart-safe local path. Supply a separate persistent 32-byte Buffer as `key`, a scoped conversation client as `get` and an independent `readEvidence({ callKey, conversationId, terminal }, signal)`. Require exactly one authenticated record binding both identities, observed `assistantId` and `assistantVersionId`, and status `observed` or `ended`. Terminal evidence requires measured `aiDurationMs`. The [earlier schema](https://github.com/team-telnyx/openapi/blob/129679f87127486511c62cfc6f3701903605bc9a/openapi/spec3.json) lacked a quality endpoint. The [current guide](https://developers.telnyx.com/docs/inference/ai-insights/call-quality) describes a post-call record that is unavailable with retention off. Never copy the configured version, mutable metadata or carrier duration into a receipt. Keep admission closed until independent conversation lookup and version evidence are qualified under the approved privacy settings.
 
 Only a signed creation event can populate the index. Store encrypted references and the event stamp together. On each lookup verify the original admission and obtain fresh consent including the bound `callKey` and measured `observedAt`. Require the shorter watchdog deadline until the creation event and the assistant start acknowledgment agree.
 
-Use [createTelnyxRouteReader](telnyx-route.js) for `telnyx.readRoute`. Supply a pinned account reference, private digest key, clock, bounded timeout, managed GET-only client and independently authenticated `readApproval`. The client denies redirects and retries and returns the verified account reference with the HTTP status and parsed body. Compare the grant both before and after reading the sole number, voice settings, voicemail, Call Control application, notice media, current assistant, exact assistant version and [traffic routing rules](https://developers.telnyx.com/api-reference/assistants/get-canary-deploy). Use `routeConfigurationDigest` version 2 on all eight separately approved resources. Preserve neither private instructions nor provider secrets in evidence. Missing, contradictory, expired or multiple records stop admission. A live read must establish the actual response shapes before enabling any route.
+Use [createTelnyxRouteReader](telnyx-route.js) for `telnyx.readRoute`. Supply a pinned account reference, private digest key, clock, bounded timeout, managed GET-only client and independently authenticated `readApproval`. The client denies redirects and retries and returns the verified account reference with the HTTP status and parsed body. Compare the grant both before and after reading the sole number, voice settings, voicemail, Call Control application, notice media, current assistant, exact assistant version and [traffic routing rules](https://developers.telnyx.com/api-reference/assistants/get-canary-deploy). When both assistant defaults are absent, use `routeConfigurationDigest` version 2 on these eight resources. Preserve neither private instructions nor provider secrets in evidence. Missing, contradictory, expired or multiple records stop admission. A live read must establish the actual response shapes before enabling any route.
+
+##### Assistant defaults
+
+Telnyx documents automatic creation of a [TeXML application](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/ai/assistants/assistants.ts#L3439-L3443)
+and a [messaging profile](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/ai/assistants/assistants.ts#L3110-L3114).
+Keep the receiving number exclusively on Call Control. Skip direct number
+assignment in the [assistant setup](https://developers.telnyx.com/docs/inference/ai-assistants/no-code-voice-assistant).
+Never clear, delete or disable a provider resource as part of a check.
+
+If either ID exists, require both. An independent review must establish
+that no alternate path can start the assistant or exchange messages.
+Only then may a fresh route approval include `isolatedDefaults` with
+`texmlAppId`, `messagingProfileId` and `alternateIngressExcluded: true`.
+Pin both assistant responses and the exact TeXML application as `texml`
+alongside the eight base resources for a version 3 digest.
+
+Authorize four additional GETs for each applicable reader. Check the
+[TeXML application](https://developers.telnyx.com/api-reference/texml-applications/retrieve-a-texml-application)
+is inactive, separate from Call Control and has no SIP subdomain,
+outbound voice profile or fallback. Require an empty connection number
+list and empty [messaging phone and short code lists](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/messaging-profiles/messaging-profiles.ts#L126-L177).
+Do not fetch the profile itself. An empty list alone cannot establish
+isolation. Prove account-wide visibility for those exact lists, response
+shapes, scope and completion inside the original deadline. Test a changed
+assignment with synthetic responses. Withhold the route on uncertainty
+and preserve the original configuration. No new grant is implied.
 
 The [Telnyx assistant guide](https://developers.telnyx.com/docs/inference/ai-assistants/no-code-voice-assistant)
 describes keypad input as enabled by default. Require

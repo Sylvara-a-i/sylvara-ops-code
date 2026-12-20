@@ -44,7 +44,7 @@ function get(url, authorization, signal, finish) {
   });
 }
 
-// The private caller supplies a fixed purpose and selector. Only the eight
+// The private caller supplies a fixed purpose and selector. Only the
 // reviewed route paths can share a login. Call and conversation evidence
 // each require a separate, current permission and an independent lookup.
 function bindInventory(settings, selector, mode, ready, validateHost, independent) {
@@ -107,7 +107,7 @@ function bindInventory(settings, selector, mode, ready, validateHost, independen
   // the credential. Never reuse it on another visit, worker or signal.
   const batches = new WeakMap();
   async function approved(ref, signal, end) {
-    // Authentication and the eight requests share the original route
+    // Authentication and all approved requests share the original route
     // deadline, including any time already spent checking the host.
     check(Number.isFinite(end) && performance.now() < end);
     const approval = await review(ref, signal);

@@ -2380,6 +2380,26 @@ test('assignment Job withholds writes on wrong identity or lost authority and pr
   }
 });
 
+test('assignment inventory verifies isolated defaults on both passes and catches an attached short code', async t => {
+  const fixture = await unassignedWorker(t, undefined, true);
+  const reader = assignmentInventory(fixture);
+  const { paths, lists } = require('./telnyx-route-fixture').isolatedRoute(reader.source);
+  captureVoiceTransport(t, fixture.f, reader);
+  const link = await reader.bind();
+  assert.equal(link.visitKey, fixture.device.visitKey);
+  assert.equal(reader.lookups, 2);
+  const expected = Object.keys(paths);
+  assert.equal(expected.length, 12);
+  assert.deepEqual(reader.requests.sort(), [...expected, ...expected].sort());
+  const codes = paths[lists.find(path => path.endsWith('/short_codes'))];
+  codes.data.push({ id: 'assigned' });
+  codes.meta.total_pages = codes.meta.total_results = 1;
+  await assert.rejects(reader.bind());
+  assert.equal(reader.lookups, 3);
+  assert.equal(fixture.device.state.inserts, 1);
+  assert.equal(fixture.f.commands.length + fixture.f.state.submitted.length, 0);
+});
+
 test('private assignment inventory holds on lost approval, grant drift, stale SDK login or a redirect', async t => {
   const fixture = await unassignedWorker(t, undefined, true);
   for (const reason of ['scope', 'revision', 'expired', 'role', 'rotated', 'extra', 'withdrawn', 'redirect',
