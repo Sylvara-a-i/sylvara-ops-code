@@ -3,12 +3,17 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const https = require('node:https');
+const { createHmac, generateKeyPairSync, randomBytes, randomUUID } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { Readable } = require('node:stream');
 const { intakeDigest, launchOperationKey } = require('../launch-catch-handoff');
 const { preparePlan } = require('./evidence');
 const { notifyOnce, notification } = require('./notifications');
-const { createDevelopmentMailSender } = require('./development-mail-transport');
+const { createDevelopmentMailSender, createDevelopmentChallengeSender } = require('./development-mail-transport');
+const { registration } = require('./alias-enrollment');
+const { wrapRegistration } = require('./alias-event');
+const { reviewAliasChallengeSend, verifyAliasChallengeArrival } = require('./alias-review');
+const { challengeReference, challengeScope, createAliasChallenge, verifyChallengeProof } = require('./alias-challenge');
 const { company, NOW, keySecret, qaMailbox, mailFrom, mailTarget, catalystSender } = require('./demo-fixture');
 
 const plan = preparePlan(company('a'), keySecret);
@@ -44,6 +49,7 @@ function setup(t) {
   t.mock.method(https, 'request', (url, init, receive) => {
     state.steps.push('post');
     state.posts++;
+    state.postedAt = state.at;
     state.signal = init.signal;
     const request = new EventEmitter();
     request.end = body => {
@@ -57,6 +63,7 @@ function setup(t) {
       if (state.stalled) return;
       const sender = catalystSender({}, data => {
         state.sent = data;
+        if (state.ackLost) return request.emit('error', new Error('synthetic lost acknowledgment'));
         const bytes = Buffer.from(JSON.stringify({ status: 'success', data: state.change?.(data) ?? data }));
         state.response = Object.assign(state.blockBody ? new Readable({ read() {} }) : Readable.from([bytes]),
           { statusCode: state.code ?? 200, headersDistinct: { 'content-type': [state.mime ?? 'application/json'] } });
@@ -98,7 +105,7 @@ function setup(t) {
       return state.assigned;
     },
     beforeSend: () => state.steps.push('persist'), afterSend() {} });
-  return { app, env, state, row, config, build, send };
+  return { app, env, state, row, config, build, send, now };
 }
 
 test('default off, strict immutable one-visit sender grant, no direct dispatch of a valid envelope', async t => {
@@ -215,5 +222,213 @@ test('late lookup, lost response, redirect, missing echo or timeout spends the c
     assert.equal(state.reads, 1);
     assert.equal(state.posts, failure === 'late' ? 0 : 1);
     if (state.signal) assert.equal(state.signal.aborted, true);
+  }
+});
+
+const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 3072 });
+
+function challengeFixture(t) {
+  const { state, now, env, app } = setup(t);
+  const enrollment = { projectId: mailTarget.projectId, origin: 'https://demo.development.catalystserverless.com',
+    enrollmentId: 'a'.repeat(64), ruleDigest: 'b'.repeat(64), opensAt: NOW - 300000, expiresAt: NOW,
+    wrappingKey: publicKey.export({ format: 'der', type: 'spki' }).toString('base64') };
+  const source = registration(enrollment);
+  const signingKey = randomBytes(36).toString('base64url');
+  const proofKey = randomBytes(32);
+  const signature = raw => createHmac('sha256', signingKey).update(raw).digest('base64');
+  const raw = Buffer.from('{}'), owner = randomUUID();
+  const row = { OPERATION_KEY: source.operation, ROWID: '1', OWNER: owner,
+    CONTENT: wrapRegistration(raw, ['x-hook-secret', signingKey, 'x-hook-signature', signature(raw)],
+      publicKey, source.label(owner)) };
+  const rows = [{ ...row }];
+  const grant = { orgId: mailTarget.orgId, connectionLinkName: 'synthetic_link', environment: 'Development',
+    dataCenter: 'US', scope: 'ZohoCatalyst.email.CREATE', retries: 0,
+    senderVerified: true, domainVerified: true, builtIn: true };
+  const review = (secret = keySecret, change = {}, opensAt = NOW) => reviewAliasChallengeSend({ enrollment, rows: [row],
+    observedRuleDigest: enrollment.ruleDigest, privateKey, proofKey: Buffer.from(proofKey), mailFrom, qaMailbox,
+    opensAt, expiresAt: opensAt + 60000, now: NOW }, { ...grant, ...change }, secret);
+  const reviewResult = review();
+  const version = '24.22.1';
+  const auditor = { config: Object.freeze({ ...app.config }), zcql: () => ({ async executeZCQLQuery(query) {
+    state.steps.push('audit');
+    const keys = [...query.matchAll(/OPERATION_KEY = '([a-f0-9]{64})'/g)].map(m => m[1]);
+    assert.match(query, /^SELECT \* FROM DemoMailEnrollmentV1 WHERE /);
+    assert.ok(query.endsWith(' LIMIT ' + (keys.length + 1)));
+    const result = rows.filter(r => keys.includes(r.OPERATION_KEY)).map(r => ({ DemoMailEnrollmentV1: { ...r } }));
+    await state.duringRead?.();
+    return result;
+  } }) };
+  const settings = { ...reviewResult, enabled: true, aliasOnly: true, app, auditor, keySecret, now, timeoutMs: 500 };
+  const dependencies = { env, ready: () => true, version, async insert(target, item) {
+    assert.equal(target.app, app);
+    assert.equal(target.projectId, enrollment.projectId);
+    state.steps.push('claim');
+    if (rows.some(r => r.OPERATION_KEY === item.OPERATION_KEY)) return 'duplicate';
+    if (!state.discard) rows.push({ ...item, ROWID: String(rows.length + 1) });
+    if (state.insertLost) throw new Error('synthetic loss');
+    return 'success';
+  } };
+  const readCandidate = () => ({ signingKey: Buffer.from(signingKey), proofKey: Buffer.from(proofKey),
+    mailFrom, qaMailbox });
+  async function receive() {
+    const { binding } = reviewResult;
+    const listener = createAliasChallenge({ settings: { binding, enabled: true, env, timeoutMs: 500 },
+      readCandidate, now, version, ready: dependencies.ready, insert: dependencies.insert,
+      initialize: () => Object.assign(app, { zcql: auditor.zcql }) });
+    const body = Buffer.from(JSON.stringify({ subject: state.sent.subject, receivedTime: now(),
+      sentDateInGMT: Math.floor(state.postedAt / 1000) * 1000,
+      fromAddress: state.sent.from_email, toAddress: state.sent.to_email[0] }));
+    const request = Object.assign(Readable.from([body]), { method: 'POST', url: '/arrival', rawHeaders: [
+      'host', new URL(enrollment.origin).host, 'x-zc-projectid', enrollment.projectId, 'x-zc-environment', 'Development',
+      'content-type', 'application/json', 'x-hook-signature', signature(body),
+    ] });
+    const response = { setHeader() {}, end() {} };
+    await listener(request, response);
+    assert.equal(response.statusCode, 200);
+    assert.equal(verifyChallengeProof({ binding, rows: [rows[0], rows[2]], candidate: readCandidate() }), true);
+  }
+  return { state, rows, settings, review, receive, readCandidate, dependencies, reusedKey: () => review(signingKey),
+    cold: (change = {}) => createDevelopmentChallengeSender({ ...settings, ...change }, dependencies) };
+}
+
+test('one challenge claim survives lost insert acknowledgment, concurrent starts, restart and a new review', async t => {
+  const { state, rows, settings, cold, receive, review } = challengeFixture(t);
+  state.insertLost = true;
+  state.at = NOW + 400;
+  const one = cold(), peer = cold();
+  assert.deepEqual((await Promise.all([one(), one(), peer()])).sort(), ['accepted', 'held', 'held']);
+  assert.equal(rows.length, 2);
+  assert.equal(state.reads, 1);
+  assert.equal(state.posts, 1);
+  assert.deepEqual(state.steps.slice(-3), ['lookup', 'audit', 'post']);
+  assert.equal(state.sent.subject, 'Demo internal QA request ' + challengeReference(settings.binding));
+  assert.deepEqual(state.sent.to_email, [qaMailbox]);
+  assert.equal(state.sent.from_email, mailFrom);
+  assert.match(state.sent.content, /^Synthetic delivery check only/);
+  assert.doesNotMatch(JSON.stringify(rows[1]), /@|Synthetic|demo_/);
+  assert.equal(await cold()(), 'held');
+  const next = keySecret + '-changed';
+  assert.equal(await cold({ ...review(next), keySecret: next })(), 'held');
+  assert.equal(state.posts, 1);
+  assert.equal(state.postedAt, NOW + 400);
+  state.at = NOW + 700;
+  await receive();
+  assert.equal(rows.length, 3);
+});
+
+test('private three-slot review verifies signed arrival after an uncertain send without replacing the outcome', async t => {
+  const { state, rows, settings, cold, receive, readCandidate } = challengeFixture(t);
+  state.ackLost = true;
+  state.at = NOW + 400;
+  const result = await cold()();
+  assert.equal(result, 'uncertain');
+  state.at += 300;
+  await receive();
+  assert.equal(await cold()(), 'held');
+  const { binding, approval } = settings;
+  function verify(change) {
+    const candidate = readCandidate();
+    const input = { binding, approval: { ...approval }, keySecret, candidate,
+      observedRuleDigest: binding.ruleDigest, now: binding.expiresAt, rows: rows.map(row => ({ ...row })) };
+    change(input);
+    const verified = verifyAliasChallengeArrival(input);
+    assert.ok(candidate.signingKey.every(byte => !byte) && candidate.proofKey.every(byte => !byte));
+    return verified;
+  }
+  assert.equal(verify(input => input.rows.reverse()), true);
+  for (const change of [
+    input => input.rows.splice(0, 1), input => input.rows.splice(1, 1), input => input.rows.splice(2, 1),
+    input => input.rows.push({ ...input.rows[1] }), input => { input.rows[1] = { ...input.rows[2] }; },
+    input => { input.rows[1].ROWID = input.rows[0].ROWID; }, input => { input.rows[1].ROWID = 'invalid'; },
+    input => { input.rows[1].OWNER = input.rows[2].OWNER; }, input => { input.rows[1].OWNER = randomUUID(); },
+    input => { input.rows[1].OPERATION_KEY = 'f'.repeat(64); }, input => { input.rows[1].CONTENT = 'e'.repeat(64); },
+    input => { input.rows[0].ROWID = '40'; }, input => { input.rows[2].CONTENT = 'b'.repeat(64); },
+    input => { input.keySecret += '-wrong'; }, input => { input.candidate.proofKey.fill(1); },
+    input => { input.candidate.signingKey.fill(2); }, input => { input.observedRuleDigest = 'c'.repeat(64); },
+    input => { input.approval.orgId = '902'; }, input => { input.approval.expiresAt++; },
+    input => { input.approval.qaMailbox = 'other@example.invalid'; }, input => { input.approval.retries = '0'; },
+    input => { input.approval.intent = 'a'.repeat(64); }, input => { input.approval.extra = true; },
+    input => { input.now--; },
+  ]) assert.equal(verify(change), false);
+  assert.equal(state.posts, 1);
+  assert.equal(result, 'uncertain');
+});
+
+test('disabled or unreviewed challenge sends cannot reach an email grant', async t => {
+  const { state, settings, rows, cold, dependencies, review, reusedKey } = challengeFixture(t);
+  assert.equal(createDevelopmentChallengeSender(), undefined);
+  assert.equal(cold({ enabled: false }), undefined);
+  assert.equal(await cold()({ subject: 'different' }), 'held');
+  assert.throws(reusedKey);
+  assert.throws(() => review(keySecret, {}, NOW + 1));
+  assert.throws(() => cold({
+    binding: Object.freeze({ ...settings.binding, opensAt: NOW + 1 }),
+    approval: Object.freeze({ ...settings.approval, opensAt: NOW + 1 }),
+  }));
+  for (const change of [{ senderVerified: false }, { scope: 'ZohoCatalyst.email.ALL' }, { retries: 1 },
+    { environment: 'Production' }, { headers: {} }, { orgId: 901 }, { connectionLinkName: 'bad path' }]) {
+    assert.throws(() => review(keySecret, change));
+  }
+  for (const change of [{ auditor: settings.app }, { subject: 'different' }, { approval },
+    { binding: { ...settings.binding } }, { binding: Object.freeze({ ...settings.binding, expiresAt: NOW + 60001 }) },
+    { approval: Object.freeze({ ...settings.approval, scope: 'ZohoCatalyst.email.ALL' }) }]) {
+    assert.throws(() => cold(change));
+  }
+  for (const change of [{ qaMailbox: 'other@example.invalid' }, { orgId: '902' },
+    { connectionLinkName: 'unapproved' }, { intent: 'd'.repeat(64) }]) {
+    assert.equal(await cold({ approval: Object.freeze({ ...settings.approval, ...change }) })(), 'held');
+  }
+  for (const change of [{ challengeId: 'e'.repeat(64) }, { ruleDigest: 'f'.repeat(64) }]) {
+    assert.equal(await cold({ binding: Object.freeze({ ...settings.binding, ...change }) })(), 'held');
+  }
+  rows[0].OWNER = randomUUID();
+  assert.equal(await cold()(), 'held');
+  assert.equal(rows.length, 1);
+  dependencies.version = '24.22.0';
+  assert.throws(() => cold());
+  assert.equal(state.reads + state.posts, 0);
+});
+
+test('claim drift, proof, deadline and withdrawal hold the original challenge before dispatch', async t => {
+  for (const change of [
+    f => { f.rows[1].CONTENT = 'a'.repeat(64); }, f => { f.rows[1].ROWID = '3'; },
+    f => { f.rows[0].OWNER = randomUUID(); }, f => { f.settings.auditor.config = { ...f.settings.auditor.config }; },
+    f => { f.settings.enabled = false; }, f => { f.state.at += 60000; },
+    f => { f.rows.push({ ...f.rows[0], OPERATION_KEY: challengeScope(f.settings.binding).operation }); },
+  ]) {
+    const f = challengeFixture(t);
+    f.state.duringLookup = () => change(f);
+    const send = createDevelopmentChallengeSender(f.settings, f.dependencies);
+    assert.equal(await send(), 'held');
+    assert.equal(f.state.reads, 1);
+    assert.equal(f.state.posts, 0);
+  }
+});
+
+test('a late challenge preflight cannot reserve a send after timeout', async t => {
+  const { state, rows, cold } = challengeFixture(t);
+  const late = Promise.withResolvers();
+  state.duringRead = () => late.promise;
+  assert.equal(await cold({ timeoutMs: 20 })(), 'held');
+  late.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(rows.length, 1);
+  assert.deepEqual(state.steps, ['audit']);
+});
+
+test('unreadable claim, timeout and lost response never result in a second send or a receipt', async t => {
+  for (const failure of ['discard', 'timeout', 'lost', 'echo']) {
+    const { state, cold, rows } = challengeFixture(t);
+    const late = Promise.withResolvers();
+    if (failure === 'timeout') state.duringLookup = () => late.promise;
+    if (failure === 'echo') state.change = data => ({ ...data, to_email: [] });
+    state[failure] = true;
+    const attempted = ['lost', 'echo'].includes(failure);
+    assert.equal(await cold({ timeoutMs: 80 })(), attempted ? 'uncertain' : 'held');
+    late.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    if (failure !== 'discard') assert.equal(await cold()(), 'held');
+    assert.equal(rows.length, failure === 'discard' ? 1 : 2);
+    assert.equal(state.posts, Number(attempted));
   }
 });

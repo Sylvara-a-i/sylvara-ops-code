@@ -249,4 +249,5 @@ function createAliasChallenge({ settings, readCandidate, initialize, ready = dev
   } });
 }
 
-module.exports = { createAliasChallenge, challengeReference, reviewDigest, verifyChallengeProof, createAliasVerifier };
+module.exports = { createAliasChallenge, challengeReference, challengeScope, reviewDigest,
+  verifyChallengeProof, createAliasVerifier };

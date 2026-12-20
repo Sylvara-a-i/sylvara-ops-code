@@ -3,12 +3,11 @@
 const https = require('node:https');
 const { types } = require('node:util');
 const { developmentSdkReady } = require('./catalyst-insert');
-const { takeAliasDispatch } = require('./notifications');
 const { createZohoMailAdapter } = require('./zoho-mail');
 
 const origin = 'https://api.catalyst.zoho.com';
 const approvalKeys = ['environment', 'dataCenter', 'projectId', 'orgId', 'connectionLinkName', 'scope',
-  'mailFrom', 'qaMailbox', 'senderVerified', 'domainVerified', 'builtIn', 'retries', 'visitKey', 'opensAt', 'expiresAt'];
+  'mailFrom', 'qaMailbox', 'senderVerified', 'domainVerified', 'builtIn', 'retries', 'opensAt', 'expiresAt'];
 
 function requireSafe(condition) {
   if (!condition) throw new Error('Development Mail unavailable.');
@@ -59,21 +58,14 @@ function sendOnce(url, { headers, body, signal }, value) {
   });
 }
 
-/**
- * Private, single-visit worker only. The trusted host independently verifies
- * the managed grant, exact aliases and fresh approval before construction.
- * No credential, generic request capability or inbox reader leaves this module.
- */
-function createDevelopmentMailSender(settings = {}, { env = process.env, ready = developmentSdkReady } = {}) {
-  if (settings.enabled !== true) return createZohoMailAdapter({ aliasOnly: true });
-  exact(settings, ['enabled', 'aliasOnly', 'app', 'approval', 'keySecret', 'now', 'timeoutMs']);
+// Private transport only. Each caller must consume its own authorization
+// before passing the final ownership check. Never export a generic sender.
+function transport(settings, { env = process.env, ready = developmentSdkReady } = {}) {
   const { app, approval, keySecret, now, timeoutMs } = settings;
-  exact(approval, approvalKeys);
   const { projectId, orgId, connectionLinkName, environment, dataCenter, scope, retries, mailFrom, qaMailbox,
-    senderVerified, domainVerified, builtIn, visitKey, opensAt, expiresAt } = approval;
+    senderVerified, domainVerified, builtIn, opensAt, expiresAt } = approval;
   requireSafe(settings.aliasOnly === true && Object.isFrozen(approval)
     && typeof connectionLinkName === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,99}$/.test(connectionLinkName)
-    && typeof visitKey === 'string' && /^[a-f0-9]{64}$/.test(visitKey)
     && Number.isSafeInteger(opensAt) && opensAt > 0 && Number.isSafeInteger(expiresAt)
     && expiresAt > opensAt && expiresAt - opensAt <= 900_000);
   requireSafe(typeof now === 'function' && app && !types.isProxy(app) && typeof app.connections === 'function');
@@ -115,12 +107,35 @@ function createDevelopmentMailSender(settings = {}, { env = process.env, ready =
     } });
   const adapter = createZohoMailAdapter({ enabled: true, aliasOnly: true, projectId, orgId, environment,
     dataCenter, mailFrom, qaMailbox, keySecret, now: active, timeoutMs, outbound });
-  return Object.freeze({ ...adapter, async submit(packet, options) {
-    requireSafe(recheck === undefined);
-    recheck = takeAliasDispatch(packet, options, visitKey);
+  return { active, async submit(packet, options, guard) {
+    requireSafe(recheck === undefined && typeof guard === 'function');
+    recheck = guard;
     try { return await adapter.submit(packet, options); }
     finally { recheck = null; } // Spent even on timeout. Release the private worker closure.
+  } };
+}
+
+const settingsKeys = ['enabled', 'aliasOnly', 'app', 'approval', 'keySecret', 'now', 'timeoutMs'];
+
+function createDevelopmentMailSender(settings = {}, dependencies) {
+  if (settings.enabled !== true) return createZohoMailAdapter({ aliasOnly: true });
+  exact(settings, settingsKeys);
+  exact(settings.approval, [...approvalKeys, 'visitKey']);
+  const { visitKey, projectId } = settings.approval;
+  requireSafe(typeof visitKey === 'string' && /^[a-f0-9]{64}$/.test(visitKey));
+  const { takeAliasDispatch } = require('./notifications');
+  const sender = transport(settings, dependencies);
+  return Object.freeze({ mailAliasOnly: true, mailProjectId: projectId, async submit(packet, options) {
+    return sender.submit(packet, options, takeAliasDispatch(packet, options, visitKey));
   } });
 }
 
-module.exports = { createDevelopmentMailSender };
+function createDevelopmentChallengeSender(settings = {}, dependencies) {
+  if (settings.enabled !== true) return undefined;
+  exact(settings, [...settingsKeys, 'binding', 'auditor']);
+  exact(settings.approval, [...approvalKeys, 'intent']);
+  const { challengeSender } = require('./alias-challenge-send');
+  return challengeSender(settings, transport(settings, dependencies), dependencies);
+}
+
+module.exports = { createDevelopmentMailSender, createDevelopmentChallengeSender };
