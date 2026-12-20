@@ -93,6 +93,30 @@ converted Lead and the selected Deal use separate
 Check the field projections and actual API budget before a hosted trial.
 Do not point this adapter at a live Deal or give it a writer.
 
+For the combined private path, use
+[`createPrivateAssistedReaders`](private-assisted-readers.js) with a trusted
+Development app, frozen SDK configuration, the original signed scope,
+the complete reviewed connection identities and a fresh runtime check.
+The host must verify the same project, function pool, invocation and
+withdrawal status every time and supply the remaining authorized time
+in milliseconds. Identity-only checks do not establish physical grant
+versions or the effective users. Fail closed without these proofs.
+
+Pass the three returned readers to `prepareSingleUseInactive` with the
+independent staging inputs. They can read only the original consumed
+Form 1 projection, conversion and inactive Deal. The query must match
+the fixed Journey statement. Compare the [original receipt](assisted-receipt.js)
+before and after the conversion read. Preserve the existing independent
+V3 and related-record checks. No ordinary staging handler is registered.
+
+Budget both Deal reads and the intervening conversion. The synthetic
+success path used two session queries, six CRM organization checks,
+three CRM record requests and eighteen managed credential lookups.
+Additional staging and authority checks are separate. Verify actual
+latency and cost before a hosted run. The earlier identity check cannot
+authorize these operations. On a timeout or withdrawal, close the reader
+and reconcile the original run. Never repeat the submission.
+
 On synthetic data, first verify a committed V3 receipt leads only to an
 unapproved candidate. Then change the conversion target, rotate a grant
 during readback or remove a required field. Each should withhold the
