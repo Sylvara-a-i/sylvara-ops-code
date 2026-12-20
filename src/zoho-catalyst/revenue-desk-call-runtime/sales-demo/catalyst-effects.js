@@ -225,7 +225,8 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
   }
 
   async function recordAliasArrival({ operationKey, payloadDigest, report, messageKey, claimed },
-    winner, observedAt, signal, confirm) {
+    winner, observedAt, signal, confirm, requireCurrent) {
+    if (aliasOnly) check(typeof requireCurrent === 'function');
     const row = { operationKey, payloadDigest, report, messageKey, claimed };
     const candidate = aliasRow(aliasIdentity(row, winner), observedAt, randomUUID());
     const prior = await readAliasArrival(row, winner, signal);
@@ -237,7 +238,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     await confirm();
     signal?.throwIfAborted();
     if (prior === null) {
-      const stored = await storeOrRead(candidate, false, signal);
+      const stored = matchEffect(candidate, await insertAndRead(candidate, signal, requireCurrent));
       signal?.throwIfAborted();
       check(isOwner(stored.OWNER));
       await confirm();
@@ -437,6 +438,18 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     await Promise.all([verifiedReservation(admission), verifyCommand(action, callKey, {
       visitKey, legRef, owner: command.OWNER, binding: command.BINDING,
     })]);
+    return Object.freeze({ owner: command.OWNER, binding: command.BINDING });
+  }
+
+  // A second worker can recognize the original pending playback, but only
+  // its owner can write the provider acknowledgment or issue the command.
+  async function requirePlaybackReservation({ visitKey, callKey, legRef }) {
+    check(isCall(callKey) && isKey(visitKey) && isKey(legRef));
+    const action = 'playback_start';
+    const command = await read(digest('command', action, visitKey));
+    const reservation = { owner: command.OWNER, binding: command.BINDING };
+    await verifyCommand(action, callKey, { visitKey, legRef, ...reservation });
+    return Object.freeze(reservation);
   }
 
   // An early answered event can ask the carrier to deliver again. Reading
@@ -710,7 +723,8 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     commit, claimCommand, claimNotification, recordAliasArrival,
     reserveInboxCheck: budget.reserveInboxCheck, readInboxClosed: budget.readInboxClosed,
     recordAnswer, readAnswer, recordProgress, stopCall, stopReservedLeg, requireOpen, requireMonitor,
-    requirePendingCommand, requireStartReservation, requireAnswerReservation, requireUnclaimedRequest });
+    requirePendingCommand, requireStartReservation, requirePlaybackReservation, requireAnswerReservation,
+    requireUnclaimedRequest });
 }
 
 module.exports = { createCatalystEffects, createAliasEffects, isAliasEffects, createAssignmentEffects, isAssignmentEffects,

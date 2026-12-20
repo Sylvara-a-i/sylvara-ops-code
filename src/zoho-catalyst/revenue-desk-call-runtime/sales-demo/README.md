@@ -806,8 +806,12 @@ and an independent `auditor` for `DemoVoiceEffectsV1`. The listener's
 Keep the enrollment grant off the display. Verify actual permissions and
 separate identities in Development before use.
 
-The library creates the arrival-only store and checks the original
-authority again at insertion. Use the default Catalyst transport. To
+The library creates the arrival-only store. When the SDK first reads
+the request body after sign-in, the receiver rechecks the original
+deadline, cancellation and locally visible approval. This check makes
+no remote request. A concurrent Stop may become visible only during
+the independent check after insertion. Hold the observation if that
+check fails. Use the default Catalyst transport. To
 contain a failure, withdraw the callback, preserve the original arrival
 and leave the private operator on its previous approved configuration.
 
@@ -1518,6 +1522,16 @@ reply. Neither can authorize another send. The intake tool never asks for
 redelivery. Check the actual provider retry interval against the original
 call deadline. Do not extend deadlines or assume delivery. If the window
 closes, retain the original claims for the monitor or private reconciliation.
+
+For a signed playback start or conversation creation that beats its
+command receipt, hold the original response briefly. Check the matching
+command owner and leg, then read the receipt up to three times with
+60 ms and 140 ms pauses. Rebuild the call from storage and verify the
+same visit, receipt, live leg and remaining time before continuing.
+Never repeat a command. A missing receipt after those reads still returns
+409. Measure the actual storage lag in Development before enabling this
+route. Test each event with a delayed reply, a stopped visit and a
+duplicate delivery. Expect one command and no intake after Stop.
 
 ### Independent inspection and containment
 

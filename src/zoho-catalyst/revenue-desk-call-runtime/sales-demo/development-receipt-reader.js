@@ -289,15 +289,22 @@ function createDevelopmentAliasReceiver(settings, qualification, ready) {
     let recorded = false;
     const recordArrival = async (row, hangupAt, expiresAt, confirmVisit) => {
       const { observedAt } = match({ claimed: row.claimed, operationKey: row.operationKey, expiresAt });
-      const confirm = async () => {
-        await confirmVisit();
+      // SDK authentication can finish after the visit, approval or Mail window.
+      // Recheck local authority at first body pull without another provider read.
+      let previous = observedAt;
+      function requireCurrent() {
         active(signal);
         const at = now();
-        check(observedAt >= hangupAt && Number.isSafeInteger(at) && at >= observedAt && at < expiresAt
+        check(observedAt >= hangupAt && Number.isSafeInteger(at) && at >= previous && at < expiresAt
           && at - row.claimed <= 60000);
+        previous = at;
+      }
+      const confirm = async () => {
+        await confirmVisit();
+        requireCurrent();
       };
       const winner = await effects.verifyNotification(row);
-      check(await effects.recordAliasArrival(row, winner, observedAt, signal, confirm) === observedAt);
+      check(await effects.recordAliasArrival(row, winner, observedAt, signal, confirm, requireCurrent) === observedAt);
       recorded = true;
     };
     const head = await current(auditor, operator, now);
