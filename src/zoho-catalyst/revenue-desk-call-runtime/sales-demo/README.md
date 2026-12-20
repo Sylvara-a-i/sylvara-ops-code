@@ -125,6 +125,36 @@ reader separately at host startup. Check its keys against each resolved Lead.
 Neither the browser nor the selected Lead controls the telephone assignment.
 The installed practice entry point does not mount these private capabilities.
 
+#### Verify a saved Lead selection
+
+Use the [private selection reader](lead-selection.js) with a separately
+reviewed launch. The host keeps the complete original launch, the two CRM
+readers and the independent approval check. Never accept that material
+from the page or copy a CRM record into a selection row.
+
+1. After verifying the operator, browser and idle visit revision, freeze
+   the exact launch and a fresh random review owner. Only the private
+   reviewer may submit `savedLeadDecision(review, selectionKey, 'select')`
+   to the existing claim store. The owner and sealed decision bind the
+   full saved version, browser and optional Form 1 permission request.
+   All tabs and browsers compete for the same operator and prior revision.
+2. Supply the original review, independent auditor and authorization,
+   Development environment, separate storage and selection keys, clock
+   and timeout to `createSavedLeadSelection`. Pass its `resolver(lead)` to
+   the authenticated host. Confirm that a cold worker can load the exact
+   review. Refuse a second Lead, a changed record or a different browser.
+   The last idle read checks for a competing Start and withdrawal together.
+3. To withdraw, reserve the separate `withdraw` decision for the same
+   review and verify the veto. A lost reply requires readback. An unused,
+   expired or withdrawn selection cannot be replaced on that revision.
+   Hold it for reconciliation until a legitimate visit transition advances
+   the journal. Never manufacture a visit, erase a claim or switch browsers
+   to recover a selection. Stop remains independent.
+
+Test the private reviewer and independent authorization before mounting
+the reader. The selection check does not provide the initial CRM launch,
+prove effective permissions or change the practice package.
+
 Use the [Hosted Login](https://docs.catalyst.zoho.com/en/tutorials/hosted-login-app/nodejs/configure-client/)
 landing page at `/app/index.html` in the same browser. A cross-site click
 can omit the Strict visit cookie. The landing page checks Prepare on its own
@@ -187,9 +217,11 @@ Only that reviewer may reserve the item from `savedForm1Decision` with
 claim store. Withdrawal is a separate permanent veto for that launch.
 Neither Start nor a request for a link can grant approval.
 
+Pass the original `selectionOwner` and a separate `selectionKey` to
+both approval readers. Preserve the independent launch authorization.
 The reader queries both unique varchar keys in one observation and
-validates the visit, its claim, the decision and, once reserved, the
-winning action. A fifth match, Stop, competing edit, missing owner or
+validates the selection, visit, its claim, the decision and, once reserved,
+the winning action. A sixth match, Stop, either withdrawal, competing edit, missing owner or
 permission change holds the handoff. Query the encrypted content only
 as a returned column. Preserve the exact serialized review across
 processes. A decision for another worker release cannot be reused.
@@ -198,7 +230,7 @@ and after session verification before returning the link.
 
 For Development qualification verify the [ZCQL parser](https://docs.catalyst.zoho.com/en/cloud-scale/help/zcql/zcql-console/)
 and the two [IN lists](https://docs.catalyst.zoho.com/en/cloud-scale/help/zcql/where/).
-Exercise the last item of each list, four valid matches and a fifth
+Exercise the last item of each list, five valid matches and a sixth
 conflicting row with an approved synthetic visit. Confirm the same
 result from the deployed SDK. Do not split the final read or silently
 omit a failed lookup. Check actual access for each process separately.
