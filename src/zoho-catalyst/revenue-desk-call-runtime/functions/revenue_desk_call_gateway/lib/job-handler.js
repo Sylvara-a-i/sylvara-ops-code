@@ -1,6 +1,6 @@
 'use strict';
 
-const { loadJobConfig } = require('./config');
+const { loadJobConfig: loadStandardJobConfig, loadCutoffJobConfig } = require('./config');
 const { RevenueDeskError, invariant } = require('./errors');
 const { createCatalystStore } = require('./catalyst-store');
 const { CatalystMailAdapter } = require('./catalyst-mail');
@@ -78,6 +78,33 @@ function resultFailed(mode, result) {
 }
 
 function createWorkerJobHandler(options = {}) {
+  return jobHandler(options, null);
+}
+
+// Only a private bootstrap may bind this single activation. It is a separate
+// entry point, not a fifth mode of the installed worker or its retry scan.
+function createAutomaticCutoffJobHandler({ telnyxTerminal, ...options } = {}) {
+  invariant(telnyxTerminal?.binding && telnyxTerminal.automaticCutoff
+    && !options.terminalDraftReconcilerFactory, 'INVALID_RUNTIME_CONFIGURATION',
+  'The private cutoff requires one isolated activation.', { httpStatus: 503 });
+  return jobHandler(options, Object.freeze({ ...telnyxTerminal,
+    binding: Object.freeze({ ...telnyxTerminal.binding }),
+    automaticCutoff: Object.freeze({ ...telnyxTerminal.automaticCutoff }),
+  }));
+}
+
+function readCutoffParams(jobRequest) {
+  const params = jobRequest.getAllJobParams?.();
+  invariant(params && Object.getPrototypeOf(params) === Object.prototype && Reflect.ownKeys(params).length === 1
+    && Object.getOwnPropertyDescriptor(params, 'mode')?.value === 'automatic_cutoff',
+  'INVALID_JOB_PARAMETER', 'Only the private cutoff mode is accepted.', { httpStatus: 400 });
+  return { mode: 'automatic_cutoff' };
+}
+
+function jobHandler(options, cutoff) {
+  // The private bootstrap chooses the loader once. No Job parameter can
+  // select a different set of credentials or initialize the SDK first.
+  const loadJobConfig = cutoff ? loadCutoffJobConfig : loadStandardJobConfig;
   const {
     catalystSdk = null,
     environment = process.env,
@@ -97,12 +124,26 @@ function createWorkerJobHandler(options = {}) {
       invariant(config.deploymentMode === 'active' && config.environment === 'development',
         'PRODUCTION_DARK', 'Revenue Desk Production worker is dark.', { httpStatus: 503 });
       assertDevelopmentJob(jobRequest, environment, config);
-      const params = readJobParams(jobRequest);
+      const params = cutoff ? readCutoffParams(jobRequest) : readJobParams(jobRequest);
       mode = params.mode;
+      if (cutoff) invariant(cutoff.binding.projectId === config.projectId
+        && cutoff.binding.sourceRevision === config.sourceRevision,
+      'INVALID_RUNTIME_CONFIGURATION', 'Cutoff activation does not match this worker.', { httpStatus: 503 });
       const runtimeCatalystSdk = catalystSdk || require('zcatalyst-sdk-node');
       invariant(typeof runtimeCatalystSdk.initialize === 'function',
         'INVALID_RUNTIME_CONFIGURATION', 'Catalyst SDK is unavailable.', { httpStatus: 503 });
       const app = runtimeCatalystSdk.initialize(context);
+      if (cutoff) {
+        invariant(app?.config?.projectId === config.projectId
+          && app.config.environment?.toLowerCase() === 'development',
+        'PRODUCTION_BLOCKED', 'Cutoff storage target does not match this worker.', { httpStatus: 503 });
+        Object.freeze(app.config);
+        const service = createRuntimeService({ config, now, store: storeFactory(app, config), telnyxTerminal: cutoff });
+        const result = await service.checkAutomaticCutoff();
+        logger.info({ event: 'revenue_desk_worker_completed', mode, state: result.status });
+        if (context && typeof context.closeWithSuccess === 'function') context.closeWithSuccess();
+        return result;
+      }
       const store = storeFactory(app, config);
       invariant(terminalDraftReconcilerFactory === null || typeof terminalDraftReconcilerFactory === 'function',
         'INVALID_RUNTIME_CONFIGURATION', 'Terminal draft factory is invalid.', { httpStatus: 503 });
@@ -172,6 +213,7 @@ function createWorkerJobHandler(options = {}) {
 module.exports = {
   JOB_MODES,
   createWorkerJobHandler,
+  createAutomaticCutoffJobHandler,
   assertDevelopmentJob,
   readJobParams,
 };

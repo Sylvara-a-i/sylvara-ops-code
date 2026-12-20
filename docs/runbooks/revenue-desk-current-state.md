@@ -1,5 +1,19 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Close a quiet free test
+
+**Source tested.** A private job can now check [one After Hours Only test](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#restoration-after-an-automatic-cutoff)
+when no new call arrives at expiry. The server selects the activation.
+The first recorded limit controls. Calls already admitted can change
+the final count. Synthetic checks covered a lost reply, a competing
+25th call, a changed activation and a conflicting Stop. The ordinary
+worker still rejects this job.
+
+**Still open.** Qualify the hosted write and independent readback.
+Connect the private check to the approved schedule and count change.
+Restore the original line and verify it separately before delivering
+the report. Leave admissions closed during recovery.
+
 ## December 20, 2026 — Recheck the Mail arrival before writing
 
 **Source tested.** The demo receiver rechecks the original time limit

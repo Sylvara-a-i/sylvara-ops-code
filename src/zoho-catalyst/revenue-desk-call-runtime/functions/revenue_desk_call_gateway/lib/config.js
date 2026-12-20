@@ -7,6 +7,7 @@ const { ARTIFACT_OUTBOX_TABLE, ARTIFACT_SOURCE_REVISION, assertArtifactSourceRev
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const WORKER_JOB_POOL_NAME = 'RevenueDeskCallJobs';
 const WORKER_TARGET_NAME = 'revenue_desk_call_worker';
+const MAX_SIGNATURE_AGE_MS = 300_000;
 
 const TABLE_VARIABLES = Object.freeze([
   'DEPLOYMENT_TABLE',
@@ -288,7 +289,7 @@ function loadConfig(env = process.env, options = {}) {
     runtimeHost: runtimeHost(env, shared.environment),
     workerJobPoolName: WORKER_JOB_POOL_NAME,
     workerTargetName: WORKER_TARGET_NAME,
-    maxSignatureAgeMs: exactInteger(env, 'RETELL_SIGNATURE_MAX_AGE_MS', 300_000),
+    maxSignatureAgeMs: exactInteger(env, 'RETELL_SIGNATURE_MAX_AGE_MS', MAX_SIGNATURE_AGE_MS),
     maxRequestBodyBytes: integer(
       Number(required(env, 'MAX_WEBHOOK_BYTES', { maximum: 10 })),
       'MAX_WEBHOOK_BYTES', 1024, 262_144,
@@ -300,13 +301,8 @@ function loadConfig(env = process.env, options = {}) {
   });
 }
 
-function loadJobConfig(env = process.env, options = {}) {
-  const identity = loadIdentityConfig(env, options);
-  if (identity.deploymentMode === 'dark') return identity;
-  const shared = loadSharedConfig(env, options);
-  return Object.freeze({
-    ...shared,
-    ...loadCrmDispatcherConfig(env),
+function workerPoolConfig(env) {
+  return {
     workerJobPoolId: patterned(
       required(env, 'REVENUE_DESK_WORKER_JOB_POOL_ID', { maximum: 30 }),
       'REVENUE_DESK_WORKER_JOB_POOL_ID', /^[0-9]{1,30}$/,
@@ -314,12 +310,30 @@ function loadJobConfig(env = process.env, options = {}) {
     ),
     workerJobPoolName: WORKER_JOB_POOL_NAME,
     workerTargetName: WORKER_TARGET_NAME,
-  });
+  };
+}
+
+function loadJobConfig(env = process.env, options = {}) {
+  const identity = loadIdentityConfig(env, options);
+  if (identity.deploymentMode === 'dark') return identity;
+  const shared = loadSharedConfig(env, options);
+  return Object.freeze({ ...shared, ...loadCrmDispatcherConfig(env), ...workerPoolConfig(env) });
+}
+
+// This private composition has no CRM dispatcher or webhook transport.
+function loadCutoffJobConfig(env = process.env, options = {}) {
+  const identity = loadIdentityConfig(env, options);
+  if (identity.deploymentMode === 'dark') return identity;
+  const shared = loadSharedConfig(env, options);
+  invariant(shared.mailMode === 'dry_run', 'INVALID_RUNTIME_CONFIGURATION',
+    'The private cutoff requires dry-run mail.', { httpStatus: 503 });
+  return Object.freeze({ ...shared, ...workerPoolConfig(env), maxSignatureAgeMs: MAX_SIGNATURE_AGE_MS });
 }
 
 module.exports = {
   loadConfig,
   loadJobConfig,
+  loadCutoffJobConfig,
   loadIdentityConfig,
   TABLE_VARIABLES,
   APPROVED_TABLES,

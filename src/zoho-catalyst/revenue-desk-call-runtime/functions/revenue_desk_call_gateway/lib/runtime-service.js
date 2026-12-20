@@ -897,7 +897,7 @@ function createRuntimeService({
     'The terminal evidence reader requires an isolated Development runtime.');
     return require('./telnyx-terminal').createTerminalReader(telnyxTerminal, {
       config, store, now, activeAt, isTelnyxDeployment, claimExistingReceipt, mutateClaimedReceipt, insertOwnedCall,
-      countHandledCall, nextMutationTimestamp,
+      countHandledCall, nextMutationTimestamp, expiryPatch,
       readDeployment: async (id) => {
         const deployment = await loadDeployment(store,
           await store.unique(deploymentTable, 'DEPLOYMENT_ID', id), config);
@@ -2192,17 +2192,20 @@ function createRuntimeService({
     return deploymentId;
   }
 
+  function expiryPatch(current, deployment) {
+    const observedAt = new Date(now()).toISOString();
+    const stop = firstLimitPatch(current, deployment, observedAt);
+    return stop && { ...stop, UPDATED_AT: nextMutationTimestamp(current.UPDATED_AT, observedAt) };
+  }
+
   async function stopExpiredDeployment(deploymentId) {
     const id = validDeploymentId(deploymentId);
     const row = await store.unique(deploymentTable, 'DEPLOYMENT_ID', id);
     const deployment = await loadDeployment(store, row, config);
     if (deployment.testStatus !== CONTRACT.active_test_status
       || Date.parse(deployment.expiresAt) > now()) return row;
-    return store.mutate(deploymentTable, 'DEPLOYMENT_ID', id, 'COUNT_VERSION', (current) => {
-      const observedAt = new Date(now()).toISOString();
-      const stop = firstLimitPatch(current, deployment, observedAt);
-      return stop && { ...stop, UPDATED_AT: nextMutationTimestamp(current.UPDATED_AT, observedAt) };
-    });
+    return store.mutate(deploymentTable, 'DEPLOYMENT_ID', id, 'COUNT_VERSION',
+      current => expiryPatch(current, deployment));
   }
 
   async function setReportReconciliationStatus(deploymentId, fromStatuses, status) {
