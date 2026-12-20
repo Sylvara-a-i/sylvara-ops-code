@@ -101,6 +101,17 @@ second vendor, a forwarding rule or an automatic fallback to fill a gap.
 | Privacy | [Retention controls](https://developers.telnyx.com/docs/inference/data-residency) leave live webhook data unredacted and can retain tool responses. [Quality records](https://developers.telnyx.com/docs/inference/ai-insights/call-quality) require conversation retention. | Disable retention, recording and history delivery separately. Require stored response redaction and return an opaque result. Test the independent call lookup, release and measured duration with retention off. Never enable retention to obtain a missing receipt. |
 | Disconnect | [Application limits](https://developers.telnyx.com/api-reference/call-control-applications/retrieve-a-call-control-application) support one inbound channel. The assistant timer can leave a billable call connected. | Require one claimed [hangup](https://developers.telnyx.com/api-reference/call-commands/hangup-call), signed terminal event, independent status and active-list reconciliation. Prove a provider-enforced cutoff when the controller and monitor are both down. Neither concurrency nor an outbound spending limit bounds this duration. |
 
+**Before allocating a trial number.** The [trial limits](https://developers.telnyx.com/docs/account-setup/levels-and-capabilities/trial)
+allow one local number over the trial lifetime. It cannot be ported out and
+can be reclaimed within 30 days. Check inbound eligibility for the one
+verified caller before ordering. An empty outbound Caller ID list alone
+cannot establish that eligibility. Include the automatic announcement in
+the timing and cost review. On separate authorized calls press a digit
+during that announcement and during the Sylvara notice. Neither can count
+as consent, even if a later gather reports success. A published ten-minute
+limit does not prove the shorter cutoff required by an approved call.
+Do not reserve a number, spend trial credit or upgrade for discovery.
+
 **Alternatives reviewed.** A final [TeXML assistant](https://developers.telnyx.com/docs/voice/programmable-voice/texml-verbs/aiassistant)
 with no continuation can end the call when the assistant stops. Its
 [Gather](https://developers.telnyx.com/docs/voice/programmable-voice/texml-verbs/gather)

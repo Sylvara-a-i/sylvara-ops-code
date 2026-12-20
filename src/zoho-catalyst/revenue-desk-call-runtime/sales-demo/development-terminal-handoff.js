@@ -68,6 +68,7 @@ function jobHandoff(settings, requirePermit, worker, monitoring) {
   const { poolId, functionId, jobName, opensAt, expiresAt } = monitoring ? settings.monitor : terminal;
   const stages = monitoring ? MONITOR_STAGES : COMMAND_STAGES;
   const workerStage = monitoring ? 'monitor_worker' : 'terminal_worker';
+  let pickup;
   const { maxCallMs } = settings.telnyx.watchdog;
   const decision = keyedDigest(settings.keySecret, monitoring ? 'demo-monitor/1' : 'demo-terminal/1', [
     projectId, operator, visitKey, revision, poolId, functionId, jobName, opensAt, expiresAt,
@@ -159,7 +160,7 @@ function jobHandoff(settings, requirePermit, worker, monitoring) {
     check(receipt.decision === decision && receipt.cohort === cohort
       && receipt.job === winner.job && receipt.nonce === winner.nonce
       && receipt.startedAt === winner.startedAt && receipt.until === winner.until
-      && (!worker || worker.id === winner.job));
+      && (!worker || (worker.id === winner.job && same(pickup, receipt))));
     check(await progress.load(address, 'assigned') === key);
     await progress.requireClear(key);
     current();
@@ -288,6 +289,36 @@ function jobHandoff(settings, requirePermit, worker, monitoring) {
   }
   if (monitoring) return Object.freeze({ watch });
 
+  // The callback has already acknowledged pickup. Only this executing Job
+  // gets one extra read on an explicitly empty first observation. Both reads
+  // and the authority checks share the original confirmation timeout.
+  async function readConfirmation(progress, key, state, read, checkAssignment) {
+    const { timeoutMs } = settings;
+    const deadline = performance.now() + timeoutMs;
+    const end = current() + timeoutMs;
+    const signal = AbortSignal.timeout(timeoutMs);
+    const rows = await read(key);
+    if (!same(rows, [])) return rows;
+    function fresh(extra = 0) {
+      signal.throwIfAborted();
+      const at = current();
+      check(at + extra < end && performance.now() + extra < deadline
+        && at + RESERVE_MS + extra < pickup.until && worker.verify() > RESERVE_MS + extra);
+    }
+    fresh(INTERVAL_MS);
+    await delay(INTERVAL_MS, undefined, { signal });
+    fresh();
+    await requirePickup(progress, key, state, true);
+    fresh();
+    await checkAssignment();
+    fresh();
+    await requirePermit(signal, true);
+    fresh();
+    const confirmed = await read(key);
+    fresh();
+    return confirmed;
+  }
+
   async function run(progress, reconcile) {
     const { address, claim, until } = await start(progress);
     let key;
@@ -321,7 +352,8 @@ function jobHandoff(settings, requirePermit, worker, monitoring) {
       await progress.requireClear(key);
       await requirePermit();
       check(worker.verify() > RESERVE_MS);
-      await progress.save(key, 'terminal_pickup', { ...claim, cohort });
+      pickup = Object.freeze({ ...claim, cohort });
+      await progress.save(key, 'terminal_pickup', pickup);
       // This acknowledges responsibility only. The existing reconciler
       // still verifies consent, the original leg, confirmation and send claims.
       check(worker.verify() > 0);
@@ -329,7 +361,7 @@ function jobHandoff(settings, requirePermit, worker, monitoring) {
     }
     return 'hold';
   }
-  return Object.freeze({ run, requirePickup });
+  return Object.freeze({ run, requirePickup, readConfirmation });
 }
 
 module.exports = { terminalHandoff, monitorHandoff };

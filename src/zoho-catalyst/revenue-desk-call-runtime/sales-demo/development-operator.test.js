@@ -1046,6 +1046,62 @@ function checkPath(page, label) {
   return match[1];
 }
 
+test('unassigned Request reopens its own revision as the private Job finishes, without dispatch or mailbox checks', async () => {
+  const s = await officeVisit();
+  const pending = s.rows.shift();
+  const reads = [];
+  s.readResult = (scope, link, signal, inbox) => {
+    assert.deepEqual(scope, s.scope);
+    assert.deepEqual(link, s.link);
+    assert.equal(signal.aborted, false);
+    reads.push(inbox);
+    return structuredClone(reads.length === 1 ? s.waiting : s.result);
+  };
+  const before = s.writes;
+  const start = await s.visit('/request');
+  const path = /href="(\/server\/demo_operator\/request\/[a-f0-9]{64})">Check assignment<\/a>/.exec(start.body)?.[1];
+  assert.ok(path);
+  assert.ok(start.body.includes('data-return-to="' + path + '"'));
+  assert.match((await s.visit(path)).body, /Check assignment/);
+  assert.deepEqual(reads, []);
+  assert.equal((await s.visit(path, {})).statusCode, 404);
+  s.rows.unshift(pending);
+  const waiting = await s.visit(path);
+  assert.doesNotMatch(waiting.body, /Check assignment/);
+  const request = await s.visit(checkPath(waiting, 'Check for request'));
+  assert.match(request.body, /Slow drain/);
+  assert.doesNotMatch(request.body, /Check assignment/);
+  assert.deepEqual(reads, [false, false]);
+  assert.equal(s.calls.length, 0);
+  assert.equal(s.writes, before);
+});
+
+test('assignment check rejects a different browser, expiry, Stop and replacement before any result read', async () => {
+  const s = setup();
+  const { headers } = await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
+  const path = headers.Location;
+  assert.doesNotMatch((await s.visit(path)).body, /Check assignment/);
+  let reads = 0;
+  s.readResult = () => { reads++; };
+  assert.ok((await s.visit(path)).body.includes('href="' + path + '">Check assignment</a>'));
+  const cookie = s.cookie;
+  s.cookie = undefined;
+  assert.equal((await s.visit(path)).statusCode, 409);
+  s.cookie = cookie;
+  const original = s.time;
+  s.time += 900000;
+  assert.equal((await s.visit(path)).statusCode, 409);
+  s.time = original;
+  assert.equal((await s.visit('/stop', { proof: (await s.visit('/prepare')).token })).statusCode, 303);
+  assert.equal((await s.visit(path)).statusCode, 409);
+  assert.equal((await s.visit('/start', { ...sample, companyName: 'Meadow Plumbing',
+    proof: (await s.visit('/prepare')).token })).statusCode, 303);
+  const stale = await s.visit(path);
+  assert.equal(stale.statusCode, 409);
+  assert.doesNotMatch(stale.body, /Harbor|Meadow|Check assignment/);
+  assert.equal(reads, 0);
+});
+
 function receiptProof(page) {
   assert.equal(page.statusCode, 200);
   const proof = /method="post" action="\/server\/demo_operator\/check-inbox">\s*<input type="hidden" name="proof" value="([a-f0-9]{64})"/.exec(page.body)?.[1];

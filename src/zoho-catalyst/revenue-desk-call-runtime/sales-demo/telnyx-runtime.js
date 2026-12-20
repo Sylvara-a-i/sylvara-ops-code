@@ -580,9 +580,9 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     }
   }
 
-  async function finalConfirmation(key, signal, Empty) {
+  async function finalConfirmation(key, signal, Empty, reader = config.readConfirmation) {
     signal?.throwIfAborted();
-    const observed = await read(config.readConfirmation, key, Empty);
+    const observed = await read(reader, key, Empty);
     signal?.throwIfAborted();
     exact(observed, ['admissionKey', 'callbackNumber', 'confirmedAt', 'status']);
     // A reader may reuse a mutable result. Snapshot all four scalar fields.
@@ -611,7 +611,13 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     check(mapping.provider === 'telnyx' && mapping.admissionKey === started.admissionKey);
     const info = await verifyConversation(key, created.conversation, true);
     signal?.throwIfAborted();
-    const confirmed = await finalConfirmation(key, signal, ConfirmationPending);
+    // Only the Job that just took pickup can wait for the first receipt.
+    // Rechecks after a positive match and private replays stay single-read.
+    const initialReader = terminal?.readConfirmation && terminalState && !step(key, 'private_settlement')
+      ? ref => terminal.readConfirmation(progress, ref, terminalState, config.readConfirmation,
+        () => verifySettlement(key, plan))
+      : config.readConfirmation;
+    const confirmed = await finalConfirmation(key, signal, ConfirmationPending, initialReader);
     const { callbackRef, ...details } = fields;
     check(confirmed.admissionKey === mapping.admissionKey && confirmed.status === 'final_confirmed'
       && typeof confirmed.callbackNumber === 'string' && seal('callback', key, confirmed.callbackNumber) === callbackRef

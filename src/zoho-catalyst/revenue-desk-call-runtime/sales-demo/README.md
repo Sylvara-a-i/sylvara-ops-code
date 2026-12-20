@@ -489,7 +489,12 @@ The private resolver returns one frozen object with `sourceRevision`,
    Before release, check two different businesses on the same installation,
    a late event from the first and a lost response. Verify independent
    storage and actual iPad readback for each.
-5. On the iPad, open Clean display. A signed demo observation should show
+5. If the linked operator still shows no assignment, tap **Check assignment**
+   on Request. This reads the original Start revision in the same browser.
+   It cannot start a visit, assign a line or submit a Job. Stop the visit,
+   replace it or let it expire and confirm that reopening the old link
+   cannot show another business. The practice package has no such control.
+6. On the iPad, open Clean display. A signed demo observation should show
    the Sylvara mailbox time separately from office receipt, acknowledgment
    and follow-up. After Back restores a cleared, settled Request, use
    **Open Prepare**. It must not repeat a mailbox check or display cached
@@ -714,7 +719,8 @@ host. No active host, account grant, call or Mail evidence is supplied here.
    duration evidence, and final callback confirmation. Missing or withdrawn
    evidence must withhold the result.
 4. Use `python -B scripts/build-demo-job.py --linked-operator --binding <private-json> --output <private-zip>`
-   from the runtime directory. Supply exactly `operator` (the existing
+   from the runtime directory. For telephone results alone supply exactly
+   `operator` (the existing
    operator binding) and `hostSha256` (the independently reviewed lowercase
    SHA-256 of the exact host bytes). Use a new output path in `.codex-tmp`.
    The builder requires the matching file and checks syntax without running
@@ -726,6 +732,30 @@ host. No active host, account grant, call or Mail evidence is supplied here.
    cold worker. An unavailable reader must hide the clean result and leave
    authenticated **Stop** available. Reopen the old display after Stop and
    confirm that it shows no business details.
+
+#### Optional saved Lead on the same operator
+
+For a synthetic Development visit, add `savedLead` to that private
+binding. Put a separately reviewed `private-lead-host.js` beside the
+display host. The new object has exactly three lowercase SHA-256 digests.
+`hostSha256` identifies the Lead host bytes. `receiptKeySha256` and
+`eventKeySha256` identify the display reader's two high-entropy secrets
+encoded as UTF-8. Use separate keys for the Lead, claim and selection.
+Keep the binding, hosts, digests and output under the private build root.
+
+The frozen Lead host exports only `resolveSelection(scope, signal, predecessor)`.
+Return a frozen data object with `enabled`, `review`, `authorize`, `read`,
+`audit`, `auditor`, `keySecret`, `claimKey`, `selectionKey` and `timeoutMs`.
+Verify two independent read-only CRM sandbox readers, the earlier signed
+browser selection and the independent decision reader before use. The entry
+provides the Development claim writer. The package cannot issue a selection,
+change CRM data or grant Form 1 access. Use the saved corrections from CRM.
+
+Check Review, Prepare and Start on the same iPad after a cold restart.
+A replaced record or expired selection must block linked Start. Disable the
+Lead reader after Start and verify that Request and Stop still work without
+it. For rollback close the visit and restore the reviewed practice archive.
+Retain the original claims and recheck the active deployment.
 
 For the demo alias, a trusted Development host calls
 `createDevelopmentLinkedOperator(reader)` from the
@@ -1334,6 +1364,16 @@ with the admission deadline. Never extend a visit to accept late input.
 
 ### Sensitive intake stop
 
+Revision `sales_demo_v04_telnyx_2` uses the separate property list and
+required list in the [Telnyx tool schema](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/ai/assistants/assistants.ts#L2967-L2985).
+Only the two safety flags are always required from the model. Test refusal
+before a name or phone number and a sensitive disclosure before an address.
+Supply no personal details on either stop. A positive submission still needs
+all twelve fields and independent callback evidence. Verify both installed
+tool definitions, instructions and the new digest before admitting a call.
+If Telnyx rewrites the schema or the model invents missing details, withhold
+the route and inspect the original attempt.
+
 Only a signed tool request with the correct credential, preset reference and
 matching admitted assistant start can stop intake. A warning may arrive before
 the conversation creation event, during a delayed start reply or while the
@@ -1763,6 +1803,14 @@ must support the reviewed runtime and two independent storage roles.
    the original authorization and ownership before creating a request or
    submitting Mail. Disconnect and refusal stay synchronous. Verify the
    request, submission, separate inbox receipt and iPad result individually.
+   If the first independent confirmation lookup returns exactly an empty
+   list, only the running settlement Job may wait 500 ms and read once
+   more. Both reads, the wait, ownership, assignment and approval checks
+   share the original timeout of at most five seconds. A late observation
+   must still prove confirmation during this conversation. Test an absent
+   record, withdrawal during the wait and a conflicting result. Expect no
+   further send, new Job or repeated settlement. A model flag cannot
+   supply the independent record.
 5. On a missing pickup, timeout or lost response, inspect the original
    Job, encrypted progress and delivery claims. Keep the visit closed to
    further calls. Never submit a replacement Job. Private reconciliation

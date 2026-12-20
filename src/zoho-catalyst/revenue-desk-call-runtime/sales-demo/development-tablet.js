@@ -413,7 +413,7 @@ function channelAttribute(name, revision) {
 
 // Authentication, record ownership and receipt verification belong to the
 // host. Never fall back from an empty visit to a standalone synthetic record.
-function renderTablet({ page, basePath = '', proof, officeProof, displayRef, checkRef, receiptRef, hasReader, visit, closed, request,
+function renderTablet({ page, basePath = '', proof, officeProof, displayRef, checkRef, receiptRef, assignmentPath, hasReader, visit, closed, request,
   delivery, notice, setupMs, hangupAt, assignment, linkedUntil, visitRevision, previousRevision,
   leadReview, leadDefaults, leadProof, leadUntil, leadRef, reviewPath, serviceChoices, now = Date.now() }) {
   const review = page === 'lead-review';
@@ -436,11 +436,14 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   const routing = assignment === 'unassigned' || (!hasReader && !assignment && !request)
     ? ' Telephone routing is off.' : '';
   const recheck = active && page === 'request' ? manualCheck(base, checkRef, receiptRef, assignment, request, delivery) : null;
+  const assignmentUrl = active && page === 'request' && hasReader === true && assignment === 'unassigned' && !request
+    && typeof assignmentPath === 'string' && /^\/request\/[a-f0-9]{64}$/.test(assignmentPath)
+    ? base + assignmentPath : undefined;
   // Back from Clean display can restore an already blanked Request.
   // Without a pending, visit-bound GET, offer only explicit navigation
   // to Prepare. Never recover a cached result or replay a submission.
   const returnTo = business ? (!review && typeof leadRef === 'string' && /^[a-f0-9]{64}$/.test(leadRef)
-    ? base + '/lead-prepare/' + leadRef : undefined) : recheck?.returnTo ?? base + '/prepare';
+    ? base + '/lead-prepare/' + leadRef : undefined) : recheck?.returnTo ?? assignmentUrl ?? base + '/prepare';
   const interactive = active || page === 'prepare' || review;
   const stopped = !visit && closed === 'stopped' && ['prepare', 'operations', 'request'].includes(page);
   const watch = (interactive || stopped) && !review ? channelAttribute('watch', visitRevision) : '';
@@ -477,7 +480,8 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
           <p>This visit shows the business setup. A service request appears only after a verified call.</p></section>`
         : requestPanel(request, delivery, now, 'Confirmed callback', display && assignment === 'held' ? undefined : assignment, display))
       + (!display && !request && assignment === 'unassigned' ? practiceGuide(visit) : '')
-      + (display ? '' : `<div class="actions">${recheck?.control ?? ''}${link}${continueLead}
+      + (display ? '' : `<div class="actions">${assignmentUrl
+        ? `<a class="button" href="${assignmentUrl}">Check assignment</a>` : ''}${recheck?.control ?? ''}${link}${continueLead}
         <a href="${base}/prepare">Manage visit</a></div>`);
   } else {
     body = introduction('Visit closed', 'No active visit', 'There is no current request to display.');

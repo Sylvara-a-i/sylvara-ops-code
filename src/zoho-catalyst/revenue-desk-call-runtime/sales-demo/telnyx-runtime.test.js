@@ -1669,6 +1669,7 @@ function privateVoice(fixture) {
       if (f.state.confirmationPending) return [];
       const result = { admissionKey: admissions[0].BINDING, callbackNumber: f.state.confirmed,
         confirmedAt: f.record.start + 8300, status: 'final_confirmed' };
+      if (f.state.voiceConfirmation) return f.state.voiceConfirmation(callKey, result);
       f.state.confirmation = { callKey, result };
       return [result];
     },
@@ -6166,7 +6167,7 @@ async function settlementFixture(t, monitored = false) {
     delete f.provider.state.onRead;
     return { done };
   }
-  return { f, voice, decision, scheduler, start, init, post, owner, command, proofs,
+  return { f, voice, decision, scheduler, start, init, post, owner, command, proofs, device: worker.device,
     supervisor, startWatch, watchOwner, watch: worker.watch,
     watchAnswer: callOperation(projectId, 'progress/monitor_answer', address) };
 }
@@ -6563,6 +6564,71 @@ test('the signed terminal Job alone settles one call in any final delivery order
         assert.equal(f.provider.state.attempts.filter(k => k === kind).length, 1);
       }
       assert.equal(f.state.submitted.length, 1);
+    });
+  }
+});
+
+test('the scheduled worker rechecks one missing final confirmation without repeating pickup or settlement', async t => {
+  const { f, voice, scheduler, done, finish, pickup } = await pendingSettlement(t, 'hangup');
+  const calls = [];
+  f.state.voiceConfirmation = (key, result) => {
+    calls.push(key);
+    return calls.length === 1 ? [] : [result];
+  };
+  assert.equal(await finish(), 200);
+  await done;
+  assert.deepEqual(scheduler.closes, [['success']]);
+  assert.ok(calls.length > 2 && calls.every(key => key === calls[0]));
+  assert.equal(scheduler.inserts.filter(key => key === pickup).length, 1);
+  assert.equal(await finish(), 200);
+  assert.equal(await voice.open().reconcileTerminal(), 'replay');
+  for (const kind of ['request', 'notification']) {
+    assert.equal(f.provider.state.attempts.filter(value => value === kind).length, 1);
+  }
+  assert.equal(f.state.submitted.length, 1);
+  assert.ok(f.state.submitted[0].content.includes(finalNumber));
+});
+
+test('a late scheduled confirmation cannot extend time, replace authority or hide a conflict', async t => {
+  for (const fault of ['empty', 'error', 'conflict', 'recheck missing', 'withdrawal', 'stop', 'worker', 'owner',
+    'reserve', 'deadline', 'frozen clock', 'late receipt', 'outside conversation']) {
+    await t.test(fault, async child => {
+      const { f, voice, decision, scheduler, device, done, finish, pickup, owner } = await pendingSettlement(child, 'hangup');
+      let reads = 0;
+      f.state.voiceConfirmation = (key, result) => {
+        reads++;
+        if (reads === 1) {
+          if (fault === 'error') throw new Error('synthetic temporary outage');
+          if (fault === 'conflict') return [{ ...result, callbackNumber: '+12025550107' }];
+          if (fault === 'recheck missing') return [result];
+          if (fault === 'withdrawal') decision.withdraw();
+          if (fault === 'stop') device.stop();
+          if (fault === 'worker') scheduler.record.job_status = 'FAILED';
+          if (fault === 'owner') f.provider.rows.delete(owner);
+          if (fault === 'reserve') scheduler.remaining = 15000;
+          if (fault === 'deadline') f.state.at += voice.settings.timeoutMs;
+          if (fault === 'frozen clock') {
+            const tick = performance.now.bind(performance);
+            child.mock.method(performance, 'now', () => tick() + voice.settings.timeoutMs);
+          }
+          return [];
+        }
+        if (fault === 'late receipt') f.state.at += voice.settings.timeoutMs;
+        if (fault === 'outside conversation') return [{ ...result, confirmedAt: f.record.start + 9050 }];
+        if (['empty', 'recheck missing'].includes(fault)) return [];
+        return [result];
+      };
+      await finish();
+      await done;
+      assert.deepEqual(scheduler.closes, [['failure']]);
+      assert.equal(scheduler.inserts.filter(key => key === pickup).length, 1);
+      assert.equal(reads, ['empty', 'recheck missing', 'late receipt', 'outside conversation'].includes(fault) ? 2 : 1);
+      if (fault === 'empty') {
+        assert.equal(await voice.open().reconcileTerminal(), 'hold');
+        assert.equal(reads, 3); // An independent recovery gets a single read.
+      }
+      assert.ok(!f.provider.state.attempts.some(kind => ['request', 'notification'].includes(kind)));
+      assert.equal(f.state.submitted.length, 0);
     });
   }
 });

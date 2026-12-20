@@ -570,6 +570,26 @@ test('linked views expire at the telephone deadline including page load time', (
   assert.deepEqual(setup.timers.map(timer => timer.delay), [67000]);
 });
 
+test('Check assignment is a visit-specific manual action on the active connected operator screen only', () => {
+  const path = '/request/' + 'd'.repeat(64);
+  const options = { assignment: 'unassigned', request: null, hasReader: true, assignmentPath: path };
+  const tab = browser().open('request', options);
+  assert.ok(tab.html.includes('href="' + basePath + path + '">Check assignment</a>'));
+  assert.doesNotMatch(tab.html, /check-inbox|check-request|fetch\(|setInterval\(|http-equiv="refresh"/);
+  tab.hide();
+  tab.restore();
+  assert.equal(tab.body.children[1].href, basePath + path);
+  for (const page of ['display', 'prepare', 'operations', 'sample', 'proof']) {
+    const html = render(page, options);
+    assert.ok(!html.includes(path) && !html.includes('Check assignment'));
+  }
+  for (const changes of [{ hasReader: false }, { request }, { visit: null }, { assignment: 'held' },
+    { visit: { ...visit, expiresAt: now } }, { assignmentPath: 'https://example.invalid' },
+    { assignmentPath: path + '?visit=last' }, { assignmentPath: '/request' }]) {
+    assert.doesNotMatch(render('request', { ...options, ...changes }), /Check assignment/);
+  }
+});
+
 test('the unassigned clean view explains a practice setup and never shows operator controls', () => {
   const unassigned = { assignment: 'unassigned', request: null };
   const display = render('display', unassigned);
