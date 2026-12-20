@@ -182,7 +182,35 @@ function pdfDocumentIdentity(source, pdfRenderer) {
 function isArchiveDocument(source, access) {
   const held = heldPacketDocuments.get(source);
   return Boolean(held && require('./create-durable-report-composition').isArchiveAccess(access)
-    && held.budget === access.budget && held.renderer === access.pdfRenderer);
+    && held.budget === access.budget && held.renderer === access.pdfRenderer
+    && held.publication === access.publication);
+}
+
+// Preserve precisely the reviewed HTML, including all figures and the
+// synthetic disclosure. Only these two fixed draft labels may change.
+function preparePublishedSummary(source, access) {
+  const held = heldPacketDocuments.get(source);
+  if (!held || held.publication || !access?.publication
+    || !require('./create-durable-report-composition').isArchiveAccess(access)
+    || source.rendererVersion !== 'free-test-packet-v1.summary' || held.budget !== access.budget
+    || held.renderer !== access.pdfRenderer || hash(source.document) !== source.documentSha256
+    || source.generationKey !== access.publication.summarySourceKey) fail();
+  access.active();
+  let html = source.document.toString('utf8');
+  for (const [prior, next] of [
+    ['@bottom-left {content:"Private draft | Rev. ', '@bottom-left {content:"Internal QA | Rev. '],
+    ['Synthetic preview - no live calls. Private review draft.', 'Synthetic preview - no live calls. Internal QA summary.'],
+  ]) {
+    if (html.split(prior).length !== 2) fail();
+    html = html.replace(prior, next);
+  }
+  const document = Buffer.from(html, 'utf8');
+  const documentSha256 = hash(document);
+  const rendererVersion = 'free-test-qa-summary-v1';
+  const generationKey = hash(rendererVersion + '\0' + canonicalJson({ ...access.publication, documentSha256 }));
+  const summary = Object.freeze({ ...source, document, documentSha256, rendererVersion, generationKey });
+  heldPacketDocuments.set(summary, { ...held, publication: access.publication });
+  return summary;
 }
 
 function preparePdfFromSource(source, pdfRenderer, rendered, access) {
@@ -409,6 +437,6 @@ function createTerminalDraftReconciler({ runtimeStore, runtimeConfig, analyticsS
 const isPreparedDocument = value => preparedDocuments.has(value);
 module.exports = { prepareFreeTestDocument, prepareFreeTestDraft, prepareFreeTestPdfDocument,
   isArchiveDocument,
-  prepareFreeTestPdfDraft, pdfDocumentIdentity, preparePdfFromSource, prepareTelnyxPacketPdfs, createReconciledDraftTrigger,
+  prepareFreeTestPdfDraft, pdfDocumentIdentity, preparePdfFromSource, preparePublishedSummary, prepareTelnyxPacketPdfs, createReconciledDraftTrigger,
   createTerminalDraftReconciler, MAX_DOCUMENT_BYTES, REVIEW_STATE,
   isPreparedFreeTestDocument: (value) => preparedDocuments.has(value) };

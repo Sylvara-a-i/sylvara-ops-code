@@ -31,7 +31,8 @@ const { createTelnyxSettledSourceReader, createTelnyxFinalSourceReader, createTe
 const { isPreparedFreeTestDocument, pdfDocumentIdentity, preparePdfFromSource, prepareTelnyxPacketPdfs } =
   require('../../../../revenue-desk-analytics/tools/prepare-free-test-draft');
 const { createWorkDriveDraftWriter } = require('../../../../revenue-desk-analytics/tools/prepare-workdrive-draft');
-const { createTelnyxReviewArchive } = require('../../../../revenue-desk-analytics/tools/create-durable-report-composition');
+const { createTelnyxReviewArchive, createTelnyxSummaryPublication } =
+  require('../../../../revenue-desk-analytics/tools/create-durable-report-composition');
 const { createWorkDriveDraftFixture } =
   require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers/workdrive-draft-fixture');
 const { fixture: reportRuns } =
@@ -3955,7 +3956,7 @@ async function archiveFixture(options, render) {
           reviewer.privateKey).toString('hex');
         return { facts, signature };
       } };
-    return { drive, sends, runs, stages, input, approval, receipt,
+    return { drive, sends, runs, stages, input, approval, receipt, summarySourceKey: pair.summary.generationKey,
       usage: () => attemptBudget.snapshot(),
       execute: changes => createTelnyxReviewArchive({ ...input, ...changes })() };
   } finally { budget.close(); }
@@ -4044,14 +4045,14 @@ test('private review archive consumes only fresh independent authorization for t
   }
 });
 
-test('private owner pickup reopens only the exact summary bytes from the durable archive after restart', async t => {
-  const { f, bind, rows, sources, prepared, inventory } = await summaryHandoff(t, 0);
+async function reviewedArchive(t, count = 0, render) {
+  const { f, bind, rows, sources, prepared, inventory } = await summaryHandoff(t, count);
   await bind().stageSummary();
   const { review, draft } = await importFinal(f, sources, prepared, rows[0]);
   const { finalReadbackDigest } = await review().reconcileFinalSources();
-  const archive = await archiveFixture({ ...draft, inventory, finalReadbackDigest });
+  const archive = await archiveFixture({ ...draft, inventory, finalReadbackDigest }, render);
   const { evidenceDigest } = await archive.execute();
-  const { drive, runs, sends } = archive;
+  const { drive, runs } = archive;
   const saved = [...runs.rows.values()].map(row => JSON.parse(row.ReportPayloadJson));
   const attempt = saved.find(r => r.state.kind === 'report_attempt_v1' && r.state.phase === 'verified');
   const { identity } = attempt.state;
@@ -4079,6 +4080,12 @@ test('private owner pickup reopens only the exact summary bytes from the durable
       return { facts, signature: sign(null, Buffer.from(decision.purpose + '\0' + canonicalJson(facts)),
         reviewer.privateKey).toString('hex') };
     } };
+  return { f, input, archive, approval: approved, attempt, manifest, policy, downloads, stages, draft };
+}
+
+test('private owner pickup reopens only the exact summary bytes from the durable archive after restart', async t => {
+  const { input, archive, approval: approved, attempt, manifest, policy, downloads, stages, draft } = await reviewedArchive(t);
+  const { drive, runs, sends } = archive;
   const open = overrides => createArchiveOwnerSummaryReader({ ...input, reportRunStore: runs.make(), ...overrides });
   const hold = { code: 'REPORT_DELIVERY_STORAGE_HELD' };
   const before = runs.queries.length;
@@ -4103,7 +4110,7 @@ test('private owner pickup reopens only the exact summary bytes from the durable
     } })();
   assert.equal(sha256(privateCopy), manifest.artifacts.summary.documentSha256);
   assert.throws(() => open({ policy: { ...policy, role: 'supporting' } }), hold);
-  assert.throws(() => open({ policy: { ...policy, identity: { ...identity, clientId: null } } }), hold);
+  assert.throws(() => open({ policy: { ...policy, identity: { ...policy.identity, clientId: null } } }), hold);
   assert.throws(() => open({ ownerKey: archive.input.reviewKey,
     policy: { ...policy, ownerKeySha256: policy.archiveKeySha256 } }), hold);
   await assert.rejects(open({ readOwnerReview: archive.input.readArchiveReview })(), hold);
@@ -4146,6 +4153,126 @@ test('private owner pickup reopens only the exact summary bytes from the durable
   assert.equal(runs.writes.length, 15); // Only the competing archive's new claim.
   assert.equal(drive.uploads.length, 2);
   assert.equal(sends.length, 2);
+});
+
+async function publicationFixture(t, count, render) {
+  const { f, input, archive, approval, manifest, downloads, attempt } = await reviewedArchive(t, count, render);
+  const { drive, runs, sends } = archive;
+  const key = generateKeyPairSync('ed25519');
+  const destination = { ...drive.binding, parentId: 'synthetic_publication_folder', accessApprovalDigest: id('publication') };
+  const release = { purpose: 'telnyx-development-publish-summary-v1', role: 'summary',
+    projectId: approval.projectId, identitySha256: approval.identitySha256, manifestSha256: approval.manifestSha256,
+    recipientSha256: approval.ownerSha256, reviewedSummarySha256: manifest.artifacts.summary.documentSha256,
+    summarySourceKey: archive.summarySourceKey, destination };
+  const workdrive = { ...drive.workdrive, downloadVersion: input.workdrive.downloadVersion,
+    async getMetadata(resource, options) {
+      if (resource !== destination.parentId) return drive.workdrive.getMetadata(resource, options);
+      options.budget.consume('workdrive_read');
+      return { ...drive.parent, id: resource };
+    },
+    async listChildren(folder, options) {
+      assert.equal(folder, destination.parentId);
+      options.budget.consume('workdrive_read');
+      return [...drive.resources.values()].map(row => structuredClone(row.metadata)).filter(row => row.parentId === folder);
+    } };
+  const stages = [];
+  function decide(ref, signal, decision = release) {
+    assert.equal(signal.aborted, false);
+    stages.push(ref.stage);
+    const facts = { ...ref, observedAt: f.clock.value, approval: decision };
+    return { facts, signature: sign(null, Buffer.from(release.purpose + '\0' + canonicalJson(facts)),
+      key.privateKey).toString('hex') };
+  }
+  const create = overrides => createTelnyxSummaryPublication({ ...archive.input, ...input, workdrive,
+    reportRunStore: runs.make(), reviewKey: key.publicKey, readArchiveReview: (ref, signal) => decide(ref, signal),
+    ...overrides });
+  return { f, archive, create, decide, release, runs, sends, drive, downloads, stages, workdrive, attempt };
+}
+
+test('a separate internal publication renders only the reviewed synthetic summary and verifies its exact stored version', async t => {
+  const { create, runs, sends, drive, downloads, stages, release, archive } = await publicationFixture(t, 25);
+  const queries = runs.queries.length;
+  const publish = create();
+  await assert.rejects(publish({ role: 'supporting' }), draftHeld);
+  const result = await publish();
+  assert.deepEqual(Object.keys(result).sort(), ['documentSha256', 'generationKey', 'receiptSha256', 'status']);
+  assert.equal(result.status, 'internal_qa_summary_verified_not_for_delivery');
+  assert.equal(sends.length, 3);
+  assert.equal(sends[2], sends[0].replace('Private draft | Rev.', 'Internal QA | Rev.')
+    .replace('Private review draft.', 'Internal QA summary.'));
+  assert.match(sends[2], /Synthetic preview - no live calls/);
+  assert.doesNotMatch(sends[2], /Complete supporting packet/);
+  assert.deepEqual(downloads, ['synthetic_resource_1', 'synthetic_resource_3']);
+  assert.deepEqual(stages.filter(stage => stage !== 'destination'),
+    ['begin', 'render_summary', 'upload', 'accept_summary', 'return']);
+  assert.deepEqual(archive.usage(), { source_read: 218, analytics_read: 18, checkpoint_write: 0,
+    report_run_read: runs.queries.length - queries, report_run_write: 7, workdrive_read: 16, workdrive_write: 1 });
+  assert.equal(drive.uploads.length, 3);
+  assert.equal(drive.uploads[2].parentId, release.destination.parentId);
+  const version = await runs.make().get(sha256('workdrive-draft-v1\0' + result.generationKey));
+  assert.equal(version.state.receipt.status, 'telnyx_internal_qa_summary_only');
+  assert.equal(sha256(canonicalJson(version.state.receipt)), result.receiptSha256);
+  assert.equal(sha256(drive.resources.get('synthetic_resource_3').bytes), result.documentSha256);
+  assert.deepEqual(await create()(), { status: 'awaiting_reconciled_evidence' });
+  assert.equal(drive.uploads.length, 3);
+});
+
+test('internal publication holds a changed owner, role, archive or competing attempt before dispatch', async t => {
+  const { create, decide, release, runs, sends, drive, attempt } = await publicationFixture(t, 0);
+  for (const fields of [{ recipientSha256: id('other') }, { role: 'supporting' }, { manifestSha256: id('old') },
+    { reviewedSummarySha256: id('other') }, { summarySourceKey: id('different') }, { destination: drive.binding },
+    { destination: { ...release.destination, externalSharing: true } },
+    { destination: { ...release.destination, expiresAt: release.destination.verifiedAt } }]) {
+    await assert.rejects(create({ readArchiveReview: (ref, signal) => decide(ref, signal, { ...release, ...fields }) })(), draftHeld);
+  }
+  const rival = runs.make();
+  const original = await rival.get(attempt.key);
+  await assert.rejects(create({ async readArchiveReview(ref, signal) {
+    if (ref.stage === 'begin') await rival.compareAndSwap(original, { ...original.state, phase: 'working' });
+    return decide(ref, signal);
+  } })(), draftHeld);
+  assert.equal(runs.writes.length, 15);
+  assert.equal(sends.length, 2);
+  assert.equal(drive.uploads.length, 2);
+});
+
+test('publication never adopts supporting bytes or repeats a lost upload on restart', async t => {
+  const duplicate = await publicationFixture(t, 0, n => Math.min(n, 2));
+  await assert.rejects(duplicate.create()(), draftHeld);
+  assert.equal(duplicate.drive.uploads.length, 2);
+  const { create, f, workdrive, sends, drive, release } = await publicationFixture(t, 0);
+  const upload = workdrive.upload;
+  workdrive.upload = async (...args) => {
+    await upload(...args);
+    throw new Error('synthetic lost reply');
+  };
+  await assert.rejects(create()(), draftHeld);
+  assert.equal(drive.uploads.length, 3);
+  f.clock.value += 126000;
+  const parent = release.destination.parentParentId;
+  const metadata = workdrive.getMetadata;
+  release.destination.parentParentId = 'different_parent';
+  workdrive.getMetadata = async (key, options) => {
+    const row = await metadata(key, options);
+    return key === release.destination.parentId ? { ...row, parentId: release.destination.parentParentId } : row;
+  };
+  await assert.rejects(create()(), draftHeld);
+  release.destination.parentParentId = parent;
+  f.clock.value += 126000;
+  assert.equal((await create()()).status, 'internal_qa_summary_verified_not_for_delivery');
+  assert.equal(sends.length, 3);
+  assert.equal(drive.uploads.length, 3);
+});
+
+test('internal publication withholds a revoked approval before upload and after final storage readback', async t => {
+  for (const stage of ['upload', 'return']) {
+    const { create, decide, release, sends, drive } = await publicationFixture(t, 0);
+    await assert.rejects(create({ readArchiveReview: (ref, signal) => decide(ref, signal,
+      ref.stage === stage ? { ...release, recipientSha256: id('revoked') } : release) })(), draftHeld);
+    assert.equal(sends.length, 3);
+    assert.equal(drive.uploads.length, stage === 'upload' ? 2 : 3);
+    assert.deepEqual(await create()(), { status: 'awaiting_reconciled_evidence' });
+  }
 });
 
 test('private review archive reconciles a lost upload exactly once and never repeats uncertain rendering', async t => {

@@ -1,5 +1,18 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Verify a separate internal report summary
+
+**Source tested.** The reporting owner added an [internal release check](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#publish-one-reviewed-summary-for-internal-development-qa).
+After automatic completion and verified restoration, a new signed
+approval can authorize the reviewed synthetic summary in a different
+private folder. Recovery requires the original folder ancestry and
+independent version readback. The supporting packet stays in its archive.
+
+**Held.** Verify the private Development bindings and independent
+readers before a bounded upload. Internal verification cannot establish
+customer access, delivery, acknowledgment or the CRM results transition.
+No hosted operation or automatic conversion was enabled.
+
 ## December 20, 2026 — Distinguish a disconnect from a verified request
 
 **Source tested.** The tablet owner added a [same-visit check](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#rehearse-an-assisted-visit)

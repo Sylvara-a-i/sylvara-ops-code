@@ -398,6 +398,35 @@ test('cold archive exposes only the managed no-argument operation and stops at a
   }
 });
 
+test('cold publication binds three independent reviews without accepting a recipient, file or delivery hook', async t => {
+  const create = stagedArchive(t, undefined, 'createManagedTelnyxSummaryPublication');
+  const { input, effects } = archiveFixture();
+  const { reviewKey, readArchiveReview, ...base } = input;
+  const ownerKey = generateKeyPairSync('ed25519').publicKey;
+  const publicationKey = generateKeyPairSync('ed25519').publicKey;
+  const fingerprint = key => sha256(key.export({ type: 'spki', format: 'der' }));
+  const { clientId, deploymentId, sourceRevision, configurationVersionId, projectId } = input.inventory.binding;
+  input.acceptance.ownerSummary = {
+    identity: { environment: 'development', clientId, deploymentId, configurationVersionId,
+      sourceRevision, periodStart: '2026-09-01', periodEnd: '2026-09-08' },
+    ownerSha256: sha256('owner'), manifestSha256: sha256('manifest'), projectId, ownerKeySha256: fingerprint(ownerKey),
+  };
+  input.acceptance.summaryPublication = { keySha256: fingerprint(publicationKey) };
+  const options = { ...base, ownerKey, publicationKey, readOwnerReview: blocked, readPublicationReview: async () => blocked() };
+  for (const extra of [{ reviewKey, readArchiveReview }, { publicationKey: reviewKey }, { publicationKey: ownerKey },
+    { ownerKey: reviewKey }, { readPublicationReview: blocked }, { readOwnerReview: input.crm.readDeal },
+    { recipient: 'other' }, { documents: [] }, { deliveryFactory: blocked },
+    { inventory: { ...input.inventory, manualRestoration: input.inventory.automaticRestoration } }]) {
+    assert.throws(() => create({ ...options, ...extra }), REQUIRED);
+  }
+  const publish = create(options);
+  assert.ok(Object.isFrozen(publish));
+  await assert.rejects(publish({ role: 'summary' }), REQUIRED);
+  assert.deepEqual(effects, none);
+  await assert.rejects(publish(), { code: 'DRAFT_RECONCILIATION_REQUIRED' });
+  assert.deepEqual(effects, { ...none, query: 1 });
+});
+
 test('archive rejects unpinned reviewers, contracts, connection reuse, injection and project drift before I/O', async t => {
   const create = stagedArchive(t);
   for (const change of [
