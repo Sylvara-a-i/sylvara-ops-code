@@ -1,5 +1,18 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — shared Analytics checkpoints
+
+The reporting owner added [two checks before a new import](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#shared-checkpoint-ownership-during-a-successor-import).
+The successor queue keeps uncertain submissions on hold, even with a missing
+Job ID. Existing identified jobs can still be polled. Two different workers
+must never infer permission to send from the absence of an acknowledgment.
+
+In Development, metadata confirmed both checkpoint columns. A read-only
+lookup using both names and a fictional key returned no rows. This verifies
+the query shape only. Keep the predecessor disjoint. One isolated import,
+independent destination readback and recovery still require qualification.
+No table, import or scheduler changed.
+
 ## December 20, 2026 — final callback confirmation
 
 The telephone owner connected a negative final readback to the existing

@@ -3,7 +3,7 @@
 const { AnalyticsSyncError, invariant } = require('./errors');
 const { withTimeout } = require('./connection-boundary');
 const { isReportAttemptBudget } = require('./report-attempt-budget');
-const { IMPORT_MATCH_COLUMNS, TARGET_TABLE_NAMES } = require('./config');
+const { IMPORT_MATCH_COLUMNS, TARGET_TABLE_NAMES, SUCCESSOR_OUTBOX_TABLE } = require('./config');
 const { readbackColumns, verifiedTargetRow, matchesTargetColumns } = require('./facts');
 
 const JOB_ID_PATTERN = /^\d{3,30}$/;
@@ -361,7 +361,7 @@ function createAnalyticsClient(options) {
     }
   }
 
-  async function submitBatch(recordType, rows, mayDispatch) {
+  async function submitBatch(recordType, rows, mayDispatch, verifyOwner) {
     const target = provider.targets[recordType];
     invariant(target && Array.isArray(rows) && rows.length >= 1 && rows.length <= config.maxBatchSize,
       'ANALYTICS_BATCH_INVALID', 'Analytics import batch is invalid.');
@@ -384,8 +384,19 @@ function createAnalyticsClient(options) {
     };
     const url = `${provider.apiBaseUrl}/restapi/v2/bulk/workspaces/${provider.workspaceId}`
       + `/views/${target.viewId}/data?CONFIG=${encodeURIComponent(JSON.stringify(importConfig))}`;
+    // The target and credential reads can race a predecessor checkpoint.
+    // Finish the bounded ownership read before the transport timer starts.
+    // request() still checks the lease synchronously immediately before POST.
+    const authorizeImport = async () => {
+      const credential = await writeAuthorizationProvider();
+      if (config.tables?.outbox === SUCCESSOR_OUTBOX_TABLE || verifyOwner !== undefined) {
+        invariant(typeof verifyOwner === 'function' && await verifyOwner() === true,
+          'CHECKPOINT_OWNERSHIP_UNVERIFIED', 'Analytics import checkpoint owner changed.', { ambiguous: true });
+      }
+      return credential;
+    };
     return { jobId: parseJobId(await request(url, { method: 'POST', body: form },
-      writeAuthorizationProvider, 'write', mayDispatch)) };
+      authorizeImport, 'write', mayDispatch)) };
   }
 
   async function pollImport(jobId) {

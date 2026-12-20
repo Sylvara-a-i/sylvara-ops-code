@@ -1,0 +1,190 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const { stampArtifact } = require('../../../tools/build-release-artifact');
+const { TARGET, stampSuccessor } = require('../../../../revenue-desk-release/lib/development-outbox');
+const { MemoryStore, key, outboxRow, serviceConfig, viewColumns } = require('./helpers');
+const revision = 'd'.repeat(40);
+
+function fixture(lib, status = 'Pending') {
+  const { createAnalyticsClient } = require(path.join(lib, 'analytics-client'));
+  const { createAnalyticsSyncService } = require(path.join(lib, 'service'));
+  const { createCatalystStore } = require(path.join(lib, 'catalyst-store'));
+  const { checkpointRow } = require(path.join(lib, 'facts'));
+  const now = Date.parse('2026-08-24T12:06:00.000Z');
+  const target = { table: 'RevenueDeskAnalyticsCallFacts', viewId: '1001' };
+  const provider = { apiBaseUrl: 'https://analyticsapi.zoho.com', organizationId: '123456789',
+    workspaceId: '987654321', targets: { call: target } };
+  const config = serviceConfig({ provider, platformTimeoutMs: 3000, analyticsTimeoutMs: 20000,
+    responseMaxBytes: 1048576, tables: { checkpoint: 'AnalyticsSyncCheckpoints', outbox: TARGET } });
+  const input = outboxRow({ SYNC_STATUS: status, ATTEMPT_COUNT: status === 'RetryRequired' ? 1 : 0 });
+  const store = new MemoryStore([input]);
+  const checkpoint = checkpointRow(input, 'call', new Date(now).toISOString(), new Date(now + 3600000).toISOString());
+  const row = { ...checkpoint, ROWID: '10', CheckpointKey: checkpoint.CHECKPOINT_KEY,
+    TargetEnvironment: 'Development', RecordType: 'call', SourceTableName: TARGET,
+    TargetWorkspaceId: provider.workspaceId, TargetViewId: target.viewId,
+    MatchColumns: 'RECORD_KEY,CLIENT_KEY,DEPLOYMENT_KEY,ENVIRONMENT', SyncEnabled: false };
+  const f = { events: [], current: now, rows: [row], row, store, input };
+  const app = { datastore: () => assert.fail('checkpoint mutation'),
+    zcql: () => ({ async executeZCQLQuery(statement) {
+      f.events.push('owner');
+      const quoted = "'" + row.CHECKPOINT_KEY + "'";
+      assert.equal(statement, 'SELECT * FROM AnalyticsSyncCheckpoints WHERE CHECKPOINT_KEY = '
+        + quoted + ' OR CheckpointKey = ' + quoted + ' LIMIT 2');
+      f.onRead?.();
+      return structuredClone(f.rows);
+    } }) };
+  store.readImportCheckpointOwner = createCatalystStore(app, config).readImportCheckpointOwner;
+  const claim = store.claim.bind(store);
+  store.claim = (...args) => { f.events.push('claim'); return claim(...args); };
+  const adapter = createAnalyticsClient({ config, readAuthorizationProvider: async () => 'fixture-read',
+    writeAuthorizationProvider: async () => { f.events.push('grant'); f.onGrant?.(); return 'fixture-write'; },
+    fetchImpl: async (url, init) => {
+      const poll = url.includes('/importjobs/');
+      f.events.push(poll ? 'poll' : init.method);
+      const data = poll ? { jobId: '1234', jobCode: '1001' } : init.method === 'POST' ? { jobId: '1234' }
+        : { views: { viewId: target.viewId, viewName: target.table, viewType: 'Table',
+          workspaceId: provider.workspaceId, orgId: provider.organizationId, columns: viewColumns('call') } };
+      return new Response(JSON.stringify({ status: 'success', data }));
+    } });
+  f.service = createAnalyticsSyncService({ store, config, adapter, now: () => f.current });
+  return f;
+}
+
+test('the stamped successor checks the shared checkpoint before claim and after authorization', async t => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'analytics-import-'));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  const lib = path.join(project, 'functions/analytics_sync/lib');
+  fs.cpSync(path.join(__dirname, '../lib'), lib, { recursive: true });
+  stampArtifact(project, revision);
+  stampSuccessor(project, 'analytics', revision);
+
+  await t.test('a new partition or exact retained owner admits one fresh or retryable import', async () => {
+    for (const status of ['Pending', 'RetryRequired']) {
+      const f = fixture(lib, status);
+      if (status === 'Pending') f.rows = [];
+      assert.equal((await f.service.run()).state, 'Submitted');
+      assert.deepEqual(f.events, ['owner', 'claim', 'GET', 'grant', 'owner', 'POST']);
+    }
+  });
+
+  await t.test('unissued expired claims and proven pre-dispatch retries remain eligible', async () => {
+    const { makeBatchKey } = require(path.join(lib, 'facts'));
+    const expired = fixture(lib);
+    const row = expired.store.rows[0];
+    Object.assign(row, { SYNC_STATUS: 'Claimed', CLAIM_COUNT: 1, BATCH_KEY: makeBatchKey([row]),
+      LEASE_EXPIRES_AT: '2026-08-24T12:05:59.000Z' });
+    assert.equal((await expired.service.run()).state, 'Submitted');
+    const retry = fixture(lib);
+    const { AnalyticsSyncError } = require(path.join(lib, 'errors'));
+    retry.onGrant = () => { throw new AnalyticsSyncError('CONNECTION_TIMEOUT', 'Fixture', { retryable: true }); };
+    assert.equal((await retry.service.run()).state, 'RetryRequired');
+    retry.current += 60000;
+    retry.onGrant = null;
+    assert.equal((await retry.service.run()).state, 'Submitted');
+    assert.equal(retry.events.filter(event => event === 'POST').length, 1);
+  });
+
+  await t.test('a missing Job ID never reopens a submitted batch or strands a known Job', async () => {
+    for (const state of ['Submitted', 'ImportPending', null]) {
+      const f = fixture(lib);
+      Object.assign(f.store.rows[0], { BATCH_KEY: key('8'), SYNC_STATUS: 'Submitted',
+        PROVIDER_STATE: state, ATTEMPT_COUNT: 1, EXPECTED_ROW_COUNT: 1, SUBMITTED_AT: f.input.CREATED_AT });
+      f.store.rows.push(outboxRow({ CLIENT_KEY: key('e'), RECORD_KEY: key('f'), CALL_KEY: key('f'),
+        BATCH_KEY: key('9'), SYNC_STATUS: 'Submitted', PROVIDER_JOB_ID: '1234', PROVIDER_STATE: 'Submitted' }, '2'));
+      assert.equal((await f.service.run()).state, 'ReconciliationRequired');
+      assert.equal(f.store.rows[0].SYNC_STATUS, 'ReconciliationRequired');
+      assert.equal((await f.service.run()).state, 'Submitted');
+      assert.deepEqual(f.events, ['claim', 'claim', 'grant', 'poll']);
+    }
+  });
+
+  await t.test('an issued marker before or after claim or on the Submitting readback prevents dispatch', async () => {
+    for (const stage of ['before', 'claim', 'patchClaim']) {
+      for (const drift of [{ SUBMITTED_AT: '2026-08-24T12:05:59.000Z' }, { EXPECTED_ROW_COUNT: 1 },
+        { PROVIDER_STATE: 'ImportPending' }, { POLL_COUNT: 1 }]) {
+        const f = fixture(lib, 'RetryRequired');
+        if (stage === 'before') Object.assign(f.store.rows[0], drift);
+        else {
+          const update = f.store[stage].bind(f.store);
+          f.store[stage] = async (...args) => {
+            f.store[stage] = update;
+            return { ...await update(...args), ...drift };
+          };
+        }
+        assert.equal((await f.service.run()).state, 'ReconciliationRequired');
+        assert.equal((await f.service.run()).state, 'Idle');
+        assert.deepEqual(f.events, stage === 'before' ? ['claim'] : ['owner', 'claim']);
+      }
+    }
+  });
+
+  await t.test('neither an unbatched orphan nor a spent expired claim can become a fresh attempt', async () => {
+    const { makeBatchKey } = require(path.join(lib, 'facts'));
+    for (const status of ['Submitted', 'Claimed']) {
+      const f = fixture(lib);
+      const row = f.store.rows[0];
+      row.SYNC_STATUS = status;
+      if (status === 'Claimed') {
+        Object.assign(row, { ATTEMPT_COUNT: 1, CLAIM_COUNT: 1, LEASE_EXPIRES_AT: '2026-08-24T12:05:59.000Z' });
+        row.BATCH_KEY = makeBatchKey([row]);
+      }
+      assert.equal((await f.service.run()).state, 'ReconciliationRequired');
+      assert.deepEqual(f.events, ['claim']);
+    }
+  });
+
+  await t.test('prior, duplicate, unbound and unavailable checkpoints hold before any claim', async () => {
+    for (const change of [
+      f => { f.row.SourceTableName = 'AnalyticsSyncOutbox'; },
+      f => { f.row.CHECKPOINT_KEY = null; },
+      f => { f.row.CLIENT_KEY = key('e'); },
+      f => { f.row.ROWID = ['10']; },
+      f => { f.row.ROWID = Number.MAX_SAFE_INTEGER + 1; },
+      f => { f.row.TargetViewId = '2001'; },
+      f => { f.row.SyncEnabled = true; },
+      f => { delete f.row.SourceTableName; },
+      f => { f.rows.push({ ...f.row, ROWID: '11' }); },
+      f => { f.onRead = () => { throw new Error('unavailable'); }; },
+    ]) {
+      const f = fixture(lib, 'RetryRequired');
+      change(f);
+      await assert.rejects(f.service.run(), { code: 'CHECKPOINT_OWNERSHIP_UNVERIFIED' });
+      assert.deepEqual(f.events, ['owner']);
+      assert.deepEqual(f.store.rows, [f.input]);
+    }
+  });
+
+  await t.test('drift during write authorization or a late final read cannot dispatch or retry', async () => {
+    for (const change of [
+      f => { f.row.SourceTableName = 'AnalyticsSyncOutbox'; },
+      f => { f.row.ROWID = '11'; },
+      f => { f.rows = []; },
+      f => { f.onRead = () => { throw new Error('unavailable'); }; },
+      f => { f.onRead = () => { f.current += 120000; }; },
+    ]) {
+      const f = fixture(lib);
+      f.onGrant = () => change(f);
+      assert.equal((await f.service.run()).state, 'ReconciliationRequired');
+      assert.equal((await f.service.run()).state, 'Idle');
+      assert.deepEqual(f.events, ['owner', 'claim', 'GET', 'grant', 'owner']);
+    }
+  });
+
+  await t.test('the hold cannot starve issued work or reopen an uncertain claim', async () => {
+    for (const unknown of [true, false]) {
+      const f = fixture(lib);
+      f.row.SourceTableName = 'AnalyticsSyncOutbox';
+      f.store.rows.push(outboxRow({ CLIENT_KEY: key('e'), RECORD_KEY: key('f'), CALL_KEY: key('f'),
+        BATCH_KEY: key('8'), SYNC_STATUS: 'Submitted', PROVIDER_JOB_ID: unknown ? null : '1234',
+        PROVIDER_STATE: unknown ? 'Submitting' : 'Submitted' }, '2'));
+      assert.equal((await f.service.run()).state, unknown ? 'ReconciliationRequired' : 'Submitted');
+      assert.deepEqual(f.events, unknown ? ['owner', 'claim'] : ['owner', 'claim', 'grant', 'poll']);
+      assert.deepEqual(f.store.rows[0], f.input);
+    }
+  });
+});
