@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const { RevenueDeskError, invariant } = require('revenue_desk_call_gateway/lib/errors');
-const { NATIVE_CONVERSION_FIELDS } = require('./configuration-conversion-reader');
+const { NATIVE_CONVERSION_FIELDS, createConfigurationConversionReader } = require('./configuration-conversion-reader');
 
 // The isolated Analytics reader bundles this client without the route-control
 // runtime configuration. Both callers share this exact sandbox destination.
@@ -156,11 +156,13 @@ function parseTransitionId(json, name) {
   return String(matches[0].id || matches[0].transition_id);
 }
 
-function createCrmControlClient(config, {
-  readAuthorization, writeAuthorization, fetchImpl = globalThis.fetch,
-} = {}) {
+// A control client has a separate writer. An assisted reader has a second
+// read-only Connection instead. Neither role is a fallback for the other.
+function createCrmRequests(config, { readAuthorization, writeAuthorization, fetchImpl = globalThis.fetch },
+  peerAuthorization = null) {
   const organizationId = config?.crmOrganizationId;
-  invariant(typeof readAuthorization === 'function' && typeof writeAuthorization === 'function'
+  invariant(typeof readAuthorization === 'function'
+    && (peerAuthorization ? writeAuthorization === undefined : typeof writeAuthorization === 'function')
     && typeof fetchImpl === 'function'
     && config?.crmApiBaseUrl === CRM_API_BASE_URL
     && typeof organizationId === 'string' && /^[1-9][0-9]{0,29}$/.test(organizationId),
@@ -169,6 +171,12 @@ function createCrmControlClient(config, {
   // Bind each role to its exact current credential. A replacement Connection
   // must prove the same sandbox before any record or metadata access.
   const verified = new Map();
+
+  async function checkPair(authorization, peer, signal) {
+    const current = await Promise.all([readAuthorization(), peerAuthorization()]);
+    invariant(!signal.aborted && current[0] === authorization && current[1] === peer, 'CRM_ORGANIZATION_MISMATCH',
+      'CRM authorization changed during verification.', { httpStatus: 503 });
+  }
 
   async function request(path, options, write = false, parentSignal) {
     const controller = new AbortController();
@@ -181,7 +189,18 @@ function createCrmControlClient(config, {
       invariant(!controller.signal.aborted, 'CRM_REQUEST_FAILED', 'CRM request was cancelled.', {httpStatus:503});
       const authorization = await (write ? writeAuthorization() : readAuthorization());
       invariant(!controller.signal.aborted, 'CRM_REQUEST_FAILED', 'CRM request was cancelled.', {httpStatus:503});
-      await verifySandbox(authorization, write, controller.signal);
+      let peer;
+      if (peerAuthorization) {
+        invariant(!write && options.method === 'GET', 'CRM_READ_REJECTED', 'CRM reader requires GET.');
+        peer = await peerAuthorization();
+        invariant(authorization !== peer && !controller.signal.aborted,
+          'CONNECTION_INVALID', 'CRM readers require distinct Connections.', { httpStatus: 503 });
+        // A previously checked pair may have rotated. Verify both grants
+        // before releasing either record to the private host.
+        await Promise.all([verifySandbox(authorization, false, controller.signal),
+          verifySandbox(peer, false, controller.signal)]);
+        await checkPair(authorization, peer, controller.signal);
+      } else await verifySandbox(authorization, write, controller.signal);
       invariant(!controller.signal.aborted, 'CRM_REQUEST_FAILED', 'CRM request was cancelled.', {httpStatus:503});
       dispatched=true;
       const response = await fetchImpl(`${CRM_API_BASE_URL}${path}`, {
@@ -191,11 +210,14 @@ function createCrmControlClient(config, {
       let json;try{json=await response.json();}catch{json=null;}
       invariant(!controller.signal.aborted, 'CRM_REQUEST_FAILED', 'CRM request was cancelled.',
         {httpStatus:503,retryable:!write,ambiguous:write&&dispatched});
-      invariant(response.status>=200 && response.status<300 && plain(json),
+      invariant((peerAuthorization ? response.status === 200 : response.status>=200 && response.status<300) && plain(json),
         write?'CRM_WRITE_REJECTED':'CRM_READ_REJECTED',
         write?'CRM rejected the control transition.':'CRM rejected the control read.',
         {httpStatus:response.status===401||response.status===403?503:409,
           retryable:!write,ambiguous:write&&response.status>=500});
+      // A grant can rotate while CRM assembles the record. Reject that
+      // observation even if the response is complete and matches the ID.
+      if (peerAuthorization) await checkPair(authorization, peer, controller.signal);
       return json;
     }catch(error){
       if(error instanceof RevenueDeskError)throw error;
@@ -208,7 +230,7 @@ function createCrmControlClient(config, {
     invariant(typeof authorization === 'string' && /^Zoho-oauthtoken \S+$/.test(authorization),
       'CONNECTION_INVALID', 'CRM authorization is invalid.', { httpStatus: 503 });
     const digest = crypto.createHash('sha256').update(authorization).digest('hex');
-    if (verified.get(write) === digest) return;
+    if (!peerAuthorization && verified.get(write) === digest) return;
     const response = await fetchImpl(`${CRM_API_BASE_URL}/org`, {
       method: 'GET', signal, redirect: 'error',
       headers: { Accept: 'application/json', Authorization: authorization },
@@ -219,21 +241,44 @@ function createCrmControlClient(config, {
       && organizations[0].zgid === organizationId,
     'CRM_ORGANIZATION_MISMATCH', 'CRM Connection organization does not match.',
     { httpStatus: 503 });
+    if (peerAuthorization) return;
     invariant(!signal.aborted && await (write ? writeAuthorization() : readAuthorization()) === authorization,
       'CRM_ORGANIZATION_MISMATCH', 'CRM authorization changed during verification.', { httpStatus: 503 });
     verified.set(write, digest);
   }
 
-  async function getDeal(dealId) {
-    const query = new URLSearchParams({ fields: DEAL_FIELDS.join(',') }).toString();
-    return parseRecord(await request(`/Deals/${dealId}?${query}`, { method: 'GET' }), dealId);
+  // An AbortSignal cancels fetch but cannot force a managed connection to
+  // resolve. Bound the private Deal lookup just like the conversion reader.
+  // The abort also prevents a late grant from starting a record request.
+  async function readDealResponse(path) {
+    const options = { method: 'GET' };
+    if (!peerAuthorization) return request(path, options);
+    const controller = new AbortController();
+    let timer;
+    try {
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new RevenueDeskError('CRM_READBACK_INVALID', 'Private Deal read timed out.', { httpStatus: 503 }));
+        }, config.platformTimeoutMs);
+      });
+      return await Promise.race([request(path, options, false, controller.signal), deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  async function getPreparationFieldMetadata() {
-    // CRM v8 documents one module-wide used-fields read, not a field-name
-    // filter or pagination contract. The metadata reader projects ten fields
-    // in memory; no raw provider metadata reaches a route response or log.
-    return request('/settings/fields?module=Deals', { method: 'GET' });
+  async function getDeal(dealId) {
+    const query = new URLSearchParams({ fields: DEAL_FIELDS.join(',') }).toString();
+    const response = await readDealResponse(`/Deals/${dealId}?${query}`);
+    // Get-by-ID normally omits collection metadata. Never accept a partial
+    // collection masquerading as the one approved Deal.
+    if (peerAuthorization && Object.hasOwn(response, 'info')) {
+      invariant(response.info?.count === 1 && response.info.more_records === false
+        && response.info.next_page_token == null,
+      'CRM_READBACK_INVALID', 'CRM Deal readback is incomplete.', { httpStatus: 503 });
+    }
+    return parseRecord(response, dealId);
   }
 
   async function getNativeConversion(originalLeadId) {
@@ -245,6 +290,75 @@ function createCrmControlClient(config, {
     // The conversion reader validates the derived evidence and drops all other
     // provider fields before it is used by the configuration staging service.
     return request(`/Leads?${query}`, { method: 'GET' });
+  }
+
+  return { request, getDeal, getNativeConversion };
+}
+
+/**
+ * Private Form 2 host only. The host binds each reviewed link name to its
+ * managed resolver and verifies its scopes and principal separately. Distinct
+ * names and current credentials alone do not attest different CRM users.
+ */
+function createForm2VoiceReaders(config, {
+  leadId, dealId, journeyId, leadReader, dealReader, fetchImpl, now = Date.now,
+} = {}) {
+  const timeoutMs = config?.platformTimeoutMs;
+  const organization = config?.crmOrganizationId;
+  const valid = reader => typeof reader?.connectionLinkName === 'string'
+    && /^[A-Za-z][A-Za-z0-9_]{0,99}$/.test(reader.connectionLinkName)
+    && typeof reader.authorization === 'function';
+  invariant(config?.environment === 'development' && Number.isSafeInteger(timeoutMs)
+    && timeoutMs >= 250 && timeoutMs <= 5000 && typeof organization === 'string'
+    && crypto.createHash('sha256').update(organization).digest('hex') === config.crmOrganizationSha256
+    && [leadId, dealId].every(id => typeof id === 'string' && /^[1-9][0-9]{9,29}$/.test(id)) && leadId !== dealId
+    && typeof journeyId === 'string' && JOURNEY.test(journeyId)
+    && valid(leadReader) && valid(dealReader) && leadReader.authorization !== dealReader.authorization
+    && leadReader.connectionLinkName.toLowerCase() !== dealReader.connectionLinkName.toLowerCase(),
+  'INVALID_RUNTIME_CONFIGURATION', 'Private Form 2 reader bindings are unavailable.', { httpStatus: 503 });
+  const pinned = { crmOrganizationId: organization, crmApiBaseUrl: config.crmApiBaseUrl, platformTimeoutMs: timeoutMs };
+  const { getNativeConversion } = createCrmRequests(pinned,
+    { readAuthorization: leadReader.authorization, fetchImpl }, dealReader.authorization);
+  const { getDeal } = createCrmRequests(pinned,
+    { readAuthorization: dealReader.authorization, fetchImpl }, leadReader.authorization);
+  const conversion = createConfigurationConversionReader({ crm: { getNativeConversion }, now, timeoutMs });
+  function match(condition) {
+    invariant(condition, 'CONFIGURATION_SOURCE_LINEAGE_INVALID', 'Private Form 2 source mismatch.', { httpStatus: 409 });
+  }
+  return Object.freeze({
+    conversionReader: Object.freeze({
+      async readConversion(id) {
+        match(id === leadId);
+        const record = await conversion.readConversion(id);
+        match(record.dealId === dealId && record.journeyId === journeyId);
+        return record;
+      },
+    }),
+    crm: Object.freeze({
+      async getDeal(id) {
+        match(id === dealId);
+        let row;
+        try { row = await getDeal(id); }
+        catch {
+          // Provider failures can carry raw records or authorization headers.
+          throw new RevenueDeskError('CRM_READBACK_INVALID', 'Private Deal readback failed.', { httpStatus: 503 });
+        }
+        match(row.id === id && row.Intake_Submission_ID === journeyId && crmTimestamp(row.Modified_Time) !== null
+          && DEAL_FIELDS.every(field => Object.hasOwn(row, field) && row[field] !== undefined));
+        return Object.freeze(Object.fromEntries(DEAL_FIELDS.map(field => [field, row[field]])));
+      },
+    }),
+  });
+}
+
+function createCrmControlClient(config, providers = {}) {
+  const { request, getDeal, getNativeConversion } = createCrmRequests(config, providers);
+
+  async function getPreparationFieldMetadata() {
+    // CRM v8 documents one module-wide used-fields read, not a field-name
+    // filter or pagination contract. The metadata reader projects ten fields
+    // in memory; no raw provider metadata reaches a route response or log.
+    return request('/settings/fields?module=Deals', { method: 'GET' });
   }
 
   async function getPublicOriginalLead(journeyId) {
@@ -959,4 +1073,5 @@ function createCrmControlClient(config, {
 }
 
 module.exports = Object.freeze({ CRM_API_BASE_URL, DEAL_FIELDS, PUBLIC_LINEAGE_FIELDS, TRANSITIONS, createCrmControlClient,
+  createForm2VoiceReaders,
   parseTransitionId });
