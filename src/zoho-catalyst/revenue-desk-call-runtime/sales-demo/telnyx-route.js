@@ -251,7 +251,9 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
       check(isDeepStrictEqual(a, await approval(deadline)));
     }
     await recheckApproval(signal);
-    if (mode === 'development_receipt_v04') return [Object.freeze({ result, approvalUntil: a.expiresAt, recheckApproval })];
+    if (mode === 'development_receipt_v04' || mode === 'development_assignment_v04') {
+      return [Object.freeze({ result, approvalUntil: a.expiresAt, recheckApproval })];
+    }
     return [result];
   }
 
@@ -264,14 +266,13 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
   };
 }
 
-// Share account and release verification. Only the telephone worker below
-// may construct call-monitor or command capabilities.
-function accountReaders({ telnyx, keySecret, now, timeoutMs }, mode, independent) {
-  const { readback, callIndex, connectionId, assistantId, assistantVersionId } = telnyx;
+// An assignment needs the line and release only. It must not need a
+// conversation index, caller evidence, monitor or call command permission.
+function accountRoute({ telnyx, keySecret, now, timeoutMs }, mode, independent) {
+  const { readback, connectionId, assistantId, assistantVersionId } = telnyx;
   exact(readback, ['connection', 'accountRef', 'readApproval']);
-  exact(callIndex, ['key', 'readEvidence']);
   const { connection, accountRef, readApproval } = readback;
-  const roles = [connection?.fetch, readApproval, telnyx.readConsent, callIndex.readEvidence, ...independent];
+  const roles = [connection?.fetch, readApproval, ...independent];
   check(roles.every(fn => typeof fn === 'function') && new Set(roles).size === roles.length
     && [connectionId, assistantId, assistantVersionId].every(segment));
   const client = managedReader(connection, accountRef, now);
@@ -299,6 +300,21 @@ function accountReaders({ telnyx, keySecret, now, timeoutMs }, mode, independent
         && rows[0].assistantId === assistantId && rows[0].assistantVersionId === assistantVersionId);
       return rows;
     }) }, mode);
+  return { current, readRoute, client, guarded };
+}
+
+function bindAssignmentReadback(settings, insertAssignment) {
+  const { current, readRoute } = accountRoute(settings, 'development_assignment_v04',
+    [settings.telnyx.tablet.readApproval, insertAssignment]);
+  return Object.freeze({ current, readRoute });
+}
+
+function accountReaders(settings, mode, independent) {
+  const { telnyx } = settings;
+  const { callIndex } = telnyx;
+  exact(callIndex, ['key', 'readEvidence']);
+  const { current, readRoute, client, guarded } = accountRoute(settings, mode,
+    [telnyx.readConsent, callIndex.readEvidence, ...independent]);
   function scoped(allowed) {
     return ({ method, path, signal }) => {
       current();
@@ -339,4 +355,5 @@ function bindTelnyxReadback(settings) {
   return { ...worker, ...readers };
 }
 
-module.exports = { bindTelnyxReadback, bindReceiptReadback, createTelnyxRouteReader, routeConfigurationDigest };
+module.exports = { bindTelnyxReadback, bindReceiptReadback, bindAssignmentReadback,
+  createTelnyxRouteReader, routeConfigurationDigest };

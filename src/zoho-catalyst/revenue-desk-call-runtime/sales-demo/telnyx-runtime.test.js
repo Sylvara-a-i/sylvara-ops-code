@@ -1326,15 +1326,12 @@ async function linkedPage(operator, url, method = 'GET') {
   return res;
 }
 
-function managedDisplay(fixture) {
+function managedRoute(host, visitKey, mode, conversation) {
   const { routeFixture, accountRef } = require('./telnyx-route-fixture');
-  const { device, f, link } = fixture;
-  const host = aliasHost(fixture);
   const { callIndex } = host.telnyx;
-  const route = { ...host.plans[0].route, visitKey: link.visitKey };
-  const source = routeFixture({ route, connectionId, noticeMediaName, mode: 'development_receipt_v04' });
+  const route = { ...host.plans[0].route, visitKey };
+  const source = routeFixture({ route, connectionId, noticeMediaName, mode });
   const queries = [];
-  const conversation = '/v2/ai/conversations/' + f.record.conversation;
   const connection = { enabled: true, environment: 'Development', connectionId: 'tablet-audit', accountRef,
     expiresAt: route.expiresAt, readOnly: true, retries: 0, async fetch(url, init) {
       const path = url.slice('https://api.telnyx.com'.length);
@@ -1350,6 +1347,112 @@ function managedDisplay(fixture) {
     } };
   delete host.telnyx.readRoute;
   host.telnyx.readback = { accountRef, connection, readApproval: source.options.readApproval };
+  return { host, source, queries, connection };
+}
+
+function managedAssignment(fixture) {
+  const host = assignmentHost(fixture, true);
+  return { ...managedRoute(host, host.visitKey, 'development_assignment_v04'),
+    bind: () => createDevelopmentAssignment(host, fixture.device.insertAssignment).bind() };
+}
+
+test('managed assignment checks the dedicated line before both writes and a cold tablet can read it', async t => {
+  const fixture = await unassignedWorker(t, undefined, true);
+  const { device, f } = fixture;
+  const { bind, source, queries } = managedAssignment(fixture);
+  const link = await bind();
+  assert.equal(link.visitKey, device.visitKey);
+  const inventory = Object.keys(source.paths).sort();
+  assert.equal(inventory.length, 8);
+  assert.deepEqual(queries.map(q => q.path).sort(), [...inventory, ...inventory].sort());
+  assert.deepEqual(await bind(), link);
+  assert.deepEqual(queries.slice(16).map(q => q.path).sort(), inventory);
+  assert.equal(device.state.inserts, 1);
+  assert.equal(f.provider.rows.size, 1);
+  const display = managedDisplay({ ...fixture, link });
+  const page = await linkedPage(display.open(), '/request');
+  assert.match(page.body, /Check for request/);
+  assert.equal(f.commands.length, 0);
+  assert.equal(f.state.submitted.length, 0);
+});
+
+test('managed assignment observes a Stop during the final carrier approval before inserting the link', async t => {
+  const fixture = await unassignedWorker(t, undefined, true);
+  const { host, bind, source } = managedAssignment(fixture);
+  const read = host.telnyx.readback.readApproval;
+  host.telnyx.readback.readApproval = async (...args) => {
+    const grant = await read(...args);
+    if (source.observations.length === 3) fixture.device.stop();
+    return grant;
+  };
+  await assert.rejects(bind());
+  assert.equal(source.observations.length, 3);
+  assert.equal(fixture.device.state.inserts, 0);
+  assert.equal(fixture.f.provider.rows.size, 0);
+});
+
+test('managed assignment rejects mixed readers, foreign authority and line drift before any write', async t => {
+  const fixture = await unassignedWorker(t, undefined, true);
+  for (const change of [
+    ({ host }) => { host.telnyx.readRoute = fixture.f.telnyx.readRoute; },
+    ({ host }) => { host.telnyx.readback.readApproval = host.telnyx.tablet.readApproval; },
+    ({ connection }) => { connection.readOnly = false; },
+    ({ connection }) => { connection.accountRef = 'other'; },
+    ({ source }) => { source.approval.mode = 'development_receipt_v04'; },
+    ({ source }) => { source.approval.assistantVersionId = 'other'; },
+    ({ source }) => { source.approval.visitKey = 'c'.repeat(64); },
+  ]) {
+    const target = managedAssignment(fixture);
+    change(target);
+    await assert.rejects(async () => target.bind());
+    assert.equal(target.queries.length, 0);
+  }
+  const target = managedAssignment(fixture);
+  target.source.resources.number.call_forwarding_enabled = true;
+  await assert.rejects(target.bind());
+  assert.equal(fixture.device.state.inserts, 0);
+  assert.equal(fixture.f.provider.rows.size, 0);
+});
+
+test('managed assignment rechecks the same account and grant after storage reads and never repairs a partial link', async t => {
+  for (const phase of ['expired', 'revoked', 'replaced', 'partial', 'replay']) {
+    const fixture = await unassignedWorker(t, undefined, true);
+    const { f, device } = fixture;
+    const { host, connection, source, bind } = managedAssignment(fixture);
+    if (phase === 'replay') await bind();
+    const before = structuredClone(f.provider.rows);
+    const { linkFor } = require('./tablet-binding');
+    const plan = preparePlan(f.config.plans[0], keySecret, device.scope.visit);
+    const key = linkFor(device.scope, plan, keySecret).OPERATION_KEY;
+    let lookups = 0;
+    connection.expiresAt = f.state.at + 1000;
+    device.state.onLookup = sql => {
+      if (!sql.includes(key) || ++lookups !== (phase === 'replay' ? 1 : phase === 'partial' ? 3 : 2)) return;
+      if (phase === 'expired') f.state.at = connection.expiresAt;
+      else if (phase === 'revoked') source.state.rows = [];
+      else if (phase === 'replaced') host.telnyx.readback.connection = { ...connection };
+      else source.approval.expiresAt--;
+    };
+    await assert.rejects(bind(), phase);
+    assert.deepEqual(f.provider.rows, before);
+    assert.equal(device.state.inserts, ['partial', 'replay'].includes(phase) ? 1 : 0);
+    if (phase === 'partial') {
+      delete device.state.onLookup;
+      await assert.rejects(bind());
+      assert.equal(device.state.inserts, 1);
+      assert.equal(f.provider.rows.size, 0);
+    }
+    assert.equal(f.commands.length, 0);
+    assert.equal(f.state.submitted.length, 0);
+  }
+});
+
+function managedDisplay(fixture) {
+  const { device, f, link } = fixture;
+  const host = aliasHost(fixture);
+  const { callIndex } = host.telnyx;
+  const conversation = '/v2/ai/conversations/' + f.record.conversation;
+  const { source, queries, connection } = managedRoute(host, link.visitKey, 'development_receipt_v04', conversation);
   host.telnyx.callIndex = { key: callIndex.key, readEvidence: callIndex.readEvidence };
   const open = () => createDevelopmentLinkedOperator(host, { initialize: device.initialize, ready: () => true });
   return { host, source, queries, connection, conversation, open };

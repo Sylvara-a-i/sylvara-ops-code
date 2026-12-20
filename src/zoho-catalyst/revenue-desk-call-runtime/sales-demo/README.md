@@ -231,6 +231,22 @@ Only the preparation and assignment markers are readable. Only preparation
 can be written. A full worker, a tablet reader or a copy of either cannot
 serve as the assignment store.
 
+For a managed Telnyx account supply `telnyx.readback` with the existing
+read-only connection, account reference and independent route approval
+reader instead of a custom `readRoute`. Require an assignment-specific
+`development_assignment_v04` approval. A tablet display approval cannot
+assign a line. The worker needs no conversation lookup or command access.
+
+Verify the dedicated number, voice and voicemail settings, application,
+notice, assistant, exact version and traffic distribution before inserting
+the link and again before publishing its preparation time. Each pass
+requires eight fixed GET requests. Check the original grant across both
+writes and read the operator journal after checking the grant. A completed
+replay verifies the route again without creating another link. Test a Stop
+during approval, a withdrawn grant, number forwarding and missing evidence
+after the first insert. Leave a partial assignment held for review.
+Withdraw the private binding to stop new assignments. Preserve all claims.
+
 Invoke the returned `bind()` with no arguments. A successful result means
 the reviewed visit link and preparation time have been independently
 read back. Call admission still requires the original approval, verified

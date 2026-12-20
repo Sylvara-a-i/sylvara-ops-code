@@ -133,7 +133,7 @@ function assignmentRelease(config, read) {
   return { seal, release, verifyCarrier };
 }
 
-function assignmentControls({ config, plans, progress, verifyRoute, requireHost, publish }) {
+function assignmentControls({ config, plans, progress, verifyRoute, requireHost, recheckRoute, publish }) {
   const { now, keySecret, timeoutMs, telnyx: { tablet, effects } } = config;
   const { operator, projectId } = tablet;
   check(typeof tablet.readApproval === 'function'
@@ -180,6 +180,9 @@ function assignmentControls({ config, plans, progress, verifyRoute, requireHost,
     const checkActive = async () => {
       confirmTargets();
       await verifyApproval(scope, plan);
+      // A Stop can arrive during carrier approval. The visit journal
+      // remains the last remote read before either private insert.
+      if (recheckRoute) await recheckRoute();
       const fresh = await current(auditor, operator, now);
       const at = now();
       check(fresh.revision === revision && isDeepStrictEqual(fresh.visit, scope.visit)
