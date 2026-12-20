@@ -1,5 +1,19 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — verify the alias challenge arrival time
+
+**v0.4 Mail remains on hold.** The delivery owner linked the signed
+challenge time to the [independent mailbox review](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#read-the-automated-challenge-independently).
+Synthetic checks held a missing or changed time, a legacy proof and a
+changed qualification during the read. A challenge alone cannot mark a
+service request delivered or acknowledged.
+
+Verify the limited event shape, protected key handling, exact receiving
+alias, original folder time and independent reader in Development.
+Preserve previous claims. Do not use an offset, infer receipt from
+the send response or repeat an uncertain send. No mailbox access was
+added and no live message or rule change was required.
+
 ## December 19, 2026 — one reviewed Lead per idle visit
 
 **v0.4 and v0.5 remain on hold.** The operator and onboarding owners

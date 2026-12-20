@@ -13,6 +13,7 @@ const projectId = '101', enrollmentId = 'a'.repeat(64), opensAt = Date.UTC(2026,
 const registration = digest('demo-mail-registration/1', projectId, enrollmentId);
 const operation = digest('demo-mail-challenge/1', projectId, enrollmentId);
 const expiresAt = opensAt + 60000;
+const challengeReceivedTime = String(opensAt + 500);
 
 function fixture() {
   const binding = { projectId, origin, enrollmentId, opensAt, expiresAt,
@@ -96,12 +97,36 @@ test('persists one sealed challenge proof, never a receipt, then rejects replay 
   const { OWNER } = state.rows[1];
   assert.match(OWNER, /^[a-f0-9-]{36}$/);
   assert.deepEqual(state.rows, [original, { ROWID: '2', OPERATION_KEY: operation, OWNER,
-    CONTENT: seal(credentials.proofKey, 'demo-mail-challenge-proof/1', operation, OWNER, binding.enrollmentDigest, reference) }]);
+    CONTENT: seal(credentials.proofKey, 'demo-mail-challenge-proof/2', operation, OWNER, binding.enrollmentDigest,
+      reference, opensAt + 500) }]);
   assert.equal(await post(handler), 409);
   assert.equal(await post(cold()), 409);
   binding.challengeId = 'd'.repeat(64);
   binding.enrollmentDigest = reviewDigest(binding, source, credentials);
   assert.equal(await post(cold()), 409);
+  assert.equal(state.writes, 1);
+});
+
+test('only the exact independent folder time verifies the signed challenge and older proofs stay held', async () => {
+  const { post, cold, state, binding, credentials, options } = fixture();
+  assert.equal(await post(cold(), { sentDateInGMT: opensAt }), 200);
+  const [registration, proof] = state.rows;
+  async function verify(value) {
+    const candidate = await options.readCandidate();
+    const verified = verifyChallengeProof({ binding, rows: [registration, proof], candidate,
+      challengeReceivedTime: value });
+    assert.ok(candidate.signingKey.every(byte => !byte) && candidate.proofKey.every(byte => !byte));
+    return verified;
+  }
+  assert.equal(await verify(challengeReceivedTime), true);
+  for (const value of [undefined, null, Number(challengeReceivedTime), [challengeReceivedTime],
+    '0' + challengeReceivedTime, challengeReceivedTime + '.0', challengeReceivedTime + ' ', '1e12',
+    String(opensAt), String(opensAt + 499), String(opensAt + 501), String(state.at), String(expiresAt)]) {
+    assert.equal(await verify(value), false);
+  }
+  proof.CONTENT = seal(credentials.proofKey, 'demo-mail-challenge-proof/1', operation, proof.OWNER,
+    binding.enrollmentDigest, challengeReference(binding));
+  assert.equal(await verify(challengeReceivedTime), false);
   assert.equal(state.writes, 1);
 });
 
@@ -126,11 +151,12 @@ test('independent readback after restart consumes each key copy and rejects alte
     const candidate = await options.readCandidate();
     const item = { binding: { ...binding }, registration: { ...registration }, proof: { ...proof }, candidate };
     change?.(item);
-    assert.equal(verifyChallengeProof({ binding: item.binding, rows: [item.proof, item.registration], candidate }), !change);
+    assert.equal(verifyChallengeProof({ binding: item.binding, rows: [item.proof, item.registration], candidate,
+      challengeReceivedTime }), !change);
     assert.ok(candidate.signingKey.every(byte => !byte) && candidate.proofKey.every(byte => !byte));
   }
   for (const rows of [[], [registration], [proof, proof], [registration, proof, proof]]) {
-    assert.equal(verifyChallengeProof({ binding, rows, candidate: await options.readCandidate() }), false);
+    assert.equal(verifyChallengeProof({ binding, rows, candidate: await options.readCandidate(), challengeReceivedTime }), false);
   }
   assert.equal(state.reads, reads);
   assert.equal(state.writes, 1);

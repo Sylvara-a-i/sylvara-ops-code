@@ -78,7 +78,7 @@ function reviewAliasChallengeSend(input, grant, keySecret) {
 // Read all three slots independently after withdrawal. A signed arrival
 // can resolve the alias observation even if the send response was lost.
 // This result never implies provider acceptance or grants another send.
-function verifyAliasChallengeArrival({ binding, approval, keySecret, rows, candidate, observedRuleDigest,
+function verifyAliasChallengeArrival({ binding, approval, keySecret, rows, candidate, observedRuleDigest, challengeReceivedTime,
   now = Date.now() } = {}) {
   try {
     const { registration, operation } = challengeScope(binding);
@@ -96,7 +96,7 @@ function verifyAliasChallengeArrival({ binding, approval, keySecret, rows, candi
       && approval.intent === challengeIntent(binding, source, approval, keySecret));
     const claim = challengeClaim(binding, approval.intent, keySecret, saved.OWNER);
     check(saved.OPERATION_KEY === claim.OPERATION_KEY && saved.CONTENT === claim.CONTENT);
-    return verifyChallengeProof({ binding, rows: [source, proof], candidate });
+    return verifyChallengeProof({ binding, rows: [source, proof], candidate, challengeReceivedTime });
   } catch { return false; }
   finally {
     if (Buffer.isBuffer(candidate?.signingKey)) candidate.signingKey.fill(0);

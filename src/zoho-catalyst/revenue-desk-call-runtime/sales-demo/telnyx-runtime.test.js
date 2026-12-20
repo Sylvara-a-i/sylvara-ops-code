@@ -1112,7 +1112,8 @@ async function qualifiedAlias() {
   const candidate = { signingKey: randomBytes(32), proofKey: randomBytes(32), mailFrom, qaMailbox };
   binding.enrollmentDigest = reviewDigest(binding, source, candidate);
   const rows = [source], keys = [];
-  const qualification = { binding, observedRuleDigest: binding.ruleDigest, async readCandidate(signal) {
+  const qualification = { binding, observedRuleDigest: binding.ruleDigest,
+    challengeReceivedTime: String(NOW - 500), async readCandidate(signal) {
     signal.throwIfAborted();
     const signingKey = Buffer.from(candidate.signingKey), proofKey = Buffer.from(candidate.proofKey);
     keys.push(signingKey, proofKey);
@@ -1197,6 +1198,10 @@ test('arrival needs a closed reviewed challenge and fresh independent evidence f
   const currentRule = qualification.observedRuleDigest;
   assert.equal(await post({}, { read() { qualification.observedRuleDigest = '0'.repeat(64); return read(); } }), 409);
   qualification.observedRuleDigest = currentRule;
+  const originalTime = qualification.challengeReceivedTime;
+  assert.equal(await post({}, { read() { qualification.challengeReceivedTime = String(NOW - 499); return read(); } }), 409);
+  assert.equal(await post(), 409);
+  qualification.challengeReceivedTime = originalTime;
   const originalKey = candidate.signingKey;
   candidate.signingKey = randomBytes(32);
   assert.equal(await post({}, { read() { originalKey.copy(proof.keys.at(-2)); return read(); } }), 409);
@@ -1208,10 +1213,12 @@ test('arrival needs a closed reviewed challenge and fresh independent evidence f
     assert.equal(await post({}, { read: () => change().map(DemoMailEnrollmentV1 => ({ DemoMailEnrollmentV1 })) }), 409);
   }
   const settings = aliasHost(fixture, true);
-  const early = { ...qualification, binding: { ...qualification.binding, opensAt: f.state.at, expiresAt: f.state.at + 1000 } };
+  const early = { ...qualification, challengeReceivedTime: String(f.state.at),
+    binding: { ...qualification.binding, opensAt: f.state.at, expiresAt: f.state.at + 1000 } };
   assert.equal(await post({}, { host: { qualification: early }, read() { lookups++; return read(); } }), 409);
   assert.equal(lookups, 0);
-  for (const patch of [{ observedRuleDigest: '0'.repeat(64) }, { binding: { ...qualification.binding, projectId: '202' } },
+  for (const patch of [{ observedRuleDigest: '0'.repeat(64) }, { challengeReceivedTime: String(NOW) },
+    { binding: { ...qualification.binding, projectId: '202' } },
     { binding: { ...qualification.binding, origin: 'https://other.development.catalystserverless.com' } }]) {
     assert.throws(() => createDevelopmentAliasReceiver(settings, { ...qualification, ...patch }));
   }

@@ -258,6 +258,7 @@ test('private review joins the exact wrapped setup to a separate signed challeng
   const text = JSON.stringify({ fromAddress: material.mailFrom, toAddress: material.qaMailbox,
     subject: 'Demo internal QA request ' + challengeReference(pin), receivedTime: at });
   assert.equal(await post(handler, { text, setup: false, headers: { 'content-type': 'application/json' } }), 200);
-  assert.equal(verifyChallengeProof({ binding: pin, rows: f.rows, candidate: readCandidate() }), true);
+  assert.equal(verifyChallengeProof({ binding: pin, rows: f.rows, candidate: readCandidate(),
+    challengeReceivedTime: String(at) }), true);
   assert.throws(() => review(), { message: 'Mail enrollment review unavailable.' });
 });
