@@ -323,6 +323,14 @@ parameters, recipients or delivery actions. Keep the synthetic labels.
 Use a separately approved, isolated Development destination only. This
 operation never moves a Deal, shares a file or grants customer access.
 
+Verify the exact folder and file through [WorkDrive metadata](https://www.zoho.com/workdrive/developer/docs/api/v1/get-file-folder-info.html).
+Require numeric [active status 1](https://www.zoho.com/workdrive/developer/docs/api/v1/restore-file-folder.html)
+on every exact read. In an isolated check with synthetic responses,
+return [trash status 51](https://www.zoho.com/workdrive/developer/docs/api/v1/move-file-folder-to-trash.html)
+for the parent before download, then separately for the file or parent
+on the final read. Verify no download in the first case and no released
+bytes in any case. Active status alone cannot establish sharing permissions.
+
 1. Qualify the exact project, runtime revision, successor storage,
    renderer, WorkDrive writer, private parent and independent access
    readback first. Verify retention, effective permissions, expected cost
