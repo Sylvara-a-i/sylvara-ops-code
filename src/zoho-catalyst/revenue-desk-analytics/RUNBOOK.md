@@ -241,6 +241,80 @@ report publication, Mail and paid operations throughout.
    before hosted acceptance, including zero calls, a stopped test,
    a full cohort, lost acknowledgments and concurrent contenders.
 
+#### Prepare a held Telnyx summary and supporting packet
+
+The private [packet reader](tools/read-reconciled-free-test-input.js)
+reuses the final CRM, signed call, Analytics and checkpoint checks. This is
+an in-memory Development rehearsal. No installed caller, PDF dispatch,
+upload, publication or customer receipt is implied.
+
+1. Require the exact reviewed `finalSourceDigest` and
+   `finalReadbackDigest`, original Journey binding, distinct signed
+   inventory readers, independent CRM Deal and guard readers, full
+   Analytics readback and fresh checkpoints. Include the original
+   `automaticRestoration` or `manualRestoration` observer. If using a
+   grouping review, supply its independent reader and approved digest.
+2. Construct `createTelnyxPrivatePacketReader` privately with those
+   dependencies. Leave `pdfRenderer` unset for source inspection. For an
+   offline PDF rehearsal, bind the [native Development renderer](functions/analytics_sync/lib/native-pdf-renderer.js)
+   for the same project at construction, using the synthetic transport.
+   Verify the exact private organization, Connection and renderer
+   qualification independently before considering any hosted test.
+   Pass only a fresh read-only report attempt budget to the reader.
+   `PrivatePacketSourcesHeld` includes a digest binding the two sources.
+   Keep the original receipt in memory.
+3. Choose one release within that same active attempt. For HTML, call
+   `takeTelnyxPacketSources(receipt)`. For an offline PDF pair, call
+   [`prepareTelnyxPacketPdfs(receipt)`](tools/prepare-free-test-draft.js).
+   Both consume the same receipt before releasing documents. The PDF
+   path renders the original summary and supporting pages in order and
+   accepts no supplied bytes, replacement renderer, role or budget.
+   An expired attempt, failed conversion or duplicate output withholds
+   both PDFs. Preserve the hold and reconcile any uncertain outcome.
+   A new source read cannot authorize another provider attempt.
+4. Both synthetic documents use the reviewed date or final source time,
+   distinct role identities, and native conversion input checks including
+   inert content, packaged fonts and byte limits. The summary groups
+   reviewed opportunities. The supporting document preserves individual
+   calls and callback choices. Neither proves completed callbacks or
+   recovered revenue. Never log the documents, private source or review.
+   A valid PDF envelope still requires independent content and layout
+   checks. The ordinary WorkDrive writer rejects these held sources and
+   any PDF derived from them.
+
+The Development reader counts all admissions before choosing a query.
+Through 33 admissions it reads three fixed receipt groups per snapshot
+using one deployment condition and up to four receipt kinds. Keep the
+independent stop checks, signed challenges and complete rereads. Reject
+a full page, unknown kind, wrong deployment or changed inventory. Do
+not retry a failed group with a different query. For 34–99 admissions
+choose individual receipt queries from the outset. Early hangups consume
+receipt capacity even when the connected-call count is small.
+
+| Offline fixture | Source reads for one pair | Three full passes and one deployment lookup |
+| --- | ---: | ---: |
+| Automatic restoration, zero or 25 calls | 67 | 202 |
+| Automatic restoration with opportunity review | 68 | 205 |
+| Operator stop, two calls | 74 | 223 |
+| 99 admissions with 98 early disconnects | 91 | Exceeds 240 so delivery stays held |
+
+The shared budget also counted six Analytics reads per pass. These
+measure local read operations only. No storage, checkpoint or delivery
+write ran. The source ceiling remains 240. Reserve the full worst case
+before any future dispatch. A single successful read cannot approve
+both uploads. Keep the durable WorkDrive workflow disconnected.
+
+Development metadata included the deployment, receipt kind, event key
+and ordering columns. This does not prove the grouped query runs. Check
+the exact [conditions](https://docs.catalyst.zoho.com/en/cloud-scale/help/zcql/where/)
+and [ordering](https://docs.catalyst.zoho.com/en/cloud-scale/help/zcql/groupby-orderby/)
+against isolated provider rows, including ties, saturation and a foreign
+deployment. Compare complete identities with the individual reads.
+Measure actual response time, page limits, cost and effective read-only
+access. Separately qualify the renderer, storage, delivery and independent
+receipt before any publication. If evidence is uncertain, keep dispatch
+closed and reconcile the original attempt.
+
 #### Shared checkpoint ownership during a successor import
 
 Budget two additional bounded reads of `AnalyticsSyncCheckpoints` and
