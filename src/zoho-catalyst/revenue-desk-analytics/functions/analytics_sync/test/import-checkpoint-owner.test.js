@@ -5,10 +5,17 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { DatabaseSync } = require('node:sqlite');
 const { stampArtifact } = require('../../../tools/build-release-artifact');
 const { TARGET, stampSuccessor } = require('../../../../revenue-desk-release/lib/development-outbox');
 const { MemoryStore, key, outboxRow, serviceConfig, viewColumns } = require('./helpers');
 const revision = 'd'.repeat(40);
+const previous = 'e'.repeat(40);
+
+function staleVersion() {
+  const { SOURCE_REVISION, PAYLOAD_HASH, PAYLOAD_JSON } = outboxRow({ SOURCE_REVISION: previous });
+  return { SOURCE_REVISION, PAYLOAD_HASH, PAYLOAD_JSON };
+}
 
 function fixture(lib, status = 'Pending') {
   const { createAnalyticsClient } = require(path.join(lib, 'analytics-client'));
@@ -28,7 +35,7 @@ function fixture(lib, status = 'Pending') {
     TargetEnvironment: 'Development', RecordType: 'call', SourceTableName: TARGET,
     TargetWorkspaceId: provider.workspaceId, TargetViewId: target.viewId,
     MatchColumns: 'RECORD_KEY,CLIENT_KEY,DEPLOYMENT_KEY,ENVIRONMENT', SyncEnabled: false };
-  const f = { events: [], current: now, rows: [row], row, store, input };
+  const f = { events: [], current: now, rows: [row], row, store, input, config, checkpoint };
   const app = { datastore: () => assert.fail('checkpoint mutation'),
     zcql: () => ({ async executeZCQLQuery(statement) {
       f.events.push('owner');
@@ -51,8 +58,22 @@ function fixture(lib, status = 'Pending') {
           workspaceId: provider.workspaceId, orgId: provider.organizationId, columns: viewColumns('call') } };
       return new Response(JSON.stringify({ status: 'success', data }));
     } });
-  f.service = createAnalyticsSyncService({ store, config, adapter, now: () => f.current });
+  f.adapter = { ...adapter };
+  f.service = createAnalyticsSyncService({ store, config, adapter: f.adapter, now: () => f.current });
   return f;
+}
+
+async function finishImport(f, lib) {
+  const { parseOutboxRow, targetRow } = require(path.join(lib, 'facts'));
+  const data = targetRow(parseOutboxRow(f.store.rows[0], 'development'));
+  f.adapter.pollImport = async () => ({ state: 'complete', totalRows: 1, acceptedRows: 1, rejectedRows: 0 });
+  f.adapter.startReadback = async () => ({ jobId: '2001' });
+  f.adapter.pollReadback = async () => ({ state: 'complete', rows: [data] });
+  for (const expected of ['ReadbackSubmitted', 'CheckpointPending']) {
+    f.current += 30000;
+    assert.equal((await f.service.run()).state, expected);
+  }
+  return f.service.run();
 }
 
 test('the stamped successor checks the shared checkpoint before claim and after authorization', async t => {
@@ -87,6 +108,128 @@ test('the stamped successor checks the shared checkpoint before claim and after 
     retry.onGrant = null;
     assert.equal((await retry.service.run()).state, 'Submitted');
     assert.equal(retry.events.filter(event => event === 'POST').length, 1);
+  });
+
+  await t.test('stale or mixed sources stay untouched before a fresh, retry or expired claim', async () => {
+    const { makeBatchKey } = require(path.join(lib, 'facts'));
+    for (const status of ['Pending', 'RetryRequired', 'Claimed', 'mixed']) {
+      const f = fixture(lib, status === 'mixed' ? 'Pending' : status);
+      const row = f.store.rows[0];
+      if (status === 'mixed') {
+        f.store.rows.push(outboxRow({ RECORD_KEY: key('f'), CALL_KEY: key('f'), SOURCE_REVISION: previous }, '2'));
+      } else Object.assign(row, staleVersion());
+      if (status === 'Claimed') Object.assign(row, { CLAIM_COUNT: 1, BATCH_KEY: makeBatchKey([row]),
+        LEASE_EXPIRES_AT: '2026-08-24T12:05:59.000Z' });
+      const before = structuredClone(f.store.rows);
+      await assert.rejects(f.service.run(), { code: 'ANALYTICS_SOURCE_REVISION_MISMATCH' });
+      assert.deepEqual(f.store.rows, before);
+      assert.deepEqual(f.events, []);
+    }
+  });
+
+  await t.test('revision replacement with the same outbox key cannot survive claim or dispatch preparation', async () => {
+    for (const stage of ['claim', 'patchClaim', 'grant']) {
+      const f = fixture(lib);
+      const drift = () => Object.assign(f.store.rows[0], staleVersion());
+      if (stage === 'grant') f.onGrant = drift;
+      else {
+        const update = f.store[stage].bind(f.store);
+        f.store[stage] = async (...args) => {
+          f.store[stage] = update;
+          await update(...args);
+          return { ...drift() };
+        };
+      }
+      assert.equal((await f.service.run()).state, 'ReconciliationRequired');
+      assert.equal((await f.service.run()).state, 'Idle');
+      assert.equal(f.events.includes('POST'), false);
+      assert.equal(f.store.rows[0].OUTBOX_KEY, f.input.OUTBOX_KEY);
+    }
+  });
+
+  await t.test('a held source cannot starve polling, or let a stale issued Job advance a checkpoint', async () => {
+    const f = fixture(lib);
+    Object.assign(f.store.rows[0], staleVersion(), { SYNC_STATUS: 'Submitted', PROVIDER_JOB_ID: '1234',
+      PROVIDER_STATE: 'Submitted', BATCH_KEY: key('8'), EXPECTED_ROW_COUNT: 1 });
+    f.store.rows.push(outboxRow({ CLIENT_KEY: key('e'), SOURCE_REVISION: previous,
+      SOURCE_MODIFIED_AT: '2026-08-24T12:04:00.000Z' }, '2'));
+    const held = { ...f.store.rows[1] };
+    assert.equal((await finishImport(f, lib)).state, 'ReconciliationRequired');
+    assert.equal(f.store.rows[0].LAST_ERROR_CODE, 'ANALYTICS_SOURCE_REVISION_MISMATCH');
+    assert.deepEqual(f.store.rows[1], held);
+    assert.equal(f.store.checkpoints.size, 0);
+    assert.equal(f.store.rows.length, 2);
+    assert.deepEqual(f.events, ['claim', 'claim', 'claim']);
+  });
+
+  await t.test('rollup checks current call revisions and preserves superseded history', async () => {
+    for (const corrected of [true, false]) {
+      const f = fixture(lib);
+      const history = outboxRow({ SOURCE_REVISION: previous, SYNC_STATUS: 'Succeeded',
+        SOURCE_MODIFIED_AT: '2026-08-24T12:04:00.000Z',
+        ...(corrected ? {} : { CALL_KEY: key('f'), RECORD_KEY: key('f') }) }, '2');
+      f.store.rows.push({ ...history });
+      assert.equal((await f.service.run()).state, 'Submitted');
+      const result = await finishImport(f, lib);
+      assert.equal(result.state, corrected ? 'Succeeded' : 'ReconciliationRequired');
+      assert.deepEqual(f.store.rows[1], history);
+      assert.equal(f.store.checkpoints.size, corrected ? 1 : 0);
+      assert.equal(result.dailyMetricsEnsured, corrected ? 1 : 0);
+      assert.equal(f.events.filter(event => event === 'POST').length, 1);
+      if (corrected) assert.equal(JSON.parse(f.store.rows[2].PAYLOAD_JSON).TOTAL_CALLS_HANDLED, 1);
+    }
+  });
+
+  await t.test('a changed checkpoint revision after import cannot be adopted or overwritten', async () => {
+    const f = fixture(lib);
+    const { createCatalystStore } = require(path.join(lib, 'catalyst-store'));
+    const statements = [];
+    const durable = createCatalystStore({ datastore: () => assert.fail('unexpected insert'),
+      zcql: () => ({ async executeZCQLQuery(sql) {
+        statements.push(sql);
+        return [{ ...f.row, SOURCE_REVISION: previous, LAST_SOURCE_MODIFIED_AT: '2026-08-24T12:04:00.000Z' }];
+      } }) }, f.config);
+    f.store.upsertCheckpoint = durable.upsertCheckpoint;
+    assert.equal((await f.service.run()).state, 'Submitted');
+    assert.equal((await finishImport(f, lib)).state, 'ReconciliationRequired');
+    assert.equal(f.store.rows[0].LAST_ERROR_CODE, 'CHECKPOINT_OWNERSHIP_CONFLICT');
+    assert.equal(f.store.rows.length, 1);
+    assert.equal(statements.length, 1);
+    assert.match(statements[0], /^SELECT /);
+  });
+
+  await t.test('the actual checkpoint UPDATE fences revision drift even when VERSION is unchanged', async t => {
+    const { createCatalystStore } = require(path.join(lib, 'catalyst-store'));
+    const table = 'AnalyticsSyncCheckpoints';
+    for (const drift of [false, true]) {
+      const f = fixture(lib);
+      const db = new DatabaseSync(':memory:');
+      t.after(() => db.close());
+      const original = { ...f.row, VERSION: 0, SyncEnabled: 0 };
+      const columns = Object.keys(original).filter(name => name !== 'ROWID');
+      db.exec(`CREATE TABLE ${table} (ROWID INTEGER PRIMARY KEY, ${columns.join(', ')})`);
+      db.prepare(`INSERT INTO ${table} VALUES (10, ${columns.map(() => '?').join(', ')})`)
+        .run(...columns.map(name => original[name]));
+      const updates = [];
+      const store = createCatalystStore({ datastore: () => assert.fail('unexpected insert'),
+        zcql: () => ({ async executeZCQLQuery(sql) {
+          if (sql.startsWith('UPDATE ')) {
+            assert.equal(sql.split(' WHERE ')[1].split(' AND ').length, 5);
+            if (drift) db.prepare(`UPDATE ${table} SET SOURCE_REVISION = ?`).run(previous);
+            updates.push(db.prepare(sql).run().changes);
+            return [];
+          }
+          return db.prepare(sql).all().map(row => ({ ...row, SyncEnabled: row.SyncEnabled === 1 }));
+        } }) }, f.config);
+      const advance = store.upsertCheckpoint({ ...f.checkpoint, LAST_SOURCE_MODIFIED_AT: '2026-08-24T12:05:30.000Z' });
+      if (drift) await assert.rejects(advance, { code: 'CHECKPOINT_OWNERSHIP_CONFLICT' });
+      else assert.equal((await advance).VERSION, 1);
+      assert.deepEqual(updates, [drift ? 0 : 1]);
+      const stored = db.prepare(`SELECT * FROM ${table}`).get();
+      assert.equal(stored.SOURCE_REVISION, drift ? previous : revision);
+      assert.equal(stored.VERSION, drift ? 0 : 1);
+      if (drift) assert.equal(stored.LAST_SOURCE_MODIFIED_AT, original.LAST_SOURCE_MODIFIED_AT);
+    }
   });
 
   await t.test('a missing Job ID never reopens a submitted batch or strands a known Job', async () => {
@@ -140,6 +283,8 @@ test('the stamped successor checks the shared checkpoint before claim and after 
 
   await t.test('prior, duplicate, unbound and unavailable checkpoints hold before any claim', async () => {
     for (const change of [
+      f => { f.row.SOURCE_REVISION = previous; },
+      f => { delete f.row.SOURCE_REVISION; },
       f => { f.row.SourceTableName = 'AnalyticsSyncOutbox'; },
       f => { f.row.CHECKPOINT_KEY = null; },
       f => { f.row.CLIENT_KEY = key('e'); },
@@ -161,6 +306,7 @@ test('the stamped successor checks the shared checkpoint before claim and after 
 
   await t.test('drift during write authorization or a late final read cannot dispatch or retry', async () => {
     for (const change of [
+      f => { f.row.SOURCE_REVISION = previous; },
       f => { f.row.SourceTableName = 'AnalyticsSyncOutbox'; },
       f => { f.row.ROWID = '11'; },
       f => { f.rows = []; },

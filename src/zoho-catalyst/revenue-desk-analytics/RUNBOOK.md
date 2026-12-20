@@ -105,15 +105,28 @@ drains, retries or deletes anything from the predecessor.
 
 #### Shared checkpoint ownership during a successor import
 
-Budget two additional bounded reads of `AnalyticsSyncCheckpoints` per new
-or retryable import. Both queues derive the same checkpoint key. The first
-read precedes the claim. The second follows the target and credential checks,
-before the final lease check and import POST. Both look up `CHECKPOINT_KEY`
+Budget two additional bounded reads of `AnalyticsSyncCheckpoints` and
+one bounded batch reread per new or retryable import. Both queues derive
+the same checkpoint key. The first checkpoint read precedes the claim.
+After the target and credential checks, verify the entire claimed batch
+again, then its checkpoint, before the final lease check and import POST.
+Both checkpoint reads look up `CHECKPOINT_KEY`
 and the retained `CheckpointKey` together. Require either two empty results
 or the same physical owner with complete, inactive compatibility fields,
 the successor source and the exact destination. A table without those
 retained keys needs separate qualification. These checks cannot establish
 absence of pending predecessor work. Keep the disjoint-partition gate above.
+
+Require the installed `SOURCE_REVISION` on every new import row and its
+checkpoint. On `ANALYTICS_SOURCE_REVISION_MISMATCH`, reconcile the original
+producer and release before resuming. Never restamp a row. A preclaim hold
+still allows one bounded lookup for issued work. Verify an existing Job can
+finish polling without a repeat POST. Stale results cannot advance the
+checkpoint or generate daily metrics. Keep superseded calls in the history
+and require the latest version of each contributing call to match.
+For a retained successor checkpoint, verify the update binds `ROWID`,
+`CHECKPOINT_KEY`, `VERSION`, `SOURCE_REVISION` and `SourceTableName`.
+Revision drift alone must leave the watermark and version unchanged.
 
 Only unissued pending work, bounded pre-dispatch retries and expired claims
 with no submission attempt may start an import. An absent Job ID cannot

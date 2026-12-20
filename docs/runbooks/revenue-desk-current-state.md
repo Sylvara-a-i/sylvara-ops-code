@@ -1,5 +1,18 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Analytics revision checks
+
+The reporting owner now checks the [successor import and checkpoint](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#shared-checkpoint-ownership-during-a-successor-import)
+against the installed source revision. A mixed batch stays on hold before
+dispatch. Existing jobs can still be polled. Historical call versions
+remain available for comparison, while stale results cannot advance
+the checkpoint or supply new daily totals.
+
+Local execution of the generated update changed one matching row and
+zero rows after a revision change with the same version number. Confirm
+this behavior in isolated Development before importing. No hosted
+job, report, billing action or customer delivery was initiated.
+
 ## December 20, 2026 — Mail sender and signed challenge
 
 Development showed a verified sender and an authenticated domain. The
