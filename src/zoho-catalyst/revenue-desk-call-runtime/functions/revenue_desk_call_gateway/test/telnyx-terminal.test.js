@@ -6,6 +6,7 @@ const { generateKeyPairSync, sign } = require('node:crypto');
 const { canonicalJson, sha256, deploymentFact, callFact, createOutboxRow } = require('../lib/analytics-outbox');
 const { createRuntimeService, loadDeployment, resolverMetadata } = require('../lib/runtime-service');
 const { createAutomaticCutoffJobHandler } = require('../lib/job-handler');
+const { createSafeConsoleLogger } = require('../lib/logging');
 const { queryClientReport, isClientCallDetails, isTelnyxDraftDetails, telnyxDraftSnapshot,
   telnyxDraftCallbackRequests } = require('../lib/reporting');
 const { projectRawUsageEvidence } = require('../lib/raw-usage-evidence');
@@ -69,7 +70,7 @@ function signed(kind, facts, key) {
     key.privateKey).toString('hex') }];
 }
 
-function setup({ historical = false, legacyId = false, approvedZip = false, routeEvidenceRef,
+function setup({ historical = false, legacyId = false, approvedZip = false, routeEvidenceRef, actualStartAt,
   requestKindRequired = false,
   terminalSigner = terminal, operatorKey = operatorVerifier, observerKey = restorationVerifier, originalRoute,
   zipConfirmedAt = '2026-08-20T11:30:00.000Z' } = {}) {
@@ -167,7 +168,7 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
       // Mirror the two controller mutations represented by authorizationRows.
       row.COUNT_VERSION = 2;
       return authorizationRows(row, rows('CONFIGURATION_VERSION_TABLE')[index], company,
-        config.authorizationEventSecret, readback);
+        config.authorizationEventSecret, readback, actualStartAt);
     });
   }
   entries.clear();
@@ -3200,11 +3201,11 @@ test('signed intake requires the sealed receipt and analyzed call together at in
   }
 });
 
-function stopFixture({ approvedZip = false } = {}) {
+function stopFixture({ approvedZip = false, actualStartAt } = {}) {
   const operator = generateKeyPairSync('ed25519');
   const observer = generateKeyPairSync('ed25519');
   const originalRoute = id('original after-hours handling');
-  const f = setup({ approvedZip, originalRoute, operatorKey: operator.publicKey, observerKey: observer.publicKey });
+  const f = setup({ approvedZip, originalRoute, actualStartAt, operatorKey: operator.publicKey, observerKey: observer.publicKey });
   const { binding, admissionKey, terminalKey } = f.candidate();
   const readStop = async (reference, changes = {}) => signed('operator_stop',
     { ...reference, action: 'stop_admissions', observedAt: f.clock.value, ...changes }, operator);
@@ -5282,6 +5283,144 @@ test('private stop resolves concurrent signed requests to a single durable hold'
   assert.deepEqual(results.map(r => r.status), ['AdmissionsHeld', 'AdmissionsHeld']);
   assert.equal(f.receipts.length, 1);
   await assert.rejects(f.admit(1), evidenceHeld);
+});
+
+async function restorationJob(f, cutoffInput, logs = []) {
+  const job = createAutomaticCutoffJobHandler({
+    telnyxTerminal: { ...cutoffInput, includeManualRestoration: true },
+    catalystSdk: f.catalystSdk, environment: f.env, now: f.host.now, storeFactory: () => f.host.store,
+    artifactSourceRevision: f.host.config.sourceRevision,
+    logger: createSafeConsoleLogger({ log: line => logs.push(JSON.parse(line)) }),
+  });
+  let completed = 0;
+  const result = await job(retryJobRequest(f.env, { mode: 'automatic_cutoff' }),
+    { closeWithSuccess() { completed++; } });
+  assert.equal(completed, 1);
+  return result;
+}
+
+test('a one-time operator schedule rounds forward without extending admission or delaying a due check', async () => {
+  const { f, cutoffInput } = stopFixture({ actualStartAt: '2026-08-20T12:00:00.001Z' });
+  const plan = await restorationJob(f, cutoffInput);
+  assert.equal(plan.expiresAt, '2026-08-27T12:00:00.001Z');
+  assert.equal(plan.operatorSchedule.date, '2026-08-27');
+  assert.equal(plan.operatorSchedule.time, '12:00:01');
+  f.clock.value = Date.parse(plan.expiresAt);
+  const closed = await restorationJob(f, cutoffInput);
+  assert.equal(closed.manualRestoration.stoppedAt, plan.expiresAt);
+  await assert.rejects(f.admit(3), evidenceHeld);
+});
+
+test('private restoration Job exposes only confirmed closure work and logs no activation details', async () => {
+  const { f, cutoffInput, cutoff } = stopFixture();
+  const logs = [];
+  const expiresAt = f.deployment.EXPIRES_AT;
+  f.clock.value = Date.parse(expiresAt) - 1;
+  const plan = await restorationJob(f, cutoffInput, logs);
+  const { operatorSchedule, ...timing } = plan;
+  assert.deepEqual(timing, { status: 'AutomaticCutoffNotDue', expiresAt });
+  assert.ok(Object.isFrozen(operatorSchedule));
+  assert.equal(operatorSchedule.type, 'OneTime');
+  assert.equal(operatorSchedule.timeZone, 'UTC');
+  assert.equal(operatorSchedule.mode, 'automatic_cutoff');
+  assert.equal(operatorSchedule.retries, 0);
+  assert.equal(operatorSchedule.status, 'ScheduleUnverified');
+  assert.match(operatorSchedule.cronName, /^rdc[a-f0-9]{16}$/);
+  assert.match(operatorSchedule.jobName, /^rdj[a-f0-9]{16}$/);
+  const runAt = Date.parse(operatorSchedule.date + 'T' + operatorSchedule.time + 'Z');
+  assert.ok(runAt >= Date.parse(expiresAt) && runAt - Date.parse(expiresAt) < 1000);
+  assert.deepEqual(await cutoff({ includeManualRestoration: true }).checkAutomaticCutoff(), plan);
+  assert.deepEqual(await cutoff().checkAutomaticCutoff(), timing);
+  assert.equal(logs[0].state, 'AutomaticCutoffNotDue');
+  f.clock.value++;
+  const { store } = f.host;
+  const mutate = store.mutate.bind(store);
+  store.mutate = async (...args) => {
+    args[4](structuredClone(f.deployment));
+    throw new Error('expiry not persisted');
+  };
+  await assert.rejects(restorationJob(f, cutoffInput, logs), evidenceHeld);
+  assert.equal(f.deployment.TEST_STATUS, 'Live');
+  assert.equal(logs.some(row => row.event === 'manual_restoration_required'), false);
+  store.mutate = mutate;
+  const result = await restorationJob(f, cutoffInput, logs);
+  assert.equal(Object.hasOwn(result, 'operatorSchedule'), false);
+  const activationRef = id(canonicalJson(cutoffInput.binding));
+  assert.deepEqual(result.manualRestoration, {
+    requestId: id(JSON.stringify([purpose, 'manual-restoration/1', activationRef])), activationRef,
+    status: 'ManualRestorationRequired', action: 'restore_original_handling',
+    instruction: 'Check the original line now. Restore its approved handling if needed, then verify test forwarding is off.',
+    stoppedAt: expiresAt, stopReason: 'seven_day_limit_reached',
+  });
+  assert.ok(Object.isFrozen(result.manualRestoration));
+  assert.deepEqual(logs.at(-1), { level: 'info', event: 'manual_restoration_required', state: 'ManualRestorationRequired' });
+  const before = structuredClone(store.rows);
+  assert.deepEqual(await cutoff({ includeManualRestoration: true }).checkAutomaticCutoff(), result);
+  assert.equal(Object.hasOwn(await cutoff().checkAutomaticCutoff(), 'manualRestoration'), false);
+  assert.deepEqual(store.rows, before);
+  const second = f.candidate(1, { company: 'B' });
+  const other = await restorationJob(f, { ...cutoffInput, binding: second.binding });
+  assert.notEqual(other.manualRestoration.requestId, result.manualRestoration.requestId);
+});
+
+test('the 25th call immediately returns one restoration item across restart, late overshoot and expiry', async () => {
+  const { f, cutoffInput } = stopFixture();
+  const sources = { admissionRestoration: cutoffInput.automaticCutoff, includeManualRestoration: true };
+  for (let i = 1; i <= 23; i++) await f.connected(i);
+  assert.deepEqual(await f.connected(24, { sources }), { status: 'ConnectedIntakeHeld', duplicate: false });
+  await f.admit(25);
+  await f.admit(26);
+  const end = Date.parse(f.deployment.EXPIRES_AT);
+  f.clock.value = end - 1;
+  const { manualRestoration } = await f.run(25, { sources });
+  assert.equal(manualRestoration.stopReason, 'call_limit_reached');
+  assert.equal(manualRestoration.stoppedAt, new Date(end - 1).toISOString());
+  assert.deepEqual(await f.run(25), { status: 'ConnectedIntakeHeld', duplicate: true });
+  assert.deepEqual((await f.run(25, { sources })).manualRestoration, manualRestoration);
+  f.clock.value = end + 1;
+  assert.deepEqual((await f.run(26, { sources })).manualRestoration, manualRestoration);
+  const before = structuredClone(f.host.store.rows);
+  const result = await restorationJob(f, cutoffInput);
+  assert.deepEqual(result.manualRestoration, manualRestoration);
+  assert.equal(result.inFlightOvershoot, 1);
+  assert.deepEqual(f.host.store.rows, before);
+});
+
+test('a lost 25th count reply leaves the same private work available before terminal recovery', async () => {
+  const { f, cutoffInput } = stopFixture();
+  const sources = { admissionRestoration: cutoffInput.automaticCutoff, includeManualRestoration: true };
+  for (let i = 1; i <= 24; i++) await f.connected(i);
+  await f.admit(25);
+  const { store } = f.host;
+  const mutate = store.mutate.bind(store);
+  store.mutate = async (...args) => {
+    const row = await mutate(...args);
+    if (args[3] === 'COUNT_VERSION') {
+      store.mutate = mutate;
+      throw new Error('lost count reply');
+    }
+    return row;
+  };
+  await assert.rejects(f.run(25, { sources }), /lost count reply/);
+  const before = structuredClone(store.rows);
+  const result = await restorationJob(f, cutoffInput);
+  assert.equal(result.manualRestoration.status, 'ManualRestorationRequired');
+  assert.deepEqual(store.rows, before);
+  f.clock.value += 31_000;
+  assert.deepEqual((await f.run(25, { sources })).manualRestoration, result.manualRestoration);
+  assert.equal(f.deployment.HANDLED_COUNT, 25);
+});
+
+test('restoration projections cannot switch routes or claim an operator Stop as automatic', async () => {
+  const { f, control, cutoffInput } = stopFixture();
+  const source = f.admissionCandidate();
+  assert.throws(() => createRuntimeService({ ...f.host, telnyxTerminal: { ...source, includeManualRestoration: true,
+    admissionRestoration: { ...source.admissionRestoration, originalRoute: id('different') } } }), evidenceHeld);
+  await control().holdAdmissions();
+  f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+  const before = structuredClone(f.host.store.rows);
+  await assert.rejects(restorationJob(f, cutoffInput), evidenceHeld);
+  assert.deepEqual(f.host.store.rows, before);
 });
 
 test('private cutoff closes only the selected quiet test at 168 hours and recovers a lost response', async () => {

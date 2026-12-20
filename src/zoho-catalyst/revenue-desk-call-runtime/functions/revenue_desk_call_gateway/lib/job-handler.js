@@ -2,6 +2,7 @@
 
 const { loadJobConfig: loadStandardJobConfig, loadCutoffJobConfig } = require('./config');
 const { RevenueDeskError, invariant } = require('./errors');
+const { createSafeConsoleLogger } = require('./logging');
 const { createCatalystStore } = require('./catalyst-store');
 const { CatalystMailAdapter } = require('./catalyst-mail');
 const { createCrmReportDispatcher } = require('./crm-report-dispatch');
@@ -84,7 +85,9 @@ function createWorkerJobHandler(options = {}) {
 // Only a private bootstrap may bind this single activation. It is a separate
 // entry point, not a fifth mode of the installed worker or its retry scan.
 function createAutomaticCutoffJobHandler({ telnyxTerminal, ...options } = {}) {
+  const handoff = telnyxTerminal && Object.getOwnPropertyDescriptor(telnyxTerminal, 'includeManualRestoration');
   invariant(telnyxTerminal?.binding && telnyxTerminal.automaticCutoff
+    && (!handoff || (handoff.enumerable && handoff.value === true))
     && !options.terminalDraftReconcilerFactory, 'INVALID_RUNTIME_CONFIGURATION',
   'The private cutoff requires one isolated activation.', { httpStatus: 503 });
   return jobHandler(options, Object.freeze({ ...telnyxTerminal,
@@ -109,7 +112,7 @@ function jobHandler(options, cutoff) {
     catalystSdk = null,
     environment = process.env,
     now = Date.now,
-    logger = { info() {}, warn() {}, error() {} },
+    logger = cutoff?.includeManualRestoration ? createSafeConsoleLogger() : { info() {}, warn() {}, error() {} },
     storeFactory = createCatalystStore,
     serviceFactory = createRuntimeService,
     mailFactory = (app, config) => new CatalystMailAdapter({ app, config }),
@@ -140,7 +143,9 @@ function jobHandler(options, cutoff) {
         Object.freeze(app.config);
         const service = createRuntimeService({ config, now, store: storeFactory(app, config), telnyxTerminal: cutoff });
         const result = await service.checkAutomaticCutoff();
-        logger.info({ event: 'revenue_desk_worker_completed', mode, state: result.status });
+        logger.info(result.manualRestoration
+          ? { event: 'manual_restoration_required', state: result.manualRestoration.status }
+          : { event: 'revenue_desk_worker_completed', mode, state: result.status });
         if (context && typeof context.closeWithSuccess === 'function') context.closeWithSuccess();
         return result;
       }

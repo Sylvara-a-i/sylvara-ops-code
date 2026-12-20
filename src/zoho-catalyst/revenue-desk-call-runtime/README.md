@@ -108,7 +108,7 @@ update CRM, restore routing, deliver a report or authorize billing.
 ### Restoration after an automatic cutoff
 
 Use a separate private Development runtime for a quiet test. Supply
-`telnyxTerminal` with only the approved `binding`, `admissionKey`,
+`telnyxTerminal` with the approved `binding`, `admissionKey`,
 `terminalKey` and `automaticCutoff`. The last object holds the same
 `operatorKey`, `observerKey` and `originalRoute` as admission. Call
 `checkAutomaticCutoff()` without arguments at expiry and after the
@@ -147,6 +147,44 @@ the hosted conditional update and independent readback before use. Verify
 the wrong pool, a deployment parameter and any ordinary Job mode fail
 before storage access. Disable this private caller to contain a failure
 and preserve the original cutoff.
+
+#### Prepare the operator to restore the line
+
+In the private bootstrap only, set `includeManualRestoration: true` on
+the activation's `telnyxTerminal` object before constructing the cutoff
+service or its dedicated Job handler. On the separate terminal service,
+set the same flag alongside the verified `admissionRestoration` before
+processing calls with `settle()`. Leave it absent for the original result
+shape. Never pass a deployment, route or flag as a Job parameter.
+
+1. After verified activation, read `checkAutomaticCutoff()` directly in
+   the private operator process. While the test is open, `operatorSchedule`
+   is a proposal marked `ScheduleUnverified`. Assign an operator to monitor
+   both limits. A successful Job alone cannot tell the operator when to act.
+2. Only after approval, use the [one-time console schedule](https://docs.catalyst.zoho.com/en/job-scheduling/help/implementation/submit-job-predefined-cron/)
+   on the isolated Function pool. Select UTC explicitly. Copy the proposed
+   date, time, cron and Job names, zero retries and sole parameter
+   `mode=automatic_cutoff`. Verify one matching target and next run by
+   independent readback. Check for an existing schedule after any uncertain
+   response. Keep the shared retry worker unchanged.
+3. The console uses whole seconds. Round up for this check only. Admission
+   ends at the exact 168-hour deadline or the 25th distinct connected call,
+   whichever comes first. Avoid copying numeric timestamps between the
+   [older SDK example](https://docs.catalyst.zoho.com/en/sdk/nodejs/v2/job-scheduling/cron/create-one-time-cron/)
+   and the [dynamic cron example](https://docs.catalyst.zoho.com/en/job-scheduling/help/implementation/submit-job-dynamic-cron/).
+4. At either limit inspect `manualRestoration` immediately. After an
+   uncertain count or missing result, read the same activation with
+   `checkAutomaticCutoff()`. The stored cutoff identifies one pending
+   action by `requestId` and preserves the original reason and time across
+   late calls. Verify the original handling and remove only test forwarding.
+   Preserve unrelated forwarding. Reconcile before any repeat action.
+
+The Job logs only the restoration event and state when action is required.
+Keep the detailed result private. Neither the event nor the pending item
+proves notification, human acknowledgment or carrier restoration. Verify
+the line independently below. If the scheduled target or time is wrong,
+hold admissions, reconcile the original line and contain only the isolated
+schedule. Do not run an unattended test without a verified operator handoff.
 
 #### Check the original line before the last call settles
 

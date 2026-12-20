@@ -121,10 +121,17 @@ test('private cutoff rejects worker modes, target overrides and mismatched hosts
   assert.throws(() => createAutomaticCutoffJobHandler(), { code: 'INVALID_RUNTIME_CONFIGURATION' });
   assert.throws(() => createAutomaticCutoffJobHandler({ ...options, terminalDraftReconcilerFactory() {} }),
     { code: 'INVALID_RUNTIME_CONFIGURATION' });
+  assert.throws(() => createAutomaticCutoffJobHandler({ ...options,
+    telnyxTerminal: { ...options.telnyxTerminal, includeManualRestoration: 'true' } }),
+  { code: 'INVALID_RUNTIME_CONFIGURATION' });
+  assert.throws(() => createAutomaticCutoffJobHandler({ ...options,
+    telnyxTerminal: Object.defineProperty({ ...options.telnyxTerminal }, 'includeManualRestoration', { value: true }) }),
+  { code: 'INVALID_RUNTIME_CONFIGURATION' });
   const handler = createAutomaticCutoffJobHandler(options);
   const invalid = { code: 'INVALID_JOB_PARAMETER' };
   for (const input of [{}, { mode: 'retry_scan' }, { mode: 'reconcile_deployment', deployment_id: 'deployment_A' },
     { ...params, deployment_id: 'deployment_A' }, { ...params, binding: '{}' }, { ...params, sourceRevision: SOURCE_REVISION },
+    { ...params, includeManualRestoration: 'true' }, { ...params, requestId: 'a'.repeat(64) },
     Object.defineProperty({ ...params }, 'target', { value: 'other' })]) {
     await assert.rejects(handler(request({ getAllJobParams: () => input }), {}), invalid);
   }
