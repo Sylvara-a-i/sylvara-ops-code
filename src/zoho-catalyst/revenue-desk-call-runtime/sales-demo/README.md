@@ -1482,6 +1482,56 @@ request creation and during Mail login. Verify no new affected action,
 exactly one applicable disconnect and no resend on a cold worker. Keep
 the original tablet package and the private sign-in separate.
 
+#### Private settlement after the call
+
+Use this optional path only for one separately approved internal visit.
+The original synchronous path remains the default. A previous signature
+does not cover a worker. The signed proposal must include a frozen
+`terminal` binding with the same project and authorization window,
+the Function pool and target IDs, and a unique Job name. The project
+must support the reviewed runtime and two independent storage roles.
+
+1. Collect the callback library with `voice_host_files()` and the separate
+   Job library with `terminal_job_files()`. Neither includes installation
+   configuration. Review the source revision, the Job runtime and capacity,
+   the maximum number of reads, storage, time and all charges before use.
+   Never repurpose a diagnostic or submit Jobs from an incoming event.
+2. Bind `createTerminalJob(settings, { initialize })` privately to
+   `demo_terminal_check`. Pass the approved voice settings and the SDK
+   initializer. Use a single API invocation with only the mode
+   `settle_visit`, zero retries, no custom headers and no notification URL.
+   The runtime must supply its own identity and remaining execution time.
+   The Job checks its running record before claiming the visit and again
+   at pickup and dispatch. Keep its scheduler access separate from the
+   callback, tablet, alias and receipt libraries.
+3. Start the Job just before the internal call. Allow up to 600 polls,
+   spaced at least half a second apart. The worker reserves a single
+   encrypted slot before it starts reading. The callback requires this
+   slot before answering and before starting the assistant. The shortest
+   observed window must cover the configured maximum call plus 15 seconds.
+   A stored claim alone cannot guarantee the worker is still running.
+   Keep an independent monitor and confirm the actual remaining budget.
+4. After the signed events and confirmed intake arrive, the Job binds its
+   pickup to that exact call and four stored facts. The final callback
+   checks the receipt before acknowledging the handoff. The Job rechecks
+   the original authorization and ownership before creating a request or
+   submitting Mail. Disconnect and refusal stay synchronous. Verify the
+   request, submission, separate inbox receipt and iPad result individually.
+5. On a missing pickup, timeout or lost response, inspect the original
+   Job, encrypted progress and delivery claims. Keep the visit closed to
+   further calls. Never submit a replacement Job. Private reconciliation
+   on the scheduled path requires the original matching pickup. It cannot
+   turn a missing or conflicting worker into authority to send.
+
+Before installation run the terminal identity, handoff, callback and
+package tests. In an isolated trial measure the entire signed webhook
+round trip and Job pickup under load. Include cold start, a stop during
+the visit, loss after pickup, the three possible last inputs and revoked
+access during Mail login. Confirm no duplicate submission and preserve
+the original evidence. Withhold admission if the measured budget is
+insufficient. To roll back, withdraw the visit, verify disconnection and
+reconcile any claimed operation before removing the private bindings.
+
 #### Private command connection
 
 The [transport](development-voice-commands.js) belongs only in the

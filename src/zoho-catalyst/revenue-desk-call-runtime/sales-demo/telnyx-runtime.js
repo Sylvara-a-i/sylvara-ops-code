@@ -92,6 +92,8 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   const progress = (handoff || receiptOnly) && createProgress({ effects, seal, release, step, put, voice, ledger,
     index, now, startParameters });
   const mail = progress && createMailProgress({ config, ledger, progress, step, put });
+  const terminal = t.terminal;
+  if (terminal) check(development && recovery && progress);
   async function read(reader, ref, Empty = PendingRead) {
     let rows;
     try { rows = await bounded(() => reader(Object.freeze(ref)), timeoutMs); }
@@ -297,8 +299,9 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       const { plan, state } = await recover(key, null, true, { visitKey, revision });
       requireTarget();
       if (!state.created || !state.ended || !state.hangup || !state.intake) return 'waiting';
+      if (terminal) await terminal.requirePickup(progress, key, state);
       settling = key;
-      return await settle(key, plan, { requireTarget });
+      return await settle(key, plan, { requireTarget, terminalState: state });
     } catch (error) {
       // Incomplete reads can be checked again. Once joined, conflicting
       // evidence must stop later callbacks just as it does on redelivery.
@@ -407,7 +410,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       }) === revision);
       // A withdrawal can land during the final consent and assignment reads.
       // Include the tablet Stop in the same snapshot as the dispatch permit.
+      const ready = terminal && (action === 'answer' || action === 'ai_assistant_start')
+        ? await terminal.requireReady(progress) : null;
       await t.requirePermit(signal, true);
+      ready?.();
       signal.throwIfAborted();
       t.current();
       withinDeadline();
@@ -563,7 +569,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       { admissionKey, callbackNumber, confirmedAt, status: 'final_confirmed' }));
   }
 
-  async function settle(key, plan, { readOnly = false, signal, requireTarget } = {}) {
+  async function settle(key, plan, { readOnly = false, signal, requireTarget, terminalState } = {}) {
     signal?.throwIfAborted();
     check(!step(key, 'blocked'));
     const started = step(key, 'started');
@@ -629,6 +635,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         check(isDeepStrictEqual(await verifyConversation(key, created.conversation, true), info));
         await verifySettlement(key, plan, confirmed);
         await progress.requireClear(key);
+        if (terminal) await terminal.requirePickup(progress, key, terminalState, true);
         await t.requirePermit();
         requireTarget?.();
         await effects.commit('request', mapping.operationKey, row.payloadDigest, row.report);
@@ -670,6 +677,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
           await reconfirm();
           if (mail) check(await effects.verifyNotification(ledger.current(plan)) === dispatchOwner);
           await verifyCarrier(plan);
+          if (terminal) await terminal.requirePickup(progress, key, terminalState, true);
           if (progress) await progress.requireClear(key);
         });
         if (development) await t.requirePermit(undefined, true);
@@ -719,6 +727,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       stagedKey = key;
       if (progress) await progress.save(key, 'intake', fields);
       put(key, 'intake', fields);
+      if (terminal) return await terminal.observe(progress, key, true);
       if (progress) await recover(key, null, true);
       return await settle(key, plan);
     } catch (error) {
@@ -774,6 +783,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       } else if (!saved) {
         check(type === 'call.initiated' && payload.direction === 'incoming');
         if (development) await t.requirePermit();
+        if (terminal) await terminal.requireReady(progress);
         const original = progress && await tablet.recoverIncoming(payload.from, payload.to, at);
         const candidate = original ? original.plan : restore(ledger.lineVisit(lineKey(keySecret, payload.to)));
         if (original) {
@@ -815,6 +825,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         if (type === 'call.conversation.ended') await disconnect(event, key);
         if (['call.hangup', 'call.conversation.ended', 'call.conversation.created'].includes(type)
           && !step(key, 'blocked')) {
+          if (terminal) return await terminal.observe(progress, key);
           const row = ledger.current(plan);
           if (!row?.status) return await settle(key, plan);
           const winner = await effects.verifyNotification(row);
@@ -843,6 +854,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         put(key, type, { ...stamp, normal: payload.hangup_cause === 'normal_clearing' });
         if (progress) {
           await progress.save(key, 'hangup', step(key, type));
+          if (terminal) {
+            if (step(key, 'blocked') || !step(key, 'call.gather.ended')) return 'stopped';
+            return await terminal.observe(progress, key);
+          }
           await recover(key, event, true);
         }
         if (step(key, 'blocked') || !step(key, 'call.gather.ended')) return 'stopped';
@@ -867,6 +882,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
           if (progress) await progress.save(key, 'created', { stamp: step(key, type),
             sessionId: event.sessionId, legId: event.legId, conversationId: payload.conversation_id });
         }
+        if (terminal) return await terminal.observe(progress, key);
         if (progress) await recover(key, event, true);
         return await settle(key, plan);
       }
@@ -1046,6 +1062,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   // Only a readResult projection is available to the receipt worker. It may
   // persist a verified inbox observation, never bind a visit or drive a call.
   if (receiptOnly) return Object.freeze({ tablet: Object.freeze({ readResult: tablet.readResult }) });
+  if (terminal?.run) return Object.freeze({ settleVisit: () => terminal.run(progress, reconcileTerminal) });
   return Object.freeze({ receive, tool, ...(inspect ? { inspect } : {}), ...(tablet ? { tablet } : {}),
     ...(recovery ? { reconcileTerminal } : {}) });
 }

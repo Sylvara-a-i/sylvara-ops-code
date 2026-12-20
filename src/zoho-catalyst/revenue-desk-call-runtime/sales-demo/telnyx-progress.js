@@ -63,6 +63,20 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
     };
   }
 
+  // A single bounded read identifies a complete cohort. The worker still
+  // has to hydrate and validate the original call before any business effect.
+  async function terminal(callKey, expected) {
+    const rows = await effects.readProgressBatch({ callKey, group: 'terminal' });
+    const facts = ['created', 'ended', 'hangup', 'intake'].map(name => {
+      const value = observation(callKey, rows, name);
+      if (expected) check(same(value, expected[name]));
+      return value;
+    });
+    if (facts.includes(null)) return null;
+    check(facts[2].normal === true);
+    return seal('terminal-cohort/1', callKey, release, JSON.stringify(facts));
+  }
+
   async function save(callKey, stage, value, command, signal) {
     signal?.throwIfAborted();
     const content = encode(callKey, stage, value, command);
@@ -202,7 +216,7 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
     return { playback, playing, gather, start, created, ended, hangup, intake };
   }
 
-  return Object.freeze({ address, load, loadMail, save, requireClear, requireWarningTarget, accepted, hydrate });
+  return Object.freeze({ address, load, loadMail, terminal, save, requireClear, requireWarningTarget, accepted, hydrate });
 }
 
 module.exports = { createProgress, progressCodec };

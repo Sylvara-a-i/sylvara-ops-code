@@ -1,5 +1,22 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Private settlement worker
+
+The [separate Development Job](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-settlement-after-the-call)
+must claim the exact visit before the scheduled path may answer or start
+the assistant. The callback records signed facts and verifies pickup.
+Only the private worker or verified recovery can complete that pickup.
+Fresh reads before the request and Mail submission check for withdrawn
+permission, missing ownership or changed facts.
+
+Synthetic tests exercised all three final input orders, lost ownership,
+stopped workers, duplicate execution and a lost acknowledgment. They
+produced one request and one submission on success. Development inventory
+confirmed the existing pool and no installed settlement target. Verify
+effective roles, runtime capacity, cost, recovery from a real process
+exit, callback deadlines and independent delivery before use. No Job
+was installed, submitted or scheduled.
+
 ## December 20, 2026 — Fewer active visit reads
 
 The demo worker now reads the unique successor and the sealed telephone

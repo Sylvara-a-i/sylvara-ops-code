@@ -18,7 +18,9 @@ const ACTION = new Map([['playback', 'playback_start'], ['gather', 'gather'], ['
 const STAGE = new Map([...ACTION].map(([stage, action]) => [action, stage]));
 const CALL_PROGRESS = ['playback', 'playing', 'gather', 'digit', 'started', 'created', 'ended', 'hangup', 'intake'];
 const MAIL_PROGRESS = ['mail_claim', 'mail_result', 'mail_inbox', 'mail_office'];
-const PROGRESS = new Set([...CALL_PROGRESS, ...MAIL_PROGRESS, 'prepared', 'assigned', 'blocked', 'disconnect']);
+const TERMINAL_PROGRESS = ['created', 'ended', 'hangup', 'intake'];
+const PROGRESS = new Set([...CALL_PROGRESS, ...MAIL_PROGRESS, 'prepared', 'assigned', 'blocked', 'disconnect',
+  'terminal_worker', 'terminal_pickup']);
 const COMMAND_FIELDS = ['visitKey', 'legRef', 'binding', 'owner'];
 const ANSWER_KEYS = ['visit', 'identity', 'release', 'revision', 'eventId', 'eventDigest', 'binding'];
 const TIMES = ['prepared', 'initiatedAt', 'commandAt', 'acknowledgedAt'];
@@ -59,8 +61,8 @@ function checkedProgress(stage, content, command) {
   return Object.freeze({ content, command });
 }
 
-function createCatalystEffects(options, insert = insertEffectOnce) {
-  return createEffects(options, insert, false);
+function createCatalystEffects(options, insert = insertEffectOnce, requireWorker) {
+  return createEffects(options, insert, false, undefined, requireWorker);
 }
 
 // The cold tablet has no writer. Only the separate signed-event listener
@@ -114,7 +116,8 @@ function isAssignmentEffects(store, projectId, callKey, keySecret) {
   return !!pin && store.projectId === projectId && pin.callKey === callKey && pin.keySecret === keySecret;
 }
 
-function createEffects({ environment, table, writer, auditor, keySecret, timeoutMs }, insert, aliasOnly, assignmentKey) {
+function createEffects({ environment, table, writer, auditor, keySecret, timeoutMs }, insert, aliasOnly, assignmentKey,
+  requireWorker) {
   const reader = aliasOnly && !writer;
   const app = writer?.app;
   const projectId = reader ? auditor?.config?.projectId : writer?.projectId;
@@ -133,6 +136,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
   const budget = createReceiptBudget({ projectId, timeoutMs, digest, seal, callOperation, queryRows, insertAndRead });
 
   function requireTarget() {
+    requireWorker?.();
     check(app?.config === writerConfig && auditor.config === auditConfig);
   }
 
@@ -487,8 +491,8 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
   // Read only one phase of one call. Keep revocation, assignment and
   // disconnect checks separate and fresh at each decision boundary.
   async function readProgressBatch({ callKey, group }) {
-    check(isCall(callKey) && (group === 'call' || group === 'mail'));
-    const stages = group === 'call' ? CALL_PROGRESS : MAIL_PROGRESS;
+    check(isCall(callKey) && (group === 'call' || group === 'mail' || (group === 'terminal' && !aliasOnly)));
+    const stages = group === 'call' ? CALL_PROGRESS : group === 'terminal' ? TERMINAL_PROGRESS : MAIL_PROGRESS;
     const operations = stages.map(stage => callOperation('progress/' + stage, callKey));
     // ZCQL allows five WHERE conditions. Require every bounded read to
     // succeed and match its own keys before restoring any command.

@@ -1,0 +1,135 @@
+'use strict';
+
+const { randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
+const { check } = require('./ledger');
+const { exact } = require('./evidence');
+const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
+
+const MAX_POLLS = 600;
+const INTERVAL_MS = 500;
+const RESERVE_MS = 15_000;
+
+// The signed decision binds one prestarted Function Job. This protocol
+// never submits a Job from a webhook. It only transfers a complete set of
+// immutable observations to a separately verified, already running worker.
+function terminalHandoff(settings, requirePermit, worker) {
+  const { selector, permit, terminal, now } = settings;
+  const { projectId, operator, visitKey, revision } = selector;
+  const { poolId, functionId, jobName, opensAt, expiresAt } = terminal;
+  const { maxCallMs } = settings.telnyx.watchdog;
+  const decision = keyedDigest(settings.keySecret, 'demo-terminal/1', [
+    projectId, operator, visitKey, revision, poolId, functionId, jobName, opensAt, expiresAt,
+    permit.rowId, permit.review.sourceRevision, permit.review.decisionDigest,
+  ]);
+  function current() {
+    const at = now();
+    check(Number.isSafeInteger(at) && at >= opensAt && at < expiresAt);
+    return at;
+  }
+
+  async function owner(progress, address) {
+    const saved = await progress.load(address, 'terminal_worker');
+    exact(saved, ['decision', 'job', 'nonce', 'startedAt', 'until']);
+    check(Number.isSafeInteger(saved.startedAt) && saved.startedAt >= opensAt && saved.startedAt <= current()
+      && Number.isSafeInteger(saved.until) && saved.until > saved.startedAt && saved.until <= expiresAt
+      && saved.until - saved.startedAt <= (MAX_POLLS - 1) * INTERVAL_MS);
+    check(saved.decision === decision && typeof saved.job === 'string' && /^[1-9][0-9]{0,29}$/.test(saved.job)
+      && typeof saved.nonce === 'string'
+      && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(saved.nonce));
+    return saved;
+  }
+
+  // An approval alone cannot prove that a worker actually started. The
+  // shortest of the host, visit and polling windows must cover the whole
+  // permitted call plus time to pick it up and settle it.
+  async function requireReady(progress) {
+    const claim = await owner(progress, progress.address(visitKey, revision));
+    const fresh = () => check(current() + maxCallMs + RESERVE_MS < claim.until);
+    fresh();
+    return fresh;
+  }
+
+  async function pickedUp(progress, key, cohort) {
+    current();
+    const receipt = await progress.load(key, 'terminal_pickup');
+    if (receipt === null) return false;
+    exact(receipt, ['decision', 'job', 'nonce', 'startedAt', 'until', 'cohort']);
+    const address = progress.address(visitKey, revision);
+    const winner = await owner(progress, address);
+    check(receipt.decision === decision && receipt.cohort === cohort
+      && receipt.job === winner.job && receipt.nonce === winner.nonce
+      && receipt.startedAt === winner.startedAt && receipt.until === winner.until
+      && (!worker || worker.id === winner.job));
+    check(await progress.load(address, 'assigned') === key);
+    await progress.requireClear(key);
+    current();
+    return true;
+  }
+
+  // A private recovery can finish an observed pickup. It cannot replace
+  // a missing worker, a changed assignment or even one changed fact.
+  async function requirePickup(progress, key, state, dispatch = false) {
+    if (worker && dispatch) await worker.running();
+    const cohort = await progress.terminal(key, state);
+    check(cohort && await pickedUp(progress, key, cohort));
+  }
+
+  // A missing pickup permits only a fresh read of the same signed event.
+  // Never fall back to inline dispatch. The worker may have won already.
+  async function observe(progress, key, tool = false) {
+    const cohort = await progress.terminal(key);
+    if (!cohort) return 'waiting';
+    const deadline = performance.now() + 1500;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      if (await pickedUp(progress, key, cohort)) return tool ? 'waiting' : 'observed';
+      if (attempt === 5 || performance.now() + 200 >= deadline) break;
+      await delay(200);
+    }
+    return tool ? 'hold' : 'retry_delivery';
+  }
+  if (!worker) return Object.freeze({ observe, requirePickup, requireReady });
+
+  async function run(progress, reconcile) {
+    const address = progress.address(visitKey, revision);
+    // A second invocation, even with identical scheduler metadata, cannot
+    // inherit the right to poll or settle a previous execution.
+    check(await worker.running() > RESERVE_MS);
+    await requirePermit(undefined, true);
+    const startedAt = current();
+    const until = Math.min(expiresAt, startedAt + worker.verify(), startedAt + (MAX_POLLS - 1) * INTERVAL_MS);
+    check(startedAt + maxCallMs + RESERVE_MS < until);
+    const claim = { decision, job: worker.id, nonce: randomUUID(), startedAt, until };
+    await progress.save(address, 'terminal_worker', claim);
+    let key;
+    for (let poll = 0; poll < MAX_POLLS; poll++) {
+      if (poll) await delay(INTERVAL_MS);
+      check(worker.verify() > RESERVE_MS && current() < until);
+      if (poll && poll % 10 === 0) await requirePermit();
+      if (!key) {
+        const assigned = await progress.load(address, 'assigned');
+        if (assigned === null) continue;
+        check(typeof assigned === 'string' && /^call_[a-f0-9]{64}$/.test(assigned));
+        key = assigned;
+      }
+      const cohort = await progress.terminal(key);
+      if (!cohort) continue;
+      check(await worker.running() > RESERVE_MS);
+      const winner = await owner(progress, address);
+      check(winner.job === claim.job && winner.nonce === claim.nonce);
+      check(await progress.load(address, 'assigned') === key);
+      await progress.requireClear(key);
+      await requirePermit();
+      check(worker.verify() > RESERVE_MS);
+      await progress.save(key, 'terminal_pickup', { ...claim, cohort });
+      // This acknowledges responsibility only. The existing reconciler
+      // still verifies consent, the original leg, confirmation and send claims.
+      check(worker.verify() > 0);
+      return reconcile({ projectId, operator, visitKey, revision });
+    }
+    return 'hold';
+  }
+  return Object.freeze({ run, requirePickup });
+}
+
+module.exports = { terminalHandoff };

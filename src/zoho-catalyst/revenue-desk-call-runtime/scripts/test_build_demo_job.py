@@ -332,6 +332,7 @@ class DevelopmentBuildTests(unittest.TestCase):
         self.assertIn("sales-demo/notifications.js", files)
         self.assertIn("sales-demo/telnyx-callbacks.js", files)
         self.assertIn(builder.VOICE_COMMANDS, files)
+        self.assertIn(builder.TERMINAL_HANDOFF, files)
         self.assertFalse(any(".." in Path(name).parts or Path(name).is_absolute()
                              or name.endswith("-binding.json") or name.startswith((
                                  "sales-demo/lead-", "sales-demo/alias-", "sales-demo/development-job/"))
@@ -365,6 +366,7 @@ class DevelopmentBuildTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "Unexpected Mail challenge export"):
                 builder.voice_mail_source(modified)
         for sources in (builder.VOICE_HOST_SOURCES - {builder.RECEIPT_SCHEMA},
+                        builder.VOICE_HOST_SOURCES - {builder.TERMINAL_HANDOFF},
                         builder.VOICE_HOST_SOURCES - {builder.VOICE_PERMIT},
                         builder.VOICE_HOST_SOURCES - {builder.VOICE_COMMANDS},
                         builder.VOICE_HOST_SOURCES - {builder.VOICE_MAIL},
@@ -373,6 +375,37 @@ class DevelopmentBuildTests(unittest.TestCase):
                 builder.voice_host_files()
         with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
             builder.voice_host_files()
+
+    def test_terminal_job_loads_only_as_a_separate_unbound_library(self):
+        files = builder.terminal_job_files()
+        self.assertEqual(files, builder.terminal_job_files())
+        self.assertEqual(files.keys(), builder.TERMINAL_JOB_SOURCES)
+        private = {builder.TERMINAL_JOB, builder.TERMINAL_IDENTITY, builder.JOB_IDENTITY}
+        voice = builder.voice_host_files()
+        self.assertEqual(files.keys() - voice.keys(), private)
+        self.assertEqual({name: content for name, content in files.items() if name not in private}, voice)
+        self.assertEqual({name for name in files if name.startswith("sales-demo/development-job/")}, private)
+        for library in (builder.alias_host_files(), builder.assignment_host_files(), builder.linked_reader_files()):
+            self.assertTrue(library.keys().isdisjoint(private | {builder.TERMINAL_HANDOFF}))
+        self.smoke_library(files, """
+            const assert = require('node:assert/strict');
+            const library = require('./sales-demo/development-job/terminal');
+            assert.deepEqual(Reflect.ownKeys(library), ['createTerminalJob']);
+            assert.equal(library.createTerminalJob(), undefined);
+            const mail = require('./sales-demo/development-mail-transport');
+            assert.deepEqual(Reflect.ownKeys(mail), ['createDevelopmentMailSender']);
+        """)
+
+    def test_terminal_job_refuses_missing_verifiers_or_an_extra_job(self):
+        for missing in (builder.TERMINAL_IDENTITY, builder.JOB_IDENTITY, builder.TERMINAL_HANDOFF,
+                        builder.VOICE_HOST, builder.TRANSPORT, builder.RECEIPT_SCHEMA):
+            sources = builder.TERMINAL_JOB_SOURCES - {missing}
+            with patch.object(builder, "TERMINAL_JOB_SOURCES", sources), self.assertRaises(SystemExit):
+                builder.terminal_job_files()
+        for extra in (builder.READER_ENTRY, builder.MAIL_CONNECTION_ENTRY, builder.OPERATOR_ENTRY):
+            sources = builder.TERMINAL_JOB_SOURCES | {extra}
+            with patch.object(builder, "TERMINAL_JOB_SOURCES", sources), self.assertRaises(SystemExit):
+                builder.terminal_job_files()
 
     def test_linked_reader_loads_from_only_its_reviewed_files(self):
         files = builder.linked_reader_files()
@@ -487,6 +520,8 @@ class DevelopmentBuildTests(unittest.TestCase):
                     self.assertNotIn(builder.ALIAS_HOST, names)
                     self.assertNotIn(builder.VOICE_HOST, names)
                     self.assertNotIn(builder.VOICE_MAIL, names)
+                    self.assertTrue(names.isdisjoint({builder.TERMINAL_JOB, builder.TERMINAL_IDENTITY,
+                                                      builder.TERMINAL_HANDOFF}))
                     self.assertEqual("sales-demo/catalyst-effect-records.js" in names, not (enrollment or connection))
                     for isolated in ("development-mail", "development-mail-transport", "alias-review", "alias-webhook",
                                      "alias-challenge-send", "lead-visit"):
