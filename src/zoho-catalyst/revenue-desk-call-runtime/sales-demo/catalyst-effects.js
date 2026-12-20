@@ -441,16 +441,17 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     return Object.freeze({ owner: command.OWNER, binding: command.BINDING });
   }
 
-  // A second worker can recognize the original pending playback, but only
-  // its owner can write the provider acknowledgment or issue the command.
-  async function requirePlaybackReservation({ visitKey, callKey, legRef }) {
+  // A second worker can recognize pending playback or Gather, but only
+  // the owner can write the provider acknowledgment or issue the command.
+  async function requireMediaReservation(action, { visitKey, callKey, legRef }) {
     check(isCall(callKey) && isKey(visitKey) && isKey(legRef));
-    const action = 'playback_start';
     const command = await read(digest('command', action, visitKey));
     const reservation = { owner: command.OWNER, binding: command.BINDING };
     await verifyCommand(action, callKey, { visitKey, legRef, ...reservation });
     return Object.freeze(reservation);
   }
+  const requirePlaybackReservation = ref => requireMediaReservation('playback_start', ref);
+  const requireGatherReservation = ref => requireMediaReservation('gather', ref);
 
   // An early answered event can ask the carrier to deliver again. Reading
   // both sealed reservations never transfers ownership of the answer POST.
@@ -723,7 +724,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     commit, claimCommand, claimNotification, recordAliasArrival,
     reserveInboxCheck: budget.reserveInboxCheck, readInboxClosed: budget.readInboxClosed,
     recordAnswer, readAnswer, recordProgress, stopCall, stopReservedLeg, requireOpen, requireMonitor,
-    requirePendingCommand, requireStartReservation, requirePlaybackReservation, requireAnswerReservation,
+    requirePendingCommand, requireStartReservation, requirePlaybackReservation, requireGatherReservation, requireAnswerReservation,
     requireUnclaimedRequest });
 }
 

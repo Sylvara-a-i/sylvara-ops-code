@@ -77,7 +77,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     && ['readAnsweredCall', 'readProgress', 'readProgressBatch']
       .every(name => typeof effects[name] === 'function'));
   if (handoff) check(['recordAnswer', 'readAnswer', 'stopCall', 'stopReservedLeg', 'requireOpen', 'requireMonitor',
-    'requireStartReservation', 'requirePlaybackReservation']
+    'requireStartReservation', 'requirePlaybackReservation', 'requireGatherReservation']
       .every(name => typeof effects[name] === 'function'));
   const { seal, release, verifyCarrier } = assignmentRelease(config, read);
   const identity = event => seal('identity', connectionId, event.sessionId, event.legId, event.controlId);
@@ -239,20 +239,31 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       && (!Object.hasOwn(payload, 'to') || payload.to === plan.route.receivingLine));
   }
 
-  // The provider can start playback or a conversation before the command
+  // Playback, keypad or conversation events may arrive before the command
   // owner saves its reply. Wait only on the original immutable pair, then
   // recover the whole call again. A reservation alone never advances it.
   async function awaitAcceptance(key, event, { plan, state }, received) {
     const { payload } = event;
-    const playback = event.type === 'call.playback.started';
-    const stage = playback ? 'playback' : 'started';
     requireEndpoints(payload, plan);
-    if (playback) check(payload.media_name === noticeMediaName && payload.overlay === false);
-    else {
+    let stage, requireReservation;
+    if (event.type === 'call.playback.started') {
+      check(payload.media_name === noticeMediaName && payload.overlay === false);
+      stage = 'playback';
+      requireReservation = effects.requirePlaybackReservation;
+    } else if (event.type === 'call.dtmf.received' || event.type === 'call.gather.ended') {
+      check(state.playing && event.at > state.playing.at + plan.route.noticeDurationMs);
+      if (event.type === 'call.dtmf.received') check(payload.digit === '1');
+      else check(payload.status === 'valid' && payload.digits === '1'
+        && typeof payload.gather_id === 'string' && /^[0-9a-f]{40}$/.test(payload.gather_id));
+      stage = 'gather';
+      requireReservation = effects.requireGatherReservation;
+    } else {
       check(state.gather && (!payload.assistant_id || payload.assistant_id === assistantId));
       identifier(payload.conversation_id, 'conversation');
+      stage = 'started';
+      requireReservation = effects.requireStartReservation;
     }
-    const until = deadline(key, plan, watchdog);
+    let until = deadline(key, plan, watchdog);
     const end = Math.min(received + timeoutMs, performance.now() + (until - now()));
     function remaining() {
       const ms = Math.floor(Math.min(until - now(), end - performance.now()));
@@ -268,8 +279,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       remaining();
     }
     const ref = { visitKey: plan.route.visitKey, callKey: key, legRef: seal('leg', event.legId) };
-    const claim = await bounded(() => playback ? effects.requirePlaybackReservation(ref)
-      : effects.requireStartReservation(ref), remaining());
+    const claim = await bounded(() => requireReservation(ref), remaining());
     await stillLive();
     for (const pause of [0, 60, 140]) {
       if (pause) {
@@ -280,9 +290,14 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       if (receipt === null) continue;
       check(receipt.command.id === claim.owner && receipt.command.binding === claim.binding
         && receipt.command.at <= event.at);
+      if (stage === 'gather') {
+        check(event.at > receipt.command.at && event.at - receipt.event.at <= plan.route.keypadWindowMs);
+        if (event.type === 'call.gather.ended') check(payload.gather_id === receipt.event.gatherId);
+        until = Math.min(until, receipt.event.at + plan.route.keypadWindowMs);
+      }
       const fresh = await bounded(() => recover(key, event), remaining());
       check(isDeepStrictEqual(fresh.plan, plan)
-        && isDeepStrictEqual(receipt, playback ? fresh.state.playback : fresh.state.start));
+        && isDeepStrictEqual(receipt, fresh.state[stage === 'started' ? 'start' : stage]));
       await stillLive();
       return fresh;
     }
@@ -873,6 +888,12 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
           // reserved leg so a delayed acknowledgment cannot permit playback.
           if (type === 'call.dtmf.received') await effects.stopReservedLeg(stopKey(event), seal('leg', event.legId));
           throw error;
+        }
+        if (delivery && !restored.state.gather && (type === 'call.dtmf.received' || type === 'call.gather.ended')) {
+          // Keep the verified leg available for containment if the keypad
+          // input is invalid or the Gather owner never confirms acceptance.
+          plan = restored.plan;
+          restored = await awaitAcceptance(key, event, restored, received);
         }
         // A caller can hang up after the verified answer but before playback.
         // The leg veto alone is not the signed terminal observation.

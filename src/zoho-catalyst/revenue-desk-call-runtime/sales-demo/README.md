@@ -1594,8 +1594,10 @@ redelivery. Check the actual provider retry interval against the original
 call deadline. Do not extend deadlines or assume delivery. If the window
 closes, retain the original claims for the monitor or private reconciliation.
 
-For a signed playback start or conversation creation that beats its
-command receipt, hold the original response briefly. Check the matching
+For a signed playback start, affirmative digit, valid Gather result or
+conversation creation that beats its command receipt, hold the original
+response briefly. [Telnyx can deliver events out of order](https://developers.telnyx.com/docs/voice/programmable-voice/receiving-webhooks).
+Check the matching
 command owner and leg, then read the receipt up to three times with
 60 ms and 140 ms pauses. Rebuild the call from storage and verify the
 same visit, receipt, live leg and remaining time before continuing.
@@ -1603,6 +1605,15 @@ Never repeat a command. A missing receipt after those reads still returns
 409. Measure the actual storage lag in Development before enabling this
 route. Test each event with a delayed reply, a stopped visit and a
 duplicate delivery. Expect one command and no intake after Stop.
+
+For keypad input, require the original playback and a matching Gather
+reservation. A reservation alone cannot admit the caller. The event must
+follow the verified command dispatch and fall inside the original keypad
+window. Match the result to that exact Gather and verify independent
+press, release and full history before starting the assistant. Deliver
+the digit and summary in both orders. Reject an early, held, buffered,
+wrong or repeated key and a mismatched Gather. Hold the call if the
+owner's acknowledgment never arrives. Do not request a second collection.
 
 ### Independent inspection and containment
 

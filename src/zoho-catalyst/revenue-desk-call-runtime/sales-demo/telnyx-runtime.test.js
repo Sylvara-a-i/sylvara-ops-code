@@ -187,6 +187,7 @@ async function setup(t, useMail = false, watchdog, catalyst) {
       commands.push({ action, body });
       if (action === 'answer') await state.pauseAnswer?.();
       if (action === 'playback_start') await state.pausePlayback?.();
+      if (action === 'gather') await state.pauseGather?.();
       if (action === 'ai_assistant_start') await state.pauseStart?.();
       if (action === state.loseCommand) throw new Error('ambiguous');
       return { status: 200, body: { data: { result: 'ok', conversation_id: record.conversation } } };
@@ -1110,34 +1111,49 @@ test('the carrier may redeliver a signed answer only while its matching claim is
   assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start']);
 });
 
-async function pendingReceipt(t, playback) {
+async function pendingReceipt(t, stage) {
   const fixture = await callbackFixture(t);
   const { f, post, init } = fixture;
   assert.equal(await post(init), 200);
-  if (!playback) {
+  let trigger, event, action, pause, receipt;
+  if (stage === 'playback') {
+    trigger = f.packet('answered', 100);
+    event = patch => f.packet('playback.started', 200, { ...noticeStart, ...patch });
+    action = 'playback_start';
+    pause = 'pausePlayback';
+    receipt = 'playback';
+  } else {
     assert.equal(await post(f.packet('answered', 100)), 200);
     assert.equal(await post(f.packet('playback.started', 200, noticeStart)), 200);
-    assert.equal(await post(f.packet('playback.ended', 5300, f.playback)), 200);
-    assert.equal(await post(f.packet('dtmf.received', 5500, { digit: '1' })), 200);
+    trigger = f.packet('playback.ended', 5300, f.playback);
+    if (stage === 'assistant') {
+      assert.equal(await post(trigger), 200);
+      assert.equal(await post(f.packet('dtmf.received', 5500, { digit: '1' })), 200);
+      trigger = f.packet('gather.ended', 6700, f.gathered());
+      event = patch => f.packet('conversation.created', 6800, { conversation_id: f.record.conversation, ...patch });
+      action = 'ai_assistant_start';
+      pause = 'pauseStart';
+      receipt = 'started';
+    } else {
+      event = stage === 'digit' ? patch => f.packet('dtmf.received', 5500, { digit: '1', ...patch })
+        : patch => f.packet('gather.ended', 6700, { ...f.gathered(), ...patch });
+      action = receipt = 'gather';
+      pause = 'pauseGather';
+    }
   }
   const sent = Promise.withResolvers();
   const reply = Promise.withResolvers();
-  f.state[playback ? 'pausePlayback' : 'pauseStart'] = () => { sent.resolve(); return reply.promise; };
-  const trigger = playback ? f.packet('answered', 100) : f.packet('gather.ended', 6700, f.gathered());
+  f.state[pause] = () => { sent.resolve(); return reply.promise; };
   const owner = post(trigger);
   assert.equal(await Promise.race([sent.promise, owner]), undefined, 'command was not dispatched');
-  const event = (patch = {}) => playback ? f.packet('playback.started', 200, { ...noticeStart, ...patch })
-    : f.packet('conversation.created', 6800, { conversation_id: f.record.conversation, ...patch });
-  const action = playback ? 'playback_start' : 'ai_assistant_start';
   const key = 'call_' + keyedDigest(f.config.eventSecret, 'telnyx-session/1', [f.record.session]);
-  const operation = createEffectRows(keySecret).callOperation('101', playback ? 'progress/playback' : 'progress/started', key);
+  const operation = createEffectRows(keySecret).callOperation('101', 'progress/' + receipt, key);
   return { ...fixture, owner, action, event, release: reply.resolve, operation };
 }
 
-for (const playback of [true, false]) {
-  const stage = playback ? 'playback' : 'assistant';
+for (const stage of ['playback', 'digit', 'gather', 'assistant']) {
   test('a cold signed ' + stage + ' callback can observe its in-flight command receipt exactly once', async t => {
-    const { f, owner, action, post, event, release, operation } = await pendingReceipt(t, playback);
+    const { f, owner, action, post, event, release, operation } = await pendingReceipt(t, stage);
     const packet = event();
     // The response cannot reach the dispatching worker until after the
     // second worker has seen both an incomplete snapshot and a missing receipt.
@@ -1150,10 +1166,19 @@ for (const playback of [true, false]) {
     assert.ok(reads >= 3);
     assert.equal(await owner, 200);
     assert.equal(await post(packet), 200);
-    if (playback) {
+    if (stage === 'playback') {
       assert.equal(await post(f.packet('playback.ended', 5300, f.playback)), 200);
       assert.equal(f.commands.filter(c => c.action === 'gather').length, 1);
     } else {
+      if (stage === 'digit') {
+        assert.ok(!f.provider.state.attempts.includes('admission'));
+        assert.equal(await post(f.packet('gather.ended', 6700, f.gathered())), 200);
+      }
+      if (stage === 'gather') assert.equal(await post(f.packet('dtmf.received', 5500, { digit: '1' })), 200);
+      if (action === 'gather') {
+        assert.equal(f.commands.filter(c => c.action === 'ai_assistant_start').length, 1);
+        assert.equal(await post(f.packet('conversation.created', 6800, { conversation_id: f.record.conversation })), 200);
+      }
       assert.equal(await post(f.tool(), { path: '/final-intake' }), 200);
       assert.equal(await post(f.ended()), 200);
       assert.equal(await post(f.hangup()), 200);
@@ -1163,7 +1188,7 @@ for (const playback of [true, false]) {
   });
 
   test('a slow ' + stage + ' recovery cannot extend the original callback budget', async t => {
-    const { f, owner, action, post, event, release, operation } = await pendingReceipt(t, playback);
+    const { f, owner, action, post, event, release, operation } = await pendingReceipt(t, stage);
     const tick = performance.now.bind(performance);
     let reads = 0;
     f.provider.state.onRead = key => {
@@ -1183,8 +1208,9 @@ for (const playback of [true, false]) {
 
   test('an early ' + stage + ' callback cannot replace a receipt, command pair or active visit', async t => {
     for (const fault of ['missing', 'pair', 'mismatch', 'stop', 'expired']) {
-      const { f, device, watch, owner, action, post, event, release, operation } = await pendingReceipt(t, playback);
-      const mismatch = playback ? { media_name: 'different.wav' } : { assistant_id: 'different' };
+      const { f, device, watch, owner, action, post, event, release, operation } = await pendingReceipt(t, stage);
+      const mismatch = { playback: { media_name: 'different.wav' }, digit: { digit: '2' },
+        gather: { digits: '11' }, assistant: { assistant_id: 'different' } }[stage];
       const packet = event(fault === 'mismatch' ? mismatch : {});
       if (fault === 'pair') {
         const claim = [...f.provider.rows.values()].find(row => row.KIND === action);
@@ -1206,10 +1232,35 @@ for (const playback of [true, false]) {
       release();
       await owner;
       assert.equal(f.commands.filter(c => c.action === action).length, 1);
+      if (action === 'gather') assert.ok(!f.provider.state.attempts.includes('admission'));
       empty(f);
     }
   });
 }
+
+test('a pending Gather cannot authorize early input, another gather or unverified consent', async t => {
+  for (const fault of ['during notice', 'at dispatch', 'wrong id', 'buffered', 'held', 'missing history']) {
+    const { f, owner, post, event, release, operation } = await pendingReceipt(t, 'gather');
+    let reads = 0;
+    f.provider.state.onRead = key => { if (key === operation && ++reads === 2) release(); };
+    let packet;
+    if (fault === 'during notice' || fault === 'at dispatch') {
+      packet = f.packet('dtmf.received', fault === 'during notice' ? 5100 : 5300, { digit: '1' });
+    } else {
+      if (fault === 'missing history') f.consent.fullHistory = false;
+      if (fault === 'buffered' || fault === 'held') f.consent.digits[0][fault] = true;
+      packet = event(fault === 'wrong id' ? { gather_id: 'f'.repeat(40) } : {});
+    }
+    assert.equal(await post(packet), 409, fault);
+    delete f.provider.state.onRead;
+    release();
+    await owner;
+    assert.equal(await post(event()), 409, fault);
+    assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'gather', 'hangup'], fault);
+    assert.ok(!f.provider.state.attempts.includes('admission'));
+    empty(f);
+  }
+});
 
 test('the answer receipt can precede its visit link but a late or unavailable lookup cannot request a retry', async t => {
   const { f, init, post, watch } = await callbackFixture(t);

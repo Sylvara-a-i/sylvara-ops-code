@@ -1,5 +1,15 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Reconcile keypad input with the original Gather
+
+**Source tested.** The voice owner updated [carrier event handling](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#recover-an-early-answer-or-a-delayed-confirmation)
+for a positive digit or result arriving while another worker saves the
+command receipt. Recovery preserves the deadline, original command,
+visit, leg and independent consent checks.
+
+**Held.** Measure the actual carrier order and storage delay on the
+approved isolated line. No route, command or permission was enabled.
+
 ## December 20, 2026 — Show pending restoration at either limit
 
 **Source tested.** The free-test owner added a [private operator handoff](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#prepare-the-operator-to-restore-the-line)
