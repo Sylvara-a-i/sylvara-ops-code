@@ -238,6 +238,8 @@ function prepare(base, proof, closed, leadDefaults, reviewPath) {
   return `${introduction('Operator only', 'Prepare a visit', description)}
     ${status ? `<aside role="status">${status}</aside>` : ''}
     ${reviewPath ? `<div class="intro"><a class="button" href="${base}${reviewPath}">Review saved Lead</a></div>` : ''}
+    ${fromLead && values.crmOnlyServices ? `<aside class="intro"><strong>Services outside this demo</strong>
+      <p>${escape(values.crmOnlyServices)}</p><p>These stay on the Lead. This visit uses the services listed below.</p></aside>` : ''}
     <form method="post" action="${base}/start" autocomplete="off" data-setup class="card setup">
       ${proofField(proof)}
       <fieldset><legend>Practice scenario</legend><div class="scenarios">${presets}</div></fieldset>

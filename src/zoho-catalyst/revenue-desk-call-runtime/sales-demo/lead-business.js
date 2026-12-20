@@ -9,10 +9,12 @@ const { scenarios, validateScenario, demoCompany, demoHours, demoArea } = requir
 const mapping = { companyName: 'Company', primaryServiceArea: 'Primary_Service_Area',
   hours: 'Normal_Business_Hours', services: 'Services_Handled' };
 
-// CRM conversion and Form 2 keep the original picklist values. Only the
-// rehearsal projection translates exact matches into its smaller vocabulary.
+// Only an exact CRM plumbing selection can be narrowed for practice.
+// Null labels stay visible to the operator but never enter a call script.
+// An unfamiliar label or a different trade must not be silently filtered.
 const demoNames = new Map([['Drain Cleaning', 'Drains'], ['Water Heaters', 'Water heaters'],
-  ['Fixtures & Faucets', 'Fixtures']]);
+  ['Fixtures & Faucets', 'Fixtures'], ['Sewer Service', null], ['Leak or Pipe Repair', null],
+  ['Sump Pumps', null], ['Gas Line Service', null], ['Commercial Plumbing', null], ['Other', null]]);
 
 function exact(value, names) {
   check(value && !types.isProxy(value) && Object.getPrototypeOf(value) === Object.prototype
@@ -77,14 +79,19 @@ function businessPatch(source, review) {
 
 function leadDefaults(source) {
   const { companyName, primaryServiceArea, hours } = leadReview(source);
-  const services = (source.Services_Handled ?? []).map(name => demoNames.get(name) ?? name);
+  const saved = source.Services_Handled ?? [];
+  const plumbing = saved.every(name => demoNames.has(name));
+  const services = plumbing ? saved.map(name => demoNames.get(name)).filter(Boolean)
+    : saved.map(name => demoNames.get(name) ?? name);
   const matches = Object.keys(scenarios).filter(preset => validateScenario({ preset, services }));
+  const omitted = plumbing && matches.length ? saved.filter(name => demoNames.get(name) === null) : [];
   // A scenario only labels an unambiguous match. Never fill missing business
   // information with fictional examples, or extract ZIPs from free-form prose.
   return Object.freeze({
     companyName: demoCompany(companyName),
     hours: demoHours(hours),
     services: matches.length ? services.join(', ') : '',
+    ...(omitted.length ? { crmOnlyServices: omitted.join(', ') } : {}),
     serviceArea: demoArea(primaryServiceArea),
     preset: matches.length === 1 ? matches[0] : '',
   });

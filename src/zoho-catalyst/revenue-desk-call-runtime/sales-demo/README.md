@@ -195,6 +195,11 @@ practice entry point and reconcile the visit without resending.
    selection before Start. Confirm the company on the filled setup and
    reject a changed selection on its return link. Check on a physical iPad.
 2. Compare the business name, supported services, hours and ZIP codes.
+   Test a Lead with Drain Cleaning, Sewer Service and Water Heaters. Both
+   practice services should appear. Choose the scenario yourself. Sewer
+   Service must remain in CRM and appear only in the operator note on
+   Prepare. Confirm it never enters a visit, call or Clean display.
+   An unexpected label or mixed trades must not be silently discarded.
    Race two Start actions. Verify a single visit and claim, no CRM write
    and no Form 1 issuance. A changed Lead, conversion, browser switch or
    expired approval must hold the handoff without showing another company.

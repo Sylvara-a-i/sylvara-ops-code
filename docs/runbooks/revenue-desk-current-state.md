@@ -1,5 +1,16 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — preserve the saved service selection
+
+The operator owner checked all nine CRM service choices against field
+metadata and all 512 combinations against the [practice mapping](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/lead-business.js).
+Where a plumbing scenario fits, Prepare keeps the matching services and
+lists the rest separately. The original Lead remains unchanged. Synthetic
+tests verified that the note stays off the stored visit and Clean display.
+Browser checks covered three tablet widths. The installed practice entry
+remains separate. A real selection, iPad and authorized handoff still
+require Development verification.
+
 ## December 19, 2026 — saved Lead action history
 
 The operator owner consolidated four parallel action lookups into one

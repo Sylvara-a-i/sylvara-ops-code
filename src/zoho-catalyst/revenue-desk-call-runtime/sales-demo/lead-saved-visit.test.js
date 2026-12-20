@@ -28,7 +28,7 @@ const start = { companyName: 'Harbor Plumbing LLC', preset: 'drain', services: '
 
 // Exercise the actual authenticated handler, CRM readers and Catalyst
 // reservation codec. Only the transport and existing saved record are fixtures.
-function fixture(t, second = false) {
+function fixture(t, second = false, services = ['Drain Cleaning', 'Fixtures & Faucets']) {
   const state = { at: Date.parse('2026-03-10T00:00:00Z'), user, rows: [], reads: [], denied: [], revoked: false };
   const now = () => state.at;
   const config = Object.freeze({ projectId, environment: 'Development' });
@@ -38,7 +38,7 @@ function fixture(t, second = false) {
   const cookie = '__Host-sylvara-visit=' + browserKey;
   const target = { orgHash: hash('111222333'), module: 'Leads', leadId: second ? '2020202020' : '1010101010' };
   const fields = { Company: second ? 'Meadow Plumbing' : 'Harbor Plumbing, LLC', Normal_Business_Hours: '24/7',
-    Primary_Service_Area: '00010; 00011', Services_Handled: ['Drain Cleaning', 'Fixtures & Faucets'] };
+    Primary_Service_Area: '00010; 00011', Services_Handled: services };
   const modifiedTime = '2026-03-09T00:00:00+00:00';
   const launch = { projectId, operator, browser: hash(JSON.stringify([user.user_id, browserKey])),
     predecessor: hash('visit-v1:' + operator), launchKey: hash('private-launch-' + target.leadId), issuedAt: now(),
@@ -164,6 +164,27 @@ test('saved Lead opens Prepare directly across workers, one Start wins and no Fo
   state.revoked = true;
   assert.equal((await page('/stop', { proof: manage.proof })).statusCode, 303);
   assert.equal((await page(url)).statusCode, 409);
+});
+
+test('mixed plumbing services are explained only in Prepare and stay out of the stored demo and display', async t => {
+  const services = ['Sewer Service', 'Drain Cleaning', 'Gas Line Service', 'Fixtures & Faucets'];
+  const { state, row, page, prepare } = fixture(t, false, services);
+  const { body, proof } = await prepare();
+  assert.match(body, /Services outside this demo/);
+  assert.match(body, /Sewer Service, Gas Line Service/);
+  assert.match(body, /name="services" value="Drains, Fixtures"/);
+  assert.doesNotMatch(body.slice(body.indexOf('<form method=')), /Sewer Service|Gas Line Service/);
+  const started = await page('/start', { ...start, proof });
+  assert.equal(started.statusCode, 303);
+  const request = await page(started.headers.Location);
+  assert.equal(request.statusCode, 200);
+  const link = /href="([^"]+\/display\/[a-f0-9]{64})"/.exec(request.body);
+  assert.ok(link);
+  const display = await page(link[1]);
+  assert.equal(display.statusCode, 200);
+  assert.match(display.body, /Harbor Plumbing LLC/);
+  assert.doesNotMatch(JSON.stringify([state.rows, request.body, display.body]), /Sewer Service|Gas Line Service/);
+  assert.deepEqual(row.Services_Handled, services);
 });
 
 test('the private handoff rejects mismatched browser, project, identity and extra writer capabilities', async t => {

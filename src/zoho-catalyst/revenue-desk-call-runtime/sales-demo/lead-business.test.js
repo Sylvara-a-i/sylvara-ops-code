@@ -85,6 +85,33 @@ test('Account service labels are translated for the demo only, preserving multip
   assert.equal(leadDefaults(source).preset, '');
   assert.equal(leadReview(source).services, 'Drain Cleaning, Fixtures & Faucets, Water Heaters');
   assert.deepEqual(businessPatch(source, leadReview(source)), {});
+  assert.equal(leadDefaults({ ...saved, Services_Handled: ['Drains', 'Water Heaters'] }).services, 'Drains, Water heaters');
+});
+
+test('all CRM plumbing combinations keep exact practice services and leave the complete selection on the Lead', () => {
+  const services = ['Drain Cleaning', 'Water Heaters', 'Fixtures & Faucets', 'Sewer Service',
+    'Leak or Pipe Repair', 'Sump Pumps', 'Gas Line Service', 'Commercial Plumbing', 'Other'];
+  for (let mask = 0; mask < 2 ** services.length; mask++) {
+    const selected = services.filter((_, i) => (mask & (1 << i)) !== 0);
+    const original = [...selected];
+    const fields = { ...saved, Services_Handled: selected };
+    const defaults = leadDefaults(fields);
+    const scenario = mask & 3;
+    const available = ['Drains', 'Water heaters', 'Fixtures'].filter((_, i) => mask & (1 << i));
+    const excluded = selected.filter(s => !services.slice(0, 3).includes(s));
+    assert.equal(defaults.services, scenario ? available.join(', ') : '');
+    assert.equal(defaults.preset, ['', 'drain', 'heater', ''][scenario]);
+    assert.equal(defaults.crmOnlyServices, scenario && excluded.length ? excluded.join(', ') : undefined);
+    assert.deepEqual(businessPatch(fields, leadReview(fields)), {});
+    assert.deepEqual(fields.Services_Handled, original);
+    if (scenario) assert.ok(validateScenario(configuration({ ...defaults, preset: scenario === 2 ? 'heater' : 'drain' })));
+  }
+  for (const extra of ['Drain cleaning', 'Sewer', 'Garage doors', 'Cooling', 'Drains']) {
+    const defaults = leadDefaults({ ...saved, Services_Handled: ['Drain Cleaning', extra] });
+    assert.equal(defaults.services, '');
+    assert.equal(defaults.preset, '');
+    assert.equal(defaults.crmOnlyServices, undefined);
+  }
 });
 
 test('demo wording preserves the exact business facts for review and CRM corrections', () => {
