@@ -261,7 +261,7 @@ async function setup(t, useMail = false, watchdog, catalyst) {
       try { return reader.prepare('SELECT * FROM ' + table).all(); }
       finally { reader.close(); }
     };
-    const settings = { ...overrides.telnyx, effects: provider.open() };
+    const settings = { ...overrides.telnyx, effects: { ...provider.open(), ...effectOverrides } };
     if (edits.mailReaderOnly) {
       delete settings.request;
       delete settings.watchdog;
@@ -379,7 +379,7 @@ async function linkedTablet(f, readOffice, selection) {
   };
   const selector = { projectId: scope.projectId, operator, revision: scope.revision };
   return { state, tablet, page, restart, selector, scope, visitKey, writer, auditor, stop, changeVisit, initialize,
-    insertAssignment: tabletOptions.insertAssignment, readApproval: tabletOptions.readApproval };
+    tabletOptions, insertAssignment: tabletOptions.insertAssignment, readApproval: tabletOptions.readApproval };
 }
 
 function receiptProof(html) {
@@ -991,6 +991,26 @@ test('terminal recovery on a fresh worker settles delayed confirmation without a
   assert.equal(f.state.submitted.length, 1);
 });
 
+test('terminal recovery preserves a completed request when a slower worker reaches the claim late', async t => {
+  const fixture = await delayedConfirmation(t);
+  const { f, target, reconcile, device } = fixture;
+  let winner;
+  const slow = f.cold(aliasSender(f), {
+    async claimNotification(input) {
+      // Finish the competing submission after this worker has already
+      // checked the Mail journal, but before it attempts its own claim.
+      winner = await reconcile();
+      return f.provider.open().claimNotification(input);
+    },
+  });
+  assert.equal(await slow.reconcileTerminal(target), 'hold');
+  assert.equal(winner, 'created');
+  assert.equal(await reconcile(), 'replay');
+  assert.equal(f.state.submitted.length, 1);
+  const reader = createDevelopmentLinkedOperator(aliasHost(fixture), { initialize: device.initialize, ready: () => true });
+  assert.ok((await linkedPage(reader, '/request')).body.includes(finalNumber));
+});
+
 test('terminal recovery requires the pinned original visit, project and continuing approval', async t => {
   const { f, env, target, reconcile, device } = await delayedConfirmation(t);
   const snapshot = structuredClone(f.provider.rows);
@@ -1003,6 +1023,19 @@ test('terminal recovery requires the pinned original visit, project and continui
   env.X_ZOHO_CATALYST_ENVIRONMENT = 'Development';
   device.state.authority.status = 'revoked';
   assert.equal(await reconcile(), 'hold');
+  assert.deepEqual(f.provider.rows, snapshot);
+  assert.equal(f.state.submitted.length, 0);
+});
+
+test('terminal recovery never accepts a reassigned operator on a warm worker', async t => {
+  const { f, device, open, target } = await delayedConfirmation(t);
+  const worker = open();
+  const snapshot = structuredClone(f.provider.rows);
+  const replacement = 'e'.repeat(64);
+  assert.notEqual(target.operator, replacement);
+  device.tabletOptions.operator = replacement;
+  assert.equal(await worker.reconcileTerminal({ ...target, operator: replacement }), 'hold');
+  assert.equal(await worker.reconcileTerminal(target), 'hold');
   assert.deepEqual(f.provider.rows, snapshot);
   assert.equal(f.state.submitted.length, 0);
 });

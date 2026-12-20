@@ -55,6 +55,11 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   const { voice } = ledger;
   const watchdog = t.watchdog && Object.freeze({ ...t.watchdog });
   const handoff = t.tablet && watchdog && createLegReader({ get: watchdog.get, connectionId, timeoutMs });
+  // The tablet reader captures its owner when this worker opens. Never
+  // let later edits to the host options select another operator's visit.
+  const recovery = handoff && t.catalyst && Object.freeze({
+    env: t.catalyst.env, operator: t.tablet.operator, auditor: t.tablet.auditor, pin: t.tablet.auditor?.config,
+  });
   if (handoff || receiptOnly) check(effects.projectId === t.tablet.projectId
     && (aliasReplay || typeof effects.recordProgress === 'function')
     && ['readAnsweredCall', 'readProgress', 'readProgressBatch']
@@ -255,14 +260,12 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     try {
       exact(selector, ['projectId', 'operator', 'revision', 'visitKey']);
       const { projectId, operator, revision, visitKey } = selector;
-      const { env } = t.catalyst;
-      const { auditor } = t.tablet;
-      const pin = auditor.config;
+      const { env, auditor, pin } = recovery;
       requireTarget = () => check(t.catalyst.env === env && env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development'
         && env.ZC_SECURE?.toLowerCase() !== 'override' && t.tablet.auditor === auditor && auditor.config === pin
         && Object.isFrozen(pin) && pin.environment?.toLowerCase() === 'development'
         && pin.projectId === projectId && projectId === effects.projectId && t.tablet.projectId === projectId
-        && operator === t.tablet.operator);
+        && operator === recovery.operator && operator === t.tablet.operator);
       requireTarget();
       check([revision, visitKey].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)));
       const key = await progress.load(progress.address(visitKey, revision), 'assigned');
@@ -943,7 +946,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   // persist a verified inbox observation, never bind a visit or drive a call.
   if (receiptOnly) return Object.freeze({ tablet: Object.freeze({ readResult: tablet.readResult }) });
   return Object.freeze({ receive, tool, ...(inspect ? { inspect } : {}), ...(tablet ? { tablet } : {}),
-    ...(handoff && t.catalyst ? { reconcileTerminal } : {}) });
+    ...(recovery ? { reconcileTerminal } : {}) });
 }
 
 module.exports = { createTelnyxRuntime };

@@ -232,11 +232,11 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
 
   // A partial restore may have lost the claim but retained its children.
   // Never recreate a dispatch right on top of an existing outcome.
-  async function requireUnsettled(operationKey) {
+  async function hasOutcome(operationKey) {
     const where = ['submission', 'inbox', 'office', 'alias_arrival'].map(kind =>
       'OPERATION_KEY = ' + sqlValue(digest('operation', kind, operationKey)))
       .concat(budget.selector(operationKey)).join(' OR ');
-    check(!(await exists('SELECT OPERATION_KEY FROM ' + TABLE + ' WHERE ' + where + ' LIMIT 1')));
+    return exists('SELECT OPERATION_KEY FROM ' + TABLE + ' WHERE ' + where + ' LIMIT 1');
   }
 
   async function queryRows(query) {
@@ -257,7 +257,10 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
   async function claimNotification({ operationKey, payloadDigest, report, messageKey }) {
     const input = { operationKey, payloadDigest, report, messageKey };
     const candidate = await envelope(input);
-    await requireUnsettled(operationKey);
+    // A peer may have finished since this worker read the Mail journal.
+    // Hold for independent readback without vetoing the winner's result.
+    // An orphaned outcome also cannot authorize a new claim.
+    if (await hasOutcome(operationKey)) throw new EffectPending();
     const { OWNER, ROWID } = await storeOrRead(candidate, false);
     if (OWNER !== candidate.OWNER) return null;
     let spent = false;
@@ -266,7 +269,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
       spent = true;
       const current = await storeOrRead(await envelope(input), true);
       check(current.ROWID === ROWID && current.SEAL === candidate.SEAL);
-      await requireUnsettled(operationKey);
+      check(!await hasOutcome(operationKey));
       return claimRef(current);
     };
   }
