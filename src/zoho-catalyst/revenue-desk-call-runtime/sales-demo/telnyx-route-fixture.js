@@ -14,7 +14,7 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
   const ref = { routeId: route.routeId, visitKey: route.visitKey };
   const updated_at = new Date(route.routeModifiedAt).toISOString();
   const tool = finalIntakeTool({ model: template.model, origin: new URL(route.inboundWebhookUrl).origin,
-    description: 'Synthetic intake fixture', integrationSecretName: 'fixture' });
+    description: 'Synthetic intake fixture', integrationSecretName: 'fixture', timeoutMs: 5000 });
   const agent = {
     id: 'agent', version_id: 'release-7', model: template.model, instructions: 'synthetic fixture',
     enabled_features: ['telephony'], telephony_settings: { supports_unauthenticated_web_calls: false, disable_dtmf: true,
@@ -46,7 +46,7 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
     noticeBytesVerified: true, testCallerVerified: true, immutableRelease: true, canaryDisabled: true,
     toolAuthVerified: true, withdrawalVerified: true, preConsentMediaIsolated: true,
     crossCallMemory: false, autoAnswerAgent: false, fallback: false, maxCallSeconds: 90,
-    firstCommandBudgetMs: 3000, eventReplyBudgetMs: 6000,
+    firstCommandBudgetMs: 3000, eventReplyBudgetMs: 6000, intakeReplyBudgetMs: 2500,
     numberId: 'number', connectionId, receivingLine: route.receivingLine, testCaller: route.testCaller,
     webhookUrl: route.inboundWebhookUrl, templateDigest: template.digest,
     configurationDigest: routeConfigurationDigest(keySecret, resources) };

@@ -62,7 +62,7 @@ following clocks separate.
 | --- | --- |
 | First command | Enabled timer and explicit `first_command_timeout_secs`. Confirm when the inbound countdown starts and ends on this route. Measure delivery through carrier acceptance of the answer. |
 | Voice events | Explicit `webhook_timeout_secs` and the actual delivery and redelivery policy. Measure from each event delivery through the provider observing the HTTP reply, including worker pickup when required. |
-| Assistant tool | Verify the synchronous final-intake deadline independently on the pinned assistant. Confirm the tool receives its reply before that deadline. |
+| Assistant tool | Verify [tool-level `timeout_ms`](https://github.com/team-telnyx/telnyx-python/blob/master/src/telnyx/types/ai/webhook_tool_param.py#L116-L126) on the current and pinned assistant. Check the effective synchronous reply deadline independently. Do not assume the tool follows Voice event retries. |
 | Physical call | Verify the independent monitor, actual disconnect and hard carrier cutoff separately. A callback timer cannot establish any of these. |
 
 Before a first isolated call, review conservative end-to-end budgets

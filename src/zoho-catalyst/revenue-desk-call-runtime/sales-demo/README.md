@@ -1190,7 +1190,10 @@ The trusted host chooses the provider once at construction. With `telnyx` config
 
 Before review, construct the private tool with `finalIntakeTool` from
 [the template](telnyx-template.js). Supply the chosen model, exact origin,
-reviewed description and integration secret name. Keep the returned
+reviewed description, integration secret name and approved `timeoutMs`.
+The [Telnyx SDK](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/ai/assistants/assistants.ts#L2845-L2896)
+places `timeout_ms` beside `type` and `webhook`. A nested setting can be
+stored without taking effect. Keep the returned
 object private. The [Telnyx tool definition](https://github.com/team-telnyx/telnyx-python/blob/master/src/telnyx/types/ai/webhook_tool_param.py)
 requires a description as well as a name and URL. Compare both the current
 assistant and pinned version with the private review. Reject a missing
@@ -1263,10 +1266,12 @@ to local rehearsal. Do not send either callback to the private operator.
 The [adapter](telnyx-callbacks.js) is tested with synthetic events only and
 is excluded from the operator archive. No callback function is installed.
 
-For assignment and voice the private route approval now requires `firstCommandBudgetMs` and
-`eventReplyBudgetMs`. Both are positive integer milliseconds including
-margin. The first must fit strictly inside the enabled first-command
-timer. The second must fit strictly inside the explicit event timeout.
+For assignment and voice the private route approval requires
+`firstCommandBudgetMs`, `eventReplyBudgetMs` and `intakeReplyBudgetMs`.
+Use positive integer milliseconds including margin. Each must fit strictly
+inside its respective timer for the first command, event callback or
+synchronous intake tool. Both assistant versions must agree on the tool
+timer. Its duration must fit within the approved call limit.
 The demo accepts whole seconds from 1 through 30 for the event timer.
 Omitted, null and zero values leave the response window unproven.
 Use a fresh approval for the reviewed deployment. Do not patch an old

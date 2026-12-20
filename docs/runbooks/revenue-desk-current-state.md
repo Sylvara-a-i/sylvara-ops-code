@@ -4,9 +4,9 @@
 
 The demo owner reproduced a missing or inadequate event timer passing
 route review even after the application was pinned. The private reader
-now checks the first command and event reply against separate approved
-budgets. Omitted settings, a window with no headroom and changed approval
-held synthetic dispatch.
+now checks first command, event reply and intake tool against separate
+approved budgets. Omitted settings, a nested tool timeout, a window
+with no headroom and changed approval held synthetic dispatch.
 
 The [carrier checklist](revenue-desk-telnyx-qualification.md#verify-response-times)
 separates configuration from actual elapsed time. The synchronous intake
