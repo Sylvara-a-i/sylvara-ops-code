@@ -3388,6 +3388,42 @@ test('manual restoration never replaces automatic closure, an unresolved admissi
   await assert.rejects(reader.observeManualRestoration(), evidenceHeld);
 });
 
+test('manual restoration checks connection against Stop even when revocation follows later', async t => {
+  for (const [label, delay, connected, allowed] of [
+    ['connected a millisecond before Stop and hung up later', 1001, true, true],
+    ['connected exactly at Stop', 1000, true, false],
+    ['connected a millisecond after Stop', 999, true, false],
+    ['hung up after Stop without connecting', 999, false, true],
+  ]) await t.test(label, async () => {
+    const { f, control, restoration } = stopFixture({ approvedZip: true });
+    await f.admit();
+    f.clock.value += delay;
+    await control().holdAdmissions();
+    f.clock.value += 1000;
+    seedOperatorRollback(f);
+    await f.run(1, connected ? {} : { ended: disconnected });
+    if (connected) {
+      assert.ok(Date.parse(f.calls[0].ENDED_AT) > Date.parse(f.deployment.STOPPED_AT));
+      f.clock.value += 1000;
+      await intakeService(f).recordIntake();
+    }
+    const journal = connected ? inventoryInput(f, [1]) : disconnectJournal(f, [1]);
+    let observations = 0;
+    const reader = createRuntimeService({ ...f.host, telnyxTerminal: {
+      ...journal, manualRestoration: { ...restoration, readRestoration: ref => {
+        observations++;
+        return restoration.readRestoration(ref);
+      } },
+    } });
+    if (allowed) assert.equal((await reader.observeManualRestoration()).connectedCalls, Number(connected));
+    else await assert.rejects(reader.observeManualRestoration(), evidenceHeld);
+    assert.equal(observations, Number(allowed));
+    assert.equal(f.deployment.HANDLED_COUNT, Number(connected));
+    assert.equal(f.calls.length, Number(connected));
+    assert.equal(f.rows('ANALYTICS_OUTBOX_TABLE').length, 0);
+  });
+});
+
 test('manual restoration holds seals tied with or later than a delayed hold even before final revocation', async () => {
   for (const delay of [0, 1]) for (const hangup of [false, true]) {
     const { f, control, restoration } = stopFixture();
