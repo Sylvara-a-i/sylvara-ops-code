@@ -3,14 +3,102 @@
 const crypto = require('node:crypto');
 const { canonicalJson } = require('../functions/analytics_sync/lib/facts');
 const { createReportAttemptBudget, REPORT_ATTEMPT_MAXIMUMS, REPORT_PAIR_ATTEMPT_MAXIMUMS } = require('../functions/analytics_sync/lib/report-attempt-budget');
-const { createReconciledFreeTestInputReader } = require('./read-reconciled-free-test-input');
-const { prepareFreeTestDocument, prepareFreeTestPdfDocument, pdfDocumentIdentity } = require('./prepare-free-test-draft');
-const { createWorkDriveDraftWriter } = require('./prepare-workdrive-draft');
+const { createReconciledFreeTestInputReader, createTelnyxPrivatePacketReader,
+  takeTelnyxPacketSources } = require('./read-reconciled-free-test-input');
+const { prepareFreeTestDocument, prepareFreeTestPdfDocument, pdfDocumentIdentity,
+  preparePdfFromSource } = require('./prepare-free-test-draft');
+const { createWorkDriveDraftWriter, requireDraftDestination } = require('./prepare-workdrive-draft');
 const { createReportDeliveryStorageReader } = require('../functions/analytics_sync/lib/report-delivery-storage');
+const { REPORT_SUCCESSOR_REVISION } = require('../functions/analytics_sync/lib/report-successor-store');
 const LIMITS = REPORT_ATTEMPT_MAXIMUMS;
 const WAITING = Object.freeze({ status: 'awaiting_reconciled_evidence' });
 const id = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(value);
 function fail() { throw Object.assign(new Error('DRAFT_RECONCILIATION_REQUIRED'), { code: 'DRAFT_RECONCILIATION_REQUIRED' }); }
+
+const ARCHIVE = 'telnyx-development-review-archive-v1';
+const archiveAccess = new WeakSet();
+const digest = value => crypto.createHash('sha256').update(canonicalJson(value)).digest('hex');
+const exact = (value, keys) => value && Object.getPrototypeOf(value) === Object.prototype
+  && Object.keys(value).sort().join(',') === keys;
+
+// A review binds a previously examined pair and private destination. The
+// reviewer receives a nonce and stage, never the expected values to echo.
+async function openArchive({ readArchiveReview, reviewKey, projectId, pdfRenderer, now }, identity, pair, budget) {
+  const expected = { purpose: ARCHIVE, projectId, sourceGenerationKey: pair.generationKey,
+    summaryGenerationKey: pdfDocumentIdentity(pair.summary, pdfRenderer).generationKey,
+    supportingGenerationKey: pdfDocumentIdentity(pair.supporting, pdfRenderer).generationKey };
+  let approved;
+  async function check(stage) {
+    budget.consume('source_read');
+    const challenge = crypto.randomUUID();
+    const started = now();
+    const signal = AbortSignal.any([budget.signal, AbortSignal.timeout(5000)]);
+    let rejectRead;
+    const interrupted = new Promise((_, reject) => { rejectRead = () => reject(new Error()); });
+    signal.addEventListener('abort', rejectRead, { once: true });
+    let receipt;
+    try {
+      signal.throwIfAborted();
+      receipt = structuredClone(await Promise.race([interrupted, readArchiveReview(Object.freeze({ stage, challenge }), signal)]));
+      signal.throwIfAborted();
+    } finally { signal.removeEventListener('abort', rejectRead); }
+    budget.assertActive();
+    if (!exact(receipt, 'facts,signature') || typeof receipt.signature !== 'string'
+      || !/^[a-f0-9]{128}$/.test(receipt.signature)) fail();
+    const { facts } = receipt;
+    if (!exact(facts, 'approval,challenge,observedAt,stage') || facts.challenge !== challenge || facts.stage !== stage
+      || !Number.isSafeInteger(facts.observedAt) || facts.observedAt < started || facts.observedAt > now() || now() - started >= 5000
+      || !crypto.verify(null, Buffer.from(ARCHIVE + '\0' + canonicalJson(facts)), reviewKey,
+        Buffer.from(receipt.signature, 'hex'))) fail();
+    const { destination, ...selected } = facts.approval;
+    if (canonicalJson(selected) !== canonicalJson(expected) || destination.clientId !== identity.clientId
+      || destination.deploymentId !== identity.deploymentId || destination.verifiedAt > facts.observedAt
+      || (approved && canonicalJson(approved) !== canonicalJson(destination))) fail();
+    requireDraftDestination(destination, pair.summary.scope, now());
+    approved = destination;
+    return destination;
+  }
+  const destination = await check('begin');
+  const access = Object.freeze({ budget, destination, check, pdfRenderer, active() {
+    budget.assertActive();
+    if (now() < destination.verifiedAt || now() >= destination.expiresAt) fail();
+  } });
+  archiveAccess.add(access);
+  return access;
+}
+
+/** No caller-supplied documents, trigger, recipient or live delivery hook.
+ * Every invocation re-reads the signed closed journals, CRM and Analytics.
+ * Rehearsal receipts never cross this private construction boundary.
+ */
+function createTelnyxReviewArchive({ packet, reportRunStore, workdrive, reviewKey, readArchiveReview } = {}) {
+  const { runtimeConfig, runtimeStore, inventory, pdfRenderer, now = Date.now } = packet ?? {};
+  const restore = inventory?.manualRestoration ?? inventory?.automaticRestoration;
+  if (!pdfRenderer || !restore || typeof readArchiveReview !== 'function'
+    || reportRunStore?.storageRevision !== REPORT_SUCCESSOR_REVISION
+    || !['get', 'insert', 'compareAndSwap'].every(name => typeof reportRunStore[name] === 'function')
+    || !['getMetadata', 'listChildren', 'listVersions', 'downloadVersion', 'upload'].every(name => typeof workdrive?.[name] === 'function')
+    || !(reviewKey instanceof crypto.KeyObject) || reviewKey.type !== 'public' || reviewKey.asymmetricKeyType !== 'ed25519'
+    || [inventory.admissionKey, inventory.terminalKey, restore.operatorKey, restore.observerKey].some(key =>
+      !(key instanceof crypto.KeyObject) || key.equals(reviewKey))
+    || [inventory.readAdmissionInventory, inventory.readTerminalInventory, restore.readRestoration,
+      packet.readOpportunityReview, packet.readCompleteScope, packet.crm?.readDeal, packet.crm?.readReportGuard]
+      .includes(readArchiveReview)) fail();
+  const reader = createTelnyxPrivatePacketReader(packet);
+  const { clientId, deploymentId } = inventory.binding;
+  const archive = { reviewKey, readArchiveReview, pdfRenderer, now, projectId: runtimeConfig.projectId,
+    reviewDigest: packet.opportunityReviewDigest ?? digest({ review: null }),
+    async read(_scope, { budget }) {
+      const receipt = await reader({ budget });
+      return { ...takeTelnyxPacketSources(receipt), generationKey: receipt.sourceGenerationKey };
+    } };
+  const reconcile = compose({ runtimeConfig, runtimeStore, reportRunStore, workdrive, now,
+    reportBundle: true, synthetic: true, pdfRenderer }, archive);
+  return async function archiveForReview(...args) {
+    if (args.length) fail();
+    return reconcile({ clientId, deploymentId });
+  };
+}
 
 /** Trusted worker construction only; never selected by Job parameters or a toggle.
  * A durable scope claim runs BEFORE source/provider reads, with a six-failure
@@ -18,10 +106,12 @@ function fail() { throw Object.assign(new Error('DRAFT_RECONCILIATION_REQUIRED')
  * retains a 15-minute minimum read interval. A reviewed revision uses the same
  * validated renderer and its new content key; the old document stays immutable.
  */
-function createDurableReportComposition({ runtimeStore, runtimeConfig, analyticsStore,
+function createDurableReportComposition(options) { return compose(options); }
+
+function compose({ runtimeStore, runtimeConfig, analyticsStore,
   readCompleteScope, readOpportunityReview = null, reportRunStore: runs, workdrive,
   readDestinationBinding, reattestCheckpoints = null, now = Date.now,
-  budgetOptions = {}, synthetic = false, pdfRenderer = null, reportBundle = false } = {}) {
+  budgetOptions = {}, synthetic = false, pdfRenderer = null, reportBundle = false } = {}, archive = null) {
   if (!runs || !runtimeConfig || runtimeConfig.environment !== 'development'
     || !/^[a-f0-9]{40}$/.test(runtimeConfig.sourceRevision)
     || typeof now !== 'function' || typeof synthetic !== 'boolean'
@@ -42,15 +132,20 @@ function createDurableReportComposition({ runtimeStore, runtimeConfig, analytics
   if (reportBundle && (timeoutMs !== 120000
     || limits.analytics_read < (readOpportunityReview ? 24 : 18)
     || Object.keys(ceilings).some(kind => kind !== 'analytics_read' && limits[kind] !== ceilings[kind]))) fail();
-  const read = createReconciledFreeTestInputReader({ runtimeStore, runtimeConfig,
+  const read = archive?.read ?? createReconciledFreeTestInputReader({ runtimeStore, runtimeConfig,
     analyticsStore, readCompleteScope, reattestCheckpoints, now });
   async function reconcile(scope, options = {}) {
-    let budget;
+    let budget, access;
     try {
       if (!scope || Object.keys(scope).sort().join(',') !== 'clientId,deploymentId'
         || !id(scope.clientId) || !id(scope.deploymentId)
         || Object.keys(options).some(key => key !== 'signal')) fail();
-      budget = createReportAttemptBudget({ signal: options.signal, timeoutMs, limits, now });
+      const clock = archive ? () => {
+        const at = now();
+        if (access && (at < access.destination.verifiedAt || at >= access.destination.expiresAt)) fail();
+        return at;
+      } : now;
+      budget = createReportAttemptBudget({ signal: options.signal, timeoutMs, limits, now: clock });
       const context = Object.freeze({ signal: budget.signal, budget });
       // ReportRuns requires true period/relationship identity even for a pending
       // verification attempt. Read the existing canonical terminal row; do not
@@ -68,7 +163,8 @@ function createDurableReportComposition({ runtimeStore, runtimeConfig, analytics
       const identity = { ...scope, environment: runtimeConfig.environment, sourceRevision: runtimeConfig.sourceRevision,
         configurationVersionId: terminal.ACTIVE_CONFIGURATION_VERSION_ID,
         periodStart: terminal.ACTUAL_START_AT.slice(0, 10), periodEnd: terminal.STOPPED_AT.slice(0, 10) };
-      const key = crypto.createHash('sha256').update(`report-attempt-v1\0${canonicalJson(identity)}`).digest('hex');
+      const prefix = archive ? ARCHIVE + '\0' : '';
+      const key = crypto.createHash('sha256').update(`${prefix}report-attempt-v1\0${canonicalJson(identity)}`).digest('hex');
       let row = await runs.get(key, context);
       budget.assertActive();
       if (row) {
@@ -78,6 +174,18 @@ function createDurableReportComposition({ runtimeStore, runtimeConfig, analytics
           || !['working', 'waiting', 'verified'].includes(row.state.phase)) fail();
         if (row.state.failures >= 6 || row.state.nextAttemptAt > now()) return WAITING;
       }
+      let prepared;
+      if (archive) {
+        // Size all three complete passes and all signed destination checks
+        // before spending even a render claim. Never split an oversized pair.
+        prepared = await read(scope, context);
+        const used = budget.snapshot();
+        if ((used.source_read - 1) * 3 + 1 + 14 > limits.source_read || used.analytics_read * 3 > limits.analytics_read
+          || terminal.DEPLOYMENT_ID !== scope.deploymentId
+          || prepared.summary.scope.configurationVersion !== identity.configurationVersionId
+          || prepared.summary.periodStart !== identity.periodStart || prepared.summary.periodEnd !== identity.periodEnd) fail();
+        access = await openArchive(archive, identity, prepared, budget);
+      }
       const failures = (row?.state.failures || 0) + 1;
       const backoffMs = Math.min(1800000, 60000 * 2 ** (failures - 1));
       const claim = { kind: 'report_attempt_v1', identity, phase: 'working', owner: crypto.randomUUID(),
@@ -86,7 +194,7 @@ function createDurableReportComposition({ runtimeStore, runtimeConfig, analytics
       row = row ? await runs.compareAndSwap(row, claim, context) : await runs.insert(key, claim, context);
       budget.assertActive();
       if (!row || canonicalJson(row.state) !== canonicalJson(claim)) return WAITING;
-      let prepared = await read(scope, context);
+      if (!archive) prepared = await read(scope, context);
       budget.assertActive();
       if (prepared === null) {
         if (!await runs.compareAndSwap(row, { ...claim, phase: 'waiting' }, context)) fail();
@@ -105,17 +213,18 @@ function createDurableReportComposition({ runtimeStore, runtimeConfig, analytics
         }
       }
       const documentOptions = { callDetails: prepared.callDetails, opportunityReview, now: now(), synthetic };
-      const reviewSnapshotSha256 = crypto.createHash('sha256').update(canonicalJson({ review: opportunityReview ?? null })).digest('hex');
-      const source = prepareFreeTestDocument(prepared.input, documentOptions);
-      const write = createWorkDriveDraftWriter({ reportRunStore: runs, workdrive, now,
+      const reviewSnapshotSha256 = archive?.reviewDigest ?? digest({ review: opportunityReview ?? null });
+      const source = archive ? prepared : prepareFreeTestDocument(prepared.input, documentOptions);
+      const write = createWorkDriveDraftWriter({ reportRunStore: runs, workdrive, now, archive: access,
         async readDestinationBinding(...args) {
+          if (archive) return access.check('destination');
           const binding = await readDestinationBinding(...args);
           if (binding?.clientId !== scope.clientId || binding?.deploymentId !== scope.deploymentId) fail();
           return binding;
         } });
       const roles = reportBundle ? ['summary', 'supporting'] : [null];
       const sources = roles.map(role => ({ role, packetOptions: { ...documentOptions,
-        ...(role ? { packetRole: role } : {}) }, source: role
+        ...(role ? { packetRole: role } : {}) }, source: archive ? prepared[role] : role
           ? prepareFreeTestDocument(prepared.input, { ...documentOptions, packetRole: role }) : source }));
       let bundleRow = null;
       let bundleIdentity = null;
@@ -123,7 +232,7 @@ function createDurableReportComposition({ runtimeStore, runtimeConfig, analytics
         bundleIdentity = { ...identity, sourceGenerationKey: source.generationKey,
           rendererVersion: 'free-test-pair-v1', reviewSnapshotSha256, artifacts: Object.fromEntries(sources.map(item =>
             [item.role, pdfDocumentIdentity(item.source, pdfRenderer)])) };
-        const bundleKey = crypto.createHash('sha256').update(`report-pdf-pair-v1\0${canonicalJson(bundleIdentity)}`).digest('hex');
+        const bundleKey = crypto.createHash('sha256').update(`${prefix}report-pdf-pair-v1\0${canonicalJson(bundleIdentity)}`).digest('hex');
         bundleRow = await runs.get(bundleKey, context);
         if (!bundleRow) bundleRow = await runs.insert(bundleKey, { kind: 'report_bundle_v1',
           identity: bundleIdentity, phase: 'working', manifest: null }, context);
@@ -134,6 +243,7 @@ function createDurableReportComposition({ runtimeStore, runtimeConfig, analytics
       }
       const artifacts = {};
       for (const { role, packetOptions, source } of sources) {
+        access?.active();
         let document = source;
         let cached = null;
         let generationRow = null;
@@ -161,7 +271,12 @@ function createDurableReportComposition({ runtimeStore, runtimeConfig, analytics
           cached = await write.readExistingPdf(source, pdfRenderer, context);
           budget.assertActive();
           if (cached) document = cached.document;
-          else if (mine) document = await prepareFreeTestPdfDocument(prepared.input, packetOptions, pdfRenderer, context);
+          else if (mine && archive) {
+            await access.check('render_' + role);
+            const bytes = await pdfRenderer.render({ html: Buffer.from(source.document),
+              revisionAt: prepared.revisionAt, signal: budget.signal });
+            document = preparePdfFromSource(source, pdfRenderer, bytes, access);
+          } else if (mine) document = await prepareFreeTestPdfDocument(prepared.input, packetOptions, pdfRenderer, context);
           else fail();
           budget.assertActive();
           if (document.generationKey !== pdfIdentity.generationKey) fail();
@@ -177,8 +292,12 @@ function createDurableReportComposition({ runtimeStore, runtimeConfig, analytics
           const fresh = await read(scope, context);
           budget.assertActive();
           if (!fresh || (readOpportunityReview && freshReview === undefined)
-            || (reportBundle && crypto.createHash('sha256').update(canonicalJson({ review: freshReview ?? null })).digest('hex') !== reviewSnapshotSha256)) fail();
-          const currentSource = prepareFreeTestDocument(fresh.input, {
+            || (reportBundle && !archive && digest({ review: freshReview ?? null }) !== reviewSnapshotSha256)) fail();
+          // A Telnyx packet pins its independent review digest in both
+          // source identities, even when the visible numbers did not change.
+          if (archive && (fresh.generationKey !== prepared.generationKey
+            || artifacts.summary?.documentSha256 === document.documentSha256)) fail();
+          const currentSource = archive ? fresh[role] : prepareFreeTestDocument(fresh.input, {
             callDetails: fresh.callDetails, opportunityReview: freshReview, now: now(), synthetic, ...(role ? { packetRole: role } : {}) });
           if (currentSource.generationKey !== document.sourceGenerationKey) fail();
         }
@@ -199,6 +318,7 @@ function createDurableReportComposition({ runtimeStore, runtimeConfig, analytics
       }
       let result = artifacts.legacy;
       if (reportBundle) {
+        if (archive) await access.check('accept_pair');
         const manifest = { schemaVersion: 1, sourceGenerationKey: source.generationKey,
           initialDeliveryArtifact: 'summary', supportingAvailability: 'private', reviewSnapshotSha256,
           artifacts: Object.fromEntries(['summary','supporting'].map(role => [role, {
@@ -223,9 +343,10 @@ function createDurableReportComposition({ runtimeStore, runtimeConfig, analytics
         nextAttemptAt: now() + 900000, lastGenerationKey: result.generationKey };
       if (!await runs.compareAndSwap(row, finished, context)) fail();
       budget.assertActive();
-      return result;
+      return archive ? Object.freeze({ status: 'private_review_archive_verified_not_for_delivery',
+        evidenceDigest: result.manifestSha256 }) : result;
     } catch { fail(); }
-    finally { budget?.close(); }
+    finally { if (access) archiveAccess.delete(access); budget?.close(); }
   }
   // The trusted runtime wrapper recognizes this bounded duration; public job
   // input and environment configuration cannot install or lengthen this hook.
@@ -340,4 +461,6 @@ function createDurableReportComposition({ runtimeStore, runtimeConfig, analytics
   return Object.freeze(reconcile);
 }
 
-module.exports = { createDurableReportComposition, REPORT_ATTEMPT_LIMITS: LIMITS, REPORT_PAIR_ATTEMPT_LIMITS: REPORT_PAIR_ATTEMPT_MAXIMUMS };
+module.exports = { createDurableReportComposition, createTelnyxReviewArchive,
+  isArchiveAccess: value => archiveAccess.has(value),
+  REPORT_ATTEMPT_LIMITS: LIMITS, REPORT_PAIR_ATTEMPT_LIMITS: REPORT_PAIR_ATTEMPT_MAXIMUMS };

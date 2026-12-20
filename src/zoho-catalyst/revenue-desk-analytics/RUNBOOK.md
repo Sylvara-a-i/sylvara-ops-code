@@ -315,6 +315,51 @@ access. Separately qualify the renderer, storage, delivery and independent
 receipt before any publication. If evidence is uncertain, keep dispatch
 closed and reconcile the original attempt.
 
+#### Archive both PDFs for private Development review
+
+The separate [archive operation](tools/create-durable-report-composition.js)
+has no installed caller. It accepts no documents, rehearsal receipts, Deal
+parameters, recipients or delivery actions. Keep the synthetic labels.
+Use a separately approved, isolated Development destination only. This
+operation never moves a Deal, shares a file or grants customer access.
+
+1. Qualify the exact project, runtime revision, successor storage,
+   renderer, WorkDrive writer, private parent and independent access
+   readback first. Verify retention, effective permissions, expected cost
+   and rollback. Inspect both source roles and their PDF identities
+   independently. Resolve a missing or stale authority before invocation.
+2. Construct `createTelnyxReviewArchive` privately with the packet reader
+   settings, approved successor store, WorkDrive adapter and a separate
+   Ed25519 review verifier. Its key must differ from the four journal
+   and restoration keys. The trusted review reader must independently
+   establish current authority for the exact pair and destination on
+   every challenge. It receives only the stage and a fresh nonce. Never
+   sign values supplied by the caller. No signing key belongs in this
+   worker. Keep proof and destination metadata private.
+3. The returned operation takes no arguments. It checks the actual
+   deployment, then rebuilds the pair before any claim. Reserve three
+   full source passes plus 14 signed checks within one 120-second attempt.
+   The offline first-write cases used 216 source reads for automatic
+   closure, 219 with a grouping review, and 237 for an operator stop.
+   Each used 18 Analytics reads, 20 simulated WorkDrive reads, two
+   simulated uploads and 14 immutable storage inserts. The 99-admission
+   case stopped before any mutation or PDF generation. Provider timings,
+   charges and effective access remain unverified.
+4. Verify both exact version IDs, downloaded bytes, distinct roles and
+   receipt hashes. Test a changed grant, duplicate invocation, delayed
+   sign-off, corrupted download and lost acknowledgment in isolation.
+   On uncertainty, stop the caller and retain all claims and versions.
+   A later authorized read can recover an exact stored version. Never
+   rerender or repeat a consumed upload to repair a missing response.
+   Reconcile any partial pair privately. Do not delete an uncertain file.
+
+`private_review_archive_verified_not_for_delivery` reports only the
+archive evidence digest. Its attempt and bundle keys are separate.
+Both receipt statuses are explicitly ineligible for customer delivery.
+The ordinary writer remains closed to held rehearsal documents.
+Before any hosted use, independently confirm both private PDFs are
+readable and the customer selection path rejects each archive receipt.
+
 #### Shared checkpoint ownership during a successor import
 
 Budget two additional bounded reads of `AnalyticsSyncCheckpoints` and

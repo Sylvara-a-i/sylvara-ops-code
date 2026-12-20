@@ -177,10 +177,19 @@ function pdfDocumentIdentity(source, pdfRenderer) {
     rendererQualificationDigest: pdfRenderer.qualificationDigest });
 }
 
-function preparePdfFromSource(source, pdfRenderer, rendered) {
-  // Ordinary durable recovery accepts independently checked PDF bytes.
-  // A held rehearsal has no such archive and must never accept caller bytes.
-  if (heldPacketDocuments.has(source)) fail();
+// A held packet stays outside the ordinary document set, including after
+// archival. Only this active review attempt can use its original objects.
+function isArchiveDocument(source, access) {
+  const held = heldPacketDocuments.get(source);
+  return Boolean(held && require('./create-durable-report-composition').isArchiveAccess(access)
+    && held.budget === access.budget && held.renderer === access.pdfRenderer);
+}
+
+function preparePdfFromSource(source, pdfRenderer, rendered, access) {
+  if (heldPacketDocuments.has(source)) {
+    if (!isArchiveDocument(source, access)) fail();
+    access.active();
+  }
   return bindPdf(source, pdfRenderer, rendered);
 }
 
@@ -399,6 +408,7 @@ function createTerminalDraftReconciler({ runtimeStore, runtimeConfig, analyticsS
 
 const isPreparedDocument = value => preparedDocuments.has(value);
 module.exports = { prepareFreeTestDocument, prepareFreeTestDraft, prepareFreeTestPdfDocument,
+  isArchiveDocument,
   prepareFreeTestPdfDraft, pdfDocumentIdentity, preparePdfFromSource, prepareTelnyxPacketPdfs, createReconciledDraftTrigger,
   createTerminalDraftReconciler, MAX_DOCUMENT_BYTES, REVIEW_STATE,
   isPreparedFreeTestDocument: (value) => preparedDocuments.has(value) };

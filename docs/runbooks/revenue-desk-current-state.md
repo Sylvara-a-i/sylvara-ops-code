@@ -1,5 +1,20 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Archive an independently approved private pair
+
+The reporting owner added a separate
+[Development archive operation](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#archive-both-pdfs-for-private-development-review).
+It rebuilds the held source from the closed inventory, CRM and Analytics.
+A separate signed decision must name both document identities and one
+restricted destination. A rehearsal receipt cannot authorize upload.
+The delivery reader rejects both archived roles.
+
+**Source only.** Simulated lost replies reused the matching stored file.
+An unresolved render stayed consumed. An oversized inventory stopped
+before mutation. No installed caller, real WorkDrive write, sharing,
+customer delivery or CRM transition. Preserve the claims on uncertainty
+and require independent version readback before any later decision.
+
 ## December 20, 2026 — Assemble separate demo functions
 
 The demo owner added [five private build targets](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#assemble-separate-development-functions).
