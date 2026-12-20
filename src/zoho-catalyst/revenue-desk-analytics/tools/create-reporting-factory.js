@@ -1,7 +1,7 @@
 'use strict';
 
 const { KeyObject } = require('node:crypto');
-const { isDeepStrictEqual } = require('node:util');
+const { debuglog, isDeepStrictEqual } = require('node:util');
 const { analyticsHost, parseTargets } = require('../functions/analytics_sync/lib/config');
 const { canonicalJson, sha256 } = require('../functions/analytics_sync/lib/facts');
 const { ARTIFACT_OUTBOX_TABLE, ARTIFACT_SOURCE_REVISION } = require('../functions/analytics_sync/lib/source-revision');
@@ -10,6 +10,7 @@ const { createConnectionAuthorizationProvider } = require('../functions/analytic
 const { createAnalyticsClient } = require('../functions/analytics_sync/lib/analytics-client');
 const { createWorkDriveClient } = require('../functions/analytics_sync/lib/workdrive-client');
 const { createReportSuccessorStore } = require('../functions/analytics_sync/lib/report-successor-store');
+const { createReportRunTransport } = require('../functions/analytics_sync/lib/report-run-transport');
 const { createArchiveOwnerSummaryReader } = require('../functions/analytics_sync/lib/report-delivery-storage');
 const { createReportCheckpointReattestor } = require('./reattest-report-checkpoints');
 const { createDurableReportComposition, createTelnyxReviewArchive } = require('./create-durable-report-composition');
@@ -31,8 +32,10 @@ function createReportingFactory(options) { return prepareReporting(options); }
 /** Separate private owner session. No upload connection is resolved, and
  * no renderer, delivery handler or record writer reaches the returned reader.
  */
-function createManagedTelnyxOwnerSummary({ app, workdriveBinding, acceptance, ownerKey, readOwnerReview,
-  ...extra } = {}) {
+function createManagedTelnyxOwnerSummary(options) { return managedOwnerSummary(options); }
+
+function managedOwnerSummary({ app, workdriveBinding, acceptance, ownerKey, readOwnerReview,
+  ...extra } = {}, verifySession, signal) {
   const project = app?.config;
   const approved = structuredClone(acceptance);
   const storage = structuredClone(workdriveBinding);
@@ -57,9 +60,104 @@ function createManagedTelnyxOwnerSummary({ app, workdriveBinding, acceptance, ow
     authorizationProvider: createConnectionAuthorizationProvider(app, storage.readConnectionReference, 3000),
     apiOrigin: storage.apiOrigin, downloadOrigin: storage.downloadOrigin, timeoutMs: storage.timeoutMs, now: active });
   return createArchiveOwnerSummaryReader({ reportRunStore: { get, storageRevision },
-    workdrive: { getMetadata, listVersions, downloadVersion }, ownerKey, readOwnerReview, now: active,
+    workdrive: { getMetadata, listVersions, downloadVersion }, ownerKey, readOwnerReview, verifySession, signal, now: active,
     policy: { ...review, archiveKeySha256: approved.archive?.reviewKeySha256,
       workdriveContractDigest: approved.workdriveContractDigest } });
+}
+
+// Load the SDK only in the private Advanced I/O host. The SDK defaults a
+// missing environment to Development and caches transport settings on load.
+function ownerSdk() {
+  if (process.env.X_ZOHO_CATALYST_ENVIRONMENT !== 'Development'
+    || process.env.ZC_SECURE?.toLowerCase() === 'override'
+    || Object.hasOwn(process.env, 'X_ZOHO_CATALYST_REQ_RETRY')
+    || process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' || process.env.NODE_DEBUG
+    || debuglog('http').enabled || debuglog('https').enabled || debuglog('net').enabled
+    || require('zcatalyst-sdk-node/package.json').version !== '3.4.0') fail();
+  const constants = require('zcatalyst-sdk-node/lib/utils/constants').default;
+  const { logOptions } = require('zcatalyst-sdk-node/lib/utils/logger').LOGGER;
+  if (constants.IS_LOCAL !== 'false' || constants.CATALYST_ORIGIN !== 'https://api.catalyst.zoho.com'
+    || constants.REQ_RETRY_THRESHOLD !== 2 || logOptions.enable_debug !== false || logOptions.enable_fine !== false) fail();
+  return require('zcatalyst-sdk-node');
+}
+
+/** Unmounted owner-only response. The private host supplies one approved
+ * binding. A browser cannot select the report, role, user or destination.
+ */
+function createManagedTelnyxOwnerSummaryResponse({ origin, workdriveBinding, acceptance, ownerKey,
+  readOwnerReview, ...extra } = {}) {
+  const approved = structuredClone(acceptance);
+  const storage = structuredClone(workdriveBinding);
+  const owner = approved?.ownerSummary;
+  if (Object.keys(extra).length || typeof readOwnerReview !== 'function' || !digest(owner?.ownerSha256)
+    || approved.environment !== 'development' || approved.sourceRevision !== ARTIFACT_SOURCE_REVISION
+    || !/^[a-f0-9]{40}$/.test(ARTIFACT_SOURCE_REVISION) || !/^[1-9]\d{2,29}$/.test(owner.projectId)
+    || !Number.isSafeInteger(approved.verifiedAt) || !Number.isSafeInteger(approved.expiresAt)
+    || typeof origin !== 'string' || !/^https:\/\/[a-z0-9-]+\.development\.catalystserverless\.com$/.test(origin)) fail();
+  return Object.freeze(async function respond(req, res) {
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'");
+    let bytes;
+    const client = new AbortController();
+    const stop = () => client.abort();
+    req.once?.('aborted', stop);
+    res.once?.('close', stop);
+    try {
+      if (req.method !== 'POST' || req.url !== '/' || req.headers.origin !== origin
+        || req.headers['content-length'] !== '0' || req.headers['transfer-encoding'] !== undefined
+        || (req.headers['sec-fetch-site'] !== undefined && req.headers['sec-fetch-site'] !== 'same-origin')
+        || req.headers.range !== undefined) fail();
+      const sdk = ownerSdk();
+      const session = sdk.initialize(req, { scope: 'user' });
+      const project = Object.freeze(session.config);
+      function active() {
+        if (client.signal.aborted || req.aborted || res.destroyed || res.writableEnded || res.headersSent || ownerSdk() !== sdk
+          || session.config !== project || project.environment !== 'Development' || project.projectId !== owner.projectId
+          || session.credential.getCurrentUser() !== 'user' || session.credential.getCurrentUserType() !== 'user'
+          || Date.now() < approved.verifiedAt || Date.now() >= approved.expiresAt) fail();
+      }
+      // A raw, zero-length GET suppresses the SDK's automatic retries. Its
+      // own timer and the enclosing challenge can cancel pending transport.
+      const { assertCurrentOwner } = createReportRunTransport({ app: session, timeoutMs: 3000, storageAssertActive: active });
+      async function authenticate(deadline) {
+        active();
+        const signal = deadline ? AbortSignal.any([client.signal, deadline]) : client.signal;
+        await assertCurrentOwner(owner.ownerSha256, { signal });
+        active();
+      }
+      await authenticate();
+      const app = sdk.initialize(req, { scope: 'admin' });
+      if (app === session) fail();
+      Object.freeze(app.config);
+      const read = managedOwnerSummary({ app, workdriveBinding: storage, acceptance: approved, ownerKey,
+        async readOwnerReview(ref, signal) {
+          active();
+          const signed = await readOwnerReview(ref, signal);
+          signal.throwIfAborted();
+          // Return authentication follows the last attempt reread below.
+          if (ref.stage !== 'return') await authenticate(signal);
+          return signed;
+        } }, authenticate, client.signal);
+      bytes = await read();
+      active();
+    } catch {
+      if (client.signal.aborted || res.destroyed || res.writableEnded || res.headersSent) return;
+      res.statusCode = 403;
+      return res.end();
+    } finally {
+      req.off?.('aborted', stop);
+      res.off?.('close', stop);
+    }
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', 'inline; filename="Sylvara-review.pdf"');
+    res.setHeader('Content-Length', String(bytes.length));
+    res.end(bytes);
+  });
 }
 
 /** Private worker construction only. There is no job/route parameter, standalone
@@ -275,4 +373,5 @@ function prepareReporting({ analyticsConfig, workdriveBinding, acceptance,
   };
 }
 
-module.exports = { createReportingFactory, createManagedTelnyxReviewArchive, createManagedTelnyxOwnerSummary };
+module.exports = { createReportingFactory, createManagedTelnyxReviewArchive, createManagedTelnyxOwnerSummary,
+  createManagedTelnyxOwnerSummaryResponse };

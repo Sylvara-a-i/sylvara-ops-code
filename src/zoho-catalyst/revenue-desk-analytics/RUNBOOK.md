@@ -435,6 +435,45 @@ in that host's review request.
    No render, upload, share, email or CRM operation is authorized.
    Customer delivery remains closed to both archive receipts.
 
+#### Private owner PDF response (source only)
+
+`createManagedTelnyxOwnerSummaryResponse` wraps the reader above for a
+private Catalyst Advanced I/O host. No function or route is installed.
+Before any hosted test, independently approve the patched runtime, SDK
+3.4.0, private Hosted Authentication, exact Development project and origin,
+read-only storage access, review source and the bounded read allocation.
+Keep the host disconnected until those checks pass.
+
+- Bind `origin` to the exact HTTPS Development app origin. Supply the same
+  accepted installation, WorkDrive binding, public owner key and review
+  reader as above. For this host, `ownerSha256` is SHA-256 of UTF-8
+  canonical JSON with `email` (lowercase confirmed Catalyst email) and
+  `userId` (exact Catalyst user ID string). Pin this digest independently
+  in both the installation and owner approval. Replacing an account while
+  retaining its email requires new review.
+- Use an empty same-origin POST to the host-relative root with zero
+  content length. No query string, report link, body selector or byte
+  range is supported. Check that the actual Catalyst transport preserves
+  the origin and passes the relative path and length intact.
+- Budget four user-scoped current-user lookups. Each uses one cancellable
+  raw GET with a three-second deadline and no automatic retries. Verify the
+  confirmed active App User before creating the administrative storage
+  client. Repeat inside the signed `begin` and `download` decisions' existing
+  five-second limits. After the signed `return` and final archive attempt
+  reread, verify the session once more before releasing any bytes. All
+  three follow-up checks share the reader's 15-second limit. The opening
+  check can take up to three seconds in addition to that limit.
+- With synthetic evidence, verify an inline PDF with the approved summary
+  digest and private no-store headers. A direct link, wrong account,
+  session loss during download or the final attempt read, and a superseding
+  archive must yield no PDF. Disconnect during the download and check that
+  no further reads or response writes occur. A connected client receives
+  an empty 403 on refusal. Check that
+  retries, browser back navigation and intermediary caches cannot recover
+  the report after sign-out. Keep the device attended because an authorized
+  viewer can still save a copy. To contain a failure, disconnect the private
+  host and preserve the original archive.
+
 #### Shared checkpoint ownership during a successor import
 
 Budget two additional bounded reads of `AnalyticsSyncCheckpoints` and

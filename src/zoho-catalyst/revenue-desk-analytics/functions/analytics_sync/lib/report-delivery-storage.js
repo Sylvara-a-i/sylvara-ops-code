@@ -40,7 +40,7 @@ async function readSignedReview(purpose, stage, reader, key, budget, now) {
 
 // Cold, owner-only selection. Resolve the attempt from its original scope
 // instead of accepting a file, role, URL or caller-selected report snapshot.
-function createArchiveOwnerSummaryReader({ reportRunStore, workdrive, policy, ownerKey, readOwnerReview,
+function createArchiveOwnerSummaryReader({ reportRunStore, workdrive, policy, ownerKey, readOwnerReview, verifySession, signal,
   now = Date.now, timeoutMs = 15000 } = {}) {
   const reviewed = structuredClone(policy ?? {});
   const { identity, projectId, ownerSha256, manifestSha256, ownerKeySha256,
@@ -49,6 +49,7 @@ function createArchiveOwnerSummaryReader({ reportRunStore, workdrive, policy, ow
   const day = value => typeof value === 'string' && /^\d{4}-\d\d-\d\d$/.test(value)
     && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
   if (reportRunStore?.storageRevision !== REPORT_SUCCESSOR_REVISION || typeof readOwnerReview !== 'function'
+    || (verifySession !== undefined && typeof verifySession !== 'function')
     || !exact(reviewed, 'archiveKeySha256,identity,manifestSha256,ownerKeySha256,ownerSha256,projectId,workdriveContractDigest')
     || !exact(identity, 'clientId,configurationVersionId,deploymentId,environment,periodEnd,periodStart,sourceRevision')
     || typeof projectId !== 'string' || !Object.values(identity).every(value => typeof value === 'string')
@@ -77,10 +78,10 @@ function createArchiveOwnerSummaryReader({ reportRunStore, workdrive, policy, ow
     return destination;
   }
   const read = storedReader({ reportRunStore, workdrive, now, timeoutMs },
-    { identity, attemptKey, manifestSha256, approval });
+    { identity, attemptKey, manifestSha256, approval, verifySession });
   return Object.freeze(async function readOwnerSummary(...args) {
     if (args.length) held();
-    return read();
+    return read({ signal });
   });
 }
 
@@ -209,6 +210,9 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
     // A rerun can claim this attempt while the owner approval is pending.
     const current=await runs.get(archive.attemptKey,options);active();
     if(canonicalJson(current)!==canonicalJson(attempt))held();
+    // The authenticated response must recheck its user after the final
+    // storage await, while the attempt and destination deadlines still apply.
+    if(archive.verifySession){await archive.verifySession(budget.signal);active();}
    }
    active();
    return bytes;

@@ -1,5 +1,17 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Recheck the owner before releasing a report
+
+**Source tested.** The reporting owner added a [private PDF response](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#private-owner-pdf-response-source-only)
+for the approved summary only. Signed review and the confirmed user must
+agree. The last check follows the final archive read. A changed user,
+superseding run or expired decision withholds the PDF. Disconnecting
+during download stopped subsequent reads in the synthetic check.
+
+**Held.** This response has no installed route. Qualify the private host,
+read limits, owner session and WorkDrive version before enabling review.
+Customer access, receipt and CRM results still require separate proof.
+
 ## December 20, 2026 — Keep Answer inside the original call window
 
 **Source tested.** The [Development voice handler](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/telnyx-route.js)
@@ -22,9 +34,19 @@ client, visit query, personal data or action controls. Synthetic checks
 compared the response before and during a visit and rejected a different
 operator or an attempted submission.
 
-**Development check.** Confirm the installed package, required sign-in,
-sample layout at both tablet orientations and safe return through Back.
-Keep the practice build isolated from calls, CRM and Mail.
+**Installed and checked in Development.** The practice operator from
+[PR #393](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/393)
+matched all 133 files on independent download. Both methods still
+require authentication. Public signup is off. All three jobs were unchanged.
+The prior practice package remains available for rollback.
+
+**Observed in Chrome.** The saved launch page opened Prepare with no
+active visit. Sample report showed all seven days and no links, forms or
+operator controls. Both 768 by 1024 and 1024 by 768 had no horizontal
+overflow. Back hid the previous page. Check current visit reopened Prepare.
+The independent journal count and visit chain stayed unchanged.
+Verify on physical iPad Safari, including a fresh sign-in and return from
+an active visit. Keep practice isolated from calls, CRM and Mail.
 
 ## December 20, 2026 — Close a quiet free test
 

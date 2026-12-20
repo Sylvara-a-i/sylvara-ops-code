@@ -62,7 +62,7 @@ function createReportRunTransport({app,timeoutMs=3000,createClient=sdkClient,sto
   try{physical=factory({app,capability:storageCapability,operationKey:storageOperationKey,assertActive:storageAssertActive,timeoutMs,storageDiagnostic});}
   catch(error){physicalFailure('unclassified');throw error;}
  }
- async function send(endpoint,data,query,options={},method='POST'){
+ async function send(endpoint,data,query,options={},method='POST',expectedOwner=null){
   if(physical){if(method!=='POST'){physicalFailure('request_contract');held();}return physical.send(endpoint,data,query,options);}
  const operation=endpoint==='/project-user/current'?'none':endpoint.endsWith('/row')
   ?endpoint.includes('/'+target('eventReceipts')+'/')?'admission_insert':'report_insert'
@@ -133,11 +133,22 @@ function createReportRunTransport({app,timeoutMs=3000,createClient=sdkClient,sto
    admit();if(response.statusCode<200||response.statusCode>=300)held();
    try{const raw=response.data;principalTrace({event:'principal_raw',same:raw===responseStream});
     if(!raw||typeof raw.on!=='function')held();}catch{principalFailure('stream');held();}
-   const received=await responseBody;observe('response_decode');let text,result;
+   const received=await Promise.race([responseBody,deadline]);observe('response_decode');let text,result;
    try{text=new TextDecoder('utf-8',{fatal:true}).decode(received);decodeEvent('utf8_valid');}catch{decodeEvent('utf8_invalid');decodeEvent('failure_utf8');principalFailure('utf8');held();}
    try{result=JSON.parse(text);decodeEvent('json_valid');}catch{decodeEvent('json_invalid');decodeEvent('failure_json');principalFailure('json');held();}
    if(storageProviderDiagnostics)recordStorageResponseShape(storageDiagnostic,result);admit();
    if(endpoint==='/project-user/current'){
+    if(expectedOwner!==null){
+     // Never add email, confirmation or a digest to the diagnostic principal.
+     // Only a user-scoped session may satisfy the independent owner binding.
+     const {canonicalJson,sha256}=require('./facts'),p=result?.data;
+     if(responseStatus!==200||response.statusCode!==200||response.data!==responseStream
+      ||(result.status!==undefined&&result.status!=='success')
+      ||p?.status!=='ACTIVE'||p.is_confirmed!==true||p.role_details?.role_name!=='App User'
+      ||typeof p.user_id!=='string'||!/^[1-9]\d{0,29}$/.test(p.user_id)||typeof p.email_id!=='string'||!p.email_id
+      ||sha256(canonicalJson({userId:p.user_id,email:p.email_id.toLowerCase()}))!==expectedOwner)held();
+     return;
+    }
     principalTrace({event:'principal_structure',structure:principalStructure(result)});
     const p=result?.data;if(!p||Array.isArray(p)||typeof p!=='object'){principalFailure('envelope');held();}
     return Object.freeze({userId:String(p.user_id||''),roleId:String(p.role_details?.role_id||''),roleName:p.role_details?.role_name,status:p.status});
@@ -188,6 +199,12 @@ function createReportRunTransport({app,timeoutMs=3000,createClient=sdkClient,sto
   },
   // Fixed read-only SDK-documented principal endpoint, same managed user path.
   async currentPrincipal(options){if(storageCapability)held();return send('/project-user/current',null,false,options,'GET');},
+  async assertCurrentOwner(expected,{signal}={}){
+   if(storageCapability||storageDiagnostic||storageProviderDiagnostics||typeof expected!=='string'
+    ||!/^[a-f0-9]{64}$/.test(expected)||app.credential?.getCurrentUser?.()!=='user'
+    ||app.credential?.getCurrentUserType?.()!=='user')held();
+   await send('/project-user/current',null,false,{signal},'GET',expected);
+  },
   async insert(row,options){
    if(storageCapability)require('./report-storage-capability').validateReportInsert(row);
    if(!valid(row?.IdempotencyKey)||row.ReportRunId!==row.IdempotencyKey
