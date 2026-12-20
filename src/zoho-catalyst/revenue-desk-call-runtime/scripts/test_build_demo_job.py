@@ -275,6 +275,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                 kind = "job" if worker in ("demo_assign_visit", "demo_call_watch", "demo_terminal_check") else "advancedio"
                 name = "demo_mail" if worker in builder.MAIL_ENTRIES else worker
                 self.assertEqual(builder.VISIT_PLAN in files, worker == "demo_assign_visit")
+                self.assertEqual(builder.INVOCATION_CLIENTS in files, worker != "demo_mail_challenge")
                 self.assertEqual(builder.VISIT_ATTEMPT in files,
                                  worker == "demo_assign_visit" or worker in builder.VOICE_ENTRIES)
                 if worker == "demo_assign_visit":

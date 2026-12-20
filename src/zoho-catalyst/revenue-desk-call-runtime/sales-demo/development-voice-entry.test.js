@@ -14,6 +14,10 @@ const at = Date.parse('2026-05-10T12:00:00Z');
 const callback = 'demo_voice';
 const jobs = { demo_terminal_check: 'terminal', demo_call_watch: 'monitor' };
 
+function boundApps({ writer, mail, telnyx }) {
+  return [writer.app, mail.app, telnyx.commands.app, telnyx.readback.grant.app];
+}
+
 function fixture(target) {
   const binding = { target, projectId, origin, sourceRevision, hostSha256: 'b'.repeat(64) };
   const time = { opensAt: at, expiresAt: at + 120000 };
@@ -22,12 +26,18 @@ function fixture(target) {
   const config = Object.freeze({ projectId, environment: 'Development' });
   const settings = {
     enabled: true, origin, selector, timeoutMs: 5000, keySecret: 'synthetic', eventSecret: 'fixture',
-    plans: [{ route: { noticeDurationMs: 4000 } }], readConfirmation() {}, writer: { projectId, app: { config } },
+    plans: [{ route: { noticeDurationMs: 4000 } }], readConfirmation() {}, writer: { projectId },
     auditor: { config }, permit: { publicKey: {}, rowId: '8', auditor: { config, credential: role },
       review: { sourceRevision, decisionDigest: 'f'.repeat(64) } },
-    mail: { app: { config }, approval: { projectId, visitKey: selector.visitKey, ...time } },
+    mail: { approval: { projectId, visitKey: selector.visitKey, ...time } },
     telnyx: { watchdog: { maxCallMs: 30000, maxStepMs: 3500 }, tablet: { auditor: { config } },
-      readback: { grant: { app: { config } } }, commands: { app: { config } } },
+      assistantId: 'assistant', assistantVersionId: 'version', model: 'demo', connectionId: 'inbound',
+      noticeMediaName: 'notice', noticeVersion: '1', templateRevision: '1', toolSecret: 'tool',
+      publicKey: {}, readConsent() {}, callIndex: {},
+      readback: { accountRef: 'demo', selector, readApproval() {}, readAccess() {},
+        grant: { connectionId: 'inventory', expiresAt: time.expiresAt, grantDigest: '7'.repeat(64) } },
+      commands: { environment: 'Development', accountRef: 'demo', connectionId: 'commands',
+        retries: 0, expiresAt: time.expiresAt, grantDigest: '8'.repeat(64) } },
     terminal: { projectId, poolId: '22', functionId: '33', jobName: 'settle', ...time },
     monitor: { projectId, poolId: '22', functionId: '44', jobName: 'watch', ...time },
   };
@@ -39,12 +49,16 @@ function fixture(target) {
     assert.equal(this, sdk);
     state.sdk.push(args);
     if (state.initializationError) throw new Error('synthetic private diagnostic');
-    return { config: { projectId, environment: 'Development' } };
+    const app = { config: { projectId, environment: 'Development', projectKey: 'synthetic' },
+      credential: { strictScope: true, getCurrentUser: () => 'admin', getCurrentUserType: () => 'admin' } };
+    return state.open ? state.open(app, args) : app;
   } };
   const host = { resolveVoice(...args) {
     state.resolved.push(args);
     if (state.unavailable) throw new Error('synthetic private diagnostic');
-    for (const value of [settings.selector, settings.permit?.review, settings.permit, settings.terminal, settings.monitor]) {
+    for (const value of [settings.selector, settings.permit?.review, settings.permit, settings.terminal, settings.monitor,
+      settings.writer, settings.mail, settings.telnyx, settings.telnyx.commands,
+      settings.telnyx.readback, settings.telnyx.readback.grant]) {
       Object.freeze(value);
     }
     return Object.freeze({ ...settings });
@@ -104,6 +118,7 @@ function fixture(target) {
     const req = Object.assign(Readable.from([body], { objectMode: false }), { method: 'POST', url, headers,
       complete: true, rawTrailers: [], headersDistinct: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, [v]])) });
     const res = { setHeader() {}, end(value) { this.body = value; } };
+    state.changeRequest?.(req);
     await state.entry(req, res);
     assert.deepEqual(JSON.parse(res.body), { accepted: res.statusCode === 200 });
     return res.statusCode;
@@ -124,7 +139,12 @@ test('callback resolves each invocation without request input and delegates only
   assert.equal(await f.request('/final-intake', payload), 200);
   for (const path of ['/inspect', '/settle', '/admit?visit=other']) assert.equal(await f.request(path), 409);
   assert.deepEqual(f.delivered, [['event', payload], ['tool', payload]]);
-  assert.equal(f.sdk.length, 2);
+  assert.equal(f.sdk.length, 8);
+  for (const [host, scope] of f.sdk) {
+    assert.deepEqual(scope, { scope: 'admin' });
+    assert.deepEqual(Object.keys(host.headers).sort(), ['x-zc-environment', 'x-zc-projectid']);
+    assert.ok(Object.isFrozen(host) && Object.isFrozen(host.headers));
+  }
   assert.deepEqual(f.targets, Array(5).fill([callback]));
   assert.deepEqual(f.resolved, Array(5).fill([]));
   assert.equal(Object.keys(f.entry).length, 0);
@@ -135,6 +155,46 @@ test('callback resolves each invocation without request input and delegates only
     assert.ok(Object.isFrozen(args[0]));
   }
   assert.notEqual(f.factories[0][0], f.factories[1][0]);
+  const clients = f.factories.flatMap(([settings]) => boundApps(settings));
+  assert.equal(new Set(clients).size, 8);
+  assert.equal(new Set(clients.map(client => client.credential)).size, 8);
+  assert.ok(clients.every(client => Object.isFrozen(client.config)));
+  assert.equal(f.settings.writer.app, undefined);
+  assert.equal(f.settings.telnyx.readback.grant.app, undefined);
+});
+
+test('a callback cannot change the project, shadow SDK fields or substitute a reader during binding', async () => {
+  for (const change of [
+    req => { req.headersDistinct['x-zc-projectid'].push(projectId); },
+    req => { req.headers['x-zc-environment'] = req.headersDistinct['x-zc-environment'][0] = 'Production'; },
+    req => { req.headers.adminType = 'token'; },
+    req => { req.headersDistinct['x-zc-project-key'] = ['one', 'two']; },
+    req => { req.headers.host = req.headersDistinct.host[0] = 'wrong.invalid'; },
+  ]) {
+    const f = fixture(callback);
+    f.changeRequest = change;
+    assert.equal(await f.request(), 409);
+    assert.equal(f.sdk.length, 0);
+  }
+  for (const edit of [
+    app => { app.config.environment = 'Production'; },
+    app => { app.config.projectId = '102'; },
+    app => { app.credential.getCurrentUserType = () => 'user'; },
+    app => { app.credential.strictScope = false; },
+    (app, f) => { app.credential = f.settings.permit.auditor.credential; },
+    (app, f) => { f.shared ??= app.credential; app.credential = f.shared; },
+  ]) {
+    const f = fixture(callback);
+    f.open = app => { edit(app, f); return app; };
+    assert.equal(await f.request(), 409);
+    assert.equal(f.delivered.length + f.factories.length, 0);
+  }
+  const f = fixture(callback);
+  f.changeRequest = req => req.once('end', () => {
+    req.headers['x-zc-projectid'] = req.headersDistinct['x-zc-projectid'][0] = '102';
+  });
+  assert.equal(await f.request(), 409);
+  assert.equal(f.delivered.length, 0);
 });
 
 test('late callback still reaches containment and a failed SDK initialization never reaches event processing', async () => {
@@ -172,11 +232,13 @@ test('callback and both Jobs withhold on source drift, missing roles, impossible
       f => { f.settings.telnyx.watchdog.maxCallMs = 105000; },
       f => { f.settings.telnyx.watchdog.maxStepMs = 30000; },
       f => { f.settings.telnyx.watchdog.maxCallMs = 4000; },
-      f => { f.settings.auditor = f.settings.writer.app; },
+      f => { f.settings.auditor = f.settings.telnyx.tablet.auditor; },
+      f => { f.settings.writer.app = {}; }, f => { f.settings.mail.app = {}; },
+      f => { f.settings.telnyx.commands.app = {}; },
       f => { f.settings.permit.auditor.credential.strictScope = false; },
       f => { f.settings.permit.auditor.config = Object.freeze({ projectId, environment: 'Production' }); },
       f => { f.settings.auditor.credential = f.settings.permit.auditor.credential; },
-      f => { f.settings.telnyx.readback.grant.app = f.settings.telnyx.commands.app; },
+      f => { f.settings.telnyx.readback.grant.app = {}; },
       ...['env', 'now', 'initialize', 'readPermit', 'ready', 'insert'].map(name => f => { f.settings[name] = () => {}; }),
     ]) {
       const f = fixture(target);
@@ -207,9 +269,15 @@ for (const [target, role] of Object.entries(jobs)) {
     const [[settings, injected]] = f.factories;
     assert.equal(settings.env, f.env);
     assert.equal(settings.now, f.now);
-    assert.deepEqual(injected, { initialize: settings.initialize });
-    injected.initialize({}, { scope: 'admin' });
-    assert.deepEqual(f.sdk, [[{}, { scope: 'admin' }]]);
+    assert.throws(() => injected.bindInvocation());
+    const host = Object.freeze({ catalystHeaders: Object.freeze({ 'x-zc-projectid': projectId,
+      'x-zc-environment': 'Development' }) });
+    const scheduler = injected.initialize(host, { scope: 'admin' });
+    const clients = boundApps(injected.bindInvocation());
+    assert.equal(new Set([scheduler, ...clients]).size, 5);
+    assert.equal(f.sdk.length, 5);
+    assert.ok(f.sdk.every(([source, scope]) => source === host && scope.scope === 'admin'));
+    assert.throws(() => injected.initialize(host, { scope: 'admin' }));
   });
 
   test(target + ' accepts a new visit on a warm worker without letting delayed earlier Jobs consume it', async () => {

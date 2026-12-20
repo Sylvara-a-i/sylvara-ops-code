@@ -2313,6 +2313,11 @@ function assignmentInventory(fixture) {
   return result;
 }
 
+function invocationClient(services) {
+  return { ...services, config: { projectId: '101', environment: 'Development', projectKey: 'fixture' },
+    credential: { strictScope: true, getCurrentUser: () => 'admin', getCurrentUserType: () => 'admin' } };
+}
+
 async function assignmentJob(t, fromJournal = false, clients) {
   const selected = fromJournal ? { companyName: 'Harbor West Plumbing', hours: 'Sat 8 AM-2 PM CT',
     services: ['Drains'], serviceArea: ['00010'] } : undefined;
@@ -2333,6 +2338,8 @@ async function assignmentJob(t, fromJournal = false, clients) {
   const { host } = inventory;
   const { selector, visitKey, keySecret, timeoutMs, plans, origin } = host;
   const { effects, tablet, ...telnyx } = host.telnyx;
+  const { app: inventoryApp, ...grant } = telnyx.readback.grant;
+  telnyx.readback = Object.freeze({ ...telnyx.readback, grant: Object.freeze(grant) });
   const reader = client => ({ ...client, credential: { strictScope: true,
     getCurrentUser: () => 'user', getCurrentUserType: () => 'user' } });
   const operator = reader(tablet.auditor);
@@ -2346,13 +2353,20 @@ async function assignmentJob(t, fromJournal = false, clients) {
   const { createAssignmentIdentity } = require('./development-job/terminal-identity');
   const ready = () => true;
   const hostAccess = [];
-  app.datastore = device.writer.datastore;
+  const issued = [];
   const path = require.resolve('./development-job/assignment-entry');
   const dependency = require('node:module').createRequire(path);
   const load = compileFunction(readFileSync(path, 'utf8'), ['module', 'require', 'process', 'Date']);
   function open() {
     // Simulate only external clients, time and the private adapter. Exercise
     // real scheduler validation, both journal reads and the managed route.
+    const scheduler = invocationClient(app);
+    const writer = invocationClient({ datastore: device.writer.datastore });
+    const carrier = invocationClient(inventoryApp);
+    const clients = [scheduler, writer, carrier];
+    if (state.shareScheduler) clients[1] = scheduler;
+    if (state.shareCredential) carrier.credential = writer.credential;
+    if (state.wrongWriter) writer.config.projectId = '102';
     const entry = {};
     load(entry, name => {
       if (name === '../development-private-source') return { loadPrivateSource(target) {
@@ -2363,34 +2377,38 @@ async function assignmentJob(t, fromJournal = false, clients) {
       if (name === 'zcatalyst-sdk-node') return { initialize(input, options) {
         assert.equal(input.headers, context.headers);
         assert.deepEqual(options, { scope: 'admin' });
-        return app;
+        const client = clients.shift();
+        issued.push(client);
+        return client;
       } };
       if (name === './terminal-identity') return { createAssignmentIdentity: options =>
         createAssignmentIdentity({ ...options, env, now: f.config.now, ready, version: '24.24.0' }) };
       if (name === '../development-assignment') return { createDevelopmentAssignment: settings =>
         createDevelopmentAssignment(settings, (target, row) => {
-          assert.equal(target.app, app);
-          return app.datastore().table('DemoOperatorEventsV1').insertRow(row);
+          assert.equal(target.app, writer);
+          return writer.datastore().table('DemoOperatorEventsV1').insertRow(row);
         }, ready) };
       if (name === '../catalyst-effects') return { createAssignmentEffects: options =>
         createAssignmentEffects(options, (target, row) => {
-          assert.equal(target.app, app);
+          assert.equal(target.app, writer);
           return f.provider.insert(f.provider.options.writer, row);
         }) };
       return dependency(name);
     }, { env }, { now: f.config.now });
     return () => entry.exports(job, context);
   }
-  return { fixture, state, job, inventory, source, operator, hostAccess, open };
+  return { fixture, state, job, inventory, source, operator, hostAccess, issued, open };
 }
 
 test('assignment Job binds one approved visit before pickup and never dispatches', async t => {
-  const { fixture, state, inventory, hostAccess, open } = await assignmentJob(t);
+  const { fixture, state, inventory, hostAccess, issued, open } = await assignmentJob(t);
   const { device, f } = fixture;
   const run = open();
   await run();
   assert.deepEqual(state.closes, [['success']]);
   assert.deepEqual(hostAccess, [[]]);
+  assert.equal(new Set(issued).size, 3);
+  assert.ok(issued.every(client => Object.isFrozen(client.config)));
   assert.equal(inventory.lookups, 2);
   assert.equal(inventory.requests.length, 16);
   assert.equal(device.state.inserts, 1);
@@ -2401,6 +2419,7 @@ test('assignment Job binds one approved visit before pickup and never dispatches
   assert.equal(inventory.lookups, 2);
   await open()();
   assert.deepEqual(state.closes.at(-1), ['success']);
+  assert.equal(new Set(issued).size, 6);
   assert.equal(inventory.lookups, 3);
   assert.equal(device.state.inserts, 1);
   assert.equal(f.provider.rows.size, 1);
@@ -2496,6 +2515,7 @@ test('assignment Job rejects a conflicting reviewed route or interrupted approva
 
 test('assignment Job withholds writes on wrong identity or lost authority and preserves partial state', async t => {
   for (const reason of ['wrong target', 'extra selection', 'revision', 'reader', 'same role',
+    'prebound grant', 'extra grant', 'shared scheduler', 'shared credential', 'foreign writer',
     'expired', 'stop', 'scheduler withdrawal', 'lost scheduler after link']) {
     await t.test(reason, async child => {
       const { fixture, state, job, source, operator, open } = await assignmentJob(child);
@@ -2505,6 +2525,16 @@ test('assignment Job withholds writes on wrong identity or lost authority and pr
       if (reason === 'revision') source.sourceRevision = 'b'.repeat(40);
       if (reason === 'reader') operator.credential.strictScope = false;
       if (reason === 'same role') source.auditor.credential = operator.credential;
+      if (reason === 'prebound grant' || reason === 'extra grant') {
+        const { telnyx } = source.settings;
+        const grant = Object.freeze({ ...telnyx.readback.grant, ...(reason === 'prebound grant'
+          ? { app: invocationClient({}) } : { other: true }) });
+        const readback = Object.freeze({ ...telnyx.readback, grant });
+        source.settings = Object.freeze({ ...source.settings, telnyx: Object.freeze({ ...telnyx, readback }) });
+      }
+      if (reason === 'shared scheduler') state.shareScheduler = true;
+      if (reason === 'shared credential') state.shareCredential = true;
+      if (reason === 'foreign writer') state.wrongWriter = true;
       if (reason === 'expired') state.remaining = 0;
       if (reason === 'stop') state.onRead = count => { if (count === 3) device.stop(); };
       if (reason === 'scheduler withdrawal') state.onRead = count => {
@@ -2867,11 +2897,28 @@ test('the assembled arrival entry binds a signed receipt to one private assignme
   const binding = Object.freeze({ target: 'demo_mail_arrival', projectId: '101', origin: devOrigin,
     sourceRevision: '1'.repeat(40), hostSha256: hash('arrival host') });
   const resolutions = [];
+  const issued = [];
+  let assembled = 0;
+  let fault;
   let sourceRevision = binding.sourceRevision;
   function arrivalHost({ settings: { env, now, ...settings }, ...roles }, transport) {
+    const { readback } = settings.telnyx;
+    const { app, ...grant } = readback.grant;
+    const writer = invocationClient({});
+    const inventory = invocationClient(app);
+    if (fault === 'shared credential') inventory.credential = writer.credential;
+    if (fault === 'wrong project') writer.config.projectId = '102';
+    const clients = [writer, fault === 'shared client' ? writer : inventory];
     const host = Object.freeze({ resolveArrival(...args) {
       resolutions.push(args);
-      return Object.freeze({ ...roles, settings: Object.freeze(settings), sourceRevision });
+      const descriptor = { projectId: roles.writer.projectId };
+      if (fault === 'prebound writer') descriptor.app = writer;
+      if (fault === 'prebound grant') grant.app = inventory;
+      if (fault === 'extra grant') grant.reader = true;
+      const telnyx = Object.freeze({ ...settings.telnyx,
+        readback: Object.freeze({ ...readback, grant: Object.freeze(grant) }) });
+      return Object.freeze({ ...roles, writer: Object.freeze(descriptor),
+        settings: Object.freeze({ ...settings, telnyx }), sourceRevision });
     } });
     // Use the real entry and host. Substitute only the approved private
     // source and the existing synthetic SDK transport and clock.
@@ -2881,18 +2928,62 @@ test('the assembled arrival entry binds a signed receipt to one private assignme
         assert.equal(target, binding.target);
         return { host, binding };
       } };
-      if (name === './development-alias-host') return {
-        createDevelopmentAliasHost: input => createDevelopmentAliasHost(input, transport) };
+      if (name === 'zcatalyst-sdk-node') return { initialize(input, options) {
+        assert.deepEqual(options, { scope: 'admin' });
+        assert.deepEqual(Object.keys(input), ['headers']);
+        assert.deepEqual(Object.keys(input.headers).sort(), ['x-zc-environment', 'x-zc-projectid']);
+        const client = clients.shift();
+        issued.push(client);
+        return client;
+      } };
+      if (name === './catalyst-insert') return { developmentSdkReady: transport.ready };
+      if (name === './development-alias-host') return { createDevelopmentAliasHost(input, checked) {
+        assembled++;
+        assert.equal(input.settings.telnyx.readback.grant.app, inventory);
+        assert.equal(input.writer.app, writer);
+        return createDevelopmentAliasHost(input, { ...checked, insert(target, row, beforeWrite) {
+          assert.equal(target.app, writer);
+          return transport.insert(roles.writer, row, beforeWrite);
+        } });
+      } };
       return require(name);
     }, { env }, { now });
-    return entry.exports;
+    return (req, res) => {
+      req.headersDistinct = {};
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        (req.headersDistinct[req.rawHeaders[i]] ??= []).push(req.rawHeaders[i + 1]);
+      }
+      req.headers = Object.fromEntries(Object.entries(req.headersDistinct).map(([key, values]) => [key, values.join(', ')]));
+      if (fault === 'changed context') req.once('end', () => {
+        req.headers['x-zc-project-key'] = 'different';
+        req.headersDistinct['x-zc-project-key'] = ['different'];
+      });
+      return entry.exports(req, res);
+    };
   }
   const options = { settings: receiver.host, arrivalHost };
   const originalCopies = proof.keys.length;
   for (const req of [{ method: 'GET' }, { url: '/register' }, { url: '/arrival?visit=other' }]) {
     assert.equal(await post({}, { ...options, req }), 409);
   }
+  assert.equal(await post({}, { ...options, extra: ['x-zc-projectid', '101'] }), 409);
   assert.deepEqual(resolutions, []);
+  for (fault of ['prebound writer', 'prebound grant', 'extra grant', 'shared client', 'shared credential', 'wrong project']) {
+    assert.equal(await post({}, options), 409, fault);
+    assert.equal(assembled, 0, fault);
+    if (fault.startsWith('prebound') || fault === 'extra grant') assert.equal(issued.length, 0);
+    assert.equal(client.logins, 0);
+    assert.equal(f.provider.state.attempts.length, before);
+  }
+  fault = 'changed context';
+  issued.length = 0;
+  assert.equal(await post({}, options), 409);
+  assert.equal(issued.length, 2);
+  assert.equal(assembled, 1);
+  assert.equal(proof.keys.length, originalCopies);
+  assert.equal(f.provider.state.attempts.length, before);
+  fault = undefined;
+  assembled = resolutions.length = issued.length = 0;
   sourceRevision = '2'.repeat(40);
   assert.equal(await post({}, options), 409);
   assert.equal(client.logins, 0);
@@ -2906,6 +2997,9 @@ test('the assembled arrival entry binds a signed receipt to one private assignme
   assert.equal(await post({}, options), 200);
   assert.equal(await post({}, { ...options, req: { url: '/arrival' } }), 200);
   assert.deepEqual(resolutions, [[], [], [], []]);
+  assert.equal(assembled, 3);
+  assert.equal(new Set(issued).size, 6);
+  assert.ok(issued.every(client => Object.isFrozen(client.config)));
   assert.deepEqual(f.provider.state.attempts.slice(before), ['alias_arrival']);
   assert.equal(f.state.submitted.length, 1);
   const page = await linkedPage(managedDisplay(fixture).open(), '/request');

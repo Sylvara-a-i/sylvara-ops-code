@@ -3,6 +3,7 @@
 const { createAssignmentIdentity } = require('./terminal-identity');
 const { exact } = require('./job-identity');
 const { loadPrivateSource } = require('../development-private-source');
+const { invocationAdmin } = require('../development-invocation');
 const { visitAttempts } = require('../development-visit-attempt');
 const { prepareVisitPlan } = require('../development-visit-plan');
 const { createDevelopmentAssignment } = require('../development-assignment');
@@ -33,20 +34,29 @@ async function assign(job, context, consume) {
     'noticeVersion', 'templateRevision', 'readback', 'tablet']);
   const { tablet, readback } = telnyx;
   frozen(tablet, ['auditor', 'readApproval']);
+  frozen(readback, ['accountRef', 'grant', 'readApproval']);
+  frozen(readback.grant, ['connectionId', 'expiresAt', 'grantDigest']);
   const { projectId, revision } = selector;
   check(settings.enabled === true && binding.sourceRevision === source.sourceRevision
     && settings.origin === binding.origin && projectId === binding.projectId && projectId === source.job.projectId
-    && readback.grant?.app && typeof tablet.readApproval === 'function'
+    && typeof tablet.readApproval === 'function'
     && tablet.readApproval !== readback.readApproval);
   const sdk = require('zcatalyst-sdk-node');
-  let app;
+  const initialize = sdk.initialize.bind(sdk);
+  let invocation, scheduler;
   const worker = createAssignmentIdentity({ job, context, binding: source.job,
-    initialize(headers, options) {
-      app = sdk.initialize(headers, options);
-      return app;
+    initialize(headers) {
+      invocation = headers;
+      scheduler = invocationAdmin(headers, projectId, initialize);
+      return scheduler;
     } });
+  // Only the verified Job context can supply these SDK clients. Each client
+  // serves one purpose and none can supply either independent readback.
+  const app = invocationAdmin(invocation, projectId, initialize);
+  const inventory = invocationAdmin(invocation, projectId, initialize);
+  const grant = Object.freeze({ ...readback.grant, app: inventory });
   const readers = [tablet.auditor, auditor];
-  const clients = [app, readback.grant.app, ...readers];
+  const clients = [scheduler, app, inventory, ...readers];
   const credentials = clients.map(client => client.credential);
   function current() {
     worker.verify();
@@ -78,7 +88,7 @@ async function assign(job, context, consume) {
   const effects = createAssignmentEffects({ environment: 'development', table: TABLE,
     writer: Object.freeze({ app, projectId }), auditor, callKey, keySecret, timeoutMs });
   const assignment = createDevelopmentAssignment({ ...approved, env: process.env, now: current,
-    mailAliasOnly: true, telnyx: { ...telnyx, effects, tablet: {
+    mailAliasOnly: true, telnyx: { ...telnyx, readback: Object.freeze({ ...readback, grant }), effects, tablet: {
       writer: app, auditor: tablet.auditor,
       async readApproval(ref) {
         // Check the running Job again before each approval. The original

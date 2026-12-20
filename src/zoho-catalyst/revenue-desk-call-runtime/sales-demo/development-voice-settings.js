@@ -5,6 +5,7 @@ const { check } = require('./ledger');
 const { developmentSdkReady } = require('./catalyst-insert');
 const { HEX, ID, TTL } = require('./visit-journal');
 const { visitAttempts } = require('./development-visit-attempt');
+const { invocationAdmin } = require('./development-invocation');
 
 // Match the two prestarted workers in development-terminal-handoff. The
 // shorter live deadline is checked again by each Job and at dispatch.
@@ -21,9 +22,9 @@ function frozen(value, keys) {
     }));
 }
 
-function checkReaders({ auditor, permit, writer, mail, telnyx }) {
+function checkReaders({ auditor, permit, writer, telnyx }, managed = []) {
   const readers = [auditor, permit.auditor, telnyx.tablet.auditor];
-  const clients = [...readers, writer.app, mail.app, telnyx.commands.app, telnyx.readback.grant.app];
+  const clients = [...readers, ...managed];
   const credentials = clients.map(app => app.credential).filter(v => v !== undefined);
   check(new Set(clients).size === clients.length && new Set(credentials).size === credentials.length
     && clients.every(({ config }) => Object.isFrozen(config) && config.projectId === writer.projectId
@@ -35,6 +36,25 @@ function checkReaders({ auditor, permit, writer, mail, telnyx }) {
     if (reader === permit.auditor || credential !== undefined) check(credential?.strictScope === true
       && credential.getCurrentUser() === 'user' && credential.getCurrentUserType() === 'user');
   }
+}
+
+// The private resolver has no invocation context. Bind each operation to
+// a fresh SDK instance here, without giving the resolver the HTTP or Job
+// headers. The signed permit and connection pins still decide authority.
+function bindVoiceInvocation(settings, host, scheduler) {
+  const { writer, mail, telnyx, initialize } = settings;
+  const open = () => invocationAdmin(host, writer.projectId, initialize);
+  const withClient = descriptor => Object.freeze({ ...descriptor, app: open() });
+  const write = withClient(writer);
+  const send = withClient(mail);
+  const commands = withClient(telnyx.commands);
+  const grant = withClient(telnyx.readback.grant);
+  const readback = Object.freeze({ ...telnyx.readback, grant });
+  const clients = [write.app, send.app, commands.app, grant.app];
+  if (scheduler) clients.push(scheduler);
+  checkReaders(settings, clients);
+  return Object.freeze({ ...settings, writer: write, mail: send,
+    telnyx: Object.freeze({ ...telnyx, commands, readback }) });
 }
 
 // The reviewed host supplies private capabilities only. No argument, SDK
@@ -58,6 +78,16 @@ function voiceSettings(target) {
   frozen(selector, ['projectId', 'operator', 'visitKey', 'revision']);
   frozen(permit, ['review', 'auditor', 'publicKey', 'rowId']);
   frozen(permit.review, ['sourceRevision', 'decisionDigest']);
+  // No privately initialized clients for these roles, even in a mixed
+  // binding. A warm module must never retain a previous invocation's app.
+  frozen(source.writer, ['projectId']);
+  frozen(mail, ['approval']);
+  frozen(telnyx, ['assistantId', 'assistantVersionId', 'connectionId', 'noticeMediaName',
+    'noticeVersion', 'model', 'templateRevision', 'toolSecret', 'publicKey', 'tablet',
+    'readback', 'readConsent', 'commands', 'callIndex', 'watchdog']);
+  frozen(telnyx.commands, ['environment', 'accountRef', 'connectionId', 'retries', 'expiresAt', 'grantDigest']);
+  frozen(telnyx.readback, ['accountRef', 'grant', 'readApproval', 'selector', 'readAccess']);
+  frozen(telnyx.readback.grant, ['connectionId', 'expiresAt', 'grantDigest']);
   check(source.enabled === true && source.origin === binding.origin
     && permit.review.sourceRevision === binding.sourceRevision
     && selector.projectId === binding.projectId && source.writer.projectId === binding.projectId
@@ -103,7 +133,19 @@ function voiceJob(target, createJob) {
       const confirmVisit = () => consume(settings.selector.revision, settings.selector.visitKey, expiresAt, settings.now());
       // Catalyst can omit the name from every invocation surface. In that
       // case only the independent scheduler record can identify this visit.
-      const options = { initialize: settings.initialize };
+      let host, scheduler;
+      const options = {
+        initialize(invocation, scope) {
+          check(!host && scope.scope === 'admin');
+          host = invocation;
+          scheduler = invocationAdmin(host, settings.selector.projectId, settings.initialize);
+          return scheduler;
+        },
+        bindInvocation() {
+          check(host && scheduler);
+          return bindVoiceInvocation(settings, host, scheduler);
+        },
+      };
       if (names.length) confirmVisit();
       else options.confirmVisit = confirmVisit;
       const at = settings.now();
@@ -119,4 +161,4 @@ function voiceJob(target, createJob) {
   };
 }
 
-module.exports = { voiceSettings, voiceJob };
+module.exports = { voiceSettings, bindVoiceInvocation, voiceJob };

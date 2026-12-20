@@ -8,7 +8,7 @@ const { createTerminalIdentity } = require('./terminal-identity');
 // Private library only. The reviewed host supplies the visit configuration.
 // Neither parameters nor an HTTP caller can supply a call, route or recipient.
 function createTerminalJob(settings, { ready = developmentSdkReady, version = process.versions.node,
-  initialize, insert, confirmVisit } = {}) {
+  initialize, insert, confirmVisit, bindInvocation } = {}) {
   if (settings?.enabled !== true || !settings.terminal) return undefined;
   const { terminal: binding, now, env } = settings;
   let spent = false;
@@ -17,7 +17,7 @@ function createTerminalJob(settings, { ready = developmentSdkReady, version = pr
       check(!spent && settings.terminal === binding && settings.now === now && settings.env === env);
       spent = true;
       const worker = createTerminalIdentity({ job, context, binding, initialize, env, now, ready, version, confirmVisit });
-      const host = createDevelopmentVoiceHost(settings, { ready, insert, worker });
+      const host = createDevelopmentVoiceHost(bindInvocation ? bindInvocation() : settings, { ready, insert, worker });
       const outcome = await host.settleVisit();
       worker.verify();
       check(['created', 'replay', 'private_settlement'].includes(outcome));

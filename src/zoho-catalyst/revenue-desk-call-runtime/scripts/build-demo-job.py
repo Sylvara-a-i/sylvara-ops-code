@@ -139,6 +139,7 @@ ENROLLMENT_SOURCES = {
 # The signed observer, settlement function and HTTP callback must each have
 # exactly one entry. This is an assembly map, never a route registration.
 PRIVATE_LOADER = "sales-demo/development-private-source.js"
+INVOCATION_CLIENTS = "sales-demo/development-invocation.js"
 PRIVATE_SETTINGS = "sales-demo/private-deployment.json"
 PRIVATE_HOST = "sales-demo/private-worker.js"
 VOICE_SETTINGS = "sales-demo/development-voice-settings.js"
@@ -194,6 +195,8 @@ def package_target(operator, progress, enrollment=False, mail_connection=False, 
         check(worker in WORKERS, "Unknown Development worker.")
         entry, library = WORKERS[worker]
         sources = library | {entry, PRIVATE_LOADER}
+        if worker != "demo_mail_challenge":
+            sources.add(INVOCATION_CLIENTS)
         if worker in VOICE_ENTRIES:
             sources.update({VOICE_SETTINGS, VISIT_ATTEMPT})
         return (ENROLLMENT if worker in MAIL_ENTRIES else worker), entry, None, sources
