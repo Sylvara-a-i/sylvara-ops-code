@@ -9,6 +9,16 @@ const { createLeadClaims } = require('./lead-claims');
 const { form1Navigation } = require('./lead-form1-navigation');
 const { HEX, ID, hash, requireState } = require('./visit-journal');
 
+// Only the detached data from an approved launch crosses the issuer
+// boundary. Neither capability can rewrite what the other one checks.
+function freezeEvidence(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    Object.values(value).forEach(freezeEvidence);
+  }
+  return value;
+}
+
 // CRM owns corrections. The trusted host supplies a separately approved,
 // already-saved version and two independent read-only clients. Neither the
 // browser nor a write response may select a record or advance its version.
@@ -50,16 +60,16 @@ function createSavedLeadVisit(settings, claimTransport) {
   // The opt-in must be part of the original sealed launch, before Start.
   // Installing an issuer later cannot upgrade a read-only visit.
   const form = optIn ? settings.form1 : {};
-  const { accessPage, readApproval, issueOrResume } = form;
-  const formFields = ['enabled', 'accessPage', 'readApproval', 'issueOrResume'];
+  const { accessPage, readApproval, issueOrResume, verifyIssued } = form;
+  const formFields = ['enabled', 'accessPage', 'readApproval', 'issueOrResume', 'verifyIssued'];
   let navigate;
   if (optIn) {
     exact(form, formFields);
     exact(grant.form1, ['approvalId', 'destinationDigest']);
     check(form.enabled === true && typeof grant.form1.approvalId === 'string' && HEX.test(grant.form1.approvalId)
       && grant.form1.destinationDigest === hash(accessPage)
-      && typeof readApproval === 'function' && typeof issueOrResume === 'function'
-      && new Set([authorize, read, audit, readApproval, issueOrResume]).size === 5);
+      && [readApproval, issueOrResume, verifyIssued].every(fn => typeof fn === 'function')
+      && new Set([authorize, read, audit, readApproval, issueOrResume, verifyIssued]).size === 6);
     navigate = form1Navigation(accessPage, target);
   }
   const { receipt, reserve } = createLeadClaims(claims, claimTransport);
@@ -133,14 +143,15 @@ function createSavedLeadVisit(settings, claimTransport) {
     current(actor, revision);
     exact(form, formFields);
     check(form.enabled === true && form.accessPage === accessPage && form.readApproval === readApproval
-      && form.issueOrResume === issueOrResume && revision !== predecessor && HEX.test(revision));
+      && form.issueOrResume === issueOrResume && form.verifyIssued === verifyIssued
+      && revision !== predecessor && HEX.test(revision));
     if (permission) {
       const at = now();
       check(Number.isSafeInteger(at) && permission.issuedAt <= at && at < permission.expiresAt);
     }
   }
 
-  async function continuation(actor, token) {
+  async function continuation(actor, token, startedAt = now()) {
     if (!optIn) {
       check(token === undefined);
       return;
@@ -181,16 +192,55 @@ function createSavedLeadVisit(settings, claimTransport) {
     check(await reserve(claim) === 'inserted');
     const verified = await verifyAction(claim);
     check(verified.proof === token);
-    // Only the reviewed private capability may resolve an existing Journey.
+    const evidence = freezeEvidence(structuredClone({ permission: verified.permission, claim }));
+    async function resolve(capability) {
+      const controller = new AbortController();
+      // The entire hosted request has 30s. Leave time for final readback
+      // and response, even after a slow authentication or claim lookup.
+      const at = now();
+      const deadline = Math.min(startedAt + 25000, evidence.permission.expiresAt,
+        at + (capability === issueOrResume ? 12000 : 6000));
+      check(Number.isSafeInteger(startedAt) && at >= startedAt && at < deadline);
+      const context = Object.freeze({ ...evidence, signal: controller.signal, deadline });
+      try {
+        const response = await bounded(() => {
+          active(actor, revision, evidence.permission);
+          return capability(target, saved.modifiedTime, context);
+        }, deadline - at);
+        check(now() < deadline);
+        // Validate the exact envelope and capture the immutable navigation
+        // and status before the issuer can change a mutable response.
+        const navigation = navigate(response);
+        return { ...navigation, status: response.status };
+      } finally {
+        controller.abort();
+      }
+    }
     // An uncertain outcome spends this launch permanently, even on restart.
-    const response = await io(() => {
-      active(actor, revision, verified.permission);
-      return issueOrResume(target, saved.modifiedTime);
+    const original = await resolve(issueOrResume);
+    let attempted = false;
+    let released = false;
+    return Object.freeze({
+      policy: original.policy,
+      async assertCurrent() {
+        check(!attempted);
+        attempted = true;
+        // A resume has no CRM write. Both saved readers must still agree.
+        // For new issues only the issuer can validate the initialized Journey.
+        const final = await verifyAction(claim, original.status === 'issued');
+        check(final.proof === token && same(final.permission, evidence.permission));
+        check(same(await resolve(verifyIssued), original));
+        check(await io(() => actor.stillCurrent()) === true);
+        active(actor, revision, evidence.permission);
+        check(now() < startedAt + 25000);
+        released = true;
+      },
+      get html() {
+        check(released);
+        active(actor, revision, evidence.permission);
+        return original.html;
+      },
     });
-    const next = navigate(response);
-    const final = await verifyAction(claim, true);
-    check(final.proof === token);
-    return { ...next, assertCurrent: () => active(actor, revision, final.permission) };
   }
 
   return Object.freeze({ review: prepare, resume: prepare, attach, continuation, confirm() { check(false); } });

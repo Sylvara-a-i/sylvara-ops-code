@@ -13,7 +13,7 @@ const CONTROLLER_SUBPATH = "src/zoho-catalyst/revenue-leak-test-request-form";
 const FUNCTION_SUBPATH = `${CONTROLLER_SUBPATH}/functions/revenue_leak_test_request_form`;
 const SOURCE_REVISION_SENTINEL = "__SYLVARA_UNSTAMPED_SOURCE_REVISION__";
 const MAX_GIT_OUTPUT_BYTES = 24 * 1024 * 1024;
-const ALLOWED_NATIVE_DEPENDENCIES = new Set(["node:crypto", "zcatalyst-sdk-node"]);
+const ALLOWED_NATIVE_DEPENDENCIES = new Set(["node:crypto", "node:util", "zcatalyst-sdk-node"]);
 
 class SafeBuildError extends Error {}
 

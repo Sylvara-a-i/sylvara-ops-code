@@ -350,7 +350,18 @@ function createSessionStore(adapter, config, {
     return readback;
   }
 
-  async function issue({ tokenHash, crmModule, recordId, journeyId }) {
+  async function issue(request) {
+    return issueSession(request, null);
+  }
+
+  // The private tablet action must never enter the rotating Issue path,
+  // even if another launcher won between its preflight and this read.
+  async function insertInitial(request, assertCurrent) {
+    if (typeof assertCurrent !== "function") fail("Initial session approval is missing");
+    return issueSession(request, assertCurrent);
+  }
+
+  async function issueSession({ tokenHash, crmModule, recordId, journeyId }, assertCurrent) {
     if (!isValidTokenHash(tokenHash)) fail("Token hash is invalid", {
       publicCode: "session_input_invalid",
       status: 422,
@@ -361,6 +372,11 @@ function createSessionStore(adapter, config, {
       journeyId: normalizeJourneyId(journeyId),
     };
     const existing = await readByJourneyId(requested.journeyId);
+    if (assertCurrent) {
+      if (existing || await assertCurrent() !== true) {
+        fail("Initial session is unavailable", { publicCode: "session_binding_conflict", status: 409 });
+      }
+    }
     const nowMs = timestamp();
     const issuedAt = new Date(nowMs).toISOString();
     const expiresAt = new Date(nowMs + config.sessionTtlSeconds * 1000).toISOString();
@@ -470,6 +486,22 @@ function createSessionStore(adapter, config, {
       fail("Durable session issuance could not be verified", { ambiguous: true });
     }
     return stored;
+  }
+
+  // Unlike assertUsable, this inspection has no write path, including on
+  // expiry. A token exchange, reissue or partial downstream claim ends resume.
+  async function readInitial({ tokenHash, crmModule, recordId, journeyId }) {
+    const [row, indexed] = await Promise.all([readByJourneyId(journeyId), readByTokenHash(tokenHash)]);
+    const at = timestamp();
+    if (!row || !indexed || row.tokenHash !== tokenHash || !stableBinding(row, { crmModule, recordId, journeyId }) ||
+        !Object.keys(row).every(key => row[key] === indexed[key]) || !isCleanIssuedForBindingMigration(row) ||
+        row.sessionVersion !== 1 || row.lastOutcome !== "issued" ||
+        row.createdAt !== row.issuedAt || row.updatedAt !== row.issuedAt ||
+        Date.parse(row.issuedAt) > at || Date.parse(row.expiresAt) <= at ||
+        Date.parse(row.expiresAt) - Date.parse(row.issuedAt) !== config.sessionTtlSeconds * 1000) {
+      fail("Original session is unavailable", { publicCode: "session_binding_conflict", status: 409 });
+    }
+    return row;
   }
 
   async function assertUsable(session) {
@@ -729,6 +761,8 @@ function createSessionStore(adapter, config, {
     consume,
     reserveRecoveryAttempt,
     issue,
+    insertInitial,
+    readInitial,
     issuePrefillHandle,
     readByJourneyId,
     readByPrefillHandleHash,

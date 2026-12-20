@@ -229,6 +229,7 @@ artifactTest("builds one immutable Catalyst project from the tested lock state",
   assert.equal(Object.keys(packageLock.packages).length > 1, true);
 
   const relativePaths = allRelativePaths(fixture.output);
+  assert.equal(relativePaths.some(entry => /(?:^|\/)saved-(?:lead-handoff|session-insert)\.js$/.test(entry)), false);
   assert.equal(relativePaths.some((entry) => /(^|\/)\.git(\/|$)/.test(entry)), false);
   assert.equal(relativePaths.some((entry) => /(^|\/)\.catalystrc$/.test(entry)), false);
   assert.equal(relativePaths.some((entry) => /(^|\/)\.env(?:\.|$)/.test(entry)), false);

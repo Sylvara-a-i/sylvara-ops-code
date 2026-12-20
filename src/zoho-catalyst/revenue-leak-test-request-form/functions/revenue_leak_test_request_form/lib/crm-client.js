@@ -1,6 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const { isDeepStrictEqual: sameSnapshot } = require("node:util");
 const { CRM_API_BASE_URL } = require("./config");
 const { requestJson, HttpBoundaryError } = require("./http");
 const { parseCrmReceiptTime } = require("./form-contract");
@@ -113,7 +114,39 @@ function conflictingReviewResult(value) {
     (value?.info != null && value.info.more_records !== false);
 }
 
+function journeyCandidate(orgHash, module, recordId) {
+  return `f1a_${crypto.createHash("sha256")
+    .update("sylvara.form1.assisted-journey.v2", "utf8")
+    .update(Buffer.from([0]))
+    .update(orgHash, "utf8")
+    .update(Buffer.from([0]))
+    .update(module, "utf8")
+    .update(Buffer.from([0]))
+    .update(recordId, "utf8")
+    .digest("hex").slice(0, 40)}`;
+}
+
+function savedJourneyId(target) {
+  const { orgHash, module, leadId } = target ?? {};
+  if (!sameLead(target, { orgHash, module, leadId }) || module !== "Leads" ||
+      typeof orgHash !== "string" || !/^[a-f0-9]{64}$/.test(orgHash)) {
+    fail("Saved Lead target is invalid", { publicCode: "configuration_invalid" });
+  }
+  return journeyCandidate(orgHash, module, normalizeCrmRecordId(leadId));
+}
+
 function createLeadBusinessReader(settings, providers, approval, now = Date.now) {
+  return createReader(settings, providers, leadReview(settings, approval, now));
+}
+
+// Private assisted handoff only. The original review reader remains unable
+// to accept a previously initialized Lead or acquire any write capability.
+function createSavedJourneyClient(settings, providers, approval, now = Date.now) {
+  const review = leadReview(settings, approval, now);
+  return createReader(settings, providers, { ...review, journeyId: savedJourneyId(review.target) });
+}
+
+function leadReview(settings, approval, now) {
   const pin = structuredClone(approval);
   const { target, modifiedTime, issuedAt, expiresAt, serviceChoices: choices } = pin ?? {};
   const modified = parseCrmReceiptTime(modifiedTime);
@@ -141,20 +174,26 @@ function createLeadBusinessReader(settings, providers, approval, now = Date.now)
     if (!Number.isSafeInteger(at) || at < issuedAt || at >= expiresAt || !matches()) {
       fail("Lead review approval changed", { status: 409, publicCode: "context_conflict" });
     }
+    return at;
   }
   current();
-  function project(row) {
-    current();
+  function project(row, journeyId = null) {
+    const at = current();
+    const version = parseCrmReceiptTime(row.Modified_Time);
+    // A read-only reconciliation may use a later approval. Only the writer
+    // requires a new timestamp within its original action window.
+    const versionMatches = journeyId === null ? row.Modified_Time === modifiedTime :
+      version !== null && version >= modified && version <= at;
     const { Company, Primary_Service_Area, Normal_Business_Hours, Services_Handled: services } = row;
     const text = (value, limit) => typeof value === "string" && value.trim() === value &&
       [...value].length <= limit && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\ufffd<>]/u.test(value);
     // Require the native boolean. Absence of conversion targets or a false
     // display flag alone does not establish that a Lead is unconverted.
-    if (!BUSINESS_FIELDS.every(name => Object.hasOwn(row, name)) || row.Modified_Time !== modifiedTime ||
+    if (!BUSINESS_FIELDS.every(name => Object.hasOwn(row, name)) || !versionMatches ||
         row.Converted__s !== false || (Object.hasOwn(row, "$converted") && row.$converted !== false) ||
         [row.Converted_Account, row.Converted_Contact, row.Converted_Deal, row.Converted_Date_Time].some(v => v != null) ||
         (row.$converted_detail != null && (!plain(row.$converted_detail) || Object.keys(row.$converted_detail).length)) ||
-        row.Entry_Offer !== null || row.Intake_Submission_ID !== null || row.Free_Test_Contact_Consent !== false ||
+        row.Entry_Offer !== null || row.Intake_Submission_ID !== journeyId || row.Free_Test_Contact_Consent !== false ||
         !Company || !text(Company, 200) ||
         (Primary_Service_Area !== null && !text(Primary_Service_Area, 2000)) ||
         (Normal_Business_Hours !== null && !text(Normal_Business_Hours, 120)) ||
@@ -165,25 +204,29 @@ function createLeadBusinessReader(settings, providers, approval, now = Date.now)
     }
     const fields = Object.freeze({ Company, Primary_Service_Area, Normal_Business_Hours,
       Services_Handled: services === null ? null : Object.freeze(services) });
-    return Object.freeze({ target, environment: "sandbox", unconverted: true, eligible: true, modifiedTime, fields });
+    return Object.freeze({ target, environment: "sandbox", unconverted: true, eligible: true,
+      modifiedTime: row.Modified_Time, fields, ...(journeyId === null ? {} : { journeyId }) });
   }
-  return createReader(settings, providers, { target, current, project });
+  return { target, current, project, modifiedTime, issuedAt };
 }
 
 function createReader(settings, providers, business) {
   const keys = ["deploymentEnvironment", "crmApiBaseUrl", "crmOrganizationHash", "outboundTimeoutMs", "outboundMaxBytes"];
   const { readAuthorizationProvider, fetchImpl } = providers ?? {};
+  const writer = Boolean(business?.journeyId && providers && Object.hasOwn(providers, "writeAuthorizationProvider"));
+  const writeAuthorizationProvider = writer ? providers.writeAuthorizationProvider : undefined;
   if (!plain(settings) || Reflect.ownKeys(settings).length !== keys.length ||
       !keys.every(key => Object.hasOwn(settings, key)) ||
       settings.deploymentEnvironment !== "development" ||
       settings.outboundTimeoutMs < 250 || settings.outboundTimeoutMs > 15000 ||
       settings.outboundMaxBytes < 4096 || settings.outboundMaxBytes > 524288 ||
-      !plain(providers) || Reflect.ownKeys(providers).length !== 2 ||
+      !plain(providers) || Reflect.ownKeys(providers).length !== (writer ? 3 : 2) ||
+      (writer && readAuthorizationProvider === writeAuthorizationProvider) ||
       !Object.hasOwn(providers, "readAuthorizationProvider") || !Object.hasOwn(providers, "fetchImpl") ||
       typeof fetchImpl !== "function" || typeof readAuthorizationProvider !== "function") {
     fail("CRM reader configuration is invalid", { publicCode: "configuration_invalid" });
   }
-  return buildClient(settings, { readAuthorizationProvider, fetchImpl }, true, business);
+  return buildClient(settings, { readAuthorizationProvider, writeAuthorizationProvider, fetchImpl }, !writer, business);
 }
 
 function buildClient(settings, { readAuthorizationProvider, writeAuthorizationProvider,
@@ -253,7 +296,7 @@ function buildClient(settings, { readAuthorizationProvider, writeAuthorizationPr
   } = {}) {
     const credential = await verifiedAuthorization(write, diagnosticStage);
     const result = await send(url, options, credential, sideEffecting, diagnosticStage);
-    if (readerOnly && await resolveAuthorization(false) !== credential) {
+    if ((readerOnly || business) && await resolveAuthorization(false) !== credential) {
       verified.delete(false);
       fail("CRM authorization changed during readback", { publicCode: "connection_organization_mismatch" });
     }
@@ -271,7 +314,8 @@ function buildClient(settings, { readAuthorizationProvider, writeAuthorizationPr
         maximumBytes: config.outboundMaxBytes,
         sideEffecting,
       }, fetchImpl);
-      if (business && [result.json, result.json?.org?.[0], result.json?.data?.[0]].some(conflictingReviewResult)) {
+      if (business && !sideEffecting &&
+          [result.json, result.json?.org?.[0], result.json?.data?.[0]].some(conflictingReviewResult)) {
         fail("Lead review requires a complete response");
       }
       const diagnostic = report(diagnosticStage, {
@@ -315,7 +359,7 @@ function buildClient(settings, { readAuthorizationProvider, writeAuthorizationPr
     }
   }
 
-  async function getRecord(module, recordId, { diagnosticStage = null } = {}) {
+  async function getRecord(module, recordId, { diagnosticStage = null, initialized = false } = {}) {
     const selectedModule = normalizeCrmModule(module);
     if (readerOnly && selectedModule !== "Leads") {
       fail("CRM module is not approved", { publicCode: "configuration_invalid" });
@@ -338,7 +382,7 @@ function buildClient(settings, { readAuthorizationProvider, writeAuthorizationPr
     }
     const row = result.json.data[0];
     modifiedTime(row.Modified_Time, result.diagnostic);
-    if (business) return business.project(row);
+    if (business) return business.project(row, initialized ? business.journeyId : null);
     if (!readerOnly) return Object.freeze({ ...row });
     if (!READ_FIELDS.every(field => Object.hasOwn(row, field))) {
       fail("CRM record projection is incomplete");
@@ -348,6 +392,64 @@ function buildClient(settings, { readAuthorizationProvider, writeAuthorizationPr
 
   async function preflightReaderOrganization() {
     await verifiedAuthorization(false, null, true);
+  }
+
+  if (business?.journeyId) {
+    const { target: { leadId }, journeyId, modifiedTime: version, issuedAt } = business;
+    async function read(initialized) {
+      business.current();
+      return getRecord("Leads", leadId, { initialized });
+    }
+    const readSaved = () => read(false);
+    const readInitialized = () => read(true);
+    if (readerOnly) return Object.freeze({ readSaved, readInitialized });
+
+    // The issuer owns the durable attempt. Also spend this private instance
+    // synchronously so concurrent invocations cannot share one permission.
+    let spent = false;
+    async function initialize(saved, assertCurrent) {
+      if (spent || typeof assertCurrent !== "function") {
+        fail("Lead action is unavailable", { status: 409, publicCode: "context_conflict" });
+      }
+      spent = true;
+      const before = structuredClone(saved);
+      if (!sameSnapshot(before, await readSaved())) {
+        fail("Saved Lead changed", { status: 409, publicCode: "record_stale" });
+      }
+      const credential = await verifiedAuthorization(true, null);
+      if (await assertCurrent() !== true || !sameSnapshot(before, saved)) {
+        fail("Lead action is unavailable", { status: 409, publicCode: "context_conflict" });
+      }
+      business.current();
+      let result;
+      try {
+        result = await send(`${config.crmApiBaseUrl}/Leads/${leadId}`, {
+          method: "PUT",
+          headers: { Accept: "application/json", "Content-Type": "application/json", "If-Unmodified-Since": version },
+          body: JSON.stringify({ data: [{ id: leadId, Intake_Submission_ID: journeyId }],
+            trigger: [], skip_feature_execution: [{ name: "cadences" }] }),
+        }, credential, true, "crm_write");
+      } catch {
+        // A lost reply permits one readback, never another PUT. Even the
+        // expected ID could have been initialized by the original launcher.
+      }
+      const after = await readInitialized().catch(() => null);
+      const data = result?.json?.data;
+      const ack = Array.isArray(data) && data.length === 1 ? data[0] : null;
+      if (!after || result?.status !== 200 || conflictingReviewResult(result.json) ||
+          ack?.status !== "success" || ack.code !== "SUCCESS" || ack.details?.id !== leadId ||
+          ack.error != null || ack.errors != null || ack.info != null || conflictingReviewResult(ack.details) ||
+          (Object.hasOwn(ack.details, "Modified_Time") && ack.details.Modified_Time !== after.modifiedTime) ||
+          // CRM truncates the action timestamp to a whole second.
+          parseCrmReceiptTime(after.modifiedTime) < Math.floor(issuedAt / 1000) * 1000 ||
+          !sameSnapshot(after, { ...before, journeyId, modifiedTime: after.modifiedTime })) {
+        fail("Saved Lead initialization requires reconciliation", {
+          publicCode: "reconciliation_required", ambiguous: true,
+        });
+      }
+      return after;
+    }
+    return Object.freeze({ readSaved, readInitialized, initialize });
   }
 
   if (business) return async function read(target) {
@@ -376,15 +478,7 @@ function buildClient(settings, { readAuthorizationProvider, writeAuthorizationPr
     // The CRM record is the canonical journey owner. Initialize only against
     // the exact version that was read so a concurrent public intake, operator,
     // or retry can win without ever being overwritten by this launcher.
-    const candidate = `f1a_${crypto.createHash("sha256")
-      .update("sylvara.form1.assisted-journey.v2", "utf8")
-      .update(Buffer.from([0]))
-      .update(config.crmOrganizationHash, "utf8")
-      .update(Buffer.from([0]))
-      .update(selectedModule, "utf8")
-      .update(Buffer.from([0]))
-      .update(selectedId, "utf8")
-      .digest("hex").slice(0, 40)}`;
+    const candidate = journeyCandidate(config.crmOrganizationHash, selectedModule, selectedId);
     const selectedVersion = recordVersion(record);
     let result;
     try {
@@ -534,4 +628,5 @@ function buildClient(settings, { readAuthorizationProvider, writeAuthorizationPr
   });
 }
 
-module.exports = { CrmClientError, READ_FIELDS, createCrmClient, createCrmReader, createLeadBusinessReader };
+module.exports = { CrmClientError, READ_FIELDS, createCrmClient, createCrmReader, createLeadBusinessReader,
+  createSavedJourneyClient, savedJourneyId };

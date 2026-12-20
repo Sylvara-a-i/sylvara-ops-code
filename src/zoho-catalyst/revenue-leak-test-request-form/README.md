@@ -78,6 +78,58 @@ This Development source accepts only the [US CRM sandbox API](https://www.zoho.c
 
 Use the [private sandbox check](../revenue-leak-test-setup-form/README.md#independent-sandbox-check) to qualify one reviewed Connection without invoking either form. The client’s `preflightReaderOrganization()` and `preflightAssistedWrite()` each make a fresh organization read and recheck the credential. Neither grants later record access.
 
+### Continue from a saved visit
+
+The [private worker](private/saved-lead-handoff.js)
+is disabled by default. This is source for a separate Development process.
+The Form 1 web artifact excludes the worker and its insert transport. There
+is no additional HTTP route. The existing Issue action can rotate an
+existing session, so never use it to look up a lost link.
+
+Before installing, qualify the [saved visit](../revenue-desk-call-runtime/sales-demo/README.md#continue-to-form-1-from-the-same-saved-lead)
+and the two environments independently. Pin the Form 1 project, artifact,
+form, approved access page, issuing actor and sandbox organization. Pin
+the separate operator project, browser, visit, Lead version and four
+business fields. Require the two missing Lead fields and evidence that
+other automation is contained. Keep these checks separate from the prior
+desktop trial in live CRM.
+
+The server constructs `createSavedForm1Handoff` with an independent
+`readAuthority` reader and a frozen `attempts` store. Read back exactly
+one matching permit, active approval and winning visit action. Verify
+Stop and withdrawal on every authority read. Use durable unique insertion
+and independent readback for the dispatch, first session and original row
+proof. The [operator claim adapter](../revenue-desk-call-runtime/sales-demo/lead-claims.js)
+supports this contract. A private authenticated bridge and effective
+permissions still require hosted qualification. Distinct JavaScript
+clients alone do not prove independent identities.
+
+| Mode | Required evidence | Permitted effect |
+| --- | --- | --- |
+| `issue` | New approved attempt, current unconverted Lead without an intake ID or consent, matching readers and no existing session | One version-conditional update of the intake ID, then one first session after matching CRM acknowledgment and readback |
+| `finish` | Fresh approval citing the original attempt, reconciled CRM initialization, identical business data and demonstrably absent session, insert claim and proof | One first session only. No CRM writer |
+| `resume` | Fresh approval citing the original attempt, matching owners, stored proof, stable Lead and unchanged unexpired initial session | Return the original link without writing or extending its lifetime |
+
+Keep the managed issuance key separate from the token pepper and the
+claim signing key. Both indexed session reads must identify the same row.
+The original proof covers its row ID, state, version and expiry. Never
+backfill a missing proof, persist the raw credential, or reopen a link
+after Exchange. The [initial insert](private/saved-session-insert.js)
+uses the pinned SDK stream transport to avoid automatic JSON retries.
+After uncertainty reconcile both indexes. An existing insert claim
+prevents a second insert even when the row cannot be found.
+
+For hosted acceptance, use a fresh approved synthetic record. Verify the
+reviewed scopes and identities, exact single-field change, two competing
+taps, loss of each response, cold recovery, expiry, withdrawal and a
+second company. Check the same link through Exchange on iPad. Compare the
+CRM readback with the [record timeline](https://www.zoho.com/crm/developer/docs/api/v8/timeline-of-a-record.html)
+over the complete action window. Follow every page and check the actual
+actor, source and field changes without filtering away a competitor.
+Missing or unexpected history requires review. Keep raw history private.
+To contain a fault, disable the private handoff and withdraw the grant.
+Preserve claims and session evidence. Never replay a prior submission.
+
 ### Reader-only inspection
 
 Use `createCrmReader` from [the Form 1 client](functions/revenue_leak_test_request_form/lib/crm-client.js)
