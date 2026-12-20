@@ -392,7 +392,9 @@ function safeCleanup(createdRoot, temporaryParent) {
   fs.rmSync(createdRoot, { recursive: true, force: true });
 }
 
-function build({ deploy = false, environment = process.env, scriptPath = __filename } = {}) {
+function build({ deploy = false, environment = process.env, scriptPath = __filename, successor = false } = {}) {
+  if (typeof successor !== "boolean") fail("Invalid outbox profile");
+  if (successor && deploy) fail("Successor builds are preparation only");
   const approvedRevision = String(environment.APPROVED_SOURCE_REVISION ?? "");
   if (!SHA.test(approvedRevision)) fail("APPROVED_SOURCE_REVISION is missing or invalid");
   const developmentZaid = requiredPrivate(environment, "CATALYST_DEVELOPMENT_ZAID", 1);
@@ -447,6 +449,8 @@ function build({ deploy = false, environment = process.env, scriptPath = __filen
     const functionRoot = path.join(projectRoot, "functions", FUNCTION_TARGET);
     validateLockfile(functionRoot);
     stampArtifact(projectRoot, approvedRevision, developmentZaid, runtimeProof);
+    if (successor) require("../../revenue-desk-release/lib/development-outbox")
+      .stampSuccessor(projectRoot, "crm", approvedRevision);
     installDependencies(functionRoot, toolRoot);
     validateArtifactTree(projectRoot);
 

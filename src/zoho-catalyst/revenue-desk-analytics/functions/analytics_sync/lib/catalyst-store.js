@@ -6,7 +6,8 @@ const { checkpointKey, compareWatermark, FULL_FACT_VERIFIED, isOutboxSyncStatus,
   parseOutboxRow, sameLegacyDailyMetricVersion } = require('./facts');
 const { isReportAttemptBudget } = require('./report-attempt-budget');
 const { checkpointState, checkpointVerificationPatch } = require('./report-checkpoint-verification');
-const { IMPORT_MATCH_COLUMNS, TARGET_TABLE_NAMES } = require('./config');
+const { IMPORT_MATCH_COLUMNS, SUCCESSOR_OUTBOX_TABLE, TARGET_TABLE_NAMES } = require('./config');
+const { ARTIFACT_OUTBOX_TABLE } = require('./source-revision');
 
 const ROW_ID_PATTERN = /^\d{1,30}$/;
 const COLUMN_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -128,8 +129,13 @@ function createCatalystStore(app, config) {
   invariant(app && typeof app.datastore === 'function' && typeof app.zcql === 'function',
     'DATASTORE_UNAVAILABLE', 'Catalyst Data Store interfaces are unavailable.');
   const { outbox, checkpoint } = config.tables;
+  // On the pinned successor a checkpoint must never adopt a different
+  // revision on update. Preserve the retained queue's historical behavior.
+  const successor = outbox === SUCCESSOR_OUTBOX_TABLE;
+  const ownerColumns = successor ? [...CHECKPOINT_OWNER, 'SOURCE_REVISION'] : CHECKPOINT_OWNER;
   const tables = new Set([outbox, checkpoint]);
-  invariant(tables.size === 2, 'CONFIG_INVALID', 'Analytics table allowlist is invalid.');
+  invariant(tables.size === 2 && outbox === ARTIFACT_OUTBOX_TABLE,
+    'CONFIG_INVALID', 'Analytics table allowlist is invalid.');
 
   async function execute(statement, ambiguous = false) {
     invariant(typeof statement === 'string' && Buffer.byteLength(statement, 'utf8') <= MAX_STATEMENT_BYTES,
@@ -413,7 +419,7 @@ function createCatalystStore(app, config) {
     invariant(/^[a-f0-9]{64}$/.test(row.CHECKPOINT_KEY)
       && row.CHECKPOINT_KEY === checkpointKey(row) && Number(row.ROW_SCHEMA_VERSION) === 2
       && row.ENVIRONMENT === 'development' && row.TARGET_TABLE_ALIAS === row.RECORD_TYPE
-      && outbox === 'AnalyticsSyncOutbox' && /^\d{3,30}$/.test(config.provider?.workspaceId)
+      && outbox === ARTIFACT_OUTBOX_TABLE && /^\d{3,30}$/.test(config.provider?.workspaceId)
       && Object.hasOwn(TARGET_TABLE_NAMES, row.RECORD_TYPE)
       && target && target.table === TARGET_TABLE_NAMES[row.RECORD_TYPE]
       && /^\d{3,30}$/.test(target.viewId),
@@ -441,9 +447,27 @@ function createCatalystStore(app, config) {
 
   function requireSameCheckpoint(row, previous) {
     invariant(sameRowId(row, previous)
-      && CHECKPOINT_OWNER.every(name => same(row[name], previous[name]))
+      && ownerColumns.every(name => same(row[name], previous[name]))
       && Boolean(retainedBinding(row)) === Boolean(retainedBinding(previous)),
     'CHECKPOINT_OWNERSHIP_CONFLICT', 'Checkpoint ownership changed during verification.');
+  }
+
+  // Both queues share this key. On the retained Development checkpoint table
+  // either index can already be owned, even if the other field is unpopulated.
+  // A missing compatibility projection cannot prove which queue owns a row.
+  async function readImportCheckpointOwner(row) {
+    const key = checkpointKey(row);
+    const rows = await query(checkpoint, `SELECT * FROM ${checkpoint} WHERE CHECKPOINT_KEY = ${sqlValue(key)}`
+      + ` OR CheckpointKey = ${sqlValue(key)} LIMIT 2`);
+    if (rows.length === 0) return null;
+    const current = rows[0];
+    invariant(rows.length === 1 && current.CHECKPOINT_KEY === key
+      && (typeof current.ROWID === 'string' || Number.isSafeInteger(current.ROWID))
+      && (!successor || (current.SOURCE_REVISION === config.sourceRevision && row.SOURCE_REVISION === config.sourceRevision))
+      && ['ENVIRONMENT', 'RECORD_TYPE', 'CLIENT_KEY', 'DEPLOYMENT_KEY'].every(name => current[name] === row[name])
+      && retainedBinding(current),
+    'CHECKPOINT_OWNERSHIP_CONFLICT', 'Analytics checkpoint has no unique matching owner.');
+    return String(current.ROWID);
   }
 
   async function insertCheckpoint(row) {
@@ -512,12 +536,13 @@ function createCatalystStore(app, config) {
 
   async function upsertCheckpoint(candidate) {
     invariant(candidate.ROW_SCHEMA_VERSION === 2 && candidate.ENVIRONMENT === config.environment
+      && (!successor || candidate.SOURCE_REVISION === config.sourceRevision)
       && candidate.TARGET_TABLE_ALIAS === candidate.RECORD_TYPE
       && candidate.CHECKPOINT_KEY === checkpointKey(candidate),
     'CHECKPOINT_BINDING_UNVERIFIED', 'Checkpoint candidate does not identify its source partition.');
     let current = await unique(checkpoint, 'CHECKPOINT_KEY', candidate.CHECKPOINT_KEY);
     if (!current) current = await insertCheckpoint(candidate);
-    invariant(CHECKPOINT_OWNER.every(name => same(current[name], candidate[name])),
+    invariant(ownerColumns.every(name => same(current[name], candidate[name])),
     'CHECKPOINT_OWNERSHIP_CONFLICT', 'Analytics checkpoint ownership conflicts.');
     retainedBinding(current);
     const currentComparable = {
@@ -534,9 +559,14 @@ function createCatalystStore(app, config) {
       invariant(Number.isSafeInteger(version) && version >= 0, 'CHECKPOINT_INVALID',
         'Analytics checkpoint version is invalid.');
       const patch = { ...candidate, CREATED_AT: current.CREATED_AT, VERSION: version + 1 };
-      for (const name of CHECKPOINT_OWNER) delete patch[name];
-      const updated = await conditionalUpdate(checkpoint, CHECKPOINT_COLUMNS, current, patch,
-        { CHECKPOINT_KEY: candidate.CHECKPOINT_KEY, VERSION: version, UPDATED_AT: current.UPDATED_AT });
+      for (const name of ownerColumns) delete patch[name];
+      // Both advancement and report re-attestation increment VERSION.
+      // On the retained table spend the fifth predicate on the immutable
+      // revision instead of a second clock for those same writes.
+      const expected = { CHECKPOINT_KEY: candidate.CHECKPOINT_KEY, VERSION: version };
+      if (successor) expected.SOURCE_REVISION = config.sourceRevision;
+      if (!successor || !retainedBinding(current)) expected.UPDATED_AT = current.UPDATED_AT;
+      const updated = await conditionalUpdate(checkpoint, CHECKPOINT_COLUMNS, current, patch, expected);
       if (updated) return updated;
       const previous = current;
       current = await unique(checkpoint, 'CHECKPOINT_KEY', candidate.CHECKPOINT_KEY);
@@ -659,7 +689,7 @@ function createCatalystStore(app, config) {
 
   return Object.freeze({
     listDue, listBatch, hasUnresolvedRollupPeer, listRollupCalls, ensureOutbox, claim, patchClaim,
-    hasOlderUnresolved, hasOutboxOwnershipConflict, upsertCheckpoint, readiness,
+    hasOlderUnresolved, hasOutboxOwnershipConflict, readImportCheckpointOwner, upsertCheckpoint, readiness,
     async requireOutboxSchema() { await insertableOutbox(); },
     listReportRows, getReportCheckpoint, reattestReportCheckpoint,
   });

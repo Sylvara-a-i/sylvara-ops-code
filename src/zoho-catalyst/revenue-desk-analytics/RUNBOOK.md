@@ -53,6 +53,428 @@ mapping and independent evidence of a single owner for each logical key.
 After resolution verify a fresh read, a controlled insert, exact replay,
 lost-response recovery and absence of work in any older queue.
 
+### Isolated Development successor queue
+
+Use `development-outbox-v2` only for a coordinated synthetic Development
+candidate. The default profiles still use `AnalyticsSyncOutbox`. Preserve
+that table, all existing keys, the checkpoint table and previous manifests.
+The candidate uses `AnalyticsSyncOutboxV2` for new facts. It never copies,
+drains, retries or deletes anything from the predecessor.
+
+1. Keep producers, import jobs, private report hooks and schedules disabled.
+   Independently inventory outstanding work on both queues, imports and
+   checkpoints. Include older provider identities and watermarks even where
+   an older row used a different key. Reconcile pending and ambiguous work
+   under its original owner. Prove the new synthetic partition is disjoint
+   before enabling any effect. Per-table uniqueness cannot enforce this.
+2. From a clean approved revision, follow the CRM builder's protected input
+   procedure for the Development identity and proof. Set
+   `APPROVED_SOURCE_REVISION` to that revision. From `revenue-desk-release`
+   run `node scripts/build-development-outbox.js --runtime-output <absolute-unused-path-outside-Git>`.
+   This creates private artifacts only. Discard partial results on failure.
+   Keep the identity proof private. Never combine these artifacts with
+   older two-revision authentication overlays.
+3. Use the [seven-function manifest command](../revenue-desk-release/README.md)
+   with `--profile development-outbox-v2 --environment Development`, both
+   same-revision form artifacts and the five returned artifact assignments.
+   The gateway, worker and route controller share one export. Both embedded
+   reporting packages must match the standalone Analytics queue. Bind the
+   private reporting configuration's `analyticsConfig.tables.outbox` to the
+   successor, renew acceptance and verify its exact transport digest, size
+   and expiry. Never reuse an earlier private binding or permission.
+4. Before any separately approved installation, review the derived
+   `installation_scope.columns` against the 39 application columns of
+   [the schema](config/datastore-schema.json). Require encrypted
+   `PAYLOAD_JSON`, its audit consent, the unique `OUTBOX_KEY`, no legacy
+   defaults or additional application fields, no app-user access, and
+   verified restricted grants. Preserve the four provider system columns.
+5. After a separately approved coordinated installation, run
+   `node scripts/verify-release-readback.js --profile development-outbox-v2 --manifest <manifest> --readback <private-observations>`.
+   Extend normal independent readback with `outbox.table`, `outbox.bindings`
+   mapping all five participating function names to their observed
+   `ANALYTICS_OUTBOX_TABLE`, and `outbox.columns`. Normalize each observed
+   application column to `api_name`, `type`, `max_length` (null if inapplicable),
+   `mandatory`, `unique` and `audit_consent`. Hold on unknown values. Never
+   substitute intended settings for observations. Also verify private hooks
+   and inactive state independently. A match proves only release parity.
+6. Require a separately authorized controlled insert, replay and lost-response
+   test with one downstream effect, no predecessor change and independent
+   readback. On drift keep all sides stopped, preserve both queues and
+   reconcile outstanding effects before restoring the complete prior artifact
+   and configuration set. Never switch individual functions back in isolation.
+
+#### Reserve one restored test before staging
+
+The [private Development adapter](tools/create-restored-batch-reservation.js)
+supplies the reservation callbacks for [staging a restored test](../revenue-desk-call-runtime/README.md#stage-a-restored-test-for-analytics).
+It has no route or schedule. Keep imports disabled and the original queue
+untouched until the complete installation and independent access checks pass.
+
+1. Bind the frozen Development runtime with dry-run Mail. Confirm the
+   reviewed Node patch, SDK 3.4.0, disabled debug logging and exact project.
+   Keep the privileged outbox host separate. Supply distinct strict-user
+   Catalyst apps for receipt Select and Insert. Validate and freeze each
+   app's own `config` separately from the gateway runtime and table map.
+   Independently verify their
+   effective identities, permissions and the physical table. Require the
+   existing unique mandatory `EVENT_KEY`, encrypted `EVENT_DATA_JSON` with
+   audit consent, and the [receipt schema](../revenue-desk-call-runtime/config/datastore-schema.json).
+   Denial or uncertain role separation stops staging.
+2. In the private host, bind one reviewed grant to the original signed
+   scope, project, deployment, source revision, inventory digest, chosen
+   outbox, physical receipt table and both principals. Use one opaque
+   `grantDigest` for that authorization, fixed across workers and restarts.
+   The independent `readAccess(request, signal)` must resolve that exact
+   grant, the challenge and mode, fresh observation and expiry times in
+   epoch milliseconds, effective permissions, schema and import hold.
+   Use the outbox named by the same gateway artifact. Later permission
+   checks cannot extend the original expiry.
+   Never derive permission from the requested operation or test fixtures.
+3. Add the result of `createRestoredBatchReservation({ config, grant,
+   reader, writer, readAccess })` to the restored inventory input. Invoke
+   `enqueueReportSources()` once. The SDK sends one reservation per
+   contender with retries disabled. Only the worker whose exact receipt
+   is independently read back can submit missing rows. Recheck the same
+   physical row on both sides of the final permission read. A lost response
+   never authorizes another attempt. A reservation establishes ownership
+   only. It cannot establish that any facts reached Analytics.
+4. Disable the writer. Independently read back and archive the exact
+   winning receipt, including its physical `ROWID` and `PAYLOAD_FINGERPRINT`.
+   Preserve both under the original grant before any recovery. A losing
+   contender can also have a valid payload fingerprint. For cold recovery
+   omit the writer and attest its shutdown. Each fresh verification must
+   return `archivedRowId` and `archivedFingerprint` from that same archive.
+   Never infer them from the row being checked or a submitted candidate.
+   Use `verifyQueuedSources()` only. Require the original receipt and
+   complete unchanged Pending cohort. Hold mismatches or partial results
+   for reconciliation. Preserve all rows and grants. Never recreate a
+   lost owner or activate an import to resolve an ambiguous write.
+
+Before installation, qualify two simultaneous contenders, an interrupted
+reply, late login and withdrawal on isolated disposable data. Verify one
+reservation, one complete staging effect and no change to the previous
+queue, checkpoints, CRM or route. Measure the full authorization and
+readback time against the gateway operation budget.
+
+#### Stage the reviewed final result
+
+The [private final handoff](tools/create-restored-final-handoff.js)
+has no route, Job or scheduled caller. Keep the installation checks
+above. Complete the separately authorized deployment and call imports
+first. Stop imports again and verify settlement and original telephone
+handling. Keep CRM operations and report delivery disabled.
+
+1. Review the original signed inventory, its `settlementDigest` and the
+   `finalSourceDigest` from `prepareFinalSources()`. Require a separate,
+   unused grant with those two additional digest fields. Use the same
+   reservation key namespace, independent role and schema checks as for
+   the first batch. The first batch grant cannot authorize a final.
+2. Bind `createRestoredFinalHandoff` in a private host using `config`,
+   the separate strict administrator `outboxApp` with frozen configuration,
+   the independently verified `runtimeStore` and `analyticsStore` readers,
+   `readCompleteScope`, and the original `inventory` with its signed
+   automatic or manual restoration reader. Verify all three stores use
+   the same installed queue, project and revision. Add `grant`, `reader`,
+   `writer` and `readAccess` as above. Require the independent authorizer
+   to recognize `stage_final`, check the effective roles and verify that
+   imports remain disabled. Never expose the privileged host to the app.
+3. Call `stageFinal()` once. The receipt time fixes the Pending row's
+   creation time. The independent review repeats after SDK login and
+   after the write. A complete readback returns
+   `FinalResultPendingReportHeld`. This confirms only local staging.
+   Preserve the receipt and row after any uncertain outcome. Never retry
+   the write. Stop if an import, changed source or conflicting owner appears.
+4. Disable the writer. Independently archive the winning receipt's ID and
+   fingerprint and the final row's physical ID. On a fresh host omit
+   `writer`. Require `verify_final` with the original archive fields and
+   `archivedFinalRowId`. Invoke only `verifyPendingFinal()`. An absent
+   or unconfirmed archive requires reconciliation. The original pre-final
+   reader still rejects a Pending final. The post-import reader still
+   requires a successful import and independent CRM confirmation.
+
+Before accepting this step in Development, measure the bounded reads
+and SDK login checks on an isolated Journey. Cover zero calls, operator
+Stop, a stale grant, two contenders, a lost reply and a cold restart.
+Require one Pending final on success,
+unchanged predecessor and checkpoints, and no import, CRM or Mail effect.
+On a timeout or mismatch keep the queue held and preserve the evidence.
+
+#### Stage the first CRM report summary after the final import
+
+The [private summary handoff](tools/create-restored-crm-handoff.js)
+is source-only. No route, Job or schedule invokes it. It stages one
+`sync_report_summary` operation in Development. A pending operation is
+eligible for pickup by `retry_scan`. Keep every dispatcher, competing
+writer and import worker stopped, including queued executions. Hold
+report publication, Mail and paid operations throughout.
+
+1. Separately authorize and complete the existing final import and
+   independent Analytics readback. Retain the original physical final
+   row ID. With the same signed inventory and restoration reader, set
+   `inspectForFinalSourceDigest` to the reviewed digest and supply
+   `createTelnyxFinalSourceReader` and the complete Analytics reader.
+   Call `inspectImportedFinal()` privately. Retain the three reviewed
+   digests and `fullHistoryDigest`. Never log or export the operation.
+2. Require a new grant using the final-stage fields, a fresh grant
+   digest, `archivedFinalRowId`, `fullHistoryDigest` and
+   `operationTableHash` over independently checked [operation metadata](../crm-billing-orchestrator/config/datastore-schema.json)
+   and access. Verify effective user roles, unique operation keys, the
+   encrypted payload, column types, sizes and defaults. Verify the
+   original Account, Deal, deployment and configuration binding. A
+   stopped test needs confirmed CRM rollback before consumer execution.
+3. Bind `createRestoredCrmHandoff` like the final host, using a separate
+   strict Development administrator `summaryApp` in place of `outboxApp`.
+   Require independent `stage_summary` proof including `dispatchHeld`,
+   `uniqueOperationKey` and `encryptedSummary`. Run `stageSummary()` once.
+   A prior guard or summary, changed import, incomplete read or expired
+   authority stops the operation. Never retry an uncertain write.
+4. Disable the writer and independently archive the winning receipt ID,
+   fingerprint and `archivedOperationRowId`. Omit `writer` on a fresh host
+   and require `verify_summary` with those archive fields. Only
+   `verifyPendingSummary()` is available. `CrmSummaryPendingReportHeld`
+   confirms staging alone. Preserve the queue and receipt on any mismatch.
+5. Require separate approval for the exact report-only CRM operation.
+   Keep the general retry scan off. Confirm the versioned processor's
+   Deal readback and guard with `reconcileFinalSources()` before a
+   private draft. WorkDrive delivery and the results transition remain
+   separate. Measure the full source recheck within the SDK deadline
+   before hosted acceptance, including zero calls, a stopped test,
+   a full cohort, lost acknowledgments and concurrent contenders.
+
+#### Prepare a held Telnyx summary and supporting packet
+
+The private [packet reader](tools/read-reconciled-free-test-input.js)
+reuses the final CRM, signed call, Analytics and checkpoint checks. This is
+an in-memory Development rehearsal. No installed caller, PDF dispatch,
+upload, publication or customer receipt is implied.
+
+1. Require the exact reviewed `finalSourceDigest` and
+   `finalReadbackDigest`, original Journey binding, distinct signed
+   inventory readers, independent CRM Deal and guard readers, full
+   Analytics readback and fresh checkpoints. Include the original
+   `automaticRestoration` or `manualRestoration` observer. If using a
+   grouping review, supply its independent reader and approved digest.
+2. Construct `createTelnyxPrivatePacketReader` privately with those
+   dependencies. Leave `pdfRenderer` unset for source inspection. For an
+   offline PDF rehearsal, bind the [native Development renderer](functions/analytics_sync/lib/native-pdf-renderer.js)
+   for the same project at construction, using the synthetic transport.
+   Verify the exact private organization, Connection and renderer
+   qualification independently before considering any hosted test.
+   Pass only a fresh read-only report attempt budget to the reader.
+   `PrivatePacketSourcesHeld` includes a digest binding the two sources.
+   Keep the original receipt in memory.
+3. Choose one release within that same active attempt. For HTML, call
+   `takeTelnyxPacketSources(receipt)`. For an offline PDF pair, call
+   [`prepareTelnyxPacketPdfs(receipt)`](tools/prepare-free-test-draft.js).
+   Both consume the same receipt before releasing documents. The PDF
+   path renders the original summary and supporting pages in order and
+   accepts no supplied bytes, replacement renderer, role or budget.
+   An expired attempt, failed conversion or duplicate output withholds
+   both PDFs. Preserve the hold and reconcile any uncertain outcome.
+   A new source read cannot authorize another provider attempt.
+4. Both synthetic documents use the reviewed date or final source time,
+   distinct role identities, and native conversion input checks including
+   inert content, packaged fonts and byte limits. The summary groups
+   reviewed opportunities. The supporting document preserves individual
+   calls and callback choices. Neither proves completed callbacks or
+   recovered revenue. Never log the documents, private source or review.
+   A valid PDF envelope still requires independent content and layout
+   checks. The ordinary WorkDrive writer rejects these held sources and
+   any PDF derived from them.
+
+The Development reader counts all admissions before choosing a query.
+Through 33 admissions it reads three fixed receipt groups per snapshot
+using one deployment condition and up to four receipt kinds. Keep the
+independent stop checks, signed challenges and complete rereads. Reject
+a full page, unknown kind, wrong deployment or changed inventory. Do
+not retry a failed group with a different query. For 34–99 admissions
+choose individual receipt queries from the outset. Early hangups consume
+receipt capacity even when the connected-call count is small.
+
+| Offline fixture | Source reads for one pair | Three full passes and one deployment lookup |
+| --- | ---: | ---: |
+| Automatic restoration, zero or 25 calls | 67 | 202 |
+| Automatic restoration with opportunity review | 68 | 205 |
+| Operator stop, two calls | 74 | 223 |
+| 99 admissions with 98 early disconnects | 91 | Exceeds 240 so delivery stays held |
+
+The shared budget also counted six Analytics reads per pass. These
+measure local read operations only. No storage, checkpoint or delivery
+write ran. The source ceiling remains 240. Reserve the full worst case
+before any future dispatch. A single successful read cannot approve
+both uploads. Keep the durable WorkDrive workflow disconnected.
+
+Development metadata included the deployment, receipt kind, event key
+and ordering columns. This does not prove the grouped query runs. Check
+the exact [conditions](https://docs.catalyst.zoho.com/en/cloud-scale/help/zcql/where/)
+and [ordering](https://docs.catalyst.zoho.com/en/cloud-scale/help/zcql/groupby-orderby/)
+against isolated provider rows, including ties, saturation and a foreign
+deployment. Compare complete identities with the individual reads.
+Measure actual response time, page limits, cost and effective read-only
+access. Separately qualify the renderer, storage, delivery and independent
+receipt before any publication. If evidence is uncertain, keep dispatch
+closed and reconcile the original attempt.
+
+#### Archive both PDFs for private Development review
+
+The separate [archive operation](tools/create-durable-report-composition.js)
+has no installed caller. It accepts no documents, rehearsal receipts, Deal
+parameters, recipients or delivery actions. Keep the synthetic labels.
+Use a separately approved, isolated Development destination only. This
+operation never moves a Deal, shares a file or grants customer access.
+
+Verify the exact folder and file through [WorkDrive metadata](https://www.zoho.com/workdrive/developer/docs/api/v1/get-file-folder-info.html).
+Require numeric [active status 1](https://www.zoho.com/workdrive/developer/docs/api/v1/restore-file-folder.html)
+on every exact read. In an isolated check with synthetic responses,
+return [trash status 51](https://www.zoho.com/workdrive/developer/docs/api/v1/move-file-folder-to-trash.html)
+for the parent before download, then separately for the file or parent
+on the final read. Verify no download in the first case and no released
+bytes in any case. Active status alone cannot establish sharing permissions.
+
+1. Qualify the exact project, runtime revision, successor storage,
+   renderer, WorkDrive writer, private parent and independent access
+   readback first. Verify retention, effective permissions, expected cost
+   and rollback. Inspect both source roles and their PDF identities
+   independently. Resolve a missing or stale authority before invocation.
+2. Use `createManagedTelnyxReviewArchive` in the stamped worker's
+   `tools/create-reporting-factory.js` through a separately approved
+   private installation. Keep the worker entrypoint disabled. The factory
+   builds the gateway and Analytics readers, successor store, managed
+   PDF renderer and WorkDrive adapters. The packaged CRM dependency is
+   the read-only summary contract. The host must independently supply
+   the Deal and confirmed-operation guard readers, signed closed journals,
+   signed restoration and a separate Ed25519 review verifier.
+   Its key must differ from the four journal
+   and restoration keys. The trusted review reader must independently
+   establish current authority for the exact pair and destination on
+   every challenge. It receives only the stage and a fresh nonce. Never
+   sign values supplied by the caller. No signing key belongs in this
+   worker. Keep proof and destination metadata private.
+3. The returned operation takes no arguments. It checks the actual
+   deployment, then rebuilds the pair before any claim. Reserve three
+   full source passes plus 14 signed checks within one 120-second attempt.
+   The offline first-write cases used 216 source reads for automatic
+   closure, 219 with a grouping review, and 237 for an operator stop.
+   Each used 18 Analytics reads, 20 simulated WorkDrive reads, two
+   simulated uploads and 14 immutable storage inserts. The 99-admission
+   case stopped before any mutation or PDF generation. Provider timings,
+   charges and effective access remain unverified.
+4. Verify both exact version IDs, downloaded bytes, distinct roles and
+   receipt hashes. Test a changed grant, duplicate invocation, delayed
+   sign-off, corrupted download and lost acknowledgment in isolation.
+   On uncertainty, stop the caller and retain all claims and versions.
+   A later authorized read can recover an exact stored version. Never
+   rerender or repeat a consumed upload to repair a missing response.
+   Reconcile any partial pair privately. Do not delete an uncertain file.
+
+`private_review_archive_verified_not_for_delivery` reports only the
+archive evidence digest. Its attempt and bundle keys are separate.
+Both receipt statuses are explicitly ineligible for customer delivery.
+The ordinary writer remains closed to held rehearsal documents.
+Before any hosted use, independently confirm both private PDFs are
+readable and the customer selection path rejects each archive receipt.
+
+**Private construction checklist**
+
+- Supply the Development SDK app, frozen dry-run worker configuration,
+  Analytics and native PDF bindings, WorkDrive binding and the accepted
+  installation snapshot from protected configuration. Check both source
+  stamps, the exact outbox and the installed table map. Reserve at least
+  120 seconds of unexpired authority at invocation. No job input, runtime
+  switch or HTTP endpoint can supply these values.
+- Independently qualify four distinct Connections. Use Analytics read,
+  PDF rendering, WorkDrive upload (`connectionReference`) and WorkDrive
+  readback (`readConnectionReference`). Verify actual scopes, membership
+  and folder access, including a negative cross-company check. Distinct
+  names alone give no evidence of independent permissions.
+- Pin `acceptance.archive.scopeSha256` to the canonical JSON of the
+  activated inventory binding and `reviewKeySha256` to the review
+  public key's SPKI DER bytes. Require both `finalSourceDigest` and
+  `finalReadbackDigest` from the exact reconciled cohort. Include
+  `opportunityReviewDigest` only with its independent review reader.
+  Match the signed destination against the qualified WorkDrive contract
+  on each challenge. A policy snapshot cannot authorize an upload alone.
+- The offline package checks cover construction and early refusal.
+  They do not qualify managed grants, the independent readers, actual
+  storage, native rendering or an upload. Keep hosted invocation withheld
+  until those prerequisites and a bounded attempt are approved.
+
+#### Reopen the archived summary for private owner review
+
+Use `createManagedTelnyxOwnerSummary` in the same stamped package only
+after independent authorization of a private Development owner session.
+No installed endpoint exposes this operation. The trusted host must
+authenticate the owner and verify current access on every challenge.
+Never put a signing key, request-provided selector or expected answer
+in that host's review request.
+
+1. Pin the approved archive's exact attempt identity in
+   `acceptance.ownerSummary.identity` with its environment, client ID,
+   deployment ID, configuration version ID, source revision and period
+   start and end. Pin `projectId`, `ownerSha256`, `manifestSha256` (the
+   independently reviewed archive evidence digest) and `ownerKeySha256`
+   in the same owner policy. The Ed25519 public key's SPKI DER digest
+   must differ from `acceptance.archive.reviewKeySha256`. Reconfirm
+   contract, private folder access, retention and grant expiry. Only the
+   separate WorkDrive read connection is resolved.
+2. Provide the trusted `readOwnerReview` and public `ownerKey` alongside
+   the app, accepted installation and WorkDrive binding. Sign fresh
+   challenge, stage, observation time and approval facts with the
+   `telnyx-development-owner-summary-v1` purpose prefix, a NUL and
+   canonical facts JSON. Approval binds that purpose, project, owner,
+   canonical identity digest, manifest digest, `summary` role and exact
+   current destination. Recheck at `begin`, `download` and `return`.
+   After the last signed reply, reread the verified attempt. A new
+   archive run or a changed or expired decision withholds all bytes.
+3. Call the returned function with no arguments. Budget 15 seconds,
+   three signed decisions, 12 successor queries and six WorkDrive reads.
+   It returns only the verified PDF bytes. Keep them in the authenticated
+   review session. Never log, cache or forward them. A failed read
+   leaves the archive intact. Check the same manifest after a cold start,
+   revoked access, a missing version and a substituted supporting file.
+   No render, upload, share, email or CRM operation is authorized.
+   Customer delivery remains closed to both archive receipts.
+
+#### Shared checkpoint ownership during a successor import
+
+Budget two additional bounded reads of `AnalyticsSyncCheckpoints` and
+one bounded batch reread per new or retryable import. Both queues derive
+the same checkpoint key. The first checkpoint read precedes the claim.
+After the target and credential checks, verify the entire claimed batch
+again, then its checkpoint, before the final lease check and import POST.
+Both checkpoint reads look up `CHECKPOINT_KEY`
+and the retained `CheckpointKey` together. Require either two empty results
+or the same physical owner with complete, inactive compatibility fields,
+the successor source and the exact destination. A table without those
+retained keys needs separate qualification. These checks cannot establish
+absence of pending predecessor work. Keep the disjoint-partition gate above.
+
+Require the installed `SOURCE_REVISION` on every new import row and its
+checkpoint. On `ANALYTICS_SOURCE_REVISION_MISMATCH`, reconcile the original
+producer and release before resuming. Never restamp a row. A preclaim hold
+still allows one bounded lookup for issued work. Verify an existing Job can
+finish polling without a repeat POST. Stale results cannot advance the
+checkpoint or generate daily metrics. Keep superseded calls in the history
+and require the latest version of each contributing call to match.
+For a retained successor checkpoint, verify the update binds `ROWID`,
+`CHECKPOINT_KEY`, `VERSION`, `SOURCE_REVISION` and `SourceTableName`.
+Revision drift alone must leave the watermark and version unchanged.
+
+Only unissued pending work, bounded pre-dispatch retries and expired claims
+with no submission attempt may start an import. An absent Job ID cannot
+clear earlier submission evidence. Verify that a submitted or polling batch
+with a missing ID enters reconciliation, that a subsequent known Job can
+still be polled and that drift during either claim write prevents a POST.
+
+On `CHECKPOINT_OWNERSHIP_UNVERIFIED` before claim, leave the candidate
+untouched. As on a schema hold, allow one bounded lookup for previously
+issued work. After claim, conflicting or missing evidence stops dispatch
+and requires reconciliation. Never clear an existing owner or resubmit an
+unknown operation. For an approved Development check, verify a blocked
+predecessor partition leaves claims and import counts unchanged. Then
+verify an isolated eligible partition imports once, including polling and
+independent readback. Preserve existing rows and configuration on rollback.
+
 ## Additive v2 Migration Gate
 
 1. Read the exact Development project and environment identity through the least-sensitive path.

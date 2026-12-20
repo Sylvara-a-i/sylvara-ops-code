@@ -104,7 +104,9 @@ function challengeSender(settings, transport, { insert = write, version = proces
         await inspect(false);
         active();
         let outcome = 'unknown';
-        try { outcome = await insert(Object.freeze({ app, projectId }), claim); }
+        try {
+          outcome = await insert(Object.freeze({ app, projectId }), claim, () => { active(); return true; });
+        }
         catch { /* Only independent readback of this worker's exact claim can resolve a lost insert. */ }
         check(outcome === 'success' || outcome === 'unknown');
         await inspect(true);

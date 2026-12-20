@@ -116,12 +116,17 @@ The original proof covers its row ID, state, version and expiry. Never
 backfill a missing proof, persist the raw credential, or reopen a link
 after Exchange. The [initial insert](private/saved-session-insert.js)
 uses the pinned SDK stream transport to avoid automatic JSON retries.
+After SDK authentication and before releasing the body, the worker reads
+both ownership claims and the current visit authorization again. Stop,
+withdrawal, a changed owner or insufficient time closes the stream without
+session data. An open HTTP request alone does not prove a row was written.
 After uncertainty reconcile both indexes. An existing insert claim
 prevents a second insert even when the row cannot be found.
 
 For hosted acceptance, use a fresh approved synthetic record. Verify the
 reviewed scopes and identities, exact single-field change, two competing
-taps, loss of each response, cold recovery, expiry, withdrawal and a
+taps, delayed authentication, withdrawal during the final authority read,
+loss of each response, cold recovery, expiry and a
 second company. Check the same link through Exchange on iPad. Compare the
 CRM readback with the [record timeline](https://www.zoho.com/crm/developer/docs/api/v8/timeline-of-a-record.html)
 over the complete action window. Follow every page and check the actual

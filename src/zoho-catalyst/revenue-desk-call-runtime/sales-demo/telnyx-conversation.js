@@ -12,6 +12,7 @@ function createConversationReader({ lookup, request, readEvidence, timeoutMs }) 
     && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
   return async function readConversation({ callKey, terminal }) {
     check(typeof callKey === 'string' && /^call_[a-f0-9]{64}$/.test(callKey) && typeof terminal === 'boolean');
+    const end = performance.now() + timeoutMs;
     const signal = AbortSignal.timeout(timeoutMs);
     const bindings = await bounded(() => lookup(callKey, signal), timeoutMs);
     if (!Array.isArray(bindings) || bindings.length !== 1) return bindings?.length === 0 ? [] : [null];
@@ -21,8 +22,9 @@ function createConversationReader({ lookup, request, readEvidence, timeoutMs }) 
       || binding.consentStatus !== 'verified_active' || typeof binding.matchesCall !== 'function') return [null];
     const path = '/v2/ai/conversations/' + id;
     signal.throwIfAborted();
-    const response = await bounded(() => request({ method: 'GET', path, signal }), timeoutMs);
-    if (response?.status !== 200 || signal.aborted) return [];
+    if (performance.now() >= end) return [];
+    const response = await bounded(() => request({ method: 'GET', path, signal, end }), timeoutMs);
+    if (response?.status !== 200 || signal.aborted || performance.now() >= end) return [];
     const row = response.body?.data;
     if (row?.id !== id || !row.metadata?.assistant_id || binding.matchesCall(row.metadata) !== true || response.body.error
       || (response.body.errors != null && (!Array.isArray(response.body.errors) || response.body.errors.length))) return [null];
@@ -34,7 +36,7 @@ function createConversationReader({ lookup, request, readEvidence, timeoutMs }) 
     if (typeof version !== 'string' || !version.length) return [null];
     const ref = Object.freeze({ callKey, conversationId: id, terminal });
     const proof = await bounded(() => readEvidence(ref, signal), timeoutMs);
-    if (signal.aborted || (Array.isArray(proof) && !proof.length)) return [];
+    if (signal.aborted || performance.now() >= end || (Array.isArray(proof) && !proof.length)) return [];
     if (!Array.isArray(proof) || proof.length !== 1) return [null];
     const [observed] = proof;
     if (observed?.callKey !== callKey || observed.conversationId !== id

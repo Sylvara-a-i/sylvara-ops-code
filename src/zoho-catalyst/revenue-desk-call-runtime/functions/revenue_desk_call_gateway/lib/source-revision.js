@@ -6,6 +6,7 @@ const { invariant } = require('./errors');
 // Keeping the checkout unstamped prevents a mutable environment variable from
 // falsely claiming that source and the deployed package are identical.
 const ARTIFACT_SOURCE_REVISION = '__REVENUE_DESK_SOURCE_REVISION__';
+const ARTIFACT_OUTBOX_TABLE = 'AnalyticsSyncOutbox';
 const SOURCE_REVISION_PATTERN = /^[a-f0-9]{40}$/;
 
 function assertArtifactSourceRevision(configuredRevision, artifactRevision = ARTIFACT_SOURCE_REVISION) {
@@ -19,6 +20,7 @@ function assertArtifactSourceRevision(configuredRevision, artifactRevision = ART
 }
 
 module.exports = Object.freeze({
+  ARTIFACT_OUTBOX_TABLE,
   ARTIFACT_SOURCE_REVISION,
   SOURCE_REVISION_PATTERN,
   assertArtifactSourceRevision,

@@ -111,7 +111,7 @@ async function coldFixture(outcome){
   return {data:rows.filter(r=>conditions.every(([k,v])=>r[k]===v)).map(r=>({[table]:structuredClone(r)}))};
  }});
  const metadata=m=>({id:m.id,type:'files',attributes:{name:m.name,parent_id:m.parentId,org_id:m.organizationId,library_id:m.teamFolderId,
-  is_folder:m.isFolder,storage_info:{size_in_bytes:m.sizeBytes}}});
+  is_folder:m.isFolder,status:1,storage_info:{size_in_bytes:m.sizeBytes}}});
  async function fetchImpl(url,init){
   const u=new URL(url);f.runtime.clock.value++;
   if(u.origin==='https://analyticsapi.zoho.com'){

@@ -53,6 +53,14 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
     return value;
   }
 
+  async function loadVisit(visitAddress) {
+    const rows = await effects.readProgressBatch({ callKey: visitAddress, group: 'visit' });
+    return {
+      prepared: observation(visitAddress, rows, 'prepared'),
+      assigned: observation(visitAddress, rows, 'assigned'),
+    };
+  }
+
   async function loadMail(callKey) {
     const rows = await effects.readProgressBatch({ callKey, group: 'mail' });
     return {
@@ -61,6 +69,20 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
       inbox: observation(callKey, rows, 'mail_inbox'),
       office: observation(callKey, rows, 'mail_office'),
     };
+  }
+
+  // A single bounded read identifies a complete cohort. The worker still
+  // has to hydrate and validate the original call before any business effect.
+  async function terminal(callKey, expected) {
+    const rows = await effects.readProgressBatch({ callKey, group: 'terminal' });
+    const facts = ['created', 'ended', 'hangup', 'intake'].map(name => {
+      const value = observation(callKey, rows, name);
+      if (expected) check(same(value, expected[name]));
+      return value;
+    });
+    if (facts.includes(null)) return null;
+    check(facts[2].normal === true);
+    return seal('terminal-cohort/1', callKey, release, JSON.stringify(facts));
   }
 
   async function save(callKey, stage, value, command, signal) {
@@ -202,7 +224,8 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
     return { playback, playing, gather, start, created, ended, hangup, intake };
   }
 
-  return Object.freeze({ address, load, loadMail, save, requireClear, requireWarningTarget, accepted, hydrate });
+  return Object.freeze({ address, load, loadVisit, loadMail, terminal, save, requireClear, requireWarningTarget, accepted, hydrate,
+    ...(typeof effects.readTerminalCommand === 'function' ? { command: effects.readTerminalCommand } : {}) });
 }
 
 module.exports = { createProgress, progressCodec };

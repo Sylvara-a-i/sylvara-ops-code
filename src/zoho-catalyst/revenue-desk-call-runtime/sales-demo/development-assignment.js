@@ -4,7 +4,8 @@ const { isDeepStrictEqual } = require('node:util');
 const { bounded } = require('../launch-catch-handoff');
 const { check } = require('./ledger');
 const { exact, preparePlan } = require('./evidence');
-const { insertOperatorOnce } = require('./catalyst-insert');
+const { developmentSdkReady, insertOperatorOnce } = require('./catalyst-insert');
+const { bindAssignmentInventory } = require('./development-assignment-inventory');
 const { isAssignmentEffects } = require('./catalyst-effects');
 const { callbackUrls } = require('./telnyx-callbacks');
 const { bindAssignmentReadback } = require('./telnyx-route');
@@ -22,7 +23,7 @@ function pin(object, fields) {
 
 // Private host composition only. A browser, caller or callback supplies no
 // arguments. No telephone command, mail submission or local journal is needed.
-function createDevelopmentAssignment(settings, insertAssignment = insertOperatorOnce) {
+function createDevelopmentAssignment(settings, insertAssignment = insertOperatorOnce, ready = developmentSdkReady) {
   if (settings?.enabled !== true) return undefined;
   const { env, origin, selector, visitKey, keySecret, now, timeoutMs, plans, mailAliasOnly, telnyx } = settings;
   const { tablet, effects, assistantId, assistantVersionId, noticeMediaName } = telnyx;
@@ -38,7 +39,9 @@ function createDevelopmentAssignment(settings, insertAssignment = insertOperator
     pin(tablet, ['writer', 'auditor', 'readApproval']),
   ];
   const urls = callbackUrls(origin);
-  const account = managed && bindAssignmentReadback(settings, insertAssignment);
+  const account = managed && (Object.hasOwn(telnyx.readback, 'grant')
+    ? bindAssignmentInventory(settings, insertAssignment, ready, requireHost)
+    : bindAssignmentReadback(settings, insertAssignment));
   const readRoute = managed ? account.readRoute : telnyx.readRoute;
   check(urls.catalyst && typeof mailAliasOnly === 'boolean' && Array.isArray(plans) && plans.length === 1
     && typeof keySecret === 'string' && keySecret.length >= 32
@@ -91,8 +94,9 @@ function createDevelopmentAssignment(settings, insertAssignment = insertOperator
       async recheckRoute() {
         if (confirmGrant) await bounded(() => confirmGrant(AbortSignal.timeout(timeoutMs)), timeoutMs);
       },
-      async publish(key, at, beforeInsert) {
-        const guarded = { projectId, recordProgress: (value, signal) => effects.recordProgress(value, signal, beforeInsert) };
+      async publish(key, at, beforeInsert, requireCurrent) {
+        const guarded = { projectId, recordProgress: (value, signal) =>
+          effects.recordProgress(value, signal, beforeInsert, requireCurrent) };
         await createProgress({ effects: guarded, seal, release }).save(key, 'prepared', at);
       },
     });

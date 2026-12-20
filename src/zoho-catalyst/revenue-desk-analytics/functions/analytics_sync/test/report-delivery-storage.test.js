@@ -27,7 +27,7 @@ function fixture({versionId='version_a',versionNumber='1',bytes=Buffer.from('%PD
 }
 const held=promise=>assert.rejects(promise,error=>error.code==='REPORT_DELIVERY_STORAGE_HELD');
 test('reads only the accepted exact immutable summary and rechecks ledger',async()=>{const f=fixture();assert.deepEqual(await f.read(),f.bytes);assert.equal(f.downloads,1);assert.equal(f.reads,4);assert.equal('upload'in f.options.workdrive,false);});
-test('raw WorkDrive version numbers retain the decimal through receipt selection and exact PDF download',async()=>{
+test('raw WorkDrive version numbers retain the decimal through receipt selection and exact PDF download',async t=>{
  const {createWorkDriveClient}=require('../lib/workdrive-client');
  const apiOrigin='https://www.zohoapis.com',downloadOrigin='https://download.zoho.com';
  const files=apiOrigin+'/workdrive/api/v1/files/',download=downloadOrigin+'/v1/workdrive/download/file_a?version=';
@@ -40,11 +40,11 @@ test('raw WorkDrive version numbers retain the decimal through receipt selection
  const versions='{"data":['+
   '{"type":"versions","attributes":{"resource_id":"file_a","version_id":"rev_four","version_number":4.0,"file_size":'+newer.length+'}},'+
   '{"type":"versions","attributes":{"resource_id":"file_a","version_id":"rev_three","version_number":3.0,"file_size":'+older.length+'}}]}';
- function reader(versionId,versionNumber,bytes){
+ function reader(versionId,versionNumber,bytes,status=()=>1){
   const f=fixture({versionId,versionNumber,bytes}),downloads=[];
   const metadata=m=>Response.json({data:{type:'files',id:m.id,attributes:{
    name:m.name,is_folder:m.isFolder,parent_id:m.parentId,org_id:m.organizationId,library_id:m.teamFolderId,
-   storage_info:{size_in_bytes:m.sizeBytes}}}});
+   status:status(m,downloads.length),storage_info:{size_in_bytes:m.sizeBytes}}}});
   f.options.workdrive=createWorkDriveClient({apiOrigin,downloadOrigin,timeoutMs:1000,now:f.options.now,
    authorizationProvider:async()=> 'Zoho-oauthtoken synthetic-only',
    async fetchImpl(url,{method}){
@@ -68,6 +68,16 @@ test('raw WorkDrive version numbers retain the decimal through receipt selection
   await held(f.read());
   assert.deepEqual(f.downloads,[]);
  }
+ await t.test('a trashed parent blocks the version download',async()=>{
+  const f=reader('rev_three','3.0',older,m=>m.isFolder?51:1);
+  await held(f.read());
+  assert.deepEqual(f.downloads,[]);
+ });
+ for(const folder of [false,true])await t.test('discard verified bytes if the '+(folder?'folder':'file')+' was trashed during download',async()=>{
+  const f=reader('rev_three','3.0',older,(m,downloaded)=>downloaded&&m.isFolder===folder?51:1);
+  await held(f.read());
+  assert.deepEqual(f.downloads,[download+'3.0']);
+ });
  const wrongBytes=reader('rev_three','3.0',older);
  payloads.set(download+'3.0',newer);
  await held(wrongBytes.read());

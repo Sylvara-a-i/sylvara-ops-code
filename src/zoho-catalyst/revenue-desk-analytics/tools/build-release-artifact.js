@@ -232,7 +232,8 @@ function safeCleanup(root, parent) {
   fs.rmSync(root, { recursive: true, force: true });
 }
 
-function build({ environment = process.env, scriptPath = __filename } = {}) {
+function build({ environment = process.env, scriptPath = __filename, successor = false } = {}) {
+  if (typeof successor !== 'boolean') fail('invalid outbox profile');
   const revision = String(environment.APPROVED_SOURCE_REVISION || '');
   if (!REVISION_PATTERN.test(revision)) fail('APPROVED_SOURCE_REVISION is missing or invalid');
   const componentRoot = fs.realpathSync(path.resolve(path.dirname(scriptPath), '..'));
@@ -256,6 +257,8 @@ function build({ environment = process.env, scriptPath = __filename } = {}) {
     const projectRoot = path.join(artifactRoot, 'release', 'revenue-desk-analytics');
     exportRelease(repositoryRoot, entries, projectRoot);
     stampArtifact(projectRoot, revision);
+    if (successor) require('../../revenue-desk-release/lib/development-outbox')
+      .stampSuccessor(projectRoot, 'analytics', revision);
     validateRelease(projectRoot);
     if (runGit(repositoryRoot, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], true).length) {
       fail('release build changed the repository checkout');

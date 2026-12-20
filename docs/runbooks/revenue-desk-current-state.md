@@ -1,5 +1,653 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Private iPad visit recovery
+
+The demo operator now gives a safe way back to the [saved landing page](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#rehearse-an-assisted-visit)
+if a visit changed or a save could not be confirmed. Check Operations
+from the bookmark before taking another action. Never resubmit to learn
+the outcome. Clean display asks for the tablet back without exposing
+controls, links, or details from either business.
+
+**Source tested.** Synthetic tests covered damaged visit data and
+uncertain writes. The hosted checks left those failure cases untested.
+
+**Installed in Development.** After [PR #389](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/389),
+two practice builds matched. All 133 files downloaded after installation
+matched the reviewed package. The original authentication rules remained
+in force. The three background jobs were unchanged. Retain the verified
+previous package for rollback if rehearsal fails.
+
+**Observed in Chrome.** The saved bookmark opened Prepare. Each of two
+fictional businesses showed its own scenario and a practice-only display.
+During the second visit, the first request and Stop links showed recovery
+instructions without either business. Its display link showed no active
+visit. Operations still identified the second business. A separate storage
+read showed two starts and two stops in order. Operations ended idle.
+Prepare and Sample Seven-Day Report had no horizontal overflow at
+either tablet width tested.
+
+**Still open.** Repeat on iPad Safari with fresh sign-in, expiry and three
+timed setups. Verify a genuine consented request, notification and
+independent arrival separately. Keep telephone assignment and CRM handoff
+off in the practice build.
+
+## December 20, 2026 — Free-test calls connecting during Stop
+
+The reporting reader checks when a call connected as well as when it was
+admitted. A connection at or after [operator Stop](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#reporting-after-an-operator-stop)
+holds restoration confirmation and Analytics handoff for reconciliation,
+even when the route was revoked later. Preserve the actual call count.
+An earlier connection may finish after Stop. The reporting owner verified
+the boundary with synthetic events. Hosted routing and report acceptance
+remain pending. Keep the route stopped while investigating any mismatch.
+
+## December 20, 2026 — Distinguish assistant defaults from assigned routes
+
+The demo owner added an optional check for the two [assistant defaults](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#assistant-defaults)
+Telnyx can create. The existing eight reads remain unchanged without
+those IDs. A new independent approval can pin both IDs, require an
+inactive TeXML application and verify empty assignments with four more
+reads. The assistant cannot nominate a lookup target. The number must
+still belong exclusively to Call Control.
+
+**Source tested.** Synthetic assignment verified both passes, then
+refused a later lookup after a short code appeared. Conflicts between
+the current and approved version, missing evidence and ambiguous pages
+prevented approval. No permission, account or routing changes.
+
+**Hosted review required.** Verify actual default behavior, effective
+read scope, response formats, timing and separate exclusion of all other
+entry paths. Preserve the consent, pre-start version and call limit
+requirements. Keep the route closed until independently qualified.
+
+## December 20, 2026 — Preserve the alias send and arrival order
+
+The demo owner aligned [regular alias submissions](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/notifications.js)
+with whole-second email dates. Credential lookup uses the existing time
+budget. If necessary the sender waits for the next second, then checks
+the original winner and visit before submitting. It never changes the
+claim, rounds a receipt forward or retries a message.
+
+**Source tested.** A signed synthetic arrival matched the original
+midsecond claim. Expiry, Stop, lost ownership and a frozen clock
+prevented submission. The actual Mail rule and timestamp behavior
+still require separate verification. A demo observation cannot confirm
+a contractor inbox or human follow-up.
+
+## December 20, 2026 — Withhold a report moved to the trash
+
+The reporting owner tightened [WorkDrive file and folder verification](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md).
+The reader requires an active record on every exact lookup. Synthetic
+checks blocked a download from a trashed parent and withheld the PDF
+when the file or parent changed during retrieval. This uses the existing
+reads and adds no scopes. Hosted acceptance still needs a private
+destination, independent access checks and a verified version.
+
+## December 20, 2026 — Reopen an approved private summary after restart
+
+The reporting owner connected [private owner retrieval](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#reopen-the-archived-summary-for-private-owner-review)
+to the packaged worker. It checks the approved company, period, configuration,
+archive manifest, private folder, exact WorkDrive version and PDF bytes.
+A separate signer must confirm access before opening, downloading and
+returning the summary. No customer link, render, upload or CRM change.
+
+**Source checks.** A cold reader returned only the expected summary.
+Access changes, a substituted supporting document and a new run that
+started during the final authorization all withheld the old document.
+After any failure preserve the original archive and attempt history.
+
+**Hosted review pending.** Verify the private owner session, separate
+signers and read-only connection with the real Development storage and
+renderer. Measure the full read window before approving use. Neither
+private PDF is eligible for customer delivery.
+
+## December 20, 2026 — Reopen the same visit and honor early refusal
+
+The demo owner connected [saved Lead selection](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#optional-saved-lead-on-the-same-operator)
+to the optional linked iPad build. The operator can check a pending
+assignment without starting another visit. A separate telephone reader
+can display a result after the CRM review window closes. Practice and
+telephone-only builds remain available.
+
+**Source checks.** Refusal and sensitive input can stop intake before
+personal details. A request still needs all twelve fields. One bounded
+read can recover a delayed confirmation in the original settlement Job.
+Tests covered expired visits, replacement businesses, revoked authority
+and a missing confirmation. The lookup cannot create evidence.
+
+**Installation and acceptance held.** Validate the selected browser,
+independent readers and new assistant revision on the approved build.
+Include any carrier announcement in [notice testing](revenue-desk-telnyx-qualification.md).
+Verify the original caller, call cutoff, consent, independent callback,
+mailbox arrival and actual iPad result before release. Preserve the
+practice installation and retain the original claims on recovery.
+
+## December 20, 2026 — Carry the saved iPad visit through delivery
+
+The demo owner connected the [saved business review](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#carry-the-saved-business-to-the-call)
+to the private assignment Job. The operator supplies the details once.
+A separate review pins the business and caller. The saved record cannot
+authorize itself. A second approved visit can run on the same worker
+while repeated Jobs and spent visits remain held.
+
+**Source verified with synthetic inputs.** A signed callback used the
+selected company, hours, services and territory. The corrected callback
+appeared in one request and one message. Duplicate delivery callbacks
+left one demo mailbox observation. The previous profile could not read
+the request. Clean display separates demo arrival from office receipt
+and human follow-up. Back can return to Prepare without resubmission.
+
+**Installation and release held.** The private resolver, effective
+permissions, independent route approval and concurrent Jobs need real
+evidence. Verify two businesses, Stop, late events, receipt, recovery,
+device timing and restoration on the approved installation. Withhold
+admission and retain the original journals on any discrepancy.
+
+## December 20, 2026 — Connect private reporting to the managed adapters
+
+The reporting owner joined the [private archive](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#archive-both-pdfs-for-private-development-review)
+to the packaged gateway, Analytics reader, PDF renderer, durable
+claims and separate WorkDrive upload and readback connections.
+The worker includes only the CRM summary definitions needed by the
+projection reader. It can load that dependency outside the checkout.
+The new entry takes no report input and exposes no customer delivery
+or CRM transition.
+
+**Source only.** The private caller remains disabled. Verify the actual
+storage, readers, destination access, credentials, signed decisions
+and renderer in Development before a separately approved attempt.
+Missing deployment evidence withholds the archive. Retain original
+claims and versions if either upload is uncertain.
+
+## December 20, 2026 — Bind the demo before the call
+
+The demo owner connected the existing managed line review and visit
+assignment to a [private Development Job](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#assign-the-visit-before-admitting-a-call).
+One fixed assignment now has a separate package without a call command,
+Mail sender or HTTP route. A synthetic cold display recognized a prepared
+visit. A Stop before writing prevented assignment. A lost scheduler
+reply after the first insert left the second marker absent on replay.
+
+**Source only.** The observed Development table roles do not establish
+independent read-only access. Verify unattended reader authority, exact
+record visibility, the approved account and a fresh cost allocation
+before a hosted test. No line assigned, Job submitted or call admitted.
+
+## December 20, 2026 — Archive an independently approved private pair
+
+The reporting owner added a separate
+[Development archive operation](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#archive-both-pdfs-for-private-development-review).
+It rebuilds the held source from the closed inventory, CRM and Analytics.
+A separate signed decision must name both document identities and one
+restricted destination. A rehearsal receipt cannot authorize upload.
+The delivery reader rejects both archived roles.
+
+**Source only.** Simulated lost replies reused the matching stored file.
+An unresolved render stayed consumed. An oversized inventory stopped
+before mutation. No installed caller, real WorkDrive write, sharing,
+customer delivery or CRM transition. Preserve the claims on uncertainty
+and require independent version readback before any later decision.
+
+## December 20, 2026 — Assemble separate demo functions
+
+The demo owner added [five private build targets](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#assemble-separate-development-functions).
+The signed callback, monitor and settlement have separate entries.
+The Mail challenge and arrival use successive builds on one enrolled path.
+A synthetic signed arrival and duplicate produced one receipt on the
+linked display. A different subject left the display pending.
+
+**Source only.** No private host, deployment, permission, provider event,
+call, Mail delivery or device acceptance is established by these builds.
+Qualify actual independent readers, the signed assignment, concurrent
+Jobs, account limits and containment before an approved call. The
+practice operator stays separate. Onboarding remains paused.
+
+## December 20, 2026 — Prepare two private report documents
+
+The reporting owner joined a reconciled Telnyx deployment to the
+[summary and supporting packet](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#prepare-a-held-telnyx-summary-and-supporting-packet).
+One receipt releases either the original HTML pair or both PDFs from the
+bound renderer. The source and derived PDFs remain ineligible for upload.
+
+Automatic and manual scenarios fit three source passes within the
+existing budget in the tested small cohorts. Larger cohorts select
+individual reads before grouped results could fill a page. A synthetic
+99-admission case retained 98 early disconnects in reconciliation and
+one connected call in the report. It exceeded the three-pass budget.
+Keep delivery held. The Development receipt table has the required
+query columns. Grouped query behavior, independent permissions, PDF
+layout, storage, delivery and receipt still require hosted evidence.
+
+## December 20, 2026 — Monitor one private visit and connect the iPad display
+
+The demo owner added an optional [independent call monitor](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#independent-call-monitor)
+and a separate [linked operator build](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#connecting-the-display).
+The monitor and settlement worker each have to confirm Answer and assistant
+start. A blocked call can close the watch on a matched signed hangup and
+an empty carrier listing without releasing a request. The authenticated
+operator retains Stop when a display reader is unavailable.
+
+Synthetic checks covered lost acknowledgments, withdrawal, incomplete
+playback and independent confirmation of a single request and notification
+claim. No private reader, monitor or carrier route was installed. Verify
+role separation, both Jobs, command deadlines, cost, physical disconnect,
+independent receipt and an actual iPad result before release. Keep the
+practice installation and rollback route.
+
+The onboarding owner stopped before matching the original assisted
+submission. Development table permissions showed no read-only role.
+The paired test readers do not establish access to the original CRM
+organization. Resume only with qualified access to both original sources.
+No signed Form 2 proof, issuance or CRM change followed.
+
+## December 20, 2026 — Stage the first reconciled report summary
+
+The reporting owner connected the [verified Analytics import](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#stage-the-first-crm-report-summary-after-the-final-import)
+to a private Development operation. A separate approval holds dispatch,
+checks restoration and the storage schema, then reserves one summary.
+A lost reply requires matching independent readback. The consumer still
+needs separate authorization.
+
+Synthetic tests exercised zero calls, an operator stop and the call
+limit through the existing CRM processor and private draft. Development
+column metadata matched the storage contract. No queue entry, hosted
+CRM update, report publication or WorkDrive delivery occurred. Keep
+dispatch off until the original sources, role separation, timing and
+recovery are verified on the approved installation.
+
+## December 20, 2026 — Capture the assisted conversion for review
+
+The setup owner added a [private read before Form 2 review](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md).
+It reads the same consumed Form 1 record before and after checking the
+original Lead conversion and linked, inactive After-Hours Deal. It returns
+only the receipt digest and conversion time. The independent reviewer
+must still approve both values and the full preimage before Issue.
+
+Development schema review found the expected Form 1 projection. This
+does not establish an independent restricted reader or a matching
+submission. No form, conversion, Deal write, signature or activation
+occurred in this check. Keep issuance closed pending actual readback.
+
+## December 20, 2026 — Shorten pickup without losing the Stop check
+
+The demo owner removed one repeated visit lookup before the first
+approval. Recovery still reads the current journal after approval. One
+bounded query now reads the two immutable visit markers at the same
+address. Missing assignment still requires the existing pending-answer
+rules. The claim, route, withdrawal and disconnect checks stay separate.
+
+The [callback tests](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/telnyx-runtime.test.js)
+exercise Stop and replacement during approval and limit cold receipt
+lookups. A network-disabled call trace confirmed fewer reads with one
+synthetic notification. Keep admission off until an approved Development
+route measures the real deadlines, verifies delivery and passes recovery.
+
+## December 20, 2026 — Verify separate Telnyx response windows
+
+The demo owner reproduced a missing or inadequate event timer passing
+route review even after the application was pinned. The private reader
+now checks first command, event reply and intake tool against separate
+approved budgets. Omitted settings, a nested tool timeout, a window
+with no headroom and changed approval held synthetic dispatch.
+
+The [carrier checklist](revenue-desk-telnyx-qualification.md#verify-response-times)
+separates configuration from actual elapsed time. The synchronous intake
+tool and physical disconnect have independent deadlines. No hosted timing,
+route change or call occurred. Keep telephone admission disabled.
+
+## December 20, 2026 — Recheck signed setup after storage
+
+The setup owner added a [private stored review](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#recheck-the-saved-version-before-a-manual-transition).
+Initial preparation still requires an empty history. Recovery checks
+storage alone. This separate read requires the original claim and
+configuration row identities, both writers disabled and fresh confirmation
+of the signed Journey, Form 1 conversion and CRM records. A successful
+review leaves the configuration inactive.
+
+Synthetic tests held the review when the Deal advanced, Form 1 was
+revoked, a claim was replaced or a deployment appeared during the
+permission checks. Before any manual transition, measure both passes
+on a disposable Development Journey under independently verified grants.
+No hosted read of the original Deal, write, installation or activation
+occurred in this change.
+
+## December 20, 2026 — Confirm the worker before each voice command
+
+The demo owner reproduced a failed worker leaving an apparently valid
+visit reservation. The [private Job](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-settlement-after-the-call)
+now confirms each newly claimed answer and assistant command. The
+callback checks the same reply, original reservation pair, consent where
+applicable and current authorization before dispatch.
+
+In synthetic checks a stopped Job with its original reservation still
+present could no longer answer or start the assistant. Replay produced
+no additional effect. Losing a proof, either half of the reservation,
+or a timely final permit also prevented dispatch. A recent reply cannot
+guarantee that the worker survives after publishing it.
+
+Development metadata confirmed the two unique keys and encrypted content
+column. Neither existing role supplied an independent read-only view of
+that table. Prove separate access, current worker monitoring, immediate
+containment, storage visibility, timing and cost before a real call.
+No deployment or permission change occurred.
+
+## December 20, 2026 — Stage one reconciled final result
+
+The reporting owner connected [private final staging](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#stage-the-reviewed-final-result)
+to the restored call inventory, settled history and reviewed source.
+One separate authorization allows a single attempt. After a lost reply,
+a fresh reader checks the archived winner and the exact pending row
+without writing again.
+
+Synthetic cases with zero, two and 25 calls reached the test importer.
+Stale history, changed permissions and conflicting identities held the
+result for review. Verify the independent roles, timing and recovery on
+one isolated Development Journey. No hosted staging, import, CRM change
+or report delivery occurred.
+
+## December 20, 2026 — Development visit and call lookups
+
+The demo owner ran the two-key visit lookup and four-key call lookup
+in the Development console using absent synthetic keys. Both queries
+returned zero rows. This confirms the query syntax. Matching records,
+worker access and elapsed time still require hosted verification.
+
+## December 20, 2026 — Private settlement worker
+
+The [separate Development Job](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-settlement-after-the-call)
+must claim the exact visit before the scheduled path may answer or start
+the assistant. The callback records signed facts and verifies pickup.
+Only the private worker or verified recovery can complete that pickup.
+Fresh reads before the request and Mail submission check for withdrawn
+permission, missing ownership or changed facts.
+
+Synthetic tests exercised all three final input orders, lost ownership,
+stopped workers, duplicate execution and a lost acknowledgment. They
+produced one request and one submission on success. Development inventory
+confirmed the existing pool and no installed settlement target. Verify
+effective roles, runtime capacity, cost, recovery from a real process
+exit, callback deadlines and independent delivery before use. No Job
+was installed, submitted or scheduled.
+
+## December 20, 2026 — Fewer active visit reads
+
+The demo worker now reads the unique successor and the sealed telephone
+link together when checking an active tablet visit. It still follows the
+predecessor chain, reads the latest state independently after approval
+and rejects stale, ambiguous or expired results. A successor cannot
+inherit a previous visit's link.
+
+The synthetic signed call required fewer remote operations through
+assistant start and on the tablet, with no change to command or delivery counts.
+This does not measure hosted latency. Verify the combined projection,
+a Stop during approval, ties and the physical iPad before release.
+
+## December 20, 2026 — Reserve the restored call set before Analytics
+
+The reporting owner connected the [one-use reservation](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#reserve-one-restored-test-before-staging)
+to the gateway's restored inventory. Two simulated workers with lost
+responses produced one receipt and one pending batch. Substitution of a
+competing receipt under the same row identity failed cold verification.
+The approved queue must match the installed gateway.
+
+Development accepted the exact receipt lookup for an absent synthetic
+key. This confirms syntax only. No batch was written or imported. Prove
+the independent roles, archive and recovery with a disposable Journey
+before staging. Keep imports and delivery held until reconciled.
+
+## December 20, 2026 — Verify setup storage from the private reader
+
+The setup owner connected [two fixed column lookups](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#bind-the-two-column-readers)
+to the existing Development reader. A replaced table, unexpected default,
+missing encrypted audit flag or stale challenge prevents use. A denied
+lookup cannot switch to an administrator or a broader query.
+
+Both SDK request comparisons passed with sanitized metadata from all 29
+receipt columns and 23 configuration columns. The audit connection
+confirmed each unique key. Actual column access by the independent user
+still needs verification. Keep both writers and routing disabled.
+
+## December 20, 2026 — One revocable phone approval
+
+The demo owner connected a [signed decision for one visit](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#one-signed-internal-voice-visit)
+to the private voice worker. It checks the original row and release again
+before starting the assistant, saving a new request or submitting Mail.
+Withdrawal during the last tablet lookup previously allowed an action to
+start. Synthetic regression checks now withhold each affected action and
+preserve the original disconnect across restarts.
+
+The Development console accepted the three-key permit, withdrawal and Stop
+query with absent synthetic keys. It returned no records. A separate
+offline SDK check verified the strict user request. Neither observation
+establishes real visibility across writers. Require independent readback
+of all three records before use. No real permit, function installation,
+call, message or access change occurred.
+
+## December 20, 2026 — Store one inactive configuration
+
+The setup owner added a [separately authorized insert](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#store-the-reviewed-inactive-configuration-once)
+for an inactive configuration bound to the original signed claim. Recovery
+uses the archived attempt with both writers disabled. A second full read
+must confirm the same row, matching values and no activation. A missing
+audit flag on encrypted data stops the operation before submission.
+
+Development accepted the exact read-only projection and inactive filter
+for an absent synthetic key. Nine synthetic cases passed with sanitized
+Development column metadata. This establishes query syntax and schema
+compatibility only. No row was inserted and no route was activated.
+
+Verify the separate Select and Insert permissions and independent archive
+on a disposable Development Journey first. The original CRM organization
+is outside the paired grants. Keep the original Journey on hold.
+
+## December 20, 2026 — Private phone and tablet reads
+
+The demo owner connected the [managed visit readers](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#managed-read-access-for-one-visit).
+The voice worker can check the original call after withdrawal. The
+arrival listener and display cannot inspect active lines. Disagreement
+between the two assistant definitions or asynchronous intake stops the
+handoff. Login and response time count against the same read deadline.
+
+Separate local packages exercised a signed synthetic call, one service
+request, one submission and one alias arrival after duplicate delivery.
+A truncated response or withdrawn permission withheld the tablet result.
+No connection, function, user, role or line was installed or changed.
+
+Keep telephone access disabled until the independent read scope, timely
+monitor, original release, physical consent, delivery and restoration
+are proven. A signed-in human reviewer can test supervised reads only.
+The unattended roles still need separately verified permission.
+
+## December 20, 2026 — Recheck the original inactive claim
+
+The setup owner added a [read-only review](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#recheck-an-existing-claim-before-configuration-review)
+of an already claimed Journey. It requires the original signed ticket,
+independently archived row identity, a disabled writer and fresh access.
+A conflicting claim under either provider, stale evidence or an existing
+deployment stops the review. The original pre-claim path still requires
+empty history. No second reservation is made.
+
+The resulting proposal is inactive and has no assigned number. Development
+metadata matched the names, types, sizes, required flags and uniqueness of
+all 19 application columns, including encrypted configuration storage.
+Synthetic tests verified rejection of changed ownership and revoked access.
+
+Keep the original Journey on hold. Confirm the original CRM organization,
+current signer evidence, separate effective permissions and independent
+readback on a disposable Journey before any storage decision. No form,
+configuration row, CRM state, deployment, billing or routing was changed.
+
+## December 20, 2026 — Verify the line before linking a visit
+
+The demo owner isolated the [private assignment library](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-assignment-inventory.js).
+An independent grant binds the reviewed account, visit and revision.
+Each route check shares one deadline across login and all eight reads.
+Playback requires the same approved audio at both ends of the notice.
+
+Separate assignment, voice, Mail arrival and display packages passed a
+synthetic handoff. Delayed login issued no carrier requests. A late reply
+created no link. These checks did not contact the carrier or send Mail.
+
+Keep the worker disabled. Verify the effective read-only grant, separate
+reviewer access, actual notice and digit behavior, assistant release,
+inbox receipt, tablet result and restoration before prospect approval.
+
+## December 20, 2026 — Expiry during Catalyst login
+
+The delivery owner reproduced a late insert with the installed SDK and
+an isolated network substitute. Authentication finished after the worker
+had timed out. The earlier implementation could still transmit the row.
+
+The demo checks its deadline and current host at the first request body
+read. This covers visit links, preparation, progress, service requests and
+Mail setup. The assisted Form 1 worker rechecks the original reservations
+and permission. The reporting worker checks the same call set and batch
+owner before releasing any pending Analytics rows. A response lost after
+dispatch still requires independent readback. No path may repeat its
+reservation on a late response.
+
+The isolated tests observed zero payload bytes after the cutoff. A
+request opening alone proves neither a write nor delivery. Before use,
+measure authorization and storage latency in Development. Confirm the
+original reader sees no late row after withdrawal, one exact row after a
+lost reply and no second dispatch. Keep existing deployments unchanged.
+
+## December 20, 2026 — One inactive Journey claim
+
+The setup owner added a [separately signed claim](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#claim-the-inactive-journey)
+on the existing shared key. The private worker separates table reads,
+managed CRM connections and the single insertion. Two local contenders
+produced one winner. After a lost reply the independent reader recognized
+only the original attempt. A delayed login or stalled authorization check
+released no row data in tests with an isolated transport.
+
+The original Development table has 29 columns and a mandatory unique
+event key. The recovery query selected 14 fields for a fictional key
+and returned zero rows. This establishes the query shape only. No
+permission, handler or record was changed. Verify the actual role split,
+concurrency and cold recovery on a disposable Journey before considering
+the original one. Keep CRM changes and telephone activation disabled.
+
+## December 20, 2026 — Voice commands and expiry
+
+The demo owner connected the [private sender](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-command-connection)
+to the signed worker. A synthetic test revealed that a cold monitor
+could fail when Mail closed. It now checks the original leg independently.
+Two inspections after expiry sent one simulated disconnect. A changed
+grant, lost response or ambiguous reply cannot authorize a second send.
+
+The Development console offered header placement for a custom service.
+No such service was installed. The command connection, scoped access,
+approved line, deployed runtime version, physical disconnect and delivery
+remain unverified. Leave the practice operator and the read-only grant
+unchanged. The package check used three separate libraries and fake
+responses. No account credential was used or created for a command.
+
+## December 20, 2026 — Assisted setup to inactive Telnyx review
+
+The setup owner connected the [private handoff review](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#review-the-inactive-telnyx-handoff)
+to the signed setup, assisted conversion and existing Journey. A change to
+the evidence or a prior claim under either provider stops the review.
+The inactive proposal retains after-hours coverage and the cutoff at
+168 hours or 25 connected calls after verified activation. It grants no notification, payment or routing authority.
+
+The three ownership lookups ran in the Development query console with
+fictional keys. Each returned zero rows. This checks the installed column
+names and query syntax only. It does not verify the original records,
+service identity or concurrent ownership. The original Deal and the
+isolated CRM readers remain in different environments. Keep activation
+on hold until the original binding, durable claim, approval, carrier
+evidence and restoration have been verified. No form, record or route
+was changed.
+
+## December 20, 2026 — Development call to tablet
+
+The telephone owner connected the [private voice worker](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-development-voice-worker)
+to the signed callback, assigned visit, shared effects and single-attempt
+Mail transport. The Development table metadata matched the two unique
+ownership keys in each demo table. An isolated synthetic run used the
+separate voice, alias and display libraries. Late confirmation and duplicate
+delivery produced one request, one submission and one arrival. Withdrawal
+during sender lookup withheld dispatch. A fresh monitor could still
+contain the original leg.
+
+No handler was installed, no message was sent and no call was made.
+Before use, independently verify permissions, the monitored receiving
+line, consent and release evidence, command transport, delivery and iPad
+timings. Preserve the standalone practice app.
+
+## December 20, 2026 — Analytics revision checks
+
+The reporting owner now checks the [successor import and checkpoint](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#shared-checkpoint-ownership-during-a-successor-import)
+against the installed source revision. A mixed batch stays on hold before
+dispatch. Existing jobs can still be polled. Historical call versions
+remain available for comparison, while stale results cannot advance
+the checkpoint or supply new daily totals.
+
+Local execution of the generated update changed one matching row and
+zero rows after a revision change with the same version number. Confirm
+this behavior in isolated Development before importing. No hosted
+job, report, billing action or customer delivery was initiated.
+
+## December 20, 2026 — Mail sender and signed challenge
+
+Development showed a verified sender and an authenticated domain. The
+current table roles still do not establish an independent read-only
+identity. The [private challenge check](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#diagnose-a-signed-mail-challenge)
+can now distinguish an unexpected field set, an address mismatch and
+clock differences using a single in-memory result. Synthetic tests
+confirmed that even a match can precede a failed write. No callback
+was installed or email sent in this check. Keep delivery disabled
+pending independent readback and a separately qualified arrival.
+
+## December 20, 2026 — signed voice event redelivery
+
+The telephone owner corrected [two early delivery cases](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#recover-an-early-answer-or-a-delayed-confirmation).
+A signed answer can arrive before the original acknowledgment. A terminal
+event can arrive before the independent callback confirmation. Only these
+verified waits request redelivery. Synthetic tests covered separate workers,
+early hang-up, a lost answer, a lost Mail reply and existing claim evidence.
+No line, retry policy or listener was configured. Verify actual carrier
+timing and containment on the isolated route before use.
+
+## December 20, 2026 — private demo mailbox arrival
+
+The delivery owner prepared the [private arrival library](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-linked-operator).
+An isolated package test used synthetic signed metadata, lost the insert
+reply, then processed a duplicate on a fresh worker. One arrival remained
+and a fresh display read it without another send. Withdrawing authority
+during the challenge check prevented any new effect. Only Operations shows
+hang-up to demo mailbox timing. Independent inbox delivery and an office
+response still require their own evidence.
+
+No handler, Mail rule or key was installed. Keep the practice operator
+unchanged. Verify a protected reader, closed registration, actual limited
+payload, provider clocks and a cold iPad read before enabling this path.
+
+## December 20, 2026 — shared Analytics checkpoints
+
+The reporting owner added [two checks before a new import](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#shared-checkpoint-ownership-during-a-successor-import).
+The successor queue keeps uncertain submissions on hold, even with a missing
+Job ID. Existing identified jobs can still be polled. Two different workers
+must never infer permission to send from the absence of an acknowledgment.
+
+In Development, metadata confirmed both checkpoint columns. A read-only
+lookup using both names and a fictional key returned no rows. This verifies
+the query shape only. Keep the predecessor disjoint. One isolated import,
+independent destination readback and recovery still require qualification.
+No table, import or scheduler changed.
+
+## December 20, 2026 — final callback confirmation
+
+The telephone owner connected a negative final readback to the existing
+[call-specific stop](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#sensitive-intake-stop).
+A signed rejection withheld an earlier positive result on a fresh worker.
+Tests also stopped a pending submission while credentials were being
+obtained. Both assistant versions must agree on the reviewed description
+and secret reference. No provider setting changed. Verify the raw signed
+tool, the actual configuration and a withheld delivery on the isolated
+line before any demonstration. Telephone and prospect approval remain open.
+
 ## December 19, 2026 — independent Mail reviewer
 
 The delivery owner connected the [private reader](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#read-the-automated-challenge-independently)
@@ -21,6 +669,18 @@ tests verified that the note stays off the stored visit and Clean display.
 Browser checks covered three tablet widths. The installed practice entry
 remains separate. A real selection, iPad and authorized handoff still
 require Development verification.
+
+## December 19, 2026 — isolated Analytics queue candidate
+
+The reporting owner prepared an [opt-in Development build](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#isolated-development-successor-queue)
+that binds the service, CRM and reporting functions to one new queue.
+Current Development metadata has additional mandatory fields and two
+unique keys. The proposed queue is absent. Replaying the existing column
+metadata under either name failed the new release check. A local test
+recovered one lost insert response and produced one call, one daily total
+and one conversion. Preserve the prior records and checkpoints. Prove
+separate ownership, verify the installed configuration and reconcile one
+downstream effect before enabling any imports. Nothing was installed.
 
 ## December 19, 2026 — saved Lead action history
 
@@ -336,7 +996,7 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | Priority and owner | Source and boundary | Observed outside tests | Next proof |
 | --- | --- | --- | --- |
 | v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery. A single account-bound reader now covers route, monitor and conversation checks in synthetic tests | No qualified receiving line, worker read grant or released assistant | Verify the extra read permissions, media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
-| v0.4 · Operator | Private tablet, timed screens and recovery after a lost Stop redirect | Development package and signed-out denial verified. Owner previously exercised Start, Stop and Clean display on iPad. Desktop Development rejected old Start and Stop links during a second visit. Lost responses tested offline | Verify expiry and recovery on Safari, including a second visit and a stale display. Confirm fresh sign-in and saved bookmark reuse. Bind one approved call and measure setup, receipt and visible result |
+| v0.4 · Operator | Private tablet, timed screens and recovery after a lost Stop redirect | [Practice update](#december-20-2026--private-ipad-visit-recovery) installed and checked in Chrome. Two visits isolated and stopped. Earlier build had signed-out denial and owner iPad checks. Lost responses tested offline | Verify expiry and recovery on Safari, including a second visit and a stale display. Confirm fresh sign-in and saved bookmark reuse. Bind one approved call and measure setup, receipt and visible result |
 | v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with separate demo alias and independent receipt paths | Verified Development domain and sender. One send-only Connection. Empty restricted enrollment table verified. The no-send Job resolved the existing connection. No connected mailbox reader or outgoing rule. The owner diagnostic is closed | Qualify sender eligibility, key enrollment and signed limited payload for the demo. Keep independent receipt, failure recovery and human acknowledgment as separate gates |
 | v0.5 · Assisted onboarding | [Live CRM Lead actions](../../src/zoho-crm/free-revenue-leak-test/README.md#verify-an-assisted-form-1-launch) use the existing assisted request path. [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) sandbox readers remain separate | Desktop launch, both prefill pages, one saved entry, session consumption and the original Lead update verified for a separate fictional trial | Preserve the earlier duplicate rejection. Verify the iPad handoff separately. Qualification, conversion and signed setup remain open |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |

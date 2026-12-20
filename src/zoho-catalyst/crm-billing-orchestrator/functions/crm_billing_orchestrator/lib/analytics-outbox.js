@@ -2,6 +2,7 @@
 
 const crypto = require("node:crypto");
 const { withOperationTimeout } = require("./operation-timeout");
+const { ARTIFACT_OUTBOX_TABLE } = require("./source-revision");
 
 const RECORD_TYPE = "conversion_status";
 const HASH = /^[a-f0-9]{64}$/;
@@ -266,7 +267,7 @@ function createAnalyticsOutboxStore(app, config) {
     fail("Catalyst Analytics outbox interfaces are unavailable", "configuration_invalid");
   }
   const tableName = config.analyticsOutboxTable;
-  if (!TABLE_NAME.test(String(tableName ?? ""))) {
+  if (tableName !== ARTIFACT_OUTBOX_TABLE || !TABLE_NAME.test(String(tableName ?? ""))) {
     fail("Catalyst Analytics outbox table is invalid", "configuration_invalid");
   }
   const table = app.datastore().table(tableName);

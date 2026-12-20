@@ -72,8 +72,8 @@ function sessionRequester(app, config) {
 
 // The durable Journey claim fences separate workers. Spend this instance
 // before awaiting approval, even if the caller loses the result.
-function createSavedSessionInsert(app, config, assertCurrent) {
-  check(typeof assertCurrent === "function" && Object.isFrozen(config) &&
+function createSavedSessionInsert(app, config, reserve, recheck) {
+  check(typeof reserve === "function" && typeof recheck === "function" && reserve !== recheck && Object.isFrozen(config) &&
     config?.deploymentMode === "active" && config.deploymentEnvironment === "development" &&
     !config.recoveryManifest && config.sessionTableName === TABLE &&
     Number.isSafeInteger(config.platformOperationTimeoutMs) &&
@@ -86,16 +86,29 @@ function createSavedSessionInsert(app, config, assertCurrent) {
   return async function insertInitial(table, value) {
     check(!spent && table === TABLE);
     spent = true;
+    const deadline = performance.now() + config.platformOperationTimeoutMs;
+    const stopped = Promise.withResolvers();
     let closed = false;
+    function currentRequester() {
+      check(!closed && performance.now() < deadline && app.config === project && app.credential === credential);
+      return sessionRequester(app, config);
+    }
     try {
       const row = initialRow(value, config);
       const bytes = Buffer.from(JSON.stringify([row]));
       await withOperationTimeout(async () => {
-        check(await assertCurrent() === true && !closed && app.config === project && app.credential === credential);
-        const requester = sessionRequester(app, config);
+        check(await reserve(currentRequester) === true);
+        const requester = currentRequester();
         // SDK 3.4.0 retries JSON requests on socket errors, including POSTs.
         // A raw stream retains SDK authorization and disables that retry.
-        const data = Readable.from([bytes]);
+        // Authentication may outlast the grant. Re-read both owners and live
+        // authority at the first SDK pull, without reserving a second time.
+        const data = Readable.from((async function* () {
+          currentRequester();
+          check(await Promise.race([recheck(), stopped.promise]) === true);
+          currentRequester();
+          yield bytes;
+        })());
         const response = await requester.send({
           method: "POST", path: `/table/${TABLE}/row`, catalyst: true, user: "user", type: "raw", data,
           headers: { "Content-Type": "application/json", "Content-Length": String(bytes.length) },
@@ -112,6 +125,9 @@ function createSavedSessionInsert(app, config, assertCurrent) {
       throw new Error("Initial session insert unconfirmed");
     } finally {
       closed = true;
+      // A pull already awaiting a reader must fail too. Destroying a stream
+      // before the SDK pipes it would leave its request open after late login.
+      stopped.resolve(false);
     }
   };
 }

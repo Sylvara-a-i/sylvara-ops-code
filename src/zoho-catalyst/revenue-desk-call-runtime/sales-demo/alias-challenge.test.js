@@ -179,6 +179,78 @@ test('rejects setup, proxy drift, duplicate headers, unsigned bytes, full messag
   assert.ok(state.keys.every(key => key.every(byte => byte === 0)));
 });
 
+test('challenge diagnostics are private, opt-in and silent before signature and exact subject match', async () => {
+  const { options, state, post, cold } = fixture();
+  const ordinary = cold();
+  assert.equal(Object.hasOwn(ordinary, 'readDiagnostic'), false);
+  assert.equal(await post(ordinary, { diagnostic: true }), 409);
+  assert.equal(Object.hasOwn(ordinary, 'readDiagnostic'), false);
+  assert.throws(() => createAliasChallenge({ ...options, diagnostic: () => {} }));
+  const handler = createAliasChallenge({ ...options, diagnostic: true });
+  assert.deepEqual(Object.keys(handler), []);
+  for (const edit of [
+    req => { req.url += '?diagnostic=true'; },
+    req => req.rawHeaders.push('X-Hook-Secret', 'registration'),
+    req => { req.rawHeaders[11] = randomBytes(32).toString('base64'); },
+  ]) {
+    assert.equal(await post(handler, { receivedTime: 'invalid' }, edit), 409);
+    assert.equal(handler.readDiagnostic(), undefined);
+  }
+  assert.equal(await post(handler, { subject: 'Demo internal QA request demo_' + 'f'.repeat(64) }), 409);
+  assert.equal(handler.readDiagnostic(), undefined);
+  assert.equal(state.reads, 0);
+  assert.equal(state.writes, 0);
+  assert.ok(state.keys.every(key => key.every(byte => byte === 0)));
+});
+
+test('a signed challenge retains one fixed diagnostic without accepting incompatible events or clock offsets', async () => {
+  for (const [event, result] of [
+    [{ content: 'excluded' }, 'fields'],
+    [{ receivedTime: undefined }, 'fields'],
+    [{ toAddress: 'other@example.invalid' }, 'addresses'],
+    [{ receivedTime: challengeReceivedTime }, 'time_format'],
+    [{ receivedTime: opensAt / 1000 }, 'time_format'],
+    [{ sentDateInGMT: opensAt + 501 }, 'time_order'],
+    [{ sentDateInGMT: opensAt + 7 * 3600000 }, 'time_order'],
+    [{ receivedTime: opensAt + 1001 }, 'time_window'],
+    [{ sentDateInGMT: opensAt - 60000 }, 'time_window'],
+    [{ sentDateInGMT: opensAt - 1 }, 'before_claim'],
+  ]) {
+    const { options, state, post } = fixture();
+    const handler = createAliasChallenge({ ...options, diagnostic: true });
+    assert.equal(await post(handler, event), 409);
+    assert.equal(handler.readDiagnostic(), result);
+    assert.equal(await post(handler, { receivedTime: null }), 409);
+    assert.equal(handler.readDiagnostic(), result);
+    assert.equal(state.reads, 0);
+    assert.equal(state.writes, 0);
+    assert.ok(state.keys.every(key => key.every(byte => byte === 0)));
+  }
+});
+
+test('matched means the original signed challenge parsed, even if its storage proof is held', async () => {
+  for (const held of [true, false]) {
+    const { state, options, post } = fixture();
+    if (held) state.rows.length = 0;
+    const handler = createAliasChallenge({ ...options, diagnostic: true });
+    assert.equal(await post(handler, { sentDateInGMT: opensAt }), held ? 409 : 200);
+    assert.equal(handler.readDiagnostic(), 'matched');
+    assert.equal(state.writes, held ? 0 : 1);
+    assert.ok(state.keys.every(key => key.every(byte => byte === 0)));
+  }
+});
+
+test('a whole-second send stamp cannot be rounded up to a later millisecond claim', async () => {
+  const { options, binding, source, credentials, state, post } = fixture();
+  binding.opensAt = opensAt + 450;
+  binding.enrollmentDigest = reviewDigest(binding, source, credentials);
+  const handler = createAliasChallenge({ ...options, diagnostic: true });
+  assert.equal(await post(handler, { sentDateInGMT: opensAt, receivedTime: opensAt + 750 }), 409);
+  assert.equal(handler.readDiagnostic(), 'before_claim');
+  assert.equal(state.reads, 0);
+  assert.equal(state.writes, 0);
+});
+
 test('requires independently pinned candidate, exact enrollment and scoped SDK before any insert', async () => {
   for (const edit of [
     f => { f.source.OWNER = randomUUID(); }, f => { f.source.CONTENT = randomBytes(384).toString('base64url'); },
@@ -197,6 +269,22 @@ test('requires independently pinned candidate, exact enrollment and scoped SDK b
     assert.equal(await f.post(f.cold()), 409);
     assert.equal(f.state.writes, 0);
   }
+});
+
+test('a signed arrival cannot save proof after its approval expires during login', async () => {
+  const f = fixture(), save = f.options.insert;
+  let attempts = 0;
+  f.options.insert = async (target, row, check) => {
+    assert.equal(check(), true);
+    attempts++;
+    f.state.at = expiresAt;
+    check();
+    return save(target, row);
+  };
+  assert.equal(await f.post(f.cold()), 409);
+  assert.equal(attempts, 1);
+  assert.equal(f.state.writes, 0);
+  assert.equal(f.state.rows.length, 1);
 });
 
 test('unknown outcomes reconcile only the exact winner and unchanged registration, with no warm retry', async () => {

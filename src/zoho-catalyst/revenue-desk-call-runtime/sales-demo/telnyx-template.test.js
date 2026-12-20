@@ -42,7 +42,7 @@ test('the preset call reference is separate from the exact model schema and reac
   assert.equal(webhook.method, 'POST');
   assert.deepEqual(webhook.preset_body_fields, { visit_ref: '{{visit_ref}}' });
   assert.deepEqual(Object.keys(schema.properties), fields);
-  assert.deepEqual(schema.required, fields);
+  assert.deepEqual(schema.required, ['callback_confirmed', 'sensitive_data_detected']);
   assert.equal(schema.additionalProperties, false);
   assert.ok(!identity.businessVariables.includes('visit_ref'));
   for (const name of fields) {
@@ -63,6 +63,48 @@ test('the preset call reference is separate from the exact model schema and reac
   assert.equal(result.callbackNumber, facts.callback_number);
   assert.doesNotMatch(JSON.stringify(result), /0107|visit_ref/);
   assert.equal(result.action, 'internal_review');
+});
+
+test('both models can stop before personal details but no partial positive intake is accepted', () => {
+  const secret = randomBytes(32).toString('hex');
+  const visit_ref = randomBytes(32).toString('hex');
+  const headers = new Headers({ 'content-type': 'application/json', authorization: 'Bearer ' + secret });
+  const read = value => authenticateTool({ body: Buffer.from(JSON.stringify({ visit_ref, ...value })), headers }, secret);
+  for (const model of [primary, comparison]) {
+    const template = receptionistTemplate(model);
+    assert.equal(template.revision, 'sales_demo_v04_telnyx_2');
+    assert.deepEqual(template.intake.positiveFields, fields);
+    for (const flags of [{ callback_confirmed: false, sensitive_data_detected: false },
+      { callback_confirmed: true, sensitive_data_detected: true },
+      { callback_confirmed: false, sensitive_data_detected: true }]) {
+      assert.deepEqual(template.finalTool.webhook.body_parameters.required, Object.keys(flags));
+      assert.deepEqual(read(flags), { visit_ref, stop: true });
+    }
+  }
+  for (const field of fields) {
+    const partial = { ...facts };
+    delete partial[field];
+    assert.throws(() => read(partial));
+  }
+  assert.throws(() => read({ ...facts, destination: 'other' }));
+});
+
+test('only an unambiguous negative tool call can stop with incomplete details', () => {
+  const secret = randomBytes(32).toString('hex');
+  const visit_ref = randomBytes(32).toString('hex');
+  const headers = new Headers({ 'content-type': 'application/json', authorization: 'Bearer ' + secret });
+  const read = raw => authenticateTool({ body: Buffer.from(raw), headers }, secret);
+  for (const warning of [{ callback_confirmed: false }, { sensitive_data_detected: true }]) {
+    assert.deepEqual(read(JSON.stringify({ visit_ref, issue: 'Discard', ...warning })), { visit_ref, stop: true });
+  }
+  const base = JSON.stringify({ visit_ref, callback_confirmed: false });
+  for (const extra of [{ callback_confirmed: true }, { callback_confirmed: 'false' }, { stop: true },
+    { callback_confirmed: false, destination: 'other' }, { sensitive_data_detected: true, summary: [] }]) {
+    assert.throws(() => read(JSON.stringify({ visit_ref, ...extra })));
+  }
+  for (const key of ['visit_ref', 'callback_confirmed', 'callback_\\u0063onfirmed']) {
+    assert.throws(() => read('{"' + key + '":true,' + base.slice(1)));
+  }
 });
 
 test('policy forbids unreviewed effects and preserves withdrawal, safety and correction controls', () => {

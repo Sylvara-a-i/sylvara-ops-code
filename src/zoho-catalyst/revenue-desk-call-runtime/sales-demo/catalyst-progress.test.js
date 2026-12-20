@@ -5,7 +5,8 @@ const { createCipheriv, randomBytes, randomUUID } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
 const test = require('node:test');
 const { createCatalystEffects, createAliasEffects, createAssignmentEffects, isAssignmentEffects,
-  EffectPending, TABLE } = require('./catalyst-effects');
+  createEffectRows, EffectPending, TABLE } = require('./catalyst-effects');
+const { createProgress } = require('./telnyx-progress');
 
 const hex = digit => digit.repeat(64);
 const callKey = 'call_' + hex('a');
@@ -44,6 +45,7 @@ function fixture() {
     const row = rows.get(operation);
     if (state.invalid) return null;
     if (!row) return [];
+    if (state.onStored) return state.onStored({ ...row });
     const result = { [TABLE]: { ...row } };
     return state.duplicate ? [result, result] : [result];
   } }) };
@@ -66,6 +68,170 @@ function fixture() {
   return { effects, open, options, insert, state, rows, auditor, attempts, reads, claim,
     row: kind => [...rows.values()].find(row => row.KIND === kind) };
 }
+
+function journal(f, effects) {
+  return createProgress({ effects, seal: createEffectRows(f.options.keySecret).digest, release: hex('f') });
+}
+
+test('only the private Job can observe the paired winner and save its encrypted acknowledgments', async () => {
+  const f = fixture();
+  const { writer, ...audit } = f.options;
+  const worker = createCatalystEffects(f.options, f.insert, () => {});
+  const progress = journal(f, worker);
+  const callback = journal(f, f.open());
+  const visit = progress.address(details.visitKey, hex('1'));
+  const limited = [createAliasEffects(audit), createAliasEffects(f.options, f.insert),
+    createAssignmentEffects({ ...f.options, callKey: visit }, f.insert)];
+  for (const role of [...limited, f.effects]) {
+    assert.equal(role.readTerminalCommand, undefined);
+    assert.equal(journal(f, role).command, undefined);
+  }
+  for (const [action, stage] of [['answer', 'terminal_answer'], ['ai_assistant_start', 'terminal_start']]) {
+    const poll = () => progress.command(details.visitKey, action);
+    assert.equal(await poll(), null);
+    const owner = await f.effects.claimCommand({ callKey, ...details, action, progress: true });
+    const writes = f.attempts.length;
+    const winner = await poll();
+    assert.ok(Object.isFrozen(winner));
+    assert.deepEqual(winner, { owner, binding: details.binding });
+    assert.equal(await progress.command(hex('9'), action), null);
+    assert.deepEqual(await poll(), winner);
+    assert.equal(f.attempts.length, writes);
+    await assert.rejects(callback.save(visit, stage, winner));
+    await assert.rejects(progress.save(visit, stage, winner, { ...details, owner }));
+    for (const role of limited) await assert.rejects(role.readProgress({ callKey: visit, stage }));
+    await progress.save(visit, stage, winner);
+    assert.deepEqual(await callback.load(visit, stage), winner);
+    assert.equal(await callback.load(progress.address(details.visitKey, hex('2')), stage), null);
+    assert.ok(![...f.rows.values()].find(row => row.KIND === 'call_progress' && row.CONTENT.includes(owner)));
+    if (action === 'ai_assistant_start') {
+      // Reading the reference never supplies this process's dispatch receipt.
+      const record = { callKey, stage: 'started', command: { ...details, owner }, content: encrypt() };
+      await assert.rejects(worker.recordProgress(record));
+      await f.effects.recordProgress(record);
+    }
+  }
+});
+
+test('command polling tolerates only the original primary awaiting its matching reservation', async () => {
+  const f = fixture();
+  let active = true;
+  const progress = journal(f, createCatalystEffects(f.options, f.insert, () => assert.ok(active)));
+  const poll = () => progress.command(details.visitKey, 'answer');
+  for (const action of ['gather', 'playback_start', 'unknown']) {
+    await assert.rejects(progress.command(details.visitKey, action));
+  }
+  await assert.rejects(progress.command('other', 'answer'));
+  assert.equal(f.reads.length, 0);
+  const owner = await f.effects.claimCommand({ callKey, ...details, action: 'answer' });
+  const companion = f.row('reservation');
+  f.rows.delete(companion.OPERATION_KEY);
+  assert.equal(await poll(), null);
+  f.rows.set(companion.OPERATION_KEY, companion);
+  assert.deepEqual(await poll(), { owner, binding: details.binding });
+  for (const fault of [
+    () => [], ([reserved]) => [reserved], ([, primary]) => [{ ...primary, ROWID: '99' }],
+    ([reserved, primary]) => [reserved, { ...primary, ROWID: '99' }],
+    ([reserved, primary]) => [reserved, { ...primary, OWNER: randomUUID() }],
+    ([reserved, primary]) => [{ ...reserved, SEAL: hex('0') }, primary],
+    ([, primary]) => [primary, primary], rows => { active = false; return rows; },
+  ]) {
+    f.state.batch = fault;
+    await assert.rejects(poll());
+  }
+  active = true;
+  delete f.state.batch;
+  for (const flag of ['invalid', 'duplicate', 'offline']) {
+    f.state[flag] = true;
+    await assert.rejects(poll());
+    f.state[flag] = false;
+  }
+  f.row('answer').BINDING = hex('0');
+  await assert.rejects(poll());
+  assert.deepEqual(f.attempts, ['answer', 'reservation']);
+});
+
+test('the dispatch check pins both rows and leaves the pending claim for the actual reply', async () => {
+  for (const action of ['answer', 'ai_assistant_start']) {
+    const f = fixture();
+    const owner = await f.effects.claimCommand({ callKey, ...details, action, progress: true });
+    const input = { action, callKey, ...details, owner };
+    const verify = () => f.effects.requirePendingCommand(input);
+    await assert.rejects(f.open().requirePendingCommand(input));
+    for (const change of [{ action: 'gather' }, { visitKey: hex('9') }, { owner: randomUUID() },
+      { binding: hex('f') }, { legRef: hex('0') }, { callKey: 'call_' + hex('1') }, { extra: true }]) {
+      await assert.rejects(f.effects.requirePendingCommand({ ...input, ...change }));
+    }
+    for (const kind of [action, 'reservation']) {
+      const row = f.row(kind);
+      f.rows.delete(row.OPERATION_KEY);
+      await assert.rejects(verify());
+      f.rows.set(row.OPERATION_KEY, { ...row, ROWID: '90' });
+      await assert.rejects(verify());
+      f.rows.set(row.OPERATION_KEY, row);
+    }
+    assert.equal(await verify(), true);
+    assert.equal(await verify(), true);
+    assert.deepEqual(f.attempts, [action, 'reservation']);
+    if (action === 'answer') {
+      const answer = { visit: details.visitKey, identity: hex('1'), release: hex('2'), revision: hex('3'),
+        eventId: hex('4'), eventDigest: hex('5'), binding: details.binding, owner,
+        prepared: 1, initiatedAt: 2, commandAt: 2, acknowledgedAt: 3 };
+      await f.effects.recordAnswer({ callKey, legRef: details.legRef, answer });
+    } else {
+      await f.effects.recordProgress({ callKey, stage: 'started', content: encrypt(), command: { ...details, owner } });
+    }
+    await assert.rejects(verify());
+  }
+});
+
+test('a Stop or expiry during the paired read prevents release of the command', async t => {
+  let clock = 1;
+  t.mock.method(performance, 'now', () => clock);
+  for (const fault of ['stop', 'expiry']) {
+    const f = fixture();
+    const input = { callKey, action: 'answer', ...details };
+    const owner = await f.effects.claimCommand(input);
+    f.state.batch = async rows => {
+      if (fault === 'stop') await f.effects.stopCall(callKey);
+      else clock += 60000;
+      return rows;
+    };
+    await assert.rejects(f.effects.requirePendingCommand({ ...input, owner }));
+  }
+});
+
+test('one lost readback of a worker command proof recovers only the original sealed row', async () => {
+  for (const stage of ['terminal_answer', 'terminal_start', 'terminal_worker', 'terminal_pickup']) {
+    const proof = ['terminal_answer', 'terminal_start'].includes(stage);
+    for (const fault of ['transient', 'unknown', 'persistent', 'absent', 'damaged', 'duplicate', 'aborted']) {
+      const f = fixture();
+      const controller = new AbortController();
+      const input = { stage, callKey, content: encrypt() };
+      const worker = createCatalystEffects(f.options, async (...args) => {
+        const original = await f.insert(...args);
+        return fault === 'duplicate' ? 'duplicate' : original;
+      }, () => {});
+      let reads = 0;
+      f.state.lose = fault === 'unknown';
+      f.state.onStored = row => {
+        reads++;
+        if (fault === 'absent') return [];
+        if (fault === 'damaged') return [{ ...row, SEAL: hex('0') }];
+        if (fault === 'duplicate') return [row];
+        if (fault === 'aborted') controller.abort();
+        if (reads === 1 || fault === 'persistent') throw Error('Unavailable');
+        return [row];
+      };
+      const write = worker.recordProgress(input, controller.signal);
+      if (proof && ['transient', 'unknown'].includes(fault)) {
+        assert.deepEqual(await write, { content: input.content, command: null });
+      } else await assert.rejects(write);
+      assert.equal(reads, proof && ['transient', 'unknown', 'persistent'].includes(fault) ? 2 : 1);
+      assert.deepEqual(f.attempts, ['call_progress']);
+    }
+  }
+});
 
 test('a private assignment worker is pinned to one project, visit address and secret', async () => {
   const f = fixture();
@@ -185,10 +351,11 @@ test('one fresh batch per group restores unordered observations and rechecks all
   const f = fixture();
   const peer = f.open();
   const groups = {
+    visit: ['prepared', 'assigned'],
     call: ['playback', 'playing', 'gather', 'digit', 'started', 'created', 'ended', 'hangup', 'intake'],
     mail: ['mail_claim', 'mail_result', 'mail_inbox', 'mail_office'],
   };
-  for (const stage of ['prepared', 'assigned', 'blocked', 'disconnect']) {
+  for (const stage of ['blocked', 'disconnect']) {
     await f.effects.recordProgress({ callKey, stage, content: encrypt() });
   }
   for (const [group, stages] of Object.entries(groups)) {
@@ -213,7 +380,7 @@ test('one fresh batch per group restores unordered observations and rechecks all
     const result = await read();
     assert.deepEqual(result, expected);
     assert.deepEqual(f.reads.slice(start, start + chunks.length), chunks);
-    assert.deepEqual(f.reads.slice(start).map(keys => keys.length), group === 'call' ? [5, 4, 2, 2, 2] : [4]);
+    assert.deepEqual(f.reads.slice(start).map(keys => keys.length), group === 'call' ? [5, 4, 2, 2, 2] : [stages.length]);
     assert.ok(Object.isFrozen(result) && Object.values(result).every(value =>
       Object.isFrozen(value) && (!value.command || Object.isFrozen(value.command))));
     assert.deepEqual(await peer.readProgressBatch({ callKey: 'call_' + hex('f'), group }),

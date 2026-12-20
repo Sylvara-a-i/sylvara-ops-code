@@ -1,6 +1,6 @@
 # Revenue Desk · Telnyx and Zoho qualification sequence
 
-**Scope as of December 15, 2026.** This is an engineering candidate. The
+**Scope as of December 20, 2026.** This is an engineering candidate. The
 [release contract](../product/free-revenue-leak-test-release-contract.md)
 controls release acceptance. No resource removal, provider action, customer
 traffic or financial effect is enabled by this document.
@@ -17,6 +17,7 @@ Automatic provider fallback is disabled.
 | Step | Required observation | Stop or recovery |
 | --- | --- | --- |
 | Prepare | Authenticated operator, approved caller and line, one expiring visit and frozen company selection | Reject stale or competing assignments. Revoke the prior tablet session on handoff. |
+| Response times | [Independent timing review](#verify-response-times) of the first command, each event response and the intake tool on the pinned route | Withhold the visit on an unknown deadline, inadequate margin or changed approval. Preserve spent commands. |
 | Answer | Independent route and version readback, no default agent, complete static notice, fresh positive keypad input, media isolation and current consent | Refuse early, repeated, ambiguous or absent consent. End the call and verify the physical leg closed. |
 | Caller hangs up before notice | After the answer command is verified, record one signed hangup on the exact reserved leg. Restart and replay the same event. Confirm a delayed answer cannot start playback. | A stop flag alone cannot prove a hangup. Hold missing answer evidence and conflicting observations. Expect no AI, request or message. |
 | Converse | One session, leg, control identity and approved conversation. The tool records only reviewed fields after a final readback. | Stop on drift or withdrawal. Suppress incomplete or conflicting requests. |
@@ -36,7 +37,12 @@ accepts injected clients and uses a local telephone journal. The Development
 tablet has private Hosted Authentication and durable operator visits.
 The telephone host still needs raw webhook ingress, shared durable call and
 event state, revocation, an independent call index, an
-authorized confirmation path and a scheduled disconnect monitor. Qualify
+authorized confirmation path and a scheduled disconnect monitor.
+The [independent monitor](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#independent-call-monitor)
+and [linked display](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#connecting-the-display)
+have optional Development source. Neither is evidence of installation.
+Verify simultaneous Job capacity, peak request rates, total costs and a
+carrier cutoff independent of both Jobs before connecting a call. Qualify
 the unique inserts with independent contenders, readback and one observed
 business effect. Exercise a lost reply, worker restart, delayed callbacks,
 missed webhooks and immediate containment on the actual host. Do not promote
@@ -50,6 +56,33 @@ For device acceptance, time preparation, hang-up to visible request and
 hang-up to inbox arrival. Repeat with distinct fictional companies on the
 same deployment. Verify all negative cases and restore prestate. A separate
 review must cover the actual prospect setting before any prospect call.
+
+### Verify response times
+
+Read the dedicated [Call Control application](https://developers.telnyx.com/api-reference/call-control-applications/retrieve-a-call-control-application)
+under the same account and revision as the rest of the route. Keep the
+following clocks separate.
+
+| Clock | Evidence to retain privately |
+| --- | --- |
+| First command | Enabled timer and explicit `first_command_timeout_secs`. Confirm when the inbound countdown starts and ends on this route. Measure delivery through carrier acceptance of the answer. |
+| Voice events | Explicit `webhook_timeout_secs` and the actual delivery and redelivery policy. Measure from each event delivery through the provider observing the HTTP reply, including worker pickup when required. |
+| Assistant tool | Verify [tool-level `timeout_ms`](https://github.com/team-telnyx/telnyx-python/blob/master/src/telnyx/types/ai/webhook_tool_param.py#L116-L126) on the current and pinned assistant. Check the effective synchronous reply deadline independently. Do not assume the tool follows Voice event retries. |
+| Physical call | Verify the independent monitor, actual disconnect and hard carrier cutoff separately. A callback timer cannot establish any of these. |
+
+Before a first isolated call, review conservative end-to-end budgets
+with margin for startup, network, storage, scheduling and response transit.
+Require explicit positive timers. A [nullable setting](https://developers.telnyx.com/api-reference/call-control-applications/create-a-call-control-application)
+or an example from the API cannot establish the effective window. Record
+the approved budgets in the private [route review](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#catalyst-callback-qualification).
+Never derive a timing approval from a local fixture.
+
+During separately approved qualification compare cold, warm and concurrent
+delivery on the same release. Record elapsed times and outcomes without
+retaining payloads, headers or caller details. Confirm a delayed reply
+cannot create another command, request or send. Hold on a missed budget
+or unknown timing. Do not lengthen a call, acknowledge unfinished work
+or enable fallback to make a test pass.
 
 ### Carrier evidence before a direct call
 
@@ -67,6 +100,17 @@ second vendor, a forwarding rule or an automatic fallback to fill a gap.
 | Intake | [Signed tool calls](https://developers.telnyx.com/docs/edge-compute/guides/ai-assistant-backend) and [preset fields](https://developers.telnyx.com/docs/inference/ai-assistants/preset-webhook-parameters) bind raw bytes and an opaque call reference. | Require both signature and managed authorization. A model response cannot confirm the corrected number. A separate same-leg readback and fresh keypad confirmation is a design candidate only. It requires a bounded phase, a distinct gather and a receipt bound to the final number before hangup. Current code ends the call when the assistant ends. |
 | Privacy | [Retention controls](https://developers.telnyx.com/docs/inference/data-residency) leave live webhook data unredacted and can retain tool responses. [Quality records](https://developers.telnyx.com/docs/inference/ai-insights/call-quality) require conversation retention. | Disable retention, recording and history delivery separately. Require stored response redaction and return an opaque result. Test the independent call lookup, release and measured duration with retention off. Never enable retention to obtain a missing receipt. |
 | Disconnect | [Application limits](https://developers.telnyx.com/api-reference/call-control-applications/retrieve-a-call-control-application) support one inbound channel. The assistant timer can leave a billable call connected. | Require one claimed [hangup](https://developers.telnyx.com/api-reference/call-commands/hangup-call), signed terminal event, independent status and active-list reconciliation. Prove a provider-enforced cutoff when the controller and monitor are both down. Neither concurrency nor an outbound spending limit bounds this duration. |
+
+**Before allocating a trial number.** The [trial limits](https://developers.telnyx.com/docs/account-setup/levels-and-capabilities/trial)
+allow one local number over the trial lifetime. It cannot be ported out and
+can be reclaimed within 30 days. Check inbound eligibility for the one
+verified caller before ordering. An empty outbound Caller ID list alone
+cannot establish that eligibility. Include the automatic announcement in
+the timing and cost review. On separate authorized calls press a digit
+during that announcement and during the Sylvara notice. Neither can count
+as consent, even if a later gather reports success. A published ten-minute
+limit does not prove the shorter cutoff required by an approved call.
+Do not reserve a number, spend trial credit or upgrade for discovery.
 
 **Alternatives reviewed.** A final [TeXML assistant](https://developers.telnyx.com/docs/voice/programmable-voice/texml-verbs/aiassistant)
 with no continuation can end the call when the assistant stops. Its

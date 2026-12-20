@@ -8,7 +8,7 @@ const { createRuntimeService, loadDeployment, resolverMetadata } = require('../l
 const { queryClientReport, isClientCallDetails, isTelnyxDraftDetails, telnyxDraftSnapshot,
   telnyxDraftCallbackRequests } = require('../lib/reporting');
 const { projectRawUsageEvidence } = require('../lib/raw-usage-evidence');
-const { createCatalystStore } = require('../lib/catalyst-store');
+const { createCatalystStore, createTelnyxFinalStore } = require('../lib/catalyst-store');
 const { keyedDigest } = require('../lib/security');
 const { DEPLOYMENT_CAS_FIELDS } = require('../lib/route-control-service');
 const { authorizationReceiptRow } = require('../lib/approval-control');
@@ -24,12 +24,32 @@ const { parseOutboxRow, targetRow, readbackColumns } = require('../../../../reve
 const { createAnalyticsSyncService } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/service');
 const { MemoryStore, serviceConfig, viewColumns } = require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers');
 const { createTelnyxSettledSourceReader, createTelnyxFinalSourceReader, createTelnyxCrmProjectionReader,
-  createTelnyxPrivateDraftReader } =
+  createTelnyxPrivateDraftReader, createTelnyxPrivatePacketReader, takeTelnyxPacketSources } =
   require('../../../../revenue-desk-analytics/tools/read-reconciled-free-test-input');
+const { isPreparedFreeTestDocument, pdfDocumentIdentity, preparePdfFromSource, prepareTelnyxPacketPdfs } =
+  require('../../../../revenue-desk-analytics/tools/prepare-free-test-draft');
+const { createWorkDriveDraftWriter } = require('../../../../revenue-desk-analytics/tools/prepare-workdrive-draft');
+const { createTelnyxReviewArchive } = require('../../../../revenue-desk-analytics/tools/create-durable-report-composition');
+const { createWorkDriveDraftFixture } =
+  require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers/workdrive-draft-fixture');
+const { fixture: reportRuns } =
+  require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers/report-successor-fixture');
+const { createReportDeliveryStorageReader, createArchiveOwnerSummaryReader } =
+  require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-delivery-storage');
+const { createNativePdfRenderer, VERSION: PDF_VERSION } =
+  require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/native-pdf-renderer');
 const { createReportAttemptBudget, REPORT_ATTEMPT_MAXIMUMS } =
   require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-attempt-budget');
 const { createReportCheckpointReattestor } =
   require('../../../../revenue-desk-analytics/tools/reattest-report-checkpoints');
+const { createRestoredBatchReservation } =
+  require('../../../../revenue-desk-analytics/tools/create-restored-batch-reservation');
+const { createRestoredFinalHandoff } =
+  require('../../../../revenue-desk-analytics/tools/create-restored-final-handoff');
+const { createRestoredCrmHandoff } =
+  require('../../../../revenue-desk-analytics/tools/create-restored-crm-handoff');
+const { reportOperationStore } = require('../../../../revenue-desk-release/test/helpers/free-test-demo');
+const { createLifecycleHandler } = require('../../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/lifecycle-handler');
 const { factRowsetDigest, readbackRowsetDigest } = require('../../../../revenue-desk-analytics/tools/build-free-test-report');
 const { parseReportSummary, reportSummaryPatch } =
   require('../../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/report-summary');
@@ -66,16 +86,26 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
     return entries.get(identity);
   }
   const rows = name => store.rows.get(config.tables[name]);
-  // Exercise the real bounded selector for every admission. Only the SDK
+  // Exercise the real bounded selectors. Only the SDK
   // transport is substituted, backed by the fixture's durable receipt rows.
-  store.hasTelnyxAdmissionBlocker = createCatalystStore({ datastore() { assert.fail(); },
+  const selectors = createCatalystStore({ datastore() { assert.fail(); },
     zcql: () => ({ async executeZCQLQuery(statement) {
+      if (statement.includes('RECEIPT_KIND =')) {
+        const selected = /^SELECT \* FROM RevenueDeskEventReceipts WHERE DEPLOYMENT_ID = '(telnyx_dev_v1_\w+)' AND \((RECEIPT_KIND = '\w+'(?: OR RECEIPT_KIND = '\w+'){2,3})\) ORDER BY RECEIVED_AT ASC, ROWID ASC LIMIT 100$/.exec(statement);
+        assert.ok(selected);
+        const kinds = [...selected[2].matchAll(/'(\w+)'/g)].map(match => match[1]);
+        return rows('EVENT_RECEIPT_TABLE').filter(row => row.DEPLOYMENT_ID === selected[1]
+          && kinds.includes(row.RECEIPT_KIND)).sort((a, b) => a.RECEIVED_AT.localeCompare(b.RECEIVED_AT)
+            || Number(a.ROWID) - Number(b.ROWID)).slice(0, 100).map(row => ({ RevenueDeskEventReceipts: row }));
+      }
       const match = /^SELECT EVENT_KEY FROM RevenueDeskEventReceipts WHERE EVENT_KEY = '(tel_[a-f0-9]{64})' OR EVENT_KEY = '(tel_[a-f0-9]{64})' LIMIT 1$/.exec(statement);
       assert.ok(match);
       return rows('EVENT_RECEIPT_TABLE').filter(row => row.EVENT_KEY === match[1] || row.EVENT_KEY === match[2])
         .slice(0, 1).map(({ EVENT_KEY }) => ({ RevenueDeskEventReceipts: { EVENT_KEY } }));
     } }),
-  }, config).hasTelnyxAdmissionBlocker;
+  }, config);
+  store.hasTelnyxAdmissionBlocker = selectors.hasTelnyxAdmissionBlocker;
+  store.queryTelnyxReportGroup = selectors.queryTelnyxReportGroup;
   const [deployment] = rows('DEPLOYMENT_TABLE');
   const original = company => originalRoute ?? id('original after-hours handling ' + company);
   const verifierRefs = [operatorKey, observerKey].map(key => sha256(key.export({ format: 'der', type: 'spki' })));
@@ -1521,30 +1551,56 @@ async function importedSources(empty = false) {
   return importFinal(f, sources, await sources.service.prepareFinalSources());
 }
 
-async function importFinal(f, { input, batch }, prepared) {
+async function importFinal(f, { input, batch }, prepared, staged = null) {
   const { finalSourceDigest, finalResultCandidate, crmSummaryCandidate: summary } = prepared;
-  assert.equal(await batch.sync([finalResultCandidate]), 'Idle');
+  if (!staged) assert.equal(await batch.sync([finalResultCandidate]), 'Idle');
   const reads = await analyticsFixture(f, batch.tables);
   const { config, now } = f.host;
   const { operationKey, operationFingerprint } = reportSummaryIdentity(config, summary);
   const at = new Date(now()).toISOString();
-  const operation = { ROWID: '995', OPERATION_VERSION: 4, OPERATION_KEY: operationKey,
+  // Isolated readback tests start with a pending operation. The integrated
+  // case below supplies the actual staged row. Both exercise the v3 handler.
+  const operation = staged ?? { ROWID: '995', OPERATION_VERSION: 1, OPERATION_KEY: operationKey,
     OPERATION_FINGERPRINT: operationFingerprint, ACTION: 'sync_report_summary', CRM_DEAL_ID: summary.dealId,
-    SOURCE_ENVIRONMENT: config.environment, SOURCE_REVISION: config.sourceRevision, STATUS: 'completed',
-    OPERATION_PAYLOAD_JSON: JSON.stringify(summary), LAST_OUTCOME: 'report_summary_readback_confirmed',
+    SOURCE_ENVIRONMENT: config.environment, SOURCE_REVISION: config.sourceRevision, STATUS: 'pending',
+    OPERATION_PAYLOAD_JSON: JSON.stringify(summary), LAST_OUTCOME: 'terminal_report_ready',
     CREATED_AT: at, UPDATED_AT: at };
-  f.rows('OPERATION_TABLE').push(operation);
+  if (!staged) f.rows('OPERATION_TABLE').push(operation);
   const crm = { testCompletedStatusValue: 'Completed', reportMutableStageValue: 'Test Live', accountId: '500000001' };
   const deal = { id: summary.dealId, Account_Name: { id: crm.accountId }, Stage: crm.reportMutableStageValue,
     Deployment_Record_ID: summary.deploymentId, Configuration_Version: summary.configurationVersion,
-    ...Object.fromEntries(PROTECTED_FIELDS.map(field => [field, null])), ...reportSummaryPatch(crm, summary) };
+    ...Object.fromEntries(PROTECTED_FIELDS.map(field => [field, null])), Test_Status: 'Live' };
   if (summary.testStatus === 'Rolled Back') {
-    deal.Stage = 'Closed Lost';
-    deal.Rollback_Completed_At = summary.testEndAt;
+    const { Test_Status, Test_Start_At, Test_End_At, Test_End_Reason } = reportSummaryPatch(crm, summary);
+    Object.assign(deal, { Test_Status, Test_Start_At, Test_End_At, Test_End_Reason,
+      Stage: 'Closed Lost', Rollback_Completed_At: summary.testEndAt });
   }
-  const guard = { schemaVersion: 1, accountId: crm.accountId, dealId: deal.id,
-    deploymentId: summary.deploymentId, configurationVersion: summary.configurationVersion,
-    confirmedOperationKey: operationKey, inflightOperationKey: null };
+  const owner = { accountId: crm.accountId, dealId: deal.id, deploymentId: summary.deploymentId,
+    configurationVersion: summary.configurationVersion };
+  const operationStore = reportOperationStore(f.host);
+  let writes = 0;
+  const lifecycle = createLifecycleHandler({ ...crm, deploymentEnvironment: config.environment,
+    analyticsPartitionSecret: config.analyticsPartitionSecret, reportOwnerBindings: [owner],
+    revenueDeskPipelineValue: 'Revenue Desk Sales', freeTestEntryOfferValue: 'Free test', initialSaleTypeValue: 'Initial Sale',
+  }, { now, operationStore, crmClient: {
+    async getContext(key) {
+      assert.equal(key, deal.id);
+      return { deal: { ...structuredClone(deal), Deal_Name: 'ZZZ SYNTHETIC test', Pipeline: 'Revenue Desk Sales',
+        Entry_Offer: 'Free test', Type: 'Initial Sale' }, account: { id: crm.accountId, Account_Name: 'ZZZ SYNTHETIC client' } };
+    },
+    async updateDealReportSummary(current, patch, options) {
+      assert.equal(current.id, deal.id);
+      assert.equal(options.requireExactAck, true);
+      assert.deepEqual(patch, reportSummaryPatch(crm, summary));
+      Object.assign(deal, patch);
+      writes++;
+    },
+  } });
+  const payload = { action: 'sync_report_summary', operationKey, dealId: deal.id };
+  assert.deepEqual(await lifecycle.handle(payload), { outcome: 'report_summary_readback_confirmed', duplicate: false });
+  assert.equal((await lifecycle.handle(payload)).duplicate, true);
+  assert.equal(writes, 1);
+  const guard = { schemaVersion: 1, ...await operationStore.readReportGuard(owner) };
   const observations = [];
   const crmReaders = { ...crm, now,
     async readDeal(key, { signal }) {
@@ -3204,6 +3260,7 @@ async function pendingHandoff(size = 1, { noIntake = false, holdStop = false, ma
       assert.equal(req.path, '/table/' + target + '/row');
       assert.equal(req.type, 'raw');
       const chunks = [];
+      await state.outboxLogin?.();
       for await (const chunk of req.data) chunks.push(chunk);
       const bytes = Buffer.concat(chunks);
       assert.equal(req.headers['Content-Length'], String(bytes.length));
@@ -3329,6 +3386,42 @@ test('manual restoration never replaces automatic closure, an unresolved admissi
     ...inventoryInput(finished.f), manualRestoration: finished.restoration,
   } });
   await assert.rejects(reader.observeManualRestoration(), evidenceHeld);
+});
+
+test('manual restoration checks connection against Stop even when revocation follows later', async t => {
+  for (const [label, delay, connected, allowed] of [
+    ['connected a millisecond before Stop and hung up later', 1001, true, true],
+    ['connected exactly at Stop', 1000, true, false],
+    ['connected a millisecond after Stop', 999, true, false],
+    ['hung up after Stop without connecting', 999, false, true],
+  ]) await t.test(label, async () => {
+    const { f, control, restoration } = stopFixture({ approvedZip: true });
+    await f.admit();
+    f.clock.value += delay;
+    await control().holdAdmissions();
+    f.clock.value += 1000;
+    seedOperatorRollback(f);
+    await f.run(1, connected ? {} : { ended: disconnected });
+    if (connected) {
+      assert.ok(Date.parse(f.calls[0].ENDED_AT) > Date.parse(f.deployment.STOPPED_AT));
+      f.clock.value += 1000;
+      await intakeService(f).recordIntake();
+    }
+    const journal = connected ? inventoryInput(f, [1]) : disconnectJournal(f, [1]);
+    let observations = 0;
+    const reader = createRuntimeService({ ...f.host, telnyxTerminal: {
+      ...journal, manualRestoration: { ...restoration, readRestoration: ref => {
+        observations++;
+        return restoration.readRestoration(ref);
+      } },
+    } });
+    if (allowed) assert.equal((await reader.observeManualRestoration()).connectedCalls, Number(connected));
+    else await assert.rejects(reader.observeManualRestoration(), evidenceHeld);
+    assert.equal(observations, Number(allowed));
+    assert.equal(f.deployment.HANDLED_COUNT, Number(connected));
+    assert.equal(f.calls.length, Number(connected));
+    assert.equal(f.rows('ANALYTICS_OUTBOX_TABLE').length, 0);
+  });
 });
 
 test('manual restoration holds seals tied with or later than a delayed hold even before final revocation', async () => {
@@ -3509,16 +3602,20 @@ test('two cold workers with the same approval can only submit one batch', async 
   assert.equal((await service({}, true).verifyQueuedSources()).pending, 3);
 });
 
-test('the pinned Catalyst client transmits one JSON batch even if the socket fails after acceptance', async t => {
+function captureOutboxTransport(t, { app, rows }, authenticate) {
   const { Writable } = require('node:stream');
   const { AuthorizedHttpClient } = require('zcatalyst-sdk-node/lib/utils/api-request');
-  const { app, service, rows, state } = await pendingHandoff(2);
   // Exercise actual SDK framing and retry behavior. No credential or
   // network is used. The table double still supplies the reviewed schema.
   app.credential.getCurrentUserType = app.credential.switchUser = () => 'admin';
-  app.authenticateRequest = request => { request.origin = 'https://fixture.invalid'; };
+  app.authenticateRequest = request => {
+    request.origin = 'https://fixture.invalid';
+    return authenticate?.();
+  };
   app.datastore().table().requester = new AuthorizedHttpClient(app);
   const requests = [];
+  let finish;
+  const finished = new Promise(resolve => { finish = resolve; });
   t.mock.method(require('node:http'), 'request', () => assert.fail('unexpected HTTP request'));
   t.mock.method(require('node:https'), 'request', options => {
     requests.push(options);
@@ -3527,13 +3624,1104 @@ test('the pinned Catalyst client transmits one JSON batch even if the socket fai
       write(chunk, encoding, done) { chunks.push(chunk); done(); },
       final(done) {
         const bytes = Buffer.concat(chunks);
-        assert.equal(options.headers['Content-Length'], String(bytes.length));
-        for (const row of JSON.parse(bytes)) rows.push({ ...row, ROWID: String(100 + rows.length) });
+        if (bytes.length) {
+          assert.equal(options.headers['Content-Length'], String(bytes.length));
+          for (const row of JSON.parse(bytes)) rows.push({ ...row, ROWID: String(100 + rows.length) });
+        }
+        finish(bytes.length);
         done(Object.assign(new Error('lost reply'), { code: 'ECONNRESET' }));
       },
     });
   });
+  return { requests, finished };
+}
+
+function physicalReservation(t, phase) {
+  const { DatabaseSync } = require('node:sqlite');
+  const { Writable } = require('node:stream');
+  const { AuthorizedHttpClient } = require('zcatalyst-sdk-node/lib/utils/api-request');
+  const { f, journal, inventoryDigest } = phase;
+  const { config } = f.host;
+  const name = config.tables.EVENT_RECEIPT_TABLE;
+  const { columns } = require('../../../config/datastore-schema.json').tables.find(c => c.api_name === name);
+  assert.equal(columns.length, 25);
+  assert.deepEqual(columns.filter(c => c.unique).map(c => c.api_name), ['EVENT_KEY']);
+  assert.equal(columns.find(c => c.api_name === 'EVENT_DATA_JSON').audit_consent, true);
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec('CREATE TABLE ' + name + ' (ROWID INTEGER PRIMARY KEY, CREATEDTIME, MODIFIEDTIME, CREATORID, ' +
+    columns.map(c => c.api_name + (c.mandatory ? ' NOT NULL' : '') + (c.unique ? ' UNIQUE' : '')).join(', ') + ')');
+  const grant = { scope: id(canonicalJson(journal.binding)), inventoryDigest, projectId: config.projectId,
+    sourceRevision: config.sourceRevision, deploymentId: f.deployment.DEPLOYMENT_ID,
+    outbox: config.tables.ANALYTICS_OUTBOX_TABLE, grantDigest: id('one reviewed grant'), tableHash: id('receipt table'),
+    readerHash: id('reader'), writerHash: id('writer') };
+  const project = Object.freeze({ projectId: config.projectId, environment: 'Development' });
+  const actor = () => ({ strictScope: true, getCurrentUser: () => 'user',
+    getCurrentUserType: () => 'user', switchUser: () => 'user' });
+  const state = { db, grant, posts: 0, bytes: [], commits: 0, active: true };
+  const reader = { config: project, credential: actor(), zcql: () => ({ async executeZCQLQuery(sql) {
+    const rows = db.prepare(sql).all().map(row => ({ [name]: { ...row, ROWID: String(row.ROWID),
+      RECEIPT_VERSION: String(row.RECEIPT_VERSION) } }));
+    state.onRead?.(rows);
+    return rows;
+  } }) };
+  const writer = { config: project, credential: actor(), datastore: () => ({ table(identifier) {
+    assert.equal(identifier, name);
+    return { identifier, requester: new AuthorizedHttpClient(writer) };
+  } }), authenticateRequest(request) {
+    request.origin = 'https://fixture.invalid';
+    return state.login?.();
+  } };
+  t.mock.method(require('node:http'), 'request', () => assert.fail('unexpected HTTP request'));
+  t.mock.method(require('node:https'), 'request', options => {
+    state.posts++;
+    assert.equal(options.method, 'POST');
+    assert.equal(options.path, '/baas/v1/project/' + config.projectId + '/table/' + name + '/row');
+    const chunks = [];
+    return new Writable({
+      write(chunk, encoding, done) { chunks.push(chunk); done(); },
+      final(done) {
+        const bytes = Buffer.concat(chunks);
+        state.bytes.push(bytes.length);
+        if (bytes.length && !state.drop) {
+          assert.equal(options.headers['Content-Length'], String(bytes.length));
+          const [row] = JSON.parse(bytes);
+          const fields = Object.keys(row);
+          for (const c of columns) if (row[c.api_name] && c.max_length) {
+            assert.ok(Buffer.byteLength(row[c.api_name]) <= c.max_length);
+          }
+          // Separate workers share only the physical uniqueness constraint.
+          const result = db.prepare('INSERT INTO ' + name + ' (' + fields.join(',') + ') VALUES (' +
+            fields.map(() => '?').join(',') + ') ON CONFLICT(EVENT_KEY) DO NOTHING').run(...Object.values(row)).changes;
+          state.commits += result;
+          if (result) {
+            const stored = db.prepare('SELECT ROWID, PAYLOAD_FINGERPRINT FROM ' + name +
+              ' WHERE EVENT_KEY = ?').get(row.EVENT_KEY);
+            state.archivedRowId = String(stored.ROWID);
+            state.archivedFingerprint = stored.PAYLOAD_FINGERPRINT;
+          } else state.losingReceipt = row;
+        }
+        state.finished?.resolve(bytes.length);
+        done(Object.assign(new Error('lost receipt response'), { code: 'ECONNRESET' }));
+      },
+    });
+  });
+  state.options = (readOnly = false, settings = {}) => ({
+    config, grant, reader, ...(!readOnly ? { writer } : {}), now: () => f.clock.value,
+    readAccess(request, signal) {
+      assert.equal(signal.aborted, false);
+      const proof = { ...request, observedAt: f.clock.value, expiresAt: f.clock.value + 60_000,
+        grant: structuredClone(grant), active: state.active, importsHeld: true,
+        uniqueEventKey: true, encryptedAudit: true, readerSelectOnly: true,
+        ...(request.mode.startsWith('verify') ? { writerDisabled: true, archivedRowId: state.archivedRowId,
+          archivedFingerprint: state.archivedFingerprint,
+          ...(request.mode === 'verify_final' ? { archivedFinalRowId: state.archivedFinalRowId } : {}) }
+          : { writerInsertOnly: true }) };
+      state.change?.(proof);
+      return proof;
+    }, ...settings,
+  });
+  state.bind = (...args) => createRestoredBatchReservation(state.options(...args));
+  return state;
+}
+
+async function finalHandoff(t, size = 1, manual = false) {
+  const phase = await pendingHandoff(size, { manualStop: manual });
+  const { f, rows, state, app, journal, restoration, inventoryDigest } = phase;
+  const input = manual ? { ...journal, manualRestoration: restoration } : journal;
+  const inventory = manual ? input : { ...journal, automaticRestoration: restoration };
+  const sources = await closedSources(f, [], input, { inventoryDigest });
+  const prepared = await sources.service.prepareFinalSources();
+  const receipt = physicalReservation(t, phase);
+  Object.assign(receipt.grant, { grantDigest: id('one separate final grant'),
+    settlementDigest: prepared.settlementDigest, finalSourceDigest: prepared.finalSourceDigest });
+  state.onWrite = () => {
+    const [row] = rows;
+    if (row) {
+      receipt.archivedFinalRowId = row.ROWID;
+      sources.batch.store.rows.push(structuredClone(row));
+    }
+  };
+  const bind = (cold = false, changes = {}) => createRestoredFinalHandoff({
+    ...receipt.options(cold), outboxApp: app, runtimeStore: f.host.store, analyticsStore: sources.batch.store,
+    inventory, readCompleteScope: sources.reads.read, ...changes,
+  });
+  return { ...phase, inventory, sources, prepared, receipt, bind };
+}
+
+async function summaryHandoff(t, count = 1, manual = false) {
+  const phase = await finalHandoff(t, count, manual);
+  const { f, app, inventory, sources: { batch }, prepared, receipt } = phase;
+  await phase.bind().stageFinal();
+  await phase.bind(true).verifyPendingFinal();
+  assert.equal(await batch.sync([]), 'Idle');
+  const reads = await analyticsFixture(f, batch.tables);
+  const { config, now } = f.host;
+  const imported = await createRuntimeService({ ...f.host, telnyxTerminal: { ...inventory,
+    readCompleteScope: reads.read, inspectForFinalSourceDigest: prepared.finalSourceDigest,
+    readSettledSources: createTelnyxFinalSourceReader({ analyticsStore: batch.store, now }),
+  } }).inspectImportedFinal();
+  assert.equal(imported.status, 'FinalImportVerifiedReportHeld');
+  assert.equal(f.rows('OPERATION_TABLE').length, 0);
+  Object.assign(receipt.grant, { grantDigest: id('separate synthetic summary'), operationTableHash: id('private operations'),
+    archivedFinalRowId: receipt.archivedFinalRowId, fullHistoryDigest: imported.fullHistoryDigest });
+  const state = { sends: 0, dispatchHeld: true };
+  receipt.change = proof => Object.assign(proof, { dispatchHeld: state.dispatchHeld, uniqueOperationKey: true,
+    encryptedSummary: true, ...(proof.mode === 'verify_summary' ? { archivedOperationRowId: state.rowId } : {}) });
+  const schema = require('../../../../crm-billing-orchestrator/config/datastore-schema.json');
+  const columns = schema.columns.map(c => ({ column_name: c.name, is_unique: c.unique, is_mandatory: c.mandatory,
+    data_type: c.type === 'Var Char' ? 'varchar' : c.type.toLowerCase(),
+    max_length: c.max_length ?? '19', audit_consent: c.private === true }));
+  const rows = f.rows('OPERATION_TABLE');
+  const summaryApp = { ...app, datastore: () => ({ table: identifier => ({
+    identifier, getAllColumns: async () => columns, requester: { app: summaryApp, async send(request) {
+      assert.equal(request.type, 'raw');
+      assert.equal(request.path, '/table/' + schema.table + '/row');
+      state.login?.();
+      const chunks = [];
+      for await (const bytes of request.data) chunks.push(bytes);
+      const candidates = JSON.parse(Buffer.concat(chunks));
+      assert.equal(candidates.length, 1);
+      state.sends++;
+      if (!state.drop) {
+        assert.ok(!rows.some(r => r.OPERATION_KEY === candidates[0].OPERATION_KEY));
+        state.rowId = '994';
+        rows.push({ ...candidates[0], ROWID: state.rowId });
+      }
+      if (state.lost) throw new Error('synthetic lost acknowledgment');
+    } },
+  }) }) };
+  const bind = (cold = false, changes = {}) => createRestoredCrmHandoff({
+    ...receipt.options(cold), summaryApp, runtimeStore: f.host.store, analyticsStore: batch.store, inventory,
+    readCompleteScope: reads.read, ...changes,
+  });
+  return { ...phase, reads, rows, state, columns, bind };
+}
+
+function packetBudget(limits = {}) {
+  return createReportAttemptBudget({ timeoutMs: 10000, limits: { ...REPORT_ATTEMPT_MAXIMUMS, analytics_read: 6,
+    checkpoint_write: 0, report_run_write: 0, report_run_read: 0, workdrive_read: 0, workdrive_write: 0, ...limits } });
+}
+
+test('report groups are Development-only and reject a full, foreign or misclassified response', async () => {
+  const { config } = runtimeFixture();
+  const deployment = 'telnyx_dev_v1_synthetic';
+  let response, queries = 0;
+  const transport = { datastore() { assert.fail(); }, zcql: () => ({ async executeZCQLQuery() {
+    queries++;
+    return response;
+  } }) };
+  const { queryTelnyxReportGroup: read } = createCatalystStore(transport, config);
+  for (const changes of [{ environment: 'production' }, { mailMode: 'send' }]) {
+    assert.equal(createCatalystStore(transport, { ...config, ...changes }).queryTelnyxReportGroup, undefined);
+  }
+  for (const args of [['retell_setup', 'calls'], [deployment + "'", 'owners'],
+    [deployment, 'telnyx_session'], [deployment, '__proto__']]) {
+    await assert.rejects(read(...args), { code: 'INVALID_DATASTORE_QUERY' });
+  }
+  assert.equal(queries, 0);
+  const row = { DEPLOYMENT_ID: deployment, RECEIPT_KIND: 'telnyx_session' };
+  for (response of [Array(100).fill(row), [{ ...row, DEPLOYMENT_ID: deployment + '_other' }],
+    [{ ...row, RECEIPT_KIND: 'telnyx_intake' }]]) {
+    await assert.rejects(read(deployment, 'owners'), { code: 'CATALYST_RESPONSE_INVALID' });
+  }
+  assert.equal(queries, 3);
+});
+
+// Count the durable workflow's initial deployment lookup and three fresh
+// source passes in a single read-only budget. No render or upload claim.
+async function verifyPacketReadCost(options, expected) {
+  const budget = packetBudget({ analytics_read: 18 });
+  const reader = createTelnyxPrivatePacketReader(options);
+  try {
+    const { deploymentId, clientId } = options.inventory.binding;
+    budget.consume('source_read');
+    const row = await options.runtimeStore.unique(options.runtimeConfig.tables.DEPLOYMENT_TABLE,
+      'DEPLOYMENT_ID', deploymentId);
+    assert.equal(row.CLIENT_ID, clientId);
+    const first = await reader({ budget });
+    for (let pass = 1; pass < 3; pass++) assert.deepEqual(await reader({ budget }), first);
+    assert.deepEqual(budget.snapshot(), { source_read: expected, analytics_read: 18,
+      checkpoint_write: 0, report_run_write: 0, report_run_read: 0, workdrive_read: 0, workdrive_write: 0 });
+  } finally { budget.close(); }
+}
+
+async function archiveFixture(options, render) {
+  const sends = [], stages = [], runs = reportRuns();
+  const pdfRenderer = packetRenderer(options.runtimeConfig.projectId, sends, render);
+  const packet = { ...options, pdfRenderer };
+  const reviewer = generateKeyPairSync('ed25519');
+  const budget = packetBudget();
+  try {
+    // Independently select the exact HTML sources and renderer fingerprints.
+    // The archive itself never accepts this receipt or any supplied documents.
+    const receipt = await createTelnyxPrivatePacketReader(packet)({ budget });
+    const pair = takeTelnyxPacketSources(receipt);
+    const drive = createWorkDriveDraftFixture(pair.summary, { now: packet.now() });
+    drive.binding.deploymentId = packet.inventory.binding.deploymentId;
+    let attemptBudget;
+    const metadata = drive.workdrive.getMetadata;
+    drive.workdrive.getMetadata = (key, context) => {
+      attemptBudget = context.budget;
+      return metadata(key, context);
+    };
+    const approval = { purpose: 'telnyx-development-review-archive-v1',
+      projectId: packet.runtimeConfig.projectId, sourceGenerationKey: receipt.sourceGenerationKey,
+      summaryGenerationKey: pdfDocumentIdentity(pair.summary, pdfRenderer).generationKey,
+      supportingGenerationKey: pdfDocumentIdentity(pair.supporting, pdfRenderer).generationKey,
+      destination: drive.binding };
+    const input = { packet, reviewKey: reviewer.publicKey, reportRunStore: runs.store, workdrive: drive.workdrive,
+      async readArchiveReview(ref, signal) {
+        assert.deepEqual(Object.keys(ref).sort(), ['challenge', 'stage']);
+        assert.equal(signal.aborted, false);
+        stages.push(ref.stage);
+        const facts = { ...ref, observedAt: packet.now(), approval };
+        const signature = sign(null, Buffer.from(approval.purpose + '\0' + canonicalJson(facts)),
+          reviewer.privateKey).toString('hex');
+        return { facts, signature };
+      } };
+    return { drive, sends, runs, stages, input, approval, receipt,
+      usage: () => attemptBudget.snapshot(),
+      execute: changes => createTelnyxReviewArchive({ ...input, ...changes })() };
+  } finally { budget.close(); }
+}
+
+async function verifyPrivateArchive(options) {
+  const fixture = await archiveFixture(options);
+  const { drive, sends, stages, runs, execute, input, receipt } = fixture;
+  await assert.rejects(createTelnyxReviewArchive(input)(receipt), draftHeld);
+  const result = await execute();
+  assert.deepEqual(Object.keys(result), ['status', 'evidenceDigest']);
+  assert.equal(result.status, 'private_review_archive_verified_not_for_delivery');
+  assert.equal(drive.uploads.length, 2);
+  assert.equal(sends.length, 2);
+  assert.equal(stages.length, 14);
+  assert.equal(runs.rows.size, 14);
+  assert.deepEqual(fixture.usage(), {
+    source_read: (options.inventory.manualRestoration ? 223 : 202) + (options.readOpportunityReview ? 3 : 0) + 14,
+    analytics_read: 18, checkpoint_write: 0, workdrive_write: 2, workdrive_read: 20,
+    report_run_read: runs.queries.length, report_run_write: 14,
+  });
+  const records = [...runs.rows.values()].map(row => JSON.parse(row.ReportPayloadJson));
+  const pair = records.find(row => row.state.kind === 'report_bundle_v1' && row.state.phase === 'accepted');
+  assert.equal(pair.state.manifestSha256, result.evidenceDigest);
+  for (const role of ['summary', 'supporting']) {
+    const ref = pair.state.manifest.artifacts[role];
+    const child = records.find(row => row.state.kind === 'workdrive_draft_v1'
+      && row.state.phase === 'verified' && row.state.identity.generationKey === ref.generationKey);
+    assert.equal(child.state.receipt.status, 'telnyx_private_review_archive_only');
+    const reader = createReportDeliveryStorageReader({ reportRunStore: runs.store, workdrive: drive.workdrive,
+      artifactRole: role, now: options.now, readDestinationBinding: drive.readDestinationBinding });
+    const previousReads = runs.queries.length;
+    await assert.rejects(reader({ snapshot: { binding: pair.state.identity, report: {
+      generationKey: pair.key, manifestSha256: result.evidenceDigest, [role]: { role, ...ref } } } }),
+    { code: 'REPORT_DELIVERY_STORAGE_HELD' });
+    assert.equal(runs.queries.length - previousReads, 4); // reached the archived receipt
+  }
+}
+
+test('private review archive consumes only fresh independent authorization for the exact source and target', async t => {
+  const { f, bind, rows, sources, prepared, inventory } = await summaryHandoff(t, 0);
+  await bind().stageSummary();
+  const { review, draft } = await importFinal(f, sources, prepared, rows[0]);
+  const { finalReadbackDigest } = await review().reconcileFinalSources();
+  const options = { ...draft, inventory, finalReadbackDigest };
+  const sample = await archiveFixture(options);
+  for (const overrides of [{ reviewKey: inventory.admissionKey }, { reportRunStore: sample.drive.runs },
+    { readArchiveReview: inventory.readTerminalInventory },
+    { packet: { ...options, pdfRenderer: { ...sample.input.packet.pdfRenderer } } }]) {
+    assert.throws(() => createTelnyxReviewArchive({ ...sample.input, ...overrides }), draftHeld);
+  }
+  for (const change of [a => { a.sourceGenerationKey = id('other'); },
+    a => { a.supportingGenerationKey = a.summaryGenerationKey; },
+    a => { a.projectId += '1'; }, a => { a.destination.deploymentId = 'deployment_B'; },
+    a => { a.destination.externalSharing = true; }, a => { delete a.destination.parentId; },
+    a => { a.destination.expiresAt = f.host.now(); }]) {
+    const x = await archiveFixture(options);
+    change(x.approval);
+    await assert.rejects(x.execute(), draftHeld);
+    assert.equal(x.runs.rows.size + x.sends.length + x.drive.uploads.length, 0);
+  }
+  for (const readArchiveReview of [
+    async () => ({ reviewed: true }),
+    (ref, signal) => sample.input.readArchiveReview({ ...ref, challenge: 'old' }, signal),
+    (ref, signal) => sample.input.readArchiveReview({ ...ref, stage: 'wrong' }, signal),
+  ]) await assert.rejects(sample.execute({ readArchiveReview }), draftHeld);
+  await assert.rejects(sample.execute({ reviewKey: generateKeyPairSync('ed25519').publicKey }), draftHeld);
+  assert.equal(sample.runs.rows.size + sample.sends.length + sample.drive.uploads.length, 0);
+  const race = await archiveFixture(options);
+  const contenders = await Promise.allSettled([race.execute(), race.execute()]);
+  assert.equal(contenders.filter(result =>
+    result.value?.status === 'private_review_archive_verified_not_for_delivery').length, 1);
+  assert.equal(race.sends.length, 2);
+  assert.equal(race.drive.uploads.length, 2);
+  for (const [refused, rendered, uploaded] of [['render_summary', 0, 0], ['destination', 1, 0],
+    ['upload', 1, 0], ['render_supporting', 1, 1], ['accept_pair', 2, 2]]) {
+    const x = await archiveFixture(options);
+    await assert.rejects(x.execute({ readArchiveReview: (ref, signal) => {
+      if (ref.stage === refused) x.approval.destination.parentId = 'other_folder';
+      return x.input.readArchiveReview(ref, signal);
+    } }), draftHeld);
+    assert.equal(x.sends.length, rendered);
+    assert.equal(x.drive.uploads.length, uploaded);
+    assert.ok(![...x.runs.rows.values()].some(row => row.ReportType === 'free_test_report_pair'
+      && row.GenerationStatus === 'DraftGenerated'));
+  }
+});
+
+test('private owner pickup reopens only the exact summary bytes from the durable archive after restart', async t => {
+  const { f, bind, rows, sources, prepared, inventory } = await summaryHandoff(t, 0);
+  await bind().stageSummary();
+  const { review, draft } = await importFinal(f, sources, prepared, rows[0]);
+  const { finalReadbackDigest } = await review().reconcileFinalSources();
+  const archive = await archiveFixture({ ...draft, inventory, finalReadbackDigest });
+  const { evidenceDigest } = await archive.execute();
+  const { drive, runs, sends } = archive;
+  const saved = [...runs.rows.values()].map(row => JSON.parse(row.ReportPayloadJson));
+  const attempt = saved.find(r => r.state.kind === 'report_attempt_v1' && r.state.phase === 'verified');
+  const { identity } = attempt.state;
+  const manifest = saved.find(r => r.state.manifestSha256 === evidenceDigest).state.manifest;
+  const reviewer = generateKeyPairSync('ed25519');
+  const fingerprint = key => sha256(key.export({ format: 'der', type: 'spki' }));
+  const policy = { identity, manifestSha256: evidenceDigest, projectId: draft.runtimeConfig.projectId,
+    ownerSha256: id('private owner'), ownerKeySha256: fingerprint(reviewer.publicKey),
+    archiveKeySha256: fingerprint(archive.input.reviewKey), workdriveContractDigest: drive.binding.contractQualificationDigest };
+  const approved = { purpose: 'telnyx-development-owner-summary-v1', projectId: policy.projectId, role: 'summary',
+    identitySha256: sha256(canonicalJson(identity)), manifestSha256: evidenceDigest,
+    ownerSha256: policy.ownerSha256, destination: drive.binding };
+  const { getMetadata, listVersions, downloadVersion } = drive.workdrive;
+  const downloads = [], stages = [];
+  const input = { policy, ownerKey: reviewer.publicKey, now: draft.now,
+    workdrive: { getMetadata, listVersions, downloadVersion(resource, ...args) {
+      downloads.push(resource);
+      return downloadVersion(resource, ...args);
+    } },
+    async readOwnerReview(ref, signal, decision = approved) {
+      assert.deepEqual(Object.keys(ref).sort(), ['challenge', 'stage']);
+      assert.equal(signal.aborted, false);
+      stages.push(ref.stage);
+      const facts = { ...ref, observedAt: draft.now(), approval: decision };
+      return { facts, signature: sign(null, Buffer.from(decision.purpose + '\0' + canonicalJson(facts)),
+        reviewer.privateKey).toString('hex') };
+    } };
+  const open = overrides => createArchiveOwnerSummaryReader({ ...input, reportRunStore: runs.make(), ...overrides });
+  const hold = { code: 'REPORT_DELIVERY_STORAGE_HELD' };
+  const before = runs.queries.length;
+  const pickup = open();
+  assert.equal(Object.isFrozen(pickup), true);
+  await assert.rejects(pickup({ role: 'supporting' }), hold);
+  assert.equal(runs.queries.length, before);
+  const bytes = await pickup();
+  assert.ok(Buffer.isBuffer(bytes));
+  assert.equal(sha256(bytes), manifest.artifacts.summary.documentSha256);
+  assert.notEqual(sha256(bytes), manifest.artifacts.supporting.documentSha256);
+  assert.deepEqual(stages, ['begin', 'download', 'return']);
+  assert.equal(runs.queries.length - before, 12);
+  bytes.fill(0);
+  assert.equal(sha256(await open()()), manifest.artifacts.summary.documentSha256);
+  assert.deepEqual(downloads, ['synthetic_resource_1', 'synthetic_resource_1']);
+  const downloaded = Buffer.from(drive.resources.get('synthetic_resource_1').bytes);
+  const privateCopy = await open({ workdrive: { ...input.workdrive, downloadVersion: async () => downloaded },
+    readOwnerReview(ref, signal) {
+      if (ref.stage === 'return') downloaded.fill(0);
+      return input.readOwnerReview(ref, signal);
+    } })();
+  assert.equal(sha256(privateCopy), manifest.artifacts.summary.documentSha256);
+  assert.throws(() => open({ policy: { ...policy, role: 'supporting' } }), hold);
+  assert.throws(() => open({ policy: { ...policy, identity: { ...identity, clientId: null } } }), hold);
+  assert.throws(() => open({ ownerKey: archive.input.reviewKey,
+    policy: { ...policy, ownerKeySha256: policy.archiveKeySha256 } }), hold);
+  await assert.rejects(open({ readOwnerReview: archive.input.readArchiveReview })(), hold);
+  for (const change of [{ role: 'supporting' }, { projectId: 'other' }, { ownerSha256: id('other') },
+    { identitySha256: id('other') }, { manifestSha256: id('other') },
+    { destination: { ...drive.binding, parentId: 'different' } },
+    { destination: { ...drive.binding, externalSharing: true } }]) {
+    await assert.rejects(open({ readOwnerReview: (ref, signal) =>
+      input.readOwnerReview(ref, signal, { ...approved, ...change }) })(), hold);
+  }
+  const changedDecision = { ...approved, destination: { ...drive.binding, expiresAt: drive.binding.expiresAt - 1 } };
+  for (const stage of ['download', 'return']) {
+    const before = downloads.length;
+    await assert.rejects(open({ readOwnerReview: (ref, signal) =>
+      input.readOwnerReview(ref, signal, ref.stage === stage ? changedDecision : approved) })(), hold);
+    assert.equal(downloads.length, before + Number(stage === 'return'));
+  }
+  let first;
+  await assert.rejects(open({ async readOwnerReview(...args) {
+    first ??= await input.readOwnerReview(...args);
+    return first;
+  } })(), hold);
+  await assert.rejects(open({ workdrive: { ...input.workdrive, listVersions: async () => [] } })(), hold);
+  await assert.rejects(open({ workdrive: { ...input.workdrive,
+    downloadVersion: async () => drive.resources.get('synthetic_resource_2').bytes } })(), hold);
+  await assert.rejects(open({ timeoutMs: 20, readOwnerReview: () => new Promise(() => {}) })(), hold);
+  assert.equal(runs.writes.length, 14);
+  const rival = runs.make();
+  const verified = await rival.get(attempt.key);
+  let replacement;
+  await assert.rejects(open({ async readOwnerReview(ref, signal) {
+    if (ref.stage === 'return') {
+      replacement = await rival.compareAndSwap(verified, { ...verified.state, phase: 'working',
+        owner: require('node:crypto').randomUUID(), failures: verified.state.failures + 1,
+        nextAttemptAt: draft.now() + 125000 });
+    }
+    return input.readOwnerReview(ref, signal);
+  } })(), hold);
+  assert.equal(replacement.state.phase, 'working');
+  assert.equal(runs.writes.length, 15); // Only the competing archive's new claim.
+  assert.equal(drive.uploads.length, 2);
+  assert.equal(sends.length, 2);
+});
+
+test('private review archive reconciles a lost upload exactly once and never repeats uncertain rendering', async t => {
+  const { f, bind, rows, sources, prepared, inventory } = await summaryHandoff(t, 0);
+  await bind().stageSummary();
+  const { review, draft, guard } = await importFinal(f, sources, prepared, rows[0]);
+  const { finalReadbackDigest } = await review().reconcileFinalSources();
+  const options = { ...draft, inventory, finalReadbackDigest };
+  const lost = await archiveFixture(options);
+  const upload = lost.drive.workdrive.upload;
+  lost.drive.workdrive.upload = async (...args) => {
+    await upload(...args);
+    throw new Error('synthetic missing upload response');
+  };
+  await assert.rejects(lost.execute(), draftHeld);
+  assert.equal(lost.drive.uploads.length, 1);
+  assert.equal(lost.sends.length, 1);
+  assert.equal((await lost.execute()).status, 'awaiting_reconciled_evidence');
+  lost.drive.workdrive.upload = upload;
+  f.clock.value += 126000;
+  const recovered = await lost.execute({ reportRunStore: lost.runs.make() });
+  assert.equal(recovered.status, 'private_review_archive_verified_not_for_delivery');
+  assert.equal(lost.drive.uploads.length, 2);
+  assert.equal(lost.sends.length, 2);
+  const duplicate = await archiveFixture(options, () => 1);
+  await assert.rejects(duplicate.execute(), draftHeld);
+  assert.equal(duplicate.drive.uploads.length, 1);
+  const unknown = await archiveFixture(options, () => { throw new Error('synthetic lost render'); });
+  await assert.rejects(unknown.execute(), draftHeld);
+  f.clock.value += 126000;
+  await assert.rejects(unknown.execute({ reportRunStore: unknown.runs.make() }), draftHeld);
+  assert.equal(unknown.sends.length, 1);
+  assert.equal(unknown.drive.uploads.length, 0);
+  const changed = await archiveFixture(options, () => { guard.confirmedOperationKey = id('superseded'); return 1; });
+  await assert.rejects(changed.execute(), draftHeld);
+  assert.equal(changed.sends.length, 1);
+  assert.equal(changed.drive.uploads.length, 0);
+});
+
+function packetRenderer(projectId, sends, onRender = n => n) {
+  return createNativePdfRenderer({ binding: {
+    apiOrigin: 'https://api.catalyst.zoho.com', projectId, organizationId: '987654',
+    environment: 'Development', connectionReference: 'syntheticRenderer', timeoutMs: 3000,
+    version: PDF_VERSION, qualificationDigest: id('synthetic renderer'),
+  }, authorizationProvider: async () => 'Zoho-oauthtoken synthetic_offline_only_000000000000',
+  async fetchImpl(_url, request) {
+    const payload = JSON.parse(request.body);
+    assert.equal(payload.page_options.javascript_enabled, false);
+    assert.match(payload.html, /@font-face/);
+    sends.push(payload.html);
+    const envelope = Buffer.from('%PDF-1.7\n% synthetic envelope ' + onRender(sends.length) + '\n%%EOF\n');
+    return new Response(envelope, { headers: { 'content-type': 'application/pdf' } });
+  } });
+}
+
+async function verifyPrivatePacket(options, count) {
+  await verifyPacketReadCost(options, options.inventory.manualRestoration ? 223 : 202);
+  const sends = [];
+  const renderer = packetRenderer(options.runtimeConfig.projectId, sends);
+  const reader = createTelnyxPrivatePacketReader({ ...options, pdfRenderer: renderer });
+  const budget = packetBudget();
+  const result = await reader({ budget });
+  assert.deepEqual(Object.keys(result), ['status', 'sourceGenerationKey']);
+  assert.equal(result.status, 'PrivatePacketSourcesHeld');
+  assert.throws(() => takeTelnyxPacketSources(structuredClone(result)), draftHeld);
+  const pair = takeTelnyxPacketSources(result);
+  assert.throws(() => takeTelnyxPacketSources(result), draftHeld);
+  await assert.rejects(prepareTelnyxPacketPdfs(result), draftHeld);
+  assert.notEqual(pair.summary.generationKey, pair.supporting.generationKey);
+  assert.deepEqual(budget.snapshot(), { analytics_read: 6,
+    source_read: options.inventory.manualRestoration ? 74 : 67,
+    checkpoint_write: 0, report_run_write: 0, report_run_read: 0, workdrive_read: 0, workdrive_write: 0 });
+  const writer = createWorkDriveDraftWriter({ reportRunStore: {}, workdrive: {}, readDestinationBinding: assert.fail });
+  const held = { code: 'WORKDRIVE_DRAFT_RECONCILIATION_REQUIRED' };
+  // HTML inspection and PDF rehearsal require separate fresh reviews.
+  const pdfBudget = packetBudget();
+  try {
+    const receipt = await reader({ budget: pdfBudget });
+    assert.deepEqual(receipt, result);
+    await assert.rejects(prepareTelnyxPacketPdfs(structuredClone(receipt)), draftHeld);
+    const first = prepareTelnyxPacketPdfs(receipt);
+    await assert.rejects(prepareTelnyxPacketPdfs(receipt), draftHeld);
+    assert.throws(() => takeTelnyxPacketSources(receipt), draftHeld);
+    const pdfs = await first;
+    assert.deepEqual(pdfBudget.snapshot(), budget.snapshot());
+    assert.deepEqual(Object.keys(pdfs), ['summary', 'supporting']);
+    for (const role of ['summary', 'supporting']) {
+      const source = pair[role], pdf = pdfs[role];
+      assert.equal(isPreparedFreeTestDocument(source), false);
+      assert.throws(() => pdfDocumentIdentity({ ...source }, renderer), draftHeld);
+      const identity = pdfDocumentIdentity(source, renderer);
+      assert.throws(() => pdfDocumentIdentity(source, { ...renderer }), draftHeld);
+      for (const other of [pdfs.summary, pdfs.supporting]) {
+        assert.throws(() => preparePdfFromSource(source, renderer, other.document), draftHeld);
+      }
+      assert.equal(pdf.generationKey, identity.generationKey);
+      assert.equal(pdf.sourceGenerationKey, source.generationKey);
+      assert.ok(pdf.document.toString().includes('synthetic envelope ' + (role === 'summary' ? 1 : 2)));
+      assert.equal(isPreparedFreeTestDocument(pdf), false);
+      await assert.rejects(writer(pdf), held);
+      await assert.rejects(writer.readExistingPdf(source, renderer), held);
+      source.document[0] ^= 1;
+      assert.throws(() => pdfDocumentIdentity(source, renderer), draftHeld);
+      source.document[0] ^= 1;
+    }
+    assert.equal(sends.length, 2);
+    assert.match(sends[0], /Synthetic preview - no live calls/);
+    assert.doesNotMatch(sends[0], /C-0001|class="call-detail"/);
+    assert.match(sends[1], /Private Review Draft - Not for delivery/);
+    assert.match(sends[1], /Complete supporting packet/);
+    assert.equal(sends[1].split('<section class="call-detail">').length - 1, count);
+    for (const html of sends) {
+      assert.ok(html.includes('Calls requesting a callback (' + count + ')'));
+      assert.doesNotMatch(html, /telnyx_dev_v1_|call_[0-9a-f]|client_A|400000001|[0-9a-f]{64}/);
+    }
+  } finally { budget.close(); pdfBudget.close(); }
+  assert.throws(() => pdfDocumentIdentity(pair.summary, renderer));
+}
+
+test('a held packet never accepts a foreign renderer, raw PDF or second release after an uncertain render', async t => {
+  const { f, bind, rows, sources, prepared, inventory } = await summaryHandoff(t, 0);
+  await bind().stageSummary();
+  const { review, draft } = await importFinal(f, sources, prepared, rows[0]);
+  const { finalReadbackDigest } = await review().reconcileFinalSources();
+  const options = { ...draft, inventory, finalReadbackDigest };
+  const project = options.runtimeConfig.projectId;
+  const unused = [];
+  for (const pdfRenderer of [{ ...packetRenderer(project, unused) }, packetRenderer(project + '1', unused)]) {
+    assert.throws(() => createTelnyxPrivatePacketReader({ ...options, pdfRenderer }), draftHeld);
+  }
+  assert.equal(unused.length, 0);
+  for (const mode of ['unbound', 'extra', 'aborted', 'lost', 'duplicate']) {
+    const budget = packetBudget();
+    const sends = [];
+    const pdfRenderer = mode === 'unbound' ? null : packetRenderer(project, sends, n => {
+      if (mode === 'aborted') budget.close();
+      if (mode === 'lost' && n === 2) throw new Error('private synthetic provider error');
+      return 1;
+    });
+    try {
+      const receipt = await createTelnyxPrivatePacketReader({ ...options, pdfRenderer })({ budget });
+      const args = mode === 'extra' ? [Buffer.from('%PDF-1.7\n% Other\n%%EOF\n')] : [];
+      await assert.rejects(prepareTelnyxPacketPdfs(receipt, ...args), draftHeld);
+      assert.throws(() => takeTelnyxPacketSources(receipt), draftHeld);
+      await assert.rejects(prepareTelnyxPacketPdfs(receipt), draftHeld);
+      assert.equal(sends.length, { unbound: 0, extra: 0, aborted: 1, lost: 2, duplicate: 2 }[mode]);
+    } finally { budget.close(); }
+  }
+});
+
+test('a restored import queues once and reaches the actual v3 CRM consumer and private reader', async t => {
+  for (const [count, manual] of [[0, false], [2, true], [25, false]]) await t.test(String(count), async child => {
+    const { f, receipt, rows, state, bind, sources, prepared, inventory } = await summaryHandoff(child, count, manual);
+    const expected = { status: 'CrmSummaryPendingReportHeld', finalSourceDigest: prepared.finalSourceDigest };
+    const writer = bind();
+    state.lost = true;
+    assert.deepEqual(Object.keys(writer), ['stageSummary']);
+    await assert.rejects(writer.stageSummary({ dealId: 'other' }), evidenceHeld);
+    const contenders = await Promise.allSettled([writer.stageSummary(), bind().stageSummary()]);
+    assert.deepEqual(contenders.filter(r => r.status === 'fulfilled').map(r => r.value), [expected]);
+    assert.equal(receipt.commits, 2); // One final grant, then one distinct summary grant.
+    assert.equal(state.sends, 1);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].STATUS, 'pending');
+    assert.deepEqual(JSON.parse(rows[0].OPERATION_PAYLOAD_JSON), prepared.crmSummaryCandidate);
+    await assert.rejects(writer.stageSummary(), evidenceHeld);
+    await assert.rejects(bind().stageSummary(), evidenceHeld);
+    const cold = bind(true);
+    assert.deepEqual(Object.keys(cold), ['verifyPendingSummary']);
+    assert.deepEqual(await cold.verifyPendingSummary(), expected);
+    state.rowId = '993';
+    await assert.rejects(bind(true).verifyPendingSummary(), evidenceHeld);
+    state.rowId = '994';
+    const { review, draft } = await importFinal(f, sources, prepared, rows[0]);
+    assert.equal(rows[0].STATUS, 'completed');
+    const { finalReadbackDigest } = await review().reconcileFinalSources();
+    assert.equal((await preview({ ...draft, finalReadbackDigest })).result.status, 'PrivateDraftHeld');
+    await verifyPrivatePacket({ ...draft, inventory, finalReadbackDigest }, count);
+    await verifyPrivateArchive({ ...draft, inventory, finalReadbackDigest });
+    await assert.rejects(cold.verifyPendingSummary(), evidenceHeld);
+    assert.equal(state.sends, 1);
+  });
+});
+
+test('99 signed admissions including disconnects retain a complete single read without a saturated group', async () => {
+  const { f, restoration } = stopFixture({ approvedZip: true });
+  await f.connected(1);
+  f.clock.value += 1000;
+  await intakeService(f).recordIntake();
+  const hungUp = Array.from({ length: 98 }, (_, index) => index + 2);
+  for (const index of hungUp) {
+    await f.admit(index);
+    await f.run(index, { ended: disconnected });
+  }
+  await expire(f);
+  const journal = disconnectJournal(f, [1, ...hungUp], hungUp);
+  const sources = await closedSources(f, [], journal);
+  const { review, draft } = await importFinal(f, sources, await sources.service.prepareFinalSources());
+  const { finalReadbackDigest } = await review().reconcileFinalSources();
+  const options = { ...draft, inventory: { ...journal, automaticRestoration: restoration }, finalReadbackDigest };
+  const archive = await archiveFixture(options);
+  await assert.rejects(archive.execute(), draftHeld);
+  assert.equal(archive.runs.rows.size + archive.sends.length + archive.drive.uploads.length + archive.stages.length, 0);
+  const budget = packetBudget();
+  try {
+    draft.runtimeStore.queryTelnyxReportGroup = assert.fail;
+    const receipt = await createTelnyxPrivatePacketReader(options)({ budget });
+    const { supporting } = takeTelnyxPacketSources(receipt);
+    assert.equal(supporting.document.toString().split('<section class="call-detail">').length - 1, 1);
+    assert.equal(budget.snapshot().source_read, 91);
+    assert.equal(budget.snapshot().analytics_read, 6);
+  } finally { budget.close(); }
+});
+
+test('private packet pair pins one review and holds stale, foreign, over-budget or expired sources', async t => {
+  const { f, bind, rows, sources, prepared, inventory } = await summaryHandoff(t, 2);
+  await bind().stageSummary();
+  const { review, draft, guard } = await importFinal(f, sources, prepared, rows[0]);
+  const verified = await review().reconcileFinalSources();
+  const { finalReadbackDigest } = verified;
+  const { cohort } = telnyxDraftSnapshot(verified, finalReadbackDigest, f.host.now());
+  const options = { ...draft, inventory, finalReadbackDigest };
+  const evidence = { schemaVersion: 1, methodId: 'contractor-documented-opportunity-value', methodVersion: 1,
+    scope: cohort.partition, callRowsetDigest: factRowsetDigest('call', cohort.calls),
+    review: { status: 'reviewed', reviewedAt: new Date(f.host.now()).toISOString(), reviewerReference: id('reviewer') },
+    groups: [{ groupKey: id('one'), callKeys: cohort.calls.map(call => call.CALL_KEY),
+      reviewStatus: 'qualified', knownJobValue: null, averageJobValue: null }] };
+  const approved = (packet, original = packet) => ({
+    opportunityReviewDigest: sha256(canonicalJson({ purpose: 'telnyx-opportunity-review-v1',
+      finalReadbackDigest, review: original })),
+    readOpportunityReview: async () => ({ finalReadbackDigest, bindingVerified: true,
+      observedAt: f.host.now(), review: packet }),
+  });
+  async function run(changes = {}, limits) {
+    const budget = packetBudget(limits);
+    try {
+      const receipt = await createTelnyxPrivatePacketReader({ ...options, ...changes })({ budget });
+      const pair = takeTelnyxPacketSources(receipt);
+      return { receipt, pair, used: budget.snapshot() };
+    } finally { budget.close(); }
+  }
+  const original = await run();
+  const reviewed = await run(approved(evidence));
+  await verifyPacketReadCost({ ...options, ...approved(evidence) }, 205);
+  await verifyPrivateArchive({ ...options, ...approved(evidence) });
+  // Two challenges still surround restoration. Signed order may change,
+  // but even one substituted terminal after restoration invalidates the pair.
+  for (const changed of [false, true]) {
+    const challenges = [];
+    const later = inventoryInput(f, [1, 2], changed ? [1, 1] : [2, 1]);
+    const pending = run({ inventory: { ...inventory, readTerminalInventory: (ref, signal) => {
+      challenges.push(ref.challenge);
+      return (challenges.length === 1 ? inventory : later).readTerminalInventory(ref, signal);
+    } } });
+    if (changed) await assert.rejects(pending, draftHeld);
+    else assert.deepEqual((await pending).receipt, original.receipt);
+    assert.equal(new Set(challenges).size, 2);
+  }
+  // Poison the last read only. No stale first-page reuse or single-kind
+  // fallback may erase a dispute, legacy row or ambiguous group response.
+  for (const [group, kind] of [['owners', 'provider_event'], ['calls', 'inbound_resolution'],
+    ['automatic', 'telnyx_dispute'], ['automatic', null]]) {
+    let reads = 0;
+    const runtimeStore = Object.create(options.runtimeStore);
+    runtimeStore.queryTelnyxReportGroup = async (deploymentId, name) => {
+      const page = await options.runtimeStore.queryTelnyxReportGroup(deploymentId, name);
+      if (name === group && ++reads === 3) {
+        if (!kind) throw new Error('synthetic missing response');
+        page.push({ DEPLOYMENT_ID: deploymentId, RECEIPT_KIND: kind });
+      }
+      return page;
+    };
+    await assert.rejects(run({ runtimeStore }), draftHeld);
+    assert.equal(reads, 3);
+  }
+  assert.equal(reviewed.used.source_read, original.used.source_read + 1);
+  assert.equal(reviewed.used.analytics_read, 6);
+  assert.notEqual(reviewed.receipt.sourceGenerationKey, original.receipt.sourceGenerationKey);
+  assert.match(reviewed.pair.summary.document.toString(), />1<\/div><div class="label">Reviewed opportunity groups/);
+  assert.match(reviewed.pair.supporting.document.toString(), /C-0001, C-0002/);
+  f.clock.value += 1000;
+  const repeat = await run(approved(evidence));
+  assert.deepEqual(repeat.receipt, reviewed.receipt);
+  for (const role of ['summary', 'supporting']) {
+    assert.equal(repeat.pair[role].generationKey, reviewed.pair[role].generationKey);
+    assert.deepEqual(repeat.pair[role].document, reviewed.pair[role].document);
+  }
+  const mismatched = { ...evidence, scope: { ...evidence.scope, CLIENT_KEY: id('other') } };
+  for (const change of [
+    { finalSourceDigest: id('swapped') }, { finalReadbackDigest: id('other') },
+    { inventory: draft.inventory }, { inventory: { ...inventory, binding: { ...inventory.binding, clientId: 'client_B' } } },
+    { inventory: { ...inventory, automaticRestoration: { ...inventory.automaticRestoration, readRestoration: async () => [] } } },
+    approved(mismatched), approved({ ...evidence, groups: [] }, evidence),
+  ]) await assert.rejects(run(change), draftHeld);
+  await assert.rejects(run({}, { source_read: original.used.source_read - 1 }), draftHeld);
+  const budget = packetBudget();
+  const reader = createTelnyxPrivatePacketReader(options);
+  await assert.rejects(reader({ budget, html: '<p>copied preview</p>' }), draftHeld);
+  const receipt = await reader({ budget });
+  budget.close();
+  assert.throws(() => takeTelnyxPacketSources(receipt), { code: 'REPORT_ATTEMPT_ABORTED' });
+  const observer = inventory.automaticRestoration;
+  await assert.rejects(run({ inventory: { ...inventory, automaticRestoration: { ...observer,
+    async readRestoration(...args) {
+      const response = await observer.readRestoration(...args);
+      guard.confirmedOperationKey = id('superseded');
+      return response;
+    },
+  } } }), draftHeld);
+  await assert.rejects(run(), draftHeld);
+});
+
+test('summary handoff requires exact settled import, exclusive grant, restoration and paused dispatch', async t => {
+  for (const fault of ['grant', 'journey', 'schema', 'length', 'encrypted', 'audit', 'history',
+    'restoration', 'prior', 'guard', 'withdrawn', 'stale',
+    'replaced', 'analytics', 'lost']) await t.test(fault, async child => {
+    const { f, state, receipt, rows, columns, inventory, prepared, sources, reads, bind } = await summaryHandoff(child, 0);
+    if (fault === 'grant') receipt.grant.grantDigest = id('one separate final grant');
+    if (fault === 'journey') inventory.binding.journeyId = 'journey_b';
+    if (fault === 'schema') columns[0].is_unique = false;
+    if (fault === 'length') columns.find(c => c.column_name === 'CRM_DEAL_ID').max_length = 29;
+    const payload = columns.find(c => c.column_name === 'OPERATION_PAYLOAD_JSON');
+    if (fault === 'audit') payload.audit_consent = false;
+    if (fault === 'history') receipt.grant.fullHistoryDigest = id('different history');
+    if (fault === 'restoration') inventory.automaticRestoration.readRestoration = () => [];
+    const existing = fault === 'prior' || fault === 'guard';
+    if (existing) rows.push({ CRM_DEAL_ID: prepared.crmSummaryCandidate.dealId,
+      ACTION: fault === 'prior' ? 'sync_report_summary' : 'report_summary_write_guard',
+      STATUS: 'pending', OPERATION_KEY: id('different') });
+    state.login = () => {
+      if (fault === 'encrypted') payload.data_type = 'text';
+      if (fault === 'withdrawn') state.dispatchHeld = false;
+      if (fault === 'stale') f.clock.value += 61000;
+      if (fault === 'replaced') sources.batch.store.rows.find(r => r.RECORD_TYPE === 'final_test_result').ROWID = '999';
+      if (fault === 'analytics') reads.data.final_test_result.length = 0;
+    };
+    state.drop = state.lost = fault === 'lost';
+    await assert.rejects(bind().stageSummary(), evidenceHeld);
+    assert.equal(rows.length, existing ? 1 : 0);
+    if (['withdrawn', 'stale', 'replaced', 'analytics', 'lost', 'encrypted'].includes(fault)) {
+      assert.equal(receipt.commits, 2);
+      state.login = null;
+      state.dispatchHeld = true;
+      await assert.rejects(bind().stageSummary(), evidenceHeld);
+    }
+    assert.equal(state.sends, fault === 'lost' ? 1 : 0);
+    assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+  });
+});
+
+test('a reviewed final stages once after settlement, recovers cold and reaches the existing importer', async t => {
+  for (const [size, manual] of [[0, false], [2, true], [25, false]]) {
+    await t.test(String(size), async child => {
+      const { f, rows, state, sources, receipt, prepared, bind } = await finalHandoff(child, size, manual);
+      const initial = [...sources.batch.submissions];
+      state.lost = 1;
+      const writer = bind();
+      assert.deepEqual(Object.keys(writer), ['stageFinal']);
+      const expected = { status: 'FinalResultPendingReportHeld', finalSourceDigest: prepared.finalSourceDigest };
+      assert.deepEqual(await writer.stageFinal(), expected);
+      assert.equal(receipt.commits, 1);
+      assert.deepEqual(state.sizes, [1]);
+      assert.equal(rows[0].RECORD_TYPE, 'final_test_result');
+      assert.equal(rows[0].PAYLOAD_HASH, prepared.finalResultCandidate.PAYLOAD_HASH);
+      assert.deepEqual(sources.batch.submissions, initial);
+      assert.equal(f.rows('OPERATION_TABLE').length, 0);
+      await assert.rejects(writer.stageFinal(), evidenceHeld);
+      await assert.rejects(bind().stageFinal(), evidenceHeld);
+      const cold = bind(true);
+      assert.deepEqual(Object.keys(cold), ['verifyPendingFinal']);
+      assert.deepEqual(await cold.verifyPendingFinal(), expected);
+      assert.equal(state.attempts, 1);
+      assert.equal(receipt.posts, 1);
+      await assert.rejects(sources.service.prepareFinalSources(), evidenceHeld);
+      // Explicitly run the controlled synthetic importer on the saved row.
+      assert.equal(await sources.batch.sync([]), 'Idle');
+      assert.equal(sources.batch.tables.get('final_test_result').size, 1);
+      await assert.rejects(cold.verifyPendingFinal(), evidenceHeld);
+    });
+  }
+});
+
+test('a reviewed final cannot use the deployment writer or stage call rows through its own transport', async t => {
+  const { f, app, prepared, sources, receipt, state, bind } = await finalHandoff(t);
+  const { config, store } = f.host;
+  const final = createTelnyxFinalStore(app, config, true);
+  const projection = sources.batch.store.rows.find(row => row.RECORD_TYPE === 'call');
+  const call = createOutboxRow('call', JSON.parse(projection.PAYLOAD_JSON), projection.CREATED_AT);
+  await assert.rejects(store.insertTelnyxOutboxOnce([prepared.finalResultCandidate], assert.fail, assert.fail), evidenceHeld);
+  await assert.rejects(final.insertFinalOnce(call, assert.fail, assert.fail), evidenceHeld);
+  assert.equal(createTelnyxFinalStore(app, config).insertFinalOnce, undefined);
+  assert.throws(() => receipt.bind(), evidenceHeld);
+  await assert.rejects(bind().stageFinal(prepared), evidenceHeld);
+  assert.equal(receipt.posts + state.attempts, 0);
+});
+
+test('a reviewed final holds stale approval, authority and source drift before any final bytes', async t => {
+  for (const fault of ['settlementDigest', 'finalSourceDigest', 'schema', 'restoration', 'scope', 'withdrawn',
+    'receipt', 'history', 'call', 'analytics', 'expired', 'timeout']) {
+    await t.test(fault, { timeout: 5000 }, async child => {
+      const { f, columns, inventory, sources, receipt, rows, state, bind } = await finalHandoff(child);
+      if (fault.endsWith('Digest')) receipt.grant[fault] = id('different review');
+      if (fault === 'schema') columns.pop();
+      if (fault === 'restoration') inventory.automaticRestoration.readRestoration = () => [];
+      if (fault === 'scope') receipt.change = proof => { proof.mode = 'stage'; };
+      const resume = Promise.withResolvers();
+      const ended = Promise.withResolvers();
+      const changes = {};
+      if (fault === 'timeout') changes.config = Object.freeze({ ...f.host.config, platformTimeoutMs: 100 });
+      state.outboxLogin = async () => {
+        if (fault === 'expired') f.clock.value += 60_000;
+        if (fault === 'withdrawn') receipt.active = false;
+        if (fault === 'receipt') receipt.db.exec('UPDATE RevenueDeskEventReceipts SET ROWID = 44');
+        if (fault === 'history') sources.batch.store.rows.find(r => r.RECORD_TYPE === 'call').SYNC_STATUS = 'Pending';
+        if (fault === 'call') f.rows('CANONICAL_CALL_TABLE')[0].CALL_VERSION++;
+        if (fault === 'analytics') sources.reads.data.call.length = 0;
+        if (fault === 'timeout') { await resume.promise; ended.resolve(); }
+      };
+      try { await assert.rejects(bind(false, changes).stageFinal(), evidenceHeld); }
+      finally { resume.resolve(); }
+      if (fault === 'timeout') {
+        await ended.promise;
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      assert.equal(receipt.posts, ['settlementDigest', 'finalSourceDigest', 'schema', 'restoration', 'scope']
+        .includes(fault) ? 0 : 1);
+      assert.deepEqual(state.sizes, []);
+      assert.deepEqual(rows, []);
+    });
+  }
+});
+
+test('a reviewed final keeps one winner and rejects cold drift or an incomplete result', async t => {
+  const { receipt, state, rows, sources, bind } = await finalHandoff(t);
+  const barrier = Promise.withResolvers();
+  let logins = 0;
+  receipt.login = () => {
+    if (++logins === 2) barrier.resolve();
+    return barrier.promise;
+  };
+  const attempts = await Promise.allSettled([bind().stageFinal(), bind().stageFinal()]);
+  assert.equal(attempts.filter(result => result.status === 'fulfilled').length, 1);
+  assert.equal(receipt.commits, 1);
+  assert.equal(state.attempts, 1);
+  const cold = () => bind(true).verifyPendingFinal();
+  await cold();
+  const saved = rows[0];
+  const history = sources.batch.store.rows;
+  const pending = history.pop();
+  await assert.rejects(cold(), evidenceHeld);
+  history.push(pending, structuredClone(pending));
+  await assert.rejects(cold(), evidenceHeld);
+  history.pop();
+  for (const change of [{ ROWID: '234' }, { ATTEMPT_COUNT: 1 }, { PROVIDER_JOB_ID: '9' },
+    { LAST_ERROR_CODE: 'held' }, { PAYLOAD_HASH: id('different') }, { UPDATED_AT: '2030-05-22T09:01:01.000Z' }]) {
+    const prior = { ...saved };
+    Object.assign(saved, change);
+    Object.assign(pending, change);
+    await assert.rejects(cold(), evidenceHeld);
+    Object.assign(saved, prior);
+    Object.assign(pending, prior);
+  }
+  receipt.archivedFinalRowId = undefined;
+  await assert.rejects(cold(), evidenceHeld);
+  assert.equal(state.attempts, 1);
+  assert.equal(receipt.posts, 2);
+});
+
+test('a reviewed final detects mutations during the last authority read or either physical lookup', async t => {
+  for (const fault of ['call', 'history', 'analytics', 'provider', 'cold']) {
+    await t.test(fault, async child => {
+      const { f, sources, receipt, rows, state, bind } = await finalHandoff(child);
+      const store = f.host.store;
+      const byIdentity = store.uniqueOutboxProviderIdentity.bind(store);
+      store.uniqueOutboxProviderIdentity = async (...args) => {
+        const row = await byIdentity(...args);
+        return fault === 'provider' && row ? { ...row, SYNC_STATUS: 'Claimed', ATTEMPT_COUNT: 1 } : row;
+      };
+      let changed = false;
+      receipt.change = proof => {
+        if (fault === 'cold') {
+          if (proof.mode === 'verify_final' && sources.reads.reads.length) {
+            sources.reads.data.call.length = 0;
+            changed = true;
+          }
+        } else if (state.attempts && !rows.length && !changed) {
+          changed = true;
+          if (fault === 'call') f.rows('CANONICAL_CALL_TABLE')[0].CALL_VERSION++;
+          if (fault === 'history') sources.batch.store.rows.find(r => r.RECORD_TYPE === 'call').SYNC_STATUS = 'Pending';
+          if (fault === 'analytics') sources.reads.data.call.length = 0;
+        }
+      };
+      if (fault === 'cold') {
+        await bind().stageFinal();
+        sources.reads.reads.length = 0;
+        await assert.rejects(bind(true).verifyPendingFinal(), evidenceHeld);
+      } else await assert.rejects(bind().stageFinal(), evidenceHeld);
+      assert.equal(changed, true);
+      assert.equal(rows.length, ['provider', 'cold'].includes(fault) ? 1 : 0);
+    });
+  }
+});
+
+test('a reviewed final never retries a lost send with no independent ownership', async t => {
+  const { state, rows, receipt, bind } = await finalHandoff(t);
+  state.lost = 1;
+  state.accepted = 0;
+  await assert.rejects(bind().stageFinal(), evidenceHeld);
+  await assert.rejects(bind().stageFinal(), evidenceHeld);
+  await assert.rejects(bind(true).verifyPendingFinal(), evidenceHeld);
+  assert.equal(receipt.posts, 1);
+  assert.equal(state.attempts, 1);
+  assert.deepEqual(rows, []);
+});
+
+test('a restored batch has one durable winner even after losing the SDK receipt response', async t => {
+  const phase = await pendingHandoff(2, { manualStop: true });
+  const reservation = physicalReservation(t, phase);
+  const gate = Promise.withResolvers();
+  let logins = 0;
+  reservation.login = async () => {
+    if (++logins === 2) gate.resolve();
+    await gate.promise;
+  };
+  const run = () => phase.service(reservation.bind(), true).enqueueReportSources();
+  const results = await Promise.allSettled([run(), run()]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal(results.find(r => r.status === 'rejected').reason.code, evidenceHeld.code);
+  assert.equal(reservation.posts, 2);
+  assert.equal(reservation.commits, 1);
+  assert.equal(phase.state.attempts, 1);
+  const verify = reservation.bind(true);
+  assert.equal(Object.hasOwn(verify, 'reserveBatch'), false);
+  const cold = phase.service(verify, true);
+  assert.equal((await cold.verifyQueuedSources()).pending, 3);
+  await assert.rejects(run(), evidenceHeld);
+  const losing = reservation.losingReceipt;
+  assert.notEqual(losing.PAYLOAD_FINGERPRINT, reservation.archivedFingerprint);
+  reservation.db.exec('SAVEPOINT winning_receipt');
+  // Preserve the winning ID and substitute the other worker's authentic
+  // candidate. A fresh verifier has no previous in-memory copy to compare.
+  reservation.db.prepare('UPDATE RevenueDeskEventReceipts SET EVENT_DATA_JSON=?, PAYLOAD_FINGERPRINT=?, ' +
+    'RECEIVED_AT=?, PROCESSED_AT=?').run(losing.EVENT_DATA_JSON, losing.PAYLOAD_FINGERPRINT,
+    losing.RECEIVED_AT, losing.PROCESSED_AT);
+  await assert.rejects(phase.service(reservation.bind(true), true).verifyQueuedSources(), evidenceHeld);
+  reservation.db.exec('ROLLBACK TO winning_receipt; RELEASE winning_receipt');
+  reservation.change = proof => { delete proof.archivedFingerprint; };
+  await assert.rejects(phase.service(reservation.bind(true), true).verifyQueuedSources(), evidenceHeld);
+  let approvals = 0;
+  reservation.change = proof => { if (++approvals === 2) proof.archivedFingerprint = losing.PAYLOAD_FINGERPRINT; };
+  await assert.rejects(phase.service(reservation.bind(true), true).verifyQueuedSources(), evidenceHeld);
+  delete reservation.change;
+  reservation.db.exec('UPDATE RevenueDeskEventReceipts SET ROWID = 2');
+  await assert.rejects(cold.verifyQueuedSources(), evidenceHeld);
+  await assert.rejects(phase.service(reservation.bind(true), true).verifyQueuedSources(), evidenceHeld);
+  reservation.db.exec("UPDATE RevenueDeskEventReceipts SET ROWID = 1, EVENT_DATA_JSON = '{}'");
+  await assert.rejects(phase.service(reservation.bind(true), true).verifyQueuedSources(), evidenceHeld);
+  assert.equal(phase.state.attempts, 1);
+});
+
+test('a missed outbox write cannot spend the same durable reservation from a fresh worker', async t => {
+  const phase = await pendingHandoff(0);
+  const reservation = physicalReservation(t, phase);
+  phase.state.lost = 1;
+  phase.state.accepted = 0;
+  const run = () => phase.service(reservation.bind(), true).enqueueReportSources();
+  await assert.rejects(run(), { code: 'OUTBOX_WRITE_AMBIGUOUS' });
+  await assert.rejects(run(), evidenceHeld);
+  await assert.rejects(phase.service(reservation.bind(true), true).verifyQueuedSources(), evidenceHeld);
+  assert.deepEqual([reservation.posts, reservation.commits, phase.state.attempts], [1, 1, 1]);
+  assert.deepEqual(phase.rows, []);
+});
+
+test('a restored batch detects replacement during the final permission read before dispatch and cold verification', async t => {
+  for (const mode of ['stage', 'verify']) await t.test(mode, async child => {
+    const phase = await pendingHandoff();
+    const state = physicalReservation(child, phase);
+    const run = () => phase.service(state.bind(), true).enqueueReportSources();
+    if (mode === 'verify') await run();
+    let reads = 0;
+    state.onRead = rows => { if (phase.state.attempts === 1 && rows.length) reads++; };
+    state.change = () => {
+      // A cold verification checks the owner twice before final inspection.
+      if (reads === (mode === 'stage' ? 1 : 3)) state.db.exec('UPDATE RevenueDeskEventReceipts SET ROWID = 2');
+    };
+    await assert.rejects(mode === 'stage' ? run() : phase.service(state.bind(true), true).verifyQueuedSources(),
+      evidenceHeld);
+    assert.equal(state.db.prepare('SELECT ROWID FROM RevenueDeskEventReceipts').get().ROWID, 2);
+    assert.equal(phase.rows.length, mode === 'stage' ? 0 : 2);
+    assert.equal(phase.state.attempts, 1);
+  });
+});
+
+test('a restored batch cannot use a grant and settings from the other outbox artifact', async t => {
+  const phase = await pendingHandoff(0);
+  const state = physicalReservation(t, phase);
+  const { config } = phase.f.host;
+  const other = state.grant.outbox === 'AnalyticsSyncOutbox' ? 'AnalyticsSyncOutboxV2' : 'AnalyticsSyncOutbox';
+  const tables = Object.freeze({ ...config.tables, ANALYTICS_OUTBOX_TABLE: other });
+  state.grant.outbox = other;
+  assert.throws(() => state.bind(false, { config: Object.freeze({ ...config, tables }) }), evidenceHeld);
+  assert.deepEqual([state.posts, phase.state.attempts], [0, 0]);
+});
+
+test('a restored batch rejects revoked, late and incomplete ownership without submitting facts', async t => {
+  for (const fault of ['binding', 'scope', 'schema', 'login', 'expiry', 'timeout', 'absent', 'replaced', 'withdrawn']) {
+    await t.test(fault, { timeout: 5000 }, async child => {
+      const phase = await pendingHandoff();
+      const state = physicalReservation(child, phase);
+      const gate = Promise.withResolvers();
+      const settings = {};
+      if (fault === 'binding') state.grant.scope = id('other visit');
+      if (fault === 'scope') state.change = proof => { proof.grant.readerHash = proof.grant.writerHash; };
+      if (fault === 'schema') state.change = proof => { proof.uniqueEventKey = false; };
+      if (fault === 'login') state.login = () => { state.active = false; };
+      if (fault === 'expiry') {
+        let initial = true;
+        state.change = proof => {
+          if (initial) proof.expiresAt = phase.f.clock.value + 1;
+          initial = false;
+        };
+        state.login = () => { phase.f.clock.value++; };
+      }
+      if (fault === 'timeout') {
+        state.finished = Promise.withResolvers();
+        settings.config = Object.freeze({ ...phase.f.host.config, platformTimeoutMs: 60 });
+        state.login = () => gate.promise;
+      }
+      if (fault === 'absent') state.drop = true;
+      if (fault === 'replaced') state.onRead = rows => {
+        if (rows.length) rows[0].RevenueDeskEventReceipts.PAYLOAD_FINGERPRINT = id('other owner');
+      };
+      if (fault === 'withdrawn') state.onRead = rows => { if (rows.length) state.active = false; };
+      const service = phase.service(state.bind(false, settings), true);
+      try { await assert.rejects(service.enqueueReportSources(), evidenceHeld); }
+      finally { gate.resolve(); }
+      if (fault === 'timeout') assert.equal(await state.finished.promise, 0);
+      if (['login', 'expiry'].includes(fault)) assert.deepEqual(state.bytes, [0]);
+      assert.equal(state.posts, ['binding', 'scope', 'schema'].includes(fault) ? 0 : 1);
+      assert.equal(phase.state.attempts, 0);
+      assert.deepEqual(phase.rows, []);
+    });
+  }
+});
+
+test('the pinned Catalyst client transmits one JSON batch even if the socket fails after acceptance', async t => {
+  const phase = await pendingHandoff(2);
+  const { service, rows, state } = phase;
+  const { requests, finished } = captureOutboxTransport(t, phase);
   assert.equal((await service().enqueueReportSources()).pending, 3);
+  assert.ok(await finished > 0);
   assert.equal(state.reservations, 1);
   assert.equal(requests.length, 1);
   const [request] = requests;
@@ -3541,6 +4729,82 @@ test('the pinned Catalyst client transmits one JSON batch even if the socket fai
   assert.equal(request.headers['Content-Type'], 'application/json');
   assert.match(request.path, /\/project\/[^/]+\/table\/AnalyticsSyncOutbox\/row$/);
   assert.deepEqual(rows.map(row => row.RECORD_TYPE), ['deployment', 'call', 'call']);
+});
+
+test('the SDK cannot pull a pending batch after withdrawal or inventory drift during login', async t => {
+  for (const reason of ['permission', 'owner', 'scope', 'inventory', 'stop', 'claim', 'expiry', 'concurrent']) {
+    await t.test(reason, async child => {
+      const phase = await pendingHandoff(1, { holdStop: reason === 'stop', manualStop: reason === 'claim' });
+      const { f, app, service, state, rows, stop, journal, inventoryDigest } = phase;
+      const { candidates } = reason === 'concurrent'
+        ? await preparation(f, journal, inventoryDigest).prepareReportSources() : {};
+      const { requests, finished } = captureOutboxTransport(child, phase, () => {
+        assert.equal(state.reservations, 1);
+        if (reason === 'permission') state.approved = false;
+        if (reason === 'owner') state.owner = id('other');
+        if (reason === 'scope') app.credential.strictScope = false;
+        if (reason === 'inventory') f.rows('CANONICAL_CALL_TABLE')[0].CALL_VERSION++;
+        if (reason === 'stop') f.receipts.push(stop);
+        if (reason === 'claim') f.receipts.find(row => row.RECEIPT_KIND === 'control_claim').STATUS = 'Pending';
+        if (reason === 'expiry') f.clock.value += f.host.config.maxSignatureAgeMs + 1;
+        if (reason === 'concurrent') rows.push(...candidates.map((row, i) => ({ ...row, ROWID: String(i + 1) })));
+      });
+      await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+      assert.equal(await finished, 0);
+      assert.equal(requests.length, 1);
+      assert.equal(rows.length, reason === 'concurrent' ? 2 : 0);
+      assert.equal(state.reservations, 1);
+    });
+  }
+});
+
+test('a delayed SDK login or stalled final permission check cannot outlive the outbox timeout', async t => {
+  for (const reason of ['login', 'inventory', 'permission']) {
+    await t.test(reason, { timeout: 5000 }, async child => {
+      const phase = await pendingHandoff();
+      const { f, app, service, state, rows } = phase;
+      const store = createCatalystStore(app, { ...f.host.config, platformTimeoutMs: 60 });
+      f.host.store.insertTelnyxOutboxOnce = store.insertTelnyxOutboxOnce;
+      let resume;
+      const paused = new Promise(resolve => { resume = resolve; });
+      let waiting = false;
+      const { requests, finished } = captureOutboxTransport(child, phase, () => {
+        if (reason === 'login') { waiting = true; return paused; }
+      });
+      const query = f.host.store.queryBounded.bind(f.host.store);
+      f.host.store.queryBounded = async (...args) => {
+        if (reason === 'inventory' && requests.length && args[0] === f.host.config.tables.CANONICAL_CALL_TABLE) {
+          waiting = true;
+          await paused;
+        }
+        return query(...args);
+      };
+      const authority = [];
+      const writer = service({ authorize: async ref => {
+        if (requests.length) authority.push(ref.signal);
+        if (reason === 'permission' && requests.length) {
+          waiting = true;
+          await paused;
+        }
+        return !ref.batchOwner || ref.batchOwner === state.owner;
+      } });
+      try {
+        await assert.rejects(writer.enqueueReportSources(), evidenceHeld);
+        assert.equal(waiting, true);
+        // The SDK must close even if the active read never cooperates.
+        if (reason !== 'login') assert.equal(await finished, 0);
+        if (reason === 'permission') assert.equal(authority[0].aborted, true);
+      } finally { resume(); }
+      assert.equal(await finished, 0);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(authority.length, reason === 'permission' ? 1 : 0);
+      assert.equal(requests.length, 1);
+      assert.equal(state.reservations, 1);
+      assert.deepEqual(rows, []);
+      await assert.rejects(writer.enqueueReportSources(), evidenceHeld);
+      assert.equal(state.reservations, 1);
+    });
+  }
 });
 
 test('a handoff cannot split an oversized cohort, repeat a key or mix deployments', async () => {
@@ -3610,7 +4874,7 @@ test('handoff checks the full cohort after metadata and reads pending status aft
   const store = f.host.store;
   const query = store.queryBounded.bind(store);
   store.queryBounded = async (...args) => {
-    if (state.attempts === 1 && args[0] === f.host.config.tables.CANONICAL_CALL_TABLE) {
+    if (rows.length && args[0] === f.host.config.tables.CANONICAL_CALL_TABLE) {
       rows[0].SYNC_STATUS = 'Claimed';
     }
     return query(...args);

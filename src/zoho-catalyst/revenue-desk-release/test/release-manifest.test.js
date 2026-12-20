@@ -74,7 +74,7 @@ test('builds one manifest containing exactly seven functions at one source revis
   );
 });
 
-test('requires an explicit release kind and recognizes only the three closed profiles', () => {
+test('requires an explicit release kind and recognizes only the four closed profiles', () => {
   const { artifacts, contractDigests, sourceTrees } = fixture();
   const missingReleaseKind = structuredClone(contract);
   delete missingReleaseKind.release_kind;
@@ -102,6 +102,7 @@ test('requires an explicit release kind and recognizes only the three closed pro
       'canonical-seven',
       'setup-journey',
       'free-test-journey-core-v1',
+      'development-outbox-v2',
     ]) {
       const current = spawnSync(process.execPath, [scriptPath, '--profile', profile], {
         encoding: 'utf8',
@@ -117,6 +118,8 @@ test('requires an explicit release kind and recognizes only the three closed pro
 
 test('requires and verifies the canonical contract self-digest', () => {
   const { artifacts, contractDigests, manifest, readback, sourceTrees } = fixture();
+  assert.throws(() => verifyReadback(manifest, { ...readback, outbox: { table: 'AnalyticsSyncOutboxV2' } },
+    contract), /Unexpected successor/);
   const selfPath = 'src/zoho-catalyst/revenue-desk-release/release-contract.json';
   const missingSelfDigest = { ...contractDigests };
   delete missingSelfDigest[selfPath];

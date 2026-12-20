@@ -3,16 +3,38 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { generateKeyPairSync, randomBytes, randomUUID, sign } = require('node:crypto');
-const { bindTelnyxReadback, createTelnyxRouteReader, routeConfigurationDigest } = require('./telnyx-route');
-const { receptionistTemplate } = require('./telnyx-template');
+const { bindTelnyxReadback, bindVoiceReadback, createTelnyxRouteReader, routeConfigurationDigest } = require('./telnyx-route');
+const { receptionistTemplate, finalIntakeTool } = require('./telnyx-template');
 const { preparePlan } = require('./evidence');
 const { company, fixture, NOW, keySecret, origin } = require('./demo-fixture');
 
 const template = receptionistTemplate('openai/gpt-5.4-mini');
 const route = preparePlan(company('a'), keySecret).route;
 const ref = { routeId: route.routeId, visitKey: route.visitKey };
-const { routeFixture: setup, accountRef, canaryPath } = require('./telnyx-route-fixture');
+const { routeFixture: setup, isolatedRoute, accountRef, canaryPath } = require('./telnyx-route-fixture');
 const updated_at = new Date(route.routeModifiedAt).toISOString();
+
+test('the private final tool adds reviewed provider fields without changing the public schema', () => {
+  const input = { model: template.model, origin: 'https://example.development.catalystserverless.com',
+    description: 'Synthetic intake fixture', integrationSecretName: 'fixture', timeoutMs: 5000 };
+  const tool = finalIntakeTool(input);
+  assert.equal(tool.timeout_ms, input.timeoutMs);
+  assert.equal(Object.hasOwn(tool.webhook, 'timeout_ms'), false);
+  assert.equal(template.finalTool.timeout_ms, undefined);
+  for (const timeoutMs of [undefined, null, 0, -1, 0.5, '5000', Infinity]) {
+    assert.throws(() => finalIntakeTool({ ...input, timeoutMs }));
+  }
+  assert.equal(tool.webhook.url, input.origin + '/server/demo_voice/final-intake');
+  assert.equal(tool.webhook.description, input.description);
+  assert.deepEqual(tool.webhook.headers, [{ name: 'Authorization',
+    value: 'Bearer {{#integration_secret}}fixture{{/integration_secret}}' }]);
+  assert.ok(Object.isFrozen(tool.webhook.headers[0]));
+  assert.equal(template.finalTool.webhook.description, undefined);
+  for (const patch of [{ description: '' }, { description: ' ' }, { description: null },
+    { integrationSecretName: 'wrong}}' }, { origin: input.origin + '/another-path' }]) {
+    assert.throws(() => finalIntakeTool({ ...input, ...patch }));
+  }
+});
 
 test('Development routing binds both versions of the intake tool to the same isolated Catalyst function', async () => {
   const base = 'https://demo.development.catalystserverless.com';
@@ -29,6 +51,17 @@ test('Development routing binds both versions of the intake tool to the same iso
     resources.version.tools[1].webhook.url = tool + '/final-intake';
     approval.configurationDigest = routeConfigurationDigest(keySecret, resources);
     assert.equal((await read(ref)).length, allowed ? 1 : 0);
+  }
+});
+
+test('named playback requires reviewed WAV or MP3 media even when the whole route was re-pinned', async () => {
+  for (const contentType of ['audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp3', 'audio/ogg', 'audio/aac',
+    'audio/mpegurl', 'audio/wav-invalid', 'video/mp4', null]) {
+    const { resources, approval, read } = setup({ noticeMediaName: 'notice' });
+    resources.media.content_type = contentType;
+    approval.configurationDigest = routeConfigurationDigest(keySecret, resources);
+    const accepted = ['audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp3'].includes(contentType);
+    assert.equal((await read(ref)).length, accepted ? 1 : 0, contentType);
   }
 });
 
@@ -97,6 +130,190 @@ function worker(f) {
     } };
   return { telnyx, connection, commands, privateKey, proofs };
 }
+
+function voiceFixture() {
+  const mode = 'development_voice_v04';
+  const inboundWebhookUrl = 'https://example.development.catalystserverless.com/server/demo_voice/admit';
+  const f = setup({ mode, route: { ...route, inboundWebhookUrl } });
+  const { telnyx, connection, commands } = worker(f);
+  telnyx.tablet = { readApproval: () => [] };
+  const options = { mode, keySecret, timeoutMs: 300, now: f.options.now, readConfirmation: () => [], telnyx };
+  const send = telnyx.request;
+  telnyx.request = async (input, recheck) => {
+    await f.state.beforeSend?.();
+    await recheck();
+    return send(input);
+  };
+  const bind = () => bindVoiceReadback(options);
+  const packet = (action, signal = AbortSignal.timeout(1000)) => ({ method: 'POST',
+    path: '/v2/calls/v3%3Asynthetic/actions/' + action, body: { command_id: randomUUID() }, signal });
+  return { ...f, options, bind, telnyx, connection, commands, packet };
+}
+
+test('a reviewed application must fit both the first command and event reply budgets', async () => {
+  for (const [first, webhook, accepted] of [
+    [4, 7, true], [4, 30, true], [3, 7, false], [2, 30, false], [10, 6, false], [10, 1, false],
+    ...[undefined, null, 0, -1, 6.9, '10', 31].map(value => [5, value, false]),
+  ]) {
+    const f = voiceFixture();
+    const app = f.resources.application;
+    app.first_command_timeout_secs = first;
+    if (webhook === undefined) delete app.webhook_timeout_secs;
+    else app.webhook_timeout_secs = webhook;
+    f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+    const reader = f.bind();
+    assert.equal((await reader.readRoute(ref)).length, accepted ? 1 : 0, String([first, webhook]));
+    if (!accepted) await assert.rejects(reader.request(f.packet('answer')));
+    assert.deepEqual(f.commands, []);
+  }
+});
+
+test('both assistant versions require one effective synchronous tool window before voice use', async () => {
+  for (const [timeout, nested, accepted] of [
+    [2501, false, true], [2500, false, false], [1000, false, false], [5000, true, false],
+    [undefined, true, false], [undefined, false, false], [null, false, false], [0, false, false],
+    ['5000', false, false], [4000.5, false, false], [90001, false, false],
+  ]) {
+    const f = voiceFixture();
+    for (const row of [f.resources.assistant, f.resources.version]) {
+      const tool = row.tools.find(t => t.type === 'webhook');
+      if (timeout === undefined) delete tool.timeout_ms;
+      else tool.timeout_ms = timeout;
+      if (nested) tool.webhook.timeout_ms = 5000;
+    }
+    f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+    const reader = f.bind();
+    assert.equal((await reader.readRoute(ref)).length, accepted ? 1 : 0, String([timeout, nested]));
+    if (!accepted) await assert.rejects(reader.request(f.packet('answer')));
+    assert.deepEqual(f.commands, []);
+  }
+});
+
+test('old receipt reviews remain readable without granting another assignment', async () => {
+  const { bindAssignmentReadback, bindReceiptReadback } = require('./telnyx-route');
+  for (const purpose of ['assignment', 'receipt', 'alias']) {
+    const f = voiceFixture();
+    f.approval.mode = 'development_' + purpose + '_v04';
+    delete f.approval.eventReplyBudgetMs;
+    delete f.approval.firstCommandBudgetMs;
+    delete f.approval.intakeReplyBudgetMs;
+    for (const row of [f.resources.assistant, f.resources.version]) delete row.tools[1].timeout_ms;
+    delete f.resources.application.webhook_timeout_secs;
+    f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+    const reader = purpose === 'assignment' ? bindAssignmentReadback(f.options, () => {})
+      : bindReceiptReadback(f.options, purpose === 'alias' ? () => {} : undefined);
+    assert.equal((await reader.readRoute(ref)).length, purpose === 'assignment' ? 0 : 1);
+    assert.deepEqual(f.commands, []);
+  }
+});
+
+test('a missing, malformed or changed timing approval cannot dispatch a voice command', async () => {
+  for (const key of ['firstCommandBudgetMs', 'eventReplyBudgetMs', 'intakeReplyBudgetMs']) {
+    for (const value of [undefined, null, '2500', 0, -10, 1.5, Number.MAX_SAFE_INTEGER]) {
+      const f = voiceFixture();
+      if (value === undefined) delete f.approval[key];
+      else f.approval[key] = value;
+      assert.deepEqual(await f.bind().readRoute(ref), []);
+    }
+    const f = voiceFixture();
+    const reader = f.bind();
+    assert.equal((await reader.readRoute(ref)).length, 1);
+    f.approval[key]--;
+    await assert.rejects(reader.request(f.packet('answer')));
+    assert.deepEqual(f.commands, []);
+  }
+});
+
+test('Development voice pins one purpose, one account and separate command and evidence readers', async () => {
+  const f = voiceFixture();
+  for (const patch of [{ mode: 'offline_synthetic_v04' }, { mailReaderOnly: true },
+    { readConfirmation: f.telnyx.readConsent }, { readConfirmation: f.telnyx.tablet.readApproval }]) {
+    assert.throws(() => bindVoiceReadback({ ...f.options, ...patch }));
+  }
+  for (const patch of [{ readRoute: f.read }, { request: f.connection.fetch },
+    { readConversation: () => [] }, { watchdog: { ...f.telnyx.watchdog, get: f.read } },
+    { callIndex: { ...f.telnyx.callIndex, get: f.read } }]) {
+    assert.throws(() => bindVoiceReadback({ ...f.options, telnyx: { ...f.telnyx, ...patch } }));
+  }
+  for (const mode of ['offline_synthetic_v04', 'development_receipt_v04', 'development_alias_v04',
+    'development_assignment_v04']) {
+    f.approval.mode = mode;
+    assert.deepEqual(await f.bind().readRoute(ref), []);
+  }
+  assert.deepEqual(f.calls, []);
+  const reader = f.bind();
+  assert.ok(Object.isFrozen(reader) && Object.isFrozen(reader.callIndex) && Object.isFrozen(reader.watchdog));
+  assert.deepEqual(Object.keys(reader).sort(), ['callIndex', 'current', 'readConsent', 'readRoute', 'request', 'watchdog']);
+  assert.throws(() => reader.watchdog.get({ method: 'GET', path: '/v2/connections/other/active_calls' }));
+  assert.throws(() => reader.callIndex.get({ method: 'GET', path: '/v2/calls/call' }));
+  await assert.rejects(reader.request(f.packet('answer')));
+  assert.deepEqual(f.commands, []);
+});
+
+test('Development voice rechecks the pinned approval before handoff and again after credential lookup', async () => {
+  for (const action of ['answer', 'playback_start', 'gather', 'ai_assistant_start']) {
+    const f = voiceFixture();
+    const reader = f.bind();
+    const [result] = await reader.readRoute(ref);
+    assert.equal(result.visitKey, ref.visitKey);
+    assert.equal(result.recheckApproval, undefined);
+    assert.equal(f.calls.length, 8);
+    assert.equal(f.observations.length, 2);
+    f.state.beforeSend = () => assert.equal(f.observations.length, 3);
+    const { path, body, ...rest } = f.packet(action);
+    await reader.request({ path, body, ...rest });
+    assert.equal(f.observations.length, 4);
+    assert.deepEqual(f.commands, [{ path, body }]);
+  }
+});
+
+test('Development voice rejects non-call commands, route replacements and stale grants without rearming', async () => {
+  const f = voiceFixture();
+  const reader = f.bind();
+  await reader.readRoute(ref);
+  const input = f.packet('answer');
+  for (const patch of [{ method: 'GET' }, { path: '/v2/calls' }, { path: input.path + '?redirect=other' },
+    { path: '/v2/calls/v3%2Fsynthetic/actions/answer' }, { path: input.path.replace('answer', 'transfer') },
+    { path: input.path.replace('answer', 'hangup/extra') }, { signal: AbortSignal.abort() }]) {
+    await assert.rejects(reader.request({ ...input, ...patch }));
+  }
+  assert.equal(f.observations.length, 2);
+  const original = f.approval.noticeSha256;
+  f.approval.noticeSha256 = 'a'.repeat(64);
+  assert.deepEqual(await reader.readRoute(ref), []);
+  f.approval.noticeSha256 = original;
+  await assert.rejects(reader.request(input));
+  assert.deepEqual(f.commands, []);
+});
+
+test('revocation, timeout or expiration during a Development voice dispatch still permits containment', async () => {
+  for (const failure of ['approval', 'expiry', 'credentials', 'reader', 'timeout', 'cancel']) {
+    const f = voiceFixture();
+    const controller = new AbortController();
+    const late = Promise.withResolvers();
+    if (failure === 'expiry') f.approval.expiresAt = NOW + 5000;
+    if (failure === 'timeout') {
+      f.options.timeoutMs = 200;
+      const approval = f.telnyx.readback.readApproval;
+      f.telnyx.readback.readApproval = (...args) => f.observations.length < 2 ? approval(...args) : late.promise;
+    }
+    const reader = f.bind();
+    assert.equal((await reader.readRoute(ref)).length, 1);
+    if (failure === 'approval') f.approval.status = 'revoked';
+    if (failure === 'expiry') f.state.beforeSend = () => { f.state.at = f.approval.expiresAt; };
+    if (failure === 'credentials') f.state.beforeSend = () => { f.approval.status = 'revoked'; };
+    if (failure === 'reader') f.state.beforeSend = () => { f.connection.enabled = false; };
+    if (failure === 'cancel') f.state.beforeSend = () => controller.abort();
+    await assert.rejects(reader.request(f.packet('ai_assistant_start', controller.signal)));
+    late.resolve([f.approval]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.commands, []);
+    delete f.state.beforeSend;
+    const hangup = f.packet('hangup');
+    await reader.request(hangup);
+    assert.deepEqual(f.commands, [{ path: hangup.path, body: hangup.body }]);
+  }
+});
 
 test('managed worker rejects mixed transports, foreign approvals and cross-purpose GETs before I/O', async () => {
   const f = setup();
@@ -189,7 +406,7 @@ async function signedWorker(t, configure) {
   async function gather() {
     assert.equal(await initiate(), 'observed');
     assert.equal(await send('answered', 100), 'observed');
-    assert.equal(await send('playback.started', 200), 'observed');
+    assert.equal(await send('playback.started', 200, { media_name: 'notice.wav', overlay: false }), 'observed');
     assert.equal(await send('playback.ended', 5300, { media_name: 'notice.wav', overlay: false, status: 'completed' }), 'observed');
     assert.equal(await send('dtmf.received', 5500, { digit: '1' }), 'observed');
     return send('gather.ended', 6700, { digits: '1', status: 'valid', gather_id: commands.at(-1).body.gather_id });
@@ -301,6 +518,71 @@ test('route inspection holds on body ambiguity, rate limits, redirects or lost c
   assert.deepEqual(await createTelnyxRouteReader(config)(ref), []);
 });
 
+test('approved defaults add exactly four managed GETs without retrieving the messaging profile', async () => {
+  const expected = await setup().read(ref);
+  assert.equal(expected.length, 1);
+  for (const pages of [0, 1]) {
+    const f = isolatedRoute();
+    for (const path of f.lists) f.paths[path].meta.total_pages = pages;
+    assert.deepEqual(await createTelnyxRouteReader(managed(f))(ref), expected);
+    assert.deepEqual(f.observations, [ref, ref]);
+    assert.equal(f.calls.length, 12);
+    assert.deepEqual(f.calls.map(c => c.path).sort(), Object.keys(f.paths).sort());
+  }
+});
+
+test('both default IDs and independent exclusion are required before any additional read', async () => {
+  for (const change of [
+    d => delete d.texmlAppId, d => delete d.messagingProfileId, d => d.texmlAppId = '../other',
+    d => d.messagingProfileId = 'profile?query', d => d.alternateIngressExcluded = false,
+    d => delete d.alternateIngressExcluded, d => d.unexpected = true,
+  ]) {
+    const f = isolatedRoute();
+    change(f.approval.isolatedDefaults);
+    assert.deepEqual(await f.read(ref), []);
+    assert.equal(f.calls.length, 0);
+  }
+  const f = isolatedRoute();
+  delete f.approval.isolatedDefaults;
+  delete f.resources.texml;
+  f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+  assert.deepEqual(await f.read(ref), []);
+  assert.equal(f.calls.length, 8);
+});
+
+test('both assistant reads must match the approved defaults and the inactive TeXML application', async () => {
+  for (const change of [
+    r => r.assistant.telephony_settings.default_texml_app_id = '987654321',
+    r => delete r.version.telephony_settings.default_texml_app_id,
+    r => r.version.messaging_settings.default_messaging_profile_id = 'bbbbbbbb-bbbb-4ccc-8ddd-111111111111',
+    r => delete r.assistant.messaging_settings, r => r.texml.active = true, r => delete r.texml.active,
+    r => r.texml.id = '987654321', r => r.texml.record_type = 'call_control_application',
+    r => r.texml.inbound.sip_subdomain = 'alternate', r => r.texml.outbound.outbound_voice_profile_id = 'profile',
+    r => r.texml.voice_fallback_url = origin,
+  ]) {
+    const f = isolatedRoute();
+    change(f.resources);
+    f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+    assert.deepEqual(await f.read(ref), []);
+  }
+  const f = isolatedRoute();
+  f.resources.texml.friendly_name = 'Changed after approval';
+  assert.deepEqual(await f.read(ref), []);
+});
+
+test('each alternate route list must independently prove an empty first and only page', async () => {
+  for (const path of isolatedRoute().lists) {
+    for (const change of [
+      row => row.data.push({ id: 'assigned' }), row => delete row.data, row => delete row.meta,
+      row => row.meta.page_number = 2, row => row.meta.total_pages = 2, row => row.meta.total_results = 1,
+    ]) {
+      const f = isolatedRoute();
+      change(f.paths[path]);
+      assert.deepEqual(await f.read(ref), [], path);
+    }
+  }
+});
+
 test('no endpoint is queried on unknown, stale, unbound or unsupported permission', async () => {
   for (const patch of [{ accountRef: 'other' }, { visitKey: 'f'.repeat(64) }, { routeId: 'elsewhere' },
     { mode: 'production' }, { observedAt: NOW + 1 }, { expiresAt: NOW }, { status: 'revoked' },
@@ -358,6 +640,54 @@ test('routing readback cannot be omitted, change since approval or interpret a 4
   assert.deepEqual(await f.read(ref), []);
 });
 
+test('both reviewed intake tools must wait for the server response', async () => {
+  for (const value of [false, true, 'false', 0, null, {}]) {
+    const { approval, resources, read } = setup();
+    for (const row of [resources.assistant, resources.version]) row.tools[1].webhook.async = value;
+    approval.configurationDigest = routeConfigurationDigest(keySecret, resources);
+    assert.equal((await read(ref)).length, value === false ? 1 : 0);
+  }
+  const { approval, resources, read } = setup();
+  resources.version.tools[1].webhook.async = false;
+  approval.configurationDigest = routeConfigurationDigest(keySecret, resources);
+  assert.equal((await read(ref)).length, 1);
+});
+
+test('a fresh review cannot pair different call behavior under the same assistant version ID', async () => {
+  for (const change of [
+    row => { row.instructions = 'Other synthetic instructions'; },
+    row => { row.greeting = 'Other synthetic greeting'; },
+    row => { row.llm_api_key_ref = 'other-fixture'; },
+    row => { row.voice_settings = { voice: 'other-voice' }; },
+    row => { row.transcription = { model: 'other-model' }; },
+    row => { row.interruption_settings = { enable: false }; },
+    row => { row.telephony_settings.time_limit_secs = 45; },
+    row => { row.privacy_settings.in_transit_data_locality = true; },
+    row => { row.tools[0].hangup = { description: 'Different synthetic stop behavior' }; },
+    row => { row.tools[1].timeout_ms = 2000; },
+    row => { row.tools[1].webhook.async = true; },
+  ]) {
+    const { approval, resources, read } = setup();
+    change(resources.version);
+    approval.configurationDigest = routeConfigurationDigest(keySecret, resources);
+    assert.deepEqual(await read(ref), []);
+  }
+});
+
+test('version labels, timestamps and inline tool order can differ without changing call behavior', async () => {
+  const { approval, resources, read } = setup();
+  for (const row of [resources.assistant, resources.version]) {
+    row.greeting = 'Synthetic greeting';
+    row.voice_settings = { voice: 'synthetic-voice' };
+    row.tools[0].hangup = { description: 'Synthetic stop' };
+  }
+  resources.version.version_name = 'Synthetic review';
+  resources.version.version_created_at = updated_at;
+  resources.version.tools.reverse();
+  approval.configurationDigest = routeConfigurationDigest(keySecret, resources);
+  assert.equal((await read(ref)).length, 1);
+});
+
 test('unsafe route, tool or privacy settings cannot be accepted even when included in a review digest', async () => {
   for (const change of [
     r => r.number.status = 'pending', r => r.number.phone_number = route.testCaller,
@@ -380,10 +710,19 @@ test('unsafe route, tool or privacy settings cannot be accepted even when includ
     r => r.version.mcp_servers = [{}], r => r.assistant.conversation_flow = {},
     r => r.assistant.external_llm = {}, r => r.version.fallback_config = {},
     r => r.assistant.tools[0].shared = true, r => r.version.tools[1].webhook.url = origin,
+    r => delete r.assistant.tools[1].webhook.description,
+    r => r.version.tools[1].webhook.description = ' ',
+    r => r.version.tools[1].webhook.description = 'Different synthetic behavior',
+    r => r.version.tools[1].webhook.headers[0].value = 'Bearer {{#integration_secret}}other{{/integration_secret}}',
     r => r.assistant.dynamic_variables = { company_name: 'Other' },
     r => r.version.tools[1].webhook.preset_query_params = { destination: 'elsewhere' },
     r => r.assistant.tools[1].webhook.headers = [], r => r.version.tools[1].webhook.preset_body_fields = {},
     r => r.assistant.tools[1].webhook.body_parameters.additionalProperties = true,
+    r => {
+      const body = r.assistant.tools[1].webhook.body_parameters;
+      body.required = Object.keys(body.properties);
+    },
+    r => r.version.tools[1].webhook.body_parameters.required = ['callback_confirmed'],
   ]) {
     const f = setup();
     change(f.resources);
@@ -395,6 +734,7 @@ test('unsafe route, tool or privacy settings cannot be accepted even when includ
 test('configuration drift, pagination, mixed accounts, ambiguous reads or revocation leave no usable route', async () => {
   for (const change of [
     f => f.resources.assistant.instructions = 'changed', f => f.resources.application.dtmf_type = 'Inband',
+    f => { for (const name of ['assistant', 'version']) f.resources[name].tools[1].webhook.description = 'Changed'; },
     f => f.meta.total_results = 2, f => f.meta.total_pages = 2, f => f.state.status = 429,
     f => f.state.accountRef = 'other', f => f.state.intercept = () => { throw new Error('private'); },
     f => f.state.intercept = () => { f.state.at = f.approval.expiresAt; },

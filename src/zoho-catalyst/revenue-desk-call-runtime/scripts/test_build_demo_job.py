@@ -1,6 +1,7 @@
 """Offline boundary checks for the private Catalyst Development packages."""
 
 import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -199,7 +200,8 @@ class DevelopmentBuildTests(unittest.TestCase):
             builder.validate_binding(OPERATOR, progress=True)
 
     def test_targets_are_mutually_exclusive(self):
-        for pair in combinations(("--operator", "--progress", "--enrollment", "--mail-connection", "--reader"), 2):
+        for pair in combinations(("--operator", "--progress", "--enrollment", "--mail-connection", "--reader",
+                                  "--linked-operator"), 2):
             args = ["builder", *pair, "--binding", "unused", "--output", "unused.zip"]
             with patch.object(sys, "argv", args), patch.object(sys, "stderr"), self.assertRaises(SystemExit) as raised:
                 builder.main()
@@ -224,9 +226,322 @@ class DevelopmentBuildTests(unittest.TestCase):
                         builder.MAIL_CONNECTION_SOURCES - {builder.TRANSPORT}]:
             with patch.object(builder, "MAIL_CONNECTION_SOURCES", sources), self.assertRaises(SystemExit):
                 builder.source_files(mail_connection=True)
-        for mode in ("operator", "progress", "enrollment", "mail_connection", "reader"):
+        for mode in ("operator", "progress", "enrollment", "mail_connection", "reader", "linked_operator"):
             with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
                 builder.source_files(**{mode: True})
+
+    def smoke_library(self, files, script):
+        node, env = builder.build_node()
+        with tempfile.TemporaryDirectory() as folder:
+            for name, content in files.items():
+                path = Path(folder) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+            subprocess.run([node, "--no-global-search-paths", "--permission", "--allow-fs-read=.", "-e", script],
+                           cwd=folder, env=env, check=True, timeout=15)
+
+    def test_worker_packages_have_one_role_and_check_the_host_before_use(self):
+        entries = {entry for entry, _ in builder.WORKERS.values()}
+        methods = {"demo_assign_visit": "resolveAssignment() {}", "demo_mail_arrival": "resolveArrival() {}",
+                   "demo_mail_challenge": "currentChallenge() {}, readCandidate() {}"}
+        for worker, (entry, _) in builder.WORKERS.items():
+            with self.subTest(worker=worker), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                source, output = root / "binding.json", root / "worker.zip"
+                host = root / worker / "private-worker.js"
+                host.parent.mkdir()
+                raw = ("module.exports = Object.freeze({" + methods.get(worker, "resolveVoice() {}") + "});").encode()
+                host.write_bytes(raw)
+                binding = {"target": worker, "origin": OPERATOR["origin"], "projectId": "11",
+                           "sourceRevision": "a" * 40, "hostSha256": hashlib.sha256(raw).hexdigest()}
+                source.write_bytes(builder.encode(binding))
+                args = ["builder", "--worker", worker, "--binding", str(source), "--output", str(output)]
+
+                def manifest(files, stage, *modes):
+                    self.assertTrue(files.keys().isdisjoint({builder.PRIVATE_HOST, builder.PRIVATE_SETTINGS}))
+                    builder.add_manifest(files, *modes)
+
+                with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
+                        patch.object(builder, "package", manifest), patch.object(builder, "verify_worker_source") as pin:
+                    builder.main()
+                    pin.assert_called_once()
+                    self.assertEqual(pin.call_args.args[1], binding["sourceRevision"])
+                with zipfile.ZipFile(output) as archive:
+                    files = {name: archive.read(name) for name in archive.namelist()}
+                self.assertEqual(entries & files.keys(), {entry})
+                self.assertTrue(files.keys().isdisjoint({builder.PRIVATE_DISPLAY, builder.ENROLLMENT_ENTRY,
+                                                        builder.MAIL_CONNECTION_ENTRY, builder.READER_ENTRY,
+                                                        builder.LINKED_ENTRY, builder.OPERATOR_ENTRY}))
+                kind = "job" if worker in ("demo_assign_visit", "demo_call_watch", "demo_terminal_check") else "advancedio"
+                name = "demo_mail" if worker in builder.MAIL_ENTRIES else worker
+                self.assertEqual(builder.VISIT_PLAN in files, worker == "demo_assign_visit")
+                self.assertEqual(builder.VISIT_ATTEMPT in files,
+                                 worker == "demo_assign_visit" or worker in builder.VOICE_ENTRIES)
+                if worker == "demo_assign_visit":
+                    self.assertTrue(files.keys().isdisjoint({builder.VOICE_COMMANDS, builder.VOICE_HOST,
+                        builder.VOICE_MAIL, builder.ALIAS_HOST, builder.TERMINAL_JOB, builder.MONITOR_JOB}))
+                    self.assertIn(builder.ASSIGNMENT_HOST, files)
+                self.assertEqual(json.loads(files["catalyst-config.json"])["deployment"],
+                                 {"name": name, "stack": "node24", "type": kind})
+                self.assertEqual(files[builder.PRIVATE_HOST], raw)
+                self.assertEqual(json.loads(files[builder.PRIVATE_SETTINGS]), binding)
+                self.assertIn(entry.encode(), files["index.js"])
+                self.smoke_library(files, """
+                    const assert = require('node:assert/strict');
+                    const ready = require('./sales-demo/catalyst-insert');
+                    ready.developmentSdkReady = () => true;
+                    delete process.env.DEBUG;
+                    process.env.ZC_LOG_LVL = 'NONE';
+                    const { loadPrivateSource } = require('./sales-demo/development-private-source');
+                    const binding = require('./sales-demo/private-deployment.json');
+                    assert.equal(typeof require('./index'), 'function');
+                    assert.throws(() => loadPrivateSource('demo_operator'));
+                    assert.equal(loadPrivateSource(binding.target).binding, binding);
+                    assert.ok(Object.isFrozen(binding));
+                    const workerModule = require.cache[require.resolve('./sales-demo/private-worker.js')];
+                    const host = workerModule.exports;
+                    const name = Object.keys(host).find(key => key !== 'readCandidate');
+                    workerModule.exports = Object.freeze({ ...host, [name]: async () => {} });
+                    assert.throws(() => loadPrivateSource(binding.target));
+                    workerModule.exports = host;
+                    process.env.DEBUG = '1';
+                    assert.throws(() => loadPrivateSource(binding.target));
+                """)
+
+    def test_worker_refuses_cross_role_and_private_source_drift_before_package(self):
+        target = "demo_mail_challenge"
+        binding = {"target": target, "origin": OPERATOR["origin"], "projectId": "11",
+                   "sourceRevision": "a" * 40, "hostSha256": "b" * 64}
+        for change in ({"target": "demo_mail_arrival"}, {"path": "unreviewed"}, {"sourceRevision": "main"},
+                       {"projectId": 11}, {"origin": "https://example.invalid"}, {"hostSha256": "x" * 64}):
+            with self.assertRaises(SystemExit):
+                builder.validate_binding(dict(binding, **change), worker=target)
+        with self.assertRaises(SystemExit):
+            builder.source_files(enrollment=True, worker=target)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, output = root / "binding.json", root / "worker.zip"
+            source.write_bytes(builder.encode(binding))
+            host = root / target / "private-worker.js"
+            host.parent.mkdir()
+            host.write_bytes(b"throw Error('never execute a private host at build time');")
+            args = ["builder", "--worker", target, "--binding", str(source), "--output", str(output)]
+            with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
+                    patch.object(builder, "package") as package, patch.object(builder, "verify_worker_source"):
+                with self.assertRaisesRegex(SystemExit, "host differs"):
+                    builder.main()
+                package.assert_not_called()
+                self.assertFalse(output.exists())
+
+    def test_worker_git_pin_includes_the_builder_and_sdk_lock(self):
+        revision = "a" * 40
+        inputs = {"entry.js": b"hello\n"}
+        head = subprocess.CompletedProcess([], 0, stdout=revision.encode())
+        blobs = b""
+        for payload in (b"hello\r\n", Path(builder.__file__).read_bytes(), builder.LOCK.read_bytes()):
+            blobs += f"{revision} blob {len(payload)}\n".encode() + payload + b"\n"
+        batch = subprocess.CompletedProcess([], 0, stdout=blobs)
+        with patch.object(subprocess, "run", side_effect=[head, batch]) as run:
+            builder.verify_worker_source(inputs, revision)
+            request = run.call_args.kwargs["input"]
+            self.assertIn(b":./scripts/build-demo-job.py\n", request)
+            self.assertIn(b"/package-lock.json\n", request)
+        with patch.object(subprocess, "run", return_value=head), self.assertRaisesRegex(SystemExit, "Checkout"):
+            builder.verify_worker_source(inputs, "b" * 40)
+        with patch.object(subprocess, "run", side_effect=[head, batch]), self.assertRaisesRegex(SystemExit, "differ"):
+            builder.verify_worker_source({"entry.js": b"changed"}, revision)
+        missing = subprocess.CompletedProcess([], 0, stdout=b"entry.js missing\n")
+        with patch.object(subprocess, "run", side_effect=[head, missing]), self.assertRaisesRegex(SystemExit, "missing"):
+            builder.verify_worker_source(inputs, revision)
+
+    def test_alias_host_is_a_deterministic_private_library_only(self):
+        files = builder.alias_host_files()
+        self.assertEqual(files, builder.alias_host_files())
+        self.assertEqual(files.keys(), builder.ALIAS_HOST_SOURCES)
+        self.assertIn("sales-demo/alias-webhook.js", files)
+        self.assertIn(builder.RECEIPT_SCHEMA, files)
+        self.assertFalse(any(".." in Path(name).parts or Path(name).is_absolute()
+                             or name.endswith("-binding.json") or name.startswith("sales-demo/lead-")
+                             for name in files))
+        for name in ("index.js", "catalyst-config.json", "package.json", builder.ENROLLMENT_ENTRY,
+                     builder.LINKED_READER, builder.READER_ENTRY, builder.MAIL_CONNECTION_ENTRY,
+                     builder.OPERATOR_ENTRY, "sales-demo/alias-review.js", "sales-demo/alias-challenge-send.js",
+                     "sales-demo/development-mail-transport.js"):
+            self.assertNotIn(name, files)
+        self.smoke_library(files, """
+            const assert = require('node:assert/strict');
+            const library = require('./sales-demo/development-alias-host');
+            assert.deepEqual(Reflect.ownKeys(library), ['createDevelopmentAliasHost']);
+            const open = library.createDevelopmentAliasHost;
+            assert.equal(open(), undefined);
+            assert.equal(open({settings: {enabled: false}}), undefined);
+            const host = {settings: {enabled: true}, qualification: {}, writer: {}, auditor: {}};
+            const held = /Demo evidence unavailable/;
+            assert.throws(() => open(host), held);
+            assert.throws(() => open({...host, signingKey: null}), held);
+            assert.throws(() => open(host, {ready() {}, initialize() {}, insert() {}, submit() {}}), held);
+        """)
+
+    def test_alias_host_refuses_dependency_drift(self):
+        for sources in (builder.ALIAS_HOST_SOURCES - {builder.RECEIPT_SCHEMA},
+                        builder.ALIAS_HOST_SOURCES - {"sales-demo/alias-webhook.js"},
+                        builder.ALIAS_HOST_SOURCES | {builder.ENROLLMENT_ENTRY},
+                        builder.ALIAS_HOST_SOURCES | {builder.LINKED_READER}):
+            with patch.object(builder, "ALIAS_HOST_SOURCES", sources), self.assertRaises(SystemExit):
+                builder.alias_host_files()
+        with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
+            builder.alias_host_files()
+
+    def test_assignment_host_loads_alone_without_a_listener_or_sender(self):
+        files = builder.assignment_host_files()
+        self.assertEqual(files, builder.assignment_host_files())
+        self.assertEqual(files.keys(), builder.ASSIGNMENT_HOST_SOURCES)
+        self.assertIn("sales-demo/development-assignment-inventory.js", files)
+        self.assertIn(builder.TELNYX_HEADER, files)
+        self.assertIn(builder.RECEIPT_SCHEMA, files)
+        self.assertFalse(any(".." in Path(name).parts or Path(name).is_absolute()
+                             or name.endswith("-binding.json") or name.startswith((
+                                 "sales-demo/lead-", "sales-demo/alias-", "sales-demo/development-job/"))
+                             for name in files))
+        for name in ("index.js", "package.json", "catalyst-config.json", builder.OPERATOR_ENTRY,
+                     builder.LINKED_READER, builder.ALIAS_HOST, builder.VOICE_HOST, builder.VOICE_COMMANDS,
+                     builder.VOICE_MAIL, "catalyst-mail.js", "sales-demo/zoho-mail.js", "sales-demo/telnyx-runtime.js"):
+            self.assertNotIn(name, files)
+        for library in (builder.linked_reader_files(), builder.alias_host_files(), builder.voice_host_files()):
+            self.assertNotIn(builder.ASSIGNMENT_HOST, library)
+            self.assertNotIn("sales-demo/development-assignment-inventory.js", library)
+            self.assertIn(builder.TELNYX_INVENTORY, library)
+            self.assertIn(builder.TELNYX_HEADER, library)
+        self.smoke_library(files, """
+            const assert = require('node:assert/strict');
+            const library = require('./sales-demo/development-assignment');
+            assert.deepEqual(Reflect.ownKeys(library), ['createDevelopmentAssignment']);
+            const open = library.createDevelopmentAssignment;
+            assert.equal(open(), undefined);
+            assert.equal(open({enabled: false}), undefined);
+            const incomplete = {enabled: true, selector: {}, telnyx: {tablet: {}}};
+            assert.throws(() => open(incomplete), /Demo evidence unavailable/);
+            const {createAssignmentEffects} = require('./sales-demo/catalyst-effects');
+            assert.equal(typeof createAssignmentEffects, 'function');
+            for (const name of require('node:fs').readdirSync('.', {recursive: true})) {
+                if (name.endsWith('.js')) require('./' + name);
+            }
+        """)
+
+    def test_assignment_host_refuses_dependency_drift(self):
+        for sources in (builder.ASSIGNMENT_HOST_SOURCES - {builder.RECEIPT_SCHEMA},
+                        builder.ASSIGNMENT_HOST_SOURCES - {builder.TELNYX_HEADER},
+                        builder.ASSIGNMENT_HOST_SOURCES - {"sales-demo/development-assignment-inventory.js"},
+                        builder.ASSIGNMENT_HOST_SOURCES - {"sales-demo/telnyx-progress.js"},
+                        builder.ASSIGNMENT_HOST_SOURCES - {builder.TRANSPORT},
+                        builder.ASSIGNMENT_HOST_SOURCES | {builder.VOICE_COMMANDS}):
+            with patch.object(builder, "ASSIGNMENT_HOST_SOURCES", sources), self.assertRaises(SystemExit):
+                builder.assignment_host_files()
+        with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
+            builder.assignment_host_files()
+
+    def test_voice_library_loads_alone_with_only_the_visit_sender(self):
+        files = builder.voice_host_files()
+        self.assertEqual(files, builder.voice_host_files())
+        self.assertEqual(files.keys(), builder.VOICE_HOST_SOURCES)
+        self.assertIn(builder.RECEIPT_SCHEMA, files)
+        self.assertIn("sales-demo/notifications.js", files)
+        self.assertIn("sales-demo/telnyx-callbacks.js", files)
+        self.assertIn(builder.VOICE_COMMANDS, files)
+        self.assertIn(builder.TERMINAL_HANDOFF, files)
+        self.assertFalse(any(".." in Path(name).parts or Path(name).is_absolute()
+                             or name.endswith("-binding.json") or name.startswith((
+                                 "sales-demo/lead-", "sales-demo/alias-", "sales-demo/development-job/"))
+                             for name in files))
+        for name in ("index.js", "package.json", "catalyst-config.json", builder.ALIAS_HOST,
+                     builder.OPERATOR_ENTRY, builder.LINKED_READER, "sales-demo/development-receipt-reader.js"):
+            self.assertNotIn(name, files)
+        for library in (builder.alias_host_files(), builder.linked_reader_files()):
+            self.assertNotIn(builder.VOICE_HOST, library)
+            self.assertNotIn(builder.VOICE_PERMIT, library)
+            self.assertNotIn(builder.VOICE_COMMANDS, library)
+            self.assertNotIn(builder.VOICE_MAIL, library)
+        original = builder.linked_source(builder.VOICE_MAIL)
+        prefix = original.split(b"\nfunction createDevelopmentChallengeSender(", 1)[0]
+        self.assertIn(b"require('./alias-challenge-send')", original)
+        self.assertEqual(files[builder.VOICE_MAIL], prefix + b"\nmodule.exports = { createDevelopmentMailSender };\n")
+        self.smoke_library(files, """
+            const assert = require('node:assert/strict');
+            const library = require('./sales-demo/development-voice-host');
+            const mail = require('./sales-demo/development-mail-transport');
+            assert.deepEqual(Reflect.ownKeys(library), ['createDevelopmentVoiceHost']);
+            assert.equal(library.createDevelopmentVoiceHost(), undefined);
+            assert.deepEqual(Reflect.ownKeys(mail), ['createDevelopmentMailSender']);
+            assert.equal(typeof mail.createDevelopmentMailSender, 'function');
+        """)
+
+    def test_voice_library_refuses_export_and_dependency_drift(self):
+        original = builder.linked_source(builder.VOICE_MAIL)
+        for modified in (original + b"\n", original.replace(b"./alias-challenge-send", b"./other"),
+                         b"module.exports = {};\n" + original):
+            with self.assertRaisesRegex(SystemExit, "Unexpected Mail challenge export"):
+                builder.voice_mail_source(modified)
+        for sources in (builder.VOICE_HOST_SOURCES - {builder.RECEIPT_SCHEMA},
+                        builder.VOICE_HOST_SOURCES - {builder.TERMINAL_HANDOFF},
+                        builder.VOICE_HOST_SOURCES - {builder.VOICE_PERMIT},
+                        builder.VOICE_HOST_SOURCES - {builder.VOICE_COMMANDS},
+                        builder.VOICE_HOST_SOURCES - {builder.VOICE_MAIL},
+                        builder.VOICE_HOST_SOURCES | {"sales-demo/alias-challenge-send.js"}):
+            with patch.object(builder, "VOICE_HOST_SOURCES", sources), self.assertRaises(SystemExit):
+                builder.voice_host_files()
+        with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
+            builder.voice_host_files()
+
+    def test_terminal_job_loads_only_as_a_separate_unbound_library(self):
+        files = builder.terminal_job_files()
+        self.assertEqual(files, builder.terminal_job_files())
+        self.assertEqual(files.keys(), builder.TERMINAL_JOB_SOURCES)
+        private = {builder.TERMINAL_JOB, builder.TERMINAL_IDENTITY, builder.JOB_IDENTITY}
+        voice = builder.voice_host_files()
+        self.assertEqual(files.keys() - voice.keys(), private)
+        self.assertEqual({name: content for name, content in files.items() if name not in private}, voice)
+        self.assertEqual({name for name in files if name.startswith("sales-demo/development-job/")}, private)
+        for library in (builder.alias_host_files(), builder.assignment_host_files(), builder.linked_reader_files()):
+            self.assertTrue(library.keys().isdisjoint(private | {builder.TERMINAL_HANDOFF}))
+        self.smoke_library(files, """
+            const assert = require('node:assert/strict');
+            const library = require('./sales-demo/development-job/terminal');
+            assert.deepEqual(Reflect.ownKeys(library), ['createTerminalJob']);
+            assert.equal(library.createTerminalJob(), undefined);
+            const mail = require('./sales-demo/development-mail-transport');
+            assert.deepEqual(Reflect.ownKeys(mail), ['createDevelopmentMailSender']);
+        """)
+
+    def test_monitor_job_has_its_own_entry_and_no_settlement_handler(self):
+        files = builder.monitor_job_files()
+        self.assertEqual(files, builder.monitor_job_files())
+        self.assertEqual(files.keys(), builder.MONITOR_JOB_SOURCES)
+        private = {builder.MONITOR_JOB, builder.TERMINAL_IDENTITY, builder.JOB_IDENTITY}
+        self.assertEqual(files.keys() - builder.voice_host_files().keys(), private)
+        self.assertNotIn(builder.TERMINAL_JOB, files)
+        self.assertNotIn(builder.MONITOR_JOB, builder.terminal_job_files())
+        self.smoke_library(files, """
+            const assert = require('node:assert/strict');
+            const monitor = require('./sales-demo/development-job/monitor');
+            assert.deepEqual(Reflect.ownKeys(monitor), ['createMonitorJob']);
+            assert.equal(monitor.createMonitorJob(), undefined);
+            assert.equal(monitor.createMonitorJob({enabled: true, terminal: {}}), undefined);
+        """)
+        for sources in (builder.MONITOR_JOB_SOURCES - {builder.TERMINAL_IDENTITY},
+                        builder.MONITOR_JOB_SOURCES | {builder.TERMINAL_JOB}):
+            with patch.object(builder, "MONITOR_JOB_SOURCES", sources), self.assertRaises(SystemExit):
+                builder.monitor_job_files()
+
+    def test_terminal_job_refuses_missing_verifiers_or_an_extra_job(self):
+        for missing in (builder.TERMINAL_IDENTITY, builder.JOB_IDENTITY, builder.TERMINAL_HANDOFF,
+                        builder.VOICE_HOST, builder.TRANSPORT, builder.RECEIPT_SCHEMA):
+            sources = builder.TERMINAL_JOB_SOURCES - {missing}
+            with patch.object(builder, "TERMINAL_JOB_SOURCES", sources), self.assertRaises(SystemExit):
+                builder.terminal_job_files()
+        for extra in (builder.READER_ENTRY, builder.MAIL_CONNECTION_ENTRY, builder.OPERATOR_ENTRY):
+            sources = builder.TERMINAL_JOB_SOURCES | {extra}
+            with patch.object(builder, "TERMINAL_JOB_SOURCES", sources), self.assertRaises(SystemExit):
+                builder.terminal_job_files()
 
     def test_linked_reader_loads_from_only_its_reviewed_files(self):
         files = builder.linked_reader_files()
@@ -243,6 +558,8 @@ class DevelopmentBuildTests(unittest.TestCase):
         self.assertNotIn(builder.OPERATOR_ENTRY, files)
         self.assertNotIn(builder.RECEIPT_SCHEMA, builder.source_files(operator=True))
         self.assertNotIn(builder.LINKED_READER, builder.source_files(operator=True))
+        self.assertNotIn(builder.TELNYX_INVENTORY, builder.source_files(operator=True))
+        self.assertNotIn(builder.TELNYX_HEADER, builder.source_files(operator=True))
         self.assertFalse(any(name.endswith("-binding.json") for name in files))
         # A require-only smoke test misses the lazy SQLite dependency.
         script = """
@@ -255,14 +572,132 @@ class DevelopmentBuildTests(unittest.TestCase):
                 if (ledger.ownerVisit('unassigned') !== undefined) process.exit(1);
             }).catch(() => process.exit(1));
         """
-        node, env = builder.build_node()
+        self.smoke_library(files, script)
+
+    def test_linked_operator_requires_a_separate_pinned_host_and_keeps_the_practice_build(self):
+        raw = b"module.exports = Object.freeze({ resolveReader() { throw Error('unavailable'); } });"
+        binding = {"operator": OPERATOR, "hostSha256": hashlib.sha256(raw).hexdigest()}
+        for invalid in (OPERATOR, dict(binding, hostSha256="z" * 64), dict(binding, hostPath="other.js"),
+                        dict(binding, operator=dict(OPERATOR, origin="https://example.invalid"))):
+            with self.assertRaises(SystemExit):
+                builder.validate_binding(invalid, linked_operator=True)
+        with self.assertRaises(SystemExit):
+            builder.validate_binding(binding, operator=True)
         with tempfile.TemporaryDirectory() as folder:
-            for name, content in files.items():
-                path = Path(folder) / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(content)
-            subprocess.run([node, "--no-global-search-paths", "--permission", "--allow-fs-read=.", "-e", script],
-                           cwd=folder, env=env, check=True, timeout=15)
+            root = Path(folder)
+            source, output = root / "binding.json", root / "test.zip"
+            host = root / "linked-operator" / "private-display-host.js"
+            source.write_bytes(builder.encode(binding))
+            args = ["builder", "--linked-operator", "--binding", str(source), "--output", str(output)]
+
+            def manifest(files, stage, *modes):
+                self.assertNotIn(builder.PRIVATE_DISPLAY, files)
+                builder.add_manifest(files, *modes)
+
+            with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
+                    patch.object(builder, "package", manifest):
+                with self.assertRaisesRegex(SystemExit, "Missing reviewed"):
+                    builder.main()
+                host.parent.mkdir()
+                host.write_bytes(raw + b" ")
+                with self.assertRaisesRegex(SystemExit, "differs from"):
+                    builder.main()
+                self.assertFalse(output.exists())
+                for content in (b"require('./other')", b"require(name)", b"import('node:process')"):
+                    host.write_bytes(raw + content)
+                    with self.assertRaisesRegex(SystemExit, "Unexpected private display"):
+                        builder.private_display_host(hashlib.sha256(raw + content).hexdigest())
+                host.write_bytes(raw)
+                builder.main()
+            with zipfile.ZipFile(output) as archive:
+                files = {name: archive.read(name) for name in archive.namelist()}
+            self.assertEqual(files.keys(), builder.LINKED_SOURCES | {
+                builder.PRIVATE_DISPLAY, builder.LINKED_ENTRY, "index.js", "package-lock.json",
+                "package.json", "catalyst-config.json", "sales-demo/linked-operator-binding.json"})
+            self.assertEqual(files[builder.PRIVATE_DISPLAY], raw)
+            self.assertEqual(json.loads(files["sales-demo/linked-operator-binding.json"]), binding)
+            self.assertEqual(json.loads(files["catalyst-config.json"])["deployment"],
+                             {"name": "demo_operator", "type": "advancedio", "stack": "node24"})
+            self.assertIn(builder.LINKED_ENTRY.encode(), files["index.js"])
+            self.assertTrue(files.keys().isdisjoint({builder.OPERATOR_ENTRY, builder.VOICE_MAIL, builder.ALIAS_HOST,
+                                                     builder.READER_ENTRY, builder.VOICE_COMMANDS, builder.TERMINAL_JOB}))
+            for mode in ({"operator": True}, {"reader": True}, {"mail_connection": True}):
+                self.assertTrue(builder.source_files(**mode).keys().isdisjoint(
+                    {builder.PRIVATE_DISPLAY, builder.LINKED_ENTRY}))
+            self.smoke_library(files, """
+                const assert = require('node:assert/strict');
+                const entry = require('./index');
+                assert.equal(typeof entry, 'function');
+                const res = { setHeader() {}, end(body) { this.body = body; } };
+                entry({ method: 'GET', url: '/request' }, res).then(() => {
+                    assert.equal(res.statusCode, 503);
+                    assert.equal(res.body, 'Operator unavailable.');
+                    assert.ok(!require.cache[require.resolve('./sales-demo/private-display-host.js')]);
+                });
+            """)
+
+    def test_saved_lead_is_a_separate_opt_in_for_the_linked_operator_only(self):
+        display = b"module.exports = Object.freeze({ resolveReader() { throw Error(); } });"
+        lead = b"module.exports = Object.freeze({ resolveSelection() { throw Error(); } });"
+        saved = {"hostSha256": hashlib.sha256(lead).hexdigest(), "receiptKeySha256": "1" * 64,
+                 "eventKeySha256": "2" * 64}
+        binding = {"operator": OPERATOR, "hostSha256": hashlib.sha256(display).hexdigest(), "savedLead": saved}
+        for value in [None, {}, dict(saved, issue=True), dict(saved, receiptKeySha256=None),
+                      dict(saved, hostSha256=binding["hostSha256"]), dict(saved, eventKeySha256="1" * 64),
+                      dict(saved, hostSha256="A" * 64)]:
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                builder.validate_binding(dict(binding, savedLead=value), linked_operator=True)
+        for mode in ({"reader": True}, {"operator": True}, {"worker": "demo_assign_visit"}):
+            with self.assertRaises(SystemExit):
+                builder.source_files(**mode, saved_lead=True)
+        self.assertNotIn(builder.LEAD_SELECTION, builder.source_files(linked_operator=True))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, output = root / "binding.json", root / "test.zip"
+            source.write_bytes(builder.encode(binding))
+            hosts = root / "linked-operator"
+            hosts.mkdir()
+            (hosts / "private-display-host.js").write_bytes(display)
+            private = hosts / "private-lead-host.js"
+            args = ["builder", "--linked-operator", "--binding", str(source), "--output", str(output)]
+
+            def manifest(files, stage, *modes):
+                self.assertTrue(files.keys().isdisjoint({builder.PRIVATE_LEAD, builder.PRIVATE_DISPLAY}))
+                builder.add_manifest(files, *modes)
+
+            with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
+                    patch.object(builder, "package", manifest):
+                with self.assertRaisesRegex(SystemExit, "Missing reviewed private saved Lead"):
+                    builder.main()
+                private.write_bytes(lead + b" ")
+                with self.assertRaisesRegex(SystemExit, "differs from"):
+                    builder.main()
+                extra = lead + b"require('./writer');"
+                private.write_bytes(extra)
+                source.write_bytes(builder.encode(dict(binding, savedLead=dict(
+                    saved, hostSha256=hashlib.sha256(extra).hexdigest()))))
+                with self.assertRaisesRegex(SystemExit, "Unexpected private saved Lead dependency"):
+                    builder.main()
+                self.assertFalse(output.exists())
+                private.write_bytes(lead)
+                source.write_bytes(builder.encode(binding))
+                builder.main()
+            with zipfile.ZipFile(output) as archive:
+                files = {name: archive.read(name) for name in archive.namelist()}
+            self.assertEqual(files.keys(), builder.LINKED_SOURCES | {
+                builder.LEAD_SELECTION, builder.PRIVATE_LEAD, builder.PRIVATE_DISPLAY, builder.LINKED_ENTRY,
+                "index.js", "package-lock.json", "package.json", "catalyst-config.json",
+                "sales-demo/linked-operator-binding.json"})
+            self.assertEqual(files[builder.PRIVATE_LEAD], lead)
+            self.assertEqual(files[builder.PRIVATE_DISPLAY], display)
+            self.assertEqual(json.loads(files["sales-demo/linked-operator-binding.json"]), binding)
+            self.smoke_library(files, """
+                const assert = require('node:assert/strict');
+                assert.equal(typeof require('./index'), 'function');
+                assert.equal(typeof require('./sales-demo/lead-selection').createSavedLeadSelection, 'function');
+                assert.ok(!require.cache[require.resolve('./sales-demo/private-lead-host.js')]);
+                assert.ok(!require.cache[require.resolve('./sales-demo/private-display-host.js')]);
+            """)
 
     def test_reader_rejects_missing_schema_or_unrelated_entry(self):
         with patch.object(builder, "FORM1_VALIDATOR", "unapproved"):
@@ -326,6 +761,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                     self.assertEqual(names, sources | {
                         "index.js", "package.json", "package-lock.json", "catalyst-config.json", target,
                     })
+                    self.assertNotIn(builder.ASSIGNMENT_HOST, names)
                     self.assertEqual(archive.read("index.js"),
                                      f"'use strict';\nmodule.exports = require('./{entry}');\n".encode())
                     self.assertEqual({k for k in names if k.endswith("binding.json")}, {target})
@@ -342,6 +778,11 @@ class DevelopmentBuildTests(unittest.TestCase):
                     self.assertEqual(builder.JOB_IDENTITY in names, connection or reader)
                     self.assertEqual(builder.PROGRESS_ENTRY in names, progress)
                     self.assertEqual(builder.OPERATOR_ENTRY in names, operator)
+                    self.assertNotIn(builder.ALIAS_HOST, names)
+                    self.assertNotIn(builder.VOICE_HOST, names)
+                    self.assertNotIn(builder.VOICE_MAIL, names)
+                    self.assertTrue(names.isdisjoint({builder.TERMINAL_JOB, builder.TERMINAL_IDENTITY,
+                                                      builder.TERMINAL_HANDOFF}))
                     self.assertEqual("sales-demo/catalyst-effect-records.js" in names, not (enrollment or connection))
                     for isolated in ("development-mail", "development-mail-transport", "alias-review", "alias-webhook",
                                      "alias-challenge-send", "lead-visit"):

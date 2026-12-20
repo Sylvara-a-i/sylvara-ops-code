@@ -163,7 +163,7 @@ async function deliveryIntegration({unknownSend=false,unknownProjection=false,tr
    }else{
     const m=id===x.d.parent.id?x.d.parent:x.d.resources.get(id).metadata;
     data={id:m.id,type:'files',attributes:{name:m.name,parent_id:m.parentId,org_id:m.organizationId,
-     library_id:m.teamFolderId,is_folder:m.isFolder,storage_info:{size_in_bytes:m.sizeBytes}}};
+     library_id:m.teamFolderId,is_folder:m.isFolder,status:1,storage_info:{size_in_bytes:m.sizeBytes}}};
    }
    return new Response(JSON.stringify({data}),{headers:{'content-type':'application/vnd.api+json'}});
   }});

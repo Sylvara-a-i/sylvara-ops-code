@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { verifyReadback } = require('../lib/release-manifest');
+const { PROFILE, successorContract } = require('../lib/development-outbox');
 
 function value(name) {
   const index = process.argv.indexOf(name);
@@ -25,6 +26,7 @@ const profileContracts = Object.freeze({
   'canonical-seven': 'release-contract.json',
   'setup-journey': 'setup-journey-release-contract.json',
   'free-test-journey-core-v1': 'free-test-journey-core-v1-release-contract.json',
+  [PROFILE]: 'release-contract.json',
 });
 const profileNames = Object.freeze(Object.keys(profileContracts));
 
@@ -34,7 +36,8 @@ try {
   const profile = selectedProfiles[0] || 'canonical-seven';
   const contractFile = profileContracts[profile];
   if (!contractFile) throw new Error(`--profile must be one of: ${profileNames.join(', ')}.`);
-  const contract = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', contractFile), 'utf8'));
+  const base = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', contractFile), 'utf8'));
+  const contract = profile === PROFILE ? successorContract(base) : base;
   verifyReadback(loadJson('--manifest'), loadJson('--readback'), contract);
   process.stdout.write('release-readback-ok\n');
 } catch (error) {

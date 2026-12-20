@@ -90,9 +90,12 @@ without arguments. Expect `ManualRestorationObservedReportHeld` only when
 the signed inventories reconcile, the stop and rollback records agree
 and an independent observer confirms the original route is restored.
 Historical operator rollback evidence without a hold can only be inventoried.
-Every admission must have committed strictly before the hold. Reconcile
-a tie or a later seal even if the call never connected. Earlier calls can
-settle after the hold.
+Every admission seal and any connection must strictly predate the hold.
+Check a call connecting just before Stop, exactly at Stop and just after it
+with rollback completed later. Preserve the actual counts in all three
+cases. Only the first can pass restoration and proceed to Analytics.
+Reconcile a tied or later seal even if the call never connected. Calls
+admitted before Stop can still hang up and settle afterward.
 
 Carry the same inputs through staging, settlement, final source review
 and the [private draft reader](../revenue-desk-analytics/tools/read-reconciled-free-test-input.js).

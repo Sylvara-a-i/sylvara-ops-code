@@ -59,6 +59,16 @@ test('protected private bindings compose a frozen hook without credentials, sour
   assert.deepEqual(f.effects, none);
 });
 
+test('a successor on either side of an original private reporting package holds before any read', () => {
+  const f = fixture();
+  const factory = createReportingFactory(f.options);
+  f.runtimeConfig.tables.ANALYTICS_OUTBOX_TABLE = 'AnalyticsSyncOutboxV2';
+  assert.throws(() => factory(f.app, f.runtimeConfig, f.runtimeStore), REQUIRED);
+  f.config.tables.outbox = 'AnalyticsSyncOutboxV2';
+  assert.throws(() => createReportingFactory(f.options), REQUIRED);
+  assert.deepEqual(f.effects, none);
+});
+
 test('factory refuses wrong runtime identity and stale or malformed private acceptance before any read', () => {
   for (const field of ['environment', 'sourceRevision', 'projectId']) {
     const f = fixture();

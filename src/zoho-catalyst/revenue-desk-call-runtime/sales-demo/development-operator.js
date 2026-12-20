@@ -4,9 +4,9 @@ const { createHmac, randomBytes, randomUUID } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { readDevelopmentProof } = require('./development-delivery-proof');
-const { renderTablet, tabletHeaders, validAliasProjection } = require('./development-tablet');
-const { findLink } = require('./tablet-binding');
-const { insertOperatorOnce } = require('./catalyst-insert');
+const { renderTablet, renderVisitRecovery, tabletHeaders, validAliasProjection } = require('./development-tablet');
+const { findLink, linkAndSuccessor } = require('./tablet-binding');
+const { boundedInsert, insertOperatorOnce } = require('./catalyst-insert');
 const { companyPattern, hoursPattern } = require('./evidence');
 const { validateScenario, demoCompany, demoHours, demoArea } = require('./visit-scenarios');
 
@@ -65,6 +65,18 @@ function decodeVisit(row, operator, now) {
 }
 
 async function current(app, operator, now) {
+  return (await readJournal(app, operator, now)).state;
+}
+
+// A telephone worker needs both facts at the beginning of its check. It
+// still reads the journal independently after approval and before acting.
+async function currentWithLink(app, operator, projectId, now, timeoutMs, revision) {
+  const { state, link } = await readJournal(app, operator, now, { projectId, timeoutMs, revision });
+  requireState(link && state.visit?.expiresAt > now());
+  return { scope: { operator, projectId, ...state }, link };
+}
+
+async function readJournal(app, operator, now, phone) {
   async function one(sql) {
     const rows = unwrapRows(await io(() => app.zcql().executeZCQLQuery(sql)), EVENTS);
     requireState(rows.length <= 1);
@@ -77,14 +89,20 @@ async function current(app, operator, now) {
   let state = row ? decodeVisit(row, operator, now) : { revision: hash('visit-v1:' + operator), visit: null };
   for (let step = 0; step < 4; step++) {
     requireState(HEX.test(state.revision));
-    const successor = await one("SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '" + state.revision + "' LIMIT 2");
+    // A tied head may precede the expected visit. Walk past it without
+    // looking up another visit's link. Never carry a link across revisions.
+    const includeLink = phone && state.visit && (phone.revision === undefined || phone.revision === state.revision);
+    const { successor, link } = includeLink
+      ? await linkAndSuccessor(app, { operator, projectId: phone.projectId, revision: state.revision },
+        Math.min(4500, phone.timeoutMs))
+      : { successor: await one("SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '" + state.revision + "' LIMIT 2") };
     if (!successor) {
       if (state.closed === 'stopped') {
         // A lone Stop row cannot certify which visit was closed.
         const { next } = await visitTransition(app, operator, state.previousRevision, now, 4500);
         requireState(next?.revision === state.revision && next.visit === null);
       }
-      return state;
+      return { state, link };
     }
     requireState(successor.OPERATION_KEY === state.revision);
     state = decodeVisit(successor, operator, now);
@@ -212,9 +230,9 @@ async function save(app, binding, state, row, now, insertVisit) {
   // Each attempt has a unique event ID, even when two tabs submit identical
   // details. Pin its revision before handing the row to the SDK.
   const expected = row.REVISION_KEY;
-  let outcome = 'unknown';
-  try { outcome = await io(() => insertVisit(Object.freeze({ app, projectId }), row)); }
-  catch { /* The insert may have committed. Read the journal without retrying it. */ }
+  const target = Object.freeze({ app, projectId });
+  const outcome = await boundedInsert({ bounded, insert: insertVisit, target, row, timeoutMs: 4500,
+    requireCurrent() { checkProject(app, binding); } });
   const head = await current(app, operator, now);
   requireState((outcome === 'success' || outcome === 'unknown')
     && head.revision === expected && head.previousRevision === state.revision);
@@ -523,10 +541,14 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     // practice independent of CRM until the operator explicitly asks.
     const reviewPath = resolveLead && page === 'prepare' && !state.visit
       ? returnPath('lead-review', nonce, user.user_id, state.revision) : undefined;
+    // Start can finish before the private assignment Job. Reopen only the
+    // same browser's Start revision. This GET cannot assign a phone line.
+    const assignmentPath = page === 'request' && assignment === 'unassigned' && typeof readResult === 'function'
+      ? returnPath('request', nonce, user.user_id, state.revision) : undefined;
     const html = renderTablet({ page, basePath: BASE, now: renderedAt, visit: show ? state?.visit : null, reviewPath,
       visitRevision: show ? state?.revision : undefined, previousRevision: show ? state?.previousRevision : undefined,
       closed: show ? state?.closed : undefined,
-      displayRef: page === 'request' ? ref : undefined,
+      displayRef: page === 'request' ? ref : undefined, assignmentPath,
       proof: state && challenge(nonce, user.user_id, state, renderedAt), request: show ? request : null, notice,
       setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt,
       delivery, assignment, linkedUntil, officeProof, checkRef, receiptRef, leadProof, hasReader: typeof readResult === 'function' });
@@ -538,10 +560,13 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     if (hasLead && /^\/(?:server\/demo_operator\/)?lead-(?:review(?:\/[a-f0-9]{64})?|continue|prepare\/[a-f0-9]{64})$/.test(req.url)) {
       return res.end('Lead not confirmed. Check the original Lead and any prior request before continuing.');
     }
+    if (res.statusCode === 409 || res.statusCode === 503) {
+      const display = /^\/(?:server\/demo_operator\/)?display(?:\/|$)/.test(req.url);
+      return res.end(renderVisitRecovery(res.statusCode, display));
+    }
     return res.end(({ 403: 'Private sign-in required.', 404: 'Unavailable.', 400: 'Check the visit details.',
-      413: 'Visit details too long.', 409: 'Visit changed. Open the Visit tab again before continuing.' })[res.statusCode]
-      || 'State unconfirmed. Check Operations before taking another action.');
+      413: 'Visit details too long.' })[res.statusCode] || 'Unavailable.');
   }
 }
 
-module.exports = { handle, current, visitTransition };
+module.exports = { handle, current, currentWithLink, visitTransition };

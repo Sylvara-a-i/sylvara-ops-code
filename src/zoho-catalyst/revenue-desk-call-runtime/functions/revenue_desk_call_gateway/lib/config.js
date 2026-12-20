@@ -2,7 +2,7 @@
 
 const { validateSourceRevision, integer } = require('./validation');
 const { invariant } = require('./errors');
-const { ARTIFACT_SOURCE_REVISION, assertArtifactSourceRevision } = require('./source-revision');
+const { ARTIFACT_OUTBOX_TABLE, ARTIFACT_SOURCE_REVISION, assertArtifactSourceRevision } = require('./source-revision');
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const WORKER_JOB_POOL_NAME = 'RevenueDeskCallJobs';
@@ -24,7 +24,7 @@ const APPROVED_TABLES = Object.freeze({
   EVENT_RECEIPT_TABLE: 'RevenueDeskEventReceipts',
   CANONICAL_CALL_TABLE: 'RevenueDeskCalls',
   NOTIFICATION_TABLE: 'RevenueDeskNotifications',
-  ANALYTICS_OUTBOX_TABLE: 'AnalyticsSyncOutbox',
+  ANALYTICS_OUTBOX_TABLE: ARTIFACT_OUTBOX_TABLE,
   OPERATION_TABLE: 'CRMBillingOperations',
 });
 

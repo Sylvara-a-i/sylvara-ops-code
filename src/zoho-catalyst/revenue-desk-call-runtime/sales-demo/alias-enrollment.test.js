@@ -33,7 +33,8 @@ function fixture() {
       state.starts.push(options);
       return app;
     },
-    async insert(target, row) {
+    async insert(target, row, beforeWrite) {
+      state.beforePull?.(beforeWrite);
       state.writes.push(row);
       if (target.app !== app || target.projectId !== binding.projectId || !Object.isFrozen(target)
         || !Object.isFrozen(row)) throw new Error('wrong target');
@@ -146,6 +147,23 @@ test('simultaneous empty reads still allow only one winner across workers or on 
     assert.equal(f.rows.length, 1);
     assert.equal(f.writes.length, shared ? 1 : 2);
   }
+});
+
+test('expiry during enrollment login prevents the first body pull and spends the attempt', async () => {
+  const f = fixture();
+  let attempts = 0;
+  f.beforePull = check => {
+    assert.equal(check(), true);
+    attempts++;
+    f.at = binding.expiresAt;
+    check();
+  };
+  const worker = f.worker();
+  assert.equal(await post(worker), 409);
+  f.at = opensAt;
+  assert.equal(await post(worker), 409);
+  assert.equal(attempts, 1);
+  assert.equal(f.writes.length, 0);
 });
 
 test('lost replies reconcile only the complete immutable candidate and never repeat the local attempt', async () => {

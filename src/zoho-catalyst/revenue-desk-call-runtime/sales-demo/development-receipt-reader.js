@@ -6,6 +6,8 @@ const { createDemoMailEnvelope } = require('../launch-catch-handoff');
 const { createTelnyxRuntime } = require('./telnyx-runtime');
 const { callbackUrls } = require('./telnyx-callbacks');
 const { bindReceiptReadback } = require('./telnyx-route');
+const { bindInventory } = require('./development-telnyx-inventory');
+const { developmentSdkReady } = require('./catalyst-insert');
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { refreshReceipt } = require('./notifications');
 const { current } = require('./development-operator');
@@ -83,7 +85,7 @@ function receiptEffects(store, signal, active, checkInbox, aliasOnly) {
 // Private host composition only. Supply the returned function as readResult
 // to the authenticated operator. Never load these dependencies from an HTTP
 // request or install the telephone listener in the operator.
-function createReader(settings, readCandidate) {
+function createReader(settings, readCandidate, ready = developmentSdkReady) {
   if (settings?.enabled !== true) return undefined;
   const listener = readCandidate !== undefined;
   exact(settings, ['enabled', 'env', 'binding', 'now', 'timeoutMs', 'keySecret', 'eventSecret', 'plans',
@@ -108,7 +110,14 @@ function createReader(settings, readCandidate) {
   // Pin the connection before accepting a webhook. A receiver has its own
   // approval purpose, never an inbox grant or the display's authority.
   if (managed) check(mail.aliasOnly === true);
-  const account = managed ? bindReceiptReadback(settings, readCandidate) : null;
+  const selected = managed && Object.hasOwn(telnyx.readback, 'grant');
+  const selector = selected ? telnyx.readback.selector : undefined;
+  const inventory = selected ? bindInventory(settings, selector,
+    listener ? 'development_alias_v04' : 'development_receipt_v04', ready, requireTarget,
+    [readConfirmation, telnyx.readConsent, telnyx.callIndex.readEvidence, ...(listener ? [readCandidate] : [])]) : null;
+  if (selected) check(selector.projectId === projectId && selector.operator === operator);
+  const target = selected ? { ...settings, telnyx: { ...telnyx, readback: inventory.readback } } : settings;
+  const account = managed ? bindReceiptReadback(target, readCandidate) : null;
   const { readRoute, readConsent, callIndex } = account ?? telnyx;
   exact(callIndex, ['key', 'get', 'readEvidence']);
   const { auditor, readApproval } = tablet;
@@ -126,6 +135,7 @@ function createReader(settings, readCandidate) {
     && ['readAnsweredCall', 'readProgress', 'readProgressBatch', 'verify', 'verifyNotification',
       'reserveInboxCheck', 'readInboxClosed', 'commit', 'recordProgress'].every(name => typeof effects[name] === 'function'));
   function requireTarget() {
+    inventory?.current();
     account?.current();
     if (aliasOnly) {
       check(settings.telnyx === telnyx && telnyx.effects === effects);
@@ -159,6 +169,7 @@ function createReader(settings, readCandidate) {
     check((listener ? typeof recordArrival === 'function' : recordArrival === undefined)
       && typeof checkInbox === 'boolean' && !(aliasOnly && checkInbox) && signal instanceof AbortSignal
       && scope.projectId === projectId && scope.operator === operator);
+    if (selected) check(scope.revision === selector.revision && link.visitKey === selector.visitKey);
     const { route } = selectLinkedPlan(plans, keySecret, scope.visit, link.visitKey);
     check(route.expiresAt <= scope.visit.expiresAt);
     // Keep each page's shortest observed permission local to this replay.
@@ -244,13 +255,13 @@ function createReader(settings, readCandidate) {
   return Object.freeze(readResult);
 }
 
-function createDevelopmentReceiptReader(settings) {
-  return createReader(settings);
+function createDevelopmentReceiptReader(settings, ready) {
+  return createReader(settings, undefined, ready);
 }
 
 // Separate from the operator. A signed event can only corroborate the
 // already linked, active request after the full read-only replay succeeds.
-function createDevelopmentAliasReceiver(settings, qualification) {
+function createDevelopmentAliasReceiver(settings, qualification, ready) {
   if (settings?.enabled !== true) return undefined;
   const { binding, mail, telnyx, now, timeoutMs } = settings;
   const { operatorDigest: operator, job: { projectId } } = binding;
@@ -261,7 +272,7 @@ function createDevelopmentAliasReceiver(settings, qualification) {
   const { origin } = binding;
   const verifier = createAliasVerifier({ qualification, auditor, projectId, origin, mailFrom: from,
     qaMailbox: to, now, separateKeys: [settings.keySecret, settings.eventSecret, telnyx.callIndex.key].map(k => Buffer.from(k)) });
-  const read = createReader(settings, qualification.readCandidate);
+  const read = createReader(settings, qualification.readCandidate, ready);
   function active(signal) {
     verifier.active(signal);
     read.requireCurrent?.();

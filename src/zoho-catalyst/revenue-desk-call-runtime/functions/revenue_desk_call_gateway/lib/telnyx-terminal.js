@@ -6,7 +6,7 @@ const { KeyObject, randomUUID, verify } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { canonicalJson, sha256, callFact, deploymentFact, finalTestResultFact,
   normalizeFactTimestamps, createOutboxRow, readOutboxOwnership } = require('./analytics-outbox');
-const { buildCrmReportSummary, crmReportSourceSet, reportSummaryIdentity,
+const { buildCrmReportSummary, buildCrmReportOperation, crmReportSourceSet, reportSummaryIdentity,
   REPORT_SUMMARY_ACTION } = require('./crm-report-outbox');
 const { STOP_REASON_TO_CRM, ROLLBACK_CONTROL_REASON_TO_CRM } = require('./contracts');
 const { verifiedIntake, verifiedDisposition, projection } = require('./telnyx-intake');
@@ -14,6 +14,7 @@ const { keyedDigest, publicCorrelationId } = require('./security');
 const { invariant, RevenueDeskError } = require('./errors');
 const { assertStoppedReportEvidence } = require('./route-control-service');
 const { APPROVED_TABLES } = require('./config');
+const { TELNYX_REPORT_GROUPS } = require('./catalyst-store');
 const { assertExecutionTimingSupported, assertNotificationHandoffReady, isPlainObject } = require('./validation');
 
 const PURPOSE = 'telnyx_free_test_development_v1';
@@ -22,6 +23,16 @@ const JOURNAL_LIMIT = 100; // A full page cannot prove completeness.
 // Keep the exact verified cohort out of receipts and out of serializable
 // results. Only a successful, in-process final read can provide this proof.
 const privateCohorts = new WeakMap();
+const preparedChecks = new WeakMap();
+
+// A final insert can wait on SDK login. Recheck the exact original sources
+// under that transport's deadline without granting any reviewer a writer.
+async function recheckPreparedFinal(result) {
+  const check = preparedChecks.get(result);
+  requireEvidence(check);
+  preparedChecks.delete(result);
+  await check();
+}
 
 function takeTelnyxDraftCohort(result) {
   const cohort = privateCohorts.get(result);
@@ -129,7 +140,10 @@ function createTerminalReader(input, runtime) {
   const expectedSettlement = input.prepareForSettlementDigest;
   if (prepareFinal) requireEvidence(verifySettlement && digest(expectedSettlement));
   const reconcileFinal = Object.hasOwn(input, 'reconcileForFinalSourceDigest');
-  const { reconcileForFinalSourceDigest: expectedFinal, readCrmProjection } = input;
+  const inspectImport = Object.hasOwn(input, 'inspectForFinalSourceDigest');
+  const withFinal = inspectImport || reconcileFinal;
+  const expectedFinal = inspectImport ? input.inspectForFinalSourceDigest : input.reconcileForFinalSourceDigest;
+  const { readCrmProjection } = input;
   if (reconcileFinal) requireEvidence(verifySettlement && !prepareFinal && digest(expectedFinal)
     && typeof readCrmProjection === 'function'
     && ![readAdmissionInventory, readTerminalInventory, readCompleteScope, readSettledSources].includes(readCrmProjection));
@@ -150,7 +164,9 @@ function createTerminalReader(input, runtime) {
     && (!Object.hasOwn(input, 'reserveBatch') || (typeof reserveBatch === 'function' && reserveBatch !== authorize))
     && config.tables.ANALYTICS_OUTBOX_TABLE === APPROVED_TABLES.ANALYTICS_OUTBOX_TABLE
     && Object.isFrozen(config) && Object.isFrozen(config.tables));
-  if (automaticOnly) requireEvidence(inventoryOnly && !compareSources && !prepareSources);
+  if (inspectImport) requireEvidence((automaticOnly || manual) && verifySettlement && !prepareFinal
+    && !reconcileFinal && digest(expectedFinal));
+  if (automaticOnly) requireEvidence(inventoryOnly && (!compareSources || withFinal) && !prepareSources);
   if (automaticOnly || manual) exact(restoration, ['operatorKey', 'observerKey', 'originalRoute', 'readRestoration']);
   const intakeOnly = ['readIntake', 'readConfirmation', 'postalSnapshot'].some(name => Object.hasOwn(input, name));
   const dispositionOnly = ['readDisposition', 'readDispositionConfirmation'].some(name => Object.hasOwn(input, name));
@@ -173,6 +189,7 @@ function createTerminalReader(input, runtime) {
     ...(enqueue && Object.hasOwn(input, 'reserveBatch') ? ['reserveBatch'] : []),
     ...(verifySettlement ? ['readSettledSources'] : []),
     ...(prepareFinal ? ['prepareForSettlementDigest'] : []),
+    ...(inspectImport ? ['inspectForFinalSourceDigest'] : []),
     ...(reconcileFinal ? ['reconcileForFinalSourceDigest', 'readCrmProjection'] : []),
     ...(prepareSources ? ['prepareForInventoryDigest'] : [])]);
   if (compareSources) requireEvidence(typeof readCompleteScope === 'function'
@@ -451,10 +468,10 @@ function createTerminalReader(input, runtime) {
 
   // Never adopt an existing demo or Retell cohort, even with a matching
   // telephone line. The whole bounded Development partition must agree.
-  async function isolated(d, admitting = false) {
+  async function isolated(d, admitting = false, grouped = null) {
     const rows = await store.queryBounded(calls, 'DEPLOYMENT_ID', d.deploymentId, 'UPDATED_AT', JOURNAL_LIMIT);
-    const group = (kind, limit = JOURNAL_LIMIT) => store.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId,
-      'RECEIVED_AT', limit, { RECEIPT_KIND: kind });
+    const group = (kind, limit = JOURNAL_LIMIT) => grouped ? grouped[kind]
+      : store.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId, 'RECEIVED_AT', limit, { RECEIPT_KIND: kind });
     // One page of receipts can truncate even before the 25th connected call.
     // A hold can overlap a legitimate sealed admission. Check the hold at
     // admission and report boundaries. Let exact signed terminals settle
@@ -946,10 +963,28 @@ function createTerminalReader(input, runtime) {
     return d;
   }
 
-  async function inventoryRows(d) {
-    const snapshot = await isolated(d, true);
+  // Only a restored final report can use this selector. Each snapshot
+  // reads all three groups anew. Keep the exact stop-key and deployment
+  // reads independent, and never fall back after a full or ambiguous page.
+  async function reportGroups(d, admissionCount) {
+    if (!reconcileFinal || !restoredAt || !store.queryTelnyxReportGroup
+      || admissionCount * 3 >= JOURNAL_LIMIT) return null;
+    const groups = Object.create(null);
+    await Promise.all(['owners', 'calls', manual ? 'manual' : 'automatic'].map(async name => {
+      const kinds = TELNYX_REPORT_GROUPS[name];
+      const rows = await store.queryTelnyxReportGroup(d.deploymentId, name);
+      requireEvidence(Array.isArray(rows) && rows.length < JOURNAL_LIMIT && rows.every(row =>
+        row.DEPLOYMENT_ID === d.deploymentId && kinds.includes(row.RECEIPT_KIND)));
+      for (const kind of kinds) groups[kind] = rows.filter(row => row.RECEIPT_KIND === kind);
+    }));
+    return groups;
+  }
+
+  async function inventoryRows(d, admissionCount) {
+    const grouped = await reportGroups(d, admissionCount);
+    const snapshot = await isolated(d, true, grouped);
     if (manual) {
-      const claims = await store.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId,
+      const claims = grouped ? grouped.control_claim : await store.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId,
         'RECEIVED_AT', 2, { RECEIPT_KIND: 'control_claim' });
       const [claim] = claims;
       const heldAt = timestamp(snapshot.hold.RECEIVED_AT);
@@ -960,8 +995,9 @@ function createTerminalReader(input, runtime) {
     }
     // A later replay of the original result cannot resolve a signed dispute.
     // Check on both inventory passes without blocking terminal redelivery.
-    requireEvidence(!(await store.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId,
-      'RECEIVED_AT', 1, { RECEIPT_KIND: 'telnyx_dispute' })).length);
+    const disputes = grouped ? grouped.telnyx_dispute : await store.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId,
+      'RECEIVED_AT', 1, { RECEIPT_KIND: 'telnyx_dispute' });
+    requireEvidence(!disputes.length);
     const { rows, events, conversations, proofs, intakes, requests, owners } = snapshot;
     const receiptRows = [events, conversations, proofs, ...owners, intakes, requests].flat();
     if (manual) receiptRows.push(snapshot.hold, snapshot.claim);
@@ -979,7 +1015,7 @@ function createTerminalReader(input, runtime) {
   }
 
   async function recheckClosedInventory(d, deploymentRow, before, started, observedAt) {
-    const after = await inventoryRows(d);
+    const after = await inventoryRows(d, before.proofs.length);
     const fresh = await closedDeployment();
     // A manual stop begun before expiry can commit during either final
     // inventory pass without changing the deployment or the call journals.
@@ -1052,14 +1088,14 @@ function createTerminalReader(input, runtime) {
     const observed = await boundedRead(async signal => {
       const response = await readSettledSources(partition, { signal });
       exact(response, ['scope', 'observedAt', 'historyDigest', 'latest',
-        ...(reconcileFinal ? ['fullHistoryDigest', 'final', 'baseSettledAt'] : [])]);
+        ...(withFinal ? ['fullHistoryDigest', 'final', 'baseSettledAt'] : [])]);
       requireEvidence(Array.isArray(response.latest) && response.latest.length === expected.length);
       return structuredClone(response);
     }, Math.min(config.platformTimeoutMs, remainingMs));
     requireEvidence(Number.isSafeInteger(observed.observedAt) && observed.observedAt >= requested
       && observed.observedAt <= now() && digest(observed.historyDigest)
       && isDeepStrictEqual(observed.scope, partition) && isDeepStrictEqual(observed.latest, expected));
-    if (reconcileFinal) requireEvidence(digest(observed.fullHistoryDigest)
+    if (withFinal) requireEvidence(digest(observed.fullHistoryDigest)
       && observed.fullHistoryDigest !== observed.historyDigest
       && Number.isSafeInteger(observed.baseSettledAt) && observed.baseSettledAt <= started
       && Array.isArray(observed.final) && observed.final.length === 2 && observed.final.every(digest));
@@ -1106,7 +1142,7 @@ function createTerminalReader(input, runtime) {
 
   function finalSources(d, deployment, facts, sourceVersions, settled, started) {
     const testEndReason = STOP_REASON_TO_CRM.get(d.stopReason) || ROLLBACK_CONTROL_REASON_TO_CRM.get(d.stopReason);
-    requireEvidence((reconcileFinal || settled.settlementDigest === expectedSettlement) && testEndReason);
+    requireEvidence((withFinal || settled.settlementDigest === expectedSettlement) && testEndReason);
     requireCompleteIntake(deployment, facts, sourceVersions, settled.callbackRequests);
     const count = predicate => facts.filter(predicate).length;
     const report = {
@@ -1139,13 +1175,15 @@ function createTerminalReader(input, runtime) {
     };
     const finalResultCandidate = createOutboxRow('final_test_result', finalTestResultFact(config, d, d.row, report),
       new Date(started).toISOString());
-    const crmSummaryCandidate = buildCrmReportSummary(config, d, report);
-    // Bind private review to immutable content only. Never issue a CRM
-    // operation key, enqueue a Pending row or mark reconciliation complete.
+    // Only the private post-import inspection builds an operation template.
+    // Neither the pre-import preview nor the draft reader receives one.
+    const operation = inspectImport && buildCrmReportOperation(config, d, report, new Date(started).toISOString());
+    const crmSummaryCandidate = inspectImport ? operation.summary : buildCrmReportSummary(config, d, report);
     const finalSourceDigest = seal('final-source-review', settled.settlementDigest, finalResultCandidate.OUTBOX_KEY,
       finalResultCandidate.PAYLOAD_HASH, sha256(canonicalJson(crmSummaryCandidate)));
-    if (reconcileFinal) requireEvidence(finalSourceDigest === expectedFinal);
+    if (withFinal) requireEvidence(finalSourceDigest === expectedFinal);
     return Object.freeze({ ...settled, status: 'FinalSourcesPreparedReportHeld',
+      ...(inspectImport ? { operation: Object.freeze(operation.row) } : {}),
       finalResultCandidate, crmSummaryCandidate, finalSourceDigest });
   }
 
@@ -1207,23 +1245,26 @@ function createTerminalReader(input, runtime) {
     const settled = verifySettlement && Object.freeze({ ...result, status: 'AnalyticsSourcesSettledReportHeld', reportSourceDigest,
       callbackRequests, settlementDigest: seal('settled-sources', reportSourceDigest, history.historyDigest,
         JSON.stringify(callbackRequests)) });
-    // Only this dedicated mode can accept a final. Rebuild both candidates
-    // from the original cohort and recheck the private review before CRM.
-    let crmDigest, finalResult;
-    if (reconcileFinal) {
-      const { finalResultCandidate: final, crmSummaryCandidate: summary } =
-        finalSources(d, deployment, facts, sourceSet.sourceVersions, settled, started);
+    // Both post-import modes rebuild the same reviewed facts. Only the
+    // independent completed-operation reader may issue draft evidence.
+    let crmDigest, finalResult, imported;
+    if (withFinal) {
+      imported = finalSources(d, deployment, facts, sourceSet.sourceVersions, settled, started);
+      const { finalResultCandidate: final, crmSummaryCandidate: summary } = imported;
       requireEvidence(isDeepStrictEqual(history.final, [final.OUTBOX_KEY, final.PAYLOAD_HASH]));
       const readyAt = Math.max(timestamp(summary.testEndAt), timestamp(final.SOURCE_MODIFIED_AT), history.baseSettledAt);
-      crmDigest = await crmReadback(summary, started, readyAt);
+      if (reconcileFinal) crmDigest = await crmReadback(summary, started, readyAt);
       finalResult = Object.freeze(stored(final.PAYLOAD_JSON));
       await comparePartition(partition, 'final_test_result', [finalResult], started);
-      requireEvidence(crmDigest === await crmReadback(summary, started, readyAt));
+      if (reconcileFinal) requireEvidence(crmDigest === await crmReadback(summary, started, readyAt));
     } else await comparePartition(partition, 'final_test_result', [], started);
     if (verifySettlement) requireEvidence(isDeepStrictEqual(history, await settledHistory(partition, expected, started)));
     const { fresh, finished } = await recheckClosedInventory(d, deploymentRow, before, started, observedAt);
     if (!verifySettlement) return Object.freeze({ ...result, status: 'AnalyticsSourcesMatchedReportHeld',
       reportSourceDigest });
+    if (inspectImport) return Object.freeze({ status: 'FinalImportVerifiedReportHeld',
+      inventoryDigest: result.inventoryDigest, settlementDigest: settled.settlementDigest,
+      finalSourceDigest: expectedFinal, fullHistoryDigest: history.fullHistoryDigest, operation: imported.operation });
     if (reconcileFinal) {
       const verified = Object.freeze({ ...settled, status: 'FinalSourcesReconciledReportHeld',
         finalSourceDigest: expectedFinal,
@@ -1234,7 +1275,19 @@ function createTerminalReader(input, runtime) {
         calls: Object.freeze(facts.map(fact => Object.freeze(fact))) }));
       return verified;
     }
-    return prepareFinal ? finalSources(fresh, deployment, facts, sourceSet.sourceVersions, settled, started) : settled;
+    if (!prepareFinal) return settled;
+    const prepared = finalSources(fresh, deployment, facts, sourceSet.sourceVersions, settled, started);
+    preparedChecks.set(prepared, async () => {
+      const [latest] = await Promise.all([
+        settledHistory(partition, expected, started),
+        comparePartition(partition, 'deployment', [deployment], started),
+        comparePartition(partition, 'call', facts, started),
+        comparePartition(partition, 'final_test_result', [], started),
+        recheckClosedInventory(d, deploymentRow, before, started, observedAt),
+      ]);
+      requireEvidence(isDeepStrictEqual(latest, history));
+    });
+    return prepared;
   }
 
   // This inventory pass is read-only. Neither source learns our count, call
@@ -1245,21 +1298,36 @@ function createTerminalReader(input, runtime) {
     const d = await closedDeployment();
     if (restoredAt) requireEvidence(d.coverageMode === 'AfterHoursOnly');
     const deploymentRow = structuredClone(d.row);
-    const before = structuredClone(await inventoryRows(d));
-    const started = now();
-    const reference = { scope, challenge: sha256(randomUUID()), stoppedAt: d.stoppedAt, stopReason: d.stopReason };
-    const [admissions, terminals] = await Promise.all([
-      signedRead(readAdmissionInventory, admissionKey, 'admission_inventory', INVENTORY,
-        reference, config.platformTimeoutMs, ADMISSION),
-      signedRead(readTerminalInventory, terminalKey, 'terminal_inventory', INVENTORY,
-        reference, config.platformTimeoutMs, TERMINAL),
-    ]);
-    for (const { facts } of [admissions, terminals]) {
-      requireEvidence(Object.keys(reference).every(key => facts[key] === reference[key])
-        && facts.status === 'closed_complete' && facts.count === before.proofs.length
-        && Number.isSafeInteger(facts.observedAt) && facts.observedAt >= started && facts.observedAt <= now());
+    // Even a disconnected admission owns three receipts. Size the query
+    // from the full admission partition, never the connected-call count.
+    // Choose the existing per-kind path up front for 34–99 admissions.
+    let admissionsPage = null;
+    if (reconcileFinal && restoredAt && store.queryTelnyxReportGroup) {
+      admissionsPage = structuredClone(await store.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId,
+        'RECEIVED_AT', JOURNAL_LIMIT, { RECEIPT_KIND: 'telnyx_admission' }));
+      requireEvidence(Array.isArray(admissionsPage) && admissionsPage.length < JOURNAL_LIMIT);
     }
+    const before = structuredClone(await inventoryRows(d, admissionsPage?.length));
+    if (admissionsPage) requireEvidence(isDeepStrictEqual(admissionsPage, before.proofs));
+    const started = now();
+    async function readJournals(since) {
+      const reference = { scope, challenge: sha256(randomUUID()), stoppedAt: d.stoppedAt, stopReason: d.stopReason };
+      const journals = await Promise.all([
+        signedRead(readAdmissionInventory, admissionKey, 'admission_inventory', INVENTORY,
+          reference, config.platformTimeoutMs, ADMISSION),
+        signedRead(readTerminalInventory, terminalKey, 'terminal_inventory', INVENTORY,
+          reference, config.platformTimeoutMs, TERMINAL),
+      ]);
+      for (const { facts } of journals) {
+        requireEvidence(Object.keys(reference).every(key => facts[key] === reference[key])
+          && facts.status === 'closed_complete' && facts.count === before.proofs.length
+          && Number.isSafeInteger(facts.observedAt) && facts.observedAt >= since && facts.observedAt <= now());
+      }
+      return journals;
+    }
+    const [admissions, terminals] = await readJournals(started);
     const { rows, events, conversations, proofs, intakes, requests, owners } = before;
+    const heldAt = manual ? timestamp(before.hold.RECEIVED_AT) : null;
     const remaining = new Set(d.countedCallKeys);
     const byAdmission = new Map(terminals.entries.map(row => [row.admissionDigest, row]));
     const windows = new Map();
@@ -1278,10 +1346,9 @@ function createTerminalReader(input, runtime) {
       requireEvidence(terminal && terminal.disconnectedAt <= terminals.facts.observedAt);
       const proof = verifyOriginal(entry, d, take(proofs, entry.proofKey),
         entry.ownerKeys.map((key, i) => take(owners[i], key)));
-      // A seal can be committed while the hold insert is in flight. Settle
-      // that terminal, but only report admissions proven before the hold,
-      // even when the final revocation followed later or no call connected.
-      if (manual) requireEvidence(proof.committedAt < timestamp(before.hold.RECEIVED_AT));
+      // Final revocation can lag Stop. Both the seal and any connection
+      // must predate the hold, even if hangup and settlement follow it.
+      if (manual) requireEvidence(proof.committedAt < heldAt);
       const pair = terminalFacts(entry, d, proof, terminal);
       if (terminal.status === DISCONNECTED) {
         noConnectedWork(before, entry.callKey);
@@ -1290,6 +1357,7 @@ function createTerminalReader(input, runtime) {
         identities.push([entry.callKey, settled.PAYLOAD_FINGERPRINT]);
         continue;
       }
+      if (manual) requireEvidence(terminal.connectedAt < heldAt);
       requireEvidence(remaining.delete(entry.callKey) && terminal.conversationEndedAt <= terminals.facts.observedAt);
       const { event, conversation } = pair;
       immutable(take(conversations, conversation.EVENT_KEY), conversation);
@@ -1330,14 +1398,26 @@ function createTerminalReader(input, runtime) {
       requireEvidence(at >= observedAt && at - started <= config.maxSignatureAgeMs);
       observedAt = await restoredAt(stopRef, at);
     }
+    if (automaticOnly && reconcileFinal) {
+      // Keep both signed challenges when folding automatic restoration
+      // into reconciliation. The second journal must still describe the
+      // exact restored cohort before reading its imported facts.
+      const at = now();
+      requireEvidence(at >= observedAt && at - started <= config.maxSignatureAgeMs);
+      const [freshAdmissions, freshTerminals] = await readJournals(at);
+      const contents = journal => journal.entries.map(entry => canonicalJson(entry)).sort();
+      requireEvidence(isDeepStrictEqual(contents(admissions), contents(freshAdmissions))
+        && isDeepStrictEqual(contents(terminals), contents(freshTerminals)));
+      observedAt = Math.max(freshAdmissions.facts.observedAt, freshTerminals.facts.observedAt);
+    }
     // Bracket all signed observations with one pair of complete local reads.
     await recheckClosedInventory(d, deploymentRow, before, started, observedAt);
     if (enqueue) return {
-      result, started, observedAt, deploymentRow, hold: before.hold,
+      result, started, observedAt, deploymentRow, before,
       candidates: await reportSources(d, deploymentRow, deployment, before, started, observedAt, result),
       recheck: () => recheckClosedInventory(d, deploymentRow, before, started, observedAt),
     };
-    if (automaticOnly) return Object.freeze({ ...result, status: 'AutomaticRestorationObservedReportHeld' });
+    if (automaticOnly && !withFinal) return Object.freeze({ ...result, status: 'AutomaticRestorationObservedReportHeld' });
     if (manual && !compareSources && !prepareSources) {
       return Object.freeze({ ...result, status: 'ManualRestorationObservedReportHeld' });
     }
@@ -1358,7 +1438,7 @@ function createTerminalReader(input, runtime) {
       requireEvidence(!args.length && (!write || !attempted));
       if (write) attempted = true;
       let grant = reference;
-      const { candidates, result, started, observedAt, deploymentRow, hold, recheck } = await reconcileInventory();
+      const { candidates, result, started, observedAt, deploymentRow, before, recheck } = await reconcileInventory();
       const expected = new Map(candidates.map(row => [row.OUTBOX_KEY, row]));
       requireEvidence(expected.size === result.connectedCalls + 1 && expected.size < JOURNAL_LIMIT);
       const owners = new Map();
@@ -1395,7 +1475,7 @@ function createTerminalReader(input, runtime) {
           await store.unique(config.tables.DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', pin.deploymentId)));
         requireEvidence(!(await store.queryBounded(receipts, 'DEPLOYMENT_ID', pin.deploymentId,
           'RECEIVED_AT', 1, { RECEIPT_KIND: 'telnyx_dispute' })).length
-          && isDeepStrictEqual(await readHold(), hold));
+          && isDeepStrictEqual(await readHold(), before.hold));
         const end = now();
         requireEvidence(end >= at && end - started <= config.maxSignatureAgeMs);
         return true;
@@ -1429,6 +1509,32 @@ function createTerminalReader(input, runtime) {
             await inspect(false);
             requireEvidence(missing.every(row => !owners.has(row.OUTBOX_KEY)));
             return current();
+          }, async (signal, permitted) => {
+            // The full review brackets the write. After SDK login, recheck
+            // mutable state in one parallel pass, then read the same grant
+            // under the remaining send deadline. Never reserve it again.
+            const at = now();
+            requireEvidence(at >= observedAt && at - started <= config.maxSignatureAgeMs && permitted());
+            const [row, dispute, hold, records, notifications, claims] = await Promise.all([
+              store.unique(config.tables.DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', pin.deploymentId),
+              store.queryBounded(receipts, 'DEPLOYMENT_ID', pin.deploymentId,
+                'RECEIVED_AT', 1, { RECEIPT_KIND: 'telnyx_dispute' }),
+              readHold(),
+              store.queryBounded(calls, 'DEPLOYMENT_ID', pin.deploymentId, 'UPDATED_AT', JOURNAL_LIMIT),
+              store.queryBounded(config.tables.NOTIFICATION_TABLE, 'DEPLOYMENT_ID', pin.deploymentId, 'UPDATED_AT', 1),
+              manual ? store.queryBounded(receipts, 'DEPLOYMENT_ID', pin.deploymentId,
+                'RECEIVED_AT', 2, { RECEIPT_KIND: 'control_claim' }) : [],
+              inspect(false),
+            ]);
+            requireEvidence(isDeepStrictEqual(row, deploymentRow) && !dispute.length
+              && isDeepStrictEqual(hold, before.hold) && isDeepStrictEqual(records, before.rows)
+              && !notifications.length && (!manual || isDeepStrictEqual(claims, [before.claim]))
+              && missing.every(item => !owners.has(item.OUTBOX_KEY)));
+            const checked = now();
+            requireEvidence(checked >= at && checked - started <= config.maxSignatureAgeMs && permitted());
+            requireEvidence(await authorize({ ...grant, signal }) === true);
+            const end = now();
+            return end >= checked && end - started <= config.maxSignatureAgeMs;
           });
         } catch (error) {
           // A concurrent owner cannot clear a pre-dispatch denial. Only
@@ -1461,7 +1567,8 @@ function createTerminalReader(input, runtime) {
   }
   if (enqueue) return outboxHandoff();
   if (stopOnly) return stopReader();
-  if (automaticOnly) return Object.freeze({ observeAutomaticRestoration: reconcileInventory });
+  if (inspectImport) return Object.freeze({ inspectImportedFinal: reconcileInventory });
+  if (automaticOnly && !reconcileFinal) return Object.freeze({ observeAutomaticRestoration: reconcileInventory });
   if (intakeOnly) return Object.freeze({ recordIntake });
   if (dispositionOnly) return Object.freeze({ recordDisposition: recordIntake });
   if (reconcileFinal) return Object.freeze({ reconcileFinalSources: reconcileInventory });
@@ -1473,4 +1580,4 @@ function createTerminalReader(input, runtime) {
   return Object.freeze(inventoryOnly ? { reconcileInventory } : { admit, settle });
 }
 
-module.exports = { createTerminalReader, takeTelnyxDraftCohort };
+module.exports = { createTerminalReader, takeTelnyxDraftCohort, recheckPreparedFinal };

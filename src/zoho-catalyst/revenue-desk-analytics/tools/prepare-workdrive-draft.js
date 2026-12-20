@@ -2,13 +2,28 @@
 
 const crypto = require('node:crypto');
 const { canonicalJson } = require('../functions/analytics_sync/lib/facts');
-const { isPreparedFreeTestDocument, MAX_DOCUMENT_BYTES, REVIEW_STATE, pdfDocumentIdentity, preparePdfFromSource } = require('./prepare-free-test-draft');
+const { isPreparedFreeTestDocument, isArchiveDocument, MAX_DOCUMENT_BYTES,
+  REVIEW_STATE, pdfDocumentIdentity, preparePdfFromSource } = require('./prepare-free-test-draft');
 const HASH = /^[a-f0-9]{64}$/;
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 function fail() { throw Object.assign(new Error('WORKDRIVE_DRAFT_RECONCILIATION_REQUIRED'),
   { code: 'WORKDRIVE_DRAFT_RECONCILIATION_REQUIRED' }); }
 const same = (a, b) => canonicalJson(a) === canonicalJson(b);
+
+function requireDraftDestination(binding, scope, at) {
+  if (!binding || !same(binding.scope, scope)
+    || binding.environment !== 'development' || binding.company !== 'Sylvara'
+    || !['parentId', 'parentParentId', 'organizationId', 'teamFolderId', 'writerId'].every(k =>
+      typeof binding[k] === 'string' && ID.test(binding[k]))
+    || !['clientId', 'deploymentId'].every(k =>
+      typeof binding[k] === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(binding[k]))
+    || !HASH.test(binding.accessApprovalDigest) || !HASH.test(binding.retentionApprovalDigest)
+    || !HASH.test(binding.contractQualificationDigest)
+    || binding.externalSharing !== false || binding.ownerReviewRequired !== true
+    || !Number.isSafeInteger(binding.verifiedAt) || binding.verifiedAt > at
+    || !Number.isSafeInteger(binding.expiresAt) || binding.expiresAt <= at) fail();
+}
 
 /** Durable, immutable generation on WorkDrive using the existing ReportRuns index.
  * A filename is never a lock. A unique durable intent and CAS fence authorize ONE
@@ -17,32 +32,28 @@ const same = (a, b) => canonicalJson(a) === canonicalJson(b);
  * Reconciliation may recover an exact version/receipt; it never overwrites,
  * shares, sends, deletes or treats cancellation as remote rollback.
  */
-function createWorkDriveDraftWriter({ reportRunStore: runs, workdrive, readDestinationBinding,
+function createWorkDriveDraftWriter({ reportRunStore: runs, workdrive, readDestinationBinding, archive,
   now = Date.now, ownerId = crypto.randomUUID, leaseMs = 120000 } = {}) {
   if (!runs || !workdrive || typeof readDestinationBinding !== 'function'
     || typeof now !== 'function' || typeof ownerId !== 'function'
     || !Number.isSafeInteger(leaseMs) || leaseMs < 1000 || leaseMs > 300000) fail();
+  // The delivery reader requires REVIEW_STATE. Even a verified archive
+  // receipt is forever ineligible for that selection.
+  const reviewState = archive ? 'telnyx_private_review_archive_only' : REVIEW_STATE;
+  const allowed = doc => archive ? isArchiveDocument(doc, archive) : isPreparedFreeTestDocument(doc);
 
   const write = async function prepareWorkDriveDraft(prepared, options = {}) {
     try {
       const active = () => { options.budget?.assertActive(); if (options.signal?.aborted) fail(); };
       active();
-      if (!isPreparedFreeTestDocument(prepared)) fail();
+      if (!allowed(prepared) || (archive && prepared.format !== 'pdf')) fail();
       // Buffers cannot be frozen: take a private copy and verify its immutable hash.
       const bytes = Buffer.from(prepared.document);
       if (bytes.length < 1 || bytes.length > MAX_DOCUMENT_BYTES
         || sha256(bytes) !== prepared.documentSha256 || !HASH.test(prepared.generationKey)) fail();
-      const binding = structuredClone(await readDestinationBinding(prepared.scope, options));
+      const binding = structuredClone(archive ? archive.destination : await readDestinationBinding(prepared.scope, options));
       active();
-      if (!binding || !same(binding.scope, prepared.scope)
-        || binding.environment !== 'development' || binding.company !== 'Sylvara'
-        || !['parentId', 'parentParentId', 'organizationId', 'teamFolderId', 'writerId'].every(k => ID.test(binding[k]))
-        || !['clientId', 'deploymentId'].every(k => /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(binding[k]))
-        || !HASH.test(binding.accessApprovalDigest) || !HASH.test(binding.retentionApprovalDigest)
-        || !HASH.test(binding.contractQualificationDigest)
-        || binding.externalSharing !== false || binding.ownerReviewRequired !== true
-        || !Number.isSafeInteger(binding.verifiedAt) || binding.verifiedAt > now()
-        || !Number.isSafeInteger(binding.expiresAt) || binding.expiresAt <= now()) fail();
+      requireDraftDestination(binding, prepared.scope, now());
       // The private binding resolver authenticates company/CRM ownership, access,
       // retention and Connection identity. Resource metadata independently guards
       // the selected exact parent; a folder's friendly name is not that evidence.
@@ -111,6 +122,7 @@ function createWorkDriveDraftWriter({ reportRunStore: runs, workdrive, readDesti
         if (!row || row.state.owner !== owner) fail();
         // Persisted before dispatch. No catch path can reset this phase or upload
         // again; a cancelled/failed request may still finish remotely.
+        if (archive) await archive.check('upload');
         await workdrive.upload({ parentId: binding.parentId, filename, bytes }, options);
         active();
       }
@@ -129,7 +141,7 @@ function createWorkDriveDraftWriter({ reportRunStore: runs, workdrive, readDesti
       if (!Array.isArray(versions) || !versions.length) fail();
       let version;
       if (row.state.phase === 'verified') {
-        if (!receipt || receipt.resourceId !== candidate.id || receipt.status !== REVIEW_STATE
+        if (!receipt || receipt.resourceId !== candidate.id || receipt.status !== reviewState
           || receipt.documentSha256 !== prepared.documentSha256) fail();
         const selected = versions.filter(item => item.versionId === receipt.versionId
           && item.versionNumber === receipt.versionNumber);
@@ -155,7 +167,7 @@ function createWorkDriveDraftWriter({ reportRunStore: runs, workdrive, readDesti
       if (!same(after, candidate)) fail();
       const nextReceipt = { resourceId: candidate.id, versionId: version.versionId,
         versionNumber: version.versionNumber, documentSha256: prepared.documentSha256,
-        parentId: binding.parentId, status: REVIEW_STATE };
+        parentId: binding.parentId, status: reviewState };
       if (receipt && !same(receipt, nextReceipt)) fail();
       if (row.state.phase !== 'verified') {
         const saved = await runs.compareAndSwap(row, { ...row.state, phase: 'verified', receipt: nextReceipt }, options);
@@ -181,6 +193,7 @@ function createWorkDriveDraftWriter({ reportRunStore: runs, workdrive, readDesti
     try {
       const active = () => { options.budget?.assertActive(); if (options.signal?.aborted) fail(); };
       active();
+      if (!allowed(source)) fail();
       const expected = pdfDocumentIdentity(source, renderer);
       const key = sha256(`workdrive-draft-v1\0${expected.generationKey}`);
       const row = await runs.get(key, options);
@@ -237,12 +250,12 @@ function createWorkDriveDraftWriter({ reportRunStore: runs, workdrive, readDesti
         || version.resourceId !== candidate.id || version.sizeBytes !== identity.byteLength
         || (row.state.phase === 'verified' && (receipt.resourceId !== candidate.id
           || receipt.documentSha256 !== identity.documentSha256 || receipt.parentId !== binding.parentId
-          || receipt.status !== REVIEW_STATE))) fail();
+          || receipt.status !== reviewState))) fail();
       const bytes = await workdrive.downloadVersion(candidate.id,
         { versionId: version.versionId, versionNumber: version.versionNumber }, options);
       active();
       if (!Buffer.isBuffer(bytes) || bytes.length !== identity.byteLength || sha256(bytes) !== identity.documentSha256) fail();
-      const document = preparePdfFromSource(source, renderer, bytes);
+      const document = preparePdfFromSource(source, renderer, bytes, archive);
       const result = await write(document, options);
       active();
       return Object.freeze({ document, result });
@@ -252,4 +265,4 @@ function createWorkDriveDraftWriter({ reportRunStore: runs, workdrive, readDesti
   return Object.freeze(write);
 }
 
-module.exports = { createWorkDriveDraftWriter };
+module.exports = { createWorkDriveDraftWriter, requireDraftDestination };

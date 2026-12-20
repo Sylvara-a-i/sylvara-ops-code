@@ -4,6 +4,11 @@ const { AnalyticsSyncError } = require('./errors');
 const { inlinePdfFonts } = require('./pdf-fonts');
 
 const VERSION = 'smartbrowz-native-inter41-v1';
+// A copied render method and version cannot identify the reviewed project.
+const rendererProjects = new WeakMap();
+function isNativePdfRendererForProject(renderer, projectId) {
+  return rendererProjects.has(renderer) && rendererProjects.get(renderer) === projectId;
+}
 const API_ORIGIN = 'https://api.catalyst.zoho.com';
 const MAX_HTML_BYTES = 600 * 1024;
 const MAX_REQUEST_BYTES = 1024 * 1024;
@@ -75,7 +80,7 @@ function createNativePdfRenderer({ binding, authorizationProvider,
   const config = validatePdfRendererBinding(binding);
   requireValid(typeof authorizationProvider === 'function' && typeof fetchImpl === 'function'
     && typeof now === 'function');
-  return Object.freeze({ version: VERSION, qualificationDigest: config.qualificationDigest,
+  const renderer = Object.freeze({ version: VERSION, qualificationDigest: config.qualificationDigest,
     async render(input) {
       requireValid(plain(input) && Object.keys(input).every(k => ['html', 'revisionAt', 'signal'].includes(k))
         && Number.isSafeInteger(input.revisionAt) && input.revisionAt >= 0
@@ -171,6 +176,8 @@ function createNativePdfRenderer({ binding, authorizationProvider,
       }
     },
   });
+  rendererProjects.set(renderer, config.projectId);
+  return renderer;
 }
 
 /** Runtime-only documented AdminScope Connection boundary. Construction reads
@@ -198,5 +205,5 @@ function createManagedPdfRenderer({ app, binding, fetchImpl = globalThis.fetch, 
   return createNativePdfRenderer({ binding: config, authorizationProvider, fetchImpl, now });
 }
 
-module.exports = { createNativePdfRenderer, createManagedPdfRenderer, validatePdfRendererBinding,
+module.exports = { createNativePdfRenderer, createManagedPdfRenderer, validatePdfRendererBinding, isNativePdfRendererForProject,
   preparePdfPayload, VERSION, MAX_HTML_BYTES, MAX_REQUEST_BYTES, MAX_PDF_BYTES };

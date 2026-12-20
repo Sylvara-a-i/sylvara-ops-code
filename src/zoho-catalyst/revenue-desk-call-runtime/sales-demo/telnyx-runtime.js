@@ -13,12 +13,15 @@ const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/secu
 const { identifier, unixMillis } = require('../functions/revenue_desk_call_gateway/lib/validation');
 const { notifyOnce, submissionEvidence } = require('./notifications');
 const { EffectPending } = require('./catalyst-effects');
+const { EffectMissing } = require('./catalyst-effect-records');
 const { tabletReader, assignmentRelease } = require('./telnyx-tablet');
 const { createLegReader } = require('./telnyx-watchdog');
 const { createProgress } = require('./telnyx-progress');
 const { createMailProgress } = require('./telnyx-mail-progress');
 
 class PendingRead extends Error {}
+class ConfirmationPending extends PendingRead {}
+class AssignmentPending extends PendingRead {}
 class CommandTaken extends Error {}
 
 // No default gateway, paid or customer profile. The host must supply independent
@@ -38,7 +41,15 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       && ![keySecret, eventSecret].includes(toolSecret)
       && typeof effects?.claimCommand === 'function' && typeof effects.claimNotification === 'function');
   }
-  check((config.mode === 'offline_synthetic_v04' || (receiptOnly && config.mode === 'development_receipt_v04'))
+  const development = config.mode === 'development_voice_v04';
+  if (development) {
+    check(!receiptOnly && config.mailAliasOnly === true && typeof config.submit === 'function'
+      && t.catalyst?.env?.X_ZOHO_CATALYST_ENVIRONMENT === 'Development'
+      && t.tablet && !t.tablet.writer && t.callIndex && typeof t.watchdog?.requireCurrent === 'function'
+      && t.tablet.projectId === config.mailProjectId && typeof t.requirePermit === 'function'
+      && typeof t.current === 'function');
+  }
+  check((development || config.mode === 'offline_synthetic_v04' || (receiptOnly && config.mode === 'development_receipt_v04'))
     && ['readRoute', 'readConsent'].every(name => typeof t[name] === 'function')
     && (Object.hasOwn(t, 'callIndex') ? !Object.hasOwn(t, 'readConversation') : typeof t.readConversation === 'function')
     && (aliasReplay || typeof effects?.commit === 'function') && typeof effects.verify === 'function'
@@ -81,11 +92,15 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   const progress = (handoff || receiptOnly) && createProgress({ effects, seal, release, step, put, voice, ledger,
     index, now, startParameters });
   const mail = progress && createMailProgress({ config, ledger, progress, step, put });
-  async function read(reader, ref) {
+  const terminal = t.terminal;
+  if (terminal) check(development && recovery && progress);
+  const { watchTarget } = t;
+  if (t.supervisor || watchTarget) check(development && recovery && progress && !terminal && !receiptOnly);
+  async function read(reader, ref, Empty = PendingRead) {
     let rows;
     try { rows = await bounded(() => reader(Object.freeze(ref)), timeoutMs); }
     catch { throw new PendingRead(); }
-    if (Array.isArray(rows) && rows.length === 0) throw new PendingRead();
+    if (Array.isArray(rows) && rows.length === 0) throw new Empty();
     check(Array.isArray(rows) && rows.length === 1);
     return rows[0];
   }
@@ -155,22 +170,27 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     }
   }
 
-  async function dispatch(event, action, id, params = {}) {
+  async function dispatch(event, action, id, params = {}, beforePost) {
     const signal = AbortSignal.timeout(timeoutMs);
-    return bounded(() => wire.command(event, action, id, { ...params, signal }), timeoutMs);
+    return bounded(() => wire.command(event, action, id, { ...params, signal }, beforePost), timeoutMs);
   }
 
   // A claim records intent only. Recovery also needs the original provider
   // acceptance and the paired leg reservation, even on a warm worker.
   async function originalAnswer(event, key) {
+    if (watchTarget) check(key === watchTarget.key);
     const { answer, legRef } = await effects.readAnsweredCall(key);
+    if (watchTarget) check(answer.visit === watchTarget.visitKey && answer.revision === watchTarget.revision);
     if (event) check(answer.identity === identity(event) && legRef === seal('leg', event.legId)
       && (event.at === undefined || answer.commandAt <= event.at));
     check(answer.release === release && answer.acknowledgedAt <= now());
     check(answer.binding === seal('command', 'answer', key, answer.identity, answer.visit,
       release, answer.eventId, answer.initiatedAt, '{}'));
     const address = progress.address(answer.visit, answer.revision);
-    check(await progress.load(address, 'assigned') === key && await progress.load(address, 'prepared') === answer.prepared);
+    const { assigned, prepared } = await progress.loadVisit(address);
+    if (assigned === null && event?.type === 'call.answered'
+      && now() < answer.initiatedAt + watchdog.maxStepMs) throw new AssignmentPending();
+    check(assigned === key && prepared === answer.prepared);
     return { answer, legRef };
   }
 
@@ -189,6 +209,16 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       usable(key, plan);
     });
     return plan;
+  }
+
+  async function pendingAnswer(event, key) {
+    const { from, to, state } = event.payload;
+    const deadline = event.at + watchdog.maxStepMs;
+    check(state === 'answered' && from && to && now() < deadline);
+    const visit = await tablet.pendingAnswerVisit(from, to, event.at, key);
+    await effects.requireAnswerReservation({ visitKey: visit, callKey: key, legRef: seal('leg', event.legId) });
+    await checkLeg(event);
+    check(now() < deadline);
   }
 
   async function recover(key, event, terminal = false, target) {
@@ -273,8 +303,9 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       const { plan, state } = await recover(key, null, true, { visitKey, revision });
       requireTarget();
       if (!state.created || !state.ended || !state.hangup || !state.intake) return 'waiting';
+      if (terminal) await terminal.requirePickup(progress, key, state);
       settling = key;
-      return await settle(key, plan, { requireTarget });
+      return await settle(key, plan, { requireTarget, terminalState: state });
     } catch (error) {
       // Incomplete reads can be checked again. Once joined, conflicting
       // evidence must stop later callbacks just as it does on redelivery.
@@ -314,7 +345,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     }
   }
 
-  async function stopSensitiveIntake(key) {
+  async function stopFinalIntake(key) {
     if (!progress) {
       const plan = restoreCall(key);
       const mapping = ledger.admissions(plan).find(key)?.mapping;
@@ -344,6 +375,8 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     const eventId = handoff && action === 'answer' ? step(key, 'call.initiated').id : event.id;
     const binding = seal('command', action, key, identity(event), plan.route.visitKey, release,
       eventId, event.at, JSON.stringify(params));
+    const needsWorker = terminal && (action === 'answer' || action === 'ai_assistant_start');
+    const commandEnd = needsWorker ? performance.now() + watchdog.maxStepMs : null;
     const id = await effects.claimCommand({ action, visitKey: plan.route.visitKey, callKey: key, progress: !!progress,
       legRef: seal('leg', event.legId), binding });
     if (id === null) throw new CommandTaken();
@@ -351,6 +384,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     // Admission or route ownership can be withdrawn while a claim is pending.
     // Consuming that claim without dispatch is safer than reopening it.
     if (handoff && action !== 'answer') await checkLeg(event);
+    if (development) await t.requirePermit();
     const revision = await verifyRoute(plan);
     if (action === 'ai_assistant_start') {
       const { mapping } = await currentConsent(event, key, plan);
@@ -359,19 +393,61 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       if (tablet) check(await tablet.requireAssignment(plan) === revision);
     }
     if (handoff) await effects.requireOpen(stopKey(event));
-    voice.transition(() => {
+    function withinDeadline() {
       usable(key, plan);
+      if (needsWorker) check(performance.now() < commandEnd);
       if (watchdog) check(now() < event.at + watchdog.maxStepMs);
       if (handoff && action === 'playback_start') check(now() < step(key, 'call.initiated').at + watchdog.maxStepMs);
       if (action === 'gather' || action === 'ai_assistant_start') {
         check(now() - step(key, 'call.playback.ended').at <= plan.route.keypadWindowMs);
       }
+    }
+    // Resolving a managed sender may outlast the original authorization.
+    // Repeat the reads against the same claim, without creating a new one.
+    const beforePost = development ? async signal => {
+      signal.throwIfAborted();
+      withinDeadline();
+      const proof = needsWorker
+        ? await terminal.confirmCommand(progress, action, id, binding, signal, withinDeadline) : null;
+      if (action !== 'answer') await checkLeg(event);
+      check(await tablet.requireAssignment(plan, async () => {
+        if (action === 'ai_assistant_start') {
+          const { mapping } = await currentConsent(event, key, plan, signal);
+          check(isDeepStrictEqual(mapping, ledger.admissions(plan).find(key)?.mapping));
+        }
+        await effects.requireOpen(stopKey(event));
+      }) === revision);
+      // A withdrawal can land during the final consent and assignment reads.
+      // Include the tablet Stop in the same snapshot as the dispatch permit.
+      let ready;
+      if (needsWorker) {
+        // A worker reply cannot replace the original command reservation.
+        // Preserve its process-local owner for the actual provider reply.
+        const [fresh, paired] = await Promise.all([terminal.requireReady(progress, proof),
+          effects.requirePendingCommand({ action, visitKey: plan.route.visitKey, callKey: key,
+            legRef: seal('leg', event.legId), binding, owner: id })]);
+        check(paired === true);
+        ready = fresh;
+      }
+      await t.requirePermit(signal, true);
+      ready?.();
+      signal.throwIfAborted();
+      t.current();
+      withinDeadline();
+    } : undefined;
+    voice.transition(() => {
+      withinDeadline();
       check(put(key, 'command.' + action, { id, binding, at: now() }));
     });
     if (handoff && action === 'answer') {
       const init = step(key, 'call.initiated');
       try {
-        await dispatch(event, action, id, params);
+        // A process may disappear after the carrier answers but before
+        // storing its receipt. The independent observer needs the original
+        // sealed identity before it can acknowledge this command.
+        if (terminal?.bindAnswer) await terminal.bindAnswer(progress, { key, identity: init.identity,
+          eventId: init.id, initiatedAt: init.at, owner: id, binding });
+        await dispatch(event, action, id, params, beforePost);
         await effects.requireOpen(stopKey(event));
         await effects.recordAnswer({ callKey: key, legRef: seal('leg', event.legId), answer: {
           visit: init.visit, identity: init.identity, release, revision,
@@ -380,13 +456,18 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
           commandAt: step(key, 'command.answer').at, acknowledgedAt: now(),
         } });
       } catch (error) {
-        await disconnect(event, key, true);
+        await disconnect(event, key, !terminal?.bindAnswer);
         throw error;
       }
-      await progress.save(progress.address(init.visit, revision), 'assigned', key);
+      try {
+        await progress.save(progress.address(init.visit, revision), 'assigned', key);
+      } catch (error) {
+        if (terminal?.bindAnswer) await disconnect(event, key);
+        throw error;
+      }
       return;
     }
-    const result = await dispatch(event, action, id, params);
+    const result = await dispatch(event, action, id, params, beforePost);
     if (progress && action !== 'ai_assistant_start') {
       await progress.accepted(key, action === 'playback_start' ? 'playback' : 'gather', seal('leg', event.legId));
     }
@@ -499,9 +580,9 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     }
   }
 
-  async function finalConfirmation(key, signal) {
+  async function finalConfirmation(key, signal, Empty, reader = config.readConfirmation) {
     signal?.throwIfAborted();
-    const observed = await read(config.readConfirmation, key);
+    const observed = await read(reader, key, Empty);
     signal?.throwIfAborted();
     exact(observed, ['admissionKey', 'callbackNumber', 'confirmedAt', 'status']);
     // A reader may reuse a mutable result. Snapshot all four scalar fields.
@@ -515,7 +596,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       { admissionKey, callbackNumber, confirmedAt, status: 'final_confirmed' }));
   }
 
-  async function settle(key, plan, { readOnly = false, signal, requireTarget } = {}) {
+  async function settle(key, plan, { readOnly = false, signal, requireTarget, terminalState } = {}) {
     signal?.throwIfAborted();
     check(!step(key, 'blocked'));
     const started = step(key, 'started');
@@ -530,7 +611,13 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     check(mapping.provider === 'telnyx' && mapping.admissionKey === started.admissionKey);
     const info = await verifyConversation(key, created.conversation, true);
     signal?.throwIfAborted();
-    const confirmed = await finalConfirmation(key, signal);
+    // Only the Job that just took pickup can wait for the first receipt.
+    // Rechecks after a positive match and private replays stay single-read.
+    const initialReader = terminal?.readConfirmation && terminalState && !step(key, 'private_settlement')
+      ? ref => terminal.readConfirmation(progress, ref, terminalState, config.readConfirmation,
+        () => verifySettlement(key, plan))
+      : config.readConfirmation;
+    const confirmed = await finalConfirmation(key, signal, ConfirmationPending, initialReader);
     const { callbackRef, ...details } = fields;
     check(confirmed.admissionKey === mapping.admissionKey && confirmed.status === 'final_confirmed'
       && typeof confirmed.callbackNumber === 'string' && seal('callback', key, confirmed.callbackNumber) === callbackRef
@@ -568,7 +655,26 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     if (progress) await progress.requireClear(key);
     check(!step(key, 'blocked'));
     requireTarget?.();
-    if (!readOnly && put(key, 'request_claimed', row.payloadDigest)) {
+    // A fresh Development worker has no local request stamp. Redelivery
+    // should verify an existing immutable result without a second insert.
+    // Only a definitive absence can proceed to the unique storage claim.
+    if (development && !readOnly) {
+      try {
+        await effects.verify('request', mapping.operationKey, row.payloadDigest, row.report);
+        put(key, 'request_claimed', row.payloadDigest);
+      } catch (error) {
+        if (!(error instanceof EffectMissing)) throw error;
+        await t.requirePermit();
+        check(isDeepStrictEqual(await verifyConversation(key, created.conversation, true), info));
+        await verifySettlement(key, plan, confirmed);
+        await progress.requireClear(key);
+        if (terminal) await terminal.requirePickup(progress, key, terminalState, true);
+        await t.requirePermit();
+        requireTarget?.();
+        await effects.commit('request', mapping.operationKey, row.payloadDigest, row.report);
+        put(key, 'request_claimed', row.payloadDigest);
+      }
+    } else if (!readOnly && put(key, 'request_claimed', row.payloadDigest)) {
       await effects.commit('request', mapping.operationKey, row.payloadDigest, row.report);
     } else {
       await effects.verify('request', mapping.operationKey, row.payloadDigest, row.report);
@@ -598,12 +704,16 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       // Never write the winning claim or its progress checkpoint twice.
       let dispatchOwner;
       async function confirmDispatch() {
+        if (development) await t.requirePermit();
         await tablet.requireAssignment(plan, async () => {
+          if (development) check(isDeepStrictEqual(await verifyConversation(key, created.conversation, true), info));
           await reconfirm();
           if (mail) check(await effects.verifyNotification(ledger.current(plan)) === dispatchOwner);
           await verifyCarrier(plan);
+          if (terminal) await terminal.requirePickup(progress, key, terminalState, true);
           if (progress) await progress.requireClear(key);
         });
+        if (development) await t.requirePermit(undefined, true);
         check(!step(key, 'blocked'));
         requireTarget?.();
         return true;
@@ -629,8 +739,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     try {
       const payload = authenticateTool(wire.verifyTool(request), toolSecret);
       const key = 'call_' + payload.visit_ref;
-      if (payload.sensitive_data_detected === true) {
-        await stopSensitiveIntake(key);
+      // The tool is for the final readback only. A signed negative answer
+      // must also invalidate an earlier positive result on another worker.
+      if (payload.stop === true) {
+        await stopFinalIntake(key);
         return 'hold';
       }
       const plan = progress ? (await recover(key, null, true)).plan : restoreCall(key);
@@ -648,6 +760,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       stagedKey = key;
       if (progress) await progress.save(key, 'intake', fields);
       put(key, 'intake', fields);
+      if (terminal) return await terminal.observe(progress, key, true);
       if (progress) await recover(key, null, true);
       return await settle(key, plan);
     } catch (error) {
@@ -660,7 +773,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     }
   }
 
-  async function receive(request) {
+  async function receive(request, delivery = false) {
     let event, key, plan;
     try {
       event = wire.verify(request);
@@ -669,7 +782,14 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       key = callKey(event);
       const saved = voice.find(key);
       if (handoff && type === 'call.answered') {
-        plan = await resumeAnswer(event, key);
+        if (Object.hasOwn(payload, 'state')) check(payload.state === 'answered');
+        try {
+          plan = await resumeAnswer(event, key);
+        } catch (error) {
+          if (!delivery || !(error instanceof EffectMissing || error instanceof AssignmentPending)) throw error;
+          await pendingAnswer(event, key);
+          return 'retry_delivery';
+        }
       } else if (progress && type !== 'call.initiated') {
         // A terminal may beat the answer acknowledgment. Inhibit the exact
         // leg even when the original worker cannot complete its journal.
@@ -680,6 +800,14 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
           restored = await recover(key, event, terminal);
         }
         catch (error) {
+          // The normal path must reject a blocked or incomplete assignment.
+          // Keep a signed hangup usable only for physical containment.
+          if (type === 'call.hangup' && terminal?.recordContainment) {
+            await terminal.recordContainment(progress, key, identity(event), {
+              id, at, digest: seal('event', JSON.stringify(payload)),
+            });
+            return 'stopped';
+          }
           // A signed digit may beat the answer receipt. Inhibit only the
           // reserved leg so a delayed acknowledgment cannot permit playback.
           if (type === 'call.dtmf.received') await effects.stopReservedLeg(stopKey(event), seal('leg', event.legId));
@@ -695,6 +823,8 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         plan = restored.plan;
       } else if (!saved) {
         check(type === 'call.initiated' && payload.direction === 'incoming');
+        if (development) await t.requirePermit();
+        if (terminal) await terminal.requireReady(progress);
         const original = progress && await tablet.recoverIncoming(payload.from, payload.to, at);
         const candidate = original ? original.plan : restore(ledger.lineVisit(lineKey(keySecret, payload.to)));
         if (original) {
@@ -716,6 +846,11 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       }
       check((!Object.hasOwn(payload, 'from') || payload.from === plan.route.testCaller)
         && (!Object.hasOwn(payload, 'to') || payload.to === plan.route.receivingLine));
+      // Both ends of the measured interval must identify the same named,
+      // non-overlay notice before a worker may persist or replay either.
+      if (type === 'call.playback.started' || type === 'call.playback.ended') {
+        check(payload.media_name === noticeMediaName && payload.overlay === false);
+      }
       // A signed model observation can contradict the approved release.
       // Check before replay, while the original call can still be held.
       if (type === 'call.conversation.ended' && Object.hasOwn(payload, 'llm_model')) {
@@ -731,6 +866,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         if (type === 'call.conversation.ended') await disconnect(event, key);
         if (['call.hangup', 'call.conversation.ended', 'call.conversation.created'].includes(type)
           && !step(key, 'blocked')) {
+          if (terminal) return await terminal.observe(progress, key);
           const row = ledger.current(plan);
           if (!row?.status) return await settle(key, plan);
           const winner = await effects.verifyNotification(row);
@@ -759,6 +895,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         put(key, type, { ...stamp, normal: payload.hangup_cause === 'normal_clearing' });
         if (progress) {
           await progress.save(key, 'hangup', step(key, type));
+          if (terminal) {
+            if (step(key, 'blocked') || !step(key, 'call.gather.ended')) return 'stopped';
+            return await terminal.observe(progress, key);
+          }
           await recover(key, event, true);
         }
         if (step(key, 'blocked') || !step(key, 'call.gather.ended')) return 'stopped';
@@ -783,6 +923,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
           if (progress) await progress.save(key, 'created', { stamp: step(key, type),
             sessionId: event.sessionId, legId: event.legId, conversationId: payload.conversation_id });
         }
+        if (terminal) return await terminal.observe(progress, key);
         if (progress) await recover(key, event, true);
         return await settle(key, plan);
       }
@@ -795,11 +936,11 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         check(at >= step(key, 'command.answer').at);
         if (put(key, type, stamp)) await command(event, 'playback_start');
       } else if (type === 'call.playback.started') {
-        check(at >= step(key, 'command.playback_start').at && (!payload.media_name || payload.media_name === noticeMediaName));
+        check(at >= step(key, 'command.playback_start').at);
         put(key, type, stamp);
         if (progress) await progress.save(key, 'playing', stamp);
       } else if (type === 'call.playback.ended') {
-        check(payload.status === 'completed' && payload.media_name === noticeMediaName && payload.overlay === false
+        check(payload.status === 'completed'
           && at - step(key, 'call.playback.started').at >= plan.route.noticeDurationMs);
         // Contenders for the same signed playback must bind identical
         // provider arguments. Only the command winner may dispatch them.
@@ -812,6 +953,21 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     } catch (error) {
       // A duplicate owner must not interrupt the winner's physical call.
       if (error instanceof CommandTaken) return 'hold';
+      // Only an empty first confirmation lookup can request a terminal
+      // redelivery. A conflicting response, command or send stays held.
+      if (delivery && error instanceof ConfirmationPending && plan && step(key, 'call.hangup')
+        && ['call.hangup', 'call.conversation.ended'].includes(event.type)) {
+        try {
+          ledger.active(plan);
+          const { mapping } = ledger.admissions(plan).find(key);
+          await effects.requireUnclaimedRequest(mapping.operationKey, key);
+          await verifySettlement(key, plan);
+          if (progress) await progress.requireClear(key);
+          ledger.active(plan);
+          check(!step(key, 'blocked') && !step(key, 'request_claimed'));
+          return 'retry_delivery';
+        } catch { return 'hold'; }
+      }
       // A short-lived lookup outage after disconnect is recoverable by exact
       // authenticated redelivery. It must never restart or resend a command.
       if ((error instanceof PendingRead || error instanceof EffectPending) && plan && step(key, 'call.hangup')) return 'hold';
@@ -865,19 +1021,43 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       command, playing: Boolean(playback) });
   }
 
+  // Without an accepted Answer we can only contain the original reserved
+  // leg. Recompute the signed command binding, compare both durable owners
+  // and fail if an assignment appeared while the carrier was being read.
+  async function reservedDeadline(leg, key) {
+    const { identity: original, initiatedAt, eventId, owner, binding, visitKey, revision } = watchTarget;
+    check(key === watchTarget.key && identity(leg) === original && Number.isSafeInteger(initiatedAt)
+      && initiatedAt <= now() && binding === seal('command', 'answer', key, original, visitKey, release,
+        eventId, initiatedAt, '{}'));
+    const command = await progress.command(visitKey, 'answer');
+    check(command?.owner === owner && command.binding === binding);
+    await effects.requireAnswerReservation({ visitKey, callKey: key, legRef: seal('leg', leg.legId) });
+    check(await progress.load(progress.address(visitKey, revision), 'assigned') === null);
+    return initiatedAt + watchdog.maxStepMs;
+  }
+
   async function evaluate(leg) {
     if (progress) {
       const key = callKey(leg);
+      if (watchTarget && !watchTarget.assigned) {
+        await reservedDeadline(leg, key);
+        return () => reservedDeadline(leg, key);
+      }
       // Establish the stored session, leg and control binding before
       // asking the provider about this particular control handle.
       await originalAnswer(leg, key);
       return async bounds => {
         const { answer, legRef } = await originalAnswer(leg, key);
         if (await progress.load(key, 'hangup') || await progress.load(key, 'disconnect')) return null;
+        // Intermediate playback or intake evidence can be incomplete.
+        // It cannot extend the original independently verified call bound.
+        if (watchTarget && now() >= answer.initiatedAt + bounds.maxCallMs) return 0;
         if (await progress.load(key, 'blocked')) return 0;
         let plan;
-        try { plan = await tablet.recoverAssignment(answer); }
-        catch { return 0; } // Original ownership permits containment only.
+        try {
+          if (development) await t.requirePermit();
+          plan = await tablet.recoverAssignment(answer);
+        } catch { return 0; } // Original ownership permits containment only.
         await progress.hydrate(key, plan, answer, legRef);
         await requireMonitor(leg, key, plan);
         try {
@@ -907,7 +1087,8 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     const id = randomUUID();
     if (progress) {
       const key = callKey(leg);
-      await originalAnswer(leg, key);
+      if (watchTarget && !watchTarget.assigned) check(now() >= await reservedDeadline(leg, key));
+      else await originalAnswer(leg, key);
       if (await progress.load(key, 'hangup') || !await progress.save(key, 'disconnect', id)) return;
       // The monitor can be a new process after the original visit closed.
       // Its one-shot disconnect must survive loss of the local journal.
@@ -934,7 +1115,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     settings: watchdog, connectionId, timeoutMs, now, evaluate, stop,
     // An empty worker cache cannot certify that every shared answer has
     // a signed terminal event. Hold until the full journal is reconciled.
-    unresolved: progress ? () => true : voice.unresolved,
+    unresolved: progress ? () => !watchTarget?.ended && !watchTarget?.contained : voice.unresolved,
   });
   let tablet;
   if (t.tablet) {
@@ -945,6 +1126,14 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   // Only a readResult projection is available to the receipt worker. It may
   // persist a verified inbox observation, never bind a visit or drive a call.
   if (receiptOnly) return Object.freeze({ tablet: Object.freeze({ readResult: tablet.readResult }) });
+  if (t.supervisor) return Object.freeze({ watchVisit: inspect => t.supervisor.watch(progress, inspect) });
+  if (watchTarget) return Object.freeze({ async inspect() {
+    // Closure requires a signed hangup for the assigned call or a separate
+    // containment receipt for its original reservation. Absence alone holds.
+    if (watchTarget.ended) await originalAnswer(null, watchTarget.key);
+    return inspect();
+  } });
+  if (terminal?.run) return Object.freeze({ settleVisit: () => terminal.run(progress, reconcileTerminal) });
   return Object.freeze({ receive, tool, ...(inspect ? { inspect } : {}), ...(tablet ? { tablet } : {}),
     ...(recovery ? { reconcileTerminal } : {}) });
 }

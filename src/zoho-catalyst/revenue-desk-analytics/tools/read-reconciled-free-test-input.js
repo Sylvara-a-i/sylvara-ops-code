@@ -149,9 +149,8 @@ function telnyxSourceReader({ analyticsStore, now = Date.now } = {}, withFinal) 
 // reach the independent readers. Never pass expected report values to CRM.
 function createTelnyxCrmProjectionReader({ readDeal, readReportGuard, accountId, reportMutableStageValue,
   testCompletedStatusValue, now = Date.now } = {}) {
-  const { reportSummaryPatch, reportCrmPatchMatches, parseReportSummary } =
+  const { PROTECTED_FIELDS, reportSummaryPatch, reportCrmPatchMatches, parseReportSummary } =
     require('../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/report-summary');
-  const { PROTECTED_FIELDS } = require('../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/versioned-report');
   requireCondition(typeof readDeal === 'function' && typeof readReportGuard === 'function' && readDeal !== readReportGuard
     && typeof accountId === 'string' && /^[1-9][0-9]{7,29}$/.test(accountId)
     && [reportMutableStageValue, testCompletedStatusValue].every(value => typeof value === 'string' && value.trim())
@@ -520,14 +519,47 @@ function isTelnyxDraftReview(details, review) {
   return draftReviews.has(details) && draftReviews.get(details) === review;
 }
 
-// Separate read-only Development preview. Never return a writer input, a
-// reusable approval or a private detail object to a document/delivery worker.
-function createTelnyxPrivateDraftReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, crm,
+// Only the synchronous rendering window can join this exact verified input
+// and review. Neither a copied draft nor HTML can manufacture a packet.
+const packetInputs = new WeakMap();
+const heldPackets = new WeakMap();
+function telnyxPacketContext(input, details, review) {
+  const context = packetInputs.get(input);
+  return context && context.details === details && context.review === review ? context : null;
+}
+
+function takeTelnyxPacketSources(receipt) {
+  const packet = heldPackets.get(receipt);
+  requireCondition(packet);
+  heldPackets.delete(receipt);
+  packet.budget.assertActive();
+  return packet.sources;
+}
+
+function createTelnyxPrivateDraftReader(options) {
+  return telnyxReader(options, false);
+}
+
+// Separate, private Development composition. A pair needs signed restoration
+// for either kind of closure, even when the older preview did not require it.
+function createTelnyxPrivatePacketReader(options) {
+  const { pdfRenderer = null, runtimeConfig } = options ?? {};
+  if (pdfRenderer !== null) {
+    const { isNativePdfRendererForProject } = require('../functions/analytics_sync/lib/native-pdf-renderer');
+    requireCondition(Object.isFrozen(runtimeConfig) &&
+      isNativePdfRendererForProject(pdfRenderer, runtimeConfig?.projectId));
+  }
+  return telnyxReader(options, true, pdfRenderer);
+}
+
+function telnyxReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, crm,
   readCompleteScope, finalSourceDigest, finalReadbackDigest, readOpportunityReview = null,
-  opportunityReviewDigest = null, now = Date.now } = {}) {
+  opportunityReviewDigest = null, now = Date.now } = {}, packet, pdfRenderer = null) {
   const manual = Object.hasOwn(inventory ?? {}, 'manualRestoration');
+  const automatic = packet && !manual;
   requireCondition(exactKeys(inventory, ['binding', 'admissionKey', 'terminalKey',
-    'readAdmissionInventory', 'readTerminalInventory', ...(manual ? ['manualRestoration'] : [])])
+    'readAdmissionInventory', 'readTerminalInventory', ...(manual ? ['manualRestoration'] : []),
+    ...(automatic ? ['automaticRestoration'] : [])])
     && [finalSourceDigest, finalReadbackDigest].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))
     && runtimeConfig?.environment === 'development' && runtimeConfig.mailMode === 'dry_run'
     && typeof analyticsStore?.getReportCheckpoint === 'function' && typeof analyticsStore.listReportRows === 'function'
@@ -537,9 +569,10 @@ function createTelnyxPrivateDraftReader({ runtimeStore, runtimeConfig, analytics
   // A manual Stop must survive the last independent observation, including
   // a cold render. A previous observation cannot authorize this attempt.
   let restoration;
-  if (manual) {
-    requireCondition(exactKeys(inventory.manualRestoration, ['operatorKey', 'observerKey', 'originalRoute', 'readRestoration']));
-    restoration = Object.freeze({ ...inventory.manualRestoration });
+  if (manual || automatic) {
+    const original = manual ? inventory.manualRestoration : inventory.automaticRestoration;
+    requireCondition(exactKeys(original, ['operatorKey', 'observerKey', 'originalRoute', 'readRestoration']));
+    restoration = Object.freeze({ ...original });
     requireCondition(![analyticsStore.listReportRows, analyticsStore.getReportCheckpoint,
       runtimeStore?.unique, runtimeStore?.queryBounded].includes(restoration.readRestoration));
     readers.push(restoration.readRestoration);
@@ -553,7 +586,8 @@ function createTelnyxPrivateDraftReader({ runtimeStore, runtimeConfig, analytics
   }
   requireCondition(readers.every(reader => typeof reader === 'function') && new Set(readers).size === readers.length);
   const [admission, terminal, , readDeal, readReportGuard] = readers;
-  const pinned = { ...inventory, binding: Object.freeze({ ...inventory.binding }) };
+  const pinned = { binding: Object.freeze({ ...inventory.binding }), admissionKey: inventory.admissionKey,
+    terminalKey: inventory.terminalKey };
   const crmConfig = { ...crm };
   return async function readTelnyxPrivateDraft(options) {
     try {
@@ -588,6 +622,9 @@ function createTelnyxPrivateDraftReader({ runtimeStore, runtimeConfig, analytics
       const store = Object.freeze({
         unique: (...args) => source(() => runtimeStore.unique(...args)),
         queryBounded: (...args) => source(() => runtimeStore.queryBounded(...args)),
+        ...(packet && typeof runtimeStore.queryTelnyxReportGroup === 'function' ? {
+          queryTelnyxReportGroup: (...args) => source(() => runtimeStore.queryTelnyxReportGroup(...args)),
+        } : {}),
       });
       const signed = reader => (ref, signal) => guarded(signal, () => source(() => reader(ref, budget.signal)));
       const crmRead = reader => (key, { signal }) => guarded(signal, () => source(() =>
@@ -619,6 +656,7 @@ function createTelnyxPrivateDraftReader({ runtimeStore, runtimeConfig, analytics
       const service = createRuntimeService({ config: runtimeConfig, store, now, telnyxTerminal: {
         ...pinned, readAdmissionInventory: signed(admission), readTerminalInventory: signed(terminal),
         ...(manual ? { manualRestoration: { ...restoration, readRestoration: signed(restoration.readRestoration) } } : {}),
+        ...(automatic ? { automaticRestoration: { ...restoration, readRestoration: signed(restoration.readRestoration) } } : {}),
         readSettledSources, readCrmProjection, reconcileForFinalSourceDigest: finalSourceDigest,
         readCompleteScope: (scope, type, { signal }) => guarded(signal, async () => {
           const observed = structuredClone(await readCompleteScope(scope, type, readOptions));
@@ -627,6 +665,8 @@ function createTelnyxPrivateDraftReader({ runtimeStore, runtimeConfig, analytics
           return observed;
         }),
       } });
+      // The gateway binds restoration to this exact inventory before reading
+      // the imported facts, then rechecks the entire closed partition.
       const verified = await service.reconcileFinalSources();
       budget.assertActive();
       const finishedAt = now();
@@ -666,16 +706,33 @@ function createTelnyxPrivateDraftReader({ runtimeStore, runtimeConfig, analytics
         draftReviews.set(details, opportunityReview);
       }
       try {
-        const html = require('./render-free-test-report').renderFreeTestReport(input, {
+        const options = {
           now: finishedAt, synthetic: true, audience: 'client', callDetails: details, opportunityReview,
           documentRevisionAt: Date.parse(opportunityReview?.review.reviewedAt ?? cohort.finalResult.SOURCE_MODIFIED_AT),
-        });
+        };
+        if (packet) {
+          packetInputs.set(input, Object.freeze({ details, review: opportunityReview, budget, pdfRenderer,
+            revisionAt: options.documentRevisionAt, finalReadbackDigest, opportunityReviewDigest }));
+          const { prepareFreeTestDocument } = require('./prepare-free-test-draft');
+          const prepare = packetRole => prepareFreeTestDocument(input, { now: finishedAt, synthetic: true,
+            callDetails: details, opportunityReview, packetRole });
+          const summary = prepare('summary'), supporting = prepare('supporting');
+          budget.assertActive();
+          const sourceGenerationKey = sha256(canonicalJson({ purpose: 'telnyx-private-pair-v1',
+            summary: summary.generationKey, supporting: supporting.generationKey }));
+          const receipt = Object.freeze({ status: 'PrivatePacketSourcesHeld', sourceGenerationKey });
+          heldPackets.set(receipt, { budget, sources: Object.freeze({ summary, supporting,
+            revisionAt: options.documentRevisionAt }) });
+          return receipt;
+        }
+        const html = require('./render-free-test-report').renderFreeTestReport(input, options);
         budget.assertActive();
         return Object.freeze({ status: 'PrivateDraftHeld', html });
-      } finally { draftReviews.delete(details); }
+      } finally { draftReviews.delete(details); packetInputs.delete(input); }
     } catch { fail(); }
   };
 }
 
 module.exports = { createReconciledFreeTestInputReader, createTelnyxSettledSourceReader, createTelnyxPrivateDraftReader,
+  createTelnyxPrivatePacketReader, takeTelnyxPacketSources, telnyxPacketContext,
   createTelnyxFinalSourceReader, createTelnyxCrmProjectionReader, createTelnyxOpportunityReviewReader, isTelnyxDraftReview };

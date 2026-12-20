@@ -20,10 +20,22 @@ function snapshot(row, columns) {
   return copy;
 }
 
+// A node24 manifest and a patched build machine do not establish the
+// running Function's patch. Previously deployed workers can be older.
+function supportedRuntime() {
+  const version = process.versions?.node;
+  const parts = typeof version === 'string' && /^24\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(version);
+  if (!parts) return false;
+  const minor = Number(parts[1]);
+  const patch = Number(parts[2]);
+  return Number.isSafeInteger(minor) && Number.isSafeInteger(patch)
+    && (minor > 22 || (minor === 22 && patch >= 1));
+}
+
 // Apply the same transport checks before authenticating a tablet GET and
 // immediately before a write. The SDK caches its effective origin on load.
 function developmentSdkReady() {
-  if (process.env.X_ZOHO_CATALYST_ENVIRONMENT !== 'Development'
+  if (!supportedRuntime() || process.env.X_ZOHO_CATALYST_ENVIRONMENT !== 'Development'
     || process.env.ZC_SECURE?.toLowerCase() === 'override'
     || Object.hasOwn(process.env, 'X_ZOHO_CATALYST_REQ_RETRY')
     || process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' || process.env.NODE_DEBUG
@@ -56,6 +68,34 @@ function client({ app, projectId }, name) {
     && requester.app === app && requester.send === AuthorizedHttpClient.prototype.send) return requester;
 }
 
+// A timeout does not cancel a pending SDK login. Close the attempt before
+// independent readback, even if that login completes after an empty lookup.
+// Hosts supply their existing timer and synchronous, throw-on-failure guard.
+async function boundedInsert({ bounded, insert, target, row, timeoutMs, requireCurrent }) {
+  const deadline = performance.now() + timeoutMs;
+  let open = true;
+  let attempted = false;
+  function beforeWrite() {
+    if (requireCurrent() !== undefined || !open || !(performance.now() < deadline)) {
+      throw new Error('Development insert unavailable.');
+    }
+    return true;
+  }
+  try {
+    return await bounded(() => {
+      beforeWrite();
+      attempted = true;
+      return insert(target, row, beforeWrite);
+    }, timeoutMs);
+  } catch (error) {
+    if (!attempted) throw error;
+    // After dispatch, a lost reply requires independent reconciliation.
+    return 'unknown';
+  } finally {
+    open = false;
+  }
+}
+
 // Both private writers and the operator pin their table and exact row shape
 // at module load. No caller input can select the destination or columns.
 function tableInsert(name, columns, accepts) {
@@ -63,12 +103,17 @@ function tableInsert(name, columns, accepts) {
     throw new Error('Invalid Development table.');
   }
   const fields = Object.freeze([...columns]);
-  return async (writer, row) => {
+  return async (writer, row, beforeWrite) => {
     try {
       const copy = snapshot(row, fields);
-      if (!copy || !accepts(copy, writer.app)) return 'unknown';
+      const { app, projectId } = writer;
+      if (!copy || !accepts(copy, app)) return 'unknown';
+      const { config, credential } = app;
       const requester = client(writer, name);
-      if (requester) return await send(requester, name, copy);
+      if (requester) return await send(requester, name, copy, () =>
+        writer.app === app && writer.projectId === projectId && app.config === config
+        && app.credential === credential && client(writer, name) === requester && accepts(copy, app)
+        && (beforeWrite === undefined || beforeWrite() === true));
     } catch {
       // No provider error objects or payloads cross this boundary. Never replay.
     }
@@ -78,9 +123,21 @@ function tableInsert(name, columns, accepts) {
 
 // These are transport outcomes only. The independent reader must verify
 // the complete winner before the caller acts on any saved record.
-async function send(requester, name, row) {
+async function send(requester, name, row, beforeWrite) {
   const bytes = Buffer.from(JSON.stringify([row]));
-  const data = Readable.from([bytes]);
+  // SDK 3.4.0 authenticates before consuming the body. Check at first
+  // pull without an asynchronous gap between the guard and the row.
+  const data = Readable.from((function* () {
+    if (beforeWrite() !== true) throw new Error('Development insert unavailable.');
+    yield bytes;
+  })());
+  // On a body error the SDK ends the request with a nonzero Content-Length.
+  // Cancel that socket first so the peer cannot wait for the missing bytes.
+  const pipe = data.pipe;
+  data.pipe = function (request, ...args) {
+    this.prependOnceListener('error', () => request.destroy());
+    return pipe.call(this, request, ...args);
+  };
   let response;
   try {
     // SDK 3.4.0 retries JSON inserts after socket errors. Only a raw request
@@ -128,4 +185,4 @@ const insertOperatorOnce = tableInsert('DemoOperatorEventsV1', journalColumns, (
     && row.REVISION_KEY === digest(['visit', row.OPERATION_KEY, row.CONTENT]);
 });
 
-module.exports = { developmentSdkReady, insertOperatorOnce, tableInsert };
+module.exports = { boundedInsert, developmentSdkReady, insertOperatorOnce, tableInsert };

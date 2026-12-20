@@ -8,7 +8,9 @@ const path = require('node:path');
 const { Writable } = require('node:stream');
 const test = require('node:test');
 const vm = require('node:vm');
-const { createEffectRows, TABLE } = require('./catalyst-effect-records');
+const { bounded } = require('../launch-catch-handoff');
+const { createCatalystEffects } = require('./catalyst-effects');
+const { createEffectRows, EffectMissing, TABLE } = require('./catalyst-effect-records');
 
 const gateway = path.resolve(__dirname, '../functions/revenue_desk_call_gateway');
 const sdk = path.join(gateway, 'node_modules/zcatalyst-sdk-node');
@@ -21,7 +23,7 @@ const duplicate = { status: 'failure', data: { error_code: 'DUPLICATE_VALUE', me
 
 // Execute the installed SDK and the adapter together, with no network, host
 // configuration, token files, telemetry or real credentials in the VM.
-function fixture({ env = {}, version, environment = 'Development', freeze = true, scope, debug = false,
+function fixture({ env = {}, version, nodeVersion = '24.22.1', environment = 'Development', freeze = true, scope, debug = false, onPipe,
   reply = wire => wire.respond(200, success) } = {}) {
   const requests = [];
   const forbidden = () => { throw new Error('Forbidden offline operation.'); };
@@ -35,6 +37,8 @@ function fixture({ env = {}, version, environment = 'Development', freeze = true
       type: headers['Content-Type'], length: headers['Content-Length'],
       scoped: headers.Authorization === 'Zoho-oauthtoken synthetic-user',
       admin: headers.Authorization === 'Zoho-oauthtoken synthetic-admin',
+      get closed() { return req.destroyed; },
+      get bytes() { return chunks.reduce((total, chunk) => total + chunk.length, 0); },
       fail() { req.emit('error', transportError()); },
       respond(statusCode, body, interrupted = false) {
         const response = Object.assign(new EventEmitter(), { statusCode, headers: {}, destroyed: false });
@@ -53,6 +57,7 @@ function fixture({ env = {}, version, environment = 'Development', freeze = true
         queueMicrotask(() => reply(wire));
       },
     });
+    if (onPipe) req.once('pipe', onPipe);
     return req;
   }
   const allowed = new Set(['package.json', 'lib/catalyst-namespace.js', 'lib/catalyst-app.js', 'lib/datastore/datastore.js',
@@ -73,7 +78,9 @@ function fixture({ env = {}, version, environment = 'Development', freeze = true
     [path.join(sdk, 'lib/utils/logger.js'), { LOGGER: { debug() {}, fine: forbidden, warn() {},
       logOptions: { enable_debug: debug, enable_fine: false } } }],
   ]);
-  const context = vm.createContext({ Buffer, process: { env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development', ...env } } });
+  const context = vm.createContext({ Buffer, process: {
+    versions: { node: nodeVersion }, env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development', ...env },
+  } });
   // A real transport failure shares the SDK's realm for its instanceof check.
   const transportError = new vm.Script("() => new Error('Synthetic transport loss.')").runInContext(context);
   function load(filename) {
@@ -131,6 +138,20 @@ sdkTest('the operator checks SDK destination and diagnostics before authenticati
   }
 });
 
+sdkTest('the installed Node patch gates both operator entry and shared writes before any request', async () => {
+  for (const nodeVersion of [null, ['24.22.1'], '24.019.0', '24.022.1', '24.22.01', '24.22.1-rc.1',
+    '24.19.0', '24.21.99', '24.22.0', '22.23.4', '25.0.0', '24.22.1', '24.22.2', '24.24.0']) {
+    const allowed = ['24.22.1', '24.22.2', '24.24.0'].includes(nodeVersion);
+    const f = fixture({ nodeVersion });
+    const res = { setHeader() {}, end() {} };
+    await f.operator({ method: 'GET', url: '/prepare' }, res);
+    assert.equal(f.entered(), allowed);
+    if (!allowed) assert.equal(res.statusCode, 503);
+    assert.equal(await f.insert(), allowed ? 'success' : 'unknown');
+    assert.equal(f.requests.length, allowed ? 1 : 0);
+  }
+});
+
 sdkTest('the pinned SDK signs one Development table POST with an exact UTF-8 row snapshot', async () => {
   assert.equal(require(path.join(gateway, 'package-lock.json')).packages['node_modules/zcatalyst-sdk-node'].version, '3.4.0');
   assert.equal(require(path.join(sdk, 'package.json')).version, '3.4.0');
@@ -153,6 +174,57 @@ sdkTest('the pinned SDK signs one Development table POST with an exact UTF-8 row
   assert.equal(wire.type, 'application/json');
   assert.equal(wire.length, String(Buffer.byteLength(wire.body)));
   assert.deepEqual(JSON.parse(wire.body), [expected]);
+});
+
+function requestAttempt(f, timeoutMs, signal) {
+  let pending;
+  let reads = 0;
+  const auditor = { config: f.writer.app.config, zcql: () => ({ async executeZCQLQuery() {
+    reads++;
+    const body = f.requests[0]?.body;
+    return body ? [{ [TABLE]: { ...JSON.parse(body)[0], ROWID: '456' } }] : [];
+  } }) };
+  const effects = createCatalystEffects({ environment: 'development', table: TABLE,
+    writer: f.writer, auditor, keySecret: 'a'.repeat(64), timeoutMs }, (...args) => {
+    pending = f.insertEffectOnce(...args);
+    return pending;
+  });
+  const result = effects.commit('request', 'b'.repeat(64), 'c'.repeat(64), f.row.CONTENT, null, false, signal);
+  return { result, reads: () => reads, transport: () => bounded(() => pending, 1000) };
+}
+
+sdkTest('a deadline during SDK authentication or cancellation at first pull sends no row and closes the request', async () => {
+  for (const cancel of [false, true]) {
+    const controller = new AbortController();
+    const f = fixture({ scope: 'user', onPipe: cancel ? () => controller.abort() : undefined });
+    const login = Promise.withResolvers();
+    const credential = f.writer.app.credential;
+    const token = credential.getToken.bind(credential);
+    credential.getToken = async (...args) => {
+      if (!cancel) await login.promise;
+      return token(...args);
+    };
+    const attempt = requestAttempt(f, cancel ? 1000 : 75, controller.signal);
+    await assert.rejects(attempt.result, EffectMissing);
+    assert.equal(attempt.reads(), 1);
+    if (!cancel) assert.equal(f.requests.length, 0);
+    login.resolve();
+    assert.equal(await attempt.transport(), 'unknown');
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests[0].bytes, 0);
+    assert.equal(f.requests[0].body, undefined);
+    assert.equal(f.requests[0].closed, true);
+  }
+});
+
+sdkTest('a deadline after dispatch still reconciles the exact row without a second write', async () => {
+  const f = fixture({ scope: 'user', reply() {} });
+  const attempt = requestAttempt(f, 75);
+  assert.equal(await attempt.result, true);
+  assert.equal(attempt.reads(), 1);
+  f.requests[0].respond(200, success);
+  assert.equal(await attempt.transport(), 'success');
+  assert.equal(f.requests.length, 1);
 });
 
 sdkTest('the alias observation transport accepts only an epoch millisecond string as content', async () => {

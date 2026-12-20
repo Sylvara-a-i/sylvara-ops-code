@@ -4,11 +4,11 @@ const { isDeepStrictEqual } = require('node:util');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { notification, submissionEvidence } = require('./notifications');
 const { findLink, linkFor } = require('./tablet-binding');
-const { insertOperatorOnce } = require('./catalyst-insert');
+const { boundedInsert, insertOperatorOnce } = require('./catalyst-insert');
 const { bounded } = require('../launch-catch-handoff');
 const { identifier } = require('../functions/revenue_desk_call_gateway/lib/validation');
 const { receptionistTemplate } = require('./telnyx-template');
-const { current, visitTransition } = require('./development-operator');
+const { current, currentWithLink, visitTransition } = require('./development-operator');
 const { check } = require('./ledger');
 const { exact, selectLinkedPlan } = require('./evidence');
 const { receiptWindowClosed } = require('./receipt-budget');
@@ -16,7 +16,7 @@ const { receiptWindowClosed } = require('./receipt-budget');
 // This is a private preparation step. Successful readback conveys no right
 // to issue a provider command. On ambiguity inspect both keys, never reclaim.
 async function persistLink({ scope, plan, secret, writer, auditor, timeoutMs, insertAssignment = insertOperatorOnce,
-  beforeInsert }) {
+  beforeInsert, requireCurrent }) {
   check(writer && auditor && writer !== auditor && typeof writer.datastore === 'function'
     && Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
   const row = linkFor(scope, plan, secret);
@@ -29,9 +29,7 @@ async function persistLink({ scope, plan, secret, writer, auditor, timeoutMs, in
     if (beforeInsert) await beforeInsert();
     check(writer.config?.projectId === scope.projectId && writer.config.environment?.toLowerCase() === 'development');
     const target = Object.freeze({ app: writer, projectId: scope.projectId });
-    let outcome;
-    try { outcome = await bounded(() => insertAssignment(target, row), timeoutMs); }
-    catch { /* A lost acknowledgment needs an independent read, not another write. */ }
+    const outcome = await boundedInsert({ bounded, insert: insertAssignment, target, row, timeoutMs, requireCurrent });
     // A definitive loser may see the winner's identical link before its
     // preparation time is stored. Only the winner may finish that pair.
     if (beforeInsert) check(outcome !== 'duplicate');
@@ -177,6 +175,12 @@ function assignmentControls({ config, plans, progress, verifyRoute, requireHost,
     const plan = selectLinkedPlan(plans, keySecret, scope.visit, visitKey);
     const expected = linkFor(scope, plan, keySecret).CONTENT;
     const address = progress.address(visitKey, revision);
+    function requireCurrent() {
+      confirmTargets();
+      const at = now();
+      check(Number.isSafeInteger(at) && at >= plan.route.opensAt && at < plan.route.expiresAt
+        && at < scope.visit.expiresAt);
+    }
     const checkActive = async () => {
       confirmTargets();
       await verifyApproval(scope, plan);
@@ -202,7 +206,7 @@ function assignmentControls({ config, plans, progress, verifyRoute, requireHost,
     }
     check(prior === null);
     const link = await persistLink({ scope, plan, secret: keySecret, writer, auditor, timeoutMs, insertAssignment,
-      beforeInsert: checkActive });
+      beforeInsert: checkActive, requireCurrent });
     const prepared = await checkActive();
     if (publish) {
       await publish(address, prepared, async () => {
@@ -210,7 +214,7 @@ function assignmentControls({ config, plans, progress, verifyRoute, requireHost,
           && await progress.load(address, 'assigned') === null);
         await verifyRoute(plan);
         check(await checkActive() >= prepared);
-      });
+      }, requireCurrent);
     } else await progress.save(address, 'prepared', prepared);
     await checkActive();
     return link;
@@ -241,10 +245,8 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     return plan;
   }
 
-  async function linkedPlan(scope, visit) {
-    check(effects.projectId === projectId);
-    const link = await findLink(tablet.auditor, scope, timeoutMs);
-    check(link?.visitKey === visit);
+  function linkedPlan(scope, visit, link) {
+    check(effects.projectId === projectId && link?.visitKey === visit);
     const plan = selectLinkedPlan(plans, keySecret, scope.visit, visit);
     check(linkFor(scope, plan, keySecret).CONTENT === JSON.stringify(link));
     return plan;
@@ -253,15 +255,18 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
   // Recover only the catalog entry committed by the original private link.
   // A current tablet visit alone never authorizes an incoming call.
   async function recoverAssignment({ visit, revision }) {
-    const head = await current(tablet.auditor, operator, now);
-    check(head.visit && head.revision === revision);
-    const scope = { operator, projectId, ...head };
-    const plan = await linkedPlan(scope, visit);
+    const snapshot = await currentWithLink(tablet.auditor, operator, projectId, now, timeoutMs, revision);
+    return verifySnapshot(snapshot, visit, revision);
+  }
+
+  async function verifySnapshot({ scope, link }, visit, revision) {
+    check(scope.revision === revision);
+    const plan = linkedPlan(scope, visit, link);
     check(now() < plan.route.expiresAt);
     await verifyRoute(plan);
     await verifyApproval(scope, plan);
     const fresh = await current(tablet.auditor, operator, now);
-    check(fresh.visit && fresh.revision === revision);
+    check(fresh.visit && fresh.revision === revision && now() < plan.route.expiresAt);
     return plan;
   }
 
@@ -273,44 +278,52 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     check(auditor.config?.projectId === projectId);
     const { original, next } = await visitTransition(auditor, operator, revision, now, timeoutMs);
     const scope = { operator, projectId, revision, visit: original.visit };
-    const plan = await linkedPlan(scope, visit);
+    const plan = linkedPlan(scope, visit, await findLink(auditor, scope, timeoutMs));
     const closedAt = Math.min(next?.at ?? Infinity, plan.route.expiresAt);
     if (now() < closedAt) return { plan: await recoverAssignment({ visit, revision }) };
     await verifyApproval(scope, plan, { callKey, closedAt });
     return { plan, closedAt };
   }
 
-  async function recoverIncoming(caller, line, at) {
-    const head = await current(tablet.auditor, operator, now);
-    check(head.visit);
-    const link = await findLink(tablet.auditor, { operator, projectId, ...head }, timeoutMs);
-    check(link);
-    const visit = link.visitKey;
-    const plan = await recoverAssignment({ visit, revision: head.revision });
+  async function incomingVisit(caller, line, at) {
+    const snapshot = await currentWithLink(tablet.auditor, operator, projectId, now, timeoutMs);
+    const { scope, link: { visitKey: visit } } = snapshot;
+    const plan = await verifySnapshot(snapshot, visit, scope.revision);
     check(plan.route.testCaller === caller && plan.route.receivingLine === line);
-    const address = progress.address(visit, head.revision);
-    const prepared = await progress.load(address, 'prepared');
-    check(Number.isSafeInteger(prepared) && prepared <= at && !await progress.load(address, 'assigned'));
-    return { plan, visit, prepared };
+    const address = progress.address(visit, scope.revision);
+    const { prepared, assigned } = await progress.loadVisit(address);
+    check(Number.isSafeInteger(prepared) && prepared <= at);
+    return { plan, visit, prepared, assigned };
+  }
+
+  async function recoverIncoming(caller, line, at) {
+    const { assigned, ...original } = await incomingVisit(caller, line, at);
+    check(assigned === null);
+    return original;
+  }
+
+  // The answer receipt may appear during this lookup. A matching link
+  // can support redelivery, never a new admission or an answer command.
+  async function pendingAnswerVisit(caller, line, at, key) {
+    const { visit, assigned } = await incomingVisit(caller, line, at);
+    check(assigned === null || assigned === key);
+    return visit;
   }
 
   // The current setup is a revocation check only. It can never choose the
   // business for a call. Require its sealed link to the exact original plan.
   async function requireAssignment(plan, afterApproval) {
-    const head = await current(tablet.auditor, operator, now);
-    check(head.visit);
-    const scope = { operator, projectId, ...head };
-    const link = await findLink(tablet.auditor, scope, timeoutMs);
-    check(link && linkFor(scope, plan, keySecret).CONTENT === JSON.stringify(link));
+    const { scope, link } = await currentWithLink(tablet.auditor, operator, projectId, now, timeoutMs);
+    check(linkFor(scope, plan, keySecret).CONTENT === JSON.stringify(link));
     await approved(scope, link.visitKey);
     // Check the callback after the grant, then the journal again in case
     // the operator stopped or replaced the visit while that read was pending.
     if (afterApproval) await afterApproval();
     const fresh = await current(tablet.auditor, operator, now);
-    check(fresh.visit && fresh.revision === head.revision);
+    check(fresh.visit && fresh.revision === scope.revision);
     // An active setup can outlast its telephone assignment.
     ledger.active(plan);
-    return head.revision;
+    return scope.revision;
   }
 
   async function bind(input, visitKey) {
@@ -331,7 +344,8 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     // A partial write without the independent link grants no authority.
     if (progress) await progress.save(progress.address(visitKey, scope.revision), 'prepared', ledger.visit(plan).prepared);
     const link = await persistLink({ scope, plan, secret: keySecret, writer: tablet.writer,
-      auditor: tablet.auditor, timeoutMs, insertAssignment: tablet.insertAssignment });
+      auditor: tablet.auditor, timeoutMs, insertAssignment: tablet.insertAssignment,
+      requireCurrent() { ledger.active(plan); } });
     await approved(scope, visitKey);
     await confirmVisit();
     return link;
@@ -468,7 +482,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
   }
 
   return Object.freeze({ bind, readResult, requireAssignment, recoverAssignment,
-    ...(progress ? { recoverIncoming, terminalAssignment } : {}),
+    ...(progress ? { recoverIncoming, pendingAnswerVisit, terminalAssignment } : {}),
     ...(mail && !config.mailReaderOnly && typeof readOffice === 'function' ? { reconcileOffice } : {}) });
 }
 

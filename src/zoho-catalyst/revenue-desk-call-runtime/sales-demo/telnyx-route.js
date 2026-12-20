@@ -28,12 +28,14 @@ function time(value) {
 // Fingerprint the entire configuration, including nested tools and private
 // instructions, without returning it or retaining the number or voicemail PIN.
 function routeConfigurationDigest(keySecret, resources) {
-  exact(resources, ['number', 'voice', 'voicemail', 'application', 'media', 'assistant', 'version', 'canary']);
+  const defaults = Object.hasOwn(resources, 'texml');
+  exact(resources, ['number', 'voice', 'voicemail', 'application', 'media', 'assistant', 'version', 'canary',
+    ...(defaults ? ['texml'] : [])]);
   const { external_pin, ...number } = resources.number;
   const ordered = JSON.stringify({ ...resources, number, voicemail: { enabled: resources.voicemail.enabled } },
     (_, value) => isPlainObject(value)
       ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value);
-  return keyedDigest(keySecret, 'telnyx-demo-route-config/2', [ordered]);
+  return keyedDigest(keySecret, defaults ? 'telnyx-demo-route-config/3' : 'telnyx-demo-route-config/2', [ordered]);
 }
 
 function validateApproval(a, ref, accountRef, now, mode) {
@@ -56,13 +58,18 @@ function validateApproval(a, ref, accountRef, now, mode) {
 
 function validateAssistant(row, a) {
   const t = row.telephony_settings;
+  const profile = row.messaging_settings?.default_messaging_profile_id;
+  // Telnyx can create both defaults even when no number was assigned.
+  // Never let a provider response choose the additional read targets.
+  if (a.isolatedDefaults) {
+    check(profile === a.isolatedDefaults.messagingProfileId && t?.default_texml_app_id === a.isolatedDefaults.texmlAppId);
+  } else check(empty(profile) && empty(t?.default_texml_app_id));
   check(row.id === a.assistantId && row.version_id === a.assistantVersionId && row.model === a.model
     && typeof row.instructions === 'string' && row.instructions.trim()
     && isDeepStrictEqual(row.enabled_features, ['telephony'])
     && row.external_llm == null && row.fallback_config == null && row.conversation_flow == null
     && noItems(row.transcription?.fallback_models) && row.transcription?.challenger == null
     && empty(row.dynamic_variables_webhook_url) && noFields(row.dynamic_variables)
-    && empty(row.messaging_settings?.default_messaging_profile_id)
     && noItems(row.mcp_servers) && noItems(row.a2a_agents) && noItems(row.integrations)
     && noItems(row.related_mission_ids) && empty(row.insight_settings?.insight_group_id)
     && (row.websocket_settings == null || row.websocket_settings.enabled === false)
@@ -74,7 +81,7 @@ function validateAssistant(row, a) {
     // Only Call Control gathers the consent digit, before assistant start.
     // The speech-only assistant must never receive keypad input by default.
     && t.disable_dtmf === true
-    && t.supports_unauthenticated_web_calls === false && empty(t.default_texml_app_id)
+    && t.supports_unauthenticated_web_calls === false
     && empty(t.fallback_destination) && t.send_message_history_updates === false
     && t.send_conversation_message_events === false && t.conversation_ended_full_history === false);
   integer(t.time_limit_secs, 'assistant duration', 1, a.maxCallSeconds);
@@ -82,9 +89,13 @@ function validateAssistant(row, a) {
   // A library tool can change independently of the reviewed assistant.
   check(Array.isArray(row.tools) && row.tools.length === 2 && row.tools.every(tool => tool.shared === false)
     && row.tools.some(tool => tool.type === 'hangup'));
-  const hook = row.tools.find(tool => tool.type === 'webhook')?.webhook;
+  const tool = row.tools.find(item => item.type === 'webhook');
+  const hook = tool?.webhook;
   const expected = receptionistTemplate(a.model).finalTool.webhook;
   check(hook?.name === expected.name && hook.method === expected.method
+    // The assistant must wait for the final intake response before moving on.
+    && (!Object.hasOwn(hook, 'async') || hook.async === false)
+    && typeof hook.description === 'string' && hook.description.trim().length > 0
     && hook.url === callbackUrls(new URL(a.webhookUrl).origin).tool
     && noFields(hook.query_parameters) && noFields(hook.path_parameters) && noFields(hook.preset_query_params)
     && isDeepStrictEqual(hook.preset_body_fields, expected.preset_body_fields)
@@ -92,6 +103,7 @@ function validateAssistant(row, a) {
     && Array.isArray(hook.headers) && hook.headers.length === 1
     && hook.headers[0].name === 'Authorization' && typeof hook.headers[0].value === 'string'
     && /^Bearer \{\{#integration_secret\}\}[a-zA-Z0-9_-]{1,128}\{\{\/integration_secret\}\}$/.test(hook.headers[0].value));
+  return tool;
 }
 
 function validateResources(resources, a, keySecret) {
@@ -113,12 +125,39 @@ function validateResources(resources, a, keySecret) {
     && empty(application.inbound.sip_subdomain)
     && empty(application.outbound?.outbound_voice_profile_id)
     && application.redact_dtmf_debug_logging === true && application.first_command_timeout === true);
-  integer(application.first_command_timeout_secs, 'initial timeout', 1, a.maxCallSeconds);
-  check(media.media_name === a.noticeMediaName && typeof media.content_type === 'string'
-    && media.content_type.startsWith('audio/') && time(media.updated_at) <= a.observedAt
-    && (media.expires_at === null || time(media.expires_at) > a.expiresAt));
-  validateAssistant(assistant, a);
+  const initial = integer(application.first_command_timeout_secs, 'initial timeout', 1, a.maxCallSeconds);
+  const intake = validateAssistant(assistant, a);
   validateAssistant(version, a);
+  // First command and HTTP delivery use separate carrier timers. Require
+  // explicit headroom for new calls, leaving prior receipt reviews intact.
+  if (a.mode !== 'development_receipt_v04' && a.mode !== 'development_alias_v04') {
+    const webhook = integer(application.webhook_timeout_secs, 'webhook timeout', 1, 30);
+    // The synchronous assistant tool has its own timeout in milliseconds.
+    // Both complete tool definitions must also match below.
+    check(!Object.hasOwn(intake.webhook, 'timeout_ms'));
+    const toolMs = integer(intake.timeout_ms, 'intake timeout', 1, a.maxCallSeconds * 1000);
+    integer(a.intakeReplyBudgetMs, 'intake reply budget', 1, toolMs - 1);
+    integer(a.firstCommandBudgetMs, 'first command budget', 1, initial * 1000 - 1);
+    integer(a.eventReplyBudgetMs, 'event reply budget', 1, webhook * 1000 - 1);
+  }
+  // Named playback only supports WAV and MP3. A media name can be an
+  // arbitrary label, so also require the separately reviewed notice bytes.
+  check(media.media_name === a.noticeMediaName && typeof media.content_type === 'string'
+    && ['audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp3'].includes(media.content_type.toLowerCase())
+    && time(media.updated_at) <= a.observedAt
+    && (media.expires_at === null || time(media.expires_at) > a.expiresAt));
+  // The digest pins both reads but could pin a contradictory pair. Compare
+  // the effective speech and call settings, ignoring labels and timestamps.
+  // Both tools are unique by type. Their response order is immaterial.
+  const tool = (row, type) => {
+    const value = row.tools.find(item => item.type === type);
+    // Omitted and explicitly false are both the synchronous contract.
+    return type === 'webhook' ? { ...value, webhook: { async: false, ...value.webhook } } : value;
+  };
+  const settings = ['instructions', 'greeting', 'llm_api_key_ref', 'voice_settings', 'transcription',
+    'interruption_settings', 'telephony_settings', 'privacy_settings'];
+  check(settings.every(key => isDeepStrictEqual(assistant[key], version[key]))
+    && ['webhook', 'hangup'].every(type => isDeepStrictEqual(tool(assistant, type), tool(version, type))));
   // Caller-specific or default rules can override the main version even
   // when both assistant reads match. Only an explicit empty list qualifies.
   exact(canary, ['assistant_id', 'rules', 'created_at', 'updated_at']);
@@ -149,13 +188,13 @@ function managedReader(connection, accountRef, now) {
       && unixMillis(now(), 'time') < unixMillis(expiresAt, 'expiry'));
   }
   current();
-  async function get({ method, path, signal }) {
+  async function get({ method, path, signal, end }) {
     current();
     signal.throwIfAborted();
-    check(method === 'GET');
+    check(method === 'GET' && (end === undefined || performance.now() < end));
     const url = 'https://api.telnyx.com' + path;
     const response = await connection.fetch(url, { method: 'GET', redirect: 'error',
-      headers: { accept: 'application/json' }, cache: 'no-store', signal });
+      headers: { accept: 'application/json' }, cache: 'no-store', signal, ...(end === undefined ? {} : { end }) });
     const reader = response?.body?.getReader();
     try {
       check(reader && response.status === 200 && !response.redirected
@@ -175,6 +214,7 @@ function managedReader(connection, accountRef, now) {
       signal.throwIfAborted();
       current();
       const body = parseTelnyxJson(Buffer.concat(chunks));
+      check(end === undefined || performance.now() < end);
       check(isPlainObject(body) && noItems(body.errors) && body.error == null);
       return { accountRef, status: 200, body };
     } finally {
@@ -194,6 +234,49 @@ function createTelnyxRouteReader(options) {
   return routeReader(options, 'offline_synthetic_v04');
 }
 
+// The verifier and connection share this exact allowlist. The optional
+// assignment lists never require reading the messaging profile's secrets.
+function routePaths(a) {
+  check([a.numberId, a.connectionId, a.assistantId, a.assistantVersionId].every(segment)
+    && typeof a.noticeMediaName === 'string' && /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/.test(a.noticeMediaName));
+  const number = 'phone_numbers/' + a.numberId;
+  const assistant = 'ai/assistants/' + a.assistantId;
+  // Filtering by number could hide a second number on this application.
+  const numbers = id => 'phone_numbers?' + new URLSearchParams({ 'filter[connection_id]': id });
+  const paths = [numbers(a.connectionId), number + '/voice', number + '/voicemail',
+    'call_control_applications/' + a.connectionId, 'media/' + a.noticeMediaName,
+    assistant + '?fetch_dynamic_variables_from_webhook=false',
+    assistant + '/versions/' + a.assistantVersionId + '?include_mcp_servers=true',
+    assistant + '/canary-deploys'];
+  if (Object.hasOwn(a, 'isolatedDefaults')) {
+    exact(a.isolatedDefaults, ['texmlAppId', 'messagingProfileId', 'alternateIngressExcluded']);
+    const { texmlAppId, messagingProfileId, alternateIngressExcluded } = a.isolatedDefaults;
+    check(alternateIngressExcluded === true && typeof texmlAppId === 'string'
+      && /^[1-9][0-9]{0,19}$/.test(texmlAppId) && texmlAppId !== a.connectionId
+      && typeof messagingProfileId === 'string'
+      && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(messagingProfileId));
+    const profile = 'messaging_profiles/' + messagingProfileId;
+    paths.push('texml_applications/' + texmlAppId, numbers(texmlAppId),
+      profile + '/phone_numbers', profile + '/short_codes');
+  }
+  return paths;
+}
+
+function isolatedApplication(a, [application, lines, phones, codes]) {
+  // An inactive flag alone cannot establish that no number is attached.
+  // Require current, exhaustive empty inventories on every pass.
+  for (const page of [lines, phones, codes]) {
+    check(Array.isArray(page.data) && page.data.length === 0 && page.meta?.page_number === 1
+      && page.meta.total_results === 0 && [0, 1].includes(page.meta.total_pages));
+  }
+  const t = application.data;
+  check(t?.record_type === 'texml_application' && t.id === a.isolatedDefaults.texmlAppId
+    && t.active === false && isPlainObject(t.inbound) && empty(t.inbound.sip_subdomain)
+    && isPlainObject(t.outbound) && empty(t.outbound.outbound_voice_profile_id)
+    && empty(t.voice_fallback_url) && time(t.updated_at) <= a.observedAt);
+  return t;
+}
+
 function routeReader({ accountRef, keySecret, request, connection, readApproval, now, timeoutMs }, mode) {
   identifier(accountRef, 'account reference');
   integer(timeoutMs, 'timeout', 1, 5000);
@@ -206,53 +289,58 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
   check(typeof keySecret === 'string' && keySecret.length >= 32 && typeof now === 'function'
     && typeof request === 'function' && typeof readApproval === 'function' && request !== readApproval);
 
-  async function inspect(input, signal) {
+  // A voice reader belongs to one callback. A later route check in that
+  // callback cannot silently adopt a replacement visit, grant or release.
+  let voiceGrant;
+  async function inspect(input, signal, end) {
     exact(input, ['routeId', 'visitKey']);
     check(digest(input.visitKey));
     const ref = Object.freeze({ routeId: identifier(input.routeId, 'route'), visitKey: input.visitKey });
-    async function approval(deadline) {
+    async function approval(deadline, until) {
       deadline.throwIfAborted();
       managed?.current();
-      const rows = await readApproval(ref, deadline);
+      const rows = mode === 'offline_synthetic_v04'
+        ? await readApproval(ref, deadline) : await readApproval(ref, deadline, until);
       managed?.current();
       deadline.throwIfAborted();
       check(Array.isArray(rows) && rows.length === 1);
       const a = structuredClone(rows[0]);
       validateApproval(a, ref, accountRef, unixMillis(now(), 'time'), mode);
+      if (mode === 'development_voice_v04') {
+        check(callbackUrls(new URL(a.webhookUrl).origin).catalyst);
+        voiceGrant ??= a;
+        check(isDeepStrictEqual(voiceGrant, a));
+      }
       return a;
     }
-    const a = await approval(signal);
+    const a = await approval(signal, end);
     async function get(path) {
       signal.throwIfAborted();
+      check(performance.now() < end);
       const response = await request({ method: 'GET', path: '/v2/' + path, signal });
       signal.throwIfAborted();
+      check(performance.now() < end);
       const body = response?.body;
       check(response?.accountRef === accountRef && response.status === 200 && isPlainObject(body)
         && noItems(body.errors) && body.error == null);
       return structuredClone(body);
     }
-    const numberPath = 'phone_numbers/' + a.numberId;
-    const assistantPath = 'ai/assistants/' + a.assistantId;
-    // Filter by the application alone. A filter on the desired number would
-    // hide a second number connected to this dedicated demo application.
-    const query = new URLSearchParams({ 'filter[connection_id]': a.connectionId });
-    const [numbers, voice, voicemail, application, media, assistant, version, canary] = await Promise.all([
-      get('phone_numbers?' + query), get(numberPath + '/voice'), get(numberPath + '/voicemail'),
-      get('call_control_applications/' + a.connectionId), get('media/' + a.noticeMediaName),
-      get(assistantPath + '?fetch_dynamic_variables_from_webhook=false'),
-      get(assistantPath + '/versions/' + a.assistantVersionId + '?include_mcp_servers=true'),
-      get(assistantPath + '/canary-deploys'),
-    ]);
+    const [numbers, voice, voicemail, application, media, assistant, version, canary, ...defaults] =
+      await Promise.all(routePaths(a).map(get));
     check(numbers.meta?.page_number === 1 && numbers.meta.total_pages === 1 && numbers.meta.total_results === 1
       && Array.isArray(numbers.data) && numbers.data.length === 1);
     const result = validateResources({ number: numbers.data[0], voice: voice.data, voicemail: voicemail.data,
-      application: application.data, media: media.data, assistant, version, canary }, a, keySecret);
+      application: application.data, media: media.data, assistant, version, canary,
+      ...(a.isolatedDefaults ? { texml: isolatedApplication(a, defaults) } : {}) }, a, keySecret);
     async function recheckApproval(deadline) {
-      check(isDeepStrictEqual(a, await approval(deadline)));
+      const until = deadline === signal ? end : performance.now() + timeoutMs;
+      check(performance.now() < until);
+      check(isDeepStrictEqual(a, await approval(deadline, until)));
+      check(performance.now() < until);
     }
     await recheckApproval(signal);
     if (mode === 'development_receipt_v04' || mode === 'development_assignment_v04'
-      || mode === 'development_alias_v04') {
+      || mode === 'development_alias_v04' || mode === 'development_voice_v04') {
       return [Object.freeze({ result, approvalUntil: a.expiresAt, recheckApproval })];
     }
     return [result];
@@ -261,8 +349,14 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
   return async function readRoute(input, parent) {
     const controller = new AbortController();
     const signal = parent ? AbortSignal.any([controller.signal, parent]) : controller.signal;
-    try { return await bounded(() => inspect(input, signal), timeoutMs); }
-    catch { return []; }
+    // A stalled event loop can resume a promise before the timeout fires.
+    const end = performance.now() + timeoutMs;
+    try {
+      const rows = await bounded(() => inspect(input, signal, end), timeoutMs);
+      signal.throwIfAborted();
+      check(performance.now() < end);
+      return rows;
+    } catch { return []; }
     finally { controller.abort(); }
   };
 }
@@ -287,16 +381,16 @@ function accountRoute({ telnyx, keySecret, now, timeoutMs }, mode, independent) 
   // Consent, revision and approval reads can finish after revocation. Keep
   // the same pinned connection throughout, including the last command check.
   function guarded(read) {
-    return async (ref, signal) => {
+    return async (ref, signal, ...args) => {
       current();
-      const rows = await read(ref, signal);
+      const rows = await read(ref, signal, ...args);
       current();
       return rows;
     };
   }
   const readRoute = routeReader({ accountRef, keySecret, now, timeoutMs, request: client.get,
-    readApproval: guarded(async (ref, signal) => {
-      const rows = await readApproval(ref, signal);
+    readApproval: guarded(async (ref, signal, ...args) => {
+      const rows = await readApproval(ref, signal, ...args);
       check(Array.isArray(rows) && rows.length === 1 && rows[0]?.connectionId === connectionId
         && rows[0].assistantId === assistantId && rows[0].assistantVersionId === assistantVersionId);
       return rows;
@@ -317,10 +411,11 @@ function accountReaders(settings, mode, independent) {
   const { current, readRoute, client, guarded } = accountRoute(settings, mode,
     [telnyx.readConsent, callIndex.readEvidence, ...independent]);
   function scoped(allowed) {
-    return ({ method, path, signal }) => {
+    return ({ method, path, signal, end }) => {
+      const until = Math.min(end ?? Infinity, performance.now() + settings.timeoutMs);
       current();
-      check(typeof path === 'string' && allowed(path));
-      return client.get({ method, path, signal });
+      check(typeof path === 'string' && allowed(path) && performance.now() < until);
+      return client.get({ method, path, signal, end: until });
     };
   }
   return { current, scoped, readRoute, readConsent: guarded(telnyx.readConsent),
@@ -340,6 +435,83 @@ function bindReceiptReadback(settings, readCandidate) {
   return Object.freeze({ current, readRoute, readConsent, callIndex, expiresAt: telnyx.readback.connection.expiresAt });
 }
 
+function watchdogReader(scoped, connectionId) {
+  return scoped(path => path === '/v2/connections/' + connectionId + '/active_calls'
+    || /^\/v2\/calls\/(?:[a-zA-Z0-9_-]|%3A){1,512}$/.test(path));
+}
+
+function callAction(path) {
+  check(typeof path === 'string');
+  const action = /^\/v2\/calls\/(?:[a-zA-Z0-9_-]|%3A){1,512}\/actions\/(answer|playback_start|gather|ai_assistant_start|hangup)$/.exec(path)?.[1];
+  check(action);
+  return action;
+}
+
+// The private host binds a fresh reader for each signed event. Only the
+// runtime owns the leg and command claim. The sender rechecks the original
+// approval again after any asynchronous credential lookup, before dispatch.
+function bindVoiceReadback(settings) {
+  const { telnyx, mode, now, timeoutMs, readConfirmation } = settings;
+  const { connectionId, request, watchdog, tablet } = telnyx;
+  check(mode === 'development_voice_v04' && settings.mailReaderOnly === undefined
+    && !Object.hasOwn(telnyx, 'readRoute') && !Object.hasOwn(telnyx, 'readConversation'));
+  exact(watchdog, ['maxStepMs', 'maxCallMs']);
+  const account = accountReaders(settings, mode, [request, readConfirmation, tablet.readApproval]);
+  let grant;
+  let held = false;
+  function current() {
+    account.current();
+    check(!held && settings.mode === mode && settings.telnyx === telnyx && telnyx.request === request
+      && (!grant || unixMillis(now(), 'time') < grant.approvalUntil));
+  }
+  async function readRoute(ref, signal) {
+    try {
+      current();
+      const rows = await account.readRoute(ref, signal);
+      check(rows.length === 1);
+      grant ??= rows[0];
+      current();
+      return [rows[0].result];
+    } catch {
+      held = true;
+      return [];
+    }
+  }
+  async function send({ method, path, body, signal }, beforePost) {
+    check(method === 'POST' && typeof path === 'string' && signal instanceof AbortSignal && !signal.aborted);
+    const action = callAction(path);
+    check(isPlainObject(body));
+    const packet = { method, path, body: structuredClone(body), signal };
+    // Withdrawal must not strand a verified live leg. The runtime has
+    // already consumed the exclusive disconnect claim for this hangup.
+    if (action === 'hangup') return request(packet, async () => {});
+    async function recheck() {
+      const controller = new AbortController();
+      const deadline = AbortSignal.any([controller.signal, signal]);
+      try {
+        current();
+        check(grant);
+        await bounded(() => grant.recheckApproval(deadline), timeoutMs);
+        deadline.throwIfAborted();
+        current();
+      } catch {
+        held = true;
+        throw new Error('Voice approval unavailable.');
+      } finally { controller.abort(); }
+    }
+    await recheck();
+    signal.throwIfAborted();
+    current();
+    return request(packet, recheck, beforePost);
+  }
+  return Object.freeze({ current, readRoute, readConsent: account.readConsent,
+    callIndex: Object.freeze(account.callIndex), request: send,
+    // A withdrawn route prohibits new work. Only the independent GET
+    // permission is needed to confirm a live leg for containment.
+    watchdog: Object.freeze({ ...watchdog, requireCurrent: account.current,
+      get: watchdogReader(account.scoped, connectionId) }) });
+}
+
 function bindTelnyxReadback(settings) {
   const { telnyx, mode, mailReaderOnly } = settings;
   check(mode === 'offline_synthetic_v04' && mailReaderOnly === undefined
@@ -355,11 +527,9 @@ function bindTelnyxReadback(settings) {
     if (!/^\/v2\/calls\/(?:[a-zA-Z0-9_-]|%3A){1,512}\/actions\/hangup$/.test(input.path)) current();
     return request(input);
   };
-  worker.watchdog = { ...watchdog, requireCurrent: current,
-    get: scoped(path => path === '/v2/connections/' + connectionId + '/active_calls'
-    || /^\/v2\/calls\/(?:[a-zA-Z0-9_-]|%3A){1,512}$/.test(path)) };
+  worker.watchdog = { ...watchdog, requireCurrent: current, get: watchdogReader(scoped, connectionId) };
   return { ...worker, ...readers };
 }
 
-module.exports = { bindTelnyxReadback, bindReceiptReadback, bindAssignmentReadback,
-  createTelnyxRouteReader, routeConfigurationDigest };
+module.exports = { bindTelnyxReadback, bindReceiptReadback, bindAssignmentReadback, bindVoiceReadback,
+  createTelnyxRouteReader, routeConfigurationDigest, routePaths, callAction };

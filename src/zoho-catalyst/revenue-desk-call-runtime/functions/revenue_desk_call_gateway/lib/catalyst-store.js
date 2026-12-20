@@ -28,6 +28,28 @@ const OUTBOX_PROVIDER_IDENTITY_COLUMNS = Object.freeze([
   'RECORD_KEY', 'SOURCE_MODIFIED_AT',
 ]);
 const OUTBOX_TABLE = 'AnalyticsSyncOutbox';
+const CRM_TABLE = 'CRMBillingOperations';
+// The gateway package must validate the CRM producer contract even when
+// built independently of the consumer's datastore-schema.json.
+const SUMMARY_COLUMNS = Object.freeze({
+  OPERATION_KEY: 64, OPERATION_FINGERPRINT: 64, ACTION: 40, CRM_DEAL_ID: 30,
+  STATUS: 32, SOURCE_REVISION: 40, SOURCE_ENVIRONMENT: 16, LAST_OUTCOME: 80,
+  OPERATION_PAYLOAD_JSON: MAX_CATALYST_TEXT_BYTES, OPERATION_VERSION: 19, CREATED_AT: 32, UPDATED_AT: 32,
+});
+const SUMMARY_OPTIONAL = new Set(['OPERATION_PAYLOAD_JSON', 'OPERATION_VERSION', 'CREATED_AT', 'UPDATED_AT']);
+const SUMMARY_PRIVATE = new Set(['OPERATION_KEY', 'OPERATION_FINGERPRINT', 'CRM_DEAL_ID', 'OPERATION_PAYLOAD_JSON']);
+
+function matchesSummaryColumn(column) {
+  const name = column.column_name;
+  if (SYSTEM_COLUMNS.has(name)) return true;
+  const type = name === 'OPERATION_PAYLOAD_JSON' ? 'encrypted text' : name === 'OPERATION_VERSION' ? 'bigint' : 'varchar';
+  const length = SUMMARY_COLUMNS[name];
+  // The SDK declares decimal strings while the REST metadata can use numbers.
+  return Object.hasOwn(SUMMARY_COLUMNS, name) && column.data_type === type
+    && (column.max_length === length || column.max_length === String(length))
+    && column.audit_consent === SUMMARY_PRIVATE.has(name)
+    && column.is_unique === (name === 'OPERATION_KEY') && column.is_mandatory === !SUMMARY_OPTIONAL.has(name);
+}
 const SYSTEM_COLUMNS = new Set(['ROWID', 'CREATEDTIME', 'MODIFIEDTIME', 'CREATORID']);
 // Pin the physical contract independently of the proposed row. Matching a
 // legacy payload to a legacy table must never authorize a second sync lane.
@@ -46,6 +68,15 @@ const ORDER_COLUMNS = new Set([
   'LEASE_EXPIRES_AT', 'LAST_ATTEMPT_AT', 'EXPIRES_AT', 'STOPPED_AT',
 ]);
 const READINESS_SOURCE_LIMIT = 100;
+
+// One deployment predicate leaves at most four fixed kind predicates. No
+// caller-selected SQL, kind, limit or pagination across a changing journal.
+const TELNYX_REPORT_GROUPS = Object.freeze({
+  owners: Object.freeze(['telnyx_session', 'telnyx_leg', 'telnyx_consent', 'provider_event']),
+  calls: Object.freeze(['telnyx_admission', 'telnyx_conversation', 'telnyx_terminal', 'inbound_resolution']),
+  automatic: Object.freeze(['telnyx_intake', 'telnyx_request', 'telnyx_dispute']),
+  manual: Object.freeze(['telnyx_intake', 'telnyx_request', 'telnyx_dispute', 'control_claim']),
+});
 
 function withTimeout(operation, timeoutMs, ambiguous = false) {
   let timer;
@@ -164,7 +195,32 @@ function createLaunchQaOperationStore(app, { environment, table, platformTimeout
   return Object.freeze({ unique, insertUnique, mutate });
 }
 
-function createStore(app, config, tables) {
+// Only the private, reviewed post-settlement host can request this transport.
+// Neither the ordinary gateway store nor the first staging batch accepts finals.
+function createTelnyxFinalStore(app, config, withWriter = false) {
+  const transport = createStore(app, config, new Set([OUTBOX_TABLE]), 'final');
+  return Object.freeze({
+    verifyFinal: transport.verifyTelnyxOutbox,
+    ...(withWriter === true ? { insertFinalOnce: (row, reserve, verify) =>
+      transport.insertTelnyxOutboxOnce([row], reserve, verify) } : {}),
+  });
+}
+
+// Isolated from the gateway's batch writer. The report-only worker must
+// remain paused until this Pending operation has independent readback.
+function createTelnyxCrmStore(app, config, withWriter = false) {
+  const transport = createStore(app, config, new Set([CRM_TABLE]), 'summary');
+  return Object.freeze({
+    verifySummary: transport.verifyTelnyxOutbox,
+    ...(withWriter === true ? { insertSummaryOnce: (row, reserve, verify) =>
+      transport.insertTelnyxOutboxOnce([row], reserve, verify) } : {}),
+  });
+}
+
+function createStore(app, config, tables, handoff = 'batch') {
+  const finalOnly = handoff === 'final';
+  const summaryOnly = handoff === 'summary';
+  const handoffTable = summaryOnly ? CRM_TABLE : OUTBOX_TABLE;
   invariant(config.environment === 'development' || config.environment === 'production',
     'INVALID_RUNTIME_CONFIGURATION', 'Catalyst store environment is invalid.', { httpStatus: 503 });
   const readOnly = config.environment === 'production';
@@ -201,7 +257,8 @@ function createStore(app, config, tables) {
 
   async function queryBounded(table, column, value, orderColumn, limit, additional = {}) {
     tableName(table);
-    invariant(QUERY_COLUMNS.has(column) && ORDER_COLUMNS.has(orderColumn)
+    invariant((QUERY_COLUMNS.has(column) || (table === CRM_TABLE && column === 'CRM_DEAL_ID'))
+      && ORDER_COLUMNS.has(orderColumn)
       && Number.isSafeInteger(limit) && limit >= 1 && limit <= 100,
     'INVALID_DATASTORE_QUERY', 'Catalyst bounded query is outside the allowlist.', { httpStatus: 503 });
     invariant(plain(additional) && Object.keys(additional).length <= 2
@@ -224,6 +281,31 @@ function createStore(app, config, tables) {
     } catch (error) {
       if (error instanceof RevenueDeskError) throw error;
       throw new RevenueDeskError('CATALYST_QUERY_FAILED', 'Catalyst query failed.',
+        { cause: error, httpStatus: 503, retryable: true });
+    }
+  }
+
+  async function queryTelnyxReportGroup(deploymentId, group) {
+    const table = tableName(config.tables.EVENT_RECEIPT_TABLE);
+    invariant(!readOnly && config.mailMode === 'dry_run' && table === 'RevenueDeskEventReceipts'
+      && typeof deploymentId === 'string' && /^telnyx_dev_v1_[A-Za-z0-9_-]+$/.test(deploymentId)
+      && deploymentId.length <= 100
+      && typeof group === 'string' && Object.hasOwn(TELNYX_REPORT_GROUPS, group),
+    'INVALID_DATASTORE_QUERY', 'Telnyx report selector is invalid.', { httpStatus: 503 });
+    const kinds = TELNYX_REPORT_GROUPS[group];
+    const filter = kinds.map(kind => `RECEIPT_KIND = ${sqlValue(kind)}`).join(' OR ');
+    const statement = `SELECT * FROM ${table} WHERE DEPLOYMENT_ID = ${sqlValue(deploymentId)}`
+      + ` AND (${filter}) ORDER BY RECEIVED_AT ASC, ROWID ASC LIMIT 100`;
+    try {
+      const rows = unwrapRows(await withTimeout(() => app.zcql().executeZCQLQuery(statement),
+        config.platformTimeoutMs), table);
+      invariant(rows.length < 100 && rows.every(row => row.DEPLOYMENT_ID === deploymentId
+        && kinds.includes(row.RECEIPT_KIND)), 'CATALYST_RESPONSE_INVALID',
+      'Telnyx report journal is incomplete or outside its partition.', { httpStatus: 503 });
+      return rows;
+    } catch (error) {
+      if (error instanceof RevenueDeskError) throw error;
+      throw new RevenueDeskError('CATALYST_QUERY_FAILED', 'Telnyx report query failed.',
         { cause: error, httpStatus: 503, retryable: true });
     }
   }
@@ -326,30 +408,52 @@ function createStore(app, config, tables) {
 
   // The private Telnyx handoff pins the same Development target even on
   // read-only recovery or a replay for which no new row needs inserting.
+  async function summaryTarget(row) {
+    const target = app.datastore().table(tableName(CRM_TABLE));
+    const columns = await withTimeout(() => target.getAllColumns(), config.platformTimeoutMs);
+    const names = new Set(columns.map(c => c.column_name));
+    invariant(target.identifier === CRM_TABLE && names.size === columns.length && columns.every(matchesSummaryColumn)
+      && Object.keys(row).length === Object.keys(SUMMARY_COLUMNS).length
+      && Object.keys(SUMMARY_COLUMNS).every(name => Object.hasOwn(row, name) && names.has(name))
+      && row.SOURCE_REVISION === config.sourceRevision && row.SOURCE_ENVIRONMENT === 'development'
+      && row.ACTION === 'sync_report_summary' && row.STATUS === 'pending' && row.OPERATION_VERSION === 1
+      && row.LAST_OUTCOME === 'terminal_report_ready' && row.UPDATED_AT === row.CREATED_AT,
+    'TELNYX_EVIDENCE_HELD', 'Development summary changed.');
+    return target;
+  }
+
   async function telnyxOutboxTarget(rows) {
     const project = app.config;
     const credential = app.credential;
-    const bound = () => !readOnly && config.mailMode === 'dry_run'
+    const revision = config.sourceRevision;
+    const bound = () => !readOnly && config.environment === 'development'
+      && config.mailMode === 'dry_run' && config.sourceRevision === revision
       && config.tables?.ANALYTICS_OUTBOX_TABLE === OUTBOX_TABLE
+      && (!summaryOnly || config.tables.OPERATION_TABLE === CRM_TABLE)
       && project === app.config && Object.isFrozen(project) && project?.projectId === config.projectId
       && project?.environment?.toLowerCase() === 'development' && credential === app.credential
       && credential?.strictScope === true && credential.getCurrentUser() === 'admin';
-    invariant(bound() && Array.isArray(rows) && rows.length > 0 && rows.length < 100,
+    invariant(bound() && Array.isArray(rows) && rows.length > 0 && rows.length < 100
+      && (handoff === 'batch' || rows.length === 1),
       'TELNYX_EVIDENCE_HELD', 'Development handoff is unavailable.');
     const data = Array.from(rows, row => validateRow(row));
     const [first] = data;
-    invariant(new Set(data.map(row => row.OUTBOX_KEY)).size === data.length
+    if (!summaryOnly) invariant(new Set(data.map(row => row.OUTBOX_KEY)).size === data.length
       && data.every(row => row.ROW_SCHEMA_VERSION === 2 && row.ENVIRONMENT === 'development'
         && row.SOURCE_REVISION === config.sourceRevision && row.ENGAGEMENT_TYPE === 'free_test'
         && row.DEPLOYMENT_KEY === first.DEPLOYMENT_KEY && row.CLIENT_KEY === first.CLIENT_KEY
         && row.CONFIGURATION_VERSION === first.CONFIGURATION_VERSION
-        && row.SYNC_STATUS === 'Pending' && ['call', 'deployment'].includes(row.RECORD_TYPE)
+        && row.SYNC_STATUS === 'Pending' && (finalOnly ? row.RECORD_TYPE === 'final_test_result'
+          : ['call', 'deployment'].includes(row.RECORD_TYPE))
         && Object.keys(row).length === OUTBOX_V2_COLUMNS.size && Object.keys(row).every(k => OUTBOX_V2_COLUMNS.has(k))),
     'TELNYX_EVIDENCE_HELD', 'Development batch changed.');
-    const target = await verifiedOutboxTarget(app, config, tableName(OUTBOX_TABLE), first);
+    const target = summaryOnly ? await summaryTarget(first)
+      : await verifiedOutboxTarget(app, config, tableName(OUTBOX_TABLE), first);
     const requester = target.requester;
-    const stillBound = () => bound() && target.identifier === OUTBOX_TABLE
-      && requester === target.requester && requester?.app === app && typeof requester.send === 'function';
+    const send = requester?.send;
+    const stillBound = () => bound() && target.identifier === handoffTable
+      && requester === target.requester && requester?.app === app
+      && typeof send === 'function' && requester.send === send;
     invariant(stillBound(), 'TELNYX_EVIDENCE_HELD', 'Development handoff changed.');
     return { data, requester, stillBound };
   }
@@ -364,22 +468,45 @@ function createStore(app, config, tables) {
   // SDK 3.4.0 uses the same array body for insertRow and insertRows but
   // retries JSON writes on socket errors. Stream once, then verify each
   // owner independently. A partial commit must never trigger a second POST.
-  async function insertTelnyxOutboxOnce(rows, beforeDispatch) {
+  async function insertTelnyxOutboxOnce(rows, reserve, verify) {
     const { data, requester, stillBound } = await telnyxOutboxTarget(rows);
     const bytes = Buffer.from(JSON.stringify(data));
     invariant(bytes.length <= MAX_OUTBOX_BATCH_BYTES, 'TELNYX_EVIDENCE_HELD', 'Development batch is too large.');
+    invariant(typeof reserve === 'function' && typeof verify === 'function' && reserve !== verify
+      && await reserve() === true && stillBound(),
+    'TELNYX_EVIDENCE_HELD', 'Development handoff changed.');
+    // SDK authentication can finish after the caller has timed out. Expire
+    // the one-shot body as well as the awaiting promise. A late pull must
+    // error so SDK 3.4.0 ends the pipe without transmitting a pending row.
+    const timeoutMs = config.platformTimeoutMs;
+    const deadline = performance.now() + timeoutMs;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const closed = new Promise(resolve => signal.addEventListener('abort', () => resolve(false), { once: true }));
+    let released = false;
+    const permitted = () => !signal.aborted && performance.now() < deadline && stillBound();
+    const body = Readable.from((async function* () {
+      // A stalled authority reader must not leave an open SDK request.
+      invariant(permitted() && await Promise.race([verify(signal, permitted), closed]) === true && permitted(),
+        'TELNYX_EVIDENCE_HELD', 'Development handoff changed.');
+      released = true;
+      yield bytes;
+    })());
     const request = {
-      method: 'POST', path: '/table/' + OUTBOX_TABLE + '/row', catalyst: true, user: 'user',
-      type: 'raw', data: Readable.from([bytes]),
+      method: 'POST', path: '/table/' + handoffTable + '/row', catalyst: true, user: 'user',
+      type: 'raw', data: body,
       headers: { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) },
     };
-    invariant(typeof beforeDispatch === 'function' && await beforeDispatch() === true && stillBound(),
-      'TELNYX_EVIDENCE_HELD', 'Development handoff changed.');
     try {
-      await withTimeout(() => requester.send(request), config.platformTimeoutMs, true);
+      await withTimeout(() => requester.send(request), timeoutMs, true);
     } catch {
+      // A concurrent exact row cannot rescue a rejected pre-dispatch check.
+      invariant(released, 'TELNYX_EVIDENCE_HELD', 'Development handoff changed.');
       throw new RevenueDeskError('OUTBOX_WRITE_AMBIGUOUS', 'Outbox insert requires readback.', { ambiguous: true });
+    } finally {
+      controller.abort();
     }
+    invariant(released, 'TELNYX_EVIDENCE_HELD', 'Development handoff changed.');
   }
 
   async function conditionalUpdate(table, rowId, patch, expected) {
@@ -457,12 +584,16 @@ function createStore(app, config, tables) {
 
   return Object.freeze({
     query, queryBounded, unique, hasTelnyxAdmissionBlocker, uniqueOutboxProviderIdentity,
+    ...(!readOnly && config.mailMode === 'dry_run' ? { queryTelnyxReportGroup } : {}),
     insert, insertUnique, insertTelnyxOutboxOnce, verifyTelnyxOutbox, conditionalUpdate, mutate, readiness,
   });
 }
 
 module.exports = {
+  TELNYX_REPORT_GROUPS,
   createCatalystStore,
+  createTelnyxFinalStore,
+  createTelnyxCrmStore,
   createLaunchQaOperationStore,
   unwrapRows,
   sqlValue,

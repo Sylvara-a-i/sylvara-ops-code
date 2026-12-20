@@ -1,12 +1,13 @@
 'use strict';
 
 const { invariant } = require('./errors');
-const { ARTIFACT_SOURCE_REVISION } = require('./source-revision');
+const { ARTIFACT_SOURCE_REVISION, ARTIFACT_OUTBOX_TABLE } = require('./source-revision');
 
 const REVISION_PATTERN = /^[a-f0-9]{40}$/;
 const PLATFORM_ID_PATTERN = /^[A-Za-z0-9_-]{3,128}$/;
 const CONNECTION_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,99}$/;
 const TABLE_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+const SUCCESSOR_OUTBOX_TABLE = 'AnalyticsSyncOutboxV2';
 const IMPORT_MATCH_COLUMNS = Object.freeze(['RECORD_KEY', 'CLIENT_KEY', 'DEPLOYMENT_KEY', 'ENVIRONMENT']);
 const ANALYTICS_HOSTS = new Set([
   'analyticsapi.zoho.com',
@@ -139,7 +140,7 @@ function loadConfig(environment = process.env, artifactRevision = ARTIFACT_SOURC
   const checkpointTable = required(environment, 'ANALYTICS_CHECKPOINT_TABLE');
   const outboxTable = required(environment, 'ANALYTICS_OUTBOX_TABLE');
   invariant(checkpointTable === 'AnalyticsSyncCheckpoints'
-    && outboxTable === 'AnalyticsSyncOutbox', 'CONFIG_INVALID',
+    && outboxTable === ARTIFACT_OUTBOX_TABLE, 'CONFIG_INVALID',
   'Analytics tables must use the canonical names.');
   const maxAttempts = boundedInteger(environment, 'ANALYTICS_MAX_ATTEMPTS', 4, 1, 8);
   const base = {
@@ -196,6 +197,7 @@ module.exports = {
   RECORD_TYPES,
   REVISION_PATTERN,
   TABLE_PATTERN,
+  SUCCESSOR_OUTBOX_TABLE,
   TARGET_TABLE_NAMES,
   IMPORT_MATCH_COLUMNS,
 };

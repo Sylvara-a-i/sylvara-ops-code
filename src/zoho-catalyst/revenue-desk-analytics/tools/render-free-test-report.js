@@ -267,7 +267,8 @@ function renderFreeTestReport(input, options = {}) {
     || !Number.isSafeInteger(documentRevisionAt) || documentRevisionAt < 0
     || documentRevisionAt > now) fail('REPORT_RENDER_OPTIONS_INVALID');
   const report = buildFreeTestReport(input, now, callDetails, opportunityReview);
-  if (Object.hasOwn(report.duringTest, 'callbackRequests') && (!synthetic || packetRole !== null)) {
+  if (Object.hasOwn(report.duringTest, 'callbackRequests') && (!synthetic || (packetRole !== null
+    && !require('./read-reconciled-free-test-input').telnyxPacketContext(input, callDetails, opportunityReview)))) {
     fail('REPORT_RENDER_OPTIONS_INVALID');
   }
   if (packetRole === 'summary') return require('./report-packet-layout').renderSummaryPacket(report, { now: documentRevisionAt, synthetic, money: opportunityAmount });

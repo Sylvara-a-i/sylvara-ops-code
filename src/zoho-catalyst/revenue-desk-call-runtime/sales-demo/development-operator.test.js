@@ -831,6 +831,20 @@ test('native visit transitions survive restart, reject old controls and isolate 
   assert.equal(s.writes, 3);
 });
 
+test('Clean display read failures return the tablet to the operator without controls or business details', async () => {
+  const s = setup();
+  await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
+  s.rows[0].CONTENT += ' ';
+  for (const path of ['/display', '/server/demo_operator/display/' + 'a'.repeat(64)]) {
+    const result = await s.visit(path);
+    assert.equal(result.statusCode, 503);
+    assert.match(result.body, /return the iPad to the operator/);
+    assert.doesNotMatch(result.body, /Harbor|<form|<nav|<script|<a |href=|Operations|bookmark/);
+    assert.equal(result.headers.Location, undefined);
+  }
+  assert.equal(s.writes, 1);
+});
+
 test('delayed Start and Stop redirects never show a replacement business', async () => {
   const s = setup();
   const first = await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
@@ -844,6 +858,8 @@ test('delayed Start and Stop redirects never show a replacement business', async
   for (const path of [start, stop]) {
     const stale = await s.visit(path);
     assert.equal(stale.statusCode, 409);
+    assert.match(stale.body, /Visit changed[\s\S]*Do not repeat[\s\S]*bookmark[\s\S]*Operations/);
+    assert.match(stale.body, /name="viewport"/);
     assert.doesNotMatch(stale.body, /Harbor|Beacon|<form|<nav|href=/);
     assert.equal(stale.headers.Location, undefined);
   }
@@ -1046,6 +1062,62 @@ function checkPath(page, label) {
   return match[1];
 }
 
+test('unassigned Request reopens its own revision as the private Job finishes, without dispatch or mailbox checks', async () => {
+  const s = await officeVisit();
+  const pending = s.rows.shift();
+  const reads = [];
+  s.readResult = (scope, link, signal, inbox) => {
+    assert.deepEqual(scope, s.scope);
+    assert.deepEqual(link, s.link);
+    assert.equal(signal.aborted, false);
+    reads.push(inbox);
+    return structuredClone(reads.length === 1 ? s.waiting : s.result);
+  };
+  const before = s.writes;
+  const start = await s.visit('/request');
+  const path = /href="(\/server\/demo_operator\/request\/[a-f0-9]{64})">Check assignment<\/a>/.exec(start.body)?.[1];
+  assert.ok(path);
+  assert.ok(start.body.includes('data-return-to="' + path + '"'));
+  assert.match((await s.visit(path)).body, /Check assignment/);
+  assert.deepEqual(reads, []);
+  assert.equal((await s.visit(path, {})).statusCode, 404);
+  s.rows.unshift(pending);
+  const waiting = await s.visit(path);
+  assert.doesNotMatch(waiting.body, /Check assignment/);
+  const request = await s.visit(checkPath(waiting, 'Check for request'));
+  assert.match(request.body, /Slow drain/);
+  assert.doesNotMatch(request.body, /Check assignment/);
+  assert.deepEqual(reads, [false, false]);
+  assert.equal(s.calls.length, 0);
+  assert.equal(s.writes, before);
+});
+
+test('assignment check rejects a different browser, expiry, Stop and replacement before any result read', async () => {
+  const s = setup();
+  const { headers } = await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
+  const path = headers.Location;
+  assert.doesNotMatch((await s.visit(path)).body, /Check assignment/);
+  let reads = 0;
+  s.readResult = () => { reads++; };
+  assert.ok((await s.visit(path)).body.includes('href="' + path + '">Check assignment</a>'));
+  const cookie = s.cookie;
+  s.cookie = undefined;
+  assert.equal((await s.visit(path)).statusCode, 409);
+  s.cookie = cookie;
+  const original = s.time;
+  s.time += 900000;
+  assert.equal((await s.visit(path)).statusCode, 409);
+  s.time = original;
+  assert.equal((await s.visit('/stop', { proof: (await s.visit('/prepare')).token })).statusCode, 303);
+  assert.equal((await s.visit(path)).statusCode, 409);
+  assert.equal((await s.visit('/start', { ...sample, companyName: 'Meadow Plumbing',
+    proof: (await s.visit('/prepare')).token })).statusCode, 303);
+  const stale = await s.visit(path);
+  assert.equal(stale.statusCode, 409);
+  assert.doesNotMatch(stale.body, /Harbor|Meadow|Check assignment/);
+  assert.equal(reads, 0);
+});
+
 function receiptProof(page) {
   assert.equal(page.statusCode, 200);
   const proof = /method="post" action="\/server\/demo_operator\/check-inbox">\s*<input type="hidden" name="proof" value="([a-f0-9]{64})"/.exec(page.body)?.[1];
@@ -1078,10 +1150,19 @@ test('a linked alias update reopens stored evidence only and never confirms inde
     const page = await s.visit(url);
     assert.equal(page.statusCode, 200);
     assert.match(page.body, /Received by Sylvara<\/dt><dd>[^<]+ · Demo mailbox only/);
-    assert.match(page.body, /Inbox receipt<\/dt><dd>Unverified/);
+    assert.match(page.body, url === display ? /Office inbox receipt<\/dt><dd>Unverified/ : /Inbox receipt<\/dt><dd>Unverified/);
     assert.match(page.body, /Office acknowledgment<\/dt><dd>Unconfirmed/);
     assert.doesNotMatch(page.body, /Verified ·|Acknowledged ·|Hang-up to inbox|check-inbox|check-office|check-request/);
-    if (url === display) assert.doesNotMatch(page.body, /href=|<form|<button|<nav/);
+    if (url === display) assert.doesNotMatch(page.body, /href=|<form|<button|<nav|data-return-to|Do not resend/);
+    if (url === path) {
+      const back = /data-return-to="([^"]+)"/.exec(page.body)[1];
+      assert.equal(back, '/server/demo_operator/prepare');
+      const prior = checks.length;
+      const manage = await s.visit(back);
+      assert.match(manage.body, /Stop visit/);
+      assert.doesNotMatch(manage.body, /Received by Sylvara|Slow drain/);
+      assert.equal(checks.length, prior);
+    }
   }
   for (const url of ['/prepare', '/proof', '/sample']) {
     assert.doesNotMatch((await s.visit(url)).body, /Received by Sylvara|Demo mailbox only|Check for update/);
@@ -1171,7 +1252,8 @@ test('only a separate receipt POST can request an inbox lookup within the same l
   result = s.result;
   const received = await s.visit(path);
   assert.match(received.body, /Inbox receipt<\/dt><dd>Verified ·[\s\S]*Unconfirmed/);
-  assert.doesNotMatch(received.body, /check-request|check-office|data-return-to/);
+  assert.doesNotMatch(received.body, /check-request|check-office|check-inbox/);
+  assert.match(received.body, /data-return-to="\/server\/demo_operator\/prepare"/);
   assert.equal(reads.filter(Boolean).length, 1);
   const count = reads.length;
   for (const proof of [tag, receipt]) {
@@ -1676,7 +1758,8 @@ test('missing, damaged and competing readbacks cannot confirm an insert even wit
       const result = await s.visit('/start', visit);
       assert.equal(result.statusCode, 503);
       assert.equal(result.headers.Location, undefined);
-      assert.match(result.body, /State unconfirmed/);
+      assert.match(result.body, /State unconfirmed[\s\S]*Do not repeat[\s\S]*bookmark[\s\S]*Operations/);
+      assert.doesNotMatch(result.body, /Harbor|<form|<nav|<script|href=/);
       assert.equal(s.writes, 1);
     }
   }

@@ -179,12 +179,12 @@ function createAliasVerifier({ qualification, auditor, projectId, origin, mailFr
 
 // Discard both buffers before the first SDK operation, even when a
 // dependency stalls or the callback deadline fires during key retrieval.
-function inspect(candidate, binding, active, raw, rawHeaders, operation, reference) {
+function inspect(candidate, binding, active, raw, rawHeaders, operation, reference, diagnostic) {
   try {
     const pin = candidatePin(binding, candidate);
     const { signingKey, proofKey, mailFrom, qaMailbox } = candidate;
     const match = authenticateAliasEvent({ raw, rawHeaders, secret: signingKey,
-      from: mailFrom, to: qaMailbox, now: active() });
+      from: mailFrom, to: qaMailbox, now: active() }, diagnostic);
     const { observedAt } = match({ claimed: binding.opensAt, operationKey: reference, expiresAt: binding.expiresAt });
     const owner = randomUUID();
     const proof = Object.freeze({ OPERATION_KEY: operation, OWNER: owner,
@@ -196,7 +196,7 @@ function inspect(candidate, binding, active, raw, rawHeaders, operation, referen
 // The private reader must honor cancellation and supply fresh, disposable key buffers. No candidate
 // or signing material comes from the POST, environment or package binding.
 function createAliasChallenge({ settings, readCandidate, initialize, ready = developmentSdkReady,
-  insert = write, now = Date.now, version = process.versions.node } = {}) {
+  insert = write, now = Date.now, version = process.versions.node, diagnostic = false } = {}) {
   if (settings?.enabled !== true) return undefined;
   exact(settings, ['enabled', 'env', 'binding', 'timeoutMs']);
   const { binding, env, timeoutMs } = settings;
@@ -205,11 +205,14 @@ function createAliasChallenge({ settings, readCandidate, initialize, ready = dev
   const { projectId, origin, enrollmentDigest, opensAt, expiresAt } = pins;
   const runtime = /^24\.(\d+)\.(\d+)$/.exec(version);
   check(runtime && (+runtime[1] > 22 || (+runtime[1] === 22 && +runtime[2] >= 1))
-    && [readCandidate, initialize, ready, insert, now].every(fn => typeof fn === 'function'));
+    && typeof diagnostic === 'boolean' && [readCandidate, initialize, ready, insert, now].every(fn => typeof fn === 'function'));
   const query = challengeQuery({ registration, operation });
   let spent = false;
 
-  return createArrival({ origin, projectId, env, timeoutMs, open(req, signal) {
+  // This process-local result describes only the first signed challenge
+  // match or rejection. It is never storage proof or permission to retry.
+  const review = diagnostic ? { subject: 'Demo internal QA request ' + reference, result: undefined } : undefined;
+  const handler = createArrival({ origin, projectId, env, timeoutMs, open(req, signal) {
     const start = now();
     const active = () => {
       signal.throwIfAborted();
@@ -225,7 +228,8 @@ function createAliasChallenge({ settings, readCandidate, initialize, ready = dev
     check(!spent);
     return async (raw, rawHeaders) => {
       active();
-      const { pin, proof } = inspect(await readCandidate(signal), pins, active, raw, rawHeaders, operation, reference);
+      const { pin, proof } = inspect(await readCandidate(signal), pins, active, raw, rawHeaders, operation, reference, review);
+      if (review) review.result ??= 'matched';
       const app = initialize(req, { scope: 'admin' });
       const config = Object.freeze(app.config);
       const verify = () => {
@@ -254,12 +258,16 @@ function createAliasChallenge({ settings, readCandidate, initialize, ready = dev
       check(!spent);
       spent = true;
       let outcome = 'unknown';
-      try { outcome = await insert(Object.freeze({ app, projectId }), proof); }
+      try {
+        outcome = await insert(Object.freeze({ app, projectId }), proof, () => { verify(); return true; });
+      }
       catch { /* Reconcile only the exact winning row. Never retry a missing response. */ }
       await read(proof);
       check(outcome === 'success' || outcome === 'unknown');
     };
   } });
+  if (review) Object.defineProperty(handler, 'readDiagnostic', { value: () => review.result });
+  return handler;
 }
 
 module.exports = { createAliasChallenge, challengeReference, challengeScope, reviewDigest,

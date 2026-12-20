@@ -1,7 +1,7 @@
 'use strict';
 
 const { createTelnyxRouteReader, routeConfigurationDigest } = require('./telnyx-route');
-const { receptionistTemplate } = require('./telnyx-template');
+const { receptionistTemplate, finalIntakeTool } = require('./telnyx-template');
 const { company, NOW, keySecret } = require('./demo-fixture');
 const { preparePlan } = require('./evidence');
 
@@ -13,7 +13,8 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
   connectionId = 'app', noticeMediaName = 'notice.wav', mode = 'offline_synthetic_v04' } = {}) {
   const ref = { routeId: route.routeId, visitKey: route.visitKey };
   const updated_at = new Date(route.routeModifiedAt).toISOString();
-  const toolUrl = route.inboundWebhookUrl.replace(/\/admit$/, '/final-intake');
+  const tool = finalIntakeTool({ model: template.model, origin: new URL(route.inboundWebhookUrl).origin,
+    description: 'Synthetic intake fixture', integrationSecretName: 'fixture', timeoutMs: 5000 });
   const agent = {
     id: 'agent', version_id: 'release-7', model: template.model, instructions: 'synthetic fixture',
     enabled_features: ['telephony'], telephony_settings: { supports_unauthenticated_web_calls: false, disable_dtmf: true,
@@ -21,10 +22,7 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
       send_conversation_message_events: false, conversation_ended_full_history: false },
     post_conversation_settings: { enabled: false }, privacy_settings: { data_retention: false, pii_redaction: 'redact' },
     observability_settings: { status: 'disabled' },
-    tools: [{ type: 'hangup', shared: false }, { type: 'webhook', shared: false, webhook: {
-      ...structuredClone(template.finalTool.webhook), url: toolUrl,
-      headers: [{ name: 'Authorization', value: 'Bearer {{#integration_secret}}fixture{{/integration_secret}}' }],
-    } }],
+    tools: [{ type: 'hangup', shared: false }, { ...structuredClone(tool), shared: false }],
   };
   const resources = {
     number: { record_type: 'phone_number', id: 'number', status: 'active', phone_number: route.receivingLine,
@@ -36,7 +34,7 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
     application: { record_type: 'call_control_application', id: connectionId, active: true, updated_at,
       webhook_event_url: route.inboundWebhookUrl, webhook_api_version: '2', webhook_event_failover_url: null,
       inbound: { channel_limit: 1 }, first_command_timeout: true, first_command_timeout_secs: 5,
-      redact_dtmf_debug_logging: true },
+      webhook_timeout_secs: 10, redact_dtmf_debug_logging: true },
     media: { media_name: noticeMediaName, updated_at, content_type: 'audio/wav', expires_at: null },
     assistant: agent, version: structuredClone(agent),
     canary: { assistant_id: agent.id, rules: [], created_at: updated_at, updated_at },
@@ -48,6 +46,7 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
     noticeBytesVerified: true, testCallerVerified: true, immutableRelease: true, canaryDisabled: true,
     toolAuthVerified: true, withdrawalVerified: true, preConsentMediaIsolated: true,
     crossCallMemory: false, autoAnswerAgent: false, fallback: false, maxCallSeconds: 90,
+    firstCommandBudgetMs: 3000, eventReplyBudgetMs: 6000, intakeReplyBudgetMs: 2500,
     numberId: 'number', connectionId, receivingLine: route.receivingLine, testCaller: route.testCaller,
     webhookUrl: route.inboundWebhookUrl, templateDigest: template.digest,
     configurationDigest: routeConfigurationDigest(keySecret, resources) };
@@ -79,4 +78,24 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
     read: createTelnyxRouteReader(options) };
 }
 
-module.exports = { routeFixture, accountRef, canaryPath };
+function isolatedRoute(f = routeFixture()) {
+  const { approval, resources, paths } = f;
+  const texmlAppId = '123456789';
+  const messagingProfileId = 'aaaaaaaa-bbbb-4ccc-8ddd-111111111111';
+  approval.isolatedDefaults = { texmlAppId, messagingProfileId, alternateIngressExcluded: true };
+  for (const row of [resources.assistant, resources.version]) {
+    row.telephony_settings.default_texml_app_id = texmlAppId;
+    row.messaging_settings = { default_messaging_profile_id: messagingProfileId };
+  }
+  resources.texml = { record_type: 'texml_application', id: texmlAppId, active: false,
+    inbound: { sip_subdomain: null }, outbound: { outbound_voice_profile_id: null }, updated_at: resources.application.updated_at };
+  approval.configurationDigest = routeConfigurationDigest(keySecret, resources);
+  paths['/v2/texml_applications/' + texmlAppId] = { data: resources.texml };
+  const profile = '/v2/messaging_profiles/' + messagingProfileId;
+  const lists = ['/v2/phone_numbers?filter%5Bconnection_id%5D=' + texmlAppId,
+    profile + '/phone_numbers', profile + '/short_codes'];
+  for (const path of lists) paths[path] = { data: [], meta: { page_number: 1, total_pages: 0, total_results: 0 } };
+  return { ...f, lists };
+}
+
+module.exports = { routeFixture, isolatedRoute, accountRef, canaryPath };

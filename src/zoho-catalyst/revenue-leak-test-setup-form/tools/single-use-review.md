@@ -12,7 +12,7 @@ The local four-identity reservation requires its own atomic storage proof. The d
 
 Use [createSingleUseReviewer](private-reviewer.js) with independently authenticated, pre-bound host dependencies. The operator can inspect and decide. Only the private writer can dispatch. Bind the exact project, organization, build, revision, Lead, intake Journey, Deal, Contact, Account, form identity and version, Issue key, full CRM preimage digest, storage identities, connection versions, principals, verifier key and authority epoch. A changed pin requires a new review. The inspector returns no writing capability.
 
-Before Issue, have the independent reviewer verify the original consumed assisted Form 1 receipt against the approved Development project, destination, organization, Lead and Journey. Use the exact [source reader fields](../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-source-reader.js) and require every selected column, including the empty revocation field. Compute [assistedForm1Digest](private-voice-evidence.js) on that reviewed row with the private workflow key. Bind the resulting `form1ReceiptDigest` and the [native conversion reader](../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-conversion-reader.js) value `convertedAt` in canonical UTC in the private scope. The digest covers the destination, row, submission claim owner, fingerprint, revisions and timestamps. Never accept these pins from a form, the staging query or a client. Older scopes and approvals cannot be reused. Reconcile any existing effects before considering a fresh decision.
+Before Issue, have the independent reviewer [capture the assisted conversion](#capture-the-original-conversion-before-issue) in the approved Development project. Bind the resulting `form1ReceiptDigest` and `convertedAt` in canonical UTC in the private scope. The digest covers the destination, row, submission claim owner, fingerprint, revisions and timestamps. Never accept these pins from a form, the staging query or a client. Older scopes and approvals cannot be reused. Reconcile any existing effects before considering a fresh decision.
 
 Supply `form1DestinationSha256`, the restricted `queryAssistedForm1` and the independent sandbox `conversionReader` to the private reviewer through `singleUseBackend`. Keep the Deal writer's grant unchanged. A sandbox organization check alone cannot establish Lead access. Before Issue, before claiming the submission and after the permanent reservation, verify the consumed Form 1 on both sides of a fresh native Lead read. Require the same original Lead, Journey, Account, Contact, Deal and conversion time. Conversion must follow or coincide with Form 1 consumption and precede or coincide with Issue. Each later `observedAt` must fall within its own fresh read. On an approved synthetic fixture, change the conversion or revoke the receipt during reservation. Verify no PUT, an unreusable reservation and a held submission.
 
@@ -74,6 +74,34 @@ The [Voice configuration](../../revenue-desk-call-runtime/functions/revenue_desk
 
    The private `createSingleUseStagingReader` adapter requires the same assisted readers and pins as `prepareSingleUseInactive`. Before returning a restricted bundle it repeats the full check on every read, even after a successful read on the same adapter. On a disposable synthetic fixture, revoke the original Form 1 receipt or change the native conversion and verify that no bundle is returned. The step 5 diagnostic exposes only a fingerprint and status. It cannot substitute for this check.
 
+## Capture the original conversion before Issue
+
+After one approved synthetic conversion, call
+[`captureAssistedConversion(host)`](private-assisted-readers.js) in the private
+Development host. Supply the [same two restricted readers](#read-the-converted-lead-and-the-inactive-deal),
+complete grant review, clock, runtime check and private configuration.
+Set `host.pinned` from the reviewed project, organization, original Lead,
+Journey, Contact, Account, Deal and reader, writer and reviewer identities.
+Omit both `form1ReceiptDigest` and `convertedAt`. A previously reviewed pair
+must go through the ordinary pinned checks. Never replace it by recapturing.
+
+The host reads all 27 [Form 1 fields](../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-source-reader.js),
+including an explicit empty revocation field. It checks the
+[native Lead conversion](../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-conversion-reader.js)
+after consumption, confirms the same inactive After-Hours Deal before
+Issue and compares a second complete session read. The synthetic path
+used two session queries, four CRM organization checks, two CRM record
+requests and twelve managed credential lookups. Measure the actual
+Development budget before use.
+
+Keep the frozen two-value result private. Compare it independently and
+include it in the separately reviewed scope only after confirmation.
+The host cannot issue a link, sign a decision or update a record.
+Issue still checks the full Contact, Account and Deal preimage and reads
+the original receipt and conversion again. On a missing field, changed
+record, expired grant or uncertain read, withhold the pair and reconcile
+the original evidence. Leave the Lead, session and Deal unchanged.
+
 ## Read the converted Lead and the inactive Deal
 
 Use [createForm2VoiceReaders](../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/crm-client.js)
@@ -94,13 +122,28 @@ Check the field projections and actual API budget before a hosted trial.
 Do not point this adapter at a live Deal or give it a writer.
 
 For the combined private path, use
-[`createPrivateAssistedReaders`](private-assisted-readers.js) with a trusted
-Development app, frozen SDK configuration, the original signed scope,
+[`createPrivateAssistedReaders`](private-assisted-readers.js) with two
+trusted Development app instances, frozen SDK configurations, the original signed scope,
 the complete reviewed connection identities and a fresh runtime check.
 The host must verify the same project, function pool, invocation and
 withdrawal status every time and supply the remaining authorized time
 in milliseconds. Identity-only checks do not establish physical grant
 versions or the effective users. Fail closed without these proofs.
+
+SDK 3.4.0 uses user scope for ZCQL and admin scope for managed Connection
+lookups. Supply a strict user `app` for the table reads. Bind a separate
+strict admin `connectionApp` to the same project inside the protected
+connection host for the two reviewed CRM lookups only. The admin SDK
+identity may have wider access than these two operations. Independently
+verify that reach and the isolation of the private host before use. Never
+grant the table reviewer admin access or reuse an implicit default app.
+
+SDK 3.4.0 initializes a mutable project configuration. Before binding any
+of these clients, independently verify the Development project, service
+origin, effective identity and permitted operations for each. Then freeze
+each verified client’s `config` object in the host, including the separate
+receipt writer if present. Leave the SDK service cache mutable. A frozen
+configuration alone proves neither identity nor permission.
 
 Pass the three returned readers to `prepareSingleUseInactive` with the
 independent staging inputs. They can read only the original consumed
@@ -123,6 +166,191 @@ during readback or remove a required field. Each should withhold the
 candidate. On any discrepancy stop the private reader and preserve the
 original decision for reconciliation. No new submission or update is needed.
 
+## Review the inactive Telnyx handoff
+
+Use [createTelnyxInactiveReader](private-telnyx-inactive.js) only inside
+the private Development host. Supply the original signed staging options
+and a separate `{ app, connectionApp, grants, checkRuntime, fetchImpl, review }`. The
+host verifies the runtime revision, project, read-only access and expiry.
+Pin the three existing Voice tables, the original Form 2 evidence revision
+and the current Voice revision separately. Use the After Hours Only
+interpretation above without a deployment ID. The reader constructs the
+paired CRM readers itself. It cannot issue a form or invoke a writer.
+
+The paired connections target isolated CRM. The original test Deal is
+in live CRM. Keep that handoff on hold until a separately reviewed reader
+can verify the original organization and Deal. Do not substitute a copy,
+change the host on an existing grant, or infer a carrier release from a
+configuration version. Keep the reporting partition separate from the
+provider deployment ID.
+
+Call `read()` for a private proposal. Keep the complete result in the
+restricted host. Never log or display it. Bind its fingerprint to a separate
+review decision. Before any later use, call `read(expectedFingerprint)`
+on a fresh reader and use only the returned proposal. Every read checks
+the assisted evidence again and makes six additional bounded ownership
+queries across receipts, configurations and deployments. A match under
+either provider, withdrawal, an ambiguous read or any changed fingerprint
+holds the handoff. Reconcile the original records before continuing.
+
+The proposal uses the original Journey's claim and deployment keys, reserves
+no row and grants no route, notification or CRM authority. Negative reads
+cannot exclude a concurrent writer. Require the separately reviewed claim
+below before storing any configuration. Preserve the existing Retell restrictions.
+Require separate carrier assignment, restoration and activation evidence.
+This module has no registered endpoint and is outside the ordinary Form 2
+package. Check the packaged private host and actual read budget before use.
+
+## Claim the inactive Journey
+
+The [private claim](private-telnyx-claim.js) has no installed handler. An
+insert consumes the original Journey's shared provider key permanently.
+Never use the original key to test the transport. A verified claim grants
+no configuration write, CRM transition, notification, billing or routing.
+
+1. In a private host bind the same verified Development project and
+   reviewed revision. Require two distinct strict users for the receipt
+   table, an independent Select reviewer and an Insert-only writer.
+   Confirm the unique mandatory event key, absence of competing writers,
+   no update or deletion, and the reviewer's visibility of the writer's
+   encrypted row. Verify the SDK build, expected origin, disabled debug
+   logging and zero automatic retries, including the job and transport.
+2. Bind `access` outside the request. Pin a separate owner verification
+   key and `storage` with its public key hash, both effective principal
+   hashes and the inventory hash covering grants, schema and runtime.
+   `readAccess` must independently authenticate the current role, attempt,
+   review scope, withdrawal state and observation time on each challenge.
+   A matching caller-supplied object cannot establish access.
+3. Call `openTelnyxClaim(options, host, access, writer, proposal.fingerprint)`.
+   Independently review the exact configuration and operation. Sign only
+   `claimMessage(ticket)` for this fresh random attempt. Archive that
+   ticket and signature privately before invoking `claim(signature)` once.
+   Never log these inputs. The worker checks the assisted evidence again,
+   verifies the physical key and rechecks authority before releasing the
+   single streamed insert. JSON insert helpers can retry on socket errors.
+4. On a missing or uncertain reply, use only `reconcileTelnyxClaim(options,
+   host, access, ticket, signature)` with fresh read access to the original
+   row. Recovery requires no writer or managed CRM connection. A missing,
+   changed or ambiguous row stays on hold. Do not re-sign or repeat.
+   For containment withdraw the writer and preserve all evidence.
+
+Before installation, test two independently authorized contenders in
+isolated Development with a disposable synthetic Journey. Require a
+single winner, one rejection, exact independent readback, lost-response
+recovery after restart and no downstream action. Verify the actual
+permission split and body timing. SQLite coverage alone is insufficient.
+
+## Recheck an existing claim before configuration review
+
+Keep the signed ticket, signature and first independently reconciled row ID
+in the restricted archive. Use [readClaimedTelnyxConfiguration](private-telnyx-inactive.js)
+with the original options, host, access and that exact `{ ticket, signature, rowId }`.
+There is no writer argument. The ordinary proposal reader still rejects a
+claimed Journey. A fresh read can outlive the insert window only after
+shutdown. Verify the signed V3 journal, independent current staging ticket,
+paired CRM read grants, consumed Form 1, native conversion and unchanged
+inactive Deal. Never substitute an isolated copy for the original live Deal.
+
+For each fresh `review` challenge, `readAccess` must independently supply
+`archivedRowId` from the original decision and verify `writerDisabled`.
+The original insert-only permission inventory remains pinned. The reviewer
+must see exactly that one physical receipt across both providers and no
+configuration or deployment. Each side of the conversion check reads the
+receipt identifiers, the exact original receipt, configurations and
+deployments. A duplicate, changed key, missing grant or revoked permission
+holds review. Preserve the evidence. Never insert again.
+
+The private result contains a proposed row and the runtime snapshot
+fingerprint. Keep both private. The creation time is the signed proposal
+time. The number remains unassigned, activation time is null and the
+configuration and recipient remain unapproved. The projection checks the
+repository schema only. Verify installed metadata, actual access, ownership
+queries and recovery on a disposable Journey before any separate storage
+decision. No insert, deployment, CRM transition, routing, message or charge
+is authorized. Disable the reader and preserve the original claim on drift.
+
+## Bind the two column readers
+
+Use [createTelnyxMetadataReader](private-telnyx-metadata.js) in the private
+Development host. Bind a separate function per table using the existing
+reviewed Select identity, inventory and runtime check. Pin each physical
+table ID digest as `tableHash` on its own access object first.
+
+```js
+original.readMetadata = createTelnyxMetadataReader(options, host, original, "RevenueDeskEventReceipts");
+access.readMetadata = createTelnyxMetadataReader(options, host, access, "RevenueDeskConfigurationVersions");
+```
+
+The host must verify the active principal, inventory and remaining time
+on every `checkRuntime()` call. Keep the managed CRM connection app and
+both writers outside these readers. The challenge fixes the project,
+table and inventory. Each reader only issues a column GET. A strict SDK
+scope cannot switch to a different identity during a request, so the
+reader refuses implicit and admin apps before login.
+
+Run `node --test private-telnyx-metadata.test.js` in this directory.
+It compares both requests with SDK 3.4.0 using synthetic HTTP responses.
+This verifies the request format only. Check the actual Select user's
+access to column metadata independently before using the result. On a
+denial, stale grant, missing audit flag, timeout or schema change, stop
+that reader and preserve the original record. Never escalate to admin,
+fall back to a row query or retry the insert.
+
+## Store the reviewed inactive configuration once
+
+The [private operation](private-telnyx-claim.js) has no installed endpoint.
+Only a separately approved disposable Development Journey is eligible for
+qualification. The original live CRM Deal remains outside the paired grants.
+Never use that Journey, a copy or a prior approval to test this transport.
+
+1. Confirm the same strict Select user can read all 19 application values
+   including the encrypted payload. Disable the claim writer. Bind another
+   strict user exclusively to Insert on the original configuration table.
+   Require independent proof of no alternative writer, update, delete,
+   automatic retry or table replacement. Verify runtime patch, SDK version,
+   project, origin, disabled debug logging and actual grant lifetimes.
+2. Keep the original claim access and archive. Bind separate configuration
+   access with the owner verification key, the Select and Insert identities,
+   the new inventory digest and `tableHash` over the physical table ID.
+   A private `readMetadata` observer must independently verify each fresh
+   challenge, table name, project and inventory digest. Return the matching
+   metadata-only observation and all columns. Require the Boolean
+   `audit_consent` flag to be true on the encrypted `CONFIGURATION_JSON`
+   column. Never pass an administrative
+   credential to either row principal. Existing strict-user claim checks
+   can still read their event key directly. A denial permits no fallback.
+3. Call `openTelnyxConfiguration(options, host, original, archive, access, writer)`.
+   Review the reconstructed row privately. Independently verify the entire
+   row digest and sign `configurationMessage(ticket)` once. Keep the signed
+   attempt in a private immutable archive. For each `readAccess` challenge,
+   resolve that one attempt and signature digest independently by scope.
+   Never replace it or sign a second ticket for the same claim. Refuse
+   installation if the host cannot enforce exclusive archival and access.
+4. Invoke `store(signature)` once, with no scheduler retries. After login
+   the worker checks ownership, metadata, staging and grant status before
+   releasing the body. The unique version ID prevents duplicate rows.
+   [Independent verification](private-telnyx-configuration.js) requires the
+   same physical row on both ownership reads, every mandatory value and an
+   explicit `ACTIVATED_AT IS NULL` match. Repeat that full query after
+   rechecking ownership and permissions. An exact match proves stored state
+   only. The table does not record which process inserted the row.
+5. Disable the writer on completion, timeout or uncertainty. Retain the
+   first verified version row ID alongside the original decision. A null
+   `archivedVersionRowId` is valid only before any successful verification,
+   including an interrupted first read. After the first success, the
+   independent archive must always supply that exact physical row ID.
+   Stop if it is lost. Never reset the archive to null.
+   With fresh read-only authority and evidence of shutdown, call
+   `reconcileTelnyxConfiguration(options, host, original, archive, access, ticket, signature)`.
+   Preserve both receipts and hold a missing, conflicting or replaced row.
+   Never retry the insert, alter the version or use a new signature.
+
+Before acceptance, test two contenders, lost responses, delayed login,
+withdrawal during dispatch, a second provider row, a changed table and
+cold verification on disposable targets. Compare whole-row readback and
+check for zero CRM, deployment, notification, routing and billing effects.
+Storage grants no approval or activation. The number stays unassigned.
+
 ## Single-use Development storage candidate
 
 [The private journal](catalyst-single-use-journal.js) is unregistered and has no provider transport. Only the original controlled Journey is eligible. Each of two dedicated private tables would permit one insert over its entire lifetime. A mandatory unique constant `SLOT` in the first row spends all four pinned hashes together. The second table's constant slot binds the sealed receipt to that exact claim row and MAC. No new slot can be generated by changing a Deal, decision, build, epoch or signing key. **The uniqueness constraint alone cannot prevent another writer using a different slot.** Require independent proof of one exclusive insert path, no alternate principals, no update, reset, deletion, TTL, table replacement or future reuse. Reject the design if those controls cannot be maintained.
@@ -133,6 +361,47 @@ original decision for reconciliation. No new submission or update is needed.
 4. Prove the signed projection fits the private receipt column and round-trips exactly. The 8,192-byte UTF-8 limit is a local ceiling. Verify actual provider capacity separately. Require authoritative commit times with millisecond precision on a qualified clock. The receipt must commit at or after signing and strictly before expiry. A coarse, inferred, late or uncertain time blocks staging. Independently measure every audit and read within the actual lease and costs.
 5. Use separately approved disposable synthetic targets for qualification. Race two independent contenders, force a lost response and a late append on separate targets, then verify each preserved row through the independent reader after restart. Prove zero CRM or routing effects. Never consume the original slots for a test. On failure, disable both insert capabilities, revoke staging and preserve all claims, receipts, physical table identities and authorization evidence for reconciliation.
 
+## Recheck the saved version before a manual transition
+
+Use [reviewStoredTelnyxConfiguration](private-telnyx-inactive.js) only
+in the private Development host, on the original disposable Journey.
+Keep both insert users disabled. Storage recovery can establish the first
+physical version ID without CRM. This separate review requires that ID
+to be archived already, along with the original claim ID, both signed
+attempts and their independent permission records.
+
+1. Bind fresh paired CRM read grants, the current read-only staging
+   authority and the same monitored After Hours Only interpretation.
+   Require both independent storage authorities to attest `review`
+   mode and disabled writers. Resolve `archivedVersionRowId` from the
+   version authority without sending it a proposed row ID.
+2. Call `reviewStoredTelnyxConfiguration(options, host, original, archive,
+   access, ticket, signature)` with the archived configuration ticket
+   and signature. No writer, row payload or selected record ID is accepted.
+   The original insertion windows may have expired. The current review
+   grants must stay valid throughout.
+3. Require `inactive_configuration_revalidated` only after the signed V3
+   history, current CRM records, consumed Form 1 and conversion agree with
+   the original claim and exact stored version. Check both provider
+   namespaces and the full inactive row before and after the assisted
+   reads. Keep the result private. It grants no transition, approval,
+   deployment, telephone assignment or notification.
+
+Budget two assisted passes. The last one starts after the final storage
+permission checks and repeats the signed evidence and CRM comparison
+under the same staging ticket. It checks the exact physical claim on
+both sides of conversion without requesting another storage grant.
+The synthetic success case used four Form 1 reads and 18 paired CRM
+requests, in addition to the private evidence and storage reads.
+Measure the hosted total and hold on any expired grant or deadline.
+
+For isolated acceptance, withdraw the staging decision during the last
+permission check, advance the Deal, revoke Form 1, replace the claim,
+add an older provider's conflicting record and test expired grants.
+Each case must hold without another insert or CRM update. On drift, keep
+routing disabled and reconcile the original evidence. Do not reissue
+either operation.
+
 ## Reconciliation and checks
 
 Stop on a 412, timeout, unknown reservation, partial read, changed permission, wrong clock or uncertain append. Disable the writer, revoke review authority as appropriate, retain claims and independently read the original records, journal and V3 state. Never replay a PUT or infer success from a matching marker or a succeeded V3 row alone. Require separate review for any conditional repair against a verified postimage. Never delete anti-replay evidence. Offline rollback is removal of this unregistered composition without changing provider state.
@@ -142,6 +411,7 @@ The synthetic success trace counts six Setup CRM GETs before Issue and 44 more S
 From the checkout root on Node 24, run the focused synthetic checks.
 
 ```powershell
+node --test src/zoho-catalyst/revenue-leak-test-setup-form/tools/private-assisted-readers.test.js
 node --test --test-reporter=spec --test-name-pattern="^single-use |lifetime (journal|insert)" src/zoho-catalyst/revenue-leak-test-setup-form/tools/evidence-first.test.js
 ```
 

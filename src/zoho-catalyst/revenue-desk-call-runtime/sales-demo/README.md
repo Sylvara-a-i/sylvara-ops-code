@@ -11,7 +11,7 @@ The local composition has a disabled Telnyx candidate and separate historical Re
 1. **Before arrival** bookmark the [Development landing page](development-client/index.html) at `/app/index.html` in Safari after checking the installed version. Use the invited operator account in that browser. A bookmark or QR code never grants access. Direct Prepare can return a platform 401 before the operator code runs. Verify Operations shows no active visit and keep the iPad under operator control.
 2. **During setup** choose a fictional scenario, confirm the business name, hours, services and ZIP codes, then tap Start visit. This starts a 15-minute visit independently of the sign-in session. Telephone routing remains off. A saved setup gives no authority to handle calls or contact anyone.
 3. **To present** open Request and choose Clean display. It hides the controls while the operator stays signed in. Keep the device in your hands. The display link requires both the original browser cookie and the same active visit. A hidden display clears its details. Refresh it to recheck that visit. After stopping A and starting B, reopening A's old display must show a closed screen. A generic display bookmark cannot select a company.
-4. **To finish** return to the operator screen, stop the visit, then confirm Operations shows no active visit. A stale form must reload. After an unconfirmed action check Operations and the stored revisions before doing anything else. Storage proof and the sample report are separate examples and never stand in for a current request.
+4. **To finish** return to the operator screen, stop the visit, then confirm Operations shows no active visit. If the form is stale or the outcome is uncertain, reopen the landing page from the bookmark. Check Operations and the stored revisions before doing anything else. Storage proof and the sample report are separate examples and never stand in for a current request.
 
 **Expiry and Stop check.** Timed screens start hidden and count page load time
 against the deadline. A missing or invalid browser clock clears the details.
@@ -27,6 +27,11 @@ temporary. In two authenticated tabs, start A and retain its Request link.
 Stop A, retain the confirmation link and start B with a different name.
 Reopen both old links. Each should report a changed visit without showing
 either business. Open Operations directly to confirm B is unchanged.
+On the tablet, verify that **Visit changed** and **State unconfirmed**
+direct the operator back to the saved Sylvara bookmark. Check Operations
+there before any new action. Never reload a submitted form to check its
+outcome. On a failed Clean display read, only the instruction to return
+the iPad should appear, without the business or operator navigation.
 Repeat with an office return link only during a qualified receipt check.
 No return link can repeat a submission or select an earlier visit.
 
@@ -428,15 +433,118 @@ reader instead of a custom `readRoute`. Require an assignment-specific
 `development_assignment_v04` approval. A tablet display approval cannot
 assign a line. The worker needs no conversation lookup or command access.
 
+#### Assign the visit before admitting a call
+
+The [private assignment Job](development-job/assignment-entry.js) uses the
+[separate builder](#assemble-separate-development-functions) with
+`--worker demo_assign_visit`. It has no HTTP entry and no telephone
+command, agent invocation or Mail transport. The tablet cannot submit it.
+The private resolver returns one frozen object with `sourceRevision`,
+`job`, `settings` and the independent effects `auditor`.
+
+- Bind the exact project, pool, function, Job name and approved opening
+  and closing times. Keep the single-use Job separate from the monitor
+  and settlement Jobs. The API parameters contain only
+  `{"mode":"assign_visit"}` with zero retries configured on the Job.
+- Use the frozen assignment settings above with only `enabled`, `origin`,
+  `selector`, `visitKey`, `keySecret`, `timeoutMs`, `plans` and `telnyx`.
+  For a saved business, replace `plans` with the frozen `reviewedRoute`
+  pair containing only `owner` and `route`. Supplying both is an error.
+  Omit effects from `telnyx`. Its frozen `tablet` contains only the visit
+  auditor and approval reader. Both auditors require separate restricted
+  user identities with access to the exact relevant rows. Prove effective
+  access to records created by the writer before installation. Never use
+  the executing Job's administrator identity as either auditor.
+- The entry selects alias-only Mail policy, binds both inserts to the
+  authenticated Job writer and derives the progress address internally.
+  Verify the running scheduler record before approval and after binding.
+  The last remote check before each insert is the current operator visit.
+  Include scheduler reads and both inventory passes in the approved cost.
+- With separate authority, check a successful assignment on a fresh tablet
+  session. Independently confirm one telephone link and one preparation
+  marker for that exact visit before starting either call Job. Test Stop
+  during approval and a missing scheduler reply between writes. Keep the
+  line closed if either record is absent, stale or contradictory. Withdraw
+  the assignment host, stop the visit and preserve both journals. Never
+  resubmit an uncertain Job to finish a partial assignment.
+
+#### Carry the saved business to the call
+
+1. Read the exact Start revision for the authenticated operator. In the
+   private review environment run [proposeVisitPlan](development-visit-plan.js)
+   with the frozen project, operator and revision selector, approved origin,
+   owner and unbound route, restricted visit auditor, protected key, clock
+   and timeout. The route must already be within its review window. Use
+   the actual reviewed caller and line. Never select the newest business.
+2. Confirm the returned selector and single profile against the saved
+   details and the reviewed caller. The preset supplies the explicit trade,
+   even for plumbing. A legacy catalog key cannot stand in for this key.
+   Preserve this exact selector and plan for the private voice, receipt
+   and display settings. Keep them out of links, prompts and logs.
+3. Obtain separate approval for that visit key and revision. The proposal
+   cannot authorize itself. The assignment Job uses the original three-field
+   selector and separate key. It rebuilds the plan, checks the independent
+   approval and reads the same revision again before carrier review. Budget
+   for these additional reads. Stop, expiry, replacement or a mismatch
+   must leave the call unassigned.
+4. Give each new visit its own approved Job names, identities and windows.
+   A warm instance can accept the next visit. Replaying a prior Job ID,
+   revision or key is refused. Local replay tracking is bounded and holds
+   at capacity. A restart still requires the original durable claims.
+   Before release, check two different businesses on the same installation,
+   a late event from the first and a lost response. Verify independent
+   storage and actual iPad readback for each.
+5. If the linked operator still shows no assignment, tap **Check assignment**
+   on Request. This reads the original Start revision in the same browser.
+   It cannot start a visit, assign a line or submit a Job. Stop the visit,
+   replace it or let it expire and confirm that reopening the old link
+   cannot show another business. The practice package has no such control.
+6. On the iPad, open Clean display. A signed demo observation should show
+   the Sylvara mailbox time separately from office receipt, acknowledgment
+   and follow-up. After Back restores a cleared, settled Request, use
+   **Open Prepare**. It must not repeat a mailbox check or display cached
+   details. Stop the first visit before preparing the second.
+
+The [assignment package](../scripts/build-demo-job.py) builds an isolated
+library with `assignment_host_files()`. Its entry point has no HTTP handler,
+call command transport or Mail sender. Keep the host disabled until a
+reviewer verifies the effective permissions of a separate
+[Catalyst connection](https://docs.catalyst.zoho.com/en/cloud-scale/help/connections/establish-custom-connection/).
+For [Telnyx scoped keys](https://developers.telnyx.com/docs/iam/credentials/scoped-keys),
+verify enforcement for the organization. A scope label alone cannot do this.
+
+For that connection use the [private inventory reader](development-assignment-inventory.js).
+Freeze the account reference, approval reader and grant in `telnyx.readback`.
+Pin the Development SDK app, connection name, expiry and digest of the
+credential bound to this account and project. The independent approval
+must identify the same inventory permission, operator, visit and revision.
+Never supply a credential through a visit. On rotation, withdraw the
+approval and review a fresh binding.
+
+Allow one SDK credential lookup per approved group of reads. The SDK can
+repeat its own Catalyst lookup on network loss. The reader never retries a
+Telnyx request or follows a redirect. Time spent checking the host and
+loading credentials counts against the same deadline as the reads.
+Exercise a delayed lookup and confirm zero outgoing Telnyx requests.
+If the deadline expires after dispatch, discard the late results.
+
 Verify the dedicated number, voice and voicemail settings, application,
 notice, assistant, exact version and traffic distribution before inserting
 the link and again before publishing its preparation time. Each pass
-requires eight fixed GET requests. Check the original grant across both
+requires eight base GETs plus the [default checks](#assistant-defaults)
+when explicitly approved. Check the original grant across both
 writes and read the operator journal after checking the grant. A completed
 replay verifies the route again without creating another link. Test a Stop
 during approval, a withdrawn grant, number forwarding and missing evidence
 after the first insert. Leave a partial assignment held for review.
 Withdraw the private binding to stop new assignments. Preserve all claims.
+
+For a [named WAV or MP3 notice](https://developers.telnyx.com/api-reference/call-commands/play-audio-url),
+require the approved media name and an explicit non-overlay flag on both
+[playback start](https://developers.telnyx.com/api-reference/callbacks/call-playback-started)
+and completion, including after restart. Hold the call if either is absent.
+Verify actual playback, rejection of early digits, media isolation and the
+effective assistant version separately before enabling telephone access.
 
 Invoke the returned `bind()` with no arguments. A successful result means
 the reviewed visit link and preparation time have been independently
@@ -545,6 +653,116 @@ linked check.
 
 ### Private linked operator
 
+#### Managed read access for one visit
+
+The [inventory client](development-telnyx-inventory.js) supports a separate
+managed Development connection for each of the voice worker, arrival
+listener and linked display. Pass a frozen `telnyx.readback` containing
+`accountRef`, `selector`, `grant`, `readApproval` and `readAccess`. Freeze
+the project, operator, revision and visit key in the selector. The grant
+pins the private SDK app, connection name, expiry and credential digest.
+Each purpose requires independent review of the effective account scope.
+Never use the command credential as a reader.
+
+| Purpose | Authorized evidence beyond the approved route checks |
+| --- | --- |
+| `development_voice_v04` | Indexed conversation, dedicated application active calls and the verified leg |
+| `development_alias_v04` | Indexed conversation for the signed arrival |
+| `development_receipt_v04` | Indexed conversation for the authenticated display |
+
+The independent route decision must include the exact inventory binding.
+For a single additional GET, `readAccess` must resolve the protected
+resource digest against the authorized application or verified call
+index. Require one current decision for that purpose, inventory, visit
+and resource with a finite expiry. Never issue a decision by copying the
+request. Read the same decision before and after credential lookup and
+after receiving the complete response. Keep inspection and disconnect
+permission available during containment even after route withdrawal.
+The practice operator has no inventory client.
+
+At the [assistant start boundary](https://developers.telnyx.com/api-reference/call-commands/start-ai-assistant),
+verify that the current and pinned assistant agree on speech, tools,
+privacy and telephone behavior. Hold an [asynchronous intake tool](https://developers.telnyx.com/docs/inference/ai-assistants/async-tools).
+The matching reads cannot lock a mutable release. Require separate proof
+of which version can start before admitting a call.
+
+Test withdrawal during login and response delivery. A partial response,
+changed release or elapsed deadline must withhold the request. After a
+restart, verify a stopped visit can only end its original leg. Withdraw
+the new read bindings on drift and retain the previous practice install.
+
+#### Connecting the display
+
+The [linked entry](development-linked-operator-entry.js) is an optional
+Development build of the same authenticated `demo_operator` function.
+Keep `--operator` as the independent practice build and retain its verified
+archive for rollback. The linked build needs a separately reviewed private
+host. No active host, account grant, call or Mail evidence is supplied here.
+
+1. Qualify a dedicated read-only Telnyx connection and independent readers
+   for the operator journal and call effects. Verify actual access and
+   separation from writers. When SDK credentials are exposed, they must
+   be distinct strict-user credentials. Privately confirm the underlying
+   principals and effective permissions even for custom readers.
+   The SDK uses project admin scope for managed
+   connection access. Filtering the response cannot prove restricted access.
+2. Stage only the reviewed host source at
+   `.codex-tmp/linked-operator/private-display-host.js` under the repository
+   root. Keep credentials, plans and other private settings in protected
+   runtime storage outside the package. The host exports a frozen object
+   with one method, `resolveReader(selector, signal)`. It receives only the
+   current project, operator, revision and visit key after authentication
+   and a telephone assignment lookup. Honor cancellation. Resolve against
+   an independent decision. Never construct an approval from the selector.
+3. Return a frozen object containing `enabled`, `timeoutMs`, `keySecret`,
+   `eventSecret`, `plans` (one approved catalog entry), `readConfirmation`,
+   the reader-only alias `mail` settings, `effectAuditor` and frozen `telnyx`
+   settings. Use the managed grant format above with frozen `readback`,
+   selector and grant. Omit `grant.app` and `telnyx.effects`. The entry adds
+   the SDK connection client and writer-free alias store. The independent
+   host must supply the tablet auditor, current tablet and route approvals,
+   conversation access decision, consent history, handling version and
+   duration evidence, and final callback confirmation. Missing or withdrawn
+   evidence must withhold the result.
+4. Use `python -B scripts/build-demo-job.py --linked-operator --binding <private-json> --output <private-zip>`
+   from the runtime directory. For telephone results alone supply exactly
+   `operator` (the existing
+   operator binding) and `hostSha256` (the independently reviewed lowercase
+   SHA-256 of the exact host bytes). Use a new output path in `.codex-tmp`.
+   The builder requires the matching file and checks syntax without running
+   it. Inspect the full assembly and attest the host separately. A matching
+   digest establishes file identity only.
+5. Before installation, verify that a missing host or mismatched digest
+   prevents packaging. In isolated Development check signed-out denial,
+   an unassigned practice visit, a linked call and an expired reader on a
+   cold worker. An unavailable reader must hide the clean result and leave
+   authenticated **Stop** available. Reopen the old display after Stop and
+   confirm that it shows no business details.
+
+#### Optional saved Lead on the same operator
+
+For a synthetic Development visit, add `savedLead` to that private
+binding. Put a separately reviewed `private-lead-host.js` beside the
+display host. The new object has exactly three lowercase SHA-256 digests.
+`hostSha256` identifies the Lead host bytes. `receiptKeySha256` and
+`eventKeySha256` identify the display reader's two high-entropy secrets
+encoded as UTF-8. Use separate keys for the Lead, claim and selection.
+Keep the binding, hosts, digests and output under the private build root.
+
+The frozen Lead host exports only `resolveSelection(scope, signal, predecessor)`.
+Return a frozen data object with `enabled`, `review`, `authorize`, `read`,
+`audit`, `auditor`, `keySecret`, `claimKey`, `selectionKey` and `timeoutMs`.
+Verify two independent read-only CRM sandbox readers, the earlier signed
+browser selection and the independent decision reader before use. The entry
+provides the Development claim writer. The package cannot issue a selection,
+change CRM data or grant Form 1 access. Use the saved corrections from CRM.
+
+Check Review, Prepare and Start on the same iPad after a cold restart.
+A replaced record or expired selection must block linked Start. Disable the
+Lead reader after Start and verify that Request and Stop still work without
+it. For rollback close the visit and restore the reviewed practice archive.
+Retain the original claims and recheck the active deployment.
+
 For the demo alias, a trusted Development host calls
 `createDevelopmentLinkedOperator(reader)` from the
 [linked operator](development-linked-operator.js). Supply only the reviewed
@@ -560,7 +778,7 @@ For a managed alias display, supply `telnyx.readback` with the approved
 protected index key and `readEvidence` in `telnyx.callIndex`. Omit
 `readRoute`, `callIndex.get`, watchdog and commands. The reader requires
 a distinct `development_receipt_v04` approval. It uses the same bounded
-GET checks as the worker for eight route resources and the indexed
+GET checks as the worker for the approved route resources and the indexed
 conversation. It cannot inspect other calls. Keep independent consent,
 tablet approval, version evidence and final confirmation readers.
 The signed arrival listener and inbox reconciler cannot use this grant.
@@ -575,6 +793,24 @@ arrival and verifies them again after readback. It has no call command,
 Mail send or inbox read authority. Keep it uninstalled until the Mail
 registration, limited payload and signing key handling are qualified.
 
+The [private arrival host](development-alias-host.js) is packaged by
+`alias_host_files()` in the [builder](../scripts/build-demo-job.py).
+The library excludes the [separate entry and binding](#assemble-separate-development-functions). Keep enrollment
+withdrawn before reusing the same reviewed path. A private host calls
+`createDevelopmentAliasHost({ settings, qualification, writer, auditor })`.
+Pass the managed receiver settings above without `telnyx.effects`, the
+closed challenge qualification, a `writer` containing `app` and `projectId`,
+and an independent `auditor` for `DemoVoiceEffectsV1`. The listener's
+`settings.telnyx.tablet.auditor` needs both `DemoMailEnrollmentV1` and
+`DemoOperatorEventsV1` to read the closed proof and the associated visit.
+Keep the enrollment grant off the display. Verify actual permissions and
+separate identities in Development before use.
+
+The library creates the arrival-only store and checks the original
+authority again at insertion. Use the default Catalyst transport. To
+contain a failure, withdraw the callback, preserve the original arrival
+and leave the private operator on its previous approved configuration.
+
 In Development, test one approved arrival followed by a duplicate and a
 cold iPad read. Require one arrival record, no additional notification,
 and only the **Received by Sylvara** indicator. Test Stop, withdrawal and
@@ -583,9 +819,16 @@ hold the result and reconcile the original record without another send.
 The indicator does not establish independent mailbox delivery or human
 acknowledgment.
 
+Operations shows **Hang-up to demo mailbox** from the signed hang-up event
+time to the Mail arrival timestamp. A slow handoff can exceed the 60-second
+target even when Mail arrives within the window measured from the claim.
+Check both provider clocks and timestamp units in the isolated test. A
+later page refresh must preserve the original interval. Keep the measurement
+off the prospect display and separate from independent inbox timing.
+
 During isolated acceptance, withdraw the route approval while conversation
 evidence is loading. The reader compares the original approval again
-without repeating the eight provider reads. Separately revoke the connection
+without repeating the provider reads. Separately revoke the connection
 during the last visit lookup. Both tests must hide the request. Test a shorter route
 approval and a shorter connection lifetime separately. The earlier limit
 must clear both waiting and result views. Test a second visit and a cold
@@ -603,8 +846,8 @@ Run `python -B scripts/test_build_demo_job.py` from the runtime directory.
 The package test loads the isolated library and opens a disposable receipt
 view from the reviewed schema. The shared replay code also imports
 producer modules. Keep the corresponding command and send credentials
-out of this host. This library has no deployment target. The existing
-`--operator` build remains the standalone practice entry. Before a linked
+out of this host. The library alone has no deployment target. Only the
+opt-in build above adds the linked operator entry. Before a linked
 deployment, qualify the actual private host, independent evidence sources,
 exact package and cold lookup time. Retain the verified practice archive
 for rollback.
@@ -767,6 +1010,16 @@ The historical self-check and Form 2 do not use this flow.
    and [webhook data](https://www.zoho.com/mail/help/dev-platform/webhook.html)
    are separate contracts. Never infer a time zone correction from an offset
    or replace a missing receipt with a send time.
+
+   For regular demo sends, a [whole-second date](https://www.rfc-editor.org/rfc/rfc5322#section-3.3)
+   could otherwise precede a claim made partway through that second.
+   After credential lookup the sender waits only until the first whole
+   second at or after the claim, inside the original deadline. It then
+   verifies the winner and checks for Stop again. During approved testing,
+   compare the original claim with the signed send and arrival times.
+   Stop during the wait and confirm zero sends. If the deadline is too
+   short or the clock stalls, reconcile the spent claim without retrying.
+
 4. The isolated listener checks the original signed bytes, replays the
    current linked visit and requires the original send winner. Store one
    sealed arrival time under that claim. A fresh operator view may show
@@ -842,7 +1095,8 @@ handler. Never extend the window or clear a claim for a retry.
    by default. Its protected reader must honor the abort signal and
    supply fresh signing and proof key buffers and the reviewed addresses. Keep
    private keys out of the package, console settings, logs and browser.
-   The current archives exclude the reviewer and challenge. Do not install
+   Only the separate `demo_mail_challenge` build includes the receiver.
+   The sender and reviewer stay separate. Do not install
    the callback until key custody, withdrawal and request protection pass.
 4. With separate test authority, send once to the controlled alias in that
    window. Use the existing demo subject prefix and the exact result of
@@ -884,6 +1138,23 @@ handler. Never extend the window or clear a claim for a retry.
    just its two original records. A signed arrival can resolve whether the
    test reached the alias even if submission status remains uncertain.
    Keep delivery off if the limited payload or timestamp order is unclear.
+
+#### Diagnose a signed Mail challenge
+
+Only a private review process can opt in via
+`createAliasChallenge({ ...options, diagnostic: true })`. Read
+`handler.readDiagnostic()` once in that same process. The first result
+stays in memory. Never return it in the HTTP response, store it with the
+event or log the payload. Omit the option to remove the accessor.
+
+An absent result is inconclusive. Unsigned messages, ambiguous JSON and
+other subjects cannot set it. For the exact signed challenge, `fields`
+or `addresses` requires checking the limited field set or the reviewed
+pair. For `time_format`, `time_order`, `time_window` or `before_claim`,
+compare provider precision, ordering and clocks independently. Never
+round a whole-second event up to a later claim or relax the window.
+`matched` only means the signed challenge parsed. Storage can still fail.
+Keep independent verification and the original one-send limit in every case.
 
 #### Read the automated challenge independently
 
@@ -1103,6 +1374,19 @@ The trusted host chooses the provider once at construction. With `telnyx` config
 5. The [conversation reader](telnyx-conversation.js) compares the [conversation](https://developers.telnyx.com/api-reference/conversations/get-a-conversation) to the [private call index](telnyx-call-index.js). Require independent per-call version evidence matching the approved release. Reconcile conversation completion and hang-up in either order. [Usage](telnyx-usage.js) requires positive measured AI duration bounded by the connected window. It never creates a charge.
 6. Only a routine in-area request for a callback can trigger the controlled notification. The [Catalyst sender and Zoho Mail reader](zoho-mail.js) require the [separate grants](#mail-and-evidence) above. Read back the exact plaintext content between two complete, stable folder scans. A folder containing 200 or more messages, missing metadata, inconsistent content or multiple matches needs private review. The tablet makes at most twelve automatic checks over a minute. Manual reconciliation never submits mail.
 
+Before review, construct the private tool with `finalIntakeTool` from
+[the template](telnyx-template.js). Supply the chosen model, exact origin,
+reviewed description, integration secret name and approved `timeoutMs`.
+The [Telnyx SDK](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/ai/assistants/assistants.ts#L2845-L2896)
+places `timeout_ms` beside `type` and `webhook`. A nested setting can be
+stored without taking effect. Keep the returned
+object private. The [Telnyx tool definition](https://github.com/team-telnyx/telnyx-python/blob/master/src/telnyx/types/ai/webhook_tool_param.py)
+requires a description as well as a name and URL. Compare both the current
+assistant and pinned version with the private review. Reject a missing
+description, differing wording or different secret references even when
+the two resources were fingerprinted together. Recheck both on a fresh
+worker and keep the route disconnected on any difference.
+
 ### Reject a misleading keypad summary
 
 Use a separate [gather](https://developers.telnyx.com/api-reference/call-commands/gather)
@@ -1123,15 +1407,29 @@ with the admission deadline. Never extend a visit to accept late input.
 
 ### Sensitive intake stop
 
+Revision `sales_demo_v04_telnyx_2` uses the separate property list and
+required list in the [Telnyx tool schema](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/ai/assistants/assistants.ts#L2967-L2985).
+Only the two safety flags are always required from the model. Test refusal
+before a name or phone number and a sensitive disclosure before an address.
+Supply no personal details on either stop. A positive submission still needs
+all twelve fields and independent callback evidence. Verify both installed
+tool definitions, instructions and the new digest before admitting a call.
+If Telnyx rewrites the schema or the model invents missing details, withhold
+the route and inspect the original attempt.
+
 Only a signed tool request with the correct credential, preset reference and
 matching admitted assistant start can stop intake. A warning may arrive before
 the conversation creation event, during a delayed start reply or while the
 tablet approval reader is unavailable. Verify the original answer and paired
 admission and start records independently. Pending commands authorize only
 containment. A clean intake still needs the acknowledged start and matching
-signed conversation creation. An explicit
-`sensitive_data_detected: true` takes precedence over all other intake
-fields. The worker discards the flagged fields, blocks the call and inhibits
+signed conversation creation. An explicit `sensitive_data_detected: true`
+or `callback_confirmed: false` takes precedence over all other intake
+fields. Correct a number during conversation and confirm the final value
+before invoking the tool. A negative final readback also stops a previously
+staged positive result even if other answers were omitted. A stop still
+requires a unique call reference and a flat body with known fields only.
+The worker discards the rejected fields and inhibits
 the original leg. A later clean submission cannot clear this decision.
 The independent monitor verifies the live leg before its one-shot disconnect.
 
@@ -1143,8 +1441,10 @@ If neither can be verified, suspend the route and reconcile the call
 privately before allowing any worker to resume. Local state alone cannot
 protect a new worker during a shared storage outage.
 
-In isolated Development, repeat the warning before and after a clean tool
-submission. Delay the creation event and withhold current tablet approval
+In isolated Development, repeat each warning before and after a clean tool
+submission. Repeat a negative confirmation while Mail obtains its grant.
+Verify that the original claim remains consumed with no provider request.
+Delay the creation event and withhold current tablet approval
 during separate trials. Restart the worker, deliver both terminal events and confirm
 no request, notification or tablet result. Repeat while a request or send
 claim is being stored. Reconcile any already issued effect independently.
@@ -1161,6 +1461,19 @@ must both use `/server/demo_voice/final-intake`. Root paths above apply only
 to local rehearsal. Do not send either callback to the private operator.
 The [adapter](telnyx-callbacks.js) is tested with synthetic events only and
 is excluded from the operator archive. No callback function is installed.
+
+For assignment and voice the private route approval requires
+`firstCommandBudgetMs`, `eventReplyBudgetMs` and `intakeReplyBudgetMs`.
+Use positive integer milliseconds including margin. Each must fit strictly
+inside its respective timer for the first command, event callback or
+synchronous intake tool. Both assistant versions must agree on the tool
+timer. Its duration must fit within the approved call limit.
+The demo accepts whole seconds from 1 through 30 for the event timer.
+Omitted, null and zero values leave the response window unproven.
+Use a fresh approval for the reviewed deployment. Do not patch an old
+decision or expose either budget on the tablet. These checks compare
+configuration only. [Measure delivery](../../../../docs/runbooks/revenue-desk-telnyx-qualification.md#verify-response-times)
+on the actual route, including the separate synchronous tool deadline.
 
 1. Bind a dedicated worker to a single Development origin, project, stored
    visit, independent monitor and call index. The synthetic composition
@@ -1184,13 +1497,35 @@ is excluded from the operator archive. No callback function is installed.
    independent monitor and restoring the reviewed route. Preserve claims
    for reconciliation. Never replay a command to recover its response.
 
+#### Recover an early answer or a delayed confirmation
+
+[Telnyx delivery rules](https://developers.telnyx.com/docs/voice/programmable-voice/voice-api-webhooks#response-codes)
+allow event redelivery after HTTP 503. A 409 ends automatic delivery.
+Only the signed carrier event handler may return 503 in these two cases.
+
+- The answer event beats the saved answer or visit link. Check the signed
+  answered state and both numbers, paired call and leg reservations,
+  original assignment, live leg, stop markers and time limit. Existing
+  playback or disconnect evidence prevents a retry request.
+- After normal hang-up the first final-confirmation read returns an empty
+  list. Check both terminal observations, the current visit and absence
+  of a shared request, notification or surviving Mail evidence. A failed
+  lookup, contradictory confirmation or unknown submission stays held.
+
+Exercise both cases across fresh workers. Require one answer, one playback,
+one request and at most one submission. Repeat with Stop and a lost send
+reply. Neither can authorize another send. The intake tool never asks for
+redelivery. Check the actual provider retry interval against the original
+call deadline. Do not extend deadlines or assume delivery. If the window
+closes, retain the original claims for the monitor or private reconciliation.
+
 ### Independent inspection and containment
 
 For the full `createDemo` worker, set `telnyx.readback` to
 `{ connection, accountRef, readApproval }`, `telnyx.callIndex` to
 `{ key, readEvidence }` and `telnyx.watchdog` to `{ maxStepMs, maxCallMs }`.
 Omit `readRoute`, `readConversation` and both custom `get` callbacks in this mode.
-The same managed reader handles the eight route checks, the dedicated
+The same managed reader handles the approved route checks, the dedicated
 application's [active calls](https://developers.telnyx.com/api-reference/call-information/list-all-active-calls-for-given-connection),
 the owned call's status and the
 [indexed conversation](https://developers.telnyx.com/api-reference/conversations/get-a-conversation).
@@ -1210,13 +1545,39 @@ monitor on hold. Restore the prior route using the independently verified
 carrier procedure if monitoring is unavailable. This wiring remains inside
 the synthetic mode gate and installs no connection, listener or timer.
 
-Supply a trusted managed `connection` instead of the test `request` function for authenticated readback. Its verified contract requires `enabled`, `environment` set to Development, `connectionId`, `accountRef`, `expiresAt` in milliseconds, `readOnly`, zero `retries` and an authenticated Fetch-compatible `fetch` that honors abort and denies redirects. Require enforcement at the provider. The reader constructs eight fixed-purpose GETs, limits each response to 256 KiB and rejects drift, duplicate JSON members and partial responses. Keep operator credentials and MCP tools outside the application.
+Supply a trusted managed `connection` instead of the test `request` function for authenticated readback. Its verified contract requires `enabled`, `environment` set to Development, `connectionId`, `accountRef`, `expiresAt` in milliseconds, `readOnly`, zero `retries` and an authenticated Fetch-compatible `fetch` that honors abort and denies redirects. Require enforcement at the provider. The reader constructs only the approved fixed-purpose GETs, limits each response to 256 KiB and rejects drift, duplicate JSON members and partial responses. Keep operator credentials and MCP tools outside the application.
 
 Pass `telnyx.callIndex` instead of `readConversation` for the restart-safe local path. Supply a separate persistent 32-byte Buffer as `key`, a scoped conversation client as `get` and an independent `readEvidence({ callKey, conversationId, terminal }, signal)`. Require exactly one authenticated record binding both identities, observed `assistantId` and `assistantVersionId`, and status `observed` or `ended`. Terminal evidence requires measured `aiDurationMs`. The [earlier schema](https://github.com/team-telnyx/openapi/blob/129679f87127486511c62cfc6f3701903605bc9a/openapi/spec3.json) lacked a quality endpoint. The [current guide](https://developers.telnyx.com/docs/inference/ai-insights/call-quality) describes a post-call record that is unavailable with retention off. Never copy the configured version, mutable metadata or carrier duration into a receipt. Keep admission closed until independent conversation lookup and version evidence are qualified under the approved privacy settings.
 
 Only a signed creation event can populate the index. Store encrypted references and the event stamp together. On each lookup verify the original admission and obtain fresh consent including the bound `callKey` and measured `observedAt`. Require the shorter watchdog deadline until the creation event and the assistant start acknowledgment agree.
 
-Use [createTelnyxRouteReader](telnyx-route.js) for `telnyx.readRoute`. Supply a pinned account reference, private digest key, clock, bounded timeout, managed GET-only client and independently authenticated `readApproval`. The client denies redirects and retries and returns the verified account reference with the HTTP status and parsed body. Compare the grant both before and after reading the sole number, voice settings, voicemail, Call Control application, notice media, current assistant, exact assistant version and [traffic routing rules](https://developers.telnyx.com/api-reference/assistants/get-canary-deploy). Use `routeConfigurationDigest` version 2 on all eight separately approved resources. Preserve neither private instructions nor provider secrets in evidence. Missing, contradictory, expired or multiple records stop admission. A live read must establish the actual response shapes before enabling any route.
+Use [createTelnyxRouteReader](telnyx-route.js) for `telnyx.readRoute`. Supply a pinned account reference, private digest key, clock, bounded timeout, managed GET-only client and independently authenticated `readApproval`. The client denies redirects and retries and returns the verified account reference with the HTTP status and parsed body. Compare the grant both before and after reading the sole number, voice settings, voicemail, Call Control application, notice media, current assistant, exact assistant version and [traffic routing rules](https://developers.telnyx.com/api-reference/assistants/get-canary-deploy). When both assistant defaults are absent, use `routeConfigurationDigest` version 2 on these eight resources. Preserve neither private instructions nor provider secrets in evidence. Missing, contradictory, expired or multiple records stop admission. A live read must establish the actual response shapes before enabling any route.
+
+##### Assistant defaults
+
+Telnyx documents automatic creation of a [TeXML application](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/ai/assistants/assistants.ts#L3439-L3443)
+and a [messaging profile](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/ai/assistants/assistants.ts#L3110-L3114).
+Keep the receiving number exclusively on Call Control. Skip direct number
+assignment in the [assistant setup](https://developers.telnyx.com/docs/inference/ai-assistants/no-code-voice-assistant).
+Never clear, delete or disable a provider resource as part of a check.
+
+If either ID exists, require both. An independent review must establish
+that no alternate path can start the assistant or exchange messages.
+Only then may a fresh route approval include `isolatedDefaults` with
+`texmlAppId`, `messagingProfileId` and `alternateIngressExcluded: true`.
+Pin both assistant responses and the exact TeXML application as `texml`
+alongside the eight base resources for a version 3 digest.
+
+Authorize four additional GETs for each applicable reader. Check the
+[TeXML application](https://developers.telnyx.com/api-reference/texml-applications/retrieve-a-texml-application)
+is inactive, separate from Call Control and has no SIP subdomain,
+outbound voice profile or fallback. Require an empty connection number
+list and empty [messaging phone and short code lists](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/messaging-profiles/messaging-profiles.ts#L126-L177).
+Do not fetch the profile itself. An empty list alone cannot establish
+isolation. Prove account-wide visibility for those exact lists, response
+shapes, scope and completion inside the original deadline. Test a changed
+assignment with synthetic responses. Withhold the route on uncertainty
+and preserve the original configuration. No new grant is implied.
 
 The [Telnyx assistant guide](https://developers.telnyx.com/docs/inference/ai-assistants/no-code-voice-assistant)
 describes keypad input as enabled by default. Require
@@ -1264,6 +1625,322 @@ Escalate `hold` for manual reconciliation, including a partial list, unknown
 call, ambiguous result or missing signed terminal event. A physical status
 check cannot settle a request. Qualify provider hard limits and loss of
 controller behavior independently.
+
+### Assemble separate Development functions
+
+The [builder](../scripts/build-demo-job.py) can assemble one function at
+a time. None of these builds creates a route, Job, permission, mailbox
+rule or test allocation. The private host must be supplied separately.
+The existing practice operator remains independent.
+
+| Worker argument | Catalyst function | Sole entry | Required private export |
+| --- | --- | --- | --- |
+| `demo_assign_visit` | `demo_assign_visit` | Private assignment Job | `resolveAssignment` |
+| `demo_voice` | `demo_voice` | Signed callback | `resolveVoice` |
+| `demo_call_watch` | `demo_call_watch` | Monitor Job | `resolveVoice` |
+| `demo_terminal_check` | `demo_terminal_check` | Settlement Job | `resolveVoice` |
+| `demo_mail_challenge` | `demo_mail` | Limited verification callback | `currentChallenge` and `readCandidate` |
+| `demo_mail_arrival` | `demo_mail` | Signed arrival callback | `resolveArrival` |
+
+From the repository root, use the reviewed merged revision, a supported
+Node 24 patch and a populated offline npm cache. For example, after
+private review of the monitor host, build to an unused private path.
+
+```powershell
+python -B src/zoho-catalyst/revenue-desk-call-runtime/scripts/build-demo-job.py --worker demo_call_watch --binding .codex-tmp/demo_call_watch/binding.json --output .codex-tmp/demo_call_watch/review.zip
+```
+
+- Put the reviewed CommonJS adapter at
+  `.codex-tmp/<worker>/private-worker.js`. Bind only `target` (worker
+  argument), `projectId` (decimal string), `origin` (Development HTTPS
+  origin), `sourceRevision` (full Git commit) and `hostSha256` (lowercase
+  digest of the adapter bytes). The builder compares each public input,
+  builder and lock to the checkout commit before packaging. Pinning
+  detects drift. Verify merge, access and costs separately.
+- Export a frozen plain object with exactly the listed methods. Resolve
+  the single approved configuration synchronously with no arguments.
+  Only the protected challenge key reader can be asynchronous. The
+  builder checks syntax without running this private code. Never embed
+  keys, credentials, event data or signed customer material. Keep the
+  adapter, binding, archives and digest record outside Git and CI.
+- For voice, return the frozen [worker settings](development-voice-settings.js)
+  for one signed visit, including both Jobs. The entry owns the SDK,
+  environment and clock. Keep separate identities for the receipt,
+  permit and visit readers. Verify both Jobs have time for the entire
+  call and containment before admission. A second attempt needs fresh
+  authority, even after an ambiguous result.
+- Reuse the enrolled Mail path in sequence. Withdraw enrollment before
+  installing the challenge receiver. Its resolver returns a frozen
+  `{ target, sourceRevision, binding }` for the current verification
+  window. Withdraw that receiver and verify the closed proof before
+  installing the arrival receiver. Its resolver returns a frozen
+  `{ sourceRevision, settings, qualification, writer, auditor }` for one
+  assignment using the private arrival host described above. Exclude
+  `env`, `now` and `telnyx.effects` from settings. A matching arrival
+  establishes receipt at the controlled alias only.
+
+Before installation, inspect each manifest and digest independently.
+Qualify the SDK, exact privileges, simultaneous Job capacity and private
+readers in Development. Prove the two Mail callbacks never coexist.
+To contain a failure, close admission first, preserve monitoring until
+the original leg is independently closed, withdraw the affected callback
+and restore the last reviewed inactive version. Verify the route and
+original claims separately. Never retry an uncertain send or call.
+
+### Private Development voice worker
+
+The [private worker](development-voice-host.js) joins the signed callbacks
+to an existing, independently assigned visit. It is disabled by default.
+Build its isolated source library with `voice_host_files()` from the
+[Development builder](../scripts/build-demo-job.py). The library has no
+standalone route, account binding or credentials. The operator, the alias
+receiver and the challenge sender remain separate. Never mount the rehearsal
+server or pass its synthetic mode to a Development function.
+
+In a reviewed private host, call `createDevelopmentVoiceHost(settings)`
+for one fixed operator, revision, project and visit. Bind only `callback`
+to the two exact signed paths. Schedule `inspect()` independently of webhook
+delivery. Keep `reconcileTerminal()` private for an already assigned call
+with delayed final evidence. Neither accepts arguments. No worker can create
+an assignment. Every invocation opens a fresh local view and closes it on
+exit. The shared store owns the original call, command and delivery claims.
+
+Before installing or spending any test allowance, verify all of these.
+
+1. Match the frozen plan, caller, line and release to the assigned visit.
+   Use a dedicated `development_voice_v04` read approval. Keep its managed
+   account reader separate from the [command sender](#private-command-connection).
+   The sender uses a dedicated managed connection and a fixed provider
+   origin. Never follow redirects or repeat a command after a timeout.
+2. Bind the [signed permit](#one-signed-internal-voice-visit) to a separate, revocable internal test decision covering
+   the selector, account, connections, cost, time bounds, monitor and
+   restoration plan. It must return exactly one verified record. Keep
+   the monitor able to observe and end the original leg through closeout.
+   Verify the independent caller consent, assistant version and final
+   confirmation readers. No input from the assistant can grant consent.
+3. Verify separate Catalyst write and audit identities and the actual
+   operator journal reader. Only the visit-bound alias sender can submit
+   the notification. Keep key material, private SDK settings and permit
+   receipts out of the library and logs. Verify supported Node SQLite and
+   SDK versions on a clean worker before routing.
+4. Delay a command lookup and withdraw the permit, stop the visit, change
+   consent or end the leg. Require no assistant start. Deny new commands
+   while preserving the single independently verified disconnect. Delay
+   Mail authorization and repeat the withdrawal. Verify no dispatch.
+5. Repeat a terminal event and a signed arrival across fresh workers.
+   Verify one matching service request and notification, the corrected
+   number on the current tablet and a separately verified alias arrival.
+   A lost submission reply stays spent. Check independent delivery and
+   acknowledgment separately. Measure cold latency and actual call costs.
+
+On a discrepancy, withdraw new admissions, independently confirm physical
+disconnect, restore prior handling and retain every claim for reconciliation.
+The prior practice package remains available without carrier or Mail access.
+
+#### One signed internal voice visit
+
+The [private permit reader](development-voice-permit.js) uses the existing
+operator journal. The hosted worker requires a managed read grant and
+`settings.permit`. A test double for `readPermit` is only accepted with an
+offline transport. No endpoint, permission or signed approval ships with
+the library.
+
+1. Verify the deployed source, exact operator revision, phone assignment,
+   permitted participant, notice, handling, retention, monetary ceiling,
+   independent monitor and restoration procedure. Retain that decision
+   privately. Freeze a review with its protected `decisionDigest` and the
+   deployed `sourceRevision`. A signed approval must cover the complete
+   visit. It cannot extend the window or fund another attempt.
+2. In the private review environment, call `voicePermitProposal(settings, review)`.
+   Compare the returned terms and the complete host configuration with
+   the decision before signing the UTF-8 message once with a separate
+   Ed25519 approval key. Keep the signing key outside Catalyst. Only after
+   separate authorization, append the returned permit fields plus the
+   unpadded base64url signature as `CONTENT`. Never update a previous row.
+   Retain the independently verified physical row ID, signature and
+   withdrawal record. Reconcile lost replies by reading both unique keys.
+3. Pass a frozen `{ auditor, publicKey, rowId, review }` as `settings.permit`.
+   Pin the reviewer's public key independently of the carrier. Verify the
+   actual authenticated user, app organization and Select-only scope
+   before supplying the strict user client. Prove the reader can see the
+   permit, withdrawal and tablet Stop across their actual authors. An
+   issuer-only view could hide revocation. Separate SDK objects backed
+   by one administrator do not establish this permission.
+4. To withdraw, stop the visit and append the retained withdrawal record
+   under the authorized procedure. Confirm both effects independently.
+   The final command and Mail checks look for the grant, withdrawal and
+   any visit successor in one query. A second row, unreadable decision,
+   changed identity or missing result blocks dispatch. Private settlement
+   still follows its separate cutoff. A read cannot recall an in-flight
+   provider operation. Inspect the original leg and confirm physical
+   disconnection independently, even if a worker reported a successful stop.
+
+Run the signed voice tests in `telnyx-runtime.test.js`. Before a physical
+call, repeat withdrawal from a second session during authorization, before
+request creation and during Mail login. Verify no new affected action,
+exactly one applicable disconnect and no resend on a cold worker. Keep
+the original tablet package and the private sign-in separate.
+
+#### Independent call monitor
+
+The private Development monitor is source only. No Job is scheduled by
+this library. A monitored call requires two distinct prestarted Jobs
+and a separate carrier cutoff. A single callback process cannot supply
+either of those protections.
+
+1. Qualify two concurrent Function Jobs and the complete cost and request
+   limits before scheduling anything. Add a frozen `monitor` binding to the
+   same signed decision as `terminal` below. Use the same project and time
+   window but separate function IDs and unique Job names. Previous decisions
+   cannot enable the monitor. Use `monitor_job_files()` and bind
+   `createMonitorJob(settings, { initialize })` to `demo_call_watch` in a
+   separately reviewed private assembly. Set only mode `watch_visit` in
+   the Job parameters. Require API invocation with zero retries, no custom
+   headers and no notification URL. Disable automatic resubmission.
+2. Verify both workers on the original visit before answering. Each
+   confirms the same reserved Answer and later assistant start independently
+   within the callback deadline. The monitor checks the active leg again
+   after seeing the start command. A missing or late reply leaves the
+   command held. Replaying the event cannot authorize it again.
+3. The monitor inspects at most 600 times with at least 500 ms between
+   polls. Budget for storage and scheduler reads, active calls, call status,
+   configuration and conversation checks in addition to normal callbacks.
+   Measure the combined peak and elapsed time on the approved route.
+   Check rate limits and explicit cost limits before admission. A slow or
+   missing read can delay containment. Never rely on polling alone.
+4. Test a stopped settlement worker, lost Answer, incomplete playback,
+   withdrawn permission and a foreign leg. The original encrypted reservation
+   permits one disconnect of the verified leg after an unanswered step
+   expires. Missing intermediate evidence may require the full call
+   deadline. Neither a successful disconnect response nor an empty listing
+   proves closure. Require a matching signed hangup and independent absence.
+   A separate containment receipt can close the watch on an incomplete or
+   blocked call. It cannot qualify a request, notification or charge.
+5. On uncertainty, stop admission, restore the prior route, confirm the
+   original call's physical closure independently and reconcile both Jobs
+   and the command claim. Never replay an uncertain hangup. Preserve the
+   practice build and both audit trails. Prove the hard carrier limit with
+   both workers unavailable before any prospect demonstration.
+
+#### Private settlement after the call
+
+Use this optional path only for one separately approved internal visit.
+The original synchronous path remains the default. A previous signature
+does not cover a worker. The signed proposal must include a frozen
+`terminal` binding with the same project and authorization window,
+the Function pool and target IDs, and a unique Job name. The project
+must support the reviewed runtime and two independent storage roles.
+
+1. Collect the callback library with `voice_host_files()` and the separate
+   Job library with `terminal_job_files()`. Neither includes installation
+   configuration. Review the source revision, the Job runtime and capacity,
+   the maximum number of reads, storage, time and all charges before use.
+   Never repurpose a diagnostic or submit Jobs from an incoming event.
+2. Bind `createTerminalJob(settings, { initialize })` privately to
+   `demo_terminal_check`. Pass the approved voice settings and the SDK
+   initializer. Use a single API invocation with only the mode
+   `settle_visit`, zero retries, no custom headers and no notification URL.
+   The runtime must supply its own identity and remaining execution time.
+   The Job checks its running record before claiming the visit, when
+   confirming each protected command, at pickup and at dispatch.
+   Keep its scheduler access separate from the
+   callback, tablet, alias and receipt libraries.
+3. Start the Job just before the internal call. Allow up to 600 polls,
+   spaced at least half a second apart. The worker reserves a single
+   encrypted slot. It polls for the answer command, the assigned call,
+   the assistant command and then the complete terminal facts, in order.
+   The shortest observed window at admission must cover the configured
+   maximum call plus 15 seconds.
+
+   For both answer and assistant start the Job verifies the command
+   and its matching reservation, then records one encrypted reply tied
+   to the worker, visit and command owner. Budget two additional inserts.
+   For each command allow at most 12 bounded reply lookups over 1.5 seconds
+   and a final independent read. On a transient failure reading back
+   its own insert, the Job can read it once more without another write.
+   The callback must still hold the original command and both physical
+   reservations. It checks the same reply, worker, remaining time and
+   current permission before sending. A missing, stale or conflicting
+   reply spends the command and blocks dispatch.
+
+   A reply establishes recent execution. The Job can still exit immediately
+   afterward. Keep the independent monitor running, verify actual cutoff
+   and disconnect timing and hold the visit if worker health is uncertain.
+4. After the signed events and confirmed intake arrive, the Job binds its
+   pickup to that exact call and four stored facts. The final callback
+   checks the receipt before acknowledging the handoff. The Job rechecks
+   the original authorization and ownership before creating a request or
+   submitting Mail. Disconnect and refusal stay synchronous. Verify the
+   request, submission, separate inbox receipt and iPad result individually.
+   If the first independent confirmation lookup returns exactly an empty
+   list, only the running settlement Job may wait 500 ms and read once
+   more. Both reads, the wait, ownership, assignment and approval checks
+   share the original timeout of at most five seconds. A late observation
+   must still prove confirmation during this conversation. Test an absent
+   record, withdrawal during the wait and a conflicting result. Expect no
+   further send, new Job or repeated settlement. A model flag cannot
+   supply the independent record.
+5. On a missing pickup, timeout or lost response, inspect the original
+   Job, encrypted progress and delivery claims. Keep the visit closed to
+   further calls. Never submit a replacement Job. Private reconciliation
+   on the scheduled path requires the original matching pickup. It cannot
+   turn a missing or conflicting worker into authority to send.
+
+Before installation run the terminal identity, handoff, callback and
+package tests. In an isolated trial measure the entire signed webhook
+round trip and Job pickup under load. Stop the worker after reserving
+the visit and again after answering on a separate visit. Preserve its
+original row in both tests. Verify no answer or assistant start,
+respectively, one disconnect and no replay or notification. Include
+a lost confirmation readback, a removed reservation, a delayed final
+permit, cold start, a stop during
+the visit, loss after pickup, the three possible last inputs and revoked
+access during Mail login. Confirm no duplicate submission and preserve
+the original evidence. Withhold admission if the measured budget is
+insufficient. To roll back, withdraw the visit, verify disconnection and
+reconcile any claimed operation before removing the private bindings.
+
+#### Private command connection
+
+The [transport](development-voice-commands.js) belongs only in the
+isolated voice package. The host accepts a managed Catalyst client in
+`telnyx.commands.app` in place of the original test callback. Keep
+`environment`, `accountRef`, `connectionId`, `retries` (zero), `expiresAt`
+and `grantDigest` pinned. Use a distinct connection link for commands,
+separate from both the account reader and Mail. Never extend a read-only
+grant to issue commands.
+
+1. Independently review the exact provider account, effective
+   [key restrictions](https://developers.telnyx.com/docs/iam/credentials/scoped-keys)
+   and coverage of the approved call controls. If enforceable limits or
+   account identity are unknown, keep the connection absent. No purchase,
+   key creation, call or provider change is authorized by this guide.
+2. After separate approval, qualify a Development
+   [custom service](https://docs.catalyst.zoho.com/en/cloud-scale/help/connections/establish-custom-connection/)
+   with the API Key **Header** option. The default Query String option
+   is unsuitable. Require a single Authorization header in the
+   [documented bearer format](https://developers.telnyx.com/docs/voice/programmable-voice/sending-commands)
+   and no parameters. Verify the actual SDK return shape privately. Never
+   record the value. A selectable option proves no effective grant.
+3. Have the reviewer bind the preapproved credential using the transport's
+   keyed digest over project, account reference, connection link, expiry
+   and complete authorization value. Pin that result independently as
+   `commandGrant` on the visit permit. Do not learn the binding from a call.
+   A replaced credential needs a fresh review. Verify the installed Node 24
+   patch against the [Catalyst advisory](https://docs.catalyst.zoho.com/en/announcements/2026/node-security-update/)
+   and the SDK lock before any operation.
+4. Both grants must last through the admission cutoff plus maximum call
+   duration and a command timeout. Measure monitor cadence and allow extra
+   time for status confirmation and manual restoration. Start a controlled
+   call near cutoff, let Mail expire and run two independent inspections.
+   Verify one hangup, actual disconnection and the signed terminal event.
+   If any evidence is missing, restore handling independently and withhold
+   acceptance. Do not infer disconnection from command acceptance.
+5. Keep the original command claim after an unknown reply. The provider's
+   [duplicate window](https://developers.telnyx.com/docs/voice/programmable-voice/voice-api-webhooks)
+   is finite. Test redelivery after that window and check for zero repeated
+   commands. Reconcile against signed call evidence. No general outbound
+   dialing, transfer or credential endpoint is included.
 
 ### Storage and hosting boundary
 

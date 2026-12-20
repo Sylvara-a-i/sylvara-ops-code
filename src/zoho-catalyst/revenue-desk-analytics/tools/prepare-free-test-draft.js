@@ -6,13 +6,17 @@ const crypto = require('node:crypto');
 const { canonicalJson } = require('../functions/analytics_sync/lib/facts');
 const { renderFreeTestReport, CLIENT_DRAFT_RENDERER_VERSION } = require('./render-free-test-report');
 const { isClientCallDetails } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
-const { createReconciledFreeTestInputReader } = require('./read-reconciled-free-test-input');
+const { createReconciledFreeTestInputReader, telnyxPacketContext,
+  takeTelnyxPacketSources } = require('./read-reconciled-free-test-input');
 
 const MAX_DOCUMENT_BYTES = 2 * 1024 * 1024;
 const MAX_RECEIPT_BYTES = 4096;
 const REVIEW_STATE = 'draft_generated_owner_review_required_delivery_not_authorized';
 const INPUT_KEYS = new Set(['privateDirectory', 'now', 'synthetic', 'callDetails', 'opportunityReview', 'packetRole']);
 const preparedDocuments = new WeakSet();
+// Rehearsal sources and derived PDF bytes never acquire writer provenance.
+// Even local PDF identity checks expire with the original read attempt.
+const heldPacketDocuments = new WeakMap();
 
 function fail() {
   // Neither filesystem diagnostics nor renderer errors may expose private input,
@@ -96,21 +100,28 @@ function prepareFreeTestDocument(input, options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options)
       || Object.keys(options).some((key) => !INPUT_KEYS.has(key))) fail();
     const { now = Date.now(), synthetic = false, packetRole = null } = options;
+    const packet = telnyxPacketContext(input, options.callDetails, options.opportunityReview);
     if (!Number.isSafeInteger(now) || typeof synthetic !== 'boolean'
       || (packetRole !== null && !['summary','supporting'].includes(packetRole))
-      || !isClientCallDetails(options.callDetails)
+      || (packet ? !synthetic || !packetRole : !isClientCallDetails(options.callDetails))
       || typeof CLIENT_DRAFT_RENDERER_VERSION !== 'string'
       || !/^[a-z0-9][a-z0-9._-]{0,79}$/.test(CLIENT_DRAFT_RENDERER_VERSION)) fail();
     const renderOptions = { now, synthetic, audience: 'client', packetRole,
       // Fresh readback time controls admission; the immutable source version
       // controls the printed date so next-day reconciliation is idempotent.
-      documentRevisionAt: Date.parse(input?.finalResult?.SOURCE_MODIFIED_AT) };
+      documentRevisionAt: packet?.revisionAt ?? Date.parse(input?.finalResult?.SOURCE_MODIFIED_AT) };
     for (const key of ['callDetails', 'opportunityReview']) {
       if (Object.hasOwn(options, key)) renderOptions[key] = options[key];
     }
     const sourceRendererVersion = packetRole ? `free-test-packet-v1.${packetRole}` : CLIENT_DRAFT_RENDERER_VERSION;
     const document = Buffer.from(renderFreeTestReport(input, renderOptions), 'utf8');
     if (document.length < 1 || document.length > MAX_DOCUMENT_BYTES) fail();
+    if (packet) {
+      packet.budget.assertActive();
+      // Validate the actual native conversion payload, including inline
+      // fonts and size limits, without creating a renderer or sending it.
+      require('../functions/analytics_sync/lib/native-pdf-renderer').preparePdfPayload(document);
+    }
     const documentSha256 = hash(document);
     const scope = input.evidence.scopes[0];
     const generationKey = hash(`free-test-client-draft-v1\0${canonicalJson({
@@ -120,6 +131,8 @@ function prepareFreeTestDocument(input, options = {}) {
       configurationVersion: input.deployment.CONFIGURATION_VERSION,
       finalSourceModifiedAt: input.finalResult.SOURCE_MODIFIED_AT,
       sourceRevision: input.finalResult.SOURCE_REVISION,
+      ...(packet ? { finalReadbackDigest: packet.finalReadbackDigest,
+        opportunityReviewDigest: packet.opportunityReviewDigest } : {}),
       rowsets: Object.fromEntries(['deployment', 'call', 'final_test_result'].map((kind) =>
         [kind, scope.analytics_readback.record_types[kind].rowset_digest])),
       rendererVersion: sourceRendererVersion,
@@ -134,7 +147,8 @@ function prepareFreeTestDocument(input, options = {}) {
         configurationVersion: input.deployment.CONFIGURATION_VERSION,
         sourceRevision: input.finalResult.SOURCE_REVISION,
       }) });
-    preparedDocuments.add(prepared);
+    if (packet) heldPacketDocuments.set(prepared, { budget: packet.budget, renderer: packet.pdfRenderer });
+    else preparedDocuments.add(prepared);
     return prepared;
   } catch { fail(); }
 }
@@ -144,7 +158,10 @@ function prepareFreeTestDocument(input, options = {}) {
  * is never permission to generate another document for the same identity.
  */
 function pdfDocumentIdentity(source, pdfRenderer) {
-  if (!preparedDocuments.has(source) || source.format === 'pdf'
+  const held = heldPacketDocuments.get(source);
+  held?.budget.assertActive();
+  if (held && held.renderer !== pdfRenderer) fail();
+  if ((!held && !preparedDocuments.has(source)) || source.format === 'pdf'
     || hash(source.document) !== source.documentSha256
     || !pdfRenderer || typeof pdfRenderer.render !== 'function'
     || typeof pdfRenderer.version !== 'string'
@@ -160,7 +177,23 @@ function pdfDocumentIdentity(source, pdfRenderer) {
     rendererQualificationDigest: pdfRenderer.qualificationDigest });
 }
 
-function preparePdfFromSource(source, pdfRenderer, rendered) {
+// A held packet stays outside the ordinary document set, including after
+// archival. Only this active review attempt can use its original objects.
+function isArchiveDocument(source, access) {
+  const held = heldPacketDocuments.get(source);
+  return Boolean(held && require('./create-durable-report-composition').isArchiveAccess(access)
+    && held.budget === access.budget && held.renderer === access.pdfRenderer);
+}
+
+function preparePdfFromSource(source, pdfRenderer, rendered, access) {
+  if (heldPacketDocuments.has(source)) {
+    if (!isArchiveDocument(source, access)) fail();
+    access.active();
+  }
+  return bindPdf(source, pdfRenderer, rendered);
+}
+
+function bindPdf(source, pdfRenderer, rendered) {
   const identity = pdfDocumentIdentity(source, pdfRenderer);
   if (!Buffer.isBuffer(rendered) || rendered.length < 16 || rendered.length > MAX_DOCUMENT_BYTES
     || !/^%PDF-1\.[0-7]/.test(rendered.subarray(0, 8).toString('ascii'))
@@ -168,8 +201,31 @@ function preparePdfFromSource(source, pdfRenderer, rendered) {
   const document = Buffer.from(rendered);
   const prepared = Object.freeze({ ...source, ...identity, document,
     documentSha256: hash(document), format: 'pdf' });
-  preparedDocuments.add(prepared);
+  const held = heldPacketDocuments.get(source);
+  if (held) heldPacketDocuments.set(prepared, held);
+  else preparedDocuments.add(prepared);
   return prepared;
+}
+
+// Consume the same receipt as HTML release before any asynchronous work.
+// One failed or ambiguous render withholds both roles and spends the pair.
+async function prepareTelnyxPacketPdfs(receipt, ...extra) {
+  try {
+    const pair = takeTelnyxPacketSources(receipt);
+    const { budget, renderer } = heldPacketDocuments.get(pair.summary);
+    if (extra.length || !renderer || heldPacketDocuments.get(pair.supporting)?.budget !== budget) fail();
+    async function render(source) {
+      pdfDocumentIdentity(source, renderer);
+      const bytes = await renderer.render({ html: Buffer.from(source.document),
+        revisionAt: pair.revisionAt, signal: budget.signal });
+      return bindPdf(source, renderer, bytes);
+    }
+    const summary = await render(pair.summary);
+    const supporting = await render(pair.supporting);
+    budget.assertActive();
+    if (summary.documentSha256 === supporting.documentSha256) fail();
+    return Object.freeze({ summary, supporting });
+  } catch { fail(); }
 }
 
 /** Trusted renderer only. Envelope checks are not text/layout acceptance.
@@ -352,6 +408,7 @@ function createTerminalDraftReconciler({ runtimeStore, runtimeConfig, analyticsS
 
 const isPreparedDocument = value => preparedDocuments.has(value);
 module.exports = { prepareFreeTestDocument, prepareFreeTestDraft, prepareFreeTestPdfDocument,
-  prepareFreeTestPdfDraft, pdfDocumentIdentity, preparePdfFromSource, createReconciledDraftTrigger,
+  isArchiveDocument,
+  prepareFreeTestPdfDraft, pdfDocumentIdentity, preparePdfFromSource, prepareTelnyxPacketPdfs, createReconciledDraftTrigger,
   createTerminalDraftReconciler, MAX_DOCUMENT_BYTES, REVIEW_STATE,
   isPreparedFreeTestDocument: (value) => preparedDocuments.has(value) };

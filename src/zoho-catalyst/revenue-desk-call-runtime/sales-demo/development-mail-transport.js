@@ -100,7 +100,7 @@ function transport(settings, { env = process.env, ready = developmentSdkReady } 
       signal.throwIfAborted();
       active();
       const value = authorization(result);
-      await recheck();
+      await recheck(signal);
       active();
       signal.throwIfAborted();
       return sendOnce(url, { ...init, signal }, value);
