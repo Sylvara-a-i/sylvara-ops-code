@@ -74,6 +74,33 @@ function createLeadClaims(settings, { insert, ready = developmentSdkReady } = {}
   }
   active();
 
+  // Read all four action slots in one observation. Keep both unique indexes
+  // in the predicate so a partial match cannot masquerade as an empty slot.
+  async function history(review, confirmed, visit, form1) {
+    const keys = [review, confirmed, visit, form1];
+    const slots = keys.map(key => slot(projectId, key));
+    requireState(new Set(keys).size === keys.length);
+    const list = column => slots.map(entry => "'" + entry[column] + "'").join(',');
+    const query = 'SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY IN ('
+      + list('OPERATION_KEY') + ') OR REVISION_KEY IN (' + list('REVISION_KEY') + ') LIMIT 5';
+    try {
+      const result = await bounded(() => {
+        active();
+        return auditor.zcql().executeZCQLQuery(query);
+      }, timeoutMs);
+      active();
+      const rows = unwrapRows(result, EVENTS);
+      requireState(rows.length <= keys.length && new Set(rows.map(row => row.ROWID)).size === rows.length);
+      const found = keys.map(() => null);
+      for (const row of rows) {
+        const index = slots.findIndex(entry => entry.OPERATION_KEY === row.OPERATION_KEY);
+        requireState(index >= 0 && found[index] === null);
+        found[index] = openClaim(row, projectId, keySecret, keys[index]).claim;
+      }
+      return found;
+    } catch { throw new Error('Lead action unconfirmed.'); }
+  }
+
   async function run(key, item) {
     const keys = slot(projectId, key);
     const query = "SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '" + keys.OPERATION_KEY
@@ -125,6 +152,7 @@ function createLeadClaims(settings, { insert, ready = developmentSdkReady } = {}
       return run(key, { owner, content });
     },
     receipt: key => run(key),
+    history,
   });
 }
 

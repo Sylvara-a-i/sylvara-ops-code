@@ -1705,6 +1705,15 @@ async function savedLeadTablet(t) {
     form1: { approvalId: hash('separate-approval'), destinationDigest: hash(accessPage) } };
   const app = () => ({ config: device.auditor.config, credential: { strictScope: true, getCurrentUser: () => 'admin' },
     zcql: () => ({ executeZCQLQuery(sql) {
+      const batch = /^SELECT \* FROM DemoOperatorEventsV1 WHERE OPERATION_KEY IN \(([^)]+)\) OR REVISION_KEY IN \(([^)]+)\) LIMIT 5$/.exec(sql);
+      if (batch) {
+        const operations = batch[1].split(',');
+        const revisions = batch[2].split(',');
+        assert.equal(operations.length, 4);
+        assert.equal(revisions.length, 4);
+        return journal.filter(r => operations.includes("'" + r.OPERATION_KEY + "'") || revisions.includes("'" + r.REVISION_KEY + "'"))
+          .slice(0, 5).map(row => ({ DemoOperatorEventsV1: { ...row } }));
+      }
       const [, operation, revision] = /^SELECT \* FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '([a-f0-9]{64})' OR REVISION_KEY = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
       return journal.filter(r => r.OPERATION_KEY === operation || r.REVISION_KEY === revision)
         .map(row => ({ DemoOperatorEventsV1: { ...row } }));

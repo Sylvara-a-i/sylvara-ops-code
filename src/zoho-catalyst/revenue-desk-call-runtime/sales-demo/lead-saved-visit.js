@@ -95,7 +95,7 @@ function createSavedLeadVisit(settings, claimTransport) {
       && new Set([authorize, read, audit, readApproval, issueOrResume, verifyIssued]).size === 6);
     navigate = form1Navigation(accessPage, target);
   }
-  const { receipt, reserve } = createLeadClaims(claims, claimTransport);
+  const { history: readHistory, reserve } = createLeadClaims(claims, claimTransport);
   // Share the existing action slots, including across worker restarts.
   // A disputed edit or issue can never become a new saved-only launch.
   const { seal, slot, proof } = savedVisitKeys(grant, keySecret);
@@ -123,9 +123,9 @@ function createSavedLeadVisit(settings, claimTransport) {
   }
 
   async function history() {
-    const previous = await Promise.all(['review', 'confirmed', 'visit', 'form1'].map(action => receipt(slot(action))));
-    check(previous[0] === null && previous[1] === null);
-    return { visit: previous[2], form1: previous[3] };
+    const [review, confirmed, visit, form1] = await readHistory(slot('review'), slot('confirmed'), key, slot('form1'));
+    check(review === null && confirmed === null);
+    return { visit, form1 };
   }
 
   async function verifySaved(actor, revision) {

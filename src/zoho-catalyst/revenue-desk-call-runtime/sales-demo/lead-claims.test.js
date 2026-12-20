@@ -17,6 +17,18 @@ function fixture() {
   const writer = app(), auditor = app();
   auditor.zcql = () => ({ async executeZCQLQuery(query) {
     state.reads++;
+    const batch = /^SELECT \* FROM DemoOperatorEventsV1 WHERE OPERATION_KEY IN \(([^)]+)\) OR REVISION_KEY IN \(([^)]+)\) LIMIT 5$/.exec(query);
+    if (batch) {
+      const [operations, revisions] = batch.slice(1).map(list => {
+        const fields = list.split(',');
+        assert.equal(fields.length, 4);
+        assert.equal(new Set(fields).size, 4);
+        return fields.map(value => /^'([a-f0-9]{64})'$/.exec(value)[1]);
+      });
+      const hits = state.rows.filter(row => operations.includes(row.OPERATION_KEY) || revisions.includes(row.REVISION_KEY));
+      await state.onRead?.();
+      return hits.slice(0, 5).map(row => ({ DemoOperatorEventsV1: { ...row } }));
+    }
     const match = /^SELECT \* FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '([a-f0-9]{64})' OR REVISION_KEY = '([a-f0-9]{64})' LIMIT 2$/.exec(query);
     assert.ok(match);
     const selected = state.rows.filter(row => row.OPERATION_KEY === match[1] || row.REVISION_KEY === match[2]);
@@ -84,6 +96,47 @@ test('sealed claims survive restart and cannot reserve an operator predecessor d
   settings.keySecret = hex();
   await assert.rejects(cold().reserve(item), /Lead action unconfirmed/);
   assert.equal(state.writes.length, 1);
+});
+
+test('one fresh history read maps unordered slots, missing actions and later corrections across restarts', async () => {
+  const { cold, state } = fixture();
+  const items = Array.from({ length: 4 }, claim);
+  const keys = items.map(item => item.key);
+  const store = cold();
+  assert.deepEqual(await store.history(...keys), [null, null, null, null]);
+  assert.equal(state.reads, 1);
+  for (const i of [3, 2]) assert.equal(await cold().reserve(items[i]), 'inserted');
+  const before = state.reads;
+  assert.deepEqual(await store.history(...keys), [null, null, items[2], items[3]]);
+  assert.equal(state.reads, before + 1);
+  for (const i of [1, 0]) assert.equal(await cold().reserve(items[i]), 'inserted');
+  assert.deepEqual(await store.history(...keys), items);
+  assert.equal(state.writes.length, 4);
+});
+
+test('history rejects invalid keys, partial index hits, duplicate rows, damaged content and withdrawn access', async () => {
+  const { cold, state, settings } = fixture();
+  const items = Array.from({ length: 4 }, claim);
+  const keys = items.map(item => item.key);
+  const read = cold().history;
+  await assert.rejects(read(...keys.slice(1)));
+  await assert.rejects(read(keys[1], ...keys.slice(1)));
+  await assert.rejects(read('invalid', ...keys.slice(1)));
+  assert.equal(state.reads, 0);
+  for (const item of items) await cold().reserve(item);
+  const [a, b, c, d] = state.rows;
+  for (const rows of [
+    [{ ...a, OPERATION_KEY: hex() }], [{ ...a, REVISION_KEY: hex() }],
+    [{ ...a, REVISION_KEY: b.REVISION_KEY }], [{ ...a, CONTENT: b.CONTENT }],
+    [a, { ...b, ROWID: a.ROWID }], [a, { ...a, ROWID: '99' }], [a, b, c, d, { ...a, ROWID: '99' }],
+  ]) {
+    state.rows = rows;
+    await assert.rejects(read(...keys), { message: 'Lead action unconfirmed.' });
+  }
+  state.rows = [];
+  state.onRead = () => { settings.enabled = false; };
+  await assert.rejects(read(...keys), /Lead action unconfirmed/);
+  assert.equal(state.writes.length, 4);
 });
 
 test('only digest fields and a random owner may cross the storage boundary', async () => {

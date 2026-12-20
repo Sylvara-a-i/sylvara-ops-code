@@ -72,7 +72,7 @@ function fixture(t, second = false) {
       state.onVisitRead?.();
       found = state.rows.filter(r => r.EVENT_KIND === 'visit').slice(-1);
     } else if (sql.includes('OPERATION_KEY IN (')) {
-      const match = /^SELECT \* FROM DemoOperatorEventsV1 WHERE OPERATION_KEY IN \(([^)]+)\) OR REVISION_KEY IN \(([^)]+)\) LIMIT ([26])$/.exec(sql);
+      const match = /^SELECT \* FROM DemoOperatorEventsV1 WHERE OPERATION_KEY IN \(([^)]+)\) OR REVISION_KEY IN \(([^)]+)\) LIMIT ([256])$/.exec(sql);
       if (!match) refuse('unexpected approval read');
       function keys(list, size) {
         const values = list.split(',');
@@ -82,9 +82,11 @@ function fixture(t, second = false) {
       }
       const selection = match[3] === '2';
       const idle = selection && match[1].includes("'" + launch.predecessor + "'");
-      const operations = keys(match[1], selection ? (idle ? 3 : 2) : 10);
-      const revisions = keys(match[2], selection ? 2 : 9);
-      if (selection) state.onSelection?.();
+      const history = match[3] === '5';
+      const operations = keys(match[1], history ? 4 : selection ? (idle ? 3 : 2) : 10);
+      const revisions = keys(match[2], history ? 4 : selection ? 2 : 9);
+      if (history) state.histories = (state.histories ?? 0) + 1;
+      else if (selection) state.onSelection?.();
       else {
         state.snapshots = (state.snapshots ?? 0) + 1;
         state.onSnapshot?.();
@@ -139,6 +141,7 @@ function fixture(t, second = false) {
 test('saved Lead opens Prepare directly across workers, one Start wins and no Form 1 or CRM update is offered', async t => {
   const { state, lead, page, prepare } = fixture(t);
   const { body, proof, url } = await prepare();
+  assert.equal(state.histories, 2);
   assert.deepEqual(state.reads, ['read', 'audit', 'read', 'audit']);
   assert.equal(state.rows.length, 0);
   assert.match(body, /value="Harbor Plumbing LLC" readonly/);
@@ -350,6 +353,24 @@ async function approvedVisit(t, other = false) {
   const post = (proof = token, headers, handler) => page('/lead-continue', { proof }, headers, handler);
   return { ...f, request, token, post };
 }
+
+test('a correction after Start withdraws the offer and blocks an old Continue button', async t => {
+  for (const step of ['review', 'confirmed']) {
+    const { state, page, post, lead, transport } = await approvedVisit(t);
+    const other = createLeadClaims(lead.claims, { ready: transport.ready, insert: transport.insertClaim });
+    const key = hash(JSON.stringify(['lead-action/1', projectId, lead.launch.launchKey, step]));
+    assert.equal(await other.reserve({ key, owner: randomUUID(), content: hash('correction') }), 'inserted');
+    const refreshed = await page('/request');
+    assert.equal(refreshed.statusCode, 200);
+    assert.equal(action(refreshed.body), undefined);
+    const stale = await post();
+    assert.equal(stale.statusCode, 409);
+    assert.ok(!stale.body.includes(gateway));
+    assert.equal(state.issues.length, 0);
+    assert.equal(state.verifications.length, 0);
+    assert.equal(state.rows.length, 3);
+  }
+});
 
 test('a Form 1 offer expiring during final visit readback disappears without closing Request', async t => {
   const { state, page } = await approvedVisit(t);

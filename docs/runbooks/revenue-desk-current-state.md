@@ -1,5 +1,15 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — saved Lead action history
+
+The operator owner consolidated four parallel action lookups into one
+[history read](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/lead-claims.js)
+at each existing checkpoint. The synthetic path from Lead review through
+Form 1 used 141 operator queries instead of 171. The timed fixture showed
+no material speedup. Check hosted timing, refusal after a competing edit
+and the original visit on the iPad before acceptance. Both releases remain
+on hold. No installation or permission change accompanied this work.
+
 ## December 19, 2026 — assisted onboarding readback
 
 **v0.5 remains on hold.** The onboarding owner connected the private
