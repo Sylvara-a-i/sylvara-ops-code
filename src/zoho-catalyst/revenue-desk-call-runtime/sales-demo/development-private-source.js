@@ -7,6 +7,7 @@ const { types } = require('node:util');
 const { developmentSdkReady } = require('./catalyst-insert');
 
 const targets = new Map([
+  ['demo_assign_visit', ['resolveAssignment']],
   ['demo_voice', ['resolveVoice']],
   ['demo_terminal_check', ['resolveVoice']],
   ['demo_call_watch', ['resolveVoice']],

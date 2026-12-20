@@ -7,6 +7,7 @@ const { types } = require('node:util');
 const modes = Object.freeze({
   demo_mail_connection: 'verify_mail_connection',
   demo_progress_check: 'verify_reader',
+  demo_assign_visit: 'assign_visit',
   demo_terminal_check: 'settle_visit',
   demo_call_watch: 'watch_visit',
 });
