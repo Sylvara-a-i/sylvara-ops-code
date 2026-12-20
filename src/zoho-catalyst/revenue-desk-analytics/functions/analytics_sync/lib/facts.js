@@ -369,6 +369,25 @@ function readbackColumns(recordType) {
   return [...Object.keys(COMMON), 'PAYLOAD_HASH', ...Object.keys(TYPE_FIELDS[recordType])];
 }
 
+// Zoho's table creation API calls temporal columns DATE. The Development
+// metadata reader reports DATE_AS_DATE. A matching type cannot establish
+// timestamp precision, which is verified independently on exported facts.
+function matchesTargetColumns(recordType, columns) {
+  const expected = new Set(readbackColumns(recordType));
+  if (!Array.isArray(columns) || columns.length !== expected.size) return false;
+  const fields = { ...COMMON, PAYLOAD_HASH: 'hash', ...TYPE_FIELDS[recordType] };
+  for (const column of columns) {
+    if (!expected.delete(column?.columnName) || column.isHidden !== false || column.isPIIColumn !== false
+      || column.isNullable !== true || !['', null].includes(column.defaultValue)) return false;
+    const kind = fields[column.columnName].replace(/^optional_/, '');
+    const type = ['one', 'nonnegative', 'positive'].includes(kind) ? 'NUMBER'
+      : ['date', 'time'].includes(kind) ? 'DATE_AS_DATE'
+        : kind === 'boolean' ? 'BOOLEAN' : 'PLAIN';
+    if (column.dataType !== type) return false;
+  }
+  return expected.size === 0;
+}
+
 function verifiedTargetRow(recordType, row) {
   const fields = { ...COMMON, ...TYPE_FIELDS[recordType] };
   const decoded = {};
@@ -490,7 +509,7 @@ module.exports = {
   FULL_FACT_VERIFIED,
   canonicalJson, checkpointKey, checkpointRow, compareWatermark, createOutboxRow,
   isOutboxSyncStatus, makeBatchKey, minimizeFact, outboxKey, parseOutboxRow,
-  sha256, sourceDateUtc, targetRow, readbackColumns, verifiedTargetRow,
+  sha256, sourceDateUtc, targetRow, readbackColumns, verifiedTargetRow, matchesTargetColumns,
   sameLegacyDailyMetricVersion,
   PRETEST_FIELDS, deploymentReportBaseline,
 };

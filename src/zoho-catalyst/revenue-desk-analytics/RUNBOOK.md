@@ -234,9 +234,36 @@ interrupted `ReadbackStarting` transition or mismatched job IDs across a batch
 requires reconciliation. Retain the original import ID and every recorded
 export ID. Compare provider history and all batch members independently.
 Do not reset the batch or reissue the export to discover whether it ran.
-Only a verified pre-dispatch Connection failure can resume import polling
+Only a transient failure of authorization or metadata lookup before export
+dispatch can resume import polling
 within the existing poll budget. After a confirmed export, poll only its
 stored ID. Any manual invocation still requires a valid allocation.
+
+The [Analytics client](functions/analytics_sync/lib/analytics-client.js)
+requests `withInvolvedMetaInfo` on the view identity read before import,
+before creating a readback export, and before reading a report partition.
+Include one additional read and authorization in the export budget.
+Check the exact organization, workspace, view ID, table name, and complete
+set of visible non-personal columns. Unknown fields, changed types, new
+defaults, hidden fields, or ambiguous metadata hold the operation. Confirm
+the metadata fits the configured byte and time limits. Imports and export
+creation also require the current service claim after authorization.
+Expired claims require reconciliation. Leave already issued jobs intact.
+
+Zoho returns `DATE_AS_DATE` for the Development date fields created as
+`DATE`. This observation establishes metadata only. In a separately
+approved populated test, verify nonzero UTC milliseconds, actual numeric
+zeroes, optional nulls, booleans and a corrected fact through the exact
+export path. Do not round or assume a timezone to pass the comparison.
+
+Verify `CHECKPOINT_KEY` itself is nullable, unique and varchar(64).
+The retained `CheckpointKey` has separate ownership. For a mixed table,
+check the old source, inactive sync flag, destination and match fields
+on insertion, replay, updates and report verification. Keep a clean v2
+layout free of older fields. Race an ownership change against an advance
+and a report refresh. A refresh may have committed before readback detects
+drift. Withhold the report, preserve the row and reconcile before any
+further operation. The local SQL tests cannot establish hosted atomicity.
 
 Before an approved populated test, exercise the timeout and restart cases in
 `test/service.test.js` and `test/analytics-client.test.js` under `functions/analytics_sync`.

@@ -3,12 +3,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  createAnalyticsClient, normalizeReadback, parseJobCode, quoteSqlIdentifier, quoteSqlValue,
+  createAnalyticsClient, normalizeReadback, parseJobCode, quoteSqlIdentifier, quoteSqlValue, validateTargetBinding,
 } = require('../lib/analytics-client');
 const { createConnectionAuthorizationProvider } = require('../lib/connection-boundary');
 const { AnalyticsSyncError } = require('../lib/errors');
 const { TARGET_TABLE_NAMES } = require('../lib/config');
-const { callFact } = require('./helpers');
+const { callFact, viewColumns } = require('./helpers');
 const { createOutboxRow, parseOutboxRow, targetRow, readbackColumns } = require('../lib/facts');
 const model = require('../../../config/analytics-model-contract.json');
 
@@ -59,6 +59,7 @@ function viewDetails(runtimeConfig, recordType, overrides = {}) {
         viewType: 'Table',
         workspaceId: runtimeConfig.provider.workspaceId,
         orgId: runtimeConfig.provider.organizationId,
+        columns: viewColumns(recordType),
         ...overrides,
       },
     },
@@ -82,12 +83,12 @@ test('async updateadd submission uses bounded JSON, exact matching columns, and 
   });
   const parsed = parseOutboxRow(createOutboxRow('call', callFact(),
     '2026-08-24T12:06:00.000Z'), 'development');
-  assert.deepEqual(await client.submitBatch('call', [targetRow(parsed)]),
+  assert.deepEqual(await client.submitBatch('call', [targetRow(parsed)], () => true),
     { jobId: '1234567890' });
   assert.equal(calls.length, 2);
   assert.equal(calls[0].init.method, 'GET');
   assert.equal(calls[0].url,
-    'https://analyticsapi.zoho.com/restapi/v2/views/1001');
+    'https://analyticsapi.zoho.com/restapi/v2/views/1001?CONFIG=%7B%22withInvolvedMetaInfo%22%3Atrue%7D');
   assert.equal(calls[0].init.headers.Authorization,
     `Zoho-oauthtoken ${'r'.repeat(32)}`);
   assert.equal(calls[0].init.headers['ZANALYTICS-ORGID'], '123456789');
@@ -166,6 +167,43 @@ test('target metadata binds exact view, type, workspace, and organization before
   }
 });
 
+test('each target accepts the complete named Development layout regardless of display order', () => {
+  const runtime = config();
+  for (const [type, target] of Object.entries(runtime.provider.targets)) {
+    const columns = viewColumns(type).reverse();
+    columns[0].defaultValue = null;
+    const details = viewDetails(runtime, type, { columns });
+    assert.equal(validateTargetBinding(details, runtime.provider, target, type).viewName, target.table);
+  }
+});
+
+test('the same view ID with changed columns blocks both submission and reporting before data access', async () => {
+  for (const change of [
+    () => undefined,
+    columns => columns.slice(1),
+    columns => [...columns, { ...columns[0], columnName: 'EXTRA' }],
+    columns => columns.map((c, i) => i ? c : columns[1]),
+    columns => columns.map(c => c.columnName === 'STARTED_AT' ? { ...c, dataType: 'PLAIN' } : c),
+    ...[{ columnName: 'client_key' }, { isHidden: true }, { isNullable: false },
+      { isPIIColumn: true }, { defaultValue: 'unspecified' }, { dataType: undefined }]
+      .map(patch => columns => columns.map(c => c.columnName === 'CLIENT_KEY' ? { ...c, ...patch } : c)),
+  ]) {
+    const f = completeScopeFixture();
+    const metadata = viewDetails(f.runtimeConfig, 'call', { columns: change(viewColumns('call')) });
+    const client = f.clientFor([], { metadata });
+    const expected = { code: 'ANALYTICS_TARGET_SCHEMA_MISMATCH' };
+    await assert.rejects(client.submitBatch('call', [f.fact]), expected);
+    await assert.rejects(client.readCompleteScope(f.scope, 'call'), expected);
+    await assert.rejects(client.startReadback('call', [f.fact], () => true),
+      { code: 'ANALYTICS_EXPORT_TARGET_UNVERIFIED', ambiguous: false, retryable: false });
+    assert.equal(f.requests.length, 3);
+    for (const request of f.requests) {
+      assert.equal(request.init.method, 'GET');
+      assert.equal(new URL(request.url).pathname, '/restapi/v2/views/1001');
+    }
+  }
+});
+
 test('official import Job codes and summaries are parsed conservatively', async () => {
   assert.deepEqual(parseJobCode({ status: 'success', data: { jobCode: '1002' } }).code, '1002');
   assert.throws(() => parseJobCode({ status: 'success', data: { jobCode: '1999' } }),
@@ -203,13 +241,35 @@ test('both polls require the exact original job ID before accepting a summary or
   }
 });
 
+test('a delayed authorization cannot dispatch an import or export with an expired claim', async () => {
+  for (const action of ['submitBatch', 'startReadback']) {
+    let current = true;
+    let access = 0;
+    const calls = [];
+    const authorize = async () => {
+      if (++access === 2) current = false;
+      return authorization();
+    };
+    const client = createAnalyticsClient({ config: config(), readAuthorizationProvider: authorize,
+      writeAuthorizationProvider: authorize, fetchImpl: async url => {
+        calls.push(new URL(url).pathname);
+        return response(viewDetails(config(), 'call'));
+      } });
+    await assert.rejects(client[action]('call', [storedCall().row], () => current),
+      { code: 'ANALYTICS_DISPATCH_EXPIRED', ambiguous: false });
+    assert.equal(access, 2);
+    assert.deepEqual(calls, ['/restapi/v2/views/1001']);
+  }
+});
+
 test('export creation distinguishes authorization failure from a lost job acknowledgment', async () => {
   const { row } = storedCall();
   let calls = 0;
   let signal;
   function client(readAuthorizationProvider, reply) {
     return createAnalyticsClient({ config: { ...config(), analyticsTimeoutMs: 50 }, readAuthorizationProvider,
-      writeAuthorizationProvider: authorization, fetchImpl: async (_, init) => {
+      writeAuthorizationProvider: authorization, fetchImpl: async (url, init) => {
+        if (new URL(url).pathname === '/restapi/v2/views/1001') return response(viewDetails(config(), 'call'));
         calls++;
         signal = init.signal;
         assert.equal(init.redirect, 'error');
@@ -221,7 +281,7 @@ test('export creation distinguishes authorization failure from a lost job acknow
     { code: 'ANALYTICS_EXPORT_NOT_DISPATCHED', retryable: true, ambiguous: false });
   assert.equal(calls, 0);
   const stalled = { ok: true, status: 200, arrayBuffer: () => new Promise(() => {}) };
-  await assert.rejects(client(authorization, stalled).startReadback('call', [row]),
+  await assert.rejects(client(authorization, stalled).startReadback('call', [row], () => true),
     { code: 'ANALYTICS_TIMEOUT', ambiguous: true, retryable: false });
   assert.equal(signal.aborted, true);
   assert.equal(calls, 1);
@@ -230,7 +290,7 @@ test('export creation distinguishes authorization failure from a lost job acknow
     new Response('{"status":"success","data":{"jobId":"1234","jobId":"5678"}}'),
     response({ status: 'success', data: { jobId: '1234' } }, 206),
   ]) {
-    await assert.rejects(client(authorization, reply).startReadback('call', [row]),
+    await assert.rejects(client(authorization, reply).startReadback('call', [row], () => true),
       { code: 'ANALYTICS_RESPONSE_INVALID', ambiguous: true });
   }
 });
@@ -239,6 +299,7 @@ test('readback export selects the minimized stored values and the exact opaque p
   const requests = [];
   const { row, stored } = storedCall();
   const queue = [
+    response(viewDetails(config(), 'call')),
     response({ status: 'success', data: { jobId: '2001' } }),
     response({ status: 'success', data: { jobId: '2001', jobCode: '1004' } }),
     response([stored]),
@@ -248,8 +309,9 @@ test('readback export selects the minimized stored values and the exact opaque p
     writeAuthorizationProvider: authorization,
     fetchImpl: async (url, init) => { requests.push({ url, init }); return queue.shift(); },
   });
-  assert.deepEqual(await client.startReadback('call', [row]), { jobId: '2001' });
-  const exportConfig = JSON.parse(new URL(requests[0].url).searchParams.get('CONFIG'));
+  assert.deepEqual(await client.startReadback('call', [row], () => true), { jobId: '2001' });
+  assert.equal(new URL(requests[0].url).pathname, '/restapi/v2/views/1001');
+  const exportConfig = JSON.parse(new URL(requests[1].url).searchParams.get('CONFIG'));
   assert.match(exportConfig.sqlQuery, /"CLIENT_KEY" = '[a-f0-9]{64}'/);
   assert.match(exportConfig.sqlQuery, /"DEPLOYMENT_KEY" = '[a-f0-9]{64}'/);
   assert.equal(exportConfig.showPersonalCols, false);
@@ -318,7 +380,8 @@ test('complete partition export reads unknown keys with no key filter and freeze
   assert.equal(Object.isFrozen(result.rows[0]), true);
   assert.equal(Object.isFrozen(result.scope), true);
   assert.equal(f.requests.length, 2);
-  assert.equal(f.requests[0].url, 'https://analyticsapi.zoho.com/restapi/v2/views/1001');
+  assert.equal(f.requests[0].url,
+    'https://analyticsapi.zoho.com/restapi/v2/views/1001?CONFIG=%7B%22withInvolvedMetaInfo%22%3Atrue%7D');
   assert.equal(new URL(f.requests[1].url).pathname, '/restapi/v2/workspaces/987654321/views/1001/data');
   const query = JSON.parse(new URL(f.requests[1].url).searchParams.get('CONFIG'));
   assert.equal(query.criteria, ['ENVIRONMENT', 'CLIENT_KEY', 'DEPLOYMENT_KEY'].map((key) =>
@@ -415,7 +478,26 @@ test('complete partition refuses invalid scope before authorization or requests 
   assert.equal(f.requests.length, 1);
 });
 
+test('duplicate metadata fields cannot change a report binding before data retrieval', async () => {
+  const f = completeScopeFixture();
+  const valid = JSON.stringify(viewDetails(f.runtimeConfig, 'call'));
+  const duplicate = valid.replace('"isHidden":false', '"isHidden":true,"isHidden":false');
+  let reads = 0;
+  const client = createAnalyticsClient({ config: f.runtimeConfig, readAuthorizationProvider: authorization,
+    writeAuthorizationProvider: authorization, fetchImpl: async () => {
+      reads++;
+      return new Response(duplicate, { headers: { 'content-type': 'application/json' } });
+    } });
+  await assert.rejects(client.readCompleteScope(f.scope, 'call'), { code: 'ANALYTICS_RESPONSE_INVALID' });
+  assert.equal(reads, 1);
+});
+
 test('complete partition rejects incomplete HTTP responses and streams within the byte bound', async (t) => {
+  const small = completeScopeFixture({ responseMaxBytes: 1024 });
+  await assert.rejects(small.clientFor([]).readCompleteScope(small.scope, 'call'),
+    { code: 'ANALYTICS_RESPONSE_TOO_LARGE' });
+  assert.equal(small.requests.length, 1, 'an incomplete metadata response must stop before export');
+  const responseMaxBytes = Buffer.byteLength(JSON.stringify(viewDetails(config(), 'call')));
   const cases = [
     ['partial content', () => new Response('[]', { status: 206 })],
     ['wrong content type', () => new Response('[]', { headers: { 'content-type': 'text/html' } })],
@@ -426,13 +508,14 @@ test('complete partition rejects incomplete HTTP responses and streams within th
     ['malformed JSON', () => new Response('[', { headers: { 'content-type': 'application/json' } })],
   ];
   for (const [label, exportResponse] of cases) await t.test(label, async () => {
-    const f = completeScopeFixture({ responseMaxBytes: 1024 });
+    const f = completeScopeFixture({ responseMaxBytes });
     await assert.rejects(f.clientFor([], { exportResponse: exportResponse() }).readCompleteScope(f.scope, 'call'));
+    assert.equal(f.requests.length, 2, 'reach the malformed export');
   });
   let cancelled = false;
   const body = new ReadableStream({ pull(controller) { controller.enqueue(new Uint8Array(600)); },
     cancel() { cancelled = true; } });
-  const f = completeScopeFixture({ responseMaxBytes: 1024 });
+  const f = completeScopeFixture({ responseMaxBytes });
   await assert.rejects(f.clientFor([], { exportResponse: new Response(body,
     { headers: { 'content-type': 'application/json' } }) }).readCompleteScope(f.scope, 'call'),
   { code: 'ANALYTICS_RESPONSE_TOO_LARGE' });

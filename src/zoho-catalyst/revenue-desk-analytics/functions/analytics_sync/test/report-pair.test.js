@@ -215,7 +215,7 @@ function realAnalyticsAccounting(x){
  let reads=0;
  const client=createAnalyticsClient({config,now:x.f.now,readAuthorizationProvider:async()=>'Zoho-oauthtoken '+'s'.repeat(32),writeAuthorizationProvider:async()=>assert.fail('No Analytics import allowed'),
  fetchImpl:async(url,init)=>{reads++;assert.equal(init.method,'GET');const parsed=new URL(url),id=/\/views\/([0-9]+)/.exec(parsed.pathname)[1],type=Object.keys(config.provider.targets).find(t=>config.provider.targets[t].viewId===id),target=config.provider.targets[type];
- if(!parsed.pathname.endsWith('/data'))return new Response(JSON.stringify({status:'success',data:{views:{viewId:id,viewName:target.table,viewType:'Table',workspaceId:'987654321',orgId:'123456789'}}}),{headers:{'content-type':'application/json'}});
+ if(!parsed.pathname.endsWith('/data'))return new Response(JSON.stringify({status:'success',data:{views:{viewId:id,viewName:target.table,viewType:'Table',workspaceId:'987654321',orgId:'123456789',columns:require('./helpers').viewColumns(type)}}}),{headers:{'content-type':'application/json'}});
  const {selectedColumns}=JSON.parse(parsed.searchParams.get('CONFIG'));
  const rows=[...(x.f.imported.get(type)?.values()||[])].map(row=>Object.fromEntries(selectedColumns.map(key=>[key,row[key]??null])));
  return new Response(JSON.stringify({data:rows}),{headers:{'content-type':'application/json'}});

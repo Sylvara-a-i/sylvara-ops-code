@@ -19,7 +19,7 @@ const { createAnalyticsClient } = require('../../../../revenue-desk-analytics/fu
 const { TARGET_TABLE_NAMES } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/config');
 const { parseOutboxRow, targetRow, readbackColumns } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/facts');
 const { createAnalyticsSyncService } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/service');
-const { MemoryStore, serviceConfig } = require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers');
+const { MemoryStore, serviceConfig, viewColumns } = require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers');
 const { createTelnyxSettledSourceReader, createTelnyxFinalSourceReader, createTelnyxCrmProjectionReader,
   createTelnyxPrivateDraftReader } =
   require('../../../../revenue-desk-analytics/tools/read-reconciled-free-test-input');
@@ -224,12 +224,14 @@ async function analyticsFixture(f, imported = null) {
       const { viewId, table } = targets[type];
       assert.equal(method, 'GET');
       const query = new URL(url).searchParams.get('CONFIG');
-      if (query) {
+      const readingFacts = new URL(url).pathname.endsWith('/data');
+      if (readingFacts) {
         reads.push(type);
         assert.doesNotMatch(JSON.parse(query).criteria, /RECORD_KEY|CALL_KEY/);
-      }
-      const body = query ? data[type] : { status: 'success', data: { views: {
+      } else assert.deepEqual(JSON.parse(query), { withInvolvedMetaInfo: true });
+      const body = readingFacts ? data[type] : { status: 'success', data: { views: {
         viewId, viewName: table, viewType: 'Table', workspaceId: provider.workspaceId, orgId: provider.organizationId,
+        columns: viewColumns(type),
       } } };
       return new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
     },
