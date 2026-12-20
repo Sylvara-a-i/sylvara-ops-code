@@ -1637,6 +1637,8 @@ function privateVoice(fixture) {
     credential: { strictScope: true, getCurrentUser: () => 'admin' },
     connections: () => ({ async getConnectionCredentials() {
       f.state.mailLookup?.();
+      // Model a connection lookup completing in the next Mail timestamp second.
+      f.state.at = Math.ceil(f.state.at / 1000) * 1000;
       return { headers: { Authorization: 'Zoho-oauthtoken ' + 'synthetic'.repeat(3) }, parameters: {} };
     } }) };
   const { accountRef } = host.telnyx.readback;
@@ -4086,6 +4088,7 @@ test('the private sender rechecks carrier, remote veto and tablet after SDK look
       credential: { strictScope: true, getCurrentUser: () => 'admin' },
       connections: () => ({ async getConnectionCredentials() {
         reads++;
+        f.state.at = Math.ceil(f.state.at / 1000) * 1000;
         if (fault === 'number') f.state.confirmed = '+12025550107';
         if (fault === 'approval') device.state.readApproval = () => {
           f.state.confirmed = '+12025550107';

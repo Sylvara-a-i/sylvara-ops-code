@@ -11,7 +11,7 @@ const { preparePlan } = require('./evidence');
 const { notifyOnce, notification } = require('./notifications');
 const { createDevelopmentMailSender, createDevelopmentChallengeSender } = require('./development-mail-transport');
 const { registration } = require('./alias-enrollment');
-const { wrapRegistration } = require('./alias-event');
+const { wrapRegistration, authenticateAliasEvent } = require('./alias-event');
 const { reviewAliasChallengeSend, verifyAliasChallengeArrival } = require('./alias-review');
 const { challengeReference, challengeScope, createAliasChallenge, verifyChallengeProof } = require('./alias-challenge');
 const { company, NOW, keySecret, qaMailbox, mailFrom, mailTarget, catalystSender } = require('./demo-fixture');
@@ -142,6 +142,47 @@ test('one durable winner gets one bounded POST, accepted only, with no inbox cap
   assert.match(row.providerRef, /^mail_[a-f0-9]{64}$/);
   assert.equal(row.inboxRef, undefined);
   assert.equal(state.signal.aborted, true);
+});
+
+test('a midsecond claim can receive the signed whole-second send time without changing either clock', async t => {
+  const { state, row, send } = setup(t);
+  state.at = NOW + 850;
+  state.duringLookup = () => { state.at += 100; };
+  t.mock.method(require('node:timers/promises'), 'setTimeout', async (ms, _, { signal }) => {
+    assert.equal(signal.aborted, false);
+    state.steps.push('wait ' + ms);
+    state.at += ms;
+  });
+  await send();
+  assert.equal(row.claimed, NOW + 850);
+  assert.equal(state.postedAt, NOW + 1000);
+  assert.deepEqual(state.steps.slice(-5), ['lookup', 'wait 50', 'verify', 'assignment', 'post']);
+  const secret = randomBytes(32);
+  const receivedTime = state.postedAt + 10;
+  const raw = Buffer.from(JSON.stringify({ subject: state.sent.subject, fromAddress: mailFrom, toAddress: qaMailbox,
+    sentDateInGMT: Math.floor(state.postedAt / 1000) * 1000, receivedTime }));
+  const rawHeaders = ['x-hook-signature', createHmac('sha256', secret).update(raw).digest('base64')];
+  const match = authenticateAliasEvent({ raw, rawHeaders, secret, from: mailFrom, to: qaMailbox, now: receivedTime });
+  assert.deepEqual(match({ ...row, expiresAt: approval.expiresAt }), { observedAt: receivedTime });
+  assert.equal(state.posts, 1);
+});
+
+test('no late alias send when the boundary cannot fit or authority changes during the wait', async t => {
+  for (const fault of ['deadline', 'frozen', 'expired', 'lost owner', 'stop']) await t.test(fault, async t => {
+    const { state, send, row } = setup(t);
+    state.at = NOW + (fault === 'deadline' ? 500 : 850);
+    const timer = t.mock.method(require('node:timers/promises'), 'setTimeout', async ms => {
+      if (fault !== 'frozen') state.at += fault === 'expired' ? 500 : ms;
+      if (fault === 'lost owner') state.winner = 'd'.repeat(64);
+      if (fault === 'stop') state.assigned = false;
+    });
+    await send();
+    await send();
+    assert.equal(timer.mock.callCount(), fault === 'deadline' ? 0 : 1);
+    assert.equal(state.posts, 0);
+    assert.equal(state.reads, 1);
+    assert.equal(row.status, 'uncertain');
+  });
 });
 
 test('different approval visit, envelope or sender cannot resolve a connection', async t => {

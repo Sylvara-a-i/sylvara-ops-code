@@ -1,5 +1,19 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Preserve the alias send and arrival order
+
+The demo owner aligned [regular alias submissions](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/notifications.js)
+with whole-second email dates. Credential lookup uses the existing time
+budget. If necessary the sender waits for the next second, then checks
+the original winner and visit before submitting. It never changes the
+claim, rounds a receipt forward or retries a message.
+
+**Source tested.** A signed synthetic arrival matched the original
+midsecond claim. Expiry, Stop, lost ownership and a frozen clock
+prevented submission. The actual Mail rule and timestamp behavior
+still require separate verification. A demo observation cannot confirm
+a contractor inbox or human follow-up.
+
 ## December 20, 2026 — Withhold a report moved to the trash
 
 The reporting owner tightened [WorkDrive file and folder verification](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md).
