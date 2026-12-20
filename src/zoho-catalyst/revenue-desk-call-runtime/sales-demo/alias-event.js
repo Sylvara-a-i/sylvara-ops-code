@@ -64,18 +64,16 @@ function wrapRegistration(raw, rawHeaders, wrappingKey, label) {
 // timestamp format must stay on hold until a native sample is qualified.
 function limitedEvent(body) {
   const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(body);
+  let canonicalNumbers = true;
   const event = JSON.parse(text, (key, value, context) => {
-    if (typeof value === 'number') check(/^[1-9][0-9]{12}$/.test(context.source));
+    if (typeof value === 'number' && !/^[1-9][0-9]{12}$/.test(context.source)) canonicalNumbers = false;
     return value;
   });
   check(event && typeof event === 'object' && !Array.isArray(event));
-  const required = ['fromAddress', 'toAddress', 'subject', 'receivedTime'];
-  const count = required.length + Number(Object.hasOwn(event, 'sentDateInGMT'));
-  check(required.every(key => Object.hasOwn(event, key)) && Object.keys(event).length === count);
   // JSON.parse collapses duplicate names, including escaped equivalents.
   // The accepted object is flat, with exactly one colon per member.
-  check(text.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length === count + 1);
-  return event;
+  check(text.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length === Object.keys(event).length + 1);
+  return { event, canonicalNumbers };
 }
 
 function matchesAddress(value, expected) {
@@ -89,22 +87,34 @@ function matchesAddress(value, expected) {
 
 // This observation supports only the separate demo alias indicator.
 // The host owns replay protection and the original notification claim.
-function authenticateAliasEvent(input) {
+function authenticateAliasEvent(input, challenge) {
   try {
     const { raw, rawHeaders, secret, from, to, now } = input;
-    const event = limitedEvent(authenticate(raw, rawHeaders, secret));
-    check(typeof event.subject === 'string' && /^Demo internal QA request demo_[a-f0-9]{64}$/.test(event.subject)
+    const { event, canonicalNumbers } = limitedEvent(authenticate(raw, rawHeaders, secret));
+    // Only the private challenge supplies this local slot. Never classify
+    // unauthenticated bytes, ambiguous JSON or another message on the rule.
+    const bound = challenge && Object.hasOwn(event, 'subject') && event.subject === challenge.subject;
+    function requireMatch(ok, reason) {
+      if (!ok && bound) challenge.result ??= reason;
+      check(ok);
+    }
+    const required = ['fromAddress', 'toAddress', 'subject', 'receivedTime'];
+    const count = required.length + Number(Object.hasOwn(event, 'sentDateInGMT'));
+    requireMatch(required.every(key => Object.hasOwn(event, key)) && Object.keys(event).length === count, 'fields');
+    requireMatch(typeof event.subject === 'string' && /^Demo internal QA request demo_[a-f0-9]{64}$/.test(event.subject)
       && matchesAddress(event.fromAddress, from) && matchesAddress(event.toAddress, to)
-      && from.toLowerCase() !== to.toLowerCase());
+      && from.toLowerCase() !== to.toLowerCase(), 'addresses');
     const { subject, receivedTime, sentDateInGMT = receivedTime } = event;
-    check([sentDateInGMT, receivedTime, now].every(Number.isSafeInteger)
-      && sentDateInGMT <= receivedTime && receivedTime <= now && now - sentDateInGMT <= 60000);
+    requireMatch(canonicalNumbers && [sentDateInGMT, receivedTime, now].every(Number.isSafeInteger), 'time_format');
+    requireMatch(sentDateInGMT <= receivedTime, 'time_order');
+    requireMatch(receivedTime <= now && now - sentDateInGMT <= 60000, 'time_window');
     // Verify the bytes before any project lookup. Never use a field in the
     // event to select an operator, visit, request, or destination.
     return ({ claimed, operationKey, expiresAt }) => {
       check(typeof operationKey === 'string' && subject === 'Demo internal QA request ' + operationKey
-        && Number.isSafeInteger(claimed) && claimed > 0 && claimed <= sentDateInGMT
+        && Number.isSafeInteger(claimed) && claimed > 0
         && Number.isSafeInteger(expiresAt) && now < expiresAt && now - claimed <= 60000);
+      requireMatch(claimed <= sentDateInGMT, 'before_claim');
       return Object.freeze({ observedAt: receivedTime });
     };
   } catch {

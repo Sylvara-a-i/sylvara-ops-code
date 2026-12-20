@@ -1,5 +1,16 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Mail sender and signed challenge
+
+Development showed a verified sender and an authenticated domain. The
+current table roles still do not establish an independent read-only
+identity. The [private challenge check](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#diagnose-a-signed-mail-challenge)
+can now distinguish an unexpected field set, an address mismatch and
+clock differences using a single in-memory result. Synthetic tests
+confirmed that even a match can precede a failed write. No callback
+was installed or email sent in this check. Keep delivery disabled
+pending independent readback and a separately qualified arrival.
+
 ## December 20, 2026 — signed voice event redelivery
 
 The telephone owner corrected [two early delivery cases](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#recover-an-early-answer-or-a-delayed-confirmation).
