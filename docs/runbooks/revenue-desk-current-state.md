@@ -1,5 +1,21 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Prepare two private report documents
+
+The reporting owner joined a reconciled Telnyx deployment to the
+[summary and supporting packet](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#prepare-a-held-telnyx-summary-and-supporting-packet).
+One receipt releases either the original HTML pair or both PDFs from the
+bound renderer. The source and derived PDFs remain ineligible for upload.
+
+Automatic and manual scenarios fit three source passes within the
+existing budget in the tested small cohorts. Larger cohorts select
+individual reads before grouped results could fill a page. A synthetic
+99-admission case retained 98 early disconnects in reconciliation and
+one connected call in the report. It exceeded the three-pass budget.
+Keep delivery held. The Development receipt table has the required
+query columns. Grouped query behavior, independent permissions, PDF
+layout, storage, delivery and receipt still require hosted evidence.
+
 ## December 20, 2026 — Monitor one private visit and connect the iPad display
 
 The demo owner added an optional [independent call monitor](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#independent-call-monitor)

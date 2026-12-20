@@ -181,6 +181,7 @@ function createWorkDriveDraftWriter({ reportRunStore: runs, workdrive, readDesti
     try {
       const active = () => { options.budget?.assertActive(); if (options.signal?.aborted) fail(); };
       active();
+      if (!isPreparedFreeTestDocument(source)) fail();
       const expected = pdfDocumentIdentity(source, renderer);
       const key = sha256(`workdrive-draft-v1\0${expected.generationKey}`);
       const row = await runs.get(key, options);

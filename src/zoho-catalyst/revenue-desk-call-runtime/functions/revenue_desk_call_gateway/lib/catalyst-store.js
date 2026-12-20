@@ -69,6 +69,15 @@ const ORDER_COLUMNS = new Set([
 ]);
 const READINESS_SOURCE_LIMIT = 100;
 
+// One deployment predicate leaves at most four fixed kind predicates. No
+// caller-selected SQL, kind, limit or pagination across a changing journal.
+const TELNYX_REPORT_GROUPS = Object.freeze({
+  owners: Object.freeze(['telnyx_session', 'telnyx_leg', 'telnyx_consent', 'provider_event']),
+  calls: Object.freeze(['telnyx_admission', 'telnyx_conversation', 'telnyx_terminal', 'inbound_resolution']),
+  automatic: Object.freeze(['telnyx_intake', 'telnyx_request', 'telnyx_dispute']),
+  manual: Object.freeze(['telnyx_intake', 'telnyx_request', 'telnyx_dispute', 'control_claim']),
+});
+
 function withTimeout(operation, timeoutMs, ambiguous = false) {
   let timer;
   return Promise.race([
@@ -272,6 +281,31 @@ function createStore(app, config, tables, handoff = 'batch') {
     } catch (error) {
       if (error instanceof RevenueDeskError) throw error;
       throw new RevenueDeskError('CATALYST_QUERY_FAILED', 'Catalyst query failed.',
+        { cause: error, httpStatus: 503, retryable: true });
+    }
+  }
+
+  async function queryTelnyxReportGroup(deploymentId, group) {
+    const table = tableName(config.tables.EVENT_RECEIPT_TABLE);
+    invariant(!readOnly && config.mailMode === 'dry_run' && table === 'RevenueDeskEventReceipts'
+      && typeof deploymentId === 'string' && /^telnyx_dev_v1_[A-Za-z0-9_-]+$/.test(deploymentId)
+      && deploymentId.length <= 100
+      && typeof group === 'string' && Object.hasOwn(TELNYX_REPORT_GROUPS, group),
+    'INVALID_DATASTORE_QUERY', 'Telnyx report selector is invalid.', { httpStatus: 503 });
+    const kinds = TELNYX_REPORT_GROUPS[group];
+    const filter = kinds.map(kind => `RECEIPT_KIND = ${sqlValue(kind)}`).join(' OR ');
+    const statement = `SELECT * FROM ${table} WHERE DEPLOYMENT_ID = ${sqlValue(deploymentId)}`
+      + ` AND (${filter}) ORDER BY RECEIVED_AT ASC, ROWID ASC LIMIT 100`;
+    try {
+      const rows = unwrapRows(await withTimeout(() => app.zcql().executeZCQLQuery(statement),
+        config.platformTimeoutMs), table);
+      invariant(rows.length < 100 && rows.every(row => row.DEPLOYMENT_ID === deploymentId
+        && kinds.includes(row.RECEIPT_KIND)), 'CATALYST_RESPONSE_INVALID',
+      'Telnyx report journal is incomplete or outside its partition.', { httpStatus: 503 });
+      return rows;
+    } catch (error) {
+      if (error instanceof RevenueDeskError) throw error;
+      throw new RevenueDeskError('CATALYST_QUERY_FAILED', 'Telnyx report query failed.',
         { cause: error, httpStatus: 503, retryable: true });
     }
   }
@@ -550,11 +584,13 @@ function createStore(app, config, tables, handoff = 'batch') {
 
   return Object.freeze({
     query, queryBounded, unique, hasTelnyxAdmissionBlocker, uniqueOutboxProviderIdentity,
+    ...(!readOnly && config.mailMode === 'dry_run' ? { queryTelnyxReportGroup } : {}),
     insert, insertUnique, insertTelnyxOutboxOnce, verifyTelnyxOutbox, conditionalUpdate, mutate, readiness,
   });
 }
 
 module.exports = {
+  TELNYX_REPORT_GROUPS,
   createCatalystStore,
   createTelnyxFinalStore,
   createTelnyxCrmStore,
