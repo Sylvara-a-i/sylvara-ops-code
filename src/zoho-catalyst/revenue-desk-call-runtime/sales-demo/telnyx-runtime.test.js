@@ -166,7 +166,7 @@ async function setup(t, useMail = false, watchdog, catalyst) {
         assert.equal(method, 'GET');
         (state.conversationReads ??= []).push(path);
         assert.equal(path, '/v2/ai/conversations/' + record.conversation);
-        const metadata = { assistant_id: assistantId, ...state.metadataPatch };
+        const metadata = { assistant_id: assistantId, assistant_version_id: assistantVersionId, ...state.metadataPatch };
         return { status: 200, body: { data: { id: record.conversation, metadata } } };
       },
       readEvidence({ callKey, terminal }) {
@@ -1184,6 +1184,164 @@ async function linkedPage(operator, url, method = 'GET') {
   await operator(req, res);
   return res;
 }
+
+function managedDisplay(fixture) {
+  const { routeFixture, accountRef } = require('./telnyx-route-fixture');
+  const { device, f, link } = fixture;
+  const host = aliasHost(fixture);
+  const { callIndex } = host.telnyx;
+  const route = { ...host.plans[0].route, visitKey: link.visitKey };
+  const source = routeFixture({ route, connectionId, noticeMediaName, mode: 'development_receipt_v04' });
+  const queries = [];
+  const conversation = '/v2/ai/conversations/' + f.record.conversation;
+  const connection = { enabled: true, environment: 'Development', connectionId: 'tablet-audit', accountRef,
+    expiresAt: route.expiresAt, readOnly: true, retries: 0, async fetch(url, init) {
+      const path = url.slice('https://api.telnyx.com'.length);
+      queries.push({ path, init });
+      assert.equal(url, 'https://api.telnyx.com' + path);
+      assert.equal(init.method, 'GET');
+      assert.equal(init.redirect, 'error');
+      assert.equal(init.cache, 'no-store');
+      init.signal.throwIfAborted();
+      if (path === conversation) return Response.json(callIndex.get({ method: 'GET', path }).body);
+      assert.ok(Object.hasOwn(source.paths, path));
+      return Response.json(source.paths[path]);
+    } };
+  delete host.telnyx.readRoute;
+  host.telnyx.readback = { accountRef, connection, readApproval: source.options.readApproval };
+  host.telnyx.callIndex = { key: callIndex.key, readEvidence: callIndex.readEvidence };
+  const open = () => createDevelopmentLinkedOperator(host, { initialize: device.initialize, ready: () => true });
+  return { host, source, queries, connection, conversation, open };
+}
+
+test('managed display checks the dedicated route and indexed conversation on a cold linked read without writes', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true, deferTerminal: true });
+  const { f, post, terminal } = fixture;
+  const initial = managedDisplay(fixture);
+  const waiting = await linkedPage(initial.open(), '/request');
+  assert.match(waiting.body, /Waiting for a verified request/);
+  assert.ok(initial.queries.length >= 8);
+  assert.equal(await post(terminal), 200);
+  const pending = await linkedPage(initial.open(), '/request');
+  assert.ok(pending.body.includes(finalNumber));
+  assert.doesNotMatch(pending.body, /555-?0107|Received by Sylvara/);
+  const display = /href="(\/server\/demo_operator\/display\/[a-f0-9]{64})"/.exec(pending.body)[1];
+  assert.equal(await aliasPost(fixture)(), 200);
+  const attempts = f.provider.state.attempts.length;
+  const commands = f.commands.length;
+  const { open, source, queries, conversation, connection } = managedDisplay(fixture);
+  const operator = open();
+  const result = await linkedPage(operator, display);
+  assert.ok(result.body.includes(finalNumber));
+  assert.match(result.body, /Received by Sylvara/);
+  assert.doesNotMatch(result.body, /555-?0107|check-inbox|check-office|call_control_applications/);
+  assert.deepEqual(new Set(queries.map(q => q.path)), new Set([...Object.keys(source.paths), conversation]));
+  assert.ok(queries.every(q => q.init.signal.aborted));
+  f.state.metadataPatch = { assistant_version_id: undefined };
+  assert.doesNotMatch((await linkedPage(operator, display)).body, /5550109|Received by Sylvara|Fictional slow drain/);
+  delete f.state.metadataPatch;
+  const count = queries.length;
+  connection.enabled = false;
+  assert.doesNotMatch((await linkedPage(operator, display)).body, /5550109|Received by Sylvara|Fictional slow drain/);
+  assert.match((await linkedPage(operator, '/prepare')).body, /Stop/);
+  assert.equal(queries.length, count);
+  assert.equal(f.commands.length, commands);
+  assert.equal(f.provider.state.attempts.length, attempts);
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('managed waiting and result pages expire at the earliest grant even if the visit remains open', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true, deferTerminal: true });
+  const { f, device, link, post, terminal } = fixture;
+  const { host, connection, source } = managedDisplay(fixture);
+  connection.expiresAt = f.state.at + 30000;
+  const read = createDevelopmentReceiptReader(host);
+  const reload = () => read(device.scope, link, AbortSignal.timeout(5000));
+  const waiting = await reload();
+  assert.equal(waiting.request, null);
+  assert.equal(waiting.linkedUntil, connection.expiresAt);
+  assert.equal(await post(terminal), 200);
+  source.approval.expiresAt = f.state.at + 10000;
+  const linked = await reload();
+  assert.equal(linked.request.callbackNumber, finalNumber);
+  assert.equal(linked.linkedUntil, source.approval.expiresAt);
+  f.state.at = linked.linkedUntil;
+  await assert.rejects(reload());
+});
+
+test('managed display declines mixed capabilities and wrong grant before provider access', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true });
+  for (const change of [
+    t => { t.readRoute = () => []; }, t => { t.callIndex.get = () => {}; },
+    t => { t.watchdog = {}; }, t => { t.request = () => {}; },
+    t => { t.readback.readApproval = t.tablet.readApproval; },
+    t => { t.readback.connection.accountRef = 'other'; },
+    t => { t.readback.connection.expiresAt = fixture.f.state.at; },
+    t => { t.readback.connection.readOnly = false; },
+  ]) {
+    const { host, open, queries } = managedDisplay(fixture);
+    change(host.telnyx);
+    assert.throws(open);
+    assert.equal(queries.length, 0);
+  }
+  for (const change of [{ mode: 'offline_synthetic_v04' }, { assistantVersionId: 'wrong' },
+    { connectionId: 'other' }, { accountRef: 'wrong' }, { visitKey: 'a'.repeat(64) }]) {
+    const { source, open, queries } = managedDisplay(fixture);
+    Object.assign(source.approval, change);
+    assert.match((await linkedPage(open(), '/request')).body, /verification on hold/);
+    assert.equal(queries.length, 0);
+  }
+});
+
+test('managed display rechecks the original approval after replay without another provider lookup', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true });
+  const { host, source, open, queries, conversation } = managedDisplay(fixture);
+  const read = host.telnyx.readback.readApproval;
+  let withdraw = false;
+  let checks = 0;
+  host.telnyx.readback.readApproval = (ref, signal) => {
+    signal.throwIfAborted();
+    if (withdraw && --checks === 0) source.state.rows = [];
+    return read(ref, signal);
+  };
+  const operator = open();
+  assert.ok((await linkedPage(operator, '/request')).body.includes(finalNumber));
+  const paths = queries.splice(0).map(q => q.path);
+  assert.ok(paths.includes(conversation));
+  // Two approval reads surround each resource batch. One more must
+  // compare the original grant after conversation evidence is checked.
+  checks = source.observations.length;
+  assert.equal(checks, 2 * paths.filter(p => p.startsWith('/v2/phone_numbers?')).length + 1);
+  withdraw = true;
+  const held = await linkedPage(operator, '/request');
+  assert.equal(checks, 0);
+  assert.deepEqual(queries.map(q => q.path), paths);
+  assert.match(held.body, /verification on hold/);
+  assert.doesNotMatch(held.body, /5550109|Fictional slow drain|Received by Sylvara/);
+});
+
+test('managed display discards late evidence and rechecks the grant after the last visit read', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true });
+  const { device, link } = fixture;
+  const first = managedDisplay(fixture);
+  const cancel = new AbortController();
+  const read = first.host.telnyx.readback.readApproval;
+  first.host.telnyx.readback.readApproval = (...args) => { cancel.abort(); return read(...args); };
+  await assert.rejects(createDevelopmentReceiptReader(first.host)(device.scope, link, cancel.signal));
+  assert.equal(first.queries.length, 0);
+  const { open, connection } = managedDisplay(fixture);
+  const operator = open();
+  let lookups = 0;
+  device.state.onLookup = () => { lookups++; };
+  const page = await linkedPage(operator, '/request');
+  assert.ok(page.body.includes(finalNumber));
+  assert.ok(lookups > 1);
+  device.state.onLookup = () => { if (--lookups === 0) connection.enabled = false; };
+  const expired = await linkedPage(operator, '/request');
+  assert.equal(connection.enabled, false);
+  assert.equal(expired.statusCode, 503);
+  assert.doesNotMatch(expired.body, /5550109|Fictional slow drain|Received by Sylvara/);
+});
 
 test('linked operator reopens a corrected request and shows only a matching signed alias observation', async t => {
   const fixture = await callbackRequest(t, { aliasOnly: true, deferTerminal: true });
@@ -3401,8 +3559,25 @@ test('a recovered conversation rejects a different control handle even with vali
   }
 });
 
+test('signed terminal model must agree with the reviewed assistant even after hangup', async t => {
+  for (const used of [model, 'other/model', '']) {
+    const f = await setup(t);
+    await f.admit();
+    await f.app.telnyx.tool(f.tool());
+    const end = f.packet('conversation.ended', 9000,
+      { assistant_id: assistantId, conversation_id: f.record.conversation, llm_model: used });
+    await f.app.telnyx.receive(f.hangup());
+    assert.equal(await f.app.telnyx.receive(end), used === model ? 'created' : 'hold');
+    if (used !== model) {
+      assert.equal(await f.app.telnyx.receive(f.ended()), 'hold');
+      empty(f);
+    }
+  }
+});
+
 test('metadata cannot certify the per-call version, ownership or measured AI usage', async t => {
   for (const patch of [{ missingProof: true }, { doubleProof: true },
+    { metadataPatch: { assistant_version_id: undefined } }, { metadataPatch: { assistant_version_id: null } },
     { metadataPatch: { assistant_version_id: 'other' } }, { conversationPatch: { aiDurationMs: 0 } },
     { conversationPatch: { callKey: 'call_' + 'f'.repeat(64) } }]) {
     const f = await setup(t);

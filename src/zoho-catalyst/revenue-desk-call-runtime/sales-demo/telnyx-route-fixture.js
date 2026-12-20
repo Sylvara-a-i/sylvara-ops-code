@@ -1,0 +1,82 @@
+'use strict';
+
+const { createTelnyxRouteReader, routeConfigurationDigest } = require('./telnyx-route');
+const { receptionistTemplate } = require('./telnyx-template');
+const { company, NOW, keySecret } = require('./demo-fixture');
+const { preparePlan } = require('./evidence');
+
+const template = receptionistTemplate('openai/gpt-5.4-mini');
+const accountRef = 'demo-synthetic';
+const canaryPath = '/v2/ai/assistants/agent/canary-deploys';
+
+function routeFixture({ route = preparePlan(company('a'), keySecret).route,
+  connectionId = 'app', noticeMediaName = 'notice.wav', mode = 'offline_synthetic_v04' } = {}) {
+  const ref = { routeId: route.routeId, visitKey: route.visitKey };
+  const updated_at = new Date(route.routeModifiedAt).toISOString();
+  const toolUrl = route.inboundWebhookUrl.replace(/\/admit$/, '/final-intake');
+  const agent = {
+    id: 'agent', version_id: 'release-7', model: template.model, instructions: 'synthetic fixture',
+    enabled_features: ['telephony'], telephony_settings: { supports_unauthenticated_web_calls: false, disable_dtmf: true,
+      time_limit_secs: 60, recording_settings: { enabled: false }, send_message_history_updates: false,
+      send_conversation_message_events: false, conversation_ended_full_history: false },
+    post_conversation_settings: { enabled: false }, privacy_settings: { data_retention: false, pii_redaction: 'redact' },
+    observability_settings: { status: 'disabled' },
+    tools: [{ type: 'hangup', shared: false }, { type: 'webhook', shared: false, webhook: {
+      ...structuredClone(template.finalTool.webhook), url: toolUrl,
+      headers: [{ name: 'Authorization', value: 'Bearer {{#integration_secret}}fixture{{/integration_secret}}' }],
+    } }],
+  };
+  const resources = {
+    number: { record_type: 'phone_number', id: 'number', status: 'active', phone_number: route.receivingLine,
+      country_iso_alpha2: 'US', phone_number_type: 'local', connection_id: connectionId, updated_at,
+      call_forwarding_enabled: false, call_recording_enabled: false, inbound_call_screening: 'disabled' },
+    voice: { record_type: 'voice_settings', id: 'number', connection_id: connectionId, inbound_call_screening: 'disabled',
+      call_forwarding: { call_forwarding_enabled: false }, call_recording: { inbound_call_recording_enabled: false } },
+    voicemail: { enabled: false },
+    application: { record_type: 'call_control_application', id: connectionId, active: true, updated_at,
+      webhook_event_url: route.inboundWebhookUrl, webhook_api_version: '2', webhook_event_failover_url: null,
+      inbound: { channel_limit: 1 }, first_command_timeout: true, first_command_timeout_secs: 5,
+      redact_dtmf_debug_logging: true },
+    media: { media_name: noticeMediaName, updated_at, content_type: 'audio/wav', expires_at: null },
+    assistant: agent, version: structuredClone(agent),
+    canary: { assistant_id: agent.id, rules: [], created_at: updated_at, updated_at },
+  };
+  const approval = { ...ref, accountRef, mode, status: 'verified_active',
+    observedAt: NOW - 10, expiresAt: route.expiresAt, modifiedAt: route.routeModifiedAt,
+    assistantId: agent.id, assistantVersionId: agent.version_id, model: agent.model,
+    noticeVersion: route.noticeVersion, noticeMediaName: resources.media.media_name, noticeSha256: 'e'.repeat(64),
+    noticeBytesVerified: true, testCallerVerified: true, immutableRelease: true, canaryDisabled: true,
+    toolAuthVerified: true, withdrawalVerified: true, preConsentMediaIsolated: true,
+    crossCallMemory: false, autoAnswerAgent: false, fallback: false, maxCallSeconds: 90,
+    numberId: 'number', connectionId, receivingLine: route.receivingLine, testCaller: route.testCaller,
+    webhookUrl: route.inboundWebhookUrl, templateDigest: template.digest,
+    configurationDigest: routeConfigurationDigest(keySecret, resources) };
+  const meta = { page_number: 1, total_pages: 1, total_results: 1 };
+  const calls = [];
+  const observations = [];
+  const state = { at: NOW, status: 200, accountRef, rows: [approval] };
+  const paths = {
+    ['/v2/phone_numbers?filter%5Bconnection_id%5D=' + connectionId]: { data: [resources.number], meta },
+    '/v2/phone_numbers/number/voice': { data: resources.voice },
+    '/v2/phone_numbers/number/voicemail': { data: resources.voicemail },
+    ['/v2/call_control_applications/' + connectionId]: { data: resources.application },
+    ['/v2/media/' + noticeMediaName]: { data: resources.media },
+    '/v2/ai/assistants/agent?fetch_dynamic_variables_from_webhook=false': resources.assistant,
+    '/v2/ai/assistants/agent/versions/release-7?include_mcp_servers=true': resources.version,
+    [canaryPath]: resources.canary,
+  };
+  const options = { accountRef, keySecret, now: () => state.at, timeoutMs: 300,
+    async readApproval(input) {
+      observations.push(input);
+      return state.rows;
+    },
+    async request(input) {
+      calls.push(input);
+      if (state.intercept) await state.intercept(input);
+      return { accountRef: state.accountRef, status: state.status, body: paths[input.path] };
+    } };
+  return { resources, paths, approval, calls, observations, options, state, meta,
+    read: createTelnyxRouteReader(options) };
+}
+
+module.exports = { routeFixture, accountRef, canaryPath };

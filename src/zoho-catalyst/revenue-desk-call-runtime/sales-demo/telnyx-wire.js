@@ -14,7 +14,7 @@ const eventFields = {
   'call.gather.ended': ['digits', 'gather_id', 'status'],
   'call.conversation.created': ['assistant_id', 'conversation_id'],
   'call.conversation.start_failed': ['assistant_id', 'reason'],
-  'call.conversation.ended': ['assistant_id', 'conversation_id'],
+  'call.conversation.ended': ['assistant_id', 'conversation_id', 'llm_model'],
   'call.hangup': ['hangup_cause', 'sip_hangup_cause', 'hangup_source', 'start_time', 'end_time'],
 };
 

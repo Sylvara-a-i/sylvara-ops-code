@@ -348,6 +348,25 @@ handler when disabled. Never load settings from a request. Use the default
 Catalyst transport on the host. The optional transport argument is for
 isolated tests.
 
+For a managed alias display, supply `telnyx.readback` with the approved
+`connection`, `accountRef` and independent `readApproval`. Supply the
+protected index key and `readEvidence` in `telnyx.callIndex`. Omit
+`readRoute`, `callIndex.get`, watchdog and commands. The reader requires
+a distinct `development_receipt_v04` approval. It uses the same bounded
+GET checks as the worker for eight route resources and the indexed
+conversation. It cannot inspect other calls. Keep independent consent,
+tablet approval, version evidence and final confirmation readers.
+The signed arrival listener and inbox reconciler cannot use this grant.
+
+During isolated acceptance, withdraw the route approval while conversation
+evidence is loading. The reader compares the original approval again
+without repeating the eight provider reads. Separately revoke the connection
+during the last visit lookup. Both tests must hide the request. Test a shorter route
+approval and a shorter connection lifetime separately. The earlier limit
+must clear both waiting and result views. Test a second visit and a cold
+reader, then confirm the operator can still stop the original visit if
+the lookup fails. Revert to the practice package to withdraw linked access.
+
 Start and Stop keep their existing visit permissions. The tablet cannot
 assign a call, start a conversation, send mail, query an inbox or record a
 human action. The separate signed receiver owns the demo arrival record.
@@ -877,7 +896,8 @@ An inventory-only approval for numbers, applications and assistants does
 not include these extra reads. Confirm each permission separately and
 keep the worker disconnected if the provider cannot restrict the grant.
 Keep command submission, approval, consent and version evidence independent.
-The receipt-only worker retains its separate restricted interface.
+The [linked operator](#private-linked-operator) uses a separate read
+approval without either monitoring endpoint.
 
 Run `node --test sales-demo/telnyx-route.test.js` from the call runtime.
 Under a separately approved Development test, verify the authenticated account,
@@ -895,6 +915,25 @@ Pass `telnyx.callIndex` instead of `readConversation` for the restart-safe local
 Only a signed creation event can populate the index. Store encrypted references and the event stamp together. On each lookup verify the original admission and obtain fresh consent including the bound `callKey` and measured `observedAt`. Require the shorter watchdog deadline until the creation event and the assistant start acknowledgment agree.
 
 Use [createTelnyxRouteReader](telnyx-route.js) for `telnyx.readRoute`. Supply a pinned account reference, private digest key, clock, bounded timeout, managed GET-only client and independently authenticated `readApproval`. The client denies redirects and retries and returns the verified account reference with the HTTP status and parsed body. Compare the grant both before and after reading the sole number, voice settings, voicemail, Call Control application, notice media, current assistant, exact assistant version and [traffic routing rules](https://developers.telnyx.com/api-reference/assistants/get-canary-deploy). Use `routeConfigurationDigest` version 2 on all eight separately approved resources. Preserve neither private instructions nor provider secrets in evidence. Missing, contradictory, expired or multiple records stop admission. A live read must establish the actual response shapes before enabling any route.
+
+The [Telnyx assistant guide](https://developers.telnyx.com/docs/inference/ai-assistants/no-code-voice-assistant)
+describes keypad input as enabled by default. Require
+`telephony_settings.disable_dtmf` to be true on both the current and
+reviewed assistant. On a separately authorized line, prove that Call
+Control can still gather consent before assistant start and that later
+digits do not reach the assistant. Keep the line closed if either check
+fails. This setting cannot establish a complete pre-consent digit history.
+
+The [conversation version field](https://developers.telnyx.com/api-reference/conversations/list-conversations)
+identifies the version resolved at conversation start. Each indexed read
+requires `metadata.assistant_version_id` to agree with the independent
+per-call observation. A missing or contradictory version holds the result.
+Check availability with retention off. This field cannot prevent a version
+change before the assistant receives audio. When the signed
+[end event](https://developers.telnyx.com/api-reference/callbacks/call-conversation-ended)
+reports `llm_model`, reject any mismatch with the approved model. Preserve
+the independent duration requirement. Never infer precise usage from the
+whole-second conversation duration.
 
 If the [conversation metadata](https://developers.telnyx.com/api-reference/conversations/list-conversations)
 includes a call control ID, compare it with the original signed call identity

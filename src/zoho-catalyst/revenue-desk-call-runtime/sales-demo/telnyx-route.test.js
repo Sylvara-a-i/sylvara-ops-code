@@ -11,75 +11,8 @@ const { company, fixture, NOW, keySecret, origin } = require('./demo-fixture');
 const template = receptionistTemplate('openai/gpt-5.4-mini');
 const route = preparePlan(company('a'), keySecret).route;
 const ref = { routeId: route.routeId, visitKey: route.visitKey };
-const accountRef = 'demo-synthetic';
+const { routeFixture: setup, accountRef, canaryPath } = require('./telnyx-route-fixture');
 const updated_at = new Date(route.routeModifiedAt).toISOString();
-const canaryPath = '/v2/ai/assistants/agent/canary-deploys';
-
-function setup() {
-  const agent = {
-    id: 'agent', version_id: 'release-7', model: template.model, instructions: 'synthetic fixture',
-    enabled_features: ['telephony'], telephony_settings: { supports_unauthenticated_web_calls: false,
-      time_limit_secs: 60, recording_settings: { enabled: false }, send_message_history_updates: false,
-      send_conversation_message_events: false, conversation_ended_full_history: false },
-    post_conversation_settings: { enabled: false }, privacy_settings: { data_retention: false, pii_redaction: 'redact' },
-    observability_settings: { status: 'disabled' },
-    tools: [{ type: 'hangup', shared: false }, { type: 'webhook', shared: false, webhook: {
-      ...structuredClone(template.finalTool.webhook), url: origin + '/final-intake',
-      headers: [{ name: 'Authorization', value: 'Bearer {{#integration_secret}}fixture{{/integration_secret}}' }],
-    } }],
-  };
-  const resources = {
-    number: { record_type: 'phone_number', id: 'number', status: 'active', phone_number: route.receivingLine,
-      country_iso_alpha2: 'US', phone_number_type: 'local', connection_id: 'app', updated_at,
-      call_forwarding_enabled: false, call_recording_enabled: false, inbound_call_screening: 'disabled' },
-    voice: { record_type: 'voice_settings', id: 'number', connection_id: 'app', inbound_call_screening: 'disabled',
-      call_forwarding: { call_forwarding_enabled: false }, call_recording: { inbound_call_recording_enabled: false } },
-    voicemail: { enabled: false },
-    application: { record_type: 'call_control_application', id: 'app', active: true, updated_at,
-      webhook_event_url: route.inboundWebhookUrl, webhook_api_version: '2', webhook_event_failover_url: null,
-      inbound: { channel_limit: 1 }, first_command_timeout: true, first_command_timeout_secs: 5,
-      redact_dtmf_debug_logging: true },
-    media: { media_name: 'notice.wav', updated_at, content_type: 'audio/wav', expires_at: null },
-    assistant: agent, version: structuredClone(agent),
-    canary: { assistant_id: agent.id, rules: [], created_at: updated_at, updated_at },
-  };
-  const approval = { ...ref, accountRef, mode: 'offline_synthetic_v04', status: 'verified_active',
-    observedAt: NOW - 10, expiresAt: route.expiresAt, modifiedAt: route.routeModifiedAt,
-    assistantId: agent.id, assistantVersionId: agent.version_id, model: agent.model,
-    noticeVersion: route.noticeVersion, noticeMediaName: resources.media.media_name, noticeSha256: 'e'.repeat(64),
-    noticeBytesVerified: true, testCallerVerified: true, immutableRelease: true, canaryDisabled: true,
-    toolAuthVerified: true, withdrawalVerified: true, preConsentMediaIsolated: true,
-    crossCallMemory: false, autoAnswerAgent: false, fallback: false, maxCallSeconds: 90,
-    numberId: 'number', connectionId: 'app', receivingLine: route.receivingLine, testCaller: route.testCaller,
-    webhookUrl: route.inboundWebhookUrl, templateDigest: template.digest,
-    configurationDigest: routeConfigurationDigest(keySecret, resources) };
-  const meta = { page_number: 1, total_pages: 1, total_results: 1 };
-  const calls = [];
-  const observations = [];
-  const state = { at: NOW, status: 200, accountRef, rows: [approval] };
-  const paths = {
-    '/v2/phone_numbers?filter%5Bconnection_id%5D=app': { data: [resources.number], meta },
-    '/v2/phone_numbers/number/voice': { data: resources.voice },
-    '/v2/phone_numbers/number/voicemail': { data: resources.voicemail },
-    '/v2/call_control_applications/app': { data: resources.application },
-    '/v2/media/notice.wav': { data: resources.media },
-    '/v2/ai/assistants/agent?fetch_dynamic_variables_from_webhook=false': resources.assistant,
-    '/v2/ai/assistants/agent/versions/release-7?include_mcp_servers=true': resources.version,
-    [canaryPath]: resources.canary,
-  };
-  const options = { accountRef, keySecret, now: () => state.at, timeoutMs: 300,
-    async readApproval(input) {
-      observations.push(input);
-      return state.rows;
-    },
-    async request(input) {
-      calls.push(input);
-      if (state.intercept) await state.intercept(input);
-      return { accountRef: state.accountRef, status: state.status, body: paths[input.path] };
-    } };
-  return { resources, paths, approval, calls, observations, options, state, meta,
-    read: createTelnyxRouteReader(options) };
-}
 
 test('Development routing binds both versions of the intake tool to the same isolated Catalyst function', async () => {
   const base = 'https://demo.development.catalystserverless.com';
@@ -241,7 +174,8 @@ async function signedWorker(t, configure) {
   const conversation = '/v2/ai/conversations/conversation-a';
   f.paths[active] = { data: [{ record_type: 'call', ...leg }], meta: { total_items: 1, next: null, previous: null } };
   f.paths[status] = { data: { record_type: 'call', ...leg, is_alive: true } };
-  f.paths[conversation] = { data: { id: 'conversation-a', metadata: { assistant_id: 'agent' } } };
+  f.paths[conversation] = { data: { id: 'conversation-a',
+    metadata: { assistant_id: 'agent', assistant_version_id: 'release-7' } } };
   async function send(type, ms, fields = {}) {
     const at = f.state.at = desk.state.at = NOW + ms;
     const body = Buffer.from(JSON.stringify({ data: { id: randomUUID(), record_type: 'event', event_type: 'call.' + type,
@@ -438,6 +372,8 @@ test('unsafe route, tool or privacy settings cannot be accepted even when includ
     r => r.media.expires_at = new Date(NOW + 1).toISOString(), r => r.media.media_name = 'other.wav',
     r => r.assistant.version_id = 'other', r => delete r.version.version_id, r => r.version.model = 'other',
     r => r.assistant.telephony_settings.recording_settings.enabled = true,
+    r => r.assistant.telephony_settings.disable_dtmf = false, r => delete r.version.telephony_settings.disable_dtmf,
+    r => delete r.assistant.telephony_settings.disable_dtmf, r => r.version.telephony_settings.disable_dtmf = false,
     r => r.assistant.telephony_settings.send_message_history_updates = true,
     r => r.assistant.telephony_settings.time_limit_secs = 300, r => delete r.version.privacy_settings,
     r => r.assistant.privacy_settings.pii_redaction = 'disabled', r => delete r.version.privacy_settings.pii_redaction,

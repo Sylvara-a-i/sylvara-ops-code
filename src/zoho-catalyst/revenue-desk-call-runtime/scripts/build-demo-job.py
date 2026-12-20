@@ -73,7 +73,7 @@ LINKED_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
         "alias-arrival", "alias-challenge", "alias-event", "catalyst-effect-insert", "catalyst-effects",
         "development-receipt-reader", "notifications", "original-notification", "receipt-budget",
         "telnyx-call-index", "telnyx-callbacks", "telnyx-conversation", "telnyx-mail-progress",
-        "telnyx-progress", "telnyx-runtime", "telnyx-tablet", "telnyx-template", "telnyx-usage",
+        "telnyx-progress", "telnyx-route", "telnyx-runtime", "telnyx-tablet", "telnyx-template", "telnyx-usage",
         "telnyx-watchdog", "telnyx-wire", "zoho-mail",
     )),
 }

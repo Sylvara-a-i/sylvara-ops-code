@@ -36,8 +36,8 @@ function routeConfigurationDigest(keySecret, resources) {
   return keyedDigest(keySecret, 'telnyx-demo-route-config/2', [ordered]);
 }
 
-function validateApproval(a, ref, accountRef, now) {
-  check(isPlainObject(a) && a.mode === 'offline_synthetic_v04' && a.status === 'verified_active'
+function validateApproval(a, ref, accountRef, now, mode) {
+  check(isPlainObject(a) && a.mode === mode && a.status === 'verified_active'
     && a.accountRef === accountRef && a.routeId === ref.routeId && a.visitKey === ref.visitKey
     && unixMillis(a.observedAt, 'observation') <= now && unixMillis(a.expiresAt, 'expiry') > now
     && a.expiresAt - a.observedAt <= 15 * 60_000 && unixMillis(a.modifiedAt, 'revision') <= a.observedAt
@@ -71,6 +71,9 @@ function validateAssistant(row, a) {
     && row.privacy_settings?.data_retention === false && row.privacy_settings.pii_redaction === 'redact'
     && row.post_conversation_settings?.enabled === false
     && row.observability_settings?.status === 'disabled' && t?.recording_settings?.enabled === false
+    // Only Call Control gathers the consent digit, before assistant start.
+    // The speech-only assistant must never receive keypad input by default.
+    && t.disable_dtmf === true
     && t.supports_unauthenticated_web_calls === false && empty(t.default_texml_app_id)
     && empty(t.fallback_destination) && t.send_message_history_updates === false
     && t.send_conversation_message_events === false && t.conversation_ended_full_history === false);
@@ -187,7 +190,11 @@ function managedReader(connection, accountRef, now) {
  * authenticate one independent, revocable visit grant. GETs cannot establish
  * a pre-start version lock, media isolation, a notice hash or a caller's assent.
  */
-function createTelnyxRouteReader({ accountRef, keySecret, request, connection, readApproval, now, timeoutMs }) {
+function createTelnyxRouteReader(options) {
+  return routeReader(options, 'offline_synthetic_v04');
+}
+
+function routeReader({ accountRef, keySecret, request, connection, readApproval, now, timeoutMs }, mode) {
   identifier(accountRef, 'account reference');
   integer(timeoutMs, 'timeout', 1, 5000);
   let managed;
@@ -203,18 +210,18 @@ function createTelnyxRouteReader({ accountRef, keySecret, request, connection, r
     exact(input, ['routeId', 'visitKey']);
     check(digest(input.visitKey));
     const ref = Object.freeze({ routeId: identifier(input.routeId, 'route'), visitKey: input.visitKey });
-    async function approval() {
-      signal.throwIfAborted();
+    async function approval(deadline) {
+      deadline.throwIfAborted();
       managed?.current();
-      const rows = await readApproval(ref, signal);
+      const rows = await readApproval(ref, deadline);
       managed?.current();
-      signal.throwIfAborted();
+      deadline.throwIfAborted();
       check(Array.isArray(rows) && rows.length === 1);
       const a = structuredClone(rows[0]);
-      validateApproval(a, ref, accountRef, unixMillis(now(), 'time'));
+      validateApproval(a, ref, accountRef, unixMillis(now(), 'time'), mode);
       return a;
     }
-    const a = await approval();
+    const a = await approval(signal);
     async function get(path) {
       signal.throwIfAborted();
       const response = await request({ method: 'GET', path: '/v2/' + path, signal });
@@ -240,7 +247,11 @@ function createTelnyxRouteReader({ accountRef, keySecret, request, connection, r
       && Array.isArray(numbers.data) && numbers.data.length === 1);
     const result = validateResources({ number: numbers.data[0], voice: voice.data, voicemail: voicemail.data,
       application: application.data, media: media.data, assistant, version, canary }, a, keySecret);
-    check(isDeepStrictEqual(a, await approval()));
+    async function recheckApproval(deadline) {
+      check(isDeepStrictEqual(a, await approval(deadline)));
+    }
+    await recheckApproval(signal);
+    if (mode === 'development_receipt_v04') return [Object.freeze({ result, approvalUntil: a.expiresAt, recheckApproval })];
     return [result];
   }
 
@@ -253,22 +264,24 @@ function createTelnyxRouteReader({ accountRef, keySecret, request, connection, r
   };
 }
 
-// One account-scoped read grant for the full worker. A receipt-only worker
-// must never inherit a call monitor. Provider metadata cannot supply consent,
-// the pre-start release lock or independent per-call version evidence.
-function bindTelnyxReadback({ telnyx, mode, mailReaderOnly, keySecret, now, timeoutMs }) {
-  check(mode === 'offline_synthetic_v04' && mailReaderOnly === undefined
-    && !Object.hasOwn(telnyx, 'readRoute') && !Object.hasOwn(telnyx, 'readConversation'));
-  const { readback, callIndex, watchdog, ...worker } = telnyx;
+// Share account and release verification. Only the telephone worker below
+// may construct call-monitor or command capabilities.
+function accountReaders({ telnyx, keySecret, now, timeoutMs }, mode, independent) {
+  const { readback, callIndex, connectionId, assistantId, assistantVersionId } = telnyx;
   exact(readback, ['connection', 'accountRef', 'readApproval']);
   exact(callIndex, ['key', 'readEvidence']);
-  exact(watchdog, ['maxStepMs', 'maxCallMs']);
   const { connection, accountRef, readApproval } = readback;
-  const { connectionId, assistantId, assistantVersionId } = worker;
-  const roles = [connection?.fetch, worker.request, readApproval, worker.readConsent, callIndex.readEvidence];
+  const roles = [connection?.fetch, readApproval, telnyx.readConsent, callIndex.readEvidence, ...independent];
   check(roles.every(fn => typeof fn === 'function') && new Set(roles).size === roles.length
     && [connectionId, assistantId, assistantVersionId].every(segment));
-  const { get, current } = managedReader(connection, accountRef, now);
+  const client = managedReader(connection, accountRef, now);
+  function current() {
+    client.current();
+    check(telnyx.readback === readback && readback.connection === connection
+      && readback.accountRef === accountRef && readback.readApproval === readApproval
+      && telnyx.connectionId === connectionId && telnyx.assistantId === assistantId
+      && telnyx.assistantVersionId === assistantVersionId);
+  }
   // Consent, revision and approval reads can finish after revocation. Keep
   // the same pinned connection throughout, including the last command check.
   function guarded(read) {
@@ -279,7 +292,40 @@ function bindTelnyxReadback({ telnyx, mode, mailReaderOnly, keySecret, now, time
       return rows;
     };
   }
-  const request = worker.request;
+  const readRoute = routeReader({ accountRef, keySecret, now, timeoutMs, request: client.get,
+    readApproval: guarded(async (ref, signal) => {
+      const rows = await readApproval(ref, signal);
+      check(Array.isArray(rows) && rows.length === 1 && rows[0]?.connectionId === connectionId
+        && rows[0].assistantId === assistantId && rows[0].assistantVersionId === assistantVersionId);
+      return rows;
+    }) }, mode);
+  function scoped(allowed) {
+    return ({ method, path, signal }) => {
+      current();
+      check(typeof path === 'string' && allowed(path));
+      return client.get({ method, path, signal });
+    };
+  }
+  return { current, scoped, readRoute, readConsent: guarded(telnyx.readConsent),
+    callIndex: { key: callIndex.key, readEvidence: guarded(callIndex.readEvidence),
+      get: scoped(path => /^\/v2\/ai\/conversations\/[a-zA-Z0-9_-]{1,128}$/.test(path)) } };
+}
+
+function bindReceiptReadback(settings) {
+  const { telnyx, readConfirmation } = settings;
+  const { current, readRoute, readConsent, callIndex } = accountReaders(settings, 'development_receipt_v04',
+    [readConfirmation, telnyx.tablet.readApproval]);
+  return Object.freeze({ current, readRoute, readConsent, callIndex, expiresAt: telnyx.readback.connection.expiresAt });
+}
+
+function bindTelnyxReadback(settings) {
+  const { telnyx, mode, mailReaderOnly } = settings;
+  check(mode === 'offline_synthetic_v04' && mailReaderOnly === undefined
+    && !Object.hasOwn(telnyx, 'readRoute') && !Object.hasOwn(telnyx, 'readConversation'));
+  const { readback, callIndex, watchdog, ...worker } = telnyx;
+  exact(watchdog, ['maxStepMs', 'maxCallMs']);
+  const { connectionId, request } = worker;
+  const { current, scoped, ...readers } = accountReaders(settings, mode, [request]);
   worker.request = input => {
     check(input.method === 'POST');
     // The signed command handler still owns the leg. Losing read access
@@ -287,26 +333,10 @@ function bindTelnyxReadback({ telnyx, mode, mailReaderOnly, keySecret, now, time
     if (!/^\/v2\/calls\/(?:[a-zA-Z0-9_-]|%3A){1,512}\/actions\/hangup$/.test(input.path)) current();
     return request(input);
   };
-  worker.readConsent = guarded(worker.readConsent);
-  worker.readRoute = createTelnyxRouteReader({ accountRef, keySecret, now, timeoutMs, request: get,
-    readApproval: guarded(async (ref, signal) => {
-      const rows = await readApproval(ref, signal);
-      check(Array.isArray(rows) && rows.length === 1 && rows[0]?.connectionId === connectionId
-        && rows[0].assistantId === assistantId && rows[0].assistantVersionId === assistantVersionId);
-      return rows;
-    }) });
-  function scoped(allowed) {
-    return ({ method, path, signal }) => {
-      check(typeof path === 'string' && allowed(path));
-      return get({ method, path, signal });
-    };
-  }
   worker.watchdog = { ...watchdog, requireCurrent: current,
     get: scoped(path => path === '/v2/connections/' + connectionId + '/active_calls'
     || /^\/v2\/calls\/(?:[a-zA-Z0-9_-]|%3A){1,512}$/.test(path)) };
-  worker.callIndex = { key: callIndex.key, readEvidence: guarded(callIndex.readEvidence),
-    get: scoped(path => /^\/v2\/ai\/conversations\/[a-zA-Z0-9_-]{1,128}$/.test(path)) };
-  return worker;
+  return { ...worker, ...readers };
 }
 
-module.exports = { bindTelnyxReadback, createTelnyxRouteReader, routeConfigurationDigest };
+module.exports = { bindTelnyxReadback, bindReceiptReadback, createTelnyxRouteReader, routeConfigurationDigest };
