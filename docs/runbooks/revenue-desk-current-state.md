@@ -1,5 +1,21 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Development call to tablet
+
+The telephone owner connected the [private voice worker](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-development-voice-worker)
+to the signed callback, assigned visit, shared effects and single-attempt
+Mail transport. The Development table metadata matched the two unique
+ownership keys in each demo table. An isolated synthetic run used the
+separate voice, alias and display libraries. Late confirmation and duplicate
+delivery produced one request, one submission and one arrival. Withdrawal
+during sender lookup withheld dispatch. A fresh monitor could still
+contain the original leg.
+
+No handler was installed, no message was sent and no call was made.
+Before use, independently verify permissions, the monitored receiving
+line, consent and release evidence, command transport, delivery and iPad
+timings. Preserve the standalone practice app.
+
 ## December 20, 2026 — Analytics revision checks
 
 The reporting owner now checks the [successor import and checkpoint](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#shared-checkpoint-ownership-during-a-successor-import)

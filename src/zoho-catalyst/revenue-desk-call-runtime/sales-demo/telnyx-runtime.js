@@ -41,7 +41,15 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       && ![keySecret, eventSecret].includes(toolSecret)
       && typeof effects?.claimCommand === 'function' && typeof effects.claimNotification === 'function');
   }
-  check((config.mode === 'offline_synthetic_v04' || (receiptOnly && config.mode === 'development_receipt_v04'))
+  const development = config.mode === 'development_voice_v04';
+  if (development) {
+    check(!receiptOnly && config.mailAliasOnly === true && typeof config.submit === 'function'
+      && t.catalyst?.env?.X_ZOHO_CATALYST_ENVIRONMENT === 'Development'
+      && t.tablet && !t.tablet.writer && t.callIndex && typeof t.watchdog?.requireCurrent === 'function'
+      && t.tablet.projectId === config.mailProjectId && typeof t.requirePermit === 'function'
+      && typeof t.current === 'function');
+  }
+  check((development || config.mode === 'offline_synthetic_v04' || (receiptOnly && config.mode === 'development_receipt_v04'))
     && ['readRoute', 'readConsent'].every(name => typeof t[name] === 'function')
     && (Object.hasOwn(t, 'callIndex') ? !Object.hasOwn(t, 'readConversation') : typeof t.readConversation === 'function')
     && (aliasReplay || typeof effects?.commit === 'function') && typeof effects.verify === 'function'
@@ -158,9 +166,9 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     }
   }
 
-  async function dispatch(event, action, id, params = {}) {
+  async function dispatch(event, action, id, params = {}, beforePost) {
     const signal = AbortSignal.timeout(timeoutMs);
-    return bounded(() => wire.command(event, action, id, { ...params, signal }), timeoutMs);
+    return bounded(() => wire.command(event, action, id, { ...params, signal }, beforePost), timeoutMs);
   }
 
   // A claim records intent only. Recovery also needs the original provider
@@ -367,6 +375,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     // Admission or route ownership can be withdrawn while a claim is pending.
     // Consuming that claim without dispatch is safer than reopening it.
     if (handoff && action !== 'answer') await checkLeg(event);
+    if (development) await t.requirePermit();
     const revision = await verifyRoute(plan);
     if (action === 'ai_assistant_start') {
       const { mapping } = await currentConsent(event, key, plan);
@@ -375,19 +384,39 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       if (tablet) check(await tablet.requireAssignment(plan) === revision);
     }
     if (handoff) await effects.requireOpen(stopKey(event));
-    voice.transition(() => {
+    function withinDeadline() {
       usable(key, plan);
       if (watchdog) check(now() < event.at + watchdog.maxStepMs);
       if (handoff && action === 'playback_start') check(now() < step(key, 'call.initiated').at + watchdog.maxStepMs);
       if (action === 'gather' || action === 'ai_assistant_start') {
         check(now() - step(key, 'call.playback.ended').at <= plan.route.keypadWindowMs);
       }
+    }
+    // Resolving a managed sender may outlast the original authorization.
+    // Repeat the reads against the same claim, without creating a new one.
+    const beforePost = development ? async signal => {
+      signal.throwIfAborted();
+      withinDeadline();
+      if (action !== 'answer') await checkLeg(event);
+      check(await tablet.requireAssignment(plan, async () => {
+        if (action === 'ai_assistant_start') {
+          const { mapping } = await currentConsent(event, key, plan, signal);
+          check(isDeepStrictEqual(mapping, ledger.admissions(plan).find(key)?.mapping));
+        }
+        await effects.requireOpen(stopKey(event));
+      }) === revision);
+      signal.throwIfAborted();
+      t.current();
+      withinDeadline();
+    } : undefined;
+    voice.transition(() => {
+      withinDeadline();
       check(put(key, 'command.' + action, { id, binding, at: now() }));
     });
     if (handoff && action === 'answer') {
       const init = step(key, 'call.initiated');
       try {
-        await dispatch(event, action, id, params);
+        await dispatch(event, action, id, params, beforePost);
         await effects.requireOpen(stopKey(event));
         await effects.recordAnswer({ callKey: key, legRef: seal('leg', event.legId), answer: {
           visit: init.visit, identity: init.identity, release, revision,
@@ -402,7 +431,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       await progress.save(progress.address(init.visit, revision), 'assigned', key);
       return;
     }
-    const result = await dispatch(event, action, id, params);
+    const result = await dispatch(event, action, id, params, beforePost);
     if (progress && action !== 'ai_assistant_start') {
       await progress.accepted(key, action === 'playback_start' ? 'playback' : 'gather', seal('leg', event.legId));
     }
@@ -584,7 +613,24 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     if (progress) await progress.requireClear(key);
     check(!step(key, 'blocked'));
     requireTarget?.();
-    if (!readOnly && put(key, 'request_claimed', row.payloadDigest)) {
+    // A fresh Development worker has no local request stamp. Redelivery
+    // should verify an existing immutable result without a second insert.
+    // Only a definitive absence can proceed to the unique storage claim.
+    if (development && !readOnly) {
+      try {
+        await effects.verify('request', mapping.operationKey, row.payloadDigest, row.report);
+        put(key, 'request_claimed', row.payloadDigest);
+      } catch (error) {
+        if (!(error instanceof EffectMissing)) throw error;
+        await t.requirePermit();
+        check(isDeepStrictEqual(await verifyConversation(key, created.conversation, true), info));
+        await verifySettlement(key, plan, confirmed);
+        await progress.requireClear(key);
+        requireTarget?.();
+        await effects.commit('request', mapping.operationKey, row.payloadDigest, row.report);
+        put(key, 'request_claimed', row.payloadDigest);
+      }
+    } else if (!readOnly && put(key, 'request_claimed', row.payloadDigest)) {
       await effects.commit('request', mapping.operationKey, row.payloadDigest, row.report);
     } else {
       await effects.verify('request', mapping.operationKey, row.payloadDigest, row.report);
@@ -614,7 +660,9 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       // Never write the winning claim or its progress checkpoint twice.
       let dispatchOwner;
       async function confirmDispatch() {
+        if (development) await t.requirePermit();
         await tablet.requireAssignment(plan, async () => {
+          if (development) check(isDeepStrictEqual(await verifyConversation(key, created.conversation, true), info));
           await reconfirm();
           if (mail) check(await effects.verifyNotification(ledger.current(plan)) === dispatchOwner);
           await verifyCarrier(plan);
@@ -720,6 +768,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         plan = restored.plan;
       } else if (!saved) {
         check(type === 'call.initiated' && payload.direction === 'incoming');
+        if (development) await t.requirePermit();
         const original = progress && await tablet.recoverIncoming(payload.from, payload.to, at);
         const candidate = original ? original.plan : restore(ledger.lineVisit(lineKey(keySecret, payload.to)));
         if (original) {
@@ -916,8 +965,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         if (await progress.load(key, 'hangup') || await progress.load(key, 'disconnect')) return null;
         if (await progress.load(key, 'blocked')) return 0;
         let plan;
-        try { plan = await tablet.recoverAssignment(answer); }
-        catch { return 0; } // Original ownership permits containment only.
+        try {
+          if (development) await t.requirePermit();
+          plan = await tablet.recoverAssignment(answer);
+        } catch { return 0; } // Original ownership permits containment only.
         await progress.hydrate(key, plan, answer, legRef);
         await requireMonitor(leg, key, plan);
         try {

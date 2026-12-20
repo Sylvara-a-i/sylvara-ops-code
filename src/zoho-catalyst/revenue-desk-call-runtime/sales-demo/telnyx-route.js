@@ -211,6 +211,9 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
   check(typeof keySecret === 'string' && keySecret.length >= 32 && typeof now === 'function'
     && typeof request === 'function' && typeof readApproval === 'function' && request !== readApproval);
 
+  // A voice reader belongs to one callback. A later route check in that
+  // callback cannot silently adopt a replacement visit, grant or release.
+  let voiceGrant;
   async function inspect(input, signal) {
     exact(input, ['routeId', 'visitKey']);
     check(digest(input.visitKey));
@@ -224,6 +227,11 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
       check(Array.isArray(rows) && rows.length === 1);
       const a = structuredClone(rows[0]);
       validateApproval(a, ref, accountRef, unixMillis(now(), 'time'), mode);
+      if (mode === 'development_voice_v04') {
+        check(callbackUrls(new URL(a.webhookUrl).origin).catalyst);
+        voiceGrant ??= a;
+        check(isDeepStrictEqual(voiceGrant, a));
+      }
       return a;
     }
     const a = await approval(signal);
@@ -257,7 +265,7 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
     }
     await recheckApproval(signal);
     if (mode === 'development_receipt_v04' || mode === 'development_assignment_v04'
-      || mode === 'development_alias_v04') {
+      || mode === 'development_alias_v04' || mode === 'development_voice_v04') {
       return [Object.freeze({ result, approvalUntil: a.expiresAt, recheckApproval })];
     }
     return [result];
@@ -345,6 +353,76 @@ function bindReceiptReadback(settings, readCandidate) {
   return Object.freeze({ current, readRoute, readConsent, callIndex, expiresAt: telnyx.readback.connection.expiresAt });
 }
 
+function watchdogReader(scoped, connectionId) {
+  return scoped(path => path === '/v2/connections/' + connectionId + '/active_calls'
+    || /^\/v2\/calls\/(?:[a-zA-Z0-9_-]|%3A){1,512}$/.test(path));
+}
+
+// The private host binds a fresh reader for each signed event. Only the
+// runtime owns the leg and command claim. The sender rechecks the original
+// approval again after any asynchronous credential lookup, before dispatch.
+function bindVoiceReadback(settings) {
+  const { telnyx, mode, now, timeoutMs, readConfirmation } = settings;
+  const { connectionId, request, watchdog, tablet } = telnyx;
+  check(mode === 'development_voice_v04' && settings.mailReaderOnly === undefined
+    && !Object.hasOwn(telnyx, 'readRoute') && !Object.hasOwn(telnyx, 'readConversation'));
+  exact(watchdog, ['maxStepMs', 'maxCallMs']);
+  const account = accountReaders(settings, mode, [request, readConfirmation, tablet.readApproval]);
+  let grant;
+  let held = false;
+  function current() {
+    account.current();
+    check(!held && settings.mode === mode && settings.telnyx === telnyx && telnyx.request === request
+      && (!grant || unixMillis(now(), 'time') < grant.approvalUntil));
+  }
+  async function readRoute(ref, signal) {
+    try {
+      current();
+      const rows = await account.readRoute(ref, signal);
+      check(rows.length === 1);
+      grant ??= rows[0];
+      current();
+      return [rows[0].result];
+    } catch {
+      held = true;
+      return [];
+    }
+  }
+  async function send({ method, path, body, signal }, beforePost) {
+    check(method === 'POST' && typeof path === 'string' && signal instanceof AbortSignal && !signal.aborted);
+    const action = /^\/v2\/calls\/(?:[a-zA-Z0-9_-]|%3A){1,512}\/actions\/(answer|playback_start|gather|ai_assistant_start|hangup)$/.exec(path)?.[1];
+    check(action && isPlainObject(body));
+    const packet = { method, path, body: structuredClone(body), signal };
+    // Withdrawal must not strand a verified live leg. The runtime has
+    // already consumed the exclusive disconnect claim for this hangup.
+    if (action === 'hangup') return request(packet, async () => {});
+    async function recheck() {
+      const controller = new AbortController();
+      const deadline = AbortSignal.any([controller.signal, signal]);
+      try {
+        current();
+        check(grant);
+        await bounded(() => grant.recheckApproval(deadline), timeoutMs);
+        deadline.throwIfAborted();
+        current();
+      } catch {
+        held = true;
+        throw new Error('Voice approval unavailable.');
+      } finally { controller.abort(); }
+    }
+    await recheck();
+    signal.throwIfAborted();
+    current();
+    return request(packet, recheck, beforePost);
+  }
+  return Object.freeze({ current, readRoute, readConsent: account.readConsent,
+    callIndex: Object.freeze(account.callIndex), request: send,
+    // A withdrawn route prohibits new work. Only the independent GET
+    // permission is needed to confirm a live leg for containment.
+    watchdog: Object.freeze({ ...watchdog, requireCurrent: account.current,
+      get: watchdogReader(account.scoped, connectionId) }) });
+}
+
 function bindTelnyxReadback(settings) {
   const { telnyx, mode, mailReaderOnly } = settings;
   check(mode === 'offline_synthetic_v04' && mailReaderOnly === undefined
@@ -360,11 +438,9 @@ function bindTelnyxReadback(settings) {
     if (!/^\/v2\/calls\/(?:[a-zA-Z0-9_-]|%3A){1,512}\/actions\/hangup$/.test(input.path)) current();
     return request(input);
   };
-  worker.watchdog = { ...watchdog, requireCurrent: current,
-    get: scoped(path => path === '/v2/connections/' + connectionId + '/active_calls'
-    || /^\/v2\/calls\/(?:[a-zA-Z0-9_-]|%3A){1,512}$/.test(path)) };
+  worker.watchdog = { ...watchdog, requireCurrent: current, get: watchdogReader(scoped, connectionId) };
   return { ...worker, ...readers };
 }
 
-module.exports = { bindTelnyxReadback, bindReceiptReadback, bindAssignmentReadback,
+module.exports = { bindTelnyxReadback, bindReceiptReadback, bindAssignmentReadback, bindVoiceReadback,
   createTelnyxRouteReader, routeConfigurationDigest };

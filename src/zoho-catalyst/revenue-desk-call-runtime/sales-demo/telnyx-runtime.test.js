@@ -809,7 +809,7 @@ async function callbackFixture(t, selection, aliasOnly, worker) {
   const { f, device, bind, watch, env, config } = worker ?? await unassignedWorker(t, selection, aliasOnly);
   const link = await bind();
   const init = f.packet('initiated', 10, f.initial);
-  async function post(packet, { path = '/admit', method = 'POST', headers = {}, duplicates = {}, sender,
+  async function post(packet, { path = '/admit', method = 'POST', headers = {}, duplicates = {}, sender, voice = worker?.voice,
     chunks = [packet.body.subarray(0, 4), packet.body.subarray(4)], stream, extra = {} } = {}) {
     const values = { host: new URL(devOrigin).host, 'content-type': 'application/json',
       'x-zc-projectid': '101', 'x-zc-environment': 'Development', ...Object.fromEntries(packet.headers), ...headers };
@@ -824,7 +824,7 @@ async function callbackFixture(t, selection, aliasOnly, worker) {
     const response = { headers: {}, setHeader(k, v) { this.headers[k] = v; }, end(value) { this.body = value; } };
     const edits = { timeoutMs: 5000 };
     if (aliasOnly) Object.assign(edits, aliasSender(f), sender);
-    await f.cold(edits).callback(req, response);
+    await (voice ?? f.cold(edits)).callback(req, response);
     assert.equal(response.headers['cache-control'], 'no-store');
     assert.deepEqual(JSON.parse(response.body), { accepted: response.statusCode === 200 });
     return response.statusCode;
@@ -1479,6 +1479,236 @@ function managedRoute(host, visitKey, mode, conversation) {
   host.telnyx.readback = { accountRef, connection, readApproval: source.options.readApproval };
   return { host, source, queries, connection };
 }
+
+function privateVoice(fixture) {
+  const { createDevelopmentVoiceHost } = require('./development-voice-host');
+  const { f, device, env, watch } = fixture;
+  const host = receiptHost(fixture);
+  const { callIndex } = f.telnyx;
+  const selector = { ...device.selector, visitKey: device.visitKey };
+  const mode = 'development_voice_v04';
+  const { connection, source } = managedRoute(host, device.visitKey, mode, '/v2/ai/conversations/' + f.record.conversation);
+  const fetch = connection.fetch;
+  connection.fetch = async (url, init) => {
+    const path = url.slice('https://api.telnyx.com'.length);
+    if (!path.startsWith('/v2/calls/') && !path.includes('/active_calls')) return fetch(url, init);
+    const result = watch.settings.get({ ...init, path });
+    return Response.json(result.body, { status: result.status });
+  };
+  const approval = Object.freeze({ ...mailTarget, environment: 'Development', dataCenter: 'US',
+    scope: 'ZohoCatalyst.email.CREATE', connectionLinkName: 'synthetic_link', retries: 0, mailFrom, qaMailbox,
+    senderVerified: true, domainVerified: true, builtIn: true, visitKey: device.visitKey,
+    opensAt: NOW, expiresAt: NOW + 120000 });
+  const app = { config: Object.freeze({ projectId: '101', environment: 'Development' }),
+    credential: { strictScope: true, getCurrentUser: () => 'admin' },
+    connections: () => ({ async getConnectionCredentials() {
+      f.state.mailLookup?.();
+      return { headers: { Authorization: 'Zoho-oauthtoken ' + 'synthetic'.repeat(3) }, parameters: {} };
+    } }) };
+  const { accountRef } = host.telnyx.readback;
+  const { maxCallMs, maxStepMs } = watch.settings;
+  const permit = { ...selector, mode, accountRef, connectionId, commandConnection: 'voice_sender',
+    opensAt: NOW, expiresAt: approval.expiresAt, maxCallMs, maxStepMs, status: 'verified_active',
+    internalOnly: true, costApproved: true, monitorReady: true, restorationReady: true };
+  const commands = { environment: 'Development', accountRef, connectionId: permit.commandConnection,
+    retries: 0, expiresAt: NOW + 180000, async prepare(signal) {
+      signal.throwIfAborted();
+      f.state.commandLookup?.();
+      return f.telnyx.request;
+    } };
+  const { writer, auditor } = f.provider.options;
+  const settings = { enabled: true, env, selector, origin: devOrigin, initialize: f.catalyst.initialize,
+    now: f.config.now, timeoutMs: 5000, keySecret, eventSecret: f.config.eventSecret, plans: f.config.plans,
+    writer, auditor, mail: { app, approval },
+    readPermit(ref, signal) {
+      assert.deepEqual(ref, selector);
+      signal.throwIfAborted();
+      return [permit];
+    },
+    readConfirmation(callKey) {
+      const admissions = [...f.provider.rows.values()].filter(row =>
+        row.KIND === 'admission' && row.CALL_KEY === callKey.slice(5));
+      assert.equal(admissions.length, 1);
+      if (f.state.confirmationPending) return [];
+      const result = { admissionKey: admissions[0].BINDING, callbackNumber: f.state.confirmed,
+        confirmedAt: f.record.start + 8300, status: 'final_confirmed' };
+      f.state.confirmation = { callKey, result };
+      return [result];
+    },
+    telnyx: { assistantId, assistantVersionId, connectionId, model, noticeMediaName, noticeVersion: 'notice-1',
+      templateRevision: 7, publicKey, toolSecret, watchdog: { maxCallMs, maxStepMs }, commands,
+      readConsent: f.telnyx.readConsent, readback: host.telnyx.readback,
+      callIndex: { key: callIndex.key, readEvidence: callIndex.readEvidence },
+      tablet: { auditor: device.auditor, readApproval: device.readApproval } } };
+  const open = () => createDevelopmentVoiceHost(settings, { ready: () => true, insert: f.provider.insert });
+  return { settings, permit, source, open };
+}
+
+function captureVoiceMail(t, f) {
+  t.mock.method(require('node:https'), 'request', (url, init, receive) => {
+    const request = new (require('node:events').EventEmitter)();
+    request.end = body => {
+      const sender = catalystSender({}, data => {
+        f.state.submitted.push(data);
+        if (f.state.lost) return request.emit('error', new Error('synthetic lost acknowledgment'));
+        receive(Object.assign(Readable.from([Buffer.from(JSON.stringify({ status: 'success', data }))]),
+          { statusCode: 200, headersDistinct: { 'content-type': ['application/json'] } }));
+      });
+      sender.fetch(String(url), { ...init, body }).catch(error => request.emit('error', error));
+    };
+    return request;
+  });
+}
+
+test('private Development voice has no fallback for missing authorization, wrong identity or changing readers', async t => {
+  const { createDevelopmentVoiceHost } = require('./development-voice-host');
+  assert.equal(createDevelopmentVoiceHost(), undefined);
+  const worker = await unassignedWorker(t, undefined, true);
+  const { f, init, post } = await callbackFixture(t, undefined, true, worker);
+  const { settings, open, permit } = privateVoice(worker);
+  const { telnyx, writer } = settings;
+  const edits = [
+    { env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Production' } },
+    { selector: { ...settings.selector, visitKey: 'e'.repeat(64) } },
+    { origin: 'https://other.development.catalystserverless.com' },
+    { auditor: writer.app }, { readPermit: settings.readConfirmation },
+    { telnyx: { ...telnyx, request: f.telnyx.request } },
+    { telnyx: { ...telnyx, commands: { ...telnyx.commands, retries: 1 } } },
+    { telnyx: { ...telnyx, commands: { ...telnyx.commands, connectionId: telnyx.readback.connection.connectionId } } },
+  ];
+  for (const edit of edits) {
+    assert.throws(() => createDevelopmentVoiceHost({ ...settings, ...edit }, { ready: () => true }));
+  }
+  const voice = open();
+  const start = f.provider.state.attempts.length;
+  permit.monitorReady = false;
+  assert.equal(await post(init, { voice }), 409);
+  permit.monitorReady = true;
+  telnyx.readback.connection.fetch = async () => assert.fail('replacement reader');
+  assert.equal(await post(init, { voice }), 409);
+  assert.equal(f.provider.state.attempts.length, start);
+  assert.deepEqual(f.commands, []);
+});
+
+test('a private Development voice worker joins signed calls, multipart submission and cold alias display', async t => {
+  const worker = await unassignedWorker(t, { companyName: 'Harbor West Plumbing' }, true);
+  const { f } = worker;
+  captureVoiceMail(t, f);
+  const { open } = privateVoice(worker);
+  const listener = open();
+  assert.deepEqual(Object.keys(listener), ['callback', 'inspect', 'reconcileTerminal']);
+  assert.ok(Object.isFrozen(listener));
+  await assert.rejects(listener.inspect('foreign'));
+  await assert.rejects(listener.reconcileTerminal({}));
+  worker.voice = listener;
+  const fixture = await callbackRequest(t, { worker, aliasOnly: true, deferTerminal: true });
+  const { post, terminal } = fixture;
+  f.state.confirmationPending = true;
+  assert.equal(await post(terminal), 503);
+  assert.equal(f.state.submitted.length, 0);
+  f.state.confirmationPending = false;
+  assert.equal(await post(terminal, { voice: open() }), 200);
+  assert.equal(await post(terminal), 200);
+  assert.equal(f.state.submitted.length, 1);
+  assert.equal(f.provider.state.attempts.filter(kind => kind === 'request').length, 1);
+  assert.equal(f.provider.state.attempts.filter(kind => kind === 'notification').length, 1);
+  assert.deepEqual(f.commands.map(row => row.action), ['answer', 'playback_start', 'gather', 'ai_assistant_start', 'hangup']);
+  assert.equal(f.rows('DemoVisits').length, 0);
+  const waiting = await linkedPage(managedDisplay(fixture).open(), '/request');
+  assert.ok(waiting.body.includes(finalNumber));
+  assert.doesNotMatch(waiting.body, /555-?0107|Received by Sylvara/);
+  const postArrival = aliasPost(fixture);
+  const receipt = () => postArrival({}, { settings: managedReceipt(fixture, true).host,
+    arrivalHost: createDevelopmentAliasHost });
+  assert.equal(await receipt(), 200);
+  assert.equal(await receipt(), 200);
+  const result = await linkedPage(managedDisplay(fixture).open(), '/request');
+  assert.match(result.body, /Received by Sylvara/);
+  assert.match(result.body, /Harbor West Plumbing/);
+  assert.doesNotMatch(result.body, /Acknowledged ·|Verified ·/);
+  assert.equal(f.provider.state.attempts.filter(kind => kind === 'alias_arrival').length, 1);
+});
+
+test('private Development voice requires a live leg, original consent, permit and assignment after command lookup', async t => {
+  for (const fault of ['consent', 'approval', 'leg', 'late', 'stop', 'route', 'cost', 'reader']) {
+    const worker = await unassignedWorker(t, undefined, true);
+    const { open, permit, source, settings } = privateVoice(worker);
+    worker.voice = open();
+    const { f, init, post, device, watch } = await callbackFixture(t, undefined, true, worker);
+    assert.equal(await post(init), 200);
+    assert.equal(await post(f.packet('answered', 100)), 200);
+    assert.equal(await post(f.packet('playback.started', 200)), 200);
+    assert.equal(await post(f.packet('playback.ended', 5300, f.playback)), 200);
+    assert.equal(await post(f.packet('dtmf.received', 5500, { digit: '1' })), 200);
+    f.state.commandLookup = () => {
+      f.state.commandLookup = null;
+      if (fault === 'consent') f.state.conversationPatch = { consentStatus: 'withdrawn' };
+      if (fault === 'approval') device.state.authority.status = 'withdrawn';
+      if (fault === 'leg') watch.state.alive = false;
+      if (fault === 'late') f.state.at += 12000;
+      if (fault === 'stop') device.stop();
+      if (fault === 'route') source.approval.status = 'withdrawn';
+      if (fault === 'cost') permit.costApproved = false;
+      if (fault === 'reader') settings.telnyx.readback.connection.enabled = false;
+    };
+    assert.equal(await post(f.packet('gather.ended', 6700, f.gathered())), 409, fault);
+    assert.equal(f.commands.some(row => row.action === 'ai_assistant_start'), false, fault);
+    assert.equal(f.commands.filter(row => row.action === 'hangup').length, 1, fault);
+    assert.equal(f.state.submitted.length, 0);
+  }
+});
+
+test('private Development voice monitor can contain a revoked visit after a restart without another answer', async t => {
+  for (const reason of ['permit', 'route', 'stop']) {
+    const worker = await unassignedWorker(t, undefined, true);
+    const { open, permit, source } = privateVoice(worker);
+    worker.voice = open();
+    const { f, init, post, device } = await callbackFixture(t, undefined, true, worker);
+    assert.equal(await post(init), 200);
+    assert.equal(await open().inspect(), 'watching');
+    if (reason === 'permit') permit.status = 'revoked';
+    if (reason === 'route') source.approval.status = 'revoked';
+    if (reason === 'stop') device.stop();
+    assert.equal(await open().inspect(), 'hold');
+    assert.equal(await open().inspect(), 'hold');
+    assert.deepEqual(f.commands.map(row => row.action), ['answer', 'hangup'], reason);
+  }
+});
+
+test('private Development voice checks final consent and withdrawal after the permit and sender lookups', async t => {
+  for (const fault of ['stop', 'consent', 'mail', 'mailPermit', 'loss']) {
+    await t.test(fault, async child => {
+      const worker = await unassignedWorker(child, undefined, true);
+      const { f, device } = worker;
+      captureVoiceMail(child, f);
+      const { open, settings, permit } = privateVoice(worker);
+      const saved = settings.readPermit;
+      let settling = false;
+      settings.readPermit = (...args) => {
+        if (settling && fault === 'stop') device.stop();
+        if (settling && fault === 'consent') f.state.conversationPatch = { consentStatus: 'withdrawn' };
+        return saved(...args);
+      };
+      worker.voice = open();
+      const { post, terminal } = await callbackRequest(child, { worker, aliasOnly: true, deferTerminal: true });
+      f.state.mailLookup = () => {
+        if (fault === 'mail') f.state.conversationPatch = { consentStatus: 'withdrawn' };
+        if (fault === 'mailPermit') permit.monitorReady = false;
+      };
+      settling = true;
+      f.state.lost = fault === 'loss';
+      await post(terminal);
+      await post(terminal, { voice: open() });
+      assert.equal(f.state.submitted.length, fault === 'loss' ? 1 : 0);
+      assert.equal([...f.provider.rows.values()].filter(row => row.KIND === 'request').length,
+        ['consent', 'stop'].includes(fault) ? 0 : 1);
+      if (fault === 'loss') {
+        assert.equal(await open().reconcileTerminal(), 'replay');
+        assert.equal(f.state.submitted.length, 1);
+      }
+    });
+  }
+});
 
 function managedAssignment(fixture) {
   const host = assignmentHost(fixture, true);

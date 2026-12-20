@@ -149,12 +149,12 @@ function createTelnyxWire(options) {
     return dispatch(leg, 'hangup', commandId, { signal });
   }
 
-  async function command(event, action, commandId, params = {}) {
+  async function command(event, action, commandId, params = {}, beforePost) {
     check(authenticated.has(event));
-    return dispatch(event, action, commandId, params);
+    return dispatch(event, action, commandId, params, beforePost);
   }
 
-  async function dispatch(event, action, commandId, params) {
+  async function dispatch(event, action, commandId, params, beforePost) {
     const { signal, client_state: state, ...args } = params;
     check(signal === undefined || (signal instanceof AbortSignal && !signal.aborted));
     const body = { command_id: token(commandId) };
@@ -201,7 +201,8 @@ function createTelnyxWire(options) {
     }
     const path = '/v2/calls/' + encodeURIComponent(event.controlId) + '/actions/' + action;
     try {
-      const result = await request({ method: 'POST', path, body, signal });
+      const packet = { method: 'POST', path, body, signal };
+      const result = await (beforePost ? request(packet, beforePost) : request(packet));
       const data = result?.body?.data;
       check(!signal?.aborted && result?.status === 200 && data?.result === 'ok');
       return action === 'ai_assistant_start'

@@ -67,21 +67,28 @@ OPERATOR_SOURCES = (SOURCES - {ENTRY}) | VISIT_SOURCES | {
 # It replays the original evidence locally, including the SQLite schema.
 LINKED_READER = "sales-demo/development-linked-operator.js"
 ALIAS_HOST = "sales-demo/development-alias-host.js"
+VOICE_HOST = "sales-demo/development-voice-host.js"
+VOICE_MAIL = "sales-demo/development-mail-transport.js"
+CHALLENGE_TAIL_SHA256 = "9402302c05485aad3ccf3d2cbb187f2b22d6ce494b2c8eee554eff84d015cff4"
 RECEIPT_SCHEMA = "sales-demo/schema.sql"
 FORM1_NAVIGATION = "sales-demo/lead-form1-navigation.js"
 FORM1_VALIDATOR = "revenue-leak-test-request-form/functions/revenue_leak_test_request_form/lib/destinations"
 PACKAGED_VALIDATOR = "sales-demo/lead-form1-gateway.js"
-REPLAY_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
+CALL_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
     RECEIPT_SCHEMA,
     "catalyst-mail.js", f"{GATEWAY}/lib/http.js",
     *(f"sales-demo/{name}.js" for name in (
-        "alias-arrival", "alias-challenge", "alias-event", "catalyst-effect-insert", "catalyst-effects",
-        "development-receipt-reader",
+        "catalyst-effect-insert", "catalyst-effects",
         "notifications", "original-notification", "receipt-budget",
         "telnyx-call-index", "telnyx-callbacks", "telnyx-conversation", "telnyx-mail-progress",
         "telnyx-progress", "telnyx-route", "telnyx-runtime", "telnyx-tablet", "telnyx-template", "telnyx-usage",
         "telnyx-watchdog", "telnyx-wire", "zoho-mail",
     )),
+}
+VOICE_HOST_SOURCES = CALL_SOURCES | {VOICE_HOST, VOICE_MAIL}
+REPLAY_SOURCES = CALL_SOURCES | {
+    "sales-demo/alias-arrival.js", "sales-demo/alias-challenge.js", "sales-demo/alias-event.js",
+    "sales-demo/development-receipt-reader.js",
 }
 LINKED_SOURCES = REPLAY_SOURCES | {
     LINKED_READER, FORM1_NAVIGATION, PACKAGED_VALIDATOR,
@@ -252,6 +259,21 @@ def alias_host_files():
     return collect_sources(ALIAS_HOST, None, ALIAS_HOST_SOURCES, True)
 
 
+def voice_host_files():
+    """Private call worker with its own notification sender, never a deployment target."""
+    return collect_sources(VOICE_HOST, None, VOICE_HOST_SOURCES, True)
+
+
+def voice_mail_source(data):
+    # The transport ends with a separate challenge sender and its lazy imports.
+    # Remove only that reviewed suffix. Check all remaining imports as usual.
+    sender, marker, tail = data.partition(b"\nfunction createDevelopmentChallengeSender(")
+    check(marker and hashlib.sha256(marker + tail).hexdigest() == CHALLENGE_TAIL_SHA256
+          and b"module.exports" not in sender and b"createDevelopmentChallengeSender" not in sender,
+          "Unexpected Mail challenge export. Review required.")
+    return sender + b"\nmodule.exports = { createDevelopmentMailSender };\n"
+
+
 def linked_source(name):
     # Share Form 1's exact gateway validator without packaging the issuer,
     # accepting arbitrary sibling imports or putting ../ in an archive path.
@@ -272,6 +294,8 @@ def collect_sources(entry, binding, sources, allow_transport):
             continue
         check(name in sources, "Unreviewed Development dependency.")
         files[name] = linked_source(name)
+        if entry == VOICE_HOST and name == VOICE_MAIL:
+            files[name] = voice_mail_source(files[name])
         if name.endswith(".js"):
             js = files[name].decode()
             imports = re.findall(r"""\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)""", js)
@@ -282,7 +306,7 @@ def collect_sources(entry, binding, sources, allow_transport):
                 check(allow_transport
                       and {dep for dep in imports if dep.startswith("zcatalyst-sdk-node/")} == TRANSPORT_SDK,
                       "Unreviewed SDK transport dependency.")
-            if entry in (LINKED_READER, READER_ENTRY, ALIAS_HOST) and name == "sales-demo/ledger.js":
+            if entry in (LINKED_READER, READER_ENTRY, ALIAS_HOST, VOICE_HOST) and name == "sales-demo/ledger.js":
                 check("join(__dirname, 'schema.sql')" in js, "Stale receipt schema dependency.")
                 pending.append(RECEIPT_SCHEMA)
             if name == TABLET:
