@@ -97,10 +97,18 @@ test('schema 6 activation issues a real managed capability for 13 native request
  assert.equal(constructors,1);assert.equal(f.network.requests.length,13);
 });
 for(const [label,options]of [['noncanonical capability',{wrongCapability:true}],['strict Boolean readback',{readBooleanString:true}],
- ['root socket failure',{failRoot:true}],['unconfirmed close',{holdClose:true,timeoutMs:30}]])
+ // Leave the normal setup budget for SDK authentication. A short deadline
+ // can expire before dispatch and never exercise an unconfirmed close.
+ ['root socket failure',{failRoot:true}],['unconfirmed close',{holdClose:true}]])
 test('real qualification holds '+label+' without later rounds',async t=>{
  const f=await fixture(t,options);const out=await f.run();assert.equal(out.statusCode,500);assert.ok(f.network.requests.length<13);
- if(options.holdClose){assert.equal(f.network.requests.length,1);assert.equal(f.network.snapshot().active,1);f.network.releaseClose(0);}
+ if(options.holdClose){
+  assert.equal(out.diagnostic.constructorAttempts,1);assert.equal(out.diagnostic.drain,'handles_pending');
+  assert.equal(f.network.requests.length,1);assert.equal(f.network.snapshot().active,1);
+  f.network.releaseClose(0);await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.network.snapshot().active,0);
+  assert.equal((await f.run()).statusCode,500);assert.equal(f.network.requests.length,1);
+ }
  else assert.equal(f.network.snapshot().active,0);
  assert.equal(f.network.snapshot().fallbackAttempts,0);
 });
