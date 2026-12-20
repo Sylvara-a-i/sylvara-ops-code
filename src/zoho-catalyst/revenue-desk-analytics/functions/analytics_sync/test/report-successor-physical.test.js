@@ -167,8 +167,34 @@ test('one failed branch holds a concurrent branch and joins both physical closur
  await assert.rejects(io.send('/query',query,true));assert.equal(f.requests.length,2);
  f.releaseClose(1);await Promise.allSettled([a,b]);assert.equal(io.snapshot().quiescent,true);
 });
+// These tests need an open request when the real timer fires. A slow
+// test runner can otherwise exhaust the short window during authentication,
+// which is a different outcome covered by the pre-dispatch tests above.
+async function openHeldRead(t,timeoutMs){
+ const {f,io,tracker}=await using(t,[{manual:true,holdClose:true}],{timeoutMs});
+ const clock=require('node:perf_hooks').performance;
+ const start=clock.now();
+ const setup=t.mock.method(clock,'now',()=>start);
+ const dispatched=Promise.withResolvers();
+ let result;
+ try{
+  result=io.send('/query',query,true,{trace:event=>{if(event.event==='dispatch')dispatched.resolve();}});
+  // A failure before dispatch must fail the test instead of stranding it.
+  await Promise.race([dispatched.promise,result]);
+ }finally{setup.mock.restore();}
+ assert.equal(f.requests.length,1);
+ assert.equal(io.snapshot().physicalStarts,1);
+ return {f,io,tracker,result};
+}
+async function timedOutOpenRead(t){
+ const read=await openHeldRead(t,20);
+ const {io,tracker}=read;
+ await t.waitFor(()=>assert.equal(io.snapshot().held,true));
+ assert.equal(physicalDiagnostic(tracker).firstFailure,'deadline');
+ return read;
+}
 test('unknown close retains permit and bounded drain reports unconfirmed',async t=>{
- const {f,io}=await using(t,[{manual:true,holdClose:true}],{timeoutMs:20});const p=io.send('/query',query,true);p.catch(()=>{});await wait(50);
+ const {f,io,result:p}=await timedOutOpenRead(t);
  assert.equal(io.snapshot().activePhysical,1);const s=await io.stopAndDrain();assert.equal(s.quiescent,false);assert.equal(s.activePhysical,1);
  await assert.rejects(io.send('/query',query,true));f.releaseClose(0);await assert.rejects(p);assert.equal(io.snapshot().quiescent,true);
 });
@@ -418,8 +444,7 @@ test('authentication beyond bounded drain stays pending in the issued snapshot a
 });
 
 test('unknown response closure reports a held handle until a later close without rewriting issued evidence',async t=>{
- const {f,io,tracker}=await using(t,[{manual:true,holdClose:true}],{timeoutMs:20});
- const result=io.send('/query',query,true);result.catch(()=>{});await wait(45);
+ const {f,io,tracker,result}=await timedOutOpenRead(t);
  const drained=await io.stopAndDrain();assert.equal(drained.quiescent,false);
  const issued=diagnostic.storageFailureDiagnostic(diagnostic.storageDiagnosticError(tracker));
  assert.equal(issued.firstFailure,'deadline');assert.equal(issued.drain,'handles_pending');assert.equal(issued.constructorAttempts,1);
@@ -427,8 +452,7 @@ test('unknown response closure reports a held handle until a later close without
  assert.equal(issued.drain,'handles_pending');assert.equal(f.requests.length,1);
 });
 test('concurrent authentication and unknown close retain both pending in final evidence after late release',async t=>{
- const ready=Promise.withResolvers();const {f,io,tracker}=await using(t,[{manual:true,holdClose:true}],{timeoutMs:40,onRequest:()=>ready.resolve()});
- const first=io.send('/query',query,true);first.catch(()=>{});await ready.promise;
+ const {f,io,tracker,result:first}=await openHeldRead(t,40);
  const original=Promise.resolve;let release;const delayed=new Promise(resolve=>{release=resolve;});
  Promise.resolve=function(value){return value&&typeof value==='object'&&Object.hasOwn(value,'access_token')?delayed:original.call(Promise,value);};
  let second;try{second=io.send('/query',query,true);}finally{Promise.resolve=original;}
