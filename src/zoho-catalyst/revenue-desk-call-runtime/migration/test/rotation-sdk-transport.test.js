@@ -59,6 +59,9 @@ function fixture(retryOverride) {
   };
   const modules = new Map([
     ['http', transport], ['https', transport],
+    // The shared store imports the separate report writer's stream API.
+    // This fixture measures JSON retries only. Reject any stream use.
+    ['node:stream', { Readable: { from: forbidden } }],
     ['url', require('node:url')], ['util', require('node:util')],
     ['querystring', require('node:querystring')],
     [path.join(sdk, 'lib/apminsight.js'), { startTracker: forbidden }],

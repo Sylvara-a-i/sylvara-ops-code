@@ -5,14 +5,15 @@
 const { KeyObject, randomUUID, verify } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { canonicalJson, sha256, callFact, deploymentFact, finalTestResultFact,
-  normalizeFactTimestamps, createOutboxRow } = require('./analytics-outbox');
+  normalizeFactTimestamps, createOutboxRow, readOutboxOwnership } = require('./analytics-outbox');
 const { buildCrmReportSummary, crmReportSourceSet, reportSummaryIdentity,
   REPORT_SUMMARY_ACTION } = require('./crm-report-outbox');
 const { STOP_REASON_TO_CRM, ROLLBACK_CONTROL_REASON_TO_CRM } = require('./contracts');
 const { verifiedIntake, verifiedDisposition, projection } = require('./telnyx-intake');
 const { keyedDigest, publicCorrelationId } = require('./security');
-const { invariant } = require('./errors');
+const { invariant, RevenueDeskError } = require('./errors');
 const { assertStoppedReportEvidence } = require('./route-control-service');
+const { APPROVED_TABLES } = require('./config');
 const { assertExecutionTimingSupported, assertNotificationHandoffReady, isPlainObject } = require('./validation');
 
 const PURPOSE = 'telnyx_free_test_development_v1';
@@ -138,6 +139,13 @@ function createTerminalReader(input, runtime) {
   const inventoryOnly = compareSources || prepareSources
     || readAdmissionInventory !== undefined || readTerminalInventory !== undefined;
   const automaticOnly = Object.hasOwn(input, 'automaticRestoration');
+  const enqueue = Object.hasOwn(input, 'enqueueForInventoryDigest');
+  const { enqueueForInventoryDigest, authorize, reserveBatch } = input;
+  if (enqueue) requireEvidence(automaticOnly && digest(enqueueForInventoryDigest)
+    && typeof authorize === 'function' && typeof store.verifyTelnyxOutbox === 'function'
+    && (!Object.hasOwn(input, 'reserveBatch') || (typeof reserveBatch === 'function' && reserveBatch !== authorize))
+    && config.tables.ANALYTICS_OUTBOX_TABLE === APPROVED_TABLES.ANALYTICS_OUTBOX_TABLE
+    && Object.isFrozen(config) && Object.isFrozen(config.tables));
   if (automaticOnly) {
     requireEvidence(inventoryOnly && !compareSources && !prepareSources);
     exact(input.automaticRestoration, ['operatorKey', 'observerKey', 'originalRoute', 'readRestoration']);
@@ -158,6 +166,8 @@ function createTerminalReader(input, runtime) {
   if (inventoryOnly) exact(input, ['binding', 'admissionKey', 'terminalKey',
     'readAdmissionInventory', 'readTerminalInventory', ...(compareSources ? ['readCompleteScope'] : []),
     ...(automaticOnly ? ['automaticRestoration'] : []),
+    ...(enqueue ? ['enqueueForInventoryDigest', 'authorize'] : []),
+    ...(enqueue && Object.hasOwn(input, 'reserveBatch') ? ['reserveBatch'] : []),
     ...(verifySettlement ? ['readSettledSources'] : []),
     ...(prepareFinal ? ['prepareForSettlementDigest'] : []),
     ...(reconcileFinal ? ['reconcileForFinalSourceDigest', 'readCrmProjection'] : []),
@@ -1059,15 +1069,19 @@ function createTerminalReader(input, runtime) {
     return seal('crm-readback', sha256(canonicalJson(operation)), observed.projectionDigest);
   }
 
-  function finalSources(d, deployment, facts, sourceVersions, settled, started) {
+  function requireCompleteIntake(deployment, facts, sourceVersions, callbackRequests) {
     // A confirmed but unresolved inquiry is reportable. A counted terminal
     // still waiting for intake is not. The renderer also requires connections
     // to begin inside the test period, even for an earlier valid admission.
-    const testEndReason = STOP_REASON_TO_CRM.get(d.stopReason) || ROLLBACK_CONTROL_REASON_TO_CRM.get(d.stopReason);
-    requireEvidence((reconcileFinal || settled.settlementDigest === expectedSettlement) && testEndReason
-      && settled.callbackRequests !== null && sourceVersions.every(([, version]) => version === 3)
+    requireEvidence(callbackRequests !== null && sourceVersions.every(([, version]) => version === 3)
       && facts.every(call => call.HANDLED_RECORDED && typeof call.OFFICE_FOLLOW_UP_REQUIRED === 'boolean'
         && call.STARTED_AT >= deployment.ACTUAL_START_AT && call.STARTED_AT <= deployment.STOPPED_AT));
+  }
+
+  function finalSources(d, deployment, facts, sourceVersions, settled, started) {
+    const testEndReason = STOP_REASON_TO_CRM.get(d.stopReason) || ROLLBACK_CONTROL_REASON_TO_CRM.get(d.stopReason);
+    requireEvidence((reconcileFinal || settled.settlementDigest === expectedSettlement) && testEndReason);
+    requireCompleteIntake(deployment, facts, sourceVersions, settled.callbackRequests);
     const count = predicate => facts.filter(predicate).length;
     const report = {
       schemaVersion: 2, clientId: d.clientId, deploymentId: d.deploymentId,
@@ -1129,12 +1143,20 @@ function createTerminalReader(input, runtime) {
     const versions = before.rows.map(row => ['c:' + row.CALL_KEY.slice('call_'.length), Number(row.CALL_VERSION)])
       .sort(([a], [b]) => a < b ? -1 : 1);
     const sourceSet = crmReportSourceSet(config, d, versions);
+    const requests = Object.values(callbackRequestsByKey);
+    const callbackRequests = requests.every(value => typeof value === 'boolean')
+      ? requests.filter(Boolean).length : null;
     const candidates = () => {
       const at = new Date(started).toISOString();
       return [createOutboxRow('deployment', deployment, at),
         ...facts.sort((a, b) => a.RECORD_KEY < b.RECORD_KEY ? -1 : 1)
           .map(fact => createOutboxRow('call', fact, at))];
     };
+    if (enqueue) {
+      requireEvidence(enqueueForInventoryDigest === result.inventoryDigest);
+      requireCompleteIntake(deployment, facts, sourceSet.sourceVersions, callbackRequests);
+      return candidates();
+    }
     if (prepareSources) {
       // These are private candidates for a separate, approved outbox writer.
       // Never insert here. Even a Pending row can wake a connected sync job.
@@ -1156,9 +1178,6 @@ function createTerminalReader(input, runtime) {
     const calls = await comparePartition(partition, 'call', facts, started);
     const reportSourceDigest = seal('report-sources', result.inventoryDigest, JSON.stringify(sourceSet),
       JSON.stringify(deployments), JSON.stringify(calls));
-    const requests = Object.values(callbackRequestsByKey);
-    const callbackRequests = requests.every(value => typeof value === 'boolean')
-      ? requests.filter(Boolean).length : null;
     const settled = verifySettlement && Object.freeze({ ...result, status: 'AnalyticsSourcesSettledReportHeld', reportSourceDigest,
       callbackRequests, settlementDigest: seal('settled-sources', reportSourceDigest, history.historyDigest,
         JSON.stringify(callbackRequests)) });
@@ -1192,7 +1211,7 @@ function createTerminalReader(input, runtime) {
     return prepareFinal ? finalSources(fresh, deployment, facts, sourceSet.sourceVersions, settled, started) : settled;
   }
 
-  // This composition is read-only. Neither source learns our count, call
+  // This inventory pass is read-only. Neither source learns our count, call
   // identities or expected digest. Signers must enumerate closed journals,
   // including outstanding admissions, independently of the local tables.
   async function reconcileInventory(...args) {
@@ -1281,9 +1300,128 @@ function createTerminalReader(input, runtime) {
     }
     // Bracket all signed observations with one pair of complete local reads.
     await recheckClosedInventory(d, deploymentRow, before, started, observedAt);
+    if (enqueue) return {
+      result, started, observedAt, deploymentRow,
+      candidates: await reportSources(d, deploymentRow, deployment, before, started, result),
+      recheck: () => recheckClosedInventory(d, deploymentRow, before, started, observedAt),
+    };
     if (automatic) return Object.freeze({ ...result, status: 'AutomaticRestorationObservedReportHeld' });
     return compareSources || prepareSources ? reportSources(d, deploymentRow, deployment, before, started, result) : result;
   }
+  // This private composition only stages the closed cohort before import.
+  // A partial prefix can survive a lost reply. Never overwrite, re-date,
+  // or re-submit a row on an uncertain, changed or already active partition.
+  function outboxHandoff() {
+    const table = config.tables.ANALYTICS_OUTBOX_TABLE;
+    const reference = Object.freeze({ scope, projectId: pin.projectId, deploymentId: pin.deploymentId,
+      sourceRevision: pin.sourceRevision, inventoryDigest: enqueueForInventoryDigest });
+    let attempted = false;
+
+    const canWrite = Object.hasOwn(input, 'reserveBatch') && typeof store.insertTelnyxOutboxOnce === 'function';
+    async function handoff(write, args) {
+      requireEvidence(!args.length && (!write || !attempted));
+      if (write) attempted = true;
+      let grant = reference;
+      const { candidates, result, started, observedAt, deploymentRow, recheck } = await reconcileInventory();
+      const expected = new Map(candidates.map(row => [row.OUTBOX_KEY, row]));
+      requireEvidence(expected.size === result.connectedCalls + 1 && expected.size < JOURNAL_LIMIT);
+      const owners = new Map();
+      function owner(row) {
+        const candidate = expected.get(row?.OUTBOX_KEY);
+        requireEvidence(candidate && /^[1-9]\d{0,29}$/.test(String(row.ROWID))
+          && timestamp(row.CREATED_AT) <= now() && row.CREATED_AT >= candidate.SOURCE_MODIFIED_AT);
+        // Compare all 39 values, allowing only Catalyst's numeric strings
+        // and the original insert time of a pristine pending owner.
+        const pending = createOutboxRow(candidate.RECORD_TYPE, stored(candidate.PAYLOAD_JSON), row.CREATED_AT);
+        requireEvidence(Object.keys(row).every(key => Object.hasOwn(pending, key)
+          || ['ROWID', 'CREATEDTIME', 'MODIFIEDTIME', 'CREATORID'].includes(key))
+          && Object.entries(pending).every(([key, value]) =>
+            row[key] === value || (typeof value === 'number' && row[key] === String(value))));
+        const prior = owners.get(row.OUTBOX_KEY);
+        requireEvidence(!prior || (prior.ROWID === row.ROWID && prior.CREATED_AT === row.CREATED_AT));
+        owners.set(row.OUTBOX_KEY, row);
+      }
+      async function inspect(complete) {
+        const rows = await store.queryBounded(table, 'DEPLOYMENT_KEY', candidates[0].DEPLOYMENT_KEY,
+          'UPDATED_AT', JOURNAL_LIMIT);
+        requireEvidence(rows.length <= expected.size && (!complete || rows.length === expected.size)
+          && new Set(rows.map(row => row.OUTBOX_KEY)).size === rows.length
+          && new Set(rows.map(row => String(row.ROWID))).size === rows.length
+          && [...owners.keys()].every(key => rows.some(row => row.OUTBOX_KEY === key)));
+        rows.forEach(owner);
+      }
+      async function current() {
+        const at = now();
+        requireEvidence(at >= observedAt && at - started <= config.maxSignatureAgeMs);
+        requireEvidence(await boundedRead(signal => authorize({ ...grant, signal }), config.platformTimeoutMs) === true);
+        requireEvidence(isDeepStrictEqual(deploymentRow,
+          await store.unique(config.tables.DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', pin.deploymentId)));
+        requireEvidence(!(await store.queryBounded(receipts, 'DEPLOYMENT_ID', pin.deploymentId,
+          'RECEIVED_AT', 1, { RECEIPT_KIND: 'telnyx_dispute' })).length && await readHold() === null);
+        const end = now();
+        requireEvidence(end >= at && end - started <= config.maxSignatureAgeMs);
+        return true;
+      }
+      requireEvidence(await store.verifyTelnyxOutbox(candidates[0], async () => {
+        await current();
+        await inspect(!write);
+        return true;
+      }) === true);
+      // Use the same exact key and independent provider-identity protocol
+      // as ensureOutboxRow on both sides of one bounded insertRows request.
+      const missing = [];
+      for (const row of candidates) {
+        const saved = await readOutboxOwnership(store, table, row);
+        if (saved) owner(saved);
+        else {
+          requireEvidence(write && !owners.has(row.OUTBOX_KEY));
+          missing.push(row);
+        }
+      }
+      if (missing.length) {
+        let ambiguous;
+        try {
+          await store.insertTelnyxOutboxOnce(missing, async () => {
+            // The host must atomically consume its pinned grant, never key
+            // it by the random owner alone. A cold start cannot reclaim it.
+            grant = Object.freeze({ ...reference, batchOwner: sha256(randomUUID()) });
+            requireEvidence(await boundedRead(signal => reserveBatch({ ...grant, signal }),
+              config.platformTimeoutMs) === true);
+            await recheck();
+            await inspect(false);
+            requireEvidence(missing.every(row => !owners.has(row.OUTBOX_KEY)));
+            return current();
+          });
+        } catch (error) {
+          // A concurrent owner cannot clear a pre-dispatch denial. Only
+          // transport ambiguity permits recovery via the full readback.
+          if (!(error instanceof RevenueDeskError && error.code === 'OUTBOX_WRITE_AMBIGUOUS' && error.ambiguous)) throw error;
+          ambiguous = error;
+        }
+        let incomplete = false;
+        for (const row of candidates) {
+          const saved = await readOutboxOwnership(store, table, row);
+          if (saved) owner(saved);
+          else incomplete = true;
+        }
+        if (incomplete && ambiguous) throw ambiguous;
+        requireEvidence(!incomplete);
+      }
+      requireEvidence(await store.verifyTelnyxOutbox(candidates[0], async () => {
+        await recheck();
+        await current();
+        await inspect(true);
+        const end = now();
+        return end >= observedAt && end - started <= config.maxSignatureAgeMs;
+      }) === true);
+      return Object.freeze({ ...result, status: 'AnalyticsSourcesPendingReportHeld', pending: expected.size });
+    }
+    return Object.freeze({
+      ...(canWrite ? { enqueueReportSources: (...args) => handoff(true, args) } : {}),
+      verifyQueuedSources: (...args) => handoff(false, args),
+    });
+  }
+  if (enqueue) return outboxHandoff();
   if (stopOnly) return stopReader();
   if (automatic) return Object.freeze({ observeAutomaticRestoration: reconcileInventory });
   if (intakeOnly) return Object.freeze({ recordIntake });

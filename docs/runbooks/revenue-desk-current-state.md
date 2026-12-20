@@ -1,5 +1,21 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — reporting after automatic restoration
+
+**v0.5 remains on hold.** The [private reporting handoff](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#stage-a-restored-test-for-analytics)
+staged one deployment and 25 connected calls in a single synthetic
+request. Tests checked the resulting Analytics totals, recovery on a
+fresh worker, rejection of partial results and one submission after
+concurrent attempts. The SDK test used a local transport.
+
+The reporting owner checked Development metadata again. All 39 modeled
+columns were present alongside 28 legacy fields, 17 mandatory. Replaying
+the names and constraints locally blocked both staging and verification
+before any transport. The modeled control passed. Preserve the shared
+queue. Resolve all writers and readers together, prove a durable grant
+and measure the hosted operation before any import. No report, CRM
+change or paid conversion resulted from these checks.
+
 ## December 19, 2026 — linked visit and telephone result
 
 **v0.4 remains on hold.** Development metadata identified an authenticated

@@ -456,5 +456,5 @@ async function ensureOutboxRow(store, config, recordType, fact, createdAt) {
 module.exports = Object.freeze({
   OUTBOX_IMMUTABLE, canonicalJson, createOutboxRow, callFact, deploymentFact, opaqueKeys,
   finalTestResultFact, requireOutboxSyncStatus, sameLegacyReportVersion,
-  ensureOutboxRow, normalizeFactTimestamps, outboxKey, sha256,
+  ensureOutboxRow, readOutboxOwnership, normalizeFactTimestamps, outboxKey, sha256,
 });

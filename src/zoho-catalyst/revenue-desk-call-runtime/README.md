@@ -251,6 +251,49 @@ and can include a minimized baseline. The digest identifies the inventory
 and grants no permission to write. Preparation never queues a row or
 starts a job.
 
+#### Stage a restored test for Analytics
+
+**Private Development code only.** No HTTP route, scheduled worker or
+Analytics import mounts this operation. The retained outbox fails the
+[physical contract](../revenue-desk-analytics/RUNBOOK.md#check-whether-the-outbox-can-accept-a-new-row).
+Keep all imports off. Do not fill legacy fields, drop columns or repoint
+one writer. Preserve all existing owners.
+
+1. After automatic cutoff, verify restoration and review the signed
+   inventory. Require complete intake for every connection. Use the
+   private Development runtime with dry-run mail, a fixed project,
+   frozen SDK configuration and strict administrator scope. This is a
+   privileged host. Restrict who can invoke it and keep it separate
+   from the operator application. Verify the import hold independently.
+2. Add `enqueueForInventoryDigest` and `authorize` to the original
+   inventory inputs with `automaticRestoration`. The authorizer must
+   verify the current permission, scope, project, deployment, source
+   revision, inventory and import hold. Honor the cancellation signal.
+   Without `reserveBatch` the only operation is `verifyQueuedSources()`.
+3. For a separately approved write, supply `reserveBatch`. Atomically
+   bind the grant to the supplied random `batchOwner` once, using the
+   grant as the unique key. Return true only on definite acquisition.
+   When given an owner, `authorize` must independently confirm that
+   exact reservation. A mutable flag or process memory cannot do this
+   across workers. This host binding still requires native qualification.
+4. Invoke `enqueueReportSources()` without arguments. The service
+   compares each version and outbox key. It submits only missing
+   deployment and call rows in one bounded [multi-row request](https://docs.catalyst.zoho.com/en/sdk/nodejs/v2/cloud-scale/data-store/insert-rows/).
+   Do not assume atomic success. A complete readback of unchanged
+   Pending rows yields `AnalyticsSourcesPendingReportHeld`. Treat the
+   result as a staging check only. Keep final facts and CRM separate.
+5. After a timeout or partial batch, keep consumers disabled and use
+   a new reader without a reservation capability. Check every owner
+   before considering recovery. Never reuse the grant or delete a
+   partial batch. On drift, disable the private writer and preserve the
+   original evidence for reconciliation.
+
+Test zero, two and 25 connections, duplicate workers, a dropped reply,
+a successful response with a partial readback, and an import starting
+during verification. Measure the real request size, operation budget
+and elapsed time before enabling a hosted run. Confirm both CRM and
+the final result table remain unchanged.
+
 Before a separately approved native sync, hold all import triggers while
 staging the complete reviewed cohort. Reconcile each outbox key and provider
 version against independent readback. A matching existing row keeps its

@@ -1,5 +1,6 @@
 'use strict';
 
+const { Readable } = require('node:stream');
 const { RevenueDeskError, invariant } = require('./errors');
 
 const TABLE_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
@@ -7,6 +8,8 @@ const COLUMN_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
 const ROW_ID_PATTERN = /^[0-9]{1,30}$/;
 const MAX_STATEMENT_BYTES = 65_536;
 const MAX_ROW_BYTES = 48_000;
+// A closed cohort must fit one bounded request. Never split a rejected batch.
+const MAX_OUTBOX_BATCH_BYTES = 512 * 1024;
 // Catalyst permits at most five WHERE conditions. Conditional updates always
 // spend one on ROWID, leaving four explicit compare-and-swap predicates.
 const MAX_CONDITIONAL_UPDATE_PREDICATES = 4;
@@ -321,6 +324,64 @@ function createStore(app, config, tables) {
     return { row: readback, inserted: !insertError };
   }
 
+  // The private Telnyx handoff pins the same Development target even on
+  // read-only recovery or a replay for which no new row needs inserting.
+  async function telnyxOutboxTarget(rows) {
+    const project = app.config;
+    const credential = app.credential;
+    const bound = () => !readOnly && config.mailMode === 'dry_run'
+      && config.tables?.ANALYTICS_OUTBOX_TABLE === OUTBOX_TABLE
+      && project === app.config && Object.isFrozen(project) && project?.projectId === config.projectId
+      && project?.environment?.toLowerCase() === 'development' && credential === app.credential
+      && credential?.strictScope === true && credential.getCurrentUser() === 'admin';
+    invariant(bound() && Array.isArray(rows) && rows.length > 0 && rows.length < 100,
+      'TELNYX_EVIDENCE_HELD', 'Development handoff is unavailable.');
+    const data = Array.from(rows, row => validateRow(row));
+    const [first] = data;
+    invariant(new Set(data.map(row => row.OUTBOX_KEY)).size === data.length
+      && data.every(row => row.ROW_SCHEMA_VERSION === 2 && row.ENVIRONMENT === 'development'
+        && row.SOURCE_REVISION === config.sourceRevision && row.ENGAGEMENT_TYPE === 'free_test'
+        && row.DEPLOYMENT_KEY === first.DEPLOYMENT_KEY && row.CLIENT_KEY === first.CLIENT_KEY
+        && row.CONFIGURATION_VERSION === first.CONFIGURATION_VERSION
+        && row.SYNC_STATUS === 'Pending' && ['call', 'deployment'].includes(row.RECORD_TYPE)
+        && Object.keys(row).length === OUTBOX_V2_COLUMNS.size && Object.keys(row).every(k => OUTBOX_V2_COLUMNS.has(k))),
+    'TELNYX_EVIDENCE_HELD', 'Development batch changed.');
+    const target = await verifiedOutboxTarget(app, config, tableName(OUTBOX_TABLE), first);
+    const requester = target.requester;
+    const stillBound = () => bound() && target.identifier === OUTBOX_TABLE
+      && requester === target.requester && requester?.app === app && typeof requester.send === 'function';
+    invariant(stillBound(), 'TELNYX_EVIDENCE_HELD', 'Development handoff changed.');
+    return { data, requester, stillBound };
+  }
+
+  async function verifyTelnyxOutbox(row, readback) {
+    const { stillBound } = await telnyxOutboxTarget([row]);
+    invariant(typeof readback === 'function' && await readback() === true && stillBound(),
+      'TELNYX_EVIDENCE_HELD', 'Development readback changed.');
+    return true;
+  }
+
+  // SDK 3.4.0 uses the same array body for insertRow and insertRows but
+  // retries JSON writes on socket errors. Stream once, then verify each
+  // owner independently. A partial commit must never trigger a second POST.
+  async function insertTelnyxOutboxOnce(rows, beforeDispatch) {
+    const { data, requester, stillBound } = await telnyxOutboxTarget(rows);
+    const bytes = Buffer.from(JSON.stringify(data));
+    invariant(bytes.length <= MAX_OUTBOX_BATCH_BYTES, 'TELNYX_EVIDENCE_HELD', 'Development batch is too large.');
+    const request = {
+      method: 'POST', path: '/table/' + OUTBOX_TABLE + '/row', catalyst: true, user: 'user',
+      type: 'raw', data: Readable.from([bytes]),
+      headers: { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) },
+    };
+    invariant(typeof beforeDispatch === 'function' && await beforeDispatch() === true && stillBound(),
+      'TELNYX_EVIDENCE_HELD', 'Development handoff changed.');
+    try {
+      await withTimeout(() => requester.send(request), config.platformTimeoutMs, true);
+    } catch {
+      throw new RevenueDeskError('OUTBOX_WRITE_AMBIGUOUS', 'Outbox insert requires readback.', { ambiguous: true });
+    }
+  }
+
   async function conditionalUpdate(table, rowId, patch, expected) {
     invariant(!readOnly, 'PRODUCTION_DARK',
       'Production Data Store writes are disabled.', { httpStatus: 503 });
@@ -396,7 +457,7 @@ function createStore(app, config, tables) {
 
   return Object.freeze({
     query, queryBounded, unique, hasTelnyxAdmissionBlocker, uniqueOutboxProviderIdentity,
-    insert, insertUnique, conditionalUpdate, mutate, readiness,
+    insert, insertUnique, insertTelnyxOutboxOnce, verifyTelnyxOutbox, conditionalUpdate, mutate, readiness,
   });
 }
 
