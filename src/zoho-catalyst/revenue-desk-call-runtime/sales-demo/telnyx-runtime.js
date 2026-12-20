@@ -183,10 +183,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     check(answer.binding === seal('command', 'answer', key, answer.identity, answer.visit,
       release, answer.eventId, answer.initiatedAt, '{}'));
     const address = progress.address(answer.visit, answer.revision);
-    const assigned = await progress.load(address, 'assigned');
+    const { assigned, prepared } = await progress.loadVisit(address);
     if (assigned === null && event?.type === 'call.answered'
       && now() < answer.initiatedAt + watchdog.maxStepMs) throw new AssignmentPending();
-    check(assigned === key && await progress.load(address, 'prepared') === answer.prepared);
+    check(assigned === key && prepared === answer.prepared);
     return { answer, legRef };
   }
 

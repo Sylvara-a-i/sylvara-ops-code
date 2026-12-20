@@ -255,7 +255,11 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
   // Recover only the catalog entry committed by the original private link.
   // A current tablet visit alone never authorizes an incoming call.
   async function recoverAssignment({ visit, revision }) {
-    const { scope, link } = await currentWithLink(tablet.auditor, operator, projectId, now, timeoutMs, revision);
+    const snapshot = await currentWithLink(tablet.auditor, operator, projectId, now, timeoutMs, revision);
+    return verifySnapshot(snapshot, visit, revision);
+  }
+
+  async function verifySnapshot({ scope, link }, visit, revision) {
     check(scope.revision === revision);
     const plan = linkedPlan(scope, visit, link);
     check(now() < plan.route.expiresAt);
@@ -282,14 +286,14 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
   }
 
   async function incomingVisit(caller, line, at) {
-    const { scope, link } = await currentWithLink(tablet.auditor, operator, projectId, now, timeoutMs);
-    const visit = link.visitKey;
-    const plan = await recoverAssignment({ visit, revision: scope.revision });
+    const snapshot = await currentWithLink(tablet.auditor, operator, projectId, now, timeoutMs);
+    const { scope, link: { visitKey: visit } } = snapshot;
+    const plan = await verifySnapshot(snapshot, visit, scope.revision);
     check(plan.route.testCaller === caller && plan.route.receivingLine === line);
     const address = progress.address(visit, scope.revision);
-    const prepared = await progress.load(address, 'prepared');
+    const { prepared, assigned } = await progress.loadVisit(address);
     check(Number.isSafeInteger(prepared) && prepared <= at);
-    return { plan, visit, prepared, assigned: await progress.load(address, 'assigned') };
+    return { plan, visit, prepared, assigned };
   }
 
   async function recoverIncoming(caller, line, at) {

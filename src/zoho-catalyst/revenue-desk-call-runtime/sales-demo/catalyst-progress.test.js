@@ -351,10 +351,11 @@ test('one fresh batch per group restores unordered observations and rechecks all
   const f = fixture();
   const peer = f.open();
   const groups = {
+    visit: ['prepared', 'assigned'],
     call: ['playback', 'playing', 'gather', 'digit', 'started', 'created', 'ended', 'hangup', 'intake'],
     mail: ['mail_claim', 'mail_result', 'mail_inbox', 'mail_office'],
   };
-  for (const stage of ['prepared', 'assigned', 'blocked', 'disconnect']) {
+  for (const stage of ['blocked', 'disconnect']) {
     await f.effects.recordProgress({ callKey, stage, content: encrypt() });
   }
   for (const [group, stages] of Object.entries(groups)) {
@@ -379,7 +380,7 @@ test('one fresh batch per group restores unordered observations and rechecks all
     const result = await read();
     assert.deepEqual(result, expected);
     assert.deepEqual(f.reads.slice(start, start + chunks.length), chunks);
-    assert.deepEqual(f.reads.slice(start).map(keys => keys.length), group === 'call' ? [5, 4, 2, 2, 2] : [4]);
+    assert.deepEqual(f.reads.slice(start).map(keys => keys.length), group === 'call' ? [5, 4, 2, 2, 2] : [stages.length]);
     assert.ok(Object.isFrozen(result) && Object.values(result).every(value =>
       Object.isFrozen(value) && (!value.command || Object.isFrozen(value.command))));
     assert.deepEqual(await peer.readProgressBatch({ callKey: 'call_' + hex('f'), group }),

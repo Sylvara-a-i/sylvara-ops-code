@@ -53,6 +53,14 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
     return value;
   }
 
+  async function loadVisit(visitAddress) {
+    const rows = await effects.readProgressBatch({ callKey: visitAddress, group: 'visit' });
+    return {
+      prepared: observation(visitAddress, rows, 'prepared'),
+      assigned: observation(visitAddress, rows, 'assigned'),
+    };
+  }
+
   async function loadMail(callKey) {
     const rows = await effects.readProgressBatch({ callKey, group: 'mail' });
     return {
@@ -216,7 +224,7 @@ function createProgress({ effects, seal, release, step, put, voice, ledger, inde
     return { playback, playing, gather, start, created, ended, hangup, intake };
   }
 
-  return Object.freeze({ address, load, loadMail, terminal, save, requireClear, requireWarningTarget, accepted, hydrate,
+  return Object.freeze({ address, load, loadVisit, loadMail, terminal, save, requireClear, requireWarningTarget, accepted, hydrate,
     ...(typeof effects.readTerminalCommand === 'function' ? { command: effects.readTerminalCommand } : {}) });
 }
 
