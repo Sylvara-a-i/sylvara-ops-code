@@ -8,7 +8,7 @@ const { createRuntimeService, loadDeployment, resolverMetadata } = require('../l
 const { queryClientReport, isClientCallDetails, isTelnyxDraftDetails, telnyxDraftSnapshot,
   telnyxDraftCallbackRequests } = require('../lib/reporting');
 const { projectRawUsageEvidence } = require('../lib/raw-usage-evidence');
-const { createCatalystStore } = require('../lib/catalyst-store');
+const { createCatalystStore, createTelnyxFinalStore } = require('../lib/catalyst-store');
 const { keyedDigest } = require('../lib/security');
 const { DEPLOYMENT_CAS_FIELDS } = require('../lib/route-control-service');
 const { authorizationReceiptRow } = require('../lib/approval-control');
@@ -32,6 +32,8 @@ const { createReportCheckpointReattestor } =
   require('../../../../revenue-desk-analytics/tools/reattest-report-checkpoints');
 const { createRestoredBatchReservation } =
   require('../../../../revenue-desk-analytics/tools/create-restored-batch-reservation');
+const { createRestoredFinalHandoff } =
+  require('../../../../revenue-desk-analytics/tools/create-restored-final-handoff');
 const { factRowsetDigest, readbackRowsetDigest } = require('../../../../revenue-desk-analytics/tools/build-free-test-report');
 const { parseReportSummary, reportSummaryPatch } =
   require('../../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/report-summary');
@@ -3206,6 +3208,7 @@ async function pendingHandoff(size = 1, { noIntake = false, holdStop = false, ma
       assert.equal(req.path, '/table/' + target + '/row');
       assert.equal(req.type, 'raw');
       const chunks = [];
+      await state.outboxLogin?.();
       for await (const chunk of req.data) chunks.push(chunk);
       const bytes = Buffer.concat(chunks);
       assert.equal(req.headers['Content-Length'], String(bytes.length));
@@ -3614,22 +3617,213 @@ function physicalReservation(t, phase) {
       },
     });
   });
-  state.bind = (readOnly = false, settings = {}) => createRestoredBatchReservation({
+  state.options = (readOnly = false, settings = {}) => ({
     config, grant, reader, ...(!readOnly ? { writer } : {}), now: () => f.clock.value,
     readAccess(request, signal) {
       assert.equal(signal.aborted, false);
       const proof = { ...request, observedAt: f.clock.value, expiresAt: f.clock.value + 60_000,
         grant: structuredClone(grant), active: state.active, importsHeld: true,
         uniqueEventKey: true, encryptedAudit: true, readerSelectOnly: true,
-        ...(request.mode === 'verify' ? { writerDisabled: true, archivedRowId: state.archivedRowId,
-          archivedFingerprint: state.archivedFingerprint }
+        ...(request.mode.startsWith('verify') ? { writerDisabled: true, archivedRowId: state.archivedRowId,
+          archivedFingerprint: state.archivedFingerprint,
+          ...(request.mode === 'verify_final' ? { archivedFinalRowId: state.archivedFinalRowId } : {}) }
           : { writerInsertOnly: true }) };
       state.change?.(proof);
       return proof;
     }, ...settings,
   });
+  state.bind = (...args) => createRestoredBatchReservation(state.options(...args));
   return state;
 }
+
+async function finalHandoff(t, size = 1, manual = false) {
+  const phase = await pendingHandoff(size, { manualStop: manual });
+  const { f, rows, state, app, journal, restoration, inventoryDigest } = phase;
+  const input = manual ? { ...journal, manualRestoration: restoration } : journal;
+  const inventory = manual ? input : { ...journal, automaticRestoration: restoration };
+  const sources = await closedSources(f, [], input, { inventoryDigest });
+  const prepared = await sources.service.prepareFinalSources();
+  const receipt = physicalReservation(t, phase);
+  Object.assign(receipt.grant, { grantDigest: id('one separate final grant'),
+    settlementDigest: prepared.settlementDigest, finalSourceDigest: prepared.finalSourceDigest });
+  state.onWrite = () => {
+    const [row] = rows;
+    if (row) {
+      receipt.archivedFinalRowId = row.ROWID;
+      sources.batch.store.rows.push(structuredClone(row));
+    }
+  };
+  const bind = (cold = false, changes = {}) => createRestoredFinalHandoff({
+    ...receipt.options(cold), outboxApp: app, runtimeStore: f.host.store, analyticsStore: sources.batch.store,
+    inventory, readCompleteScope: sources.reads.read, ...changes,
+  });
+  return { ...phase, inventory, sources, prepared, receipt, bind };
+}
+
+test('a reviewed final stages once after settlement, recovers cold and reaches the existing importer', async t => {
+  for (const [size, manual] of [[0, false], [2, true], [25, false]]) {
+    await t.test(String(size), async child => {
+      const { f, rows, state, sources, receipt, prepared, bind } = await finalHandoff(child, size, manual);
+      const initial = [...sources.batch.submissions];
+      state.lost = 1;
+      const writer = bind();
+      assert.deepEqual(Object.keys(writer), ['stageFinal']);
+      const expected = { status: 'FinalResultPendingReportHeld', finalSourceDigest: prepared.finalSourceDigest };
+      assert.deepEqual(await writer.stageFinal(), expected);
+      assert.equal(receipt.commits, 1);
+      assert.deepEqual(state.sizes, [1]);
+      assert.equal(rows[0].RECORD_TYPE, 'final_test_result');
+      assert.equal(rows[0].PAYLOAD_HASH, prepared.finalResultCandidate.PAYLOAD_HASH);
+      assert.deepEqual(sources.batch.submissions, initial);
+      assert.equal(f.rows('OPERATION_TABLE').length, 0);
+      await assert.rejects(writer.stageFinal(), evidenceHeld);
+      await assert.rejects(bind().stageFinal(), evidenceHeld);
+      const cold = bind(true);
+      assert.deepEqual(Object.keys(cold), ['verifyPendingFinal']);
+      assert.deepEqual(await cold.verifyPendingFinal(), expected);
+      assert.equal(state.attempts, 1);
+      assert.equal(receipt.posts, 1);
+      await assert.rejects(sources.service.prepareFinalSources(), evidenceHeld);
+      // Explicitly run the controlled synthetic importer on the saved row.
+      assert.equal(await sources.batch.sync([]), 'Idle');
+      assert.equal(sources.batch.tables.get('final_test_result').size, 1);
+      await assert.rejects(cold.verifyPendingFinal(), evidenceHeld);
+    });
+  }
+});
+
+test('a reviewed final cannot use the deployment writer or stage call rows through its own transport', async t => {
+  const { f, app, prepared, sources, receipt, state, bind } = await finalHandoff(t);
+  const { config, store } = f.host;
+  const final = createTelnyxFinalStore(app, config, true);
+  const projection = sources.batch.store.rows.find(row => row.RECORD_TYPE === 'call');
+  const call = createOutboxRow('call', JSON.parse(projection.PAYLOAD_JSON), projection.CREATED_AT);
+  await assert.rejects(store.insertTelnyxOutboxOnce([prepared.finalResultCandidate], assert.fail, assert.fail), evidenceHeld);
+  await assert.rejects(final.insertFinalOnce(call, assert.fail, assert.fail), evidenceHeld);
+  assert.equal(createTelnyxFinalStore(app, config).insertFinalOnce, undefined);
+  assert.throws(() => receipt.bind(), evidenceHeld);
+  await assert.rejects(bind().stageFinal(prepared), evidenceHeld);
+  assert.equal(receipt.posts + state.attempts, 0);
+});
+
+test('a reviewed final holds stale approval, authority and source drift before any final bytes', async t => {
+  for (const fault of ['settlementDigest', 'finalSourceDigest', 'schema', 'restoration', 'scope', 'withdrawn',
+    'receipt', 'history', 'call', 'analytics', 'expired', 'timeout']) {
+    await t.test(fault, { timeout: 5000 }, async child => {
+      const { f, columns, inventory, sources, receipt, rows, state, bind } = await finalHandoff(child);
+      if (fault.endsWith('Digest')) receipt.grant[fault] = id('different review');
+      if (fault === 'schema') columns.pop();
+      if (fault === 'restoration') inventory.automaticRestoration.readRestoration = () => [];
+      if (fault === 'scope') receipt.change = proof => { proof.mode = 'stage'; };
+      const resume = Promise.withResolvers();
+      const ended = Promise.withResolvers();
+      const changes = {};
+      if (fault === 'timeout') changes.config = Object.freeze({ ...f.host.config, platformTimeoutMs: 100 });
+      state.outboxLogin = async () => {
+        if (fault === 'expired') f.clock.value += 60_000;
+        if (fault === 'withdrawn') receipt.active = false;
+        if (fault === 'receipt') receipt.db.exec('UPDATE RevenueDeskEventReceipts SET ROWID = 44');
+        if (fault === 'history') sources.batch.store.rows.find(r => r.RECORD_TYPE === 'call').SYNC_STATUS = 'Pending';
+        if (fault === 'call') f.rows('CANONICAL_CALL_TABLE')[0].CALL_VERSION++;
+        if (fault === 'analytics') sources.reads.data.call.length = 0;
+        if (fault === 'timeout') { await resume.promise; ended.resolve(); }
+      };
+      try { await assert.rejects(bind(false, changes).stageFinal(), evidenceHeld); }
+      finally { resume.resolve(); }
+      if (fault === 'timeout') {
+        await ended.promise;
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      assert.equal(receipt.posts, ['settlementDigest', 'finalSourceDigest', 'schema', 'restoration', 'scope']
+        .includes(fault) ? 0 : 1);
+      assert.deepEqual(state.sizes, []);
+      assert.deepEqual(rows, []);
+    });
+  }
+});
+
+test('a reviewed final keeps one winner and rejects cold drift or an incomplete result', async t => {
+  const { receipt, state, rows, sources, bind } = await finalHandoff(t);
+  const barrier = Promise.withResolvers();
+  let logins = 0;
+  receipt.login = () => {
+    if (++logins === 2) barrier.resolve();
+    return barrier.promise;
+  };
+  const attempts = await Promise.allSettled([bind().stageFinal(), bind().stageFinal()]);
+  assert.equal(attempts.filter(result => result.status === 'fulfilled').length, 1);
+  assert.equal(receipt.commits, 1);
+  assert.equal(state.attempts, 1);
+  const cold = () => bind(true).verifyPendingFinal();
+  await cold();
+  const saved = rows[0];
+  const history = sources.batch.store.rows;
+  const pending = history.pop();
+  await assert.rejects(cold(), evidenceHeld);
+  history.push(pending, structuredClone(pending));
+  await assert.rejects(cold(), evidenceHeld);
+  history.pop();
+  for (const change of [{ ROWID: '234' }, { ATTEMPT_COUNT: 1 }, { PROVIDER_JOB_ID: '9' },
+    { LAST_ERROR_CODE: 'held' }, { PAYLOAD_HASH: id('different') }, { UPDATED_AT: '2030-05-22T09:01:01.000Z' }]) {
+    const prior = { ...saved };
+    Object.assign(saved, change);
+    Object.assign(pending, change);
+    await assert.rejects(cold(), evidenceHeld);
+    Object.assign(saved, prior);
+    Object.assign(pending, prior);
+  }
+  receipt.archivedFinalRowId = undefined;
+  await assert.rejects(cold(), evidenceHeld);
+  assert.equal(state.attempts, 1);
+  assert.equal(receipt.posts, 2);
+});
+
+test('a reviewed final detects mutations during the last authority read or either physical lookup', async t => {
+  for (const fault of ['call', 'history', 'analytics', 'provider', 'cold']) {
+    await t.test(fault, async child => {
+      const { f, sources, receipt, rows, state, bind } = await finalHandoff(child);
+      const store = f.host.store;
+      const byIdentity = store.uniqueOutboxProviderIdentity.bind(store);
+      store.uniqueOutboxProviderIdentity = async (...args) => {
+        const row = await byIdentity(...args);
+        return fault === 'provider' && row ? { ...row, SYNC_STATUS: 'Claimed', ATTEMPT_COUNT: 1 } : row;
+      };
+      let changed = false;
+      receipt.change = proof => {
+        if (fault === 'cold') {
+          if (proof.mode === 'verify_final' && sources.reads.reads.length) {
+            sources.reads.data.call.length = 0;
+            changed = true;
+          }
+        } else if (state.attempts && !rows.length && !changed) {
+          changed = true;
+          if (fault === 'call') f.rows('CANONICAL_CALL_TABLE')[0].CALL_VERSION++;
+          if (fault === 'history') sources.batch.store.rows.find(r => r.RECORD_TYPE === 'call').SYNC_STATUS = 'Pending';
+          if (fault === 'analytics') sources.reads.data.call.length = 0;
+        }
+      };
+      if (fault === 'cold') {
+        await bind().stageFinal();
+        sources.reads.reads.length = 0;
+        await assert.rejects(bind(true).verifyPendingFinal(), evidenceHeld);
+      } else await assert.rejects(bind().stageFinal(), evidenceHeld);
+      assert.equal(changed, true);
+      assert.equal(rows.length, ['provider', 'cold'].includes(fault) ? 1 : 0);
+    });
+  }
+});
+
+test('a reviewed final never retries a lost send with no independent ownership', async t => {
+  const { state, rows, receipt, bind } = await finalHandoff(t);
+  state.lost = 1;
+  state.accepted = 0;
+  await assert.rejects(bind().stageFinal(), evidenceHeld);
+  await assert.rejects(bind().stageFinal(), evidenceHeld);
+  await assert.rejects(bind(true).verifyPendingFinal(), evidenceHeld);
+  assert.equal(receipt.posts, 1);
+  assert.equal(state.attempts, 1);
+  assert.deepEqual(rows, []);
+});
 
 test('a restored batch has one durable winner even after losing the SDK receipt response', async t => {
   const phase = await pendingHandoff(2, { manualStop: true });

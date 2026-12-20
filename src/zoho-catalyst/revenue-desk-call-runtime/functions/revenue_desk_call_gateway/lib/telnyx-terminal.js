@@ -22,6 +22,16 @@ const JOURNAL_LIMIT = 100; // A full page cannot prove completeness.
 // Keep the exact verified cohort out of receipts and out of serializable
 // results. Only a successful, in-process final read can provide this proof.
 const privateCohorts = new WeakMap();
+const preparedChecks = new WeakMap();
+
+// A final insert can wait on SDK login. Recheck the exact original sources
+// under that transport's deadline without granting any reviewer a writer.
+async function recheckPreparedFinal(result) {
+  const check = preparedChecks.get(result);
+  requireEvidence(check);
+  preparedChecks.delete(result);
+  await check();
+}
 
 function takeTelnyxDraftCohort(result) {
   const cohort = privateCohorts.get(result);
@@ -1234,7 +1244,19 @@ function createTerminalReader(input, runtime) {
         calls: Object.freeze(facts.map(fact => Object.freeze(fact))) }));
       return verified;
     }
-    return prepareFinal ? finalSources(fresh, deployment, facts, sourceSet.sourceVersions, settled, started) : settled;
+    if (!prepareFinal) return settled;
+    const prepared = finalSources(fresh, deployment, facts, sourceSet.sourceVersions, settled, started);
+    preparedChecks.set(prepared, async () => {
+      const [latest] = await Promise.all([
+        settledHistory(partition, expected, started),
+        comparePartition(partition, 'deployment', [deployment], started),
+        comparePartition(partition, 'call', facts, started),
+        comparePartition(partition, 'final_test_result', [], started),
+        recheckClosedInventory(d, deploymentRow, before, started, observedAt),
+      ]);
+      requireEvidence(isDeepStrictEqual(latest, history));
+    });
+    return prepared;
   }
 
   // This inventory pass is read-only. Neither source learns our count, call
@@ -1499,4 +1521,4 @@ function createTerminalReader(input, runtime) {
   return Object.freeze(inventoryOnly ? { reconcileInventory } : { admit, settle });
 }
 
-module.exports = { createTerminalReader, takeTelnyxDraftCohort };
+module.exports = { createTerminalReader, takeTelnyxDraftCohort, recheckPreparedFinal };

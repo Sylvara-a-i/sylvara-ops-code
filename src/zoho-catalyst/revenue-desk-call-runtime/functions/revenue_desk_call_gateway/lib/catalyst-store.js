@@ -164,7 +164,18 @@ function createLaunchQaOperationStore(app, { environment, table, platformTimeout
   return Object.freeze({ unique, insertUnique, mutate });
 }
 
-function createStore(app, config, tables) {
+// Only the private, reviewed post-settlement host can request this transport.
+// Neither the ordinary gateway store nor the first staging batch accepts finals.
+function createTelnyxFinalStore(app, config, withWriter = false) {
+  const transport = createStore(app, config, new Set([OUTBOX_TABLE]), true);
+  return Object.freeze({
+    verifyFinal: transport.verifyTelnyxOutbox,
+    ...(withWriter === true ? { insertFinalOnce: (row, reserve, verify) =>
+      transport.insertTelnyxOutboxOnce([row], reserve, verify) } : {}),
+  });
+}
+
+function createStore(app, config, tables, finalOnly = false) {
   invariant(config.environment === 'development' || config.environment === 'production',
     'INVALID_RUNTIME_CONFIGURATION', 'Catalyst store environment is invalid.', { httpStatus: 503 });
   const readOnly = config.environment === 'production';
@@ -336,7 +347,8 @@ function createStore(app, config, tables) {
       && project === app.config && Object.isFrozen(project) && project?.projectId === config.projectId
       && project?.environment?.toLowerCase() === 'development' && credential === app.credential
       && credential?.strictScope === true && credential.getCurrentUser() === 'admin';
-    invariant(bound() && Array.isArray(rows) && rows.length > 0 && rows.length < 100,
+    invariant(bound() && Array.isArray(rows) && rows.length > 0 && rows.length < 100
+      && (!finalOnly || rows.length === 1),
       'TELNYX_EVIDENCE_HELD', 'Development handoff is unavailable.');
     const data = Array.from(rows, row => validateRow(row));
     const [first] = data;
@@ -345,7 +357,8 @@ function createStore(app, config, tables) {
         && row.SOURCE_REVISION === config.sourceRevision && row.ENGAGEMENT_TYPE === 'free_test'
         && row.DEPLOYMENT_KEY === first.DEPLOYMENT_KEY && row.CLIENT_KEY === first.CLIENT_KEY
         && row.CONFIGURATION_VERSION === first.CONFIGURATION_VERSION
-        && row.SYNC_STATUS === 'Pending' && ['call', 'deployment'].includes(row.RECORD_TYPE)
+        && row.SYNC_STATUS === 'Pending' && (finalOnly ? row.RECORD_TYPE === 'final_test_result'
+          : ['call', 'deployment'].includes(row.RECORD_TYPE))
         && Object.keys(row).length === OUTBOX_V2_COLUMNS.size && Object.keys(row).every(k => OUTBOX_V2_COLUMNS.has(k))),
     'TELNYX_EVIDENCE_HELD', 'Development batch changed.');
     const target = await verifiedOutboxTarget(app, config, tableName(OUTBOX_TABLE), first);
@@ -490,6 +503,7 @@ function createStore(app, config, tables) {
 
 module.exports = {
   createCatalystStore,
+  createTelnyxFinalStore,
   createLaunchQaOperationStore,
   unwrapRows,
   sqlValue,

@@ -1,5 +1,26 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Stage one reconciled final result
+
+The reporting owner connected [private final staging](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#stage-the-reviewed-final-result)
+to the restored call inventory, settled history and reviewed source.
+One separate authorization allows a single attempt. After a lost reply,
+a fresh reader checks the archived winner and the exact pending row
+without writing again.
+
+Synthetic cases with zero, two and 25 calls reached the test importer.
+Stale history, changed permissions and conflicting identities held the
+result for review. Verify the independent roles, timing and recovery on
+one isolated Development Journey. No hosted staging, import, CRM change
+or report delivery occurred.
+
+## December 20, 2026 — Development visit and call lookups
+
+The demo owner ran the two-key visit lookup and four-key call lookup
+in the Development console using absent synthetic keys. Both queries
+returned zero rows. This confirms the query syntax. Matching records,
+worker access and elapsed time still require hosted verification.
+
 ## December 20, 2026 — Private settlement worker
 
 The [separate Development Job](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-settlement-after-the-call)
