@@ -1318,6 +1318,57 @@ call, ambiguous result or missing signed terminal event. A physical status
 check cannot settle a request. Qualify provider hard limits and loss of
 controller behavior independently.
 
+### Private Development voice worker
+
+The [private worker](development-voice-host.js) joins the signed callbacks
+to an existing, independently assigned visit. It is disabled by default.
+Build its isolated source library with `voice_host_files()` from the
+[Development builder](../scripts/build-demo-job.py). The library has no
+standalone route, account binding or credentials. The operator, the alias
+receiver and the challenge sender remain separate. Never mount the rehearsal
+server or pass its synthetic mode to a Development function.
+
+In a reviewed private host, call `createDevelopmentVoiceHost(settings)`
+for one fixed operator, revision, project and visit. Bind only `callback`
+to the two exact signed paths. Schedule `inspect()` independently of webhook
+delivery. Keep `reconcileTerminal()` private for an already assigned call
+with delayed final evidence. Neither accepts arguments. No worker can create
+an assignment. Every invocation opens a fresh local view and closes it on
+exit. The shared store owns the original call, command and delivery claims.
+
+Before installing or spending any test allowance, verify all of these.
+
+1. Match the frozen plan, caller, line and release to the assigned visit.
+   Use a dedicated `development_voice_v04` read approval. Keep its managed
+   account reader separate from the command connection. The latter must
+   expose only `prepare(signal)` returning a single-attempt sender bound
+   to the approved Telnyx account and API origin. Honor the abort signal.
+   Never follow redirects or repeat a command after a timeout.
+2. Bind `readPermit` to a separate, revocable internal test decision covering
+   the selector, account, connections, cost, time bounds, monitor and
+   restoration plan. It must return exactly one verified record. Keep
+   the monitor able to observe and end the original leg through closeout.
+   Verify the independent caller consent, assistant version and final
+   confirmation readers. No input from the assistant can grant consent.
+3. Verify separate Catalyst write and audit identities and the actual
+   operator journal reader. Only the visit-bound alias sender can submit
+   the notification. Keep key material, private SDK settings and permit
+   receipts out of the library and logs. Verify supported Node SQLite and
+   SDK versions on a clean worker before routing.
+4. Delay a command lookup and withdraw the permit, stop the visit, change
+   consent or end the leg. Require no assistant start. Deny new commands
+   while preserving the single independently verified disconnect. Delay
+   Mail authorization and repeat the withdrawal. Verify no dispatch.
+5. Repeat a terminal event and a signed arrival across fresh workers.
+   Verify one matching service request and notification, the corrected
+   number on the current tablet and a separately verified alias arrival.
+   A lost submission reply stays spent. Check independent delivery and
+   acknowledgment separately. Measure cold latency and actual call costs.
+
+On a discrepancy, withdraw new admissions, independently confirm physical
+disconnect, restore prior handling and retain every claim for reconciliation.
+The prior practice package remains available without carrier or Mail access.
+
 ### Storage and hosting boundary
 
 [Catalyst effects](catalyst-effects.js) requires separate Development writer and audit SDK clients. The verified Development limit is two unique varchar columns. On `DemoVoiceEffectsV1` enforce uniqueness on `OPERATION_KEY` and `CALL_KEY`. For admission and provider commands reserve the visit and call first, then use a companion row with domain-separated leg and receipt digests in those same two unique columns. The second row binds the first row's seal and owner. Each insert requires independent readback. A missing or mismatched half blocks dispatch and consumes the primary claim pending review. Never complete a partial pair on replay. Requests and notification claims need one row each. Requalify both operations under contention before routing a call.

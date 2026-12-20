@@ -15,10 +15,10 @@ function openLedger(filename, now, verifyPair) {
   return createLedger(filename, now, verifyPair);
 }
 
-// Only the receipt reader may use disposable state. Reconstruct every fact
-// from independent records on each lookup, including after a failed read.
+// A cold Development worker reconstructs facts from the shared claims and
+// sealed progress records. This cache can never confer a dispatch right.
 // The durable ledger used for rehearsal never falls back to this database.
-async function withReceiptView(now, verifyPair, read) {
+async function withWorkerView(now, verifyPair, read) {
   const ledger = createLedger(':memory:', now, verifyPair);
   try { return await read(ledger); }
   finally { ledger.close(); }
@@ -347,4 +347,4 @@ function createLedger(filename, now, verifyPair) {
     close: () => db.close() });
 }
 
-module.exports = { openLedger, withReceiptView, check };
+module.exports = { openLedger, withReceiptView: withWorkerView, withWorkerView, check };

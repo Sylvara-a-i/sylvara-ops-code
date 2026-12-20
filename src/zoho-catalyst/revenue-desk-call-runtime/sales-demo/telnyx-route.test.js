@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { generateKeyPairSync, randomBytes, randomUUID, sign } = require('node:crypto');
-const { bindTelnyxReadback, createTelnyxRouteReader, routeConfigurationDigest } = require('./telnyx-route');
+const { bindTelnyxReadback, bindVoiceReadback, createTelnyxRouteReader, routeConfigurationDigest } = require('./telnyx-route');
 const { receptionistTemplate, finalIntakeTool } = require('./telnyx-template');
 const { preparePlan } = require('./evidence');
 const { company, fixture, NOW, keySecret, origin } = require('./demo-fixture');
@@ -113,6 +113,116 @@ function worker(f) {
     } };
   return { telnyx, connection, commands, privateKey, proofs };
 }
+
+function voiceFixture() {
+  const mode = 'development_voice_v04';
+  const inboundWebhookUrl = 'https://example.development.catalystserverless.com/server/demo_voice/admit';
+  const f = setup({ mode, route: { ...route, inboundWebhookUrl } });
+  const { telnyx, connection, commands } = worker(f);
+  telnyx.tablet = { readApproval: () => [] };
+  const options = { mode, keySecret, timeoutMs: 300, now: f.options.now, readConfirmation: () => [], telnyx };
+  const send = telnyx.request;
+  telnyx.request = async (input, recheck) => {
+    await f.state.beforeSend?.();
+    await recheck();
+    return send(input);
+  };
+  const bind = () => bindVoiceReadback(options);
+  const packet = (action, signal = AbortSignal.timeout(1000)) => ({ method: 'POST',
+    path: '/v2/calls/v3%3Asynthetic/actions/' + action, body: { command_id: randomUUID() }, signal });
+  return { ...f, options, bind, telnyx, connection, commands, packet };
+}
+
+test('Development voice pins one purpose, one account and separate command and evidence readers', async () => {
+  const f = voiceFixture();
+  for (const patch of [{ mode: 'offline_synthetic_v04' }, { mailReaderOnly: true },
+    { readConfirmation: f.telnyx.readConsent }, { readConfirmation: f.telnyx.tablet.readApproval }]) {
+    assert.throws(() => bindVoiceReadback({ ...f.options, ...patch }));
+  }
+  for (const patch of [{ readRoute: f.read }, { request: f.connection.fetch },
+    { readConversation: () => [] }, { watchdog: { ...f.telnyx.watchdog, get: f.read } },
+    { callIndex: { ...f.telnyx.callIndex, get: f.read } }]) {
+    assert.throws(() => bindVoiceReadback({ ...f.options, telnyx: { ...f.telnyx, ...patch } }));
+  }
+  for (const mode of ['offline_synthetic_v04', 'development_receipt_v04', 'development_alias_v04',
+    'development_assignment_v04']) {
+    f.approval.mode = mode;
+    assert.deepEqual(await f.bind().readRoute(ref), []);
+  }
+  assert.deepEqual(f.calls, []);
+  const reader = f.bind();
+  assert.ok(Object.isFrozen(reader) && Object.isFrozen(reader.callIndex) && Object.isFrozen(reader.watchdog));
+  assert.deepEqual(Object.keys(reader).sort(), ['callIndex', 'current', 'readConsent', 'readRoute', 'request', 'watchdog']);
+  assert.throws(() => reader.watchdog.get({ method: 'GET', path: '/v2/connections/other/active_calls' }));
+  assert.throws(() => reader.callIndex.get({ method: 'GET', path: '/v2/calls/call' }));
+  await assert.rejects(reader.request(f.packet('answer')));
+  assert.deepEqual(f.commands, []);
+});
+
+test('Development voice rechecks the pinned approval before handoff and again after credential lookup', async () => {
+  for (const action of ['answer', 'playback_start', 'gather', 'ai_assistant_start']) {
+    const f = voiceFixture();
+    const reader = f.bind();
+    const [result] = await reader.readRoute(ref);
+    assert.equal(result.visitKey, ref.visitKey);
+    assert.equal(result.recheckApproval, undefined);
+    assert.equal(f.calls.length, 8);
+    assert.equal(f.observations.length, 2);
+    f.state.beforeSend = () => assert.equal(f.observations.length, 3);
+    const { path, body, ...rest } = f.packet(action);
+    await reader.request({ path, body, ...rest });
+    assert.equal(f.observations.length, 4);
+    assert.deepEqual(f.commands, [{ path, body }]);
+  }
+});
+
+test('Development voice rejects non-call commands, route replacements and stale grants without rearming', async () => {
+  const f = voiceFixture();
+  const reader = f.bind();
+  await reader.readRoute(ref);
+  const input = f.packet('answer');
+  for (const patch of [{ method: 'GET' }, { path: '/v2/calls' }, { path: input.path + '?redirect=other' },
+    { path: '/v2/calls/v3%2Fsynthetic/actions/answer' }, { path: input.path.replace('answer', 'transfer') },
+    { path: input.path.replace('answer', 'hangup/extra') }, { signal: AbortSignal.abort() }]) {
+    await assert.rejects(reader.request({ ...input, ...patch }));
+  }
+  assert.equal(f.observations.length, 2);
+  const original = f.approval.noticeSha256;
+  f.approval.noticeSha256 = 'a'.repeat(64);
+  assert.deepEqual(await reader.readRoute(ref), []);
+  f.approval.noticeSha256 = original;
+  await assert.rejects(reader.request(input));
+  assert.deepEqual(f.commands, []);
+});
+
+test('revocation, timeout or expiration during a Development voice dispatch still permits containment', async () => {
+  for (const failure of ['approval', 'expiry', 'credentials', 'reader', 'timeout', 'cancel']) {
+    const f = voiceFixture();
+    const controller = new AbortController();
+    const late = Promise.withResolvers();
+    if (failure === 'expiry') f.approval.expiresAt = NOW + 5000;
+    if (failure === 'timeout') {
+      f.options.timeoutMs = 200;
+      const approval = f.telnyx.readback.readApproval;
+      f.telnyx.readback.readApproval = (...args) => f.observations.length < 2 ? approval(...args) : late.promise;
+    }
+    const reader = f.bind();
+    assert.equal((await reader.readRoute(ref)).length, 1);
+    if (failure === 'approval') f.approval.status = 'revoked';
+    if (failure === 'expiry') f.state.beforeSend = () => { f.state.at = f.approval.expiresAt; };
+    if (failure === 'credentials') f.state.beforeSend = () => { f.approval.status = 'revoked'; };
+    if (failure === 'reader') f.state.beforeSend = () => { f.connection.enabled = false; };
+    if (failure === 'cancel') f.state.beforeSend = () => controller.abort();
+    await assert.rejects(reader.request(f.packet('ai_assistant_start', controller.signal)));
+    late.resolve([f.approval]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.commands, []);
+    delete f.state.beforeSend;
+    const hangup = f.packet('hangup');
+    await reader.request(hangup);
+    assert.deepEqual(f.commands, [{ path: hangup.path, body: hangup.body }]);
+  }
+});
 
 test('managed worker rejects mixed transports, foreign approvals and cross-purpose GETs before I/O', async () => {
   const f = setup();

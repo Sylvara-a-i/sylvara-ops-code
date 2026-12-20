@@ -276,6 +276,51 @@ class DevelopmentBuildTests(unittest.TestCase):
         with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
             builder.alias_host_files()
 
+    def test_voice_library_loads_alone_with_only_the_visit_sender(self):
+        files = builder.voice_host_files()
+        self.assertEqual(files, builder.voice_host_files())
+        self.assertEqual(files.keys(), builder.VOICE_HOST_SOURCES)
+        self.assertIn(builder.RECEIPT_SCHEMA, files)
+        self.assertIn("sales-demo/notifications.js", files)
+        self.assertIn("sales-demo/telnyx-callbacks.js", files)
+        self.assertFalse(any(".." in Path(name).parts or Path(name).is_absolute()
+                             or name.endswith("-binding.json") or name.startswith((
+                                 "sales-demo/lead-", "sales-demo/alias-", "sales-demo/development-job/"))
+                             for name in files))
+        for name in ("index.js", "package.json", "catalyst-config.json", builder.ALIAS_HOST,
+                     builder.OPERATOR_ENTRY, builder.LINKED_READER, "sales-demo/development-receipt-reader.js"):
+            self.assertNotIn(name, files)
+        for library in (builder.alias_host_files(), builder.linked_reader_files()):
+            self.assertNotIn(builder.VOICE_HOST, library)
+            self.assertNotIn(builder.VOICE_MAIL, library)
+        original = builder.linked_source(builder.VOICE_MAIL)
+        prefix = original.split(b"\nfunction createDevelopmentChallengeSender(", 1)[0]
+        self.assertIn(b"require('./alias-challenge-send')", original)
+        self.assertEqual(files[builder.VOICE_MAIL], prefix + b"\nmodule.exports = { createDevelopmentMailSender };\n")
+        self.smoke_library(files, """
+            const assert = require('node:assert/strict');
+            const library = require('./sales-demo/development-voice-host');
+            const mail = require('./sales-demo/development-mail-transport');
+            assert.deepEqual(Reflect.ownKeys(library), ['createDevelopmentVoiceHost']);
+            assert.equal(library.createDevelopmentVoiceHost(), undefined);
+            assert.deepEqual(Reflect.ownKeys(mail), ['createDevelopmentMailSender']);
+            assert.equal(typeof mail.createDevelopmentMailSender, 'function');
+        """)
+
+    def test_voice_library_refuses_export_and_dependency_drift(self):
+        original = builder.linked_source(builder.VOICE_MAIL)
+        for modified in (original + b"\n", original.replace(b"./alias-challenge-send", b"./other"),
+                         b"module.exports = {};\n" + original):
+            with self.assertRaisesRegex(SystemExit, "Unexpected Mail challenge export"):
+                builder.voice_mail_source(modified)
+        for sources in (builder.VOICE_HOST_SOURCES - {builder.RECEIPT_SCHEMA},
+                        builder.VOICE_HOST_SOURCES - {builder.VOICE_MAIL},
+                        builder.VOICE_HOST_SOURCES | {"sales-demo/alias-challenge-send.js"}):
+            with patch.object(builder, "VOICE_HOST_SOURCES", sources), self.assertRaises(SystemExit):
+                builder.voice_host_files()
+        with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
+            builder.voice_host_files()
+
     def test_linked_reader_loads_from_only_its_reviewed_files(self):
         files = builder.linked_reader_files()
         self.assertIn(builder.RECEIPT_SCHEMA, files)
@@ -384,6 +429,8 @@ class DevelopmentBuildTests(unittest.TestCase):
                     self.assertEqual(builder.PROGRESS_ENTRY in names, progress)
                     self.assertEqual(builder.OPERATOR_ENTRY in names, operator)
                     self.assertNotIn(builder.ALIAS_HOST, names)
+                    self.assertNotIn(builder.VOICE_HOST, names)
+                    self.assertNotIn(builder.VOICE_MAIL, names)
                     self.assertEqual("sales-demo/catalyst-effect-records.js" in names, not (enrollment or connection))
                     for isolated in ("development-mail", "development-mail-transport", "alias-review", "alias-webhook",
                                      "alias-challenge-send", "lead-visit"):
