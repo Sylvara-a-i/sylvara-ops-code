@@ -63,6 +63,16 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
     return entries.get(identity);
   }
   const rows = name => store.rows.get(config.tables[name]);
+  // Exercise the real bounded selector for every admission. Only the SDK
+  // transport is substituted, backed by the fixture's durable receipt rows.
+  store.hasTelnyxAdmissionBlocker = createCatalystStore({ datastore() { assert.fail(); },
+    zcql: () => ({ async executeZCQLQuery(statement) {
+      const match = /^SELECT EVENT_KEY FROM RevenueDeskEventReceipts WHERE EVENT_KEY = '(tel_[a-f0-9]{64})' OR EVENT_KEY = '(tel_[a-f0-9]{64})' LIMIT 1$/.exec(statement);
+      assert.ok(match);
+      return rows('EVENT_RECEIPT_TABLE').filter(row => row.EVENT_KEY === match[1] || row.EVENT_KEY === match[2])
+        .slice(0, 1).map(({ EVENT_KEY }) => ({ RevenueDeskEventReceipts: { EVENT_KEY } }));
+    } }),
+  }, config).hasTelnyxAdmissionBlocker;
   const [deployment] = rows('DEPLOYMENT_TABLE');
   const original = company => originalRoute ?? id('original after-hours handling ' + company);
   const verifierRefs = [operatorKey, observerKey].map(key => sha256(key.export({ format: 'der', type: 'spki' })));
@@ -1947,7 +1957,13 @@ test('pre-connection admission rechecks hangup after deployment readback and tim
       if (table === config.tables.DEPLOYMENT_TABLE && ++reads === 2 && interruption === 'disconnect') {
         interrupted = true;
         await f.run(1, { ended: disconnected });
-      } else if (reads === 2 && table === config.tables.EVENT_RECEIPT_TABLE && key.startsWith('tel_')) {
+      }
+      return result;
+    };
+    const blocked = store.hasTelnyxAdmissionBlocker;
+    store.hasTelnyxAdmissionBlocker = async (...keys) => {
+      const result = await blocked(...keys);
+      if (!interrupted && reads === 2) {
         interrupted = true;
         f.clock.value = interruption === 'expiry' ? Date.parse(f.deployment.EXPIRES_AT)
           : f.clock.value + config.maxSignatureAgeMs + 1;
@@ -3178,6 +3194,50 @@ test('private stop interrupts admission before the final seal can be returned', 
   await assert.rejects(f.admit(1), evidenceHeld);
   await assert.rejects(f.run(1), evidenceHeld);
   assert.equal(f.deployment.HANDLED_COUNT + f.calls.length, 0);
+});
+
+for (const replay of [false, true]) {
+  test(`manual hold committed before the last terminal lookup blocks a ${replay ? 'replayed' : 'new'} seal`, async () => {
+    const { f, control } = stopFixture();
+    if (replay) await f.admit();
+    const { store, config } = f.host;
+    const { binding, admissionRef } = f.candidate();
+    const terminalKey = 'tel_' + keyedDigest(config.eventSecret, purpose + '/admission', [binding.accountRef, admissionRef]);
+    const blocked = store.hasTelnyxAdmissionBlocker;
+    store.hasTelnyxAdmissionBlocker = async (stop, ended) => {
+      assert.equal(ended, terminalKey);
+      assert.deepEqual(await control().holdAdmissions(), { status: 'AdmissionsHeld' });
+      return blocked(stop, ended);
+    };
+    await assert.rejects(f.admit(), evidenceHeld);
+    assert.equal(f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_operator_stop').length, 1);
+    assert.equal(f.deployment.HANDLED_COUNT + f.calls.length, 0);
+  });
+}
+
+test('admission holds on an unavailable or uncertain combined lookup without repeating the reservation', async () => {
+  const f = setup();
+  const { store, config } = f.host;
+  const blocked = store.hasTelnyxAdmissionBlocker;
+  delete store.hasTelnyxAdmissionBlocker;
+  await assert.rejects(f.admit(), evidenceHeld);
+  assert.equal(f.receipts.length, 0);
+  let requests = 0;
+  store.hasTelnyxAdmissionBlocker = createCatalystStore({ datastore() { assert.fail(); },
+    zcql: () => ({ async executeZCQLQuery() {
+      if (++requests === 1) throw new Error('lost read response');
+      return null;
+    } }),
+  }, config).hasTelnyxAdmissionBlocker;
+  await assert.rejects(f.admit(), { code: 'CATALYST_QUERY_FAILED' });
+  const reserved = structuredClone(f.receipts);
+  assert.equal(reserved.length, 4);
+  await assert.rejects(f.admit(), { code: 'CATALYST_RESPONSE_INVALID' });
+  assert.equal(requests, 2);
+  assert.deepEqual(f.receipts, reserved);
+  store.hasTelnyxAdmissionBlocker = blocked;
+  assert.equal((await f.admit()).duplicate, true);
+  assert.deepEqual(f.receipts, reserved);
 });
 
 test('private stop survives a new event secret and detects changed receipt ownership', async () => {
