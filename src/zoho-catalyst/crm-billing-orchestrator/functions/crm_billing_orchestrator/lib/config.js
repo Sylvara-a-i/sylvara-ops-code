@@ -2,6 +2,7 @@
 
 const {
   ARTIFACT_DEVELOPMENT_ZAID_HMAC_SHA256,
+  ARTIFACT_OUTBOX_TABLE,
   ARTIFACT_SOURCE_REVISION,
 } = require("./source-revision");
 const {
@@ -14,7 +15,7 @@ const IDENTIFIER = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const PLAN_CODE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const CUSTOMER_PROVISIONING_MODES = new Set(["test_direct_customer"]);
 const OPERATION_TABLE_NAME = "CRMBillingOperations";
-const ANALYTICS_OUTBOX_TABLE_NAME = "AnalyticsSyncOutbox";
+const ANALYTICS_OUTBOX_TABLE_NAME = ARTIFACT_OUTBOX_TABLE;
 const PAID_USAGE_ADDON_UNIT = "minute";
 const PAID_SUBSCRIPTION_STATUS_MAP = Object.freeze({
   future: "Scheduled",

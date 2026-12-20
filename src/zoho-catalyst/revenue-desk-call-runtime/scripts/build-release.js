@@ -334,9 +334,8 @@ function validateArtifact(root) {
   }
 }
 
-function build() {
-  const revision = argument('--revision');
-  const outputValue = argument('--output');
+function build({ revision, outputValue, successor = false }) {
+  if (typeof successor !== 'boolean') throw new Error('Invalid outbox profile.');
   if (!SOURCE_REVISION_PATTERN.test(revision || '')) {
     throw new Error('--revision must be the exact lowercase 40-character release commit SHA.');
   }
@@ -380,6 +379,8 @@ function build() {
     stampSource(stagingRoot, ANALYTICS_STAMP_PATH, '__SYLVARA_UNSTAMPED_SOURCE_REVISION__', revision);
     if(entries.some(entry=>entry.relative===CONTROL_ANALYTICS_STAMP_PATH))
       stampSource(stagingRoot, CONTROL_ANALYTICS_STAMP_PATH, '__SYLVARA_UNSTAMPED_SOURCE_REVISION__', revision);
+    if (successor) require('../../revenue-desk-release/lib/development-outbox')
+      .stampSuccessor(stagingRoot, 'runtime', revision);
     const generated = writeCoreBridges(stagingRoot, entries);
     validateArtifact(stagingRoot);
 
@@ -406,7 +407,7 @@ function build() {
     }
     if (fs.existsSync(outputRoot)) throw new Error('--output appeared during the build.');
     fs.renameSync(stagingRoot, outputRoot);
-    process.stdout.write(`${outputRoot}\n`);
+    return outputRoot;
   } catch (error) {
     fs.rmSync(stagingRoot, { recursive: true, force: true });
     throw error;
@@ -415,12 +416,12 @@ function build() {
 
 if (require.main === module) {
   try {
-    build();
+    process.stdout.write(build({ revision: argument('--revision'), outputValue: argument('--output') }) + '\n');
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : 'Release build failed.'}\n`);
     process.exitCode = 1;
   }
 }
 
-module.exports = { readTree, readBlob, writeCoreBridges, stampSource, validateArtifact,
+module.exports = { build, readTree, readBlob, writeCoreBridges, stampSource, validateArtifact,
   SOURCE_STAMP_PATH, ANALYTICS_STAMP_PATH, CONTROL_ANALYTICS_STAMP_PATH };

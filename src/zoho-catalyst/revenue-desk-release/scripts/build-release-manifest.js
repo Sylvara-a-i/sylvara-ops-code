@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { buildManifest, hashBytes, inspectArtifact } = require('../lib/release-manifest');
+const { PROFILE, successorContract } = require('../lib/development-outbox');
 
 const componentRoot = path.resolve(__dirname, '..');
 const repositoryRoot = path.resolve(componentRoot, '..', '..', '..');
@@ -11,6 +12,7 @@ const profileContracts = Object.freeze({
   'canonical-seven': 'release-contract.json',
   'setup-journey': 'setup-journey-release-contract.json',
   'free-test-journey-core-v1': 'free-test-journey-core-v1-release-contract.json',
+  [PROFILE]: 'release-contract.json',
 });
 const profileNames = Object.freeze(Object.keys(profileContracts));
 
@@ -35,7 +37,7 @@ function git(args, encoding = 'utf8') {
   });
 }
 
-function parseAssignments(items, functionContracts, sourceRevision, sourceTrees) {
+function parseAssignments(items, functionContracts, sourceRevision, sourceTrees, successor) {
   const result = {};
   const expectedNames = functionContracts.map(({ name }) => name);
   const byName = new Map(functionContracts.map((entry) => [entry.name, entry]));
@@ -50,6 +52,7 @@ function parseAssignments(items, functionContracts, sourceRevision, sourceTrees)
       sourceRevision,
       sourceTreeSha256: sourceTrees[name],
       allowedTargets: expectedNames,
+      successor,
     });
   }
   return result;
@@ -91,7 +94,8 @@ function main() {
   const profile = selectedProfiles[0] || 'canonical-seven';
   const contractFile = profileContracts[profile];
   if (!contractFile) throw new Error(`--profile must be one of: ${profileNames.join(', ')}.`);
-  const contract = JSON.parse(fs.readFileSync(path.join(componentRoot, contractFile), 'utf8'));
+  const base = JSON.parse(fs.readFileSync(path.join(componentRoot, contractFile), 'utf8'));
+  const contract = profile === PROFILE ? successorContract(base) : base;
   const revision = value('--source-revision');
   const environment = value('--environment');
   const outputValue = value('--output');
@@ -107,7 +111,7 @@ function main() {
     name, trackedTreeDigest(revision, sourceRoot),
   ]));
   const artifacts = parseAssignments(
-    values('--artifact'), contract.functions, revision, sourceTrees,
+    values('--artifact'), contract.functions, revision, sourceTrees, profile === PROFILE,
   );
   const contractDigests = Object.fromEntries(contract.contract_files.map((file) => [
     file, trackedFileDigest(revision, file),

@@ -128,6 +128,33 @@ function prepareCrmFixture(fixture, proofSourceRevision, proofArtifact, output, 
     '--output', output], fixture.component);
 }
 
+test('successor build stamps both embedded readers and the store before recording artifact hashes', t => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'outbox-build-'));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const helper = 'revenue-desk-release/lib/development-outbox.js';
+  const fixture = createCleanFixture(parent, component => {
+    const target = path.join(component, '..', helper);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(path.join(runtimeRoot, '..', helper), target);
+  });
+  const builder = require(fixture.builder);
+  const output = builder.build({ revision: fixture.revision, outputValue: path.join(parent, 'calls'), successor: true });
+  const { verifyArtifactPins } = require(path.join(fixture.component, '..', helper));
+  verifyArtifactPins(output, 'revenue_desk_call_worker', fixture.revision, true);
+  const manifest = JSON.parse(fs.readFileSync(path.join(output, 'release-manifest.json')));
+  for (const file of [builder.SOURCE_STAMP_PATH, builder.ANALYTICS_STAMP_PATH, builder.CONTROL_ANALYTICS_STAMP_PATH,
+    'functions/revenue_desk_call_gateway/lib/catalyst-store.js']) {
+    const bytes = fs.readFileSync(path.join(output, file));
+    assert.match(bytes.toString('utf8'), /AnalyticsSyncOutboxV2/);
+    assert.equal(crypto.createHash('sha256').update(bytes).digest('hex'),
+      manifest.files.find(entry => entry.path === file).sha256);
+  }
+  const analytics = require(path.join(fixture.component, '../revenue-desk-analytics/tools/build-release-artifact'));
+  const staged = analytics.build({ environment: { APPROVED_SOURCE_REVISION: fixture.revision }, successor: true });
+  t.after(() => analytics.safeCleanup(staged.artifactRoot, fs.realpathSync(os.tmpdir())));
+  verifyArtifactPins(staged.projectRoot, 'analytics_sync', fixture.revision, true);
+});
+
 test('release builder exports only a clean exact Git revision and stamps only its artifact', (t) => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'revenue-desk-release-test-'));
   t.after(() => fs.rmSync(parent, { recursive: true, force: true }));

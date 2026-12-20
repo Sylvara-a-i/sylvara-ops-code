@@ -1,6 +1,7 @@
 'use strict';
 
 const { analyticsHost, parseTargets } = require('../functions/analytics_sync/lib/config');
+const { ARTIFACT_OUTBOX_TABLE } = require('../functions/analytics_sync/lib/source-revision');
 const { createCatalystStore } = require('../functions/analytics_sync/lib/catalyst-store');
 const { createConnectionAuthorizationProvider } = require('../functions/analytics_sync/lib/connection-boundary');
 const { createAnalyticsClient } = require('../functions/analytics_sync/lib/analytics-client');
@@ -51,7 +52,7 @@ function createReportingFactory({ analyticsConfig, workdriveBinding, acceptance,
   const reference = value => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,99}$/.test(value);
   if (config.environment !== 'development' || config.catalystEnvironment !== 'Development'
     || !/^[a-f0-9]{40}$/.test(config.sourceRevision) || !/^[0-9]{3,30}$/.test(config.expectedProjectId)
-    || config.tables?.outbox !== 'AnalyticsSyncOutbox' || config.tables?.checkpoint !== 'AnalyticsSyncCheckpoints'
+    || config.tables?.outbox !== ARTIFACT_OUTBOX_TABLE || config.tables?.checkpoint !== 'AnalyticsSyncCheckpoints'
     || !reference(config.provider?.readConnection) || !reference(storage.connectionReference)
     || !digest(config.provider?.migrationEvidenceDigest)
     || !['schemaDigest', 'analyticsContractDigest', 'workdriveContractDigest', 'releaseCompositionDigest'].every(k => digest(approved[k]))
@@ -78,7 +79,9 @@ function createReportingFactory({ analyticsConfig, workdriveBinding, acceptance,
   } catch { fail(); }
   return function terminalDraftReconcilerFactory(app, runtimeConfig, runtimeStore) {
     if (runtimeConfig?.environment !== 'development' || runtimeConfig.sourceRevision !== config.sourceRevision
-      || runtimeConfig.projectId !== config.expectedProjectId) fail();
+      || runtimeConfig.projectId !== config.expectedProjectId
+      || ((ARTIFACT_OUTBOX_TABLE === 'AnalyticsSyncOutboxV2' || runtimeConfig.tables?.ANALYTICS_OUTBOX_TABLE !== undefined)
+        && runtimeConfig.tables?.ANALYTICS_OUTBOX_TABLE !== ARTIFACT_OUTBOX_TABLE)) fail();
     assertAccepted();
     const runtimeRenderer = nativeBinding
       ? createManagedPdfRenderer({ app, binding: nativeBinding, fetchImpl, now: assertAccepted }) : renderer;

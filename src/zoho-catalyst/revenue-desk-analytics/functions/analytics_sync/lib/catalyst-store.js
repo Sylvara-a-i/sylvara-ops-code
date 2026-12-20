@@ -7,6 +7,7 @@ const { checkpointKey, compareWatermark, FULL_FACT_VERIFIED, isOutboxSyncStatus,
 const { isReportAttemptBudget } = require('./report-attempt-budget');
 const { checkpointState, checkpointVerificationPatch } = require('./report-checkpoint-verification');
 const { IMPORT_MATCH_COLUMNS, TARGET_TABLE_NAMES } = require('./config');
+const { ARTIFACT_OUTBOX_TABLE } = require('./source-revision');
 
 const ROW_ID_PATTERN = /^\d{1,30}$/;
 const COLUMN_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -129,7 +130,8 @@ function createCatalystStore(app, config) {
     'DATASTORE_UNAVAILABLE', 'Catalyst Data Store interfaces are unavailable.');
   const { outbox, checkpoint } = config.tables;
   const tables = new Set([outbox, checkpoint]);
-  invariant(tables.size === 2, 'CONFIG_INVALID', 'Analytics table allowlist is invalid.');
+  invariant(tables.size === 2 && outbox === ARTIFACT_OUTBOX_TABLE,
+    'CONFIG_INVALID', 'Analytics table allowlist is invalid.');
 
   async function execute(statement, ambiguous = false) {
     invariant(typeof statement === 'string' && Buffer.byteLength(statement, 'utf8') <= MAX_STATEMENT_BYTES,
@@ -413,7 +415,7 @@ function createCatalystStore(app, config) {
     invariant(/^[a-f0-9]{64}$/.test(row.CHECKPOINT_KEY)
       && row.CHECKPOINT_KEY === checkpointKey(row) && Number(row.ROW_SCHEMA_VERSION) === 2
       && row.ENVIRONMENT === 'development' && row.TARGET_TABLE_ALIAS === row.RECORD_TYPE
-      && outbox === 'AnalyticsSyncOutbox' && /^\d{3,30}$/.test(config.provider?.workspaceId)
+      && outbox === ARTIFACT_OUTBOX_TABLE && /^\d{3,30}$/.test(config.provider?.workspaceId)
       && Object.hasOwn(TARGET_TABLE_NAMES, row.RECORD_TYPE)
       && target && target.table === TARGET_TABLE_NAMES[row.RECORD_TYPE]
       && /^\d{3,30}$/.test(target.viewId),
