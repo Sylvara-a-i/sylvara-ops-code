@@ -1263,6 +1263,17 @@ to local rehearsal. Do not send either callback to the private operator.
 The [adapter](telnyx-callbacks.js) is tested with synthetic events only and
 is excluded from the operator archive. No callback function is installed.
 
+For assignment and voice the private route approval now requires `firstCommandBudgetMs` and
+`eventReplyBudgetMs`. Both are positive integer milliseconds including
+margin. The first must fit strictly inside the enabled first-command
+timer. The second must fit strictly inside the explicit event timeout.
+The demo accepts whole seconds from 1 through 30 for the event timer.
+Omitted, null and zero values leave the response window unproven.
+Use a fresh approval for the reviewed deployment. Do not patch an old
+decision or expose either budget on the tablet. These checks compare
+configuration only. [Measure delivery](../../../../docs/runbooks/revenue-desk-telnyx-qualification.md#verify-response-times)
+on the actual route, including the separate synchronous tool deadline.
+
 1. Bind a dedicated worker to a single Development origin, project, stored
    visit, independent monitor and call index. The synthetic composition
    takes its SDK initializer and environment through `telnyx.catalyst`.

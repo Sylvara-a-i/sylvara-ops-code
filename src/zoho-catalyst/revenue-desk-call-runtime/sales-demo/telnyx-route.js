@@ -117,7 +117,14 @@ function validateResources(resources, a, keySecret) {
     && empty(application.inbound.sip_subdomain)
     && empty(application.outbound?.outbound_voice_profile_id)
     && application.redact_dtmf_debug_logging === true && application.first_command_timeout === true);
-  integer(application.first_command_timeout_secs, 'initial timeout', 1, a.maxCallSeconds);
+  const initial = integer(application.first_command_timeout_secs, 'initial timeout', 1, a.maxCallSeconds);
+  // First command and HTTP delivery use separate carrier timers. Require
+  // explicit headroom for new calls, leaving prior receipt reviews intact.
+  if (a.mode !== 'development_receipt_v04' && a.mode !== 'development_alias_v04') {
+    const webhook = integer(application.webhook_timeout_secs, 'webhook timeout', 1, 30);
+    integer(a.firstCommandBudgetMs, 'first command budget', 1, initial * 1000 - 1);
+    integer(a.eventReplyBudgetMs, 'event reply budget', 1, webhook * 1000 - 1);
+  }
   // Named playback only supports WAV and MP3. A media name can be an
   // arbitrary label, so also require the separately reviewed notice bytes.
   check(media.media_name === a.noticeMediaName && typeof media.content_type === 'string'

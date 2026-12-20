@@ -144,6 +144,57 @@ function voiceFixture() {
   return { ...f, options, bind, telnyx, connection, commands, packet };
 }
 
+test('a reviewed application must fit both the first command and event reply budgets', async () => {
+  for (const [first, webhook, accepted] of [
+    [4, 7, true], [4, 30, true], [3, 7, false], [2, 30, false], [10, 6, false], [10, 1, false],
+    ...[undefined, null, 0, -1, 6.9, '10', 31].map(value => [5, value, false]),
+  ]) {
+    const f = voiceFixture();
+    const app = f.resources.application;
+    app.first_command_timeout_secs = first;
+    if (webhook === undefined) delete app.webhook_timeout_secs;
+    else app.webhook_timeout_secs = webhook;
+    f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+    const reader = f.bind();
+    assert.equal((await reader.readRoute(ref)).length, accepted ? 1 : 0, String([first, webhook]));
+    if (!accepted) await assert.rejects(reader.request(f.packet('answer')));
+    assert.deepEqual(f.commands, []);
+  }
+});
+
+test('old receipt reviews remain readable without granting another assignment', async () => {
+  const { bindAssignmentReadback, bindReceiptReadback } = require('./telnyx-route');
+  for (const purpose of ['assignment', 'receipt', 'alias']) {
+    const f = voiceFixture();
+    f.approval.mode = 'development_' + purpose + '_v04';
+    delete f.approval.eventReplyBudgetMs;
+    delete f.approval.firstCommandBudgetMs;
+    delete f.resources.application.webhook_timeout_secs;
+    f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+    const reader = purpose === 'assignment' ? bindAssignmentReadback(f.options, () => {})
+      : bindReceiptReadback(f.options, purpose === 'alias' ? () => {} : undefined);
+    assert.equal((await reader.readRoute(ref)).length, purpose === 'assignment' ? 0 : 1);
+    assert.deepEqual(f.commands, []);
+  }
+});
+
+test('a missing, malformed or changed timing approval cannot dispatch a voice command', async () => {
+  for (const key of ['firstCommandBudgetMs', 'eventReplyBudgetMs']) {
+    for (const value of [undefined, null, '2500', 0, -10, 1.5, Number.MAX_SAFE_INTEGER]) {
+      const f = voiceFixture();
+      if (value === undefined) delete f.approval[key];
+      else f.approval[key] = value;
+      assert.deepEqual(await f.bind().readRoute(ref), []);
+    }
+    const f = voiceFixture();
+    const reader = f.bind();
+    assert.equal((await reader.readRoute(ref)).length, 1);
+    f.approval[key]--;
+    await assert.rejects(reader.request(f.packet('answer')));
+    assert.deepEqual(f.commands, []);
+  }
+});
+
 test('Development voice pins one purpose, one account and separate command and evidence readers', async () => {
   const f = voiceFixture();
   for (const patch of [{ mode: 'offline_synthetic_v04' }, { mailReaderOnly: true },
