@@ -16,13 +16,31 @@ function held() {
   throw new Error("Private assisted read unavailable");
 }
 
+// In SDK 3.4.0 the Connections API requests admin scope and ZCQL requests
+// user scope. A strict user cannot switch to admin implicitly. Never use the
+// connection host for table reads or hand it to downstream callers.
+function bindAssistedScope(host) {
+  const { app, connectionApp } = host;
+  const { config, credential, zcql } = app;
+  const { config: target, credential: managed, connections } = connectionApp;
+  const scoped = (identity, role) => identity.strictScope === true &&
+    identity.getCurrentUser() === role && identity.getCurrentUserType() === role;
+  return () => host.app === app && host.connectionApp === connectionApp &&
+    credential !== managed && app.credential === credential && connectionApp.credential === managed &&
+    scoped(credential, "user") && scoped(managed, "admin") && app.config === config &&
+    connectionApp.config === target && Object.isFrozen(target) && target.projectId === config.projectId &&
+    target.environment === config.environment && app.zcql === zcql && typeof zcql === "function" &&
+    connectionApp.connections === connections && typeof connections === "function";
+}
+
 // Only the private, authenticated host supplies this Job's reviewed physical
 // grants, the signed scope and the runtime check for the same project and pool.
 // A successful read never issues a form, signs a receipt or authorizes Voice.
-function createPrivateAssistedReaders({ app, config, pinned, review, checkRuntime, fetchImpl, now = Date.now }) {
+function createPrivateAssistedReaders(host) {
   try {
+    const { app, connectionApp, config, pinned, review, checkRuntime, fetchImpl, now = Date.now } = host;
     const target = app.config;
-    const { connections, zcql } = app;
+    const sameApp = bindAssistedScope(host);
     const project = target.projectId;
     const scope = structuredClone(pinned);
     const grants = structuredClone(review);
@@ -44,13 +62,12 @@ function createPrivateAssistedReaders({ app, config, pinned, review, checkRuntim
         typeof form2WorkflowHmacMaterial !== "string" || Buffer.byteLength(form2WorkflowHmacMaterial) < 32 ||
         Buffer.byteLength(form2WorkflowHmacMaterial) > 256 ||
         !hash(form1DestinationSha256) || !hash(scope.form1ReceiptDigest) ||
-        typeof fetchImpl !== "function" || typeof app.zcql !== "function" || typeof app.connections !== "function") held();
+        typeof fetchImpl !== "function") held();
 
     // Freeze the capability after any denial. A late SDK result or a restored
     // clock cannot resume work that crossed the original review deadline.
     let closed = false;
     let last = 0;
-    const sameApp = () => app.config === target && app.connections === connections && app.zcql === zcql;
     function current(reserve = 0) {
       if (closed || !sameApp()) held();
       const at = now();
@@ -72,7 +89,7 @@ function createPrivateAssistedReaders({ app, config, pinned, review, checkRuntim
       }
     }
     function reader({ connectionLinkName }) {
-      const resolve = createConnectionAuthorizationProvider(app, connectionLinkName, timeout);
+      const resolve = createConnectionAuthorizationProvider(connectionApp, connectionLinkName, timeout);
       return { connectionLinkName, authorization: () => guarded(resolve, timeout) };
     }
     const pair = createForm2VoiceReaders(config, {
@@ -130,4 +147,4 @@ function createPrivateAssistedReaders({ app, config, pinned, review, checkRuntim
   }
 }
 
-module.exports = { createPrivateAssistedReaders };
+module.exports = { createPrivateAssistedReaders, bindAssistedScope };

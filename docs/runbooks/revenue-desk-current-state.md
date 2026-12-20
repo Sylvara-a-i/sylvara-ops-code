@@ -1,5 +1,21 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — One inactive Journey claim
+
+The setup owner added a [separately signed claim](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#claim-the-inactive-journey)
+on the existing shared key. The private worker separates table reads,
+managed CRM connections and the single insertion. Two local contenders
+produced one winner. After a lost reply the independent reader recognized
+only the original attempt. A delayed login or stalled authorization check
+released no row data in tests with an isolated transport.
+
+The original Development table has 29 columns and a mandatory unique
+event key. The recovery query selected 14 fields for a fictional key
+and returned zero rows. This establishes the query shape only. No
+permission, handler or record was changed. Verify the actual role split,
+concurrency and cold recovery on a disposable Journey before considering
+the original one. Keep CRM changes and telephone activation disabled.
+
 ## December 20, 2026 — Voice commands and expiry
 
 The demo owner connected the [private sender](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-command-connection)

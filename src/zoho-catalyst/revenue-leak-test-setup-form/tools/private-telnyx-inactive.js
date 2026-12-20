@@ -13,7 +13,7 @@ const { keyedDigest } = require("../../revenue-desk-call-runtime/functions/reven
 const { CONTRACT, CAPABILITY_PROFILES } =
   require("../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/contracts");
 const { prepareSingleUseInactive } = require("./private-voice-evidence");
-const { createPrivateAssistedReaders } = require("./private-assisted-readers");
+const { createPrivateAssistedReaders, bindAssistedScope } = require("./private-assisted-readers");
 const { validatePins } = require("./sandbox-reader-job");
 
 const KIND = "telnyx-after-hours-inactive-v1";
@@ -81,12 +81,12 @@ function ownershipReader(app, config, ids, guard) {
 // identifies the exact material for separate review, never permission to use it.
 function createTelnyxInactiveReader(options, host) {
   try {
-    const { app, checkRuntime, fetchImpl } = host;
+    const { app, connectionApp, checkRuntime, fetchImpl } = host;
     const { config, command, pinned } = structuredClone({ config: options.config,
       command: options.command, pinned: options.pinned });
     const { grants, review } = structuredClone({ grants: host.grants, review: host.review });
     const now = options.now ?? Date.now;
-    const { config: target, connections, zcql } = app;
+    const sameApp = bindAssistedScope(host);
     const fields = Object.hasOwn(review, "serviceAreaResolution") ? [...REVIEW, "serviceAreaResolution"] : REVIEW;
     if (!same(Object.keys(review).sort(), [...fields].sort()) || config.environment !== "development" ||
         !Object.entries(TABLES).every(([key, name]) => config.tables[key] === name) ||
@@ -101,16 +101,17 @@ function createTelnyxInactiveReader(options, host) {
     function guard(reserve = 0) {
       const at = now();
       const remaining = checkRuntime();
-      if (closed || !Number.isSafeInteger(at) || at < last || host.app !== app || app.config !== target ||
+      if (closed || !Number.isSafeInteger(at) || at < last || !sameApp() ||
           host.checkRuntime !== checkRuntime || host.fetchImpl !== fetchImpl ||
-          app.connections !== connections || app.zcql !== zcql || !Number.isSafeInteger(remaining) ||
+          !Number.isSafeInteger(remaining) ||
           remaining <= reserve || validatePins(grants, at) <= reserve ||
           !same(host.review, review) || !same(host.grants, grants) ||
           !same(options.pinned, pinned) || !same(options.config, config) || !same(options.command, command)) held();
       last = at;
       return remaining;
     }
-    const readers = createPrivateAssistedReaders({ app, review: grants, config, pinned, checkRuntime: guard, fetchImpl, now });
+    const readers = createPrivateAssistedReaders({ app, connectionApp, review: grants, config, pinned,
+      checkRuntime: guard, fetchImpl, now });
     const staging = { ...options, config, command, pinned, now, ...readers,
       store: ownershipReader(app, config, ids, guard) };
     return Object.freeze({
@@ -163,4 +164,4 @@ function createTelnyxInactiveReader(options, host) {
   }
 }
 
-module.exports = { createTelnyxInactiveReader };
+module.exports = { createTelnyxInactiveReader, telnyxClaimIdentity: identity };

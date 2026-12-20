@@ -2087,13 +2087,17 @@ async function pairedPreparation(t) {
       connectionHash: pinned.reader.connectionHash, versionHash: pinned.reader.versionHash,
       scopes: ["ZohoCRM.org.READ", "ZohoCRM.modules.contacts.READ", "ZohoCRM.modules.accounts.READ",
         "ZohoCRM.modules.deals.READ"] } };
-  const app = { config: Object.freeze({ projectId: "505", environment: "Development" }),
-    zcql: () => ({ executeZCQLQuery: queryAssistedForm1 }),
+  const target = Object.freeze({ projectId: "505", environment: "Development" });
+  const app = { config: target,
+    credential: { strictScope: true, getCurrentUser: () => "user", getCurrentUserType: () => "user" },
+    zcql: () => ({ executeZCQLQuery: queryAssistedForm1 }) };
+  const connectionApp = { config: target,
+    credential: { strictScope: true, getCurrentUser: () => "admin", getCurrentUserType: () => "admin" },
     connections: () => ({ async getConnectionCredentials(name) {
       credentials.push(name);
       return { headers: { Authorization: "Zoho-oauthtoken " + hash(name) }, parameters: {} };
     } }) };
-  const settings = { app, review, pinned, now: f.deps.now, checkRuntime: () => 30_000,
+  const settings = { app, connectionApp, review, pinned, now: f.deps.now, checkRuntime: () => 30_000,
     config: { ...config, crmOrganizationId: organization, crmApiBaseUrl: CRM_API_BASE_URL },
     async fetchImpl(url, options) {
       assert.equal(options.method, "GET");
@@ -2134,9 +2138,9 @@ test("paired read-only CRM grants reach inactive preparation after the single V3
 async function telnyxPreparation(t) {
   const { createTelnyxInactiveReader } = require("./private-telnyx-inactive");
   const { f, settings, reads, form1, conversion, interpretation } = await pairedPreparation(t);
-  const { app, config, checkRuntime, fetchImpl, review: grants } = settings;
+  const { app, connectionApp, config, checkRuntime, fetchImpl, review: grants } = settings;
   const { deploymentId, ...review } = interpretation;
-  const host = { app, checkRuntime, fetchImpl, grants, review };
+  const host = { app, connectionApp, checkRuntime, fetchImpl, grants, review };
   Object.assign(config, { sourceRevision: "b".repeat(40), tables: {
     EVENT_RECEIPT_TABLE: "RevenueDeskEventReceipts", DEPLOYMENT_TABLE: "RevenueDeskDeployments",
     CONFIGURATION_VERSION_TABLE: "RevenueDeskConfigurationVersions" } });
@@ -2280,6 +2284,247 @@ test("Telnyx proposal refuses caller identity, drift, overlap and a stale review
   assert.equal(revised.claimKey, proposal.claimKey);
   options.config.tables.EVENT_RECEIPT_TABLE = "OtherTable";
   assert.throws(create, telnyxHold);
+});
+
+const claimHold = /^Error: Inactive claim held\. Reconcile the original receipt without another insert\.$/;
+
+async function claimFixture(t) {
+  const { DatabaseSync } = require("node:sqlite");
+  const { generateKeyPairSync, sign } = require("node:crypto");
+  const { claimMessage, openTelnyxClaim, reconcileTelnyxClaim } = require("./private-telnyx-claim");
+  const x = await telnyxPreparation(t);
+  const { f, options, host, script } = x;
+  const { app } = host;
+  const name = "RevenueDeskEventReceipts";
+  const columns = ["EVENT_KEY", "RECEIPT_KIND", "EVENT_TYPE", "EVENT_DATA_JSON", "PAYLOAD_FINGERPRINT",
+    "DEPLOYMENT_ID", "CONFIGURATION_VERSION_ID", "STATUS", "RECEIPT_VERSION", "ATTEMPT_COUNT",
+    "RECEIVED_AT", "SOURCE_REVISION", "SOURCE_ENVIRONMENT"];
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec("CREATE TABLE " + name + " (ROWID INTEGER PRIMARY KEY, " + columns.join(", ") + ", UNIQUE (EVENT_KEY));" +
+    "CREATE TABLE RevenueDeskConfigurationVersions (DEPLOYMENT_ID, CONFIGURATION_VERSION_ID);" +
+    "CREATE TABLE RevenueDeskDeployments (DEPLOYMENT_ID, DEPLOYMENT_KEY, ACTIVE_CONFIGURATION_VERSION_ID," +
+    " APPROVED_CONFIGURATION_VERSION_ID)");
+  script.read = sql => db.prepare(sql).all();
+  const hash = value => createHash("sha256").update(value).digest("hex");
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const access = { ownerKey: publicKey, storage: {
+    readerHash: hash("audit"), writerHash: hash("insert"), inventoryHash: hash("scope"),
+    keyHash: hash(publicKey.export({ type: "spki", format: "der" })),
+  }, async readAccess(request) {
+    const observation = { ...request, observedAt: f.current.ms, storage: structuredClone(access.storage), active: true,
+      readerSelectOnly: true, writerInsertOnly: true, uniqueEventKey: true, singleAttempt: true, routeInactive: true };
+    script.authority?.(observation);
+    return observation;
+  } };
+  const user = () => ({ strictScope: true, getCurrentUser: () => "user", getCurrentUserType: () => "user" });
+  const sql = app.zcql().executeZCQLQuery;
+  app.zcql = () => ({ async executeZCQLQuery(statement) {
+    if (!statement.startsWith("SELECT ROWID, EVENT_KEY,")) return sql(statement);
+    const rows = db.prepare(statement).all().map(row => ({ [name]: { ...row, ROWID: String(row.ROWID),
+      ATTEMPT_COUNT: String(row.ATTEMPT_COUNT) } }));
+    script.readback?.(rows);
+    return rows;
+  } });
+  app.datastore = () => ({ table(identifier) {
+    assert.equal(identifier, name);
+    return { identifier, async getAllColumns() {
+      const result = columns.map(column_name => ({ column_name, is_mandatory: true, is_unique: column_name === "EVENT_KEY" }));
+      script.metadata?.(result);
+      return result;
+    } };
+  } });
+  const writer = { config: app.config, credential: user(), datastore: () => ({ table(identifier) {
+    assert.equal(identifier, name);
+    return { identifier, requester };
+  } }) };
+  script.posts = 0;
+  script.inserts = [];
+  const requester = { app: writer, async send(packet) {
+    script.posts++;
+    await script.beforeBody?.();
+    const chunks = [];
+    // Mirror the SDK's raw transport. A silent close of the body leaves a
+    // pending request because the SDK ends the sink only on error or EOF.
+    const { Writable } = require("node:stream");
+    await new Promise((resolve, reject) => {
+      const sink = new Writable({ write(chunk, _, done) { chunks.push(chunk); done(); } });
+      sink.once("finish", () => {
+        script.finished?.resolve(Buffer.concat(chunks).length);
+        resolve();
+      });
+      packet.data.on("error", error => {
+        reject(error);
+        sink.end();
+      });
+      packet.data.pipe(sink);
+    });
+    const bytes = Buffer.concat(chunks);
+    const [row] = JSON.parse(bytes);
+    script.inserts.push({ row, method: packet.method, path: packet.path, type: packet.type,
+      bytes: bytes.length, length: packet.headers["Content-Length"], scope: packet.user });
+    if (!script.drop) db.prepare("INSERT INTO " + name + " (" + columns.join(",") + ") VALUES (" +
+      columns.map(() => "?").join(",") + ")").run(...columns.map(k => row[k]));
+    if (script.lost) throw new Error("private response error");
+    return { status: 200 };
+  } };
+  const stage = await x.create().read();
+  const signTicket = ticket => sign(null, claimMessage(ticket), privateKey).toString("hex");
+  const begin = async () => {
+    const { ticket, claim } = await openTelnyxClaim(options, host, access, writer, stage.fingerprint);
+    const signature = signTicket(ticket);
+    return { ticket, signature, claim, send: () => claim(signature),
+      recover: (original = ticket) => reconcileTelnyxClaim(options, host, access, original, signature) };
+  };
+  return { ...x, access, writer, begin, db, stage };
+}
+
+test("Telnyx claim verifies its own lost response, retains a minimal row and reconciles after expiry", async t => {
+  const { f, stage, begin, script, db } = await claimFixture(t);
+  script.lost = true;
+  const attempt = await begin();
+  const result = await attempt.send();
+  assert.deepEqual(result, { status: "inactive_claim_verified", rowId: "1", proposal: stage.fingerprint,
+    approved: false, active: false, deploymentAuthorized: false });
+  const [{ row, method, path, scope, type, bytes, length }] = script.inserts;
+  assert.deepEqual({ method, path, scope, type, length }, { method: "POST", path: "/table/RevenueDeskEventReceipts/row",
+    scope: "user", type: "raw", length: String(bytes) });
+  assert.equal(row.EVENT_KEY, stage.claimKey);
+  assert.equal(row.CONFIGURATION_VERSION_ID, stage.configurationVersionId);
+  assert.equal(row.DEPLOYMENT_ID, stage.deploymentId);
+  assert.equal(row.EVENT_DATA_JSON, JSON.stringify({ proposal: stage.fingerprint, attempt: attempt.ticket.attempt }));
+  assert.equal(JSON.stringify(row).includes(attempt.signature), false);
+  await assert.rejects(attempt.send(), claimHold);
+  await assert.rejects(begin(), claimHold);
+  f.current.ms += 120_000;
+  assert.deepEqual(await attempt.recover(), result);
+  await assert.rejects(attempt.recover({ ...attempt.ticket, proposal: "c".repeat(64) }), claimHold);
+  db.exec("UPDATE RevenueDeskEventReceipts SET STATUS = 'Completed'");
+  await assert.rejects(attempt.recover(), claimHold);
+  assert.equal(script.posts, 1);
+  assert.equal(f.state.writes.length, 1);
+  assert.equal(f.state.live.deal.Deployment_Record_ID, null);
+});
+
+test("Telnyx claim ties a simultaneous winner to one attempt on the shared provider key", async t => {
+  const { begin, script, db } = await claimFixture(t);
+  const left = await begin(), right = await begin();
+  const gate = Promise.withResolvers();
+  script.beforeBody = async () => {
+    if (script.posts === 2) gate.resolve();
+    await gate.promise;
+  };
+  const results = await Promise.allSettled([left.send(), right.send()]);
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+  assert.equal(script.posts, 2);
+  assert.equal(script.inserts.length, 2);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM RevenueDeskEventReceipts").get().n, 1);
+  const winner = results.findIndex(r => r.status === "fulfilled");
+  await assert.rejects([left, right][1 - winner].recover(), claimHold);
+  assert.deepEqual(await [left, right][winner].recover(), results[winner].value);
+  assert.equal(script.posts, 2);
+});
+
+test("Telnyx claim rejects a replayed signature, bad roles, evidence drift and a competing legacy claim", async t => {
+  const { begin, f, script, db, stage, writer, host, options } = await claimFixture(t);
+  const first = await begin(), second = await begin();
+  await assert.rejects(second.claim(first.signature), claimHold);
+  await assert.rejects(second.send(), claimHold);
+  script.metadata = columns => { columns[0].is_unique = false; };
+  await assert.rejects(first.send(), claimHold);
+  delete script.metadata;
+  for (const change of [
+    x => { x.challenge = "wrong"; }, x => { x.active = false; }, x => { x.singleAttempt = false; },
+    x => { x.storage.writerHash = x.storage.readerHash; }, x => { x.routeInactive = false; },
+  ]) {
+    const attempt = await begin();
+    script.authority = change;
+    await assert.rejects(attempt.send(), claimHold);
+    delete script.authority;
+  }
+  const original = writer.credential;
+  writer.credential = host.app.credential;
+  await assert.rejects(begin(), claimHold);
+  writer.credential = original;
+  writer.credential.strictScope = false;
+  await assert.rejects(begin(), claimHold);
+  writer.credential.strictScope = true;
+  const changed = await begin();
+  f.state.staging.revoked = true;
+  await assert.rejects(changed.send(), claimHold);
+  f.state.staging.revoked = false;
+  const drift = await begin();
+  const revision = options.config.sourceRevision;
+  options.config.sourceRevision = "a".repeat(40);
+  await assert.rejects(drift.send(), claimHold);
+  options.config.sourceRevision = revision;
+  const legacy = await begin();
+  db.prepare("INSERT INTO RevenueDeskEventReceipts (EVENT_KEY) VALUES (?)").run(stage.claimKey);
+  await assert.rejects(legacy.send(), claimHold);
+  await assert.rejects(legacy.recover(), claimHold);
+  assert.equal(script.posts, 0);
+});
+
+test("Telnyx claim does not repeat an unobserved insert or accept a partial or conflicting row", async t => {
+  for (const change of [
+    s => { s.drop = true; },
+    s => { s.readback = rows => rows.push(rows[0]); },
+    s => { s.readback = rows => { delete rows[0].RevenueDeskEventReceipts.EVENT_DATA_JSON; }; },
+    s => { s.readback = rows => { rows[0].RevenueDeskEventReceipts.ATTEMPT_COUNT = "01"; }; },
+    s => { s.readback = rows => { rows[0].RevenueDeskEventReceipts.PAYLOAD_FINGERPRINT = "b".repeat(64); }; },
+  ]) {
+    const { begin, script } = await claimFixture(t);
+    change(script);
+    const attempt = await begin();
+    await assert.rejects(attempt.send(), claimHold);
+    await assert.rejects(attempt.send(), claimHold);
+    await assert.rejects(attempt.recover(), claimHold);
+    assert.equal(script.posts, 1);
+  }
+});
+
+test("Telnyx claim withholds the body on late withdrawal, ticket replacement, drift or expiry", async t => {
+  for (const change of [
+    x => { x.f.current.ms += 60_000; },
+    x => { x.f.state.staging.revoked = true; },
+    x => { x.f.state.staging.expiresAt++; },
+    x => { x.host.review.callbackExpectation = "Changed expectation."; },
+    x => { x.writer.credential.strictScope = false; },
+    x => { x.host.connectionApp.credential.strictScope = false; },
+    x => { x.script.authority = response => { response.active = false; }; },
+  ]) {
+    const x = await claimFixture(t);
+    const attempt = await x.begin();
+    x.script.beforeBody = () => change(x);
+    await assert.rejects(attempt.send(), claimHold);
+    assert.equal(x.script.inserts.length, 0);
+    assert.equal(x.script.posts, 1);
+  }
+});
+
+test("Telnyx claim timeout ends a late SDK pipe and a stalled staging check without sending or retrying", async t => {
+  for (const delay of ["login", "staging"]) {
+    const { begin, script, options } = await claimFixture(t);
+    const pending = Promise.withResolvers();
+    const readAuthority = options.readStagingAuthority;
+    let reads = 0;
+    options.readStagingAuthority = challenge =>
+      delay === "staging" && script.posts ? pending.promise : readAuthority(challenge);
+    script.finished = Promise.withResolvers();
+    script.readback = () => { reads++; };
+    if (delay === "login") script.beforeBody = () => pending.promise;
+    const attempt = await begin();
+    await assert.rejects(attempt.send(), claimHold);
+    assert.equal(reads, 1);
+    if (delay === "login") pending.resolve();
+    const { withOperationTimeout } = require("../functions/revenue_leak_test_setup_form/lib/operation-timeout");
+    assert.equal(await withOperationTimeout(() => script.finished.promise, 2000), 0);
+    await assert.rejects(attempt.send(), claimHold);
+    await assert.rejects(attempt.recover(), claimHold);
+    assert.equal(reads, 2);
+    assert.equal(script.inserts.length, 0);
+    assert.equal(script.posts, 1);
+  }
 });
 
 test("single-use only prepares inactive Voice from the actual unchanged related records and V3 write order", async t => {
