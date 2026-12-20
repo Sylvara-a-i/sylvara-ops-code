@@ -1004,6 +1004,16 @@ The historical self-check and Form 2 do not use this flow.
    and [webhook data](https://www.zoho.com/mail/help/dev-platform/webhook.html)
    are separate contracts. Never infer a time zone correction from an offset
    or replace a missing receipt with a send time.
+
+   For regular demo sends, a [whole-second date](https://www.rfc-editor.org/rfc/rfc5322#section-3.3)
+   could otherwise precede a claim made partway through that second.
+   After credential lookup the sender waits only until the first whole
+   second at or after the claim, inside the original deadline. It then
+   verifies the winner and checks for Stop again. During approved testing,
+   compare the original claim with the signed send and arrival times.
+   Stop during the wait and confirm zero sends. If the deadline is too
+   short or the clock stalls, reconcile the spent claim without retrying.
+
 4. The isolated listener checks the original signed bytes, replays the
    current linked visit and requires the original send winner. Store one
    sealed arrival time under that claim. A fresh operator view may show

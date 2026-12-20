@@ -1,5 +1,6 @@
 'use strict';
 
+const timers = require('node:timers/promises');
 const { check } = require('./ledger');
 const { officeReference } = require('./catalyst-effect-records');
 const { exact } = require('./evidence');
@@ -94,9 +95,18 @@ async function notifyOnce(plan, row, ledger, config, {
         projectId: effects ? effects.projectId : config.mailProjectId };
       if (guarded) {
         aliasDispatch.set(packet, { options: Object.freeze(options), visitKey: plan.route.visitKey,
-          async recheck() {
+          async recheck(signal) {
+            // A Mail Date with whole-second precision can otherwise predate
+            // the winning claim. Spend only the remaining fraction after
+            // credential lookup, before the final ownership and Stop reads.
+            const earliest = Math.ceil(claimedAt / 1000) * 1000;
+            const at = now();
+            check(at >= claimedAt && earliest < until);
+            if (at < earliest) await timers.setTimeout(earliest - at, undefined, { signal });
+            signal.throwIfAborted();
+            check(now() >= earliest);
             check(await effects.verifyNotification(pending()) === winner);
-            options.signal.throwIfAborted();
+            signal.throwIfAborted();
             check(await confirmDispatch() === true);
             pending();
           } });
