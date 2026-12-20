@@ -1,5 +1,16 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — final callback confirmation
+
+The telephone owner connected a negative final readback to the existing
+[call-specific stop](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#sensitive-intake-stop).
+A signed rejection withheld an earlier positive result on a fresh worker.
+Tests also stopped a pending submission while credentials were being
+obtained. Both assistant versions must agree on the reviewed description
+and secret reference. No provider setting changed. Verify the raw signed
+tool, the actual configuration and a withheld delivery on the isolated
+line before any demonstration. Telephone and prospect approval remain open.
+
 ## December 19, 2026 — preserve the saved service selection
 
 The operator owner checked all nine CRM service choices against field

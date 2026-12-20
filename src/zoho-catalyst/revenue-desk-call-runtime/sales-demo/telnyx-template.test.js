@@ -65,6 +65,24 @@ test('the preset call reference is separate from the exact model schema and reac
   assert.equal(result.action, 'internal_review');
 });
 
+test('only an unambiguous negative tool call can stop with incomplete details', () => {
+  const secret = randomBytes(32).toString('hex');
+  const visit_ref = randomBytes(32).toString('hex');
+  const headers = new Headers({ 'content-type': 'application/json', authorization: 'Bearer ' + secret });
+  const read = raw => authenticateTool({ body: Buffer.from(raw), headers }, secret);
+  for (const warning of [{ callback_confirmed: false }, { sensitive_data_detected: true }]) {
+    assert.deepEqual(read(JSON.stringify({ visit_ref, issue: 'Discard', ...warning })), { visit_ref, stop: true });
+  }
+  const base = JSON.stringify({ visit_ref, callback_confirmed: false });
+  for (const extra of [{ callback_confirmed: true }, { callback_confirmed: 'false' }, { stop: true },
+    { callback_confirmed: false, destination: 'other' }, { sensitive_data_detected: true, summary: [] }]) {
+    assert.throws(() => read(JSON.stringify({ visit_ref, ...extra })));
+  }
+  for (const key of ['visit_ref', 'callback_confirmed', 'callback_\\u0063onfirmed']) {
+    assert.throws(() => read('{"' + key + '":true,' + base.slice(1)));
+  }
+});
+
 test('policy forbids unreviewed effects and preserves withdrawal, safety and correction controls', () => {
   const review = receptionistTemplate(primary);
   assert.deepEqual(review.allowedTools, [review.finalTool.webhook.name, 'hangup']);

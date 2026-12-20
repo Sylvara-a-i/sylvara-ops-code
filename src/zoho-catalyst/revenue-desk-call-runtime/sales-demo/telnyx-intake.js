@@ -18,10 +18,19 @@ function authenticateTool({ body, headers }, toolSecret) {
   check(auth.length === expected.length && timingSafeEqual(auth, expected));
   const raw = new TextDecoder('utf-8', { fatal: true }).decode(body);
   const payload = JSON.parse(raw);
+  // A caller can decline before every answer is known. Authenticate a
+  // unique, unambiguous call reference before acting on that stop signal.
+  // Only a full submission can ever supply positive intake.
+  const names = Object.keys(payload);
+  check(Object.getPrototypeOf(payload) === Object.prototype && Object.hasOwn(payload, 'visit_ref')
+    && typeof payload.visit_ref === 'string' && /^[a-f0-9]{64}$/.test(payload.visit_ref)
+    && raw.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length === names.length + 1
+    && names.every(name => (name === 'visit_ref' || fields.includes(name))
+      && (payload[name] === null || typeof payload[name] !== 'object')));
+  if (payload.sensitive_data_detected === true || payload.callback_confirmed === false) {
+    return { visit_ref: payload.visit_ref, stop: true };
+  }
   exact(payload, ['visit_ref', ...fields]);
-  // This is a single flat object. Reject duplicate keys before projecting it.
-  check(raw.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length === fields.length + 2
-    && typeof payload.visit_ref === 'string' && /^[a-f0-9]{64}$/.test(payload.visit_ref));
   return payload;
 }
 

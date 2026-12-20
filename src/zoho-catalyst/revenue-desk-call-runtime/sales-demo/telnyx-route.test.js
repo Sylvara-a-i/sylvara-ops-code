@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { generateKeyPairSync, randomBytes, randomUUID, sign } = require('node:crypto');
 const { bindTelnyxReadback, createTelnyxRouteReader, routeConfigurationDigest } = require('./telnyx-route');
-const { receptionistTemplate } = require('./telnyx-template');
+const { receptionistTemplate, finalIntakeTool } = require('./telnyx-template');
 const { preparePlan } = require('./evidence');
 const { company, fixture, NOW, keySecret, origin } = require('./demo-fixture');
 
@@ -13,6 +13,22 @@ const route = preparePlan(company('a'), keySecret).route;
 const ref = { routeId: route.routeId, visitKey: route.visitKey };
 const { routeFixture: setup, accountRef, canaryPath } = require('./telnyx-route-fixture');
 const updated_at = new Date(route.routeModifiedAt).toISOString();
+
+test('the private final tool adds reviewed provider fields without changing the public schema', () => {
+  const input = { model: template.model, origin: 'https://example.development.catalystserverless.com',
+    description: 'Synthetic intake fixture', integrationSecretName: 'fixture' };
+  const tool = finalIntakeTool(input);
+  assert.equal(tool.webhook.url, input.origin + '/server/demo_voice/final-intake');
+  assert.equal(tool.webhook.description, input.description);
+  assert.deepEqual(tool.webhook.headers, [{ name: 'Authorization',
+    value: 'Bearer {{#integration_secret}}fixture{{/integration_secret}}' }]);
+  assert.ok(Object.isFrozen(tool.webhook.headers[0]));
+  assert.equal(template.finalTool.webhook.description, undefined);
+  for (const patch of [{ description: '' }, { description: ' ' }, { description: null },
+    { integrationSecretName: 'wrong}}' }, { origin: input.origin + '/another-path' }]) {
+    assert.throws(() => finalIntakeTool({ ...input, ...patch }));
+  }
+});
 
 test('Development routing binds both versions of the intake tool to the same isolated Catalyst function', async () => {
   const base = 'https://demo.development.catalystserverless.com';
@@ -380,6 +396,10 @@ test('unsafe route, tool or privacy settings cannot be accepted even when includ
     r => r.version.mcp_servers = [{}], r => r.assistant.conversation_flow = {},
     r => r.assistant.external_llm = {}, r => r.version.fallback_config = {},
     r => r.assistant.tools[0].shared = true, r => r.version.tools[1].webhook.url = origin,
+    r => delete r.assistant.tools[1].webhook.description,
+    r => r.version.tools[1].webhook.description = ' ',
+    r => r.version.tools[1].webhook.description = 'Different synthetic behavior',
+    r => r.version.tools[1].webhook.headers[0].value = 'Bearer {{#integration_secret}}other{{/integration_secret}}',
     r => r.assistant.dynamic_variables = { company_name: 'Other' },
     r => r.version.tools[1].webhook.preset_query_params = { destination: 'elsewhere' },
     r => r.assistant.tools[1].webhook.headers = [], r => r.version.tools[1].webhook.preset_body_fields = {},
@@ -395,6 +415,7 @@ test('unsafe route, tool or privacy settings cannot be accepted even when includ
 test('configuration drift, pagination, mixed accounts, ambiguous reads or revocation leave no usable route', async () => {
   for (const change of [
     f => f.resources.assistant.instructions = 'changed', f => f.resources.application.dtmf_type = 'Inband',
+    f => { for (const name of ['assistant', 'version']) f.resources[name].tools[1].webhook.description = 'Changed'; },
     f => f.meta.total_results = 2, f => f.meta.total_pages = 2, f => f.state.status = 429,
     f => f.state.accountRef = 'other', f => f.state.intercept = () => { throw new Error('private'); },
     f => f.state.intercept = () => { f.state.at = f.approval.expiresAt; },
