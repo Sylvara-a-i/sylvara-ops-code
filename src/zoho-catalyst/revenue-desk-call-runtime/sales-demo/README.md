@@ -115,12 +115,23 @@ and actual reader permissions still require separate qualification.
 
 For repeated requests use `createDevelopmentResolvedOperator(host, transport, reader)`
 with the approved Development environment, binding, clock and private
-`resolve(scope, signal)` function. Authenticate first. Resolve exactly one
-saved Lead configuration for that project, operator, browser, revision and
-action. Never look up the most recent Lead. Supply the optional alias-only
+`resolve(scope, signal, predecessor)` function. Authenticate first. Resolve
+exactly one independently authorized saved Lead for that project, operator,
+browser, predecessor, revision and action. Before Start, the predecessor is
+the current revision. After Start, it is the previous revision of the active
+visit. The server reads both from the journal. Never look up the most recent
+Lead or reuse a previous browser's selection. Supply the optional alias-only
 reader separately at host startup. Check its keys against each resolved Lead.
 Neither the browser nor the selected Lead controls the telephone assignment.
 The installed practice entry point does not mount these private capabilities.
+
+Use the [Hosted Login](https://docs.catalyst.zoho.com/en/tutorials/hosted-login-app/nodejs/configure-client/)
+landing page at `/app/index.html` in the same browser. A cross-site click
+can omit the Strict visit cookie. The landing page checks Prepare on its own
+origin first. Keep the address fixed. Never pass a customer identifier, login
+credential or return URL. This page cannot pair a Lead to a browser by itself.
+If the CRM app opens a separate browser, verify the original selection in
+that session before continuing. Never recreate a consumed launch.
 
 On Request, delay the CRM lookup beyond its deadline. Verify the request
 still appears with Continue hidden. Withdraw telephone approval during
@@ -132,9 +143,16 @@ display must skip CRM and hide Continue. Stop must close the old display
 even during a CRM outage. If any check fails, retain the standalone
 practice entry point and reconcile the visit without resending.
 
-1. Sign in first. Verify the selected operator, browser, project and prior
-   visit revision. An authenticated GET of `/lead-review` should redirect
-   to the reviewed setup with only an opaque digest in the path.
+1. Sign in first. On an idle resolved operator tap **Review saved Lead**.
+   This asks for a review. The button itself does not establish that a
+   selection exists. Verify the operator, browser, project and prior visit
+   revision before lookup. Only a matching grant and two matching saved
+   record reads should redirect to the filled setup. The link must fail
+   after Start, after Stop or in a different browser. Opening the landing
+   or Prepare bookmark must perform no CRM lookup. The idle review link
+   binds the browser and visit revision. It can resolve a newly authorized
+   selection before Start. Confirm the company on the filled setup and
+   reject a changed selection on its return link. Check on a physical iPad.
 2. Compare the business name, supported services, hours and ZIP codes.
    Race two Start actions. Verify a single visit and claim, no CRM write
    and no Form 1 issuance. A changed Lead, conversion, browser switch or
@@ -696,6 +714,11 @@ The historical self-check and Form 2 do not use this flow.
    Qualify [the candidate parser](alias-event.js) against a separately approved
    synthetic message before enabling the display. A full event, unrelated
    mail, unsigned data or a conflicting timestamp must leave the request held.
+   Compare the raw types and ordering with the independently observed receipt.
+   [Folder metadata](https://www.zoho.com/mail/help/api/get-emails-list.html)
+   and [webhook data](https://www.zoho.com/mail/help/dev-platform/webhook.html)
+   are separate contracts. Never infer a time zone correction from an offset
+   or replace a missing receipt with a send time.
 4. The isolated listener checks the original signed bytes, replays the
    current linked visit and requires the original send winner. Store one
    sealed arrival time under that claim. A fresh operator view may show

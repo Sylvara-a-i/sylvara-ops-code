@@ -177,13 +177,68 @@ async function resolvedFixture() {
     launch: { ...launch, saved: row }, claims: { enabled: true, env, projectId: launch.projectId,
       writer: app(), auditor: app(), keySecret: 'b'.repeat(64), timeoutMs: 1500 } };
   const calls = [];
-  const host = { enabled: true, env, binding, now, async resolve(scope, signal) {
-    calls.push({ scope, signal });
+  const host = { enabled: true, env, binding, now, async resolve(scope, signal, predecessor) {
+    calls.push({ scope, signal, predecessor });
     return s.lookup ? s.lookup() : lead;
   } };
   s.handler = createDevelopmentResolvedOperator(host, s.transport);
   return { s, host, lead, calls };
 }
+
+function reviewLink(response) {
+  return /href="(\/server\/demo_operator\/lead-review\/[a-f0-9]{64})">Review saved Lead<\/a>/.exec(response.body)?.[1];
+}
+
+test('a fresh landing establishes the session before an explicit same-browser Lead review', async () => {
+  const { s, calls, lead } = await resolvedFixture();
+  const landing = await s.visit('/prepare', null, { cookie: '' });
+  assert.match(landing.headers['Set-Cookie'], /Secure; HttpOnly; SameSite=Strict/);
+  assert.doesNotMatch(landing.body, /Sample North|1010101010/);
+  const path = reviewLink(await s.visit('/prepare'));
+  assert.ok(path);
+  assert.equal(path, reviewLink(landing));
+  assert.deepEqual(calls, []);
+  assert.equal((await s.visit(path, { proof: 'x' })).statusCode, 404);
+  assert.equal((await s.visit(path + '?id=1010101010')).statusCode, 404);
+  for (const cookie of ['', '__Host-sylvara-visit=' + 'd'.repeat(64)]) {
+    assert.equal((await s.visit(path, null, { cookie })).statusCode, 409);
+  }
+  assert.deepEqual(calls, []);
+  // A previous browser's grant cannot be adopted by opening the landing page.
+  assert.equal((await s.visit(path)).statusCode, 409);
+  const browser = createHash('sha256').update(JSON.stringify([s.user.user_id, s.cookie.split('=')[1]])).digest('hex');
+  lead.launch = { ...lead.launch, browser };
+  const review = await s.visit(path);
+  assert.equal(review.statusCode, 303);
+  assert.match(review.headers.Location, /^\/server\/demo_operator\/lead-prepare\/[a-f0-9]{64}$/);
+  const preview = await s.visit(review.headers.Location);
+  assert.match(preview.body, /Sample North/);
+  assert.equal(reviewLink(preview), undefined);
+  s.revoked = true;
+  assert.equal((await s.visit(path)).statusCode, 409);
+  assert.equal(s.writes, 0);
+});
+
+test('review links stay off practice and expire with the visit predecessor, even after Stop', async () => {
+  assert.equal(reviewLink(await setup().visit('/prepare')), undefined);
+  const { s, lead, calls } = await resolvedFixture();
+  const ready = await s.visit('/prepare');
+  const link = reviewLink(ready);
+  assert.ok(link);
+  assert.equal((await s.visit('/start', { ...sample, proof: ready.token })).statusCode, 303);
+  const manage = await s.visit('/prepare');
+  assert.equal(reviewLink(manage), undefined);
+  assert.equal((await s.visit(link)).statusCode, 409);
+  assert.deepEqual(calls, []);
+  await s.visit('/request');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].predecessor, lead.launch.predecessor);
+  assert.notEqual(calls[0].scope.revision, calls[0].predecessor);
+  assert.equal((await s.visit('/stop', { proof: manage.token })).statusCode, 303);
+  assert.notEqual(reviewLink(await s.visit('/prepare')), link);
+  assert.equal((await s.visit(link)).statusCode, 409);
+  assert.equal(calls.length, 1);
+});
 
 test('the private resolver receives only a frozen authenticated scope and never caches the selected Lead', async () => {
   const { s, host, lead, calls } = await resolvedFixture();

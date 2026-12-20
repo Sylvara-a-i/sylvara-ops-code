@@ -263,10 +263,12 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const display = /^\/display\/([a-f0-9]{64})$/.exec(path);
     const refresh = /^\/check-request\/([a-f0-9]{64})$/.exec(path);
     const resume = /^\/lead-prepare\/([a-f0-9]{64})$/.exec(path);
-    const returning = /^\/(request|prepare|operations)\/[a-f0-9]{64}$/.exec(path);
+    const returning = /^\/(request|prepare|operations|lead-review)\/[a-f0-9]{64}$/.exec(path);
     const page = returning ? returning[1] : resume ? 'lead-prepare' : refresh ? 'request'
       : display ? 'display' : path === '/' ? 'prepare' : path.slice(1);
     const post = req.method === 'POST';
+    const openSaved = returning?.[1] === 'lead-review';
+    if (openSaved) requireState(typeof resolveLead === 'function' && !post, 404);
     const canCheckOffice = typeof reconcileOffice === 'function' && typeof readResult === 'function';
     requireState(path.startsWith('/') && (post ? ['start', 'stop'].includes(page) || (page === 'check-office' && canCheckOffice)
       || (page === 'check-inbox' && typeof readResult === 'function')
@@ -295,7 +297,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const key = cookie(req);
     if (returning) {
       requireState(key && path === returnPath(page, key, user.user_id, state.revision)
-        && (page === 'prepare' ? state.closed === 'stopped' : state.visit), 409);
+        && (openSaved ? !state.visit : page === 'prepare' ? state.closed === 'stopped' : state.visit), 409);
     }
     // Only the private host can supply a Lead binding after authenticated
     // exchange. A CRM identifier or a company name in a form is never a selector.
@@ -508,7 +510,11 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       if (page !== 'display') throw new Refusal('409');
       show = false;
     }
-    const html = renderTablet({ page, basePath: BASE, now: renderedAt, visit: show ? state?.visit : null,
+    // The same-origin landing check establishes the Strict cookie. Leave
+    // practice independent of CRM until the operator explicitly asks.
+    const reviewPath = resolveLead && page === 'prepare' && !state.visit
+      ? returnPath('lead-review', nonce, user.user_id, state.revision) : undefined;
+    const html = renderTablet({ page, basePath: BASE, now: renderedAt, visit: show ? state?.visit : null, reviewPath,
       visitRevision: show ? state?.revision : undefined, previousRevision: show ? state?.previousRevision : undefined,
       closed: show ? state?.closed : undefined,
       displayRef: page === 'request' ? ref : undefined,
@@ -520,7 +526,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
   } catch (error) {
     res.statusCode = error instanceof Refusal ? Number(error.message) : 503;
     if (res.statusCode === 422) return res.end('This company name needs a separate display name. No Lead was changed.');
-    if (hasLead && /^\/(?:server\/demo_operator\/)?lead-(?:review|continue|prepare\/[a-f0-9]{64})$/.test(req.url)) {
+    if (hasLead && /^\/(?:server\/demo_operator\/)?lead-(?:review(?:\/[a-f0-9]{64})?|continue|prepare\/[a-f0-9]{64})$/.test(req.url)) {
       return res.end('Lead not confirmed. Check the original Lead and any prior request before continuing.');
     }
     return res.end(({ 403: 'Private sign-in required.', 404: 'Unavailable.', 400: 'Check the visit details.',

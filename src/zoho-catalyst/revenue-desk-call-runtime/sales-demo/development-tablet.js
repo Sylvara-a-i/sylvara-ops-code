@@ -217,8 +217,10 @@ function reviewLead(base, proof, details, choices) {
     </form>`;
 }
 
-function prepare(base, proof, closed, leadDefaults) {
+function prepare(base, proof, closed, leadDefaults, reviewPath) {
   const fromLead = leadDefaults !== undefined;
+  if (reviewPath !== undefined && (fromLead || typeof reviewPath !== 'string'
+    || !/^\/lead-review\/[a-f0-9]{64}$/.test(reviewPath))) throw new Error('Review unavailable.');
   const first = scenarios.drain;
   const values = fromLead ? leadDefaults : { preset: 'drain', companyName: first.company, hours: 'Mon-Fri 8 AM-5 PM CT',
     services: first.required + ', ' + first.extra, serviceArea: '00010, 00011' };
@@ -230,10 +232,12 @@ function prepare(base, proof, closed, leadDefaults) {
   const status = closed === 'stopped' ? 'Visit stopped. No visit is active.'
     : closed === 'expired' ? 'The previous visit expired. No visit is active.' : '';
   const description = fromLead
-    ? 'The previous screen saves business details to the selected Lead. Changes here apply only to this 15-minute demonstration.'
+    ? 'Check that this is the right business. Changes here apply only to this 15-minute demonstration.'
+    : reviewPath ? 'Check your selection from Zoho CRM or practice with fictional details below.'
     : 'Start a 15-minute visit when you’re ready to practice.';
   return `${introduction('Operator only', 'Prepare a visit', description)}
     ${status ? `<aside role="status">${status}</aside>` : ''}
+    ${reviewPath ? `<div class="intro"><a class="button" href="${base}${reviewPath}">Review saved Lead</a></div>` : ''}
     <form method="post" action="${base}/start" autocomplete="off" data-setup class="card setup">
       ${proofField(proof)}
       <fieldset><legend>Practice scenario</legend><div class="scenarios">${presets}</div></fieldset>
@@ -402,7 +406,7 @@ function channelAttribute(name, revision) {
 // host. Never fall back from an empty visit to a standalone synthetic record.
 function renderTablet({ page, basePath = '', proof, officeProof, displayRef, checkRef, receiptRef, hasReader, visit, closed, request,
   delivery, notice, setupMs, hangupAt, assignment, linkedUntil, visitRevision, previousRevision,
-  leadReview, leadDefaults, leadProof, leadUntil, leadRef, serviceChoices, now = Date.now() }) {
+  leadReview, leadDefaults, leadProof, leadUntil, leadRef, reviewPath, serviceChoices, now = Date.now() }) {
   const review = page === 'lead-review';
   if (typeof basePath !== 'string' || !/^(?:\/[A-Za-z0-9_-]+)*\/?$/.test(basePath)
     || (!Object.hasOwn(pages, page) && page !== 'display' && !review) || !instant(now)) throw new Error('Tablet view unavailable.');
@@ -449,7 +453,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
       + `<div class="actions"><a href="${base}/proof">Storage proof</a>Historical test only</div>`;
   } else if (page === 'prepare') {
     body = active ? introduction('Active setup', visit.companyName, 'Stop this visit before changing its details.' + routing)
-      + configuration(visit, base, proof, end) : prepare(base, proof, closed, leadDefaults);
+      + configuration(visit, base, proof, end) : prepare(base, proof, closed, leadDefaults, reviewPath);
   } else if (active) {
     const link = typeof displayRef === 'string' && /^[0-9a-f]{64}$/.test(displayRef)
       ? `<a class="button" href="${base}/display/${displayRef}">Clean display</a>` : '';
