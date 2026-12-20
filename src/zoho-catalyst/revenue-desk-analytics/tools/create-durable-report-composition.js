@@ -8,18 +8,15 @@ const { createReconciledFreeTestInputReader, createTelnyxPrivatePacketReader,
 const { prepareFreeTestDocument, prepareFreeTestPdfDocument, pdfDocumentIdentity,
   preparePdfFromSource } = require('./prepare-free-test-draft');
 const { createWorkDriveDraftWriter, requireDraftDestination } = require('./prepare-workdrive-draft');
-const { createReportDeliveryStorageReader } = require('../functions/analytics_sync/lib/report-delivery-storage');
+const { createReportDeliveryStorageReader, readSignedReview, ARCHIVE } = require('../functions/analytics_sync/lib/report-delivery-storage');
 const { REPORT_SUCCESSOR_REVISION } = require('../functions/analytics_sync/lib/report-successor-store');
 const LIMITS = REPORT_ATTEMPT_MAXIMUMS;
 const WAITING = Object.freeze({ status: 'awaiting_reconciled_evidence' });
 const id = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(value);
 function fail() { throw Object.assign(new Error('DRAFT_RECONCILIATION_REQUIRED'), { code: 'DRAFT_RECONCILIATION_REQUIRED' }); }
 
-const ARCHIVE = 'telnyx-development-review-archive-v1';
 const archiveAccess = new WeakSet();
 const digest = value => crypto.createHash('sha256').update(canonicalJson(value)).digest('hex');
-const exact = (value, keys) => value && Object.getPrototypeOf(value) === Object.prototype
-  && Object.keys(value).sort().join(',') === keys;
 
 // A review binds a previously examined pair and private destination. The
 // reviewer receives a nonce and stage, never the expected values to echo.
@@ -29,27 +26,7 @@ async function openArchive({ readArchiveReview, reviewKey, projectId, pdfRendere
     supportingGenerationKey: pdfDocumentIdentity(pair.supporting, pdfRenderer).generationKey };
   let approved;
   async function check(stage) {
-    budget.consume('source_read');
-    const challenge = crypto.randomUUID();
-    const started = now();
-    const signal = AbortSignal.any([budget.signal, AbortSignal.timeout(5000)]);
-    let rejectRead;
-    const interrupted = new Promise((_, reject) => { rejectRead = () => reject(new Error()); });
-    signal.addEventListener('abort', rejectRead, { once: true });
-    let receipt;
-    try {
-      signal.throwIfAborted();
-      receipt = structuredClone(await Promise.race([interrupted, readArchiveReview(Object.freeze({ stage, challenge }), signal)]));
-      signal.throwIfAborted();
-    } finally { signal.removeEventListener('abort', rejectRead); }
-    budget.assertActive();
-    if (!exact(receipt, 'facts,signature') || typeof receipt.signature !== 'string'
-      || !/^[a-f0-9]{128}$/.test(receipt.signature)) fail();
-    const { facts } = receipt;
-    if (!exact(facts, 'approval,challenge,observedAt,stage') || facts.challenge !== challenge || facts.stage !== stage
-      || !Number.isSafeInteger(facts.observedAt) || facts.observedAt < started || facts.observedAt > now() || now() - started >= 5000
-      || !crypto.verify(null, Buffer.from(ARCHIVE + '\0' + canonicalJson(facts)), reviewKey,
-        Buffer.from(receipt.signature, 'hex'))) fail();
+    const facts = await readSignedReview(ARCHIVE, stage, readArchiveReview, reviewKey, budget, now);
     const { destination, ...selected } = facts.approval;
     if (canonicalJson(selected) !== canonicalJson(expected) || destination.clientId !== identity.clientId
       || destination.deploymentId !== identity.deploymentId || destination.verifiedAt > facts.observedAt

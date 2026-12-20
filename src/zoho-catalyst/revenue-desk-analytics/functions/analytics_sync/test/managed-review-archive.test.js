@@ -75,13 +75,46 @@ function archiveFixture() {
   return { input, effects, statements };
 }
 
-function stagedArchive(t, gatewayRevision = 'a'.repeat(40)) {
+function stagedArchive(t, gatewayRevision = 'a'.repeat(40), factory = 'createManagedTelnyxReviewArchive') {
   const stage = stageReportPackage('a'.repeat(40));
   t.after(() => stage.restore());
   const stamp = path.join(stage.gateway, 'lib/source-revision.js');
   fs.writeFileSync(stamp, fs.readFileSync(stamp, 'utf8').replace('__REVENUE_DESK_SOURCE_REVISION__', gatewayRevision));
-  return require(path.join(stage.analytics, 'tools/create-reporting-factory')).createManagedTelnyxReviewArchive;
+  return require(path.join(stage.analytics, 'tools/create-reporting-factory'))[factory];
 }
+
+test('cold owner reader requires separate signed access before touching storage or resolving credentials', async t => {
+  const create = stagedArchive(t, undefined, 'createManagedTelnyxOwnerSummary');
+  const { input: { app, acceptance, workdriveBinding }, effects } = archiveFixture();
+  const ownerKey = generateKeyPairSync('ed25519').publicKey;
+  acceptance.ownerSummary = { projectId: app.config.projectId, ownerSha256: '1'.repeat(64),
+    ownerKeySha256: sha256(ownerKey.export({ type: 'spki', format: 'der' })), manifestSha256: '2'.repeat(64),
+    identity: { environment: 'development', clientId: 'client_A', deploymentId: 'telnyx_dev_v1_A',
+      sourceRevision: acceptance.sourceRevision, configurationVersionId: 'revision_A',
+      periodStart: '2026-09-01', periodEnd: '2026-09-08' } };
+  const stages = [];
+  const input = { app, acceptance, workdriveBinding, ownerKey, async readOwnerReview(ref) {
+    stages.push(ref.stage);
+    return null;
+  } };
+  const read = create(input);
+  const held = { code: 'REPORT_DELIVERY_STORAGE_HELD' };
+  assert.equal(Object.isFrozen(read), true);
+  assert.deepEqual(Object.getOwnPropertyNames(read).sort(), ['length', 'name']);
+  await assert.rejects(read({ role: 'supporting' }), held);
+  assert.deepEqual(stages, []);
+  await assert.rejects(read(), held);
+  assert.deepEqual(stages, ['begin']);
+  for (const key of ['workdrive', 'fetchImpl', 'readSummary', 'deliveryFactory', 'role', 'now']) {
+    assert.throws(() => create({ ...input, [key]: blocked }), REQUIRED);
+  }
+  assert.throws(() => create({ ...input, workdriveBinding: { ...workdriveBinding,
+    readConnectionReference: workdriveBinding.connectionReference } }), REQUIRED);
+  app.config.environment = 'Production';
+  await assert.rejects(read(), REQUIRED);
+  assert.deepEqual(stages, ['begin']);
+  assert.deepEqual(effects, none);
+});
 
 test('cold archive exposes only the managed no-argument operation and stops at an absent deployment', async t => {
   const create = stagedArchive(t);
