@@ -232,15 +232,19 @@ class DevelopmentBuildTests(unittest.TestCase):
         files = builder.linked_reader_files()
         self.assertIn(builder.RECEIPT_SCHEMA, files)
         self.assertIn("sales-demo/telnyx-route.js", files)
+        self.assertIn("sales-demo/lead-saved-visit.js", files)
+        self.assertNotIn("sales-demo/lead-visit.js", files)
         self.assertNotIn(builder.OPERATOR_ENTRY, files)
         self.assertNotIn(builder.RECEIPT_SCHEMA, builder.source_files(operator=True))
         self.assertNotIn(builder.LINKED_READER, builder.source_files(operator=True))
         self.assertFalse(any(name.endswith("-binding.json") for name in files))
         # A require-only smoke test misses the lazy SQLite dependency.
         script = """
-            const {createDevelopmentLinkedOperator} = require('./sales-demo/development-linked-operator');
+            const {createDevelopmentLinkedOperator, createDevelopmentSavedLeadOperator} =
+                require('./sales-demo/development-linked-operator');
             const {withReceiptView} = require('./sales-demo/ledger');
             if (typeof createDevelopmentLinkedOperator !== 'function') process.exit(1);
+            if (createDevelopmentSavedLeadOperator() !== undefined) process.exit(1);
             withReceiptView(Date.now, () => false, ledger => {
                 if (ledger.ownerVisit('unassigned') !== undefined) process.exit(1);
             }).catch(() => process.exit(1));
@@ -330,10 +334,11 @@ class DevelopmentBuildTests(unittest.TestCase):
                     self.assertEqual(builder.OPERATOR_ENTRY in names, operator)
                     self.assertEqual("sales-demo/catalyst-effect-records.js" in names, not (enrollment or connection))
                     for isolated in ("development-mail", "development-mail-transport", "alias-review", "alias-webhook",
-                                     "alias-challenge-send"):
+                                     "alias-challenge-send", "lead-visit"):
                         self.assertNotIn(f"sales-demo/{isolated}.js", names)
                     # The reader loads the shared replay library without any other handler or binding.
                     for key in (builder.READER_ENTRY, builder.LINKED_READER, builder.RECEIPT_SCHEMA,
+                                "sales-demo/lead-saved-visit.js", "sales-demo/lead-claims.js", "sales-demo/lead-business.js",
                                 "sales-demo/catalyst-effects.js", "sales-demo/zoho-mail.js",
                                 "sales-demo/alias-arrival.js", "sales-demo/alias-challenge.js",
                                 "sales-demo/telnyx-route.js", "sales-demo/telnyx-runtime.js", "sales-demo/telnyx-wire.js"):

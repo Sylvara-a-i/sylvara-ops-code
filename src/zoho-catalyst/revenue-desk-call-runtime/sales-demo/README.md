@@ -93,6 +93,36 @@ the project and the GET and POST rules before any change. Revert
 to the last verified client version if one exists, or deploy a reviewed
 link-only page with the next version. Never relax function authentication.
 
+### Prepare from an already corrected Lead
+
+When CRM has already saved corrections, use the private
+[saved Lead handoff](lead-saved-visit.js). It verifies the saved record
+and fills Prepare. Corrections belong in CRM. A change there requires a
+new review of the saved version. Edits to the fictional demo scenario
+remain local to that visit. Keep the separate assisted Form 1 action
+on the same CRM record. This host cannot update CRM or issue a form.
+
+The [authenticated host](development-linked-operator.js) exposes
+`createDevelopmentSavedLeadOperator(lead, transport, reader)` for synthetic
+Development use only. Supply the exact approved saved projection to
+`launch.saved`, an independent authorizer, two read-only
+`createLeadBusinessReader` clients pinned to that version in the CRM
+sandbox, and the separate [claim store](lead-claims.js). The optional
+alias result reader must share the operator, project, origin, environment
+and clock. Use independent signing and storage keys. The launch broker
+and actual reader permissions still require separate qualification.
+
+1. Sign in first. Verify the selected operator, browser, project and prior
+   visit revision. An authenticated GET of `/lead-review` should redirect
+   to the reviewed setup with only an opaque digest in the path.
+2. Compare the business name, supported services, hours and ZIP codes.
+   Race two Start actions. Verify a single visit and claim, no CRM write
+   and no Form 1 issuance. A changed Lead, conversion, browser switch or
+   expired approval must hold the handoff without showing another company.
+3. Withdraw the launch and verify that Stop still works. Disable the private
+   host to contain a fault. Preserve disputed claims and use the standalone
+   practice app for rehearsal. Never repoint these readers at a live Lead.
+
 ### Review a selected CRM Lead
 
 For an existing Lead, the proposed operator sequence is **Prepare demo**
