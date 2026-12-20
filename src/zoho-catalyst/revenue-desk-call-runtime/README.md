@@ -36,11 +36,12 @@ admission, monitored handoff and exact handled count. It reserves the session,
 leg and consent, then seals the independently verified admission receipt.
 The first reservation blocks even a zero-call report. A duplicate can recover
 the same seal while still eligible. It grants no second connection.
-After the last deployment read, check the deployment stop and this call's
-terminal receipt together. A single bounded Catalyst query selects just
-the event key for either exact owner. A match or an unreadable result
-withholds the seal. Never clear a prior reservation to retry. Check the
-clock again after the query. This closes the gap between the two reads.
+Check the deployment stop and this call's terminal receipt together.
+A single bounded Catalyst query selects the event key for either exact
+owner. The 25th connected call can also close the test without an operator
+stop. Require the same deployment row, including the count version, on
+both sides of that query. A match, changed row, expiry or unreadable result
+withholds the seal. Never clear a prior reservation to retry.
 The carrier still has to enforce the cutoff when connecting the call.
 
 For Development acceptance interrupt both a fresh admission and a replay
@@ -48,6 +49,13 @@ with a confirmed Stop during the final lookup. Verify neither returns
 clearance and that the original reservations survive. Repeat separately
 with a hangup and a lost read response. On ambiguity keep admission closed
 until independent readback resolves the original call.
+
+At 24 connected calls, complete the 25th during that lookup. Neither a
+new request nor a replay may receive another clearance. A call already
+admitted before closure can still settle once. Preserve the original
+cutoff and report the actual count even if it exceeds 25. A seal tied
+with the cutoff in the same millisecond cannot establish earlier ownership.
+Hold that settlement and report until independent evidence resolves it.
 
 Use the separate private After Hours Only stop reader for the following checks.
 
