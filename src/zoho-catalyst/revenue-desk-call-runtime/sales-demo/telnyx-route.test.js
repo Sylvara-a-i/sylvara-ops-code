@@ -182,7 +182,7 @@ test('Development voice rejects non-call commands, route replacements and stale 
   await reader.readRoute(ref);
   const input = f.packet('answer');
   for (const patch of [{ method: 'GET' }, { path: '/v2/calls' }, { path: input.path + '?redirect=other' },
-    { path: input.path.replace('%3A', '%2F') }, { path: input.path.replace('answer', 'transfer') },
+    { path: '/v2/calls/v3%2Fsynthetic/actions/answer' }, { path: input.path.replace('answer', 'transfer') },
     { path: input.path.replace('answer', 'hangup/extra') }, { signal: AbortSignal.abort() }]) {
     await assert.rejects(reader.request({ ...input, ...patch }));
   }
