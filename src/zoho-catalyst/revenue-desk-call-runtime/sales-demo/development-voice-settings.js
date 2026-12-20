@@ -4,6 +4,7 @@ const { types } = require('node:util');
 const { check } = require('./ledger');
 const { developmentSdkReady } = require('./catalyst-insert');
 const { HEX, ID, TTL } = require('./visit-journal');
+const { visitAttempts } = require('./development-visit-attempt');
 
 // Match the two prestarted workers in development-terminal-handoff. The
 // shorter live deadline is checked again by each Job and at dispatch.
@@ -85,19 +86,31 @@ function voiceSettings(target) {
 }
 
 function voiceJob(target, createJob) {
-  let spent = false;
+  const begin = visitAttempts();
   return function run(job, context) {
     let handler;
     try {
-      check(!spent);
-      spent = true;
+      const consume = begin(job);
       const settings = voiceSettings(target);
-      const { opensAt, expiresAt } = settings.terminal;
+      const { jobName, opensAt, expiresAt } = target === 'demo_call_watch' ? settings.monitor : settings.terminal;
+      // Reject a delayed scheduler wrapper for a different named visit
+      // before consuming the current one. The worker verifies all scheduler
+      // fields independently before it can perform any operation.
+      const details = job.getJobDetails();
+      const names = [details, details.job_meta_details, job.getJobMetaDetails?.()]
+        .map(record => record?.job_name).filter(name => name !== undefined);
+      check(names.every(name => name === jobName));
+      const confirmVisit = () => consume(settings.selector.revision, settings.selector.visitKey, expiresAt, settings.now());
+      // Catalyst can omit the name from every invocation surface. In that
+      // case only the independent scheduler record can identify this visit.
+      const options = { initialize: settings.initialize };
+      if (names.length) confirmVisit();
+      else options.confirmVisit = confirmVisit;
       const at = settings.now();
       const remaining = context.getRemainingExecutionTimeMs();
       check(Number.isSafeInteger(remaining) && at >= opensAt
         && settings.telnyx.watchdog.maxCallMs + RESERVE_MS < Math.min(remaining, expiresAt - at));
-      handler = createJob(settings, { initialize: settings.initialize });
+      handler = createJob(settings, options);
       check(typeof handler === 'function');
     } catch {
       return context.closeWithFailure();

@@ -36,7 +36,7 @@ async function readOnce(client, app, id, current, injected) {
 
 // This verifies one executing Function Job. Neither the scheduler receipt
 // nor remaining time grants authority to settle a visit or send a message.
-function bindTerminalIdentity(target, { job, context, binding, initialize, env = process.env, now = Date.now,
+function bindTerminalIdentity(target, { job, context, binding, initialize, confirmVisit, env = process.env, now = Date.now,
   ready = developmentSdkReady, version = process.versions.node }) {
   checkRuntime(version);
   exact(binding, ['projectId', 'poolId', 'functionId', 'jobName', 'opensAt', 'expiresAt']);
@@ -102,6 +102,10 @@ function bindTerminalIdentity(target, { job, context, binding, initialize, env =
       observed = true;
       current();
       identity.scheduled(result);
+      if (confirmVisit !== undefined) {
+        confirmVisit();
+        confirmVisit = undefined;
+      }
       const left = verify();
       check(reading && performance.now() < end);
       return left;
@@ -121,7 +125,7 @@ function bindTerminalIdentity(target, { job, context, binding, initialize, env =
 
 function createIdentity(target, options) {
   try {
-    const optional = ['env', 'now', 'ready', 'version'].filter(name => Object.hasOwn(options, name));
+    const optional = ['env', 'now', 'ready', 'version', 'confirmVisit'].filter(name => Object.hasOwn(options, name));
     exact(options, ['job', 'context', 'binding', 'initialize', ...optional]);
     return bindTerminalIdentity(target, options);
   } catch { check(false); }

@@ -115,7 +115,8 @@ if (lifetime > 0 || form || review) {
       const link = document.createElement('a');
       link.className = 'button';
       link.href = returnTo;
-      link.textContent = fromLead ? 'Resume setup' : 'Check current visit';
+      link.textContent = fromLead ? 'Resume setup'
+        : linked && returnTo.endsWith('/prepare') ? 'Open Prepare' : 'Check current visit';
       document.body.append(link);
     }
     listener?.close();
@@ -309,7 +310,7 @@ function validAliasProjection(delivery, request, hangupAt, now) {
       && sylvaraObservedAt >= (hangupAt ?? confirmed) && sylvaraObservedAt <= now));
 }
 
-function deliveryPanel(delivery, now, office) {
+function deliveryPanel(delivery, now, { base, proof, hangupAt, display = false } = {}) {
   const { status, providerAcceptedAt, receivedAt, acknowledgedAt } = delivery || {};
   const observed = t => instant(t) && t <= now;
   const sent = choice({ unclaimed: 'No claim found', not_sent: 'Not sent', held: 'On hold', pending: 'Pending reconciliation',
@@ -321,24 +322,28 @@ function deliveryPanel(delivery, now, office) {
   const closed = delivery?.receiptCheckClosed === true && !received;
   const aliasClosed = delivery?.aliasOnly === true && delivery.aliasWindowClosed === true;
   const needsReview = ['uncertain', 'pending', 'held'].includes(status) && !received && !closed && !aliasClosed;
-  const checkOffice = office?.proof && received && acknowledgedAt === undefined
+  const checkOffice = !display && proof && received && acknowledgedAt === undefined
     && ['accepted', 'pending', 'uncertain'].includes(status);
+  // Keep a signed demo observation separate from an independent office
+  // receipt. Only the operator needs troubleshooting and recovery steps.
+  const demo = display && delivery?.aliasOnly === true;
   return `<section class="card delivery"><h2>Notification</h2>
     ${facts([['Mail submission', accepted ? 'Accepted · ' + time(providerAcceptedAt) : sent],
       ...(alias ? [['Received by Sylvara', time(delivery.sylvaraObservedAt) + ' · Demo mailbox only']] : []),
-      ['Inbox receipt', received ? 'Verified · ' + time(receivedAt) : 'Unverified'],
+      ...(demo && !alias ? [['Demo mailbox', aliasClosed ? 'Receipt window closed' : 'Awaiting receipt']] : []),
+      [demo ? 'Office inbox receipt' : 'Inbox receipt', received ? 'Verified · ' + time(receivedAt) : 'Unverified'],
       ['Office acknowledgment', acknowledged ? 'Acknowledged · ' + time(acknowledgedAt) : 'Unconfirmed'],
       ['Human follow-up', 'Unverified'],
-      ...(alias && observed(office?.hangupAt)
-        ? elapsed('Hang-up to demo mailbox', delivery.sylvaraObservedAt - office.hangupAt) : []),
-      ...(received && observed(office?.hangupAt) ? elapsed('Hang-up to inbox', receivedAt - office.hangupAt) : [])])}
+      ...(alias && observed(hangupAt)
+        ? elapsed('Hang-up to demo mailbox', delivery.sylvaraObservedAt - hangupAt) : []),
+      ...(received && observed(hangupAt) ? elapsed('Hang-up to inbox', receivedAt - hangupAt) : [])])}
     ${status === 'unclaimed' ? '<p>No notification claim was found for this test request. Sending remains off.</p>' : ''}
-    ${closed ? '<p class="warning">Inbox check window closed. Review the original message. Do not resend.</p>' : ''}
-    ${aliasClosed ? '<p class="warning">Demo mailbox window closed. Review the original message. Do not resend.</p>' : ''}
-    ${needsReview ? '<p class="warning">Check the original message before any further action. Do not resend.</p>' : ''}
-    ${status === 'failed' ? '<p class="warning">Review the delivery failure before attempting recovery.</p>' : ''}
-    ${checkOffice ? `<form class="actions" method="post" action="${office.base}/check-office">
-      ${proofField(office.proof)}<button type="submit">Check office acknowledgment</button></form>` : ''}
+    ${closed ? `<p class="warning">Inbox check window closed.${display ? '' : ' Review the original message. Do not resend.'}</p>` : ''}
+    ${!display && aliasClosed ? '<p class="warning">Demo mailbox window closed. Review the original message. Do not resend.</p>' : ''}
+    ${!display && needsReview ? '<p class="warning">Check the original message before any further action. Do not resend.</p>' : ''}
+    ${!display && status === 'failed' ? '<p class="warning">Review the delivery failure before attempting recovery.</p>' : ''}
+    ${checkOffice ? `<form class="actions" method="post" action="${base}/check-office">
+      ${proofField(proof)}<button type="submit">Check office acknowledgment</button></form>` : ''}
     </section>`;
 }
 
@@ -370,7 +375,7 @@ function manualCheck(base, ref, receiptRef, assignment, request, delivery) {
   return { returnTo, control };
 }
 
-function requestPanel(report, delivery, now, callbackLabel, assignment) {
+function requestPanel(report, delivery, now, callbackLabel, assignment, display = false) {
   if (!report) return emptyRequest(assignment);
   const fit = choice({ in_area: 'In service area', unsupported_service: 'Service unavailable',
     out_of_area: 'Outside service area' }, report.fit);
@@ -383,7 +388,7 @@ function requestPanel(report, delivery, now, callbackLabel, assignment) {
     ${facts([['Caller', report.callerName], [callbackLabel, report.callbackNumber],
       ['Service address', report.serviceAddress], ['Service', report.service], ['Service fit', fit], ['Caller request', action]])}
     <aside><strong>${next}</strong><p>No callback, booking or dispatch has been arranged.</p></aside></section>
-    ${deliveryPanel(delivery, now)}</div>`;
+    ${deliveryPanel(delivery, now, { display })}</div>`;
 }
 
 // Keep this illustrative breakdown independent of every request and visit.
@@ -431,11 +436,11 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   const routing = assignment === 'unassigned' || (!hasReader && !assignment && !request)
     ? ' Telephone routing is off.' : '';
   const recheck = active && page === 'request' ? manualCheck(base, checkRef, receiptRef, assignment, request, delivery) : null;
-  // Returning to a hidden view may reopen its stored result but cannot
-  // spend a mailbox check. A final receipt needs no further action.
-  const linkedPage = page === 'request' && linked;
+  // Back from Clean display can restore an already blanked Request.
+  // Without a pending, visit-bound GET, offer only explicit navigation
+  // to Prepare. Never recover a cached result or replay a submission.
   const returnTo = business ? (!review && typeof leadRef === 'string' && /^[a-f0-9]{64}$/.test(leadRef)
-    ? base + '/lead-prepare/' + leadRef : undefined) : linkedPage ? recheck?.returnTo : base + '/prepare';
+    ? base + '/lead-prepare/' + leadRef : undefined) : recheck?.returnTo ?? base + '/prepare';
   const interactive = active || page === 'prepare' || review;
   const stopped = !visit && closed === 'stopped' && ['prepare', 'operations', 'request'].includes(page);
   const watch = (interactive || stopped) && !review ? channelAttribute('watch', visitRevision) : '';
@@ -470,7 +475,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
       : 'Keep the iPad with you. Clean display hides controls while you stay signed in.') + routing)
       + (practice ? `<section class="card empty"><h2>Practice setup only</h2>
           <p>This visit shows the business setup. A service request appears only after a verified call.</p></section>`
-        : requestPanel(request, delivery, now, 'Confirmed callback', display && assignment === 'held' ? undefined : assignment))
+        : requestPanel(request, delivery, now, 'Confirmed callback', display && assignment === 'held' ? undefined : assignment, display))
       + (!display && !request && assignment === 'unassigned' ? practiceGuide(visit) : '')
       + (display ? '' : `<div class="actions">${recheck?.control ?? ''}${link}${continueLead}
         <a href="${base}/prepare">Manage visit</a></div>`);

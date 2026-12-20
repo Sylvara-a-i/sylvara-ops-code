@@ -1078,10 +1078,19 @@ test('a linked alias update reopens stored evidence only and never confirms inde
     const page = await s.visit(url);
     assert.equal(page.statusCode, 200);
     assert.match(page.body, /Received by Sylvara<\/dt><dd>[^<]+ · Demo mailbox only/);
-    assert.match(page.body, /Inbox receipt<\/dt><dd>Unverified/);
+    assert.match(page.body, url === display ? /Office inbox receipt<\/dt><dd>Unverified/ : /Inbox receipt<\/dt><dd>Unverified/);
     assert.match(page.body, /Office acknowledgment<\/dt><dd>Unconfirmed/);
     assert.doesNotMatch(page.body, /Verified ·|Acknowledged ·|Hang-up to inbox|check-inbox|check-office|check-request/);
-    if (url === display) assert.doesNotMatch(page.body, /href=|<form|<button|<nav/);
+    if (url === display) assert.doesNotMatch(page.body, /href=|<form|<button|<nav|data-return-to|Do not resend/);
+    if (url === path) {
+      const back = /data-return-to="([^"]+)"/.exec(page.body)[1];
+      assert.equal(back, '/server/demo_operator/prepare');
+      const prior = checks.length;
+      const manage = await s.visit(back);
+      assert.match(manage.body, /Stop visit/);
+      assert.doesNotMatch(manage.body, /Received by Sylvara|Slow drain/);
+      assert.equal(checks.length, prior);
+    }
   }
   for (const url of ['/prepare', '/proof', '/sample']) {
     assert.doesNotMatch((await s.visit(url)).body, /Received by Sylvara|Demo mailbox only|Check for update/);
@@ -1171,7 +1180,8 @@ test('only a separate receipt POST can request an inbox lookup within the same l
   result = s.result;
   const received = await s.visit(path);
   assert.match(received.body, /Inbox receipt<\/dt><dd>Verified ·[\s\S]*Unconfirmed/);
-  assert.doesNotMatch(received.body, /check-request|check-office|data-return-to/);
+  assert.doesNotMatch(received.body, /check-request|check-office|check-inbox/);
+  assert.match(received.body, /data-return-to="\/server\/demo_operator\/prepare"/);
   assert.equal(reads.filter(Boolean).length, 1);
   const count = reads.length;
   for (const proof of [tag, receipt]) {

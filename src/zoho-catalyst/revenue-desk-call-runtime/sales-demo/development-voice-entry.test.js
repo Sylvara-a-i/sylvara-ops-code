@@ -68,6 +68,10 @@ function fixture(target) {
     assert.equal(name, roleName);
     state.factories.push(args);
     return (job, context) => {
+      if (args[1].confirmVisit) {
+        if (state.schedulerMismatch) return context.closeWithFailure();
+        try { args[1].confirmVisit(); } catch { return context.closeWithFailure(); }
+      }
       state.delivered.push([job, context]);
       return context.closeWithSuccess();
     };
@@ -179,7 +183,7 @@ test('callback and both Jobs withhold on source drift, missing roles, impossible
       mutate(f);
       if (target === callback) assert.equal(await f.request(), 409, String(mutate));
       else {
-        await f.entry({}, f.context);
+        await f.entry(invocation('201'), f.context);
         assert.deepEqual(f.closures, ['failure'], String(mutate));
       }
       assert.equal(f.factories.length + f.sdk.length + f.delivered.length, 0, String(mutate));
@@ -187,10 +191,14 @@ test('callback and both Jobs withhold on source drift, missing roles, impossible
   }
 });
 
-for (const target of Object.keys(jobs)) {
+function invocation(job_id, job_name) {
+  return { getJobDetails: () => ({ job_id, job_name }) };
+}
+
+for (const [target, role] of Object.entries(jobs)) {
   test(target + ' binds one role, passes only the real initialize adapter and consumes a warm invocation', async () => {
     const f = fixture(target);
-    const job = {};
+    const job = invocation('201', f.settings[role].jobName);
     await Promise.all([f.entry(job, f.context), f.entry(job, f.context)]);
     assert.deepEqual(f.closures, ['success', 'failure']);
     assert.deepEqual(f.targets, [[target]]);
@@ -204,15 +212,72 @@ for (const target of Object.keys(jobs)) {
     assert.deepEqual(f.sdk, [[{}, { scope: 'admin' }]]);
   });
 
+  test(target + ' accepts a new visit on a warm worker without letting delayed earlier Jobs consume it', async () => {
+    const f = fixture(target);
+    const oldName = f.settings[role].jobName;
+    const first = invocation('201', oldName);
+    await f.entry(first, f.context);
+    const next = fixture(target).settings;
+    next.selector.revision = '2'.repeat(64);
+    next.mail.approval.visitKey = next.selector.visitKey = '3'.repeat(64);
+    f.at = f.settings.terminal.expiresAt;
+    for (const window of [next.terminal, next.monitor, next.mail.approval]) {
+      window.opensAt = f.at;
+      window.expiresAt = f.at + 120000;
+    }
+    next[role].jobName = oldName + 'B';
+    Object.assign(f.settings, next);
+    await f.entry(invocation('201', oldName), f.context);
+    assert.equal(f.resolved.length, 1);
+    await f.entry(invocation('202', oldName), f.context);
+    await f.entry({ ...invocation('203'), getJobMetaDetails: () => ({ job_name: oldName }) }, f.context);
+    const second = invocation('204', next[role].jobName);
+    await f.entry(second, f.context);
+    await f.entry(invocation('205', next[role].jobName), f.context);
+    assert.deepEqual(f.closures, ['success', 'failure', 'failure', 'failure', 'success', 'failure']);
+    assert.deepEqual(f.delivered, [[first, f.context], [second, f.context]]);
+    assert.deepEqual(f.factories.map(([settings]) => settings.selector.revision), ['e'.repeat(64), '2'.repeat(64)]);
+    assert.ok(f.resolved.every(args => args.length === 0));
+  });
+
+  test(target + ' an unnamed delayed Job cannot spend a different visit before scheduler verification', async () => {
+    const f = fixture(target);
+    f.schedulerMismatch = true;
+    await f.entry(invocation('201'), f.context);
+    f.schedulerMismatch = false;
+    const second = invocation('202');
+    await f.entry(second, f.context);
+    await f.entry(invocation('203', f.settings[role].jobName), f.context);
+    assert.deepEqual(f.closures, ['failure', 'success', 'failure']);
+    assert.deepEqual(f.delivered, [[second, f.context]]);
+  });
+
+  test(target + ' spends the scheduler identity even if private settings are unavailable', async () => {
+    const f = fixture(target);
+    f.unavailable = true;
+    await f.entry(invocation('201'), f.context);
+    f.unavailable = false;
+    await f.entry(invocation('201'), f.context);
+    assert.equal(f.resolved.length, 1);
+    await f.entry(invocation('202'), f.context);
+    assert.deepEqual(f.closures, ['failure', 'failure', 'success']);
+  });
+
   test(target + ' rejects inadequate time and never reopens a failed attempt', async () => {
     for (const patch of [{ at: at - 1 }, { at: at + 75000 }, { remaining: 45000 }]) {
       const f = Object.assign(fixture(target), patch);
-      await f.entry({}, f.context);
+      const name = f.settings[role].jobName;
+      await f.entry(invocation('201', name), f.context);
       f.at = at;
       f.remaining = 120000;
-      await f.entry({}, f.context);
-      assert.deepEqual(f.closures, ['failure', 'failure']);
+      await f.entry(invocation('201'), f.context);
+      await f.entry(invocation('202', name), f.context);
+      assert.deepEqual(f.closures, ['failure', 'failure', 'failure']);
       assert.equal(f.factories.length + f.sdk.length, 0);
+      f.settings.selector = { ...f.settings.selector, visitKey: 'a'.repeat(64), revision: 'b'.repeat(64) };
+      f.settings.mail.approval.visitKey = f.settings.selector.visitKey;
+      await f.entry(invocation('203'), f.context);
+      assert.equal(f.closures.at(-1), 'success');
     }
   });
 
@@ -220,7 +285,7 @@ for (const target of Object.keys(jobs)) {
     const f = fixture(target);
     f.real = true;
     let reads = 0;
-    await f.entry({ getAllJobParams() {
+    await f.entry({ ...invocation('201'), getAllJobParams() {
       reads++;
       return { mode: target === 'demo_call_watch' ? 'watch_visit' : 'settle_visit', other: 'unsupported' };
     } }, f.context);

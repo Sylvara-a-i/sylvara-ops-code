@@ -3,6 +3,8 @@
 const { createAssignmentIdentity } = require('./terminal-identity');
 const { exact } = require('./job-identity');
 const { loadPrivateSource } = require('../development-private-source');
+const { visitAttempts } = require('../development-visit-attempt');
+const { prepareVisitPlan } = require('../development-visit-plan');
 const { createDevelopmentAssignment } = require('../development-assignment');
 const { createAssignmentEffects } = require('../catalyst-effects');
 const { TABLE } = require('../catalyst-effect-records');
@@ -17,12 +19,14 @@ function frozen(value, fields) {
 
 // Never forward the scheduler context to the private resolver. Only the
 // checked SDK app may write. Both independent readers must see those rows.
-async function assign(job, context) {
+async function assign(job, context, consume) {
   const { binding, host } = loadPrivateSource('demo_assign_visit');
   const source = host.resolveAssignment();
   frozen(source, ['sourceRevision', 'job', 'settings', 'auditor']);
   const { settings, auditor } = source;
-  frozen(settings, ['enabled', 'origin', 'selector', 'visitKey', 'keySecret', 'timeoutMs', 'plans', 'telnyx']);
+  const fromVisit = Object.hasOwn(settings, 'reviewedRoute');
+  frozen(settings, ['enabled', 'origin', 'selector', 'visitKey', 'keySecret', 'timeoutMs',
+    fromVisit ? 'reviewedRoute' : 'plans', 'telnyx']);
   const { selector, visitKey, keySecret, timeoutMs, telnyx } = settings;
   frozen(selector, ['projectId', 'operator', 'revision']);
   frozen(telnyx, ['assistantId', 'assistantVersionId', 'connectionId', 'model', 'noticeMediaName',
@@ -56,11 +60,24 @@ async function assign(job, context) {
   }
   current();
   await worker.running();
-  const { seal, release } = assignmentRelease({ ...settings, mailAliasOnly: true });
+  consume(revision, visitKey, source.job.expiresAt, current());
+  const { reviewedRoute, ...approved } = settings;
+  if (fromVisit) {
+    // The visit owns the business details. The private installation owns
+    // the route and the independent pin. Neither can replace the other.
+    frozen(reviewedRoute, ['owner', 'route']);
+    const projection = await prepareVisitPlan({ ...reviewedRoute, selector, origin: settings.origin,
+      auditor: tablet.auditor, readApproval: ref => tablet.readApproval(ref), keySecret, now: current, timeoutMs });
+    check(projection.visitKey === visitKey);
+    approved.plans = projection.plans;
+    await worker.running();
+    current();
+  }
+  const { seal, release } = assignmentRelease({ ...approved, mailAliasOnly: true });
   const callKey = progressCodec({ projectId, seal, release }).address(visitKey, revision);
   const effects = createAssignmentEffects({ environment: 'development', table: TABLE,
     writer: Object.freeze({ app, projectId }), auditor, callKey, keySecret, timeoutMs });
-  const assignment = createDevelopmentAssignment({ ...settings, env: process.env, now: current,
+  const assignment = createDevelopmentAssignment({ ...approved, env: process.env, now: current,
     mailAliasOnly: true, telnyx: { ...telnyx, effects, tablet: {
       writer: app, auditor: tablet.auditor,
       async readApproval(ref) {
@@ -78,12 +95,10 @@ async function assign(job, context) {
 
 // A missing response is reconciled against the existing link and preparation
 // marker. Never complete a partial assignment by repeating a spent Job.
-let spent = false;
+const begin = visitAttempts();
 module.exports = async function run(job, context) {
   try {
-    check(!spent);
-    spent = true;
-    await assign(job, context);
+    await assign(job, context, begin(job));
   } catch {
     return context.closeWithFailure();
   }

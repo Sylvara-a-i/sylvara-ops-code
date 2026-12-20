@@ -1,5 +1,26 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Carry the saved iPad visit through delivery
+
+The demo owner connected the [saved business review](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#carry-the-saved-business-to-the-call)
+to the private assignment Job. The operator supplies the details once.
+A separate review pins the business and caller. The saved record cannot
+authorize itself. A second approved visit can run on the same worker
+while repeated Jobs and spent visits remain held.
+
+**Source verified with synthetic inputs.** A signed callback used the
+selected company, hours, services and territory. The corrected callback
+appeared in one request and one message. Duplicate delivery callbacks
+left one demo mailbox observation. The previous profile could not read
+the request. Clean display separates demo arrival from office receipt
+and human follow-up. Back can return to Prepare without resubmission.
+
+**Installation and release held.** The private resolver, effective
+permissions, independent route approval and concurrent Jobs need real
+evidence. Verify two businesses, Stop, late events, receipt, recovery,
+device timing and restoration on the approved installation. Withhold
+admission and retain the original journals on any discrepancy.
+
 ## December 20, 2026 — Connect private reporting to the managed adapters
 
 The reporting owner joined the [private archive](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#archive-both-pdfs-for-private-development-review)

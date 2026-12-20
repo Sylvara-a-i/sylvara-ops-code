@@ -1944,14 +1944,19 @@ test('signed voice rechecks withdrawal and Stop after tablet authorization, befo
 
 test('a private Development voice worker joins signed calls, multipart submission and cold alias display', async t => {
   const worker = await unassignedWorker(t, { companyName: 'Harbor West Plumbing' }, true);
-  const { f } = worker;
   const inventory = assignmentInventory(worker);
   worker.bind = inventory.bind;
+  const clients = [];
+  captureVoiceTransport(t, worker.f, inventory, clients);
+  await signedVoiceDelivery(t, worker, inventory, clients);
+});
+
+async function signedVoiceDelivery(t, worker, inventory, clients) {
+  const { f } = worker;
   const voice = privateVoice(worker);
   const { open } = voice;
-  const clients = [managedInventory(worker, voice, 'development_voice_v04')];
+  clients.push(managedInventory(worker, voice, 'development_voice_v04'));
   const decision = signedDecision(voice);
-  captureVoiceTransport(t, f, inventory, clients);
   const listener = open();
   assert.deepEqual(Object.keys(listener), ['callback', 'inspect', 'reconcileTerminal']);
   assert.ok(Object.isFrozen(listener));
@@ -2000,7 +2005,8 @@ test('a private Development voice worker joins signed calls, multipart submissio
   const result = await linkedPage(display(), '/request');
   assert.match(result.body, /Received by Sylvara/);
   assert.match(result.body, /Harbor West Plumbing/);
-  assert.doesNotMatch(result.body, /Acknowledged ·|Verified ·/);
+  assert.ok(result.body.includes(finalNumber));
+  assert.doesNotMatch(result.body, /555-?0107|Harbor Plumbing|Acknowledged ·|Verified ·/);
   assert.equal(f.provider.state.attempts.filter(kind => kind === 'alias_arrival').length, 1);
   assert.equal(clients.length, 5);
   for (const client of clients) {
@@ -2013,7 +2019,8 @@ test('a private Development voice worker joins signed calls, multipart submissio
       assert.ok(client.accesses.includes(keyedDigest(keySecret, mode + '/read-v1', [visitKey, path.slice(3)])));
     }
   }
-});
+  return fixture;
+}
 
 test('private Development voice requires a live leg, original consent, permit and assignment after command lookup', async t => {
   for (const fault of ['consent', 'approval', 'leg', 'late', 'stop', 'route', 'cost', 'reader']) {
@@ -2158,11 +2165,23 @@ function assignmentInventory(fixture) {
   return result;
 }
 
-async function assignmentJob(t) {
-  const fixture = await unassignedWorker(t, undefined, true);
+async function assignmentJob(t, fromJournal = false, clients) {
+  const selected = fromJournal ? { companyName: 'Harbor West Plumbing', hours: 'Sat 8 AM-2 PM CT',
+    services: ['Drains'], serviceArea: ['00010'] } : undefined;
+  const fixture = await unassignedWorker(t, selected, true);
   const { f, device, env } = fixture;
+  let reviewedRoute;
+  if (fromJournal) {
+    // Pin approval from the intended selection independently of the job's
+    // journal read. The original catalog has other choices and no trade.
+    const { owner, route } = f.config.plans[0];
+    const approved = preparePlan({ ...selected, trade: 'plumbing', owner, route }, f.config.keySecret);
+    assert.notEqual(approved.route.visitKey, device.visitKey);
+    device.visitKey = device.state.authority.visitKey = approved.route.visitKey;
+    reviewedRoute = Object.freeze({ owner, route });
+  }
   const inventory = assignmentInventory(fixture);
-  captureVoiceTransport(t, f, inventory);
+  captureVoiceTransport(t, f, inventory, clients);
   const { host } = inventory;
   const { selector, visitKey, keySecret, timeoutMs, plans, origin } = host;
   const { effects, tablet, ...telnyx } = host.telnyx;
@@ -2174,7 +2193,7 @@ async function assignmentJob(t) {
   const { state, app, job, context } = privateJob(binding, '79', 'demo_assign_visit', 'assign_visit');
   const source = { sourceRevision: 'a'.repeat(40), job: binding, auditor: reader(f.provider.options.auditor),
     settings: Object.freeze({ enabled: true, origin, selector: Object.freeze(selector), visitKey, keySecret,
-      timeoutMs, plans, telnyx: Object.freeze({ ...telnyx, tablet: Object.freeze({
+      timeoutMs, ...(fromJournal ? { reviewedRoute } : { plans }), telnyx: Object.freeze({ ...telnyx, tablet: Object.freeze({
         auditor: operator, readApproval: tablet.readApproval }) }) }) };
   const { createAssignmentIdentity } = require('./development-job/terminal-identity');
   const ready = () => true;
@@ -2241,6 +2260,90 @@ test('assignment Job binds one approved visit before pickup and never dispatches
   const page = await linkedPage(managedDisplay({ ...fixture, link }).open(), '/request');
   assert.match(page.body, /Check for request/);
   assert.equal(f.commands.length + f.state.submitted.length, 0);
+});
+
+test('assignment Job builds the approved telephone link from the saved visit and one reviewed route', async t => {
+  const { proposeVisitPlan } = require('./development-visit-plan');
+  const { findLink } = require('./tablet-binding');
+  const clients = [];
+  const { fixture, state, source, inventory, open, operator } = await assignmentJob(t, true, clients);
+  const { device, f } = fixture;
+  assert.equal(Object.hasOwn(source.settings, 'plans'), false);
+  assert.deepEqual(Object.keys(source.settings.reviewedRoute).sort(), ['owner', 'route']);
+  const { selector, origin, reviewedRoute, keySecret, timeoutMs } = source.settings;
+  const proposal = await proposeVisitPlan({ ...reviewedRoute, selector, origin, keySecret, timeoutMs,
+    auditor: operator, now: f.config.now });
+  assert.deepEqual(proposal.selector, { ...selector, visitKey: source.settings.visitKey });
+  assert.equal(f.provider.rows.size + device.state.inserts, 0);
+  const approvals = [];
+  device.state.readApproval = ref => {
+    approvals.push(ref);
+    return [device.state.authority];
+  };
+  await open()();
+  assert.deepEqual(state.closes, [['success']]);
+  assert.deepEqual(approvals[0], { ...device.selector, visitKey: device.visitKey });
+  assert.ok(approvals.length > 1);
+  assert.equal(inventory.lookups, 2);
+  assert.equal(device.state.inserts, 1);
+  const links = device.state.journal.filter(row => row.EVENT_KIND === 'telephone_visit');
+  assert.equal(links.length, 1);
+  assert.equal(JSON.parse(links[0].CONTENT).visitKey, device.visitKey);
+  assert.deepEqual(f.provider.state.attempts, ['call_progress']);
+  assert.equal(f.commands.length + f.state.submitted.length, 0);
+
+  // The Job independently rebuilt the proposal. Cold hosts only receive the
+  // reviewed snapshot and the authenticated association persisted by that Job.
+  const original = f.config.plans;
+  f.config.plans = proposal.plans;
+  fixture.bind = () => findLink(operator, selector, timeoutMs);
+  const call = await signedVoiceDelivery(t, fixture, inventory, clients);
+  assert.equal(call.link.visitKey, proposal.selector.visitKey);
+  const variables = f.commands.find(c => c.action === 'ai_assistant_start').body.assistant.dynamic_variables;
+  assert.equal(variables.company_name, 'Harbor West Plumbing');
+  assert.equal(variables.business_hours, 'Sat 8 AM-2 PM CT');
+  assert.equal(variables.services, 'Drains');
+  assert.equal(variables.service_area, '00010');
+  const { content } = f.state.submitted[0];
+  assert.ok(content.startsWith('Harbor West Plumbing\n') && content.includes(finalNumber));
+  assert.doesNotMatch(content, /555-?0107|Harbor Plumbing/);
+  const stale = createDevelopmentReceiptReader({ ...aliasHost(call), plans: original });
+  const before = f.provider.state.reads;
+  const held = await device.page('/request', stale);
+  assert.match(held.body, /Request verification on hold/);
+  assert.doesNotMatch(held.body, /555-?0109|Fictional slow drain|Received by Sylvara/);
+  assert.equal(f.provider.state.reads, before);
+  assert.equal(device.state.inserts, 1);
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('assignment Job rejects a conflicting reviewed route or interrupted approval before writes', async t => {
+  for (const reason of ['source key', 'approval key', 'stopped during approval', 'both plans and reviewed route']) {
+    await t.test(reason, async child => {
+      const { fixture, state, source, inventory, open } = await assignmentJob(child, true);
+      const { device, f } = fixture;
+      let approvals = 0;
+      device.state.readApproval = () => {
+        approvals++;
+        if (reason === 'stopped during approval') device.stop();
+        return [device.state.authority];
+      };
+      if (reason === 'source key') source.settings = Object.freeze({ ...source.settings, visitKey: 'c'.repeat(64) });
+      if (reason === 'approval key') device.state.authority.visitKey = 'c'.repeat(64);
+      if (reason === 'both plans and reviewed route') {
+        source.settings = Object.freeze({ ...source.settings, plans: inventory.host.plans });
+      }
+      await open()();
+      assert.deepEqual(state.closes, [['failure']]);
+      if (reason === 'stopped during approval' || reason === 'approval key') assert.equal(approvals, 1);
+      if (reason === 'both plans and reviewed route') assert.equal(approvals, 0);
+      assert.equal(inventory.lookups + inventory.requests.length, 0);
+      assert.equal(device.state.inserts, 0);
+      assert.equal(device.state.journal.some(row => row.EVENT_KIND === 'telephone_visit'), false);
+      assert.deepEqual(f.provider.state.attempts, []);
+      assert.equal(f.provider.rows.size + f.commands.length + f.state.submitted.length, 0);
+    });
+  }
 });
 
 test('assignment Job withholds writes on wrong identity or lost authority and preserves partial state', async t => {
