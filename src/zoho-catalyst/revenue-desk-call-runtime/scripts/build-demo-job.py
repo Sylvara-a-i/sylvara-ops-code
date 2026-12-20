@@ -151,7 +151,11 @@ MAIL_ENTRIES = {
                             (ENROLLMENT_SOURCES - {ENROLLMENT_ENTRY}) |
                             {"sales-demo/alias-arrival.js", "sales-demo/alias-challenge.js"}),
 }
-WORKERS = {**VOICE_ENTRIES, **MAIL_ENTRIES}
+WORKERS = {
+    **VOICE_ENTRIES, **MAIL_ENTRIES,
+    "demo_assign_visit": ("sales-demo/development-job/assignment-entry.js",
+                          ASSIGNMENT_HOST_SOURCES | {JOB_IDENTITY, TERMINAL_IDENTITY}),
+}
 
 
 def check(condition, message):
@@ -535,12 +539,12 @@ def package(files, stage, operator=False, progress=False, enrollment=False, mail
              "typeof require('zcatalyst-sdk-node').initialize !== 'function') process.exit(1);")
     if operator or progress or enrollment or mail_connection or reader or linked_operator or worker:
         smoke += f"for (const path of {json.dumps(sorted(TRANSPORT_SDK))}) require(path);"
-    if mail_connection or reader or worker in ("demo_call_watch", "demo_terminal_check"):
+    if mail_connection or reader or worker in ("demo_assign_visit", "demo_call_watch", "demo_terminal_check"):
         # Both services are loaded lazily. Use the SDK's current job() method.
         smoke += ("if (typeof require('zcatalyst-sdk-node/lib/job-scheduling/index').JobScheduling"
                   ".prototype.job !== 'function' || typeof require('zcatalyst-sdk-node/lib/job-scheduling/job')"
                   ".default.prototype.getJob !== 'function') process.exit(1);")
-    if mail_connection or linked_operator or worker in VOICE_ENTRIES or worker == "demo_mail_arrival":
+    if mail_connection or linked_operator or worker in VOICE_ENTRIES or worker in ("demo_assign_visit", "demo_mail_arrival"):
         smoke += ("if (typeof require('zcatalyst-sdk-node/lib/connections/connections').Connections"
                   ".prototype.getConnectionCredentials !== 'function') process.exit(1);")
     if reader or linked_operator or worker:
@@ -578,7 +582,8 @@ def main():
     if args.worker:
         check(binding.is_relative_to(PRIVATE), "Keep the worker binding outside the source tree.")
         verify_worker_source(files, data["sourceRevision"])
-        methods = {"demo_mail_challenge": ("currentChallenge", "readCandidate"),
+        methods = {"demo_assign_visit": ("resolveAssignment",),
+                   "demo_mail_challenge": ("currentChallenge", "readCandidate"),
                    "demo_mail_arrival": ("resolveArrival",)}.get(args.worker, ("resolveVoice",))
         host = private_source(PRIVATE / args.worker / "private-worker.js", data["hostSha256"], methods,
                               sdk=args.worker != "demo_mail_challenge")

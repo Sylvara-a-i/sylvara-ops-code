@@ -242,7 +242,7 @@ class DevelopmentBuildTests(unittest.TestCase):
 
     def test_worker_packages_have_one_role_and_check_the_host_before_use(self):
         entries = {entry for entry, _ in builder.WORKERS.values()}
-        methods = {"demo_mail_arrival": "resolveArrival() {}",
+        methods = {"demo_assign_visit": "resolveAssignment() {}", "demo_mail_arrival": "resolveArrival() {}",
                    "demo_mail_challenge": "currentChallenge() {}, readCandidate() {}"}
         for worker, (entry, _) in builder.WORKERS.items():
             with self.subTest(worker=worker), tempfile.TemporaryDirectory() as folder:
@@ -272,8 +272,12 @@ class DevelopmentBuildTests(unittest.TestCase):
                 self.assertTrue(files.keys().isdisjoint({builder.PRIVATE_DISPLAY, builder.ENROLLMENT_ENTRY,
                                                         builder.MAIL_CONNECTION_ENTRY, builder.READER_ENTRY,
                                                         builder.LINKED_ENTRY, builder.OPERATOR_ENTRY}))
-                kind = "job" if worker in ("demo_call_watch", "demo_terminal_check") else "advancedio"
-                name = "demo_mail" if worker in methods else worker
+                kind = "job" if worker in ("demo_assign_visit", "demo_call_watch", "demo_terminal_check") else "advancedio"
+                name = "demo_mail" if worker in builder.MAIL_ENTRIES else worker
+                if worker == "demo_assign_visit":
+                    self.assertTrue(files.keys().isdisjoint({builder.VOICE_COMMANDS, builder.VOICE_HOST,
+                        builder.VOICE_MAIL, builder.ALIAS_HOST, builder.TERMINAL_JOB, builder.MONITOR_JOB}))
+                    self.assertIn(builder.ASSIGNMENT_HOST, files)
                 self.assertEqual(json.loads(files["catalyst-config.json"])["deployment"],
                                  {"name": name, "stack": "node24", "type": kind})
                 self.assertEqual(files[builder.PRIVATE_HOST], raw)

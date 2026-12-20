@@ -2158,6 +2158,122 @@ function assignmentInventory(fixture) {
   return result;
 }
 
+async function assignmentJob(t) {
+  const fixture = await unassignedWorker(t, undefined, true);
+  const { f, device, env } = fixture;
+  const inventory = assignmentInventory(fixture);
+  captureVoiceTransport(t, f, inventory);
+  const { host } = inventory;
+  const { selector, visitKey, keySecret, timeoutMs, plans, origin } = host;
+  const { effects, tablet, ...telnyx } = host.telnyx;
+  const reader = client => ({ ...client, credential: { strictScope: true,
+    getCurrentUser: () => 'user', getCurrentUserType: () => 'user' } });
+  const operator = reader(tablet.auditor);
+  const binding = Object.freeze({ projectId: selector.projectId, poolId: '22', functionId: '35',
+    jobName: 'bind_one', opensAt: NOW, expiresAt: NOW + 120000 });
+  const { state, app, job, context } = privateJob(binding, '79', 'demo_assign_visit', 'assign_visit');
+  const source = { sourceRevision: 'a'.repeat(40), job: binding, auditor: reader(f.provider.options.auditor),
+    settings: Object.freeze({ enabled: true, origin, selector: Object.freeze(selector), visitKey, keySecret,
+      timeoutMs, plans, telnyx: Object.freeze({ ...telnyx, tablet: Object.freeze({
+        auditor: operator, readApproval: tablet.readApproval }) }) }) };
+  const { createAssignmentIdentity } = require('./development-job/terminal-identity');
+  const ready = () => true;
+  const hostAccess = [];
+  app.datastore = device.writer.datastore;
+  const path = require.resolve('./development-job/assignment-entry');
+  const dependency = require('node:module').createRequire(path);
+  const load = compileFunction(readFileSync(path, 'utf8'), ['module', 'require', 'process', 'Date']);
+  function open() {
+    // Simulate only external clients, time and the private adapter. Exercise
+    // real scheduler validation, both journal reads and the managed route.
+    const entry = {};
+    load(entry, name => {
+      if (name === '../development-private-source') return { loadPrivateSource(target) {
+        assert.equal(target, 'demo_assign_visit');
+        return { binding: { sourceRevision: 'a'.repeat(40), origin, projectId: selector.projectId },
+          host: { resolveAssignment(...args) { hostAccess.push(args); return Object.freeze({ ...source }); } } };
+      } };
+      if (name === 'zcatalyst-sdk-node') return { initialize(input, options) {
+        assert.equal(input.headers, context.headers);
+        assert.deepEqual(options, { scope: 'admin' });
+        return app;
+      } };
+      if (name === './terminal-identity') return { createAssignmentIdentity: options =>
+        createAssignmentIdentity({ ...options, env, now: f.config.now, ready, version: '24.24.0' }) };
+      if (name === '../development-assignment') return { createDevelopmentAssignment: settings =>
+        createDevelopmentAssignment(settings, (target, row) => {
+          assert.equal(target.app, app);
+          return app.datastore().table('DemoOperatorEventsV1').insertRow(row);
+        }, ready) };
+      if (name === '../catalyst-effects') return { createAssignmentEffects: options =>
+        createAssignmentEffects(options, (target, row) => {
+          assert.equal(target.app, app);
+          return f.provider.insert(f.provider.options.writer, row);
+        }) };
+      return dependency(name);
+    }, { env }, { now: f.config.now });
+    return () => entry.exports(job, context);
+  }
+  return { fixture, state, job, inventory, source, operator, hostAccess, open };
+}
+
+test('assignment Job binds one approved visit before pickup and never dispatches', async t => {
+  const { fixture, state, inventory, hostAccess, open } = await assignmentJob(t);
+  const { device, f } = fixture;
+  const run = open();
+  await run();
+  assert.deepEqual(state.closes, [['success']]);
+  assert.deepEqual(hostAccess, [[]]);
+  assert.equal(inventory.lookups, 2);
+  assert.equal(inventory.requests.length, 16);
+  assert.equal(device.state.inserts, 1);
+  assert.deepEqual(f.provider.state.attempts, ['call_progress']);
+  assert.ok(state.reads >= 4);
+  await run();
+  assert.deepEqual(state.closes.at(-1), ['failure']);
+  assert.equal(inventory.lookups, 2);
+  await open()();
+  assert.deepEqual(state.closes.at(-1), ['success']);
+  assert.equal(inventory.lookups, 3);
+  assert.equal(device.state.inserts, 1);
+  assert.equal(f.provider.rows.size, 1);
+  const link = JSON.parse(device.state.journal.find(row => row.EVENT_KIND === 'telephone_visit').CONTENT);
+  const page = await linkedPage(managedDisplay({ ...fixture, link }).open(), '/request');
+  assert.match(page.body, /Check for request/);
+  assert.equal(f.commands.length + f.state.submitted.length, 0);
+});
+
+test('assignment Job withholds writes on wrong identity or lost authority and preserves partial state', async t => {
+  for (const reason of ['wrong target', 'extra selection', 'revision', 'reader', 'same role',
+    'expired', 'stop', 'scheduler withdrawal', 'lost scheduler after link']) {
+    await t.test(reason, async child => {
+      const { fixture, state, job, source, operator, open } = await assignmentJob(child);
+      const { device, f } = fixture;
+      if (reason === 'wrong target') state.record.job_meta_details.target_details.target_name = 'demo_call_watch';
+      if (reason === 'extra selection') job.getAllJobParams().visitKey = device.visitKey;
+      if (reason === 'revision') source.sourceRevision = 'b'.repeat(40);
+      if (reason === 'reader') operator.credential.strictScope = false;
+      if (reason === 'same role') source.auditor.credential = operator.credential;
+      if (reason === 'expired') state.remaining = 0;
+      if (reason === 'stop') state.onRead = count => { if (count === 3) device.stop(); };
+      if (reason === 'scheduler withdrawal') state.onRead = count => {
+        if (count === 3) state.record.job_status = 'CANCELLED';
+      };
+      const partial = reason === 'lost scheduler after link';
+      if (partial) state.onRead = () => { if (device.state.inserts) throw Error('lost'); };
+      await open()();
+      assert.deepEqual(state.closes, [['failure']]);
+      if (partial) {
+        state.onRead = undefined;
+        await open()();
+        assert.deepEqual(state.closes.at(-1), ['failure']);
+      }
+      assert.equal(device.state.inserts, partial ? 1 : 0);
+      assert.equal(f.provider.rows.size + f.commands.length + f.state.submitted.length, 0);
+    });
+  }
+});
+
 test('private assignment inventory holds on lost approval, grant drift, stale SDK login or a redirect', async t => {
   const fixture = await unassignedWorker(t, undefined, true);
   for (const reason of ['scope', 'revision', 'expired', 'role', 'rotated', 'extra', 'withdrawn', 'redirect',
@@ -5848,18 +5964,13 @@ test('the office deadline stops a delayed check and cannot convert a late observ
 
 // The Job and signed callback open independent workers against the same
 // synthetic assignment and effect journal. The scheduler supplies identity.
-function settlementJob({ settings }, f, monitor = false) {
-  const { createTerminalJob } = require('./development-job/terminal');
-  const { createMonitorJob } = require('./development-job/monitor');
-  const createJob = monitor ? createMonitorJob : createTerminalJob;
-  const { projectId, poolId, functionId, jobName } = monitor ? settings.monitor : settings.terminal;
-  const jobId = monitor ? '78' : '77';
+function privateJob({ projectId, poolId, functionId, jobName }, jobId, target, mode) {
   const project = { id: projectId, environment: 'Development' };
   const pool = { id: poolId, type: 'Function' };
-  const params = { mode: monitor ? 'watch_visit' : 'settle_visit' };
+  const params = { mode };
   const meta = { params, source_type: 'API', target_type: 'Function', jobpool_id: poolId,
     job_config: { number_of_retries: 0 },
-    target_details: { id: functionId, target_name: monitor ? 'demo_call_watch' : 'demo_terminal_check' } };
+    target_details: { id: functionId, target_name: target } };
   const details = { job_id: jobId, parent_job_id: jobId, retried_count: null, job_meta_details: meta };
   const job = { getAllJobParams: () => params, getProjectDetails: () => project, getJobpoolDetails: () => pool,
     getJobMetaDetails: () => meta, getJobDetails: () => details };
@@ -5879,6 +5990,16 @@ function settlementJob({ settings }, f, monitor = false) {
       state.onRead?.(state.reads);
       return structuredClone(record);
     } }) }) };
+  return { state, app, job, context };
+}
+
+function settlementJob({ settings }, f, monitor = false) {
+  const { createTerminalJob } = require('./development-job/terminal');
+  const { createMonitorJob } = require('./development-job/monitor');
+  const createJob = monitor ? createMonitorJob : createTerminalJob;
+  const { state, app, job, context } = monitor
+    ? privateJob(settings.monitor, '78', 'demo_call_watch', 'watch_visit')
+    : privateJob(settings.terminal, '77', 'demo_terminal_check', 'settle_visit');
   const handler = createJob(settings, { ready: () => true, version: '24.24.0',
     insert(target, row, ...args) {
       state.inserts.push(row.OPERATION_KEY);

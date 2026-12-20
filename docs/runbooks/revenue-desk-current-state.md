@@ -1,5 +1,19 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Bind the demo before the call
+
+The demo owner connected the existing managed line review and visit
+assignment to a [private Development Job](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#assign-the-visit-before-admitting-a-call).
+One fixed assignment now has a separate package without a call command,
+Mail sender or HTTP route. A synthetic cold display recognized a prepared
+visit. A Stop before writing prevented assignment. A lost scheduler
+reply after the first insert left the second marker absent on replay.
+
+**Source only.** The observed Development table roles do not establish
+independent read-only access. Verify unattended reader authority, exact
+record visibility, the approved account and a fresh cost allocation
+before a hosted test. No line assigned, Job submitted or call admitted.
+
 ## December 20, 2026 — Archive an independently approved private pair
 
 The reporting owner added a separate

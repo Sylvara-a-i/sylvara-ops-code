@@ -428,6 +428,39 @@ reader instead of a custom `readRoute`. Require an assignment-specific
 `development_assignment_v04` approval. A tablet display approval cannot
 assign a line. The worker needs no conversation lookup or command access.
 
+#### Assign the visit before admitting a call
+
+The [private assignment Job](development-job/assignment-entry.js) uses the
+[separate builder](#assemble-separate-development-functions) with
+`--worker demo_assign_visit`. It has no HTTP entry and no telephone
+command, agent invocation or Mail transport. The tablet cannot submit it.
+The private resolver returns one frozen object with `sourceRevision`,
+`job`, `settings` and the independent effects `auditor`.
+
+- Bind the exact project, pool, function, Job name and approved opening
+  and closing times. Keep the single-use Job separate from the monitor
+  and settlement Jobs. The API parameters contain only
+  `{"mode":"assign_visit"}` with zero retries configured on the Job.
+- Use the frozen assignment settings above with only `enabled`, `origin`,
+  `selector`, `visitKey`, `keySecret`, `timeoutMs`, `plans` and `telnyx`.
+  Omit effects from `telnyx`. Its frozen `tablet` contains only the visit
+  auditor and approval reader. Both auditors require separate restricted
+  user identities with access to the exact relevant rows. Prove effective
+  access to records created by the writer before installation. Never use
+  the executing Job's administrator identity as either auditor.
+- The entry selects alias-only Mail policy, binds both inserts to the
+  authenticated Job writer and derives the progress address internally.
+  Verify the running scheduler record before approval and after binding.
+  The last remote check before each insert is the current operator visit.
+  Include scheduler reads and both inventory passes in the approved cost.
+- With separate authority, check a successful assignment on a fresh tablet
+  session. Independently confirm one telephone link and one preparation
+  marker for that exact visit before starting either call Job. Test Stop
+  during approval and a missing scheduler reply between writes. Keep the
+  line closed if either record is absent, stale or contradictory. Withdraw
+  the assignment host, stop the visit and preserve both journals. Never
+  resubmit an uncertain Job to finish a partial assignment.
+
 The [assignment package](../scripts/build-demo-job.py) builds an isolated
 library with `assignment_host_files()`. Its entry point has no HTTP handler,
 call command transport or Mail sender. Keep the host disabled until a
@@ -1459,6 +1492,7 @@ The existing practice operator remains independent.
 
 | Worker argument | Catalyst function | Sole entry | Required private export |
 | --- | --- | --- | --- |
+| `demo_assign_visit` | `demo_assign_visit` | Private assignment Job | `resolveAssignment` |
 | `demo_voice` | `demo_voice` | Signed callback | `resolveVoice` |
 | `demo_call_watch` | `demo_call_watch` | Monitor Job | `resolveVoice` |
 | `demo_terminal_check` | `demo_terminal_check` | Settlement Job | `resolveVoice` |
