@@ -7,6 +7,7 @@ const { exact, preparePlan } = require('./evidence');
 const { insertOperatorOnce } = require('./catalyst-insert');
 const { isAssignmentEffects } = require('./catalyst-effects');
 const { callbackUrls } = require('./telnyx-callbacks');
+const { bindAssignmentReadback } = require('./telnyx-route');
 const { createProgress } = require('./telnyx-progress');
 const { assignmentRelease, assignmentControls } = require('./telnyx-tablet');
 
@@ -24,7 +25,8 @@ function pin(object, fields) {
 function createDevelopmentAssignment(settings, insertAssignment = insertOperatorOnce) {
   if (settings?.enabled !== true) return undefined;
   const { env, origin, selector, visitKey, keySecret, now, timeoutMs, plans, mailAliasOnly, telnyx } = settings;
-  const { tablet, effects, readRoute, assistantId, assistantVersionId, noticeMediaName } = telnyx;
+  const { tablet, effects, assistantId, assistantVersionId, noticeMediaName } = telnyx;
+  const managed = Object.hasOwn(telnyx, 'readback');
   const { writer, auditor, readApproval } = tablet;
   const { operator, projectId, revision } = selector;
   const pins = [
@@ -32,10 +34,12 @@ function createDevelopmentAssignment(settings, insertAssignment = insertOperator
       'plans', 'mailAliasOnly', 'telnyx']),
     pin(selector, ['operator', 'projectId', 'revision']),
     pin(telnyx, ['assistantId', 'assistantVersionId', 'connectionId', 'model', 'noticeMediaName',
-      'noticeVersion', 'templateRevision', 'readRoute', 'tablet', 'effects']),
+      'noticeVersion', 'templateRevision', managed ? 'readback' : 'readRoute', 'tablet', 'effects']),
     pin(tablet, ['writer', 'auditor', 'readApproval']),
   ];
   const urls = callbackUrls(origin);
+  const account = managed && bindAssignmentReadback(settings, insertAssignment);
+  const readRoute = managed ? account.readRoute : telnyx.readRoute;
   check(urls.catalyst && typeof mailAliasOnly === 'boolean' && Array.isArray(plans) && plans.length === 1
     && typeof keySecret === 'string' && keySecret.length >= 32
     && [now, readRoute, readApproval, insertAssignment].every(fn => typeof fn === 'function')
@@ -49,34 +53,52 @@ function createDevelopmentAssignment(settings, insertAssignment = insertOperator
   const configs = [writer.config, auditor.config];
   function requireHost() {
     pins.forEach(validate => validate());
+    if (managed) account.current();
     check(isDeepStrictEqual(plans, source) && env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development'
       && env.ZC_SECURE?.toLowerCase() !== 'override' && writer !== auditor
       && [writer, auditor].every((client, i) => client.config === configs[i] && Object.isFrozen(client.config)
         && client.config.projectId === projectId && client.config.environment?.toLowerCase() === 'development'));
   }
   requireHost();
-  const config = { now, keySecret, timeoutMs, mailAliasOnly, telnyx: { ...telnyx, catalyst: { env },
+  const config = { now, keySecret, timeoutMs, mailAliasOnly, telnyx: { ...telnyx, readRoute, catalyst: { env },
     tablet: { operator, projectId, auditor, writer, readApproval, insertAssignment } } };
-  const { seal, release, verifyCarrier } = assignmentRelease(config, async (reader, ref) => {
-    const rows = await bounded(() => reader(Object.freeze(ref)), timeoutMs);
-    check(Array.isArray(rows) && rows.length === 1);
-    return rows[0];
-  });
-  const progress = createProgress({ effects, seal, release });
-  const address = progress.address(visitKey, revision);
-  check(isAssignmentEffects(effects, projectId, address, keySecret));
-  const { bindHosted } = assignmentControls({ config, plans: [plan], progress, verifyRoute: verifyCarrier, requireHost,
-    async publish(key, at, beforeInsert) {
-      // Each invocation owns its guard, even when two workers race on a selector.
-      const guarded = { projectId, recordProgress: (value, signal) => effects.recordProgress(value, signal, beforeInsert) };
-      await createProgress({ effects: guarded, seal, release }).save(key, 'prepared', at);
-    },
-  });
-  return Object.freeze({ async bind(...args) {
+  async function bind(...args) {
     check(args.length === 0);
     requireHost();
+    // A racing bind or a replacement approval must never refresh the
+    // grant for an in-flight link. Keep the original guard per invocation.
+    let confirmGrant, approvalUntil;
+    function currentHost() {
+      requireHost();
+      if (approvalUntil !== undefined) check(now() < approvalUntil);
+    }
+    const { seal, release, verifyCarrier } = assignmentRelease(config, async (reader, ref) => {
+      const rows = await bounded(() => reader(Object.freeze(ref)), timeoutMs);
+      check(Array.isArray(rows) && rows.length === 1);
+      if (!managed) return rows[0];
+      if (!confirmGrant) {
+        confirmGrant = rows[0].recheckApproval;
+        approvalUntil = rows[0].approvalUntil;
+      }
+      currentHost();
+      return rows[0].result;
+    });
+    const progress = createProgress({ effects, seal, release });
+    const address = progress.address(visitKey, revision);
+    check(isAssignmentEffects(effects, projectId, address, keySecret));
+    const { bindHosted } = assignmentControls({ config, plans: [plan], progress, verifyRoute: verifyCarrier,
+      requireHost: currentHost,
+      async recheckRoute() {
+        if (confirmGrant) await bounded(() => confirmGrant(AbortSignal.timeout(timeoutMs)), timeoutMs);
+      },
+      async publish(key, at, beforeInsert) {
+        const guarded = { projectId, recordProgress: (value, signal) => effects.recordProgress(value, signal, beforeInsert) };
+        await createProgress({ effects: guarded, seal, release }).save(key, 'prepared', at);
+      },
+    });
     return bindHosted({ projectId, operator, revision }, visitKey);
-  } });
+  }
+  return Object.freeze({ bind });
 }
 
 module.exports = { createDevelopmentAssignment };
