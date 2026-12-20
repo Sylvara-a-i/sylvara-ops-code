@@ -910,6 +910,23 @@ handler. Never extend the window or clear a claim for a retry.
    test reached the alias even if submission status remains uncertain.
    Keep delivery off if the limited payload or timestamp order is unclear.
 
+#### Diagnose a signed Mail challenge
+
+Only a private review process can opt in via
+`createAliasChallenge({ ...options, diagnostic: true })`. Read
+`handler.readDiagnostic()` once in that same process. The first result
+stays in memory. Never return it in the HTTP response, store it with the
+event or log the payload. Omit the option to remove the accessor.
+
+An absent result is inconclusive. Unsigned messages, ambiguous JSON and
+other subjects cannot set it. For the exact signed challenge, `fields`
+or `addresses` requires checking the limited field set or the reviewed
+pair. For `time_format`, `time_order`, `time_window` or `before_claim`,
+compare provider precision, ordering and clocks independently. Never
+round a whole-second event up to a later claim or relax the window.
+`matched` only means the signed challenge parsed. Storage can still fail.
+Keep independent verification and the original one-send limit in every case.
+
 #### Read the automated challenge independently
 
 Use `readAliasChallengeRows({ enabled: true, reader, approval, now, timeoutMs })`
