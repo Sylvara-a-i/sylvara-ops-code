@@ -1,5 +1,18 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Fewer active visit reads
+
+The demo worker now reads the unique successor and the sealed telephone
+link together when checking an active tablet visit. It still follows the
+predecessor chain, reads the latest state independently after approval
+and rejects stale, ambiguous or expired results. A successor cannot
+inherit a previous visit's link.
+
+The synthetic signed call required fewer remote operations through
+assistant start and on the tablet, with no change to command or delivery counts.
+This does not measure hosted latency. Verify the combined projection,
+a Stop during approval, ties and the physical iPad before release.
+
 ## December 20, 2026 — Reserve the restored call set before Analytics
 
 The reporting owner connected the [one-use reservation](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#reserve-one-restored-test-before-staging)
