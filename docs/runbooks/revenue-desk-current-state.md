@@ -1,5 +1,14 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Withhold a report moved to the trash
+
+The reporting owner tightened [WorkDrive file and folder verification](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md).
+The reader requires an active record on every exact lookup. Synthetic
+checks blocked a download from a trashed parent and withheld the PDF
+when the file or parent changed during retrieval. This uses the existing
+reads and adds no scopes. Hosted acceptance still needs a private
+destination, independent access checks and a verified version.
+
 ## December 20, 2026 — Reopen an approved private summary after restart
 
 The reporting owner connected [private owner retrieval](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#reopen-the-archived-summary-for-private-owner-review)

@@ -29,6 +29,9 @@ function metadata(row, { expectedId, parentId, listing = false } = {}) {
     && (!expectedId || row.id === expectedId) && plain(a) && validName(a.name)
     && validId(a.parent_id) && (!parentId || a.parent_id === parentId)
     && validId(a.library_id) && typeof a.is_folder === 'boolean'
+    // Listings locate candidates only. Each exact GET must still prove the
+    // file or folder is active, including the reread after a download.
+    && (listing || a.status === 1)
     && Number.isSafeInteger(a.storage_info?.size_in_bytes) && a.storage_info.size_in_bytes >= 0
     && (validId(a.org_id) || (listing && !Object.hasOwn(a, 'org_id'))));
   // The documented children example omits org_id. Never infer it from a parent;

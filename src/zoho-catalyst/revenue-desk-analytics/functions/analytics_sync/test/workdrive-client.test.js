@@ -16,7 +16,7 @@ const jsonResponse = (value, status = 200, headers = {}) => new Response(JSON.st
   { status, headers: { 'content-type': 'application/vnd.api+json', ...headers } });
 const row = (id = FILE, attributes = {}) => ({ id, type: 'files', attributes: {
   name: 'synthetic-report.html', parent_id: ROOT, org_id: 'synthetic_organization',
-  library_id: 'synthetic_team_folder', is_folder: false,
+  library_id: 'synthetic_team_folder', is_folder: false, status: 1,
   storage_info: { size_in_bytes: 24 }, ...attributes,
 }, relationships: { private: 'never exposed' } });
 const version = (attributes = {}) => ({ id: 'synthetic_version_record', type: 'versions', attributes: {
@@ -85,6 +85,15 @@ test('metadata rejects missing organization, wrong resource, invalid size and in
       assert.equal(error.cause, undefined); assert.doesNotMatch(error.message, /private provider/);
       return true;
     });
+  }
+});
+
+test('exact metadata requires the active integer status for both files and folders', async t => {
+  for (const is_folder of [false, true]) {
+    for (const status of [undefined, null, true, '1', 0, 51]) {
+      const f = fixture(t, { respond: () => jsonResponse({ data: row(FILE, { is_folder, status }) }) });
+      await assert.rejects(f.client.getMetadata(FILE, f.options), { code: 'WORKDRIVE_RESPONSE_INVALID' });
+    }
   }
 });
 
