@@ -692,7 +692,7 @@ registration, limited payload and signing key handling are qualified.
 
 The [private arrival host](development-alias-host.js) is packaged by
 `alias_host_files()` in the [builder](../scripts/build-demo-job.py).
-This library contains no deployment entry or binding. Keep enrollment
+The library excludes the [separate entry and binding](#assemble-separate-development-functions). Keep enrollment
 withdrawn before reusing the same reviewed path. A private host calls
 `createDevelopmentAliasHost({ settings, qualification, writer, auditor })`.
 Pass the managed receiver settings above without `telnyx.effects`, the
@@ -982,7 +982,8 @@ handler. Never extend the window or clear a claim for a retry.
    by default. Its protected reader must honor the abort signal and
    supply fresh signing and proof key buffers and the reviewed addresses. Keep
    private keys out of the package, console settings, logs and browser.
-   The current archives exclude the reviewer and challenge. Do not install
+   Only the separate `demo_mail_challenge` build includes the receiver.
+   The sender and reviewer stay separate. Do not install
    the callback until key custody, withdrawal and request protection pass.
 4. With separate test authority, send once to the controlled alias in that
    window. Use the existing demo subject prefix and the exact result of
@@ -1448,6 +1449,66 @@ Escalate `hold` for manual reconciliation, including a partial list, unknown
 call, ambiguous result or missing signed terminal event. A physical status
 check cannot settle a request. Qualify provider hard limits and loss of
 controller behavior independently.
+
+### Assemble separate Development functions
+
+The [builder](../scripts/build-demo-job.py) can assemble one function at
+a time. None of these builds creates a route, Job, permission, mailbox
+rule or test allocation. The private host must be supplied separately.
+The existing practice operator remains independent.
+
+| Worker argument | Catalyst function | Sole entry | Required private export |
+| --- | --- | --- | --- |
+| `demo_voice` | `demo_voice` | Signed callback | `resolveVoice` |
+| `demo_call_watch` | `demo_call_watch` | Monitor Job | `resolveVoice` |
+| `demo_terminal_check` | `demo_terminal_check` | Settlement Job | `resolveVoice` |
+| `demo_mail_challenge` | `demo_mail` | Limited verification callback | `currentChallenge` and `readCandidate` |
+| `demo_mail_arrival` | `demo_mail` | Signed arrival callback | `resolveArrival` |
+
+From the repository root, use the reviewed merged revision, a supported
+Node 24 patch and a populated offline npm cache. For example, after
+private review of the monitor host, build to an unused private path.
+
+```powershell
+python -B src/zoho-catalyst/revenue-desk-call-runtime/scripts/build-demo-job.py --worker demo_call_watch --binding .codex-tmp/demo_call_watch/binding.json --output .codex-tmp/demo_call_watch/review.zip
+```
+
+- Put the reviewed CommonJS adapter at
+  `.codex-tmp/<worker>/private-worker.js`. Bind only `target` (worker
+  argument), `projectId` (decimal string), `origin` (Development HTTPS
+  origin), `sourceRevision` (full Git commit) and `hostSha256` (lowercase
+  digest of the adapter bytes). The builder compares each public input,
+  builder and lock to the checkout commit before packaging. Pinning
+  detects drift. Verify merge, access and costs separately.
+- Export a frozen plain object with exactly the listed methods. Resolve
+  the single approved configuration synchronously with no arguments.
+  Only the protected challenge key reader can be asynchronous. The
+  builder checks syntax without running this private code. Never embed
+  keys, credentials, event data or signed customer material. Keep the
+  adapter, binding, archives and digest record outside Git and CI.
+- For voice, return the frozen [worker settings](development-voice-settings.js)
+  for one signed visit, including both Jobs. The entry owns the SDK,
+  environment and clock. Keep separate identities for the receipt,
+  permit and visit readers. Verify both Jobs have time for the entire
+  call and containment before admission. A second attempt needs fresh
+  authority, even after an ambiguous result.
+- Reuse the enrolled Mail path in sequence. Withdraw enrollment before
+  installing the challenge receiver. Its resolver returns a frozen
+  `{ target, sourceRevision, binding }` for the current verification
+  window. Withdraw that receiver and verify the closed proof before
+  installing the arrival receiver. Its resolver returns a frozen
+  `{ sourceRevision, settings, qualification, writer, auditor }` for one
+  assignment using the private arrival host described above. Exclude
+  `env`, `now` and `telnyx.effects` from settings. A matching arrival
+  establishes receipt at the controlled alias only.
+
+Before installation, inspect each manifest and digest independently.
+Qualify the SDK, exact privileges, simultaneous Job capacity and private
+readers in Development. Prove the two Mail callbacks never coexist.
+To contain a failure, close admission first, preserve monitoring until
+the original leg is independently closed, withdraw the affected callback
+and restore the last reviewed inactive version. Verify the route and
+original claims separately. Never retry an uncertain send or call.
 
 ### Private Development voice worker
 

@@ -7,6 +7,8 @@ const { DatabaseSync } = require('node:sqlite');
 const { IncomingMessage } = require('node:http');
 const { PassThrough, Readable } = require('node:stream');
 const { dirname, join } = require('node:path');
+const { readFileSync } = require('node:fs');
+const { compileFunction } = require('node:vm');
 const { catalystSender, originalMail, mailTarget, fixture, company, keySecret, mailFrom, qaMailbox, NOW,
   finalNumber, empty, origin } = require('./demo-fixture');
 const { createZohoMailAdapter } = require('./zoho-mail');
@@ -2465,6 +2467,66 @@ test('a managed arrival records once and a cold managed display verifies the rou
   assert.equal(f.commands.length, commands);
   assert.equal(f.provider.state.attempts.length, attempts);
   assert.equal(f.state.submitted.length, 1);
+});
+
+test('the assembled arrival entry binds a signed receipt to one private assignment and a cold display', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true });
+  const { f } = fixture;
+  const proof = await qualifiedAlias();
+  const post = aliasPost(fixture, proof);
+  const receiver = managedReceipt(fixture, true);
+  const client = managedInventory(fixture, receiver, 'development_alias_v04');
+  captureVoiceTransport(t, f, undefined, [client]);
+  const before = f.provider.state.attempts.length;
+  const load = compileFunction(readFileSync(require.resolve('./development-mail-arrival-entry'), 'utf8'),
+    ['module', 'require', 'process', 'Date']);
+  const binding = Object.freeze({ target: 'demo_mail_arrival', projectId: '101', origin: devOrigin,
+    sourceRevision: '1'.repeat(40), hostSha256: hash('arrival host') });
+  const resolutions = [];
+  let sourceRevision = binding.sourceRevision;
+  function arrivalHost({ settings: { env, now, ...settings }, ...roles }, transport) {
+    const host = Object.freeze({ resolveArrival(...args) {
+      resolutions.push(args);
+      return Object.freeze({ ...roles, settings: Object.freeze(settings), sourceRevision });
+    } });
+    // Use the real entry and host. Substitute only the approved private
+    // source and the existing synthetic SDK transport and clock.
+    const entry = {};
+    load(entry, name => {
+      if (name === './development-private-source') return { loadPrivateSource(target) {
+        assert.equal(target, binding.target);
+        return { host, binding };
+      } };
+      if (name === './development-alias-host') return {
+        createDevelopmentAliasHost: input => createDevelopmentAliasHost(input, transport) };
+      return require(name);
+    }, { env }, { now });
+    return entry.exports;
+  }
+  const options = { settings: receiver.host, arrivalHost };
+  const originalCopies = proof.keys.length;
+  for (const req of [{ method: 'GET' }, { url: '/register' }, { url: '/arrival?visit=other' }]) {
+    assert.equal(await post({}, { ...options, req }), 409);
+  }
+  assert.deepEqual(resolutions, []);
+  sourceRevision = '2'.repeat(40);
+  assert.equal(await post({}, options), 409);
+  assert.equal(client.logins, 0);
+  assert.equal(proof.keys.length, originalCopies);
+  sourceRevision = binding.sourceRevision;
+  assert.equal(await post({ subject: 'Demo internal QA request demo_' + hash('other claim') }, options), 409);
+  assert.equal(f.provider.state.attempts.length, before);
+  const pending = await linkedPage(managedDisplay(fixture).open(), '/request');
+  assert.ok(pending.body.includes(finalNumber));
+  assert.doesNotMatch(pending.body, /Received by Sylvara/);
+  assert.equal(await post({}, options), 200);
+  assert.equal(await post({}, { ...options, req: { url: '/arrival' } }), 200);
+  assert.deepEqual(resolutions, [[], [], [], []]);
+  assert.deepEqual(f.provider.state.attempts.slice(before), ['alias_arrival']);
+  assert.equal(f.state.submitted.length, 1);
+  const page = await linkedPage(managedDisplay(fixture).open(), '/request');
+  assert.match(page.body, /Received by Sylvara/);
+  assert.doesNotMatch(page.body, /Acknowledged ·|Verified ·|check-inbox/);
 });
 
 test('the arrival host rejects extra capabilities and a withdrawal during the challenge check', async t => {
