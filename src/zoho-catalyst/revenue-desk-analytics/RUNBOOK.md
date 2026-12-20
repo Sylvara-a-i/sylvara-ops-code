@@ -103,6 +103,33 @@ drains, retries or deletes anything from the predecessor.
    reconcile outstanding effects before restoring the complete prior artifact
    and configuration set. Never switch individual functions back in isolation.
 
+#### Shared checkpoint ownership during a successor import
+
+Budget two additional bounded reads of `AnalyticsSyncCheckpoints` per new
+or retryable import. Both queues derive the same checkpoint key. The first
+read precedes the claim. The second follows the target and credential checks,
+before the final lease check and import POST. Both look up `CHECKPOINT_KEY`
+and the retained `CheckpointKey` together. Require either two empty results
+or the same physical owner with complete, inactive compatibility fields,
+the successor source and the exact destination. A table without those
+retained keys needs separate qualification. These checks cannot establish
+absence of pending predecessor work. Keep the disjoint-partition gate above.
+
+Only unissued pending work, bounded pre-dispatch retries and expired claims
+with no submission attempt may start an import. An absent Job ID cannot
+clear earlier submission evidence. Verify that a submitted or polling batch
+with a missing ID enters reconciliation, that a subsequent known Job can
+still be polled and that drift during either claim write prevents a POST.
+
+On `CHECKPOINT_OWNERSHIP_UNVERIFIED` before claim, leave the candidate
+untouched. As on a schema hold, allow one bounded lookup for previously
+issued work. After claim, conflicting or missing evidence stops dispatch
+and requires reconciliation. Never clear an existing owner or resubmit an
+unknown operation. For an approved Development check, verify a blocked
+predecessor partition leaves claims and import counts unchanged. Then
+verify an isolated eligible partition imports once, including polling and
+independent readback. Preserve existing rows and configuration on rollback.
+
 ## Additive v2 Migration Gate
 
 1. Read the exact Development project and environment identity through the least-sensitive path.

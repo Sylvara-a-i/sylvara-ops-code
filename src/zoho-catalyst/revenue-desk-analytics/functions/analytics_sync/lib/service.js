@@ -7,6 +7,7 @@ const {
   parseOutboxRow, sha256, targetRow,
 } = require('./facts');
 const { buildDailyMetricFact } = require('./daily-rollup');
+const { SUCCESSOR_OUTBOX_TABLE } = require('./config');
 
 function iso(milliseconds) {
   invariant(Number.isSafeInteger(milliseconds) && milliseconds >= 0,
@@ -65,6 +66,26 @@ function hasReadbackAttempt(row) {
     || ['ReadbackStarting', 'ReadbackSubmitted', 'ReadbackPending'].includes(row.PROVIDER_STATE);
 }
 
+// An absent Job ID alone is not evidence that an import was never sent.
+// Check the original state before Claim replaces it, then check the durable
+// markers again after each write leading up to the provider operation.
+function unsubmitted(row, submitting = false) {
+  return row.PROVIDER_JOB_ID == null && (submitting ? row.PROVIDER_STATE === 'Submitting' : row.PROVIDER_STATE == null)
+    && row.SUBMITTED_AT == null && row.EXPECTED_ROW_COUNT == null && row.POLL_COUNT === 0
+    && !hasReadbackAttempt(row) && !hasCheckpointEvidence(row);
+}
+
+function eligibleImport(row, nowMs, maxAttempts) {
+  if (!unsubmitted(row)) return false;
+  if (row.SYNC_STATUS === 'RetryRequired') {
+    return row.BATCH_KEY == null && row.ATTEMPT_COUNT > 0 && row.ATTEMPT_COUNT < maxAttempts;
+  }
+  if (row.ATTEMPT_COUNT !== 0 || row.LAST_ATTEMPT_AT != null) return false;
+  if (row.SYNC_STATUS === 'Pending') return row.BATCH_KEY == null;
+  return row.SYNC_STATUS === 'Claimed' && row.BATCH_KEY != null && row.CLAIM_COUNT > 0
+    && Date.parse(row.LEASE_EXPIRES_AT) <= nowMs;
+}
+
 function validJobId(value) {
   return typeof value === 'string' && /^\d{3,30}$/.test(value);
 }
@@ -92,7 +113,7 @@ function verifiedCheckpointBatch(rows) {
       && row.READBACK_WATERMARK === watermark && row.RECONCILED_AT === first.RECONCILED_AT);
 }
 
-function contiguousEligibleCandidates(rows, first, maximum) {
+function contiguousEligibleCandidates(rows, first, maximum, extraCheck) {
   const prefix = [];
   for (const row of rows) {
     const eligible = samePartition(row, first)
@@ -100,7 +121,7 @@ function contiguousEligibleCandidates(rows, first, maximum) {
       && !row.PROVIDER_JOB_ID && !hasReadbackAttempt(row) && !hasCheckpointEvidence(row);
     // Watermark ordering is global within the checkpoint partition. Skipping a
     // different grain here would let later rows repeatedly wait behind it.
-    if (!eligible) break;
+    if (!eligible || (extraCheck && !extraCheck(row))) break;
     prefix.push(row);
     if (prefix.length === maximum) break;
   }
@@ -123,6 +144,7 @@ function createAnalyticsSyncService(options) {
     logger = { info() {}, warn() {}, error() {} },
     onReconciledScope = null,
   } = options;
+  const successor = config?.tables?.outbox === SUCCESSOR_OUTBOX_TABLE;
   invariant(store && adapter && config?.environment === 'development' && config.mode === 'active',
     'SERVICE_CONFIGURATION_INVALID', 'Active Analytics service dependencies are invalid.');
   invariant(onReconciledScope === null || typeof onReconciledScope === 'function',
@@ -230,7 +252,18 @@ function createAnalyticsSyncService(options) {
     };
   }
 
-  async function submit(rows, nowMs) {
+  async function readCheckpointOwner(row) {
+    try {
+      const owner = await store.readImportCheckpointOwner(row);
+      if (owner === null || (typeof owner === 'string' && /^[1-9][0-9]{0,29}$/.test(owner))) return owner;
+    } catch {
+      // Neither a failed observation nor a conflicting owner proves absence.
+    }
+    throw new AnalyticsSyncError('CHECKPOINT_OWNERSHIP_UNVERIFIED',
+      'Analytics import checkpoint ownership requires reconciliation.', { ambiguous: true });
+  }
+
+  async function submit(rows, nowMs, owner) {
     const nowIso = iso(nowMs);
     const invoking = await transitionAll(rows, (row) => ({
       ATTEMPT_COUNT: row.ATTEMPT_COUNT + 1,
@@ -240,8 +273,14 @@ function createAnalyticsSyncService(options) {
       UPDATED_AT: nowIso,
     }), false);
     try {
+      if (successor) invariant(invoking.every((row, i) => unsubmitted(row, true)
+        && row.SYNC_STATUS === 'Claimed' && row.BATCH_KEY === rows[i].BATCH_KEY
+        && row.OUTBOX_KEY === rows[i].OUTBOX_KEY && row.ATTEMPT_COUNT === rows[i].ATTEMPT_COUNT + 1
+        && row.LAST_ATTEMPT_AT === nowIso),
+      'ANALYTICS_BATCH_STATE_CONFLICT', 'Import evidence changed during dispatch preparation.', { ambiguous: true });
+      const verifyOwner = owner === undefined ? undefined : async () => (await readCheckpointOwner(invoking[0])) === owner;
       const response = await adapter.submitBatch(invoking[0].RECORD_TYPE,
-        invoking.map(targetRow), dispatchGuard(invoking, nowMs));
+        invoking.map(targetRow), dispatchGuard(invoking, nowMs), verifyOwner);
       invariant(validJobId(response?.jobId),
         'ANALYTICS_RESPONSE_INVALID', 'Analytics import submission lacks a Job ID.',
         { ambiguous: true });
@@ -499,6 +538,7 @@ function createAnalyticsSyncService(options) {
     const nowIso = iso(nowMs);
     const parsedDue = due.map((row) => parseOutboxRow(row, config.environment));
     const first = parsedDue[0];
+    const eligible = row => eligibleImport(row, nowMs, config.maxAttempts);
     if (recoveryOnly) {
       invariant(first.BATCH_KEY && (first.PROVIDER_JOB_ID || first.READBACK_JOB_ID
         || first.PROVIDER_STATE === 'Submitting'),
@@ -518,10 +558,13 @@ function createAnalyticsSyncService(options) {
         || candidates.some((row) => row.SYNC_STATUS === 'ReconciliationRequired')) {
         return result('ReconciliationRequired', { examined: candidates.length, failed: candidates.length });
       }
-    } else if (hasCheckpointEvidence(first) || hasReadbackAttempt(first)) {
+    } else if (!successor && (hasCheckpointEvidence(first) || hasReadbackAttempt(first))) {
       return result('ReconciliationRequired', { examined: 1, failed: 1 });
     } else {
-      candidates = contiguousEligibleCandidates(parsedDue, first, config.maxBatchSize);
+      // Isolate an ambiguous first row for reconciliation without taking
+      // otherwise eligible neighbors with it or blocking a later issued Job.
+      candidates = successor && !eligible(first)
+        ? [first] : contiguousEligibleCandidates(parsedDue, first, config.maxBatchSize, successor && eligible);
       const conflicts = [];
       for (const row of candidates) {
         if (await store.hasOutboxOwnershipConflict(row)) conflicts.push(row);
@@ -539,14 +582,21 @@ function createAnalyticsSyncService(options) {
     // A successful call import can still strand the daily metric. Check
     // before taking new work, without blocking readback or reconciliation
     // of an existing provider operation when the physical table changes.
-    const newImport = candidates.every(row => !row.PROVIDER_JOB_ID
-      && row.PROVIDER_STATE !== 'Submitting' && !hasReadbackAttempt(row) && !hasCheckpointEvidence(row));
+    const newImport = successor
+      ? eligible(first) && candidates.every(eligible) && makeBatchKey(candidates) === batchKey
+      : candidates.every(row => !row.PROVIDER_JOB_ID
+        && row.PROVIDER_STATE !== 'Submitting' && !hasReadbackAttempt(row) && !hasCheckpointEvidence(row));
+    let checkpointOwner;
     if (!outboxOwnershipConflict && newImport) {
       invariant(!recoveryOnly, 'OUTBOX_SCHEMA_UNVERIFIED', 'Recovery cannot start a new import.');
       try {
         await store.requireOutboxSchema();
+        if (successor) {
+          checkpointOwner = await readCheckpointOwner(candidates[0]);
+        }
       } catch (error) {
-        if (!(error instanceof AnalyticsSyncError) || error.code !== 'OUTBOX_SCHEMA_UNVERIFIED') throw error;
+        if (!(error instanceof AnalyticsSyncError)
+          || !['OUTBOX_SCHEMA_UNVERIFIED', 'CHECKPOINT_OWNERSHIP_UNVERIFIED'].includes(error.code)) throw error;
         const recovery = await store.listDue(config.environment, nowIso, 1, true);
         if (!recovery.length) throw error;
         // Only one additional lookup, before any claim. Keep the normal
@@ -582,7 +632,8 @@ function createAnalyticsSyncService(options) {
     }
     invariant(claimed.every((row, index) => row.OUTBOX_KEY === candidates[index].OUTBOX_KEY),
       'OUTBOX_BATCH_INVALID', 'Claim readback returned a different outbox owner.');
-    if (claimed.some((row, index) => row.PROVIDER_JOB_ID !== candidates[index].PROVIDER_JOB_ID)) {
+    if ((successor && !first.BATCH_KEY && !newImport)
+      || claimed.some((row, index) => row.PROVIDER_JOB_ID !== candidates[index].PROVIDER_JOB_ID)) {
       await quarantine(claimed, 'ANALYTICS_BATCH_STATE_CONFLICT', nowMs);
       return result('ReconciliationRequired', { claimed: claimed.length, failed: claimed.length });
     }
@@ -620,7 +671,10 @@ function createAnalyticsSyncService(options) {
       outcome = await pollReadback(claimed, nowMs);
     } else if (claimed.every((row) => row.PROVIDER_JOB_ID)) {
       outcome = await pollImport(claimed, nowMs);
-    } else if (newImport && !recoveryOnly && claimed.every((row) => !row.PROVIDER_JOB_ID && !row.READBACK_JOB_ID)) {
+    } else if (newImport && !recoveryOnly && claimed.every((row, i) => successor
+      ? unsubmitted(row) && row.SYNC_STATUS === 'Claimed' && row.BATCH_KEY === batchKey
+        && row.ATTEMPT_COUNT === candidates[i].ATTEMPT_COUNT && row.LAST_ATTEMPT_AT === candidates[i].LAST_ATTEMPT_AT
+      : !row.PROVIDER_JOB_ID && !row.READBACK_JOB_ID)) {
       const last = [...claimed].sort(compareWatermark).at(-1);
       if (await store.hasOlderUnresolved(last, batchKey)) {
         const priorByKey = new Map(candidates.map((row) => [row.OUTBOX_KEY, row]));
@@ -637,7 +691,7 @@ function createAnalyticsSyncService(options) {
         });
         outcome = result('OrderedWait', { claimed: claimed.length, pending: claimed.length });
       } else {
-        outcome = await submit(claimed, nowMs);
+        outcome = await submit(claimed, nowMs, checkpointOwner);
       }
     } else {
       await quarantine(claimed, 'ANALYTICS_BATCH_STATE_CONFLICT', nowMs);

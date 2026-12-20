@@ -448,6 +448,23 @@ function createCatalystStore(app, config) {
     'CHECKPOINT_OWNERSHIP_CONFLICT', 'Checkpoint ownership changed during verification.');
   }
 
+  // Both queues share this key. On the retained Development checkpoint table
+  // either index can already be owned, even if the other field is unpopulated.
+  // A missing compatibility projection cannot prove which queue owns a row.
+  async function readImportCheckpointOwner(row) {
+    const key = checkpointKey(row);
+    const rows = await query(checkpoint, `SELECT * FROM ${checkpoint} WHERE CHECKPOINT_KEY = ${sqlValue(key)}`
+      + ` OR CheckpointKey = ${sqlValue(key)} LIMIT 2`);
+    if (rows.length === 0) return null;
+    const current = rows[0];
+    invariant(rows.length === 1 && current.CHECKPOINT_KEY === key
+      && (typeof current.ROWID === 'string' || Number.isSafeInteger(current.ROWID))
+      && ['ENVIRONMENT', 'RECORD_TYPE', 'CLIENT_KEY', 'DEPLOYMENT_KEY'].every(name => current[name] === row[name])
+      && retainedBinding(current),
+    'CHECKPOINT_OWNERSHIP_CONFLICT', 'Analytics checkpoint has no unique matching owner.');
+    return String(current.ROWID);
+  }
+
   async function insertCheckpoint(row) {
     const normalized = validatePatch({ ...row, VERSION: 0 }, CHECKPOINT_COLUMNS);
     const table = app.datastore().table(checkpoint);
@@ -661,7 +678,7 @@ function createCatalystStore(app, config) {
 
   return Object.freeze({
     listDue, listBatch, hasUnresolvedRollupPeer, listRollupCalls, ensureOutbox, claim, patchClaim,
-    hasOlderUnresolved, hasOutboxOwnershipConflict, upsertCheckpoint, readiness,
+    hasOlderUnresolved, hasOutboxOwnershipConflict, readImportCheckpointOwner, upsertCheckpoint, readiness,
     async requireOutboxSchema() { await insertableOutbox(); },
     listReportRows, getReportCheckpoint, reattestReportCheckpoint,
   });
