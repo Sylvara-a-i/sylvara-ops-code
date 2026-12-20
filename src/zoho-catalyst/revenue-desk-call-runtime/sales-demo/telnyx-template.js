@@ -5,6 +5,7 @@ const { E164_PATTERN } = require('../functions/revenue_desk_call_gateway/lib/val
 const { check } = require('./ledger');
 const { exact, servicePattern, zipPattern } = require('./evidence');
 const { fields } = require('./telnyx-intake');
+const { callbackUrls } = require('./telnyx-callbacks');
 
 const primary = 'openai/gpt-5.4-mini';
 const comparison = 'moonshotai/Kimi-K2.6';
@@ -83,4 +84,16 @@ function receptionistTemplate(model) {
   return Object.freeze({ ...template, digest });
 }
 
-module.exports = { receptionistTemplate };
+// The provider needs a description and a destination in addition to the
+// public schema. Keep the reviewed wording and secret reference private.
+// This constructs a candidate only. It has no provider client or credentials.
+function finalIntakeTool({ model, origin, description, integrationSecretName }) {
+  const { webhook } = receptionistTemplate(model).finalTool;
+  check(typeof description === 'string' && description.trim().length > 0
+    && typeof integrationSecretName === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(integrationSecretName));
+  const value = 'Bearer {{#integration_secret}}' + integrationSecretName + '{{/integration_secret}}';
+  return freezeTree({ type: 'webhook', webhook: { ...webhook, description, url: callbackUrls(origin).tool,
+    headers: [{ name: 'Authorization', value }] } });
+}
+
+module.exports = { receptionistTemplate, finalIntakeTool };

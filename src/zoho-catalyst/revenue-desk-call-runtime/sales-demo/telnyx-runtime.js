@@ -314,7 +314,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     }
   }
 
-  async function stopSensitiveIntake(key) {
+  async function stopFinalIntake(key) {
     if (!progress) {
       const plan = restoreCall(key);
       const mapping = ledger.admissions(plan).find(key)?.mapping;
@@ -629,8 +629,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     try {
       const payload = authenticateTool(wire.verifyTool(request), toolSecret);
       const key = 'call_' + payload.visit_ref;
-      if (payload.sensitive_data_detected === true) {
-        await stopSensitiveIntake(key);
+      // The tool is for the final readback only. A signed negative answer
+      // must also invalidate an earlier positive result on another worker.
+      if (payload.stop === true) {
+        await stopFinalIntake(key);
         return 'hold';
       }
       const plan = progress ? (await recover(key, null, true)).plan : restoreCall(key);

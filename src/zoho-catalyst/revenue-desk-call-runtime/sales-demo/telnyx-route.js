@@ -85,6 +85,7 @@ function validateAssistant(row, a) {
   const hook = row.tools.find(tool => tool.type === 'webhook')?.webhook;
   const expected = receptionistTemplate(a.model).finalTool.webhook;
   check(hook?.name === expected.name && hook.method === expected.method
+    && typeof hook.description === 'string' && hook.description.trim().length > 0
     && hook.url === callbackUrls(new URL(a.webhookUrl).origin).tool
     && noFields(hook.query_parameters) && noFields(hook.path_parameters) && noFields(hook.preset_query_params)
     && isDeepStrictEqual(hook.preset_body_fields, expected.preset_body_fields)
@@ -92,6 +93,7 @@ function validateAssistant(row, a) {
     && Array.isArray(hook.headers) && hook.headers.length === 1
     && hook.headers[0].name === 'Authorization' && typeof hook.headers[0].value === 'string'
     && /^Bearer \{\{#integration_secret\}\}[a-zA-Z0-9_-]{1,128}\{\{\/integration_secret\}\}$/.test(hook.headers[0].value));
+  return hook;
 }
 
 function validateResources(resources, a, keySecret) {
@@ -117,8 +119,11 @@ function validateResources(resources, a, keySecret) {
   check(media.media_name === a.noticeMediaName && typeof media.content_type === 'string'
     && media.content_type.startsWith('audio/') && time(media.updated_at) <= a.observedAt
     && (media.expires_at === null || time(media.expires_at) > a.expiresAt));
-  validateAssistant(assistant, a);
-  validateAssistant(version, a);
+  const currentTool = validateAssistant(assistant, a);
+  const pinnedTool = validateAssistant(version, a);
+  // The full route digest pins both resources but does not prove they agree.
+  check(currentTool.description === pinnedTool.description
+    && isDeepStrictEqual(currentTool.headers, pinnedTool.headers));
   // Caller-specific or default rules can override the main version even
   // when both assistant reads match. Only an explicit empty list qualifies.
   exact(canary, ['assistant_id', 'rules', 'created_at', 'updated_at']);

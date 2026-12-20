@@ -2788,7 +2788,7 @@ test('a correction during the last tablet approval after claiming mail prevents 
 test('the private sender rechecks carrier, remote veto and tablet after SDK lookup without a second claim', async t => {
   let posts = 0;
   t.mock.method(require('node:https'), 'request', () => { posts++; throw new Error('Synthetic boundary'); });
-  for (const fault of ['carrier', 'remote', 'tablet', 'number', 'approval', 'timestamp', 'missing',
+  for (const fault of ['carrier', 'remote', 'withdrawn', 'tablet', 'number', 'approval', 'timestamp', 'missing',
     'owner', 'late', 'stoppedDuringRead', 'none']) {
     const { f, device, env, post, terminal } = await callbackRequest(t, { aliasOnly: true, deferTerminal: true });
     let reads = 0;
@@ -2814,6 +2814,8 @@ test('the private sender rechecks carrier, remote veto and tablet after SDK look
         if (fault === 'tablet') device.stop();
         if (fault === 'remote') warning = await post(f.tool({ sensitive_data_detected: true }),
           { path: voiceMount + '/final-intake' });
+        if (fault === 'withdrawn') warning = await post(f.tool({ callback_confirmed: false }),
+          { path: voiceMount + '/final-intake' });
         return { headers: { Authorization: 'Zoho-oauthtoken ' + 'synthetic'.repeat(3) }, parameters: {} };
       } }) };
     const sender = createDevelopmentMailSender({ enabled: true, aliasOnly: true, app, keySecret, now: f.config.now,
@@ -2823,7 +2825,7 @@ test('the private sender rechecks carrier, remote veto and tablet after SDK look
         opensAt: NOW, expiresAt: NOW + 120000 }) }, { env, ready: () => true });
     await post(terminal, { sender });
     assert.equal(reads, 1, fault);
-    if (fault === 'remote') assert.equal(warning, 409);
+    if (fault === 'remote' || fault === 'withdrawn') assert.equal(warning, 409);
     assert.equal(posts, fault === 'none' ? 1 : 0, fault);
     assert.equal(f.provider.state.attempts.filter(kind => kind === 'notification').length, 1);
     const mail = await f.provider.open().readProgressBatch({ callKey: f.state.confirmation.callKey, group: 'mail' });
@@ -3256,14 +3258,49 @@ test('a signed sensitive flag holds the call across restarts without saving the 
   empty(f);
 });
 
-test('invalid signatures, tool credentials and unbound sensitive flags cannot veto a different call', async t => {
+test('a negative final readback stops intake in either order across cold workers', async t => {
+  for (const positiveFirst of [true, false]) {
+    const { f, device, link } = await separateWorkers(t);
+    const positive = f.tool();
+    const negative = f.tool({ callback_confirmed: false, summary: positiveFirst ? undefined : 'Discard this rejected readback' });
+    if (positiveFirst) assert.equal(await f.cold().tool(positive), 'waiting');
+    const before = f.provider.state.attempts.length;
+    assert.equal(await f.cold().tool(negative), 'hold');
+    assert.equal(await f.cold().tool(negative), 'hold');
+    assert.equal(f.provider.state.attempts.slice(before).filter(kind => kind === 'call_progress').length, 1);
+    assert.equal(await f.cold().tool(positive), 'hold');
+    assert.equal(await f.cold().receive(f.ended()), 'hold');
+    assert.equal(await f.cold().receive(f.hangup()), 'hold');
+    await assert.rejects(f.cold().tablet.readResult(device.scope, link));
+    assert.ok(!f.provider.state.attempts.some(kind => ['request', 'notification', 'submission'].includes(kind)));
+    assert.equal(f.state.submitted.length, 0);
+  }
+});
+
+test('a negative final readback survives a restart without storing the rejected intake', async t => {
+  const f = await setup(t);
+  await f.admit();
+  assert.equal(await f.app.telnyx.tool(f.tool({ callback_confirmed: false, issue: 'Discard this rejection' })), 'hold');
+  const peer = f.restart().telnyx;
+  assert.equal(await peer.tool(f.tool()), 'hold');
+  await peer.receive(f.hangup());
+  await peer.receive(f.ended());
+  const steps = f.rows('DemoVoiceSteps');
+  assert.equal(steps.filter(row => row.stage === 'blocked').length, 1);
+  assert.ok(!steps.some(row => row.stage === 'intake'));
+  assert.doesNotMatch(JSON.stringify(steps), /Discard this rejection/);
+  empty(f);
+});
+
+test('invalid signatures, tool credentials and unbound warnings cannot veto a different call', async t => {
   const { f, next } = await separateWorkers(t);
-  const warning = { sensitive_data_detected: true };
-  const tampered = f.tool(warning);
-  tampered.body = Buffer.concat([tampered.body, Buffer.from(' ')]);
   const attempts = f.provider.state.attempts.length;
-  for (const packet of [tampered, f.tool(warning, 'wrong'), f.tool({ ...warning, visit_ref: '0'.repeat(64) })]) {
-    assert.equal(await f.cold().tool(packet), 'hold');
+  for (const warning of [{ sensitive_data_detected: true }, { callback_confirmed: false }]) {
+    const tampered = f.tool(warning);
+    tampered.body = Buffer.concat([tampered.body, Buffer.from(' ')]);
+    for (const packet of [tampered, f.tool(warning, 'wrong'), f.tool({ ...warning, visit_ref: '0'.repeat(64) })]) {
+      assert.equal(await f.cold().tool(packet), 'hold');
+    }
   }
   assert.equal(f.provider.state.attempts.length, attempts);
   assert.equal(await f.cold().inspect(), 'watching');
@@ -3924,7 +3961,7 @@ test('reject untrusted intake, wrong callback, mismatched conversation and templ
   await f.admit();
   for (const tool of [f.tool({}, 'wrong'), f.tool({ visit_ref: '0'.repeat(64) }),
     f.tool({ transcript: 'never save this' }),
-    f.tool({ callback_confirmed: false }), f.tool({ requested_action: 'dispatch' }), f.tool({ zip: '00012' })]) {
+    f.tool({ callback_confirmed: 'false' }), f.tool({ requested_action: 'dispatch' }), f.tool({ zip: '00012' })]) {
     assert.equal(await f.app.telnyx.tool(tool), 'hold');
   }
   assert.equal(await f.app.telnyx.tool(f.tool({ callback_number: '+12025550107' })), 'waiting');

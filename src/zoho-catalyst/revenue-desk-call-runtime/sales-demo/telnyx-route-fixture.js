@@ -1,7 +1,7 @@
 'use strict';
 
 const { createTelnyxRouteReader, routeConfigurationDigest } = require('./telnyx-route');
-const { receptionistTemplate } = require('./telnyx-template');
+const { receptionistTemplate, finalIntakeTool } = require('./telnyx-template');
 const { company, NOW, keySecret } = require('./demo-fixture');
 const { preparePlan } = require('./evidence');
 
@@ -13,7 +13,8 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
   connectionId = 'app', noticeMediaName = 'notice.wav', mode = 'offline_synthetic_v04' } = {}) {
   const ref = { routeId: route.routeId, visitKey: route.visitKey };
   const updated_at = new Date(route.routeModifiedAt).toISOString();
-  const toolUrl = route.inboundWebhookUrl.replace(/\/admit$/, '/final-intake');
+  const tool = finalIntakeTool({ model: template.model, origin: new URL(route.inboundWebhookUrl).origin,
+    description: 'Synthetic intake fixture', integrationSecretName: 'fixture' });
   const agent = {
     id: 'agent', version_id: 'release-7', model: template.model, instructions: 'synthetic fixture',
     enabled_features: ['telephony'], telephony_settings: { supports_unauthenticated_web_calls: false, disable_dtmf: true,
@@ -21,10 +22,7 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
       send_conversation_message_events: false, conversation_ended_full_history: false },
     post_conversation_settings: { enabled: false }, privacy_settings: { data_retention: false, pii_redaction: 'redact' },
     observability_settings: { status: 'disabled' },
-    tools: [{ type: 'hangup', shared: false }, { type: 'webhook', shared: false, webhook: {
-      ...structuredClone(template.finalTool.webhook), url: toolUrl,
-      headers: [{ name: 'Authorization', value: 'Bearer {{#integration_secret}}fixture{{/integration_secret}}' }],
-    } }],
+    tools: [{ type: 'hangup', shared: false }, { ...structuredClone(tool), shared: false }],
   };
   const resources = {
     number: { record_type: 'phone_number', id: 'number', status: 'active', phone_number: route.receivingLine,

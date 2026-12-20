@@ -1076,6 +1076,16 @@ The trusted host chooses the provider once at construction. With `telnyx` config
 5. The [conversation reader](telnyx-conversation.js) compares the [conversation](https://developers.telnyx.com/api-reference/conversations/get-a-conversation) to the [private call index](telnyx-call-index.js). Require independent per-call version evidence matching the approved release. Reconcile conversation completion and hang-up in either order. [Usage](telnyx-usage.js) requires positive measured AI duration bounded by the connected window. It never creates a charge.
 6. Only a routine in-area request for a callback can trigger the controlled notification. The [Catalyst sender and Zoho Mail reader](zoho-mail.js) require the [separate grants](#mail-and-evidence) above. Read back the exact plaintext content between two complete, stable folder scans. A folder containing 200 or more messages, missing metadata, inconsistent content or multiple matches needs private review. The tablet makes at most twelve automatic checks over a minute. Manual reconciliation never submits mail.
 
+Before review, construct the private tool with `finalIntakeTool` from
+[the template](telnyx-template.js). Supply the chosen model, exact origin,
+reviewed description and integration secret name. Keep the returned
+object private. The [Telnyx tool definition](https://github.com/team-telnyx/telnyx-python/blob/master/src/telnyx/types/ai/webhook_tool_param.py)
+requires a description as well as a name and URL. Compare both the current
+assistant and pinned version with the private review. Reject a missing
+description, differing wording or different secret references even when
+the two resources were fingerprinted together. Recheck both on a fresh
+worker and keep the route disconnected on any difference.
+
 ### Reject a misleading keypad summary
 
 Use a separate [gather](https://developers.telnyx.com/api-reference/call-commands/gather)
@@ -1102,9 +1112,13 @@ the conversation creation event, during a delayed start reply or while the
 tablet approval reader is unavailable. Verify the original answer and paired
 admission and start records independently. Pending commands authorize only
 containment. A clean intake still needs the acknowledged start and matching
-signed conversation creation. An explicit
-`sensitive_data_detected: true` takes precedence over all other intake
-fields. The worker discards the flagged fields, blocks the call and inhibits
+signed conversation creation. An explicit `sensitive_data_detected: true`
+or `callback_confirmed: false` takes precedence over all other intake
+fields. Correct a number during conversation and confirm the final value
+before invoking the tool. A negative final readback also stops a previously
+staged positive result even if other answers were omitted. A stop still
+requires a unique call reference and a flat body with known fields only.
+The worker discards the rejected fields and inhibits
 the original leg. A later clean submission cannot clear this decision.
 The independent monitor verifies the live leg before its one-shot disconnect.
 
@@ -1116,8 +1130,10 @@ If neither can be verified, suspend the route and reconcile the call
 privately before allowing any worker to resume. Local state alone cannot
 protect a new worker during a shared storage outage.
 
-In isolated Development, repeat the warning before and after a clean tool
-submission. Delay the creation event and withhold current tablet approval
+In isolated Development, repeat each warning before and after a clean tool
+submission. Repeat a negative confirmation while Mail obtains its grant.
+Verify that the original claim remains consumed with no provider request.
+Delay the creation event and withhold current tablet approval
 during separate trials. Restart the worker, deliver both terminal events and confirm
 no request, notification or tablet result. Repeat while a request or send
 claim is being stored. Reconcile any already issued effect independently.
