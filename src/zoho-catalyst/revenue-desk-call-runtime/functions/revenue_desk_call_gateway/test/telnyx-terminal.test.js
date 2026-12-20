@@ -3097,14 +3097,354 @@ function stopFixture({ approvedZip = false } = {}) {
     binding, admissionKey, terminalKey, operatorKey: operator.publicKey, observerKey: observer.publicKey,
     originalRoute, readStop: ref => readStop(ref), readRestoration: ref => readRestoration(ref), ...overrides,
   } });
+  const restoration = {
+    operatorKey: operator.publicKey, observerKey: observer.publicKey, originalRoute,
+    readRestoration: ref => readRestoration(ref),
+  };
   const automatic = (journal = inventoryInput(f), options = {}) => createRuntimeService({
-    ...f.host, telnyxTerminal: { ...journal, automaticRestoration: {
-      operatorKey: operator.publicKey, observerKey: observer.publicKey, originalRoute,
-      readRestoration: ref => readRestoration(ref), ...options,
-    } },
+    ...f.host, telnyxTerminal: { ...journal, automaticRestoration: { ...restoration, ...options } },
   });
-  return { f, control, readStop, readRestoration, automatic };
+  return { f, control, readStop, readRestoration, automatic, restoration };
 }
+
+async function pendingHandoff(size = 1, { noIntake = false, holdStop = false } = {}) {
+  const { f, automatic, control, restoration } = stopFixture({ approvedZip: true });
+  const { config, store } = f.host;
+  const refs = Array.from({ length: size }, (_, i) => i + 1);
+  for (const i of refs) {
+    await f.connected(i);
+    f.clock.value += 1000;
+    if (!noIntake) await intakeService(f, intakeInput(f, i)).recordIntake();
+  }
+  let stop;
+  if (holdStop) {
+    await control().holdAdmissions();
+    stop = f.receipts.pop(); // Simulate a pre-expiry Stop committing late.
+  }
+  await expire(f);
+  f.clock.value += 1000;
+  const journal = inventoryInput(f, refs);
+  const { inventoryDigest } = await automatic(journal).observeAutomaticRestoration();
+  const target = config.tables.ANALYTICS_OUTBOX_TABLE;
+  const rows = f.rows('ANALYTICS_OUTBOX_TABLE');
+  const schema = require('../../../config/datastore-schema.json').tables.find(t => t.api_name === target);
+  const columns = schema.columns.map(c => ({
+    column_name: c.api_name, is_mandatory: c.mandatory, is_unique: c.unique === true,
+  }));
+  const state = { attempts: 0, approved: true, reservations: 0, sizes: [], metadata: 0 };
+  const app = {
+    config: Object.freeze({ projectId: config.projectId, environment: 'development' }),
+    credential: { strictScope: true, getCurrentUser: () => 'admin' },
+    zcql: () => assert.fail(), datastore: () => ({ table: () => table }),
+  };
+  const table = {
+    identifier: target,
+    async getAllColumns() { state.metadata++; state.beforeSend?.(); return columns; },
+    insertRow: () => assert.fail('ordinary retrying inserts are forbidden'),
+    requester: { app, async send(req) {
+      state.attempts++;
+      assert.equal(req.method, 'POST');
+      assert.equal(req.path, '/table/' + target + '/row');
+      assert.equal(req.type, 'raw');
+      const chunks = [];
+      for await (const chunk of req.data) chunks.push(chunk);
+      const bytes = Buffer.concat(chunks);
+      assert.equal(req.headers['Content-Length'], String(bytes.length));
+      const batch = JSON.parse(bytes);
+      state.sizes.push(batch.length);
+      for (const candidate of batch.slice(0, state.accepted ?? batch.length)) {
+        assert.ok(!rows.some(row => row.OUTBOX_KEY === candidate.OUTBOX_KEY));
+        rows.push({ ...candidate, ROWID: String(100 + rows.length) });
+      }
+      state.onWrite?.();
+      if (state.lost === state.attempts) throw new Error('acknowledgment lost');
+    } },
+  };
+  const catalyst = createCatalystStore(app, config);
+  store.insertTelnyxOutboxOnce = catalyst.insertTelnyxOutboxOnce;
+  store.verifyTelnyxOutbox = catalyst.verifyTelnyxOutbox;
+  const valid = ref => state.approved && ref.inventoryDigest === inventoryDigest
+    && ref.deploymentId === f.deployment.DEPLOYMENT_ID && ref.projectId === config.projectId
+    && ref.sourceRevision === config.sourceRevision && !ref.signal.aborted;
+  const reserveBatch = async ref => {
+    state.reservations++;
+    if (!valid(ref) || state.owner || !/^[a-f0-9]{64}$/.test(ref.batchOwner)) return false;
+    state.owner = ref.batchOwner;
+    state.onReserve?.();
+    return true;
+  };
+  const service = (changes = {}, readOnly = false) => createRuntimeService({ ...f.host, telnyxTerminal: {
+    ...journal, automaticRestoration: restoration, enqueueForInventoryDigest: inventoryDigest,
+    authorize: async ref => valid(ref) && (!ref.batchOwner || ref.batchOwner === state.owner),
+    ...(!readOnly ? { reserveBatch } : {}), ...changes,
+  } });
+  return { f, rows, state, app, columns, journal, service, stop, restoration, inventoryDigest };
+}
+
+test('a restored cohort stages once through actual outbox ownership and the existing Analytics rollup', async () => {
+  for (const count of [0, 2, 25]) {
+    const { f, rows, state, service, journal, inventoryDigest } = await pendingHandoff(count);
+    state.lost = 1;
+    const writer = service();
+    await assert.rejects(writer.enqueueReportSources({ rows: [] }), evidenceHeld);
+    const result = await writer.enqueueReportSources();
+    assert.deepEqual(result, { status: 'AnalyticsSourcesPendingReportHeld', connectedCalls: count,
+      pending: count + 1, inFlightOvershoot: 0, inventoryDigest });
+    assert.deepEqual(rows.map(row => row.RECORD_TYPE), ['deployment', ...Array(count).fill('call')]);
+    const snapshot = structuredClone(rows);
+    f.clock.value += 1000;
+    await assert.rejects(writer.enqueueReportSources(), evidenceHeld);
+    assert.deepEqual(await writer.verifyQueuedSources(), result);
+    assert.deepEqual(await service().enqueueReportSources(), result);
+    assert.equal(state.attempts, 1);
+    assert.deepEqual(state.sizes, [count + 1]);
+    assert.equal(state.reservations, 1);
+    assert.deepEqual(rows, snapshot);
+    const batch = syntheticSync(f);
+    assert.equal(await batch.sync(rows), 'Idle');
+    const reads = await analyticsFixture(f, batch.tables);
+    const settled = await settledSources(f, journal, batch.store, reads.read).reconcileSettledSources();
+    assert.equal(settled.callbackRequests, count);
+    assert.equal(settled.inventoryDigest, inventoryDigest);
+    if (count) assert.equal([...batch.tables.get('daily_metric').values()][0].QUALIFIED_OPPORTUNITIES, count);
+    assert.equal(batch.tables.get('final_test_result').size, 0);
+    assert.equal(f.rows('OPERATION_TABLE').length + f.rows('NOTIFICATION_TABLE').length, 0);
+  }
+});
+
+test('a missing handoff reply with zero or partial owners cannot retry on that grant', async () => {
+  for (const accepted of [0, 1]) {
+    const { rows, state, service } = await pendingHandoff(2);
+    state.accepted = accepted;
+    state.lost = 1;
+    const writer = service();
+    await assert.rejects(writer.enqueueReportSources(), { code: 'OUTBOX_WRITE_AMBIGUOUS' });
+    await assert.rejects(writer.enqueueReportSources(), evidenceHeld);
+    await assert.rejects(service().verifyQueuedSources(), evidenceHeld);
+    await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+    assert.equal(state.reservations, 2);
+    assert.equal(rows.length, accepted);
+    assert.equal(state.attempts, 1);
+  }
+});
+
+test('a successful transport reply with partial readback still spends the grant', async () => {
+  const { rows, state, service } = await pendingHandoff(2);
+  state.accepted = 2;
+  await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+  assert.equal(rows.length, 2);
+  const reader = service({}, true);
+  await assert.rejects(reader.verifyQueuedSources(), evidenceHeld);
+  assert.equal(state.reservations, 1);
+  await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+  assert.equal(state.attempts, 1);
+  assert.equal(rows.length, 2);
+});
+
+test('two cold workers with the same approval can only submit one batch', async () => {
+  const { rows, state, service } = await pendingHandoff(2);
+  const results = await Promise.allSettled([service().enqueueReportSources(), service().enqueueReportSources()]);
+  assert.ok(results.some(r => r.status === 'fulfilled' && r.value.pending === 3));
+  assert.equal(state.attempts, 1);
+  assert.equal(rows.length, 3);
+  assert.equal((await service({}, true).verifyQueuedSources()).pending, 3);
+});
+
+test('the pinned Catalyst client transmits one JSON batch even if the socket fails after acceptance', async t => {
+  const { Writable } = require('node:stream');
+  const { AuthorizedHttpClient } = require('zcatalyst-sdk-node/lib/utils/api-request');
+  const { app, service, rows, state } = await pendingHandoff(2);
+  // Exercise actual SDK framing and retry behavior. No credential or
+  // network is used. The table double still supplies the reviewed schema.
+  app.credential.getCurrentUserType = app.credential.switchUser = () => 'admin';
+  app.authenticateRequest = request => { request.origin = 'https://fixture.invalid'; };
+  app.datastore().table().requester = new AuthorizedHttpClient(app);
+  const requests = [];
+  t.mock.method(require('node:http'), 'request', () => assert.fail('unexpected HTTP request'));
+  t.mock.method(require('node:https'), 'request', options => {
+    requests.push(options);
+    const chunks = [];
+    return new Writable({
+      write(chunk, encoding, done) { chunks.push(chunk); done(); },
+      final(done) {
+        const bytes = Buffer.concat(chunks);
+        assert.equal(options.headers['Content-Length'], String(bytes.length));
+        for (const row of JSON.parse(bytes)) rows.push({ ...row, ROWID: String(100 + rows.length) });
+        done(Object.assign(new Error('lost reply'), { code: 'ECONNRESET' }));
+      },
+    });
+  });
+  assert.equal((await service().enqueueReportSources()).pending, 3);
+  assert.equal(state.reservations, 1);
+  assert.equal(requests.length, 1);
+  const [request] = requests;
+  assert.equal(request.method, 'POST');
+  assert.equal(request.headers['Content-Type'], 'application/json');
+  assert.match(request.path, /\/project\/[^/]+\/table\/AnalyticsSyncOutbox\/row$/);
+  assert.deepEqual(rows.map(row => row.RECORD_TYPE), ['deployment', 'call', 'call']);
+});
+
+test('a handoff cannot split an oversized cohort, repeat a key or mix deployments', async () => {
+  const { f, state, journal, inventoryDigest } = await pendingHandoff();
+  const { candidates } = await preparation(f, journal, inventoryDigest).prepareReportSources();
+  const [deployment, call] = candidates;
+  let approvals = 0;
+  for (const batch of [
+    [],
+    [deployment, deployment],
+    [deployment, { ...call, DEPLOYMENT_KEY: id('other deployment') }],
+    Array.from({ length: 100 }, (_, i) => ({ ...call, OUTBOX_KEY: id(i) })),
+    Array.from({ length: 60 }, (_, i) => ({ ...call, OUTBOX_KEY: id(i), PAYLOAD_JSON: 'a'.repeat(9500) })),
+  ]) {
+    await assert.rejects(f.host.store.insertTelnyxOutboxOnce(batch, async () => { approvals++; return true; }),
+      evidenceHeld);
+  }
+  assert.equal(approvals, 0);
+  assert.equal(state.attempts, 0);
+});
+
+test('a missing reservation reply or lost batch owner holds the same grant across a cold start', async () => {
+  for (const alter of [
+    state => { state.onReserve = () => { throw new Error('lost reservation reply'); }; },
+    state => { state.onReserve = () => { state.owner = id('different batch'); }; },
+  ]) {
+    const { service, state } = await pendingHandoff();
+    alter(state);
+    await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+    state.onReserve = undefined;
+    await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+    assert.equal(state.attempts, 0);
+    assert.equal(state.reservations, 2);
+  }
+  const { service, state } = await pendingHandoff(2);
+  state.onWrite = () => { state.owner = id('later owner'); };
+  await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+  assert.equal(state.attempts, 1);
+  assert.equal(state.reservations, 1);
+});
+
+test('a concurrent exact owner cannot clear a denied batch reservation for subsequent calls', async () => {
+  const { f, service, state, rows, journal, inventoryDigest } = await pendingHandoff();
+  const { candidates } = await preparation(f, journal, inventoryDigest).prepareReportSources();
+  const writer = service({
+    reserveBatch: async () => {
+      rows.push({ ...candidates[0], ROWID: '100' });
+      return false;
+    },
+    authorize: async () => true,
+  });
+  await assert.rejects(writer.enqueueReportSources(), evidenceHeld);
+  assert.equal(state.attempts, 0);
+  assert.equal(rows.length, 1);
+});
+
+test('handoff checks the full cohort after metadata and reads pending status after the final recheck', async () => {
+  for (const driftAt of [1, 2, 3]) {
+    const { f, service, state } = await pendingHandoff(1);
+    state.beforeSend = () => {
+      if (state.metadata === driftAt) f.rows('CANONICAL_CALL_TABLE')[0].CALL_VERSION++;
+    };
+    await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+    assert.equal(state.attempts, driftAt === 3 ? 1 : 0);
+  }
+  const { f, service, state, rows } = await pendingHandoff();
+  const store = f.host.store;
+  const query = store.queryBounded.bind(store);
+  store.queryBounded = async (...args) => {
+    if (state.attempts === 1 && args[0] === f.host.config.tables.CANONICAL_CALL_TABLE) {
+      rows[0].SYNC_STATUS = 'Claimed';
+    }
+    return query(...args);
+  };
+  await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+  assert.equal(state.attempts, 1);
+  assert.equal(rows[0].SYNC_STATUS, 'Claimed');
+});
+
+test('read-only handoff checks the same Development identity and physical schema without a batch grant', async () => {
+  const { service, state, columns, app } = await pendingHandoff();
+  const result = await service().enqueueReportSources();
+  const reader = service({}, true);
+  assert.deepEqual(Object.keys(reader), ['verifyQueuedSources']);
+  assert.deepEqual(await reader.verifyQueuedSources(), result);
+  columns.push({ column_name: 'SyncKey', is_mandatory: true, is_unique: true });
+  await assert.rejects(reader.verifyQueuedSources(), { code: 'OUTBOX_SCHEMA_UNVERIFIED' });
+  await assert.rejects(service().enqueueReportSources(), { code: 'OUTBOX_SCHEMA_UNVERIFIED' });
+  columns.pop();
+  state.beforeSend = () => { app.credential.strictScope = false; };
+  await assert.rejects(reader.verifyQueuedSources(), evidenceHeld);
+  assert.equal(state.attempts, 1);
+  assert.equal(state.reservations, 1);
+});
+
+test('a changed outbox, disputed owner or started import cannot acquire new pending rows', async () => {
+  const { rows, state, service, columns } = await pendingHandoff();
+  columns.push({ column_name: 'SyncKey', is_mandatory: true, is_unique: true });
+  await assert.rejects(service().enqueueReportSources(), { code: 'OUTBOX_SCHEMA_UNVERIFIED' });
+  assert.equal(state.attempts, 0);
+  columns.pop();
+  await service().enqueueReportSources();
+  const [deployment, call] = rows;
+  for (const change of [{ PAYLOAD_HASH: id('wrong') }, { SYNC_STATUS: 'Submitted' }, { SyncKey: 'legacy' },
+    { RECORD_TYPE: 'final_test_result' }, { OUTBOX_KEY: id('different') }, { CLAIM_COUNT: 1 }]) {
+    rows.splice(0, rows.length, { ...call, ...change });
+    await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+    assert.equal(state.attempts, 1);
+  }
+  rows.splice(0, rows.length, deployment, deployment);
+  await assert.rejects(service().verifyQueuedSources(), evidenceHeld);
+});
+
+test('pending handoff requires final intake, original restoration, current authority and no late Stop', async () => {
+  const missing = await pendingHandoff(1, { noIntake: true });
+  await assert.rejects(missing.service().enqueueReportSources(), evidenceHeld);
+  assert.equal(missing.state.attempts, 0);
+  const { f, service, state, stop, restoration } = await pendingHandoff(1, { holdStop: true });
+  assert.throws(() => service({ finalResultCandidate: {} }), evidenceHeld);
+  await assert.rejects(service({ enqueueForInventoryDigest: id('wrong') }).enqueueReportSources(), evidenceHeld);
+  await assert.rejects(service({ automaticRestoration: { ...restoration, readRestoration: async () => [] } })
+    .enqueueReportSources(), evidenceHeld);
+  state.beforeSend = () => { state.approved = false; };
+  await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+  state.approved = true;
+  state.beforeSend = () => { f.clock.value += f.host.config.maxSignatureAgeMs + 1; };
+  await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+  state.beforeSend = () => f.receipts.push(stop);
+  await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+  assert.equal(state.attempts, 0);
+});
+
+test('handoff never moves to a different project, deployment or queue during metadata readback', async () => {
+  for (const alter of [
+    ({ app }) => { app.config = Object.freeze({ ...app.config, projectId: '100000009' }); },
+    ({ app }) => { app.credential.strictScope = false; },
+    ({ f }) => { f.deployment.COUNT_VERSION++; },
+    ({ f }) => { f.deployment.REPORT_RECONCILIATION_STATUS = 'Completed'; },
+    ({ f }) => { f.receipts.push({ DEPLOYMENT_ID: f.deployment.DEPLOYMENT_ID, RECEIPT_KIND: 'telnyx_dispute' }); },
+  ]) {
+    const phase = await pendingHandoff(0);
+    phase.state.beforeSend = () => alter(phase);
+    await assert.rejects(phase.service().enqueueReportSources(), evidenceHeld);
+    assert.equal(phase.state.attempts, 0);
+  }
+});
+
+test('an interrupted batch preserves ownership and a new approved pass only inserts missing sources', async () => {
+  const { f, rows, state, service } = await pendingHandoff(2);
+  state.accepted = 1;
+  await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+  assert.equal(state.attempts, 1);
+  const original = structuredClone(rows[0]);
+  state.accepted = undefined;
+  state.owner = undefined; // The host issued a distinct grant after reviewing the prior prefix.
+  f.clock.value += 1000;
+  assert.equal((await service().enqueueReportSources()).pending, 3);
+  assert.equal(state.attempts, 2);
+  assert.deepEqual(state.sizes, [3, 2]);
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows[0], original);
+  assert.equal(rows[1].RECORD_TYPE, 'call');
+});
 
 test('admission rejects a signed activation without the original route and four independent verifiers', async () => {
   for (const changed of [
