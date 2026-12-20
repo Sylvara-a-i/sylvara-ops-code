@@ -16,8 +16,17 @@ function fixture() {
   const call = 'call_' + 'd'.repeat(64);
   const records = new Map([['assigned', call]]);
   const state = { cohort: 'c'.repeat(64), permits: 0, checks: 0, dispatches: 0 };
+  const commands = {
+    answer: { owner: '11111111-1111-4111-8111-111111111111', binding: '1'.repeat(64) },
+    ai_assistant_start: { owner: '22222222-2222-4222-8222-222222222222', binding: '2'.repeat(64) },
+  };
   const progress = {
     address: (visit, revision) => visit + revision,
+    async command(visit, action) {
+      assert.equal(visit, 'visit');
+      assert.ok(Object.hasOwn(commands, action));
+      return commands[action];
+    },
     async load(key, stage) {
       assert.equal(key, stage === 'terminal_pickup' ? call : 'visitrevision');
       return structuredClone(records.get(stage) ?? null);
@@ -50,7 +59,7 @@ function fixture() {
     state.dispatches++;
     return 'created';
   });
-  return { progress, state, call, settings, records, run, observer };
+  return { progress, state, call, settings, records, run, observer, commands };
 }
 
 test('two Job invocations with identical metadata cannot both own pickup', async () => {
@@ -83,8 +92,9 @@ test('a lost pickup readback is reconciled by the exact private reader, never a 
 });
 
 test('pickup with insufficient execution time, revoked consent or an uncertain worker stays held', async () => {
-  for (const fault of [{ late: 1 }, { late: 2 }, { withdraw: 1 }, { withdraw: 2 },
-    { lost: 'terminal_worker' }, { blocked: true }]) {
+  for (const fault of [{ late: 1 }, { late: 2 }, { late: 3 }, { late: 4 },
+    { withdraw: 1 }, { withdraw: 2 }, { withdraw: 3 }, { withdraw: 4 },
+    { lost: 'terminal_worker' }, { lost: 'terminal_answer' }, { lost: 'terminal_start' }, { blocked: true }]) {
     const f = fixture();
     Object.assign(f.state, fault);
     await assert.rejects(f.run());
@@ -125,4 +135,55 @@ test('admission requires a committed worker and enough observed time to finish t
   await assert.rejects(observer.requireReady(f.progress));
   f.records.get('terminal_worker').until = f.settings.terminal.expiresAt + 1;
   await assert.rejects(f.observer.requireReady(f.progress));
+});
+
+test('answer and assistant proof bind the command, worker, visit and current execution budget', async () => {
+  const f = fixture();
+  await f.run();
+  let at = 2;
+  const receiver = terminalHandoff({ ...f.settings, now: () => at }, async () => {});
+  const signal = new AbortController().signal;
+  for (const [stage, action] of [['terminal_answer', 'answer'], ['terminal_start', 'ai_assistant_start']]) {
+    const { owner, binding } = f.commands[action];
+    const original = f.records.get(stage);
+    async function verify() {
+      const proof = await receiver.confirmCommand(f.progress, action, owner, binding, signal, () => {});
+      return receiver.requireReady(f.progress, proof);
+    }
+    at = 2;
+    const fresh = await verify();
+    fresh();
+    at += 1500;
+    assert.throws(fresh);
+    await assert.rejects(verify());
+    at = 2;
+    for (const change of [{ job: '12' }, { nonce: 'wrong' }, { startedAt: 1 }, { until: original.until - 1 },
+      { owner: 'other' }, { binding: '4'.repeat(64) }, { action: 'other' }, { decision: 'other' },
+      { observedAt: 3 }, { availableUntil: 25002 }, { availableUntil: original.until + 1 }, { extra: true }]) {
+      f.records.set(stage, { ...original, ...change });
+      await assert.rejects(verify());
+    }
+    f.records.set(stage, original);
+  }
+  assert.equal(f.state.checks, 4);
+  assert.equal(f.state.dispatches, 1);
+});
+
+test('an aborted wait or expired step cannot release a late proof or poll again', async () => {
+  const f = fixture();
+  await f.run();
+  const { owner, binding } = f.commands.answer;
+  for (const reason of ['aborted', 'deadline']) {
+    const controller = new AbortController();
+    let reads = 0;
+    const progress = { ...f.progress, async load(key, stage) {
+      reads++;
+      if (reason === 'aborted') controller.abort();
+      return f.progress.load(key, stage);
+    } };
+    await assert.rejects(f.observer.confirmCommand(progress, 'answer', owner, binding, controller.signal, () => {
+      if (reason === 'deadline' && reads) throw Error('Expired step');
+    }));
+    assert.equal(reads, 1);
+  }
 });

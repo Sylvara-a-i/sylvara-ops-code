@@ -6,7 +6,7 @@ const { types } = require('node:util');
 const { bounded } = require('../launch-catch-handoff');
 const { unwrapRows, sqlValue } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { check } = require('./ledger');
-const { createEffectReader, createEffectRows, EffectPending, TABLE } = require('./catalyst-effect-records');
+const { createEffectReader, createEffectRows, EffectMissing, EffectPending, TABLE } = require('./catalyst-effect-records');
 const { insertEffectOnce } = require('./catalyst-effect-insert');
 const { boundedInsert } = require('./catalyst-insert');
 const { createReceiptBudget } = require('./receipt-budget');
@@ -19,8 +19,9 @@ const STAGE = new Map([...ACTION].map(([stage, action]) => [action, stage]));
 const CALL_PROGRESS = ['playback', 'playing', 'gather', 'digit', 'started', 'created', 'ended', 'hangup', 'intake'];
 const MAIL_PROGRESS = ['mail_claim', 'mail_result', 'mail_inbox', 'mail_office'];
 const TERMINAL_PROGRESS = ['created', 'ended', 'hangup', 'intake'];
+const WORKER_PROGRESS = new Set(['terminal_worker', 'terminal_answer', 'terminal_start', 'terminal_pickup']);
 const PROGRESS = new Set([...CALL_PROGRESS, ...MAIL_PROGRESS, 'prepared', 'assigned', 'blocked', 'disconnect',
-  'terminal_worker', 'terminal_pickup']);
+  ...WORKER_PROGRESS]);
 const COMMAND_FIELDS = ['visitKey', 'legRef', 'binding', 'owner'];
 const ANSWER_KEYS = ['visit', 'identity', 'release', 'revision', 'eventId', 'eventDigest', 'binding'];
 const TIMES = ['prepared', 'initiatedAt', 'commandAt', 'acknowledgedAt'];
@@ -160,11 +161,18 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
 
   // Only for verifying existing evidence. Never combine an insert with its
   // independent readback or let this observation authorize a dispatch.
-  async function readPair(expected, companionKey, buildCompanion) {
+  async function readPair(expected, companionKey, buildCompanion, polling = false) {
     const firstKey = expected.OPERATION_KEY;
     check(firstKey !== companionKey);
     const rows = await queryRows('SELECT * FROM ' + TABLE + ' WHERE OPERATION_KEY = '
       + sqlValue(firstKey) + ' OR OPERATION_KEY = ' + sqlValue(companionKey) + ' LIMIT 3');
+    if (polling) {
+      // The command can be visible before its reservation. Only the same
+      // physical primary alone is pending. A vanished or changed row holds.
+      const current = rows.find(row => row.OPERATION_KEY === firstKey);
+      check(current && current.ROWID === expected.ROWID && checkedRow(firstKey, current).SEAL === expected.SEAL);
+      if (rows.length === 1) return null;
+    }
     if (rows.length < 2) throw new EffectPending();
     check(rows.length === 2 && rows[0].ROWID !== rows[1].ROWID && rows.every(row => isOwner(row.OWNER)));
     const [first, second] = rows[0].OPERATION_KEY === firstKey ? rows : [rows[1], rows[0]];
@@ -326,10 +334,26 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     });
   }
 
-  async function verifiedReservation(row) {
-    const { primary, companion } = await readPair(row, digest('reserved-leg', row.LEG_KEY), reservation);
-    check(companion.OWNER === primary.OWNER);
-    return { primary, companion };
+  async function verifiedReservation(row, polling = false) {
+    const pair = await readPair(row, digest('reserved-leg', row.LEG_KEY), reservation, polling);
+    if (pair) check(pair.companion.OWNER === pair.primary.OWNER);
+    return pair;
+  }
+
+  // The private Job can acknowledge the winning command but never acquires
+  // a dispatch right or the caller's local right to record a provider reply.
+  async function readTerminalCommand(visitKey, action) {
+    check(isKey(visitKey) && (action === 'answer' || action === 'ai_assistant_start'));
+    const operation = digest('command', action, visitKey);
+    const rows = await queryRows(operationQuery(operation));
+    if (!rows.length) return null;
+    check(rows.length === 1);
+    const row = checkedRow(operation, rows[0]);
+    check(row.KIND === action && isOwner(row.OWNER) && row.CONTENT === row.BINDING
+      && [row.CALL_KEY, row.LEG_KEY, row.BINDING].every(isKey)
+      && row.RECEIPT_KEY === digest('command-receipt', operation));
+    if (!await verifiedReservation(row, true)) return null;
+    return Object.freeze({ owner: row.OWNER, binding: row.BINDING });
   }
 
   const commandRef = (primary, reserved) => digest(primary.KIND === 'answer' ? 'answer-command/1' : 'progress-command/1',
@@ -381,6 +405,20 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     const { primary, companion } = await verifiedReservation(commandRow({ ...command, action, callKey }, command.owner));
     check(primary.OWNER === command.owner);
     return commandRef(primary, companion);
+  }
+
+  // The Job's acknowledgment cannot replace either physical reservation.
+  // Only the dispatching process has this claim. Leave it for the provider reply.
+  async function requirePendingCommand(input) {
+    exactSettings(input, ['action', 'visitKey', 'callKey', 'legRef', 'binding', 'owner']);
+    const { action, visitKey, callKey, legRef, binding, owner } = input;
+    check((action === 'answer' || action === 'ai_assistant_start') && isCall(callKey) && isOwner(owner));
+    const key = digest('command-call', action, callKey);
+    const pending = pendingCommands.get(key);
+    check(pending?.owner === owner && pending.until > performance.now());
+    const ref = await verifyCommand(action, callKey, { visitKey, legRef, binding, owner });
+    check(pending.ref === ref && pendingCommands.get(key) === pending && pending.until > performance.now());
+    return true;
   }
 
   // A signed warning can beat the start reply. Confirm both immutable
@@ -463,7 +501,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
   }
 
   async function readProgress({ callKey, stage }) {
-    check(PROGRESS.has(stage));
+    check(PROGRESS.has(stage) && !(aliasOnly && WORKER_PROGRESS.has(stage)));
     const operation = callOperation('progress/' + stage, callKey);
     // An unconfirmed privacy block can also close the session. Check both
     // in one read. Normal hangup stops only the physical leg, a separate key.
@@ -527,6 +565,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
 
   async function recordProgress({ callKey, stage, content, command = null }, signal, checkBeforeInsert, requireAssignment) {
     signal?.throwIfAborted();
+    check(!WORKER_PROGRESS.has(stage) || typeof requireWorker === 'function');
     const value = checkedProgress(stage, content, command);
     const operation = callOperation('progress/' + stage, callKey);
     let reference;
@@ -548,7 +587,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
       check(ready === undefined || ready === true);
     }
     signal?.throwIfAborted();
-    const row = await insertAndRead(candidate, signal, requireAssignment);
+    const row = await insertAndRead(candidate, signal, requireAssignment, stage);
     if (value.command || row.OWNER === candidate.OWNER) check(row.SEAL === candidate.SEAL);
     // Independent encryptions of the same facts can differ. Return the actual
     // winner, including to a racing observer, for the caller to decrypt/check.
@@ -603,7 +642,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     if (beforeBindingCall) check(!(await callRecordExists('answer_receipt', beforeBindingCall)));
   }
 
-  async function insertAndRead(row, signal, requireAssignment) {
+  async function insertAndRead(row, signal, requireAssignment, stage) {
     check(target && (!aliasOnly || row.KIND === 'alias_arrival'));
     if (assignmentKey) check(row.KIND === 'call_progress'
       && row.OPERATION_KEY === callOperation('progress/prepared', assignmentKey));
@@ -612,7 +651,16 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
       requireTarget();
       requireAssignment?.();
     } });
-    const actual = await read(row.OPERATION_KEY);
+    let actual;
+    try { actual = await read(row.OPERATION_KEY); }
+    catch (error) {
+      // An acknowledged command may already be visible to the callback.
+      // Recover a transient audit outage once, without another insert.
+      if ((stage !== 'terminal_answer' && stage !== 'terminal_start') || outcome === 'duplicate'
+        || !(error instanceof EffectPending) || error instanceof EffectMissing) throw error;
+      signal?.throwIfAborted();
+      actual = await read(row.OPERATION_KEY);
+    }
     // A lost reply is recoverable by this attempt's UUID. A contradictory
     // response, even with a valid row, is never authority to dispatch.
     if (outcome === 'duplicate') check(actual.OWNER !== row.OWNER);
@@ -648,10 +696,11 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     readAliasArrival, verify: (kind, key, binding, report = null, evidence = null) =>
       commit(kind, key, binding, report, evidence, true) };
   if (aliasOnly) return Object.freeze(reader ? reads : { ...reads, recordAliasArrival });
-  return Object.freeze({ ...reads, commit, claimCommand, claimNotification, recordAliasArrival,
+  return Object.freeze({ ...reads, ...(typeof requireWorker === 'function' ? { readTerminalCommand } : {}),
+    commit, claimCommand, claimNotification, recordAliasArrival,
     reserveInboxCheck: budget.reserveInboxCheck, readInboxClosed: budget.readInboxClosed,
     recordAnswer, readAnswer, recordProgress, stopCall, stopReservedLeg, requireOpen, requireMonitor,
-    requireStartReservation, requireAnswerReservation, requireUnclaimedRequest });
+    requirePendingCommand, requireStartReservation, requireAnswerReservation, requireUnclaimedRequest });
 }
 
 module.exports = { createCatalystEffects, createAliasEffects, isAliasEffects, createAssignmentEffects, isAssignmentEffects,

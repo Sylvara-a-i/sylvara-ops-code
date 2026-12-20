@@ -371,6 +371,8 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     const eventId = handoff && action === 'answer' ? step(key, 'call.initiated').id : event.id;
     const binding = seal('command', action, key, identity(event), plan.route.visitKey, release,
       eventId, event.at, JSON.stringify(params));
+    const needsWorker = terminal && (action === 'answer' || action === 'ai_assistant_start');
+    const commandEnd = needsWorker ? performance.now() + watchdog.maxStepMs : null;
     const id = await effects.claimCommand({ action, visitKey: plan.route.visitKey, callKey: key, progress: !!progress,
       legRef: seal('leg', event.legId), binding });
     if (id === null) throw new CommandTaken();
@@ -389,6 +391,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     if (handoff) await effects.requireOpen(stopKey(event));
     function withinDeadline() {
       usable(key, plan);
+      if (needsWorker) check(performance.now() < commandEnd);
       if (watchdog) check(now() < event.at + watchdog.maxStepMs);
       if (handoff && action === 'playback_start') check(now() < step(key, 'call.initiated').at + watchdog.maxStepMs);
       if (action === 'gather' || action === 'ai_assistant_start') {
@@ -400,6 +403,8 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     const beforePost = development ? async signal => {
       signal.throwIfAborted();
       withinDeadline();
+      const proof = needsWorker
+        ? await terminal.confirmCommand(progress, action, id, binding, signal, withinDeadline) : null;
       if (action !== 'answer') await checkLeg(event);
       check(await tablet.requireAssignment(plan, async () => {
         if (action === 'ai_assistant_start') {
@@ -410,8 +415,16 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       }) === revision);
       // A withdrawal can land during the final consent and assignment reads.
       // Include the tablet Stop in the same snapshot as the dispatch permit.
-      const ready = terminal && (action === 'answer' || action === 'ai_assistant_start')
-        ? await terminal.requireReady(progress) : null;
+      let ready;
+      if (needsWorker) {
+        // A worker reply cannot replace the original command reservation.
+        // Preserve its process-local owner for the actual provider reply.
+        const [fresh, paired] = await Promise.all([terminal.requireReady(progress, proof),
+          effects.requirePendingCommand({ action, visitKey: plan.route.visitKey, callKey: key,
+            legRef: seal('leg', event.legId), binding, owner: id })]);
+        check(paired === true);
+        ready = fresh;
+      }
       await t.requirePermit(signal, true);
       ready?.();
       signal.throwIfAborted();
