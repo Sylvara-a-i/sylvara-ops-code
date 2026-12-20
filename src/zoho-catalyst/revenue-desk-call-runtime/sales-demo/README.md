@@ -404,6 +404,24 @@ conversation. It cannot inspect other calls. Keep independent consent,
 tablet approval, version evidence and final confirmation readers.
 The signed arrival listener and inbox reconciler cannot use this grant.
 
+The [signed arrival receiver](development-receipt-reader.js) can use its
+own managed read-only Telnyx connection with `development_alias_v04`
+approval. Supply the same fixed route and conversation lookup interface
+as the display, with a separate Mail key reader and the restricted arrival
+store. Verify the signed Mail event before any carrier lookup. The listener
+rechecks its original grant and the active visit before recording the
+arrival and verifies them again after readback. It has no call command,
+Mail send or inbox read authority. Keep it uninstalled until the Mail
+registration, limited payload and signing key handling are qualified.
+
+In Development, test one approved arrival followed by a duplicate and a
+cold iPad read. Require one arrival record, no additional notification,
+and only the **Received by Sylvara** indicator. Test Stop, withdrawal and
+grant replacement before storage. If authority changes after insertion,
+hold the result and reconcile the original record without another send.
+The indicator does not establish independent mailbox delivery or human
+acknowledgment.
+
 During isolated acceptance, withdraw the route approval while conversation
 evidence is loading. The reader compares the original approval again
 without repeating the eight provider reads. Separately revoke the connection
