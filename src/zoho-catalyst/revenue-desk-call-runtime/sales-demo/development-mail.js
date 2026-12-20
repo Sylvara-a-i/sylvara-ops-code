@@ -7,6 +7,7 @@ const { check } = require('./ledger');
 const { exact } = require('./evidence');
 const { createEffectRows, officeReference } = require('./catalyst-effect-records');
 const { insertEffectOnce } = require('./catalyst-effect-insert');
+const { boundedInsert } = require('./catalyst-insert');
 const { verifyDevelopmentRequest } = require('./development-mail-proof');
 const { keysFor, kinds, deliveryDigest, developmentSnapshot } = require('./development-delivery-proof');
 const { createZohoMailAdapter } = require('./zoho-mail');
@@ -164,13 +165,8 @@ async function runDevelopmentMail({ row, binding, mail, writer, auditor, authori
 
     async function persist(candidate) {
       Object.freeze(candidate);
-      let outcome = 'unknown';
-      try {
-        outcome = await bounded(() => {
-          checkedNow();
-          return insertEffectOnce(target, candidate);
-        }, remaining());
-      } catch { /* Only a complete independent readback can resolve a lost insert response. */ }
+      const outcome = await boundedInsert({ bounded, insert: insertEffectOnce, target, row: candidate,
+        timeoutMs: remaining(), requireCurrent() { checkedNow(); } });
       const current = await snapshot();
       const winner = { notification: current.claim, submission: current.sent,
         inbox: current.inbox, office: current.office }[candidate.KIND];

@@ -108,8 +108,10 @@ function fixture(approvedLaunch, accessPage) {
     launch.saved.modifiedTime = f.record.Modified_Time;
     f.approve();
   };
-  f.open = () => createSavedForm1Handoff(f.options, (selected, settings, current) => async (table, row) => {
-    if (await current() !== true || table !== settings.sessionTableName) throw new Error("held");
+  f.open = () => createSavedForm1Handoff(f.options, (selected, settings, reserve, recheck) => async (table, row) => {
+    if (table !== settings.sessionTableName || await reserve(() => {}) !== true || await recheck() !== true) {
+      throw new Error("held");
+    }
     await selected.datastore().table(table).insertRow(row);
   });
   f.issue = (client = f.open()) => client.issueOrResume(launch.saved.target, launch.saved.modifiedTime, f.context);

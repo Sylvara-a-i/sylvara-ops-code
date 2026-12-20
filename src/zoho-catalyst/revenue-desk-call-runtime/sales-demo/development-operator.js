@@ -6,7 +6,7 @@ const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catal
 const { readDevelopmentProof } = require('./development-delivery-proof');
 const { renderTablet, tabletHeaders, validAliasProjection } = require('./development-tablet');
 const { findLink } = require('./tablet-binding');
-const { insertOperatorOnce } = require('./catalyst-insert');
+const { boundedInsert, insertOperatorOnce } = require('./catalyst-insert');
 const { companyPattern, hoursPattern } = require('./evidence');
 const { validateScenario, demoCompany, demoHours, demoArea } = require('./visit-scenarios');
 
@@ -212,9 +212,9 @@ async function save(app, binding, state, row, now, insertVisit) {
   // Each attempt has a unique event ID, even when two tabs submit identical
   // details. Pin its revision before handing the row to the SDK.
   const expected = row.REVISION_KEY;
-  let outcome = 'unknown';
-  try { outcome = await io(() => insertVisit(Object.freeze({ app, projectId }), row)); }
-  catch { /* The insert may have committed. Read the journal without retrying it. */ }
+  const target = Object.freeze({ app, projectId });
+  const outcome = await boundedInsert({ bounded, insert: insertVisit, target, row, timeoutMs: 4500,
+    requireCurrent() { checkProject(app, binding); } });
   const head = await current(app, operator, now);
   requireState((outcome === 'success' || outcome === 'unknown')
     && head.revision === expected && head.previousRevision === state.revision);

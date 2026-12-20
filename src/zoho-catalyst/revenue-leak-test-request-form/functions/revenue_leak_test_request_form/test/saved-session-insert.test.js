@@ -26,12 +26,17 @@ function fixture(t) {
       admin: options.headers.Authorization === "Zoho-oauthtoken synthetic-admin",
       type: options.headers["Content-Type"], length: options.headers["Content-Length"] };
     const query = wire.path === `/baas/v1/project/${projectId}/query`;
-    if (!query) f.posts.push(wire);
+    if (!query) {
+      f.posts.push(wire);
+      f.onPost?.();
+    }
     const request = new Writable({
       write(chunk, _, done) { chunks.push(chunk); done(); },
       final(done) {
         wire.body = Buffer.concat(chunks).toString();
         done();
+        // A denied first pull makes the SDK end its open request with zero bytes.
+        if (!wire.body && !query) return;
         queueMicrotask(() => {
           if (query) {
             const sql = JSON.parse(wire.body).query;
@@ -74,7 +79,7 @@ function fixture(t) {
   const recordId = "1234567890";
   const journeyId = savedJourneyId({ orgHash: f.config.crmOrganizationHash, module: "Leads", leadId: recordId });
   const binding = { tokenHash: "d".repeat(64), crmModule: "Leads", recordId, journeyId };
-  f.insert = createSavedSessionInsert(app, f.config, async () => f.approved);
+  f.insert = createSavedSessionInsert(app, f.config, async () => f.approved, async () => f.approved);
   const store = createSessionStore({
     ...createCatalystDataStoreAdapter(app, f.config),
     insertRow(table, row) {
@@ -108,6 +113,67 @@ test("the private worker reconciles a lost SDK reply and reopens the same link w
   assert.deepEqual(await f.verify(open()), resumed);
   assert.deepEqual([f.puts, sdk.posts.length, sdk.rows.length], [1, 1, 1]);
 });
+
+for (const [reason, withdraw] of [
+  ["Stop", f => f.controller.abort()],
+  ["withdrawn permit", f => { f.grants = []; }],
+  ["insufficient session budget", f => { f.at = f.context.deadline - f.config.platformOperationTimeoutMs; }],
+  ["changed Journey owner", f => { f.reservations[0].content = "0".repeat(64); }],
+  ["changed insert owner", f => { f.reservations[1].content = "0".repeat(64); }],
+]) {
+  test(`the SDK sends no session body after login on ${reason}`, async t => {
+    const sdk = fixture(t);
+    const f = require("./saved-lead-fixture").fixture();
+    const { createSavedForm1Handoff } = require("../../../private/saved-lead-handoff");
+    const open = () => createSavedForm1Handoff({ ...f.options, app: sdk.app(), auditor: sdk.app() });
+    sdk.onPost = () => withdraw(f);
+    await assert.rejects(f.issue(open()), /Saved Form 1 handoff unavailable/);
+    // Even without a session, the existing insertion claim forbids a new POST.
+    f.recover();
+    f.options.permit.mode = "finish";
+    f.approve();
+    await assert.rejects(f.issue(open()), /Saved Form 1 handoff unavailable/);
+    assert.deepEqual(sdk.posts.map(wire => wire.body), [""]);
+    assert.deepEqual([f.puts, f.reservations.length, sdk.rows.length], [1, 2, 0]);
+  });
+}
+
+for (const delayed of ["SDK authentication", "authority read"]) {
+  test(`a stalled ${delayed} closes the request without a late body or retry`, async t => {
+    const f = fixture(t);
+    f.approved = false;
+    await assert.rejects(f.issue());
+    const app = f.app();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    async function wait() {
+      entered.resolve();
+      await release.promise;
+    }
+    if (delayed === "SDK authentication") {
+      const original = app.credential.getToken.bind(app.credential);
+      t.mock.method(app.credential, "getToken", async () => { await wait(); return original(); });
+    }
+    let reservations = 0, reads = 0;
+    const insert = createSavedSessionInsert(app, f.config, async () => ++reservations === 1, async () => {
+      reads++;
+      if (delayed === "authority read") await wait();
+      return true;
+    });
+    const pending = insert(f.table, f.row);
+    await entered.promise;
+    t.mock.timers.tick(f.config.platformOperationTimeoutMs);
+    await assert.rejects(pending, /Initial session insert unconfirmed/);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.posts.map(wire => wire.body), delayed === "authority read" ? [""] : []);
+    release.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    await assert.rejects(insert(f.table, f.row));
+    assert.deepEqual(f.posts.map(wire => wire.body), [""]);
+    assert.deepEqual([reservations, reads, f.rows.length], [1, Number(delayed === "authority read"), 0]);
+  });
+}
 
 test("one strict Development POST inserts the original session and never rotates it", async t => {
   const f = fixture(t);
@@ -143,7 +209,7 @@ test("the private writer rejects changed authority, scope, table and non-initial
   const f = fixture(t);
   f.approved = false;
   await assert.rejects(f.issue());
-  const insert = (app = f.app()) => createSavedSessionInsert(app, f.config, async () => true);
+  const insert = (app = f.app()) => createSavedSessionInsert(app, f.config, async () => true, async () => true);
   assert.throws(() => insert(f.app("user")));
   assert.throws(() => insert(f.app("admin", "100000000000002")));
   await assert.rejects(insert()("DifferentTable", f.row));
@@ -152,7 +218,7 @@ test("the private writer rejects changed authority, scope, table and non-initial
     await assert.rejects(insert()(f.table, { ...f.row, ...patch }));
   }
   const approval = Promise.withResolvers();
-  const active = createSavedSessionInsert(f.app(), f.config, () => approval.promise);
+  const active = createSavedSessionInsert(f.app(), f.config, () => approval.promise, async () => true);
   const pending = active(f.table, f.row);
   await assert.rejects(active(f.table, f.row));
   process.env.ZC_SECURE = "override";
@@ -171,7 +237,7 @@ test("a late approval after timeout cannot restart the spent session insert", as
   const insert = createSavedSessionInsert(f.app(), f.config, () => {
     entered.resolve();
     return approved.promise;
-  });
+  }, async () => true);
   const pending = insert(f.table, f.row);
   await entered.promise;
   t.mock.timers.tick(f.config.platformOperationTimeoutMs);

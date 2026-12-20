@@ -91,8 +91,9 @@ function createDevelopmentAssignment(settings, insertAssignment = insertOperator
       async recheckRoute() {
         if (confirmGrant) await bounded(() => confirmGrant(AbortSignal.timeout(timeoutMs)), timeoutMs);
       },
-      async publish(key, at, beforeInsert) {
-        const guarded = { projectId, recordProgress: (value, signal) => effects.recordProgress(value, signal, beforeInsert) };
+      async publish(key, at, beforeInsert, requireCurrent) {
+        const guarded = { projectId, recordProgress: (value, signal) =>
+          effects.recordProgress(value, signal, beforeInsert, requireCurrent) };
         await createProgress({ effects: guarded, seal, release }).save(key, 'prepared', at);
       },
     });

@@ -179,17 +179,21 @@ function createSavedForm1Handoff(options, makeInsert = createSavedSessionInsert)
       const candidate = Object.freeze({ key: insertKey, owner: randomUUID(), content });
       // Reject an unsupported SDK or project before taking either slot or
       // initializing the Lead. The transport repeats this at dispatch.
-      const insertRow = makeInsert(app, config, async () => {
-        await approved();
-        active(config.platformOperationTimeoutMs);
-        // The store has now completed its last Journey lookup. A slow lookup
-        // before this point must leave a demonstrably absent insert unspent.
-        check(await attempts.reserve(candidate) === "inserted");
-        insertion = candidate;
+      async function checkInsert() {
         await approved();
         active(config.platformOperationTimeoutMs);
         return true;
-      });
+      }
+      const insertRow = makeInsert(app, config, async assertOpen => {
+        await checkInsert();
+        // The store has now completed its last Journey lookup. A slow lookup
+        // before this point must leave a demonstrably absent insert unspent.
+        assertOpen();
+        check(await attempts.reserve(candidate) === "inserted");
+        insertion = candidate;
+        assertOpen();
+        return checkInsert();
+      }, checkInsert);
       const [a, b, prior, other, dispatched, proof] = await Promise.all([snapshot(primary, target), snapshot(audit, target),
         sessions.readByJourneyId(journeyId), auditSessions.readByJourneyId(journeyId),
         attempts.receipt(insertKey), attempts.receipt(proofKey)]);

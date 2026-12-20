@@ -4,7 +4,7 @@ const { isDeepStrictEqual } = require('node:util');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { notification, submissionEvidence } = require('./notifications');
 const { findLink, linkFor } = require('./tablet-binding');
-const { insertOperatorOnce } = require('./catalyst-insert');
+const { boundedInsert, insertOperatorOnce } = require('./catalyst-insert');
 const { bounded } = require('../launch-catch-handoff');
 const { identifier } = require('../functions/revenue_desk_call_gateway/lib/validation');
 const { receptionistTemplate } = require('./telnyx-template');
@@ -16,7 +16,7 @@ const { receiptWindowClosed } = require('./receipt-budget');
 // This is a private preparation step. Successful readback conveys no right
 // to issue a provider command. On ambiguity inspect both keys, never reclaim.
 async function persistLink({ scope, plan, secret, writer, auditor, timeoutMs, insertAssignment = insertOperatorOnce,
-  beforeInsert }) {
+  beforeInsert, requireCurrent }) {
   check(writer && auditor && writer !== auditor && typeof writer.datastore === 'function'
     && Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
   const row = linkFor(scope, plan, secret);
@@ -29,9 +29,7 @@ async function persistLink({ scope, plan, secret, writer, auditor, timeoutMs, in
     if (beforeInsert) await beforeInsert();
     check(writer.config?.projectId === scope.projectId && writer.config.environment?.toLowerCase() === 'development');
     const target = Object.freeze({ app: writer, projectId: scope.projectId });
-    let outcome;
-    try { outcome = await bounded(() => insertAssignment(target, row), timeoutMs); }
-    catch { /* A lost acknowledgment needs an independent read, not another write. */ }
+    const outcome = await boundedInsert({ bounded, insert: insertAssignment, target, row, timeoutMs, requireCurrent });
     // A definitive loser may see the winner's identical link before its
     // preparation time is stored. Only the winner may finish that pair.
     if (beforeInsert) check(outcome !== 'duplicate');
@@ -177,6 +175,12 @@ function assignmentControls({ config, plans, progress, verifyRoute, requireHost,
     const plan = selectLinkedPlan(plans, keySecret, scope.visit, visitKey);
     const expected = linkFor(scope, plan, keySecret).CONTENT;
     const address = progress.address(visitKey, revision);
+    function requireCurrent() {
+      confirmTargets();
+      const at = now();
+      check(Number.isSafeInteger(at) && at >= plan.route.opensAt && at < plan.route.expiresAt
+        && at < scope.visit.expiresAt);
+    }
     const checkActive = async () => {
       confirmTargets();
       await verifyApproval(scope, plan);
@@ -202,7 +206,7 @@ function assignmentControls({ config, plans, progress, verifyRoute, requireHost,
     }
     check(prior === null);
     const link = await persistLink({ scope, plan, secret: keySecret, writer, auditor, timeoutMs, insertAssignment,
-      beforeInsert: checkActive });
+      beforeInsert: checkActive, requireCurrent });
     const prepared = await checkActive();
     if (publish) {
       await publish(address, prepared, async () => {
@@ -210,7 +214,7 @@ function assignmentControls({ config, plans, progress, verifyRoute, requireHost,
           && await progress.load(address, 'assigned') === null);
         await verifyRoute(plan);
         check(await checkActive() >= prepared);
-      });
+      }, requireCurrent);
     } else await progress.save(address, 'prepared', prepared);
     await checkActive();
     return link;
@@ -345,7 +349,8 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     // A partial write without the independent link grants no authority.
     if (progress) await progress.save(progress.address(visitKey, scope.revision), 'prepared', ledger.visit(plan).prepared);
     const link = await persistLink({ scope, plan, secret: keySecret, writer: tablet.writer,
-      auditor: tablet.auditor, timeoutMs, insertAssignment: tablet.insertAssignment });
+      auditor: tablet.auditor, timeoutMs, insertAssignment: tablet.insertAssignment,
+      requireCurrent() { ledger.active(plan); } });
     await approved(scope, visitKey);
     await confirmVisit();
     return link;

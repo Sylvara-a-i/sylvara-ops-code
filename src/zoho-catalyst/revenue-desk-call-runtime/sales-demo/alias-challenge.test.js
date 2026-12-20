@@ -271,6 +271,22 @@ test('requires independently pinned candidate, exact enrollment and scoped SDK b
   }
 });
 
+test('a signed arrival cannot save proof after its approval expires during login', async () => {
+  const f = fixture(), save = f.options.insert;
+  let attempts = 0;
+  f.options.insert = async (target, row, check) => {
+    assert.equal(check(), true);
+    attempts++;
+    f.state.at = expiresAt;
+    check();
+    return save(target, row);
+  };
+  assert.equal(await f.post(f.cold()), 409);
+  assert.equal(attempts, 1);
+  assert.equal(f.state.writes, 0);
+  assert.equal(f.state.rows.length, 1);
+});
+
 test('unknown outcomes reconcile only the exact winner and unchanged registration, with no warm retry', async () => {
   for (const mode of ['lost', 'unknown', 'empty', 'wrong owner', 'wrong proof', 'changed source', 'expired']) {
     const f = fixture(), save = f.options.insert;

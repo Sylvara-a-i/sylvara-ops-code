@@ -749,6 +749,33 @@ test('private assignment holds if the permit expires during the last lookup or a
   }
 });
 
+test('private assignment rechecks expiry after login before writing either half of the pair', async t => {
+  for (const stage of ['link', 'prepared']) {
+    const fixture = await unassignedWorker(t);
+    const { f, device } = fixture;
+    const settings = assignmentHost(fixture);
+    let reached = false;
+    const delayed = insert => async (target, row, beforeWrite) => {
+      await Promise.resolve();
+      reached = typeof beforeWrite === 'function';
+      f.state.at = device.state.authority.expiresAt;
+      beforeWrite();
+      return insert(target, row);
+    };
+    if (stage === 'prepared') {
+      const callKey = 'call_' + keyedDigest(keySecret, 'telnyx-demo-v1',
+        ['demo-progress/1', 'visit', device.selector.projectId, device.visitKey, device.selector.revision]);
+      settings.telnyx.effects = createAssignmentEffects({ ...f.provider.options, callKey }, delayed(f.provider.insert));
+    }
+    const insert = stage === 'link' ? delayed(device.insertAssignment) : device.insertAssignment;
+    await assert.rejects(createDevelopmentAssignment(settings, insert).bind());
+    assert.equal(reached, true);
+    assert.equal(device.state.inserts, stage === 'link' ? 0 : 1);
+    assert.equal(f.provider.rows.size, 0);
+    assert.equal(f.commands.length, 0);
+  }
+});
+
 test('private assignment cannot complete a competing link discovered on the final pre-insert read', async t => {
   const { linkFor } = require('./tablet-binding');
   const fixture = await unassignedWorker(t);

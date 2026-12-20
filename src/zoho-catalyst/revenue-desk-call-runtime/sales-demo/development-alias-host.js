@@ -49,10 +49,14 @@ function createDevelopmentAliasHost(host, transport = sdk) {
     && typeof auditor?.zcql === 'function');
   const current = () => pins.forEach(validate => validate());
   const effects = createAliasEffects({ environment: 'development', table: TABLE, writer, auditor,
-    keySecret, timeoutMs }, (target, row) => {
-    current();
-    check(ready() === true && target.app === writer.app && row.KIND === 'alias_arrival');
-    return insert(target, row);
+    keySecret, timeoutMs }, (target, row, beforeWrite) => {
+    function currentInsert() {
+      current();
+      check(ready() === true && target.app === writer.app && row.KIND === 'alias_arrival');
+      return beforeWrite();
+    }
+    currentInsert();
+    return insert(target, row, currentInsert);
   });
   return createAliasWebhook({
     settings: { ...settings, telnyx: { ...telnyx, effects }, now() { current(); return now(); } },

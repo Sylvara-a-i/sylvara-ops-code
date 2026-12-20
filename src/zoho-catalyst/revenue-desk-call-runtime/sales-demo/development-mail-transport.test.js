@@ -356,6 +356,24 @@ test('private three-slot review verifies signed arrival after an uncertain send 
   assert.equal(result, 'uncertain');
 });
 
+test('withdrawing the Mail challenge during login blocks both the claim body and the send', async t => {
+  const { state, settings, rows, dependencies } = challengeFixture(t);
+  const save = dependencies.insert;
+  let attempts = 0;
+  dependencies.insert = async (target, row, check) => {
+    assert.equal(check(), true);
+    attempts++;
+    state.at = settings.binding.expiresAt;
+    check();
+    return save(target, row);
+  };
+  const send = createDevelopmentChallengeSender(settings, dependencies);
+  assert.equal(await send(), 'held');
+  assert.equal(attempts, 1);
+  assert.equal(rows.length, 1);
+  assert.equal(state.posts, 0);
+});
+
 test('disabled or unreviewed challenge sends cannot reach an email grant', async t => {
   const { state, settings, rows, cold, dependencies, review, reusedKey } = challengeFixture(t);
   assert.equal(createDevelopmentChallengeSender(), undefined);

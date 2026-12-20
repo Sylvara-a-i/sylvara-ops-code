@@ -8,6 +8,7 @@ const { unwrapRows, sqlValue } = require('../functions/revenue_desk_call_gateway
 const { check } = require('./ledger');
 const { createEffectReader, createEffectRows, EffectPending, TABLE } = require('./catalyst-effect-records');
 const { insertEffectOnce } = require('./catalyst-effect-insert');
+const { boundedInsert } = require('./catalyst-insert');
 const { createReceiptBudget } = require('./receipt-budget');
 
 const KEY = /^[a-f0-9]{64}$/;
@@ -520,7 +521,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     return Object.freeze(Object.fromEntries(entries));
   }
 
-  async function recordProgress({ callKey, stage, content, command = null }, signal, checkBeforeInsert = undefined) {
+  async function recordProgress({ callKey, stage, content, command = null }, signal, checkBeforeInsert, requireAssignment) {
     signal?.throwIfAborted();
     const value = checkedProgress(stage, content, command);
     const operation = callOperation('progress/' + stage, callKey);
@@ -543,7 +544,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
       check(ready === undefined || ready === true);
     }
     signal?.throwIfAborted();
-    const row = await insertAndRead(candidate, signal);
+    const row = await insertAndRead(candidate, signal, requireAssignment);
     if (value.command || row.OWNER === candidate.OWNER) check(row.SEAL === candidate.SEAL);
     // Independent encryptions of the same facts can differ. Return the actual
     // winner, including to a racing observer, for the caller to decrypt/check.
@@ -598,24 +599,15 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     if (beforeBindingCall) check(!(await callRecordExists('answer_receipt', beforeBindingCall)));
   }
 
-  async function insertAndRead(row, signal) {
+  async function insertAndRead(row, signal, requireAssignment) {
     check(target && (!aliasOnly || row.KIND === 'alias_arrival'));
     if (assignmentKey) check(row.KIND === 'call_progress'
       && row.OPERATION_KEY === callOperation('progress/prepared', assignmentKey));
-    requireTarget();
-    let outcome;
-    let attempted = false;
-    try {
-      outcome = await bounded(() => {
-        signal?.throwIfAborted();
-        attempted = true;
-        return insert(target, row);
-      }, timeoutMs);
-    } catch (error) {
-      if (!attempted) throw error;
-      // Once issued, reconcile an ambiguous insert even after cancellation.
-      outcome = 'unknown';
-    }
+    const outcome = await boundedInsert({ bounded, insert, target, row, timeoutMs, requireCurrent() {
+      signal?.throwIfAborted();
+      requireTarget();
+      requireAssignment?.();
+    } });
     const actual = await read(row.OPERATION_KEY);
     // A lost reply is recoverable by this attempt's UUID. A contradictory
     // response, even with a valid row, is never authority to dispatch.
@@ -641,10 +633,11 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
       check(input.callKey === assignmentKey && ['prepared', 'assigned'].includes(input.stage));
       return readProgress({ callKey: assignmentKey, stage: input.stage });
     },
-    async recordProgress(input, signal, checkBeforeInsert) {
+    async recordProgress(input, signal, checkBeforeInsert, requireAssignment) {
       exactSettings(input, ['callKey', 'stage', 'content']);
       check(input.callKey === assignmentKey && input.stage === 'prepared' && typeof checkBeforeInsert === 'function');
-      return recordProgress({ callKey: assignmentKey, stage: 'prepared', content: input.content }, signal, checkBeforeInsert);
+      return recordProgress({ callKey: assignmentKey, stage: 'prepared', content: input.content },
+        signal, checkBeforeInsert, requireAssignment);
     },
   });
   const reads = { projectId, readAnsweredCall, readProgress, readProgressBatch, verifyNotification,
