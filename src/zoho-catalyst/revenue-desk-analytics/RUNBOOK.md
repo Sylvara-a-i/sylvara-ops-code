@@ -506,6 +506,47 @@ Keep the host disconnected until those checks pass.
   viewer can still save a copy. To contain a failure, disconnect the private
   host and preserve the original archive.
 
+#### Publish one reviewed summary for internal Development QA
+
+`createManagedTelnyxSummaryPublication` in `tools/create-reporting-factory.js`
+builds a private, no-argument operation for an automatically completed
+test with verified restoration. Manual Stop remains ineligible. Keep this
+operation disconnected until the installation, grants, folder and one
+bounded attempt have been independently approved.
+
+1. Reuse the managed archive inputs and exact `acceptance.ownerSummary`,
+   `ownerKey` and `readOwnerReview` above. Replace the archive review
+   callback and key with `readPublicationReview` and `publicationKey`.
+   Pin the separate Ed25519 public key's SPKI DER digest in
+   `acceptance.summaryPublication.keySha256`. The archive reviewer and
+   owner cannot grant this approval.
+2. After reviewing the actual summary, sign fresh challenge facts as
+   above with purpose `telnyx-development-publish-summary-v1`. The approval
+   binds that purpose, `projectId`, role `summary`, `identitySha256` of
+   the canonical archive identity, original `manifestSha256`, the owner's
+   digest as `recipientSha256`, original PDF digest as
+   `reviewedSummarySha256`, original summary source generation key as
+   `summarySourceKey` and exact `destination`. Independently qualify a
+   different private folder in the same organization under the same
+   WorkDrive contract. Its authority must expire by the owner's deadline.
+   Recheck the current decision at `begin`, `render_summary`, every
+   `destination` check, `upload`, `accept_summary` and `return`.
+3. Verify the newly rendered summary retains the synthetic warning and
+   internal QA label. Check a single new file, independent immutable
+   version download and distinct PDF digest. Confirm the supporting file
+   stays in the original archive. The 25-call offline case used 218 source
+   reads, 18 Analytics reads, 16 WorkDrive reads, one upload and seven
+   successor writes. Preserve the 40-query and 120-second ceilings.
+4. Repeat offline with revoked approval, a superseded archive, a moved
+   folder and a lost upload reply. On uncertainty disconnect the caller,
+   preserve both folders and claims, then reconcile the exact version
+   after the persisted backoff. Never repeat an uncertain render or upload.
+
+Success returns `internal_qa_summary_verified_not_for_delivery` with only
+generation, document and receipt digests. The stored
+`telnyx_internal_qa_summary_only` receipt cannot prove customer delivery.
+No recipient access change, customer link, email or CRM transition occurs.
+
 #### Shared checkpoint ownership during a successor import
 
 Budget two additional bounded reads of `AnalyticsSyncCheckpoints` and

@@ -39,7 +39,8 @@ function createWorkDriveDraftWriter({ reportRunStore: runs, workdrive, readDesti
     || !Number.isSafeInteger(leaseMs) || leaseMs < 1000 || leaseMs > 300000) fail();
   // The delivery reader requires REVIEW_STATE. Even a verified archive
   // receipt is forever ineligible for that selection.
-  const reviewState = archive ? 'telnyx_private_review_archive_only' : REVIEW_STATE;
+  const reviewState = archive?.publication ? 'telnyx_internal_qa_summary_only'
+    : archive ? 'telnyx_private_review_archive_only' : REVIEW_STATE;
   const allowed = doc => archive ? isArchiveDocument(doc, archive) : isPreparedFreeTestDocument(doc);
 
   const write = async function prepareWorkDriveDraft(prepared, options = {}) {
@@ -77,6 +78,9 @@ function createWorkDriveDraftWriter({ reportRunStore: runs, workdrive, readDesti
         periodStart: prepared.periodStart, periodEnd: prepared.periodEnd,
         byteLength: bytes.length, rendererVersion: prepared.rendererVersion, scope: prepared.scope,
         parentId: binding.parentId, organizationId: binding.organizationId, teamFolderId: binding.teamFolderId,
+        // A later folder move cannot reauthorize the original upload. Leave
+        // historical draft and archive receipt identities unchanged.
+        ...(archive?.publication ? { parentParentId: binding.parentParentId } : {}),
         writerId: binding.writerId, accessApprovalDigest: binding.accessApprovalDigest,
         retentionApprovalDigest: binding.retentionApprovalDigest,
         contractQualificationDigest: binding.contractQualificationDigest,
@@ -217,6 +221,7 @@ function createWorkDriveDraftWriter({ reportRunStore: runs, workdrive, readDesti
         || binding.ownerReviewRequired !== true || !Number.isSafeInteger(binding.verifiedAt)
         || binding.verifiedAt > now() || !Number.isSafeInteger(binding.expiresAt) || binding.expiresAt <= now()
         || !['parentId','parentParentId','organizationId','teamFolderId','writerId'].every(k => ID.test(binding[k]))
+        || (archive?.publication && binding.parentParentId !== identity.parentParentId)
         || !['clientId','deploymentId','parentId','organizationId','teamFolderId','writerId',
           'accessApprovalDigest','retentionApprovalDigest','contractQualificationDigest'].every(k => binding[k] === identity[k])
         || !['accessApprovalDigest','retentionApprovalDigest','contractQualificationDigest'].every(k => HASH.test(binding[k]))) fail();

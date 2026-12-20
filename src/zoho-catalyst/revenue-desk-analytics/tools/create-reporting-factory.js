@@ -14,7 +14,8 @@ const { createReportRunTransport } = require('../functions/analytics_sync/lib/re
 const { createReportAttemptBudget, REPORT_ATTEMPT_MAXIMUMS } = require('../functions/analytics_sync/lib/report-attempt-budget');
 const { createArchiveOwnerSummaryReader } = require('../functions/analytics_sync/lib/report-delivery-storage');
 const { createReportCheckpointReattestor } = require('./reattest-report-checkpoints');
-const { createDurableReportComposition, createTelnyxReviewArchive } = require('./create-durable-report-composition');
+const { createDurableReportComposition, createTelnyxReviewArchive,
+  createTelnyxSummaryPublication } = require('./create-durable-report-composition');
 const { createTelnyxCrmProjectionReader, createTelnyxFinalInspectionReader } = require('./read-reconciled-free-test-input');
 const { attachTerminalReportDelivery } = require('../functions/analytics_sync/lib/report-delivery-handlers');
 const { createManagedPdfRenderer, validatePdfRendererBinding } = require('../functions/analytics_sync/lib/native-pdf-renderer');
@@ -238,14 +239,42 @@ function createManagedTelnyxFinalInspection({ app, runtimeConfig, analyticsConfi
  * document input, injected provider client or delivery callback on this path.
  * Independent journal, CRM and signed approval readers remain host obligations.
  */
-function createManagedTelnyxReviewArchive({ app, runtimeConfig, analyticsConfig, workdriveBinding,
+function createManagedTelnyxReviewArchive(options) { return managedTelnyxDocuments(options); }
+
+// A separate host operation. The original archive signer and authenticated
+// owner cannot issue the release. There is no recipient or file selector.
+function createManagedTelnyxSummaryPublication({ ownerKey, readOwnerReview,
+  publicationKey, readPublicationReview, ...options } = {}) {
+  const { acceptance, inventory, crm, readOpportunityReview } = options;
+  const review = acceptance?.ownerSummary;
+  const signer = acceptance?.summaryPublication?.keySha256;
+  const restoration = inventory?.automaticRestoration;
+  if (!review || !restoration || inventory.manualRestoration || !digest(signer)
+    || !(publicationKey instanceof KeyObject) || publicationKey.type !== 'public' || publicationKey.asymmetricKeyType !== 'ed25519'
+    || signer !== sha256(publicationKey.export({ type: 'spki', format: 'der' }))
+    || !(ownerKey instanceof KeyObject) || ownerKey.type !== 'public' || ownerKey.asymmetricKeyType !== 'ed25519'
+    || review.ownerKeySha256 !== sha256(ownerKey.export({ type: 'spki', format: 'der' }))
+    || new Set([signer, review.ownerKeySha256, acceptance.archive?.reviewKeySha256]).size !== 3
+    || [inventory.admissionKey, inventory.terminalKey, restoration.operatorKey, restoration.observerKey]
+      .some(key => !(key instanceof KeyObject) || key.equals(ownerKey))
+    || typeof readOwnerReview !== 'function' || [readPublicationReview, inventory.readAdmissionInventory,
+      inventory.readTerminalInventory, restoration.readRestoration, readOpportunityReview, crm?.readDeal,
+      crm?.readReportGuard].includes(readOwnerReview)
+    || Object.hasOwn(options, 'reviewKey') || Object.hasOwn(options, 'readArchiveReview')) fail();
+  const policy = structuredClone({ ...review, archiveKeySha256: acceptance.archive?.reviewKeySha256,
+    workdriveContractDigest: acceptance.workdriveContractDigest });
+  return managedTelnyxDocuments({ ...options, reviewKey: publicationKey, readArchiveReview: readPublicationReview },
+    { ownerKey, readOwnerReview, policy, signer });
+}
+
+function managedTelnyxDocuments({ app, runtimeConfig, analyticsConfig, workdriveBinding,
   acceptance, pdfBinding, inventory, crm, reviewKey, readArchiveReview, readOpportunityReview = null,
-  ...extra } = {}) {
+  ...extra } = {}, publication = null) {
   const approval = acceptance?.archive;
   const restoration = inventory?.automaticRestoration ?? inventory?.manualRestoration;
   if (Object.keys(extra).length || !pdfBinding || !approval || acceptance.finalInspection || !restoration
     || !(reviewKey instanceof KeyObject) || reviewKey.type !== 'public' || reviewKey.asymmetricKeyType !== 'ed25519'
-    || approval.reviewKeySha256 !== sha256(reviewKey.export({ type: 'spki', format: 'der' }))
+    || (publication?.signer ?? approval.reviewKeySha256) !== sha256(reviewKey.export({ type: 'spki', format: 'der' }))
     || !digest(approval.finalReadbackDigest)
     || (readOpportunityReview === null ? approval.opportunityReviewDigest != null : !digest(approval.opportunityReviewDigest))
     || typeof readArchiveReview !== 'function'
@@ -253,7 +282,7 @@ function createManagedTelnyxReviewArchive({ app, runtimeConfig, analyticsConfig,
       readOpportunityReview, crm?.readDeal, crm?.readReportGuard].includes(readArchiveReview)) fail();
   const { active, runtime, runtimeStore } = telnyxSources(app, runtimeConfig, inventory, crm, approval);
   return prepareReporting({ analyticsConfig, workdriveBinding, acceptance, pdfBinding,
-    readOpportunityReview, now: active }, { inventory, crm, reviewKey, readArchiveReview })(app, runtime, runtimeStore);
+    readOpportunityReview, now: active }, { inventory, crm, reviewKey, readArchiveReview, publication })(app, runtime, runtimeStore);
 }
 
 const reference = value => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,99}$/.test(value);
@@ -346,8 +375,9 @@ function prepareReporting({ analyticsConfig, workdriveBinding, acceptance,
     if (archive) {
       const { getReportCheckpoint, listReportRows } = analyticsStore;
       const { finalSourceDigest, finalReadbackDigest, opportunityReviewDigest } = approved.archive;
-      const { inventory, crm, reviewKey, readArchiveReview } = archive;
-      const execute = createTelnyxReviewArchive({ reportRunStore, reviewKey,
+      const { inventory, crm, reviewKey, readArchiveReview, publication } = archive;
+      const operation = publication ? createTelnyxSummaryPublication : createTelnyxReviewArchive;
+      const execute = operation({ ...publication, reportRunStore, reviewKey,
         workdrive: Object.freeze({ ...drive(storage.readConnectionReference), upload: workdrive.upload }),
         packet: { runtimeStore, runtimeConfig, analyticsStore: { getReportCheckpoint, listReportRows },
           readCompleteScope, inventory, crm, finalSourceDigest, finalReadbackDigest,
@@ -418,5 +448,6 @@ function prepareReporting({ analyticsConfig, workdriveBinding, acceptance,
 }
 
 module.exports = { createReportingFactory, createManagedTelnyxFinalInspection, createManagedTelnyxReviewArchive,
+  createManagedTelnyxSummaryPublication,
   createManagedTelnyxOwnerSummary,
   createManagedTelnyxOwnerSummaryResponse };

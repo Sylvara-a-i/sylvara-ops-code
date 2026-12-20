@@ -219,4 +219,4 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
   }catch{held();}finally{budget.close();}
  };
 }
-module.exports={createReportDeliveryStorageReader,createArchiveOwnerSummaryReader,readSignedReview,ARCHIVE};
+module.exports={createReportDeliveryStorageReader,createArchiveOwnerSummaryReader,readSignedReview,ARCHIVE,PICKUP};
