@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const { RevenueDeskError } = require('../lib/errors');
 const { loadJobConfig: loadRuntimeJobConfig } = require('../lib/config');
 const {
-  createWorkerJobHandler: createRuntimeWorkerJobHandler, assertDevelopmentJob, readJobParams,
+  createWorkerJobHandler: createRuntimeWorkerJobHandler, createAutomaticCutoffJobHandler, assertDevelopmentJob, readJobParams,
 } = require('../lib/job-handler');
 const { SOURCE_REVISION, environment } = require('./runtime-fixture');
 
@@ -95,7 +95,7 @@ test('unit: worker accepts only exact string parameters for the four private mod
     })), { mode, deployment_id: 'deployment_A' });
   }
   for (const params of [
-    {}, { mode: 'unknown' }, { mode: 'approve_route' }, { mode: 'activate_route' },
+    {}, { mode: 'unknown' }, { mode: 'approve_route' }, { mode: 'activate_route' }, { mode: 'automatic_cutoff' },
     { mode: 'retry_scan', extra: 'x' },
     { mode: 'process_event' }, { mode: 'process_event', event_key: 'raw-provider-id' },
     { mode: 'rebuild_report', deployment_id: 'bad/id' },
@@ -104,6 +104,50 @@ test('unit: worker accepts only exact string parameters for the four private mod
     assert.throws(() => readJobParams(request({ getAllJobParams() { return params; } })),
       { code: 'INVALID_JOB_PARAMETER' });
   }
+});
+
+test('private cutoff rejects worker modes, target overrides and mismatched hosts before storage', async () => {
+  const params = { mode: 'automatic_cutoff' };
+  const cutoffRequest = request({ getAllJobParams: () => params });
+  const binding = { projectId: config.projectId, sourceRevision: SOURCE_REVISION };
+  let initialized = 0;
+  let opened = 0;
+  const options = {
+    artifactSourceRevision: SOURCE_REVISION, environment: runtimeEnvironment,
+    telnyxTerminal: { binding, automaticCutoff: {} },
+    catalystSdk: { initialize() { initialized++; return { config: { projectId: '999', environment: 'development' } }; } },
+    storeFactory() { opened++; },
+  };
+  assert.throws(() => createAutomaticCutoffJobHandler(), { code: 'INVALID_RUNTIME_CONFIGURATION' });
+  assert.throws(() => createAutomaticCutoffJobHandler({ ...options, terminalDraftReconcilerFactory() {} }),
+    { code: 'INVALID_RUNTIME_CONFIGURATION' });
+  const handler = createAutomaticCutoffJobHandler(options);
+  const invalid = { code: 'INVALID_JOB_PARAMETER' };
+  for (const input of [{}, { mode: 'retry_scan' }, { mode: 'reconcile_deployment', deployment_id: 'deployment_A' },
+    { ...params, deployment_id: 'deployment_A' }, { ...params, binding: '{}' }, { ...params, sourceRevision: SOURCE_REVISION },
+    Object.defineProperty({ ...params }, 'target', { value: 'other' })]) {
+    await assert.rejects(handler(request({ getAllJobParams: () => input }), {}), invalid);
+  }
+  await assert.rejects(handler(request({ getProjectDetails: () => ({ id: '999' }), getAllJobParams: () => params }), {}),
+    { code: 'PRODUCTION_BLOCKED' });
+  await assert.rejects(handler(request({ getJobPoolDetails: () => ({ id: '999', type: 'Function' }),
+    getAllJobParams: () => params }), {}), { code: 'PRODUCTION_BLOCKED' });
+  for (const overrides of [
+    { environment: environment({ REVENUE_DESK_NOTIFICATION_MODE: 'send_development' }) },
+    { telnyxTerminal: { binding: { ...binding, sourceRevision: 'e'.repeat(40) }, automaticCutoff: {} } },
+    { telnyxTerminal: { binding: { ...binding, projectId: '999' }, automaticCutoff: {} } },
+  ]) {
+    const denied = createAutomaticCutoffJobHandler({ ...options, ...overrides });
+    await assert.rejects(denied(cutoffRequest, {}), { code: 'INVALID_RUNTIME_CONFIGURATION' });
+  }
+  const dark = createAutomaticCutoffJobHandler({ ...options, environment: {
+    DEPLOYMENT_ENVIRONMENT: 'production', DEPLOYMENT_MODE: 'dark', SOURCE_REVISION,
+  } });
+  await assert.rejects(dark(cutoffRequest, {}), { code: 'PRODUCTION_DARK' });
+  assert.equal(initialized, 0);
+  await assert.rejects(handler(cutoffRequest, {}), { code: 'PRODUCTION_BLOCKED' });
+  assert.equal(initialized, 1);
+  assert.equal(opened, 0);
 });
 
 test('unit: worker dispatches each validated mode to one exact service operation', async () => {

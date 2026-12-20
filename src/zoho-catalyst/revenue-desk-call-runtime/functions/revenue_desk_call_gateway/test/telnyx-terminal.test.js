@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { generateKeyPairSync, sign } = require('node:crypto');
 const { canonicalJson, sha256, deploymentFact, callFact, createOutboxRow } = require('../lib/analytics-outbox');
 const { createRuntimeService, loadDeployment, resolverMetadata } = require('../lib/runtime-service');
+const { createAutomaticCutoffJobHandler } = require('../lib/job-handler');
 const { queryClientReport, isClientCallDetails, isTelnyxDraftDetails, telnyxDraftSnapshot,
   telnyxDraftCallbackRequests } = require('../lib/reporting');
 const { projectRawUsageEvidence } = require('../lib/raw-usage-evidence');
@@ -12,12 +13,12 @@ const { createCatalystStore, createTelnyxFinalStore } = require('../lib/catalyst
 const { keyedDigest } = require('../lib/security');
 const { DEPLOYMENT_CAS_FIELDS } = require('../lib/route-control-service');
 const { authorizationReceiptRow } = require('../lib/approval-control');
-const { authorizationEventHash } = require('../lib/authorization-receipt');
+const { authorizationEventHash, authorizationReceiptFingerprint } = require('../lib/authorization-receipt');
 const { contract } = require('../lib/service-area-tool');
 const { declarationFingerprint } = require('../lib/service-area-configuration');
 const { loadPostalSnapshot } = require('../lib/postal-index-loader');
 const manifest = require('../contracts/postal-snapshot.json');
-const { runtimeFixture, authorizationRows, payloadInbound, eventPayload, NOW } = require('./runtime-fixture');
+const { runtimeFixture, retryJobRequest, authorizationRows, payloadInbound, eventPayload, NOW } = require('./runtime-fixture');
 const { createAnalyticsClient } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/analytics-client');
 const { TARGET_TABLE_NAMES } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/config');
 const { parseOutboxRow, targetRow, readbackColumns } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/facts');
@@ -72,7 +73,7 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
   requestKindRequired = false,
   terminalSigner = terminal, operatorKey = operatorVerifier, observerKey = restorationVerifier, originalRoute,
   zipConfirmedAt = '2026-08-20T11:30:00.000Z' } = {}) {
-  const { config, store, clock } = runtimeFixture();
+  const { config, store, clock, env, catalystSdk } = runtimeFixture();
   clock.value = NOW - 5000;
   const entries = new Map();
   const seals = new Map();
@@ -189,7 +190,7 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
     await admit(i, changes);
     return run(i, changes);
   }
-  return { host, run, admit, connected, candidate, admissionCandidate, rows, clock, deployment, calls: rows('CANONICAL_CALL_TABLE'),
+  return { host, env, catalystSdk, run, admit, connected, candidate, admissionCandidate, rows, clock, deployment, calls: rows('CANONICAL_CALL_TABLE'),
     receipts: rows('EVENT_RECEIPT_TABLE') };
 }
 
@@ -1949,12 +1950,16 @@ test('final readback rejects changed history, extra final, uncertain operation a
 });
 
 test('final sources and the private draft preserve all 26 calls when two settle at the limit', async () => {
-  const { f, automatic } = stopFixture({ approvedZip: true });
+  const { f, automatic, cutoff } = stopFixture({ approvedZip: true });
   const indexes = Array.from({ length: 26 }, (_, i) => i + 1);
   for (const index of indexes.slice(0, 24)) await f.connected(index);
   await f.admit(25);
   await f.admit(26);
   await Promise.all([f.run(25), f.run(26)]);
+  const original = structuredClone(f.deployment);
+  assert.deepEqual(await cutoff().checkAutomaticCutoff(), { status: 'AutomaticCutoffRestorationRequired',
+    connectedCalls: 26, inFlightOvershoot: 1, stoppedAt: original.STOPPED_AT, stopReason: 'call_limit_reached' });
+  assert.deepEqual(f.deployment, original);
   f.clock.value += 1000;
   for (const index of indexes) await intakeService(f, intakeInput(f, index)).recordIntake();
   const journal = inventoryInput(f, indexes.toReversed());
@@ -3167,7 +3172,10 @@ function stopFixture({ approvedZip = false } = {}) {
   const automatic = (journal = inventoryInput(f), options = {}) => createRuntimeService({
     ...f.host, telnyxTerminal: { ...journal, automaticRestoration: { ...restoration, ...options } },
   });
-  return { f, control, readStop, readRestoration, automatic, restoration };
+  const cutoffInput = { binding, admissionKey, terminalKey,
+    automaticCutoff: { operatorKey: operator.publicKey, observerKey: observer.publicKey, originalRoute } };
+  const cutoff = (changes = {}) => createRuntimeService({ ...f.host, telnyxTerminal: { ...cutoffInput, ...changes } });
+  return { f, control, readStop, readRestoration, automatic, restoration, cutoff, cutoffInput };
 }
 
 // Synthetic persisted lifecycle evidence from the separate rollback authority.
@@ -3215,7 +3223,7 @@ function seedOperatorRollback(f) {
 }
 
 async function pendingHandoff(size = 1, { noIntake = false, holdStop = false, manualStop = false } = {}) {
-  const { f, automatic, control, restoration } = stopFixture({ approvedZip: true });
+  const { f, automatic, control, restoration, cutoffInput } = stopFixture({ approvedZip: true });
   const { config, store } = f.host;
   const refs = Array.from({ length: size }, (_, i) => i + 1);
   for (const i of refs) {
@@ -3231,7 +3239,24 @@ async function pendingHandoff(size = 1, { noIntake = false, holdStop = false, ma
   if (manualStop) {
     await control().holdAdmissions();
     seedOperatorRollback(f);
-  } else await expire(f);
+  } else {
+    f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+    const env = Object.fromEntries(Object.entries(f.env).filter(([key]) =>
+      !key.startsWith('CRM_BILLING_') && key !== 'RETELL_WEBHOOK_API_KEY' && key !== 'RETELL_SIGNATURE_MAX_AGE_MS'));
+    const isolated = () => assert.fail('The cutoff cannot construct other adapters or run the retry scanner.');
+    const job = createAutomaticCutoffJobHandler({
+      telnyxTerminal: cutoffInput, catalystSdk: f.catalystSdk, environment: env, now: f.host.now,
+      artifactSourceRevision: config.sourceRevision, storeFactory: () => store,
+      mailFactory: isolated, dispatcherFactory: isolated, serviceFactory: isolated,
+    });
+    let successes = 0;
+    const closure = await job(retryJobRequest(env, { mode: 'automatic_cutoff' }),
+      { closeWithSuccess() { successes++; } });
+    assert.equal(successes, 1);
+    assert.equal(closure.status, 'AutomaticCutoffRestorationRequired');
+    assert.equal(closure.connectedCalls, size);
+    assert.equal(closure.stopReason, size >= 25 ? 'call_limit_reached' : 'seven_day_limit_reached');
+  }
   f.clock.value += 1000;
   const journal = inventoryInput(f, refs);
   const restored = manualStop ? { manualRestoration: restoration } : { automaticRestoration: restoration };
@@ -5210,10 +5235,183 @@ test('private stop resolves concurrent signed requests to a single durable hold'
   await assert.rejects(f.admit(1), evidenceHeld);
 });
 
+test('private cutoff closes only the selected quiet test at 168 hours and recovers a lost response', async () => {
+  const { f, cutoff, automatic } = stopFixture();
+  const [selected, other] = f.rows('DEPLOYMENT_TABLE');
+  const untouched = structuredClone(other);
+  const expiresAt = selected.EXPIRES_AT;
+  const version = selected.COUNT_VERSION;
+  const { store, config } = f.host;
+  const mutate = store.mutate.bind(store);
+  let attempts = 0;
+  store.mutate = async (...args) => {
+    attempts++;
+    assert.deepEqual(args.slice(0, 4), [config.tables.DEPLOYMENT_TABLE, 'DEPLOYMENT_ID',
+      selected.DEPLOYMENT_ID, 'COUNT_VERSION']);
+    assert.equal(args[5], 1);
+    await mutate(...args);
+    throw new Error('lost expiry response');
+  };
+  f.clock.value = Date.parse(expiresAt) - 1;
+  assert.deepEqual(Object.keys(cutoff()), ['checkAutomaticCutoff']);
+  assert.deepEqual(await cutoff().checkAutomaticCutoff(), { status: 'AutomaticCutoffNotDue', expiresAt });
+  assert.equal(attempts, 0);
+  f.clock.value++;
+  const closed = { status: 'AutomaticCutoffRestorationRequired', connectedCalls: 0,
+    inFlightOvershoot: 0, stoppedAt: expiresAt, stopReason: 'seven_day_limit_reached' };
+  assert.deepEqual(await cutoff().checkAutomaticCutoff(), closed);
+  f.clock.value += 60000;
+  assert.deepEqual(await cutoff().checkAutomaticCutoff(), closed);
+  assert.equal(attempts, 1);
+  assert.equal(selected.COUNT_VERSION, version + 1);
+  assert.equal(selected.REPORT_RECONCILIATION_STATUS, 'Pending');
+  assert.deepEqual(other, untouched);
+  assert.equal((await automatic().observeAutomaticRestoration()).connectedCalls, 0);
+  for (const table of ['NOTIFICATION_TABLE', 'OPERATION_TABLE', 'ANALYTICS_OUTBOX_TABLE', 'EVENT_RECEIPT_TABLE']) {
+    assert.equal(f.rows(table).length, 0);
+  }
+});
+
+test('private cutoff requires the original activation and route and never supersedes a manual stop', async () => {
+  const { f, control, cutoff, restoration } = stopFixture();
+  const { binding } = f.candidate();
+  const { operatorKey, observerKey } = restoration;
+  assert.throws(() => cutoff({ automaticCutoff: { operatorKey, observerKey, originalRoute: id('wrong') } }), evidenceHeld);
+  assert.throws(() => cutoff({ ...inventoryInput(f) }), evidenceHeld);
+  const earlier = f.clock.value;
+  f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+  await assert.rejects(cutoff().checkAutomaticCutoff(binding.deploymentId), evidenceHeld);
+  await assert.rejects(cutoff({ binding: { ...binding, journeyId: 'journey_b' } }).checkAutomaticCutoff(), evidenceHeld);
+  assert.equal(f.deployment.TEST_STATUS, 'Live');
+  f.clock.value = earlier;
+  await control().holdAdmissions();
+  f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+  const before = structuredClone(f.host.store.rows);
+  await assert.rejects(cutoff().checkAutomaticCutoff(), evidenceHeld);
+  assert.deepEqual(f.host.store.rows, before);
+});
+
+test('private cutoff rejects a premature expiry watermark or missing version on either read', async t => {
+  for (const fault of ['watermark', 'version']) for (const snapshot of [1, 2]) {
+    await t.test(`${fault} on read ${snapshot}`, async () => {
+      const { f, cutoff } = stopFixture();
+      f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+      await cutoff().checkAutomaticCutoff();
+      const { store, config } = f.host;
+      const unique = store.unique.bind(store);
+      let reads = 0;
+      store.unique = async (...args) => {
+        const row = await unique(...args);
+        if (args[0] === config.tables.DEPLOYMENT_TABLE && ++reads === snapshot) {
+          if (fault === 'watermark') row.UPDATED_AT = new Date(f.clock.value - 1).toISOString();
+          else row.COUNT_VERSION--;
+        }
+        return row;
+      };
+      await assert.rejects(cutoff().checkAutomaticCutoff(), evidenceHeld);
+    });
+  }
+});
+
+test('private cutoff never combines two different verified activation decisions', async () => {
+  const { f, cutoff } = stopFixture();
+  f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+  await cutoff().checkAutomaticCutoff();
+  const { store, config } = f.host;
+  const unique = store.unique.bind(store);
+  let reads = 0;
+  store.unique = async (...args) => {
+    if (args[0] === config.tables.DEPLOYMENT_TABLE && ++reads === 2) {
+      const index = store.authorizationRows.findIndex(row => row.EVENT_KEY === f.deployment.ACTIVATION_EVENT_KEY);
+      const activation = { ...store.authorizationRows[index] };
+      const data = JSON.parse(activation.EVENT_DATA_JSON);
+      data.controlBinding.idempotencyKey = '00000000-0000-4000-8000-000000000099';
+      activation.EVENT_DATA_JSON = JSON.stringify(data);
+      activation.PAYLOAD_FINGERPRINT = authorizationReceiptFingerprint(config.authorizationEventSecret,
+        activation.EVENT_DATA_JSON);
+      store.authorizationRows[index] = activation;
+    }
+    return unique(...args);
+  };
+  await assert.rejects(cutoff().checkAutomaticCutoff(), evidenceHeld);
+});
+
+test('private cutoff preserves a 25th count that wins while the expiry worker reads Stop', async () => {
+  const { f, cutoff } = stopFixture();
+  for (let i = 1; i <= 24; i++) await f.connected(i);
+  await f.admit(25);
+  const { store } = f.host;
+  const end = Date.parse(f.deployment.EXPIRES_AT);
+  const version = f.deployment.COUNT_VERSION;
+  f.clock.value = end - 1;
+  const query = store.queryBounded.bind(store);
+  store.queryBounded = async (...args) => {
+    if (args[5]?.RECEIPT_KIND === 'telnyx_operator_stop') {
+      store.queryBounded = query;
+      await f.run(25);
+      f.clock.value = end;
+    }
+    return query(...args);
+  };
+  const result = await cutoff().checkAutomaticCutoff();
+  assert.deepEqual(result, { status: 'AutomaticCutoffRestorationRequired', connectedCalls: 25,
+    inFlightOvershoot: 0, stoppedAt: new Date(end - 1).toISOString(), stopReason: 'call_limit_reached' });
+  assert.deepEqual(await cutoff().checkAutomaticCutoff(), result);
+  assert.equal(f.deployment.COUNT_VERSION, version + 1);
+});
+
+test('a late 25th count cannot retroactively justify an earlier 24-call limit snapshot', async () => {
+  const { f, cutoff } = stopFixture();
+  for (let i = 1; i <= 25; i++) await f.connected(i);
+  const { store, config } = f.host;
+  const unique = store.unique.bind(store);
+  store.unique = async (...args) => {
+    const row = await unique(...args);
+    if (args[0] === config.tables.DEPLOYMENT_TABLE) {
+      store.unique = unique;
+      row.HANDLED_COUNT--;
+      row.COUNT_VERSION--;
+      row.COUNTED_CALL_KEYS_JSON = JSON.stringify(JSON.parse(row.COUNTED_CALL_KEYS_JSON).slice(0, -1));
+    }
+    return row;
+  };
+  await assert.rejects(cutoff().checkAutomaticCutoff(), evidenceHeld);
+});
+
+test('private cutoff holds an unconfirmed expiry, changed deployment or overlapping Stop without replay', async () => {
+  for (const fault of ['lost', 'changed', 'stop']) {
+    const { f, cutoff, control } = stopFixture();
+    await control().holdAdmissions();
+    const stop = f.receipts.pop();
+    f.clock.value = Date.parse(f.deployment.EXPIRES_AT) + 1;
+    const { store } = f.host;
+    const mutate = store.mutate.bind(store);
+    let attempts = 0;
+    store.mutate = async (...args) => {
+      attempts++;
+      if (fault === 'changed') f.deployment.ROWID = '777';
+      if (fault === 'lost') {
+        args[4](structuredClone(f.deployment));
+        throw new Error('no confirmation');
+      }
+      const written = await mutate(...args);
+      if (fault === 'stop') f.receipts.push(stop);
+      return written;
+    };
+    await assert.rejects(cutoff().checkAutomaticCutoff(), evidenceHeld);
+    assert.equal(attempts, 1);
+    assert.equal(f.deployment.TEST_STATUS, fault === 'stop' ? 'Completed' : 'Live');
+    assert.equal(f.rows('ANALYTICS_OUTBOX_TABLE').length, 0);
+  }
+});
+
 test('automatic restoration covers expiry and late settlement with one signed pass, without a stop write', async () => {
-  const { f, automatic, readRestoration } = stopFixture();
+  const { f, automatic, readRestoration, cutoff } = stopFixture();
   await f.admit();
-  await expire(f);
+  f.clock.value = Date.parse(f.deployment.EXPIRES_AT) + 5000;
+  const closed = await cutoff().checkAutomaticCutoff();
+  assert.equal(closed.stoppedAt, f.deployment.EXPIRES_AT);
+  assert.equal(closed.connectedCalls, 0);
   let observed = 0;
   const options = { readRestoration: ref => { observed++; return readRestoration(ref); } };
   const journal = inventoryInput(f, [1]);
@@ -5222,6 +5420,7 @@ test('automatic restoration covers expiry and late settlement with one signed pa
   await assert.rejects(reader.observeAutomaticRestoration(), evidenceHeld);
   assert.equal(observed, 0);
   await f.run();
+  assert.deepEqual(await cutoff().checkAutomaticCutoff(), { ...closed, connectedCalls: 1 });
   f.clock.value += 1000;
   const before = structuredClone(f.host.store.rows);
   let signedReads = 0;

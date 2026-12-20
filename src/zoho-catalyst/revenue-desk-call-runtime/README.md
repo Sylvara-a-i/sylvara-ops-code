@@ -107,6 +107,47 @@ update CRM, restore routing, deliver a report or authorize billing.
 
 ### Restoration after an automatic cutoff
 
+Use a separate private Development runtime for a quiet test. Supply
+`telnyxTerminal` with only the approved `binding`, `admissionKey`,
+`terminalKey` and `automaticCutoff`. The last object holds the same
+`operatorKey`, `observerKey` and `originalRoute` as admission. Call
+`checkAutomaticCutoff()` without arguments at expiry and after the
+25th count. No scheduled caller or carrier action is installed here.
+
+For an isolated Function Job, a trusted private bootstrap can export
+[`createAutomaticCutoffJobHandler({ telnyxTerminal })`](functions/revenue_desk_call_gateway/lib/job-handler.js).
+Bind one activation before accepting a request. Keep the reviewed runtime
+and Function pool settings with dry-run Mail. Shared configuration still
+reads `RETELL_SHARED_AGENT_ID` and `RETELL_SHARED_AGENT_VERSION` to verify
+the recorded monitor, plus the dry-run sender metadata. Preserve the
+verified values. These legacy names grant no provider access. This handler
+uses no Retell or CRM dispatch credentials. Its only accepted
+parameter is `mode=automatic_cutoff`. It does not run the shared retry
+scan. The ordinary worker still rejects this mode. No shipped entry point
+selects this handler.
+
+- `AutomaticCutoffNotDue` returns the original expiry. It grants no
+  clearance to connect another call.
+- For a still-live test at or beyond 168 hours, the worker attempts one
+  versioned expiry update on the selected deployment. It preserves the
+  exact deadline even if the check runs late. A 25th connected call
+  records its own cutoff. Always read back the first recorded limit.
+- `AutomaticCutoffRestorationRequired` means local admission is closed.
+  Check and restore the original handling immediately without waiting for
+  intake. The connected count and overshoot can still grow as earlier
+  calls settle. A fresh check cannot prove the route is restored.
+
+For Development acceptance use a quiet test and a second untouched test.
+Check just before expiry, drop the expiry reply and confirm the same
+cutoff on a fresh worker. Verify one count version advance, no unrelated
+writes and no queued report. Repeat separately with a 25th count racing
+expiry and a delayed hangup. On a competing manual Stop or uncertain
+readback, preserve both records and reconcile before any retry. Qualify
+the hosted conditional update and independent readback before use. Verify
+the wrong pool, a deployment parameter and any ordinary Job mode fail
+before storage access. Disable this private caller to contain a failure
+and preserve the original cutoff.
+
 When the 25th count or 168-hour deadline closes an After Hours Only test,
 leave the original cutoff intact. After restoring the originating line,
 use the private Development inventory reader with the additional

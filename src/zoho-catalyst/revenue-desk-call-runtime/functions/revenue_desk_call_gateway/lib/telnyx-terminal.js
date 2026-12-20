@@ -132,6 +132,11 @@ function createTerminalReader(input, runtime) {
   const stopOnly = Object.hasOwn(input, 'operatorKey');
   if (stopOnly) exact(input, ['binding', 'admissionKey', 'terminalKey', 'operatorKey',
     'observerKey', 'originalRoute', 'readStop', 'readRestoration']);
+  const cutoffOnly = Object.hasOwn(input, 'automaticCutoff');
+  if (cutoffOnly) {
+    admissionFields(input, ['binding', 'admissionKey', 'terminalKey', 'automaticCutoff']);
+    admissionFields(input.automaticCutoff, ['operatorKey', 'observerKey', 'originalRoute']);
+  }
   const compareSources = Object.hasOwn(input, 'readCompleteScope');
   const verifySettlement = Object.hasOwn(input, 'readSettledSources');
   if (verifySettlement) requireEvidence(compareSources && typeof readSettledSources === 'function'
@@ -208,7 +213,7 @@ function createTerminalReader(input, runtime) {
     && pin.purpose === PURPOSE && pin.projectId === config.projectId && pin.sourceRevision === config.sourceRevision
     && runtime.isTelnyxDeployment(pin.deploymentId) && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(pin.deploymentId)
     && [pin.routeEvidenceRef, pin.accountRef, pin.assistantRef, pin.authorizationRef, pin.noticeRef].every(digest)
-    && (stopOnly || (inventoryOnly
+    && (stopOnly || cutoffOnly || (inventoryOnly
       ? [readAdmissionInventory, readTerminalInventory].every(reader => typeof reader === 'function')
         && readAdmissionInventory !== readTerminalInventory
       : digest(admissionRef) && [readAdmission, readTerminal].every(reader => typeof reader === 'function')
@@ -239,6 +244,7 @@ function createTerminalReader(input, runtime) {
     // advances it again. Recovery and a separate stop can advance it further.
     const minimumCountVersion = activation.expectedDeploymentVersion + 1 + d.handledCount;
     requireEvidence(d.countVersion >= minimumCountVersion);
+    if (cutoffOnly) return Object.freeze({ ...d, minimumCountVersion, activation });
     if (inventoryOnly || stopOnly) return Object.freeze({ ...d, minimumCountVersion });
     verifyWindow(d, admission);
     return d;
@@ -941,11 +947,77 @@ function createTerminalReader(input, runtime) {
     return settledResult(actual, await find(eventKey), Boolean(claim.terminal));
   }
 
+  // Close a quiet test without running the shared retry scanner. A connected
+  // call already closes the counter at 25. Never infer that cutoff's time,
+  // wait for the last hangup or treat a local stop as restored forwarding.
+  async function checkAutomaticCutoff(...args) {
+    requireEvidence(!args.length);
+    const started = now();
+    const before = await approvedDeployment();
+    requireEvidence(/^[1-9][0-9]*$/.test(String(before.row.ROWID))
+      && before.coverageMode === 'AfterHoursOnly' && !before.rollbackClaimActive
+      && ['Live', 'Completed'].includes(before.testStatus));
+    const live = before.testStatus === 'Live';
+    // A later count cannot justify an invalid cutoff on the first read.
+    if (live) requireEvidence(!before.stoppedAt && !before.stopReason && before.handledCount < before.callLimit);
+    else requireAutomaticClosure(before);
+    requireEvidence(await readHold() === null);
+    const due = live && now() >= timestamp(before.expiresAt);
+    if (due) {
+      let attempted = false;
+      try {
+        await store.mutate(config.tables.DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', pin.deploymentId, 'COUNT_VERSION', row => {
+          // A competing terminal or scanner may already have closed this
+          // activation. Never apply a stale expiry to a replacement row.
+          if (!isDeepStrictEqual(row, before.row)) return null;
+          const at = now();
+          requireEvidence(at >= started && at - started <= config.maxSignatureAgeMs);
+          const patch = runtime.expiryPatch(row, before);
+          requireEvidence(patch?.STOP_REASON === 'seven_day_limit_reached');
+          attempted = true;
+          return patch;
+        }, 1);
+      } catch (error) {
+        if (!attempted) throw error;
+        // An ambiguous write can only converge by reading the actual winner.
+      }
+    }
+    const after = await approvedDeployment();
+    requireEvidence(after.row.ROWID === before.row.ROWID && after.coverageMode === 'AfterHoursOnly'
+      && isDeepStrictEqual(after.activation, before.activation)
+      && !after.rollbackClaimActive && after.countVersion - before.countVersion >= after.handledCount - before.handledCount
+      && before.countedCallKeys.every((key, i) => key === after.countedCallKeys[i])
+      && await readHold() === null);
+    const at = now();
+    requireEvidence(at >= started && at - started <= config.maxSignatureAgeMs);
+    if (live && !due && after.testStatus === 'Live') {
+      activeAt(after, at);
+      return Object.freeze({ status: 'AutomaticCutoffNotDue', expiresAt: after.expiresAt });
+    }
+    requireAutomaticClosure(after);
+    requireEvidence(live ? after.countVersion > before.countVersion
+      : after.stoppedAt === before.stoppedAt && after.stopReason === before.stopReason);
+    return Object.freeze({ status: 'AutomaticCutoffRestorationRequired',
+      stoppedAt: after.stoppedAt, stopReason: after.stopReason, connectedCalls: after.handledCount,
+      inFlightOvershoot: Math.max(0, after.handledCount - after.callLimit) });
+  }
+
+  function requireAutomaticClosure(d) {
+    const cutoff = timestamp(d.stoppedAt);
+    requireEvidence(d.testStatus === 'Completed' && !d.rollbackClaimActive
+      && cutoff >= timestamp(d.actualStartAt) && cutoff <= now() && timestamp(d.row.UPDATED_AT) >= cutoff
+      // With no count mutation the expiry itself must advance the fence.
+      && (d.handledCount > 0 || d.countVersion > d.minimumCountVersion)
+      && ((d.stopReason === 'seven_day_limit_reached' && d.stoppedAt === d.expiresAt)
+        || (d.stopReason === 'call_limit_reached' && d.handledCount >= d.callLimit
+          && cutoff < timestamp(d.expiresAt))));
+  }
+
   async function closedDeployment() {
     const d = await approvedDeployment();
-    const cutoff = Date.parse(d.stoppedAt);
-    requireEvidence(cutoff >= Date.parse(d.actualStartAt) && cutoff <= now());
     if (d.testStatus === 'Stopped') {
+      const cutoff = Date.parse(d.stoppedAt);
+      requireEvidence(cutoff >= Date.parse(d.actualStartAt) && cutoff <= now());
       // A stop-admission owner is never a rollback. Require the independently
       // persisted revocation chain and completed claim on every inventory pass.
       const proven = await assertStoppedReportEvidence(store, d, config);
@@ -956,10 +1028,8 @@ function createTerminalReader(input, runtime) {
         && cutoff < Date.parse(d.expiresAt))));
       return proven;
     }
-    requireEvidence(!manual && d.testStatus === 'Completed' && !d.rollbackClaimActive
-      && ((d.stopReason === 'seven_day_limit_reached' && d.stoppedAt === d.expiresAt)
-        || (d.stopReason === 'call_limit_reached' && d.handledCount >= d.callLimit
-          && cutoff < Date.parse(d.expiresAt))));
+    requireEvidence(!manual);
+    requireAutomaticClosure(d);
     return d;
   }
 
@@ -1566,6 +1636,10 @@ function createTerminalReader(input, runtime) {
     });
   }
   if (enqueue) return outboxHandoff();
+  if (cutoffOnly) {
+    verifyRestorationBinding(input.automaticCutoff);
+    return Object.freeze({ checkAutomaticCutoff });
+  }
   if (stopOnly) return stopReader();
   if (inspectImport) return Object.freeze({ inspectImportedFinal: reconcileInventory });
   if (automaticOnly && !reconcileFinal) return Object.freeze({ observeAutomaticRestoration: reconcileInventory });
