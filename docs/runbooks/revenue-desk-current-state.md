@@ -1,5 +1,17 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Verify setup storage from the private reader
+
+The setup owner connected [two fixed column lookups](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#bind-the-two-column-readers)
+to the existing Development reader. A replaced table, unexpected default,
+missing encrypted audit flag or stale challenge prevents use. A denied
+lookup cannot switch to an administrator or a broader query.
+
+Both SDK request comparisons passed with sanitized metadata from all 29
+receipt columns and 23 configuration columns. The audit connection
+confirmed each unique key. Actual column access by the independent user
+still needs verification. Keep both writers and routing disabled.
+
 ## December 20, 2026 — One revocable phone approval
 
 The demo owner connected a [signed decision for one visit](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#one-signed-internal-voice-visit)

@@ -241,6 +241,33 @@ queries and recovery on a disposable Journey before any separate storage
 decision. No insert, deployment, CRM transition, routing, message or charge
 is authorized. Disable the reader and preserve the original claim on drift.
 
+## Bind the two column readers
+
+Use [createTelnyxMetadataReader](private-telnyx-metadata.js) in the private
+Development host. Bind a separate function per table using the existing
+reviewed Select identity, inventory and runtime check. Pin each physical
+table ID digest as `tableHash` on its own access object first.
+
+```js
+original.readMetadata = createTelnyxMetadataReader(options, host, original, "RevenueDeskEventReceipts");
+access.readMetadata = createTelnyxMetadataReader(options, host, access, "RevenueDeskConfigurationVersions");
+```
+
+The host must verify the active principal, inventory and remaining time
+on every `checkRuntime()` call. Keep the managed CRM connection app and
+both writers outside these readers. The challenge fixes the project,
+table and inventory. Each reader only issues a column GET. A strict SDK
+scope cannot switch to a different identity during a request, so the
+reader refuses implicit and admin apps before login.
+
+Run `node --test private-telnyx-metadata.test.js` in this directory.
+It compares both requests with SDK 3.4.0 using synthetic HTTP responses.
+This verifies the request format only. Check the actual Select user's
+access to column metadata independently before using the result. On a
+denial, stale grant, missing audit flag, timeout or schema change, stop
+that reader and preserve the original record. Never escalate to admin,
+fall back to a row query or retry the insert.
+
 ## Store the reviewed inactive configuration once
 
 The [private operation](private-telnyx-claim.js) has no installed endpoint.
