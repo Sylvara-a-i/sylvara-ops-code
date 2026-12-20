@@ -8,6 +8,7 @@ const { fingerprintSnapshot } = require("../functions/revenue_leak_test_setup_fo
 const { PRIVATE_COMMIT } = require("../functions/revenue_leak_test_setup_form/lib/workflow-store");
 const { withOperationTimeout } = require("../functions/revenue_leak_test_setup_form/lib/operation-timeout");
 const { dealLock } = require("./deal-entry-receipt");
+const { assistedForm1Digest } = require("./assisted-receipt");
 const { KIND: SIGNED, createStagingPolicy } = require("./single-use-policy");
 
 const KIND = "form2-isolated-staging-v1";
@@ -155,19 +156,6 @@ async function readSingleUseStaging(options) {
   return Object.freeze({ result: "signed_form2_verified_for_inactive_staging",
     evidenceFingerprint: source.evidenceFingerprint, signedAuthorizationVerified: true,
     authorized: false, voiceReady: false });
-}
-
-// The independent reviewer pins this before Issue. Bind the exact selected
-// fields, including the claim owner omitted by the reduced Voice projection.
-// The private approval carries only the digest, never a Form 1 record.
-function assistedForm1Digest(row, material) {
-  const { FIELDS, TABLE } =
-    require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-source-reader");
-  const receipt = Object.fromEntries(FIELDS.map(name => {
-    check(Object.hasOwn(row, name));
-    return [name, row[name]];
-  }));
-  return fingerprintSnapshot({ domain: "form2-assisted-receipt-v1", table: TABLE, receipt }, material);
 }
 
 // Use the same restricted readers at Issue, before dispatch and during inactive

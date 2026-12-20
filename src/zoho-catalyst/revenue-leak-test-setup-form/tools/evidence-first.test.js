@@ -603,7 +603,7 @@ async function privateFixture(t, ledger, isolated) {
   const count = name => {
     if (state.meter) state.meter[name] = (state.meter[name] || 0) + 1;
   };
-  const reviewerPrincipalHash = "b".repeat(64), projectHash = "e".repeat(64);
+  const reviewerPrincipalHash = "b".repeat(64), projectHash = createHash("sha256").update("505").digest("hex");
   const f = fixture(t, undefined, ({ deps, existing, adapter, rows }) => {
     const { config, pins, now } = deps;
     const live = state.live = structuredClone(existing);
@@ -1240,7 +1240,8 @@ async function isolatedFixture(t, journal = fakeJournal(), changeContact = false
   const { state, deps } = f;
   const { config, command } = stagingSettings(f);
   const authority = { ...isolated.isolation, environment: "development", active: true, epoch: "f".repeat(64),
-    writerPrincipalHash: "2".repeat(64), projectHash: "e".repeat(64), reviewDigest: state.intent.reviewDigest,
+    writerPrincipalHash: "2".repeat(64), projectHash: createHash("sha256").update("505").digest("hex"),
+    reviewDigest: state.intent.reviewDigest,
     closedAt: deps.config.oneDealProbe.end };
   const options = {
     config, command, publicKey, writerPrincipalHash: authority.writerPrincipalHash, now: deps.now,
@@ -2067,32 +2068,49 @@ function inactivePreparation(f, onConversionRead) {
 }
 
 test("paired read-only CRM grants reach inactive preparation after the single V3 update", async t => {
-  const { createForm2VoiceReaders, CRM_API_BASE_URL } =
+  const { createPrivateAssistedReaders } = require("./private-assisted-readers");
+  const { CRM_API_BASE_URL } =
     require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/crm-client");
   const f = await singleFixture(t);
   const { run, form1, conversion } = inactivePreparation(f);
   await f.commit();
-  const { pinned, config, crm } = f.options;
-  const reads = [];
+  const { pinned, config, crm, queryAssistedForm1 } = f.options;
+  const reads = [], credentials = [];
   const organization = "200000000000001";
-  const grant = name => ({ connectionLinkName: name, authorization: async () => "Zoho-oauthtoken " + name });
-  const pair = createForm2VoiceReaders({ ...config, crmOrganizationId: organization, crmApiBaseUrl: CRM_API_BASE_URL }, {
-    leadId: pinned.leadId, dealId, journeyId: pinned.journeyId, now: f.deps.now,
-    leadReader: grant("synthetic_lead"), dealReader: grant("synthetic_deal"),
+  const hash = value => createHash("sha256").update(value).digest("hex");
+  const review = { deploymentEnvironment: "development", expectedCatalystProjectIdSha256: pinned.projectHash,
+    expectedPoolIdSha256: hash("pool"), crmOrganizationHash: pinned.organizationHash, runId: "a".repeat(32),
+    reviewedAt: new Date(f.deps.now()).toISOString(), expiresAt: new Date(f.deps.now() + 60_000).toISOString(),
+    form1_reader: { connectionLinkName: "synthetic_lead", principalHash: hash("lead reader"),
+      connectionHash: hash("lead connection"), versionHash: hash("lead version"),
+      scopes: ["ZohoCRM.org.READ", "ZohoCRM.modules.leads.READ"] },
+    form2_reader: { connectionLinkName: "synthetic_deal", principalHash: pinned.reader.principalHash,
+      connectionHash: pinned.reader.connectionHash, versionHash: pinned.reader.versionHash,
+      scopes: ["ZohoCRM.org.READ", "ZohoCRM.modules.contacts.READ", "ZohoCRM.modules.accounts.READ",
+        "ZohoCRM.modules.deals.READ"] } };
+  const app = { config: Object.freeze({ projectId: "505", environment: "Development" }),
+    zcql: () => ({ executeZCQLQuery: queryAssistedForm1 }),
+    connections: () => ({ async getConnectionCredentials(name) {
+      credentials.push(name);
+      return { headers: { Authorization: "Zoho-oauthtoken " + hash(name) }, parameters: {} };
+    } }) };
+  const pair = createPrivateAssistedReaders({ app, review, pinned, now: f.deps.now, checkRuntime: () => 30_000,
+    config: { ...config, crmOrganizationId: organization, crmApiBaseUrl: CRM_API_BASE_URL },
     async fetchImpl(url, options) {
       assert.equal(options.method, "GET");
       assert.equal(options.redirect, "error");
       const path = url.split("?")[0];
       if (path === CRM_API_BASE_URL + "/org") {
-        return { status: 200, json: async () => ({ org: [{ type: "sandbox", zgid: organization }] }) };
+        reads.push("org");
+        return Response.json({ org: [{ type: "sandbox", zgid: organization }] });
       }
       if (path === CRM_API_BASE_URL + "/Leads") {
         reads.push("lead");
-        return { status: 200, json: () => form1.getNativeConversion(new URL(url).searchParams.get("ids")) };
+        return Response.json(await form1.getNativeConversion(new URL(url).searchParams.get("ids")));
       }
       assert.equal(path, CRM_API_BASE_URL + "/Deals/" + dealId);
       reads.push("deal");
-      return { status: 200, json: async () => ({ data: [await crm.getDeal(dealId)] }) };
+      return Response.json({ data: [await crm.getDeal(dealId)] });
     },
   });
   Object.assign(f.options, pair);
@@ -2100,7 +2118,9 @@ test("paired read-only CRM grants reach inactive preparation after the single V3
   assert.equal(result.status, "prepared_local_only");
   assert.equal(result.candidate.approved, false);
   assert.equal(result.deploymentAuthorized, false);
-  assert.ok(reads.includes("lead") && reads.includes("deal"));
+  assert.equal(form1.reads, 2);
+  assert.equal(credentials.length, 18);
+  assert.deepEqual(reads, ["org", "org", "deal", "org", "org", "lead", "org", "org", "deal"]);
   conversion.dealId = contactId;
   await assert.rejects(run, unavailable);
 });

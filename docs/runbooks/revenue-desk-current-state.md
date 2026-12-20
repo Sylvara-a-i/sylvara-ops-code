@@ -1,5 +1,22 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — assisted onboarding readback
+
+**v0.5 remains on hold.** The onboarding owner connected the private
+[Form 1 session and CRM readers](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#read-the-converted-lead-and-the-inactive-deal)
+to inactive preparation. The synthetic workflow checked the original
+consumed submission on both sides of conversion. It withheld a changed
+target and stopped further reads when time ran short.
+
+Development metadata matched all 27 fields and the unique Journey column.
+The console accepted the full projection for an invented key with no
+result. The operator owner also verified the expanded approval query
+limits using only visit labels. Matches at the tenth and ninth positions
+returned six and five labels respectively. These controls establish query
+behavior only. Verify a real approved receipt, effective grants, both
+private hosts and the signed inactive candidate before activation review.
+No record, user, routing or subscription change resulted.
+
 ## December 19, 2026 — verify the alias challenge arrival time
 
 **v0.4 Mail remains on hold.** The delivery owner linked the signed
