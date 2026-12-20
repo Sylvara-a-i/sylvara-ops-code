@@ -48,7 +48,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       && t.catalyst?.env?.X_ZOHO_CATALYST_ENVIRONMENT === 'Development'
       && t.tablet && !t.tablet.writer && t.callIndex && typeof t.watchdog?.requireCurrent === 'function'
       && t.tablet.projectId === config.mailProjectId && typeof t.requirePermit === 'function'
-      && typeof t.current === 'function');
+      && typeof t.current === 'function' && typeof t.requireAnswerWindow === 'function');
   }
   check((development || config.mode === 'offline_synthetic_v04' || (receiptOnly && config.mode === 'development_receipt_v04'))
     && ['readRoute', 'readConsent'].every(name => typeof t[name] === 'function')
@@ -450,6 +450,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     if (handoff) await effects.requireOpen(stopKey(event));
     function withinDeadline() {
       usable(key, plan);
+      if (development && action === 'answer') t.requireAnswerWindow(event.at);
       if (needsWorker) check(performance.now() < commandEnd);
       if (watchdog) check(now() < event.at + watchdog.maxStepMs);
       if (handoff && action === 'playback_start') check(now() < step(key, 'call.initiated').at + watchdog.maxStepMs);

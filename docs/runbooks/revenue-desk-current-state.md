@@ -1,5 +1,17 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Keep Answer inside the original call window
+
+**Source tested.** The [Development voice handler](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/telnyx-route.js)
+now checks the approved first-command budget before sending Answer.
+Synthetic tests cover a late callback, slow request body, delayed credential
+and permit reads, a timely answer, containment and replay. Rechecking route
+approval cannot extend the window.
+
+**Held.** No telephone route changed. Actual command receipt, physical
+hangup and media isolation need [carrier qualification](revenue-desk-telnyx-qualification.md#verify-response-times).
+The practice tablet cannot accept telephone calls.
+
 ## December 20, 2026 — Present the sample without operator controls
 
 **Source tested.** The [tablet sample](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#rehearse-an-assisted-visit)
