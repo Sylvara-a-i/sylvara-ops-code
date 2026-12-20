@@ -393,14 +393,33 @@ function requestPanel(report, delivery, now, callbackLabel, assignment, display 
 
 // Keep this illustrative breakdown independent of every request and visit.
 function sample() {
-  const days = [['Mon', 'New inquiry'], ['Tue', '—'], ['Wed', 'Existing customer'], ['Thu', '—'],
-    ['Fri', 'New inquiry'], ['Sat', 'Outside service area'], ['Sun', '—']];
-  return `${introduction('Fictional example', 'Sample Seven-Day Report', 'Illustrative figures only. No visit or customer data is included.')}
-    <section class="card"><h2>Monday through Sunday</h2>
-    <div class="metrics"><div><strong>4</strong>Captured calls</div><div><strong>2</strong>New inquiries</div>
-      <div><strong>1</strong>Existing customer</div><div><strong>1</strong>Outside service area</div></div>
-    <ol class="week">${days.map(([day, reason]) => `<li><strong>${day}</strong>${reason}</li>`).join('')}</ol>
-    <aside><strong>What happened next?</strong><p>This example shows why people called. It includes no confirmed callbacks, jobs or revenue.</p></aside></section>`;
+  // The totals and the daily breakdown describe the same fictional calls.
+  // Only a separate office confirmation can move a callback out of pending.
+  const days = [
+    { day: 'Mon', issue: 'Water heater leak', qualified: true, callback: 'confirmed' },
+    { day: 'Tue' },
+    { day: 'Wed', issue: 'Existing job question' },
+    { day: 'Thu' },
+    { day: 'Fri', issue: 'Clogged drain', qualified: true, callback: 'requested' },
+    { day: 'Sat', issue: 'Outside service area' },
+    { day: 'Sun' },
+  ];
+  const calls = days.filter(day => day.issue);
+  const metrics = [
+    ['Captured calls', calls.length],
+    ['Qualified new requests', calls.filter(call => call.qualified).length],
+    ['Callbacks requested', calls.filter(call => call.callback).length],
+    ['Callbacks confirmed', calls.filter(call => call.callback === 'confirmed').length],
+  ];
+  return `${introduction('Fictional example', 'Sample Seven-Day Report', 'Illustrative figures only. This week is fictional and contains no customer or visit data.')}
+    <section class="card"><h2>After-hours calls</h2>
+    <div class="metrics">${metrics.map(([label, value]) => `<div><strong>${value}</strong>${label}</div>`).join('')}</div>
+    <ol class="week">${days.map(({ day, issue, callback }) => `<li><strong>${day}</strong><span>${issue ?? 'No calls'}
+      ${callback ? `<small>${callback === 'confirmed' ? 'Called back' : 'Callback pending'}</small>` : ''}</span></li>`).join('')}</ol>
+    <aside><strong>Which call still needs attention?</strong>
+      <p>The office confirmed Monday’s callback. Friday’s drain request still needs follow-up.
+      The existing job and the out-of-area call are excluded from new requests.</p>
+      <p>No jobs or revenue have been confirmed in this example.</p></aside></section>`;
 }
 
 // A separate one-way label prevents a journal key, action proof or display
@@ -486,7 +505,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   } else {
     body = introduction('Visit closed', 'No active visit', 'There is no current request to display.');
   }
-  const nav = display || business ? '' : '<nav aria-label="Revenue Desk">' + Object.entries(pages)
+  const nav = display || business || page === 'sample' ? '' : '<nav aria-label="Revenue Desk">' + Object.entries(pages)
     .filter(([path]) => path !== 'proof').map(([path, label]) =>
     `<a href="${base}/${path}"${page === path ? ' aria-current="page"' : ''}>${label}</a>`).join('') + '</nav>';
   const status = notice && !display && page !== 'sample' ? `<p role="status" class="warning">${escape(notice)}</p>` : '';

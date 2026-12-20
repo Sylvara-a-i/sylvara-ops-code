@@ -13,6 +13,16 @@ The local composition has a disabled Telnyx candidate and separate historical Re
 3. **To present** open Request and choose Clean display. It hides the controls while the operator stays signed in. Keep the device in your hands. The display link requires both the original browser cookie and the same active visit. A hidden display clears its details. Refresh it to recheck that visit. After stopping A and starting B, reopening A's old display must show a closed screen. A generic display bookmark cannot select a company.
 4. **To finish** return to the operator screen, stop the visit, then confirm Operations shows no active visit. If the form is stale or the outcome is uncertain, reopen the landing page from the bookmark. Check Operations and the stored revisions before doing anything else. Storage proof and the sample report are separate examples and never stand in for a current request.
 
+**Show the sample.** From an operator screen, tap **Sample report**.
+This opens a presentation with fictional figures and no operator controls.
+Use the browser Back button to return. If an earlier screen was cleared,
+reopen the saved bookmark and check Operations before taking any action.
+The sample checks the signed-in operator without requesting administrative
+access. It reads no visit, Lead or delivery. Verify that a signed-out
+request is denied and the signed-in sample shows four calls, two qualified
+new requests and one confirmed callback. Check portrait and landscape.
+The example must stay identical with and without an active visit.
+
 **Expiry and Stop check.** Timed screens start hidden and count page load time
 against the deadline. A missing or invalid browser clock clears the details.
 If the Stop redirect is lost, open Operations or Request once. A confirmed

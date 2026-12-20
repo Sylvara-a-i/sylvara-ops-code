@@ -90,6 +90,8 @@ aside, .warning { padding: 16px 18px; border-left: 4px solid #177e71; background
 .week { list-style: none; grid-template-columns: repeat(7, 1fr); margin-bottom: 20px; font-size: 15px }
 .week li { border-top: 2px solid var(--line); padding-top: 9px }
 .week strong { display: block; color: var(--accent); margin-bottom: 5px }
+.week small { display: block; margin-top: 4px; font-weight: 600 }
+.week + aside p + p { margin-top: 8px }
 .closed { display: grid; place-items: center }
 @media (min-width: 951px) and (max-height: 900px) {
   header .wrap { min-height: 68px }

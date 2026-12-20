@@ -767,6 +767,22 @@ test('standalone proof and sample never get substituted for missing visit eviden
   }
 });
 
+test('the presentable sample separates four calls from two requests and one confirmed callback', () => {
+  const sample = render('sample', { visitRevision: 'a'.repeat(64), displayRef: 'b'.repeat(64),
+    officeProof: 'office-only', leadProof: 'lead-only', assignment: 'linked', linkedUntil: now + 5000 });
+  assert.doesNotMatch(sample, /<nav|<button|<form|<script|href=|data-watch|data-return-to|office-only|lead-only|[ab]{64}/i);
+  assert.match(sample, /Fictional example/);
+  assert.equal((sample.match(/<li>/g) ?? []).length, 7);
+  assert.equal((sample.match(/No calls/g) ?? []).length, 3);
+  assert.match(sample, /<strong>4<\/strong>Captured calls/);
+  assert.match(sample, /<strong>2<\/strong>Qualified new requests/);
+  assert.match(sample, /<strong>2<\/strong>Callbacks requested/);
+  assert.match(sample, /<strong>1<\/strong>Callbacks confirmed/);
+  assert.match(sample, /Mon<\/strong>.*Water heater leak\s*<small>Called back/);
+  assert.match(sample, /Fri<\/strong>.*Clogged drain\s*<small>Callback pending/);
+  assert.match(sample, /No jobs or revenue have been confirmed/);
+});
+
 test('a separate office check control appears only on an active Operations receipt', () => {
   const state = { officeProof: 'office-only', delivery: { status: 'pending', receivedAt: now } };
   const ops = render('operations', state);

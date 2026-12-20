@@ -301,17 +301,27 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       const session = initialize(req, { scope: 'user' });
       checkProject(session, binding);
       user = await io(() => session.userManagement().getCurrentUser());
+      checkProject(session, binding);
     } catch { throw new Refusal('403'); }
     const authenticated = () => user?.status === 'ACTIVE' && user.is_confirmed === true
       && user.role_details?.role_name === 'App User' && typeof user.email_id === 'string'
       && hash(user.email_id.toLowerCase()) === binding.operatorDigest && ID.test(user.user_id);
     requireState(authenticated(), 403);
+    // A sample needs the invited operator, never a journal, CRM selection,
+    // office permission, visit cookie or administrative Catalyst client.
+    if (page === 'sample') {
+      requireState(env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development'
+        && env.ZC_SECURE?.toLowerCase() !== 'override', 403);
+      const html = renderTablet({ page, now: now() });
+      res.statusCode = 200;
+      return res.end(html);
+    }
     const subject = user.user_id;
     const app = initialize(req, { scope: 'admin' });
     checkProject(app, binding);
     // The SDK consults its project configuration again after fetching credentials.
     Object.freeze(app.config);
-    const state = ['proof', 'sample'].includes(page) ? null : await current(app, binding.operatorDigest, now);
+    const state = page === 'proof' ? null : await current(app, binding.operatorDigest, now);
     const key = cookie(req);
     if (returning) {
       requireState(key && path === returnPath(page, key, user.user_id, state.revision)

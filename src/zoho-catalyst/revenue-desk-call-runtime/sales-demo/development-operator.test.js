@@ -74,11 +74,13 @@ test('private Development only, no administrator data access for invalid identit
     { email_id: 'other@example.invalid' }, { role_details: { role_name: 'App Administrator' } }]) {
     const s = setup();
     s.user = patch && { ...s.user, ...patch };
-    const res = await s.visit('/proof');
-    assert.equal(res.statusCode, 403);
-    assert.deepEqual(s.scopes, ['user']);
+    for (const path of ['/proof', '/sample']) {
+      const res = await s.visit(path);
+      assert.equal(res.statusCode, 403);
+      assert.doesNotMatch(res.body, /Sample|request/);
+    }
+    assert.deepEqual(s.scopes, ['user', 'user']);
     assert.deepEqual(s.queries, []);
-    assert.doesNotMatch(res.body, /Sample|request/);
   }
   for (const patch of [{ projectId: '102' }, { environment: 'Production' }]) {
     const s = setup();
@@ -95,6 +97,32 @@ test('private Development only, no administrator data access for invalid identit
   assert.deepEqual(s.scopes, []);
 });
 
+
+test('sample is a signed-in user-only GET with no visit, claim, proof or administrator access', async () => {
+  const s = setup();
+  const first = await s.visit('/sample');
+  assert.equal(first.statusCode, 200);
+  assert.equal(first.headers['Cache-Control'], 'private, no-store');
+  assert.equal(first.headers['Set-Cookie'], undefined);
+  assert.deepEqual(s.scopes, ['user']);
+  assert.deepEqual(s.queries, []);
+  assert.match(first.body, /Sample Seven-Day Report/);
+  const prepare = await s.visit('/prepare');
+  assert.match(prepare.body, /href="\/server\/demo_operator\/sample"/);
+  assert.equal((await s.visit('/start', { ...sample, proof: prepare.token })).statusCode, 303);
+  s.scopes.length = s.queries.length = 0;
+  s.readResult = () => assert.fail('sample must never resolve a real request');
+  s.readFailure = true;
+  const again = await s.visit('/server/demo_operator/sample');
+  assert.equal(again.statusCode, 200);
+  assert.equal(again.body, first.body);
+  assert.equal(again.headers['Set-Cookie'], undefined);
+  assert.equal((await s.visit('/sample', { proof: prepare.token })).statusCode, 404);
+  assert.equal((await s.visit('/sample?visit=other')).statusCode, 404);
+  assert.deepEqual(s.scopes, ['user']);
+  assert.deepEqual(s.queries, []);
+  assert.equal(s.writes, 1);
+});
 
 async function leadFixture() {
   const { createLeadVisit } = require('./lead-visit');
