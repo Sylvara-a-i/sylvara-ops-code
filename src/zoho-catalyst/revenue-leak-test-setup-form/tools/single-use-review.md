@@ -333,6 +333,47 @@ Storage grants no approval or activation. The number stays unassigned.
 4. Prove the signed projection fits the private receipt column and round-trips exactly. The 8,192-byte UTF-8 limit is a local ceiling. Verify actual provider capacity separately. Require authoritative commit times with millisecond precision on a qualified clock. The receipt must commit at or after signing and strictly before expiry. A coarse, inferred, late or uncertain time blocks staging. Independently measure every audit and read within the actual lease and costs.
 5. Use separately approved disposable synthetic targets for qualification. Race two independent contenders, force a lost response and a late append on separate targets, then verify each preserved row through the independent reader after restart. Prove zero CRM or routing effects. Never consume the original slots for a test. On failure, disable both insert capabilities, revoke staging and preserve all claims, receipts, physical table identities and authorization evidence for reconciliation.
 
+## Recheck the saved version before a manual transition
+
+Use [reviewStoredTelnyxConfiguration](private-telnyx-inactive.js) only
+in the private Development host, on the original disposable Journey.
+Keep both insert users disabled. Storage recovery can establish the first
+physical version ID without CRM. This separate review requires that ID
+to be archived already, along with the original claim ID, both signed
+attempts and their independent permission records.
+
+1. Bind fresh paired CRM read grants, the current read-only staging
+   authority and the same monitored After Hours Only interpretation.
+   Require both independent storage authorities to attest `review`
+   mode and disabled writers. Resolve `archivedVersionRowId` from the
+   version authority without sending it a proposed row ID.
+2. Call `reviewStoredTelnyxConfiguration(options, host, original, archive,
+   access, ticket, signature)` with the archived configuration ticket
+   and signature. No writer, row payload or selected record ID is accepted.
+   The original insertion windows may have expired. The current review
+   grants must stay valid throughout.
+3. Require `inactive_configuration_revalidated` only after the signed V3
+   history, current CRM records, consumed Form 1 and conversion agree with
+   the original claim and exact stored version. Check both provider
+   namespaces and the full inactive row before and after the assisted
+   reads. Keep the result private. It grants no transition, approval,
+   deployment, telephone assignment or notification.
+
+Budget two assisted passes. The last one starts after the final storage
+permission checks and repeats the signed evidence and CRM comparison
+under the same staging ticket. It checks the exact physical claim on
+both sides of conversion without requesting another storage grant.
+The synthetic success case used four Form 1 reads and 18 paired CRM
+requests, in addition to the private evidence and storage reads.
+Measure the hosted total and hold on any expired grant or deadline.
+
+For isolated acceptance, withdraw the staging decision during the last
+permission check, advance the Deal, revoke Form 1, replace the claim,
+add an older provider's conflicting record and test expired grants.
+Each case must hold without another insert or CRM update. On drift, keep
+routing disabled and reconcile the original evidence. Do not reissue
+either operation.
+
 ## Reconciliation and checks
 
 Stop on a 412, timeout, unknown reservation, partial read, changed permission, wrong clock or uncertain append. Disable the writer, revoke review authority as appropriate, retain claims and independently read the original records, journal and V3 state. Never replay a PUT or infer success from a matching marker or a succeeded V3 row alone. Require separate review for any conditional repair against a verified postimage. Never delete anti-replay evidence. Offline rollback is removal of this unregistered composition without changing provider state.

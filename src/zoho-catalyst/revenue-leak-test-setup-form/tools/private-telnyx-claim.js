@@ -153,9 +153,7 @@ function bind(options, host, access, writer) {
       STATUS: "Claimed", RECEIPT_VERSION: 0, ATTEMPT_COUNT: 1, RECEIVED_AT: new Date(issuedAt).toISOString(),
       SOURCE_REVISION: sourceRevision, SOURCE_ENVIRONMENT: "development" };
   }
-  async function readback(ticket, row, archivedRowId) {
-    const mode = archivedRowId ? "review" : "read";
-    await confirm(ticket, mode, archivedRowId);
+  async function physical(row, archivedRowId) {
     const select = sql => withOperationTimeout(() => {
       guard(timeout);
       return app.zcql().executeZCQLQuery(sql);
@@ -179,12 +177,19 @@ function bind(options, host, access, writer) {
       if (copy[k] === String(row[k])) copy[k] = row[k];
     }
     check((!archivedRowId || archivedRowId === ROWID) && same(actual, [{ [TABLE]: { ROWID, ...row } }]));
+    guard();
+    return actual;
+  }
+  async function readback(ticket, row, archivedRowId) {
+    const mode = archivedRowId ? "review" : "read";
+    await confirm(ticket, mode, archivedRowId);
+    const actual = await physical(row, archivedRowId);
     await confirm(ticket, mode, archivedRowId);
     if (archivedRowId) return actual.map(record => record[TABLE].RECEIPT_KIND);
-    return Object.freeze({ status: "inactive_claim_verified", rowId: ROWID, proposal: ticket.proposal,
+    return Object.freeze({ status: "inactive_claim_verified", rowId: actual[0][TABLE].ROWID, proposal: ticket.proposal,
       approved: false, active: false, deploymentAuthorized: false });
   }
-  return { scope, guard, confirm, receipt, readback, timeout, metadata };
+  return { scope, guard, confirm, receipt, readback, timeout, metadata, physical };
 }
 
 async function verifyKey(metadata, row) {
@@ -303,12 +308,17 @@ async function reconcileTelnyxClaim(options, host, access, ticket, signature) {
 // A new review can inspect a historical signature, but only with its first
 // independently retained row identity. Bind once across both evidence reads.
 function createClaimReview(options, host, access, archive) {
+  return claimReview(options, host, access, archive).claim;
+}
+
+function claimReview(options, host, access, archive) {
   const { ticket, signature, rowId } = structuredClone(archive);
   check(same(archive, { ticket, signature, rowId }) && typeof rowId === "string" && /^[1-9][0-9]{0,29}$/.test(rowId));
-  const { receipt, readback } = bind(options, host, access);
+  const { receipt, readback, physical } = bind(options, host, access);
   const row = receipt(ticket, signature);
-  return Object.freeze({ rowId, proposal: ticket.proposal, createdAt: row.RECEIVED_AT, signatureHash: row.PAYLOAD_FINGERPRINT,
+  const claim = Object.freeze({ rowId, proposal: ticket.proposal, createdAt: row.RECEIVED_AT, signatureHash: row.PAYLOAD_FINGERPRINT,
     readKinds: () => readback(ticket, row, rowId) });
+  return { claim, physicalKinds: async () => (await physical(row, rowId)).map(record => record[TABLE].RECEIPT_KIND) };
 }
 
 const versionHeld = () => new Error("Inactive configuration held. Reconcile without another insert.");
@@ -358,19 +368,62 @@ async function openTelnyxConfiguration(options, host, original, archive, access,
   } catch { throw versionHeld(); }
 }
 
+function storedBinding(options, host, original, archive, access, ticket, signature) {
+  const binding = bindStorage(options, host, access);
+  const { claim, physicalKinds } = claimReview(options, host, original, archive);
+  const target = configurationStorage(binding, claim, original, access);
+  const copy = structuredClone(ticket);
+  verifyTicket(copy, signature, target.action, target.scope, binding.guard, binding.ownerKey, configurationMessage);
+  return { binding, claim, target, copy, physicalKinds };
+}
+
+// The assisted reviewer is distinct from cold storage recovery. Its
+// authority and both archived physical IDs must survive the whole review.
+function createStoredReview(options, host, original, archive, access, ticket, signature) {
+  const { binding, claim, target, copy, physicalKinds } =
+    storedBinding(options, host, original, archive, access, ticket, signature);
+  const { guard, timeout } = binding;
+  const readers = [options.readStagingAuthority, options.readCurrentContext, options.readCanonical,
+    original.readAccess, access.readAccess];
+  check(readers.every(fn => typeof fn === "function") && new Set(readers).size === readers.length);
+  const staging = bindStaging(options, guard, timeout);
+  async function current() {
+    const state = await withOperationTimeout(() => staging.readTicket(randomUUID()), timeout);
+    check(state.active === true && state.revoked === false && state.writerDisabled === true &&
+      state.readOnly === true && state.routeInactive === true && state.manualTransitionPending === true &&
+      guard() < staging.expires());
+  }
+  const read = () => target.readback(copy, signature, "review", current);
+  return Object.freeze({ claim, options: staging.options, read, async confirm(row, before, recheck) {
+    check(target.digest(row) === copy.proposal);
+    // Do not start a new grant cycle in the closing pass. The same paired
+    // reader checks the physical claim either side of the native conversion.
+    const final = async () => {
+      let remaining = 2;
+      try {
+        await recheck(Object.freeze({ readKinds() {
+          check(remaining > 0 && guard() < staging.expires());
+          remaining--;
+          return physicalKinds();
+        } }));
+        check(remaining === 0);
+      } finally { remaining = 0; }
+      await current();
+    };
+    check(same(await target.readback(copy, signature, "review", current, final), before));
+    check(guard() < staging.expires());
+  } });
+}
+
 // Cold reconciliation needs only strict Select authority, the signed pair
 // and the original claim. It never resolves the CRM grants or either writer.
 async function reconcileTelnyxConfiguration(options, host, original, archive, access, ticket, signature, ...extra) {
   try {
     check(!extra.length);
-    const binding = bindStorage(options, host, access);
-    const claim = createClaimReview(options, host, original, archive);
-    const target = configurationStorage(binding, claim, original, access);
-    const copy = structuredClone(ticket);
-    verifyTicket(copy, signature, target.action, target.scope, binding.guard, binding.ownerKey, configurationMessage);
+    const { target, copy } = storedBinding(options, host, original, archive, access, ticket, signature);
     return await target.readback(copy, signature, "recover");
   } catch { throw versionHeld(); }
 }
 
-module.exports = { claimMessage, openTelnyxClaim, reconcileTelnyxClaim, createClaimReview,
+module.exports = { claimMessage, openTelnyxClaim, reconcileTelnyxClaim, createClaimReview, createStoredReview,
   configurationMessage, openTelnyxConfiguration, reconcileTelnyxConfiguration };

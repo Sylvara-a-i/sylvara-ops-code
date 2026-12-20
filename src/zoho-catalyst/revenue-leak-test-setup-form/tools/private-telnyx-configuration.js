@@ -68,11 +68,12 @@ function configurationStorage(binding, claim, original, access) {
     const { observedAt, archivedVersionRowId } = observed;
     check(access.tableHash === tableHash && Number.isSafeInteger(observedAt) && observedAt >= before &&
       observedAt <= guard() && (archivedVersionRowId === null || (mode !== "insert" && rowId(archivedVersionRowId))) &&
+      (mode !== "review" || rowId(archivedVersionRowId)) &&
       same(observed, { ...request, observedAt, storage, tableHash, archivedVersionRowId,
         attempt: ticket.attempt, signatureHash: sha(Buffer.from(signature, "hex")),
         claimRowId: claim.rowId, active: true, readerSelectOnly: true, writerInsertOnly: true,
         exclusiveWriter: true, singleAttempt: true, routeInactive: true,
-        ...(mode === "recover" ? { writerDisabled: true } : {}) }));
+        ...(["recover", "review"].includes(mode) ? { writerDisabled: true } : {}) }));
     return archivedVersionRowId;
   }
 
@@ -87,8 +88,9 @@ function configurationStorage(binding, claim, original, access) {
     return id;
   }
 
-  async function readback(ticket, signature, mode = "read") {
+  async function readback(ticket, signature, mode = "read", recheckStaging, finalReview) {
     const retained = await confirm(ticket, signature, mode);
+    if (mode === "review") await recheckStaging();
     const id = await inspect(true);
     check(retained === null || retained === id);
     // ZCQL may omit nullable fields. Require the null predicate to match the
@@ -116,6 +118,10 @@ function configurationStorage(binding, claim, original, access) {
       candidate.configurationVersion === ids.configurationVersionId && candidate.coverageMode === "AfterHoursOnly");
     const configurationFingerprint = configurationSnapshotFingerprint(row);
     check(await inspect(true) === id && await confirm(ticket, signature, mode) === retained);
+    if (mode === "review") {
+      await recheckStaging();
+      if (finalReview) await finalReview();
+    }
     // The same physical row could have changed or activated while the
     // ownership and grant checks ran. Reapply the predicate and compare it all.
     check(same(await select(sql), rows));

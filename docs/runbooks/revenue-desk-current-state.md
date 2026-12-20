@@ -1,5 +1,21 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Recheck signed setup after storage
+
+The setup owner added a [private stored review](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#recheck-the-saved-version-before-a-manual-transition).
+Initial preparation still requires an empty history. Recovery checks
+storage alone. This separate read requires the original claim and
+configuration row identities, both writers disabled and fresh confirmation
+of the signed Journey, Form 1 conversion and CRM records. A successful
+review leaves the configuration inactive.
+
+Synthetic tests held the review when the Deal advanced, Form 1 was
+revoked, a claim was replaced or a deployment appeared during the
+permission checks. Before any manual transition, measure both passes
+on a disposable Development Journey under independently verified grants.
+No hosted read of the original Deal, write, installation or activation
+occurred in this change.
+
 ## December 20, 2026 — Confirm the worker before each voice command
 
 The demo owner reproduced a failed worker leaving an apparently valid
