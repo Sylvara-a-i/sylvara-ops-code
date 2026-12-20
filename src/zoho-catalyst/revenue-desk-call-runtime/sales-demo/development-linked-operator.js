@@ -87,7 +87,9 @@ function createDevelopmentResolvedOperator(host, transport = sdk, reader) {
   }
   async function resolveLead(scope, signal, predecessor) {
     current();
-    const lead = await resolve(scope, signal);
+    // After Start, scope.revision is the active visit. The launch is still
+    // indexed by its original predecessor, including on a cold worker.
+    const lead = await resolve(scope, signal, predecessor);
     check(!signal.aborted && lead?.enabled === true);
     function assertCurrent() {
       current();

@@ -1,5 +1,22 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — Safari landing and saved Lead review
+
+**v0.4 remains on hold.** The operator owner checked the
+[private review action](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#prepare-from-an-already-corrected-lead)
+with the real landing script, synthetic operator and CRM evidence, and
+isolated Chromium at three tablet widths. Prepare established a session
+before the first CRM lookup. A tap opened the matching preview without
+starting a visit. Cross-browser, revoked and stale actions were held.
+The Development practice entry point stays separate.
+
+Verify the authorized CRM selection in the same physical iPad browser,
+fresh and returning login, independent readers and Stop before adoption.
+The Mail owner reproduced conflicting time fields with synthetic signed
+events on the local Catalyst server. Keep the alias indicator off until
+the real limited event, signing material and receipt time are qualified.
+No new delivery, hosted deployment or phone approval resulted.
+
 ## December 19, 2026 — manual Stop through the private report
 
 **v0.5 remains on hold.** The reporting owner verified the
