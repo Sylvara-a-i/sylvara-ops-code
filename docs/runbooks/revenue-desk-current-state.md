@@ -1,5 +1,16 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — independent Mail reviewer
+
+The delivery owner connected the [private reader](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#read-the-automated-challenge-independently)
+to the SDK using synthetic transport. Current Development table settings
+provide no qualifying read-only role. Replaying the minimized role lists
+stopped before querying enrollment. A synthetic reviewer with only Select
+passed both review phases. The SDK test covered the identity and query
+methods. The independent permissions service, protected key, hosted review
+and actual signed arrival still require qualification. No role, message,
+installation or delivery state changed.
+
 ## December 19, 2026 — preserve the saved service selection
 
 The operator owner checked all nine CRM service choices against field
