@@ -8,7 +8,7 @@ const { createMonitorIdentity } = require('./terminal-identity');
 // Private, prestarted, single-visit Job. No caller-supplied call identifier,
 // deadline or action. Never submit this Job from an incoming callback.
 function createMonitorJob(settings, { ready = developmentSdkReady, version = process.versions.node,
-  initialize, insert } = {}) {
+  initialize, insert, confirmVisit } = {}) {
   if (settings?.enabled !== true || !settings.monitor || !settings.terminal) return undefined;
   const { monitor: binding, now, env } = settings;
   let spent = false;
@@ -16,7 +16,7 @@ function createMonitorJob(settings, { ready = developmentSdkReady, version = pro
     try {
       check(!spent && settings.monitor === binding && settings.now === now && settings.env === env);
       spent = true;
-      const supervisor = createMonitorIdentity({ job, context, binding, initialize, env, now, ready, version });
+      const supervisor = createMonitorIdentity({ job, context, binding, initialize, env, now, ready, version, confirmVisit });
       const host = createDevelopmentVoiceHost(settings, { ready, insert, supervisor });
       const result = await host.watchVisit();
       supervisor.verify();

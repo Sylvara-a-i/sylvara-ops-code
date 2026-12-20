@@ -274,6 +274,9 @@ class DevelopmentBuildTests(unittest.TestCase):
                                                         builder.LINKED_ENTRY, builder.OPERATOR_ENTRY}))
                 kind = "job" if worker in ("demo_assign_visit", "demo_call_watch", "demo_terminal_check") else "advancedio"
                 name = "demo_mail" if worker in builder.MAIL_ENTRIES else worker
+                self.assertEqual(builder.VISIT_PLAN in files, worker == "demo_assign_visit")
+                self.assertEqual(builder.VISIT_ATTEMPT in files,
+                                 worker == "demo_assign_visit" or worker in builder.VOICE_ENTRIES)
                 if worker == "demo_assign_visit":
                     self.assertTrue(files.keys().isdisjoint({builder.VOICE_COMMANDS, builder.VOICE_HOST,
                         builder.VOICE_MAIL, builder.ALIAS_HOST, builder.TERMINAL_JOB, builder.MONITOR_JOB}))

@@ -140,6 +140,8 @@ PRIVATE_LOADER = "sales-demo/development-private-source.js"
 PRIVATE_SETTINGS = "sales-demo/private-deployment.json"
 PRIVATE_HOST = "sales-demo/private-worker.js"
 VOICE_SETTINGS = "sales-demo/development-voice-settings.js"
+VISIT_PLAN = "sales-demo/development-visit-plan.js"
+VISIT_ATTEMPT = "sales-demo/development-visit-attempt.js"
 VOICE_ENTRIES = {
     "demo_voice": ("sales-demo/development-voice-entry.js", VOICE_HOST_SOURCES),
     "demo_call_watch": ("sales-demo/development-job/monitor-entry.js", MONITOR_JOB_SOURCES),
@@ -154,7 +156,7 @@ MAIL_ENTRIES = {
 WORKERS = {
     **VOICE_ENTRIES, **MAIL_ENTRIES,
     "demo_assign_visit": ("sales-demo/development-job/assignment-entry.js",
-                          ASSIGNMENT_HOST_SOURCES | {JOB_IDENTITY, TERMINAL_IDENTITY}),
+                          ASSIGNMENT_HOST_SOURCES | {JOB_IDENTITY, TERMINAL_IDENTITY, VISIT_PLAN, VISIT_ATTEMPT}),
 }
 
 
@@ -191,7 +193,7 @@ def package_target(operator, progress, enrollment=False, mail_connection=False, 
         entry, library = WORKERS[worker]
         sources = library | {entry, PRIVATE_LOADER}
         if worker in VOICE_ENTRIES:
-            sources.add(VOICE_SETTINGS)
+            sources.update({VOICE_SETTINGS, VISIT_ATTEMPT})
         return (ENROLLMENT if worker in MAIL_ENTRIES else worker), entry, None, sources
     if linked_operator:
         return OPERATOR, LINKED_ENTRY, "./linked-operator-binding.json", LINKED_SOURCES | {LINKED_ENTRY}

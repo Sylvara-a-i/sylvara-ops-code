@@ -9,6 +9,22 @@ const { createRequire } = require('node:module');
 const { resolve } = require('node:path');
 const { createTerminalIdentity } = require('./development-job/terminal-identity');
 
+test('an unnamed invocation binds the visit once and only after scheduler identity matches', async () => {
+  let spent = 0;
+  const stale = fixture();
+  stale.options.confirmVisit = () => { spent++; };
+  stale.scheduler.job_name = 'previous_visit';
+  await assert.rejects(stale.create().running());
+  assert.equal(spent, 0);
+  const current = fixture();
+  current.options.confirmVisit = stale.options.confirmVisit;
+  const worker = current.create();
+  assert.equal(spent, 0);
+  await worker.running();
+  await worker.running();
+  assert.equal(spent, 1);
+});
+
 function fixture() {
   const start = Date.UTC(2026, 0, 12);
   const state = { at: start, remaining: 60000, ready: true, reads: [], initialized: 0 };

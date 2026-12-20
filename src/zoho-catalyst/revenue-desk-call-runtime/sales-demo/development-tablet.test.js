@@ -618,12 +618,15 @@ test('only the current linked request can show a demo mailbox observation or req
     const page = render('request', pending);
     assert.ok(page.includes('href="' + basePath + '/check-request/' + checkRef + '">Check for update</a>'));
     assert.doesNotMatch(page, /Received by Sylvara|<form|check-inbox|check-office|fetch\(|setInterval\(/);
+    const waiting = render('display', pending);
+    assert.match(waiting, /Demo mailbox<\/dt><dd>Awaiting receipt/);
+    assert.doesNotMatch(waiting, /Received by Sylvara|Do not resend|original message|Check for update/);
     assert.doesNotMatch(render('request', { ...pending, checkRef: undefined }), /Check for update|check-inbox/);
     const closed = { ...pending, request: { ...pending.request, confirmedAt: now - 65_000 },
       hangupAt: now - 61_000, delivery: { ...pending.delivery, aliasWindowClosed: true } };
     const conflict = { ...closed, delivery: { ...closed.delivery, sylvaraObservedAt: now - 1000 } };
     assert.doesNotMatch(render('request', conflict), /Demo mailbox window closed|Received by Sylvara/);
-    for (const view of ['request', 'operations', 'display']) {
+    for (const view of ['request', 'operations']) {
       const html = render(view, closed);
       assert.match(html, /Demo mailbox window closed\. Review the original message\. Do not resend\./);
       assert.equal(html.match(/Do not resend/g).length, 1);
@@ -631,11 +634,20 @@ test('only the current linked request can show a demo mailbox observation or req
       assert.match(html, /Office acknowledgment<\/dt><dd>Unconfirmed/);
       assert.doesNotMatch(html, /Check for update|Received by Sylvara|Inbox check window closed|check-request|check-inbox|check-office/);
     }
+    const expired = render('display', closed);
+    assert.match(expired, /Demo mailbox<\/dt><dd>Receipt window closed/);
+    assert.doesNotMatch(expired, /Received by Sylvara|Do not resend|original message|check-request|check-inbox|check-office/);
     const observed = { ...pending, delivery: { ...pending.delivery, sylvaraObservedAt: now - 1000 } };
     for (const view of ['request', 'operations', 'display']) {
       const html = render(view, observed);
       assert.match(html, /Received by Sylvara<\/dt><dd>[^<]*11:59:59[^<]* · Demo mailbox only/);
       assert.doesNotMatch(html, /check-inbox|check-office|check-request|Verified ·|Acknowledged ·|Hang-up to inbox/);
+      if (view === 'display') {
+        assert.match(html, /Office inbox receipt<\/dt><dd>Unverified/);
+        assert.match(html, /Office acknowledgment<\/dt><dd>Unconfirmed/);
+        assert.match(html, /Human follow-up<\/dt><dd>Unverified/);
+        assert.doesNotMatch(html, /Do not resend|original message|Awaiting receipt|<nav|<form|href=/);
+      } else if (status !== 'accepted') assert.match(html, /Do not resend/);
       if (view !== 'request') assert.doesNotMatch(render(view, pending), /Check for update|check-inbox|check-request/);
     }
     for (const view of ['proof', 'prepare', 'sample']) {
@@ -645,6 +657,27 @@ test('only the current linked request can show a demo mailbox observation or req
       assert.doesNotMatch(render('request', { ...observed, assignment }), /Received by Sylvara|Demo mailbox only|Check for update/);
     }
   }
+});
+
+test('Back after a signed demo arrival restores only the cleared operator page and an explicit Prepare link', () => {
+  const { open } = browser();
+  const options = { assignment: 'linked', linkedUntil: now + 5000, checkRef: 'a'.repeat(64),
+    request: { ...request, confirmedAt: now - 2000, callbackConfirmed: true }, hangupAt: now - 1000,
+    delivery: { aliasOnly: true, status: 'uncertain', sylvaraObservedAt: now - 500 } };
+  const operator = open('request', options);
+  operator.leave();
+  const clean = open('display', options);
+  clean.leave();
+  operator.restore();
+  assert.equal(operator.body.children.length, 2);
+  assert.equal(operator.body.children[0].textContent, 'Visit hidden.');
+  assert.equal(operator.body.children[1].textContent, 'Open Prepare');
+  assert.equal(operator.body.children[1].href, basePath + '/prepare');
+  assert.doesNotMatch(operator.html, /check-request|check-inbox|check-office|fetch\(|location\./);
+  clean.restore();
+  assert.equal(clean.body.children.length, 1);
+  assert.equal(clean.body.children[0].textContent, 'Visit hidden. Use Back to return.');
+  assert.doesNotMatch(clean.html, /data-return-to|href=|<form|<button/);
 });
 
 test('only a linked Request offers a waiting GET or separate pending receipt POST', () => {
@@ -689,11 +722,12 @@ test('only a linked Request offers a waiting GET or separate pending receipt POS
   for (const delivery of [{ status: 'accepted', receivedAt: now }, { status: 'pending', acknowledgedAt: now },
     { status: 'sent' }, { status: 'failed' }, { status: 'not_sent' }, { status: 'held' }, undefined]) {
     const settled = browser().open('request', { ...pending, delivery });
-    assert.doesNotMatch(settled.html, /check-request|data-return-to/);
+    assert.doesNotMatch(settled.html, /check-request|check-inbox/);
     settled.hide();
     settled.restore();
-    assert.equal(settled.body.children.length, 1);
+    assert.equal(settled.body.children.length, 2);
     assert.equal(settled.body.children[0].href, undefined);
+    assert.equal(settled.body.children[1].href, basePath + '/prepare');
   }
   assert.doesNotMatch(render('request', { ...waiting, request }), /check-request/);
   assert.doesNotMatch(render('request', { ...pending, request: null }), /check-request/);
@@ -746,6 +780,9 @@ test('provider acceptance, inbox receipt, acknowledgment and follow-up remain se
     assert.doesNotMatch(uncertain, /Verified ·|action="[^"]*send"/);
   }
   assert.match(render('request', { delivery: { status: 'failed' } }), /Review the delivery failure/);
+  const failed = render('display', { delivery: { status: 'failed' } });
+  assert.match(failed, /Mail submission<\/dt><dd>Failed/);
+  assert.doesNotMatch(failed, /Review the delivery failure|Do not resend/);
 });
 
 test('tablet content is escaped and inline assets match restrictive response headers', () => {

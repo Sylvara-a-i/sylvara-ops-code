@@ -443,6 +443,8 @@ The private resolver returns one frozen object with `sourceRevision`,
   `{"mode":"assign_visit"}` with zero retries configured on the Job.
 - Use the frozen assignment settings above with only `enabled`, `origin`,
   `selector`, `visitKey`, `keySecret`, `timeoutMs`, `plans` and `telnyx`.
+  For a saved business, replace `plans` with the frozen `reviewedRoute`
+  pair containing only `owner` and `route`. Supplying both is an error.
   Omit effects from `telnyx`. Its frozen `tablet` contains only the visit
   auditor and approval reader. Both auditors require separate restricted
   user identities with access to the exact relevant rows. Prove effective
@@ -460,6 +462,38 @@ The private resolver returns one frozen object with `sourceRevision`,
   line closed if either record is absent, stale or contradictory. Withdraw
   the assignment host, stop the visit and preserve both journals. Never
   resubmit an uncertain Job to finish a partial assignment.
+
+#### Carry the saved business to the call
+
+1. Read the exact Start revision for the authenticated operator. In the
+   private review environment run [proposeVisitPlan](development-visit-plan.js)
+   with the frozen project, operator and revision selector, approved origin,
+   owner and unbound route, restricted visit auditor, protected key, clock
+   and timeout. The route must already be within its review window. Use
+   the actual reviewed caller and line. Never select the newest business.
+2. Confirm the returned selector and single profile against the saved
+   details and the reviewed caller. The preset supplies the explicit trade,
+   even for plumbing. A legacy catalog key cannot stand in for this key.
+   Preserve this exact selector and plan for the private voice, receipt
+   and display settings. Keep them out of links, prompts and logs.
+3. Obtain separate approval for that visit key and revision. The proposal
+   cannot authorize itself. The assignment Job uses the original three-field
+   selector and separate key. It rebuilds the plan, checks the independent
+   approval and reads the same revision again before carrier review. Budget
+   for these additional reads. Stop, expiry, replacement or a mismatch
+   must leave the call unassigned.
+4. Give each new visit its own approved Job names, identities and windows.
+   A warm instance can accept the next visit. Replaying a prior Job ID,
+   revision or key is refused. Local replay tracking is bounded and holds
+   at capacity. A restart still requires the original durable claims.
+   Before release, check two different businesses on the same installation,
+   a late event from the first and a lost response. Verify independent
+   storage and actual iPad readback for each.
+5. On the iPad, open Clean display. A signed demo observation should show
+   the Sylvara mailbox time separately from office receipt, acknowledgment
+   and follow-up. After Back restores a cleared, settled Request, use
+   **Open Prepare**. It must not repeat a mailbox check or display cached
+   details. Stop the first visit before preparing the second.
 
 The [assignment package](../scripts/build-demo-job.py) builds an isolated
 library with `assignment_host_files()`. Its entry point has no HTTP handler,
