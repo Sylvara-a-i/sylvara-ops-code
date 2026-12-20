@@ -193,12 +193,16 @@ async function linkedRequest(app, binding, state, readResult, now, check, prepar
   });
   requireState(result?.revision === scope.revision && Number.isSafeInteger(result.linkedUntil)
     && result.linkedUntil > now() && result.linkedUntil <= state.visit.expiresAt, 409);
-  const { linkedUntil } = result;
+  const { linkedUntil, pendingHangupAt } = result;
   if (result.request === null) {
     requireState(result.delivery === undefined && result.hangupAt === undefined, 409);
-    return { assignment: 'waiting', scope, link, linkedUntil };
+    if (pendingHangupAt !== undefined) {
+      requireState(!checkInbox && Number.isSafeInteger(pendingHangupAt)
+        && pendingHangupAt >= state.visit.expiresAt - TTL && pendingHangupAt <= now(), 409);
+    }
+    return { assignment: 'waiting', scope, link, linkedUntil, pendingHangupAt };
   }
-  requireState(result.request?.callbackConfirmed === true
+  requireState(pendingHangupAt === undefined && result.request?.callbackConfirmed === true
     && result.delivery && Number.isSafeInteger(result.request.confirmedAt)
     && result.request.confirmedAt <= now() && result.request.confirmedAt >= state.visit.expiresAt - TTL);
   requireState(validAliasProjection(result.delivery, result.request, result.hangupAt, now())
@@ -477,7 +481,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       return res.end();
     }
     if (refresh) requireState(key && state.visit && typeof readResult === 'function', 409);
-    let request, notice, assignment, officeProof, hangupAt, checkRef, receiptRef, linkedUntil;
+    let request, notice, assignment, officeProof, hangupAt, pendingHangupAt, checkRef, receiptRef, linkedUntil;
     let delivery = { status: 'held' };
     if (page === 'proof') {
       const proof = await readDevelopmentProof(app, binding, now);
@@ -519,6 +523,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
           if (canCheckOffice && !linked.delivery?.aliasOnly) officeProof = officeChallenge(nonce, user.user_id, linked, now);
         }
         assignment = linked.assignment;
+        if (page !== 'display') pendingHangupAt = linked.pendingHangupAt;
         linkedUntil = linked.linkedUntil;
         request = linked.request;
         delivery = linked.delivery;
@@ -566,7 +571,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       closed: show ? state?.closed : undefined,
       displayRef: page === 'request' ? ref : undefined, assignmentPath, managePath,
       proof: state && challenge(nonce, user.user_id, state, renderedAt), request: show ? request : null, notice,
-      setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt,
+      setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt, pendingHangupAt,
       delivery, assignment, linkedUntil, officeProof, checkRef, receiptRef, leadProof, hasReader: typeof readResult === 'function' });
     res.statusCode = 200;
     return res.end(html);

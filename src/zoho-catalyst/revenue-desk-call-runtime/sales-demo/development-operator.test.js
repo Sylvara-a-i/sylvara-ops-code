@@ -1291,6 +1291,52 @@ test('contradictory or mistimed alias projections stay off the linked display', 
   assert.deepEqual(s.calls, []);
 });
 
+test('a pending disconnect guides only the operator until the same visit has a verified request', async () => {
+  const s = await officeVisit();
+  const pendingHangupAt = s.time - 15000;
+  let result = { ...s.waiting, pendingHangupAt };
+  s.readResult = (scope, link, signal, inbox) => {
+    assert.equal(inbox, false);
+    return structuredClone(result);
+  };
+  const before = structuredClone(s.rows);
+  const page = await s.visit('/request');
+  const path = checkPath(page, 'Check for request');
+  assert.match(page.body, /Call ended\. Check for a verified request/);
+  assert.doesNotMatch(page.body, /Hang-up to this check|Slow drain|Check inbox/);
+  const display = await cleanLink(s);
+  const ops = await s.visit('/operations');
+  assert.match(ops.body, /Hang-up to this check<\/dt><dd>15\.000 s/);
+  assert.doesNotMatch(ops.body, /check-office|Check inbox|Hang-up to inbox/);
+  s.time += 15000;
+  assert.match((await s.visit(path)).body, /Call ended\. Check for a verified request/);
+  s.time++;
+  assert.match((await s.visit(path)).body, /over 30 seconds ago.*Do not redial or resend/);
+  const clean = await s.visit(display);
+  assert.match(clean.body, /No verified request/);
+  assert.doesNotMatch(clean.body, /Call ended|Hang-up|redial|Check for request|30 seconds/);
+  assert.deepEqual(s.rows, before);
+  assert.deepEqual(s.calls, []);
+  result = { ...s.result, hangupAt: pendingHangupAt };
+  const complete = await s.visit(path);
+  assert.match(complete.body, /Slow drain/);
+  assert.doesNotMatch(complete.body, /Call ended|redial/);
+});
+
+test('a pending disconnect cannot precede the visit, be in the future or accompany a result', async () => {
+  const s = await officeVisit();
+  for (const result of [
+    ...[s.time - 31000, s.time + 1, null, String(s.time)].map(pendingHangupAt => ({ ...s.waiting, pendingHangupAt })),
+    { ...s.result, pendingHangupAt: s.time },
+    { ...s.waiting, pendingHangupAt: s.time, delivery: s.result.delivery },
+  ]) {
+    s.readResult = () => result;
+    const page = await s.visit('/request');
+    assert.match(page.body, /Request verification on hold/);
+    assert.doesNotMatch(page.body, /Call ended|Slow drain|Check for request/);
+  }
+});
+
 test('only a separate receipt POST can request an inbox lookup within the same linked visit', async () => {
   const s = await officeVisit();
   let result = s.waiting;

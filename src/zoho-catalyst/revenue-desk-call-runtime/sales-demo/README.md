@@ -75,6 +75,14 @@ or extend the visit. An older visit can have no measurement. Record the
 actual iPad time from opening Prepare to seeing the correct Request screen
 for three separate trials. Do not substitute server or desktop timings.
 
+For an admitted, linked call, check Request after the signed normal disconnect
+and before late intake arrives. The operator can check the same visit again.
+After 30 seconds the next check flags the delay for review. Do not call again
+or resend. Operations measures **Hang-up to this check** while waiting.
+Clean display must remain empty of timing and recovery details. Verify that
+late evidence replaces the guidance with exactly one request. A server check
+does not measure when the iPad first displayed a request.
+
 For a linked telephone request, **Hang-up to inbox** measures the interval
 from the verified normal disconnect to independent receipt. Hold inconsistent
 timestamps. A provider response or later refresh cannot start or stop this
