@@ -10,6 +10,9 @@ const { queryClientReport, isClientCallDetails, isTelnyxDraftDetails, telnyxDraf
 const { projectRawUsageEvidence } = require('../lib/raw-usage-evidence');
 const { createCatalystStore } = require('../lib/catalyst-store');
 const { keyedDigest } = require('../lib/security');
+const { DEPLOYMENT_CAS_FIELDS } = require('../lib/route-control-service');
+const { authorizationReceiptRow } = require('../lib/approval-control');
+const { authorizationEventHash } = require('../lib/authorization-receipt');
 const { contract } = require('../lib/service-area-tool');
 const { declarationFingerprint } = require('../lib/service-area-configuration');
 const { loadPostalSnapshot } = require('../lib/postal-index-loader');
@@ -1535,6 +1538,10 @@ async function importFinal(f, { input, batch }, prepared) {
   const deal = { id: summary.dealId, Account_Name: { id: crm.accountId }, Stage: crm.reportMutableStageValue,
     Deployment_Record_ID: summary.deploymentId, Configuration_Version: summary.configurationVersion,
     ...Object.fromEntries(PROTECTED_FIELDS.map(field => [field, null])), ...reportSummaryPatch(crm, summary) };
+  if (summary.testStatus === 'Rolled Back') {
+    deal.Stage = 'Closed Lost';
+    deal.Rollback_Completed_At = summary.testEndAt;
+  }
   const guard = { schemaVersion: 1, accountId: crm.accountId, dealId: deal.id,
     deploymentId: summary.deploymentId, configurationVersion: summary.configurationVersion,
     confirmedOperationKey: operationKey, inflightOperationKey: null };
@@ -3107,7 +3114,51 @@ function stopFixture({ approvedZip = false } = {}) {
   return { f, control, readStop, readRestoration, automatic, restoration };
 }
 
-async function pendingHandoff(size = 1, { noIntake = false, holdStop = false } = {}) {
+// Synthetic persisted lifecycle evidence from the separate rollback authority.
+// No call to the Retell controller and no replacement for native qualification.
+function seedOperatorRollback(f) {
+  const { deployment: row, host: { config, store } } = f;
+  const { authorizationEventSecret: secret, environment, sourceRevision } = config;
+  const activation = JSON.parse(store.authorizationRows.find(a => a.EVENT_KEY === row.ACTIVATION_EVENT_KEY)
+    .EVENT_DATA_JSON);
+  const { dealId, journeyId, deploymentId, configurationVersionId } = activation.controlBinding;
+  const command = { dealId, journeyId, deploymentId, configurationVersionId,
+    idempotencyKey: '00000000-0000-4000-8000-000000000005', reason: 'operator_requested' };
+  const serialized = JSON.stringify({ schemaVersion: 1, action: 'rollback_claim', ...command });
+  const at = new Date(++f.clock.value).toISOString();
+  const claim = {
+    ROWID: String(store.nextRowId++), DEPLOYMENT_ID: deploymentId, CONFIGURATION_VERSION_ID: configurationVersionId,
+    EVENT_KEY: 'rollback_claim_' + keyedDigest(secret, 'revenue-desk-rollback-claim-key-v1',
+      [environment, sourceRevision, deploymentId]),
+    PAYLOAD_FINGERPRINT: keyedDigest(secret, 'revenue-desk-rollback-claim-v1', [environment, sourceRevision, serialized]),
+    EVENT_DATA_JSON: serialized, EVENT_TYPE: 'rollback_claim', RECEIPT_KIND: 'control_claim',
+    STATUS: 'Completed', LAST_ERROR_CODE: null, RECEIPT_VERSION: 1, SOURCE_ENVIRONMENT: environment,
+    SOURCE_REVISION: sourceRevision, RECEIVED_AT: at, PROCESSED_AT: at,
+  };
+  const counters = ['HANDLED_COUNT', 'COUNTED_CALL_KEYS_JSON', 'COUNT_VERSION', 'UPDATED_AT',
+    'REPORT_RECONCILIATION_STATUS', 'REPORT_RECONCILIATION_VERSION'];
+  const controlDigest = () => 'control_' + keyedDigest(secret, 'revenue-desk-route-control-state-v1',
+    [JSON.stringify(Object.fromEntries(DEPLOYMENT_CAS_FIELDS.filter(k => !counters.includes(k)).map(k => [k, row[k] ?? null])))]);
+  const event = {
+    AUTHORIZATION_EVENT_ID: 'approval_' + keyedDigest(secret, 'revenue-desk-route-control-idempotency-v1',
+      ['rollback', command.idempotencyKey]),
+    EVENT_SCHEMA_VERSION: 1, ACTION: 'revoke', DECISION: 'Revoked', DEPLOYMENT_ID: deploymentId,
+    CONFIGURATION_VERSION_ID: configurationVersionId, ROUTE_FINGERPRINT: row.APPROVED_ROUTE_FINGERPRINT,
+    OPERATOR_ID_HASH: activation.operatorIdHash, INTENT_FINGERPRINT: id(serialized), EVIDENCE_REVISION: sourceRevision,
+    EVIDENCE_OBSERVED_AT: at, EXPECTED_DEPLOYMENT_VERSION: row.COUNT_VERSION, CAPACITY_REMAINING_AT_DECISION: 0,
+    PREVIOUS_EVENT_HASH: activation.eventHash, DECIDED_AT: at,
+  };
+  event.EVENT_HASH = authorizationEventHash(secret, event);
+  const deploymentControlPrestateDigest = controlDigest();
+  Object.assign(row, { TEST_STATUS: 'Stopped', GO_LIVE_APPROVAL_STATUS: 'Revoked', STOP_REASON: command.reason,
+    STOPPED_AT: at, UPDATED_AT: at, COUNT_VERSION: row.COUNT_VERSION + 1 });
+  const revocation = authorizationReceiptRow(event, { sourceRevision, environment, eventChainSecret: secret,
+    controlBinding: { schemaVersion: 1, action: 'rollback', ...command, deploymentControlPrestateDigest,
+      deploymentControlPoststateDigest: controlDigest() } });
+  f.receipts.push(claim, { ...revocation, ROWID: String(store.nextRowId++) });
+}
+
+async function pendingHandoff(size = 1, { noIntake = false, holdStop = false, manualStop = false } = {}) {
   const { f, automatic, control, restoration } = stopFixture({ approvedZip: true });
   const { config, store } = f.host;
   const refs = Array.from({ length: size }, (_, i) => i + 1);
@@ -3121,10 +3172,16 @@ async function pendingHandoff(size = 1, { noIntake = false, holdStop = false } =
     await control().holdAdmissions();
     stop = f.receipts.pop(); // Simulate a pre-expiry Stop committing late.
   }
-  await expire(f);
+  if (manualStop) {
+    await control().holdAdmissions();
+    seedOperatorRollback(f);
+  } else await expire(f);
   f.clock.value += 1000;
   const journal = inventoryInput(f, refs);
-  const { inventoryDigest } = await automatic(journal).observeAutomaticRestoration();
+  const restored = manualStop ? { manualRestoration: restoration } : { automaticRestoration: restoration };
+  const { inventoryDigest } = manualStop
+    ? await createRuntimeService({ ...f.host, telnyxTerminal: { ...journal, ...restored } }).observeManualRestoration()
+    : await automatic(journal).observeAutomaticRestoration();
   const target = config.tables.ANALYTICS_OUTBOX_TABLE;
   const rows = f.rows('ANALYTICS_OUTBOX_TABLE');
   const schema = require('../../../config/datastore-schema.json').tables.find(t => t.api_name === target);
@@ -3174,12 +3231,214 @@ async function pendingHandoff(size = 1, { noIntake = false, holdStop = false } =
     return true;
   };
   const service = (changes = {}, readOnly = false) => createRuntimeService({ ...f.host, telnyxTerminal: {
-    ...journal, automaticRestoration: restoration, enqueueForInventoryDigest: inventoryDigest,
+    ...journal, ...restored, enqueueForInventoryDigest: inventoryDigest,
     authorize: async ref => valid(ref) && (!ref.batchOwner || ref.batchOwner === state.owner),
     ...(!readOnly ? { reserveBatch } : {}), ...changes,
   } });
   return { f, rows, state, app, columns, journal, service, stop, restoration, inventoryDigest };
 }
+
+test('manual restoration requires an independently completed rollback through settled Analytics sources', async () => {
+  for (const size of [0, 2]) {
+    const { f, rows, service, state, journal, restoration, inventoryDigest } =
+      await pendingHandoff(size, { manualStop: true });
+    const input = { ...journal, manualRestoration: restoration };
+    const observer = createRuntimeService({ ...f.host, telnyxTerminal: input });
+    assert.deepEqual(await observer.observeManualRestoration(), { status: 'ManualRestorationObservedReportHeld',
+      connectedCalls: size, inFlightOvershoot: 0, inventoryDigest });
+    await assert.rejects(inventory(f, journal), evidenceHeld);
+    state.lost = 1;
+    const queued = await service().enqueueReportSources();
+    assert.equal(queued.pending, size + 1);
+    assert.deepEqual(await service({}, true).verifyQueuedSources(), queued);
+    assert.equal(state.attempts, 1);
+    assert.equal(state.reservations, 1);
+    const batch = syntheticSync(f);
+    assert.equal(await batch.sync(rows), 'Idle');
+    const reads = await analyticsFixture(f, batch.tables);
+    const settled = await settledSources(f, input, batch.store, reads.read).reconcileSettledSources();
+    assert.equal(settled.inventoryDigest, inventoryDigest);
+    assert.equal(settled.callbackRequests, size);
+    const review = await finalPreparation(f, input, batch.store, reads.read,
+      settled.settlementDigest).prepareFinalSources();
+    assert.equal(review.crmSummaryCandidate.testStatus, 'Rolled Back');
+    assert.equal(review.crmSummaryCandidate.testEndReason, 'Sylvara Stopped');
+    assert.equal(f.deployment.REPORT_RECONCILIATION_STATUS, 'NotRequired');
+    assert.equal(f.rows('OPERATION_TABLE').length + f.rows('NOTIFICATION_TABLE').length, 0);
+
+    // Only the fixture imports the final and supplies the independently
+    // read closed Deal. The draft itself has no delivery or write path.
+    const source = await importFinal(f, { input, batch }, review);
+    const { finalReadbackDigest } = await source.review().reconcileFinalSources();
+    let observations = 0;
+    const draft = { ...source.draft, finalReadbackDigest, inventory: { ...input, manualRestoration: {
+      ...restoration, readRestoration: (reference, signal) => {
+        assert.ok(signal instanceof AbortSignal && !signal.aborted);
+        observations++;
+        return restoration.readRestoration(reference);
+      },
+    } } };
+    const before = structuredClone([f.host.store.rows, batch.store.rows, batch.submissions, batch.store.checkpoints]);
+    const { result, used } = await preview(draft);
+    assert.equal(observations, 1);
+    assert.equal(result.status, 'PrivateDraftHeld');
+    assert.match(result.html, /Private Review Draft - Not for delivery/);
+    assert.match(result.html, /Stopped by Sylvara/);
+    assert.doesNotMatch(result.html, /telnyx_dev_v1_|call_[0-9a-f]|client_A|400000001|[0-9a-f]{64}/);
+    assert.ok(result.html.includes('callback (' + size + ')'));
+    assert.equal(used.checkpoint_write + used.workdrive_write + used.report_run_write, 0);
+    assert.deepEqual([f.host.store.rows, batch.store.rows, batch.submissions, batch.store.checkpoints], before);
+    await assert.rejects(preview({ ...draft, inventory: { ...input, manualRestoration: {
+      ...restoration, readRestoration: input.readTerminalInventory,
+    } } }), draftHeld);
+    const completion = source.deal.Rollback_Completed_At;
+    source.deal.Rollback_Completed_At = null;
+    await assert.rejects(preview(draft), draftHeld);
+    source.deal.Rollback_Completed_At = completion;
+    f.receipts.find(r => r.RECEIPT_KIND === 'telnyx_operator_stop').ROWID = '999';
+    await assert.rejects(preview(draft), draftHeld);
+  }
+});
+
+test('manual restoration never replaces automatic closure, an unresolved admission or a prior observation', async () => {
+  const { f, control, automatic, restoration, readRestoration } = stopFixture({ approvedZip: true });
+  await f.admit();
+  f.clock.value += 1500;
+  await control().holdAdmissions();
+  let cached;
+  await control({ readRestoration: async ref => cached = await readRestoration(ref) }).observeRestoration();
+  const journal = inventoryInput(f, [1]);
+  const observe = (changes = {}) => createRuntimeService({ ...f.host, telnyxTerminal: {
+    ...journal, manualRestoration: { ...restoration, ...changes },
+  } }).observeManualRestoration();
+  await assert.rejects(observe(), evidenceHeld);
+  seedOperatorRollback(f);
+  await assert.rejects(observe(), evidenceHeld);
+  await f.run();
+  f.clock.value += 1000;
+  await intakeService(f).recordIntake();
+  assert.equal((await observe()).connectedCalls, 1);
+  await assert.rejects(automatic(journal).observeAutomaticRestoration(), evidenceHeld);
+  await assert.rejects(observe({ readRestoration: () => cached }), evidenceHeld);
+  for (const change of [{ forwarding: 'active' }, { stopRef: id('foreign') }, { originalRoute: id('other') }]) {
+    await assert.rejects(observe({ readRestoration: ref => readRestoration(ref, change) }), evidenceHeld);
+  }
+  const finished = stopFixture();
+  await expire(finished.f);
+  const reader = createRuntimeService({ ...finished.f.host, telnyxTerminal: {
+    ...inventoryInput(finished.f), manualRestoration: finished.restoration,
+  } });
+  await assert.rejects(reader.observeManualRestoration(), evidenceHeld);
+});
+
+test('manual restoration holds seals tied with or later than a delayed hold even before final revocation', async () => {
+  for (const delay of [0, 1]) for (const hangup of [false, true]) {
+    const { f, control, restoration } = stopFixture();
+    // The decision predates Stop. Its durable seal commits only while
+    // the hold write is in flight, before the separate rollback decision.
+    f.clock.value += 5;
+    const insert = f.host.store.insertUnique.bind(f.host.store);
+    f.host.store.insertUnique = async (...args) => {
+      if (args[2].RECEIPT_KIND === 'telnyx_operator_stop') {
+        f.clock.value += delay;
+        await f.admit();
+      }
+      return insert(...args);
+    };
+    await control().holdAdmissions();
+    f.clock.value += 2000;
+    seedOperatorRollback(f);
+    await f.run(1, hangup ? { ended: disconnected } : {});
+    assert.equal(f.deployment.HANDLED_COUNT, hangup ? 0 : 1);
+    const journal = hangup ? disconnectJournal(f, [1]) : inventoryInput(f, [1]);
+    let observed = false;
+    const reader = createRuntimeService({ ...f.host, telnyxTerminal: {
+      ...journal, manualRestoration: { ...restoration, readRestoration: ref => {
+        observed = true;
+        return restoration.readRestoration(ref);
+      } },
+    } });
+    await assert.rejects(reader.observeManualRestoration(), evidenceHeld);
+    assert.equal(observed, false);
+  }
+});
+
+test('completed rollback history without a hold remains reviewable but cannot authorize restoration', async () => {
+  const { f, automatic, restoration } = stopFixture();
+  seedOperatorRollback(f);
+  const historical = await inventory(f);
+  assert.equal(historical.status, 'InventoryVerifiedReportHeld');
+  await assert.rejects(preparation(f, inventoryInput(f), historical.inventoryDigest).prepareReportSources(), evidenceHeld);
+  let reads = 0;
+  await assert.rejects(reportSources(f, inventoryInput(f), async () => { reads++; }).reconcileReportSources(), evidenceHeld);
+  assert.equal(reads, 0);
+  await assert.rejects(automatic().observeAutomaticRestoration(), evidenceHeld);
+  const reader = createRuntimeService({ ...f.host, telnyxTerminal: {
+    ...inventoryInput(f), manualRestoration: restoration,
+  } });
+  await assert.rejects(reader.observeManualRestoration(), evidenceHeld);
+});
+
+test('a final read that predates the fresh route observation cannot confirm settlement', async () => {
+  const { f, rows, service, journal, restoration } = await pendingHandoff(0, { manualStop: true });
+  await service().enqueueReportSources();
+  const batch = syntheticSync(f);
+  await batch.sync(rows);
+  const reads = await analyticsFixture(f, batch.tables);
+  const at = f.clock.value;
+  let observed = false, reversed = false;
+  const input = { ...journal, manualRestoration: { ...restoration, readRestoration(ref) {
+    observed = true;
+    f.clock.value = at + 100;
+    return restoration.readRestoration(ref);
+  } } };
+  const query = f.host.store.queryBounded.bind(f.host.store);
+  f.host.store.queryBounded = (...args) => {
+    if (observed && reads.reads.length) {
+      reversed = true;
+      f.clock.value = at;
+    }
+    return query(...args);
+  };
+  await assert.rejects(settledSources(f, input, batch.store, reads.read).reconcileSettledSources(), evidenceHeld);
+  assert.ok(reversed);
+});
+
+test('manual restoration with missing, inconsistent or replaced owners cannot spend a batch grant', async () => {
+  for (const alter of [
+    (f, hold) => f.receipts.splice(f.receipts.indexOf(hold), 1),
+    (f, hold) => { hold.ROWID = '999'; },
+    (f, hold, claim) => { claim.ROWID = '999'; },
+    (f, hold, claim) => { claim.ROWID = hold.ROWID; },
+    (f, hold, claim) => { claim.RECEIVED_AT = f.deployment.ACTUAL_START_AT; },
+    (f, hold, claim) => { claim.PROCESSED_AT = new Date(f.clock.value + 1).toISOString(); },
+    (f, hold, claim) => { claim.STATUS = 'Prepared'; },
+    (f, hold, claim) => { claim.PAYLOAD_FINGERPRINT = id('changed'); },
+    f => { f.receipts.find(r => r.EVENT_TYPE === 'revoke').PAYLOAD_FINGERPRINT = id('foreign'); },
+    f => { f.deployment.GO_LIVE_APPROVAL_STATUS = 'Approved'; },
+  ]) {
+    const { f, rows, state, service, restoration } = await pendingHandoff(0, { manualStop: true });
+    assert.throws(() => service({ automaticRestoration: restoration }), evidenceHeld);
+    alter(f, f.receipts.find(r => r.RECEIPT_KIND === 'telnyx_operator_stop'),
+      f.receipts.find(r => r.RECEIPT_KIND === 'control_claim'));
+    await assert.rejects(service().enqueueReportSources(), error =>
+      ['TELNYX_EVIDENCE_HELD', 'REPORT_RECONCILIATION_REQUIRED', 'CONTROL_AUDIT_INVALID'].includes(error.code));
+    assert.equal(rows.length + state.reservations + state.attempts, 0);
+  }
+});
+
+test('manual restoration checks the same owner during reservation and after ambiguous writes', async () => {
+  for (const phase of ['onReserve', 'onWrite']) {
+    const { f, state, rows, service } = await pendingHandoff(1, { manualStop: true });
+    state.lost = 1;
+    state[phase] = () => { f.receipts.find(r => r.RECEIPT_KIND === 'telnyx_operator_stop').ROWID = '999'; };
+    await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+    await assert.rejects(service().enqueueReportSources(), evidenceHeld);
+    assert.equal(state.attempts, phase === 'onWrite' ? 1 : 0);
+    assert.equal(rows.length, state.attempts * 2);
+    assert.equal(state.reservations, 1);
+  }
+});
 
 test('a restored cohort stages once through actual outbox ownership and the existing Analytics rollup', async () => {
   for (const count of [0, 2, 25]) {

@@ -75,6 +75,33 @@ Before live testing, qualify the original route capture and independent
 signers, enforce the stop at the point of connection, prove restoration
 on the originating line and reconcile the final lifecycle state.
 
+### Reporting after an operator Stop
+
+For a private After Hours Only test stopped by the operator before expiry,
+keep the original admission hold. Wait for an independently verified
+Stopped deployment, signed revocation and completed rollback claim. The
+hold and the initial route observation alone cannot establish any of these.
+There is no approved Telnyx lifecycle writer here. Never substitute a
+different provider's activation or invoke its rollback.
+
+Use `manualRestoration` in the inventory inputs, with the four fields
+described below for automatic restoration. Call `observeManualRestoration()`
+without arguments. Expect `ManualRestorationObservedReportHeld` only when
+the signed inventories reconcile, the stop and rollback records agree
+and an independent observer confirms the original route is restored.
+Historical operator rollback evidence without a hold can only be inventoried.
+Every admission must have committed strictly before the hold. Reconcile
+a tie or a later seal even if the call never connected. Earlier calls can
+settle after the hold.
+
+Carry the same inputs through staging, settlement, final source review
+and the [private draft reader](../revenue-desk-analytics/tools/read-reconciled-free-test-input.js).
+Each pass needs a fresh observation. Verify pending rows after a lost
+response on a new worker. Replace the hold in a synthetic test and check
+that neither the old grant nor the old draft is usable. Keep the line
+closed and preserve all receipts on a mismatch. The private draft cannot
+update CRM, restore routing, deliver a report or authorize billing.
+
 ### Restoration after an automatic cutoff
 
 When the 25th count or 168-hour deadline closes an After Hours Only test,
@@ -259,14 +286,15 @@ Analytics import mounts this operation. The retained outbox fails the
 Keep all imports off. Do not fill legacy fields, drop columns or repoint
 one writer. Preserve all existing owners.
 
-1. After automatic cutoff, verify restoration and review the signed
+1. After automatic cutoff or a verified operator Stop, check restoration and review the signed
    inventory. Require complete intake for every connection. Use the
    private Development runtime with dry-run mail, a fixed project,
    frozen SDK configuration and strict administrator scope. This is a
    privileged host. Restrict who can invoke it and keep it separate
    from the operator application. Verify the import hold independently.
 2. Add `enqueueForInventoryDigest` and `authorize` to the original
-   inventory inputs with `automaticRestoration`. The authorizer must
+   inventory inputs with exactly one of `automaticRestoration` or
+   `manualRestoration` for the matching closure. The authorizer must
    verify the current permission, scope, project, deployment, source
    revision, inventory and import hold. Honor the cancellation signal.
    Without `reserveBatch` the only operation is `verifyQueuedSources()`.
