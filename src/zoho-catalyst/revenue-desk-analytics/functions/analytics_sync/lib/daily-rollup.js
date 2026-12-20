@@ -59,6 +59,10 @@ function buildDailyMetricFact(options) {
   invariant(/^\d{4}-\d{2}-\d{2}$/.test(reportingDateUtc || ''),
     'ROLLUP_INVALID', 'Daily rollup UTC date is invalid.');
   const unique = deduplicateCalls(calls);
+  // Historical versions remain visible for conflict checks. Only the latest
+  // version contributes to the pinned successor's daily totals.
+  if (options.requireCurrentRevision) invariant(unique.every(call => call.SOURCE_REVISION === sourceRevision),
+    'ANALYTICS_SOURCE_REVISION_MISMATCH', 'Daily rollup sources differ from the installed revision.');
   for (const call of unique) {
     invariant(call.CLIENT_KEY === clientKey && call.DEPLOYMENT_KEY === deploymentKey
       && call.CONFIGURATION_VERSION === configurationVersion
