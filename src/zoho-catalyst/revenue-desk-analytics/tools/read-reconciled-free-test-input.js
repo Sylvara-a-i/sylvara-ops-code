@@ -149,9 +149,8 @@ function telnyxSourceReader({ analyticsStore, now = Date.now } = {}, withFinal) 
 // reach the independent readers. Never pass expected report values to CRM.
 function createTelnyxCrmProjectionReader({ readDeal, readReportGuard, accountId, reportMutableStageValue,
   testCompletedStatusValue, now = Date.now } = {}) {
-  const { reportSummaryPatch, reportCrmPatchMatches, parseReportSummary } =
+  const { PROTECTED_FIELDS, reportSummaryPatch, reportCrmPatchMatches, parseReportSummary } =
     require('../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/report-summary');
-  const { PROTECTED_FIELDS } = require('../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/versioned-report');
   requireCondition(typeof readDeal === 'function' && typeof readReportGuard === 'function' && readDeal !== readReportGuard
     && typeof accountId === 'string' && /^[1-9][0-9]{7,29}$/.test(accountId)
     && [reportMutableStageValue, testCompletedStatusValue].every(value => typeof value === 'string' && value.trim())

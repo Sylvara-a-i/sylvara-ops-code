@@ -9,6 +9,8 @@ const SOURCE_REVISION_PATTERN = /^[a-f0-9]{40}$/;
 const SENTINEL = '__REVENUE_DESK_SOURCE_REVISION__';
 const COMPONENT_PATH = 'src/zoho-catalyst/revenue-desk-call-runtime';
 const ANALYTICS_PATH = 'src/zoho-catalyst/revenue-desk-analytics';
+const SUMMARY_CONTRACT = 'crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/report-summary.js';
+const SUMMARY_SOURCE = `src/zoho-catalyst/${SUMMARY_CONTRACT}`;
 const WORKER_REPORTING_PATH = 'functions/revenue_desk_call_worker/reporting';
 const REPORTING_PATH = `${WORKER_REPORTING_PATH}/revenue-desk-analytics`;
 const CONTROL_REPORTING_PATH = 'functions/revenue_desk_route_control/reporting/revenue-desk-analytics';
@@ -142,16 +144,21 @@ function safeDestination(root, relative) {
 
 function readTree(revision) {
   const raw = git([
-    'ls-tree', '-r', '-z', '--full-tree', revision, '--', COMPONENT_PATH, ANALYTICS_PATH,
+    'ls-tree', '-r', '-z', '--full-tree', revision, '--', COMPONENT_PATH, ANALYTICS_PATH, SUMMARY_SOURCE,
   ]);
   const prefix = `${COMPONENT_PATH}/`;
   const entries = [];
+  let summary;
   for (const record of raw.split('\0')) {
     if (!record) continue;
     const tab = record.indexOf('\t');
     if (tab === -1) throw new Error('Git returned a malformed release tree entry.');
     const [mode, type, object] = record.slice(0, tab).split(' ');
     const repositoryPath = record.slice(tab + 1);
+    if (repositoryPath === SUMMARY_SOURCE) {
+      summary = { mode, type, object };
+      continue;
+    }
     const relative = repositoryPath.startsWith(prefix)
       ? repositoryPath.slice(prefix.length) : reportingDestination(repositoryPath);
     if (!relative || (repositoryPath.startsWith(prefix) && !isDeployable(relative))) continue;
@@ -183,6 +190,19 @@ function readTree(revision) {
         relative:`functions/${owner}/reporting/revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/${name}.js`});
     }
   }
+  // The private projection reader imports only the read-only CRM schema.
+  // Preserve older exports, including releases without a CRM source tree.
+  const factory = entries.find(entry => entry.relative === `${REPORTING_PATH}/tools/create-reporting-factory.js`);
+  if (factory && readBlob(factory.object).toString('utf8').includes('createManagedTelnyxReviewArchive')) {
+    if (summary?.type !== 'blob' || summary.mode !== '100644' || !/^[a-f0-9]{40,64}$/.test(summary.object))
+      throw new Error('Read-only CRM summary contract is missing.');
+    for (const root of [REPORTING_PATH, CONTROL_REPORTING_PATH]) {
+      if (entries.some(entry => entry.relative === `${root}/tools/create-reporting-factory.js`)) {
+        entries.push({ object: summary.object, repositoryPath: SUMMARY_SOURCE,
+          relative: `${path.posix.dirname(root)}/${SUMMARY_CONTRACT}` });
+      }
+    }
+  }
   entries.sort((left, right) => left.relative.localeCompare(right.relative));
   const present = new Set(entries.map(({ relative }) => relative));
   if (present.size !== entries.length) throw new Error('Release tree contains a duplicate output path.');
@@ -191,7 +211,6 @@ function readTree(revision) {
   }
   // Historical accepted releases remain exportable. A revision that introduces
   // the native factory must carry both renderer and licensed static-font module.
-  const factory = entries.find(entry => entry.relative === `${REPORTING_PATH}/tools/create-reporting-factory.js`);
   if (factory && readBlob(factory.object).toString('utf8').includes("lib/native-pdf-renderer")) {
     for (const name of ['native-pdf-renderer', 'pdf-fonts']) {
       if (!present.has(`${REPORTING_PATH}/functions/analytics_sync/lib/${name}.js`)) {

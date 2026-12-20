@@ -1,5 +1,21 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Connect private reporting to the managed adapters
+
+The reporting owner joined the [private archive](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#archive-both-pdfs-for-private-development-review)
+to the packaged gateway, Analytics reader, PDF renderer, durable
+claims and separate WorkDrive upload and readback connections.
+The worker includes only the CRM summary definitions needed by the
+projection reader. It can load that dependency outside the checkout.
+The new entry takes no report input and exposes no customer delivery
+or CRM transition.
+
+**Source only.** The private caller remains disabled. Verify the actual
+storage, readers, destination access, credentials, signed decisions
+and renderer in Development before a separately approved attempt.
+Missing deployment evidence withholds the archive. Retain original
+claims and versions if either upload is uncertain.
+
 ## December 20, 2026 — Bind the demo before the call
 
 The demo owner connected the existing managed line review and visit

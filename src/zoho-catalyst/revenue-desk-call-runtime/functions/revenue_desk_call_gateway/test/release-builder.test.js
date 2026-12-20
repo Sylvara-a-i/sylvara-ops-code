@@ -68,6 +68,10 @@ function createCleanFixture(parent, mutate = () => {}, includeCrm = false) {
     recursive: true,
     filter: source => !path.relative(crmRoot, source).split(path.sep).includes('node_modules'),
   });
+  else {
+    const summary = 'functions/crm_billing_orchestrator/lib/report-summary.js';
+    fs.cpSync(path.join(crmRoot, summary), path.join(path.dirname(component), 'crm-billing-orchestrator', summary));
+  }
   mutate(component);
   runOk('git', ['init'], repository);
   runOk('git', ['config', 'user.name', 'Revenue Desk Release Test'], repository);
@@ -226,6 +230,16 @@ test('release builder exports only a clean exact Git revision and stamps only it
   const analyticsStamp = require(path.join(output, 'functions', 'revenue_desk_call_worker',
     'reporting', 'revenue-desk-analytics', 'functions', 'analytics_sync', 'lib', 'source-revision'));
   assert.equal(analyticsStamp.ARTIFACT_SOURCE_REVISION, fixture.revision);
+  for (const owner of ['revenue_desk_call_worker', 'revenue_desk_route_control']) {
+    const base = `functions/${owner}/reporting/crm-billing-orchestrator/`;
+    const contract = 'functions/crm_billing_orchestrator/lib/report-summary.js';
+    const crm = manifest.files.filter(entry => entry.path.startsWith(base));
+    assert.deepEqual(crm.map(entry => entry.path), [base + contract]);
+    assert.equal(crm[0].source_path, 'src/zoho-catalyst/crm-billing-orchestrator/' + contract);
+    const schema = require(path.join(output, base, contract));
+    assert.equal(schema.syncVersionedReport, undefined);
+    assert.ok(Object.isFrozen(schema.PROTECTED_FIELDS) && schema.PROTECTED_FIELDS.length === 9);
+  }
   assert.equal(fs.existsSync(path.join(output, 'functions', 'revenue_desk_call_worker',
     'node_modules')), false);
   assert.equal(fs.existsSync(path.join(output, 'functions', 'revenue_desk_route_control',
@@ -609,9 +623,21 @@ test('extracted worker archive renders reconciled evidence through one packaged 
     'lib', 'terminal-draft-composition'));
   assert.equal(typeof createDurableReportComposition, 'function');
   assert.equal(typeof createReportingFactory, 'function');
+  const archiveTools = createRequire(path.join(reportingRoot, 'tools', 'create-reporting-factory.js'));
+  assert.equal(typeof archiveTools('./create-reporting-factory').createManagedTelnyxReviewArchive, 'function');
+  // The projection's schema is loaded lazily. Construct it inside the
+  // extracted worker so a missing sibling cannot pass a cold import check.
+  const { createTelnyxCrmProjectionReader } = archiveTools('./read-reconciled-free-test-input');
+  assert.equal(typeof createTelnyxCrmProjectionReader({ accountId: '123456789',
+    reportMutableStageValue: 'Synthetic', testCompletedStatusValue: 'Completed',
+    readDeal() { assert.fail(); }, readReportGuard() { assert.fail(); } }), 'function');
+  for (const request of ['revenue_desk_call_gateway/lib/catalyst-store', 'revenue_desk_call_gateway/lib/config',
+    'revenue_desk_call_gateway/lib/source-revision', 'zcatalyst-sdk-node/lib/utils/api-request']) {
+    assert.ok(archiveTools.resolve(request).startsWith(path.join(extracted, 'node_modules') + path.sep));
+  }
   assert.equal(typeof require(path.join(extracted, 'index')), 'function');
   assert.doesNotMatch(fs.readFileSync(path.join(extracted, 'index.js'), 'utf8'),
-    /terminalDraftReconcilerFactory|terminal-draft-composition/);
+    /terminalDraftReconcilerFactory|terminal-draft-composition|createManagedTelnyxReviewArchive/);
   const { createWorkerJobHandler } = archiveRequire('revenue_desk_call_gateway/lib/job-handler');
   const { createTerminalDraftReconciler, prepareFreeTestDocument } = require(path.join(reportingRoot,
     'tools', 'prepare-free-test-draft'));

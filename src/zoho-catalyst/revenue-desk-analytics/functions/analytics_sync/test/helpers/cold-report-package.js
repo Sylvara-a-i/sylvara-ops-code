@@ -16,6 +16,8 @@ function stageReportPackage(sourceRevision){
     name==='source-revision'?['__SYLVARA_UNSTAMPED_SOURCE_REVISION__',sourceRevision]:null);
   const tools=/const REPORT_TOOLS = Object.freeze\(\[([\s\S]*?)\]\);/.exec(builder)[1].match(/'([a-z-]+)'/g).map(x=>x.slice(1,-1));
   for(const name of tools)put(`reporting/revenue-desk-analytics/tools/${name}.js`,path.join(root,`revenue-desk-analytics/tools/${name}.js`));
+  const summary='crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/report-summary.js';
+  put(`reporting/${summary}`,path.join(root,summary));
   for(const name of ['free-test-report-contract','analytics-model-contract'])put(`reporting/revenue-desk-analytics/config/${name}.json`,path.join(root,`revenue-desk-analytics/config/${name}.json`));
   for(const name of ['crm-client','configuration-source-reader','configuration-conversion-reader'])put(`reporting/revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/${name}.js`,path.join(runtime,`functions/revenue_desk_route_control/lib/${name}.js`));
   for(const file of fs.readdirSync(path.join(runtime,'functions/revenue_desk_route_control/lib')))

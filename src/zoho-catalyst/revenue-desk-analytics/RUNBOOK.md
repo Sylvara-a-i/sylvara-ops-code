@@ -328,9 +328,15 @@ operation never moves a Deal, shares a file or grants customer access.
    readback first. Verify retention, effective permissions, expected cost
    and rollback. Inspect both source roles and their PDF identities
    independently. Resolve a missing or stale authority before invocation.
-2. Construct `createTelnyxReviewArchive` privately with the packet reader
-   settings, approved successor store, WorkDrive adapter and a separate
-   Ed25519 review verifier. Its key must differ from the four journal
+2. Use `createManagedTelnyxReviewArchive` in the stamped worker's
+   `tools/create-reporting-factory.js` through a separately approved
+   private installation. Keep the worker entrypoint disabled. The factory
+   builds the gateway and Analytics readers, successor store, managed
+   PDF renderer and WorkDrive adapters. The packaged CRM dependency is
+   the read-only summary contract. The host must independently supply
+   the Deal and confirmed-operation guard readers, signed closed journals,
+   signed restoration and a separate Ed25519 review verifier.
+   Its key must differ from the four journal
    and restoration keys. The trusted review reader must independently
    establish current authority for the exact pair and destination on
    every challenge. It receives only the stage and a fresh nonce. Never
@@ -359,6 +365,31 @@ Both receipt statuses are explicitly ineligible for customer delivery.
 The ordinary writer remains closed to held rehearsal documents.
 Before any hosted use, independently confirm both private PDFs are
 readable and the customer selection path rejects each archive receipt.
+
+**Private construction checklist**
+
+- Supply the Development SDK app, frozen dry-run worker configuration,
+  Analytics and native PDF bindings, WorkDrive binding and the accepted
+  installation snapshot from protected configuration. Check both source
+  stamps, the exact outbox and the installed table map. Reserve at least
+  120 seconds of unexpired authority at invocation. No job input, runtime
+  switch or HTTP endpoint can supply these values.
+- Independently qualify four distinct Connections. Use Analytics read,
+  PDF rendering, WorkDrive upload (`connectionReference`) and WorkDrive
+  readback (`readConnectionReference`). Verify actual scopes, membership
+  and folder access, including a negative cross-company check. Distinct
+  names alone give no evidence of independent permissions.
+- Pin `acceptance.archive.scopeSha256` to the canonical JSON of the
+  activated inventory binding and `reviewKeySha256` to the review
+  public key's SPKI DER bytes. Require both `finalSourceDigest` and
+  `finalReadbackDigest` from the exact reconciled cohort. Include
+  `opportunityReviewDigest` only with its independent review reader.
+  Match the signed destination against the qualified WorkDrive contract
+  on each challenge. A policy snapshot cannot authorize an upload alone.
+- The offline package checks cover construction and early refusal.
+  They do not qualify managed grants, the independent readers, actual
+  storage, native rendering or an upload. Keep hosted invocation withheld
+  until those prerequisites and a bounded attempt are approved.
 
 #### Shared checkpoint ownership during a successor import
 
