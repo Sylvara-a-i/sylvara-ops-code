@@ -78,4 +78,24 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
     read: createTelnyxRouteReader(options) };
 }
 
-module.exports = { routeFixture, accountRef, canaryPath };
+function isolatedRoute(f = routeFixture()) {
+  const { approval, resources, paths } = f;
+  const texmlAppId = '123456789';
+  const messagingProfileId = 'aaaaaaaa-bbbb-4ccc-8ddd-111111111111';
+  approval.isolatedDefaults = { texmlAppId, messagingProfileId, alternateIngressExcluded: true };
+  for (const row of [resources.assistant, resources.version]) {
+    row.telephony_settings.default_texml_app_id = texmlAppId;
+    row.messaging_settings = { default_messaging_profile_id: messagingProfileId };
+  }
+  resources.texml = { record_type: 'texml_application', id: texmlAppId, active: false,
+    inbound: { sip_subdomain: null }, outbound: { outbound_voice_profile_id: null }, updated_at: resources.application.updated_at };
+  approval.configurationDigest = routeConfigurationDigest(keySecret, resources);
+  paths['/v2/texml_applications/' + texmlAppId] = { data: resources.texml };
+  const profile = '/v2/messaging_profiles/' + messagingProfileId;
+  const lists = ['/v2/phone_numbers?filter%5Bconnection_id%5D=' + texmlAppId,
+    profile + '/phone_numbers', profile + '/short_codes'];
+  for (const path of lists) paths[path] = { data: [], meta: { page_number: 1, total_pages: 0, total_results: 0 } };
+  return { ...f, lists };
+}
+
+module.exports = { routeFixture, isolatedRoute, accountRef, canaryPath };

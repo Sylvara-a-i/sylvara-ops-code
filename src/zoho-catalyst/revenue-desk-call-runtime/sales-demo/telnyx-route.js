@@ -28,12 +28,14 @@ function time(value) {
 // Fingerprint the entire configuration, including nested tools and private
 // instructions, without returning it or retaining the number or voicemail PIN.
 function routeConfigurationDigest(keySecret, resources) {
-  exact(resources, ['number', 'voice', 'voicemail', 'application', 'media', 'assistant', 'version', 'canary']);
+  const defaults = Object.hasOwn(resources, 'texml');
+  exact(resources, ['number', 'voice', 'voicemail', 'application', 'media', 'assistant', 'version', 'canary',
+    ...(defaults ? ['texml'] : [])]);
   const { external_pin, ...number } = resources.number;
   const ordered = JSON.stringify({ ...resources, number, voicemail: { enabled: resources.voicemail.enabled } },
     (_, value) => isPlainObject(value)
       ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value);
-  return keyedDigest(keySecret, 'telnyx-demo-route-config/2', [ordered]);
+  return keyedDigest(keySecret, defaults ? 'telnyx-demo-route-config/3' : 'telnyx-demo-route-config/2', [ordered]);
 }
 
 function validateApproval(a, ref, accountRef, now, mode) {
@@ -56,13 +58,18 @@ function validateApproval(a, ref, accountRef, now, mode) {
 
 function validateAssistant(row, a) {
   const t = row.telephony_settings;
+  const profile = row.messaging_settings?.default_messaging_profile_id;
+  // Telnyx can create both defaults even when no number was assigned.
+  // Never let a provider response choose the additional read targets.
+  if (a.isolatedDefaults) {
+    check(profile === a.isolatedDefaults.messagingProfileId && t?.default_texml_app_id === a.isolatedDefaults.texmlAppId);
+  } else check(empty(profile) && empty(t?.default_texml_app_id));
   check(row.id === a.assistantId && row.version_id === a.assistantVersionId && row.model === a.model
     && typeof row.instructions === 'string' && row.instructions.trim()
     && isDeepStrictEqual(row.enabled_features, ['telephony'])
     && row.external_llm == null && row.fallback_config == null && row.conversation_flow == null
     && noItems(row.transcription?.fallback_models) && row.transcription?.challenger == null
     && empty(row.dynamic_variables_webhook_url) && noFields(row.dynamic_variables)
-    && empty(row.messaging_settings?.default_messaging_profile_id)
     && noItems(row.mcp_servers) && noItems(row.a2a_agents) && noItems(row.integrations)
     && noItems(row.related_mission_ids) && empty(row.insight_settings?.insight_group_id)
     && (row.websocket_settings == null || row.websocket_settings.enabled === false)
@@ -74,7 +81,7 @@ function validateAssistant(row, a) {
     // Only Call Control gathers the consent digit, before assistant start.
     // The speech-only assistant must never receive keypad input by default.
     && t.disable_dtmf === true
-    && t.supports_unauthenticated_web_calls === false && empty(t.default_texml_app_id)
+    && t.supports_unauthenticated_web_calls === false
     && empty(t.fallback_destination) && t.send_message_history_updates === false
     && t.send_conversation_message_events === false && t.conversation_ended_full_history === false);
   integer(t.time_limit_secs, 'assistant duration', 1, a.maxCallSeconds);
@@ -227,20 +234,47 @@ function createTelnyxRouteReader(options) {
   return routeReader(options, 'offline_synthetic_v04');
 }
 
-// Use the same eight resource paths for the verifier and the managed
-// assignment connection. Never grant a general Telnyx GET capability.
+// The verifier and connection share this exact allowlist. The optional
+// assignment lists never require reading the messaging profile's secrets.
 function routePaths(a) {
   check([a.numberId, a.connectionId, a.assistantId, a.assistantVersionId].every(segment)
     && typeof a.noticeMediaName === 'string' && /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/.test(a.noticeMediaName));
   const number = 'phone_numbers/' + a.numberId;
   const assistant = 'ai/assistants/' + a.assistantId;
   // Filtering by number could hide a second number on this application.
-  const query = new URLSearchParams({ 'filter[connection_id]': a.connectionId });
-  return ['phone_numbers?' + query, number + '/voice', number + '/voicemail',
+  const numbers = id => 'phone_numbers?' + new URLSearchParams({ 'filter[connection_id]': id });
+  const paths = [numbers(a.connectionId), number + '/voice', number + '/voicemail',
     'call_control_applications/' + a.connectionId, 'media/' + a.noticeMediaName,
     assistant + '?fetch_dynamic_variables_from_webhook=false',
     assistant + '/versions/' + a.assistantVersionId + '?include_mcp_servers=true',
     assistant + '/canary-deploys'];
+  if (Object.hasOwn(a, 'isolatedDefaults')) {
+    exact(a.isolatedDefaults, ['texmlAppId', 'messagingProfileId', 'alternateIngressExcluded']);
+    const { texmlAppId, messagingProfileId, alternateIngressExcluded } = a.isolatedDefaults;
+    check(alternateIngressExcluded === true && typeof texmlAppId === 'string'
+      && /^[1-9][0-9]{0,19}$/.test(texmlAppId) && texmlAppId !== a.connectionId
+      && typeof messagingProfileId === 'string'
+      && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(messagingProfileId));
+    const profile = 'messaging_profiles/' + messagingProfileId;
+    paths.push('texml_applications/' + texmlAppId, numbers(texmlAppId),
+      profile + '/phone_numbers', profile + '/short_codes');
+  }
+  return paths;
+}
+
+function isolatedApplication(a, [application, lines, phones, codes]) {
+  // An inactive flag alone cannot establish that no number is attached.
+  // Require current, exhaustive empty inventories on every pass.
+  for (const page of [lines, phones, codes]) {
+    check(Array.isArray(page.data) && page.data.length === 0 && page.meta?.page_number === 1
+      && page.meta.total_results === 0 && [0, 1].includes(page.meta.total_pages));
+  }
+  const t = application.data;
+  check(t?.record_type === 'texml_application' && t.id === a.isolatedDefaults.texmlAppId
+    && t.active === false && isPlainObject(t.inbound) && empty(t.inbound.sip_subdomain)
+    && isPlainObject(t.outbound) && empty(t.outbound.outbound_voice_profile_id)
+    && empty(t.voice_fallback_url) && time(t.updated_at) <= a.observedAt);
+  return t;
 }
 
 function routeReader({ accountRef, keySecret, request, connection, readApproval, now, timeoutMs }, mode) {
@@ -291,12 +325,13 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
         && noItems(body.errors) && body.error == null);
       return structuredClone(body);
     }
-    const [numbers, voice, voicemail, application, media, assistant, version, canary] =
+    const [numbers, voice, voicemail, application, media, assistant, version, canary, ...defaults] =
       await Promise.all(routePaths(a).map(get));
     check(numbers.meta?.page_number === 1 && numbers.meta.total_pages === 1 && numbers.meta.total_results === 1
       && Array.isArray(numbers.data) && numbers.data.length === 1);
     const result = validateResources({ number: numbers.data[0], voice: voice.data, voicemail: voicemail.data,
-      application: application.data, media: media.data, assistant, version, canary }, a, keySecret);
+      application: application.data, media: media.data, assistant, version, canary,
+      ...(a.isolatedDefaults ? { texml: isolatedApplication(a, defaults) } : {}) }, a, keySecret);
     async function recheckApproval(deadline) {
       const until = deadline === signal ? end : performance.now() + timeoutMs;
       check(performance.now() < until);

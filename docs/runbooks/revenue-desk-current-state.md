@@ -1,5 +1,24 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Distinguish assistant defaults from assigned routes
+
+The demo owner added an optional check for the two [assistant defaults](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#assistant-defaults)
+Telnyx can create. The existing eight reads remain unchanged without
+those IDs. A new independent approval can pin both IDs, require an
+inactive TeXML application and verify empty assignments with four more
+reads. The assistant cannot nominate a lookup target. The number must
+still belong exclusively to Call Control.
+
+**Source tested.** Synthetic assignment verified both passes, then
+refused a later lookup after a short code appeared. Conflicts between
+the current and approved version, missing evidence and ambiguous pages
+prevented approval. No permission, account or routing changes.
+
+**Hosted review required.** Verify actual default behavior, effective
+read scope, response formats, timing and separate exclusion of all other
+entry paths. Preserve the consent, pre-start version and call limit
+requirements. Keep the route closed until independently qualified.
+
 ## December 20, 2026 — Preserve the alias send and arrival order
 
 The demo owner aligned [regular alias submissions](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/notifications.js)
