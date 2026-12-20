@@ -2,13 +2,17 @@
 
 const { randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
+const { isDeepStrictEqual: same } = require('node:util');
 const { check } = require('./ledger');
 const { exact } = require('./evidence');
+const { bounded } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 
 const MAX_POLLS = 600;
 const INTERVAL_MS = 500;
 const RESERVE_MS = 15_000;
+const CONFIRM_MS = 1500;
+const COMMAND_STAGES = new Map([['answer', 'terminal_answer'], ['ai_assistant_start', 'terminal_start']]);
 
 // The signed decision binds one prestarted Function Job. This protocol
 // never submits a Job from a webhook. It only transfers a complete set of
@@ -43,11 +47,59 @@ function terminalHandoff(settings, requirePermit, worker) {
   // An approval alone cannot prove that a worker actually started. The
   // shortest of the host, visit and polling windows must cover the whole
   // permitted call plus time to pick it up and settle it.
-  async function requireReady(progress) {
-    const claim = await owner(progress, progress.address(visitKey, revision));
-    const fresh = () => check(current() + maxCallMs + RESERVE_MS < claim.until);
+  async function requireReady(progress, confirmation) {
+    const address = progress.address(visitKey, revision);
+    const [claim, readback] = await Promise.all([
+      owner(progress, address), confirmation && progress.load(address, confirmation.stage),
+    ]);
+    if (confirmation) check(same(readback, confirmation.proof)
+      && Object.keys(claim).every(key => claim[key] === readback[key]));
+    const fresh = () => {
+      const at = current();
+      check(at + maxCallMs + RESERVE_MS < claim.until);
+      if (confirmation) check(performance.now() < confirmation.deadline && at >= readback.observedAt
+        && at - readback.observedAt < CONFIRM_MS && at + maxCallMs + RESERVE_MS < readback.availableUntil);
+    };
     fresh();
     return fresh;
+  }
+
+  // Only the process that just won this command knows it can dispatch.
+  // The worker observes that fresh UUID in a sealed pair. A previous visit
+  // reservation, a previous command or a cold replay cannot answer for it.
+  async function confirmCommand(progress, action, id, binding, signal, withinDeadline) {
+    const stage = COMMAND_STAGES.get(action);
+    check(stage && !worker);
+    const address = progress.address(visitKey, revision);
+    const end = performance.now() + CONFIRM_MS;
+    const remaining = () => {
+      signal.throwIfAborted();
+      withinDeadline();
+      const left = Math.floor(end - performance.now());
+      check(left > 0);
+      return left;
+    };
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const proof = await bounded(() => progress.load(address, stage), remaining());
+      const left = remaining();
+      if (proof === null) {
+        check(attempt < 11 && left > 125);
+        await delay(125, undefined, { signal });
+        continue;
+      }
+      exact(proof, ['decision', 'job', 'nonce', 'startedAt', 'until', 'action', 'owner',
+        'binding', 'observedAt', 'availableUntil']);
+      check(proof.action === action && proof.owner === id && proof.binding === binding
+        && Number.isSafeInteger(proof.observedAt) && proof.observedAt >= proof.startedAt
+        && Number.isSafeInteger(proof.availableUntil) && proof.availableUntil <= proof.until);
+      // Keep the earliest deadline through all remaining leg, tablet and
+      // permit reads. A paused device clock must never extend this reply.
+      const age = current() - proof.observedAt;
+      check(age >= 0 && age < CONFIRM_MS);
+      return Object.freeze({ stage, proof: Object.freeze(proof),
+        deadline: Math.min(end, performance.now() + CONFIRM_MS - age) });
+    }
+    check(false);
   }
 
   async function pickedUp(progress, key, cohort) {
@@ -88,7 +140,24 @@ function terminalHandoff(settings, requirePermit, worker) {
     }
     return tool ? 'hold' : 'retry_delivery';
   }
-  if (!worker) return Object.freeze({ observe, requirePickup, requireReady });
+  if (!worker) return Object.freeze({ observe, requirePickup, requireReady, confirmCommand });
+
+  async function acknowledge(progress, address, claim, action) {
+    const command = await progress.command(visitKey, action);
+    if (command === null) return false;
+    const winner = await owner(progress, address);
+    check(Object.keys(claim).every(key => claim[key] === winner[key]));
+    await requirePermit(undefined, true);
+    const observedAt = current();
+    const remaining = await worker.running();
+    const availableUntil = Math.min(claim.until, observedAt + remaining);
+    const at = current();
+    check(at >= observedAt && at - observedAt < CONFIRM_MS && at + maxCallMs + RESERVE_MS < availableUntil);
+    await progress.save(address, COMMAND_STAGES.get(action), {
+      ...claim, action, owner: command.owner, binding: command.binding, observedAt, availableUntil,
+    });
+    return true;
+  }
 
   async function run(progress, reconcile) {
     const address = progress.address(visitKey, revision);
@@ -102,15 +171,26 @@ function terminalHandoff(settings, requirePermit, worker) {
     const claim = { decision, job: worker.id, nonce: randomUUID(), startedAt, until };
     await progress.save(address, 'terminal_worker', claim);
     let key;
+    let answered = false, started = false;
     for (let poll = 0; poll < MAX_POLLS; poll++) {
       if (poll) await delay(INTERVAL_MS);
       check(worker.verify() > RESERVE_MS && current() < until);
       if (poll && poll % 10 === 0) await requirePermit();
+      // Poll only the next expected operation. A readback may reconcile
+      // a lost response, but the worker never repeats an insertion.
+      if (!answered) {
+        answered = await acknowledge(progress, address, claim, 'answer');
+        if (!answered) continue;
+      }
       if (!key) {
         const assigned = await progress.load(address, 'assigned');
         if (assigned === null) continue;
         check(typeof assigned === 'string' && /^call_[a-f0-9]{64}$/.test(assigned));
         key = assigned;
+      }
+      if (!started) {
+        started = await acknowledge(progress, address, claim, 'ai_assistant_start');
+        if (!started) continue;
       }
       const cohort = await progress.terminal(key);
       if (!cohort) continue;

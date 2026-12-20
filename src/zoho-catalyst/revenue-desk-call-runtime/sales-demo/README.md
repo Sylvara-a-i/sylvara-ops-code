@@ -1501,16 +1501,31 @@ must support the reviewed runtime and two independent storage roles.
    initializer. Use a single API invocation with only the mode
    `settle_visit`, zero retries, no custom headers and no notification URL.
    The runtime must supply its own identity and remaining execution time.
-   The Job checks its running record before claiming the visit and again
-   at pickup and dispatch. Keep its scheduler access separate from the
+   The Job checks its running record before claiming the visit, when
+   confirming each protected command, at pickup and at dispatch.
+   Keep its scheduler access separate from the
    callback, tablet, alias and receipt libraries.
 3. Start the Job just before the internal call. Allow up to 600 polls,
    spaced at least half a second apart. The worker reserves a single
-   encrypted slot before it starts reading. The callback requires this
-   slot before answering and before starting the assistant. The shortest
-   observed window must cover the configured maximum call plus 15 seconds.
-   A stored claim alone cannot guarantee the worker is still running.
-   Keep an independent monitor and confirm the actual remaining budget.
+   encrypted slot. It polls for the answer command, the assigned call,
+   the assistant command and then the complete terminal facts, in order.
+   The shortest observed window at admission must cover the configured
+   maximum call plus 15 seconds.
+
+   For both answer and assistant start the Job verifies the command
+   and its matching reservation, then records one encrypted reply tied
+   to the worker, visit and command owner. Budget two additional inserts.
+   For each command allow at most 12 bounded reply lookups over 1.5 seconds
+   and a final independent read. On a transient failure reading back
+   its own insert, the Job can read it once more without another write.
+   The callback must still hold the original command and both physical
+   reservations. It checks the same reply, worker, remaining time and
+   current permission before sending. A missing, stale or conflicting
+   reply spends the command and blocks dispatch.
+
+   A reply establishes recent execution. The Job can still exit immediately
+   afterward. Keep the independent monitor running, verify actual cutoff
+   and disconnect timing and hold the visit if worker health is uncertain.
 4. After the signed events and confirmed intake arrive, the Job binds its
    pickup to that exact call and four stored facts. The final callback
    checks the receipt before acknowledging the handoff. The Job rechecks
@@ -1525,7 +1540,12 @@ must support the reviewed runtime and two independent storage roles.
 
 Before installation run the terminal identity, handoff, callback and
 package tests. In an isolated trial measure the entire signed webhook
-round trip and Job pickup under load. Include cold start, a stop during
+round trip and Job pickup under load. Stop the worker after reserving
+the visit and again after answering on a separate visit. Preserve its
+original row in both tests. Verify no answer or assistant start,
+respectively, one disconnect and no replay or notification. Include
+a lost confirmation readback, a removed reservation, a delayed final
+permit, cold start, a stop during
 the visit, loss after pickup, the three possible last inputs and revoked
 access during Mail login. Confirm no duplicate submission and preserve
 the original evidence. Withhold admission if the measured budget is

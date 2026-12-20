@@ -5739,7 +5739,7 @@ function settlementJob({ settings }, f) {
   const record = { job_id: '77', parent_job_id: '77', retried_count: 0, job_status: 'RUNNING',
     job_meta_details: { ...structuredClone(meta), id: '99', job_name: jobName, headers: {},
       jobpool_details: { ...pool, project_details: project }, source_details: { source_name: 'API' } } };
-  const state = { record, reads: 0, closes: [], remaining: 120000 };
+  const state = { record, reads: 0, closes: [], remaining: 120000, inserts: [] };
   const context = { headers: { 'x-zc-projectid': projectId, 'x-zc-environment': 'Development' },
     getRemainingExecutionTimeMs: () => state.remaining,
     closeWithSuccess(...args) { state.closes.push(['success', ...args]); },
@@ -5752,7 +5752,11 @@ function settlementJob({ settings }, f) {
       state.onRead?.(state.reads);
       return structuredClone(record);
     } }) }) };
-  const handler = createTerminalJob(settings, { ready: () => true, insert: f.provider.insert, version: '24.24.0',
+  const handler = createTerminalJob(settings, { ready: () => true, version: '24.24.0',
+    insert(target, row, ...args) {
+      state.inserts.push(row.OPERATION_KEY);
+      return f.provider.insert(target, row, ...args);
+    },
     initialize(host, options) {
       assert.equal(host.headers, context.headers);
       assert.deepEqual(options, { scope: 'admin' });
@@ -5774,31 +5778,39 @@ async function settlementFixture(t) {
   const scheduler = settlementJob(voice, f);
   const { projectId, visitKey, revision } = voice.settings.selector;
   const address = 'call_' + keyedDigest(keySecret, 'telnyx-demo-v1', ['demo-progress/1', 'visit', projectId, visitKey, revision]);
-  const { callOperation } = createEffectRows(keySecret);
+  const { callOperation, digest } = createEffectRows(keySecret);
   const owner = callOperation(projectId, 'progress/terminal_worker', address);
-  const assigned = callOperation(projectId, 'progress/assigned', address);
+  const command = action => digest('command', action, visitKey);
+  const answer = command('answer');
+  const proofs = {
+    answer: callOperation(projectId, 'progress/terminal_answer', address),
+    ai_assistant_start: callOperation(projectId, 'progress/terminal_start', address),
+  };
   async function start() {
-    // Wait for independent readback of the worker claim and the first poll
-    // of an unassigned visit. No callback can start this Job on demand.
+    // The worker must have claimed the visit and begun looking for the
+    // answer command before the first callback arrives.
     const poll = Promise.withResolvers();
     f.provider.state.onRead = key => {
-      if (key === assigned && f.provider.rows.has(owner)) poll.resolve(true);
+      if (key === answer && f.provider.rows.has(owner)) poll.resolve(true);
     };
     const done = scheduler.run();
     t.after(async () => { scheduler.remaining = 0; await done; });
     assert.equal(await Promise.race([poll.promise, done]), true);
     delete f.provider.state.onRead;
-    assert.ok(!f.provider.rows.has(assigned));
+    assert.ok(!f.provider.rows.has(answer));
     return { done };
   }
-  return { f, voice, decision, scheduler, start, init, post, owner };
+  return { f, voice, decision, scheduler, start, init, post, owner, command, proofs };
 }
 
-async function beforeAssistant(t) {
+async function beforeAssistant(t, onStarted) {
   const fixture = await settlementFixture(t);
   const { start, post, init, f } = fixture;
   const { done } = await start();
+  onStarted?.(fixture);
   assert.equal(await post(init), 200);
+  assert.ok(f.provider.rows.has(fixture.proofs.answer));
+  assert.ok(!f.provider.rows.has(fixture.proofs.ai_assistant_start));
   assert.equal(await post(f.packet('answered', 100)), 200);
   assert.equal(await post(f.packet('playback.started', 200, noticeStart)), 200);
   assert.equal(await post(f.packet('playback.ended', 5300, f.playback)), 200);
@@ -5806,10 +5818,11 @@ async function beforeAssistant(t) {
   return { ...fixture, done };
 }
 
-async function pendingSettlement(t, last) {
-  const fixture = await beforeAssistant(t);
+async function pendingSettlement(t, last, onStarted) {
+  const fixture = await beforeAssistant(t, onStarted);
   const { f, voice, post } = fixture;
   assert.equal(await post(f.packet('gather.ended', 6700, f.gathered())), 200);
+  assert.ok(f.provider.rows.has(fixture.proofs.ai_assistant_start));
   assert.equal(await post(f.packet('conversation.created', 6800, { conversation_id: f.record.conversation })), 200);
   const events = { intake: f.tool(), ended: f.ended(), hangup: f.hangup() };
   const deliver = name => post(events[name], { voice: voice.open(), path: name === 'intake' ? '/final-intake' : '/admit' });
@@ -5851,6 +5864,139 @@ test('a signed terminal Job must own the visit before answer and still own it at
   }
 });
 
+test('a signed terminal Job claim alone cannot release a new command or its replay', async t => {
+  for (const action of ['answer', 'ai_assistant_start']) {
+    for (const fault of ['exited', 'failed status', 'withdrawn', 'Stop']) {
+      await t.test(action + ' / ' + fault, async child => {
+        const answer = action === 'answer';
+        const run = answer ? await settlementFixture(child) : await beforeAssistant(child);
+        const { f, post, owner, scheduler, decision, voice, command, proofs } = run;
+        const done = run.done ?? (await run.start()).done;
+        const claim = structuredClone(f.provider.rows.get(owner));
+        assert.ok(claim);
+        const packet = answer ? run.init : f.packet('gather.ended', 6700, f.gathered());
+        const receipt = proofs[action];
+        const target = command(action);
+        const reads = scheduler.reads;
+        let revoked = false;
+        if (fault === 'exited') {
+          scheduler.remaining = 0;
+          await done;
+        } else if (fault === 'failed status') {
+          scheduler.onRead = () => {
+            if (f.provider.rows.has(target)) scheduler.record.job_status = 'FAILED';
+          };
+        } else {
+          // The worker has written its proof. Withdraw at first readback
+          // to ensure that proof never supersedes the final permit check.
+          f.provider.state.onRead = key => {
+            if (key !== receipt || !f.provider.rows.has(key) || revoked) return;
+            revoked = true;
+            if (fault === 'withdrawn') decision.withdraw();
+            else decision.stopped = true;
+          };
+        }
+        assert.equal(await post(packet), 409);
+        delete f.provider.state.onRead;
+        assert.ok(f.provider.rows.has(target));
+        assert.deepEqual(f.provider.rows.get(owner), claim);
+        const proven = fault === 'withdrawn' || fault === 'Stop';
+        assert.equal(revoked, proven);
+        assert.equal(f.provider.rows.has(receipt), proven);
+        if (fault === 'failed status') assert.equal(scheduler.record.job_status, 'FAILED');
+        assert.equal(scheduler.reads, reads + (fault === 'exited' ? 0 : 1));
+        scheduler.remaining = 0;
+        await done;
+        assert.deepEqual(scheduler.closes, [['failure']]);
+        const effects = structuredClone(f.commands);
+        assert.deepEqual(effects.map(row => row.action), answer
+          ? ['hangup'] : ['answer', 'playback_start', 'gather', 'hangup']);
+        assert.equal(await post(packet, { voice: voice.open() }), 409);
+        assert.deepEqual(f.commands, effects);
+        assert.deepEqual(f.provider.rows.get(owner), claim);
+        assert.ok(!f.provider.state.attempts.some(kind => ['request', 'notification'].includes(kind)));
+        assert.equal(f.state.submitted.length, 0);
+      });
+    }
+  }
+});
+
+test('signed terminal Job proof readback recovers once without another insert or command', async t => {
+  for (const action of ['answer', 'ai_assistant_start']) {
+    await t.test(action, async child => {
+      let lost = false;
+      const run = await pendingSettlement(child, 'hangup', ({ f, proofs }) => {
+        f.provider.state.onRead = key => {
+          if (key !== proofs[action] || !f.provider.rows.has(key) || lost) return;
+          lost = true;
+          throw new Error('synthetic readback unavailable');
+        };
+      });
+      const { f, proofs, finish, scheduler, done } = run;
+      delete f.provider.state.onRead;
+      assert.ok(lost);
+      assert.equal(await finish(), 200);
+      await done;
+      assert.deepEqual(scheduler.closes, [['success']]);
+      assert.equal(scheduler.inserts.filter(key => key === proofs[action]).length, 1);
+      assert.deepEqual(f.commands.map(row => row.action),
+        ['answer', 'playback_start', 'gather', 'ai_assistant_start', 'hangup']);
+      assert.equal(f.state.submitted.length, 1);
+    });
+  }
+});
+
+test('signed terminal Job proof and command pair must remain present and fresh until dispatch', async t => {
+  for (const action of ['answer', 'ai_assistant_start']) {
+    for (const fault of ['missing command', 'missing leg', 'missing proof', 'frozen clock']) {
+      await t.test(action + ' / ' + fault, async child => {
+        const answer = action === 'answer';
+        const run = answer ? await settlementFixture(child) : await beforeAssistant(child);
+        const { f, decision, post, proofs, scheduler } = run;
+        const done = run.done ?? (await run.start()).done;
+        const packet = answer ? run.init : f.packet('gather.ended', 6700, f.gathered());
+        const receipt = proofs[action];
+        let reads = 0, delayed = false, removed = false;
+        f.provider.state.onRead = key => {
+          if (key !== receipt || !f.provider.rows.has(key)) return;
+          reads++;
+          if (fault === 'missing command' || fault === 'missing leg') {
+            if (reads !== 1) return;
+            const command = run.command(action);
+            const leg = createEffectRows(keySecret).digest('reserved-leg', f.provider.rows.get(command).LEG_KEY);
+            removed = f.provider.rows.delete(fault === 'missing command' ? command : leg);
+            return;
+          }
+          // The first read confirms the worker write. The next has already
+          // taken its snapshot, so the callback can still see a vanished row.
+          if (reads !== 2) return;
+          if (fault === 'missing proof') removed = f.provider.rows.delete(key);
+          else decision.onQuery = async () => {
+            delete decision.onQuery;
+            const at = f.state.at;
+            const start = performance.now();
+            await new Promise(resolve => setTimeout(resolve, 1600));
+            delayed = f.state.at === at && performance.now() - start >= 1500;
+          };
+        };
+        assert.equal(await post(packet), 409);
+        delete f.provider.state.onRead;
+        assert.ok(reads >= 2);
+        assert.equal(removed, fault !== 'frozen clock');
+        assert.equal(delayed, fault === 'frozen clock');
+        assert.equal(f.provider.rows.has(receipt), fault !== 'missing proof');
+        scheduler.remaining = 0;
+        await done;
+        assert.deepEqual(scheduler.closes, [['failure']]);
+        assert.equal(scheduler.inserts.filter(key => key === receipt).length, 1);
+        assert.deepEqual(f.commands.map(row => row.action), answer
+          ? ['hangup'] : ['answer', 'playback_start', 'gather', 'hangup']);
+        assert.equal(f.state.submitted.length, 0);
+      });
+    }
+  }
+});
+
 test('the signed terminal Job alone settles one call in any final delivery order', async t => {
   for (const last of ['hangup', 'ended', 'intake']) {
     await t.test(last + ' last', async child => {
@@ -5859,7 +6005,7 @@ test('the signed terminal Job alone settles one call in any final delivery order
       await done;
       assert.deepEqual(scheduler.closes, [['success']]);
       assert.ok(f.provider.rows.has(pickup));
-      assert.ok(scheduler.reads >= 2);
+      assert.ok(scheduler.reads >= 6);
       const reads = scheduler.reads;
       await scheduler.run();
       assert.deepEqual(scheduler.closes, [['success'], ['failure']]);
@@ -5882,12 +6028,13 @@ test('an incomplete handoff cannot fall back to an inline request or Mail send',
     await t.test(fault, async child => {
       const tool = fault === 'lost tool worker';
       const { f, voice, decision, scheduler, done, finish, pickup } = await pendingSettlement(child, tool ? 'intake' : 'hangup');
+      const pickupRead = scheduler.reads + 1;
       if (fault.startsWith('lost')) {
         scheduler.remaining = 0;
         await done;
       } else {
         scheduler.onRead = count => {
-          if (count !== 2) return;
+          if (count !== pickupRead) return;
           if (fault === 'expired') f.state.at = voice.settings.terminal.expiresAt;
           else decision.withdraw();
         };
@@ -5896,7 +6043,7 @@ test('an incomplete handoff cannot fall back to an inline request or Mail send',
       await done;
       assert.deepEqual(scheduler.closes, [['failure']]);
       assert.ok(!f.provider.rows.has(pickup));
-      if (fault === 'expired' || fault === 'withdrawn') assert.equal(scheduler.reads, 2);
+      if (fault === 'expired' || fault === 'withdrawn') assert.equal(scheduler.reads, pickupRead);
       else assert.equal(await voice.open().reconcileTerminal(), 'hold');
       assert.ok(!f.provider.state.attempts.some(kind => ['request', 'notification'].includes(kind)));
       assert.equal(f.state.submitted.length, 0);

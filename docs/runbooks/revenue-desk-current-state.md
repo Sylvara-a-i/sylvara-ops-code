@@ -1,5 +1,25 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Confirm the worker before each voice command
+
+The demo owner reproduced a failed worker leaving an apparently valid
+visit reservation. The [private Job](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-settlement-after-the-call)
+now confirms each newly claimed answer and assistant command. The
+callback checks the same reply, original reservation pair, consent where
+applicable and current authorization before dispatch.
+
+In synthetic checks a stopped Job with its original reservation still
+present could no longer answer or start the assistant. Replay produced
+no additional effect. Losing a proof, either half of the reservation,
+or a timely final permit also prevented dispatch. A recent reply cannot
+guarantee that the worker survives after publishing it.
+
+Development metadata confirmed the two unique keys and encrypted content
+column. Neither existing role supplied an independent read-only view of
+that table. Prove separate access, current worker monitoring, immediate
+containment, storage visibility, timing and cost before a real call.
+No deployment or permission change occurred.
+
 ## December 20, 2026 — Stage one reconciled final result
 
 The reporting owner connected [private final staging](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#stage-the-reviewed-final-result)
