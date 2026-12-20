@@ -36,7 +36,7 @@ async function readOnce(client, app, id, current, injected) {
 
 // This verifies one executing Function Job. Neither the scheduler receipt
 // nor remaining time grants authority to settle a visit or send a message.
-function bindTerminalIdentity({ job, context, binding, initialize, env = process.env, now = Date.now,
+function bindTerminalIdentity(target, { job, context, binding, initialize, env = process.env, now = Date.now,
   ready = developmentSdkReady, version = process.versions.node }) {
   checkRuntime(version);
   exact(binding, ['projectId', 'poolId', 'functionId', 'jobName', 'opensAt', 'expiresAt']);
@@ -44,7 +44,7 @@ function bindTerminalIdentity({ job, context, binding, initialize, env = process
   const remaining = context.getRemainingExecutionTimeMs;
   check(Object.isFrozen(binding) && binding.expiresAt - binding.opensAt <= MAX_JOB_MS
     && typeof remaining === 'function' && typeof initialize === 'function');
-  const identity = createJobIdentity('demo_terminal_check', { job, context, binding, env, ready });
+  const identity = createJobIdentity(target, { job, context, binding, env, ready });
   let deadline = Infinity, previous = binding.opensAt, failed = false, reading = false;
   function budget() {
     const start = performance.now();
@@ -82,6 +82,7 @@ function bindTerminalIdentity({ job, context, binding, initialize, env = process
 
   async function running() {
     let timer;
+    let observed = false;
     try {
       check(!reading);
       reading = true;
@@ -98,13 +99,17 @@ function bindTerminalIdentity({ job, context, binding, initialize, env = process
         new Promise((_, reject) => { timer = setTimeout(reject, limit); }),
         readOnce(client, app, identity.id, current, ready !== developmentSdkReady),
       ]);
+      observed = true;
       current();
       identity.scheduled(result);
       const left = verify();
       check(reading && performance.now() < end);
       return left;
     } catch {
-      failed = true;
+      // A missing scheduler reply cannot authorize another command. The
+      // monitor may still have to contain an already bound leg. Explicit
+      // contradictions and local identity failures remain terminal.
+      if (observed || target !== 'demo_call_watch') failed = true;
       check(false);
     } finally {
       clearTimeout(timer);
@@ -114,12 +119,15 @@ function bindTerminalIdentity({ job, context, binding, initialize, env = process
   return Object.freeze({ id: identity.id, verify, running });
 }
 
-function createTerminalIdentity(options) {
+function createIdentity(target, options) {
   try {
     const optional = ['env', 'now', 'ready', 'version'].filter(name => Object.hasOwn(options, name));
     exact(options, ['job', 'context', 'binding', 'initialize', ...optional]);
-    return bindTerminalIdentity(options);
+    return bindTerminalIdentity(target, options);
   } catch { check(false); }
 }
 
-module.exports = { createTerminalIdentity };
+module.exports = {
+  createTerminalIdentity: options => createIdentity('demo_terminal_check', options),
+  createMonitorIdentity: options => createIdentity('demo_call_watch', options),
+};

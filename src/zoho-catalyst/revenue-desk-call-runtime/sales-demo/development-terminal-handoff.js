@@ -13,16 +13,63 @@ const INTERVAL_MS = 500;
 const RESERVE_MS = 15_000;
 const CONFIRM_MS = 1500;
 const COMMAND_STAGES = new Map([['answer', 'terminal_answer'], ['ai_assistant_start', 'terminal_start']]);
+const MONITOR_STAGES = new Map([['answer', 'monitor_answer'], ['ai_assistant_start', 'monitor_start']]);
 
 // The signed decision binds one prestarted Function Job. This protocol
 // never submits a Job from a webhook. It only transfers a complete set of
 // immutable observations to a separately verified, already running worker.
 function terminalHandoff(settings, requirePermit, worker) {
+  const terminal = jobHandoff(settings, requirePermit, worker, false);
+  if (worker || !settings.monitor) return terminal;
+  // A monitored visit needs two independent live replies to the same
+  // command. Neither Job may acknowledge for its peer or extend its clock.
+  const monitor = jobHandoff(settings, requirePermit, undefined, true);
+  return Object.freeze({
+    observe: terminal.observe,
+    requirePickup: terminal.requirePickup,
+    bindAnswer(progress, target) {
+      const { visitKey, revision } = settings.selector;
+      return progress.save(progress.address(visitKey, revision), 'monitor_leg', target);
+    },
+    async recordContainment(progress, key, identity, stamp) {
+      const { visitKey, revision } = settings.selector;
+      const address = progress.address(visitKey, revision);
+      const target = await progress.load(address, 'monitor_leg');
+      check(target?.key === key && target.identity === identity && stamp.at >= target.initiatedAt);
+      const approval = await progress.load(address, 'monitor_answer');
+      check(approval?.action === 'answer' && approval.owner === target.owner && approval.binding === target.binding);
+      const assigned = await progress.load(address, 'assigned');
+      check(assigned === null || (assigned === key && (await progress.load(key, 'blocked')
+        || await progress.load(key, 'disconnect'))));
+      // This separate fact can stop polling. It cannot supply a missing
+      // business outcome or make an incomplete call eligible for settlement.
+      await progress.save(key, 'monitor_hangup', { ...stamp, identity, owner: target.owner });
+    },
+    async confirmCommand(...args) {
+      const [settle, watch] = await Promise.all([terminal.confirmCommand(...args), monitor.confirmCommand(...args)]);
+      check(settle.proof.job !== watch.proof.job);
+      return Object.freeze({ settle, watch });
+    },
+    async requireReady(progress, proof) {
+      const checks = await Promise.all([terminal.requireReady(progress, proof?.settle),
+        monitor.requireReady(progress, proof?.watch)]);
+      return () => checks.forEach(current => current());
+    },
+  });
+}
+
+function monitorHandoff(settings, requirePermit, supervisor) {
+  return jobHandoff(settings, requirePermit, supervisor, true);
+}
+
+function jobHandoff(settings, requirePermit, worker, monitoring) {
   const { selector, permit, terminal, now } = settings;
   const { projectId, operator, visitKey, revision } = selector;
-  const { poolId, functionId, jobName, opensAt, expiresAt } = terminal;
+  const { poolId, functionId, jobName, opensAt, expiresAt } = monitoring ? settings.monitor : terminal;
+  const stages = monitoring ? MONITOR_STAGES : COMMAND_STAGES;
+  const workerStage = monitoring ? 'monitor_worker' : 'terminal_worker';
   const { maxCallMs } = settings.telnyx.watchdog;
-  const decision = keyedDigest(settings.keySecret, 'demo-terminal/1', [
+  const decision = keyedDigest(settings.keySecret, monitoring ? 'demo-monitor/1' : 'demo-terminal/1', [
     projectId, operator, visitKey, revision, poolId, functionId, jobName, opensAt, expiresAt,
     permit.rowId, permit.review.sourceRevision, permit.review.decisionDigest,
   ]);
@@ -33,7 +80,7 @@ function terminalHandoff(settings, requirePermit, worker) {
   }
 
   async function owner(progress, address) {
-    const saved = await progress.load(address, 'terminal_worker');
+    const saved = await progress.load(address, workerStage);
     exact(saved, ['decision', 'job', 'nonce', 'startedAt', 'until']);
     check(Number.isSafeInteger(saved.startedAt) && saved.startedAt >= opensAt && saved.startedAt <= current()
       && Number.isSafeInteger(saved.until) && saved.until > saved.startedAt && saved.until <= expiresAt
@@ -68,7 +115,7 @@ function terminalHandoff(settings, requirePermit, worker) {
   // The worker observes that fresh UUID in a sealed pair. A previous visit
   // reservation, a previous command or a cold replay cannot answer for it.
   async function confirmCommand(progress, action, id, binding, signal, withinDeadline) {
-    const stage = COMMAND_STAGES.get(action);
+    const stage = stages.get(action);
     check(stage && !worker);
     const address = progress.address(visitKey, revision);
     const end = performance.now() + CONFIRM_MS;
@@ -142,24 +189,27 @@ function terminalHandoff(settings, requirePermit, worker) {
   }
   if (!worker) return Object.freeze({ observe, requirePickup, requireReady, confirmCommand });
 
-  async function acknowledge(progress, address, claim, action) {
-    const command = await progress.command(visitKey, action);
+  async function acknowledge(progress, address, claim, action, onAttempt, observation) {
+    const command = observation?.command ?? await progress.command(visitKey, action);
     if (command === null) return false;
     const winner = await owner(progress, address);
     check(Object.keys(claim).every(key => claim[key] === winner[key]));
     await requirePermit(undefined, true);
-    const observedAt = current();
+    const observedAt = observation?.at ?? current();
     const remaining = await worker.running();
     const availableUntil = Math.min(claim.until, observedAt + remaining);
     const at = current();
-    check(at >= observedAt && at - observedAt < CONFIRM_MS && at + maxCallMs + RESERVE_MS < availableUntil);
-    await progress.save(address, COMMAND_STAGES.get(action), {
+    check(at >= observedAt && at - observedAt < CONFIRM_MS && at + maxCallMs + RESERVE_MS < availableUntil
+      && (!observation || performance.now() < observation.deadline));
+    const proof = {
       ...claim, action, owner: command.owner, binding: command.binding, observedAt, availableUntil,
-    });
+    };
+    onAttempt?.(proof);
+    await progress.save(address, stages.get(action), proof);
     return true;
   }
 
-  async function run(progress, reconcile) {
+  async function start(progress) {
     const address = progress.address(visitKey, revision);
     // A second invocation, even with identical scheduler metadata, cannot
     // inherit the right to poll or settle a previous execution.
@@ -169,7 +219,77 @@ function terminalHandoff(settings, requirePermit, worker) {
     const until = Math.min(expiresAt, startedAt + worker.verify(), startedAt + (MAX_POLLS - 1) * INTERVAL_MS);
     check(startedAt + maxCallMs + RESERVE_MS < until);
     const claim = { decision, job: worker.id, nonce: randomUUID(), startedAt, until };
-    await progress.save(address, 'terminal_worker', claim);
+    await progress.save(address, workerStage, claim);
+    return { address, claim, until };
+  }
+
+  // The observer owns no intake, notification or settlement. Once Answer
+  // can have run, a lost approval must withhold Start but leave containment
+  // available. Each tick inspects a fresh view of the same assigned leg.
+  async function watch(progress, inspect) {
+    const { address, claim, until } = await start(progress);
+    let answerProof, startPending = true, target;
+    for (let poll = 0; poll < MAX_POLLS; poll++) {
+      if (poll) await delay(INTERVAL_MS);
+      check(worker.verify() > 0 && current() < until);
+      if (!answerProof) {
+        if (poll && poll % 10 === 0) await requirePermit();
+        const command = await progress.command(visitKey, 'answer');
+        if (!command) continue;
+        target = await progress.load(address, 'monitor_leg');
+        if (!target) continue;
+        exact(target, ['key', 'identity', 'eventId', 'initiatedAt', 'owner', 'binding']);
+        check(typeof target.key === 'string' && /^call_[a-f0-9]{64}$/.test(target.key)
+          && target.binding === command.binding && target.owner === command.owner);
+        try {
+          await acknowledge(progress, address, claim, 'answer', proof => {
+            check(target.binding === proof.binding && target.owner === proof.owner);
+            answerProof = proof;
+          });
+        } catch (error) {
+          // The callback may see a committed reply even if our readback
+          // failed. Continue containment, never insert the reply twice.
+          if (!answerProof) throw error;
+        }
+        continue;
+      }
+      const { key } = target;
+      try {
+        const assigned = await progress.load(address, 'assigned');
+        check(assigned === null || assigned === key);
+        const ended = await progress.load(key, 'hangup');
+        const contained = !ended && await progress.load(key, 'monitor_hangup');
+        if (contained) check(contained.identity === target.identity && contained.owner === target.owner
+          && contained.at >= target.initiatedAt && contained.at <= current());
+        // Start requires an inspection that began after this reservation.
+        // A slow earlier poll must never approve a newly arrived command.
+        const command = assigned && !ended && !contained && startPending && await progress.command(visitKey, 'ai_assistant_start');
+        const observation = command && { command, at: current(), deadline: performance.now() + CONFIRM_MS };
+        const state = await inspect(Object.freeze({ ...target, visitKey, revision,
+          assigned: assigned === key, ended: ended !== null, contained: Boolean(contained) }));
+        if (((assigned && ended) || contained) && state === 'idle') {
+          check(await worker.running() > 0 && current() < until && same(await owner(progress, address), claim)
+            && await progress.load(address, 'assigned') === assigned && same(await progress.load(address, 'monitor_leg'), target)
+            && (contained ? same(await progress.load(key, 'monitor_hangup'), contained)
+              : same(await progress.load(key, 'hangup'), ended)));
+          return 'closed';
+        }
+        if (observation && state === 'watching') {
+          check(same(await progress.load(address, 'monitor_answer'), answerProof));
+          await acknowledge(progress, address, claim, 'ai_assistant_start', () => { startPending = false; }, observation);
+        }
+      } catch {
+        // A failed observation cannot establish health or closure. Stay on
+        // the bounded watch even when a storage read temporarily fails.
+        startPending = false;
+      }
+    }
+    return 'hold';
+  }
+  if (monitoring) return Object.freeze({ watch });
+
+  async function run(progress, reconcile) {
+    const { address, claim, until } = await start(progress);
     let key;
     let answered = false, started = false;
     for (let poll = 0; poll < MAX_POLLS; poll++) {
@@ -212,4 +332,4 @@ function terminalHandoff(settings, requirePermit, worker) {
   return Object.freeze({ run, requirePickup });
 }
 
-module.exports = { terminalHandoff };
+module.exports = { terminalHandoff, monitorHandoff };

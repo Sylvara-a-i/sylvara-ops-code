@@ -94,6 +94,8 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   const mail = progress && createMailProgress({ config, ledger, progress, step, put });
   const terminal = t.terminal;
   if (terminal) check(development && recovery && progress);
+  const { watchTarget } = t;
+  if (t.supervisor || watchTarget) check(development && recovery && progress && !terminal && !receiptOnly);
   async function read(reader, ref, Empty = PendingRead) {
     let rows;
     try { rows = await bounded(() => reader(Object.freeze(ref)), timeoutMs); }
@@ -176,7 +178,9 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   // A claim records intent only. Recovery also needs the original provider
   // acceptance and the paired leg reservation, even on a warm worker.
   async function originalAnswer(event, key) {
+    if (watchTarget) check(key === watchTarget.key);
     const { answer, legRef } = await effects.readAnsweredCall(key);
+    if (watchTarget) check(answer.visit === watchTarget.visitKey && answer.revision === watchTarget.revision);
     if (event) check(answer.identity === identity(event) && legRef === seal('leg', event.legId)
       && (event.at === undefined || answer.commandAt <= event.at));
     check(answer.release === release && answer.acknowledgedAt <= now());
@@ -438,6 +442,11 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     if (handoff && action === 'answer') {
       const init = step(key, 'call.initiated');
       try {
+        // A process may disappear after the carrier answers but before
+        // storing its receipt. The independent observer needs the original
+        // sealed identity before it can acknowledge this command.
+        if (terminal?.bindAnswer) await terminal.bindAnswer(progress, { key, identity: init.identity,
+          eventId: init.id, initiatedAt: init.at, owner: id, binding });
         await dispatch(event, action, id, params, beforePost);
         await effects.requireOpen(stopKey(event));
         await effects.recordAnswer({ callKey: key, legRef: seal('leg', event.legId), answer: {
@@ -447,10 +456,15 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
           commandAt: step(key, 'command.answer').at, acknowledgedAt: now(),
         } });
       } catch (error) {
-        await disconnect(event, key, true);
+        await disconnect(event, key, !terminal?.bindAnswer);
         throw error;
       }
-      await progress.save(progress.address(init.visit, revision), 'assigned', key);
+      try {
+        await progress.save(progress.address(init.visit, revision), 'assigned', key);
+      } catch (error) {
+        if (terminal?.bindAnswer) await disconnect(event, key);
+        throw error;
+      }
       return;
     }
     const result = await dispatch(event, action, id, params, beforePost);
@@ -780,6 +794,14 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
           restored = await recover(key, event, terminal);
         }
         catch (error) {
+          // The normal path must reject a blocked or incomplete assignment.
+          // Keep a signed hangup usable only for physical containment.
+          if (type === 'call.hangup' && terminal?.recordContainment) {
+            await terminal.recordContainment(progress, key, identity(event), {
+              id, at, digest: seal('event', JSON.stringify(payload)),
+            });
+            return 'stopped';
+          }
           // A signed digit may beat the answer receipt. Inhibit only the
           // reserved leg so a delayed acknowledgment cannot permit playback.
           if (type === 'call.dtmf.received') await effects.stopReservedLeg(stopKey(event), seal('leg', event.legId));
@@ -993,15 +1015,37 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       command, playing: Boolean(playback) });
   }
 
+  // Without an accepted Answer we can only contain the original reserved
+  // leg. Recompute the signed command binding, compare both durable owners
+  // and fail if an assignment appeared while the carrier was being read.
+  async function reservedDeadline(leg, key) {
+    const { identity: original, initiatedAt, eventId, owner, binding, visitKey, revision } = watchTarget;
+    check(key === watchTarget.key && identity(leg) === original && Number.isSafeInteger(initiatedAt)
+      && initiatedAt <= now() && binding === seal('command', 'answer', key, original, visitKey, release,
+        eventId, initiatedAt, '{}'));
+    const command = await progress.command(visitKey, 'answer');
+    check(command?.owner === owner && command.binding === binding);
+    await effects.requireAnswerReservation({ visitKey, callKey: key, legRef: seal('leg', leg.legId) });
+    check(await progress.load(progress.address(visitKey, revision), 'assigned') === null);
+    return initiatedAt + watchdog.maxStepMs;
+  }
+
   async function evaluate(leg) {
     if (progress) {
       const key = callKey(leg);
+      if (watchTarget && !watchTarget.assigned) {
+        await reservedDeadline(leg, key);
+        return () => reservedDeadline(leg, key);
+      }
       // Establish the stored session, leg and control binding before
       // asking the provider about this particular control handle.
       await originalAnswer(leg, key);
       return async bounds => {
         const { answer, legRef } = await originalAnswer(leg, key);
         if (await progress.load(key, 'hangup') || await progress.load(key, 'disconnect')) return null;
+        // Intermediate playback or intake evidence can be incomplete.
+        // It cannot extend the original independently verified call bound.
+        if (watchTarget && now() >= answer.initiatedAt + bounds.maxCallMs) return 0;
         if (await progress.load(key, 'blocked')) return 0;
         let plan;
         try {
@@ -1037,7 +1081,8 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     const id = randomUUID();
     if (progress) {
       const key = callKey(leg);
-      await originalAnswer(leg, key);
+      if (watchTarget && !watchTarget.assigned) check(now() >= await reservedDeadline(leg, key));
+      else await originalAnswer(leg, key);
       if (await progress.load(key, 'hangup') || !await progress.save(key, 'disconnect', id)) return;
       // The monitor can be a new process after the original visit closed.
       // Its one-shot disconnect must survive loss of the local journal.
@@ -1064,7 +1109,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     settings: watchdog, connectionId, timeoutMs, now, evaluate, stop,
     // An empty worker cache cannot certify that every shared answer has
     // a signed terminal event. Hold until the full journal is reconciled.
-    unresolved: progress ? () => true : voice.unresolved,
+    unresolved: progress ? () => !watchTarget?.ended && !watchTarget?.contained : voice.unresolved,
   });
   let tablet;
   if (t.tablet) {
@@ -1075,6 +1120,13 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   // Only a readResult projection is available to the receipt worker. It may
   // persist a verified inbox observation, never bind a visit or drive a call.
   if (receiptOnly) return Object.freeze({ tablet: Object.freeze({ readResult: tablet.readResult }) });
+  if (t.supervisor) return Object.freeze({ watchVisit: inspect => t.supervisor.watch(progress, inspect) });
+  if (watchTarget) return Object.freeze({ async inspect() {
+    // Closure requires a signed hangup for the assigned call or a separate
+    // containment receipt for its original reservation. Absence alone holds.
+    if (watchTarget.ended) await originalAnswer(null, watchTarget.key);
+    return inspect();
+  } });
   if (terminal?.run) return Object.freeze({ settleVisit: () => terminal.run(progress, reconcileTerminal) });
   return Object.freeze({ receive, tool, ...(inspect ? { inspect } : {}), ...(tablet ? { tablet } : {}),
     ...(recovery ? { reconcileTerminal } : {}) });

@@ -66,6 +66,8 @@ OPERATOR_SOURCES = (SOURCES - {ENTRY}) | VISIT_SOURCES | {
 # The linked reader is a library, never a replacement entry for --operator.
 # It replays the original evidence locally, including the SQLite schema.
 LINKED_READER = "sales-demo/development-linked-operator.js"
+LINKED_ENTRY = "sales-demo/development-linked-operator-entry.js"
+PRIVATE_DISPLAY = "sales-demo/private-display-host.js"
 ALIAS_HOST = "sales-demo/development-alias-host.js"
 ASSIGNMENT_HOST = "sales-demo/development-assignment.js"
 VOICE_HOST = "sales-demo/development-voice-host.js"
@@ -106,11 +108,13 @@ VOICE_HOST_SOURCES = CALL_SOURCES | {
     VOICE_HOST, VOICE_MAIL, VOICE_COMMANDS, VOICE_PERMIT, TELNYX_HEADER, TELNYX_INVENTORY,
     TERMINAL_HANDOFF,
 }
-# Only the private settlement worker may resolve its executing Job.
-# Keep it out of the public callback and all historical diagnostic entries.
+# Settlement and monitoring have separate private entries. Neither belongs
+# in the callback, the display or the historical diagnostic entries.
 TERMINAL_JOB = "sales-demo/development-job/terminal.js"
+MONITOR_JOB = "sales-demo/development-job/monitor.js"
 TERMINAL_IDENTITY = "sales-demo/development-job/terminal-identity.js"
 TERMINAL_JOB_SOURCES = VOICE_HOST_SOURCES | {TERMINAL_JOB, TERMINAL_IDENTITY, JOB_IDENTITY}
+MONITOR_JOB_SOURCES = VOICE_HOST_SOURCES | {MONITOR_JOB, TERMINAL_IDENTITY, JOB_IDENTITY}
 REPLAY_SOURCES = CALL_SOURCES | {
     "sales-demo/alias-arrival.js", "sales-demo/alias-challenge.js", "sales-demo/alias-event.js",
     "sales-demo/development-receipt-reader.js", TELNYX_HEADER, TELNYX_INVENTORY,
@@ -153,9 +157,12 @@ def unique(pairs):
     return dict(pairs)
 
 
-def package_target(operator, progress, enrollment=False, mail_connection=False, reader=False):
+def package_target(operator, progress, enrollment=False, mail_connection=False, reader=False, linked_operator=False):
     """Keep each entry, private import and reviewed dependency set together."""
-    check(sum((operator, progress, enrollment, mail_connection, reader)) <= 1, "Choose one Development target.")
+    check(sum((operator, progress, enrollment, mail_connection, reader, linked_operator)) <= 1,
+          "Choose one Development target.")
+    if linked_operator:
+        return OPERATOR, LINKED_ENTRY, "./linked-operator-binding.json", LINKED_SOURCES | {LINKED_ENTRY}
     if reader:
         return PROGRESS, READER_ENTRY, "./reader-binding.json", LINKED_SOURCES | {READER_ENTRY, JOB_IDENTITY}
     if mail_connection:
@@ -210,8 +217,14 @@ def validate_enrollment(data):
           "Enrollment must expire within the next two hours.")
 
 
-def validate_binding(data, operator=False, progress=False, enrollment=False, mail_connection=False, reader=False):
-    package_target(operator, progress, enrollment, mail_connection, reader)
+def validate_binding(data, operator=False, progress=False, enrollment=False, mail_connection=False, reader=False,
+                     linked_operator=False):
+    package_target(operator, progress, enrollment, mail_connection, reader, linked_operator)
+    if linked_operator:
+        check(isinstance(data, dict) and set(data) == {"operator", "hostSha256"}
+              and isinstance(data["hostSha256"], str) and re.fullmatch(r"[0-9a-f]{64}", data["hostSha256"]),
+              "Expected a private operator and a reviewed host digest.")
+        return validate_binding(data["operator"], operator=True)
     if mail_connection or reader:
         common = {"projectId", "poolId", "functionId", "jobName", "opensAt", "expiresAt"}
         extra = {"job", "requestId", "requestOwner"} if reader else {"connectionLinkName"}
@@ -268,10 +281,29 @@ def validate_binding(data, operator=False, progress=False, enrollment=False, mai
               "Binding must expire within the next two hours.")
 
 
-def source_files(operator=False, progress=False, enrollment=False, mail_connection=False, reader=False):
+def source_files(operator=False, progress=False, enrollment=False, mail_connection=False, reader=False,
+                 linked_operator=False):
     """Fail on dependency drift instead of automatically expanding the deployment."""
-    _, entry, binding, sources = package_target(operator, progress, enrollment, mail_connection, reader)
-    return collect_sources(entry, binding, sources, operator or progress or enrollment or mail_connection or reader)
+    _, entry, binding, sources = package_target(operator, progress, enrollment, mail_connection, reader, linked_operator)
+    return collect_sources(entry, binding, sources,
+                           operator or progress or enrollment or mail_connection or reader or linked_operator)
+
+
+def private_display_host(digest):
+    """Only the separately reviewed source may complete the linked assembly. Never execute it here."""
+    path = safe(PRIVATE / "linked-operator" / "private-display-host.js")
+    check(path.is_file() and 0 < path.stat().st_size <= 65536, "Missing reviewed private display host.")
+    raw = path.read_bytes()
+    check(hashlib.sha256(raw).hexdigest() == digest, "Private display host differs from the reviewed source.")
+    source = raw.decode("utf-8")
+    imports = re.findall(r"""\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)""", source)
+    check(len(imports) == len(re.findall(r"\brequire\s*\(", source))
+          and set(imports) <= {"node:crypto", "node:https", "node:util"}
+          and not re.search(r"\bimport\s*\(", source) and "resolveReader" in source,
+          "Unexpected private display dependency or export.")
+    node, env = build_node()
+    subprocess.run([node, "--check", "-"], input=raw, env=env, capture_output=True, timeout=10, check=True)
+    return raw
 
 
 def linked_reader_files():
@@ -297,6 +329,11 @@ def voice_host_files():
 def terminal_job_files():
     """Collect the separate settlement library without a trigger, manifest or private binding."""
     return collect_sources(TERMINAL_JOB, None, TERMINAL_JOB_SOURCES, True)
+
+
+def monitor_job_files():
+    """Collect the private observer without an installation, schedule or grant."""
+    return collect_sources(MONITOR_JOB, None, MONITOR_JOB_SOURCES, True)
 
 
 def voice_mail_source(data):
@@ -329,7 +366,7 @@ def collect_sources(entry, binding, sources, allow_transport):
             continue
         check(name in sources, "Unreviewed Development dependency.")
         files[name] = linked_source(name)
-        if entry in (VOICE_HOST, TERMINAL_JOB) and name == VOICE_MAIL:
+        if entry in (VOICE_HOST, TERMINAL_JOB, MONITOR_JOB) and name == VOICE_MAIL:
             files[name] = voice_mail_source(files[name])
         if name.endswith(".js"):
             js = files[name].decode()
@@ -337,12 +374,16 @@ def collect_sources(entry, binding, sources, allow_transport):
             check(len(imports) == len(re.findall(r"\brequire\s*\(", js)), "Dynamic import refused.")
             if name == entry and binding is not None:
                 check(imports.count(binding) == 1, "Missing or duplicate private binding.")
+            if name == entry == LINKED_ENTRY:
+                check(imports.count("./private-display-host.js") == 1, "Missing or duplicate private display host.")
+                imports.remove("./private-display-host.js")
             if name == TRANSPORT:
                 check(allow_transport
                       and {dep for dep in imports if dep.startswith("zcatalyst-sdk-node/")} == TRANSPORT_SDK,
                       "Unreviewed SDK transport dependency.")
             if name == "sales-demo/ledger.js" and entry in (
-                    LINKED_READER, READER_ENTRY, ALIAS_HOST, ASSIGNMENT_HOST, VOICE_HOST, TERMINAL_JOB):
+                    LINKED_READER, LINKED_ENTRY, READER_ENTRY, ALIAS_HOST, ASSIGNMENT_HOST,
+                    VOICE_HOST, TERMINAL_JOB, MONITOR_JOB):
                 check("join(__dirname, 'schema.sql')" in js, "Stale receipt schema dependency.")
                 pending.append(RECEIPT_SCHEMA)
             if name == TABLET:
@@ -362,9 +403,10 @@ def collect_sources(entry, binding, sources, allow_transport):
     return files
 
 
-def add_manifest(files, operator=False, progress=False, enrollment=False, mail_connection=False, reader=False):
-    name, entry, _, _ = package_target(operator, progress, enrollment, mail_connection, reader)
-    kind = "advancedio" if operator or enrollment else "job"
+def add_manifest(files, operator=False, progress=False, enrollment=False, mail_connection=False, reader=False,
+                 linked_operator=False):
+    name, entry, _, _ = package_target(operator, progress, enrollment, mail_connection, reader, linked_operator)
+    kind = "advancedio" if operator or enrollment or linked_operator else "job"
     entry = entry.removesuffix("/index.js")
     raw = safe(LOCK).read_bytes().replace(b"\r\n", b"\n")
     check(hashlib.sha256(raw).hexdigest() == LOCK_SHA256, "SDK lock changed. Review required.")
@@ -381,8 +423,9 @@ def add_manifest(files, operator=False, progress=False, enrollment=False, mail_c
     return lock
 
 
-def package(files, stage, operator=False, progress=False, enrollment=False, mail_connection=False, reader=False):
-    lock = add_manifest(files, operator, progress, enrollment, mail_connection, reader)
+def package(files, stage, operator=False, progress=False, enrollment=False, mail_connection=False, reader=False,
+            linked_operator=False):
+    lock = add_manifest(files, operator, progress, enrollment, mail_connection, reader, linked_operator)
     for name, content in files.items():
         path = stage / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -418,17 +461,17 @@ def package(files, stage, operator=False, progress=False, enrollment=False, mail
             path.unlink()  # Smoke-test the filtered temporary package, without binding.
     smoke = ("if (typeof require('./index') !== 'function' || "
              "typeof require('zcatalyst-sdk-node').initialize !== 'function') process.exit(1);")
-    if operator or progress or enrollment or mail_connection or reader:
+    if operator or progress or enrollment or mail_connection or reader or linked_operator:
         smoke += f"for (const path of {json.dumps(sorted(TRANSPORT_SDK))}) require(path);"
     if mail_connection or reader:
         # Both services are loaded lazily. Use the SDK's current job() method.
         smoke += ("if (typeof require('zcatalyst-sdk-node/lib/job-scheduling/index').JobScheduling"
                   ".prototype.job !== 'function' || typeof require('zcatalyst-sdk-node/lib/job-scheduling/job')"
                   ".default.prototype.getJob !== 'function') process.exit(1);")
-    if mail_connection:
+    if mail_connection or linked_operator:
         smoke += ("if (typeof require('zcatalyst-sdk-node/lib/connections/connections').Connections"
                   ".prototype.getConnectionCredentials !== 'function') process.exit(1);")
-    if reader:
+    if reader or linked_operator:
         smoke += ("if (typeof require('zcatalyst-sdk-node/lib/zcql/zcql').ZCQL"
                   ".prototype.executeZCQLQuery !== 'function') process.exit(1);")
     run(node, "--no-global-search-paths", "--permission", "--allow-fs-read=*", "-e", smoke)
@@ -438,6 +481,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--operator", action="store_true", help="Build demo_operator instead of the request Job.")
+    target.add_argument("--linked-operator", action="store_true", help="Build demo_operator with a pinned private reader.")
     target.add_argument("--progress", action="store_true", help="Build the private demo_progress_check Job.")
     target.add_argument("--reader", action="store_true", help="Build a read-only check on demo_progress_check.")
     target.add_argument("--enrollment", action="store_true", help="Build the private demo_mail enrollment function.")
@@ -452,11 +496,14 @@ def main():
     binding = safe(args.binding)
     check(binding.is_file() and binding.stat().st_size <= 1024, "Invalid binding file.")
     data = json.loads(binding.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
-    modes = (args.operator, args.progress, args.enrollment, args.mail_connection, args.reader)
+    modes = (args.operator, args.progress, args.enrollment, args.mail_connection, args.reader, args.linked_operator)
     validate_binding(data, *modes)
     files = source_files(*modes)
+    host = private_display_host(data["hostSha256"]) if args.linked_operator else None
     with tempfile.TemporaryDirectory() as folder:
         package(files, safe(Path(folder)), *modes)
+    if host is not None:
+        files[PRIVATE_DISPLAY] = host
     _, entry, private_import, _ = package_target(*modes)
     binding_path = posixpath.normpath(posixpath.join(posixpath.dirname(entry), private_import))
     files[binding_path] = encode(data)

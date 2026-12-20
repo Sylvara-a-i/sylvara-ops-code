@@ -55,13 +55,18 @@ function voicePermitProposal(settings, review) {
   const a = mail.approval;
   // Old grants never authorize a scheduler or the additional storage reads.
   const extra = [];
-  if (Object.hasOwn(settings, 'terminal')) {
-    const job = settings.terminal;
+  function bindJob(job, target, mode) {
     exact(job, ['projectId', 'poolId', 'functionId', 'jobName', 'opensAt', 'expiresAt']);
     check(Object.isFrozen(job) && job.projectId === projectId && job.opensAt === opensAt
       && job.expiresAt === expiresAt && [job.poolId, job.functionId].every(id => typeof id === 'string' && ID.test(id))
       && typeof job.jobName === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,19}$/.test(job.jobName));
-    extra.push(['demo_terminal_check', 'settle_visit', job.poolId, job.functionId, job.jobName]);
+    extra.push([target, mode, job.poolId, job.functionId, job.jobName]);
+  }
+  if (Object.hasOwn(settings, 'terminal')) bindJob(settings.terminal, 'demo_terminal_check', 'settle_visit');
+  if (Object.hasOwn(settings, 'monitor')) {
+    check(Object.hasOwn(settings, 'terminal') && settings.monitor.functionId !== settings.terminal.functionId
+      && settings.monitor.jobName !== settings.terminal.jobName);
+    bindJob(settings.monitor, 'demo_call_watch', 'watch_visit');
   }
   const commitment = digest('decision', [review.sourceRevision, review.decisionDigest, permit, terms, origin,
     providerKey(t.publicKey), t.assistantId, t.assistantVersionId, t.model, t.templateRevision, t.noticeMediaName, t.noticeVersion,

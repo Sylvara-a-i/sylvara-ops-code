@@ -1,5 +1,27 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Monitor one private visit and connect the iPad display
+
+The demo owner added an optional [independent call monitor](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#independent-call-monitor)
+and a separate [linked operator build](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#connecting-the-display).
+The monitor and settlement worker each have to confirm Answer and assistant
+start. A blocked call can close the watch on a matched signed hangup and
+an empty carrier listing without releasing a request. The authenticated
+operator retains Stop when a display reader is unavailable.
+
+Synthetic checks covered lost acknowledgments, withdrawal, incomplete
+playback and independent confirmation of a single request and notification
+claim. No private reader, monitor or carrier route was installed. Verify
+role separation, both Jobs, command deadlines, cost, physical disconnect,
+independent receipt and an actual iPad result before release. Keep the
+practice installation and rollback route.
+
+The onboarding owner stopped before matching the original assisted
+submission. Development table permissions showed no read-only role.
+The paired test readers do not establish access to the original CRM
+organization. Resume only with qualified access to both original sources.
+No signed Form 2 proof, issuance or CRM change followed.
+
 ## December 20, 2026 — Stage the first reconciled report summary
 
 The reporting owner connected the [verified Analytics import](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#stage-the-first-crm-report-summary-after-the-final-import)

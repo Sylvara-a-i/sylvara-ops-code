@@ -1976,7 +1976,13 @@ test('a private Development voice worker joins signed calls, multipart submissio
   function display() {
     const target = managedDisplay(fixture);
     clients.push(managedInventory(fixture, target, 'development_receipt_v04'));
-    return target.open();
+    const { host } = target;
+    return createDevelopmentLinkedOperator({ enabled: true, binding: host.binding, env: host.env, now: host.now,
+      resolveReader(selector, signal) {
+        assert.deepEqual(selector, host.telnyx.readback.selector);
+        signal.throwIfAborted();
+        return host;
+      } }, { initialize: fixture.device.initialize, ready: () => true });
   }
   const waiting = await linkedPage(display(), '/request');
   assert.ok(waiting.body.includes(finalNumber));
@@ -2302,6 +2308,36 @@ function managedDisplay(fixture) {
   const open = () => createDevelopmentLinkedOperator(target.host, { initialize: fixture.device.initialize, ready: () => true });
   return { ...target, open };
 }
+
+test('an authenticated linked operator lazily resolves only the assigned display on each request', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true });
+  const display = managedDisplay(fixture);
+  const client = managedInventory(fixture, display, 'development_receipt_v04');
+  captureVoiceTransport(t, fixture.f, undefined, [client]);
+  const { host } = display;
+  const { binding, env, now } = host;
+  const attempts = fixture.f.provider.state.attempts.length;
+  const lookups = [];
+  const operator = createDevelopmentLinkedOperator({ enabled: true, binding, env, now,
+    async resolveReader(selector, signal) {
+      assert.ok(Object.isFrozen(selector) && !signal.aborted);
+      lookups.push(selector);
+      return host;
+    } }, { ready: () => true, initialize: fixture.device.initialize });
+  assert.equal(lookups.length, 0);
+  const page = await linkedPage(operator, '/request');
+  assert.equal(page.statusCode, 200);
+  assert.ok(page.body.includes(finalNumber));
+  assert.doesNotMatch(page.body, /555-?0107|Received by Sylvara/);
+  assert.deepEqual(lookups, [host.telnyx.readback.selector]);
+  client.revoked = true;
+  const stale = await linkedPage(operator, '/request');
+  assert.equal(stale.statusCode, 200);
+  assert.match(stale.body, /Request verification on hold/);
+  assert.doesNotMatch(stale.body, /5550109|Fictional slow drain/);
+  assert.equal(lookups.length, 2);
+  assert.equal(fixture.f.provider.state.attempts.length, attempts);
+});
 
 test('managed inventory withholds the request when the account, visit or read access changes', async t => {
   const fixture = await callbackRequest(t, { aliasOnly: true });
@@ -5750,18 +5786,22 @@ test('the office deadline stops a delayed check and cannot convert a late observ
 
 // The Job and signed callback open independent workers against the same
 // synthetic assignment and effect journal. The scheduler supplies identity.
-function settlementJob({ settings }, f) {
+function settlementJob({ settings }, f, monitor = false) {
   const { createTerminalJob } = require('./development-job/terminal');
-  const { projectId, poolId, functionId, jobName } = settings.terminal;
+  const { createMonitorJob } = require('./development-job/monitor');
+  const createJob = monitor ? createMonitorJob : createTerminalJob;
+  const { projectId, poolId, functionId, jobName } = monitor ? settings.monitor : settings.terminal;
+  const jobId = monitor ? '78' : '77';
   const project = { id: projectId, environment: 'Development' };
   const pool = { id: poolId, type: 'Function' };
-  const params = { mode: 'settle_visit' };
+  const params = { mode: monitor ? 'watch_visit' : 'settle_visit' };
   const meta = { params, source_type: 'API', target_type: 'Function', jobpool_id: poolId,
-    job_config: { number_of_retries: 0 }, target_details: { id: functionId, target_name: 'demo_terminal_check' } };
-  const details = { job_id: '77', parent_job_id: '77', retried_count: null, job_meta_details: meta };
+    job_config: { number_of_retries: 0 },
+    target_details: { id: functionId, target_name: monitor ? 'demo_call_watch' : 'demo_terminal_check' } };
+  const details = { job_id: jobId, parent_job_id: jobId, retried_count: null, job_meta_details: meta };
   const job = { getAllJobParams: () => params, getProjectDetails: () => project, getJobpoolDetails: () => pool,
     getJobMetaDetails: () => meta, getJobDetails: () => details };
-  const record = { job_id: '77', parent_job_id: '77', retried_count: 0, job_status: 'RUNNING',
+  const record = { job_id: jobId, parent_job_id: jobId, retried_count: 0, job_status: 'RUNNING',
     job_meta_details: { ...structuredClone(meta), id: '99', job_name: jobName, headers: {},
       jobpool_details: { ...pool, project_details: project }, source_details: { source_name: 'API' } } };
   const state = { record, reads: 0, closes: [], remaining: 120000, inserts: [] };
@@ -5777,7 +5817,7 @@ function settlementJob({ settings }, f) {
       state.onRead?.(state.reads);
       return structuredClone(record);
     } }) }) };
-  const handler = createTerminalJob(settings, { ready: () => true, version: '24.24.0',
+  const handler = createJob(settings, { ready: () => true, version: '24.24.0',
     insert(target, row, ...args) {
       state.inserts.push(row.OPERATION_KEY);
       return f.provider.insert(target, row, ...args);
@@ -5790,12 +5830,14 @@ function settlementJob({ settings }, f) {
   return Object.assign(state, { run: () => handler(job, context) });
 }
 
-async function settlementFixture(t) {
+async function settlementFixture(t, monitored = false) {
   const worker = await unassignedWorker(t, undefined, true);
   const voice = privateVoice(worker);
   const client = managedInventory(worker, voice, 'development_voice_v04');
   voice.settings.terminal = Object.freeze({ projectId: '101', poolId: '22', functionId: '33',
     jobName: 'test_settlement', opensAt: NOW, expiresAt: NOW + 120000 });
+  if (monitored) voice.settings.monitor = Object.freeze({ ...voice.settings.terminal,
+    functionId: '34', jobName: 'test_watch' });
   const decision = signedDecision(voice);
   captureVoiceTransport(t, worker.f, undefined, [client]);
   worker.voice = voice.open();
@@ -5825,13 +5867,188 @@ async function settlementFixture(t) {
     assert.ok(!f.provider.rows.has(answer));
     return { done };
   }
-  return { f, voice, decision, scheduler, start, init, post, owner, command, proofs };
+  const supervisor = monitored && settlementJob(voice, f, true);
+  const watchOwner = callOperation(projectId, 'progress/monitor_worker', address);
+  async function startWatch() {
+    const ready = Promise.withResolvers();
+    f.provider.state.onRead = key => {
+      if (key === answer && f.provider.rows.has(watchOwner)) ready.resolve(true);
+    };
+    const done = supervisor.run();
+    t.after(async () => { supervisor.remaining = 0; await done; });
+    assert.equal(await Promise.race([ready.promise, done]), true);
+    delete f.provider.state.onRead;
+    return { done };
+  }
+  return { f, voice, decision, scheduler, start, init, post, owner, command, proofs,
+    supervisor, startWatch, watchOwner, watch: worker.watch,
+    watchAnswer: callOperation(projectId, 'progress/monitor_answer', address) };
 }
 
-async function beforeAssistant(t, onStarted) {
-  const fixture = await settlementFixture(t);
+test('monitored pickup requires its own signed Job and independent command reply', async t => {
+  for (const fault of ['missing', 'wrong function', 'retry', 'stopped']) await t.test(fault, async child => {
+    const { f, scheduler, supervisor, startWatch, start, init, post } = await settlementFixture(child, true);
+    await start();
+    if (fault === 'stopped') {
+      const { done } = await startWatch();
+      supervisor.remaining = 0;
+      await done;
+    } else if (fault !== 'missing') {
+      if (fault === 'retry') supervisor.record.retried_count = 1;
+      else supervisor.record.job_meta_details.target_details.target_name = 'demo_terminal_check';
+      await supervisor.run();
+    }
+    if (fault !== 'missing') assert.deepEqual(supervisor.closes, [['failure']]);
+    assert.ok([409, 503].includes(await post(init)));
+    // A spent reservation still permits the one defensive disconnect.
+    assert.deepEqual(f.commands.map(c => c.action), fault === 'stopped' ? ['hangup'] : []);
+    assert.equal(f.state.submitted.length, 0);
+    scheduler.remaining = 0;
+  });
+});
+
+test('monitored AI start requires a fresh second reply and cannot replay a missed approval', async t => {
+  for (const offline of [true, false]) await t.test(offline ? 'exited' : 'running', async child => {
+    const { f, supervisor, startWatch, start, init, post, voice } = await settlementFixture(child, true);
+    await start();
+    const { done } = await startWatch();
+    assert.equal(await post(init), 200);
+    assert.equal(await post(f.packet('answered', 100)), 200);
+    assert.equal(await post(f.packet('playback.started', 200, noticeStart)), 200);
+    assert.equal(await post(f.packet('playback.ended', 5300, f.playback)), 200);
+    assert.equal(await post(f.packet('dtmf.received', 5500, { digit: '1' })), 200);
+    if (offline) {
+      supervisor.remaining = 0;
+      await done;
+    }
+    const packet = f.packet('gather.ended', 6700, f.gathered());
+    assert.equal(await post(packet), offline ? 409 : 200);
+    if (offline) assert.equal(await post(packet, { voice: voice.open() }), 409);
+    assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'gather',
+      offline ? 'hangup' : 'ai_assistant_start']);
+    assert.equal(f.state.submitted.length, 0);
+  });
+});
+
+test('monitored pickup contains the original leg while Answer is in flight and never hangs up twice', async t => {
+  const { f, start, startWatch, init, post, watch, supervisor } = await settlementFixture(t, true);
+  await start();
+  const observer = await startWatch();
+  const entered = Promise.withResolvers();
+  const resumed = Promise.withResolvers();
+  f.state.pauseAnswer = () => { entered.resolve(true); return resumed.promise; };
+  const answering = post(init);
+  try {
+    assert.equal(await Promise.race([entered.promise, answering]), true);
+    f.state.at += watch.settings.maxStepMs + 1;
+    const pause = require('node:timers/promises').setTimeout;
+    for (let count = 0; count < 40 && f.commands.length < 2; count++) await pause(50);
+    assert.deepEqual(f.commands.map(c => c.action), ['answer', 'hangup']);
+  } finally {
+    resumed.resolve();
+  }
+  assert.equal(await answering, 409);
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'hangup']);
+  assert.ok(!f.provider.state.attempts.includes('answer_receipt'));
+  assert.equal(await post(f.hangup()), 200);
+  watch.state.data = [];
+  await waitForClosure(observer, supervisor);
+  assert.ok(!f.provider.state.attempts.includes('request'));
+  assert.equal(f.state.submitted.length, 0);
+});
+
+async function waitForClosure(observer, supervisor) {
+  const timer = AbortSignal.timeout(4000);
+  await Promise.race([observer.done, new Promise(resolve => timer.addEventListener('abort', resolve, { once: true }))]);
+  assert.deepEqual(supervisor.closes, [['success']]);
+}
+
+test('monitored pickup survives a lost proof readback and a temporary audit outage', async t => {
+  const { f, decision, startWatch, start, init, post, watchAnswer } = await settlementFixture(t, true);
+  await start();
+  await startWatch();
+  let lost = false;
+  f.provider.state.onRead = key => {
+    if (key === watchAnswer && f.provider.rows.has(key) && !lost) {
+      lost = true;
+      throw new Error('synthetic monitor read unavailable');
+    }
+  };
+  assert.equal(await post(init), 200);
+  assert.ok(lost);
+  const pause = require('node:timers/promises').setTimeout;
+  f.provider.state.unavailable = true;
+  await pause(650);
+  decision.withdraw();
+  f.provider.state.unavailable = false;
+  for (let count = 0; count < 50 && f.commands.length < 2; count++) await pause(50);
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'hangup']);
+  assert.equal(f.state.submitted.length, 0);
+});
+
+test('monitored visit contains a withdrawal independently of a stopped settlement worker', async t => {
+  const { f, scheduler, supervisor, decision, startWatch, start, init, post, watch: carrier } = await settlementFixture(t, true);
+  const { done } = await start();
+  const watch = await startWatch();
+  assert.equal(await post(init), 200);
+  scheduler.remaining = 0;
+  await done;
+  decision.withdraw();
+  const pause = require('node:timers/promises').setTimeout;
+  for (let count = 0; count < 80 && f.commands.length < 2; count++) await pause(50);
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'hangup']);
+  assert.deepEqual(supervisor.closes, []);
+  assert.equal(await post(f.packet('hangup', 6000, { call_control_id: 'v3:other' })), 409);
+  carrier.state.data = [];
+  await pause(600);
+  assert.deepEqual(supervisor.closes, []);
+  assert.equal(await post(f.hangup()), 200);
+  await waitForClosure(watch, supervisor);
+  assert.ok(!f.provider.state.attempts.includes('request'));
+  assert.equal(f.state.submitted.length, 0);
+});
+
+test('monitored visit requires signed hangup and independent leg absence to finish', async t => {
+  const { f, supervisor, startWatch, start, init, post, watch } = await settlementFixture(t, true);
+  await start();
+  const { done } = await startWatch();
+  assert.equal(await post(init), 200);
+  watch.state.data = [];
+  await require('node:timers/promises').setTimeout(620);
+  assert.deepEqual(supervisor.closes, []);
+  assert.equal(await post(f.hangup()), 200);
+  const timer = AbortSignal.timeout(4500);
+  await Promise.race([done, new Promise(resolve => timer.addEventListener('abort', resolve, { once: true }))]);
+  assert.deepEqual(supervisor.closes, [['success']]);
+  assert.deepEqual(f.commands.map(c => c.action), ['answer']);
+  assert.equal(f.state.submitted.length, 0);
+});
+
+test('monitored visit honors the original call ceiling even with a missing playback receipt', async t => {
+  const { f, start, startWatch, init, post, watch, supervisor } = await settlementFixture(t, true);
+  await start();
+  const observer = await startWatch();
+  assert.equal(await post(init), 200);
+  assert.equal(await post(f.packet('answered', 100)), 200);
+  const { callOperation } = createEffectRows(keySecret);
+  const key = 'call_' + keyedDigest(f.config.eventSecret, 'telnyx-session/1', [f.record.session]);
+  const playback = callOperation('101', 'progress/playback', key);
+  assert.ok(f.provider.rows.delete(playback));
+  f.state.at += watch.settings.maxCallMs;
+  const pause = require('node:timers/promises').setTimeout;
+  for (let count = 0; count < 50 && f.commands.length < 3; count++) await pause(50);
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'hangup']);
+  assert.deepEqual(supervisor.closes, []);
+  assert.equal(f.state.submitted.length, 0);
+  supervisor.remaining = 0;
+  await observer.done;
+});
+
+async function beforeAssistant(t, onStarted, monitored = false) {
+  const fixture = await settlementFixture(t, monitored);
   const { start, post, init, f } = fixture;
   const { done } = await start();
+  const observer = monitored && await fixture.startWatch();
   onStarted?.(fixture);
   assert.equal(await post(init), 200);
   assert.ok(f.provider.rows.has(fixture.proofs.answer));
@@ -5840,11 +6057,11 @@ async function beforeAssistant(t, onStarted) {
   assert.equal(await post(f.packet('playback.started', 200, noticeStart)), 200);
   assert.equal(await post(f.packet('playback.ended', 5300, f.playback)), 200);
   assert.equal(await post(f.packet('dtmf.received', 5500, { digit: '1' })), 200);
-  return { ...fixture, done };
+  return { ...fixture, done, observer };
 }
 
-async function pendingSettlement(t, last, onStarted) {
-  const fixture = await beforeAssistant(t, onStarted);
+async function pendingSettlement(t, last, onStarted, monitored = false) {
+  const fixture = await beforeAssistant(t, onStarted, monitored);
   const { f, voice, post } = fixture;
   assert.equal(await post(f.packet('gather.ended', 6700, f.gathered())), 200);
   assert.ok(f.provider.rows.has(fixture.proofs.ai_assistant_start));
@@ -5860,6 +6077,22 @@ async function pendingSettlement(t, last, onStarted) {
   assert.ok(!f.provider.rows.has(pickup));
   return { ...fixture, pickup, finish: () => deliver(last) };
 }
+
+test('monitored visit settles one request and notification while the observer confirms closure', async t => {
+  const { f, scheduler, supervisor, done, observer, finish, watch } = await pendingSettlement(t, 'hangup', undefined, true);
+  assert.equal(await finish(), 200);
+  watch.state.data = [];
+  const timer = AbortSignal.timeout(5000);
+  await Promise.race([Promise.all([done, observer.done]),
+    new Promise(resolve => timer.addEventListener('abort', resolve, { once: true }))]);
+  assert.deepEqual(supervisor.closes, [['success']]);
+  assert.deepEqual(scheduler.closes, [['success']]);
+  assert.equal(await finish(), 200);
+  for (const kind of ['request', 'notification']) {
+    assert.equal(f.provider.state.attempts.filter(k => k === kind).length, 1);
+  }
+  assert.equal(f.state.submitted.length, 1);
+});
 
 test('a signed terminal Job must own the visit before answer and still own it at assistant dispatch', async t => {
   for (const fault of ['missing', 'wrong Job', 'missing claim at consent']) {
