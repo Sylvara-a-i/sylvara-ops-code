@@ -1039,6 +1039,18 @@ revision. It contains keyed references and times. Never store the wire body.
    unique successor directly. Prove one private request for the original
    business, no new commands, no send and no result on the replacement tablet.
 
+If confirmation is delayed after both signed terminal events, the private
+worker can call `reconcileTerminal({ projectId, operator, revision, visitKey })`
+with the original approved selector. The worker reads the assigned call and
+its original answer from storage. It accepts no phone number, call ID or
+replacement event. Test this on a fresh worker with the confirmation withheld
+and then restored. Expect no new call commands, one request and at most one
+submission under the original claims. A replay never authorizes a resend.
+Verify receipt separately. Treat `waiting` as incomplete terminal evidence and
+`hold` as requiring private review. Neither status authorizes further effects.
+No timer, HTTP handler or tablet action starts this recovery. To withdraw it,
+stop private invocations and preserve all claims for reconciliation.
+
 For a closed assignment the trusted tablet approval reader must independently
 authorize private settlement of that one admitted call. The selector adds
 `callKey` and `closedAt` to the original four identifiers. The sole matching

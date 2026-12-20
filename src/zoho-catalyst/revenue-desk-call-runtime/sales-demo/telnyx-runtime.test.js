@@ -261,7 +261,7 @@ async function setup(t, useMail = false, watchdog, catalyst) {
       try { return reader.prepare('SELECT * FROM ' + table).all(); }
       finally { reader.close(); }
     };
-    const settings = { ...overrides.telnyx, effects: provider.open() };
+    const settings = { ...overrides.telnyx, effects: { ...provider.open(), ...effectOverrides } };
     if (edits.mailReaderOnly) {
       delete settings.request;
       delete settings.watchdog;
@@ -379,7 +379,7 @@ async function linkedTablet(f, readOffice, selection) {
   };
   const selector = { projectId: scope.projectId, operator, revision: scope.revision };
   return { state, tablet, page, restart, selector, scope, visitKey, writer, auditor, stop, changeVisit, initialize,
-    insertAssignment: tabletOptions.insertAssignment, readApproval: tabletOptions.readApproval };
+    tabletOptions, insertAssignment: tabletOptions.insertAssignment, readApproval: tabletOptions.readApproval };
 }
 
 function receiptProof(html) {
@@ -950,6 +950,147 @@ async function callbackRequest(t, { acceptanceDelay = 0, selection, aliasOnly = 
   assert.equal(f.state.submitted.length, 1);
   return fixture;
 }
+
+async function delayedConfirmation(t, options) {
+  const fixture = await callbackRequest(t, { ...options, aliasOnly: true, deferTerminal: true });
+  const { f, device, post, terminal } = fixture;
+  const target = { ...device.selector, visitKey: device.visitKey };
+  const open = () => f.cold(aliasSender(f));
+  const reconcile = (ref = target) => open().reconcileTerminal(ref);
+  assert.equal(await reconcile(), 'waiting');
+  f.state.readConfirmation = () => [];
+  assert.equal(await post(terminal), 409);
+  assert.equal(await reconcile(), 'hold');
+  assert.equal(f.state.submitted.length, 0);
+  assert.ok(!f.provider.state.attempts.includes('request'));
+  delete f.state.readConfirmation;
+  return { ...fixture, open, reconcile, target };
+}
+
+test('terminal recovery on a fresh worker settles delayed confirmation without another provider callback', async t => {
+  const fixture = await delayedConfirmation(t);
+  const { f, open, reconcile, device, target } = fixture;
+  const commands = f.commands.length;
+  const reader = createDevelopmentLinkedOperator(aliasHost(fixture), { initialize: device.initialize, ready: () => true });
+  assert.equal(open().tablet.reconcileTerminal, undefined);
+  assert.doesNotMatch((await linkedPage(reader, '/request')).body, /5550109|Fictional slow drain/);
+  assert.equal(f.state.submitted.length, 0);
+  const outcomes = await Promise.all([reconcile(), reconcile()]);
+  assert.ok(outcomes.includes('created'));
+  assert.equal(await reconcile(), 'replay');
+  assert.equal(await aliasPost(fixture)(), 200);
+  const result = await linkedPage(reader, '/request');
+  assert.ok(result.body.includes(finalNumber));
+  assert.match(result.body, /Received by Sylvara/);
+  assert.doesNotMatch(result.body, /555-?0107|reconcileTerminal/);
+  assert.equal(await reconcile(target), 'replay');
+  for (const kind of ['request', 'notification', 'submission']) {
+    assert.equal([...f.provider.rows.values()].filter(row => row.KIND === kind).length, 1);
+  }
+  assert.equal(f.commands.length, commands);
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('terminal recovery preserves a completed request when a slower worker reaches the claim late', async t => {
+  const fixture = await delayedConfirmation(t);
+  const { f, target, reconcile, device } = fixture;
+  let winner;
+  const slow = f.cold(aliasSender(f), {
+    async claimNotification(input) {
+      // Finish the competing submission after this worker has already
+      // checked the Mail journal, but before it attempts its own claim.
+      winner = await reconcile();
+      return f.provider.open().claimNotification(input);
+    },
+  });
+  assert.equal(await slow.reconcileTerminal(target), 'hold');
+  assert.equal(winner, 'created');
+  assert.equal(await reconcile(), 'replay');
+  assert.equal(f.state.submitted.length, 1);
+  const reader = createDevelopmentLinkedOperator(aliasHost(fixture), { initialize: device.initialize, ready: () => true });
+  assert.ok((await linkedPage(reader, '/request')).body.includes(finalNumber));
+});
+
+test('terminal recovery requires the pinned original visit, project and continuing approval', async t => {
+  const { f, env, target, reconcile, device } = await delayedConfirmation(t);
+  const snapshot = structuredClone(f.provider.rows);
+  for (const patch of [{ operator: 'd'.repeat(64) }, { projectId: '202' }, { revision: 'a'.repeat(64) },
+    { visitKey: 'b'.repeat(64) }, { callKey: f.state.confirmation.callKey }, { callbackNumber: finalNumber }]) {
+    assert.equal(await reconcile({ ...target, ...patch }), 'hold');
+  }
+  env.X_ZOHO_CATALYST_ENVIRONMENT = 'Production';
+  assert.equal(await reconcile(), 'hold');
+  env.X_ZOHO_CATALYST_ENVIRONMENT = 'Development';
+  device.state.authority.status = 'revoked';
+  assert.equal(await reconcile(), 'hold');
+  assert.deepEqual(f.provider.rows, snapshot);
+  assert.equal(f.state.submitted.length, 0);
+});
+
+test('terminal recovery never accepts a reassigned operator on a warm worker', async t => {
+  const { f, device, open, target } = await delayedConfirmation(t);
+  const worker = open();
+  const snapshot = structuredClone(f.provider.rows);
+  const replacement = 'e'.repeat(64);
+  assert.notEqual(target.operator, replacement);
+  device.tabletOptions.operator = replacement;
+  assert.equal(await worker.reconcileTerminal({ ...target, operator: replacement }), 'hold');
+  assert.equal(await worker.reconcileTerminal(target), 'hold');
+  assert.deepEqual(f.provider.rows, snapshot);
+  assert.equal(f.state.submitted.length, 0);
+});
+
+test('terminal recovery checks the Development target again after a slow confirmation lookup', async t => {
+  const { f, env, reconcile } = await delayedConfirmation(t);
+  const snapshot = structuredClone(f.provider.rows);
+  f.state.readConfirmation = row => {
+    env.X_ZOHO_CATALYST_ENVIRONMENT = 'Production';
+    return [row];
+  };
+  assert.equal(await reconcile(), 'hold');
+  assert.equal(env.X_ZOHO_CATALYST_ENVIRONMENT, 'Production');
+  assert.deepEqual(f.provider.rows, snapshot);
+  assert.equal(f.state.submitted.length, 0);
+});
+
+test('terminal recovery on a replaced visit needs exact settlement authority and cannot send or show it', async t => {
+  const fixture = await delayedConfirmation(t);
+  const { f, device, reconcile, target } = fixture;
+  const commands = f.commands.length;
+  const closedAt = ++f.state.at;
+  device.stop();
+  device.changeVisit({ ...device.scope.visit, companyName: 'Meadow Plumbing', expiresAt: f.state.at + 900000 });
+  assert.equal(await reconcile(), 'hold');
+  const approval = { ...device.state.authority, callKey: f.state.confirmation.callKey, closedAt,
+    status: 'verified_settlement' };
+  device.state.readApproval = () => [approval];
+  assert.equal(await reconcile({ ...target, revision: device.state.journal.at(-1).REVISION_KEY }), 'hold');
+  assert.equal(await reconcile(), 'private_settlement');
+  assert.equal([...f.provider.rows.values()].filter(row => row.KIND === 'request').length, 1);
+  const reader = createDevelopmentLinkedOperator(aliasHost(fixture), { initialize: device.initialize, ready: () => true });
+  const result = await linkedPage(reader, '/request');
+  assert.match(result.body, /Meadow Plumbing/);
+  assert.doesNotMatch(result.body, /5550109|Fictional slow drain|Received by Sylvara/);
+  assert.equal(f.commands.length, commands);
+  assert.equal(f.state.submitted.length, 0);
+  assert.equal(f.provider.state.attempts.includes('notification'), false);
+});
+
+test('terminal recovery cannot resend after a lost acknowledgment or accept contradictory callback proof', async t => {
+  const lost = await delayedConfirmation(t, { lost: true });
+  assert.equal(await lost.reconcile(), 'created');
+  assert.equal(await lost.reconcile(), 'replay');
+  assert.equal(lost.f.state.submitted.length, 1);
+  const result = await createDevelopmentReceiptReader(aliasHost(lost))(lost.device.scope, lost.link, AbortSignal.timeout(5000));
+  assert.equal(result.delivery.status, 'uncertain');
+  const changed = await delayedConfirmation(t);
+  changed.f.state.readConfirmation = value => [{ ...value, callbackNumber: '+12025550107' }];
+  assert.equal(await changed.reconcile(), 'hold');
+  delete changed.f.state.readConfirmation;
+  assert.equal(await changed.reconcile(), 'hold');
+  assert.equal(changed.f.provider.state.attempts.includes('request'), false);
+  assert.equal(changed.f.state.submitted.length, 0);
+});
 
 function aliasHost(fixture, receiver = false) {
   const host = receiptHost(fixture, fixture.f.provider.alias(receiver));
