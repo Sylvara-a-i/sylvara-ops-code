@@ -584,7 +584,7 @@ function checkpointInsertFixture({ legacy = true, mutateColumns, provider = true
     } } : null };
   const last = outboxRow({ PROVIDER_JOB_ID: '10003', ACCEPTED_ROW_COUNT: 1, REJECTED_ROW_COUNT: 0 });
   const row = checkpointRow(last, 'call', '2026-08-24T12:06:00.000Z', '2026-08-24T13:06:00.000Z');
-  return { app, durable: createCatalystStore(app, config), row, rows, writes,
+  return { app, config, durable: createCatalystStore(app, config), row, rows, writes,
     metadataReads: () => metadataReads };
 }
 
@@ -610,6 +610,145 @@ test('v2-only checkpoint table receives no nonexistent compatibility columns or 
   const actual = await f.durable.upsertCheckpoint(f.row);
   assert.deepEqual(f.writes[0], { ...f.row, VERSION: 0 });
   assert.equal(actual.SyncEnabled, undefined);
+});
+
+test('checkpoint replay validates every retained field before accepting even a newer watermark', async () => {
+  const f = checkpointInsertFixture();
+  const original = await f.durable.upsertCheckpoint(f.row);
+  f.rows[0].SyncEnabled = 'false';
+  assert.equal((await f.durable.upsertCheckpoint(f.row)).ROWID, original.ROWID);
+  for (const patch of [
+    { CheckpointKey: key('f') }, { TargetEnvironment: 'Production' }, { RecordType: 'deployment' },
+    { SourceTableName: 'OtherQueue' }, { TargetWorkspaceId: '10005' }, { TargetViewId: '10006' },
+    { MatchColumns: 'RECORD_KEY' }, { SyncEnabled: true }, { SyncEnabled: ['false'] },
+    { TargetViewId: null }, { targetviewid: '10002' }, { TARGET_TABLE_ALIAS: 'deployment' }, { ROWID: null },
+  ]) {
+    f.rows[0] = { ...original, LAST_SOURCE_MODIFIED_AT: '2026-08-25T00:00:00.000Z', ...patch };
+    await assert.rejects(f.durable.upsertCheckpoint(f.row), { code: 'CHECKPOINT_OWNERSHIP_CONFLICT' });
+  }
+  f.rows[0] = { ...original };
+  delete f.rows[0].SourceTableName;
+  await assert.rejects(f.durable.upsertCheckpoint(f.row), { code: 'CHECKPOINT_OWNERSHIP_CONFLICT' });
+  f.rows[0] = original;
+  const unbound = createCatalystStore(f.app, { ...f.config, provider: null });
+  await assert.rejects(unbound.upsertCheckpoint(f.row), { code: 'CHECKPOINT_BINDING_UNVERIFIED' });
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.metadataReads(), 1);
+});
+
+// Execute the generated predicates locally with changes either side of the
+// update. Hosted conditional-write semantics still require separate proof.
+async function checkpointUpdateFixture(t, { legacy = true, beforeUpdate, afterUpdate, onRead } = {}) {
+  const f = checkpointInsertFixture({ legacy, provider: legacy });
+  const original = await f.durable.upsertCheckpoint(f.row);
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const names = Object.keys(original).filter(name => name !== 'ROWID');
+  db.exec(`CREATE TABLE ${CHECKPOINT} (ROWID INTEGER PRIMARY KEY, ${names.join(', ')}, REPORT_VERIFICATION_DIGEST)`);
+  const values = names.map(name => name === 'SyncEnabled' ? 0 : original[name]);
+  db.prepare(`INSERT INTO ${CHECKPOINT} VALUES (100, ${names.map(() => '?').join(', ')}, NULL)`).run(...values);
+  const updates = [];
+  let reads = 0;
+  const app = { datastore() { throw new Error('No metadata or insert expected'); },
+    zcql: () => ({ async executeZCQLQuery(sql) {
+      if (sql.startsWith('UPDATE ')) {
+        assert.ok(sql.split(' WHERE ')[1].split(' AND ').length <= 5);
+        beforeUpdate?.(db, updates.length);
+        updates.push(db.prepare(sql).run().changes);
+        afterUpdate?.(db);
+        return [];
+      }
+      onRead?.(db, ++reads);
+      return db.prepare(sql).all().map(row => {
+        if (legacy) row.SyncEnabled = row.SyncEnabled === 1;
+        return { [CHECKPOINT]: row };
+      });
+    } }) };
+  const durable = createCatalystStore(app, { ...f.config, sourceRevision: original.SOURCE_REVISION });
+  const next = { ...f.row, LAST_SOURCE_MODIFIED_AT: '2026-08-24T12:05:30.000Z',
+    PROVIDER_WATERMARK: '2026-08-24T12:05:30.000Z', UPDATED_AT: '2026-08-24T12:07:00.000Z' };
+  const scope = callFact();
+  const reportScope = Object.fromEntries(['CLIENT_KEY', 'DEPLOYMENT_KEY', 'CONFIGURATION_VERSION',
+    'ENGAGEMENT_TYPE', 'ENVIRONMENT', 'SOURCE_REVISION'].map(name => [name, scope[name]]));
+  const verification = { digest: key('f'), verifiedAt: '2026-08-24T14:00:00.000Z',
+    staleAfterAt: '2026-08-24T15:00:00.000Z' };
+  return { updates, original, advance: () => durable.upsertCheckpoint(next),
+    read: () => durable.getReportCheckpoint(reportScope, 'call'),
+    refresh: (expected = original) => durable.reattestReportCheckpoint(reportScope, 'call', expected, verification) };
+}
+
+test('valid resumed checkpoints advance once and report replays preserve the binding', async t => {
+  for (const legacy of [true, false]) {
+    const f = await checkpointUpdateFixture(t, { legacy });
+    const advanced = await f.advance();
+    assert.equal(advanced.VERSION, 1);
+    assert.equal((await f.advance()).VERSION, 1);
+    const refreshed = await f.refresh(advanced);
+    assert.equal(refreshed.VERSION, 2);
+    assert.equal(refreshed.SourceTableName, legacy ? OUTBOX : undefined);
+    assert.equal(refreshed.SyncEnabled, legacy ? false : undefined);
+    assert.deepEqual(await f.refresh(advanced), refreshed);
+    assert.deepEqual(f.updates, [1, 1]);
+  }
+});
+
+test('checkpoint retries reject a replacement physical owner or partition even with a newer watermark', async t => {
+  for (const change of ['ROWID = 101', "CLIENT_KEY = 'other'", "TargetViewId = '10009'"]) {
+    const f = await checkpointUpdateFixture(t, {
+      beforeUpdate: db => db.exec(`UPDATE ${CHECKPOINT} SET VERSION = 1`),
+      onRead(db, count) {
+        if (count === 3) db.exec(`UPDATE ${CHECKPOINT} SET ${change}, LAST_SOURCE_MODIFIED_AT = '2026-08-25T00:00:00.000Z'`);
+      },
+    });
+    await assert.rejects(f.advance(), { code: 'CHECKPOINT_OWNERSHIP_CONFLICT' });
+    assert.deepEqual(f.updates, [0]);
+  }
+});
+
+test('late binding drift never confirms an advance or a report refresh', async t => {
+  for (const method of ['advance', 'refresh']) {
+    for (const timing of ['beforeUpdate', 'afterUpdate']) {
+      const f = await checkpointUpdateFixture(t, {
+        [timing]: db => db.exec(`UPDATE ${CHECKPOINT} SET SourceTableName = 'OtherQueue'`),
+      });
+      await assert.rejects(f[method](), { code: 'CHECKPOINT_OWNERSHIP_CONFLICT' });
+      // Refresh already uses five predicates. A change after the final
+      // read may permit a write, so independent readback must still reject it.
+      assert.deepEqual(f.updates, [timing === 'beforeUpdate' && method === 'advance' ? 0 : 1]);
+      await assert.rejects(f.read(), { code: 'CHECKPOINT_OWNERSHIP_CONFLICT' });
+    }
+  }
+});
+
+test('report verification rejects crossed or missing retained evidence before writing', async t => {
+  const f = await checkpointUpdateFixture(t);
+  const clean = await checkpointUpdateFixture(t, { legacy: false });
+  for (const expected of [clean.original, { ...f.original, TargetWorkspaceId: '10008' }]) {
+    await assert.rejects(f.refresh(expected), { code: 'CHECKPOINT_OWNERSHIP_CONFLICT' });
+  }
+  assert.deepEqual(f.updates, []);
+});
+
+test('both layouts require the physical nullable unique v2 key before the first checkpoint write', async () => {
+  for (const legacy of [true, false]) {
+    const withKey = patch => columns => columns.map(column =>
+      column.column_name === 'CHECKPOINT_KEY' ? { ...column, ...patch } : column);
+    for (const mutateColumns of [
+      columns => columns.filter(column => column.column_name !== 'CHECKPOINT_KEY'),
+      withKey({ data_type: 'text' }), withKey({ data_type: undefined }),
+      withKey({ max_length: 63 }), withKey({ max_length: 255 }), withKey({ max_length: undefined }),
+      withKey({ is_unique: false }), withKey({ is_unique: undefined }),
+      withKey({ is_mandatory: true }), withKey({ is_mandatory: undefined }),
+    ]) {
+      const f = checkpointInsertFixture({ legacy, provider: legacy, mutateColumns });
+      await assert.rejects(f.durable.upsertCheckpoint(f.row), { code: 'CHECKPOINT_SCHEMA_UNVERIFIED' });
+      assert.equal(f.writes.length, 0);
+      assert.equal(f.rows.length, 0);
+    }
+    const valid = checkpointInsertFixture({ legacy, provider: legacy, mutateColumns: withKey({ max_length: '64' }) });
+    assert.equal((await valid.durable.upsertCheckpoint(valid.row)).CHECKPOINT_KEY, valid.row.CHECKPOINT_KEY);
+    assert.equal(valid.writes.length, 1);
+  }
 });
 
 test('checkpoint insertion rejects partial, duplicate, missing and newly required schema before writing', async () => {

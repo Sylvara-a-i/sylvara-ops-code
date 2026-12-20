@@ -248,4 +248,13 @@ function serviceConfig(overrides = {}) {
   };
 }
 
-module.exports = { MemoryStore, callFact, key, outboxRow, serviceConfig };
+// Use the table creation contract independently of the runtime's field map.
+function viewColumns(type) {
+  const model = require('../../../config/analytics-model-contract.json');
+  return [...model.common_columns, ...model.record_type_columns[type]].map(({ COLUMNNAME, DATATYPE }) => ({
+    columnName: COLUMNNAME, dataType: DATATYPE === 'DATE' ? 'DATE_AS_DATE' : DATATYPE,
+    isHidden: false, isPIIColumn: false, isNullable: true, defaultValue: '',
+  }));
+}
+
+module.exports = { MemoryStore, callFact, key, outboxRow, serviceConfig, viewColumns };

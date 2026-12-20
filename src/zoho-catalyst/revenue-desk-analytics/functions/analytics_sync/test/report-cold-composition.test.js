@@ -118,7 +118,7 @@ async function coldFixture(outcome){
    assert.equal(init.headers.Authorization,'Zoho-oauthtoken '+'synthetic_analytics'.padEnd(30,'x'));
    assert.equal(init.method,'GET');const view=/\/views\/(\d+)/.exec(u.pathname)?.[1],entry=Object.entries(analytics.provider.targets).find(([,v])=>v.viewId===view);assert.ok(entry);
    const [kind,target]=entry;
-   if(!u.pathname.endsWith('/data'))return json({status:'success',data:{views:{viewId:view,viewName:target.table,viewType:'Table',workspaceId:analytics.provider.workspaceId,orgId:'606'}}});
+   if(!u.pathname.endsWith('/data'))return json({status:'success',data:{views:{viewId:view,viewName:target.table,viewType:'Table',workspaceId:analytics.provider.workspaceId,orgId:'606',columns:require('./helpers').viewColumns(kind)}}});
    const config=JSON.parse(u.searchParams.get('CONFIG'));assert.equal(config.keyValueFormat,true);assert.doesNotMatch(config.criteria,/LIMIT|RECORD_KEY/);
    return json({data:[...(f.imported.get(kind)?.values()||[])].map(r=>Object.fromEntries(config.selectedColumns.map(k=>[k,r[k]??null])))});
   }

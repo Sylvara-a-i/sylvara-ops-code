@@ -1,5 +1,24 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — demo handoff and report ownership
+
+**Both releases remain on hold.** The [private operator changes](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/330)
+and [reporting safeguards](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#readback-and-completion)
+are source changes. No new installation, call, message, CRM submission,
+import or export was used for this review.
+
+| Owner | Evidence | Remaining acceptance |
+| --- | --- | --- |
+| v0.4 · Mail | A synthetic signed alias arrival and duplicate produced one arrival record. The cold tablet verified the original route under a separate grant. Withdrawal, substitution, expiry and Stop held the result. | Confirm protected registration, limited fields and timestamp accuracy on a real message. Independently verify inbox receipt and show acknowledgment separately. |
+| v0.4–0.5 · Onboarding | A separately authorized saved test Lead can continue from Request to Form 1. Concurrent taps spend one action. A late expiry prevents link disclosure. | The existing Issue endpoint alone cannot verify the saved snapshot or resume a prior session. Qualify the broker and controlled issuer against independent CRM and session evidence, then verify the same Lead on iPad. Preserve earlier submissions. |
+| v0.5 · Reporting | Read-only Zoho Analytics Development metadata confirmed five empty target tables, 141 expected columns and all four matching fields per table. Local replay of the minimized definitions accepted each table and rejected 141 individual type changes. | Prove UTC precision and stored values with approved synthetic facts, independently reconcile settled calls and verify private WorkDrive delivery. Reconcile historical queue ownership before any cutover. |
+
+The reporting worker checks its dispatch deadline immediately before
+creating an import or export. A changed checkpoint source, destination or
+physical owner holds the report. Keep the mixed historical queue and its
+unresolved work intact. The five empty Analytics targets do not establish
+an empty source queue or authorize an import.
+
 ## December 19, 2026 — saved Lead, line assignment and Stop
 
 **v0.4 and v0.5 remain on hold.** The changes below are source with

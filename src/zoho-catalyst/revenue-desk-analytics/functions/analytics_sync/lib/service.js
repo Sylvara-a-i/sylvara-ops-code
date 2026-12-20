@@ -175,7 +175,7 @@ function createAnalyticsSyncService(options) {
     const error = classified(rawError);
     const code = safeErrorCode(error);
     const nowIso = iso(nowMs);
-    if (error.ambiguous) {
+    if (error.ambiguous || code === 'ANALYTICS_DISPATCH_EXPIRED') {
       await quarantine(rows, code, nowMs);
       return result('ReconciliationRequired', { claimed: rows.length, failed: rows.length });
     }
@@ -222,6 +222,14 @@ function createAnalyticsSyncService(options) {
     return result('Submitted', { claimed: rows.length, pending: rows.length });
   }
 
+  function dispatchGuard(rows, startedAt) {
+    const deadline = Math.min(startedAt + config.leaseMs, ...rows.map(row => Date.parse(row.LEASE_EXPIRES_AT)));
+    return () => {
+      const at = now();
+      return Number.isSafeInteger(at) && at >= startedAt && at < deadline;
+    };
+  }
+
   async function submit(rows, nowMs) {
     const nowIso = iso(nowMs);
     const invoking = await transitionAll(rows, (row) => ({
@@ -233,7 +241,7 @@ function createAnalyticsSyncService(options) {
     }), false);
     try {
       const response = await adapter.submitBatch(invoking[0].RECORD_TYPE,
-        invoking.map(targetRow));
+        invoking.map(targetRow), dispatchGuard(invoking, nowMs));
       invariant(validJobId(response?.jobId),
         'ANALYTICS_RESPONSE_INVALID', 'Analytics import submission lacks a Job ID.',
         { ambiguous: true });
@@ -264,14 +272,15 @@ function createAnalyticsSyncService(options) {
     let response;
     try {
       response = await adapter.startReadback(prepared[0].RECORD_TYPE,
-        prepared.map(targetRow));
+        prepared.map(targetRow), dispatchGuard(prepared, nowMs));
       invariant(validJobId(response?.jobId),
         'ANALYTICS_RESPONSE_INVALID', 'Analytics readback submission lacks a Job ID.',
         { ambiguous: true });
     } catch (error) {
       // The export-creation GET allocates a job. Only a proven failure
       // before dispatch can resume the original bounded import poll.
-      if (error instanceof AnalyticsSyncError && error.code === 'ANALYTICS_EXPORT_NOT_DISPATCHED') {
+      if (error instanceof AnalyticsSyncError && ['ANALYTICS_EXPORT_NOT_DISPATCHED',
+        'ANALYTICS_EXPORT_TARGET_UNVERIFIED', 'ANALYTICS_DISPATCH_EXPIRED'].includes(error.code)) {
         return deferPoll(prepared, error, nowMs, true);
       }
       await quarantine(prepared, 'ANALYTICS_EXPORT_OUTCOME_UNKNOWN', nowMs);

@@ -3,8 +3,8 @@
 const { AnalyticsSyncError, invariant } = require('./errors');
 const { withTimeout } = require('./connection-boundary');
 const { isReportAttemptBudget } = require('./report-attempt-budget');
-const { IMPORT_MATCH_COLUMNS } = require('./config');
-const { readbackColumns, verifiedTargetRow } = require('./facts');
+const { IMPORT_MATCH_COLUMNS, TARGET_TABLE_NAMES } = require('./config');
+const { readbackColumns, verifiedTargetRow, matchesTargetColumns } = require('./facts');
 
 const JOB_ID_PATTERN = /^\d{3,30}$/;
 const REPORT_SCOPE_KEYS = Object.freeze([
@@ -125,7 +125,14 @@ function normalizeReadback(payload, recordType) {
   });
 }
 
-function validateTargetBinding(payload, provider, target) {
+function metadataUrl(provider, target) {
+  // Request column metadata on the existing identity read. A table can
+  // retain its name and ID through a change that invalidates an import.
+  const options = encodeURIComponent(JSON.stringify({ withInvolvedMetaInfo: true }));
+  return `${provider.apiBaseUrl}/restapi/v2/views/${target.viewId}?CONFIG=${options}`;
+}
+
+function validateTargetBinding(payload, provider, target, recordType) {
   const view = responseData(payload).views;
   invariant(view && typeof view === 'object' && !Array.isArray(view)
     && typeof view.viewId === 'string'
@@ -142,6 +149,9 @@ function validateTargetBinding(payload, provider, target) {
     && view.orgId === provider.organizationId,
   'ANALYTICS_TARGET_BINDING_MISMATCH',
   'Zoho Analytics target metadata does not match the fixed import binding.');
+  const type = recordType ?? Object.keys(TARGET_TABLE_NAMES).find(key => TARGET_TABLE_NAMES[key] === target.table);
+  invariant(type && TARGET_TABLE_NAMES[type] === target.table && matchesTargetColumns(type, view.columns),
+    'ANALYTICS_TARGET_SCHEMA_MISMATCH', 'Zoho Analytics target metadata has an unverified column layout.');
   return Object.freeze({
     viewId: view.viewId,
     viewName: view.viewName,
@@ -213,7 +223,7 @@ function createAnalyticsClient(options) {
       parentSignal?.addEventListener('abort', cancelParent, { once: true });
       if (parentSignal?.aborted) cancelParent();
     });
-    async function readJson(url, decode = (bytes) => JSON.parse(bytes.toString('utf8'))) {
+    async function readJson(url, decode = bytes => parseReadback(bytes, true)) {
       controller.signal.throwIfAborted();
       budget?.consume('analytics_read');
       const authorization = await readAuthorizationProvider();
@@ -258,8 +268,7 @@ function createAnalyticsClient(options) {
     }
     try {
       return await Promise.race([timedOut, cancelled, (async () => {
-        validateTargetBinding(await readJson(`${provider.apiBaseUrl}/restapi/v2/views/${target.viewId}`),
-          provider, target);
+        validateTargetBinding(await readJson(metadataUrl(provider, target)), provider, target, recordType);
         const table = quoteSqlIdentifier(target.table);
         const criteria = ['ENVIRONMENT', 'CLIENT_KEY', 'DEPLOYMENT_KEY'].map((key) =>
           `${table}.${quoteSqlIdentifier(key)} = ${quoteSqlValue(snapshot[key])}`).join(' AND ');
@@ -286,7 +295,7 @@ function createAnalyticsClient(options) {
     }
   }
 
-  async function request(url, init, authorizationProvider, semantics) {
+  async function request(url, init, authorizationProvider, semantics, mayDispatch) {
     const authorization = await authorizationProvider();
     const headers = {
       ...(init.headers || {}),
@@ -297,6 +306,12 @@ function createAnalyticsClient(options) {
     let buffer;
     try {
       buffer = await withTimeout(async () => {
+        // Both an import POST and the export-creation GET allocate jobs.
+        // Metadata and authorization can outlast the original worker lease.
+        if (semantics === 'write') {
+          invariant(typeof mayDispatch === 'function' && mayDispatch() === true,
+            'ANALYTICS_DISPATCH_EXPIRED', 'Analytics dispatch has no current claim.');
+        }
         const response = await fetchImpl(url, { ...init, headers, redirect: 'error', signal: controller.signal });
         controller.signal.throwIfAborted();
         invariant(response && typeof response.status === 'number', 'ANALYTICS_RESPONSE_INVALID',
@@ -346,7 +361,7 @@ function createAnalyticsClient(options) {
     }
   }
 
-  async function submitBatch(recordType, rows) {
+  async function submitBatch(recordType, rows, mayDispatch) {
     const target = provider.targets[recordType];
     invariant(target && Array.isArray(rows) && rows.length >= 1 && rows.length <= config.maxBatchSize,
       'ANALYTICS_BATCH_INVALID', 'Analytics import batch is invalid.');
@@ -355,9 +370,8 @@ function createAnalyticsClient(options) {
       'ANALYTICS_BATCH_INVALID', 'Analytics import payload exceeds the package bound.');
     // Never cache this binding. A fresh read-only metadata call immediately before
     // each POST prevents a renamed table or swapped private view ID from receiving data.
-    const metadataUrl = `${provider.apiBaseUrl}/restapi/v2/views/${target.viewId}`;
-    validateTargetBinding(await request(metadataUrl, { method: 'GET' },
-      readAuthorizationProvider, 'read'), provider, target);
+    validateTargetBinding(await request(metadataUrl(provider, target), { method: 'GET' },
+      readAuthorizationProvider, 'read'), provider, target, recordType);
     const form = new FormData();
     form.append('FILE', new Blob([payload], { type: 'application/json' }), 'revenue-desk-facts.json');
     const importConfig = {
@@ -371,7 +385,7 @@ function createAnalyticsClient(options) {
     const url = `${provider.apiBaseUrl}/restapi/v2/bulk/workspaces/${provider.workspaceId}`
       + `/views/${target.viewId}/data?CONFIG=${encodeURIComponent(JSON.stringify(importConfig))}`;
     return { jobId: parseJobId(await request(url, { method: 'POST', body: form },
-      writeAuthorizationProvider, 'write')) };
+      writeAuthorizationProvider, 'write', mayDispatch)) };
   }
 
   async function pollImport(jobId) {
@@ -399,7 +413,7 @@ function createAnalyticsClient(options) {
     });
   }
 
-  async function startReadback(recordType, rows) {
+  async function startReadback(recordType, rows, mayDispatch) {
     const target = provider.targets[recordType];
     invariant(target && Array.isArray(rows) && rows.length >= 1 && rows.length <= config.maxBatchSize,
       'ANALYTICS_BATCH_INVALID', 'Analytics readback batch is invalid.');
@@ -415,8 +429,18 @@ function createAnalyticsClient(options) {
     const exportConfig = { sqlQuery, responseFormat: 'json', keyValueFormat: true, showPersonalCols: false };
     const url = `${provider.apiBaseUrl}/restapi/v2/bulk/workspaces/${provider.workspaceId}`
       + `/data?CONFIG=${encodeURIComponent(JSON.stringify(exportConfig))}`;
-    // This GET creates an export. A lost response is ambiguous just like an
-    // import POST. Only failure to obtain the Connection precedes dispatch.
+    // The export selects by table name and may run on a later worker. An
+    // earlier import check cannot attest that name's current view and shape.
+    try {
+      validateTargetBinding(await request(metadataUrl(provider, target), { method: 'GET' },
+        readAuthorizationProvider, 'read'), provider, target, recordType);
+    } catch (error) {
+      const retryable = error instanceof AnalyticsSyncError && error.retryable && !error.ambiguous;
+      throw new AnalyticsSyncError(retryable ? 'ANALYTICS_EXPORT_NOT_DISPATCHED' : 'ANALYTICS_EXPORT_TARGET_UNVERIFIED',
+        'Analytics export target could not be verified.', { retryable });
+    }
+    // The next GET creates an export. A lost response is ambiguous just
+    // like an import POST, even when the metadata read succeeded.
     async function authorizeExport() {
       try {
         return await readAuthorizationProvider();
@@ -426,7 +450,7 @@ function createAnalyticsClient(options) {
           'Analytics export authorization is unavailable.', { retryable: true });
       }
     }
-    return { jobId: parseJobId(await request(url, { method: 'GET' }, authorizeExport, 'write')) };
+    return { jobId: parseJobId(await request(url, { method: 'GET' }, authorizeExport, 'write', mayDispatch)) };
   }
 
   async function pollReadback(jobId, recordType) {

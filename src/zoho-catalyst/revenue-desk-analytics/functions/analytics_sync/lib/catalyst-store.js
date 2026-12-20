@@ -47,6 +47,11 @@ const CHECKPOINT_COLUMNS = Object.freeze([
   'LAST_SYNC_AT', 'LAST_RECONCILED_AT', 'CREATED_AT', 'UPDATED_AT', 'SOURCE_REVISION',
   'METRIC_VERSION',
 ]);
+const CHECKPOINT_OWNER = Object.freeze(['CHECKPOINT_KEY', 'ROW_SCHEMA_VERSION', 'RECORD_TYPE',
+  'TARGET_TABLE_ALIAS', 'CLIENT_KEY', 'DEPLOYMENT_KEY', 'ENVIRONMENT']);
+const LEGACY_LENGTHS = Object.freeze({ CheckpointKey: 255, TargetEnvironment: 32, RecordType: 64,
+  SourceTableName: 120, TargetWorkspaceId: 64, TargetViewId: 64, MatchColumns: 255 });
+const LEGACY_NAMES = new Set([...Object.keys(LEGACY_LENGTHS), 'SyncEnabled'].map(name => name.toLowerCase()));
 
 function primitive(value) {
   invariant(value === null || typeof value === 'string' || typeof value === 'boolean'
@@ -170,8 +175,14 @@ function createCatalystStore(app, config) {
     const whereClause = Object.entries(predicates).sort().map(([column, value]) => (
       value === null ? `${column} IS NULL` : `${column} = ${sqlValue(value)}`
     )).join(' AND ');
-    await execute(`UPDATE ${table} SET ${setClause} WHERE ROWID = ${row.ROWID} AND ${whereClause}`, true);
+    // Stay within five WHERE conditions including ROWID. The retained source
+    // is a predicate only, never a writable field. Recheck the entire binding
+    // on readback even if a concurrent change prevented the requested patch.
+    const source = table === checkpoint && retainedBinding(row)
+      ? ` AND SourceTableName = ${sqlValue(outbox)}` : '';
+    await execute(`UPDATE ${table} SET ${setClause} WHERE ROWID = ${row.ROWID} AND ${whereClause}${source}`, true);
     const readback = await unique(table, 'ROWID', String(row.ROWID));
+    if (table === checkpoint && readback) requireSameCheckpoint(readback, row);
     if (!readback || !Object.entries(changed).every(([column, value]) => same(readback[column], value))) {
       return null;
     }
@@ -397,6 +408,44 @@ function createCatalystStore(app, config) {
     return rows.length > 0;
   }
 
+  function checkpointCompatibility(row) {
+    const target = config.provider?.targets?.[row.RECORD_TYPE];
+    invariant(/^[a-f0-9]{64}$/.test(row.CHECKPOINT_KEY)
+      && row.CHECKPOINT_KEY === checkpointKey(row) && Number(row.ROW_SCHEMA_VERSION) === 2
+      && row.ENVIRONMENT === 'development' && row.TARGET_TABLE_ALIAS === row.RECORD_TYPE
+      && outbox === 'AnalyticsSyncOutbox' && /^\d{3,30}$/.test(config.provider?.workspaceId)
+      && Object.hasOwn(TARGET_TABLE_NAMES, row.RECORD_TYPE)
+      && target && target.table === TARGET_TABLE_NAMES[row.RECORD_TYPE]
+      && /^\d{3,30}$/.test(target.viewId),
+    'CHECKPOINT_BINDING_UNVERIFIED', 'Checkpoint compatibility requires the exact import binding.');
+    return { CheckpointKey: row.CHECKPOINT_KEY, TargetEnvironment: 'Development',
+      RecordType: row.RECORD_TYPE, SourceTableName: outbox,
+      TargetWorkspaceId: config.provider.workspaceId, TargetViewId: target.viewId,
+      MatchColumns: IMPORT_MATCH_COLUMNS.join(','), SyncEnabled: false };
+  }
+
+  // A deterministic v2 key omits the physical source and provider destination.
+  // A retained binding must stay complete and inert, including on replay.
+  function retainedBinding(row) {
+    const names = Object.keys(row).filter(name => LEGACY_NAMES.has(name.toLowerCase()));
+    if (!names.length) return null;
+    const binding = checkpointCompatibility(row);
+    invariant(ROW_ID_PATTERN.test(String(row.ROWID)) && names.length === LEGACY_NAMES.size
+      && Object.entries(binding).every(([name, value]) =>
+        Object.hasOwn(row, name) && (name === 'SyncEnabled'
+          ? row[name] === false || (typeof row[name] === 'string' && row[name].toLowerCase() === 'false')
+          : row[name] === value)),
+    'CHECKPOINT_OWNERSHIP_CONFLICT', 'Checkpoint compatibility differs from its import binding.');
+    return binding;
+  }
+
+  function requireSameCheckpoint(row, previous) {
+    invariant(sameRowId(row, previous)
+      && CHECKPOINT_OWNER.every(name => same(row[name], previous[name]))
+      && Boolean(retainedBinding(row)) === Boolean(retainedBinding(previous)),
+    'CHECKPOINT_OWNERSHIP_CONFLICT', 'Checkpoint ownership changed during verification.');
+  }
+
   async function insertCheckpoint(row) {
     const normalized = validatePatch({ ...row, VERSION: 0 }, CHECKPOINT_COLUMNS);
     const table = app.datastore().table(checkpoint);
@@ -418,32 +467,25 @@ function createCatalystStore(app, config) {
       && CHECKPOINT_COLUMNS.every(name => columns.some(column => column.column_name === name)),
     'CHECKPOINT_SCHEMA_UNVERIFIED', 'Checkpoint column metadata is incomplete or conflicting.');
 
+    // Concurrent inserts converge on CHECKPOINT_KEY. The older CheckpointKey
+    // constraint cannot establish ownership for this v2 lookup.
+    const key = columns.find(column => column.column_name === 'CHECKPOINT_KEY');
+    invariant(key.data_type === 'varchar' && (key.max_length === 64 || key.max_length === '64')
+      && key.is_unique === true && key.is_mandatory === false,
+    'CHECKPOINT_SCHEMA_UNVERIFIED', 'Checkpoint v2 key metadata differs from the ownership contract.');
+
     // Some accepted tables retain mandatory v1 columns beside the nullable v2
     // contract. Populate only new rows, from the same trusted import binding;
     // never relax those columns, rewrite old rows, or enable the legacy lane.
-    const legacyLengths = { CheckpointKey: 255, TargetEnvironment: 32, RecordType: 64,
-      SourceTableName: 120, TargetWorkspaceId: 64, TargetViewId: 64, MatchColumns: 255 };
-    const legacyNames = [...Object.keys(legacyLengths), 'SyncEnabled'];
-    const present = columns.filter(column => legacyNames.includes(column.column_name));
+    const present = columns.filter(column => LEGACY_NAMES.has(column.column_name.toLowerCase()));
     let compatibility = {};
     if (present.length) {
-      invariant(present.length === legacyNames.length && present.every(column =>
+      invariant(present.length === LEGACY_NAMES.size && present.every(column =>
         column.is_mandatory === true && column.is_unique === (column.column_name === 'CheckpointKey')
         && (column.column_name === 'SyncEnabled' ? column.data_type === 'boolean'
-          : column.data_type === 'varchar' && Number(column.max_length) === legacyLengths[column.column_name])),
+          : column.data_type === 'varchar' && Number(column.max_length) === LEGACY_LENGTHS[column.column_name])),
       'CHECKPOINT_SCHEMA_UNVERIFIED', 'Checkpoint legacy compatibility metadata differs.');
-      const target = config.provider?.targets?.[row.RECORD_TYPE];
-      invariant(/^[a-f0-9]{64}$/.test(row.CHECKPOINT_KEY)
-        && row.CHECKPOINT_KEY === checkpointKey(row) && row.ROW_SCHEMA_VERSION === 2
-        && row.ENVIRONMENT === 'development' && row.TARGET_TABLE_ALIAS === row.RECORD_TYPE
-        && outbox === 'AnalyticsSyncOutbox' && /^\d{3,30}$/.test(config.provider?.workspaceId)
-        && target && target.table === TARGET_TABLE_NAMES[row.RECORD_TYPE]
-        && /^\d{3,30}$/.test(target.viewId),
-      'CHECKPOINT_BINDING_UNVERIFIED', 'Checkpoint compatibility requires the exact import binding.');
-      compatibility = { CheckpointKey: row.CHECKPOINT_KEY, TargetEnvironment: 'Development',
-        RecordType: row.RECORD_TYPE, SourceTableName: outbox,
-        TargetWorkspaceId: config.provider.workspaceId, TargetViewId: target.viewId,
-        MatchColumns: IMPORT_MATCH_COLUMNS.join(','), SyncEnabled: false };
+      compatibility = checkpointCompatibility(row);
     }
     const inserted = { ...normalized, ...compatibility };
     invariant(columns.every(column => !column.is_mandatory
@@ -462,20 +504,22 @@ function createCatalystStore(app, config) {
     const readback = await unique(checkpoint, 'CHECKPOINT_KEY', row.CHECKPOINT_KEY);
     invariant(readback, 'CHECKPOINT_WRITE_AMBIGUOUS',
       'Analytics checkpoint insert could not be read back.', { ambiguous: true });
-    invariant(Object.entries(compatibility).every(([name, value]) => same(readback[name], value)),
+    invariant(Boolean(retainedBinding(readback)) === Boolean(present.length)
+      && Object.entries(compatibility).every(([name, value]) => same(readback[name], value)),
       'CHECKPOINT_OWNERSHIP_CONFLICT', 'Checkpoint compatibility readback differs from its import binding.');
     return readback;
   }
 
   async function upsertCheckpoint(candidate) {
+    invariant(candidate.ROW_SCHEMA_VERSION === 2 && candidate.ENVIRONMENT === config.environment
+      && candidate.TARGET_TABLE_ALIAS === candidate.RECORD_TYPE
+      && candidate.CHECKPOINT_KEY === checkpointKey(candidate),
+    'CHECKPOINT_BINDING_UNVERIFIED', 'Checkpoint candidate does not identify its source partition.');
     let current = await unique(checkpoint, 'CHECKPOINT_KEY', candidate.CHECKPOINT_KEY);
     if (!current) current = await insertCheckpoint(candidate);
-    invariant(Number(current.ROW_SCHEMA_VERSION) === 2
-      && current.RECORD_TYPE === candidate.RECORD_TYPE
-      && current.CLIENT_KEY === candidate.CLIENT_KEY
-      && current.DEPLOYMENT_KEY === candidate.DEPLOYMENT_KEY
-      && current.ENVIRONMENT === candidate.ENVIRONMENT,
+    invariant(CHECKPOINT_OWNER.every(name => same(current[name], candidate[name])),
     'CHECKPOINT_OWNERSHIP_CONFLICT', 'Analytics checkpoint ownership conflicts.');
+    retainedBinding(current);
     const currentComparable = {
       SOURCE_MODIFIED_AT: current.LAST_SOURCE_MODIFIED_AT,
       RECORD_KEY: current.LAST_RECORD_KEY,
@@ -490,12 +534,14 @@ function createCatalystStore(app, config) {
       invariant(Number.isSafeInteger(version) && version >= 0, 'CHECKPOINT_INVALID',
         'Analytics checkpoint version is invalid.');
       const patch = { ...candidate, CREATED_AT: current.CREATED_AT, VERSION: version + 1 };
-      delete patch.CHECKPOINT_KEY;
+      for (const name of CHECKPOINT_OWNER) delete patch[name];
       const updated = await conditionalUpdate(checkpoint, CHECKPOINT_COLUMNS, current, patch,
-        { VERSION: version, UPDATED_AT: current.UPDATED_AT });
+        { CHECKPOINT_KEY: candidate.CHECKPOINT_KEY, VERSION: version, UPDATED_AT: current.UPDATED_AT });
       if (updated) return updated;
+      const previous = current;
       current = await unique(checkpoint, 'CHECKPOINT_KEY', candidate.CHECKPOINT_KEY);
       invariant(current, 'CHECKPOINT_INVALID', 'Analytics checkpoint disappeared.');
+      requireSameCheckpoint(current, previous);
       const observed = {
         SOURCE_MODIFIED_AT: current.LAST_SOURCE_MODIFIED_AT,
         RECORD_KEY: current.LAST_RECORD_KEY,
@@ -569,6 +615,7 @@ function createCatalystStore(app, config) {
     invariant(row === null || (row.CHECKPOINT_KEY === key && row.RECORD_TYPE === recordType
       && ['CLIENT_KEY', 'DEPLOYMENT_KEY', 'ENVIRONMENT', 'SOURCE_REVISION'].every((column) => row[column] === scope[column])),
     'REPORT_SCOPE_INVALID', 'Report checkpoint readback crosses its requested partition.');
+    if (row) retainedBinding(row);
     return row === null ? null : structuredClone(row);
   }
 
@@ -585,6 +632,7 @@ function createCatalystStore(app, config) {
     const current = await getReportCheckpoint(scope, recordType, options);
     invariant(sameRowId(current, expected), 'REPORT_CHECKPOINT_CONFLICT',
       'Report checkpoint physical ownership changed.');
+    requireSameCheckpoint(current, expected);
     if (checkpointState(current) === checkpointState(desired)) return current;
     invariant(checkpointState(current) === checkpointState(expected), 'REPORT_CHECKPOINT_CONFLICT',
       'Report checkpoint changed during verification.');
@@ -605,6 +653,7 @@ function createCatalystStore(app, config) {
     const readback = await getReportCheckpoint(scope, recordType, options);
     invariant(sameRowId(readback, expected) && checkpointState(readback) === checkpointState(desired),
       'REPORT_CHECKPOINT_WRITE_UNCONFIRMED', 'Report checkpoint verification requires reconciliation.', { ambiguous: true });
+    requireSameCheckpoint(readback, expected);
     return readback;
   }
 

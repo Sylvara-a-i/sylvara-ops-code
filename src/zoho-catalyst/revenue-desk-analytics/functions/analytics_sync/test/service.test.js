@@ -26,6 +26,46 @@ function harness(rows, adapterOverrides = {}, configOverrides = {}, onReconciled
   return { store, adapter, service, advance: (milliseconds) => { clock += milliseconds; } };
 }
 
+test('a lost import window holds the original claim without starting another import', async () => {
+  const h = harness([outboxRow()], { submitBatch: async (_type, _rows, check) => {
+    h.advance(30000);
+    assert.equal(check(), false);
+    throw new AnalyticsSyncError('ANALYTICS_DISPATCH_EXPIRED', 'Expired before import.');
+  } }, { leaseMs: 30000 });
+  assert.equal((await h.service.run()).state, 'ReconciliationRequired');
+  assert.equal(h.store.rows[0].LAST_ERROR_CODE, 'ANALYTICS_DISPATCH_EXPIRED');
+  assert.equal(h.store.rows[0].PROVIDER_JOB_ID, null);
+  assert.equal((await h.service.run()).state, 'Idle');
+});
+
+test('job dispatch uses the current batch lease including the later export worker', async () => {
+  let importGuard;
+  let exportGuard;
+  const h = harness([outboxRow()], {
+    submitBatch: async (_type, _rows, check) => {
+      assert.equal(check(), true);
+      importGuard = check;
+      return { jobId: '1001' };
+    },
+    pollImport: async () => ({ state: 'complete', totalRows: 1, acceptedRows: 1, rejectedRows: 0 }),
+    startReadback: async (_type, _rows, check) => {
+      exportGuard = check;
+      assert.equal(check(), true);
+      h.advance(30000);
+      assert.equal(check(), false);
+      throw new AnalyticsSyncError('ANALYTICS_DISPATCH_EXPIRED', 'Expired before export.');
+    },
+  }, { leaseMs: 30000 });
+  assert.equal((await h.service.run()).state, 'Submitted');
+  h.advance(30000);
+  assert.equal(importGuard(), false);
+  assert.equal((await h.service.run()).state, 'ReconciliationRequired');
+  assert.equal(exportGuard(), false);
+  assert.equal(h.store.rows[0].LAST_ERROR_CODE, 'ANALYTICS_DISPATCH_EXPIRED');
+  assert.equal(h.store.rows[0].PROVIDER_JOB_ID, '1001');
+  assert.equal((await h.service.run()).state, 'Idle');
+});
+
 test('a blocked outbox stops a new import before claiming and still allows an existing import to be polled', async () => {
   let submits = 0;
   const h = harness([outboxRow()], { submitBatch: async () => ({ jobId: String(1000 + ++submits) }) });
