@@ -11,7 +11,7 @@ The local composition has a disabled Telnyx candidate and separate historical Re
 1. **Before arrival** bookmark the [Development landing page](development-client/index.html) at `/app/index.html` in Safari after checking the installed version. Use the invited operator account in that browser. A bookmark or QR code never grants access. Direct Prepare can return a platform 401 before the operator code runs. Verify Operations shows no active visit and keep the iPad under operator control.
 2. **During setup** choose a fictional scenario, confirm the business name, hours, services and ZIP codes, then tap Start visit. This starts a 15-minute visit independently of the sign-in session. Telephone routing remains off. A saved setup gives no authority to handle calls or contact anyone.
 3. **To present** open Request and choose Clean display. It hides the controls while the operator stays signed in. Keep the device in your hands. The display link requires both the original browser cookie and the same active visit. A hidden display clears its details. Refresh it to recheck that visit. After stopping A and starting B, reopening A's old display must show a closed screen. A generic display bookmark cannot select a company.
-4. **To finish** return to the operator screen, stop the visit, then confirm Operations shows no active visit. A stale form must reload. After an unconfirmed action check Operations and the stored revisions before doing anything else. Storage proof and the sample report are separate examples and never stand in for a current request.
+4. **To finish** return to the operator screen, stop the visit, then confirm Operations shows no active visit. If the form is stale or the outcome is uncertain, reopen the landing page from the bookmark. Check Operations and the stored revisions before doing anything else. Storage proof and the sample report are separate examples and never stand in for a current request.
 
 **Expiry and Stop check.** Timed screens start hidden and count page load time
 against the deadline. A missing or invalid browser clock clears the details.
@@ -27,6 +27,11 @@ temporary. In two authenticated tabs, start A and retain its Request link.
 Stop A, retain the confirmation link and start B with a different name.
 Reopen both old links. Each should report a changed visit without showing
 either business. Open Operations directly to confirm B is unchanged.
+On the tablet, verify that **Visit changed** and **State unconfirmed**
+direct the operator back to the saved Sylvara bookmark. Check Operations
+there before any new action. Never reload a submitted form to check its
+outcome. On a failed Clean display read, only the instruction to return
+the iPad should appear, without the business or operator navigation.
 Repeat with an office return link only during a qualified receipt check.
 No return link can repeat a submission or select an earlier visit.
 

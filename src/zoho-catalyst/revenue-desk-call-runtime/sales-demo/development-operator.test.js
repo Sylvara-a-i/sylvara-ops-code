@@ -831,6 +831,20 @@ test('native visit transitions survive restart, reject old controls and isolate 
   assert.equal(s.writes, 3);
 });
 
+test('Clean display read failures return the tablet to the operator without controls or business details', async () => {
+  const s = setup();
+  await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
+  s.rows[0].CONTENT += ' ';
+  for (const path of ['/display', '/server/demo_operator/display/' + 'a'.repeat(64)]) {
+    const result = await s.visit(path);
+    assert.equal(result.statusCode, 503);
+    assert.match(result.body, /return the iPad to the operator/);
+    assert.doesNotMatch(result.body, /Harbor|<form|<nav|<script|<a |href=|Operations|bookmark/);
+    assert.equal(result.headers.Location, undefined);
+  }
+  assert.equal(s.writes, 1);
+});
+
 test('delayed Start and Stop redirects never show a replacement business', async () => {
   const s = setup();
   const first = await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
@@ -844,6 +858,8 @@ test('delayed Start and Stop redirects never show a replacement business', async
   for (const path of [start, stop]) {
     const stale = await s.visit(path);
     assert.equal(stale.statusCode, 409);
+    assert.match(stale.body, /Visit changed[\s\S]*Do not repeat[\s\S]*bookmark[\s\S]*Operations/);
+    assert.match(stale.body, /name="viewport"/);
     assert.doesNotMatch(stale.body, /Harbor|Beacon|<form|<nav|href=/);
     assert.equal(stale.headers.Location, undefined);
   }
@@ -1742,7 +1758,8 @@ test('missing, damaged and competing readbacks cannot confirm an insert even wit
       const result = await s.visit('/start', visit);
       assert.equal(result.statusCode, 503);
       assert.equal(result.headers.Location, undefined);
-      assert.match(result.body, /State unconfirmed/);
+      assert.match(result.body, /State unconfirmed[\s\S]*Do not repeat[\s\S]*bookmark[\s\S]*Operations/);
+      assert.doesNotMatch(result.body, /Harbor|<form|<nav|<script|href=/);
       assert.equal(s.writes, 1);
     }
   }
