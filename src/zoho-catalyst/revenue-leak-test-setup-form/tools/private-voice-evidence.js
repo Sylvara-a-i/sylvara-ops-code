@@ -214,14 +214,18 @@ async function prepareSingleUseInactive(options, review) {
   try {
     const bound = { ...options, command: structuredClone(options.command),
       pinned: structuredClone(options.pinned), config: structuredClone(options.config) };
+    let evidenceFingerprint;
     const prepared = await prepareSingleUseForm2Configuration(review, async () => {
       const { source, context, nativeConversion, observedAt } = await verifiedAssistedSource(bound);
+      evidenceFingerprint = source.evidenceFingerprint;
       return { crm: { ...context, deal: source.deal }, bundle: source.bundle, observedAt, nativeConversion };
     });
     if (prepared.unresolved.length) {
       return Object.freeze({ ...prepared, status: "blocked", candidate: null, reviewContext: null });
     }
-    return prepared;
+    // Bind downstream private review to this exact authenticated read. A
+    // second diagnostic read could belong to another staging ticket.
+    return Object.freeze({ ...prepared, evidenceFingerprint });
   } catch {
     throw new Error("Private staging evidence unavailable");
   }

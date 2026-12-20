@@ -1,5 +1,22 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Assisted setup to inactive Telnyx review
+
+The setup owner connected the [private handoff review](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#review-the-inactive-telnyx-handoff)
+to the signed setup, assisted conversion and existing Journey. A change to
+the evidence or a prior claim under either provider stops the review.
+The inactive proposal retains after-hours coverage and the cutoff at
+168 hours or 25 connected calls after verified activation. It grants no notification, payment or routing authority.
+
+The three ownership lookups ran in the Development query console with
+fictional keys. Each returned zero rows. This checks the installed column
+names and query syntax only. It does not verify the original records,
+service identity or concurrent ownership. The original Deal and the
+isolated CRM readers remain in different environments. Keep activation
+on hold until the original binding, durable claim, approval, carrier
+evidence and restoration have been verified. No form, record or route
+was changed.
+
 ## December 20, 2026 — Development call to tablet
 
 The telephone owner connected the [private voice worker](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-development-voice-worker)
