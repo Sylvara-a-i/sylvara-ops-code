@@ -936,6 +936,19 @@ function createTerminalReader(input, runtime) {
     return snapshot;
   }
 
+  async function recheckClosedInventory(d, deploymentRow, before, started, observedAt = started) {
+    const after = await inventoryRows(d);
+    const fresh = await closedDeployment();
+    // A manual stop begun before expiry can commit during either final
+    // inventory pass without changing the deployment or the call journals.
+    // Check its separate owner last, including after Analytics and CRM reads.
+    requireEvidence(await readHold() === null);
+    const finished = now();
+    requireEvidence(isDeepStrictEqual(before, after) && isDeepStrictEqual(deploymentRow, fresh.row)
+      && finished >= observedAt && finished - started <= config.maxSignatureAgeMs);
+    return { fresh, finished };
+  }
+
   function verifyCountOrder(d, windows) {
     const cutoff = Date.parse(d.stoppedAt);
     const deploymentUpdated = timestamp(d.row.UPDATED_AT);
@@ -1157,11 +1170,7 @@ function createTerminalReader(input, runtime) {
       requireEvidence(crmDigest === await crmReadback(summary, started, readyAt));
     } else await comparePartition(partition, 'final_test_result', [], started);
     if (verifySettlement) requireEvidence(isDeepStrictEqual(history, await settledHistory(partition, expected, started)));
-    const current = await inventoryRows(d);
-    const fresh = await closedDeployment();
-    const finished = now();
-    requireEvidence(isDeepStrictEqual(before, current) && isDeepStrictEqual(deploymentRow, fresh.row)
-      && finished >= started && finished - started <= config.maxSignatureAgeMs);
+    const { fresh, finished } = await recheckClosedInventory(d, deploymentRow, before, started);
     if (!verifySettlement) return Object.freeze({ ...result, status: 'AnalyticsSourcesMatchedReportHeld',
       reportSourceDigest });
     if (reconcileFinal) {
@@ -1265,14 +1274,7 @@ function createTerminalReader(input, runtime) {
       observedAt = await automatic(stopRef, at);
     }
     // Bracket all signed observations with one pair of complete local reads.
-    const after = await inventoryRows(d);
-    const fresh = await closedDeployment();
-    // A manual stop begun before expiry can commit during the last inventory
-    // lookup without changing the deployment row. Check its owner last.
-    if (automatic) requireEvidence(await readHold() === null);
-    const finished = now();
-    requireEvidence(isDeepStrictEqual(before, after) && isDeepStrictEqual(deploymentRow, fresh.row)
-      && finished >= observedAt && finished - started <= config.maxSignatureAgeMs);
+    await recheckClosedInventory(d, deploymentRow, before, started, observedAt);
     if (automatic) return Object.freeze({ ...result, status: 'AutomaticRestorationObservedReportHeld' });
     return compareSources || prepareSources ? reportSources(d, deploymentRow, deployment, before, started, result) : result;
   }
