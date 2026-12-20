@@ -1189,6 +1189,33 @@ writer's rows, lack of unrelated access and the encrypted column's returned
 format. Reject implicit or administrator scope. Keep the existing tablet
 role unchanged. The reviewer is excluded from deployment.
 
+For a private SDK review, call `readAliasChallengeFromUser` with the
+strict user app, the same frozen approval, a frozen access record,
+`readAccess`, `enabled`, clock and timeout. Use `aliasPrincipalRef` on the
+two verified ZUIDs from this application. Verify the individuals and their
+independence separately. Pin the physical table ID, organization, user,
+role ID and name, reviewed grant revision and expiry in the access record.
+The [current user](https://docs.catalyst.zoho.com/en/sdk/nodejs/v2/cloud-scale/authentication/get-user-details/)
+and independent permissions are checked before and after one logical
+query under a single deadline. The SDK may retry a transport read.
+
+The independent service must fetch complete current Development table,
+permission and scope responses for that **same table ID**. The role rows
+alone identify only the project. Reject errors, incomplete pages or a
+changed binding before returning one snapshot for the exact approval
+and access revision. Retain only the following metadata in memory.
+
+* `table` includes `table_id`, `table_name` and `project_id.id`.
+* `permissions` and `scopes` include `role_id`, `role_name` and
+  `project_details.id` plus `table_permissions` or `table_scope` respectively.
+* Require the same role inventory, only `SELECT` and organization scope
+  for the approved reviewer. Verify the writer and reader share the
+  intended organization and that a real encrypted test row is visible.
+  Do not widen access to compensate for a missing row.
+
+If either review fails, withhold the result and preserve the original
+rows for reconciliation. Disable this private reader to roll back.
+
 For a separately approved demo, pass the reviewed challenge `binding`,
 independently observed `observedRuleDigest`, `challengeReceivedTime` and protected `readCandidate`
 function together as the callback's `qualification`. The callback rejects

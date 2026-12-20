@@ -1,7 +1,8 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { types } = require('node:util');
+const { isDeepStrictEqual, types } = require('node:util');
+const { developmentSdkReady } = require('./catalyst-insert');
 
 const TABLE = 'DemoMailEnrollmentV1';
 const columns = ['ROWID', 'OPERATION_KEY', 'OWNER', 'CONTENT'];
@@ -54,6 +55,16 @@ function projectRows(result, slots, phase) {
   return Object.freeze(expected.map(key => rows.get(key)));
 }
 
+function approvedRead(approval, now, timeoutMs) {
+  exact(approval, ['phase', 'projectId', 'enrollmentId', 'readerRef', 'writerRef', 'opensAt', 'expiresAt']);
+  const { phase, projectId, enrollmentId, readerRef, writerRef, opensAt, expiresAt } = approval;
+  check(Object.isFrozen(approval) && ['registration', 'arrival'].includes(phase)
+    && digest(readerRef) && digest(writerRef) && readerRef !== writerRef
+    && Number.isSafeInteger(opensAt) && opensAt > 0 && Number.isSafeInteger(expiresAt) && expiresAt > opensAt
+    && typeof now === 'function' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
+  return aliasReviewSlots(projectId, enrollmentId);
+}
+
 // Private reviewer only. The host must independently qualify the principal
 // and effective permissions before exposing this narrow SDK capability.
 // Read all slots even before sending so a previous attempt cannot be hidden.
@@ -64,14 +75,9 @@ async function readAliasChallengeRows(settings) {
     const readerKeys = ['environment', 'projectId', 'principalRef', 'table', 'readOnly', 'expiresAt', 'executeZCQLQuery'];
     exact(settings, settingsKeys);
     const { reader, approval, now, timeoutMs } = settings;
-    exact(approval, ['phase', 'projectId', 'enrollmentId', 'readerRef', 'writerRef', 'opensAt', 'expiresAt']);
+    const slots = approvedRead(approval, now, timeoutMs);
     exact(reader, readerKeys);
-    const { phase, projectId, enrollmentId, readerRef, writerRef, opensAt, expiresAt } = approval;
-    const slots = aliasReviewSlots(projectId, enrollmentId);
-    check(Object.isFrozen(approval) && ['registration', 'arrival'].includes(phase)
-      && digest(readerRef) && digest(writerRef) && readerRef !== writerRef
-      && Number.isSafeInteger(opensAt) && opensAt > 0 && Number.isSafeInteger(expiresAt) && expiresAt > opensAt
-      && typeof now === 'function' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
+    const { phase, projectId, readerRef, opensAt, expiresAt } = approval;
     const { executeZCQLQuery, expiresAt: readerExpiry } = reader;
     check(Number.isSafeInteger(readerExpiry) && typeof executeZCQLQuery === 'function');
     const until = Math.min(expiresAt, readerExpiry);
@@ -103,4 +109,129 @@ async function readAliasChallengeRows(settings) {
   finally { clearTimeout(timer); }
 }
 
-module.exports = { readAliasChallengeRows, aliasReviewSlots };
+// Use the same Catalyst application for both identities. Role and connection
+// names alone cannot establish two distinct principals.
+function aliasPrincipalRef(zuid) {
+  check(id(zuid));
+  return createHash('sha256').update(JSON.stringify(['demo-mail-principal/1', zuid])).digest('hex');
+}
+
+// The table endpoints return separate role lists and nest the project ID
+// differently. Join by the reviewed role ID, never by display name or position.
+function verifyTableAccess(snapshot, approval, access) {
+  exact(snapshot, ['environment', 'approval', 'access', 'table', 'permissions', 'scopes']);
+  const { projectId } = approval;
+  check(snapshot.environment === 'Development' && isDeepStrictEqual(snapshot.approval, approval)
+    && isDeepStrictEqual(snapshot.access, access)
+    && isDeepStrictEqual(snapshot.table, { table_name: TABLE, table_id: access.tableId, project_id: { id: projectId } }));
+  function roles(rows, key) {
+    check(Array.isArray(rows) && !types.isProxy(rows) && rows.length > 0);
+    const result = new Map();
+    for (const row of rows) {
+      exact(row, ['role_id', 'role_name', 'project_details', key]);
+      check(id(row.role_id) && typeof row.role_name === 'string' && !result.has(row.role_id)
+        && isDeepStrictEqual(row.project_details, { id: projectId }));
+      result.set(row.role_id, row);
+    }
+    return result;
+  }
+  const rights = roles(snapshot.permissions, 'table_permissions');
+  const scopes = roles(snapshot.scopes, 'table_scope');
+  check(rights.size === scopes.size && Array.from(rights).every(([key, row]) => row.role_name === scopes.get(key)?.role_name));
+  const role = rights.get(access.roleId);
+  check(role?.role_name === access.roleName && isDeepStrictEqual(role.table_permissions, ['SELECT'])
+    && scopes.get(access.roleId).table_scope === 'ORG');
+}
+
+// Private Development host only. A custom role name does not prove its
+// actual table permissions. Check the independent grant on both sides of
+// the query and keep the SDK and the query method inside this boundary.
+async function readAliasChallengeFromUser(settings, ready = developmentSdkReady) {
+  const controller = new AbortController();
+  let timer;
+  try {
+    const names = ['enabled', 'app', 'approval', 'access', 'readAccess', 'now', 'timeoutMs'];
+    exact(settings, names);
+    const { app, approval, access, readAccess, now, timeoutMs } = settings;
+    approvedRead(approval, now, timeoutMs);
+    const { projectId, enrollmentId, phase, readerRef } = approval;
+    exact(access, ['tableId', 'orgId', 'userId', 'roleId', 'roleName', 'revision', 'expiresAt']);
+    const { tableId, orgId, userId, roleId, roleName, revision, expiresAt } = access;
+    check(settings.enabled === true && Object.isFrozen(access) && [tableId, orgId, userId, roleId].every(id)
+      && typeof roleName === 'string' && roleName === roleName.trim() && roleName.length > 0
+      && !/^(?:app\s+)?(?:admin(?:istrator)?|user)$/i.test(roleName) && digest(revision)
+      && Number.isSafeInteger(expiresAt) && typeof readAccess === 'function' && !types.isProxy(app));
+    const ref = Object.freeze({ projectId, tableId, enrollmentId, phase });
+    const { config, credential, userManagement, zcql, authenticateRequest } = app;
+    const { getCurrentUser: scope, getCurrentUserType: principal } = credential;
+    const started = now();
+    const until = Math.min(approval.expiresAt, expiresAt, started + timeoutMs);
+    check(Number.isSafeInteger(started) && started >= approval.opensAt);
+    let previous = started;
+    function current() {
+      const at = now();
+      exact(settings, names);
+      check(!controller.signal.aborted && Number.isSafeInteger(at) && at >= previous && at < until
+        && settings.enabled === true && settings.app === app && settings.approval === approval
+        && settings.access === access && settings.readAccess === readAccess && settings.now === now
+        && settings.timeoutMs === timeoutMs && ready() === true && app.config === config
+        && Object.isFrozen(config) && config.projectId === projectId && config.environment?.toLowerCase() === 'development'
+        && app.credential === credential && credential.strictScope === true && credential.getCurrentUser === scope
+        && credential.getCurrentUserType === principal && scope.call(credential) === 'user' && principal.call(credential) === 'user'
+        && app.userManagement === userManagement && app.zcql === zcql && app.authenticateRequest === authenticateRequest);
+      previous = at;
+      return at;
+    }
+    current();
+    const users = app.userManagement(), db = app.zcql();
+    const { getCurrentUser } = users;
+    const { executeZCQLQuery } = db;
+    const clients = [users, db].map(service => ({ service, requester: service.requester, send: service.requester.send }));
+    check([getCurrentUser, executeZCQLQuery, authenticateRequest].every(fn => typeof fn === 'function')
+      && new Set([getCurrentUser, executeZCQLQuery, readAccess]).size === 3);
+    function active() {
+      const at = current();
+      check(app.userManagement() === users && app.zcql() === db && users.getCurrentUser === getCurrentUser
+        && db.executeZCQLQuery === executeZCQLQuery && clients.every(({ service, requester, send }) =>
+          service.requester === requester && requester.app === app && requester.send === send));
+      return at;
+    }
+    async function verify() {
+      active();
+      const user = await users.getCurrentUser();
+      active();
+      check(user.status === 'ACTIVE' && user.is_confirmed === true && user.org_id === orgId
+        && (!Object.hasOwn(user, 'zaaid') || user.zaaid === orgId)
+        && user.user_id === userId && aliasPrincipalRef(user.zuid) === readerRef
+        && user.role_details?.role_id === roleId && user.role_details.role_name === roleName);
+      const observed = await readAccess(ref, controller.signal);
+      active();
+      check(Array.isArray(observed) && !types.isProxy(observed) && observed.length === 1);
+      verifyTableAccess(observed[0], approval, access);
+    }
+    async function run() {
+      await verify();
+      const remaining = until - active();
+      const reader = Object.freeze({ environment: 'Development', projectId, principalRef: readerRef,
+        table: TABLE, readOnly: true, expiresAt, executeZCQLQuery(sql) {
+          active();
+          return db.executeZCQLQuery(sql);
+        } });
+      const rows = await readAliasChallengeRows({ enabled: true, reader, approval, now: active, timeoutMs: remaining });
+      await verify();
+      return rows;
+    }
+    // SDK reads do not accept a signal. A late completion cannot start
+    // another call or release a previously observed row.
+    const remaining = until - active();
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => { controller.abort(); reject(unavailable()); }, remaining);
+    });
+    const result = await Promise.race([run(), deadline]);
+    active();
+    return result;
+  } catch { throw unavailable(); }
+  finally { clearTimeout(timer); controller.abort(); }
+}
+
+module.exports = { readAliasChallengeRows, aliasReviewSlots, readAliasChallengeFromUser, aliasPrincipalRef };
