@@ -1,11 +1,12 @@
 'use strict';
 
-const { createHash, randomUUID } = require('node:crypto');
+const { randomUUID } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { tableInsert } = require('./catalyst-insert');
 const { challengeScope } = require('./alias-challenge');
+const { aliasReviewSlots } = require('./alias-readback');
 
 const TABLE = 'DemoMailEnrollmentV1';
 const HEX = /^[a-f0-9]{64}$/;
@@ -45,9 +46,7 @@ function challengeIntent(binding, row, approval, keySecret) {
 // enrollment. The existing callback still reads only registration and proof.
 function challengeClaim(binding, intent, keySecret, owner) {
   check(typeof owner === 'string' && UUID.test(owner));
-  const slot = createHash('sha256').update(JSON.stringify([
-    'demo-mail-challenge-send/1', binding.projectId, binding.enrollmentId,
-  ])).digest('hex');
+  const { claim: slot } = aliasReviewSlots(binding.projectId, binding.enrollmentId);
   return Object.freeze({ OPERATION_KEY: slot, OWNER: owner,
     CONTENT: keyedDigest(keySecret, 'demo-mail-challenge-owner/1', [slot, intent, owner]) });
 }
