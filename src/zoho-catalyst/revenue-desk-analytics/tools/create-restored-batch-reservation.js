@@ -29,10 +29,25 @@ function principal(app, projectId, method) {
 }
 
 /** Bind only an independently approved grant. A verifier has no insertion capability. */
-function createRestoredBatchReservation({ config, grant, reader, writer = null, readAccess, now = Date.now }) {
+function createRestoredBatchReservation(options) {
+  return reservation(options, false);
+}
+
+// A final has its own grant and approval digest. The physical key stays
+// shared so reusing the first grant for a different effect cannot succeed.
+function createRestoredFinalReservation(options) {
+  return reservation(options, true);
+}
+
+function reservation({ config, grant, reader, writer = null, readAccess, now = Date.now }, final) {
   const { projectId, sourceRevision, platformTimeoutMs: timeout, tables } = config;
   const { deploymentId, scope, inventoryDigest, grantDigest, readerHash, writerHash, tableHash } = grant;
   const reference = { scope, projectId, deploymentId, sourceRevision, inventoryDigest };
+  if (final) {
+    const { settlementDigest, finalSourceDigest } = grant;
+    check(digest(settlementDigest) && digest(finalSourceDigest));
+    Object.assign(reference, { settlementDigest, finalSourceDigest });
+  }
   const pinned = { ...reference, grantDigest, readerHash, writerHash, tableHash, outbox: tables.ANALYTICS_OUTBOX_TABLE };
   check(Object.isFrozen(config) && Object.isFrozen(tables) && config.environment === 'development'
     && config.mailMode === 'dry_run' && tables.EVENT_RECEIPT_TABLE === TABLE
@@ -53,7 +68,7 @@ function createRestoredBatchReservation({ config, grant, reader, writer = null, 
 
   function receipt(batchOwner, attempt, receivedAt) {
     const data = canonicalJson({ attempt, batchOwner, binding });
-    return { EVENT_KEY: key, RECEIPT_KIND: 'telnyx_report_stage', EVENT_TYPE: 'reserve_batch',
+    return { EVENT_KEY: key, RECEIPT_KIND: 'telnyx_report_stage', EVENT_TYPE: final ? 'reserve_final' : 'reserve_batch',
       DEPLOYMENT_ID: deploymentId, EVENT_DATA_JSON: data,
       PAYLOAD_FINGERPRINT: keyedDigest(config.eventSecret, 'telnyx-report-stage-v1', [key, data, receivedAt]),
       SOURCE_REVISION: sourceRevision, SOURCE_ENVIRONMENT: 'development', STATUS: 'Completed',
@@ -80,7 +95,7 @@ function createRestoredBatchReservation({ config, grant, reader, writer = null, 
     return row;
   }
 
-  async function run(ref, reserve) {
+  async function run(ref, reserve, inspectFinal) {
     const end = performance.now() + timeout;
     const { signal: source, batchOwner } = ref;
     check(source instanceof AbortSignal && !source.aborted);
@@ -105,14 +120,17 @@ function createRestoredBatchReservation({ config, grant, reader, writer = null, 
     }
     async function authorized() {
       const before = current();
-      const request = { challenge: randomUUID(), grantDigest, mode: writer ? 'stage' : 'verify' };
+      const mode = writer ? 'stage' : 'verify';
+      const request = { challenge: randomUUID(), grantDigest, mode: final ? mode + '_final' : mode };
       const proof = await bounded(readAccess(Object.freeze(request), signal));
       const { observedAt, expiresAt } = proof;
       if (!writer) {
         // Both contenders have a valid signed payload. The archive must
         // identify the winning payload as well as its physical row.
-        archive ??= { archivedRowId: proof.archivedRowId, archivedFingerprint: proof.archivedFingerprint };
+        archive ??= { archivedRowId: proof.archivedRowId, archivedFingerprint: proof.archivedFingerprint,
+          ...(final ? { archivedFinalRowId: proof.archivedFinalRowId } : {}) };
         check(rowId(archive.archivedRowId) && digest(archive.archivedFingerprint));
+        if (final) check(rowId(archive.archivedFinalRowId));
       }
       check(Number.isSafeInteger(observedAt) && observedAt >= before && observedAt <= current()
         && Number.isSafeInteger(expiresAt) && same(proof, { ...request, observedAt, expiresAt,
@@ -124,6 +142,12 @@ function createRestoredBatchReservation({ config, grant, reader, writer = null, 
     }
     async function confirm(row) {
       await authorized();
+      // Run the final source and queue reads after the last permission
+      // observation, still inside the receipt/expiry and SDK body fence.
+      if (inspectFinal) {
+        check(final && !reserve && await bounded(inspectFinal(signal)) === true);
+        current();
+      }
       // An ownership change while waiting for the final permission check
       // must block the outbox body, even when a later check would catch it.
       check(same(row, await bounded(stored(current))));
@@ -183,12 +207,23 @@ function createRestoredBatchReservation({ config, grant, reader, writer = null, 
     finally { controller.abort(); }
   }
 
+  function reserveBatch(ref) {
+    check(opened && !attempted);
+    attempted = true;
+    return run(ref, true);
+  }
+  if (final) return Object.freeze({
+    async authorize(ref, inspectFinal) {
+      await run(ref, false, inspectFinal);
+      return writer ? true : Object.freeze({ createdAt: acquired.row.RECEIVED_AT, rowId: archive.archivedFinalRowId });
+    },
+    ...(writer ? { async reserveFinal(ref) {
+      await reserveBatch(ref);
+      return acquired.row.RECEIVED_AT;
+    } } : {}),
+  });
   return Object.freeze({ enqueueForInventoryDigest: inventoryDigest, authorize: ref => run(ref, false),
-    ...(writer ? { reserveBatch(ref) {
-      check(opened && !attempted);
-      attempted = true;
-      return run(ref, true);
-    } } : {}) });
+    ...(writer ? { reserveBatch } : {}) });
 }
 
-module.exports = { createRestoredBatchReservation };
+module.exports = { createRestoredBatchReservation, createRestoredFinalReservation };

@@ -156,6 +156,49 @@ reservation, one complete staging effect and no change to the previous
 queue, checkpoints, CRM or route. Measure the full authorization and
 readback time against the gateway operation budget.
 
+#### Stage the reviewed final result
+
+The [private final handoff](tools/create-restored-final-handoff.js)
+has no route, Job or scheduled caller. Keep the installation checks
+above. Complete the separately authorized deployment and call imports
+first. Stop imports again and verify settlement and original telephone
+handling. Keep CRM operations and report delivery disabled.
+
+1. Review the original signed inventory, its `settlementDigest` and the
+   `finalSourceDigest` from `prepareFinalSources()`. Require a separate,
+   unused grant with those two additional digest fields. Use the same
+   reservation key namespace, independent role and schema checks as for
+   the first batch. The first batch grant cannot authorize a final.
+2. Bind `createRestoredFinalHandoff` in a private host using `config`,
+   the separate strict administrator `outboxApp` with frozen configuration,
+   the independently verified `runtimeStore` and `analyticsStore` readers,
+   `readCompleteScope`, and the original `inventory` with its signed
+   automatic or manual restoration reader. Verify all three stores use
+   the same installed queue, project and revision. Add `grant`, `reader`,
+   `writer` and `readAccess` as above. Require the independent authorizer
+   to recognize `stage_final`, check the effective roles and verify that
+   imports remain disabled. Never expose the privileged host to the app.
+3. Call `stageFinal()` once. The receipt time fixes the Pending row's
+   creation time. The independent review repeats after SDK login and
+   after the write. A complete readback returns
+   `FinalResultPendingReportHeld`. This confirms only local staging.
+   Preserve the receipt and row after any uncertain outcome. Never retry
+   the write. Stop if an import, changed source or conflicting owner appears.
+4. Disable the writer. Independently archive the winning receipt's ID and
+   fingerprint and the final row's physical ID. On a fresh host omit
+   `writer`. Require `verify_final` with the original archive fields and
+   `archivedFinalRowId`. Invoke only `verifyPendingFinal()`. An absent
+   or unconfirmed archive requires reconciliation. The original pre-final
+   reader still rejects a Pending final. The post-import reader still
+   requires a successful import and independent CRM confirmation.
+
+Before accepting this step in Development, measure the bounded reads
+and SDK login checks on an isolated Journey. Cover zero calls, operator
+Stop, a stale grant, two contenders, a lost reply and a cold restart.
+Require one Pending final on success,
+unchanged predecessor and checkpoints, and no import, CRM or Mail effect.
+On a timeout or mismatch keep the queue held and preserve the evidence.
+
 #### Shared checkpoint ownership during a successor import
 
 Budget two additional bounded reads of `AnalyticsSyncCheckpoints` and
