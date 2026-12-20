@@ -29,6 +29,13 @@ const { createTelnyxSettledSourceReader, createTelnyxFinalSourceReader, createTe
 const { isPreparedFreeTestDocument, pdfDocumentIdentity, preparePdfFromSource, prepareTelnyxPacketPdfs } =
   require('../../../../revenue-desk-analytics/tools/prepare-free-test-draft');
 const { createWorkDriveDraftWriter } = require('../../../../revenue-desk-analytics/tools/prepare-workdrive-draft');
+const { createTelnyxReviewArchive } = require('../../../../revenue-desk-analytics/tools/create-durable-report-composition');
+const { createWorkDriveDraftFixture } =
+  require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers/workdrive-draft-fixture');
+const { fixture: reportRuns } =
+  require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers/report-successor-fixture');
+const { createReportDeliveryStorageReader } =
+  require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-delivery-storage');
 const { createNativePdfRenderer, VERSION: PDF_VERSION } =
   require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/native-pdf-renderer');
 const { createReportAttemptBudget, REPORT_ATTEMPT_MAXIMUMS } =
@@ -3803,6 +3810,166 @@ async function verifyPacketReadCost(options, expected) {
   } finally { budget.close(); }
 }
 
+async function archiveFixture(options, render) {
+  const sends = [], stages = [], runs = reportRuns();
+  const pdfRenderer = packetRenderer(options.runtimeConfig.projectId, sends, render);
+  const packet = { ...options, pdfRenderer };
+  const reviewer = generateKeyPairSync('ed25519');
+  const budget = packetBudget();
+  try {
+    // Independently select the exact HTML sources and renderer fingerprints.
+    // The archive itself never accepts this receipt or any supplied documents.
+    const receipt = await createTelnyxPrivatePacketReader(packet)({ budget });
+    const pair = takeTelnyxPacketSources(receipt);
+    const drive = createWorkDriveDraftFixture(pair.summary, { now: packet.now() });
+    drive.binding.deploymentId = packet.inventory.binding.deploymentId;
+    let attemptBudget;
+    const metadata = drive.workdrive.getMetadata;
+    drive.workdrive.getMetadata = (key, context) => {
+      attemptBudget = context.budget;
+      return metadata(key, context);
+    };
+    const approval = { purpose: 'telnyx-development-review-archive-v1',
+      projectId: packet.runtimeConfig.projectId, sourceGenerationKey: receipt.sourceGenerationKey,
+      summaryGenerationKey: pdfDocumentIdentity(pair.summary, pdfRenderer).generationKey,
+      supportingGenerationKey: pdfDocumentIdentity(pair.supporting, pdfRenderer).generationKey,
+      destination: drive.binding };
+    const input = { packet, reviewKey: reviewer.publicKey, reportRunStore: runs.store, workdrive: drive.workdrive,
+      async readArchiveReview(ref, signal) {
+        assert.deepEqual(Object.keys(ref).sort(), ['challenge', 'stage']);
+        assert.equal(signal.aborted, false);
+        stages.push(ref.stage);
+        const facts = { ...ref, observedAt: packet.now(), approval };
+        const signature = sign(null, Buffer.from(approval.purpose + '\0' + canonicalJson(facts)),
+          reviewer.privateKey).toString('hex');
+        return { facts, signature };
+      } };
+    return { drive, sends, runs, stages, input, approval, receipt,
+      usage: () => attemptBudget.snapshot(),
+      execute: changes => createTelnyxReviewArchive({ ...input, ...changes })() };
+  } finally { budget.close(); }
+}
+
+async function verifyPrivateArchive(options) {
+  const fixture = await archiveFixture(options);
+  const { drive, sends, stages, runs, execute, input, receipt } = fixture;
+  await assert.rejects(createTelnyxReviewArchive(input)(receipt), draftHeld);
+  const result = await execute();
+  assert.deepEqual(Object.keys(result), ['status', 'evidenceDigest']);
+  assert.equal(result.status, 'private_review_archive_verified_not_for_delivery');
+  assert.equal(drive.uploads.length, 2);
+  assert.equal(sends.length, 2);
+  assert.equal(stages.length, 14);
+  assert.equal(runs.rows.size, 14);
+  assert.deepEqual(fixture.usage(), {
+    source_read: (options.inventory.manualRestoration ? 223 : 202) + (options.readOpportunityReview ? 3 : 0) + 14,
+    analytics_read: 18, checkpoint_write: 0, workdrive_write: 2, workdrive_read: 20,
+    report_run_read: runs.queries.length, report_run_write: 14,
+  });
+  const records = [...runs.rows.values()].map(row => JSON.parse(row.ReportPayloadJson));
+  const pair = records.find(row => row.state.kind === 'report_bundle_v1' && row.state.phase === 'accepted');
+  assert.equal(pair.state.manifestSha256, result.evidenceDigest);
+  for (const role of ['summary', 'supporting']) {
+    const ref = pair.state.manifest.artifacts[role];
+    const child = records.find(row => row.state.kind === 'workdrive_draft_v1'
+      && row.state.phase === 'verified' && row.state.identity.generationKey === ref.generationKey);
+    assert.equal(child.state.receipt.status, 'telnyx_private_review_archive_only');
+    const reader = createReportDeliveryStorageReader({ reportRunStore: runs.store, workdrive: drive.workdrive,
+      artifactRole: role, now: options.now, readDestinationBinding: drive.readDestinationBinding });
+    const previousReads = runs.queries.length;
+    await assert.rejects(reader({ snapshot: { binding: pair.state.identity, report: {
+      generationKey: pair.key, manifestSha256: result.evidenceDigest, [role]: { role, ...ref } } } }),
+    { code: 'REPORT_DELIVERY_STORAGE_HELD' });
+    assert.equal(runs.queries.length - previousReads, 4); // reached the archived receipt
+  }
+}
+
+test('private review archive consumes only fresh independent authorization for the exact source and target', async t => {
+  const { f, bind, rows, sources, prepared, inventory } = await summaryHandoff(t, 0);
+  await bind().stageSummary();
+  const { review, draft } = await importFinal(f, sources, prepared, rows[0]);
+  const { finalReadbackDigest } = await review().reconcileFinalSources();
+  const options = { ...draft, inventory, finalReadbackDigest };
+  const sample = await archiveFixture(options);
+  for (const overrides of [{ reviewKey: inventory.admissionKey }, { reportRunStore: sample.drive.runs },
+    { readArchiveReview: inventory.readTerminalInventory },
+    { packet: { ...options, pdfRenderer: { ...sample.input.packet.pdfRenderer } } }]) {
+    assert.throws(() => createTelnyxReviewArchive({ ...sample.input, ...overrides }), draftHeld);
+  }
+  for (const change of [a => { a.sourceGenerationKey = id('other'); },
+    a => { a.supportingGenerationKey = a.summaryGenerationKey; },
+    a => { a.projectId += '1'; }, a => { a.destination.deploymentId = 'deployment_B'; },
+    a => { a.destination.externalSharing = true; }, a => { delete a.destination.parentId; },
+    a => { a.destination.expiresAt = f.host.now(); }]) {
+    const x = await archiveFixture(options);
+    change(x.approval);
+    await assert.rejects(x.execute(), draftHeld);
+    assert.equal(x.runs.rows.size + x.sends.length + x.drive.uploads.length, 0);
+  }
+  for (const readArchiveReview of [
+    async () => ({ reviewed: true }),
+    (ref, signal) => sample.input.readArchiveReview({ ...ref, challenge: 'old' }, signal),
+    (ref, signal) => sample.input.readArchiveReview({ ...ref, stage: 'wrong' }, signal),
+  ]) await assert.rejects(sample.execute({ readArchiveReview }), draftHeld);
+  await assert.rejects(sample.execute({ reviewKey: generateKeyPairSync('ed25519').publicKey }), draftHeld);
+  assert.equal(sample.runs.rows.size + sample.sends.length + sample.drive.uploads.length, 0);
+  const race = await archiveFixture(options);
+  const contenders = await Promise.allSettled([race.execute(), race.execute()]);
+  assert.equal(contenders.filter(result =>
+    result.value?.status === 'private_review_archive_verified_not_for_delivery').length, 1);
+  assert.equal(race.sends.length, 2);
+  assert.equal(race.drive.uploads.length, 2);
+  for (const [refused, rendered, uploaded] of [['render_summary', 0, 0], ['destination', 1, 0],
+    ['upload', 1, 0], ['render_supporting', 1, 1], ['accept_pair', 2, 2]]) {
+    const x = await archiveFixture(options);
+    await assert.rejects(x.execute({ readArchiveReview: (ref, signal) => {
+      if (ref.stage === refused) x.approval.destination.parentId = 'other_folder';
+      return x.input.readArchiveReview(ref, signal);
+    } }), draftHeld);
+    assert.equal(x.sends.length, rendered);
+    assert.equal(x.drive.uploads.length, uploaded);
+    assert.ok(![...x.runs.rows.values()].some(row => row.ReportType === 'free_test_report_pair'
+      && row.GenerationStatus === 'DraftGenerated'));
+  }
+});
+
+test('private review archive reconciles a lost upload exactly once and never repeats uncertain rendering', async t => {
+  const { f, bind, rows, sources, prepared, inventory } = await summaryHandoff(t, 0);
+  await bind().stageSummary();
+  const { review, draft, guard } = await importFinal(f, sources, prepared, rows[0]);
+  const { finalReadbackDigest } = await review().reconcileFinalSources();
+  const options = { ...draft, inventory, finalReadbackDigest };
+  const lost = await archiveFixture(options);
+  const upload = lost.drive.workdrive.upload;
+  lost.drive.workdrive.upload = async (...args) => {
+    await upload(...args);
+    throw new Error('synthetic missing upload response');
+  };
+  await assert.rejects(lost.execute(), draftHeld);
+  assert.equal(lost.drive.uploads.length, 1);
+  assert.equal(lost.sends.length, 1);
+  assert.equal((await lost.execute()).status, 'awaiting_reconciled_evidence');
+  lost.drive.workdrive.upload = upload;
+  f.clock.value += 126000;
+  const recovered = await lost.execute({ reportRunStore: lost.runs.make() });
+  assert.equal(recovered.status, 'private_review_archive_verified_not_for_delivery');
+  assert.equal(lost.drive.uploads.length, 2);
+  assert.equal(lost.sends.length, 2);
+  const duplicate = await archiveFixture(options, () => 1);
+  await assert.rejects(duplicate.execute(), draftHeld);
+  assert.equal(duplicate.drive.uploads.length, 1);
+  const unknown = await archiveFixture(options, () => { throw new Error('synthetic lost render'); });
+  await assert.rejects(unknown.execute(), draftHeld);
+  f.clock.value += 126000;
+  await assert.rejects(unknown.execute({ reportRunStore: unknown.runs.make() }), draftHeld);
+  assert.equal(unknown.sends.length, 1);
+  assert.equal(unknown.drive.uploads.length, 0);
+  const changed = await archiveFixture(options, () => { guard.confirmedOperationKey = id('superseded'); return 1; });
+  await assert.rejects(changed.execute(), draftHeld);
+  assert.equal(changed.sends.length, 1);
+  assert.equal(changed.drive.uploads.length, 0);
+});
+
 function packetRenderer(projectId, sends, onRender = n => n) {
   return createNativePdfRenderer({ binding: {
     apiOrigin: 'https://api.catalyst.zoho.com', projectId, organizationId: '987654',
@@ -3942,6 +4109,7 @@ test('a restored import queues once and reaches the actual v3 CRM consumer and p
     const { finalReadbackDigest } = await review().reconcileFinalSources();
     assert.equal((await preview({ ...draft, finalReadbackDigest })).result.status, 'PrivateDraftHeld');
     await verifyPrivatePacket({ ...draft, inventory, finalReadbackDigest }, count);
+    await verifyPrivateArchive({ ...draft, inventory, finalReadbackDigest });
     await assert.rejects(cold.verifyPendingSummary(), evidenceHeld);
     assert.equal(state.sends, 1);
   });
@@ -3963,6 +4131,9 @@ test('99 signed admissions including disconnects retain a complete single read w
   const { review, draft } = await importFinal(f, sources, await sources.service.prepareFinalSources());
   const { finalReadbackDigest } = await review().reconcileFinalSources();
   const options = { ...draft, inventory: { ...journal, automaticRestoration: restoration }, finalReadbackDigest };
+  const archive = await archiveFixture(options);
+  await assert.rejects(archive.execute(), draftHeld);
+  assert.equal(archive.runs.rows.size + archive.sends.length + archive.drive.uploads.length + archive.stages.length, 0);
   const budget = packetBudget();
   try {
     draft.runtimeStore.queryTelnyxReportGroup = assert.fail;
@@ -4004,6 +4175,7 @@ test('private packet pair pins one review and holds stale, foreign, over-budget 
   const original = await run();
   const reviewed = await run(approved(evidence));
   await verifyPacketReadCost({ ...options, ...approved(evidence) }, 205);
+  await verifyPrivateArchive({ ...options, ...approved(evidence) });
   // Two challenges still surround restoration. Signed order may change,
   // but even one substituted terminal after restoration invalidates the pair.
   for (const changed of [false, true]) {
