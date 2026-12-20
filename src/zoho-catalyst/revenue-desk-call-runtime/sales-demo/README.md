@@ -113,6 +113,14 @@ alias result reader must share the operator, project, origin, environment
 and clock. Use independent signing and storage keys. The launch broker
 and actual reader permissions still require separate qualification.
 
+For a host serving repeated requests use `createDevelopmentResolvedOperator`
+with the approved Development environment, binding, clock and private
+`resolve(scope, signal)` function. Authenticate first. Resolve exactly one
+saved Lead configuration for that project, operator, browser, revision and
+action. Never look up the most recent Lead. A failed lookup hides Continue
+and holds the handoff. Normal practice, clean display and Stop remain
+available. This factory does not install a resolver or a result reader.
+
 1. Sign in first. Verify the selected operator, browser, project and prior
    visit revision. An authenticated GET of `/lead-review` should redirect
    to the reviewed setup with only an opaque digest in the path.
@@ -141,6 +149,31 @@ revision, stored visit claim and a validity window inside the launch.
 Only the authenticated Request view can show Continue. Checking eligibility
 has no issuance effect. Clean display never includes the control.
 
+Use the [private approval reader](lead-form1-authority.js) on the
+trusted side of the bridge. Keep its keys, reviewer and permission data
+outside the tablet and standalone application. An independent review
+freezes the exact worker permit and visit permission with a fresh owner.
+Only that reviewer may reserve the item from `savedForm1Decision` with
+`approve` or `withdraw`. Store only the commitment through the existing
+claim store. Withdrawal is a separate permanent veto for that launch.
+Neither Start nor a request for a link can grant approval.
+
+The reader queries both unique varchar keys in one observation and
+validates the visit, its claim, the decision and, once reserved, the
+winning action. A fifth match, Stop, competing edit, missing owner or
+permission change holds the handoff. Query the encrypted content only
+as a returned column. Preserve the exact serialized review across
+processes. A decision for another worker release cannot be reused.
+Recheck the combined view after the last ownership read before a write
+and after session verification before returning the link.
+
+For Development qualification verify the [ZCQL parser](https://docs.catalyst.zoho.com/en/cloud-scale/help/zcql/zcql-console/)
+and the two [IN lists](https://docs.catalyst.zoho.com/en/cloud-scale/help/zcql/where/).
+Exercise the last item of each list, four valid matches and a fifth
+conflicting row with an approved synthetic visit. Confirm the same
+result from the deployed SDK. Do not split the final read or silently
+omit a failed lookup. Check actual access for each process separately.
+
 On POST the operator rechecks both CRM readers and reserves the same
 durable Form 1 action slot used by the correction workflow. The issuer
 receives only the trusted target and saved modification time. It must
@@ -162,7 +195,10 @@ The operator caps issuance at 12 seconds, verification at six, and both
 within 25 seconds of starting the request. These are ceilings within
 the [Advanced I/O limit](https://docs.catalyst.zoho.com/en/serverless/help/functions/advanced-io/).
 Measure cold starts, approval reads and both database round trips before
-enabling. Keep CRM write access, the issuance key and the worker out of
+enabling. With two five-second write allowances, the first issue has
+under two seconds to complete all checks before the CRM write. Measure
+that phase separately. If too slow, hold the handoff and qualify the
+timeouts against the observed operations. Keep CRM write access, the issuance key and the worker out of
 the operator package. Never forward browser data as a trusted approval.
 
 Test double taps, changed Leads, Stop while the issuer responds and a

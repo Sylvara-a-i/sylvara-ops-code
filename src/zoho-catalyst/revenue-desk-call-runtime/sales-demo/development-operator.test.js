@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { Readable } = require('node:stream');
 const { handle } = require('./development-operator');
+const { createDevelopmentResolvedOperator } = require('./development-linked-operator');
 const { requestRow } = require('./development-mail-proof');
 const { keysFor, deliveryDigest } = require('./development-delivery-proof');
 
@@ -52,13 +53,15 @@ function setup() {
     if (state.lost) throw Error('lost');
     return state.outcome ?? 'success';
   };
+  state.transport = { ready: () => true, initialize, insertVisit };
   state.visit = async (url, values, headers) => {
     const body = typeof values === 'string' ? values : new URLSearchParams(values).toString();
     const req = Object.assign(Readable.from([Buffer.from(body)]), { url, method: values ? 'POST' : 'GET',
       headers: { origin, 'content-type': 'application/x-www-form-urlencoded', cookie: state.cookie, ...headers } });
     const output = { headers: {}, setHeader(key, value) { this.headers[key] = value; },
       end(value = '') { this.body = value; this.token = /name="proof" value="([0-9a-f]+)"/.exec(value)?.[1]; } };
-    await handle(req, output, { initialize, binding, env: state.env, now: () => state.time, insertVisit,
+    if (state.handler) await state.handler(req, output);
+    else await handle(req, output, { initialize, binding, env: state.env, now: () => state.time, insertVisit,
       readResult: state.readResult, reconcileOffice: state.reconcileOffice, leadVisit: state.leadVisit });
     if (output.headers['Set-Cookie']) state.cookie = output.headers['Set-Cookie'].split(';')[0];
     return output;
@@ -162,6 +165,113 @@ async function leadFixture() {
 }
 
 const nextProof = page => /action="[^"]*\/lead-continue">\s*<input type="hidden" name="proof" value="([a-f0-9]{64})"/.exec(page.body)?.[1];
+
+async function resolvedFixture() {
+  const { s, service, row } = await leadFixture();
+  const { orgHash, leadId, module, ...launch } = service.launch;
+  const { now, read, audit, keySecret, authorize } = service;
+  const { env, binding } = s;
+  const app = () => ({ config: Object.freeze(s.config), credential: { strictScope: true, getCurrentUser: () => 'admin' },
+    zcql: () => ({ executeZCQLQuery: async () => [] }) });
+  const lead = { enabled: true, env, binding, now, read, audit, keySecret, authorize,
+    launch: { ...launch, saved: row }, claims: { enabled: true, env, projectId: launch.projectId,
+      writer: app(), auditor: app(), keySecret: 'b'.repeat(64), timeoutMs: 1500 } };
+  const calls = [];
+  const host = { enabled: true, env, binding, now, async resolve(scope, signal) {
+    calls.push({ scope, signal });
+    return s.lookup ? s.lookup() : lead;
+  } };
+  s.handler = createDevelopmentResolvedOperator(host, s.transport);
+  return { s, host, lead, calls };
+}
+
+test('the private resolver receives only a frozen authenticated scope and never caches the selected Lead', async () => {
+  const { s, host, lead, calls } = await resolvedFixture();
+  assert.equal(createDevelopmentResolvedOperator(), undefined);
+  assert.throws(() => createDevelopmentResolvedOperator({ ...host, update() {} }, s.transport));
+  assert.equal((await s.visit('/lead-review', null, { cookie: '' })).statusCode, 409);
+  assert.equal((await s.visit('/lead-review', { proof: 'x' })).statusCode, 404);
+  s.user.is_confirmed = false;
+  assert.equal((await s.visit('/lead-review')).statusCode, 403);
+  s.user.is_confirmed = true;
+  assert.deepEqual(calls, []);
+  const review = await s.visit('/lead-review');
+  assert.equal(review.statusCode, 303);
+  const { projectId, operator, browser, predecessor: revision } = lead.launch;
+  assert.deepEqual(calls[0].scope, { projectId, operator, browser, revision, action: 'lead-review' });
+  assert.ok(Object.isFrozen(calls[0].scope) && calls[0].signal.aborted);
+  const ready = await s.visit(review.headers.Location);
+  assert.equal(calls[1].scope.action, 'lead-prepare');
+  assert.match(ready.body, /Sample North/);
+  s.lookup = () => null;
+  const start = await s.visit('/start', { ...sample, companyName: 'Sample North', proof: ready.token });
+  assert.equal(start.statusCode, 409);
+  assert.equal(calls[2].scope.action, 'start');
+  assert.equal(s.writes, 0);
+});
+
+test('an uncertain or drifting Lead selection never returns a saved page', async () => {
+  for (const change of [
+    ({ lead }) => [lead, lead], ({ lead }) => ({ ...lead, update() {} }),
+    ({ lead }) => ({ ...lead, now: () => lead.now() }), ({ lead }) => ({ ...lead, env: { ...lead.env } }),
+    ({ lead }) => ({ ...lead, binding: { ...lead.binding, origin: 'https://other.example.invalid' } }),
+    ({ lead }) => ({ ...lead, launch: { ...lead.launch, predecessor: 'a'.repeat(64) } }),
+    ({ lead }) => ({ ...lead, launch: { ...lead.launch, browser: 'c'.repeat(64) } }),
+    ({ s, lead }) => { s.time = lead.launch.expiresAt; return lead; },
+    ({ s, lead }) => { s.user.user_id = '12'; return lead; },
+    ({ host, lead }) => { host.resolve = () => lead; return lead; },
+    ({ s, lead }) => { s.onAuthorization = () => { s.binding.origin += '/changed'; }; return lead; },
+  ]) {
+    const f = await resolvedFixture();
+    f.s.lookup = () => change(f);
+    const response = await f.s.visit('/lead-review');
+    assert.equal(response.statusCode, 409);
+    assert.ok(!response.headers.Location);
+    assert.doesNotMatch(response.body, /Sample North|journeyToken/);
+    assert.deepEqual(f.s.rows, []);
+  }
+});
+
+test('timed-out resolution or a changed journal cannot arm a late Lead review', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const expired of [true, false]) {
+    const { s, lead, calls } = await resolvedFixture();
+    const entered = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    s.lookup = () => { entered.resolve(); return pending.promise; };
+    const review = s.visit('/lead-review');
+    await entered.promise;
+    if (expired) t.mock.timers.tick(3500);
+    else {
+      const ready = await s.visit('/prepare');
+      assert.equal((await s.visit('/start', { ...sample, proof: ready.token })).statusCode, 303);
+      pending.resolve(lead);
+    }
+    const result = await review;
+    assert.equal(result.statusCode, 409);
+    assert.ok(calls[0].signal.aborted);
+    assert.ok(!result.headers.Location);
+    pending.resolve(lead);
+    assert.equal(s.writes, expired ? 0 : 1);
+  }
+});
+
+test('resolver outage cannot disable practice, clean display or Stop, or expose Continue', async () => {
+  const { s, calls } = await resolvedFixture();
+  s.lookup = () => { throw new Error('private failure'); };
+  const ready = await s.visit('/prepare');
+  assert.equal((await s.visit('/start', { ...sample, proof: ready.token })).statusCode, 303);
+  assert.deepEqual(calls, []);
+  const request = await s.visit('/request');
+  assert.equal(request.statusCode, 200);
+  assert.doesNotMatch(request.body, /lead-continue|private failure|Sample North/);
+  const display = /href="(\/server\/demo_operator\/display\/[a-f0-9]{64})"/.exec(request.body)[1];
+  assert.equal((await s.visit(display)).statusCode, 200);
+  const manage = await s.visit('/prepare');
+  assert.equal((await s.visit('/stop', { proof: manage.token })).statusCode, 303);
+  assert.deepEqual(calls.map(({ scope }) => scope.action), ['request']);
+  assert.equal(s.writes, 2);
+});
 
 test('review saves only confirmed differences and continues Form 1 on the original Lead after restart', async () => {
   const { s, target, submit, service, restart, writes, opened, claims, row } = await leadFixture();

@@ -147,6 +147,58 @@ test("lost insert responses use readback and a missing uncertain insert is never
   }
 });
 
+test("withdrawal during a slow ownership read prevents the next CRM or session write", async () => {
+  for (const slot of [0, 1]) {
+    const f = fixture();
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const attempts = f.options.attempts;
+    f.options.attempts = Object.freeze({ ...attempts, async receipt(key) {
+      const original = await attempts.receipt(key);
+      if (original && key === f.reservations[slot]?.key) {
+        started.resolve();
+        await release.promise;
+      }
+      return original;
+    } });
+    const pending = f.issue();
+    await started.promise;
+    f.grants = [];
+    release.resolve();
+    await assert.rejects(pending, held);
+    assert.deepEqual(counts(f), [slot, 0, 0]);
+    assert.equal(f.reservations.length, slot + 1);
+  }
+});
+
+test("the dispatch check leaves the full CRM and session budgets after a slow claim", async () => {
+  for (const remaining of [1, 0, -1]) {
+    const f = fixture();
+    const budget = f.config.outboundTimeoutMs + f.config.platformOperationTimeoutMs;
+    f.onReserve = () => {
+      if (f.reservations.length === 1) f.at = f.context.deadline - budget - remaining;
+    };
+    if (remaining > 0) {
+      await f.issue();
+      assert.deepEqual(counts(f), [1, 1, 1]);
+    } else {
+      await assert.rejects(f.issue(), held);
+      assert.deepEqual(counts(f), [0, 0, 0]);
+      assert.equal(f.reservations.length, 1);
+    }
+  }
+});
+
+test("an insert reservation cannot outlive the remaining session write budget", async () => {
+  const f = fixture();
+  f.onReserve = () => {
+    if (f.reservations.length === 2) f.at = f.context.deadline - f.config.platformOperationTimeoutMs;
+  };
+  await assert.rejects(f.issue(), held);
+  assert.deepEqual(counts(f), [1, 0, 0]);
+  assert.equal(f.reservations.length, 2);
+});
+
 test("interrupted approvals never dispatch later writes", async () => {
   for (const phase of ["before", "late", "reserve", "write", "insert"]) {
     const f = fixture();

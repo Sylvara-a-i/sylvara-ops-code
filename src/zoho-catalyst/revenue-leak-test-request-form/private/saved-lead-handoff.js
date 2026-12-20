@@ -146,13 +146,17 @@ function createSavedForm1Handoff(options, makeInsert = createSavedSessionInsert)
     let owner, insertion, created;
     async function approved() {
       active();
-      // The bridge must read back the actual winning claim, visit, independent
-      // approval and release. A boolean or a replay of request data cannot stand in.
-      const [rows, dispatch, insert] = await Promise.all([readAuthority(ref, signal),
-        owner && attempts.receipt(dispatchKey), insertion && attempts.receipt(insertKey)]);
+      // A slow immutable receipt must never outlive our observation of Stop
+      // or withdrawal. Read the combined live authority last, at dispatch.
+      if (owner) {
+        const [dispatch, insert] = await Promise.all([
+          attempts.receipt(dispatchKey), insertion && attempts.receipt(insertKey),
+        ]);
+        check(same(dispatch, owner) && (!insertion || same(insert, insertion)));
+        active();
+      }
+      const rows = await readAuthority(ref, signal);
       check(same(rows, [{ permit, permission, claim }]));
-      if (owner) check(same(dispatch, owner));
-      if (insertion) check(same(insert, insertion));
       active();
       return true;
     }
@@ -183,6 +187,7 @@ function createSavedForm1Handoff(options, makeInsert = createSavedSessionInsert)
         check(await attempts.reserve(candidate) === "inserted");
         insertion = candidate;
         await approved();
+        active(config.platformOperationTimeoutMs);
         return true;
       });
       const [a, b, prior, other, dispatched, proof] = await Promise.all([snapshot(primary, target), snapshot(audit, target),

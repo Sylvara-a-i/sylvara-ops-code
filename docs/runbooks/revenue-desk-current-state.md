@@ -1,5 +1,26 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — visit approval and the 25th connection
+
+**Both releases remain on hold.** The Development console accepted
+the full approval query with synthetic keys and returned zero rows.
+Two controls selected only the event category. A match in position
+eight on the left returned five visit labels. A match in position
+seven on the right returned four at the different limit. This verifies
+the syntax on the installed table. No approval was written, no visit
+was opened and no worker was installed.
+
+| Owner | Source checked with synthetic data | Next verification |
+| --- | --- | --- |
+| v0.4 · Operator | The [request handler](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#prepare-from-an-already-corrected-lead) resolves the authorized Lead for each signed-in request. A failed lookup preserves practice and Stop. | Qualify the private resolver, two CRM reads and separate reviewer in Development. Check the supported browser on the iPad. Preserve standalone rehearsal. |
+| v0.5 · Onboarding | The [approval reader](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/lead-form1-authority.js) observes Stop, withdrawal and ownership together. A late withdrawal holds the remaining writes or link. | Measure the first write budget and full request time. Prove the authorized four-row case, fifth-row veto, cold verification, independent access and containment. Never repeat the accepted submission. |
+| v0.5 · Voice | [Admission checks](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/334) hold both new and replayed clearance if the 25th connection closes the test during the last lookup. | Check the actual carrier cutoff, earlier in-flight settlement and restoration. Resolve any tied timestamp before closing the report. |
+
+No phone assignment, alias receipt, activation, report delivery or
+production change follows from these checks. Preserve the current
+CRM and Mail support thread. Escalate new issues only after checking
+the documentation, actual account capabilities and safe reproductions.
+
 ## December 19, 2026 — saved visit recovery and final Stop
 
 **Both releases remain on hold.** The following source checks used

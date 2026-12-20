@@ -238,9 +238,11 @@ async function transportNotice(app, operationKey, operator, now) {
 }
 
 async function handle(req, res, { initialize, binding, env, now = Date.now, readResult, reconcileOffice,
-  insertVisit = insertOperatorOnce, leadVisit }) {
+  insertVisit = insertOperatorOnce, leadVisit, resolveLead }) {
   for (const [key, value] of Object.entries(tabletHeaders)) res.setHeader(key, value);
+  const hasLead = leadVisit || typeof resolveLead === 'function';
   try {
+    requireState(!(leadVisit && resolveLead));
     const startedAt = now();
     requireState(env.ZC_SECURE?.toLowerCase() !== 'override' && ID.test(binding.job.projectId)
       && /^https:\/\/[a-z0-9-]+\.development\.catalystserverless\.com$/.test(binding.origin)
@@ -258,9 +260,9 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const canCheckOffice = typeof reconcileOffice === 'function' && typeof readResult === 'function';
     requireState(path.startsWith('/') && (post ? ['start', 'stop'].includes(page) || (page === 'check-office' && canCheckOffice)
       || (page === 'check-inbox' && typeof readResult === 'function')
-      || (leadVisit && ['lead-review', 'lead-continue'].includes(page))
+      || (leadVisit && page === 'lead-review') || (hasLead && page === 'lead-continue')
       : req.method === 'GET' && (['prepare', 'request', 'display', 'operations', 'proof', 'sample'].includes(page)
-        || (leadVisit && (page === 'lead-review' || resume)))), 404);
+        || (hasLead && (page === 'lead-review' || resume)))), 404);
     if (post) requireState(req.headers.origin === binding.origin, 403);
 
     // Never substitute the administrator for a missing Catalyst application user.
@@ -270,9 +272,11 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       checkProject(session, binding);
       user = await io(() => session.userManagement().getCurrentUser());
     } catch { throw new Refusal('403'); }
-    requireState(user?.status === 'ACTIVE' && user.is_confirmed === true
+    const authenticated = () => user?.status === 'ACTIVE' && user.is_confirmed === true
       && user.role_details?.role_name === 'App User' && typeof user.email_id === 'string'
-      && hash(user.email_id.toLowerCase()) === binding.operatorDigest && ID.test(user.user_id), 403);
+      && hash(user.email_id.toLowerCase()) === binding.operatorDigest && ID.test(user.user_id);
+    requireState(authenticated(), 403);
+    const subject = user.user_id;
     const app = initialize(req, { scope: 'admin' });
     checkProject(app, binding);
     // The SDK consults its project configuration again after fetching credentials.
@@ -285,14 +289,42 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     }
     // Only the private host can supply a Lead binding after authenticated
     // exchange. A CRM identifier or a company name in a form is never a selector.
-    const actor = leadVisit && key && state && Object.freeze({ projectId: binding.job.projectId,
+    let checkLead;
+    function checkActor() {
+      checkProject(app, binding);
+      requireState(authenticated() && user.user_id === subject && cookie(req) === key
+        && env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development' && env.ZC_SECURE?.toLowerCase() !== 'override', 403);
+    }
+    async function sameVisit() {
+      const latest = await current(app, binding.operatorDigest, now);
+      if (resolveLead) checkActor();
+      return latest.revision === state.revision && Boolean(latest.visit) === Boolean(state.visit);
+    }
+    const actor = hasLead && key && state && Object.freeze({ projectId: binding.job.projectId,
       operator: binding.operatorDigest, browser: hash(JSON.stringify([user.user_id, key])), revision: state.revision,
       async stillCurrent() {
-        const latest = await current(app, binding.operatorDigest, now);
-        return latest.revision === state.revision && Boolean(latest.visit) === Boolean(state.visit);
+        const unchanged = await sameVisit();
+        checkLead?.();
+        return unchanged;
       } });
+    async function selectLead() {
+      if (!resolveLead) return;
+      checkActor();
+      const { projectId, operator, browser, revision } = actor;
+      const scope = Object.freeze({ projectId, operator, browser, revision, action: page });
+      try {
+        const selected = await linkedIo(signal => resolveLead(scope, signal,
+          state.visit ? state.previousRevision : revision), 3500);
+        checkLead = () => {
+          try { selected.assertCurrent(); } catch { throw new Refusal('409'); }
+        };
+        requireState(selected.visit && await actor.stillCurrent(), 409);
+        leadVisit = selected.visit;
+      } catch { throw new Refusal('409'); }
+    }
     if (page === 'lead-review' || resume) {
       requireState(actor && !state.visit, 409);
+      await selectLead();
       let saved;
       if (post) {
         const { proof, ...edits } = await bounded(() => form(req, page), 3500);
@@ -323,11 +355,16 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       const values = await bounded(() => form(req, page), 3500);
       if (page === 'lead-continue') {
         requireState(actor && state.visit && HEX.test(values.proof), 409);
+        await selectLead();
         const next = await leadVisit.continuation(actor, values.proof, startedAt);
         requireState(await actor.stillCurrent(), 409);
         // The session or its grant can change during the last journal read.
         // Finish the private readback before exposing the approved link.
         await next.assertCurrent();
+        if (resolveLead) {
+          checkActor();
+          checkLead();
+        }
         res.statusCode = 200;
         res.setHeader('Referrer-Policy', 'no-referrer');
         res.setHeader('Content-Security-Policy', next.policy);
@@ -374,7 +411,11 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       const visit = page === 'start' ? { ...configuration(values), expiresAt: at + TTL } : null;
       if (visit) requireState(validateScenario(visit), 400);
       const row = event(state.revision, binding.operatorDigest, visit, at, visit ? at - issuedAt : undefined);
-      if (reviewed) await leadVisit.attach(actor, values.proof.slice(78), row.REVISION_KEY, visit);
+      if (reviewed) {
+        await selectLead();
+        await leadVisit.attach(actor, values.proof.slice(78), row.REVISION_KEY, visit);
+        checkLead?.();
+      }
       await save(app, binding, state, Object.freeze(row), now, insertVisit);
       res.statusCode = 303;
       res.setHeader('Location', BASE + returnPath(visit ? 'request' : 'prepare', key, user.user_id, row.REVISION_KEY));
@@ -433,10 +474,12 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     if (actor && show && state.visit && page === 'request' && assignment !== 'held') {
       // An unavailable CRM must never suppress the private result or Stop.
       try {
+        await selectLead();
         const token = await leadVisit.continuation(actor);
         if (HEX.test(token)) leadProof = token;
       } catch { /* No action for unrelated, expired or unverified visits. */ }
-      requireState(await actor.stillCurrent(), 409);
+      requireState(await sameVisit(), 409);
+      try { checkLead?.(); } catch { leadProof = undefined; }
     }
     const renderedAt = now();
     if (linkedUntil !== undefined) readResult.requireCurrent?.();
@@ -458,7 +501,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
   } catch (error) {
     res.statusCode = error instanceof Refusal ? Number(error.message) : 503;
     if (res.statusCode === 422) return res.end('This company name needs a separate display name. No Lead was changed.');
-    if (leadVisit && /^\/(?:server\/demo_operator\/)?lead-(?:review|continue|prepare\/[a-f0-9]{64})$/.test(req.url)) {
+    if (hasLead && /^\/(?:server\/demo_operator\/)?lead-(?:review|continue|prepare\/[a-f0-9]{64})$/.test(req.url)) {
       return res.end('Lead not confirmed. Check the original Lead and any prior request before continuing.');
     }
     return res.end(({ 403: 'Private sign-in required.', 404: 'Unavailable.', 400: 'Check the visit details.',

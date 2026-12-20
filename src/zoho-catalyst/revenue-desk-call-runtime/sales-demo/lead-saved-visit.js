@@ -19,6 +19,15 @@ function freezeEvidence(value) {
   return value;
 }
 
+// The operator and the independent journal reader must agree on the exact
+// launch and action owners, including across separate cold processes.
+function savedVisitKeys(grant, keySecret) {
+  const seal = (...parts) => createHmac('sha256', keySecret)
+    .update(JSON.stringify(['saved-lead/1', grant, ...parts])).digest('hex');
+  const slot = action => hash(JSON.stringify(['lead-action/1', grant.projectId, grant.launchKey, action]));
+  return { seal, slot, proof: seal('start') };
+}
+
 // CRM owns corrections. The trusted host supplies a separately approved,
 // already-saved version and two independent read-only clients. Neither the
 // browser nor a write response may select a record or advance its version.
@@ -73,12 +82,9 @@ function createSavedLeadVisit(settings, claimTransport) {
     navigate = form1Navigation(accessPage, target);
   }
   const { receipt, reserve } = createLeadClaims(claims, claimTransport);
-  const seal = (...parts) => createHmac('sha256', keySecret)
-    .update(JSON.stringify(['saved-lead/1', grant, ...parts])).digest('hex');
-  const proof = seal('start');
   // Share the existing action slots, including across worker restarts.
   // A disputed edit or issue can never become a new saved-only launch.
-  const slot = action => hash(JSON.stringify(['lead-action/1', projectId, launchKey, action]));
+  const { seal, slot, proof } = savedVisitKeys(grant, keySecret);
   const key = slot('visit');
   const io = work => bounded(work, 3500);
 
@@ -169,7 +175,7 @@ function createSavedLeadVisit(settings, claimTransport) {
       // readers must never be repinned to a write response.
       if (!issued) await verifySaved(actor, revision);
       active(actor, revision);
-      const rows = structuredClone(await io(() => readApproval(ref)));
+      const rows = structuredClone(await io(() => readApproval(ref, claim)));
       check(Array.isArray(rows) && rows.length === 1 && rows[0]);
       const { issuedAt: from, expiresAt: until } = rows[0];
       check(Number.isSafeInteger(from) && Number.isSafeInteger(until)
@@ -232,6 +238,10 @@ function createSavedLeadVisit(settings, claimTransport) {
         check(same(await resolve(verifyIssued), original));
         check(await io(() => actor.stillCurrent()) === true);
         active(actor, revision, evidence.permission);
+        // A withdrawal can land while the tablet refreshes the visit.
+        // Observe Stop, the exact action owner and the decision together last.
+        check(same(await io(() => readApproval(ref, claim)), [evidence.permission]));
+        active(actor, revision, evidence.permission);
         check(now() < startedAt + 25000);
         released = true;
       },
@@ -246,4 +256,4 @@ function createSavedLeadVisit(settings, claimTransport) {
   return Object.freeze({ review: prepare, resume: prepare, attach, continuation, confirm() { check(false); } });
 }
 
-module.exports = { createSavedLeadVisit };
+module.exports = { createSavedLeadVisit, savedVisitKeys };
