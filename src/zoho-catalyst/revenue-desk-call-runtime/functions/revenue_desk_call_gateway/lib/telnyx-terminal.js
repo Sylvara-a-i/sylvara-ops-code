@@ -932,6 +932,9 @@ function createTerminalReader(input, runtime) {
       // A stop-admission owner is never a rollback. Require the independently
       // persisted revocation chain and completed claim on every inventory pass.
       const proven = await assertStoppedReportEvidence(store, d, config);
+      // Historical inventory can still be inspected. It cannot become an
+      // operator-stop report by omitting both the hold and its observer.
+      if (d.stopReason === 'operator_requested' && (compareSources || prepareSources)) requireEvidence(manual);
       requireEvidence(!automaticOnly && (!manual || (d.stopReason === 'operator_requested'
         && cutoff < Date.parse(d.expiresAt))));
       return proven;
@@ -975,7 +978,7 @@ function createTerminalReader(input, runtime) {
     return snapshot;
   }
 
-  async function recheckClosedInventory(d, deploymentRow, before, started, observedAt = started) {
+  async function recheckClosedInventory(d, deploymentRow, before, started, observedAt) {
     const after = await inventoryRows(d);
     const fresh = await closedDeployment();
     // A manual stop begun before expiry can commit during either final
@@ -1146,7 +1149,7 @@ function createTerminalReader(input, runtime) {
       finalResultCandidate, crmSummaryCandidate, finalSourceDigest });
   }
 
-  async function reportSources(d, deploymentRow, deployment, before, started, result) {
+  async function reportSources(d, deploymentRow, deployment, before, started, observedAt, result) {
     // Count-only calls stay unresolved. Intake contributes verified
     // classifications only, never a duration estimate or recovered value.
     requireEvidence(timestamp(deploymentRow.UPDATED_AT) <= started);
@@ -1218,7 +1221,7 @@ function createTerminalReader(input, runtime) {
       requireEvidence(crmDigest === await crmReadback(summary, started, readyAt));
     } else await comparePartition(partition, 'final_test_result', [], started);
     if (verifySettlement) requireEvidence(isDeepStrictEqual(history, await settledHistory(partition, expected, started)));
-    const { fresh, finished } = await recheckClosedInventory(d, deploymentRow, before, started);
+    const { fresh, finished } = await recheckClosedInventory(d, deploymentRow, before, started, observedAt);
     if (!verifySettlement) return Object.freeze({ ...result, status: 'AnalyticsSourcesMatchedReportHeld',
       reportSourceDigest });
     if (reconcileFinal) {
@@ -1331,14 +1334,15 @@ function createTerminalReader(input, runtime) {
     await recheckClosedInventory(d, deploymentRow, before, started, observedAt);
     if (enqueue) return {
       result, started, observedAt, deploymentRow, hold: before.hold,
-      candidates: await reportSources(d, deploymentRow, deployment, before, started, result),
+      candidates: await reportSources(d, deploymentRow, deployment, before, started, observedAt, result),
       recheck: () => recheckClosedInventory(d, deploymentRow, before, started, observedAt),
     };
     if (automaticOnly) return Object.freeze({ ...result, status: 'AutomaticRestorationObservedReportHeld' });
     if (manual && !compareSources && !prepareSources) {
       return Object.freeze({ ...result, status: 'ManualRestorationObservedReportHeld' });
     }
-    return compareSources || prepareSources ? reportSources(d, deploymentRow, deployment, before, started, result) : result;
+    return compareSources || prepareSources
+      ? reportSources(d, deploymentRow, deployment, before, started, observedAt, result) : result;
   }
   // This private composition only stages the closed cohort before import.
   // A partial prefix can survive a lost reply. Never overwrite, re-date,

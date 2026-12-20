@@ -89,6 +89,7 @@ described below for automatic restoration. Call `observeManualRestoration()`
 without arguments. Expect `ManualRestorationObservedReportHeld` only when
 the signed inventories reconcile, the stop and rollback records agree
 and an independent observer confirms the original route is restored.
+Historical operator rollback evidence without a hold can only be inventoried.
 Every admission must have committed strictly before the hold. Reconcile
 a tie or a later seal even if the call never connected. Earlier calls can
 settle after the hold.

@@ -3366,12 +3366,42 @@ test('manual restoration holds seals tied with or later than a delayed hold even
 test('completed rollback history without a hold remains reviewable but cannot authorize restoration', async () => {
   const { f, automatic, restoration } = stopFixture();
   seedOperatorRollback(f);
-  assert.equal((await inventory(f)).status, 'InventoryVerifiedReportHeld');
+  const historical = await inventory(f);
+  assert.equal(historical.status, 'InventoryVerifiedReportHeld');
+  await assert.rejects(preparation(f, inventoryInput(f), historical.inventoryDigest).prepareReportSources(), evidenceHeld);
+  let reads = 0;
+  await assert.rejects(reportSources(f, inventoryInput(f), async () => { reads++; }).reconcileReportSources(), evidenceHeld);
+  assert.equal(reads, 0);
   await assert.rejects(automatic().observeAutomaticRestoration(), evidenceHeld);
   const reader = createRuntimeService({ ...f.host, telnyxTerminal: {
     ...inventoryInput(f), manualRestoration: restoration,
   } });
   await assert.rejects(reader.observeManualRestoration(), evidenceHeld);
+});
+
+test('a final read that predates the fresh route observation cannot confirm settlement', async () => {
+  const { f, rows, service, journal, restoration } = await pendingHandoff(0, { manualStop: true });
+  await service().enqueueReportSources();
+  const batch = syntheticSync(f);
+  await batch.sync(rows);
+  const reads = await analyticsFixture(f, batch.tables);
+  const at = f.clock.value;
+  let observed = false, reversed = false;
+  const input = { ...journal, manualRestoration: { ...restoration, readRestoration(ref) {
+    observed = true;
+    f.clock.value = at + 100;
+    return restoration.readRestoration(ref);
+  } } };
+  const query = f.host.store.queryBounded.bind(f.host.store);
+  f.host.store.queryBounded = (...args) => {
+    if (observed && reads.reads.length) {
+      reversed = true;
+      f.clock.value = at;
+    }
+    return query(...args);
+  };
+  await assert.rejects(settledSources(f, input, batch.store, reads.read).reconcileSettledSources(), evidenceHeld);
+  assert.ok(reversed);
 });
 
 test('manual restoration with missing, inconsistent or replaced owners cannot spend a batch grant', async () => {
