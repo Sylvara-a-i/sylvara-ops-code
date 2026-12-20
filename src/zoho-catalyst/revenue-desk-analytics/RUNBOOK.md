@@ -103,6 +103,59 @@ drains, retries or deletes anything from the predecessor.
    reconcile outstanding effects before restoring the complete prior artifact
    and configuration set. Never switch individual functions back in isolation.
 
+#### Reserve one restored test before staging
+
+The [private Development adapter](tools/create-restored-batch-reservation.js)
+supplies the reservation callbacks for [staging a restored test](../revenue-desk-call-runtime/README.md#stage-a-restored-test-for-analytics).
+It has no route or schedule. Keep imports disabled and the original queue
+untouched until the complete installation and independent access checks pass.
+
+1. Bind the frozen Development runtime with dry-run Mail. Confirm the
+   reviewed Node patch, SDK 3.4.0, disabled debug logging and exact project.
+   Keep the privileged outbox host separate. Supply distinct strict-user
+   Catalyst apps for receipt Select and Insert. Validate and freeze each
+   app's own `config` separately from the gateway runtime and table map.
+   Independently verify their
+   effective identities, permissions and the physical table. Require the
+   existing unique mandatory `EVENT_KEY`, encrypted `EVENT_DATA_JSON` with
+   audit consent, and the [receipt schema](../revenue-desk-call-runtime/config/datastore-schema.json).
+   Denial or uncertain role separation stops staging.
+2. In the private host, bind one reviewed grant to the original signed
+   scope, project, deployment, source revision, inventory digest, chosen
+   outbox, physical receipt table and both principals. Use one opaque
+   `grantDigest` for that authorization, fixed across workers and restarts.
+   The independent `readAccess(request, signal)` must resolve that exact
+   grant, the challenge and mode, fresh observation and expiry times in
+   epoch milliseconds, effective permissions, schema and import hold.
+   Use the outbox named by the same gateway artifact. Later permission
+   checks cannot extend the original expiry.
+   Never derive permission from the requested operation or test fixtures.
+3. Add the result of `createRestoredBatchReservation({ config, grant,
+   reader, writer, readAccess })` to the restored inventory input. Invoke
+   `enqueueReportSources()` once. The SDK sends one reservation per
+   contender with retries disabled. Only the worker whose exact receipt
+   is independently read back can submit missing rows. Recheck the same
+   physical row on both sides of the final permission read. A lost response
+   never authorizes another attempt. A reservation establishes ownership
+   only. It cannot establish that any facts reached Analytics.
+4. Disable the writer. Independently read back and archive the exact
+   winning receipt, including its physical `ROWID` and `PAYLOAD_FINGERPRINT`.
+   Preserve both under the original grant before any recovery. A losing
+   contender can also have a valid payload fingerprint. For cold recovery
+   omit the writer and attest its shutdown. Each fresh verification must
+   return `archivedRowId` and `archivedFingerprint` from that same archive.
+   Never infer them from the row being checked or a submitted candidate.
+   Use `verifyQueuedSources()` only. Require the original receipt and
+   complete unchanged Pending cohort. Hold mismatches or partial results
+   for reconciliation. Preserve all rows and grants. Never recreate a
+   lost owner or activate an import to resolve an ambiguous write.
+
+Before installation, qualify two simultaneous contenders, an interrupted
+reply, late login and withdrawal on isolated disposable data. Verify one
+reservation, one complete staging effect and no change to the previous
+queue, checkpoints, CRM or route. Measure the full authorization and
+readback time against the gateway operation budget.
+
 #### Shared checkpoint ownership during a successor import
 
 Budget two additional bounded reads of `AnalyticsSyncCheckpoints` and

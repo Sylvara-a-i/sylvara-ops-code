@@ -1,5 +1,18 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Reserve the restored call set before Analytics
+
+The reporting owner connected the [one-use reservation](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#reserve-one-restored-test-before-staging)
+to the gateway's restored inventory. Two simulated workers with lost
+responses produced one receipt and one pending batch. Substitution of a
+competing receipt under the same row identity failed cold verification.
+The approved queue must match the installed gateway.
+
+Development accepted the exact receipt lookup for an absent synthetic
+key. This confirms syntax only. No batch was written or imported. Prove
+the independent roles, archive and recovery with a disposable Journey
+before staging. Keep imports and delivery held until reconciled.
+
 ## December 20, 2026 — Verify setup storage from the private reader
 
 The setup owner connected [two fixed column lookups](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md#bind-the-two-column-readers)
