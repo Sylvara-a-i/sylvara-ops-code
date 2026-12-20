@@ -116,8 +116,11 @@ function validateResources(resources, a, keySecret) {
     && empty(application.outbound?.outbound_voice_profile_id)
     && application.redact_dtmf_debug_logging === true && application.first_command_timeout === true);
   integer(application.first_command_timeout_secs, 'initial timeout', 1, a.maxCallSeconds);
+  // Named playback only supports WAV and MP3. A media name can be an
+  // arbitrary label, so also require the separately reviewed notice bytes.
   check(media.media_name === a.noticeMediaName && typeof media.content_type === 'string'
-    && media.content_type.startsWith('audio/') && time(media.updated_at) <= a.observedAt
+    && ['audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp3'].includes(media.content_type.toLowerCase())
+    && time(media.updated_at) <= a.observedAt
     && (media.expires_at === null || time(media.expires_at) > a.expiresAt));
   const currentTool = validateAssistant(assistant, a);
   const pinnedTool = validateAssistant(version, a);
@@ -199,6 +202,22 @@ function createTelnyxRouteReader(options) {
   return routeReader(options, 'offline_synthetic_v04');
 }
 
+// Use the same eight resource paths for the verifier and the managed
+// assignment connection. Never grant a general Telnyx GET capability.
+function routePaths(a) {
+  check([a.numberId, a.connectionId, a.assistantId, a.assistantVersionId].every(segment)
+    && typeof a.noticeMediaName === 'string' && /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/.test(a.noticeMediaName));
+  const number = 'phone_numbers/' + a.numberId;
+  const assistant = 'ai/assistants/' + a.assistantId;
+  // Filtering by number could hide a second number on this application.
+  const query = new URLSearchParams({ 'filter[connection_id]': a.connectionId });
+  return ['phone_numbers?' + query, number + '/voice', number + '/voicemail',
+    'call_control_applications/' + a.connectionId, 'media/' + a.noticeMediaName,
+    assistant + '?fetch_dynamic_variables_from_webhook=false',
+    assistant + '/versions/' + a.assistantVersionId + '?include_mcp_servers=true',
+    assistant + '/canary-deploys'];
+}
+
 function routeReader({ accountRef, keySecret, request, connection, readApproval, now, timeoutMs }, mode) {
   identifier(accountRef, 'account reference');
   integer(timeoutMs, 'timeout', 1, 5000);
@@ -214,14 +233,15 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
   // A voice reader belongs to one callback. A later route check in that
   // callback cannot silently adopt a replacement visit, grant or release.
   let voiceGrant;
-  async function inspect(input, signal) {
+  async function inspect(input, signal, end) {
     exact(input, ['routeId', 'visitKey']);
     check(digest(input.visitKey));
     const ref = Object.freeze({ routeId: identifier(input.routeId, 'route'), visitKey: input.visitKey });
-    async function approval(deadline) {
+    async function approval(deadline, until) {
       deadline.throwIfAborted();
       managed?.current();
-      const rows = await readApproval(ref, deadline);
+      const rows = mode === 'development_assignment_v04'
+        ? await readApproval(ref, deadline, until) : await readApproval(ref, deadline);
       managed?.current();
       deadline.throwIfAborted();
       check(Array.isArray(rows) && rows.length === 1);
@@ -234,34 +254,29 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
       }
       return a;
     }
-    const a = await approval(signal);
+    const a = await approval(signal, end);
     async function get(path) {
       signal.throwIfAborted();
+      check(performance.now() < end);
       const response = await request({ method: 'GET', path: '/v2/' + path, signal });
       signal.throwIfAborted();
+      check(performance.now() < end);
       const body = response?.body;
       check(response?.accountRef === accountRef && response.status === 200 && isPlainObject(body)
         && noItems(body.errors) && body.error == null);
       return structuredClone(body);
     }
-    const numberPath = 'phone_numbers/' + a.numberId;
-    const assistantPath = 'ai/assistants/' + a.assistantId;
-    // Filter by the application alone. A filter on the desired number would
-    // hide a second number connected to this dedicated demo application.
-    const query = new URLSearchParams({ 'filter[connection_id]': a.connectionId });
-    const [numbers, voice, voicemail, application, media, assistant, version, canary] = await Promise.all([
-      get('phone_numbers?' + query), get(numberPath + '/voice'), get(numberPath + '/voicemail'),
-      get('call_control_applications/' + a.connectionId), get('media/' + a.noticeMediaName),
-      get(assistantPath + '?fetch_dynamic_variables_from_webhook=false'),
-      get(assistantPath + '/versions/' + a.assistantVersionId + '?include_mcp_servers=true'),
-      get(assistantPath + '/canary-deploys'),
-    ]);
+    const [numbers, voice, voicemail, application, media, assistant, version, canary] =
+      await Promise.all(routePaths(a).map(get));
     check(numbers.meta?.page_number === 1 && numbers.meta.total_pages === 1 && numbers.meta.total_results === 1
       && Array.isArray(numbers.data) && numbers.data.length === 1);
     const result = validateResources({ number: numbers.data[0], voice: voice.data, voicemail: voicemail.data,
       application: application.data, media: media.data, assistant, version, canary }, a, keySecret);
     async function recheckApproval(deadline) {
-      check(isDeepStrictEqual(a, await approval(deadline)));
+      const until = deadline === signal ? end : performance.now() + timeoutMs;
+      check(performance.now() < until);
+      check(isDeepStrictEqual(a, await approval(deadline, until)));
+      check(performance.now() < until);
     }
     await recheckApproval(signal);
     if (mode === 'development_receipt_v04' || mode === 'development_assignment_v04'
@@ -274,8 +289,14 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
   return async function readRoute(input, parent) {
     const controller = new AbortController();
     const signal = parent ? AbortSignal.any([controller.signal, parent]) : controller.signal;
-    try { return await bounded(() => inspect(input, signal), timeoutMs); }
-    catch { return []; }
+    // A stalled event loop can resume a promise before the timeout fires.
+    const end = performance.now() + timeoutMs;
+    try {
+      const rows = await bounded(() => inspect(input, signal, end), timeoutMs);
+      signal.throwIfAborted();
+      check(performance.now() < end);
+      return rows;
+    } catch { return []; }
     finally { controller.abort(); }
   };
 }
@@ -300,16 +321,16 @@ function accountRoute({ telnyx, keySecret, now, timeoutMs }, mode, independent) 
   // Consent, revision and approval reads can finish after revocation. Keep
   // the same pinned connection throughout, including the last command check.
   function guarded(read) {
-    return async (ref, signal) => {
+    return async (ref, signal, ...args) => {
       current();
-      const rows = await read(ref, signal);
+      const rows = await read(ref, signal, ...args);
       current();
       return rows;
     };
   }
   const readRoute = routeReader({ accountRef, keySecret, now, timeoutMs, request: client.get,
-    readApproval: guarded(async (ref, signal) => {
-      const rows = await readApproval(ref, signal);
+    readApproval: guarded(async (ref, signal, ...args) => {
+      const rows = await readApproval(ref, signal, ...args);
       check(Array.isArray(rows) && rows.length === 1 && rows[0]?.connectionId === connectionId
         && rows[0].assistantId === assistantId && rows[0].assistantVersionId === assistantVersionId);
       return rows;
@@ -450,4 +471,4 @@ function bindTelnyxReadback(settings) {
 }
 
 module.exports = { bindTelnyxReadback, bindReceiptReadback, bindAssignmentReadback, bindVoiceReadback,
-  createTelnyxRouteReader, routeConfigurationDigest, callAction };
+  createTelnyxRouteReader, routeConfigurationDigest, routePaths, callAction };

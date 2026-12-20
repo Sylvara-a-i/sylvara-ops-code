@@ -428,6 +428,29 @@ reader instead of a custom `readRoute`. Require an assignment-specific
 `development_assignment_v04` approval. A tablet display approval cannot
 assign a line. The worker needs no conversation lookup or command access.
 
+The [assignment package](../scripts/build-demo-job.py) builds an isolated
+library with `assignment_host_files()`. Its entry point has no HTTP handler,
+call command transport or Mail sender. Keep the host disabled until a
+reviewer verifies the effective permissions of a separate
+[Catalyst connection](https://docs.catalyst.zoho.com/en/cloud-scale/help/connections/establish-custom-connection/).
+For [Telnyx scoped keys](https://developers.telnyx.com/docs/iam/credentials/scoped-keys),
+verify enforcement for the organization. A scope label alone cannot do this.
+
+For that connection use the [private inventory reader](development-assignment-inventory.js).
+Freeze the account reference, approval reader and grant in `telnyx.readback`.
+Pin the Development SDK app, connection name, expiry and digest of the
+credential bound to this account and project. The independent approval
+must identify the same inventory permission, operator, visit and revision.
+Never supply a credential through a visit. On rotation, withdraw the
+approval and review a fresh binding.
+
+Allow one SDK credential lookup per group of eight reads. The SDK can
+repeat its own Catalyst lookup on network loss. The reader never retries a
+Telnyx request or follows a redirect. Time spent checking the host and
+loading credentials counts against the same deadline as the reads.
+Exercise a delayed lookup and confirm zero outgoing Telnyx requests.
+If the deadline expires after dispatch, discard the late results.
+
 Verify the dedicated number, voice and voicemail settings, application,
 notice, assistant, exact version and traffic distribution before inserting
 the link and again before publishing its preparation time. Each pass
@@ -437,6 +460,13 @@ replay verifies the route again without creating another link. Test a Stop
 during approval, a withdrawn grant, number forwarding and missing evidence
 after the first insert. Leave a partial assignment held for review.
 Withdraw the private binding to stop new assignments. Preserve all claims.
+
+For a [named WAV or MP3 notice](https://developers.telnyx.com/api-reference/call-commands/play-audio-url),
+require the approved media name and an explicit non-overlay flag on both
+[playback start](https://developers.telnyx.com/api-reference/callbacks/call-playback-started)
+and completion, including after restart. Hold the call if either is absent.
+Verify actual playback, rejection of early digits, media isolation and the
+effective assistant version separately before enabling telephone access.
 
 Invoke the returned `bind()` with no arguments. A successful result means
 the reviewed visit link and preparation time have been independently

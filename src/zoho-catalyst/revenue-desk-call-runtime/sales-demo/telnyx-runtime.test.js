@@ -28,6 +28,7 @@ const toolSecret = 'offline-synthetic-tool-access-only';
 const assistantId = 'agent';
 const assistantVersionId = 'release-7';
 const noticeMediaName = 'notice-1.wav';
+const noticeStart = { media_name: noticeMediaName, overlay: false };
 const connectionId = 'demo-app';
 const model = 'openai/gpt-5.4-mini';
 
@@ -220,9 +221,9 @@ async function setup(t, useMail = false, watchdog, catalyst) {
   async function start() {
     assert.equal(await send('initiated', 10, initial), 'observed');
     assert.equal(await send('answered', 100), 'observed');
-    assert.equal(await send('playback.started', 200), 'observed');
+    assert.equal(await send('playback.started', 200, noticeStart), 'observed');
   }
-  const playback = { media_name: noticeMediaName, overlay: false, status: 'completed' };
+  const playback = { ...noticeStart, status: 'completed' };
   async function notice() {
     await start();
     assert.equal(await send('playback.ended', 5300, playback), 'observed');
@@ -963,7 +964,7 @@ async function callbackRequest(t, { acceptanceDelay = 0, selection, aliasOnly = 
   assert.equal(device.state.inserts, 1);
   assert.equal(await post(init, { path: voiceMount + '/admit', headers: { 'content-length': String(init.body.length) } }), 200);
   assert.equal(await post(f.packet('answered', 100)), 200);
-  assert.equal(await post(f.packet('playback.started', 200)), 200);
+  assert.equal(await post(f.packet('playback.started', 200, noticeStart)), 200);
   assert.equal(await post(f.packet('playback.ended', 5300, f.playback)), 200);
   assert.equal(await post(f.packet('dtmf.received', 5500, { digit: '1' })), 200);
   assert.equal(await post(f.packet('gather.ended', 6700, f.gathered())), 200);
@@ -1576,12 +1577,16 @@ function privateVoice(fixture) {
   return { settings, permit, source, open };
 }
 
-function captureVoiceTransport(t, f) {
+function captureVoiceTransport(t, f, inventory) {
   t.mock.method(require('node:https'), 'request', (url, init, receive) => {
     const request = new (require('node:events').EventEmitter)();
     request.end = body => {
       const target = new URL(url);
       if (target.origin === 'https://api.telnyx.com') {
+        if (init.method === 'GET' && inventory) {
+          assert.equal(body, undefined);
+          return inventory.reply(url, init, receive);
+        }
         assert.equal(target.search, '');
         assert.equal(init.method, 'POST');
         assert.equal(init.agent, false);
@@ -1650,7 +1655,9 @@ test('private Development voice has no fallback for missing authorization, wrong
 test('a private Development voice worker joins signed calls, multipart submission and cold alias display', async t => {
   const worker = await unassignedWorker(t, { companyName: 'Harbor West Plumbing' }, true);
   const { f } = worker;
-  captureVoiceTransport(t, f);
+  const inventory = assignmentInventory(worker);
+  worker.bind = inventory.bind;
+  captureVoiceTransport(t, f, inventory);
   const { open } = privateVoice(worker);
   const listener = open();
   assert.deepEqual(Object.keys(listener), ['callback', 'inspect', 'reconcileTerminal']);
@@ -1659,6 +1666,9 @@ test('a private Development voice worker joins signed calls, multipart submissio
   await assert.rejects(listener.reconcileTerminal({}));
   worker.voice = listener;
   const fixture = await callbackRequest(t, { worker, aliasOnly: true, deferTerminal: true });
+  assert.equal(inventory.lookups, 2);
+  const paths = Object.keys(inventory.source.paths);
+  assert.deepEqual(inventory.requests.sort(), [...paths, ...paths].sort());
   const { post, terminal } = fixture;
   f.state.confirmationPending = true;
   assert.equal(await post(terminal), 503);
@@ -1695,7 +1705,7 @@ test('private Development voice requires a live leg, original consent, permit an
     const { f, init, post, device, watch } = await callbackFixture(t, undefined, true, worker);
     assert.equal(await post(init), 200);
     assert.equal(await post(f.packet('answered', 100)), 200);
-    assert.equal(await post(f.packet('playback.started', 200)), 200);
+    assert.equal(await post(f.packet('playback.started', 200, noticeStart)), 200);
     assert.equal(await post(f.packet('playback.ended', 5300, f.playback)), 200);
     assert.equal(await post(f.packet('dtmf.received', 5500, { digit: '1' })), 200);
     f.state.commandLookup = () => {
@@ -1787,6 +1797,88 @@ function managedAssignment(fixture) {
   return { ...managedRoute(host, host.visitKey, 'development_assignment_v04'),
     bind: () => createDevelopmentAssignment(host, fixture.device.insertAssignment).bind() };
 }
+
+function assignmentInventory(fixture) {
+  const { host, source } = managedAssignment(fixture);
+  const { accountRef, readApproval } = host.telnyx.readback;
+  const authorization = 'Bearer ' + 'inventory'.repeat(3);
+  const connectionId = 'inventory_only', expiresAt = NOW + 180000;
+  const grantDigest = keyedDigest(keySecret, 'development-assignment-grant-v1',
+    [host.selector.projectId, accountRef, connectionId, expiresAt, authorization]);
+  const role = { strictScope: true, getCurrentUser: () => 'admin', getCurrentUserType: () => 'admin' };
+  const app = { config: Object.freeze({ projectId: host.selector.projectId, environment: 'Development' }),
+    credential: role, connections: () => ({ async getConnectionCredentials(link) {
+      assert.equal(link, connectionId);
+      result.lookups++;
+      const credentials = { headers: { Authorization: authorization }, parameters: {} };
+      await result.duringLogin?.(credentials);
+      return credentials;
+    } }) };
+  const grant = Object.freeze({ app, connectionId, expiresAt, grantDigest });
+  host.telnyx.readback = Object.freeze({ accountRef, grant, readApproval });
+  source.approval.inventory = { ...host.selector, visitKey: host.visitKey, accountRef, connectionId, expiresAt,
+    grantDigest, providerEnforced: true, readOnly: true, assignmentOnly: true };
+  const result = { host, source, role, lookups: 0, requests: [],
+    bind: () => createDevelopmentAssignment(host, fixture.device.insertAssignment, () => true).bind(),
+    reply(url, init, receive) {
+      const path = url.slice('https://api.telnyx.com'.length);
+      assert.equal(url, 'https://api.telnyx.com' + path);
+      assert.equal(init.agent, false);
+      assert.deepEqual(init.headers, { Authorization: authorization, Accept: 'application/json' });
+      assert.ok(Object.hasOwn(source.paths, path));
+      init.signal.throwIfAborted();
+      result.requests.push(path);
+      const response = Object.assign(Readable.from([Buffer.from(JSON.stringify(source.paths[path]))]),
+        { statusCode: result.status ?? 200, complete: true, headersDistinct: { 'content-type': ['application/json'] } });
+      receive(response);
+    } };
+  return result;
+}
+
+test('private assignment inventory holds on lost approval, grant drift, stale SDK login or a redirect', async t => {
+  const fixture = await unassignedWorker(t, undefined, true);
+  for (const reason of ['scope', 'revision', 'expired', 'role', 'rotated', 'extra', 'withdrawn', 'redirect',
+    'stalled login', 'split budget', 'late response']) {
+    await t.test(reason, async child => {
+      const reader = assignmentInventory(fixture);
+      const { inventory } = reader.source.approval;
+      captureVoiceTransport(child, fixture.f, reader);
+      if (reason === 'scope') inventory.providerEnforced = false;
+      if (reason === 'revision') inventory.revision = 'b'.repeat(64);
+      if (reason === 'redirect') reader.status = 307;
+      const at = fixture.f.state.at;
+      let tick = 0;
+      child.mock.method(performance, 'now', () => {
+        const value = tick;
+        if (reason === 'split budget' && !tick) tick = reader.host.timeoutMs * 0.6;
+        return value;
+      });
+      if (reason === 'late response') {
+        const respond = reader.reply;
+        reader.reply = (...args) => {
+          respond(...args);
+          if (reader.requests.length === 8) tick += reader.host.timeoutMs + 1;
+        };
+      }
+      reader.duringLogin = credentials => {
+        if (reason === 'stalled login') tick += reader.host.timeoutMs + 1;
+        if (reason === 'split budget') tick += reader.host.timeoutMs * 0.6;
+        if (reason === 'expired') fixture.f.state.at = inventory.expiresAt;
+        if (reason === 'role') reader.role.strictScope = false;
+        if (reason === 'rotated') credentials.headers.Authorization += 'changed';
+        if (reason === 'extra') credentials.parameters.additional = 'unexpected';
+        if (reason === 'withdrawn') reader.source.state.rows = [];
+      };
+      await assert.rejects(reader.bind());
+      fixture.f.state.at = at;
+      assert.equal(reader.lookups, ['scope', 'revision'].includes(reason) ? 0 : 1);
+      assert.equal(reader.requests.length, ['redirect', 'late response'].includes(reason) ? 8 : 0);
+      assert.equal(fixture.device.state.inserts, 0);
+      assert.equal(fixture.f.provider.rows.size, 0);
+      assert.equal(fixture.f.commands.length, 0);
+    });
+  }
+});
 
 test('managed assignment checks the dedicated line before both writes and a cold tablet can read it', async t => {
   const fixture = await unassignedWorker(t, undefined, true);
@@ -2816,7 +2908,7 @@ test('a cold worker verifies the acknowledged answer before playback and complet
   assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start']);
   const rows = JSON.stringify([...f.provider.rows.values()]);
   assert.doesNotMatch(rows, /Harbor|approved-a|555010|synthetic-leg|session-a|leg-a|notice-1|Drains/);
-  assert.equal(await peer.receive(f.packet('playback.started', 200)), 'observed');
+  assert.equal(await peer.receive(f.packet('playback.started', 200, noticeStart)), 'observed');
   assert.equal(await peer.receive(f.packet('playback.ended', 5300, f.playback)), 'observed');
   assert.equal(await peer.receive(f.packet('dtmf.received', 5500, { digit: '1' })), 'observed');
   assert.equal(await peer.receive(f.packet('gather.ended', 6700, f.gathered())), 'started');
@@ -2834,6 +2926,32 @@ test('a cold worker verifies the acknowledged answer before playback and complet
   assert.equal(f.commands.filter(c => c.action === 'playback_start').length, 1);
 });
 
+test('an invalid notice start stays blocked after restart even with a later matching start and end', async t => {
+  for (const fields of [{}, { overlay: false }, { media_name: noticeMediaName },
+    { ...noticeStart, media_name: 'other.wav' }, { ...noticeStart, overlay: true }]) {
+    const { f, init } = await beginHandoff(t);
+    assert.equal(await f.cold().receive(init), 'observed');
+    assert.equal(await f.cold().receive(f.packet('answered', 100)), 'observed');
+    const invalid = f.packet('playback.started', 200, fields);
+    assert.equal(await f.cold().receive(invalid), 'hold');
+    assert.equal(await f.cold().receive(invalid), 'hold');
+    assert.equal(await f.cold().receive(f.packet('playback.started', 210, noticeStart)), 'hold');
+    assert.equal(await f.cold().receive(f.packet('playback.ended', 5300, f.playback)), 'hold');
+    assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'hangup']);
+    assert.equal(f.state.submitted.length, 0);
+  }
+});
+
+test('a completion without a start cannot open the keypad or defeat the cold monitor deadline', async t => {
+  const { f, init } = await beginHandoff(t);
+  assert.equal(await f.cold().receive(init), 'observed');
+  assert.equal(await f.cold().receive(f.packet('answered', 100)), 'observed');
+  assert.equal(await f.cold().receive(f.packet('playback.ended', 5300, f.playback)), 'hold');
+  assert.equal(await f.cold().inspect(), 'hold');
+  assert.equal(await f.cold().inspect(), 'hold');
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'hangup']);
+});
+
 test('two new workers receiving one signed answer never repeat answer or interrupt the playback winner', async t => {
   const { f, init } = await beginHandoff(t);
   assert.equal(await f.app.telnyx.receive(init), 'observed');
@@ -2843,7 +2961,7 @@ test('two new workers receiving one signed answer never repeat answer or interru
   assert.deepEqual(replies.sort(), ['hold', 'observed']);
   const winner = workers.find(worker => worker.rows('DemoVoiceSteps').some(row => row.stage === 'command.playback_start'));
   const other = workers.find(worker => worker !== winner);
-  const playing = f.packet('playback.started', 200);
+  const playing = f.packet('playback.started', 200, noticeStart);
   assert.equal(await winner.receive(playing), 'observed');
   f.state.at = NOW + 3300;
   assert.equal(await f.app.telnyx.inspect(), 'watching');
@@ -2876,7 +2994,7 @@ async function separateWorkers(t, readOffice) {
   f.stop(f.app);
   await next(init, 'observed');
   await next(f.packet('answered', 100), 'observed');
-  await next(f.packet('playback.started', 200), 'observed');
+  await next(f.packet('playback.started', 200, noticeStart), 'observed');
   await next(f.packet('playback.ended', 5300, f.playback), 'observed');
   await next(f.packet('dtmf.received', 5500, { digit: '1' }), 'observed');
   await next(f.packet('gather.ended', 6700, f.gathered()), 'started');
@@ -3022,7 +3140,7 @@ test('two new workers race through notice and consent without conflicting comman
   }
   await race(init, 'observed');
   assert.equal(await f.cold().receive(f.packet('answered', 100)), 'observed');
-  assert.equal(await f.cold().receive(f.packet('playback.started', 200)), 'observed');
+  assert.equal(await f.cold().receive(f.packet('playback.started', 200, noticeStart)), 'observed');
   await race(f.packet('playback.ended', 5300, f.playback), 'observed');
   await race(f.packet('gather.ended', 6700, f.gathered()), 'started');
   assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'gather', 'ai_assistant_start']);
@@ -4342,6 +4460,8 @@ test('mismatched template and a changed release after consent cannot deliver', a
 test('early digits and incomplete playback close the owned call before AI', async t => {
   for (const invalid of [['dtmf.received', 210, { digit: '1' }],
     ['playback.ended', 5199, { media_name: noticeMediaName, status: 'completed', overlay: false }],
+    ['playback.ended', 5300, { media_name: noticeMediaName, status: 'completed', overlay: true }],
+    ['playback.ended', 5300, { media_name: noticeMediaName, status: 'completed' }],
     ['playback.ended', 5300, { media_name: 'other', status: 'completed', overlay: false }]]) {
     const f = await setup(t);
     await f.start();

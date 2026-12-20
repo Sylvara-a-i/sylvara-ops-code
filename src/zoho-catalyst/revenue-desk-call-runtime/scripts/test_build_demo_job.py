@@ -276,6 +276,52 @@ class DevelopmentBuildTests(unittest.TestCase):
         with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
             builder.alias_host_files()
 
+    def test_assignment_host_loads_alone_without_a_listener_or_sender(self):
+        files = builder.assignment_host_files()
+        self.assertEqual(files, builder.assignment_host_files())
+        self.assertEqual(files.keys(), builder.ASSIGNMENT_HOST_SOURCES)
+        self.assertIn("sales-demo/development-assignment-inventory.js", files)
+        self.assertIn(builder.TELNYX_HEADER, files)
+        self.assertIn(builder.RECEIPT_SCHEMA, files)
+        self.assertFalse(any(".." in Path(name).parts or Path(name).is_absolute()
+                             or name.endswith("-binding.json") or name.startswith((
+                                 "sales-demo/lead-", "sales-demo/alias-", "sales-demo/development-job/"))
+                             for name in files))
+        for name in ("index.js", "package.json", "catalyst-config.json", builder.OPERATOR_ENTRY,
+                     builder.LINKED_READER, builder.ALIAS_HOST, builder.VOICE_HOST, builder.VOICE_COMMANDS,
+                     builder.VOICE_MAIL, "catalyst-mail.js", "sales-demo/zoho-mail.js", "sales-demo/telnyx-runtime.js"):
+            self.assertNotIn(name, files)
+        for library in (builder.linked_reader_files(), builder.alias_host_files(), builder.voice_host_files()):
+            self.assertNotIn(builder.ASSIGNMENT_HOST, library)
+            self.assertNotIn("sales-demo/development-assignment-inventory.js", library)
+        self.smoke_library(files, """
+            const assert = require('node:assert/strict');
+            const library = require('./sales-demo/development-assignment');
+            assert.deepEqual(Reflect.ownKeys(library), ['createDevelopmentAssignment']);
+            const open = library.createDevelopmentAssignment;
+            assert.equal(open(), undefined);
+            assert.equal(open({enabled: false}), undefined);
+            const incomplete = {enabled: true, selector: {}, telnyx: {tablet: {}}};
+            assert.throws(() => open(incomplete), /Demo evidence unavailable/);
+            const {createAssignmentEffects} = require('./sales-demo/catalyst-effects');
+            assert.equal(typeof createAssignmentEffects, 'function');
+            for (const name of require('node:fs').readdirSync('.', {recursive: true})) {
+                if (name.endsWith('.js')) require('./' + name);
+            }
+        """)
+
+    def test_assignment_host_refuses_dependency_drift(self):
+        for sources in (builder.ASSIGNMENT_HOST_SOURCES - {builder.RECEIPT_SCHEMA},
+                        builder.ASSIGNMENT_HOST_SOURCES - {builder.TELNYX_HEADER},
+                        builder.ASSIGNMENT_HOST_SOURCES - {"sales-demo/development-assignment-inventory.js"},
+                        builder.ASSIGNMENT_HOST_SOURCES - {"sales-demo/telnyx-progress.js"},
+                        builder.ASSIGNMENT_HOST_SOURCES - {builder.TRANSPORT},
+                        builder.ASSIGNMENT_HOST_SOURCES | {builder.VOICE_COMMANDS}):
+            with patch.object(builder, "ASSIGNMENT_HOST_SOURCES", sources), self.assertRaises(SystemExit):
+                builder.assignment_host_files()
+        with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
+            builder.assignment_host_files()
+
     def test_voice_library_loads_alone_with_only_the_visit_sender(self):
         files = builder.voice_host_files()
         self.assertEqual(files, builder.voice_host_files())
@@ -415,6 +461,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                     self.assertEqual(names, sources | {
                         "index.js", "package.json", "package-lock.json", "catalyst-config.json", target,
                     })
+                    self.assertNotIn(builder.ASSIGNMENT_HOST, names)
                     self.assertEqual(archive.read("index.js"),
                                      f"'use strict';\nmodule.exports = require('./{entry}');\n".encode())
                     self.assertEqual({k for k in names if k.endswith("binding.json")}, {target})

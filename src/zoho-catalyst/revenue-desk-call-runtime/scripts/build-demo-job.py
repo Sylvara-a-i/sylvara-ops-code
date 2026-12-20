@@ -67,6 +67,7 @@ OPERATOR_SOURCES = (SOURCES - {ENTRY}) | VISIT_SOURCES | {
 # It replays the original evidence locally, including the SQLite schema.
 LINKED_READER = "sales-demo/development-linked-operator.js"
 ALIAS_HOST = "sales-demo/development-alias-host.js"
+ASSIGNMENT_HOST = "sales-demo/development-assignment.js"
 VOICE_HOST = "sales-demo/development-voice-host.js"
 VOICE_MAIL = "sales-demo/development-mail-transport.js"
 CHALLENGE_TAIL_SHA256 = "9402302c05485aad3ccf3d2cbb187f2b22d6ce494b2c8eee554eff84d015cff4"
@@ -74,6 +75,18 @@ RECEIPT_SCHEMA = "sales-demo/schema.sql"
 FORM1_NAVIGATION = "sales-demo/lead-form1-navigation.js"
 FORM1_VALIDATOR = "revenue-leak-test-request-form/functions/revenue_leak_test_request_form/lib/destinations"
 PACKAGED_VALIDATOR = "sales-demo/lead-form1-gateway.js"
+# The binder reuses the visit journal and route checks. Review this list
+# separately so expanding a call worker cannot add a sender to the binder.
+TELNYX_HEADER = "sales-demo/development-telnyx-header.js"
+ASSIGNMENT_HOST_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
+    TELNYX_HEADER, "sales-demo/development-assignment-inventory.js",
+    ASSIGNMENT_HOST, RECEIPT_SCHEMA, f"{GATEWAY}/lib/http.js",
+    *(f"sales-demo/{name}.js" for name in (
+        "catalyst-effect-insert", "catalyst-effects", "notifications", "receipt-budget",
+        "telnyx-callbacks", "telnyx-progress", "telnyx-route", "telnyx-tablet",
+        "telnyx-template", "telnyx-watchdog", "telnyx-wire",
+    )),
+}
 CALL_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
     RECEIPT_SCHEMA,
     "catalyst-mail.js", f"{GATEWAY}/lib/http.js",
@@ -86,7 +99,7 @@ CALL_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
     )),
 }
 VOICE_COMMANDS = "sales-demo/development-voice-commands.js"
-VOICE_HOST_SOURCES = CALL_SOURCES | {VOICE_HOST, VOICE_MAIL, VOICE_COMMANDS}
+VOICE_HOST_SOURCES = CALL_SOURCES | {VOICE_HOST, VOICE_MAIL, VOICE_COMMANDS, TELNYX_HEADER}
 REPLAY_SOURCES = CALL_SOURCES | {
     "sales-demo/alias-arrival.js", "sales-demo/alias-challenge.js", "sales-demo/alias-event.js",
     "sales-demo/development-receipt-reader.js",
@@ -260,6 +273,11 @@ def alias_host_files():
     return collect_sources(ALIAS_HOST, None, ALIAS_HOST_SOURCES, True)
 
 
+def assignment_host_files():
+    """Collect the private visit binder with no deployment entry or supplied authority."""
+    return collect_sources(ASSIGNMENT_HOST, None, ASSIGNMENT_HOST_SOURCES, True)
+
+
 def voice_host_files():
     """Private call worker with its own notification sender, never a deployment target."""
     return collect_sources(VOICE_HOST, None, VOICE_HOST_SOURCES, True)
@@ -307,7 +325,8 @@ def collect_sources(entry, binding, sources, allow_transport):
                 check(allow_transport
                       and {dep for dep in imports if dep.startswith("zcatalyst-sdk-node/")} == TRANSPORT_SDK,
                       "Unreviewed SDK transport dependency.")
-            if entry in (LINKED_READER, READER_ENTRY, ALIAS_HOST, VOICE_HOST) and name == "sales-demo/ledger.js":
+            if name == "sales-demo/ledger.js" and entry in (
+                    LINKED_READER, READER_ENTRY, ALIAS_HOST, ASSIGNMENT_HOST, VOICE_HOST):
                 check("join(__dirname, 'schema.sql')" in js, "Stale receipt schema dependency.")
                 pending.append(RECEIPT_SCHEMA)
             if name == TABLET:
