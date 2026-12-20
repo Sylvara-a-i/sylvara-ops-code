@@ -13,6 +13,7 @@ const { createZohoMailAdapter } = require('./zoho-mail');
 const { createDevelopmentMailSender } = require('./development-mail-transport');
 const { createDevelopmentReceiptReader, createDevelopmentAliasReceiver } = require('./development-receipt-reader');
 const { createDevelopmentLinkedOperator, createDevelopmentResolvedOperator } = require('./development-linked-operator');
+const { createDevelopmentAliasHost } = require('./development-alias-host');
 const { hash } = require('./visit-journal');
 const { createAliasWebhook } = require('./alias-webhook');
 const { createAliasChallenge, challengeReference, reviewDigest } = require('./alias-challenge');
@@ -90,7 +91,7 @@ function cloud() {
   const { writer: excluded, ...auditOnly } = options;
   const alias = receiver => receiver ? createAliasEffects(options, insert) : createAliasEffects(auditOnly);
   const assignment = callKey => createAssignmentEffects({ ...options, callKey }, insert);
-  return { options, open, alias, assignment, store: open(), state, rows };
+  return { options, open, alias, assignment, store: open(), state, rows, insert };
 }
 
 function mailboxSettings(f, readerOnly) {
@@ -1162,8 +1163,17 @@ function aliasPost(fixture, reviewed = qualifiedAlias()) {
       if (sql === query) return options.read ? options.read(req) : read();
       return auditor.zcql().executeZCQLQuery(sql);
     } }) };
-    await createAliasWebhook({ settings, qualification, initialize: () => ({ config }),
-      ...options.host })(req, res);
+    const initialize = () => ({ config });
+    if (options.arrivalHost) {
+      const { effects: _effects, ...telnyx } = settings.telnyx;
+      const { writer, auditor: effectReader } = f.provider.options;
+      const handler = options.arrivalHost({
+        settings: { ...settings, telnyx }, qualification, writer, auditor: effectReader,
+      }, { ready: () => true, initialize, insert: f.provider.insert });
+      await handler(req, res);
+    } else {
+      await createAliasWebhook({ settings, qualification, initialize, ...options.host })(req, res);
+    }
     assert.ok(keys.every(key => key.every(byte => byte === 0)));
     assert.deepEqual(JSON.parse(res.body), { accepted: res.statusCode === 200 });
     return res.statusCode;
@@ -1489,11 +1499,14 @@ test('a managed arrival records once and a cold managed display verifies the rou
   const before = f.provider.state.attempts.length;
   const commands = f.commands.length;
   const postArrival = aliasPost(fixture);
-  assert.equal(await postArrival({}, { settings: receiver.host }), 200);
+  const arrivalHost = createDevelopmentAliasHost;
+  f.provider.state.lose = true;
+  assert.equal(await postArrival({}, { settings: receiver.host, arrivalHost }), 200);
+  f.provider.state.lose = false;
   assert.deepEqual(new Set(receiver.queries.map(q => q.path)),
     new Set([...Object.keys(receiver.source.paths), receiver.conversation]));
   assert.ok(receiver.queries.every(q => q.init.signal.aborted));
-  assert.equal(await postArrival({}, { settings: managedReceipt(fixture, true).host }), 200);
+  assert.equal(await postArrival({}, { settings: managedReceipt(fixture, true).host, arrivalHost }), 200);
   assert.deepEqual(f.provider.state.attempts.slice(before), ['alias_arrival']);
   const attempts = f.provider.state.attempts.length;
   const { open, source, queries, conversation, connection } = managedDisplay(fixture);
@@ -1501,6 +1514,10 @@ test('a managed arrival records once and a cold managed display verifies the rou
   const result = await linkedPage(operator, display);
   assert.ok(result.body.includes(finalNumber));
   assert.match(result.body, /Received by Sylvara/);
+  assert.doesNotMatch(result.body, /Hang-up to demo mailbox/);
+  const operations = await linkedPage(operator, '/operations');
+  assert.match(operations.body, /Hang-up to demo mailbox<\/dt><dd>\d+\.\d{3} s/);
+  assert.doesNotMatch(operations.body, /Hang-up to inbox|Verified ·|Acknowledged ·/);
   assert.doesNotMatch(result.body, /555-?0107|check-inbox|check-office|call_control_applications/);
   assert.deepEqual(new Set(queries.map(q => q.path)), new Set([...Object.keys(source.paths), conversation]));
   assert.ok(queries.every(q => q.init.signal.aborted));
@@ -1514,6 +1531,37 @@ test('a managed arrival records once and a cold managed display verifies the rou
   assert.equal(queries.length, count);
   assert.equal(f.commands.length, commands);
   assert.equal(f.provider.state.attempts.length, attempts);
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('the arrival host rejects extra capabilities and a withdrawal during the challenge check', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true });
+  const { f } = fixture;
+  const before = f.provider.state.attempts.length;
+  const proof = await qualifiedAlias();
+  const post = aliasPost(fixture, proof);
+  const { host, queries } = managedReceipt(fixture, true);
+  let settings;
+  function arrivalHost(target, transport) {
+    settings = target.settings;
+    assert.equal(createDevelopmentAliasHost({ settings: { enabled: false } }), undefined);
+    // Give the shared identity a valid query interface so only role separation rejects it.
+    const shared = { ...target.writer.app, zcql() { assert.fail('read through the writer'); } };
+    const writer = { ...target.writer, app: shared };
+    assert.throws(() => createDevelopmentAliasHost({ ...target, writer, auditor: shared }, transport));
+    assert.throws(() => createDevelopmentAliasHost({ ...target,
+      writer: { ...writer, app: settings.telnyx.tablet.auditor } }, transport));
+    const telnyx = { ...settings.telnyx, effects: f.provider.store };
+    assert.throws(() => createDevelopmentAliasHost({ ...target, settings: { ...settings, telnyx } }, transport));
+    return createDevelopmentAliasHost(target, transport);
+  }
+  assert.equal(await post({}, { settings: host, arrivalHost, read() {
+    settings.enabled = false;
+    return proof.read();
+  } }), 409);
+  assert.equal(settings.enabled, false);
+  assert.equal(queries.length, 0);
+  assert.equal(f.provider.state.attempts.length, before);
   assert.equal(f.state.submitted.length, 1);
 });
 

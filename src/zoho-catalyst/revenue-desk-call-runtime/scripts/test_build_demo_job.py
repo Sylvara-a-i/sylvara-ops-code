@@ -228,6 +228,54 @@ class DevelopmentBuildTests(unittest.TestCase):
             with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
                 builder.source_files(**{mode: True})
 
+    def smoke_library(self, files, script):
+        node, env = builder.build_node()
+        with tempfile.TemporaryDirectory() as folder:
+            for name, content in files.items():
+                path = Path(folder) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+            subprocess.run([node, "--no-global-search-paths", "--permission", "--allow-fs-read=.", "-e", script],
+                           cwd=folder, env=env, check=True, timeout=15)
+
+    def test_alias_host_is_a_deterministic_private_library_only(self):
+        files = builder.alias_host_files()
+        self.assertEqual(files, builder.alias_host_files())
+        self.assertEqual(files.keys(), builder.ALIAS_HOST_SOURCES)
+        self.assertIn("sales-demo/alias-webhook.js", files)
+        self.assertIn(builder.RECEIPT_SCHEMA, files)
+        self.assertFalse(any(".." in Path(name).parts or Path(name).is_absolute()
+                             or name.endswith("-binding.json") or name.startswith("sales-demo/lead-")
+                             for name in files))
+        for name in ("index.js", "catalyst-config.json", "package.json", builder.ENROLLMENT_ENTRY,
+                     builder.LINKED_READER, builder.READER_ENTRY, builder.MAIL_CONNECTION_ENTRY,
+                     builder.OPERATOR_ENTRY, "sales-demo/alias-review.js", "sales-demo/alias-challenge-send.js",
+                     "sales-demo/development-mail-transport.js"):
+            self.assertNotIn(name, files)
+        self.smoke_library(files, """
+            const assert = require('node:assert/strict');
+            const library = require('./sales-demo/development-alias-host');
+            assert.deepEqual(Reflect.ownKeys(library), ['createDevelopmentAliasHost']);
+            const open = library.createDevelopmentAliasHost;
+            assert.equal(open(), undefined);
+            assert.equal(open({settings: {enabled: false}}), undefined);
+            const host = {settings: {enabled: true}, qualification: {}, writer: {}, auditor: {}};
+            const held = /Demo evidence unavailable/;
+            assert.throws(() => open(host), held);
+            assert.throws(() => open({...host, signingKey: null}), held);
+            assert.throws(() => open(host, {ready() {}, initialize() {}, insert() {}, submit() {}}), held);
+        """)
+
+    def test_alias_host_refuses_dependency_drift(self):
+        for sources in (builder.ALIAS_HOST_SOURCES - {builder.RECEIPT_SCHEMA},
+                        builder.ALIAS_HOST_SOURCES - {"sales-demo/alias-webhook.js"},
+                        builder.ALIAS_HOST_SOURCES | {builder.ENROLLMENT_ENTRY},
+                        builder.ALIAS_HOST_SOURCES | {builder.LINKED_READER}):
+            with patch.object(builder, "ALIAS_HOST_SOURCES", sources), self.assertRaises(SystemExit):
+                builder.alias_host_files()
+        with patch.object(builder, "TRANSPORT_SDK", set()), self.assertRaises(SystemExit):
+            builder.alias_host_files()
+
     def test_linked_reader_loads_from_only_its_reviewed_files(self):
         files = builder.linked_reader_files()
         self.assertIn(builder.RECEIPT_SCHEMA, files)
@@ -255,14 +303,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                 if (ledger.ownerVisit('unassigned') !== undefined) process.exit(1);
             }).catch(() => process.exit(1));
         """
-        node, env = builder.build_node()
-        with tempfile.TemporaryDirectory() as folder:
-            for name, content in files.items():
-                path = Path(folder) / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(content)
-            subprocess.run([node, "--no-global-search-paths", "--permission", "--allow-fs-read=.", "-e", script],
-                           cwd=folder, env=env, check=True, timeout=15)
+        self.smoke_library(files, script)
 
     def test_reader_rejects_missing_schema_or_unrelated_entry(self):
         with patch.object(builder, "FORM1_VALIDATOR", "unapproved"):
@@ -342,6 +383,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                     self.assertEqual(builder.JOB_IDENTITY in names, connection or reader)
                     self.assertEqual(builder.PROGRESS_ENTRY in names, progress)
                     self.assertEqual(builder.OPERATOR_ENTRY in names, operator)
+                    self.assertNotIn(builder.ALIAS_HOST, names)
                     self.assertEqual("sales-demo/catalyst-effect-records.js" in names, not (enrollment or connection))
                     for isolated in ("development-mail", "development-mail-transport", "alias-review", "alias-webhook",
                                      "alias-challenge-send", "lead-visit"):

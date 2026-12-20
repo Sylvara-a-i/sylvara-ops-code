@@ -66,22 +66,29 @@ OPERATOR_SOURCES = (SOURCES - {ENTRY}) | VISIT_SOURCES | {
 # The linked reader is a library, never a replacement entry for --operator.
 # It replays the original evidence locally, including the SQLite schema.
 LINKED_READER = "sales-demo/development-linked-operator.js"
+ALIAS_HOST = "sales-demo/development-alias-host.js"
 RECEIPT_SCHEMA = "sales-demo/schema.sql"
 FORM1_NAVIGATION = "sales-demo/lead-form1-navigation.js"
 FORM1_VALIDATOR = "revenue-leak-test-request-form/functions/revenue_leak_test_request_form/lib/destinations"
 PACKAGED_VALIDATOR = "sales-demo/lead-form1-gateway.js"
-LINKED_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
-    LINKED_READER, RECEIPT_SCHEMA, FORM1_NAVIGATION, PACKAGED_VALIDATOR,
+REPLAY_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
+    RECEIPT_SCHEMA,
     "catalyst-mail.js", f"{GATEWAY}/lib/http.js",
     *(f"sales-demo/{name}.js" for name in (
         "alias-arrival", "alias-challenge", "alias-event", "catalyst-effect-insert", "catalyst-effects",
-        "development-receipt-reader", "lead-business", "lead-claims", "lead-saved-visit",
+        "development-receipt-reader",
         "notifications", "original-notification", "receipt-budget",
         "telnyx-call-index", "telnyx-callbacks", "telnyx-conversation", "telnyx-mail-progress",
         "telnyx-progress", "telnyx-route", "telnyx-runtime", "telnyx-tablet", "telnyx-template", "telnyx-usage",
         "telnyx-watchdog", "telnyx-wire", "zoho-mail",
     )),
 }
+LINKED_SOURCES = REPLAY_SOURCES | {
+    LINKED_READER, FORM1_NAVIGATION, PACKAGED_VALIDATOR,
+    "sales-demo/lead-business.js", "sales-demo/lead-claims.js", "sales-demo/lead-saved-visit.js",
+}
+# No registration, Lead reader or deployable entry belongs in this library.
+ALIAS_HOST_SOURCES = REPLAY_SOURCES | {ALIAS_HOST, "sales-demo/alias-webhook.js"}
 PROGRESS_SOURCES = COMMON | VISIT_SOURCES | {
     PROGRESS_ENTRY, "sales-demo/telnyx-progress.js", "sales-demo/catalyst-effect-insert.js",
 }
@@ -240,6 +247,11 @@ def linked_reader_files():
     return collect_sources(LINKED_READER, None, LINKED_SOURCES, True)
 
 
+def alias_host_files():
+    """Only the private signed-arrival library. There is no binding or deployment target."""
+    return collect_sources(ALIAS_HOST, None, ALIAS_HOST_SOURCES, True)
+
+
 def linked_source(name):
     # Share Form 1's exact gateway validator without packaging the issuer,
     # accepting arbitrary sibling imports or putting ../ in an archive path.
@@ -270,7 +282,7 @@ def collect_sources(entry, binding, sources, allow_transport):
                 check(allow_transport
                       and {dep for dep in imports if dep.startswith("zcatalyst-sdk-node/")} == TRANSPORT_SDK,
                       "Unreviewed SDK transport dependency.")
-            if entry in (LINKED_READER, READER_ENTRY) and name == "sales-demo/ledger.js":
+            if entry in (LINKED_READER, READER_ENTRY, ALIAS_HOST) and name == "sales-demo/ledger.js":
                 check("join(__dirname, 'schema.sql')" in js, "Stale receipt schema dependency.")
                 pending.append(RECEIPT_SCHEMA)
             if name == TABLET:

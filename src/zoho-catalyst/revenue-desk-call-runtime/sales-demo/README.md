@@ -575,6 +575,24 @@ arrival and verifies them again after readback. It has no call command,
 Mail send or inbox read authority. Keep it uninstalled until the Mail
 registration, limited payload and signing key handling are qualified.
 
+The [private arrival host](development-alias-host.js) is packaged by
+`alias_host_files()` in the [builder](../scripts/build-demo-job.py).
+This library contains no deployment entry or binding. Keep enrollment
+withdrawn before reusing the same reviewed path. A private host calls
+`createDevelopmentAliasHost({ settings, qualification, writer, auditor })`.
+Pass the managed receiver settings above without `telnyx.effects`, the
+closed challenge qualification, a `writer` containing `app` and `projectId`,
+and an independent `auditor` for `DemoVoiceEffectsV1`. The listener's
+`settings.telnyx.tablet.auditor` needs both `DemoMailEnrollmentV1` and
+`DemoOperatorEventsV1` to read the closed proof and the associated visit.
+Keep the enrollment grant off the display. Verify actual permissions and
+separate identities in Development before use.
+
+The library creates the arrival-only store and checks the original
+authority again at insertion. Use the default Catalyst transport. To
+contain a failure, withdraw the callback, preserve the original arrival
+and leave the private operator on its previous approved configuration.
+
 In Development, test one approved arrival followed by a duplicate and a
 cold iPad read. Require one arrival record, no additional notification,
 and only the **Received by Sylvara** indicator. Test Stop, withdrawal and
@@ -582,6 +600,13 @@ grant replacement before storage. If authority changes after insertion,
 hold the result and reconcile the original record without another send.
 The indicator does not establish independent mailbox delivery or human
 acknowledgment.
+
+Operations shows **Hang-up to demo mailbox** from the signed hang-up event
+time to the Mail arrival timestamp. A slow handoff can exceed the 60-second
+target even when Mail arrives within the window measured from the claim.
+Check both provider clocks and timestamp units in the isolated test. A
+later page refresh must preserve the original interval. Keep the measurement
+off the prospect display and separate from independent inbox timing.
 
 During isolated acceptance, withdraw the route approval while conversation
 evidence is loading. The reader compares the original approval again
