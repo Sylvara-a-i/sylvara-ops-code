@@ -790,6 +790,11 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       }
       check((!Object.hasOwn(payload, 'from') || payload.from === plan.route.testCaller)
         && (!Object.hasOwn(payload, 'to') || payload.to === plan.route.receivingLine));
+      // Both ends of the measured interval must identify the same named,
+      // non-overlay notice before a worker may persist or replay either.
+      if (type === 'call.playback.started' || type === 'call.playback.ended') {
+        check(payload.media_name === noticeMediaName && payload.overlay === false);
+      }
       // A signed model observation can contradict the approved release.
       // Check before replay, while the original call can still be held.
       if (type === 'call.conversation.ended' && Object.hasOwn(payload, 'llm_model')) {
@@ -869,11 +874,11 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         check(at >= step(key, 'command.answer').at);
         if (put(key, type, stamp)) await command(event, 'playback_start');
       } else if (type === 'call.playback.started') {
-        check(at >= step(key, 'command.playback_start').at && (!payload.media_name || payload.media_name === noticeMediaName));
+        check(at >= step(key, 'command.playback_start').at);
         put(key, type, stamp);
         if (progress) await progress.save(key, 'playing', stamp);
       } else if (type === 'call.playback.ended') {
-        check(payload.status === 'completed' && payload.media_name === noticeMediaName && payload.overlay === false
+        check(payload.status === 'completed'
           && at - step(key, 'call.playback.started').at >= plan.route.noticeDurationMs);
         // Contenders for the same signed playback must bind identical
         // provider arguments. Only the command winner may dispatch them.

@@ -48,6 +48,17 @@ test('Development routing binds both versions of the intake tool to the same iso
   }
 });
 
+test('named playback requires reviewed WAV or MP3 media even when the whole route was re-pinned', async () => {
+  for (const contentType of ['audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp3', 'audio/ogg', 'audio/aac',
+    'audio/mpegurl', 'audio/wav-invalid', 'video/mp4', null]) {
+    const { resources, approval, read } = setup({ noticeMediaName: 'notice' });
+    resources.media.content_type = contentType;
+    approval.configurationDigest = routeConfigurationDigest(keySecret, resources);
+    const accepted = ['audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp3'].includes(contentType);
+    assert.equal((await read(ref)).length, accepted ? 1 : 0, contentType);
+  }
+});
+
 test('reads one application and dedicated line by GET, verifies approval twice and exposes only the runtime fields', async () => {
   const f = setup();
   assert.deepEqual(await f.read(ref), [{ visitKey: ref.visitKey, connectionId: 'app', status: 'verified_active',
@@ -315,7 +326,7 @@ async function signedWorker(t, configure) {
   async function gather() {
     assert.equal(await initiate(), 'observed');
     assert.equal(await send('answered', 100), 'observed');
-    assert.equal(await send('playback.started', 200), 'observed');
+    assert.equal(await send('playback.started', 200, { media_name: 'notice.wav', overlay: false }), 'observed');
     assert.equal(await send('playback.ended', 5300, { media_name: 'notice.wav', overlay: false, status: 'completed' }), 'observed');
     assert.equal(await send('dtmf.received', 5500, { digit: '1' }), 'observed');
     return send('gather.ended', 6700, { digits: '1', status: 'valid', gather_id: commands.at(-1).body.gather_id });

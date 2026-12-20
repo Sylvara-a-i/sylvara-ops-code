@@ -1,5 +1,20 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Verify the line before linking a visit
+
+The demo owner isolated the [private assignment library](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-assignment-inventory.js).
+An independent grant binds the reviewed account, visit and revision.
+Each route check shares one deadline across login and all eight reads.
+Playback requires the same approved audio at both ends of the notice.
+
+Separate assignment, voice, Mail arrival and display packages passed a
+synthetic handoff. Delayed login issued no carrier requests. A late reply
+created no link. These checks did not contact the carrier or send Mail.
+
+Keep the worker disabled. Verify the effective read-only grant, separate
+reviewer access, actual notice and digit behavior, assistant release,
+inbox receipt, tablet result and restoration before prospect approval.
+
 ## December 20, 2026 — Expiry during Catalyst login
 
 The delivery owner reproduced a late insert with the installed SDK and
