@@ -252,6 +252,21 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     return (await queryRows(query)).length !== 0;
   }
 
+  async function requireAbsent(keys) {
+    check(keys.length > 0 && keys.length <= MAX_WHERE_CONDITIONS && keys.every(isKey));
+    const where = keys.map(key => 'OPERATION_KEY = ' + sqlValue(key)).join(' OR ');
+    check(!await exists('SELECT OPERATION_KEY FROM ' + TABLE + ' WHERE ' + where + ' LIMIT 1'));
+  }
+
+  // A fresh worker has no local claims. Require the original operation
+  // and any surviving children to be absent before requesting redelivery.
+  async function requireUnclaimedRequest(operationKey, callKey) {
+    check(typeof operationKey === 'string' && /^demo_[a-f0-9]{64}$/.test(operationKey) && isCall(callKey));
+    await requireAbsent(['request', 'notification'].map(kind => digest('operation', kind, operationKey)));
+    await requireAbsent(MAIL_PROGRESS.map(stage => callOperation('progress/' + stage, callKey)));
+    check(!await hasOutcome(operationKey));
+  }
+
   // Only the original writer may cross the send boundary. Reading the same
   // durable pair after a restart can verify evidence but cannot rearm it.
   async function claimNotification({ operationKey, payloadDigest, report, messageKey }) {
@@ -376,6 +391,16 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     await Promise.all([verifiedReservation(admission), verifyCommand(action, callKey, {
       visitKey, legRef, owner: command.OWNER, binding: command.BINDING,
     })]);
+  }
+
+  // An early answered event can ask the carrier to deliver again. Reading
+  // both sealed reservations never transfers ownership of the answer POST.
+  async function requireAnswerReservation({ visitKey, callKey, legRef }) {
+    check(isCall(callKey) && isKey(visitKey) && isKey(legRef));
+    const command = await read(digest('command', 'answer', visitKey));
+    await verifyCommand('answer', callKey, { visitKey, legRef, binding: command.BINDING, owner: command.OWNER });
+    await requireAbsent([digest('command', 'playback_start', visitKey),
+      ...['playback', 'playing', 'disconnect', 'hangup'].map(stage => callOperation('progress/' + stage, callKey))]);
   }
 
   async function answerRow(callKey, legRef, answer) {
@@ -628,7 +653,8 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
   if (aliasOnly) return Object.freeze(reader ? reads : { ...reads, recordAliasArrival });
   return Object.freeze({ ...reads, commit, claimCommand, claimNotification, recordAliasArrival,
     reserveInboxCheck: budget.reserveInboxCheck, readInboxClosed: budget.readInboxClosed,
-    recordAnswer, readAnswer, recordProgress, stopCall, stopReservedLeg, requireOpen, requireMonitor, requireStartReservation });
+    recordAnswer, readAnswer, recordProgress, stopCall, stopReservedLeg, requireOpen, requireMonitor,
+    requireStartReservation, requireAnswerReservation, requireUnclaimedRequest });
 }
 
 module.exports = { createCatalystEffects, createAliasEffects, isAliasEffects, createAssignmentEffects, isAssignmentEffects,

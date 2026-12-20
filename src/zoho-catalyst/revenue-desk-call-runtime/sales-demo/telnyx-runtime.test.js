@@ -63,8 +63,9 @@ function cloud() {
     assert.ok(keys.length > 0 && keys.length <= 5);
     assert.equal(new Set(keys).size, keys.length);
     if (q.startsWith('SELECT OPERATION_KEY FROM DemoVoiceEffectsV1 WHERE ')) {
-      assert.equal(keys.length, 4);
-      assert.ok(binding);
+      if (binding) assert.equal(keys.length, 4);
+      else assert.equal(q, 'SELECT OPERATION_KEY FROM DemoVoiceEffectsV1 WHERE '
+        + keys.map(key => "OPERATION_KEY = '" + key + "'").join(' OR ') + ' LIMIT 1');
       if (state.outcomesUnavailable) throw new Error('audit unavailable');
       if (checks.length) return [{ OPERATION_KEY: checks[0].OPERATION_KEY }];
       return keys.filter(k => rows.has(k)).map(OPERATION_KEY => ({ OPERATION_KEY })).slice(0, 1);
@@ -953,6 +954,116 @@ async function callbackRequest(t, { acceptanceDelay = 0, selection, aliasOnly = 
   return fixture;
 }
 
+test('the carrier may redeliver a signed answer only while its matching claim is awaiting acknowledgment', async t => {
+  const { f, init, post } = await callbackFixture(t);
+  const fields = { from: f.initial.from, to: f.initial.to, state: 'answered' };
+  const answer = () => f.packet('answered', 100, fields);
+  assert.equal(await post(answer()), 409);
+  const early = [];
+  f.state.pauseAnswer = async () => {
+    for (const patch of [{}, { call_session_id: 'other' }, { call_leg_id: 'other' },
+      { call_control_id: 'v3:other' }, { to: '+12025550107' }, { state: 'hangup' }]) {
+      early.push(await post(f.packet('answered', 100, { ...fields, ...patch })));
+    }
+  };
+  assert.equal(await post(init), 200);
+  assert.deepEqual(early, [503, 409, 409, 409, 409, 409]);
+  assert.deepEqual(f.commands.map(c => c.action), ['answer']);
+  assert.equal(await post(answer()), 200);
+  f.provider.state.hideKind = 'answer_receipt';
+  assert.equal(await post(answer()), 409);
+  delete f.provider.state.hideKind;
+  await post(answer());
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start']);
+});
+
+test('the answer receipt can precede its visit link but a late or unavailable lookup cannot request a retry', async t => {
+  const { f, init, post, watch } = await callbackFixture(t);
+  const answer = f.packet('answered', 100, { from: f.initial.from, to: f.initial.to, state: 'answered' });
+  const seen = [];
+  f.provider.state.pauseAction = 'answer_receipt';
+  f.provider.state.pauseCommand = async () => {
+    seen.push(await post(answer));
+    watch.state.alive = false;
+    seen.push(await post(answer));
+    watch.state.alive = true;
+    f.provider.state.unavailable = true;
+    seen.push(await post(answer));
+    f.provider.state.unavailable = false;
+  };
+  assert.equal(await post(init), 200);
+  assert.deepEqual(seen, [503, 409, 409]);
+  f.state.at += watch.settings.maxStepMs;
+  assert.equal(await post(answer), 409);
+  assert.deepEqual(f.commands.map(c => c.action), ['answer']);
+});
+
+test('a signed answer race cannot reopen a stopped leg or ask for further retries', async t => {
+  const { f, init, post } = await callbackFixture(t);
+  const answer = f.packet('answered', 100, { from: f.initial.from, to: f.initial.to, state: 'answered' });
+  const early = [];
+  f.state.pauseAnswer = async () => {
+    early.push(await post(answer));
+    await post(f.packet('hangup', 125, { hangup_cause: 'normal_clearing' }));
+    early.push(await post(answer));
+  };
+  assert.equal(await post(init), 409);
+  assert.deepEqual(early, [503, 409]);
+  assert.equal(await post(answer), 409);
+  assert.equal(f.commands.filter(c => c.action === 'answer').length, 1);
+  assert.ok(!f.commands.some(c => c.action === 'playback_start'));
+});
+
+test('a missing reply to answer cannot request another answer or start playback', async t => {
+  const { f, init, post } = await callbackFixture(t);
+  f.state.loseCommand = 'answer';
+  assert.equal(await post(init), 409);
+  const answer = f.packet('answered', 100, { from: f.initial.from, to: f.initial.to, state: 'answered' });
+  assert.equal(await post(answer), 409);
+  assert.equal(f.commands.filter(c => c.action === 'answer').length, 1);
+  assert.ok(!f.commands.some(c => c.action === 'playback_start'));
+});
+
+test('a pending terminal confirmation requests carrier redelivery and a cold worker settles only once', async t => {
+  const { f, post, terminal } = await callbackRequest(t, { aliasOnly: true, deferTerminal: true });
+  const commands = f.commands.length;
+  f.state.readConfirmation = () => [];
+  assert.equal(await post(terminal), 503);
+  assert.equal(await post(terminal), 503);
+  assert.equal(await post(f.tool(), { path: '/final-intake' }), 409);
+  f.state.readConfirmation = () => { throw new Error('unavailable'); };
+  assert.equal(await post(terminal), 409);
+  assert.equal(await post(terminal, { headers: { 'telnyx-signature-ed25519': 'invalid' } }), 409);
+  assert.equal(f.state.submitted.length, 0);
+  assert.ok(!f.provider.state.attempts.includes('request'));
+  delete f.state.readConfirmation;
+  assert.equal(await post(terminal), 200);
+  assert.equal(await post(terminal), 200);
+  assert.equal(f.commands.length, commands);
+  assert.equal(f.state.submitted.length, 1);
+  for (const kind of ['request', 'notification']) {
+    assert.equal([...f.provider.rows.values()].filter(row => row.KIND === kind).length, 1);
+  }
+});
+
+test('a cold worker cannot request redelivery after submission, lost reply or an inconclusive outcome check', async t => {
+  for (const lost of [false, true]) {
+    const { f, post, terminal } = await callbackRequest(t, { aliasOnly: true, deferTerminal: true, lost });
+    f.state.readConfirmation = () => [];
+    f.provider.state.outcomesUnavailable = true;
+    assert.equal(await post(terminal), 409);
+    delete f.provider.state.outcomesUnavailable;
+    delete f.state.readConfirmation;
+    assert.equal(await post(terminal), 200);
+    assert.equal(f.state.submitted.length, 1);
+    const attempts = f.provider.state.attempts.length;
+    f.state.readConfirmation = () => [];
+    assert.equal(await post(terminal), 409);
+    assert.equal(f.provider.state.attempts.length, attempts);
+    assert.equal(f.state.submitted.length, 1);
+  }
+});
+
 async function delayedConfirmation(t, options) {
   const fixture = await callbackRequest(t, { ...options, aliasOnly: true, deferTerminal: true });
   const { f, device, post, terminal } = fixture;
@@ -961,7 +1072,7 @@ async function delayedConfirmation(t, options) {
   const reconcile = (ref = target) => open().reconcileTerminal(ref);
   assert.equal(await reconcile(), 'waiting');
   f.state.readConfirmation = () => [];
-  assert.equal(await post(terminal), 409);
+  assert.equal(await post(terminal), 503);
   assert.equal(await reconcile(), 'hold');
   assert.equal(f.state.submitted.length, 0);
   assert.ok(!f.provider.state.attempts.includes('request'));
@@ -3900,6 +4011,12 @@ test('raw Fetch ingress separates operator, carrier and intake credentials and o
   assert.equal(f.rows('DemoVoiceSteps').some(row => row.stage === 'intake'), false);
   assert.equal((await post('/final-intake', f.tool())).status, 200);
   assert.equal((await post('/admit', f.ended())).status, 200);
+  f.state.confirmationPending = true;
+  const deferred = await post('/admit', f.hangup());
+  assert.equal(deferred.status, 503);
+  assert.deepEqual(await deferred.json(), { accepted: false });
+  assert.equal(f.state.submitted.length, 0);
+  f.state.confirmationPending = false;
   const response = await post('/admit', f.hangup());
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { accepted: true });

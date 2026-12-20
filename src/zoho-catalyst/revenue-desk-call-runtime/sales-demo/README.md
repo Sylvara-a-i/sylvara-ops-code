@@ -1198,6 +1198,28 @@ is excluded from the operator archive. No callback function is installed.
    independent monitor and restoring the reviewed route. Preserve claims
    for reconciliation. Never replay a command to recover its response.
 
+#### Recover an early answer or a delayed confirmation
+
+[Telnyx delivery rules](https://developers.telnyx.com/docs/voice/programmable-voice/voice-api-webhooks#response-codes)
+allow event redelivery after HTTP 503. A 409 ends automatic delivery.
+Only the signed carrier event handler may return 503 in these two cases.
+
+- The answer event beats the saved answer or visit link. Check the signed
+  answered state and both numbers, paired call and leg reservations,
+  original assignment, live leg, stop markers and time limit. Existing
+  playback or disconnect evidence prevents a retry request.
+- After normal hang-up the first final-confirmation read returns an empty
+  list. Check both terminal observations, the current visit and absence
+  of a shared request, notification or surviving Mail evidence. A failed
+  lookup, contradictory confirmation or unknown submission stays held.
+
+Exercise both cases across fresh workers. Require one answer, one playback,
+one request and at most one submission. Repeat with Stop and a lost send
+reply. Neither can authorize another send. The intake tool never asks for
+redelivery. Check the actual provider retry interval against the original
+call deadline. Do not extend deadlines or assume delivery. If the window
+closes, retain the original claims for the monitor or private reconciliation.
+
 ### Independent inspection and containment
 
 For the full `createDemo` worker, set `telnyx.readback` to

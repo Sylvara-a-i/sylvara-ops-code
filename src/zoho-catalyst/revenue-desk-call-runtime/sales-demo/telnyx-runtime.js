@@ -13,12 +13,15 @@ const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/secu
 const { identifier, unixMillis } = require('../functions/revenue_desk_call_gateway/lib/validation');
 const { notifyOnce, submissionEvidence } = require('./notifications');
 const { EffectPending } = require('./catalyst-effects');
+const { EffectMissing } = require('./catalyst-effect-records');
 const { tabletReader, assignmentRelease } = require('./telnyx-tablet');
 const { createLegReader } = require('./telnyx-watchdog');
 const { createProgress } = require('./telnyx-progress');
 const { createMailProgress } = require('./telnyx-mail-progress');
 
 class PendingRead extends Error {}
+class ConfirmationPending extends PendingRead {}
+class AssignmentPending extends PendingRead {}
 class CommandTaken extends Error {}
 
 // No default gateway, paid or customer profile. The host must supply independent
@@ -81,11 +84,11 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   const progress = (handoff || receiptOnly) && createProgress({ effects, seal, release, step, put, voice, ledger,
     index, now, startParameters });
   const mail = progress && createMailProgress({ config, ledger, progress, step, put });
-  async function read(reader, ref) {
+  async function read(reader, ref, Empty = PendingRead) {
     let rows;
     try { rows = await bounded(() => reader(Object.freeze(ref)), timeoutMs); }
     catch { throw new PendingRead(); }
-    if (Array.isArray(rows) && rows.length === 0) throw new PendingRead();
+    if (Array.isArray(rows) && rows.length === 0) throw new Empty();
     check(Array.isArray(rows) && rows.length === 1);
     return rows[0];
   }
@@ -170,7 +173,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     check(answer.binding === seal('command', 'answer', key, answer.identity, answer.visit,
       release, answer.eventId, answer.initiatedAt, '{}'));
     const address = progress.address(answer.visit, answer.revision);
-    check(await progress.load(address, 'assigned') === key && await progress.load(address, 'prepared') === answer.prepared);
+    const assigned = await progress.load(address, 'assigned');
+    if (assigned === null && event?.type === 'call.answered'
+      && now() < answer.initiatedAt + watchdog.maxStepMs) throw new AssignmentPending();
+    check(assigned === key && await progress.load(address, 'prepared') === answer.prepared);
     return { answer, legRef };
   }
 
@@ -189,6 +195,16 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       usable(key, plan);
     });
     return plan;
+  }
+
+  async function pendingAnswer(event, key) {
+    const { from, to, state } = event.payload;
+    const deadline = event.at + watchdog.maxStepMs;
+    check(state === 'answered' && from && to && now() < deadline);
+    const visit = await tablet.pendingAnswerVisit(from, to, event.at, key);
+    await effects.requireAnswerReservation({ visitKey: visit, callKey: key, legRef: seal('leg', event.legId) });
+    await checkLeg(event);
+    check(now() < deadline);
   }
 
   async function recover(key, event, terminal = false, target) {
@@ -499,9 +515,9 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     }
   }
 
-  async function finalConfirmation(key, signal) {
+  async function finalConfirmation(key, signal, Empty) {
     signal?.throwIfAborted();
-    const observed = await read(config.readConfirmation, key);
+    const observed = await read(config.readConfirmation, key, Empty);
     signal?.throwIfAborted();
     exact(observed, ['admissionKey', 'callbackNumber', 'confirmedAt', 'status']);
     // A reader may reuse a mutable result. Snapshot all four scalar fields.
@@ -530,7 +546,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     check(mapping.provider === 'telnyx' && mapping.admissionKey === started.admissionKey);
     const info = await verifyConversation(key, created.conversation, true);
     signal?.throwIfAborted();
-    const confirmed = await finalConfirmation(key, signal);
+    const confirmed = await finalConfirmation(key, signal, ConfirmationPending);
     const { callbackRef, ...details } = fields;
     check(confirmed.admissionKey === mapping.admissionKey && confirmed.status === 'final_confirmed'
       && typeof confirmed.callbackNumber === 'string' && seal('callback', key, confirmed.callbackNumber) === callbackRef
@@ -662,7 +678,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     }
   }
 
-  async function receive(request) {
+  async function receive(request, delivery = false) {
     let event, key, plan;
     try {
       event = wire.verify(request);
@@ -671,7 +687,14 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       key = callKey(event);
       const saved = voice.find(key);
       if (handoff && type === 'call.answered') {
-        plan = await resumeAnswer(event, key);
+        if (Object.hasOwn(payload, 'state')) check(payload.state === 'answered');
+        try {
+          plan = await resumeAnswer(event, key);
+        } catch (error) {
+          if (!delivery || !(error instanceof EffectMissing || error instanceof AssignmentPending)) throw error;
+          await pendingAnswer(event, key);
+          return 'retry_delivery';
+        }
       } else if (progress && type !== 'call.initiated') {
         // A terminal may beat the answer acknowledgment. Inhibit the exact
         // leg even when the original worker cannot complete its journal.
@@ -814,6 +837,21 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     } catch (error) {
       // A duplicate owner must not interrupt the winner's physical call.
       if (error instanceof CommandTaken) return 'hold';
+      // Only an empty first confirmation lookup can request a terminal
+      // redelivery. A conflicting response, command or send stays held.
+      if (delivery && error instanceof ConfirmationPending && plan && step(key, 'call.hangup')
+        && ['call.hangup', 'call.conversation.ended'].includes(event.type)) {
+        try {
+          ledger.active(plan);
+          const { mapping } = ledger.admissions(plan).find(key);
+          await effects.requireUnclaimedRequest(mapping.operationKey, key);
+          await verifySettlement(key, plan);
+          if (progress) await progress.requireClear(key);
+          ledger.active(plan);
+          check(!step(key, 'blocked') && !step(key, 'request_claimed'));
+          return 'retry_delivery';
+        } catch { return 'hold'; }
+      }
       // A short-lived lookup outage after disconnect is recoverable by exact
       // authenticated redelivery. It must never restart or resend a command.
       if ((error instanceof PendingRead || error instanceof EffectPending) && plan && step(key, 'call.hangup')) return 'hold';

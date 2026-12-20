@@ -1,5 +1,15 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — signed voice event redelivery
+
+The telephone owner corrected [two early delivery cases](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#recover-an-early-answer-or-a-delayed-confirmation).
+A signed answer can arrive before the original acknowledgment. A terminal
+event can arrive before the independent callback confirmation. Only these
+verified waits request redelivery. Synthetic tests covered separate workers,
+early hang-up, a lost answer, a lost Mail reply and existing claim evidence.
+No line, retry policy or listener was configured. Verify actual carrier
+timing and containment on the isolated route before use.
+
 ## December 20, 2026 — private demo mailbox arrival
 
 The delivery owner prepared the [private arrival library](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-linked-operator).

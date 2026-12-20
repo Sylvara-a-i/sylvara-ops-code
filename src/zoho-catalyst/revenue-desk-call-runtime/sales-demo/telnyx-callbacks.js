@@ -23,10 +23,14 @@ function validateHeaders(headers, tool) {
 }
 
 async function dispatch(runtime, tool, body, headers) {
-  const outcome = await (tool ? runtime.tool : runtime.receive)({ body, headers });
+  const outcome = await (tool ? runtime.tool({ body, headers }) : runtime.receive({ body, headers }, true));
+  // Telnyx treats 409 as permanent. Only a verified read race can ask
+  // for the same signed event again. Tool calls are never retried here.
+  if (!tool && outcome === 'retry_delivery') return 503;
   // A held, conflicting or unknown result is never a delivery acknowledgment.
   check(['waiting', 'created', 'replay', 'private_settlement'].includes(outcome)
     || (!tool && ['started', 'observed', 'stopped'].includes(outcome)));
+  return 200;
 }
 
 // Node's normalized map can discard repeated Authorization and Host fields.
@@ -47,7 +51,7 @@ function catalystCallback({ origin, projectId, env, initialize, runtime, timeout
     && typeof runtime.inspect === 'function' && typeof runtime.tablet?.readResult === 'function');
   const host = new URL(origin).host;
   return async function callback(req, res) {
-    let accepted = false;
+    let status = 409;
     try {
       check(env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development' && env.ZC_SECURE?.toLowerCase() !== 'override'
         && req.method === 'POST' && field(req, 'host').toLowerCase().replace(/:443$/, '') === host
@@ -82,10 +86,9 @@ function catalystCallback({ origin, projectId, env, initialize, runtime, timeout
         && body.length > 0 && (length === undefined || body.length === Number(length)));
       const app = initialize(req);
       check(app.config.projectId === projectId && app.config.environment.toLowerCase() === 'development');
-      await dispatch(runtime, tool, body, headers);
-      accepted = true;
+      status = await dispatch(runtime, tool, body, headers);
     } catch { /* Never reflect provider or SDK errors, input, or identifiers. */ }
-    json(res, accepted ? 200 : 409, { accepted });
+    json(res, status, { accepted: status === 200 });
   };
 }
 

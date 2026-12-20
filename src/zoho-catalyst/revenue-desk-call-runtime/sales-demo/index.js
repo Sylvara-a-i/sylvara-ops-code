@@ -158,8 +158,8 @@ function createDemo(options = {}) {
           check(!callbacks.catalyst && url.href === origin + url.pathname);
           validateHeaders(request.headers, tool);
           const body = await readBytes(request, tool ? 4096 : 256 * 1024);
-          await dispatch(telnyx, tool, body, request.headers);
-          return Response.json({ accepted: true }, { headers: { 'Cache-Control': 'no-store' } });
+          const status = await dispatch(telnyx, tool, body, request.headers);
+          return Response.json({ accepted: status === 200 }, { status, headers: { 'Cache-Control': 'no-store' } });
         } catch { return response(409); }
       }
     }
