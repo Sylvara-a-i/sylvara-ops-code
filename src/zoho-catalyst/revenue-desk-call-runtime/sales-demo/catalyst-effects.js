@@ -19,8 +19,9 @@ const STAGE = new Map([...ACTION].map(([stage, action]) => [action, stage]));
 const CALL_PROGRESS = ['playback', 'playing', 'gather', 'digit', 'started', 'created', 'ended', 'hangup', 'intake'];
 const MAIL_PROGRESS = ['mail_claim', 'mail_result', 'mail_inbox', 'mail_office'];
 const TERMINAL_PROGRESS = ['created', 'ended', 'hangup', 'intake'];
+const VISIT_PROGRESS = ['prepared', 'assigned'];
 const WORKER_PROGRESS = new Set(['terminal_worker', 'terminal_answer', 'terminal_start', 'terminal_pickup']);
-const PROGRESS = new Set([...CALL_PROGRESS, ...MAIL_PROGRESS, 'prepared', 'assigned', 'blocked', 'disconnect',
+const PROGRESS = new Set([...CALL_PROGRESS, ...MAIL_PROGRESS, ...VISIT_PROGRESS, 'blocked', 'disconnect',
   ...WORKER_PROGRESS]);
 const COMMAND_FIELDS = ['visitKey', 'legRef', 'binding', 'owner'];
 const ANSWER_KEYS = ['visit', 'identity', 'release', 'revision', 'eventId', 'eventDigest', 'binding'];
@@ -526,11 +527,18 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     return restoreProgress(callKey, stage, operation, rows[0]);
   }
 
-  // Read only one phase of one call. Keep revocation, assignment and
-  // disconnect checks separate and fresh at each decision boundary.
+  // A visit's two immutable markers share an address. Never mix them with
+  // call progress or reuse a batch across separate authorization checks.
   async function readProgressBatch({ callKey, group }) {
-    check(isCall(callKey) && (group === 'call' || group === 'mail' || (group === 'terminal' && !aliasOnly)));
-    const stages = group === 'call' ? CALL_PROGRESS : group === 'terminal' ? TERMINAL_PROGRESS : MAIL_PROGRESS;
+    check(isCall(callKey));
+    let stages;
+    if (group === 'visit') stages = VISIT_PROGRESS;
+    else if (group === 'call') stages = CALL_PROGRESS;
+    else if (group === 'mail') stages = MAIL_PROGRESS;
+    else {
+      check(group === 'terminal' && !aliasOnly);
+      stages = TERMINAL_PROGRESS;
+    }
     const operations = stages.map(stage => callOperation('progress/' + stage, callKey));
     // ZCQL allows five WHERE conditions. Require every bounded read to
     // succeed and match its own keys before restoring any command.

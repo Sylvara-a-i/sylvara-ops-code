@@ -977,6 +977,31 @@ test('a tied journal head cannot keep the old link after a Stop and immediate re
   }
 });
 
+test('pickup reads one linked visit before approval and catches a Stop or replacement during approval', async t => {
+  for (const change of ['none', 'stop', 'replace']) {
+    const { f, device, init, post } = await callbackFixture(t);
+    const { state } = device;
+    const queries = [];
+    state.onLookup = sql => queries.push(sql);
+    let beforeApproval;
+    state.readApproval = () => {
+      if (!beforeApproval) {
+        beforeApproval = queries.slice();
+        if (change !== 'none') device.stop();
+        if (change === 'replace') device.changeVisit(device.scope.visit);
+      }
+      return [state.authority];
+    };
+    const result = await post(init);
+    assert.equal(beforeApproval.length, 2);
+    assert.match(beforeApproval[0], /ORDER BY CREATEDTIME DESC LIMIT 1$/);
+    assert.match(beforeApproval[1], / OR OPERATION_KEY = .+ LIMIT 3$/);
+    assert.ok(queries.length > beforeApproval.length);
+    if (change === 'none') assert.equal(result, 200);
+    assert.deepEqual(f.commands.map(command => command.action), change === 'none' ? ['answer'] : []);
+  }
+});
+
 test('incomplete Catalyst assignment stays held after lost writes, Stop or withdrawn authority', async t => {
   for (const fault of ['progress', 'stop', 'revoked']) {
     const { f, device, bind } = await unassignedWorker(t);
@@ -3994,9 +4019,9 @@ test('cold receipt readers batch call and mail progress but recheck authority af
   // The first lookup also reserves a shared check, reads back its owner
   // and verifies the visit again. A persisted receipt needs no reservation.
   // Count both stores so moving a lookup cannot disguise a regression.
-  // Each fresh block check now reads both the encrypted block and session
-  // stop in one query, without increasing the total number of trips.
-  for (const [budget, pairs, expectedRoutes] of [[63, 19, 3], [40, 13, 2]]) {
+  // One prepared/assigned pair replaces two single reads on each cold
+  // lookup. Fresh block and stop checks remain separate from that pair.
+  for (const [budget, pairs, expectedRoutes] of [[62, 20, 3], [39, 14, 2]]) {
     const before = effects.reads + device.state.reads;
     const priorPairs = effects.pairs;
     const routes = f.state.routeChecks;

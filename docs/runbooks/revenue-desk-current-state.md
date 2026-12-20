@@ -1,5 +1,19 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Shorten pickup without losing the Stop check
+
+The demo owner removed one repeated visit lookup before the first
+approval. Recovery still reads the current journal after approval. One
+bounded query now reads the two immutable visit markers at the same
+address. Missing assignment still requires the existing pending-answer
+rules. The claim, route, withdrawal and disconnect checks stay separate.
+
+The [callback tests](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/telnyx-runtime.test.js)
+exercise Stop and replacement during approval and limit cold receipt
+lookups. A network-disabled call trace confirmed fewer reads with one
+synthetic notification. Keep admission off until an approved Development
+route measures the real deadlines, verifies delivery and passes recovery.
+
 ## December 20, 2026 — Verify separate Telnyx response windows
 
 The demo owner reproduced a missing or inadequate event timer passing
