@@ -72,7 +72,7 @@ test('both models can stop before personal details but no partial positive intak
   const read = value => authenticateTool({ body: Buffer.from(JSON.stringify({ visit_ref, ...value })), headers }, secret);
   for (const model of [primary, comparison]) {
     const template = receptionistTemplate(model);
-    assert.equal(template.revision, 'sales_demo_v04_telnyx_2');
+    assert.equal(template.revision, 'sales_demo_v04_telnyx_3');
     assert.deepEqual(template.intake.positiveFields, fields);
     for (const flags of [{ callback_confirmed: false, sensitive_data_detected: false },
       { callback_confirmed: true, sensitive_data_detected: true },
@@ -87,6 +87,31 @@ test('both models can stop before personal details but no partial positive intak
     assert.throws(() => read(partial));
   }
   assert.throws(() => read({ ...facts, destination: 'other' }));
+});
+
+test('a spoken service must match one configured label and the confirmed ZIP must agree', () => {
+  const { properties } = receptionistTemplate(primary).finalTool.webhook.body_parameters;
+  assert.match(properties.service_address.description, /same five digits/);
+  assert.match(properties.zip.description, /leading zero/);
+  assert.match(properties.service.description, /unsupported/);
+  const configured = { ...plan, services: ['Water heaters', 'Drain cleaning'] };
+  const expected = intake(configured, { ...facts, service: 'Water heaters' });
+  assert.equal(expected.action, 'internal_review');
+  for (const service of ['water heaters', 'WATER HEATERS', 'Water Heaters']) {
+    assert.deepEqual(intake(configured, { ...facts, service }), expected);
+  }
+  for (const service of ['Water heater', 'Water heaters and boilers', 'Water-heaters', 'Drains']) {
+    const result = intake(configured, { ...facts, service });
+    assert.equal(result.fit, 'unsupported_service');
+    assert.equal(result.action, 'outside_scope');
+    assert.equal(result.service, service);
+  }
+  assert.throws(() => intake({ ...plan, services: ['Drains', 'drains'] }, facts));
+  for (const service_address of ['12 Example Road', '12 Example Road 00011', '12 Example Road 10']) {
+    assert.throws(() => intake(plan, { ...facts, service_address }));
+  }
+  const other = intake(plan, { ...facts, service: 'drains', zip: '00011', service_address: '12 Example Road 00011' });
+  assert.equal(other.fit, 'out_of_area');
 });
 
 test('only an unambiguous negative tool call can stop with incomplete details', () => {

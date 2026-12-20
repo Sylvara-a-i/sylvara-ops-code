@@ -197,7 +197,11 @@ test('old receipt reviews remain readable without granting another assignment', 
     delete f.approval.eventReplyBudgetMs;
     delete f.approval.firstCommandBudgetMs;
     delete f.approval.intakeReplyBudgetMs;
-    for (const row of [f.resources.assistant, f.resources.version]) delete row.tools[1].timeout_ms;
+    for (const row of [f.resources.assistant, f.resources.version]) {
+      delete row.tools[1].timeout_ms;
+      delete row.greeting;
+      row.instructions = 'Historical synthetic fixture';
+    }
     delete f.resources.application.webhook_timeout_secs;
     f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
     const reader = purpose === 'assignment' ? bindAssignmentReadback(f.options, () => {})
@@ -683,10 +687,60 @@ test('both reviewed intake tools must wait for the server response', async () =>
   assert.equal((await read(ref)).length, 1);
 });
 
+test('new calls require a personalized greeting and the complete approved business context', async () => {
+  for (const change of [
+    row => { delete row.greeting; },
+    row => { row.greeting = 'Static greeting'; row.instructions += ' {{company_name}}'; },
+    row => { row.greeting = '{{company_name_extra}}'; },
+    row => { row.greeting = '{{{company_name}}}'; },
+    ...template.identity.businessVariables.filter(name => name !== 'company_name').map(name =>
+      row => { row.instructions = row.instructions.replace('{{' + name + '}}', name); }),
+    row => { row.instructions += ' {{services'; },
+    row => { row.instructions += ' {{services_typo}}'; },
+    row => { row.instructions += ' {{telnyx_current_time_Unknown/Zone}}'; },
+    row => { row.instructions += ' {{telnyx_end_user_target}}'; },
+    row => { row.instructions += ' {{call_control_id}}'; },
+    row => { row.greeting += ' {{visit_ref}}'; },
+    row => { row.instructions += ' {{ visit_ref }}'; },
+    row => { row.description = '{{visit_ref}}'; },
+    row => { row.telephony_settings.voicemail_detection = { on_voicemail_detected: {
+      voicemail_message: { prompt: '{{visit_ref}}' } } }; },
+    row => { row.tools[0].hangup = { description: '{{visit_ref}}' }; },
+    row => { row.tools[1].webhook.description = '{{visit_ref}}'; },
+    row => { row.tools[1].webhook.messages = [{ type: 'request_start', content: '{{visit_ref}}' }]; },
+    row => { row.tools[1].webhook.messages = [{ type: 'request_start', content: '{{telnyx_end_user_target}}' }]; },
+    row => { row.tools[0].hangup = { description: '{{call_control_id}}' }; },
+    row => { row.telephony_settings.voicemail_detection = { on_voicemail_detected: {
+      voicemail_message: { prompt: '{{telnyx_end_user_target}}' } } }; },
+    row => { row.instructions = row.instructions.replace('{{trade}}', 'trade');
+      row.tools[1].webhook.description = '{{trade}}'; },
+  ]) {
+    const f = voiceFixture();
+    for (const row of [f.resources.assistant, f.resources.version]) change(row);
+    f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+    const reader = f.bind();
+    assert.deepEqual(await reader.readRoute(ref), []);
+    await assert.rejects(reader.request(f.packet('answer')));
+    assert.deepEqual(f.commands, []);
+  }
+});
+
+test('business context can span the greeting and instructions with native time and channel variables', async () => {
+  const { approval, resources, read } = setup();
+  for (const row of [resources.assistant, resources.version]) {
+    row.greeting = 'Synthetic {{ company_name }} {{trade}} {{telnyx_current_weekday}}';
+    row.instructions = '{{services}} {{business_hours}} {{service_area}} {{telnyx_conversation_channel}} '
+      + '{{telnyx_current_time_of_day_America/Chicago}} {{ telnyx_current_time | date: "%I:%M %p", "America/Chicago" }}';
+    row.tools[1].webhook.messages = [{ type: 'request_start', content: 'Synthetic message' }];
+  }
+  approval.configurationDigest = routeConfigurationDigest(keySecret, resources);
+  assert.equal((await read(ref)).length, 1);
+});
+
 test('a fresh review cannot pair different call behavior under the same assistant version ID', async () => {
   for (const change of [
-    row => { row.instructions = 'Other synthetic instructions'; },
-    row => { row.greeting = 'Other synthetic greeting'; },
+    row => { row.instructions += ' Other synthetic instructions'; },
+    row => { row.greeting += ' Other synthetic greeting'; },
     row => { row.llm_api_key_ref = 'other-fixture'; },
     row => { row.voice_settings = { voice: 'other-voice' }; },
     row => { row.transcription = { model: 'other-model' }; },
@@ -707,7 +761,7 @@ test('a fresh review cannot pair different call behavior under the same assistan
 test('version labels, timestamps and inline tool order can differ without changing call behavior', async () => {
   const { approval, resources, read } = setup();
   for (const row of [resources.assistant, resources.version]) {
-    row.greeting = 'Synthetic greeting';
+    row.greeting = 'Synthetic greeting {{company_name}}';
     row.voice_settings = { voice: 'synthetic-voice' };
     row.tools[0].hangup = { description: 'Synthetic stop' };
   }

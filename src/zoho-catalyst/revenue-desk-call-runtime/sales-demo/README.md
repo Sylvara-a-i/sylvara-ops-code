@@ -1426,9 +1426,31 @@ Expect one hangup command and no assistant, request or notification.
 Before any hosted trial, compare the full collection and callback latency
 with the admission deadline. Never extend a visit to accept late input.
 
+### Confirm the configured business before answering
+
+The reviewed assistant and its exact pinned version must both use
+[Telnyx dynamic variables](https://developers.telnyx.com/docs/inference/ai-assistants/dynamic-variables).
+Include `{{company_name}}` in the greeting. Across that greeting and the
+instructions reference all five values from the visit. They are
+`company_name`, `trade`, `business_hours`, `services` and `service_area`.
+Keep `visit_ref` only in the final tool's preset body. Never include it in
+spoken text, instructions, tool descriptions or filler messages.
+
+Refresh the approved template and provider configuration digests together
+for a new visit. Never reinterpret an older approval or pending call under
+the new schema. Keep the previously approved build for original evidence
+review. An existing receipt review cannot assign a new call.
+
+For an authorized internal test, listen for each of two fictional company
+names on the same pinned assistant. Check different hours, service and ZIP
+answers against each visit. Any audible placeholder, prior company or
+missing detail stops the test. Disable new admissions and reconcile the
+original call before changing an assistant. Static readback alone cannot
+prove what the caller heard.
+
 ### Sensitive intake stop
 
-Revision `sales_demo_v04_telnyx_2` uses the separate property list and
+Revision `sales_demo_v04_telnyx_3` uses the separate property list and
 required list in the [Telnyx tool schema](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/ai/assistants/assistants.ts#L2967-L2985).
 Only the two safety flags are always required from the model. Test refusal
 before a name or phone number and a sensitive disclosure before an address.
@@ -1437,6 +1459,14 @@ all twelve fields and independent callback evidence. Verify both installed
 tool definitions, instructions and the new digest before admitting a call.
 If Telnyx rewrites the schema or the model invents missing details, withhold
 the route and inspect the original attempt.
+
+For a positive request the final service address must end in the same
+five digits as the ZIP field, including leading zeros. Never fill in a
+missing ZIP from the territory. An exact service match ignores letter
+case only and stores the configured spelling. Check a repeated submission
+with different capitalization, a near match and conflicting ZIP codes.
+Expect one request for the first case, an unsupported service for the
+second and no accepted intake for the third.
 
 Only a signed tool request with the correct credential, preset reference and
 matching admitted assistant start can stop intake. A warning may arrive before

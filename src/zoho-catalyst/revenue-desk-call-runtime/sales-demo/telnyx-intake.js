@@ -40,7 +40,7 @@ function intake(plan, input) {
     && ['routine', 'urgent'].includes(input.urgency)
     && ['callback', 'information', 'none'].includes(input.requested_action));
   const name = displayName(line(input.caller_name, 96), 'caller');
-  const service = line(input.service, 48);
+  const requested = line(input.service, 48);
   const zip = line(input.zip, 5);
   const clean = (value, maximum) => {
     const text = line(value, maximum).normalize('NFKC');
@@ -51,12 +51,17 @@ function intake(plan, input) {
   };
   const address = clean(input.service_address, 200);
   screenText(name);
-  screenText(service);
+  screenText(requested);
   check(!/\p{Nd}/u.test(name)
-    && servicePattern.test(service) && zipPattern.test(zip) && address.endsWith(' ' + zip));
+    && servicePattern.test(requested) && zipPattern.test(zip) && address.endsWith(' ' + zip));
+  // Spoken labels have no reliable capitalization. Resolve only one
+  // configured label, before comparing duplicate submissions or saving it.
+  const matches = plan.services.filter(label => label.toLowerCase() === requested.toLowerCase());
+  check(matches.length <= 1);
+  const service = matches[0] ?? requested;
   const details = normalizedIntake({ issue: clean(input.issue, 240), serviceAddress: address,
     callbackNumber: input.callback_number });
-  const fit = !plan.services.includes(service) ? 'unsupported_service'
+  const fit = !matches.length ? 'unsupported_service'
     : !plan.serviceArea.includes(zip) ? 'out_of_area' : 'in_area';
   const action = input.urgency === 'urgent' ? 'urgent_unresolved'
     : fit !== 'in_area' ? 'outside_scope'

@@ -16,7 +16,9 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
   const tool = finalIntakeTool({ model: template.model, origin: new URL(route.inboundWebhookUrl).origin,
     description: 'Synthetic intake fixture', integrationSecretName: 'fixture', timeoutMs: 5000 });
   const agent = {
-    id: 'agent', version_id: 'release-7', model: template.model, instructions: 'synthetic fixture',
+    id: 'agent', version_id: 'release-7', model: template.model,
+    greeting: 'Synthetic greeting for {{company_name}}.',
+    instructions: 'Synthetic fixture: {{trade}}, {{services}}, {{business_hours}}, {{service_area}}.',
     enabled_features: ['telephony'], telephony_settings: { supports_unauthenticated_web_calls: false, disable_dtmf: true,
       time_limit_secs: 60, recording_settings: { enabled: false }, send_message_history_updates: false,
       send_conversation_message_events: false, conversation_ended_full_history: false },

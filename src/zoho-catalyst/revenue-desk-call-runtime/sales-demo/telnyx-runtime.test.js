@@ -5600,11 +5600,19 @@ test('two completed visits reuse the assistant and line with isolated facts, cla
   assert.equal(await telnyx.receive(late), 'replay');
   const agents = f.commands.filter(c => c.action === 'ai_assistant_start').map(c => c.body.assistant);
   assert.deepEqual(agents.map(a => a.id), [assistantId, assistantId]);
-  assert.equal(agents[1].dynamic_variables.company_name, 'Pine & Vale');
+  for (const [index, id] of ['a', 'b'].entries()) {
+    const { companyName, services, hours, serviceArea } = company(id);
+    const { visit_ref, ...personalization } = agents[index].dynamic_variables;
+    assert.match(visit_ref, /^[a-f0-9]{64}$/);
+    assert.deepEqual(personalization, { company_name: companyName, services: services.join(', '),
+      business_hours: hours, service_area: serviceArea.join(', '), trade: 'plumbing' });
+  }
   assert.notEqual(agents[1].dynamic_variables.visit_ref, agents[0].dynamic_variables.visit_ref);
-  assert.equal(await telnyx.tool(f.tool({ caller_name: 'Casey Example', callback_number: f.state.confirmed,
-    service: 'Water heaters', service_address: '10 Fiction Lane 00012', zip: '00012',
-    issue: 'Small drip', summary: 'Water heater is dripping' })), 'waiting');
+  const corrected = { caller_name: 'Casey Example', callback_number: f.state.confirmed,
+    service_address: '10 Fiction Lane 00012', zip: '00012', issue: 'Small drip', summary: 'Water heater is dripping' };
+  for (const service of ['water heaters', 'Water Heaters']) {
+    assert.equal(await telnyx.tool(f.tool({ ...corrected, service })), 'waiting');
+  }
   await telnyx.receive(f.ended());
   assert.equal(await telnyx.receive(f.hangup()), 'created');
   assert.equal(f.rows('DemoRequests').length, 2);
@@ -5613,6 +5621,7 @@ test('two completed visits reuse the assistant and line with isolated facts, cla
   const html = await (await f.get(b.headers.get('location'), 'operations', f.app)).text();
   for (const view of [html, f.state.submitted[1].message.content]) {
     assert.match(view, /Casey Example/);
+    assert.match(view, /Water heaters/);
     assert.ok(view.includes(f.state.confirmed));
     assert.doesNotMatch(view, /Harbor|Alex Sample|Drains|5550109/);
   }

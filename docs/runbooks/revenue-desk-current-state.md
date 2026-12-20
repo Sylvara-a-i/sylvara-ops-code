@@ -1,5 +1,17 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Check demo personalization before answering
+
+**Source tested.** The voice owner updated the [assistant contract](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#confirm-the-configured-business-before-answering)
+and verified the greeting and visit variables on both assistant versions.
+A synthetic two-business test exercised the same assistant, distinct visit
+references and repeated service input with changed capitalization. The
+configured spelling reached the request and notification only once.
+
+**Held.** Verify the new private template and tool on the actual provider
+before use. Caller consent, spoken substitution, receipt and isolation on
+the approved line still need hosted evidence.
+
 ## December 20, 2026 — Keep the linked iPad build on the reviewed revision
 
 **Source tested.** The tablet owner added a required build revision for
