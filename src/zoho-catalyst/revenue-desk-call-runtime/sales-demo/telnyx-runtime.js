@@ -405,6 +405,9 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         }
         await effects.requireOpen(stopKey(event));
       }) === revision);
+      // A withdrawal can land during the final consent and assignment reads.
+      // Include the tablet Stop in the same snapshot as the dispatch permit.
+      await t.requirePermit(signal, true);
       signal.throwIfAborted();
       t.current();
       withinDeadline();
@@ -626,6 +629,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         check(isDeepStrictEqual(await verifyConversation(key, created.conversation, true), info));
         await verifySettlement(key, plan, confirmed);
         await progress.requireClear(key);
+        await t.requirePermit();
         requireTarget?.();
         await effects.commit('request', mapping.operationKey, row.payloadDigest, row.report);
         put(key, 'request_claimed', row.payloadDigest);
@@ -668,6 +672,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
           await verifyCarrier(plan);
           if (progress) await progress.requireClear(key);
         });
+        if (development) await t.requirePermit(undefined, true);
         check(!step(key, 'blocked'));
         requireTarget?.();
         return true;

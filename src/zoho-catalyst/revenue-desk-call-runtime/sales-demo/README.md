@@ -1413,7 +1413,7 @@ Before installing or spending any test allowance, verify all of these.
    account reader separate from the [command sender](#private-command-connection).
    The sender uses a dedicated managed connection and a fixed provider
    origin. Never follow redirects or repeat a command after a timeout.
-2. Bind `readPermit` to a separate, revocable internal test decision covering
+2. Bind the [signed permit](#one-signed-internal-voice-visit) to a separate, revocable internal test decision covering
    the selector, account, connections, cost, time bounds, monitor and
    restoration plan. It must return exactly one verified record. Keep
    the monitor able to observe and end the original leg through closeout.
@@ -1437,6 +1437,50 @@ Before installing or spending any test allowance, verify all of these.
 On a discrepancy, withdraw new admissions, independently confirm physical
 disconnect, restore prior handling and retain every claim for reconciliation.
 The prior practice package remains available without carrier or Mail access.
+
+#### One signed internal voice visit
+
+The [private permit reader](development-voice-permit.js) uses the existing
+operator journal. The hosted worker requires a managed read grant and
+`settings.permit`. A test double for `readPermit` is only accepted with an
+offline transport. No endpoint, permission or signed approval ships with
+the library.
+
+1. Verify the deployed source, exact operator revision, phone assignment,
+   permitted participant, notice, handling, retention, monetary ceiling,
+   independent monitor and restoration procedure. Retain that decision
+   privately. Freeze a review with its protected `decisionDigest` and the
+   deployed `sourceRevision`. A signed approval must cover the complete
+   visit. It cannot extend the window or fund another attempt.
+2. In the private review environment, call `voicePermitProposal(settings, review)`.
+   Compare the returned terms and the complete host configuration with
+   the decision before signing the UTF-8 message once with a separate
+   Ed25519 approval key. Keep the signing key outside Catalyst. Only after
+   separate authorization, append the returned permit fields plus the
+   unpadded base64url signature as `CONTENT`. Never update a previous row.
+   Retain the independently verified physical row ID, signature and
+   withdrawal record. Reconcile lost replies by reading both unique keys.
+3. Pass a frozen `{ auditor, publicKey, rowId, review }` as `settings.permit`.
+   Pin the reviewer's public key independently of the carrier. Verify the
+   actual authenticated user, app organization and Select-only scope
+   before supplying the strict user client. Prove the reader can see the
+   permit, withdrawal and tablet Stop across their actual authors. An
+   issuer-only view could hide revocation. Separate SDK objects backed
+   by one administrator do not establish this permission.
+4. To withdraw, stop the visit and append the retained withdrawal record
+   under the authorized procedure. Confirm both effects independently.
+   The final command and Mail checks look for the grant, withdrawal and
+   any visit successor in one query. A second row, unreadable decision,
+   changed identity or missing result blocks dispatch. Private settlement
+   still follows its separate cutoff. A read cannot recall an in-flight
+   provider operation. Inspect the original leg and confirm physical
+   disconnection independently, even if a worker reported a successful stop.
+
+Run the signed voice tests in `telnyx-runtime.test.js`. Before a physical
+call, repeat withdrawal from a second session during authorization, before
+request creation and during Mail login. Verify no new affected action,
+exactly one applicable disconnect and no resend on a cold worker. Keep
+the original tablet package and the private sign-in separate.
 
 #### Private command connection
 

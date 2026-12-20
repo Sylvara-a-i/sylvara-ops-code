@@ -13,6 +13,7 @@ const { bindInventory } = require('./development-telnyx-inventory');
 const { createTelnyxRuntime } = require('./telnyx-runtime');
 const { callbackUrls, catalystCallback } = require('./telnyx-callbacks');
 const { bindVoiceReadback } = require('./telnyx-route');
+const { signedVoicePermit, voiceTerms } = require('./development-voice-permit');
 
 const mode = 'development_voice_v04';
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -30,10 +31,15 @@ function pin(object, fields) {
 function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, insert } = {}) {
   if (settings?.enabled !== true) return undefined;
   const { env, origin, selector, now, timeoutMs, keySecret, eventSecret, plans, readConfirmation,
-    readPermit, writer, auditor, mail, telnyx, initialize } = settings;
+    writer, auditor, mail, telnyx, initialize } = settings;
   const { projectId, operator, visitKey, revision } = selector;
   const { tablet, commands, readback: source, callIndex, watchdog } = telnyx;
   const managed = Object.hasOwn(source, 'grant');
+  const signed = Object.hasOwn(settings, 'permit');
+  // A deployed host must independently read the signed decision. Injected
+  // readers belong only to offline transports and cannot rescue a bad grant.
+  check(signed ? managed : ready !== developmentSdkReady);
+  const readPermit = signed ? signedVoicePermit(settings) : settings.readPermit;
   const inventory = managed ? bindInventory(settings, source.selector, mode, ready, requireHost,
     [readConfirmation, readPermit, telnyx.readConsent, callIndex.readEvidence]) : null;
   const readback = inventory?.readback ?? source;
@@ -42,7 +48,7 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
     'noticeVersion', 'model', 'templateRevision', 'toolSecret', 'publicKey'];
   const pins = [
     pin(settings, ['enabled', 'env', 'origin', 'selector', 'now', 'timeoutMs', 'keySecret', 'eventSecret',
-      'plans', 'readConfirmation', 'readPermit', 'writer', 'auditor', 'mail', 'telnyx', 'initialize']),
+      'plans', 'readConfirmation', signed ? 'permit' : 'readPermit', 'writer', 'auditor', 'mail', 'telnyx', 'initialize']),
     pin(selector, ['projectId', 'operator', 'visitKey', 'revision']),
     pin(telnyx, [...releaseFields, 'tablet', 'readback', 'readConsent', 'commands', 'callIndex', 'watchdog']),
     pin(tablet, ['auditor', 'readApproval']),
@@ -91,10 +97,7 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
   const clients = [writer.app, auditor, tablet.auditor, mail.app, commands.app];
   const targets = clients.map(client => client.config);
   check([writer.app, mail.app, commands.app].every(client => client !== auditor && client !== tablet.auditor));
-  const permit = Object.freeze({ ...selector, mode, accountRef: readback.accountRef, connectionId: telnyx.connectionId,
-    commandConnection: commands.connectionId, commandGrant: commands.grantDigest, opensAt, expiresAt, maxCallMs: watchdog.maxCallMs,
-    maxStepMs: watchdog.maxStepMs, status: 'verified_active', internalOnly: true, costApproved: true,
-    monitorReady: true, restorationReady: true });
+  const permit = voiceTerms(settings);
   function requireHost(disconnecting = false) {
     pins.forEach(requirePin => requirePin());
     if (!disconnecting) {
@@ -113,10 +116,10 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
 
   // A separate, revocable authorization is required even if the route exists.
   // Neither an active tablet session nor the managed GET grant can supply it.
-  async function requirePermit(signal = AbortSignal.timeout(timeoutMs)) {
+  async function requirePermit(signal = AbortSignal.timeout(timeoutMs), dispatch = false) {
     requireHost();
     signal.throwIfAborted();
-    const rows = await bounded(() => readPermit(Object.freeze({ ...selector }), signal), timeoutMs);
+    const rows = await bounded(() => readPermit(Object.freeze({ ...selector }), signal, dispatch), timeoutMs);
     signal.throwIfAborted();
     requireHost();
     const at = now();

@@ -100,7 +100,10 @@ CALL_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
     )),
 }
 VOICE_COMMANDS = "sales-demo/development-voice-commands.js"
-VOICE_HOST_SOURCES = CALL_SOURCES | {VOICE_HOST, VOICE_MAIL, VOICE_COMMANDS, TELNYX_HEADER, TELNYX_INVENTORY}
+VOICE_PERMIT = "sales-demo/development-voice-permit.js"
+VOICE_HOST_SOURCES = CALL_SOURCES | {
+    VOICE_HOST, VOICE_MAIL, VOICE_COMMANDS, VOICE_PERMIT, TELNYX_HEADER, TELNYX_INVENTORY,
+}
 REPLAY_SOURCES = CALL_SOURCES | {
     "sales-demo/alias-arrival.js", "sales-demo/alias-challenge.js", "sales-demo/alias-event.js",
     "sales-demo/development-receipt-reader.js", TELNYX_HEADER, TELNYX_INVENTORY,
