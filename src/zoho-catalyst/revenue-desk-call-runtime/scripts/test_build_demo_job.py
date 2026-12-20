@@ -231,6 +231,7 @@ class DevelopmentBuildTests(unittest.TestCase):
     def test_linked_reader_loads_from_only_its_reviewed_files(self):
         files = builder.linked_reader_files()
         self.assertIn(builder.RECEIPT_SCHEMA, files)
+        self.assertIn("sales-demo/telnyx-route.js", files)
         self.assertNotIn(builder.OPERATOR_ENTRY, files)
         self.assertNotIn(builder.RECEIPT_SCHEMA, builder.source_files(operator=True))
         self.assertNotIn(builder.LINKED_READER, builder.source_files(operator=True))
@@ -328,13 +329,14 @@ class DevelopmentBuildTests(unittest.TestCase):
                     self.assertEqual(builder.PROGRESS_ENTRY in names, progress)
                     self.assertEqual(builder.OPERATOR_ENTRY in names, operator)
                     self.assertEqual("sales-demo/catalyst-effect-records.js" in names, not (enrollment or connection))
-                    for isolated in ("development-mail", "development-mail-transport", "alias-review", "alias-webhook"):
+                    for isolated in ("development-mail", "development-mail-transport", "alias-review", "alias-webhook",
+                                     "alias-challenge-send"):
                         self.assertNotIn(f"sales-demo/{isolated}.js", names)
                     # The reader loads the shared replay library without any other handler or binding.
                     for key in (builder.READER_ENTRY, builder.LINKED_READER, builder.RECEIPT_SCHEMA,
                                 "sales-demo/catalyst-effects.js", "sales-demo/zoho-mail.js",
                                 "sales-demo/alias-arrival.js", "sales-demo/alias-challenge.js",
-                                "sales-demo/telnyx-runtime.js", "sales-demo/telnyx-wire.js"):
+                                "sales-demo/telnyx-route.js", "sales-demo/telnyx-runtime.js", "sales-demo/telnyx-wire.js"):
                         self.assertEqual(key in names, reader)
                     for key in ("sales-demo/catalyst-effect-insert.js", "sales-demo/telnyx-progress.js"):
                         self.assertEqual(key in names, progress or reader)

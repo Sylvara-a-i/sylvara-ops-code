@@ -5,6 +5,7 @@ const { exact, preparePlan, restorePlan, selectLinkedPlan, verifyPair } = requir
 const { createDemoMailEnvelope } = require('../launch-catch-handoff');
 const { createTelnyxRuntime } = require('./telnyx-runtime');
 const { callbackUrls } = require('./telnyx-callbacks');
+const { bindReceiptReadback } = require('./telnyx-route');
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { refreshReceipt } = require('./notifications');
 const { current } = require('./development-operator');
@@ -96,10 +97,18 @@ function createReader(settings, onAlias) {
     // aborts all outstanding work when the display deadline is reached.
     && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000
     && [keySecret, eventSecret].every(k => typeof k === 'string' && k.length >= 32) && keySecret !== eventSecret);
+  const managed = Object.hasOwn(telnyx, 'readback');
   exact(telnyx, ['assistantId', 'assistantVersionId', 'connectionId', 'model', 'noticeMediaName',
-    'noticeVersion', 'templateRevision', 'readRoute', 'readConsent', 'callIndex', 'effects', 'tablet']);
-  const { tablet, effects, callIndex, readRoute, readConsent, ...release } = telnyx;
+    'noticeVersion', 'templateRevision', managed ? 'readback' : 'readRoute', 'readConsent', 'callIndex', 'effects', 'tablet']);
+  const { tablet, effects, assistantId, assistantVersionId, connectionId, model, noticeMediaName,
+    noticeVersion, templateRevision } = telnyx;
+  const release = { assistantId, assistantVersionId, connectionId, model, noticeMediaName, noticeVersion, templateRevision };
   exact(tablet, ['auditor', 'readApproval']);
+  // This grant can show a stored result. The arrival listener and inbox
+  // reconciler require separate review before inheriting any new access.
+  if (managed) check(mail.aliasOnly === true && !onAlias);
+  const account = managed ? bindReceiptReadback(settings) : null;
+  const { readRoute, readConsent, callIndex } = account ?? telnyx;
   exact(callIndex, ['key', 'get', 'readEvidence']);
   const { auditor, readApproval } = tablet;
   const { get, readEvidence } = callIndex;
@@ -116,6 +125,7 @@ function createReader(settings, onAlias) {
     && ['readAnsweredCall', 'readProgress', 'readProgressBatch', 'verify', 'verifyNotification',
       'reserveInboxCheck', 'readInboxClosed', 'commit', 'recordProgress'].every(name => typeof effects[name] === 'function'));
   function requireTarget() {
+    account?.current();
     if (aliasOnly) {
       check(settings.telnyx === telnyx && telnyx.effects === effects);
       requireAliasMail(mail);
@@ -144,16 +154,19 @@ function createReader(settings, onAlias) {
     createDemoMailEnvelope({ keySecret, qaMailbox, mailFrom, binding: route.binding }, route.visitKey);
   }
 
-  return async function readResult(scope, link, signal, checkInbox = false) {
+  async function readResult(scope, link, signal, checkInbox = false) {
     check(typeof checkInbox === 'boolean' && !(aliasOnly && checkInbox) && signal instanceof AbortSignal
       && scope.projectId === projectId && scope.operator === operator);
     const { route } = selectLinkedPlan(plans, keySecret, scope.visit, link.visitKey);
     check(route.expiresAt <= scope.visit.expiresAt);
+    // Keep each page's shortest observed permission local to this replay.
+    // A subsequent visit or permission renewal cannot extend an old display.
+    let visibleUntil = Math.min(route.expiresAt, account?.expiresAt ?? route.expiresAt);
     function checkAccess() {
       signal.throwIfAborted();
       requireTarget();
       const at = now();
-      check(at >= route.opensAt && at < route.expiresAt);
+      check(at >= route.opensAt && at < visibleUntil);
     }
     const active = () => {
       checkAccess();
@@ -166,11 +179,24 @@ function createReader(settings, onAlias) {
       active();
       return fn(ref, local ? AbortSignal.any([signal, local]) : signal);
     };
+    const inspectRoute = guarded(readRoute);
+    let confirmGrant;
+    async function authorizedRoute(ref, local) {
+      const rows = await inspectRoute(ref, local);
+      if (account && rows.length === 1) {
+        const { result, approvalUntil, recheckApproval } = rows[0];
+        visibleUntil = Math.min(visibleUntil, approvalUntil);
+        confirmGrant ??= recheckApproval;
+        active();
+        return [result];
+      }
+      return rows;
+    }
     const config = { mode: 'development_receipt_v04', now, timeoutMs, keySecret, eventSecret,
       readConfirmation: guarded(readConfirmation), qaMailbox, mailFrom, mailReaderOnly: true,
       mailProjectId: projectId, mailAliasOnly: aliasOnly, onAlias,
       readInbox: checkInbox ? (subject, context) => inbox.readInbox(subject, context, checkAccess) : undefined,
-      telnyx: { ...release, readRoute: guarded(readRoute), readConsent: guarded(readConsent),
+      telnyx: { ...release, readRoute: authorizedRoute, readConsent: guarded(readConsent),
         tablet: { auditor, operator, projectId, readApproval: guarded(readApproval) },
         effects: receiptEffects(effects, signal, active, checkInbox, aliasOnly),
         callIndex: { key: indexKey, readEvidence: guarded(readEvidence), get(input) {
@@ -185,9 +211,19 @@ function createReader(settings, onAlias) {
         refreshReceipt: (...args) => refreshReceipt(config, ledger, ...args) });
       const result = await reader.tablet.readResult(scope, link, signal, checkInbox);
       active();
-      return result;
+      if (!account) return result;
+      // A withdrawal during replay must suppress the result even if the
+      // connection still works. Compare the original grant, never renew it.
+      check(typeof confirmGrant === 'function');
+      await confirmGrant(signal);
+      active();
+      return Object.freeze({ ...result, linkedUntil: Math.min(result.linkedUntil, visibleUntil) });
     });
-  };
+  }
+  // The operator must still read the assignment and visit after replay.
+  // Allow it to recheck access after those awaits, without exposing a client.
+  if (account) readResult.requireCurrent = requireTarget;
+  return Object.freeze(readResult);
 }
 
 function createDevelopmentReceiptReader(settings) {

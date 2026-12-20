@@ -1,5 +1,25 @@
 # Revenue Desk Current Delivery State
 
+## December 19, 2026 — private tablet, Mail and report checks
+
+**Source only.** The [private linked operator](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#private-linked-operator)
+can read one approved route and its indexed conversation through a
+read-only connection. It checks the original grant again after replay.
+Both releases remain on hold. The installed practice tablet is unchanged.
+
+| Owner | Verified with synthetic inputs | Evidence still needed |
+| --- | --- | --- |
+| Demo | A withdrawn grant hides the result. A shorter grant clears the waiting and result screens. Wrong assistant version or model holds the call. | Show pre-consent isolation, fresh keypad input, an enforced release and final callback confirmation on one approved line. Measure a cold read and expiry on iPad. |
+| Mail | The [one-time alias check](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#verify-the-enrolled-alias) in [#322](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/322) can match a signed arrival after a lost send response. | Verify limited delivery fields, registration and key custody before enabling a listener. Require a fresh authorization for one send. Alias arrival alone cannot establish independent delivery or human acknowledgment. |
+| Onboarding | The single-use writer and separate reader remain restricted. | Verify the effective identities and field permissions before any signed submission or Deal update. |
+| Reporting | [#321](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/321) keeps each signed callback choice with its original call in the [private report](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md). | Reconcile the same settled calls across Catalyst, CRM and Analytics, then verify restricted report delivery. |
+
+**Escalation rule.** Check current provider documentation, the installed
+capabilities and a safe reproducible test first. Record the unsolved
+question and expected evidence before contacting support. Keep unrelated
+work moving. A support answer alone cannot establish native acceptance.
+The completed reader check below remains closed.
+
 ## December 19, 2026 — call outcomes and reporting
 
 **Demo owner.** The [private reader check](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-job/README.md#read-the-existing-request-in-two-isolated-views)

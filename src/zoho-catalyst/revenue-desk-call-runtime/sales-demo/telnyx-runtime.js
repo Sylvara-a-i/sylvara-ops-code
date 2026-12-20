@@ -672,6 +672,11 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       }
       check((!Object.hasOwn(payload, 'from') || payload.from === plan.route.testCaller)
         && (!Object.hasOwn(payload, 'to') || payload.to === plan.route.receivingLine));
+      // A signed model observation can contradict the approved release.
+      // Check before replay, while the original call can still be held.
+      if (type === 'call.conversation.ended' && Object.hasOwn(payload, 'llm_model')) {
+        check(payload.llm_model === t.model);
+      }
       const prior = step(key, type);
       const stamp = { id: handoff && type === 'call.initiated' ? seal('init-id', id) : id,
         at, digest: seal('event', JSON.stringify(payload)) };

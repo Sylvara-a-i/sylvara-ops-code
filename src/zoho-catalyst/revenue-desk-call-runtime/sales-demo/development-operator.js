@@ -435,6 +435,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       requireState(await actor.stillCurrent(), 409);
     }
     const renderedAt = now();
+    if (linkedUntil !== undefined) readResult.requireCurrent?.();
     // The final journal read may cross the phone deadline while the
     // operator still has time to manage or stop this visit.
     if (linkedUntil !== undefined && renderedAt >= linkedUntil) {
