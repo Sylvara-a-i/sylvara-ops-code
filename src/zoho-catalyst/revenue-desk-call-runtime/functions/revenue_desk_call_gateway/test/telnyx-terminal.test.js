@@ -30,6 +30,8 @@ const { createReportAttemptBudget, REPORT_ATTEMPT_MAXIMUMS } =
   require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-attempt-budget');
 const { createReportCheckpointReattestor } =
   require('../../../../revenue-desk-analytics/tools/reattest-report-checkpoints');
+const { createRestoredBatchReservation } =
+  require('../../../../revenue-desk-analytics/tools/create-restored-batch-reservation');
 const { factRowsetDigest, readbackRowsetDigest } = require('../../../../revenue-desk-analytics/tools/build-free-test-report');
 const { parseReportSummary, reportSummaryPatch } =
   require('../../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/report-summary');
@@ -3542,6 +3544,222 @@ function captureOutboxTransport(t, { app, rows }, authenticate) {
   });
   return { requests, finished };
 }
+
+function physicalReservation(t, phase) {
+  const { DatabaseSync } = require('node:sqlite');
+  const { Writable } = require('node:stream');
+  const { AuthorizedHttpClient } = require('zcatalyst-sdk-node/lib/utils/api-request');
+  const { f, journal, inventoryDigest } = phase;
+  const { config } = f.host;
+  const name = config.tables.EVENT_RECEIPT_TABLE;
+  const { columns } = require('../../../config/datastore-schema.json').tables.find(c => c.api_name === name);
+  assert.equal(columns.length, 25);
+  assert.deepEqual(columns.filter(c => c.unique).map(c => c.api_name), ['EVENT_KEY']);
+  assert.equal(columns.find(c => c.api_name === 'EVENT_DATA_JSON').audit_consent, true);
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec('CREATE TABLE ' + name + ' (ROWID INTEGER PRIMARY KEY, CREATEDTIME, MODIFIEDTIME, CREATORID, ' +
+    columns.map(c => c.api_name + (c.mandatory ? ' NOT NULL' : '') + (c.unique ? ' UNIQUE' : '')).join(', ') + ')');
+  const grant = { scope: id(canonicalJson(journal.binding)), inventoryDigest, projectId: config.projectId,
+    sourceRevision: config.sourceRevision, deploymentId: f.deployment.DEPLOYMENT_ID,
+    outbox: config.tables.ANALYTICS_OUTBOX_TABLE, grantDigest: id('one reviewed grant'), tableHash: id('receipt table'),
+    readerHash: id('reader'), writerHash: id('writer') };
+  const project = Object.freeze({ projectId: config.projectId, environment: 'Development' });
+  const actor = () => ({ strictScope: true, getCurrentUser: () => 'user',
+    getCurrentUserType: () => 'user', switchUser: () => 'user' });
+  const state = { db, grant, posts: 0, bytes: [], commits: 0, active: true };
+  const reader = { config: project, credential: actor(), zcql: () => ({ async executeZCQLQuery(sql) {
+    const rows = db.prepare(sql).all().map(row => ({ [name]: { ...row, ROWID: String(row.ROWID),
+      RECEIPT_VERSION: String(row.RECEIPT_VERSION) } }));
+    state.onRead?.(rows);
+    return rows;
+  } }) };
+  const writer = { config: project, credential: actor(), datastore: () => ({ table(identifier) {
+    assert.equal(identifier, name);
+    return { identifier, requester: new AuthorizedHttpClient(writer) };
+  } }), authenticateRequest(request) {
+    request.origin = 'https://fixture.invalid';
+    return state.login?.();
+  } };
+  t.mock.method(require('node:http'), 'request', () => assert.fail('unexpected HTTP request'));
+  t.mock.method(require('node:https'), 'request', options => {
+    state.posts++;
+    assert.equal(options.method, 'POST');
+    assert.equal(options.path, '/baas/v1/project/' + config.projectId + '/table/' + name + '/row');
+    const chunks = [];
+    return new Writable({
+      write(chunk, encoding, done) { chunks.push(chunk); done(); },
+      final(done) {
+        const bytes = Buffer.concat(chunks);
+        state.bytes.push(bytes.length);
+        if (bytes.length && !state.drop) {
+          assert.equal(options.headers['Content-Length'], String(bytes.length));
+          const [row] = JSON.parse(bytes);
+          const fields = Object.keys(row);
+          for (const c of columns) if (row[c.api_name] && c.max_length) {
+            assert.ok(Buffer.byteLength(row[c.api_name]) <= c.max_length);
+          }
+          // Separate workers share only the physical uniqueness constraint.
+          const result = db.prepare('INSERT INTO ' + name + ' (' + fields.join(',') + ') VALUES (' +
+            fields.map(() => '?').join(',') + ') ON CONFLICT(EVENT_KEY) DO NOTHING').run(...Object.values(row)).changes;
+          state.commits += result;
+          if (result) {
+            const stored = db.prepare('SELECT ROWID, PAYLOAD_FINGERPRINT FROM ' + name).get();
+            state.archivedRowId = String(stored.ROWID);
+            state.archivedFingerprint = stored.PAYLOAD_FINGERPRINT;
+          } else state.losingReceipt = row;
+        }
+        state.finished?.resolve(bytes.length);
+        done(Object.assign(new Error('lost receipt response'), { code: 'ECONNRESET' }));
+      },
+    });
+  });
+  state.bind = (readOnly = false, settings = {}) => createRestoredBatchReservation({
+    config, grant, reader, ...(!readOnly ? { writer } : {}), now: () => f.clock.value,
+    readAccess(request, signal) {
+      assert.equal(signal.aborted, false);
+      const proof = { ...request, observedAt: f.clock.value, expiresAt: f.clock.value + 60_000,
+        grant: structuredClone(grant), active: state.active, importsHeld: true,
+        uniqueEventKey: true, encryptedAudit: true, readerSelectOnly: true,
+        ...(request.mode === 'verify' ? { writerDisabled: true, archivedRowId: state.archivedRowId,
+          archivedFingerprint: state.archivedFingerprint }
+          : { writerInsertOnly: true }) };
+      state.change?.(proof);
+      return proof;
+    }, ...settings,
+  });
+  return state;
+}
+
+test('a restored batch has one durable winner even after losing the SDK receipt response', async t => {
+  const phase = await pendingHandoff(2, { manualStop: true });
+  const reservation = physicalReservation(t, phase);
+  const gate = Promise.withResolvers();
+  let logins = 0;
+  reservation.login = async () => {
+    if (++logins === 2) gate.resolve();
+    await gate.promise;
+  };
+  const run = () => phase.service(reservation.bind(), true).enqueueReportSources();
+  const results = await Promise.allSettled([run(), run()]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal(results.find(r => r.status === 'rejected').reason.code, evidenceHeld.code);
+  assert.equal(reservation.posts, 2);
+  assert.equal(reservation.commits, 1);
+  assert.equal(phase.state.attempts, 1);
+  const verify = reservation.bind(true);
+  assert.equal(Object.hasOwn(verify, 'reserveBatch'), false);
+  const cold = phase.service(verify, true);
+  assert.equal((await cold.verifyQueuedSources()).pending, 3);
+  await assert.rejects(run(), evidenceHeld);
+  const losing = reservation.losingReceipt;
+  assert.notEqual(losing.PAYLOAD_FINGERPRINT, reservation.archivedFingerprint);
+  reservation.db.exec('SAVEPOINT winning_receipt');
+  // Preserve the winning ID and substitute the other worker's authentic
+  // candidate. A fresh verifier has no previous in-memory copy to compare.
+  reservation.db.prepare('UPDATE RevenueDeskEventReceipts SET EVENT_DATA_JSON=?, PAYLOAD_FINGERPRINT=?, ' +
+    'RECEIVED_AT=?, PROCESSED_AT=?').run(losing.EVENT_DATA_JSON, losing.PAYLOAD_FINGERPRINT,
+    losing.RECEIVED_AT, losing.PROCESSED_AT);
+  await assert.rejects(phase.service(reservation.bind(true), true).verifyQueuedSources(), evidenceHeld);
+  reservation.db.exec('ROLLBACK TO winning_receipt; RELEASE winning_receipt');
+  reservation.change = proof => { delete proof.archivedFingerprint; };
+  await assert.rejects(phase.service(reservation.bind(true), true).verifyQueuedSources(), evidenceHeld);
+  let approvals = 0;
+  reservation.change = proof => { if (++approvals === 2) proof.archivedFingerprint = losing.PAYLOAD_FINGERPRINT; };
+  await assert.rejects(phase.service(reservation.bind(true), true).verifyQueuedSources(), evidenceHeld);
+  delete reservation.change;
+  reservation.db.exec('UPDATE RevenueDeskEventReceipts SET ROWID = 2');
+  await assert.rejects(cold.verifyQueuedSources(), evidenceHeld);
+  await assert.rejects(phase.service(reservation.bind(true), true).verifyQueuedSources(), evidenceHeld);
+  reservation.db.exec("UPDATE RevenueDeskEventReceipts SET ROWID = 1, EVENT_DATA_JSON = '{}'");
+  await assert.rejects(phase.service(reservation.bind(true), true).verifyQueuedSources(), evidenceHeld);
+  assert.equal(phase.state.attempts, 1);
+});
+
+test('a missed outbox write cannot spend the same durable reservation from a fresh worker', async t => {
+  const phase = await pendingHandoff(0);
+  const reservation = physicalReservation(t, phase);
+  phase.state.lost = 1;
+  phase.state.accepted = 0;
+  const run = () => phase.service(reservation.bind(), true).enqueueReportSources();
+  await assert.rejects(run(), { code: 'OUTBOX_WRITE_AMBIGUOUS' });
+  await assert.rejects(run(), evidenceHeld);
+  await assert.rejects(phase.service(reservation.bind(true), true).verifyQueuedSources(), evidenceHeld);
+  assert.deepEqual([reservation.posts, reservation.commits, phase.state.attempts], [1, 1, 1]);
+  assert.deepEqual(phase.rows, []);
+});
+
+test('a restored batch detects replacement during the final permission read before dispatch and cold verification', async t => {
+  for (const mode of ['stage', 'verify']) await t.test(mode, async child => {
+    const phase = await pendingHandoff();
+    const state = physicalReservation(child, phase);
+    const run = () => phase.service(state.bind(), true).enqueueReportSources();
+    if (mode === 'verify') await run();
+    let reads = 0;
+    state.onRead = rows => { if (phase.state.attempts === 1 && rows.length) reads++; };
+    state.change = () => {
+      // A cold verification checks the owner twice before final inspection.
+      if (reads === (mode === 'stage' ? 1 : 3)) state.db.exec('UPDATE RevenueDeskEventReceipts SET ROWID = 2');
+    };
+    await assert.rejects(mode === 'stage' ? run() : phase.service(state.bind(true), true).verifyQueuedSources(),
+      evidenceHeld);
+    assert.equal(state.db.prepare('SELECT ROWID FROM RevenueDeskEventReceipts').get().ROWID, 2);
+    assert.equal(phase.rows.length, mode === 'stage' ? 0 : 2);
+    assert.equal(phase.state.attempts, 1);
+  });
+});
+
+test('a restored batch cannot use a grant and settings from the other outbox artifact', async t => {
+  const phase = await pendingHandoff(0);
+  const state = physicalReservation(t, phase);
+  const { config } = phase.f.host;
+  const other = state.grant.outbox === 'AnalyticsSyncOutbox' ? 'AnalyticsSyncOutboxV2' : 'AnalyticsSyncOutbox';
+  const tables = Object.freeze({ ...config.tables, ANALYTICS_OUTBOX_TABLE: other });
+  state.grant.outbox = other;
+  assert.throws(() => state.bind(false, { config: Object.freeze({ ...config, tables }) }), evidenceHeld);
+  assert.deepEqual([state.posts, phase.state.attempts], [0, 0]);
+});
+
+test('a restored batch rejects revoked, late and incomplete ownership without submitting facts', async t => {
+  for (const fault of ['binding', 'scope', 'schema', 'login', 'expiry', 'timeout', 'absent', 'replaced', 'withdrawn']) {
+    await t.test(fault, { timeout: 5000 }, async child => {
+      const phase = await pendingHandoff();
+      const state = physicalReservation(child, phase);
+      const gate = Promise.withResolvers();
+      const settings = {};
+      if (fault === 'binding') state.grant.scope = id('other visit');
+      if (fault === 'scope') state.change = proof => { proof.grant.readerHash = proof.grant.writerHash; };
+      if (fault === 'schema') state.change = proof => { proof.uniqueEventKey = false; };
+      if (fault === 'login') state.login = () => { state.active = false; };
+      if (fault === 'expiry') {
+        let initial = true;
+        state.change = proof => {
+          if (initial) proof.expiresAt = phase.f.clock.value + 1;
+          initial = false;
+        };
+        state.login = () => { phase.f.clock.value++; };
+      }
+      if (fault === 'timeout') {
+        state.finished = Promise.withResolvers();
+        settings.config = Object.freeze({ ...phase.f.host.config, platformTimeoutMs: 60 });
+        state.login = () => gate.promise;
+      }
+      if (fault === 'absent') state.drop = true;
+      if (fault === 'replaced') state.onRead = rows => {
+        if (rows.length) rows[0].RevenueDeskEventReceipts.PAYLOAD_FINGERPRINT = id('other owner');
+      };
+      if (fault === 'withdrawn') state.onRead = rows => { if (rows.length) state.active = false; };
+      const service = phase.service(state.bind(false, settings), true);
+      try { await assert.rejects(service.enqueueReportSources(), evidenceHeld); }
+      finally { gate.resolve(); }
+      if (fault === 'timeout') assert.equal(await state.finished.promise, 0);
+      if (['login', 'expiry'].includes(fault)) assert.deepEqual(state.bytes, [0]);
+      assert.equal(state.posts, ['binding', 'scope', 'schema'].includes(fault) ? 0 : 1);
+      assert.equal(phase.state.attempts, 0);
+      assert.deepEqual(phase.rows, []);
+    });
+  }
+});
 
 test('the pinned Catalyst client transmits one JSON batch even if the socket fails after acceptance', async t => {
   const phase = await pendingHandoff(2);
