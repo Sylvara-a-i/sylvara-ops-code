@@ -844,9 +844,18 @@ handler. Never extend the window or clear a claim for a retry.
    registration and no proof. A missing reply may still mean the message
    was sent. Keep the claim, disable the sender and reconcile without retry.
    Never send a second message manually.
-5. Withdraw the handler and independently read both slots again. Run
-   `verifyChallengeProof` with the original binding, complete rows and
-   fresh disposable candidate buffers. Missing, extra, conflicting or
+5. Withdraw the handler and independently read both slots again. Verify
+   one inbox copy with the original sender, delivered alias and exact
+   challenge subject. Take `challengeReceivedTime` from the independent
+   [Mail folder result](https://www.zoho.com/mail/help/api/get-emails-list.html)
+   as the original 13-digit `receivedTime` string. Never derive it from
+   the callback, sender date or a timezone correction. Keep mailbox
+   credentials out of the application.
+   Run `verifyChallengeProof` with that string, the original binding,
+   complete rows and fresh disposable candidate buffers. The second
+   proof format binds the exact millisecond from the signed event.
+   A previous proof or a one-millisecond difference holds the check.
+   Missing, extra, conflicting or
    unverifiable evidence keeps delivery disabled. Reconcile any uncertainty
    without resending. Even a valid proof only qualifies this test. A demo
    arrival still needs the original visit, request and send claim.
@@ -854,7 +863,8 @@ handler. Never extend the window or clear a claim for a retry.
    expiry. Independently select only the registration, sender claim and
    signed proof keys with a limit of four. Require three distinct matching
    records, the original approval and binding, sender key, verified rule
-   digest and fresh disposable candidate keys. Check the proof against
+   digest, the same independent receipt time and fresh disposable candidate
+   keys. Check the proof against
    just its two original records. A signed arrival can resolve whether the
    test reached the alias even if submission status remains uncertain.
    Keep delivery off if the limited payload or timestamp order is unclear.
@@ -879,7 +889,8 @@ derived keys, with room for a fourth result. Never log those rows.
   registration. Pass the frozen rows directly to `reviewAliasChallengeSend`.
 * After closing the challenge, `arrival` must return the registration,
   sender claim and signed proof. Supply the rows to
-  `verifyAliasChallengeArrival` with the original binding and approval.
+  `verifyAliasChallengeArrival` with the original binding, approval and
+  independent `challengeReceivedTime`.
   A missing or conflicting result holds delivery without resending.
 
 The installed roles provide no independent read-only principal. A possible
@@ -892,7 +903,7 @@ format. Reject implicit or administrator scope. Keep the existing tablet
 role unchanged. The reviewer is excluded from deployment.
 
 For a separately approved demo, pass the reviewed challenge `binding`,
-independently observed `observedRuleDigest` and protected `readCandidate`
+independently observed `observedRuleDigest`, `challengeReceivedTime` and protected `readCandidate`
 function together as the callback's `qualification`. The callback rejects
 a bare key. It authenticates the original event, then independently reads
 both enrollment slots through the pinned Development auditor and checks

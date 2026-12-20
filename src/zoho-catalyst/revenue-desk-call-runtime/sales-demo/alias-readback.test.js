@@ -114,13 +114,15 @@ test('independent registration and post-window readbacks feed the two private re
   const response = { setHeader() {}, end() {} };
   await receive(request, response);
   assert.equal(response.statusCode, 200);
-  const observed = async () => verifyAliasChallengeArrival({ binding, approval, keySecret, rows: await after.read(),
-    candidate: candidate(), observedRuleDigest, now: after.state.now });
-  assert.equal(await observed(), true);
+  const observed = async challengeReceivedTime => verifyAliasChallengeArrival({ binding, approval, keySecret,
+    rows: await after.read(), candidate: candidate(), observedRuleDigest, challengeReceivedTime, now: after.state.now });
+  assert.equal(await observed(String(at + 300)), true);
   assert.deepEqual(first.state.queries, [query]);
   assert.deepEqual(after.state.queries, [query]);
-  claim.CONTENT = 'f'.repeat(64);
   assert.equal(await observed(), false);
+  assert.equal(await observed(String(at + 301)), false);
+  claim.CONTENT = 'f'.repeat(64);
+  assert.equal(await observed(String(at + 300)), false);
 });
 
 test('reject disabled, broad, unverified, cross-project or expired read capabilities before querying', async () => {

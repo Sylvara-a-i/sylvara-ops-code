@@ -285,7 +285,8 @@ function challengeFixture(t) {
     const response = { setHeader() {}, end() {} };
     await listener(request, response);
     assert.equal(response.statusCode, 200);
-    assert.equal(verifyChallengeProof({ binding, rows: [rows[0], rows[2]], candidate: readCandidate() }), true);
+    assert.equal(verifyChallengeProof({ binding, rows: [rows[0], rows[2]], candidate: readCandidate(),
+      challengeReceivedTime: String(now()) }), true);
   }
   return { state, rows, settings, review, receive, readCandidate, dependencies, reusedKey: () => review(signingKey),
     cold: (change = {}) => createDevelopmentChallengeSender({ ...settings, ...change }, dependencies) };
@@ -328,7 +329,7 @@ test('private three-slot review verifies signed arrival after an uncertain send 
   const { binding, approval } = settings;
   function verify(change) {
     const candidate = readCandidate();
-    const input = { binding, approval: { ...approval }, keySecret, candidate,
+    const input = { binding, approval: { ...approval }, keySecret, candidate, challengeReceivedTime: String(NOW + 700),
       observedRuleDigest: binding.ruleDigest, now: binding.expiresAt, rows: rows.map(row => ({ ...row })) };
     change(input);
     const verified = verifyAliasChallengeArrival(input);
@@ -337,6 +338,7 @@ test('private three-slot review verifies signed arrival after an uncertain send 
   }
   assert.equal(verify(input => input.rows.reverse()), true);
   for (const change of [
+    input => { delete input.challengeReceivedTime; }, input => { input.challengeReceivedTime = String(NOW + 701); },
     input => input.rows.splice(0, 1), input => input.rows.splice(1, 1), input => input.rows.splice(2, 1),
     input => input.rows.push({ ...input.rows[1] }), input => { input.rows[1] = { ...input.rows[2] }; },
     input => { input.rows[1].ROWID = input.rows[0].ROWID; }, input => { input.rows[1].ROWID = 'invalid'; },

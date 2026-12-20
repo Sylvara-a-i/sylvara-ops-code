@@ -85,8 +85,17 @@ function checkRow(row, operation) {
     && typeof row.OWNER === 'string' && UUID.test(row.OWNER) && typeof row.CONTENT === 'string');
 }
 
-function proofSeal(key, operation, owner, binding, reference) {
-  return seal(key, 'demo-mail-challenge-proof/1', operation, owner, binding.enrollmentDigest, reference);
+// The signed callback carries an integer. Only the separate private folder
+// review supplies a decimal string. Never use the sender's Date or a clock offset.
+function reviewedTime(value, binding) {
+  check(typeof value === 'string' && /^[1-9]\d{12}$/.test(value));
+  const at = Number(value);
+  check(at >= binding.opensAt && at < binding.expiresAt);
+  return at;
+}
+
+function proofSeal(key, operation, owner, binding, reference, receivedTime) {
+  return seal(key, 'demo-mail-challenge-proof/2', operation, owner, binding.enrollmentDigest, reference, receivedTime);
 }
 
 function wipe(candidate) {
@@ -96,16 +105,17 @@ function wipe(candidate) {
 
 // Require the complete two-slot readback. A missing, duplicated or extra
 // row is unresolved. This review never enables a listener.
-function verifyChallengeProof({ binding, rows, candidate } = {}) {
+function verifyChallengeProof({ binding, rows, candidate, challengeReceivedTime } = {}) {
   try {
     const scope = challengeScope(binding);
+    const receivedTime = reviewedTime(challengeReceivedTime, binding);
     check(Array.isArray(rows) && rows.length === 2);
     const registration = rows.find(row => row.OPERATION_KEY === scope.registration);
     const proof = rows.find(row => row.OPERATION_KEY === scope.operation);
     check(reviewedEnrollment(candidatePin(binding, candidate), registration, scope.registration) === binding.enrollmentDigest);
     checkRow(proof, scope.operation);
     return proof.ROWID !== registration.ROWID && proof.OWNER !== registration.OWNER
-      && proof.CONTENT === proofSeal(candidate.proofKey, scope.operation, proof.OWNER, binding, scope.reference);
+      && proof.CONTENT === proofSeal(candidate.proofKey, scope.operation, proof.OWNER, binding, scope.reference, receivedTime);
   } catch { return false; }
   finally { wipe(candidate); }
 }
@@ -114,11 +124,12 @@ function verifyChallengeProof({ binding, rows, candidate } = {}) {
 // reader for disposable keys. A signing key alone cannot authorize a receipt.
 // Authenticate the original bytes before querying either enrollment slot.
 function createAliasVerifier({ qualification, auditor, projectId, origin, mailFrom, qaMailbox, now, separateKeys }) {
-  const fields = ['binding', 'observedRuleDigest', 'readCandidate'];
+  const fields = ['binding', 'observedRuleDigest', 'challengeReceivedTime', 'readCandidate'];
   exact(qualification, fields);
-  const { binding, observedRuleDigest, readCandidate } = qualification;
+  const { binding, observedRuleDigest, challengeReceivedTime, readCandidate } = qualification;
   const scope = challengeScope(binding);
   const pins = Object.freeze({ ...binding });
+  reviewedTime(challengeReceivedTime, pins);
   const config = auditor.config;
   const query = challengeQuery(scope);
   check(pins.projectId === projectId && pins.origin === origin && observedRuleDigest === pins.ruleDigest
@@ -129,6 +140,7 @@ function createAliasVerifier({ qualification, auditor, projectId, origin, mailFr
     check(Number.isSafeInteger(at) && at >= pins.expiresAt && auditor.config === config
       && Object.isFrozen(config) && config.projectId === projectId && config.environment?.toLowerCase() === 'development'
       && qualification.binding === binding && qualification.observedRuleDigest === observedRuleDigest
+      && qualification.challengeReceivedTime === challengeReceivedTime
       && qualification.readCandidate === readCandidate && FIELDS.every(name => binding[name] === pins[name]));
     return at;
   }
@@ -149,7 +161,8 @@ function createAliasVerifier({ qualification, auditor, projectId, origin, mailFr
       active(signal);
       // The same key must authenticate the event and the reviewed registration,
       // including across the asynchronous evidence read.
-      check(candidatePin(pins, candidate) === pin && verifyChallengeProof({ binding: pins, rows, candidate }));
+      check(candidatePin(pins, candidate) === pin
+        && verifyChallengeProof({ binding: pins, rows, candidate, challengeReceivedTime }));
       return claim => {
         check(claim.claimed >= pins.expiresAt);
         return match(claim);
@@ -172,10 +185,11 @@ function inspect(candidate, binding, active, raw, rawHeaders, operation, referen
     const { signingKey, proofKey, mailFrom, qaMailbox } = candidate;
     const match = authenticateAliasEvent({ raw, rawHeaders, secret: signingKey,
       from: mailFrom, to: qaMailbox, now: active() });
+    const { observedAt } = match({ claimed: binding.opensAt, operationKey: reference, expiresAt: binding.expiresAt });
     const owner = randomUUID();
     const proof = Object.freeze({ OPERATION_KEY: operation, OWNER: owner,
-      CONTENT: proofSeal(proofKey, operation, owner, binding, reference) });
-    return { match, pin, proof };
+      CONTENT: proofSeal(proofKey, operation, owner, binding, reference, observedAt) });
+    return { pin, proof };
   } finally { wipe(candidate); }
 }
 
@@ -211,8 +225,7 @@ function createAliasChallenge({ settings, readCandidate, initialize, ready = dev
     check(!spent);
     return async (raw, rawHeaders) => {
       active();
-      const { match, pin, proof } = inspect(await readCandidate(signal), pins, active, raw, rawHeaders, operation, reference);
-      match({ claimed: opensAt, operationKey: reference, expiresAt });
+      const { pin, proof } = inspect(await readCandidate(signal), pins, active, raw, rawHeaders, operation, reference);
       const app = initialize(req, { scope: 'admin' });
       const config = Object.freeze(app.config);
       const verify = () => {
