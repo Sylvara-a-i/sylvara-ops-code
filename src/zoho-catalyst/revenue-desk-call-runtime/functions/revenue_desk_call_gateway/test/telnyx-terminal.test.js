@@ -34,6 +34,10 @@ const { createRestoredBatchReservation } =
   require('../../../../revenue-desk-analytics/tools/create-restored-batch-reservation');
 const { createRestoredFinalHandoff } =
   require('../../../../revenue-desk-analytics/tools/create-restored-final-handoff');
+const { createRestoredCrmHandoff } =
+  require('../../../../revenue-desk-analytics/tools/create-restored-crm-handoff');
+const { reportOperationStore } = require('../../../../revenue-desk-release/test/helpers/free-test-demo');
+const { createLifecycleHandler } = require('../../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/lifecycle-handler');
 const { factRowsetDigest, readbackRowsetDigest } = require('../../../../revenue-desk-analytics/tools/build-free-test-report');
 const { parseReportSummary, reportSummaryPatch } =
   require('../../../../crm-billing-orchestrator/functions/crm_billing_orchestrator/lib/report-summary');
@@ -1525,30 +1529,56 @@ async function importedSources(empty = false) {
   return importFinal(f, sources, await sources.service.prepareFinalSources());
 }
 
-async function importFinal(f, { input, batch }, prepared) {
+async function importFinal(f, { input, batch }, prepared, staged = null) {
   const { finalSourceDigest, finalResultCandidate, crmSummaryCandidate: summary } = prepared;
-  assert.equal(await batch.sync([finalResultCandidate]), 'Idle');
+  if (!staged) assert.equal(await batch.sync([finalResultCandidate]), 'Idle');
   const reads = await analyticsFixture(f, batch.tables);
   const { config, now } = f.host;
   const { operationKey, operationFingerprint } = reportSummaryIdentity(config, summary);
   const at = new Date(now()).toISOString();
-  const operation = { ROWID: '995', OPERATION_VERSION: 4, OPERATION_KEY: operationKey,
+  // Isolated readback tests start with a pending operation. The integrated
+  // case below supplies the actual staged row. Both exercise the v3 handler.
+  const operation = staged ?? { ROWID: '995', OPERATION_VERSION: 1, OPERATION_KEY: operationKey,
     OPERATION_FINGERPRINT: operationFingerprint, ACTION: 'sync_report_summary', CRM_DEAL_ID: summary.dealId,
-    SOURCE_ENVIRONMENT: config.environment, SOURCE_REVISION: config.sourceRevision, STATUS: 'completed',
-    OPERATION_PAYLOAD_JSON: JSON.stringify(summary), LAST_OUTCOME: 'report_summary_readback_confirmed',
+    SOURCE_ENVIRONMENT: config.environment, SOURCE_REVISION: config.sourceRevision, STATUS: 'pending',
+    OPERATION_PAYLOAD_JSON: JSON.stringify(summary), LAST_OUTCOME: 'terminal_report_ready',
     CREATED_AT: at, UPDATED_AT: at };
-  f.rows('OPERATION_TABLE').push(operation);
+  if (!staged) f.rows('OPERATION_TABLE').push(operation);
   const crm = { testCompletedStatusValue: 'Completed', reportMutableStageValue: 'Test Live', accountId: '500000001' };
   const deal = { id: summary.dealId, Account_Name: { id: crm.accountId }, Stage: crm.reportMutableStageValue,
     Deployment_Record_ID: summary.deploymentId, Configuration_Version: summary.configurationVersion,
-    ...Object.fromEntries(PROTECTED_FIELDS.map(field => [field, null])), ...reportSummaryPatch(crm, summary) };
+    ...Object.fromEntries(PROTECTED_FIELDS.map(field => [field, null])), Test_Status: 'Live' };
   if (summary.testStatus === 'Rolled Back') {
-    deal.Stage = 'Closed Lost';
-    deal.Rollback_Completed_At = summary.testEndAt;
+    const { Test_Status, Test_Start_At, Test_End_At, Test_End_Reason } = reportSummaryPatch(crm, summary);
+    Object.assign(deal, { Test_Status, Test_Start_At, Test_End_At, Test_End_Reason,
+      Stage: 'Closed Lost', Rollback_Completed_At: summary.testEndAt });
   }
-  const guard = { schemaVersion: 1, accountId: crm.accountId, dealId: deal.id,
-    deploymentId: summary.deploymentId, configurationVersion: summary.configurationVersion,
-    confirmedOperationKey: operationKey, inflightOperationKey: null };
+  const owner = { accountId: crm.accountId, dealId: deal.id, deploymentId: summary.deploymentId,
+    configurationVersion: summary.configurationVersion };
+  const operationStore = reportOperationStore(f.host);
+  let writes = 0;
+  const lifecycle = createLifecycleHandler({ ...crm, deploymentEnvironment: config.environment,
+    analyticsPartitionSecret: config.analyticsPartitionSecret, reportOwnerBindings: [owner],
+    revenueDeskPipelineValue: 'Revenue Desk Sales', freeTestEntryOfferValue: 'Free test', initialSaleTypeValue: 'Initial Sale',
+  }, { now, operationStore, crmClient: {
+    async getContext(key) {
+      assert.equal(key, deal.id);
+      return { deal: { ...structuredClone(deal), Deal_Name: 'ZZZ SYNTHETIC test', Pipeline: 'Revenue Desk Sales',
+        Entry_Offer: 'Free test', Type: 'Initial Sale' }, account: { id: crm.accountId, Account_Name: 'ZZZ SYNTHETIC client' } };
+    },
+    async updateDealReportSummary(current, patch, options) {
+      assert.equal(current.id, deal.id);
+      assert.equal(options.requireExactAck, true);
+      assert.deepEqual(patch, reportSummaryPatch(crm, summary));
+      Object.assign(deal, patch);
+      writes++;
+    },
+  } });
+  const payload = { action: 'sync_report_summary', operationKey, dealId: deal.id };
+  assert.deepEqual(await lifecycle.handle(payload), { outcome: 'report_summary_readback_confirmed', duplicate: false });
+  assert.equal((await lifecycle.handle(payload)).duplicate, true);
+  assert.equal(writes, 1);
+  const guard = { schemaVersion: 1, ...await operationStore.readReportGuard(owner) };
   const observations = [];
   const crmReaders = { ...crm, now,
     async readDeal(key, { signal }) {
@@ -3607,7 +3637,8 @@ function physicalReservation(t, phase) {
             fields.map(() => '?').join(',') + ') ON CONFLICT(EVENT_KEY) DO NOTHING').run(...Object.values(row)).changes;
           state.commits += result;
           if (result) {
-            const stored = db.prepare('SELECT ROWID, PAYLOAD_FINGERPRINT FROM ' + name).get();
+            const stored = db.prepare('SELECT ROWID, PAYLOAD_FINGERPRINT FROM ' + name +
+              ' WHERE EVENT_KEY = ?').get(row.EVENT_KEY);
             state.archivedRowId = String(stored.ROWID);
             state.archivedFingerprint = stored.PAYLOAD_FINGERPRINT;
           } else state.losingReceipt = row;
@@ -3659,6 +3690,125 @@ async function finalHandoff(t, size = 1, manual = false) {
   });
   return { ...phase, inventory, sources, prepared, receipt, bind };
 }
+
+async function summaryHandoff(t, count = 1, manual = false) {
+  const phase = await finalHandoff(t, count, manual);
+  const { f, app, inventory, sources: { batch }, prepared, receipt } = phase;
+  await phase.bind().stageFinal();
+  await phase.bind(true).verifyPendingFinal();
+  assert.equal(await batch.sync([]), 'Idle');
+  const reads = await analyticsFixture(f, batch.tables);
+  const { config, now } = f.host;
+  const imported = await createRuntimeService({ ...f.host, telnyxTerminal: { ...inventory,
+    readCompleteScope: reads.read, inspectForFinalSourceDigest: prepared.finalSourceDigest,
+    readSettledSources: createTelnyxFinalSourceReader({ analyticsStore: batch.store, now }),
+  } }).inspectImportedFinal();
+  assert.equal(imported.status, 'FinalImportVerifiedReportHeld');
+  assert.equal(f.rows('OPERATION_TABLE').length, 0);
+  Object.assign(receipt.grant, { grantDigest: id('separate synthetic summary'), operationTableHash: id('private operations'),
+    archivedFinalRowId: receipt.archivedFinalRowId, fullHistoryDigest: imported.fullHistoryDigest });
+  const state = { sends: 0, dispatchHeld: true };
+  receipt.change = proof => Object.assign(proof, { dispatchHeld: state.dispatchHeld, uniqueOperationKey: true,
+    encryptedSummary: true, ...(proof.mode === 'verify_summary' ? { archivedOperationRowId: state.rowId } : {}) });
+  const schema = require('../../../../crm-billing-orchestrator/config/datastore-schema.json');
+  const columns = schema.columns.map(c => ({ column_name: c.name, is_unique: c.unique, is_mandatory: c.mandatory,
+    data_type: c.type === 'Var Char' ? 'varchar' : c.type.toLowerCase(),
+    max_length: c.max_length ?? '19', audit_consent: c.private === true }));
+  const rows = f.rows('OPERATION_TABLE');
+  const summaryApp = { ...app, datastore: () => ({ table: identifier => ({
+    identifier, getAllColumns: async () => columns, requester: { app: summaryApp, async send(request) {
+      assert.equal(request.type, 'raw');
+      assert.equal(request.path, '/table/' + schema.table + '/row');
+      state.login?.();
+      const chunks = [];
+      for await (const bytes of request.data) chunks.push(bytes);
+      const candidates = JSON.parse(Buffer.concat(chunks));
+      assert.equal(candidates.length, 1);
+      state.sends++;
+      if (!state.drop) {
+        assert.ok(!rows.some(r => r.OPERATION_KEY === candidates[0].OPERATION_KEY));
+        state.rowId = '994';
+        rows.push({ ...candidates[0], ROWID: state.rowId });
+      }
+      if (state.lost) throw new Error('synthetic lost acknowledgment');
+    } },
+  }) }) };
+  const bind = (cold = false, changes = {}) => createRestoredCrmHandoff({
+    ...receipt.options(cold), summaryApp, runtimeStore: f.host.store, analyticsStore: batch.store, inventory,
+    readCompleteScope: reads.read, ...changes,
+  });
+  return { ...phase, reads, rows, state, columns, bind };
+}
+
+test('a restored import queues once and reaches the actual v3 CRM consumer and private reader', async t => {
+  for (const [count, manual] of [[0, false], [2, true], [25, false]]) await t.test(String(count), async child => {
+    const { f, receipt, rows, state, bind, sources, prepared } = await summaryHandoff(child, count, manual);
+    const expected = { status: 'CrmSummaryPendingReportHeld', finalSourceDigest: prepared.finalSourceDigest };
+    const writer = bind();
+    state.lost = true;
+    assert.deepEqual(Object.keys(writer), ['stageSummary']);
+    await assert.rejects(writer.stageSummary({ dealId: 'other' }), evidenceHeld);
+    const contenders = await Promise.allSettled([writer.stageSummary(), bind().stageSummary()]);
+    assert.deepEqual(contenders.filter(r => r.status === 'fulfilled').map(r => r.value), [expected]);
+    assert.equal(receipt.commits, 2); // One final grant, then one distinct summary grant.
+    assert.equal(state.sends, 1);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].STATUS, 'pending');
+    assert.deepEqual(JSON.parse(rows[0].OPERATION_PAYLOAD_JSON), prepared.crmSummaryCandidate);
+    await assert.rejects(writer.stageSummary(), evidenceHeld);
+    await assert.rejects(bind().stageSummary(), evidenceHeld);
+    const cold = bind(true);
+    assert.deepEqual(Object.keys(cold), ['verifyPendingSummary']);
+    assert.deepEqual(await cold.verifyPendingSummary(), expected);
+    state.rowId = '993';
+    await assert.rejects(bind(true).verifyPendingSummary(), evidenceHeld);
+    state.rowId = '994';
+    const { review, draft } = await importFinal(f, sources, prepared, rows[0]);
+    assert.equal(rows[0].STATUS, 'completed');
+    const { finalReadbackDigest } = await review().reconcileFinalSources();
+    assert.equal((await preview({ ...draft, finalReadbackDigest })).result.status, 'PrivateDraftHeld');
+    await assert.rejects(cold.verifyPendingSummary(), evidenceHeld);
+    assert.equal(state.sends, 1);
+  });
+});
+
+test('summary handoff requires exact settled import, exclusive grant, restoration and paused dispatch', async t => {
+  for (const fault of ['grant', 'journey', 'schema', 'length', 'encrypted', 'audit', 'history',
+    'restoration', 'prior', 'guard', 'withdrawn', 'stale',
+    'replaced', 'analytics', 'lost']) await t.test(fault, async child => {
+    const { f, state, receipt, rows, columns, inventory, prepared, sources, reads, bind } = await summaryHandoff(child, 0);
+    if (fault === 'grant') receipt.grant.grantDigest = id('one separate final grant');
+    if (fault === 'journey') inventory.binding.journeyId = 'journey_b';
+    if (fault === 'schema') columns[0].is_unique = false;
+    if (fault === 'length') columns.find(c => c.column_name === 'CRM_DEAL_ID').max_length = 29;
+    const payload = columns.find(c => c.column_name === 'OPERATION_PAYLOAD_JSON');
+    if (fault === 'audit') payload.audit_consent = false;
+    if (fault === 'history') receipt.grant.fullHistoryDigest = id('different history');
+    if (fault === 'restoration') inventory.automaticRestoration.readRestoration = () => [];
+    const existing = fault === 'prior' || fault === 'guard';
+    if (existing) rows.push({ CRM_DEAL_ID: prepared.crmSummaryCandidate.dealId,
+      ACTION: fault === 'prior' ? 'sync_report_summary' : 'report_summary_write_guard',
+      STATUS: 'pending', OPERATION_KEY: id('different') });
+    state.login = () => {
+      if (fault === 'encrypted') payload.data_type = 'text';
+      if (fault === 'withdrawn') state.dispatchHeld = false;
+      if (fault === 'stale') f.clock.value += 61000;
+      if (fault === 'replaced') sources.batch.store.rows.find(r => r.RECORD_TYPE === 'final_test_result').ROWID = '999';
+      if (fault === 'analytics') reads.data.final_test_result.length = 0;
+    };
+    state.drop = state.lost = fault === 'lost';
+    await assert.rejects(bind().stageSummary(), evidenceHeld);
+    assert.equal(rows.length, existing ? 1 : 0);
+    if (['withdrawn', 'stale', 'replaced', 'analytics', 'lost', 'encrypted'].includes(fault)) {
+      assert.equal(receipt.commits, 2);
+      state.login = null;
+      state.dispatchHeld = true;
+      await assert.rejects(bind().stageSummary(), evidenceHeld);
+    }
+    assert.equal(state.sends, fault === 'lost' ? 1 : 0);
+    assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+  });
+});
 
 test('a reviewed final stages once after settlement, recovers cold and reaches the existing importer', async t => {
   for (const [size, manual] of [[0, false], [2, true], [25, false]]) {

@@ -28,6 +28,28 @@ const OUTBOX_PROVIDER_IDENTITY_COLUMNS = Object.freeze([
   'RECORD_KEY', 'SOURCE_MODIFIED_AT',
 ]);
 const OUTBOX_TABLE = 'AnalyticsSyncOutbox';
+const CRM_TABLE = 'CRMBillingOperations';
+// The gateway package must validate the CRM producer contract even when
+// built independently of the consumer's datastore-schema.json.
+const SUMMARY_COLUMNS = Object.freeze({
+  OPERATION_KEY: 64, OPERATION_FINGERPRINT: 64, ACTION: 40, CRM_DEAL_ID: 30,
+  STATUS: 32, SOURCE_REVISION: 40, SOURCE_ENVIRONMENT: 16, LAST_OUTCOME: 80,
+  OPERATION_PAYLOAD_JSON: MAX_CATALYST_TEXT_BYTES, OPERATION_VERSION: 19, CREATED_AT: 32, UPDATED_AT: 32,
+});
+const SUMMARY_OPTIONAL = new Set(['OPERATION_PAYLOAD_JSON', 'OPERATION_VERSION', 'CREATED_AT', 'UPDATED_AT']);
+const SUMMARY_PRIVATE = new Set(['OPERATION_KEY', 'OPERATION_FINGERPRINT', 'CRM_DEAL_ID', 'OPERATION_PAYLOAD_JSON']);
+
+function matchesSummaryColumn(column) {
+  const name = column.column_name;
+  if (SYSTEM_COLUMNS.has(name)) return true;
+  const type = name === 'OPERATION_PAYLOAD_JSON' ? 'encrypted text' : name === 'OPERATION_VERSION' ? 'bigint' : 'varchar';
+  const length = SUMMARY_COLUMNS[name];
+  // The SDK declares decimal strings while the REST metadata can use numbers.
+  return Object.hasOwn(SUMMARY_COLUMNS, name) && column.data_type === type
+    && (column.max_length === length || column.max_length === String(length))
+    && column.audit_consent === SUMMARY_PRIVATE.has(name)
+    && column.is_unique === (name === 'OPERATION_KEY') && column.is_mandatory === !SUMMARY_OPTIONAL.has(name);
+}
 const SYSTEM_COLUMNS = new Set(['ROWID', 'CREATEDTIME', 'MODIFIEDTIME', 'CREATORID']);
 // Pin the physical contract independently of the proposed row. Matching a
 // legacy payload to a legacy table must never authorize a second sync lane.
@@ -167,7 +189,7 @@ function createLaunchQaOperationStore(app, { environment, table, platformTimeout
 // Only the private, reviewed post-settlement host can request this transport.
 // Neither the ordinary gateway store nor the first staging batch accepts finals.
 function createTelnyxFinalStore(app, config, withWriter = false) {
-  const transport = createStore(app, config, new Set([OUTBOX_TABLE]), true);
+  const transport = createStore(app, config, new Set([OUTBOX_TABLE]), 'final');
   return Object.freeze({
     verifyFinal: transport.verifyTelnyxOutbox,
     ...(withWriter === true ? { insertFinalOnce: (row, reserve, verify) =>
@@ -175,7 +197,21 @@ function createTelnyxFinalStore(app, config, withWriter = false) {
   });
 }
 
-function createStore(app, config, tables, finalOnly = false) {
+// Isolated from the gateway's batch writer. The report-only worker must
+// remain paused until this Pending operation has independent readback.
+function createTelnyxCrmStore(app, config, withWriter = false) {
+  const transport = createStore(app, config, new Set([CRM_TABLE]), 'summary');
+  return Object.freeze({
+    verifySummary: transport.verifyTelnyxOutbox,
+    ...(withWriter === true ? { insertSummaryOnce: (row, reserve, verify) =>
+      transport.insertTelnyxOutboxOnce([row], reserve, verify) } : {}),
+  });
+}
+
+function createStore(app, config, tables, handoff = 'batch') {
+  const finalOnly = handoff === 'final';
+  const summaryOnly = handoff === 'summary';
+  const handoffTable = summaryOnly ? CRM_TABLE : OUTBOX_TABLE;
   invariant(config.environment === 'development' || config.environment === 'production',
     'INVALID_RUNTIME_CONFIGURATION', 'Catalyst store environment is invalid.', { httpStatus: 503 });
   const readOnly = config.environment === 'production';
@@ -212,7 +248,8 @@ function createStore(app, config, tables, finalOnly = false) {
 
   async function queryBounded(table, column, value, orderColumn, limit, additional = {}) {
     tableName(table);
-    invariant(QUERY_COLUMNS.has(column) && ORDER_COLUMNS.has(orderColumn)
+    invariant((QUERY_COLUMNS.has(column) || (table === CRM_TABLE && column === 'CRM_DEAL_ID'))
+      && ORDER_COLUMNS.has(orderColumn)
       && Number.isSafeInteger(limit) && limit >= 1 && limit <= 100,
     'INVALID_DATASTORE_QUERY', 'Catalyst bounded query is outside the allowlist.', { httpStatus: 503 });
     invariant(plain(additional) && Object.keys(additional).length <= 2
@@ -337,6 +374,20 @@ function createStore(app, config, tables, finalOnly = false) {
 
   // The private Telnyx handoff pins the same Development target even on
   // read-only recovery or a replay for which no new row needs inserting.
+  async function summaryTarget(row) {
+    const target = app.datastore().table(tableName(CRM_TABLE));
+    const columns = await withTimeout(() => target.getAllColumns(), config.platformTimeoutMs);
+    const names = new Set(columns.map(c => c.column_name));
+    invariant(target.identifier === CRM_TABLE && names.size === columns.length && columns.every(matchesSummaryColumn)
+      && Object.keys(row).length === Object.keys(SUMMARY_COLUMNS).length
+      && Object.keys(SUMMARY_COLUMNS).every(name => Object.hasOwn(row, name) && names.has(name))
+      && row.SOURCE_REVISION === config.sourceRevision && row.SOURCE_ENVIRONMENT === 'development'
+      && row.ACTION === 'sync_report_summary' && row.STATUS === 'pending' && row.OPERATION_VERSION === 1
+      && row.LAST_OUTCOME === 'terminal_report_ready' && row.UPDATED_AT === row.CREATED_AT,
+    'TELNYX_EVIDENCE_HELD', 'Development summary changed.');
+    return target;
+  }
+
   async function telnyxOutboxTarget(rows) {
     const project = app.config;
     const credential = app.credential;
@@ -344,15 +395,16 @@ function createStore(app, config, tables, finalOnly = false) {
     const bound = () => !readOnly && config.environment === 'development'
       && config.mailMode === 'dry_run' && config.sourceRevision === revision
       && config.tables?.ANALYTICS_OUTBOX_TABLE === OUTBOX_TABLE
+      && (!summaryOnly || config.tables.OPERATION_TABLE === CRM_TABLE)
       && project === app.config && Object.isFrozen(project) && project?.projectId === config.projectId
       && project?.environment?.toLowerCase() === 'development' && credential === app.credential
       && credential?.strictScope === true && credential.getCurrentUser() === 'admin';
     invariant(bound() && Array.isArray(rows) && rows.length > 0 && rows.length < 100
-      && (!finalOnly || rows.length === 1),
+      && (handoff === 'batch' || rows.length === 1),
       'TELNYX_EVIDENCE_HELD', 'Development handoff is unavailable.');
     const data = Array.from(rows, row => validateRow(row));
     const [first] = data;
-    invariant(new Set(data.map(row => row.OUTBOX_KEY)).size === data.length
+    if (!summaryOnly) invariant(new Set(data.map(row => row.OUTBOX_KEY)).size === data.length
       && data.every(row => row.ROW_SCHEMA_VERSION === 2 && row.ENVIRONMENT === 'development'
         && row.SOURCE_REVISION === config.sourceRevision && row.ENGAGEMENT_TYPE === 'free_test'
         && row.DEPLOYMENT_KEY === first.DEPLOYMENT_KEY && row.CLIENT_KEY === first.CLIENT_KEY
@@ -361,10 +413,11 @@ function createStore(app, config, tables, finalOnly = false) {
           : ['call', 'deployment'].includes(row.RECORD_TYPE))
         && Object.keys(row).length === OUTBOX_V2_COLUMNS.size && Object.keys(row).every(k => OUTBOX_V2_COLUMNS.has(k))),
     'TELNYX_EVIDENCE_HELD', 'Development batch changed.');
-    const target = await verifiedOutboxTarget(app, config, tableName(OUTBOX_TABLE), first);
+    const target = summaryOnly ? await summaryTarget(first)
+      : await verifiedOutboxTarget(app, config, tableName(OUTBOX_TABLE), first);
     const requester = target.requester;
     const send = requester?.send;
-    const stillBound = () => bound() && target.identifier === OUTBOX_TABLE
+    const stillBound = () => bound() && target.identifier === handoffTable
       && requester === target.requester && requester?.app === app
       && typeof send === 'function' && requester.send === send;
     invariant(stillBound(), 'TELNYX_EVIDENCE_HELD', 'Development handoff changed.');
@@ -406,7 +459,7 @@ function createStore(app, config, tables, finalOnly = false) {
       yield bytes;
     })());
     const request = {
-      method: 'POST', path: '/table/' + OUTBOX_TABLE + '/row', catalyst: true, user: 'user',
+      method: 'POST', path: '/table/' + handoffTable + '/row', catalyst: true, user: 'user',
       type: 'raw', data: body,
       headers: { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) },
     };
@@ -504,6 +557,7 @@ function createStore(app, config, tables, finalOnly = false) {
 module.exports = {
   createCatalystStore,
   createTelnyxFinalStore,
+  createTelnyxCrmStore,
   createLaunchQaOperationStore,
   unwrapRows,
   sqlValue,

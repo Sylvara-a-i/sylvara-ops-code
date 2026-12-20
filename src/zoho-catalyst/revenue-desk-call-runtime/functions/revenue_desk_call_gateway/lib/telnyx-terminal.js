@@ -6,7 +6,7 @@ const { KeyObject, randomUUID, verify } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { canonicalJson, sha256, callFact, deploymentFact, finalTestResultFact,
   normalizeFactTimestamps, createOutboxRow, readOutboxOwnership } = require('./analytics-outbox');
-const { buildCrmReportSummary, crmReportSourceSet, reportSummaryIdentity,
+const { buildCrmReportSummary, buildCrmReportOperation, crmReportSourceSet, reportSummaryIdentity,
   REPORT_SUMMARY_ACTION } = require('./crm-report-outbox');
 const { STOP_REASON_TO_CRM, ROLLBACK_CONTROL_REASON_TO_CRM } = require('./contracts');
 const { verifiedIntake, verifiedDisposition, projection } = require('./telnyx-intake');
@@ -139,7 +139,10 @@ function createTerminalReader(input, runtime) {
   const expectedSettlement = input.prepareForSettlementDigest;
   if (prepareFinal) requireEvidence(verifySettlement && digest(expectedSettlement));
   const reconcileFinal = Object.hasOwn(input, 'reconcileForFinalSourceDigest');
-  const { reconcileForFinalSourceDigest: expectedFinal, readCrmProjection } = input;
+  const inspectImport = Object.hasOwn(input, 'inspectForFinalSourceDigest');
+  const withFinal = inspectImport || reconcileFinal;
+  const expectedFinal = inspectImport ? input.inspectForFinalSourceDigest : input.reconcileForFinalSourceDigest;
+  const { readCrmProjection } = input;
   if (reconcileFinal) requireEvidence(verifySettlement && !prepareFinal && digest(expectedFinal)
     && typeof readCrmProjection === 'function'
     && ![readAdmissionInventory, readTerminalInventory, readCompleteScope, readSettledSources].includes(readCrmProjection));
@@ -160,7 +163,9 @@ function createTerminalReader(input, runtime) {
     && (!Object.hasOwn(input, 'reserveBatch') || (typeof reserveBatch === 'function' && reserveBatch !== authorize))
     && config.tables.ANALYTICS_OUTBOX_TABLE === APPROVED_TABLES.ANALYTICS_OUTBOX_TABLE
     && Object.isFrozen(config) && Object.isFrozen(config.tables));
-  if (automaticOnly) requireEvidence(inventoryOnly && !compareSources && !prepareSources);
+  if (inspectImport) requireEvidence((automaticOnly || manual) && verifySettlement && !prepareFinal
+    && !reconcileFinal && digest(expectedFinal));
+  if (automaticOnly) requireEvidence(inventoryOnly && (!compareSources || inspectImport) && !prepareSources);
   if (automaticOnly || manual) exact(restoration, ['operatorKey', 'observerKey', 'originalRoute', 'readRestoration']);
   const intakeOnly = ['readIntake', 'readConfirmation', 'postalSnapshot'].some(name => Object.hasOwn(input, name));
   const dispositionOnly = ['readDisposition', 'readDispositionConfirmation'].some(name => Object.hasOwn(input, name));
@@ -183,6 +188,7 @@ function createTerminalReader(input, runtime) {
     ...(enqueue && Object.hasOwn(input, 'reserveBatch') ? ['reserveBatch'] : []),
     ...(verifySettlement ? ['readSettledSources'] : []),
     ...(prepareFinal ? ['prepareForSettlementDigest'] : []),
+    ...(inspectImport ? ['inspectForFinalSourceDigest'] : []),
     ...(reconcileFinal ? ['reconcileForFinalSourceDigest', 'readCrmProjection'] : []),
     ...(prepareSources ? ['prepareForInventoryDigest'] : [])]);
   if (compareSources) requireEvidence(typeof readCompleteScope === 'function'
@@ -1062,14 +1068,14 @@ function createTerminalReader(input, runtime) {
     const observed = await boundedRead(async signal => {
       const response = await readSettledSources(partition, { signal });
       exact(response, ['scope', 'observedAt', 'historyDigest', 'latest',
-        ...(reconcileFinal ? ['fullHistoryDigest', 'final', 'baseSettledAt'] : [])]);
+        ...(withFinal ? ['fullHistoryDigest', 'final', 'baseSettledAt'] : [])]);
       requireEvidence(Array.isArray(response.latest) && response.latest.length === expected.length);
       return structuredClone(response);
     }, Math.min(config.platformTimeoutMs, remainingMs));
     requireEvidence(Number.isSafeInteger(observed.observedAt) && observed.observedAt >= requested
       && observed.observedAt <= now() && digest(observed.historyDigest)
       && isDeepStrictEqual(observed.scope, partition) && isDeepStrictEqual(observed.latest, expected));
-    if (reconcileFinal) requireEvidence(digest(observed.fullHistoryDigest)
+    if (withFinal) requireEvidence(digest(observed.fullHistoryDigest)
       && observed.fullHistoryDigest !== observed.historyDigest
       && Number.isSafeInteger(observed.baseSettledAt) && observed.baseSettledAt <= started
       && Array.isArray(observed.final) && observed.final.length === 2 && observed.final.every(digest));
@@ -1116,7 +1122,7 @@ function createTerminalReader(input, runtime) {
 
   function finalSources(d, deployment, facts, sourceVersions, settled, started) {
     const testEndReason = STOP_REASON_TO_CRM.get(d.stopReason) || ROLLBACK_CONTROL_REASON_TO_CRM.get(d.stopReason);
-    requireEvidence((reconcileFinal || settled.settlementDigest === expectedSettlement) && testEndReason);
+    requireEvidence((withFinal || settled.settlementDigest === expectedSettlement) && testEndReason);
     requireCompleteIntake(deployment, facts, sourceVersions, settled.callbackRequests);
     const count = predicate => facts.filter(predicate).length;
     const report = {
@@ -1149,13 +1155,15 @@ function createTerminalReader(input, runtime) {
     };
     const finalResultCandidate = createOutboxRow('final_test_result', finalTestResultFact(config, d, d.row, report),
       new Date(started).toISOString());
-    const crmSummaryCandidate = buildCrmReportSummary(config, d, report);
-    // Bind private review to immutable content only. Never issue a CRM
-    // operation key, enqueue a Pending row or mark reconciliation complete.
+    // Only the private post-import inspection builds an operation template.
+    // Neither the pre-import preview nor the draft reader receives one.
+    const operation = inspectImport && buildCrmReportOperation(config, d, report, new Date(started).toISOString());
+    const crmSummaryCandidate = inspectImport ? operation.summary : buildCrmReportSummary(config, d, report);
     const finalSourceDigest = seal('final-source-review', settled.settlementDigest, finalResultCandidate.OUTBOX_KEY,
       finalResultCandidate.PAYLOAD_HASH, sha256(canonicalJson(crmSummaryCandidate)));
-    if (reconcileFinal) requireEvidence(finalSourceDigest === expectedFinal);
+    if (withFinal) requireEvidence(finalSourceDigest === expectedFinal);
     return Object.freeze({ ...settled, status: 'FinalSourcesPreparedReportHeld',
+      ...(inspectImport ? { operation: Object.freeze(operation.row) } : {}),
       finalResultCandidate, crmSummaryCandidate, finalSourceDigest });
   }
 
@@ -1217,23 +1225,26 @@ function createTerminalReader(input, runtime) {
     const settled = verifySettlement && Object.freeze({ ...result, status: 'AnalyticsSourcesSettledReportHeld', reportSourceDigest,
       callbackRequests, settlementDigest: seal('settled-sources', reportSourceDigest, history.historyDigest,
         JSON.stringify(callbackRequests)) });
-    // Only this dedicated mode can accept a final. Rebuild both candidates
-    // from the original cohort and recheck the private review before CRM.
-    let crmDigest, finalResult;
-    if (reconcileFinal) {
-      const { finalResultCandidate: final, crmSummaryCandidate: summary } =
-        finalSources(d, deployment, facts, sourceSet.sourceVersions, settled, started);
+    // Both post-import modes rebuild the same reviewed facts. Only the
+    // independent completed-operation reader may issue draft evidence.
+    let crmDigest, finalResult, imported;
+    if (withFinal) {
+      imported = finalSources(d, deployment, facts, sourceSet.sourceVersions, settled, started);
+      const { finalResultCandidate: final, crmSummaryCandidate: summary } = imported;
       requireEvidence(isDeepStrictEqual(history.final, [final.OUTBOX_KEY, final.PAYLOAD_HASH]));
       const readyAt = Math.max(timestamp(summary.testEndAt), timestamp(final.SOURCE_MODIFIED_AT), history.baseSettledAt);
-      crmDigest = await crmReadback(summary, started, readyAt);
+      if (reconcileFinal) crmDigest = await crmReadback(summary, started, readyAt);
       finalResult = Object.freeze(stored(final.PAYLOAD_JSON));
       await comparePartition(partition, 'final_test_result', [finalResult], started);
-      requireEvidence(crmDigest === await crmReadback(summary, started, readyAt));
+      if (reconcileFinal) requireEvidence(crmDigest === await crmReadback(summary, started, readyAt));
     } else await comparePartition(partition, 'final_test_result', [], started);
     if (verifySettlement) requireEvidence(isDeepStrictEqual(history, await settledHistory(partition, expected, started)));
     const { fresh, finished } = await recheckClosedInventory(d, deploymentRow, before, started, observedAt);
     if (!verifySettlement) return Object.freeze({ ...result, status: 'AnalyticsSourcesMatchedReportHeld',
       reportSourceDigest });
+    if (inspectImport) return Object.freeze({ status: 'FinalImportVerifiedReportHeld',
+      inventoryDigest: result.inventoryDigest, settlementDigest: settled.settlementDigest,
+      finalSourceDigest: expectedFinal, fullHistoryDigest: history.fullHistoryDigest, operation: imported.operation });
     if (reconcileFinal) {
       const verified = Object.freeze({ ...settled, status: 'FinalSourcesReconciledReportHeld',
         finalSourceDigest: expectedFinal,
@@ -1359,7 +1370,7 @@ function createTerminalReader(input, runtime) {
       candidates: await reportSources(d, deploymentRow, deployment, before, started, observedAt, result),
       recheck: () => recheckClosedInventory(d, deploymentRow, before, started, observedAt),
     };
-    if (automaticOnly) return Object.freeze({ ...result, status: 'AutomaticRestorationObservedReportHeld' });
+    if (automaticOnly && !inspectImport) return Object.freeze({ ...result, status: 'AutomaticRestorationObservedReportHeld' });
     if (manual && !compareSources && !prepareSources) {
       return Object.freeze({ ...result, status: 'ManualRestorationObservedReportHeld' });
     }
@@ -1509,6 +1520,7 @@ function createTerminalReader(input, runtime) {
   }
   if (enqueue) return outboxHandoff();
   if (stopOnly) return stopReader();
+  if (inspectImport) return Object.freeze({ inspectImportedFinal: reconcileInventory });
   if (automaticOnly) return Object.freeze({ observeAutomaticRestoration: reconcileInventory });
   if (intakeOnly) return Object.freeze({ recordIntake });
   if (dispositionOnly) return Object.freeze({ recordDisposition: recordIntake });

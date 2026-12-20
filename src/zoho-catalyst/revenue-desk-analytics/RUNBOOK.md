@@ -199,6 +199,48 @@ Require one Pending final on success,
 unchanged predecessor and checkpoints, and no import, CRM or Mail effect.
 On a timeout or mismatch keep the queue held and preserve the evidence.
 
+#### Stage the first CRM report summary after the final import
+
+The [private summary handoff](tools/create-restored-crm-handoff.js)
+is source-only. No route, Job or schedule invokes it. It stages one
+`sync_report_summary` operation in Development. A pending operation is
+eligible for pickup by `retry_scan`. Keep every dispatcher, competing
+writer and import worker stopped, including queued executions. Hold
+report publication, Mail and paid operations throughout.
+
+1. Separately authorize and complete the existing final import and
+   independent Analytics readback. Retain the original physical final
+   row ID. With the same signed inventory and restoration reader, set
+   `inspectForFinalSourceDigest` to the reviewed digest and supply
+   `createTelnyxFinalSourceReader` and the complete Analytics reader.
+   Call `inspectImportedFinal()` privately. Retain the three reviewed
+   digests and `fullHistoryDigest`. Never log or export the operation.
+2. Require a new grant using the final-stage fields, a fresh grant
+   digest, `archivedFinalRowId`, `fullHistoryDigest` and
+   `operationTableHash` over independently checked [operation metadata](../crm-billing-orchestrator/config/datastore-schema.json)
+   and access. Verify effective user roles, unique operation keys, the
+   encrypted payload, column types, sizes and defaults. Verify the
+   original Account, Deal, deployment and configuration binding. A
+   stopped test needs confirmed CRM rollback before consumer execution.
+3. Bind `createRestoredCrmHandoff` like the final host, using a separate
+   strict Development administrator `summaryApp` in place of `outboxApp`.
+   Require independent `stage_summary` proof including `dispatchHeld`,
+   `uniqueOperationKey` and `encryptedSummary`. Run `stageSummary()` once.
+   A prior guard or summary, changed import, incomplete read or expired
+   authority stops the operation. Never retry an uncertain write.
+4. Disable the writer and independently archive the winning receipt ID,
+   fingerprint and `archivedOperationRowId`. Omit `writer` on a fresh host
+   and require `verify_summary` with those archive fields. Only
+   `verifyPendingSummary()` is available. `CrmSummaryPendingReportHeld`
+   confirms staging alone. Preserve the queue and receipt on any mismatch.
+5. Require separate approval for the exact report-only CRM operation.
+   Keep the general retry scan off. Confirm the versioned processor's
+   Deal readback and guard with `reconcileFinalSources()` before a
+   private draft. WorkDrive delivery and the results transition remain
+   separate. Measure the full source recheck within the SDK deadline
+   before hosted acceptance, including zero calls, a stopped test,
+   a full cohort, lost acknowledgments and concurrent contenders.
+
 #### Shared checkpoint ownership during a successor import
 
 Budget two additional bounded reads of `AnalyticsSyncCheckpoints` and

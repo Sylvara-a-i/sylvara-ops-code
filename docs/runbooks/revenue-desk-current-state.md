@@ -1,5 +1,20 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Stage the first reconciled report summary
+
+The reporting owner connected the [verified Analytics import](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#stage-the-first-crm-report-summary-after-the-final-import)
+to a private Development operation. A separate approval holds dispatch,
+checks restoration and the storage schema, then reserves one summary.
+A lost reply requires matching independent readback. The consumer still
+needs separate authorization.
+
+Synthetic tests exercised zero calls, an operator stop and the call
+limit through the existing CRM processor and private draft. Development
+column metadata matched the storage contract. No queue entry, hosted
+CRM update, report publication or WorkDrive delivery occurred. Keep
+dispatch off until the original sources, role separation, timing and
+recovery are verified on the approved installation.
+
 ## December 20, 2026 — Capture the assisted conversion for review
 
 The setup owner added a [private read before Form 2 review](../../src/zoho-catalyst/revenue-leak-test-setup-form/tools/single-use-review.md).

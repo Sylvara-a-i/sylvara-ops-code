@@ -30,23 +30,35 @@ function principal(app, projectId, method) {
 
 /** Bind only an independently approved grant. A verifier has no insertion capability. */
 function createRestoredBatchReservation(options) {
-  return reservation(options, false);
+  return reservation(options, 'batch');
 }
 
 // A final has its own grant and approval digest. The physical key stays
 // shared so reusing the first grant for a different effect cannot succeed.
 function createRestoredFinalReservation(options) {
-  return reservation(options, true);
+  return reservation(options, 'final');
 }
 
-function reservation({ config, grant, reader, writer = null, readAccess, now = Date.now }, final) {
+function createRestoredCrmReservation(options) {
+  return reservation(options, 'summary');
+}
+
+function reservation({ config, grant, reader, writer = null, readAccess, now = Date.now }, stage) {
+  const summary = stage === 'summary';
+  const postSettlement = stage !== 'batch';
   const { projectId, sourceRevision, platformTimeoutMs: timeout, tables } = config;
   const { deploymentId, scope, inventoryDigest, grantDigest, readerHash, writerHash, tableHash } = grant;
   const reference = { scope, projectId, deploymentId, sourceRevision, inventoryDigest };
-  if (final) {
+  if (postSettlement) {
     const { settlementDigest, finalSourceDigest } = grant;
     check(digest(settlementDigest) && digest(finalSourceDigest));
     Object.assign(reference, { settlementDigest, finalSourceDigest });
+  }
+  if (summary) {
+    const { archivedFinalRowId, fullHistoryDigest, operationTableHash } = grant;
+    check(rowId(archivedFinalRowId) && digest(fullHistoryDigest) && digest(operationTableHash)
+      && tables.OPERATION_TABLE === APPROVED_TABLES.OPERATION_TABLE);
+    Object.assign(reference, { archivedFinalRowId, fullHistoryDigest, operationTableHash });
   }
   const pinned = { ...reference, grantDigest, readerHash, writerHash, tableHash, outbox: tables.ANALYTICS_OUTBOX_TABLE };
   check(Object.isFrozen(config) && Object.isFrozen(tables) && config.environment === 'development'
@@ -68,7 +80,7 @@ function reservation({ config, grant, reader, writer = null, readAccess, now = D
 
   function receipt(batchOwner, attempt, receivedAt) {
     const data = canonicalJson({ attempt, batchOwner, binding });
-    return { EVENT_KEY: key, RECEIPT_KIND: 'telnyx_report_stage', EVENT_TYPE: final ? 'reserve_final' : 'reserve_batch',
+    return { EVENT_KEY: key, RECEIPT_KIND: 'telnyx_report_stage', EVENT_TYPE: 'reserve_' + stage,
       DEPLOYMENT_ID: deploymentId, EVENT_DATA_JSON: data,
       PAYLOAD_FINGERPRINT: keyedDigest(config.eventSecret, 'telnyx-report-stage-v1', [key, data, receivedAt]),
       SOURCE_REVISION: sourceRevision, SOURCE_ENVIRONMENT: 'development', STATUS: 'Completed',
@@ -121,20 +133,23 @@ function reservation({ config, grant, reader, writer = null, readAccess, now = D
     async function authorized() {
       const before = current();
       const mode = writer ? 'stage' : 'verify';
-      const request = { challenge: randomUUID(), grantDigest, mode: final ? mode + '_final' : mode };
+      const request = { challenge: randomUUID(), grantDigest, mode: postSettlement ? mode + '_' + stage : mode };
       const proof = await bounded(readAccess(Object.freeze(request), signal));
       const { observedAt, expiresAt } = proof;
       if (!writer) {
         // Both contenders have a valid signed payload. The archive must
         // identify the winning payload as well as its physical row.
         archive ??= { archivedRowId: proof.archivedRowId, archivedFingerprint: proof.archivedFingerprint,
-          ...(final ? { archivedFinalRowId: proof.archivedFinalRowId } : {}) };
+          ...(stage === 'final' ? { archivedFinalRowId: proof.archivedFinalRowId } : {}),
+          ...(summary ? { archivedOperationRowId: proof.archivedOperationRowId } : {}) };
         check(rowId(archive.archivedRowId) && digest(archive.archivedFingerprint));
-        if (final) check(rowId(archive.archivedFinalRowId));
+        if (stage === 'final') check(rowId(archive.archivedFinalRowId));
+        if (summary) check(rowId(archive.archivedOperationRowId));
       }
       check(Number.isSafeInteger(observedAt) && observedAt >= before && observedAt <= current()
         && Number.isSafeInteger(expiresAt) && same(proof, { ...request, observedAt, expiresAt,
           grant: pinned, active: true, importsHeld: true, uniqueEventKey: true, encryptedAudit: true,
+          ...(summary ? { dispatchHeld: true, uniqueOperationKey: true, encryptedSummary: true } : {}),
           readerSelectOnly: true, ...(writer ? { writerInsertOnly: true }
             : { writerDisabled: true, ...archive }) }));
       expires = Math.min(expires, expiresAt);
@@ -145,7 +160,7 @@ function reservation({ config, grant, reader, writer = null, readAccess, now = D
       // Run the final source and queue reads after the last permission
       // observation, still inside the receipt/expiry and SDK body fence.
       if (inspectFinal) {
-        check(final && !reserve && await bounded(inspectFinal(signal)) === true);
+        check(postSettlement && !reserve && await bounded(inspectFinal(signal)) === true);
         current();
       }
       // An ownership change while waiting for the final permission check
@@ -212,12 +227,13 @@ function reservation({ config, grant, reader, writer = null, readAccess, now = D
     attempted = true;
     return run(ref, true);
   }
-  if (final) return Object.freeze({
+  if (postSettlement) return Object.freeze({
     async authorize(ref, inspectFinal) {
       await run(ref, false, inspectFinal);
-      return writer ? true : Object.freeze({ createdAt: acquired.row.RECEIVED_AT, rowId: archive.archivedFinalRowId });
+      return writer ? true : Object.freeze({ createdAt: acquired.row.RECEIVED_AT,
+        rowId: summary ? archive.archivedOperationRowId : archive.archivedFinalRowId });
     },
-    ...(writer ? { async reserveFinal(ref) {
+    ...(writer ? { async [summary ? 'reserveSummary' : 'reserveFinal'](ref) {
       await reserveBatch(ref);
       return acquired.row.RECEIVED_AT;
     } } : {}),
@@ -226,4 +242,4 @@ function reservation({ config, grant, reader, writer = null, readAccess, now = D
     ...(writer ? { reserveBatch } : {}) });
 }
 
-module.exports = { createRestoredBatchReservation, createRestoredFinalReservation };
+module.exports = { createRestoredBatchReservation, createRestoredFinalReservation, createRestoredCrmReservation };
