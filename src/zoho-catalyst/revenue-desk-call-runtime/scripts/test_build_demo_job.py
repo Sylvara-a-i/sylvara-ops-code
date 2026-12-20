@@ -240,6 +240,113 @@ class DevelopmentBuildTests(unittest.TestCase):
             subprocess.run([node, "--no-global-search-paths", "--permission", "--allow-fs-read=.", "-e", script],
                            cwd=folder, env=env, check=True, timeout=15)
 
+    def test_worker_packages_have_one_role_and_check_the_host_before_use(self):
+        entries = {entry for entry, _ in builder.WORKERS.values()}
+        methods = {"demo_mail_arrival": "resolveArrival() {}",
+                   "demo_mail_challenge": "currentChallenge() {}, readCandidate() {}"}
+        for worker, (entry, _) in builder.WORKERS.items():
+            with self.subTest(worker=worker), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                source, output = root / "binding.json", root / "worker.zip"
+                host = root / worker / "private-worker.js"
+                host.parent.mkdir()
+                raw = ("module.exports = Object.freeze({" + methods.get(worker, "resolveVoice() {}") + "});").encode()
+                host.write_bytes(raw)
+                binding = {"target": worker, "origin": OPERATOR["origin"], "projectId": "11",
+                           "sourceRevision": "a" * 40, "hostSha256": hashlib.sha256(raw).hexdigest()}
+                source.write_bytes(builder.encode(binding))
+                args = ["builder", "--worker", worker, "--binding", str(source), "--output", str(output)]
+
+                def manifest(files, stage, *modes):
+                    self.assertTrue(files.keys().isdisjoint({builder.PRIVATE_HOST, builder.PRIVATE_SETTINGS}))
+                    builder.add_manifest(files, *modes)
+
+                with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
+                        patch.object(builder, "package", manifest), patch.object(builder, "verify_worker_source") as pin:
+                    builder.main()
+                    pin.assert_called_once()
+                    self.assertEqual(pin.call_args.args[1], binding["sourceRevision"])
+                with zipfile.ZipFile(output) as archive:
+                    files = {name: archive.read(name) for name in archive.namelist()}
+                self.assertEqual(entries & files.keys(), {entry})
+                self.assertTrue(files.keys().isdisjoint({builder.PRIVATE_DISPLAY, builder.ENROLLMENT_ENTRY,
+                                                        builder.MAIL_CONNECTION_ENTRY, builder.READER_ENTRY,
+                                                        builder.LINKED_ENTRY, builder.OPERATOR_ENTRY}))
+                kind = "job" if worker in ("demo_call_watch", "demo_terminal_check") else "advancedio"
+                name = "demo_mail" if worker in methods else worker
+                self.assertEqual(json.loads(files["catalyst-config.json"])["deployment"],
+                                 {"name": name, "stack": "node24", "type": kind})
+                self.assertEqual(files[builder.PRIVATE_HOST], raw)
+                self.assertEqual(json.loads(files[builder.PRIVATE_SETTINGS]), binding)
+                self.assertIn(entry.encode(), files["index.js"])
+                self.smoke_library(files, """
+                    const assert = require('node:assert/strict');
+                    const ready = require('./sales-demo/catalyst-insert');
+                    ready.developmentSdkReady = () => true;
+                    delete process.env.DEBUG;
+                    process.env.ZC_LOG_LVL = 'NONE';
+                    const { loadPrivateSource } = require('./sales-demo/development-private-source');
+                    const binding = require('./sales-demo/private-deployment.json');
+                    assert.equal(typeof require('./index'), 'function');
+                    assert.throws(() => loadPrivateSource('demo_operator'));
+                    assert.equal(loadPrivateSource(binding.target).binding, binding);
+                    assert.ok(Object.isFrozen(binding));
+                    const workerModule = require.cache[require.resolve('./sales-demo/private-worker.js')];
+                    const host = workerModule.exports;
+                    const name = Object.keys(host).find(key => key !== 'readCandidate');
+                    workerModule.exports = Object.freeze({ ...host, [name]: async () => {} });
+                    assert.throws(() => loadPrivateSource(binding.target));
+                    workerModule.exports = host;
+                    process.env.DEBUG = '1';
+                    assert.throws(() => loadPrivateSource(binding.target));
+                """)
+
+    def test_worker_refuses_cross_role_and_private_source_drift_before_package(self):
+        target = "demo_mail_challenge"
+        binding = {"target": target, "origin": OPERATOR["origin"], "projectId": "11",
+                   "sourceRevision": "a" * 40, "hostSha256": "b" * 64}
+        for change in ({"target": "demo_mail_arrival"}, {"path": "unreviewed"}, {"sourceRevision": "main"},
+                       {"projectId": 11}, {"origin": "https://example.invalid"}, {"hostSha256": "x" * 64}):
+            with self.assertRaises(SystemExit):
+                builder.validate_binding(dict(binding, **change), worker=target)
+        with self.assertRaises(SystemExit):
+            builder.source_files(enrollment=True, worker=target)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, output = root / "binding.json", root / "worker.zip"
+            source.write_bytes(builder.encode(binding))
+            host = root / target / "private-worker.js"
+            host.parent.mkdir()
+            host.write_bytes(b"throw Error('never execute a private host at build time');")
+            args = ["builder", "--worker", target, "--binding", str(source), "--output", str(output)]
+            with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
+                    patch.object(builder, "package") as package, patch.object(builder, "verify_worker_source"):
+                with self.assertRaisesRegex(SystemExit, "host differs"):
+                    builder.main()
+                package.assert_not_called()
+                self.assertFalse(output.exists())
+
+    def test_worker_git_pin_includes_the_builder_and_sdk_lock(self):
+        revision = "a" * 40
+        inputs = {"entry.js": b"hello\n"}
+        head = subprocess.CompletedProcess([], 0, stdout=revision.encode())
+        blobs = b""
+        for payload in (b"hello\r\n", Path(builder.__file__).read_bytes(), builder.LOCK.read_bytes()):
+            blobs += f"{revision} blob {len(payload)}\n".encode() + payload + b"\n"
+        batch = subprocess.CompletedProcess([], 0, stdout=blobs)
+        with patch.object(subprocess, "run", side_effect=[head, batch]) as run:
+            builder.verify_worker_source(inputs, revision)
+            request = run.call_args.kwargs["input"]
+            self.assertIn(b":./scripts/build-demo-job.py\n", request)
+            self.assertIn(b"/package-lock.json\n", request)
+        with patch.object(subprocess, "run", return_value=head), self.assertRaisesRegex(SystemExit, "Checkout"):
+            builder.verify_worker_source(inputs, "b" * 40)
+        with patch.object(subprocess, "run", side_effect=[head, batch]), self.assertRaisesRegex(SystemExit, "differ"):
+            builder.verify_worker_source({"entry.js": b"changed"}, revision)
+        missing = subprocess.CompletedProcess([], 0, stdout=b"entry.js missing\n")
+        with patch.object(subprocess, "run", side_effect=[head, missing]), self.assertRaisesRegex(SystemExit, "missing"):
+            builder.verify_worker_source(inputs, revision)
+
     def test_alias_host_is_a_deterministic_private_library_only(self):
         files = builder.alias_host_files()
         self.assertEqual(files, builder.alias_host_files())

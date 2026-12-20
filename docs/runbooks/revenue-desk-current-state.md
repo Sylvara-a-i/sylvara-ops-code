@@ -1,5 +1,19 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Assemble separate demo functions
+
+The demo owner added [five private build targets](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#assemble-separate-development-functions).
+The signed callback, monitor and settlement have separate entries.
+The Mail challenge and arrival use successive builds on one enrolled path.
+A synthetic signed arrival and duplicate produced one receipt on the
+linked display. A different subject left the display pending.
+
+**Source only.** No private host, deployment, permission, provider event,
+call, Mail delivery or device acceptance is established by these builds.
+Qualify actual independent readers, the signed assignment, concurrent
+Jobs, account limits and containment before an approved call. The
+practice operator stays separate. Onboarding remains paused.
+
 ## December 20, 2026 — Prepare two private report documents
 
 The reporting owner joined a reconciled Telnyx deployment to the
