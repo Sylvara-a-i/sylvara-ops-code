@@ -1,6 +1,5 @@
 'use strict';
 
-const { performance } = require('node:perf_hooks');
 const { Readable } = require('node:stream');
 const { RevenueDeskError, invariant } = require('./errors');
 
