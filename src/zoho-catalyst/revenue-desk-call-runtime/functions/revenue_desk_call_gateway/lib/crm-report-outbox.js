@@ -199,7 +199,9 @@ function reportSummaryIdentity(config, summary) {
   });
 }
 
-async function ensureCrmReportSummary(store, config, deployment, report, createdAt) {
+// The private Telnyx writer uses the same canonical payload and operation
+// identity, with its own one-shot transport and independent readback.
+function buildCrmReportOperation(config, deployment, report, createdAt) {
   const summary = buildCrmReportSummary(config, deployment, report);
   const identity = reportSummaryIdentity(config, summary);
   const payload = JSON.stringify(summary);
@@ -220,6 +222,11 @@ async function ensureCrmReportSummary(store, config, deployment, report, created
     CREATED_AT: createdAt,
     UPDATED_AT: createdAt,
   };
+  return { identity, summary, row };
+}
+
+async function ensureCrmReportSummary(store, config, deployment, report, createdAt) {
+  const { identity, row } = buildCrmReportOperation(config, deployment, report, createdAt);
   const result = await store.insertUnique(
     config.tables.OPERATION_TABLE,
     'OPERATION_KEY',
@@ -242,6 +249,7 @@ module.exports = {
   LEGACY_SUMMARY_FIELDS,
   crmReportSourceSet,
   buildCrmReportSummary,
+  buildCrmReportOperation,
   canonicalSummary,
   ensureCrmReportSummary,
   reportSummaryIdentity,
