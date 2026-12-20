@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const { installOfflineGuard } = require("../../revenue-desk-release/test/helpers/offline-guard");
 const guard = installOfflineGuard();
-const { createPrivateAssistedReaders } = require("./private-assisted-readers");
+const { captureAssistedConversion, createPrivateAssistedReaders } = require("./private-assisted-readers");
 const { assistedForm1Digest, verifyAssistedConversion } = require("./private-voice-evidence");
 const { CRM_API_BASE_URL, DEAL_FIELDS } =
   require("../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/crm-client");
@@ -91,6 +91,118 @@ function fixture() {
     { scope: pinned, current: options.now }, operation => operation(), start);
   return { state, options, make, verify, row, records };
 }
+
+function firstRead() {
+  const f = fixture();
+  delete f.options.pinned.form1ReceiptDigest;
+  delete f.options.pinned.convertedAt;
+  Object.assign(f.records.deal.data[0], {
+    Pipeline: "Revenue Desk Sales", Stage: "Setup and Authorization", Entry_Offer: "Free 7-Day Missed-Call",
+    Approved_Test_Route: "After-Hours", Setup_Access_Status: "Not Issued",
+    Test_Status: "Not Started", Go_Live_Approval_Status: "Not Ready",
+  });
+  return f;
+}
+
+test("first observation supplies only the original receipt and native UTC conversion to the independent review", async () => {
+  const { state, options, records, row, make, verify } = firstRead();
+  records.lead.data[0].Converted_Date_Time = "2026-08-14T12:59:00-05:00";
+  const original = structuredClone(options.pinned);
+  assert.throws(make, unavailable);
+  const observed = await captureAssistedConversion(options);
+  assert.ok(Object.isFrozen(observed));
+  assert.deepEqual(observed, { form1ReceiptDigest: assistedForm1Digest(row, options.config.form2WorkflowHmacMaterial),
+    convertedAt: stamp(-1) });
+  assert.deepEqual(options.pinned, original);
+  assert.deepEqual(state.selects, [query, query]);
+  assert.deepEqual(state.reads, ["/crm/v8/org", "/crm/v8/org", "/crm/v8/Leads",
+    "/crm/v8/org", "/crm/v8/org", "/crm/v8/Deals/" + dealId]);
+  assert.equal(state.credentials.length, 12);
+  assert.throws(make, unavailable);
+  Object.assign(options.pinned, observed);
+  assert.deepEqual(await verify(make()), { leadId, accountId, contactId, dealId, intakeSubmissionId: journeyId });
+  assert.deepEqual(state.selects, [query, query, query, query]);
+  records.lead.data[0].Converted_Date_Time = stamp(0);
+  await assert.rejects(verify(make()));
+  records.lead.data[0].Converted_Date_Time = stamp(-1);
+  row.SESSION_VERSION++;
+  await assert.rejects(verify(make()));
+});
+
+test("first observation cannot override existing pins or downgrade the private readers", async () => {
+  for (const change of [
+    f => { f.options.pinned.convertedAt = stamp(0); },
+    f => { f.options.pinned.form1ReceiptDigest = hash("old"); },
+    f => { f.options.pinned.contactId = dealId; },
+    f => { f.options.config.environment = "production"; },
+    f => { f.options.review.form1_reader.scopes.push("ZohoCRM.modules.leads.UPDATE"); },
+    f => { f.options.connectionApp.credential.strictScope = false; },
+    f => { f.state.at += 600_000; },
+  ]) {
+    const f = firstRead();
+    change(f);
+    await assert.rejects(captureAssistedConversion(f.options), unavailable);
+    assert.equal(f.state.selects.length + f.state.reads.length + f.state.credentials.length, 0);
+  }
+  const f = firstRead();
+  await assert.rejects(captureAssistedConversion(f.options, { leadId }), unavailable);
+  assert.throws(() => createPrivateAssistedReaders(f.options, true), unavailable);
+  assert.deepEqual(f.state.selects, []);
+});
+
+test("first observation requires the exact consumed session, conversion chronology and untouched linked Deal", async () => {
+  for (const change of [
+    f => { f.row.CRM_LEAD_ID = contactId; },
+    f => { f.row.INTAKE_SUBMISSION_ID = "other"; },
+    f => { delete f.row.REVOKED_AT; },
+    f => { f.state.rows.push({ [TABLE]: f.row }); },
+    f => { f.row.CONFIGURATION_REVISION = "b".repeat(40); },
+    f => { f.row.PREFILL_HANDLE_CONSUMED_AT = stamp(-1); },
+    f => { f.records.lead.data[0].Converted__s = false; },
+    f => { f.records.lead.data[0].Converted_Date_Time = stamp(-3); },
+    f => { f.records.lead.data[0].Converted_Date_Time = stamp(1); },
+    f => { f.records.lead.data[0].Intake_Submission_ID = "other"; },
+    f => { f.records.lead.data[0].Converted_Deal.id = "7000000000008"; },
+    f => { f.records.lead.data[0].Converted_Contact.id = "7000000000008"; },
+    f => { f.records.deal.data[0].Account_Name.id = "7000000000008"; },
+    f => { f.records.deal.data[0].Intake_Submission_ID = "other"; },
+    f => { f.records.deal.data[0].Stage = "Test Authorized"; },
+    f => { f.records.deal.data[0].Modified_Time = stamp(-1); },
+    f => { f.records.deal.data[0].Setup_Form_Submission_ID = "earlier"; },
+    f => { f.records.deal.data[0].Go_Live_Approval_Status = "Approved"; },
+    f => { f.records.deal.data[0].Approved_Test_Route = "Combined"; },
+  ]) {
+    const f = firstRead();
+    change(f);
+    await assert.rejects(captureAssistedConversion(f.options), unavailable);
+    assert.equal(f.state.selects.length, 1);
+  }
+});
+
+test("the closing session read rejects withdrawal, replacement or grant drift without disclosing provider data", async () => {
+  for (const change of [
+    f => { f.row.ROWID = "72"; },
+    f => { f.row.SUBMISSION_CLAIM_ID = "10000000-0000-4000-8000-000000000003"; },
+    f => { f.row.REVOKED_AT = stamp(0); },
+    f => { f.state.active = false; },
+    f => { f.state.at += 600_000; },
+    f => { f.options.review.form1_reader.versionHash = hash("replacement"); },
+    f => { f.options.pinned.journeyId = "another"; },
+    f => { f.options.config.form1DestinationSha256 = hash("new"); },
+    () => { throw new Error("Synthetic provider details"); },
+  ]) {
+    const f = firstRead();
+    f.state.onSelect = () => { if (f.state.selects.length === 2) change(f); };
+    await assert.rejects(captureAssistedConversion(f.options), error => {
+      assert.match(String(error), unavailable);
+      assert.equal(error.cause, undefined);
+      assert.deepEqual(Object.keys(error), []);
+      return true;
+    });
+    assert.deepEqual(f.state.selects, [query, query]);
+    assert.equal(f.state.reads.length, 6);
+  }
+});
 
 test("the actual private Form 2 verifier reads the same consumed receipt around the native conversion", async () => {
   const { make, verify, state, row } = fixture();

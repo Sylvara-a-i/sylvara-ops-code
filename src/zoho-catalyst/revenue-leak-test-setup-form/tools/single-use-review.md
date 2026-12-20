@@ -12,7 +12,7 @@ The local four-identity reservation requires its own atomic storage proof. The d
 
 Use [createSingleUseReviewer](private-reviewer.js) with independently authenticated, pre-bound host dependencies. The operator can inspect and decide. Only the private writer can dispatch. Bind the exact project, organization, build, revision, Lead, intake Journey, Deal, Contact, Account, form identity and version, Issue key, full CRM preimage digest, storage identities, connection versions, principals, verifier key and authority epoch. A changed pin requires a new review. The inspector returns no writing capability.
 
-Before Issue, have the independent reviewer verify the original consumed assisted Form 1 receipt against the approved Development project, destination, organization, Lead and Journey. Use the exact [source reader fields](../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-source-reader.js) and require every selected column, including the empty revocation field. Compute [assistedForm1Digest](private-voice-evidence.js) on that reviewed row with the private workflow key. Bind the resulting `form1ReceiptDigest` and the [native conversion reader](../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-conversion-reader.js) value `convertedAt` in canonical UTC in the private scope. The digest covers the destination, row, submission claim owner, fingerprint, revisions and timestamps. Never accept these pins from a form, the staging query or a client. Older scopes and approvals cannot be reused. Reconcile any existing effects before considering a fresh decision.
+Before Issue, have the independent reviewer [capture the assisted conversion](#capture-the-original-conversion-before-issue) in the approved Development project. Bind the resulting `form1ReceiptDigest` and `convertedAt` in canonical UTC in the private scope. The digest covers the destination, row, submission claim owner, fingerprint, revisions and timestamps. Never accept these pins from a form, the staging query or a client. Older scopes and approvals cannot be reused. Reconcile any existing effects before considering a fresh decision.
 
 Supply `form1DestinationSha256`, the restricted `queryAssistedForm1` and the independent sandbox `conversionReader` to the private reviewer through `singleUseBackend`. Keep the Deal writer's grant unchanged. A sandbox organization check alone cannot establish Lead access. Before Issue, before claiming the submission and after the permanent reservation, verify the consumed Form 1 on both sides of a fresh native Lead read. Require the same original Lead, Journey, Account, Contact, Deal and conversion time. Conversion must follow or coincide with Form 1 consumption and precede or coincide with Issue. Each later `observedAt` must fall within its own fresh read. On an approved synthetic fixture, change the conversion or revoke the receipt during reservation. Verify no PUT, an unreusable reservation and a held submission.
 
@@ -73,6 +73,34 @@ The [Voice configuration](../../revenue-desk-call-runtime/functions/revenue_desk
    The [local validator](../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/free-test-preparation.js) preserves the older, unchanged related versions and actual V3 chronology. The ordinary validator retains all three Composite version checks and its original ordering. The candidate remains unapproved and inactive. Do not invoke the ordinary staging writer, which can change CRM state. Only a later separately approved manual [Confirm Authorization](../../../zoho-crm/free-revenue-leak-test/config/automation-contract.json) can change the business state. No route, go-live or report authority follows.
 
    The private `createSingleUseStagingReader` adapter requires the same assisted readers and pins as `prepareSingleUseInactive`. Before returning a restricted bundle it repeats the full check on every read, even after a successful read on the same adapter. On a disposable synthetic fixture, revoke the original Form 1 receipt or change the native conversion and verify that no bundle is returned. The step 5 diagnostic exposes only a fingerprint and status. It cannot substitute for this check.
+
+## Capture the original conversion before Issue
+
+After one approved synthetic conversion, call
+[`captureAssistedConversion(host)`](private-assisted-readers.js) in the private
+Development host. Supply the [same two restricted readers](#read-the-converted-lead-and-the-inactive-deal),
+complete grant review, clock, runtime check and private configuration.
+Set `host.pinned` from the reviewed project, organization, original Lead,
+Journey, Contact, Account, Deal and reader, writer and reviewer identities.
+Omit both `form1ReceiptDigest` and `convertedAt`. A previously reviewed pair
+must go through the ordinary pinned checks. Never replace it by recapturing.
+
+The host reads all 27 [Form 1 fields](../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-source-reader.js),
+including an explicit empty revocation field. It checks the
+[native Lead conversion](../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/configuration-conversion-reader.js)
+after consumption, confirms the same inactive After-Hours Deal before
+Issue and compares a second complete session read. The synthetic path
+used two session queries, four CRM organization checks, two CRM record
+requests and twelve managed credential lookups. Measure the actual
+Development budget before use.
+
+Keep the frozen two-value result private. Compare it independently and
+include it in the separately reviewed scope only after confirmation.
+The host cannot issue a link, sign a decision or update a record.
+Issue still checks the full Contact, Account and Deal preimage and reads
+the original receipt and conversion again. On a missing field, changed
+record, expired grant or uncertain read, withhold the pair and reconcile
+the original evidence. Leave the Lead, session and Deal unchanged.
 
 ## Read the converted Lead and the inactive Deal
 
@@ -383,6 +411,7 @@ The synthetic success trace counts six Setup CRM GETs before Issue and 44 more S
 From the checkout root on Node 24, run the focused synthetic checks.
 
 ```powershell
+node --test src/zoho-catalyst/revenue-leak-test-setup-form/tools/private-assisted-readers.test.js
 node --test --test-reporter=spec --test-name-pattern="^single-use |lifetime (journal|insert)" src/zoho-catalyst/revenue-leak-test-setup-form/tools/evidence-first.test.js
 ```
 
