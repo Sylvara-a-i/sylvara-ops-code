@@ -113,6 +113,17 @@ alias result reader must share the operator, project, origin, environment
 and clock. Use independent signing and storage keys. The launch broker
 and actual reader permissions still require separate qualification.
 
+At each history check, read review, confirmation, visit and Form 1 claims
+together. Both unique columns must identify the same action. A duplicate
+or inconsistent row stops the handoff. Start and Continue still check
+again after reservation. Never carry an earlier result into a later check.
+
+For Development verification, compare an empty launch with one after
+Start. Expect one history query per check, then the exact visit claim
+after Start. A competing correction must hold Continue. Verify the final
+visit and decision independently before displaying the link. Record actual
+device timings separately from query counts.
+
 For repeated requests use `createDevelopmentResolvedOperator(host, transport, reader)`
 with the approved Development environment, binding, clock and private
 `resolve(scope, signal, predecessor)` function. Authenticate first. Resolve
