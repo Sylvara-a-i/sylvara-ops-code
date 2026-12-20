@@ -139,7 +139,7 @@ async function leadFixture() {
     issueOrResume(ref, at) {
       opened.push({ ref, at });
       if (s.lostIssue) throw Error('private diagnostic');
-      return { target, status: 'resumed', accessUrl: s.wrongUrl ?? service.accessPage + '#journeyToken=' + 'z'.repeat(43) };
+      return { target, status: 'resumed', accessUrl: s.wrongUrl ?? service.accessPage + '#journeyToken=' + 'z'.repeat(42) + 'w' };
     },
   };
   const restart = () => { s.leadVisit = createLeadVisit(service); };
@@ -188,7 +188,7 @@ test('review saves only confirmed differences and continues Form 1 on the origin
   const next = await s.visit('/lead-continue', { proof });
   assert.equal(next.statusCode, 200);
   const url = next.body.match(/href="([^"]+)"/)[1];
-  assert.equal(url, service.accessPage + '#journeyToken=' + 'z'.repeat(43));
+  assert.equal(url, service.accessPage + '#journeyToken=' + 'z'.repeat(42) + 'w');
   assert.equal(next.headers['Referrer-Policy'], 'no-referrer');
   assert.match(next.headers['Cache-Control'], /no-store/);
   assert.ok(!next.body.includes(target.leadId));

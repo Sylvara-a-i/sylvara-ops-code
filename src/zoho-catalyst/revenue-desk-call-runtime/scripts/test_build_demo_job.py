@@ -233,6 +233,12 @@ class DevelopmentBuildTests(unittest.TestCase):
         self.assertIn(builder.RECEIPT_SCHEMA, files)
         self.assertIn("sales-demo/telnyx-route.js", files)
         self.assertIn("sales-demo/lead-saved-visit.js", files)
+        self.assertIn(builder.FORM1_NAVIGATION, files)
+        self.assertNotIn(builder.PACKAGED_VALIDATOR, builder.source_files(operator=True))
+        self.assertNotIn(b"../../revenue-leak-test", files[builder.FORM1_NAVIGATION])
+        self.assertEqual(files[builder.PACKAGED_VALIDATOR],
+                         (builder.RUNTIME.parent / (builder.FORM1_VALIDATOR + ".js")).read_bytes().replace(b"\r\n", b"\n"))
+        self.assertFalse(any(".." in Path(name).parts or Path(name).is_absolute() for name in files))
         self.assertNotIn("sales-demo/lead-visit.js", files)
         self.assertNotIn(builder.OPERATOR_ENTRY, files)
         self.assertNotIn(builder.RECEIPT_SCHEMA, builder.source_files(operator=True))
@@ -259,7 +265,11 @@ class DevelopmentBuildTests(unittest.TestCase):
                            cwd=folder, env=env, check=True, timeout=15)
 
     def test_reader_rejects_missing_schema_or_unrelated_entry(self):
+        with patch.object(builder, "FORM1_VALIDATOR", "unapproved"):
+            with self.assertRaisesRegex(SystemExit, "Stale Form 1 gateway dependency"):
+                builder.linked_reader_files()
         for sources in [builder.LINKED_SOURCES - {builder.RECEIPT_SCHEMA},
+                        builder.LINKED_SOURCES - {builder.PACKAGED_VALIDATOR},
                         builder.LINKED_SOURCES | {builder.OPERATOR_ENTRY}]:
             with patch.object(builder, "LINKED_SOURCES", sources), self.assertRaises(SystemExit):
                 builder.linked_reader_files()

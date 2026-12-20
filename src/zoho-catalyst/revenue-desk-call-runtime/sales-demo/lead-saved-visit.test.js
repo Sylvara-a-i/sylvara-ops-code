@@ -10,6 +10,8 @@ const { company, keySecret, mailFrom, qaMailbox } = require('./demo-fixture');
 const { hash } = require('./visit-journal');
 const { createLeadBusinessReader } =
   require('../../revenue-leak-test-request-form/functions/revenue_leak_test_request_form/lib/crm-client');
+const { isValidToken } =
+  require('../../revenue-leak-test-request-form/functions/revenue_leak_test_request_form/lib/security');
 
 const origin = 'https://fixture.development.catalystserverless.com';
 const projectId = '101';
@@ -62,6 +64,7 @@ function fixture(t, second = false) {
   function query(sql) {
     let found;
     if (sql.includes("EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1")) {
+      state.onVisitRead?.();
       found = state.rows.filter(r => r.EVENT_KIND === 'visit').slice(-1);
     } else {
       const filters = [...sql.matchAll(/(OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})'/g)];
@@ -231,4 +234,225 @@ test('an old tab cannot show a replacement launch or start after expiry or a dif
   state.onAudit = () => { state.at = lead.launch.expiresAt; };
   assert.ok((await page(url)).statusCode >= 400);
   assert.equal(state.rows.length, 0);
+});
+
+const action = html => /action="[^"]*\/lead-continue">\s*<input type="hidden" name="proof" value="([a-f0-9]{64})"/.exec(html)?.[1];
+const gateway = 'https://request.development.catalystserverless.com/start/' + 'x'.repeat(32);
+const accessUrl = gateway + '#journeyToken=' + 'z'.repeat(42) + 'w';
+
+function authorizeForm(f) {
+  const { lead, state } = f;
+  lead.launch.form1 = { approvalId: hash('separate-form1-approval'), destinationDigest: hash(gateway) };
+  state.issues = [];
+  state.approvals = [];
+  lead.form1 = { enabled: true, accessPage: gateway,
+    readApproval(ref) {
+      state.approvals.push(ref);
+      state.onApproval?.();
+      return state.authority ? [state.authority] : [];
+    },
+    async issueOrResume(target, modifiedTime) {
+      state.issues.push({ target, modifiedTime });
+      await state.onIssue?.();
+      return { target, status: 'issued', accessUrl, ...state.response };
+    } };
+}
+
+async function approvedVisit(t, other = false) {
+  const f = fixture(t, other);
+  const { state, lead, page, prepare } = f;
+  authorizeForm(f);
+  const ready = await prepare();
+  const input = other ? { ...start, companyName: 'Meadow Plumbing' } : start;
+  const started = await page('/start', { ...input, proof: ready.proof });
+  assert.equal(started.statusCode, 303);
+  const missing = await page(started.headers.Location);
+  assert.equal(missing.statusCode, 200);
+  assert.equal(action(missing.body), undefined);
+  assert.equal(state.issues.length, 0);
+  const revision = state.rows[1].REVISION_KEY;
+  const visitClaim = JSON.parse(state.rows[0].CONTENT).content;
+  assert.deepEqual(state.approvals, [{ projectId, operator, revision, launchKey: lead.launch.launchKey,
+    approvalId: lead.launch.form1.approvalId }]);
+  state.authority = { purpose: 'assisted_form1', status: 'verified_active', launch: structuredClone(lead.launch),
+    revision, visitClaim, issuedAt: state.at, expiresAt: state.at + 120000 };
+  const request = await page('/request');
+  const token = action(request.body);
+  assert.ok(token);
+  const post = (proof = token, headers, handler) => page('/lead-continue', { proof }, headers, handler);
+  return { ...f, request, token, post };
+}
+
+test('Form 1 is separately approved for one original visit. GET and Clean display never issue', async t => {
+  const { state, lead, request, token, page, post } = await approvedVisit(t);
+  assert.match(request.body, /Continue to Free-Test Request/);
+  assert.equal(action((await page('/request')).body), token);
+  const clean = /href="(\/server\/demo_operator\/display\/[a-f0-9]{64})"/.exec(request.body);
+  assert.ok(clean);
+  const display = await page(clean[1]);
+  assert.match(display.body, /Harbor Plumbing/);
+  assert.doesNotMatch(display.body, /lead-continue|Free-Test Request|journeyToken/);
+  assert.equal((await page('/lead-continue')).statusCode, 404);
+  assert.equal((await post(hash('wrong'))).statusCode, 409);
+  assert.equal((await post(token, { origin: 'https://other.example.invalid' })).statusCode, 403);
+  assert.equal((await post(token, { cookie: '__Host-sylvara-visit=' + hash('other') })).statusCode, 409);
+  assert.equal(state.issues.length, 0);
+  assert.equal(state.rows.length, 2);
+  const responses = await Promise.all([post(), post()]);
+  assert.equal(responses.filter(result => result.statusCode === 200).length, 1);
+  assert.equal(responses.filter(result => result.body.includes(accessUrl)).length, 1);
+  const next = responses.find(result => result.statusCode === 200);
+  assert.equal(isValidToken(next.body.match(/#journeyToken=([^"]+)"/)?.[1]), true);
+  assert.equal(isValidToken('z'.repeat(43)), false);
+  assert.equal(next.headers.Location, undefined);
+  assert.equal(next.headers['Referrer-Policy'], 'no-referrer');
+  assert.match(next.headers['Cache-Control'], /no-store/);
+  assert.match(next.headers['Content-Security-Policy'], /form-action 'none'; script-src 'sha256-/);
+  assert.deepEqual(state.issues, [{ target: lead.launch.saved.target, modifiedTime: lead.launch.saved.modifiedTime }]);
+  assert.equal((await post()).statusCode, 409);
+  assert.equal(action((await page('/request')).body), undefined);
+  assert.equal(state.issues.length, 1);
+  assert.deepEqual(state.rows.map(row => row.EVENT_KIND), ['lead_claim', 'visit', 'lead_claim']);
+  for (const sensitive of [lead.launch.saved.target.leadId, lead.launch.saved.target.orgHash, lead.launch.form1.approvalId,
+    lead.launch.launchKey, token, gateway, 'journeyToken']) assert.ok(!JSON.stringify(state.rows).includes(sensitive));
+  for (const secret of [lead.launch.saved.target.leadId, lead.launch.launchKey, token, start.companyName]) {
+    assert.ok(!next.body.includes(secret));
+  }
+});
+
+test('expiry during the last journal read withholds an issued link and keeps the slot spent', async t => {
+  const { state, post } = await approvedVisit(t);
+  let reads = 0;
+  state.onIssue = () => {
+    state.onApproval = () => {
+      state.onVisitRead = () => {
+        if (++reads === 2) state.at = state.authority.expiresAt;
+      };
+    };
+  };
+  const response = await post();
+  assert.equal(reads, 2);
+  assert.equal(response.statusCode, 409);
+  assert.doesNotMatch(response.body, /journeyToken|href=/);
+  assert.equal((await post()).statusCode, 409);
+  assert.equal(state.issues.length, 1);
+});
+
+test('approved resume can use the existing link after a Journey is initialized without reissuing it', async t => {
+  const { row, state, post } = await approvedVisit(t);
+  state.response = { status: 'resumed' };
+  state.onIssue = () => { row.Intake_Submission_ID = 'existing-journey'; };
+  const next = await post();
+  assert.equal(next.statusCode, 200);
+  assert.ok(next.body.includes(accessUrl));
+  assert.equal((await post()).statusCode, 409);
+  assert.equal(state.issues.length, 1);
+});
+
+test('the Form 1 capability cannot upgrade a read-only visit or transfer a proof to a different Lead', async t => {
+  const f = fixture(t);
+  const { proof } = await f.prepare();
+  assert.equal((await f.page('/start', { ...start, proof })).statusCode, 303);
+  authorizeForm(f);
+  assert.equal(action((await f.page('/request')).body), undefined);
+  assert.equal(f.state.approvals.length, 0);
+  const original = await approvedVisit(t);
+  const other = await approvedVisit(t, true);
+  assert.equal((await other.post(original.token)).statusCode, 409);
+  assert.equal(other.state.issues.length, 0);
+  assert.equal((await f.page('/lead-continue', { proof: original.token })).statusCode, 409);
+  assert.equal(f.state.issues.length, 0);
+  const manage = await original.page('/prepare');
+  assert.equal((await original.page('/stop', { proof: manage.proof })).statusCode, 303);
+  assert.equal((await original.post()).statusCode, 409);
+  assert.equal(original.state.issues.length, 0);
+});
+
+test('authority and both saved Lead reads must remain exact before Form 1 dispatch', async t => {
+  for (const change of [
+    f => { f.state.authority.status = 'revoked'; },
+    f => { f.state.authority.launch.browser = hash('different'); },
+    f => { f.state.authority.launch.saved.modifiedTime = '2026-03-09T00:00:01+00:00'; },
+    f => { f.state.authority.launch.saved.fields.Company = 'Changed'; },
+    f => { f.state.authority.revision = hash('other'); },
+    f => { f.state.authority.visitClaim = hash('another claim'); },
+    f => { f.state.at = f.state.authority.expiresAt; },
+    f => { f.state.authority.expiresAt++; },
+    f => { f.state.auditPatch = { Primary_Service_Area: '00012' }; },
+    f => { f.row.Intake_Submission_ID = 'already-issued'; },
+    f => { f.lead.form1.issueOrResume = () => assert.fail('replacement issuer'); },
+    f => { f.lead.form1.accessPage = gateway + 'other'; },
+    f => { f.lead.form1.enabled = false; },
+  ]) {
+    const f = await approvedVisit(t);
+    const handler = f.open();
+    change(f);
+    const response = await f.post(f.token, undefined, handler);
+    assert.ok(response.statusCode >= 400);
+    assert.doesNotMatch(response.body, /journeyToken|href=/);
+    assert.equal(f.state.issues.length, 0);
+    assert.equal(f.state.rows.length, 2);
+  }
+});
+
+test('a spent Form 1 reservation survives loss of authority or disagreement during readback', async t => {
+  for (const during of ['revoked', 'diverged', 'stopped', 'expired']) {
+    const f = await approvedVisit(t);
+    f.state.onClaim = () => {
+      if (during === 'revoked') f.state.authority = null;
+      if (during === 'diverged') f.state.auditPatch = { Company: 'Other company' };
+      if (during === 'stopped') f.state.revoked = true;
+      if (during === 'expired') f.state.at = f.state.authority.expiresAt;
+    };
+    const response = await f.post();
+    assert.ok(response.statusCode >= 400);
+    assert.equal(f.state.rows.length, 3);
+    assert.equal(f.state.issues.length, 0);
+    assert.equal((await f.post()).statusCode, 409);
+  }
+});
+
+test('a claim change during the last approval read holds dispatch or disclosure', async t => {
+  for (const afterIssue of [false, true]) {
+    const f = await approvedVisit(t);
+    f.state.onApproval = () => {
+      if (f.state.rows.length === 3 && Boolean(f.state.issues.length) === afterIssue) {
+        f.state.rows[afterIssue ? 2 : 0].CONTENT = '{}';
+      }
+    };
+    const response = await f.post();
+    assert.ok(response.statusCode >= 400);
+    assert.doesNotMatch(response.body, /journeyToken|href=/);
+    assert.ok((await f.post()).statusCode >= 400);
+    assert.equal(f.state.issues.length, afterIssue ? 1 : 0);
+  }
+});
+
+test('uncertain dispatch, revoked approval, changed claims or unsafe response never expose or retry a link', async t => {
+  for (const change of [
+    () => { throw new Error('synthetic private issuer diagnostic'); },
+    f => { f.state.authority = null; },
+    f => { f.state.at = f.state.authority.expiresAt; },
+    f => { f.state.revoked = true; },
+    f => { f.state.rows[0].CONTENT = '{}'; },
+    f => { f.state.rows[2].CONTENT = '{}'; },
+    f => { f.state.response = { status: 'unknown' }; },
+    f => { f.state.response = { target: { ...f.lead.launch.saved.target, leadId: '2020202020' } }; },
+    f => { f.state.response = { extraGrant: 'forbidden' }; },
+    f => { f.state.response = { accessUrl: accessUrl.replace('request.', 'other.') }; },
+    f => { f.state.response = { accessUrl: accessUrl + '&lead=123' }; },
+    f => { f.state.response = { accessUrl: gateway + '#journeyToken=' + 'z'.repeat(43) }; },
+    f => { f.state.response = { accessUrl: accessUrl.replace('z'.repeat(10), f.lead.launch.saved.target.leadId) }; },
+  ]) {
+    const f = await approvedVisit(t);
+    const original = structuredClone(f.state.authority);
+    f.state.onIssue = () => change(f);
+    const response = await f.post();
+    assert.ok(response.statusCode >= 400);
+    assert.doesNotMatch(response.body, /journeyToken|href=|diagnostic|synthetic/);
+    f.state.authority = original;
+    f.state.revoked = false;
+    assert.ok((await f.post()).statusCode >= 400);
+    assert.equal(f.state.issues.length, 1);
+  }
 });
