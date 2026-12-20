@@ -53,6 +53,56 @@ mapping and independent evidence of a single owner for each logical key.
 After resolution verify a fresh read, a controlled insert, exact replay,
 lost-response recovery and absence of work in any older queue.
 
+### Isolated Development successor queue
+
+Use `development-outbox-v2` only for a coordinated synthetic Development
+candidate. The default profiles still use `AnalyticsSyncOutbox`. Preserve
+that table, all existing keys, the checkpoint table and previous manifests.
+The candidate uses `AnalyticsSyncOutboxV2` for new facts. It never copies,
+drains, retries or deletes anything from the predecessor.
+
+1. Keep producers, import jobs, private report hooks and schedules disabled.
+   Independently inventory outstanding work on both queues, imports and
+   checkpoints. Include older provider identities and watermarks even where
+   an older row used a different key. Reconcile pending and ambiguous work
+   under its original owner. Prove the new synthetic partition is disjoint
+   before enabling any effect. Per-table uniqueness cannot enforce this.
+2. From a clean approved revision, follow the CRM builder's protected input
+   procedure for the Development identity and proof. Set
+   `APPROVED_SOURCE_REVISION` to that revision. From `revenue-desk-release`
+   run `node scripts/build-development-outbox.js --runtime-output <absolute-unused-path-outside-Git>`.
+   This creates private artifacts only. Discard partial results on failure.
+   Keep the identity proof private. Never combine these artifacts with
+   older two-revision authentication overlays.
+3. Use the [seven-function manifest command](../revenue-desk-release/README.md)
+   with `--profile development-outbox-v2 --environment Development`, both
+   same-revision form artifacts and the five returned artifact assignments.
+   The gateway, worker and route controller share one export. Both embedded
+   reporting packages must match the standalone Analytics queue. Bind the
+   private reporting configuration's `analyticsConfig.tables.outbox` to the
+   successor, renew acceptance and verify its exact transport digest, size
+   and expiry. Never reuse an earlier private binding or permission.
+4. Before any separately approved installation, review the derived
+   `installation_scope.columns` against the 39 application columns of
+   [the schema](config/datastore-schema.json). Require encrypted
+   `PAYLOAD_JSON`, its audit consent, the unique `OUTBOX_KEY`, no legacy
+   defaults or additional application fields, no app-user access, and
+   verified restricted grants. Preserve the four provider system columns.
+5. After a separately approved coordinated installation, run
+   `node scripts/verify-release-readback.js --profile development-outbox-v2 --manifest <manifest> --readback <private-observations>`.
+   Extend normal independent readback with `outbox.table`, `outbox.bindings`
+   mapping all five participating function names to their observed
+   `ANALYTICS_OUTBOX_TABLE`, and `outbox.columns`. Normalize each observed
+   application column to `api_name`, `type`, `max_length` (null if inapplicable),
+   `mandatory`, `unique` and `audit_consent`. Hold on unknown values. Never
+   substitute intended settings for observations. Also verify private hooks
+   and inactive state independently. A match proves only release parity.
+6. Require a separately authorized controlled insert, replay and lost-response
+   test with one downstream effect, no predecessor change and independent
+   readback. On drift keep all sides stopped, preserve both queues and
+   reconcile outstanding effects before restoring the complete prior artifact
+   and configuration set. Never switch individual functions back in isolation.
+
 ## Additive v2 Migration Gate
 
 1. Read the exact Development project and environment identity through the least-sensitive path.

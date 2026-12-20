@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const outbox = require('./development-outbox');
 
 const SHA_PATTERN = /^[a-f0-9]{40}$/;
 const DIGEST_PATTERN = /^[a-f0-9]{64}$/;
@@ -185,7 +186,7 @@ function hashArtifact(root) {
 }
 
 function inspectArtifact({ root, functionContract, sourceRevision, sourceTreeSha256,
-  allowedTargets }) {
+  allowedTargets, successor = false }) {
   assertPlainObject(functionContract, 'Function release contract');
   const name = functionContract.name;
   const revisionStampTarget = functionContract.revision_stamp_target;
@@ -230,6 +231,7 @@ function inspectArtifact({ root, functionContract, sourceRevision, sourceTreeSha
   if (matches.length !== 1 || matches[0][2] !== sourceRevision) {
     throw new Error(`Artifact source revision does not match ${name}.`);
   }
+  outbox.verifyArtifactPins(resolved, name, sourceRevision, successor);
 
   const provenance = createArtifactProvenance({
     functionName: name,
@@ -240,7 +242,7 @@ function inspectArtifact({ root, functionContract, sourceRevision, sourceTreeSha
     artifactSha256: artifact.sha256,
     artifactFileCount: artifact.file_count,
   });
-  return { ...artifact, provenance };
+  return { ...artifact, provenance, ...(successor ? { outbox: outbox.TARGET } : {}) };
 }
 
 function buildManifest({ contract, sourceRevision, environment, artifacts,
@@ -263,6 +265,9 @@ function buildManifest({ contract, sourceRevision, environment, artifacts,
   const functions = names.map((name) => {
     const functionContract = contract.functions.find((entry) => entry.name === name);
     const artifact = artifacts[name];
+    if ((contract.release_kind === outbox.KIND) !== (artifact?.outbox === outbox.TARGET)) {
+      throw new Error('Artifact outbox profile mismatch.');
+    }
     const sourceTreeSha = sourceTrees[name];
     if (!artifact || !DIGEST_PATTERN.test(artifact.sha256 || '')
       || !Number.isInteger(artifact.file_count) || artifact.file_count < 1) {
@@ -286,6 +291,7 @@ function buildManifest({ contract, sourceRevision, environment, artifacts,
     };
   });
 
+  if (contract.release_kind === outbox.KIND) outbox.checkRuntimeDigests(functions);
   for (const value of Object.values(contractDigests)) {
     if (!DIGEST_PATTERN.test(value || '')) throw new Error('Contract digest is invalid.');
   }
@@ -392,12 +398,19 @@ function verifyReadback(manifest, readback, contract) {
     }
   }
   assertPlainObject(readback.contract_sha256, 'Deployment contract digests');
+  assertPlainObject(manifest.contract_sha256, 'Manifest contract digests');
+  compareExactSet(Object.keys(manifest.contract_sha256), contract.contract_files, 'Manifest contract paths');
   compareExactSet(Object.keys(readback.contract_sha256), Object.keys(manifest.contract_sha256),
     'Deployment contract paths');
   for (const [contractPath, expectedDigest] of Object.entries(manifest.contract_sha256)) {
-    if (readback.contract_sha256[contractPath] !== expectedDigest) {
+    if (!DIGEST_PATTERN.test(expectedDigest) || readback.contract_sha256[contractPath] !== expectedDigest) {
       throw new Error(`Deployment contract digest does not match: ${contractPath}.`);
     }
+  }
+  if (contract.release_kind === outbox.KIND) outbox.verifyOutboxReadback(manifest, readback, contract);
+  else if (readback.outbox?.table === outbox.TARGET
+    || Object.values(readback.outbox?.bindings || {}).includes(outbox.TARGET)) {
+    throw new Error('Unexpected successor outbox readback.');
   }
   if (manifest.environment === 'Production') {
     for (const [name, expected] of Object.entries(contract.production_invariants)) {

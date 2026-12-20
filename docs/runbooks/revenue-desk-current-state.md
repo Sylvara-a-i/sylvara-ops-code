@@ -11,6 +11,18 @@ Browser checks covered three tablet widths. The installed practice entry
 remains separate. A real selection, iPad and authorized handoff still
 require Development verification.
 
+## December 19, 2026 — isolated Analytics queue candidate
+
+The reporting owner prepared an [opt-in Development build](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#isolated-development-successor-queue)
+that binds the service, CRM and reporting functions to one new queue.
+Current Development metadata has additional mandatory fields and two
+unique keys. The proposed queue is absent. Replaying the existing column
+metadata under either name failed the new release check. A local test
+recovered one lost insert response and produced one call, one daily total
+and one conversion. Preserve the prior records and checkpoints. Prove
+separate ownership, verify the installed configuration and reconcile one
+downstream effect before enabling any imports. Nothing was installed.
+
 ## December 19, 2026 — saved Lead action history
 
 The operator owner consolidated four parallel action lookups into one

@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { invariant } = require('revenue_desk_call_gateway/lib/errors');
 const { keyedDigest } = require('revenue_desk_call_gateway/lib/security');
 const { loadTestNumberAssignments } = require('revenue_desk_call_gateway/lib/test-number-assignment');
+const { APPROVED_TABLES } = require('revenue_desk_call_gateway/lib/config');
 const { ARTIFACT_SOURCE_REVISION, assertArtifactSourceRevision }
   = require('revenue_desk_call_gateway/lib/source-revision');
 
@@ -15,7 +16,7 @@ const TABLES = Object.freeze({
   EVENT_RECEIPT_TABLE: 'RevenueDeskEventReceipts',
   CANONICAL_CALL_TABLE: 'RevenueDeskCalls',
   NOTIFICATION_TABLE: 'RevenueDeskNotifications',
-  ANALYTICS_OUTBOX_TABLE: 'AnalyticsSyncOutbox',
+  ANALYTICS_OUTBOX_TABLE: APPROVED_TABLES.ANALYTICS_OUTBOX_TABLE,
   OPERATION_TABLE: 'CRMBillingOperations',
 });
 

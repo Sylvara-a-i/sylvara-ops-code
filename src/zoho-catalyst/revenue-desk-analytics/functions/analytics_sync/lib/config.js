@@ -1,7 +1,7 @@
 'use strict';
 
 const { invariant } = require('./errors');
-const { ARTIFACT_SOURCE_REVISION } = require('./source-revision');
+const { ARTIFACT_SOURCE_REVISION, ARTIFACT_OUTBOX_TABLE } = require('./source-revision');
 
 const REVISION_PATTERN = /^[a-f0-9]{40}$/;
 const PLATFORM_ID_PATTERN = /^[A-Za-z0-9_-]{3,128}$/;
@@ -139,7 +139,7 @@ function loadConfig(environment = process.env, artifactRevision = ARTIFACT_SOURC
   const checkpointTable = required(environment, 'ANALYTICS_CHECKPOINT_TABLE');
   const outboxTable = required(environment, 'ANALYTICS_OUTBOX_TABLE');
   invariant(checkpointTable === 'AnalyticsSyncCheckpoints'
-    && outboxTable === 'AnalyticsSyncOutbox', 'CONFIG_INVALID',
+    && outboxTable === ARTIFACT_OUTBOX_TABLE, 'CONFIG_INVALID',
   'Analytics tables must use the canonical names.');
   const maxAttempts = boundedInteger(environment, 'ANALYTICS_MAX_ATTEMPTS', 4, 1, 8);
   const base = {
