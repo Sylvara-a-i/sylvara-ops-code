@@ -573,7 +573,7 @@ test('extracted worker archive renders reconciled evidence through one packaged 
   const reportingRoot = path.join(extracted, 'reporting', 'revenue-desk-analytics');
   const bridgeRoot = path.join(extracted, 'reporting', 'revenue-desk-call-runtime',
     'functions', 'revenue_desk_call_gateway');
-  for (const name of ['analytics-outbox', 'crm-report-baseline', 'reporting', 'runtime-service']) {
+  for (const name of ['analytics-outbox', 'crm-report-baseline', 'crm-report-outbox', 'reporting', 'runtime-service']) {
     const canonicalPath = archiveRequire.resolve(`revenue_desk_call_gateway/lib/${name}`);
     assert.ok(canonicalPath.startsWith(path.join(extracted, 'node_modules') + path.sep));
     assert.strictEqual(require(path.join(bridgeRoot, 'lib', name)), require(canonicalPath));

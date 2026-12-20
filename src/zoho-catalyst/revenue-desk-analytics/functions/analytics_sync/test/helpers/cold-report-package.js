@@ -27,7 +27,8 @@ function stageReportPackage(sourceRevision){
   const gateway=path.join(controller,'node_modules/revenue_desk_call_gateway');
   fs.mkdirSync(gateway,{recursive:true});
   for(const name of ['lib','contracts'])fs.cpSync(path.join(runtime,'functions/revenue_desk_call_gateway',name),path.join(gateway,name),{recursive:true});
-  for(const name of ['analytics-outbox','crm-report-baseline','reporting','runtime-service']){
+  const bridges=/const CORE_BRIDGES = Object.freeze\(\[([\s\S]*?)\]\);/.exec(builder)[1].match(/'([a-z-]+)'/g).map(x=>x.slice(1,-1));
+  for(const name of bridges){
   const bridge=path.join(controller,`reporting/revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/${name}.js`);
   fs.mkdirSync(path.dirname(bridge),{recursive:true});fs.writeFileSync(bridge,`module.exports=require('revenue_desk_call_gateway/lib/${name}');\n`);
   }

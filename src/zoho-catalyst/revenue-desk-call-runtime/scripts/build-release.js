@@ -29,7 +29,7 @@ const REPORT_TOOLS = Object.freeze([
   'reattest-report-checkpoints', 'report-brand', 'report-packet-layout',
 ]);
 const CORE_BRIDGES = Object.freeze([
-  'analytics-outbox', 'crm-report-baseline', 'reporting', 'runtime-service',
+  'analytics-outbox', 'crm-report-baseline', 'crm-report-outbox', 'reporting', 'runtime-service',
 ]);
 const TARGET_CONTRACTS = Object.freeze({
   gateway: Object.freeze({
