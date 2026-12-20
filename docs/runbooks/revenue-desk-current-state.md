@@ -1,5 +1,15 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Free-test calls connecting during Stop
+
+The reporting reader checks when a call connected as well as when it was
+admitted. A connection at or after [operator Stop](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#reporting-after-an-operator-stop)
+holds restoration confirmation and Analytics handoff for reconciliation,
+even when the route was revoked later. Preserve the actual call count.
+An earlier connection may finish after Stop. The reporting owner verified
+the boundary with synthetic events. Hosted routing and report acceptance
+remain pending. Keep the route stopped while investigating any mismatch.
+
 ## December 20, 2026 — Distinguish assistant defaults from assigned routes
 
 The demo owner added an optional check for the two [assistant defaults](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#assistant-defaults)

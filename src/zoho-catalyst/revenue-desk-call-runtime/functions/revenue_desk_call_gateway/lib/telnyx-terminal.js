@@ -1327,6 +1327,7 @@ function createTerminalReader(input, runtime) {
     }
     const [admissions, terminals] = await readJournals(started);
     const { rows, events, conversations, proofs, intakes, requests, owners } = before;
+    const heldAt = manual ? timestamp(before.hold.RECEIVED_AT) : null;
     const remaining = new Set(d.countedCallKeys);
     const byAdmission = new Map(terminals.entries.map(row => [row.admissionDigest, row]));
     const windows = new Map();
@@ -1345,10 +1346,9 @@ function createTerminalReader(input, runtime) {
       requireEvidence(terminal && terminal.disconnectedAt <= terminals.facts.observedAt);
       const proof = verifyOriginal(entry, d, take(proofs, entry.proofKey),
         entry.ownerKeys.map((key, i) => take(owners[i], key)));
-      // A seal can be committed while the hold insert is in flight. Settle
-      // that terminal, but only report admissions proven before the hold,
-      // even when the final revocation followed later or no call connected.
-      if (manual) requireEvidence(proof.committedAt < timestamp(before.hold.RECEIVED_AT));
+      // Final revocation can lag Stop. Both the seal and any connection
+      // must predate the hold, even if hangup and settlement follow it.
+      if (manual) requireEvidence(proof.committedAt < heldAt);
       const pair = terminalFacts(entry, d, proof, terminal);
       if (terminal.status === DISCONNECTED) {
         noConnectedWork(before, entry.callKey);
@@ -1357,6 +1357,7 @@ function createTerminalReader(input, runtime) {
         identities.push([entry.callKey, settled.PAYLOAD_FINGERPRINT]);
         continue;
       }
+      if (manual) requireEvidence(terminal.connectedAt < heldAt);
       requireEvidence(remaining.delete(entry.callKey) && terminal.conversationEndedAt <= terminals.facts.observedAt);
       const { event, conversation } = pair;
       immutable(take(conversations, conversation.EVENT_KEY), conversation);
