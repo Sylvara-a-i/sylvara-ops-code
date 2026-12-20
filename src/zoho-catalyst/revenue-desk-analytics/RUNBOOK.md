@@ -241,6 +241,38 @@ report publication, Mail and paid operations throughout.
    before hosted acceptance, including zero calls, a stopped test,
    a full cohort, lost acknowledgments and concurrent contenders.
 
+#### Inspect the final import before authorizing an archive
+
+After the report-only CRM processor confirms the original operation, use
+`createManagedTelnyxFinalInspection` in the [stamped reporting package](tools/create-reporting-factory.js).
+This private Development operation has no installed caller. Keep triggers
+off and obtain separate approval before reading any provider.
+
+1. Bind the Development app, frozen dry-run `runtimeConfig`, exact
+   `analyticsConfig` with its read connection, signed `inventory` including
+   automatic or manual restoration, and independent `crm` Deal and guard
+   readers. Verify project, schema, installed revision, Analytics targets,
+   release composition and the access window. In the accepted installation
+   set `acceptance.finalInspection` to just `scopeSha256` for the canonical
+   inventory binding and the original reviewed `finalSourceDigest`.
+   Leave out archive and owner pickup permissions.
+2. Call the returned function with no arguments. Allow the full 120-second
+   window, at most 240 source reads and six Analytics reads. Expect
+   `FinalSourcesReconciledReportHeld`, connected and overshoot counts,
+   `finalSourceDigest` and `finalReadbackDigest`. The inspection cannot
+   generate a document, reserve a report run, update CRM or upload a file.
+3. Review these results independently. A later archive needs its own
+   accepted binding and signed decisions. Omit `finalInspection` from that
+   binding. The packet reader repeats the full reconciliation against the
+   approved digests before releasing either document. If the guard,
+   import, restoration or checkpoints changed, retain the evidence and
+   reconcile before proceeding.
+
+For a separately approved synthetic check, compare zero and 25 connections
+and an operator Stop. Confirm that a superseded guard prevents inspection
+and an altered import after inspection blocks the packet. Check for zero
+writes throughout the inspection.
+
 #### Prepare a held Telnyx summary and supporting packet
 
 The private [packet reader](tools/read-reconciled-free-test-input.js)

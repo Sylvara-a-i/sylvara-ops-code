@@ -341,6 +341,39 @@ test('cold owner reader requires separate signed access before touching storage 
   assert.deepEqual(effects, none);
 });
 
+test('cold final inspection starts with only managed readers and cannot authorize its own archive', async t => {
+  const create = stagedArchive(t, undefined, 'createManagedTelnyxFinalInspection');
+  const { input, effects, statements } = archiveFixture();
+  const { app, runtimeConfig, analyticsConfig, inventory, crm } = input;
+  const { archive, pdfRendererDigest, workdriveContractDigest, ...installation } = input.acceptance;
+  const { scopeSha256, finalSourceDigest } = archive;
+  const finalInspection = { scopeSha256, finalSourceDigest };
+  const acceptance = { ...installation, finalInspection };
+  const settings = { app, runtimeConfig, analyticsConfig, inventory, crm, acceptance };
+  const inspect = create(settings);
+  assert.equal(Object.isFrozen(inspect), true);
+  assert.deepEqual(Object.getOwnPropertyNames(inspect).sort(), ['length', 'name']);
+  await assert.rejects(inspect({ finalSourceDigest }), REQUIRED);
+  for (const key of ['readCompleteScope', 'fetchImpl', 'pdfBinding', 'workdriveBinding', 'readArchiveReview']) {
+    assert.throws(() => create({ ...settings, [key]: blocked }), REQUIRED);
+  }
+  for (const patch of [{ archive }, { finalInspection: archive }, { finalInspection: { ...finalInspection,
+    scopeSha256: '6'.repeat(64) } }, { analyticsContractDigest: null }]) {
+    assert.throws(() => create({ ...settings, acceptance: { ...acceptance, ...patch } }), REQUIRED);
+  }
+  const archiveFactory = stagedArchive(t);
+  assert.throws(() => archiveFactory({ ...input, acceptance: { ...input.acceptance, finalInspection } }), REQUIRED);
+  const short = create({ ...settings, acceptance: { ...acceptance, expiresAt: Date.now() + 30000 } });
+  await assert.rejects(short(), REQUIRED);
+  assert.deepEqual(effects, none);
+  inventory.binding.deploymentId = 'telnyx_dev_v1_B';
+  await assert.rejects(inspect(), { code: 'DRAFT_RECONCILIATION_REQUIRED' });
+  assert.deepEqual(statements, ["SELECT * FROM RevenueDeskDeployments WHERE DEPLOYMENT_ID = 'telnyx_dev_v1_A'"]);
+  app.config.environment = 'Production';
+  await assert.rejects(inspect(), REQUIRED);
+  assert.deepEqual(effects, { ...none, query: 1 });
+});
+
 test('cold archive exposes only the managed no-argument operation and stops at an absent deployment', async t => {
   const create = stagedArchive(t);
   for (const manual of [false, true]) {

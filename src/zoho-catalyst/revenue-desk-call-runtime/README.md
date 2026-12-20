@@ -148,9 +148,42 @@ the wrong pool, a deployment parameter and any ordinary Job mode fail
 before storage access. Disable this private caller to contain a failure
 and preserve the original cutoff.
 
-When the 25th count or 168-hour deadline closes an After Hours Only test,
-leave the original cutoff intact. After restoring the originating line,
-use the private Development inventory reader with the additional
+#### Check the original line before the last call settles
+
+After `AutomaticCutoffRestorationRequired`, restore the originating line
+through its separately approved procedure. Check the line immediately
+even if an earlier call remains open. In a separate private Development
+composition, use the same verified activation, public keys and original
+handling digest. Supply the independent carrier observation reader.
+
+```js
+const check = createRuntimeService({
+  config, store,
+  telnyxTerminal: {
+    binding, admissionKey, terminalKey,
+    cutoffHandling: { operatorKey, observerKey, originalRoute, readRestoration },
+  },
+});
+const result = await check.observeCutoffHandling();
+```
+
+This read-only instance exposes only `observeCutoffHandling()`. The signed
+observation must show the original handling with test forwarding inactive.
+Its fresh challenge and opaque reference bind this activation, physical
+deployment row, stop reason and time. A changed row, expired observation
+or conflicting operator Stop holds the check. Keep admission closed and
+reconcile the original evidence before requesting a fresh observation.
+Use the operator Stop procedure above if that hold wins.
+
+`OriginalHandlingObserved` confirms the observation only. It supplies no
+inventory digest and changes no routing or records. Verify this on a test
+with a call still open at expiry and on another with a 26th call already
+admitted. Check that a new admission is refused and reporting stays held.
+
+#### Verify restoration again for the settled report
+
+After the admitted calls settle, leave the original cutoff intact. Use
+the private Development inventory reader with the additional
 `automaticRestoration` object. Supply only `operatorKey`, `observerKey`,
 `originalRoute` and `readRestoration`. The two public keys and the original
 handling digest must match the activation's existing route evidence.

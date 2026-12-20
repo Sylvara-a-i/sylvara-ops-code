@@ -11,7 +11,7 @@ const { loadDeployment, assertCanonicalCallIntegrity, isTelnyxDeployment } = req
 const { assertOutcomeUrgencyConsistency } = require('./analysis');
 const { isPlainObject, E164_PATTERN, MAX_RETELL_CALL_DURATION_MS } = require('./validation');
 const { validateSourceVersions } = require('./crm-report-outbox');
-const { callFact, opaqueKeys, normalizeFactTimestamps } = require('./analytics-outbox');
+const { callFact, opaqueKeys, normalizeFactTimestamps, sha256 } = require('./analytics-outbox');
 
 // Request descriptions belong only to an in-process private draft projection.
 // Serialized input cannot acquire this brand and must never be treated as a
@@ -19,15 +19,15 @@ const { callFact, opaqueKeys, normalizeFactTimestamps } = require('./analytics-o
 const clientCallDetailSnapshots = new WeakSet();
 const telnyxDraftSnapshots = new WeakMap();
 
-// A private Telnyx preview cannot authorize the ordinary draft writer. Keep
-// separate provenance and never reconstruct missing request text or triggers.
-function telnyxDraftSnapshot(result, approvedReadbackDigest, asOfMs) {
+// Inspection and the independently approved draft must attest the same
+// ordered source rows. This projection alone issues no document authority.
+function telnyxProjection(result, asOfMs) {
   const proof = require('./telnyx-terminal').takeTelnyxDraftCohort(result);
   const { callbackRequestsByKey, ...cohort } = proof;
   const { partition, calls, started, finished } = cohort;
-  invariant(result.finalReadbackDigest === approvedReadbackDigest && Number.isSafeInteger(asOfMs)
+  invariant(Number.isSafeInteger(asOfMs)
     && asOfMs >= finished && asOfMs - started <= 300_000,
-  'REPORT_RECONCILIATION_REQUIRED', 'Telnyx draft requires a fresh approved readback.');
+  'REPORT_RECONCILIATION_REQUIRED', 'Telnyx reporting requires a fresh readback.');
   invariant(Object.keys(callbackRequestsByKey).length === calls.length
     && calls.every(fact => typeof callbackRequestsByKey[fact.CALL_KEY] === 'boolean')
     && calls.filter(fact => callbackRequestsByKey[fact.CALL_KEY]).length === result.callbackRequests,
@@ -41,8 +41,21 @@ function telnyxDraftSnapshot(result, approvedReadbackDigest, asOfMs) {
     clientKey: partition.CLIENT_KEY, deploymentKey: partition.DEPLOYMENT_KEY,
     configurationVersionId: partition.CONFIGURATION_VERSION, sourceRevision: partition.SOURCE_REVISION,
     callbackRequests: result.callbackRequests, rows: Object.freeze(rows) });
+  return { cohort: Object.freeze(cohort), details, proof };
+}
+
+function telnyxCheckpointProjection(result, asOfMs) {
+  const { cohort, details } = telnyxProjection(result, asOfMs);
+  return Object.freeze({ cohort, canonicalDigest: sha256(JSON.stringify({ ...details, capturedAt: null })) });
+}
+
+// Only a separate approved readback can issue private draft details.
+function telnyxDraftSnapshot(result, approvedReadbackDigest, asOfMs) {
+  const { cohort, details, proof } = telnyxProjection(result, asOfMs);
+  invariant(result.finalReadbackDigest === approvedReadbackDigest,
+    'REPORT_RECONCILIATION_REQUIRED', 'Telnyx draft requires a fresh approved readback.');
   telnyxDraftSnapshots.set(details, proof);
-  return Object.freeze({ cohort: Object.freeze(cohort), details });
+  return Object.freeze({ cohort, details });
 }
 
 // Keep choices in the original in-memory proof. Serialized detail rows and
@@ -693,4 +706,4 @@ function reportToCsv(report) {
 }
 
 module.exports = { queryClientPortalCallCandidates, queryClientReport, queryClientCallDetails, isClientCallDetails,
-  telnyxDraftSnapshot, isTelnyxDraftDetails, telnyxDraftCallbackRequests, reportToCsv, csvCell };
+  telnyxCheckpointProjection, telnyxDraftSnapshot, isTelnyxDraftDetails, telnyxDraftCallbackRequests, reportToCsv, csvCell };
