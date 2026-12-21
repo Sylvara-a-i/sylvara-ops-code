@@ -1,5 +1,22 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — One controlled office alert
+
+**Free-test owner.** An approved private worker can claim a
+[reviewed draft](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#one-private-development-office-send)
+for a single Development submission. A competing worker cannot reuse
+the claim. Only a verified synchronous Mail response and independently
+read acceptance record establish provider acceptance. The closed-call
+inventory checks the office evidence twice and holds report preparation
+on an uncertain attempt. Neither the call count nor the legacy Mail
+queue can substitute for this evidence.
+
+**Hosted checks outstanding.** Verify the private host, signer, distinct
+readers, real recipient and send-only connection. Measure the approval
+and readback deadlines. Prove one controlled submission, independently
+confirmed receipt and separate human follow-up before release. No
+customer-facing route, installed sender or paid enrollment is enabled.
+
 ## December 20, 2026 — Saved Lead continuation and late privacy warnings
 
 **Demo owner.** A warning from another worker during a signed permit

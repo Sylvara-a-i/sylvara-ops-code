@@ -7,7 +7,7 @@ const { canonicalJson, sha256, deploymentFact, callFact, createOutboxRow } = req
 const { createRuntimeService, loadDeployment, resolverMetadata } = require('../lib/runtime-service');
 const { createAutomaticCutoffJobHandler } = require('../lib/job-handler');
 const { officeReferences } = require('../lib/telnyx-office');
-const { takeOfficeDraft } = require('../lib/telnyx-terminal');
+const { takeOfficeDraft, dispatchOfficeDraft } = require('../lib/telnyx-terminal');
 const { createSafeConsoleLogger } = require('../lib/logging');
 const { queryClientReport, isClientCallDetails, isTelnyxDraftDetails, telnyxDraftSnapshot,
   telnyxDraftCallbackRequests } = require('../lib/reporting');
@@ -3262,6 +3262,221 @@ async function officeFixture(intake = {}, { record = true } = {}) {
 }
 
 const officeRows = f => f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_office');
+
+
+function privateMail(t) {
+  const { EventEmitter } = require('node:events');
+  const { Readable } = require('node:stream');
+  const https = require('node:https');
+  const state = { messages: [], lookups: 0 };
+  t.mock.method(https, 'request', (url, options, reply) => {
+    const request = new EventEmitter();
+    request.end = bytes => {
+      assert.equal(url, 'https://api.catalyst.zoho.com/baas/v1/project/101000001/email/send');
+      assert.equal(options.method, 'POST');
+      assert.equal(options.agent, false);
+      assert.equal(options.headers.Environment, 'Development');
+      const boundary = options.headers['Content-Type'].split('boundary=')[1];
+      const message = Object.fromEntries(bytes.toString().split('--' + boundary).slice(1, -1).map(part => {
+        const [, key, value] = /^\r\nContent-Disposition: form-data; name="(\w+)"\r\n\r\n(.*)\r\n$/s.exec(part);
+        return [key, value];
+      }));
+      state.messages.push(message);
+      if (state.lost) return request.emit('error', new Error('reply missing'));
+      const data = { ...message, to_email: [message.to_email], html_mode: message.html_mode === 'true',
+        isAsync: false, project_details: { id: 101000001 }, ...state.echo };
+      const raw = JSON.stringify({ status: 'success', data });
+      const response = Readable.from([Buffer.from(state.duplicate ? raw.replace('{"status"', '{"status":"ok","status"') : raw)]);
+      reply(Object.assign(response, { statusCode: 200, complete: true,
+        headersDistinct: { 'content-type': ['application/json'] } }));
+    };
+    return request;
+  });
+  const previous = process.env.X_ZOHO_CATALYST_ENVIRONMENT;
+  const priorGrant = process.env.REVENUE_DESK_OFFICE_APPROVAL_SHA256;
+  process.env.X_ZOHO_CATALYST_ENVIRONMENT = 'Development';
+  t.after(() => {
+    if (priorGrant === undefined) delete process.env.REVENUE_DESK_OFFICE_APPROVAL_SHA256;
+    else process.env.REVENUE_DESK_OFFICE_APPROVAL_SHA256 = priorGrant;
+    if (previous === undefined) delete process.env.X_ZOHO_CATALYST_ENVIRONMENT;
+    else process.env.X_ZOHO_CATALYST_ENVIRONMENT = previous;
+  });
+  return state;
+}
+
+async function mailFixture(state, intake) {
+  const source = await officeFixture(intake);
+  const { prepare, f } = source;
+  const { config, store } = f.host;
+  const first = await prepare();
+  const [row] = officeRows(f);
+  const key = generateKeyPairSync('ed25519');
+  const approval = Object.freeze({ environment: 'Development', mailMode: 'send_development',
+    projectId: config.projectId, sourceRevision: config.sourceRevision, orgId: '12345',
+    connectionLinkName: 'syntheticOffice', scope: 'ZohoCatalyst.email.CREATE', retries: 0,
+    senderVerified: true, domainVerified: true, controlledRecipient: true,
+    sender: config.mailFrom, recipient: 'a@example.invalid', draftRow: String(row.ROWID),
+    draftFingerprint: row.PAYLOAD_FINGERPRINT, opensAt: f.clock.value, expiresAt: f.clock.value + 60000 });
+  const permit = id(canonicalJson({ approval, signer: sha256(key.publicKey.export({ format: 'der', type: 'spki' })) }));
+  process.env.REVENUE_DESK_OFFICE_APPROVAL_SHA256 = permit;
+  const auditor = { async unique(table, column, value) {
+    const current = structuredClone(await store.unique(table, column, value));
+    return state.onRead ? state.onRead(current) : current;
+  } };
+  const app = { config: Object.freeze({ environment: 'development', projectId: config.projectId }),
+    credential: { strictScope: true, getCurrentUser: () => 'admin' },
+    connections: () => ({ async getConnectionCredentials(name) {
+      assert.equal(name, approval.connectionLinkName);
+      state.lookups++;
+      await state.onLookup?.();
+      return { parameters: {}, headers: { Authorization: 'Zoho-oauthtoken ' + id('synthetic') } };
+    } }) };
+  const settings = Object.freeze({ app, approval, key: key.publicKey, auditor, ready: () => true,
+    async readApproval(ref) {
+      if (state.withdrawn) return [];
+      return signed('office_approval', { ...ref, permit, status: 'approved_once' }, key);
+    } });
+  const send = (pending, overrides) => dispatchOfficeDraft(pending, Object.freeze({ ...settings, ...overrides }));
+  return { ...source, first, send, settings };
+}
+
+test('office Mail sends one exact private draft across a race and recovery without claiming receipt', async t => {
+  const state = privateMail(t);
+  const { f, first, send, prepare, details } = await mailFixture(state);
+  const other = await prepare();
+  const results = await Promise.all([send(first), send(other)]);
+  assert.ok(results.some(r => r.status === 'OfficeMailAccepted'));
+  assert.deepEqual(await send(await prepare()), { status: 'OfficeMailAccepted' });
+  await assert.rejects(takeOfficeDraft(first), evidenceHeld);
+  await assert.rejects(send(structuredClone(first)), evidenceHeld);
+  await assert.rejects(require('../lib/telnyx-office-mail').dispatch({}, {}), evidenceHeld);
+  assert.equal(state.lookups, 1);
+  assert.equal(state.messages.length, 1);
+  const [message] = state.messages;
+  assert.match(message.subject, /^Sylvara Development Free Test tel_[a-f0-9]{64}$/);
+  assert.equal(message.html_mode, 'true');
+  assert.equal(message.to_email, 'a@example.invalid');
+  assert.equal(message.content, (await takeOfficeDraft(await prepare())).content);
+  assert.ok(message.content.includes(details.callbackNumber));
+  for (const name of ['claim', 'accepted']) {
+    assert.equal(f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_office_' + name).length, 1);
+  }
+  assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  for (const field of [details.callbackNumber, details.callerName, message.content, message.to_email]) {
+    assert.ok(!JSON.stringify([f.calls, f.receipts, results]).includes(field));
+  }
+});
+
+test('office Mail never dispatches a copied approval, wrong target, expired authority or a dry run', async t => {
+  const state = privateMail(t);
+  const { f, prepare, send, settings, first } = await mailFixture(state);
+  const grant = process.env.REVENUE_DESK_OFFICE_APPROVAL_SHA256;
+  delete process.env.REVENUE_DESK_OFFICE_APPROVAL_SHA256;
+  assert.equal((await send(first)).status, 'OfficeMailReconciliationRequired');
+  process.env.REVENUE_DESK_OFFICE_APPROVAL_SHA256 = grant;
+  const approve = change => ({ approval: Object.freeze({ ...settings.approval, ...change }) });
+  for (const override of [approve({ mailMode: 'dry_run' }), approve({ environment: 'Production' }),
+    approve({ recipient: 'b@example.invalid' }), approve({ projectId: '333' }),
+    approve({ connectionLinkName: 'anotherConnection' }), approve({ draftRow: '111111' }),
+    { auditor: f.host.store }, { ready: () => false }, { key: terminal.publicKey }]) {
+    assert.equal((await send(await prepare(), override)).status, 'OfficeMailReconciliationRequired');
+  }
+  assert.equal(state.messages.length, 0);
+  assert.equal(state.lookups, 0);
+  assert.equal(f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_office_claim').length, 0);
+});
+
+test('office Mail rechecks the winner, Stop, correction and permission after connection lookup', async t => {
+  const state = privateMail(t);
+  for (const reason of ['stop', 'change', 'withdrawal', 'lateWithdrawal', 'lateOwner', 'owner', 'expiry']) {
+    state.withdrawn = false;
+    state.onRead = null;
+    const { f, first, control, details, send } = await mailFixture(state);
+    const before = state.lookups;
+    state.onLookup = async () => {
+      if (reason === 'stop') await control().holdAdmissions();
+      if (reason === 'change') details.callbackNumber = '+12025550107';
+      if (reason === 'withdrawal') state.withdrawn = true;
+      if (reason === 'lateWithdrawal' || reason === 'lateOwner') {
+        const { store } = f.host;
+        const check = store.hasTelnyxAdmissionBlocker;
+        store.hasTelnyxAdmissionBlocker = async (...args) => {
+          if (reason === 'lateWithdrawal') state.withdrawn = true;
+          else state.onRead = row => row && { ...row, ROWID: '555555' };
+          return check(...args);
+        };
+      }
+      if (reason === 'expiry') f.clock.value += 60000;
+      if (reason === 'owner') state.onRead = row => row && { ...row, ROWID: '555555' };
+    };
+    assert.equal((await send(first)).status, 'OfficeMailReconciliationRequired', reason);
+    assert.equal(state.lookups, before + 1, reason);
+    assert.equal(state.messages.length, 0);
+  }
+});
+
+test('office Mail holds a lost or conflicting response across restart without another submission', async t => {
+  const state = privateMail(t);
+  for (const echo of ['lost', 'duplicate', { to_email: ['b@example.invalid'] }, { html_mode: false },
+    { isAsync: true }, { project_details: { id: '111' } }, { cc: ['b@example.invalid'] },
+    { display_name: 'Unapproved' }, { content: 'changed' }]) {
+    const { f, first, send, prepare } = await mailFixture(state,
+      { customerType: 'existing', requestedAction: 'information' });
+    state.lost = echo === 'lost';
+    state.duplicate = echo === 'duplicate';
+    state.echo = typeof echo === 'object' ? echo : {};
+    const before = state.messages.length;
+    assert.equal((await send(first)).status, 'OfficeMailReconciliationRequired');
+    assert.equal((await send(await prepare())).status, 'OfficeMailReconciliationRequired');
+    assert.equal(state.messages.length, before + 1);
+    assert.match(state.messages.at(-1).content, /No callback was requested/);
+    assert.equal(f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_office_accepted').length, 0);
+  }
+});
+
+test('office Mail keeps a separate closed history and holds missing, ambiguous or replaced owners', async t => {
+  const state = privateMail(t);
+  for (const stage of ['pendingReview', 'uncertain', 'providerAccepted']) {
+    const { f, first, send } = await mailFixture(state);
+    state.lost = stage === 'uncertain';
+    if (stage !== 'pendingReview') await send(first);
+    await expire(f);
+    const input = inventoryInput(f, [1]);
+    const result = await inventory(f, input);
+    assert.equal(result.connectedCalls, 1);
+    assert.deepEqual(result.office, { pendingReview: 0, uncertain: 0, providerAccepted: 0, [stage]: 1 });
+    assert.doesNotMatch(JSON.stringify(result), /callbackNumber|office_approved|@|callerName|permit|attempt/);
+    assert.deepEqual(await inventory(f, input), result);
+    if (stage !== 'providerAccepted') {
+      const pending = intakeService(f, { ...input, prepareForInventoryDigest: result.inventoryDigest });
+      await assert.rejects(pending.prepareReportSources(), evidenceHeld);
+    } else {
+      const [owner] = officeRows(f);
+      const original = owner.ROWID;
+      owner.ROWID = '777777';
+      await assert.rejects(inventory(f, input), evidenceHeld);
+      owner.ROWID = original;
+      const accepted = f.receipts.find(row => row.RECEIPT_KIND === 'telnyx_office_accepted');
+      accepted.PAYLOAD_FINGERPRINT = id('replacement');
+      await assert.rejects(inventory(f, input), evidenceHeld);
+    }
+  }
+});
+
+test('office Mail detects a receipt change during a signed inventory lookup', async t => {
+  const state = privateMail(t);
+  const { f, first, send } = await mailFixture(state);
+  await send(first);
+  await expire(f);
+  const input = inventoryInput(f, [1]);
+  const read = input.readTerminalInventory;
+  input.readTerminalInventory = async (...args) => {
+    f.receipts.find(row => row.RECEIPT_KIND === 'telnyx_office_accepted').ROWID = '999999';
+    return read(...args);
+  };
+  await assert.rejects(inventory(f, input), evidenceHeld);
+});
 
 test('office handoff reopens one private urgent draft across workers without a send or a second count', async () => {
   const { f, prepare, details, refs } = await officeFixture({ urgency: 'urgent' });

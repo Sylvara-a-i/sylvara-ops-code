@@ -30,11 +30,31 @@ const preparedChecks = new WeakMap();
 // process can release its private content, after one last independent check.
 const officeDrafts = new WeakMap();
 
-async function takeOfficeDraft(result) {
-  const verify = officeDrafts.get(result);
-  requireEvidence(verify);
+function takeOfficeContext(result) {
+  const context = officeDrafts.get(result);
+  requireEvidence(context);
   officeDrafts.delete(result);
-  return verify();
+  return context;
+}
+
+async function takeOfficeDraft(result) {
+  const { verifyDraft, message } = takeOfficeContext(result);
+  await verifyDraft();
+  return message;
+}
+
+// Only the original private terminal reader can create this capability.
+// A copied draft or a fabricated context cannot use the transport.
+const officeSends = new WeakSet();
+
+function consumeOfficeSend(context) {
+  requireEvidence(officeSends.delete(context));
+}
+
+async function dispatchOfficeDraft(result, settings) {
+  const context = takeOfficeContext(result);
+  officeSends.add(context);
+  return require('./telnyx-office-mail').dispatch(context, settings);
 }
 
 // A final insert can wait on SDK login. Recheck the exact original sources
@@ -275,7 +295,7 @@ function createTerminalReader(input, runtime) {
     const minimumCountVersion = activation.expectedDeploymentVersion + 1 + d.handledCount;
     requireEvidence(d.countVersion >= minimumCountVersion);
     if (cutoffOnly || handlingOnly || stopOnly) return Object.freeze({ ...d, minimumCountVersion, activation });
-    if (inventoryOnly) return Object.freeze({ ...d, minimumCountVersion });
+    if (inventoryOnly) return Object.freeze({ ...d, minimumCountVersion, ...(requestKindRequired ? { activation } : {}) });
     verifyWindow(d, admission);
     return includeManualRestoration || office ? Object.freeze({ ...d, minimumCountVersion, activation }) : d;
   }
@@ -836,10 +856,6 @@ function createTerminalReader(input, runtime) {
         && facts.officeFollowUpRequired === true);
       const expected = intakeData(entry, pair, settled, initial, countedAt, facts, prior.RECEIVED_AT, priorRequest);
       immutable(prior, receipt(entry, 'intake', key, expected, prior.RECEIVED_AT));
-      const activationOwner = d => {
-        requireEvidence(/^[1-9][0-9]*$/.test(String(d.row.ROWID)));
-        return seal('office-activation/1', d.row.ROWID, pin.activationEventKey, canonicalJson(d.activation));
-      };
       const activation = activationOwner(deployment);
       async function current() {
         await recheck();
@@ -911,10 +927,50 @@ function createTerminalReader(input, runtime) {
       await verifyDraft();
       const pending = Object.freeze({ status: 'OfficeReviewPending', urgency: facts.urgency,
         callbackRequested: facts.callbackRequested });
-      officeDrafts.set(pending, async () => {
-        await verifyDraft();
-        return Object.freeze({ recipient: prepared.recipient, content: prepared.content });
-      });
+      // The private sender and the reviewer compete for the same local
+      // capability. Cross-worker exclusion uses the durable send claim.
+      const message = Object.freeze({ recipient: prepared.recipient, content: prepared.content });
+      const draftId = seal('office-owner/1', winner.ROWID, winner.PAYLOAD_FINGERPRINT);
+      const keys = Object.freeze({ claim: keyFor('office_claim', admissionRef),
+        accepted: keyFor('office_accepted', admissionRef) });
+      const record = (kind, data, at) => {
+        requireEvidence(Object.hasOwn(keys, kind));
+        return receipt(entry, 'office_' + kind, keys[kind], { scope, admissionDigest, draft: draftId,
+          ...data, recordedAt: at }, at);
+      };
+      officeDrafts.set(pending, Object.freeze({
+        message, draft: draftId, keys, now, verifyDraft, projectId: pin.projectId,
+        async requireClear() {
+          requireEvidence(await store.hasTelnyxAdmissionBlocker(stopKey, keyFor('intake-dispute', admissionRef)) === false
+            && now() >= started && now() - started <= config.maxSignatureAgeMs);
+        },
+        draftRow: String(winner.ROWID), draftFingerprint: winner.PAYLOAD_FINGERPRINT,
+        sourceRevision: pin.sourceRevision, sender: config.mailFrom, timeoutMs: config.mailTimeoutMs,
+        async authorization(read, key, reference) {
+          requireEvidence(key instanceof KeyObject && key.type === 'public' && key.asymmetricKeyType === 'ed25519'
+            && !key.equals(admissionKey) && !key.equals(terminalKey)
+            && ![readAdmission, readTerminal, readOfficeRequest, intakeReaders.readIntake,
+              intakeReaders.readConfirmation].includes(read));
+          const challenge = sha256(randomUUID());
+          const expected = { ...reference, challenge };
+          const facts = await signedRead(read, key, 'office_approval', Object.keys(expected),
+            { draft: draftId, challenge }, config.platformTimeoutMs);
+          requireEvidence(isDeepStrictEqual(facts, expected));
+        },
+        async read(kind, auditor) {
+          requireEvidence(auditor !== store && Object.hasOwn(keys, kind) && auditor.unique !== store.unique);
+          const [own, independent] = await Promise.all([find(keys[kind]),
+            boundedRead(() => auditor.unique(receipts, 'EVENT_KEY', keys[kind]), config.platformTimeoutMs)]);
+          requireEvidence(isDeepStrictEqual(own, independent));
+          return structuredClone(own);
+        },
+        reserve: (kind, data, at) => reserve(record(kind, data, at)),
+        verify(kind, row, data) {
+          requireEvidence(timestamp(row.RECEIVED_AT) >= timestamp(winner.RECEIVED_AT)
+            && timestamp(row.RECEIVED_AT) <= now());
+          immutable(row, record(kind, data, row.RECEIVED_AT));
+        },
+      }));
       return pending;
     }
     await recheck();
@@ -1248,6 +1304,46 @@ function createTerminalReader(input, runtime) {
     return groups;
   }
 
+  function activationOwner(d) {
+    requireEvidence(/^[1-9][0-9]*$/.test(String(d.row.ROWID)));
+    return seal('office-activation/1', d.row.ROWID, pin.activationEventKey, canonicalJson(d.activation));
+  }
+
+  // Inspect the office journal independently of the legacy notification
+  // table. A submission is never evidence of receipt or human follow-up.
+  function officeHistory(d, entry, intake, list) {
+    const kind = name => list.find(row => row.RECEIPT_KIND === 'telnyx_' + name);
+    const owner = kind('office');
+    const claim = kind('office_claim');
+    const accepted = kind('office_accepted');
+    requireEvidence(owner && intake && !noRequest(intake) && (!accepted || claim)
+      && list.length === 1 + Number(Boolean(claim)) + Number(Boolean(accepted)));
+    const original = stored(intake.EVENT_DATA_JSON);
+    const { admissionDigest, admission: { admissionRef: ref } } = entry;
+    const identity = [];
+    function check(row, name, data, after) {
+      const at = row.RECEIVED_AT;
+      requireEvidence(timestamp(at) >= timestamp(after) && timestamp(at) <= now());
+      immutable(row, receipt(entry, name, keyFor(name, ref),
+        { scope, admissionDigest, ...data, recordedAt: at }, at));
+      identity.push(String(row.ROWID), row.PAYLOAD_FINGERPRINT);
+    }
+    const { contentDigest } = stored(owner.EVENT_DATA_JSON);
+    requireEvidence(digest(contentDigest) && original.officeFollowUpRequired === true);
+    check(owner, 'office', { activation: activationOwner(d), requestOwner: original.requestOwner,
+      intakeOwner: seal('intake-owner', intake.ROWID, intake.PAYLOAD_FINGERPRINT),
+      contentDigest, status: 'pending_review' }, intake.RECEIVED_AT);
+    if (claim) {
+      const { attempt, permit } = stored(claim.EVENT_DATA_JSON);
+      requireEvidence(digest(attempt) && digest(permit));
+      const data = { draft: seal('office-owner/1', owner.ROWID, owner.PAYLOAD_FINGERPRINT), attempt, permit };
+      check(claim, 'office_claim', data, owner.RECEIVED_AT);
+      if (accepted) check(accepted, 'office_accepted', { ...data, claimRow: String(claim.ROWID) }, claim.RECEIVED_AT);
+    }
+    return { digest: seal('office-history/1', ...identity),
+      status: accepted ? 'providerAccepted' : claim ? 'uncertain' : 'pendingReview' };
+  }
+
   async function inventoryRows(d, admissionCount) {
     const grouped = await reportGroups(d, admissionCount);
     const snapshot = await isolated(d, true, grouped);
@@ -1267,7 +1363,25 @@ function createTerminalReader(input, runtime) {
       'RECEIVED_AT', 1, { RECEIPT_KIND: 'telnyx_dispute' });
     requireEvidence(!disputes.length);
     const { rows, events, conversations, proofs, intakes, requests, owners } = snapshot;
-    const receiptRows = [events, conversations, proofs, ...owners, intakes, requests].flat();
+    // Older read-only reporting views expose the per-kind selector only.
+    // Choose up front. Never fall back after an incomplete grouped read.
+    let office = [];
+    if (requestKindRequired) {
+      if (store.queryTelnyxReportGroup) office = await store.queryTelnyxReportGroup(d.deploymentId, 'office');
+      else {
+        const sets = await Promise.all(TELNYX_REPORT_GROUPS.office.map(kind =>
+          store.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId, 'RECEIVED_AT', JOURNAL_LIMIT,
+            { RECEIPT_KIND: kind })));
+        requireEvidence(sets.every((set, i) => Array.isArray(set)
+          && set.every(row => row.RECEIPT_KIND === TELNYX_REPORT_GROUPS.office[i])));
+        office = sets.flat();
+      }
+    }
+    requireEvidence(Array.isArray(office) && office.length < JOURNAL_LIMIT && office.every(row =>
+      TELNYX_REPORT_GROUPS.office.includes(row.RECEIPT_KIND) && row.DEPLOYMENT_ID === pin.deploymentId
+      && intakes.some(item => item.CALL_KEY === row.CALL_KEY)));
+    snapshot.office = office;
+    const receiptRows = [events, conversations, proofs, ...owners, intakes, requests, office].flat();
     if (manual) receiptRows.push(snapshot.hold, snapshot.claim);
     // Every admission has a terminal owner. Only connected admissions have
     // a conversation, canonical call and a slot in the handled counter.
@@ -1600,6 +1714,7 @@ function createTerminalReader(input, runtime) {
     const byAdmission = new Map(terminals.entries.map(row => [row.admissionDigest, row]));
     const windows = new Map();
     const identities = [];
+    const officeCounts = { pendingReview: 0, uncertain: 0, providerAccepted: 0 };
     const seen = new Set();
     function take(group, key) {
       const row = group.find(item => item.EVENT_KEY === key);
@@ -1636,6 +1751,12 @@ function createTerminalReader(input, runtime) {
       windows.set(entry.callKey, countedWindow(entry, terminal, pair, settled, row, intake, started, request));
       const identity = [entry.callKey, event.PAYLOAD_FINGERPRINT];
       if (intake) identity.push(intake.PAYLOAD_FINGERPRINT);
+      const journal = before.office.filter(item => item.CALL_KEY === entry.callKey);
+      if (journal.length) {
+        const history = officeHistory(d, entry, intake, journal);
+        identity.push(history.digest);
+        officeCounts[history.status]++;
+      }
       identities.push(identity);
     }
     requireEvidence(!remaining.size && byAdmission.size === identities.length);
@@ -1656,6 +1777,7 @@ function createTerminalReader(input, runtime) {
       before.claim.ROWID, before.claim.PAYLOAD_FINGERPRINT, before.claim.RECEIVED_AT, before.claim.PROCESSED_AT)] : [];
     const result = Object.freeze({ status: 'InventoryVerifiedReportHeld', connectedCalls: windows.size,
       inFlightOvershoot: Math.max(0, windows.size - d.callLimit),
+      ...(before.office.length ? { office: Object.freeze(officeCounts) } : {}),
       inventoryDigest: seal('inventory', scope, d.stoppedAt, d.stopReason, d.countVersion,
         JSON.stringify(identities), canonicalJson(deployment), ...closure) });
     let observedAt = Math.max(admissions.facts.observedAt, terminals.facts.observedAt);
@@ -1680,6 +1802,9 @@ function createTerminalReader(input, runtime) {
     }
     // Bracket all signed observations with one pair of complete local reads.
     await recheckClosedInventory(d, deploymentRow, before, started, observedAt);
+    if (compareSources || prepareSources || enqueue) {
+      requireEvidence(!officeCounts.uncertain && !officeCounts.pendingReview);
+    }
     if (enqueue) return {
       result, started, observedAt, deploymentRow, before,
       candidates: await reportSources(d, deploymentRow, deployment, before, started, observedAt, result),
@@ -1854,4 +1979,4 @@ function createTerminalReader(input, runtime) {
   return Object.freeze(inventoryOnly ? { reconcileInventory } : { admit, settle });
 }
 
-module.exports = { createTerminalReader, takeTelnyxDraftCohort, takeOfficeDraft, recheckPreparedFinal };
+module.exports = { createTerminalReader, takeTelnyxDraftCohort, takeOfficeDraft, dispatchOfficeDraft, consumeOfficeSend, recheckPreparedFinal };
