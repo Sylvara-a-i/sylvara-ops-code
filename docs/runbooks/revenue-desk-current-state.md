@@ -1,5 +1,20 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — A notice completion can arrive during the start write
+
+**Demo owner.** The signed completion now waits briefly for the same
+notice start when the playback command already has a receipt. Verify
+the full duration, original leg, live permit and visit again before
+asking for a digit. A competing worker can start only one collection.
+Missing evidence, a shorter notice, Stop or an elapsed monitoring
+deadline still holds the call.
+
+**Hosted proof outstanding.** On the approved isolated route, measure
+how quickly the start becomes visible to a second worker. Compare that
+delay with the existing cutoff. Confirm one collection on a recovered
+start and no collection after containment. Keep the route disabled
+until consent and assistant selection are independently verified.
+
 ## December 20, 2026 — One controlled office alert
 
 **Free-test owner.** An approved private worker can claim a

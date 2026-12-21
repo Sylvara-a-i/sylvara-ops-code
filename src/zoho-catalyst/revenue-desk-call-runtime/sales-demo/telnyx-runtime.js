@@ -239,16 +239,20 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       && (!Object.hasOwn(payload, 'to') || payload.to === plan.route.receivingLine));
   }
 
-  // Playback, keypad or conversation events may arrive before the command
-  // owner saves its reply. Wait only on the original immutable pair, then
-  // recover the whole call again. A reservation alone never advances it.
+  // A callback may beat its command receipt or the signed playback start.
+  // Wait only on the original immutable pair and recover the whole call.
+  // A reservation or completed notice alone never advances the call.
   async function awaitAcceptance(key, event, { plan, state }, received) {
     const { payload } = event;
     requireEndpoints(payload, plan);
     let stage, requireReservation;
-    if (event.type === 'call.playback.started') {
+    if (event.type === 'call.playback.started' || event.type === 'call.playback.ended') {
       check(payload.media_name === noticeMediaName && payload.overlay === false);
-      stage = 'playback';
+      stage = event.type === 'call.playback.ended' ? 'playing' : 'playback';
+      if (stage === 'playing') {
+        check(state.playback && payload.status === 'completed'
+          && event.at - state.playback.command.at >= plan.route.noticeDurationMs);
+      }
       requireReservation = effects.requirePlaybackReservation;
     } else if (event.type === 'call.dtmf.received' || event.type === 'call.gather.ended') {
       check(state.playing && event.at > state.playing.at + plan.route.noticeDurationMs);
@@ -264,6 +268,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       requireReservation = effects.requireStartReservation;
     }
     let until = deadline(key, plan, watchdog);
+    if (stage === 'playing') until = Math.min(until, event.at + plan.route.keypadWindowMs);
     const end = Math.min(received + timeoutMs, performance.now() + (until - now()));
     function remaining() {
       const ms = Math.floor(Math.min(until - now(), end - performance.now()));
@@ -288,8 +293,13 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       }
       const receipt = await bounded(() => progress.load(key, stage), remaining());
       if (receipt === null) continue;
-      check(receipt.command.id === claim.owner && receipt.command.binding === claim.binding
-        && receipt.command.at <= event.at);
+      // The start stamp is a separate observation, never a second command.
+      // Require the same acknowledged playback and the full elapsed notice.
+      const command = stage === 'playing' ? state.playback.command : receipt.command;
+      check(command.id === claim.owner && command.binding === claim.binding && command.at <= event.at);
+      if (stage === 'playing') {
+        check(receipt.at >= command.at && event.at - receipt.at >= plan.route.noticeDurationMs);
+      }
       if (stage === 'gather') {
         check(event.at > receipt.command.at && event.at - receipt.event.at <= plan.route.keypadWindowMs);
         if (event.type === 'call.gather.ended') check(payload.gather_id === receipt.event.gatherId);
@@ -298,6 +308,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       const fresh = await bounded(() => recover(key, event), remaining());
       check(isDeepStrictEqual(fresh.plan, plan)
         && isDeepStrictEqual(receipt, fresh.state[stage === 'started' ? 'start' : stage]));
+      if (stage === 'playing') check(isDeepStrictEqual(state.playback, fresh.state.playback));
       await stillLive();
       return fresh;
     }
@@ -944,6 +955,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
           const terminal = ['call.hangup', 'call.conversation.created', 'call.conversation.ended'].includes(type);
           restored = await recover(key, event, terminal);
           if (delivery && ((type === 'call.playback.started' && !restored.state.playback)
+            || (type === 'call.playback.ended' && restored.state.playback && !restored.state.playing)
             || (type === 'call.conversation.created' && !restored.state.start))) {
             restored = await awaitAcceptance(key, event, restored, received);
           }
