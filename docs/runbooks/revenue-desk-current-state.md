@@ -15,6 +15,14 @@ Stop, a restoration observation and both automatic limits. A Stop with a
 call ID or a conflicting time still fails verification. These are synthetic
 checks using local records.
 
+**Development observation.** A read-only comparison of the four existing
+[runtime tables](../../src/zoho-catalyst/revenue-desk-call-runtime/config/datastore-schema.json)
+for deployments, configuration versions, event receipts and calls matched
+all 96 application columns by name, type, declared size, required flag and
+uniqueness. Each of the four encrypted payloads had audit consent enabled
+and search indexing disabled. No record contents were requested. This
+check establishes the table layout only.
+
 **Held.** Verify the signed setup, manual CRM sequence, separate runtime
 version, approval and monitored destination on one Journey. Prove storage
 ownership, actual forwarding, cutoff at expiry or 25 connected calls,
