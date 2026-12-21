@@ -1238,6 +1238,72 @@ for (const stage of ['playback', 'digit', 'gather', 'assistant']) {
   });
 }
 
+async function delayedNotice(t, startAt = 200, maxStepMs = 8000) {
+  const worker = await unassignedWorker(t);
+  // The monitor must still allow waiting for the original start. The
+  // shorter default fixture would already have reached its cutoff.
+  worker.watch.settings.maxStepMs = maxStepMs;
+  const fixture = await callbackFixture(t, undefined, false, worker);
+  const { f, post, init } = fixture;
+  assert.equal(await post(init), 200);
+  assert.equal(await post(f.packet('answered', 100)), 200);
+  assert.equal(await post(f.packet('playback.started', startAt, noticeStart)), 200);
+  const key = 'call_' + keyedDigest(f.config.eventSecret, 'telnyx-session/1', [f.record.session]);
+  const operation = createEffectRows(keySecret).callOperation('101', 'progress/playing', key);
+  const stamp = f.provider.rows.get(operation);
+  assert.ok(stamp && f.provider.rows.delete(operation));
+  // Delay visibility of the real signed start until after a cold worker
+  // has observed its absence in both the call snapshot and a direct read.
+  const reveal = () => f.provider.rows.set(operation, stamp);
+  return { ...fixture, operation, reveal };
+}
+
+test('a signed notice end recovers the delayed playback start before one Gather across workers', async t => {
+  const { f, post, operation, reveal } = await delayedNotice(t);
+  let reads = 0;
+  f.provider.state.onRead = key => {
+    if (key === operation && ++reads === 3) {
+      assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start']);
+      reveal();
+    }
+  };
+  const end = f.packet('playback.ended', 5300, f.playback);
+  const replies = await Promise.all([post(end), post(end)]);
+  delete f.provider.state.onRead;
+  assert.ok(replies.includes(200), JSON.stringify(replies));
+  assert.ok(reads >= 4);
+  assert.equal(await post(end), 200);
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'gather']);
+  assert.equal(await post(f.packet('dtmf.received', 5500, { digit: '1' })), 200);
+  assert.equal(await post(f.packet('gather.ended', 6700, f.gathered())), 200);
+  assert.equal(f.commands.filter(c => c.action === 'ai_assistant_start').length, 1);
+});
+
+test('a delayed playback start cannot authorize a missing or shortened notice, stale leg or expired wait', async t => {
+  for (const fault of ['missing', 'short', 'media', 'aborted', 'stopped', 'gone', 'expired', 'late']) {
+    const { f, post, device, watch, operation, reveal } = await delayedNotice(t,
+      fault === 'short' ? 301 : 200, fault === 'late' ? 3000 : 8000);
+    let reads = 0;
+    f.provider.state.onRead = key => {
+      if (key !== operation || ++reads !== 2) return;
+      if (fault !== 'missing') reveal();
+      if (fault === 'stopped') device.stop();
+      if (fault === 'gone') watch.state.alive = false;
+      if (fault === 'expired') f.state.at = NOW + 100 + watch.settings.maxStepMs;
+    };
+    const fields = { ...f.playback };
+    if (fault === 'media') fields.media_name = 'different.wav';
+    if (fault === 'aborted') fields.status = 'aborted';
+    assert.equal(await post(f.packet('playback.ended', 5300, fields)), 409, fault);
+    delete f.provider.state.onRead;
+    if (['media', 'aborted', 'late'].includes(fault)) assert.equal(reads, 1, fault);
+    else if (fault === 'missing') assert.equal(reads, 4);
+    else assert.ok(reads > 1, fault);
+    assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start'], fault);
+    empty(f);
+  }
+});
+
 test('a pending Gather cannot authorize early input, another gather or unverified consent', async t => {
   for (const fault of ['during notice', 'at dispatch', 'wrong id', 'buffered', 'held', 'missing history']) {
     const { f, owner, post, event, release, operation } = await pendingReceipt(t, 'gather');
