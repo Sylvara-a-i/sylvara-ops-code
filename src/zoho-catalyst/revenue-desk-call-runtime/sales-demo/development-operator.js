@@ -285,7 +285,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const display = /^\/display\/([a-f0-9]{64})$/.exec(path);
     const refresh = /^\/check-request\/([a-f0-9]{64})$/.exec(path);
     const resume = /^\/lead-prepare\/([a-f0-9]{64})$/.exec(path);
-    const returning = /^\/(request|prepare|manage|operations|lead-review)\/[a-f0-9]{64}$/.exec(path);
+    const returning = /^\/(request|prepare|manage|operations|proof|lead-review)\/[a-f0-9]{64}$/.exec(path);
     const manage = returning?.[1] === 'manage';
     const page = manage ? 'prepare' : returning ? returning[1] : resume ? 'lead-prepare' : refresh ? 'request'
       : display ? 'display' : path === '/' ? 'prepare' : path.slice(1);
@@ -326,7 +326,9 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     checkProject(app, binding);
     // The SDK consults its project configuration again after fetching credentials.
     Object.freeze(app.config);
-    const state = page === 'proof' ? null : await current(app, binding.operatorDigest, now);
+    // A standalone proof needs no visit. From Operations, its return
+    // links must stay with the same visit as the rest of that tab.
+    const state = page === 'proof' && !returning ? null : await current(app, binding.operatorDigest, now);
     const key = cookie(req);
     if (returning) {
       // A phone deadline can precede visit expiry. Allow the same Start
@@ -560,16 +562,18 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     // practice independent of CRM until the operator explicitly asks.
     const reviewPath = resolveLead && page === 'prepare' && !state.visit
       ? returnPath('lead-review', nonce, user.user_id, state.revision) : undefined;
-    // Start can finish before the private assignment Job. Reopen only the
-    // same browser's Start revision. This GET cannot assign a phone line.
-    const assignmentPath = page === 'request' && assignment === 'unassigned' && typeof readResult === 'function'
-      ? returnPath('request', nonce, user.user_id, state.revision) : undefined;
-    const managePath = page === 'request' && state.visit
-      ? returnPath('manage', nonce, user.user_id, state.revision) : undefined;
+    // Tab broadcasts can be missed. Bind every active view's navigation
+    // to the same Start, even when the next page has no visit details.
+    const visitPaths = show && state?.visit && page !== 'display' ? {
+      prepare: returnPath('manage', nonce, user.user_id, state.revision),
+      request: returnPath('request', nonce, user.user_id, state.revision),
+      operations: returnPath('operations', nonce, user.user_id, state.revision),
+      proof: returnPath('proof', nonce, user.user_id, state.revision),
+    } : undefined;
     const html = renderTablet({ page, basePath: BASE, now: renderedAt, visit: show ? state?.visit : null, reviewPath,
       visitRevision: show ? state?.revision : undefined, previousRevision: show ? state?.previousRevision : undefined,
       closed: show ? state?.closed : undefined,
-      displayRef: page === 'request' ? ref : undefined, assignmentPath, managePath,
+      displayRef: page === 'request' ? ref : undefined, visitPaths,
       proof: state && challenge(nonce, user.user_id, state, renderedAt), request: show ? request : null, notice,
       setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt, pendingHangupAt,
       delivery, assignment, linkedUntil, officeProof, checkRef, receiptRef, leadProof, hasReader: typeof readResult === 'function' });
