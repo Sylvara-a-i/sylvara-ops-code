@@ -757,7 +757,7 @@ host. No active host, account grant, call or Mail evidence is supplied here.
    evidence must withhold the result.
 4. Use `python -B scripts/build-demo-job.py --linked-operator --revision <reviewed-commit> --binding <private-json> --output <private-zip>`
    from the runtime directory. Use the full lowercase commit reviewed for
-   the workers. Both linked variants check the current checkout, packaged
+   the workers. All linked variants check the current checkout, packaged
    source, builder and SDK lock against it. The saved Lead build checks
    the original shared Form 1 validator and the one relocated import.
    Keep this build revision separate from the visit revision. The practice
@@ -781,7 +781,7 @@ host. No active host, account grant, call or Mail evidence is supplied here.
 
 For a synthetic Development visit, add `savedLead` to that private
 binding. Put a separately reviewed `private-lead-host.js` beside the
-display host. The new object has exactly three lowercase SHA-256 digests.
+display host. For saved Lead review alone supply three lowercase SHA-256 digests.
 `hostSha256` identifies the Lead host bytes. `receiptKeySha256` and
 `eventKeySha256` identify the display reader's two high-entropy secrets
 encoded as UTF-8. Use separate keys for the Lead, claim and selection.
@@ -792,14 +792,50 @@ Return a frozen data object with `enabled`, `review`, `authorize`, `read`,
 `audit`, `auditor`, `keySecret`, `claimKey`, `selectionKey` and `timeoutMs`.
 Verify two independent read-only CRM sandbox readers, the earlier signed
 browser selection and the independent decision reader before use. The entry
-provides the Development claim writer. The package cannot issue a selection,
-change CRM data or grant Form 1 access. Use the saved corrections from CRM.
+provides the Development claim writer. This saved-only profile cannot issue
+a selection, change CRM data or grant Form 1 access. Use the saved corrections
+from CRM. Omit both `launch.form1` and `savedLead.form1HostSha256`.
 
 Check Review, Prepare and Start on the same iPad after a cold restart.
 A replaced record or expired selection must block linked Start. Disable the
 Lead reader after Start and verify that Request and Stop still work without
 it. For rollback close the visit and restore the reviewed practice archive.
 Retain the original claims and recheck the active deployment.
+
+##### Assisted Form 1 after a saved visit
+
+This separate opt-in uses the [same saved Lead checks](#continue-to-form-1-from-the-same-saved-lead).
+It needs a reviewed private bridge and separate Development worker. No bridge,
+issuer, hosted approval or CRM write authority ships in this repository's
+operator source. Leave the practice installation unchanged during qualification.
+
+1. Stage `private-form1-host.js` alongside the two private hosts. Add its
+   distinct lowercase SHA-256 digest as `savedLead.form1HostSha256`. Export a
+   frozen data object with only `enabled: true`, `accessPage`, `readApproval`,
+   `issueOrResume` and `verifyIssued`. Use the exact previously approved
+   Development access page. Keep all three capabilities distinct. The bridge
+   must be inert on load. It receives no HTTP request or Catalyst client.
+   Only the private worker can issue a session. No SDK or worker imports,
+   raw credentials, generic Issue endpoint or browser-selected destination.
+2. Before reserving the selection, set the launch's `form1.destinationDigest`
+   to the digest of that access page. Set `form1.approvalId` using
+   `assistedApprovalId(launch, savedLead.form1HostSha256)` from
+   [the linked operator](development-linked-operator.js). This commits the
+   original browser, launch and destination to this bridge across restarts.
+   It grants no approval. Require the separate signed-off visit decision
+   after Start. Changing the bridge requires a new review and selection.
+3. For Request and Continue, resolve the same selection by the original
+   predecessor. The current revision must match the active visit. Opening
+   Request can check eligibility only. Verify Clean display and Stop skip
+   the bridge. Test with a fresh synthetic approval, reloading the worker
+   between Start and Continue. Check one intake ID, one session and the same
+   Lead in the private readback. Confirm a changed bridge, withdrawn approval,
+   stale Lead or Stop prevents disclosure. Drop an issue response and verify
+   no second write or link on retry. Reconcile the original claims privately.
+4. Disable the bridge on any discrepancy. Stop the visit and restore the prior
+   package. Never retrofit the saved-only profile or replay a spent attempt.
+
+#### Linked display and Mail readers
 
 For the demo alias, a trusted Development host calls
 `createDevelopmentLinkedOperator(reader)` from the

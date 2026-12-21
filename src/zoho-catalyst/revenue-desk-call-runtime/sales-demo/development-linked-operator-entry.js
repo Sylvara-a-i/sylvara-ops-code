@@ -2,7 +2,7 @@
 
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
-const { createDevelopmentLinkedOperator } = require('./development-linked-operator');
+const { assistedApprovalId, createDevelopmentLinkedOperator } = require('./development-linked-operator');
 const { createAliasEffects } = require('./catalyst-effects');
 const { TABLE } = require('./catalyst-effect-records');
 const { exact } = require('./evidence');
@@ -55,10 +55,25 @@ async function resolve(binding, digest, req, selector, signal, saved) {
     readback: Object.freeze({ ...readback, grant: Object.freeze({ ...grant, app }) }) } };
 }
 
+function form1Bridge(launch, digest) {
+  check(launch.form1.approvalId === assistedApprovalId(launch, digest)
+    && hash(readFileSync(join(__dirname, 'private-form1-host.js'))) === digest);
+  // This module receives no browser request, SDK client or CRM writer.
+  // The independent worker alone may issue or recover a session.
+  const bridge = require('./private-form1-host.js');
+  const fields = ['enabled', 'accessPage', 'readApproval', 'issueOrResume', 'verifyIssued'];
+  exact(bridge, fields);
+  check(Object.isFrozen(bridge) && Reflect.ownKeys(bridge).length === fields.length
+    && fields.every(name => Object.hasOwn(Object.getOwnPropertyDescriptor(bridge, name), 'value')));
+  return bridge;
+}
+
 async function resolveSaved(binding, saved, req, scope, signal, predecessor) {
-  // There is no continuation or issuer in this package. Never consult the
-  // Lead host on Request, even for a visit previously started from a Lead.
-  check(scope.revision === predecessor && ['lead-review', 'lead-prepare', 'start'].includes(scope.action));
+  const assisted = Object.hasOwn(saved, 'form1HostSha256');
+  // A saved-only build never consults the Lead host on Request. A continuation
+  // must resolve the prior selection, not a new Lead on the active revision.
+  check(scope.revision === predecessor ? ['lead-review', 'lead-prepare', 'start'].includes(scope.action)
+    : assisted && ['request', 'lead-continue'].includes(scope.action));
   signal.throwIfAborted();
   check(hash(readFileSync(join(__dirname, 'private-lead-host.js'))) === saved.hostSha256);
   const host = require('./private-lead-host.js');
@@ -74,7 +89,7 @@ async function resolveSaved(binding, saved, req, scope, signal, predecessor) {
   const { review, authorize, read, audit, auditor, keySecret, claimKey, selectionKey, timeoutMs } = source;
   const { launch } = review;
   const secrets = [keySecret, claimKey, selectionKey];
-  check(source.enabled === true && !Object.hasOwn(launch, 'form1')
+  check(source.enabled === true && Object.hasOwn(launch, 'form1') === assisted
     && secrets.every(key => typeof key === 'string' && key.length >= 32)
     && new Set([...secrets.map(hash), saved.receiptKeySha256, saved.eventKeySha256]).size === 5);
   const writer = require('zcatalyst-sdk-node').initialize(req, { scope: 'admin' });
@@ -88,7 +103,8 @@ async function resolveSaved(binding, saved, req, scope, signal, predecessor) {
   const selection = createSavedLeadSelection({ ...common, now: Date.now, review, authorize, auditor,
     claimKey, selectionKey, timeoutMs });
   const claims = Object.freeze({ ...common, projectId, writer, auditor, keySecret: claimKey, timeoutMs });
-  const lead = Object.freeze({ ...common, now: Date.now, binding, launch, keySecret, authorize, read, audit, claims });
+  const lead = Object.freeze({ ...common, now: Date.now, binding, launch, keySecret, authorize, read, audit, claims,
+    ...(assisted ? { form1: form1Bridge(launch, saved.form1HostSha256) } : {}) });
   return selection.resolver(lead)(scope, signal, predecessor);
 }
 

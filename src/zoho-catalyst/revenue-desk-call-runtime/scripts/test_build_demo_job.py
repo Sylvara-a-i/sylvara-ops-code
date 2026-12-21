@@ -753,6 +753,66 @@ class DevelopmentBuildTests(unittest.TestCase):
                 assert.ok(!require.cache[require.resolve('./sales-demo/private-display-host.js')]);
             """)
 
+    def test_assisted_linked_entry_pins_an_independent_bridge_without_packaging_the_issuer(self):
+        display = b"module.exports = Object.freeze({ resolveReader() { throw Error(); } });"
+        lead = b"module.exports = Object.freeze({ resolveSelection() { throw Error(); } });"
+        bridge = (b"module.exports = Object.freeze({ enabled: false, accessPage: '', "
+                  b"readApproval() { throw Error(); }, issueOrResume() { throw Error(); }, "
+                  b"verifyIssued() { throw Error(); } });")
+        saved = {"hostSha256": hashlib.sha256(lead).hexdigest(), "receiptKeySha256": "1" * 64,
+                 "eventKeySha256": "2" * 64, "form1HostSha256": hashlib.sha256(bridge).hexdigest()}
+        binding = {"operator": OPERATOR, "hostSha256": hashlib.sha256(display).hexdigest(), "savedLead": saved}
+        for digest in [None, "", "1" * 64, saved["hostSha256"], binding["hostSha256"]]:
+            with self.subTest(digest=digest), self.assertRaises(SystemExit):
+                builder.validate_binding(dict(binding, savedLead=dict(saved, form1HostSha256=digest)), linked_operator=True)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, output = root / "binding.json", root / "assisted.zip"
+            source.write_bytes(builder.encode(binding))
+            hosts = root / "linked-operator"
+            hosts.mkdir()
+            (hosts / "private-display-host.js").write_bytes(display)
+            (hosts / "private-lead-host.js").write_bytes(lead)
+            private = hosts / "private-form1-host.js"
+            args = ["builder", "--linked-operator", "--revision", "b" * 40, "--binding", str(source), "--output", str(output)]
+
+            def manifest(files, stage, *modes):
+                self.assertNotIn(builder.PRIVATE_FORM1, files)
+                builder.add_manifest(files, *modes)
+
+            with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
+                    patch.object(builder, "package", manifest), patch.object(builder, "verify_worker_source") as pin:
+                with self.assertRaisesRegex(SystemExit, "Missing reviewed private Form 1 bridge"):
+                    builder.main()
+                private.write_bytes(bridge + b" ")
+                with self.assertRaisesRegex(SystemExit, "differs from"):
+                    builder.main()
+                for extra in [b"require('./issuer');", b"require('zcatalyst-sdk-node');"]:
+                    private.write_bytes(bridge + extra)
+                    source.write_bytes(builder.encode(dict(binding, savedLead=dict(
+                        saved, form1HostSha256=hashlib.sha256(bridge + extra).hexdigest()))))
+                    with self.assertRaisesRegex(SystemExit, "Unexpected private Form 1 bridge dependency"):
+                        builder.main()
+                self.assertFalse(output.exists())
+                private.write_bytes(bridge)
+                source.write_bytes(builder.encode(binding))
+                pin.reset_mock()
+                builder.main()
+                pin.assert_called_once()
+                self.assertEqual(pin.call_args.args[1], "b" * 40)
+            with zipfile.ZipFile(output) as archive:
+                files = {name: archive.read(name) for name in archive.namelist()}
+            self.assertEqual(files.keys(), builder.LINKED_SOURCES | {
+                builder.LEAD_SELECTION, builder.PRIVATE_LEAD, builder.PRIVATE_FORM1, builder.PRIVATE_DISPLAY,
+                builder.LINKED_ENTRY, "index.js", "package-lock.json", "package.json", "catalyst-config.json",
+                "sales-demo/linked-operator-binding.json"})
+            self.assertEqual(files[builder.PRIVATE_FORM1], bridge)
+            self.smoke_library(files, """
+                const assert = require('node:assert/strict');
+                assert.equal(typeof require('./index'), 'function');
+                assert.ok(!require.cache[require.resolve('./sales-demo/private-form1-host.js')]);
+            """)
+
     def test_reader_rejects_missing_schema_or_unrelated_entry(self):
         with patch.object(builder, "FORM1_VALIDATOR", "unapproved"):
             with self.assertRaisesRegex(SystemExit, "Stale Form 1 gateway dependency"):

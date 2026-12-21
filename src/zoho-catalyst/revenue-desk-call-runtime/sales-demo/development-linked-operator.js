@@ -14,6 +14,16 @@ const sdk = Object.freeze({
   initialize: (input, options) => require('zcatalyst-sdk-node').initialize(input, options),
 });
 
+// The reviewer computes this identifier before reserving the saved selection.
+// Replacing the private bridge must invalidate the original launch, even
+// when the replacement presents the same access page after a cold start.
+function assistedApprovalId(launch, form1HostSha256) {
+  check(typeof form1HostSha256 === 'string' && HEX.test(form1HostSha256));
+  const { projectId, operator, browser, predecessor, launchKey, form1 } = launch;
+  return hash(JSON.stringify(['saved-operator-form1/1', projectId, operator, browser, predecessor,
+    launchKey, form1.destinationDigest, form1HostSha256]));
+}
+
 // The private host supplies a reader once. Neither a request nor a visit can
 // select a provider, approval, sender or recipient. The existing operator
 // retains authenticated Start and Stop and owns the linked lookup deadline.
@@ -29,14 +39,19 @@ function createDevelopmentLinkedOperator(reader, transport = sdk) {
     const claims = claimTransport(transport);
     let resolveLead;
     if (saved) {
-      exact(savedLead, ['hostSha256', 'receiptKeySha256', 'eventKeySha256']);
+      const assisted = Object.hasOwn(savedLead, 'form1HostSha256');
+      const fields = ['hostSha256', 'receiptKeySha256', 'eventKeySha256', ...(assisted ? ['form1HostSha256'] : [])];
+      exact(savedLead, fields);
       const { receiptKeySha256, eventKeySha256 } = savedLead;
       check(Object.isFrozen(savedLead) && Object.values(savedLead).every(pin => typeof pin === 'string' && HEX.test(pin))
-        && new Set(Object.values(savedLead)).size === 3);
+        && new Set(Object.values(savedLead)).size === fields.length);
       // Unlike a fixed reader, the lazy reader and the saved Lead may never
       // be loaded together. Compare each against the same immutable key pins.
       resolveLead = savedLeadResolver(reader, names, claims, lead => {
-        check(reader.savedLead === savedLead && !Object.hasOwn(lead.launch, 'form1')
+        check(reader.savedLead === savedLead && Object.hasOwn(lead.launch, 'form1') === assisted
+          && Object.hasOwn(lead, 'form1') === assisted
+          && (!assisted || (Object.isFrozen(lead.form1)
+            && lead.launch.form1.approvalId === assistedApprovalId(lead.launch, savedLead.form1HostSha256)))
           && new Set([hash(lead.keySecret), hash(lead.claims.keySecret), receiptKeySha256, eventKeySha256]).size === 4);
       });
     }
@@ -177,5 +192,5 @@ function operator(host, { ready, initialize }, capabilities) {
   };
 }
 
-module.exports = { createDevelopmentLinkedOperator, createDevelopmentSavedLeadOperator,
+module.exports = { assistedApprovalId, createDevelopmentLinkedOperator, createDevelopmentSavedLeadOperator,
   createDevelopmentResolvedOperator };
