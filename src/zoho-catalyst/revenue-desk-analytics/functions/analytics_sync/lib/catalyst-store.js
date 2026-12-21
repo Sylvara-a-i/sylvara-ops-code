@@ -21,19 +21,24 @@ const REPORT_RECORD_TYPES = Object.freeze(['deployment', 'call', 'final_test_res
 // rows or silently omit an older unresolved source version.
 const REPORT_SOURCE_PAGE_SIZE = 100;
 const LEASE_PROOF_COLUMN = 'LEASE_' + 'TOKEN';
-const OUTBOX_COLUMNS = Object.freeze([
-  'OUTBOX_KEY', 'ROW_SCHEMA_VERSION', 'RECORD_TYPE',
-  'RECORD_KEY', 'CLIENT_KEY',
-  'DEPLOYMENT_KEY', 'CONFIGURATION_VERSION', 'ENGAGEMENT_TYPE', 'ENVIRONMENT',
-  'PAYLOAD_JSON', 'PAYLOAD_HASH', 'METRIC_VERSION', 'SOURCE_MODIFIED_AT', 'SOURCE_DATE_UTC',
-  'SYNC_STATUS',
-  'BATCH_KEY', 'ATTEMPT_COUNT', 'CLAIM_COUNT', 'POLL_COUNT', 'NEXT_ATTEMPT_AT',
-  'LEASE_OWNER', 'LEASE_TOKEN', 'LEASE_EXPIRES_AT', 'FENCE_VERSION', 'PROVIDER_JOB_ID',
-  'PROVIDER_STATE', 'EXPECTED_ROW_COUNT', 'ACCEPTED_ROW_COUNT', 'REJECTED_ROW_COUNT',
-  'READBACK_JOB_ID', 'READBACK_ROW_COUNT', 'READBACK_WATERMARK', 'LAST_ERROR_CODE',
-  'LAST_ATTEMPT_AT', 'SUBMITTED_AT', 'RECONCILED_AT', 'CREATED_AT', 'UPDATED_AT',
-  'SOURCE_REVISION',
-]);
+// Both the standalone Job and embedded report readers ship without the
+// deployment schema. Keep its exact Catalyst types and widths in query order.
+const OUTBOX_SCHEMA = Object.freeze({
+  OUTBOX_KEY: ['varchar', 64], ROW_SCHEMA_VERSION: ['bigint', 19], RECORD_TYPE: ['varchar', 32],
+  RECORD_KEY: ['varchar', 80], CLIENT_KEY: ['varchar', 80], DEPLOYMENT_KEY: ['varchar', 80],
+  CONFIGURATION_VERSION: ['varchar', 128], ENGAGEMENT_TYPE: ['varchar', 32], ENVIRONMENT: ['varchar', 16],
+  PAYLOAD_JSON: ['encrypted text', 10000], PAYLOAD_HASH: ['varchar', 64], METRIC_VERSION: ['varchar', 40],
+  SOURCE_MODIFIED_AT: ['varchar', 32], SOURCE_DATE_UTC: ['varchar', 10], SYNC_STATUS: ['varchar', 32],
+  BATCH_KEY: ['varchar', 64], ATTEMPT_COUNT: ['bigint', 19], CLAIM_COUNT: ['bigint', 19],
+  POLL_COUNT: ['bigint', 19], NEXT_ATTEMPT_AT: ['varchar', 32], LEASE_OWNER: ['varchar', 64],
+  LEASE_TOKEN: ['varchar', 64], LEASE_EXPIRES_AT: ['varchar', 32], FENCE_VERSION: ['bigint', 19],
+  PROVIDER_JOB_ID: ['varchar', 128], PROVIDER_STATE: ['varchar', 32], EXPECTED_ROW_COUNT: ['bigint', 19],
+  ACCEPTED_ROW_COUNT: ['bigint', 19], REJECTED_ROW_COUNT: ['bigint', 19], READBACK_JOB_ID: ['varchar', 128],
+  READBACK_ROW_COUNT: ['bigint', 19], READBACK_WATERMARK: ['varchar', 32], LAST_ERROR_CODE: ['varchar', 64],
+  LAST_ATTEMPT_AT: ['varchar', 32], SUBMITTED_AT: ['varchar', 32], RECONCILED_AT: ['varchar', 32],
+  CREATED_AT: ['varchar', 32], UPDATED_AT: ['varchar', 32], SOURCE_REVISION: ['varchar', 40],
+});
+const OUTBOX_COLUMNS = Object.freeze(Object.keys(OUTBOX_SCHEMA));
 const OUTBOX_IMMUTABLE = Object.freeze([
   'OUTBOX_KEY', 'ROW_SCHEMA_VERSION', 'RECORD_TYPE',
   'RECORD_KEY', 'CLIENT_KEY', 'DEPLOYMENT_KEY', 'CONFIGURATION_VERSION',
@@ -304,8 +309,12 @@ function createCatalystStore(app, config) {
     for (const column of columns) {
       const name = column?.column_name;
       if (system.delete(name)) continue;
-      invariant(remaining.delete(name) && column.is_mandatory === false
-        && column.is_unique === (name === 'OUTBOX_KEY'),
+      invariant(remaining.delete(name), 'OUTBOX_SCHEMA_UNVERIFIED', 'Outbox column name is unexpected or repeated.');
+      const [type, length] = OUTBOX_SCHEMA[name];
+      invariant(column.data_type === type && (column.max_length === length || column.max_length === String(length))
+        && column.is_mandatory === false && column.is_unique === (name === 'OUTBOX_KEY')
+        && (column.default_value === undefined || column.default_value === null)
+        && (name !== 'PAYLOAD_JSON' || (column.audit_consent === true && column.search_index_enabled === false)),
       'OUTBOX_SCHEMA_UNVERIFIED', 'Outbox columns differ from the v2 insert contract.');
     }
     invariant(remaining.size === 0, 'OUTBOX_SCHEMA_UNVERIFIED', 'Outbox column inventory is incomplete.');

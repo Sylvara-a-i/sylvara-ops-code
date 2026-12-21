@@ -4288,6 +4288,8 @@ async function pendingHandoff(size = 1, { noIntake = false, holdStop = false, ma
   const schema = require('../../../config/datastore-schema.json').tables.find(t => t.api_name === target);
   const columns = schema.columns.map(c => ({
     column_name: c.api_name, is_mandatory: c.mandatory, is_unique: c.unique === true,
+    data_type: c.type === 'encrypted_text' ? 'encrypted text' : c.type, max_length: c.max_length ?? 19,
+    audit_consent: c.audit_consent === true, search_index_enabled: false,
   }));
   const state = { attempts: 0, approved: true, reservations: 0, sizes: [], metadata: 0 };
   const app = {

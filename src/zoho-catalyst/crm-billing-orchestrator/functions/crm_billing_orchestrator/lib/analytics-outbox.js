@@ -234,20 +234,44 @@ function sameRowId(left, right) {
     && String(left.ROWID) === String(right.ROWID);
 }
 
+// This function ships separately from Analytics. Pin the native column
+// types and lengths here and verify all producers against the release schema.
+const OUTBOX_SCHEMA = Object.freeze({
+  OUTBOX_KEY: ["varchar", 64], ROW_SCHEMA_VERSION: ["bigint", 19], RECORD_TYPE: ["varchar", 32],
+  RECORD_KEY: ["varchar", 80], CLIENT_KEY: ["varchar", 80], DEPLOYMENT_KEY: ["varchar", 80],
+  CONFIGURATION_VERSION: ["varchar", 128], ENGAGEMENT_TYPE: ["varchar", 32], ENVIRONMENT: ["varchar", 16],
+  PAYLOAD_JSON: ["encrypted text", 10000], PAYLOAD_HASH: ["varchar", 64], METRIC_VERSION: ["varchar", 40],
+  SOURCE_MODIFIED_AT: ["varchar", 32], SOURCE_DATE_UTC: ["varchar", 10], SYNC_STATUS: ["varchar", 32],
+  BATCH_KEY: ["varchar", 64], ATTEMPT_COUNT: ["bigint", 19], CLAIM_COUNT: ["bigint", 19],
+  POLL_COUNT: ["bigint", 19], NEXT_ATTEMPT_AT: ["varchar", 32], LEASE_OWNER: ["varchar", 64],
+  LEASE_TOKEN: ["varchar", 64], LEASE_EXPIRES_AT: ["varchar", 32], FENCE_VERSION: ["bigint", 19],
+  PROVIDER_JOB_ID: ["varchar", 128], PROVIDER_STATE: ["varchar", 32], EXPECTED_ROW_COUNT: ["bigint", 19],
+  ACCEPTED_ROW_COUNT: ["bigint", 19], REJECTED_ROW_COUNT: ["bigint", 19], READBACK_JOB_ID: ["varchar", 128],
+  READBACK_ROW_COUNT: ["bigint", 19], READBACK_WATERMARK: ["varchar", 32], LAST_ERROR_CODE: ["varchar", 64],
+  LAST_ATTEMPT_AT: ["varchar", 32], SUBMITTED_AT: ["varchar", 32], RECONCILED_AT: ["varchar", 32],
+  CREATED_AT: ["varchar", 32], UPDATED_AT: ["varchar", 32], SOURCE_REVISION: ["varchar", 40],
+});
+
 // Legacy defaults can queue a second workflow even if no legacy field is
 // required. Match only the validated V2 row and Catalyst's system names.
 function insertSchemaMatches(columns, row) {
   const remaining = new Set(Object.keys(row));
   const system = new Set(["ROWID", "CREATEDTIME", "MODIFIEDTIME", "CREATORID"]);
-  if (remaining.size !== 39 || !Array.isArray(columns)
+  if (remaining.size !== Object.keys(OUTBOX_SCHEMA).length || !Array.isArray(columns)
     || columns.length < remaining.size || columns.length > remaining.size + system.size) return false;
   for (const column of columns) {
     const name = column?.column_name;
     // All allowed names are uppercase. Consume each exact name once to
     // reject duplicates and any case-folded alias, including system fields.
     if (system.delete(name)) continue;
-    if (!remaining.delete(name) || column.is_mandatory !== false
+    if (!remaining.delete(name) || !Object.hasOwn(OUTBOX_SCHEMA, name) || column.is_mandatory !== false
       || column.is_unique !== (name === "OUTBOX_KEY")) return false;
+    const [type, length] = OUTBOX_SCHEMA[name];
+    if (column.data_type !== type || (column.max_length !== length && column.max_length !== String(length))
+      || (column.default_value !== undefined && column.default_value !== null)
+      || (name === "PAYLOAD_JSON" && (column.audit_consent !== true || column.search_index_enabled !== false))) {
+      return false;
+    }
   }
   return remaining.size === 0;
 }

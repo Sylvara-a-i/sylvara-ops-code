@@ -87,6 +87,9 @@ test('only a coordinated Development package and matching independent readback p
       bindings: { [gateway]: TARGET, [control]: TARGET, [worker]: TARGET, [billing]: TARGET, [sync]: TARGET } },
   };
   assert.equal(readback.outbox.columns.length, 39);
+  assert.ok(readback.outbox.columns.every(c => c.default_value === null));
+  assert.equal(readback.outbox.columns.find(c => c.api_name === 'PAYLOAD_JSON').search_index_enabled, false);
+  assert.equal(readback.outbox.columns.find(c => c.api_name === 'ROW_SCHEMA_VERSION').max_length, 19);
   verifyReadback(manifest, readback, contract);
   const missing = structuredClone(manifest);
   delete missing.contract_sha256[contract.contract_files.at(-1)];
@@ -99,6 +102,11 @@ test('only a coordinated Development package and matching independent readback p
     x => { x.outbox.columns.pop(); },
     x => { x.outbox.columns.push({ api_name: 'Status' }); },
     x => { x.outbox.columns.find(c => c.api_name === 'PAYLOAD_JSON').type = 'text'; },
+    x => { delete x.outbox.columns.find(c => c.api_name === 'PAYLOAD_JSON').search_index_enabled; },
+    x => { x.outbox.columns.find(c => c.api_name === 'PAYLOAD_JSON').search_index_enabled = true; },
+    x => { x.outbox.columns.find(c => c.api_name === 'SYNC_STATUS').default_value = 'Pending'; },
+    x => { delete x.outbox.columns.find(c => c.api_name === 'SOURCE_REVISION').default_value; },
+    x => { x.outbox.columns.find(c => c.api_name === 'ROW_SCHEMA_VERSION').max_length = null; },
     x => { x.outbox.columns.find(c => c.api_name === 'OUTBOX_KEY').unique = false; },
   ]) {
     const candidate = structuredClone(readback);
@@ -154,13 +162,26 @@ test('successor call, rollup and conversion share one queue after a lost insert 
   db.exec('CREATE TABLE ' + TARGET + ' (ROWID INTEGER PRIMARY KEY, ' + columns.map(c => c.api_name
     + (c.type === 'bigint' ? ' INTEGER' : ' TEXT') + (c.unique ? ' UNIQUE' : '')).join(',') + ')');
   let attempts = 0;
+  let encrypted = true;
+  async function verifyInsert(insert) {
+    const before = attempts;
+    encrypted = false;
+    await assert.rejects(insert(), { code: 'OUTBOX_SCHEMA_UNVERIFIED' });
+    assert.equal(attempts, before);
+    encrypted = true;
+    await insert();
+  }
   const app = {
     datastore: () => ({ table(name) {
       assert.equal(name, TARGET);
       return {
         identifier: name,
-        getAllColumns: async () => columns.map(c => ({ column_name: c.api_name, is_unique: c.unique,
-          is_mandatory: c.mandatory })),
+        getAllColumns: async () => columns.map(c => ({
+          column_name: c.api_name, is_unique: c.unique, is_mandatory: c.mandatory,
+          data_type: c.type === 'encrypted_text' ? (encrypted ? 'encrypted text' : 'text') : c.type,
+          max_length: c.max_length, audit_consent: c.audit_consent, default_value: c.default_value,
+          search_index_enabled: c.search_index_enabled,
+        })),
         async insertRow(row) {
           attempts++;
           const keys = Object.keys(row);
@@ -178,7 +199,9 @@ test('successor call, rollup and conversion share one queue after a lost insert 
   const now = '2026-08-24T12:06:00.000Z';
   const store = load(gateway, 'catalyst-store').createCatalystStore(app, voice);
   const { ensureOutboxRow } = load(gateway, 'analytics-outbox');
-  for (let i = 0; i < 2; i++) await ensureOutboxRow(store, voice, 'call', callFact(), now);
+  const insertCall = () => ensureOutboxRow(store, voice, 'call', callFact(), now);
+  await verifyInsert(insertCall);
+  await insertCall();
   assert.equal(attempts, 1);
   const reader = load(sync, 'catalyst-store').createCatalystStore(app, reporting);
   const facts = load(sync, 'facts');
@@ -188,12 +211,13 @@ test('successor call, rollup and conversion share one queue after a lost insert 
     clientKey: 'b'.repeat(64), deploymentKey: 'c'.repeat(64), configurationVersion: 'config-v1',
     engagementType: 'free_test', environment: 'development', metricVersion: 'revenue_desk_metrics_v1',
     sourceRevision: revision });
-  await reader.ensureOutbox(facts.createOutboxRow('daily_metric', daily, now));
+  await verifyInsert(() => reader.ensureOutbox(facts.createOutboxRow('daily_metric', daily, now)));
   const conversion = load(billing, 'analytics-outbox').createAnalyticsOutboxStore(app, commercial);
-  await conversion.ensureConversionStatus({ deal: { id: '100000000000001', Modified_Time: '2026-08-21T10:01:00-05:00',
+  const evidence = { deal: { id: '100000000000001', Modified_Time: '2026-08-21T10:01:00-05:00',
     Billing_Automation_Status: 'Paid Verified', Subscription_Status: 'Active', Test_Status: 'Completed',
     Subscription_Acceptance_Status: 'Accepted' }, accountId: '100000000000002', deploymentId: 'deployment_A',
-    configurationVersion: 'cfg_A_v1', billingStatus: 'Active' }, now);
+    configurationVersion: 'cfg_A_v1', billingStatus: 'Active' };
+  await verifyInsert(() => conversion.ensureConversionStatus(evidence, now));
   const rows = await reader.listDue('development', now, 10);
   assert.deepEqual(rows.map(row => row.RECORD_TYPE).sort(), ['call', 'conversion_status', 'daily_metric']);
   for (const row of rows) facts.parseOutboxRow(row, 'development');

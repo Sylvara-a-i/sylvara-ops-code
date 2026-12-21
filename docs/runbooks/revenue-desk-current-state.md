@@ -1,5 +1,28 @@
 # Revenue Desk Current Delivery State
 
+## December 21, 2026 — Check Analytics storage before new work
+
+**Reporting owner.** The [Development queue review](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#isolated-development-successor-queue)
+and the three writers check column types, widths, unexpected defaults, the
+single unique key and encrypted payload settings. Confirm audit consent
+and disabled search indexing on the payload. Existing operations still
+require reconciliation. Failure to start a new import cannot cancel one
+already issued.
+
+**Observed and held.** The retained Development queue includes required
+legacy fields. Leave it intact. No replacement table, publisher, schedule
+or import was installed. Require independent metadata and permission
+readback on a separately approved target, one controlled insert and
+reconciliation after response loss before enabling the writers.
+
+**Operator verification.** The [practice correction](#december-21-2026--keep-corrected-services-when-changing-practice-scenarios)
+was installed only on the authenticated Development operator. The
+download matched all 133 files. A signed-in Chrome rehearsal retained
+the corrected plumbing services, reset defaults across trades and showed
+the saved selection in Operations. The event history confirmed one start,
+one stop and no active visit. Telephone routing stayed off. Physical iPad
+and full call acceptance remain open.
+
 ## December 21, 2026 — Verify the consent recording before a demo route review
 
 **Demo owner.** The [private review](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#prepare-and-compare-the-private-assistant)

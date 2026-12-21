@@ -8,7 +8,7 @@ const test = require('node:test');
 const { DatabaseSync } = require('node:sqlite');
 const { stampArtifact } = require('../../../tools/build-release-artifact');
 const { TARGET, stampSuccessor } = require('../../../../revenue-desk-release/lib/development-outbox');
-const { MemoryStore, key, outboxRow, serviceConfig, viewColumns } = require('./helpers');
+const { MemoryStore, key, outboxColumns, outboxRow, serviceConfig, viewColumns } = require('./helpers');
 const revision = 'd'.repeat(40);
 const previous = 'e'.repeat(40);
 
@@ -36,7 +36,12 @@ function fixture(lib, status = 'Pending') {
     TargetWorkspaceId: provider.workspaceId, TargetViewId: target.viewId,
     MatchColumns: 'RECORD_KEY,CLIENT_KEY,DEPLOYMENT_KEY,ENVIRONMENT', SyncEnabled: false };
   const f = { events: [], current: now, rows: [row], row, store, input, config, checkpoint };
-  const app = { datastore: () => assert.fail('checkpoint mutation'),
+  f.columns = outboxColumns();
+  f.schemaReads = 0;
+  const app = { datastore: () => ({ table(name) {
+    assert.equal(name, TARGET);
+    return { async getAllColumns() { f.schemaReads++; return structuredClone(f.columns); } };
+  } }),
     zcql: () => ({ async executeZCQLQuery(statement) {
       f.events.push('owner');
       const quoted = "'" + row.CHECKPOINT_KEY + "'";
@@ -45,7 +50,9 @@ function fixture(lib, status = 'Pending') {
       f.onRead?.();
       return structuredClone(f.rows);
     } }) };
-  store.readImportCheckpointOwner = createCatalystStore(app, config).readImportCheckpointOwner;
+  const durable = createCatalystStore(app, config);
+  store.readImportCheckpointOwner = durable.readImportCheckpointOwner;
+  store.requireOutboxSchema = durable.requireOutboxSchema;
   const claim = store.claim.bind(store);
   store.claim = (...args) => { f.events.push('claim'); return claim(...args); };
   const adapter = createAnalyticsClient({ config, readAuthorizationProvider: async () => 'fixture-read',
@@ -89,8 +96,37 @@ test('the stamped successor checks the shared checkpoint before claim and after 
       const f = fixture(lib, status);
       if (status === 'Pending') f.rows = [];
       assert.equal((await f.service.run()).state, 'Submitted');
+      assert.equal(f.schemaReads, 1);
       assert.deepEqual(f.events, ['owner', 'claim', 'GET', 'grant', 'owner', 'POST']);
     }
+  });
+
+  await t.test('unprotected or malformed successor columns stop new work before ownership or claim', async () => {
+    for (const [name, drift] of [
+      ['PAYLOAD_JSON', { data_type: 'text' }], ['PAYLOAD_JSON', { max_length: 9999 }],
+      ['PAYLOAD_JSON', { audit_consent: false }], ['PAYLOAD_JSON', { audit_consent: undefined }],
+      ['PAYLOAD_JSON', { search_index_enabled: true }], ['PAYLOAD_JSON', { audit_consent: 'true' }],
+      ['ROW_SCHEMA_VERSION', { max_length: '019' }], ['OUTBOX_KEY', { max_length: [64] }],
+      ['SOURCE_REVISION', { max_length: undefined }], ['SYNC_STATUS', { default_value: 'Pending' }],
+    ]) {
+      const f = fixture(lib);
+      Object.assign(f.columns.find(column => column.column_name === name), drift);
+      await assert.rejects(f.service.run(), { code: 'OUTBOX_SCHEMA_UNVERIFIED' }, name);
+      assert.equal(f.schemaReads, 1);
+      assert.deepEqual(f.events, []);
+      assert.deepEqual(f.store.rows, [f.input]);
+    }
+  });
+
+  await t.test('successor encryption drift leaves pending work untouched while polling an issued import', async () => {
+    const f = fixture(lib);
+    f.columns.find(column => column.column_name === 'PAYLOAD_JSON').audit_consent = false;
+    f.store.rows.push(outboxRow({ CLIENT_KEY: key('e'), RECORD_KEY: key('f'), CALL_KEY: key('f'),
+      BATCH_KEY: key('8'), SYNC_STATUS: 'Submitted', PROVIDER_JOB_ID: '1234', PROVIDER_STATE: 'Submitted' }, '2'));
+    assert.equal((await f.service.run()).state, 'Submitted');
+    assert.equal(f.schemaReads, 1);
+    assert.deepEqual(f.events, ['claim', 'grant', 'poll']);
+    assert.deepEqual(f.store.rows[0], f.input);
   });
 
   await t.test('unissued expired claims and proven pre-dispatch retries remain eligible', async () => {

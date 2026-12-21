@@ -53,16 +53,22 @@ function matchesSummaryColumn(column) {
 const SYSTEM_COLUMNS = new Set(['ROWID', 'CREATEDTIME', 'MODIFIEDTIME', 'CREATORID']);
 // Pin the physical contract independently of the proposed row. Matching a
 // legacy payload to a legacy table must never authorize a second sync lane.
-const OUTBOX_V2_COLUMNS = new Set([
-  'OUTBOX_KEY', 'ROW_SCHEMA_VERSION', 'RECORD_TYPE', 'RECORD_KEY', 'CLIENT_KEY',
-  'DEPLOYMENT_KEY', 'CONFIGURATION_VERSION', 'ENGAGEMENT_TYPE', 'ENVIRONMENT',
-  'SOURCE_DATE_UTC', 'PAYLOAD_JSON', 'PAYLOAD_HASH', 'METRIC_VERSION', 'SOURCE_MODIFIED_AT',
-  'SYNC_STATUS', 'BATCH_KEY', 'ATTEMPT_COUNT', 'CLAIM_COUNT', 'POLL_COUNT', 'NEXT_ATTEMPT_AT',
-  'LEASE_OWNER', 'LEASE_TOKEN', 'LEASE_EXPIRES_AT', 'FENCE_VERSION', 'PROVIDER_JOB_ID',
-  'PROVIDER_STATE', 'EXPECTED_ROW_COUNT', 'ACCEPTED_ROW_COUNT', 'REJECTED_ROW_COUNT',
-  'READBACK_JOB_ID', 'READBACK_ROW_COUNT', 'READBACK_WATERMARK', 'LAST_ERROR_CODE',
-  'LAST_ATTEMPT_AT', 'SUBMITTED_AT', 'RECONCILED_AT', 'CREATED_AT', 'UPDATED_AT', 'SOURCE_REVISION',
-]);
+const OUTBOX_SCHEMA = Object.freeze({
+  OUTBOX_KEY: ['varchar', 64], ROW_SCHEMA_VERSION: ['bigint', 19], RECORD_TYPE: ['varchar', 32],
+  RECORD_KEY: ['varchar', 80], CLIENT_KEY: ['varchar', 80], DEPLOYMENT_KEY: ['varchar', 80],
+  CONFIGURATION_VERSION: ['varchar', 128], ENGAGEMENT_TYPE: ['varchar', 32], ENVIRONMENT: ['varchar', 16],
+  PAYLOAD_JSON: ['encrypted text', 10000], PAYLOAD_HASH: ['varchar', 64], METRIC_VERSION: ['varchar', 40],
+  SOURCE_MODIFIED_AT: ['varchar', 32], SOURCE_DATE_UTC: ['varchar', 10], SYNC_STATUS: ['varchar', 32],
+  BATCH_KEY: ['varchar', 64], ATTEMPT_COUNT: ['bigint', 19], CLAIM_COUNT: ['bigint', 19],
+  POLL_COUNT: ['bigint', 19], NEXT_ATTEMPT_AT: ['varchar', 32], LEASE_OWNER: ['varchar', 64],
+  LEASE_TOKEN: ['varchar', 64], LEASE_EXPIRES_AT: ['varchar', 32], FENCE_VERSION: ['bigint', 19],
+  PROVIDER_JOB_ID: ['varchar', 128], PROVIDER_STATE: ['varchar', 32], EXPECTED_ROW_COUNT: ['bigint', 19],
+  ACCEPTED_ROW_COUNT: ['bigint', 19], REJECTED_ROW_COUNT: ['bigint', 19], READBACK_JOB_ID: ['varchar', 128],
+  READBACK_ROW_COUNT: ['bigint', 19], READBACK_WATERMARK: ['varchar', 32], LAST_ERROR_CODE: ['varchar', 64],
+  LAST_ATTEMPT_AT: ['varchar', 32], SUBMITTED_AT: ['varchar', 32], RECONCILED_AT: ['varchar', 32],
+  CREATED_AT: ['varchar', 32], UPDATED_AT: ['varchar', 32], SOURCE_REVISION: ['varchar', 40],
+});
+const OUTBOX_V2_COLUMNS = new Set(Object.keys(OUTBOX_SCHEMA));
 const ORDER_COLUMNS = new Set([
   'CREATED_AT', 'UPDATED_AT', 'RECEIVED_AT', 'NEXT_ATTEMPT_AT',
   'LEASE_EXPIRES_AT', 'LAST_ATTEMPT_AT', 'EXPIRES_AT', 'STOPPED_AT',
@@ -111,6 +117,12 @@ function matchesOutboxSchema(columns, row) {
     if (SYSTEM_COLUMNS.has(name)) continue;
     if (!OUTBOX_V2_COLUMNS.has(name) || !Object.hasOwn(row, name)
       || column.is_mandatory !== false || column.is_unique !== (name === 'OUTBOX_KEY')) return false;
+    const [type, length] = OUTBOX_SCHEMA[name];
+    if (column.data_type !== type || (column.max_length !== length && column.max_length !== String(length))
+      || (column.default_value !== undefined && column.default_value !== null)
+      || (name === 'PAYLOAD_JSON' && (column.audit_consent !== true || column.search_index_enabled !== false))) {
+      return false;
+    }
   }
   return [...OUTBOX_V2_COLUMNS].every(name => seen.has(name));
 }
