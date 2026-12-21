@@ -2,7 +2,8 @@
 
 const https = require('node:https');
 const { randomUUID } = require('node:crypto');
-const { isDeepStrictEqual, types } = require('node:util');
+const { isDeepStrictEqual } = require('node:util');
+const { fields, credentials, pinDevelopmentApp } = require('./telnyx-office-connection');
 const { canonicalJson, sha256 } = require('./analytics-outbox');
 const { officeBody, verifiedOfficeResponse, parseResponse } = require('./catalyst-mail-wire');
 const { invariant } = require('./errors');
@@ -16,23 +17,6 @@ const MAX_ATTEMPT_MS = 25000;
 
 function check(ok) {
   invariant(ok, 'TELNYX_EVIDENCE_HELD', 'Private office delivery unavailable.', { httpStatus: 409 });
-}
-
-function fields(record, names) {
-  check(record && !types.isProxy(record) && Object.getPrototypeOf(record) === Object.prototype
-    && Reflect.ownKeys(record).length === names.length && names.every(name =>
-      Object.getOwnPropertyDescriptor(record, name)?.value !== undefined));
-}
-
-function credentials(result) {
-  fields(result, ['headers', 'parameters']);
-  fields(result.parameters, []);
-  const [name] = Reflect.ownKeys(result.headers);
-  fields(result.headers, [name]);
-  const value = result.headers[name];
-  check(typeof name === 'string' && name.toLowerCase() === 'authorization'
-    && typeof value === 'string' && /^Zoho-oauthtoken [A-Za-z0-9._-]{16,4096}$/.test(value));
-  return value;
 }
 
 // No SDK retry, pooled request replay, redirect or user-selected origin.
@@ -85,7 +69,7 @@ async function deliver(context, settings, signal) {
     && typeof connectionLinkName === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,99}$/.test(connectionLinkName)
     && Number.isSafeInteger(opensAt) && Number.isSafeInteger(expiresAt)
     && expiresAt > opensAt && expiresAt - opensAt <= 900000);
-  const { config, credential, connections } = app;
+  const checkApp = pinDevelopmentApp(app, approval.projectId);
   const permit = sha256(canonicalJson({ approval, signer: sha256(key.export({ format: 'der', type: 'spki' })) }));
   const authority = () => context.authorization(readApproval, key, { draft, permit, status: 'approved_once' });
   const subject = 'Sylvara Development Free Test ' + keys.claim;
@@ -98,15 +82,8 @@ async function deliver(context, settings, signal) {
     signal.throwIfAborted();
     const at = now();
     check(Number.isSafeInteger(at) && at >= previous && at < expiresAt && performance.now() < deadline
-      && ready() === true && process.env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development'
-      && process.env.REVENUE_DESK_OFFICE_APPROVAL_SHA256 === permit
-      && (!process.env.X_ZOHO_CATALYST_CONSOLE_URL || process.env.X_ZOHO_CATALYST_CONSOLE_URL === origin)
-      && (!process.env.ZC_LOG_LVL || process.env.ZC_LOG_LVL === 'NONE')
-      && process.env.ZC_SECURE?.toLowerCase() !== 'override' && !process.env.DEBUG && !process.env.NODE_DEBUG
-      && process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0' && process.env.X_ZOHO_CATALYST_IS_LOCAL !== 'true'
-      && app.config === config && Object.isFrozen(config) && config.environment.toLowerCase() === 'development'
-      && config.projectId === approval.projectId && app.connections === connections && app.credential === credential
-      && credential.strictScope === true && credential.getCurrentUser() === 'admin');
+      && ready() === true && process.env.REVENUE_DESK_OFFICE_APPROVAL_SHA256 === permit);
+    checkApp();
     previous = at;
     return new Date(at).toISOString();
   }
