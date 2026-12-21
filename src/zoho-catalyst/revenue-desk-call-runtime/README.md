@@ -23,6 +23,58 @@ and the operator and observer public keys into the signed route evidence.
 Keep both keys separate from each other and from the admission and terminal
 signers. Never substitute a new route digest on an existing approval.
 
+### Prepare a reviewed After Hours Only configuration
+
+Use the [private staging step](functions/revenue_desk_call_gateway/lib/telnyx-staging.js)
+only after the original signed submission, CRM readback and
+[inactive configuration review](../revenue-leak-test-setup-form/tools/private-telnyx-inactive.js)
+have passed. Archive that exact review before any new insert. The review
+requires an empty deployment and cannot be repeated after staging.
+The original Deal stays in Setup and Authorization throughout this step.
+
+1. Pin the original Journey, four separate verification keys, the observed
+   route and the approved number lookup. Keep the original business version
+   label. Set the successor ID to `telnyx_cfg_v1_` followed by the lowercase
+   SHA-256 of the deployment ID. Use a positive internal agent revision
+   from 1 through 100000. Verify the separate Telnyx assistant reference.
+2. Reserve one UUID for approval and use it to derive the activation key
+   in the activation namespace. Supply only `binding`, `admissionKey`,
+   `terminalKey` and `staging` to the private Development composition with
+   mail in dry-run mode. Supply `operatorKey`, `observerKey`, `originalRoute`,
+   `numberLookupHash`, `idempotencyKey`, `readAuthorization`, `readRoute`
+   and an independently authenticated read-only `reader` in `staging`.
+   The reader exposes `unique` and `queryBounded`. The separate writer
+   needs `unique` and `insertUnique`.
+3. Require a fresh signed `staging_authority` for this exact stage decision.
+   Derive `reviewRef` from SHA-256 of the canonical JSON of the archived
+   `inactive_configuration_revalidated` result. Bind the original setup,
+   approval key, active authorization, reviewed number, pending transition
+   and expiry. Independently sign `staging_route` for the same route,
+   with monitoring acknowledged and forwarding off. Each reader must
+   answer its own fresh challenge. Recheck withdrawal and ownership before
+   and after each insert.
+4. Call `stage()` without arguments. Verify one successor version and one
+   deployment in Ready for Approval with Pending Internal Approval, zero
+   calls and no start, expiry or approval. Both original rows must be
+   unchanged. Capability flags on the immutable successor describe the
+   future runtime. They cannot authorize calls. Check both version pointers
+   across other deployments using the row-ID-only lookups.
+5. On a lost response, read both rows independently. Within the same
+   permitted window an exact completed pair can return
+   `AlreadyReadyForApproval` without writes. A partial pair, missing
+   evidence, competing owner or changed decision requires reconciliation.
+   Keep forwarding off. Do not invent another ID, repeat an uncertain
+   insert or delete the original setup.
+6. Only after independent readback, verify the separate manual Test
+   Authorized and Begin Setup and QA transitions in CRM. Verify the
+   business label and complete the route checks before approval.
+
+The [lifecycle tests](functions/revenue_desk_call_gateway/test/telnyx-activation.test.js)
+cover two simultaneous contenders, failures between the writes, withdrawal
+and recovery. Repeat these checks under separate permission in the isolated
+environment before connecting a line. This module installs no endpoint,
+changes no CRM fields and cannot alter forwarding.
+
 ### Record the start of an After Hours Only test
 
 The [private recorder](functions/revenue_desk_call_gateway/lib/telnyx-activation.js)

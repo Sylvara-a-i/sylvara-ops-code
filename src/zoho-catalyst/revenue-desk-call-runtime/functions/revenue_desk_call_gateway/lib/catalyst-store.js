@@ -273,7 +273,15 @@ function createStore(app, config, tables, handoff = 'batch') {
 
   async function queryBounded(table, column, value, orderColumn, limit, additional = {}) {
     tableName(table);
-    invariant((QUERY_COLUMNS.has(column) || (table === CRM_TABLE && column === 'CRM_DEAL_ID'))
+    // A different deployment can reference the same version despite having
+    // its own number and key. Only expose row IDs for this global check.
+    // Never filter away a competing owner or allow unbounded reads.
+    const reference = table === 'RevenueDeskDeployments' && table === config.tables?.DEPLOYMENT_TABLE
+      && config.environment === 'development' && config.mailMode === 'dry_run'
+      && (column === 'ACTIVE_CONFIGURATION_VERSION_ID' || column === 'APPROVED_CONFIGURATION_VERSION_ID')
+      && typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$/.test(value)
+      && arguments.length === 5 && orderColumn === 'UPDATED_AT' && limit === 2;
+    invariant((reference || QUERY_COLUMNS.has(column) || (table === CRM_TABLE && column === 'CRM_DEAL_ID'))
       && ORDER_COLUMNS.has(orderColumn)
       && Number.isSafeInteger(limit) && limit >= 1 && limit <= 100,
     'INVALID_DATASTORE_QUERY', 'Catalyst bounded query is outside the allowlist.', { httpStatus: 503 });
@@ -283,7 +291,8 @@ function createStore(app, config, tables, handoff = 'batch') {
     { httpStatus: 503 });
     const predicates = [[column, value], ...Object.entries(additional).sort()]
       .map(([candidate, expected]) => `${candidate} = ${sqlValue(expected)}`).join(' AND ');
-    const statement = `SELECT * FROM ${table} WHERE ${predicates} ORDER BY ${orderColumn} ASC, ROWID ASC LIMIT ${limit}`;
+    const projection = reference ? 'ROWID' : '*';
+    const statement = `SELECT ${projection} FROM ${table} WHERE ${predicates} ORDER BY ${orderColumn} ASC, ROWID ASC LIMIT ${limit}`;
     invariant(Buffer.byteLength(statement, 'utf8') <= MAX_STATEMENT_BYTES,
       'INVALID_DATASTORE_QUERY', 'Catalyst query is too large.', { httpStatus: 503 });
     try {
@@ -293,6 +302,9 @@ function createStore(app, config, tables, handoff = 'batch') {
       const rows = unwrapRows(result, table);
       invariant(rows.length <= limit, 'CATALYST_RESPONSE_INVALID',
         'Catalyst bounded query exceeded its requested limit.', { httpStatus: 503 });
+      if (reference) invariant(rows.every(row => Object.keys(row).length === 1
+        && typeof row.ROWID === 'string' && /^[1-9][0-9]{0,29}$/.test(row.ROWID)),
+      'CATALYST_RESPONSE_INVALID', 'Unexpected configuration ownership readback.', { httpStatus: 503 });
       return rows;
     } catch (error) {
       if (error instanceof RevenueDeskError) throw error;
