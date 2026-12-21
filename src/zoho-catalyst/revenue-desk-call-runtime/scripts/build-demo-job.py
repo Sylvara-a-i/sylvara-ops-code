@@ -69,6 +69,7 @@ LINKED_READER = "sales-demo/development-linked-operator.js"
 LINKED_ENTRY = "sales-demo/development-linked-operator-entry.js"
 PRIVATE_DISPLAY = "sales-demo/private-display-host.js"
 PRIVATE_LEAD = "sales-demo/private-lead-host.js"
+PRIVATE_FORM1 = "sales-demo/private-form1-host.js"
 LEAD_SELECTION = "sales-demo/lead-selection.js"
 ALIAS_HOST = "sales-demo/development-alias-host.js"
 ASSIGNMENT_HOST = "sales-demo/development-assignment.js"
@@ -272,9 +273,10 @@ def validate_binding(data, operator=False, progress=False, enrollment=False, mai
               "Expected a private operator and a reviewed host digest.")
         if "savedLead" in data:
             saved = data["savedLead"]
-            check(isinstance(saved, dict) and set(saved) == {"hostSha256", "receiptKeySha256", "eventKeySha256"}
+            check(isinstance(saved, dict) and set(saved) - {"form1HostSha256"} == {
+                  "hostSha256", "receiptKeySha256", "eventKeySha256"}
                   and all(isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin) for pin in saved.values())
-                  and len({data["hostSha256"], *saved.values()}) == 4, "Invalid saved Lead binding.")
+                  and len({data["hostSha256"], *saved.values()}) == len(saved) + 1, "Invalid saved Lead binding.")
         return validate_binding(data["operator"], operator=True)
     if mail_connection or reader:
         common = {"projectId", "poolId", "functionId", "jobName", "opensAt", "expiresAt"}
@@ -350,7 +352,8 @@ def private_display_host(digest):
 
 def private_source(path, digest, methods, sdk=False):
     path = safe(path)
-    label = {("resolveReader",): "display", ("resolveSelection",): "saved Lead"}.get(methods, "worker")
+    label = {("resolveReader",): "display", ("resolveSelection",): "saved Lead",
+             ("readApproval", "issueOrResume", "verifyIssued"): "Form 1 bridge"}.get(methods, "worker")
     check(path.is_file() and 0 < path.stat().st_size <= 65536, f"Missing reviewed private {label} host.")
     raw = path.read_bytes()
     check(hashlib.sha256(raw).hexdigest() == digest, f"Private {label} host differs from the reviewed source.")
@@ -471,10 +474,10 @@ def collect_sources(entry, binding, sources, allow_transport):
             if name == entry and binding is not None:
                 check(imports.count(binding) == 1, "Missing or duplicate private binding.")
             if name == entry == LINKED_ENTRY:
-                for private in ("./private-display-host.js", "./private-lead-host.js"):
+                for private in ("./private-display-host.js", "./private-lead-host.js", "./private-form1-host.js"):
                     check(imports.count(private) == 1, "Missing or duplicate private operator host.")
                     imports.remove(private)
-                # Both private modules are bound separately after the public
+                # Private modules are bound separately after the public
                 # assembly. Only the saved-Lead variant ships the resolver.
                 check(imports.count("./lead-selection") == 1, "Missing or duplicate saved Lead selector.")
                 if LEAD_SELECTION not in sources:
@@ -615,6 +618,7 @@ def main():
         modes += (args.worker,)
     validate_binding(data, *modes)
     saved_lead = args.linked_operator and "savedLead" in data
+    assisted = saved_lead and "form1HostSha256" in data["savedLead"]
     files = source_files(*modes, saved_lead=saved_lead)
     if args.linked_operator:
         verify_worker_source(files, args.revision[0])
@@ -623,6 +627,9 @@ def main():
         check(binding.is_relative_to(PRIVATE), "Keep the saved Lead binding outside the source tree.")
         lead_host = private_source(PRIVATE / "linked-operator" / "private-lead-host.js",
                                    data["savedLead"]["hostSha256"], ("resolveSelection",), sdk=True)
+    if assisted:
+        form1_host = private_source(PRIVATE / "linked-operator" / "private-form1-host.js",
+                                    data["savedLead"]["form1HostSha256"], ("readApproval", "issueOrResume", "verifyIssued"))
     if args.worker:
         check(binding.is_relative_to(PRIVATE), "Keep the worker binding outside the source tree.")
         verify_worker_source(files, data["sourceRevision"])
@@ -641,6 +648,8 @@ def main():
             files[PRIVATE_DISPLAY] = host
         if saved_lead:
             files[PRIVATE_LEAD] = lead_host
+        if assisted:
+            files[PRIVATE_FORM1] = form1_host
         _, entry, private_import, _ = package_target(*modes)
         binding_path = posixpath.normpath(posixpath.join(posixpath.dirname(entry), private_import))
     files[binding_path] = encode(data)

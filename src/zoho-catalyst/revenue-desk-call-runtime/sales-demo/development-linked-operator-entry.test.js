@@ -6,9 +6,15 @@ const { readFileSync } = require('node:fs');
 const { Readable } = require('node:stream');
 const { compileFunction } = require('node:vm');
 const { hash, EVENTS } = require('./visit-journal');
-const { createDevelopmentLinkedOperator } = require('./development-linked-operator');
+const { assistedApprovalId, createDevelopmentLinkedOperator } = require('./development-linked-operator');
 const { createLeadClaims } = require('./lead-claims');
 const { createSavedLeadSelection, savedLeadDecision } = require('./lead-selection');
+const { createSavedForm1Authority, savedForm1Decision } = require('./lead-form1-authority');
+const { fixture: issuer } =
+  require('../../revenue-leak-test-request-form/functions/revenue_leak_test_request_form/test/saved-lead-fixture');
+
+const gateway = 'https://request.development.catalystserverless.com/start/' + 'x'.repeat(32);
+const action = body => /action="[^"]*\/lead-continue">\s*<input type="hidden" name="proof" value="([a-f0-9]{64})"/.exec(body)?.[1];
 
 function tablet() {
   const user = { user_id: '10', role_details: { role_name: 'App User' }, email_id: 'owner@example.invalid',
@@ -77,7 +83,7 @@ function tablet() {
       CONTENT: JSON.stringify({ visitKey, seal: hash('unverified') }) });
     return { projectId, operator, revision, visitKey };
   };
-  state.assemble = (saved = false) => {
+  state.assemble = (saved = false, assisted = false) => {
     const load = compileFunction(readFileSync(require.resolve('./development-linked-operator-entry'), 'utf8'),
       ['module', 'require', '__dirname', 'process', 'Date']);
     const entry = {};
@@ -85,10 +91,12 @@ function tablet() {
     const options = { operator: source.binding, hostSha256: hash('fixture') };
     if (saved) options.savedLead = { hostSha256: hash('lead-host'), receiptKeySha256: hash(hash('key')),
       eventKeySha256: hash(hash('event')) };
+    if (assisted) options.savedLead.form1HostSha256 = hash(state.pinnedBridge ?? 'bridge');
     load(entry, name => {
       if (name === './linked-operator-binding.json') return options;
       if (name === 'node:fs') return { readFileSync: path => Buffer.from(path.endsWith('private-lead-host.js')
-        ? state.hostBytes ?? 'lead-host' : 'fixture') };
+        ? state.hostBytes ?? 'lead-host' : path.endsWith('private-form1-host.js') ? state.bridgeBytes ?? 'bridge' : 'fixture') };
+      if (name === './private-form1-host.js') return state.bridge;
       if (name === './private-display-host.js') return Object.freeze({ resolveReader: source.resolveReader });
       if (name === './private-lead-host.js') return Object.freeze({ resolveSelection(...args) {
         state.selections.push(args);
@@ -96,7 +104,7 @@ function tablet() {
       } });
       if (name === './lead-selection') return {
         createSavedLeadSelection: settings => createSavedLeadSelection(settings, transport.ready) };
-      if (name === './development-linked-operator') return {
+      if (name === './development-linked-operator') return { assistedApprovalId,
         createDevelopmentLinkedOperator: reader => createDevelopmentLinkedOperator(reader, saved
           ? { ...transport, insertClaim: transport.insertVisit } : transport) };
       if (name === 'zcatalyst-sdk-node') return { initialize() {
@@ -107,8 +115,8 @@ function tablet() {
     }, __dirname, { env: source.env }, { now: source.now });
     state.entry = entry.exports;
   };
-  state.select = async () => {
-    state.assemble(true);
+  state.select = async (assisted = false) => {
+    state.assemble(true, assisted);
     const page = await state.page('/prepare');
     state.reviewPath = /href="([^"]+)">Review saved Lead/.exec(page.body)[1];
     const fields = { Company: 'Harbor Plumbing, LLC', Normal_Business_Hours: '24/7',
@@ -130,6 +138,30 @@ function tablet() {
       audit(target) { state.reads.push(target); return state.fresh ?? saved; } });
     const claims = createLeadClaims({ enabled: true, env: source.env, projectId, auditor, writer: app(),
       keySecret: claimKey, timeoutMs: 1000 }, { ready: transport.ready, insert: transport.insertVisit });
+    if (assisted) {
+      saved.target.orgHash = hash('111222333');
+      launch.form1 = { destinationDigest: hash(gateway) };
+      launch.form1.approvalId = assistedApprovalId(launch, hash('bridge'));
+      const worker = state.worker = issuer(launch, gateway);
+      worker.options.attempts = claims;
+      worker.options.readAuthority = (ref, signal) => state.authority().readAuthority(ref, signal);
+      const client = worker.open();
+      state.selection = Object.freeze({ ...state.selection, read: client.read, audit: client.audit });
+      state.bridge = Object.freeze({ enabled: true, accessPage: gateway,
+        readApproval: (...args) => state.authority ? state.authority().readApproval(...args) : [],
+        issueOrResume: client.issueOrResume, verifyIssued: worker.open().verifyIssued });
+      state.approve = async () => {
+        const permission = { purpose: 'assisted_form1', status: 'verified_active', launch: structuredClone(launch),
+          revision: rows[2].REVISION_KEY, visitClaim: JSON.parse(rows[1].CONTENT).content,
+          issuedAt: state.at, expiresAt: state.at + 120000 };
+        const approval = { owner: '00000000-0000-4000-8000-000000000002', permit: structuredClone(worker.options.permit), permission };
+        const settings = { enabled: true, env: source.env, auditor: app(), review: approval, keySecret: state.selection.keySecret,
+          claimKey, decisionKey: hash('decision'), authorize: state.selection.authorize, selectionKey,
+          selectionOwner: review.owner, now: source.now, timeoutMs: 1000 };
+        state.authority = () => createSavedForm1Authority(settings, transport.ready);
+        assert.equal(await claims.reserve(savedForm1Decision(approval, settings.decisionKey, 'approve')), 'inserted');
+      };
+    }
     state.decision = action => claims.reserve(savedLeadDecision(review, selectionKey, action));
     assert.equal(await state.decision('select'), 'inserted');
   };
@@ -168,6 +200,92 @@ test('a lazy reader cannot enable a raw Lead resolver without the distinct revie
     assert.throws(() => createDevelopmentLinkedOperator({ ...source, savedLead }));
   }
   assert.equal(typeof createDevelopmentLinkedOperator({ ...source, savedLead: Object.freeze(pins) }), 'function');
+});
+
+async function assistedVisit() {
+  const t = tablet();
+  await t.select(true);
+  const prepared = await prefilled(t);
+  assert.equal((await t.page('/start', { ...start, proof: prepared.proof })).statusCode, 303);
+  assert.equal(action((await t.page('/request')).body), undefined);
+  await t.approve();
+  t.assemble(true, true);
+  const request = await t.page('/request');
+  const proof = action(request.body);
+  assert.ok(proof);
+  const display = /href="([^"]+\/display\/[a-f0-9]{64})"/.exec(request.body)[1];
+  const before = t.selections.length;
+  assert.doesNotMatch((await t.page(display)).body, /lead-continue|journeyToken/);
+  assert.equal(t.selections.length, before);
+  assert.equal(t.worker.puts + t.worker.inserts, 0);
+  t.submit = () => t.page('/lead-continue', { proof });
+  t.stop = async () => t.page('/stop', { proof: (await t.page('/prepare')).proof });
+  return t;
+}
+
+test('the assembled assisted entry opens one approved Form 1 session for the original Lead across restarts', async () => {
+  const t = await assistedVisit();
+  t.assemble(true, true);
+  const response = await t.submit();
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers['Referrer-Policy'], 'no-referrer');
+  const token = /#journeyToken=([\w-]{43})/.exec(response.body)?.[1];
+  assert.ok(token && response.body.includes(gateway));
+  assert.ok(!JSON.stringify([t.rows, t.worker.rows]).includes(token));
+  assert.equal(t.worker.record.id, t.selection.review.launch.saved.target.leadId);
+  assert.equal(t.worker.rows[0].INTAKE_SUBMISSION_ID, t.worker.record.Intake_Submission_ID);
+  t.assemble(true, true);
+  assert.equal((await t.submit()).statusCode, 409);
+  assert.equal(action((await t.page('/request')).body), undefined);
+  assert.equal(t.worker.puts, 1);
+  assert.equal(t.worker.inserts, 1);
+});
+
+test('the assembled entry requires the same selected bridge before Start and after a restart', async () => {
+  const unapproved = tablet();
+  await unapproved.select();
+  unapproved.assemble(true, true);
+  assert.equal((await unapproved.page(unapproved.reviewPath)).statusCode, 409);
+  const t = tablet();
+  await t.select(true);
+  t.assemble(true);
+  assert.equal((await t.page(t.reviewPath)).statusCode, 409);
+  t.assemble(true, true);
+  const prepared = await prefilled(t);
+  t.bridgeBytes = 'changed';
+  assert.equal((await t.page('/start', { ...start, proof: prepared.proof })).statusCode, 409);
+  assert.equal(t.rows.length, 1);
+  const active = await assistedVisit();
+  active.pinnedBridge = active.bridgeBytes = 'another reviewed bridge';
+  active.assemble(true, true);
+  const held = await active.page('/request');
+  assert.match(held.body, /Harbor Plumbing LLC/);
+  assert.equal(action(held.body), undefined);
+  assert.equal((await active.submit()).statusCode, 409);
+  assert.equal((await active.stop()).statusCode, 303);
+  assert.equal(active.worker.puts + active.worker.inserts, 0);
+});
+
+test('a stopped or withdrawn visit and a lost reply never permit another Form 1 attempt', async () => {
+  for (const reason of ['stop', 'withdraw', 'lost']) {
+    const t = await assistedVisit();
+    if (reason === 'stop') assert.equal((await t.stop()).statusCode, 303);
+    if (reason === 'withdraw') assert.equal(await t.decision('withdraw'), 'inserted');
+    if (reason === 'lost') {
+      const issue = t.bridge.issueOrResume;
+      t.bridge = Object.freeze({ ...t.bridge, async issueOrResume(...args) {
+        await issue(...args);
+        throw new Error('lost reply');
+      } });
+    }
+    const held = await t.submit();
+    assert.ok(held.statusCode >= 400);
+    assert.doesNotMatch(held.body, /journeyToken/);
+    t.assemble(true, true);
+    assert.equal((await t.submit()).statusCode, 409);
+    assert.equal(t.worker.puts, Number(reason === 'lost'));
+    assert.equal(t.worker.inserts, Number(reason === 'lost'));
+  }
 });
 
 test('the optional entry rechecks the saved selection on cold requests and scopes display independently', async () => {
