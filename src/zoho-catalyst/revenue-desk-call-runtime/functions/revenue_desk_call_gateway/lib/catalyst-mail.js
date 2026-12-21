@@ -34,7 +34,7 @@ function html(value) {
     .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 }
 
-function messageContent(payload) {
+function messageContent(payload, { reviewOnly = false } = {}) {
   if (payload.notificationPayloadVersion === 2) {
     const localTime = new Intl.DateTimeFormat('en-US', {
       timeZone: payload.timeZone, dateStyle: 'medium', timeStyle: 'long',
@@ -42,15 +42,16 @@ function messageContent(payload) {
     const rows = [
       ['Business', payload.businessName], ['Business follow-up owner', payload.followUpOwner],
       ['Caller name', payload.callerName],
-      ['Confirmed callback number', payload.callbackNumberConfirmed === true
-        ? payload.callbackNumber : 'Unknown — do not infer from caller ID'],
+      reviewOnly ? ['Callback', 'No callback requested'] : ['Confirmed callback number',
+        payload.callbackNumberConfirmed === true ? payload.callbackNumber : 'Unknown — do not infer from caller ID'],
       ['New / existing customer', payload.customerType], ['City / ZIP', payload.cityOrZip],
       ['Issue', payload.issueSummary], ['Urgency', payload.urgency],
       ['Requested person', payload.specificPersonRequested],
       ['Call time', `${localTime} (${payload.timeZone}); UTC: ${payload.callTimestamp}`],
       ['Classification', payload.callOutcome], ['Human next action', payload.nextAction],
     ];
-    return `<p>Seven-Day Free Test — Development callback request.</p><table>${rows.map(([label, value]) => (
+    const kind = reviewOnly ? 'office review' : 'callback request';
+    return `<p>Seven-Day Free Test — Development ${kind}.</p><table>${rows.map(([label, value]) => (
       `<tr><th align="left">${html(label)}</th><td>${html(value || 'Unknown / not provided')}</td></tr>`
     )).join('')}</table><p>This is a request for human review, not an appointment, dispatch, transfer or guaranteed response. Mail-provider acceptance does not prove inbox delivery, acknowledgment or a completed callback.</p>`;
   }
@@ -165,4 +166,4 @@ class CatalystMailAdapter {
   }
 }
 
-module.exports = { CatalystMailAdapter, messageContent, TEMPLATE_VERSION, HANDOFF_TEMPLATE_VERSION };
+module.exports = { CatalystMailAdapter, messageContent, validateHandoffPayload, TEMPLATE_VERSION, HANDOFF_TEMPLATE_VERSION };

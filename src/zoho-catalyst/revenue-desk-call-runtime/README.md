@@ -339,6 +339,39 @@ that the original count survives while report preparation remains blocked.
 If the dispute write itself cannot be verified, stop report processing and
 reconcile both source journals manually. A missing row cannot prove agreement.
 
+### Private office review
+
+Use the private terminal reader with the existing signed intake pair,
+`requestKindRequired` enabled and a separate `readOfficeRequest` reader.
+Keep Mail in dry-run mode. No public route or sender consumes this draft.
+
+1. In an approved synthetic run, retain the final confirmed details in
+   the protected source. After disconnect and before signing, use
+   `officeReferences` with the actual scope, admission and terminal digests,
+   confirmation time and a fresh random 32-byte nonce in lowercase hex.
+   Include the caller name, confirmed E.164 number, short issue and optional
+   requested person (null if absent). Keep the three text fields free of
+   digits, links and sensitive details. Independently confirm the callback
+   and both references. Never retrofit an old request with a new number.
+2. Settle and record the request first. The private reader must match
+   scope, admission and both references and return exactly one
+   `{ challenge, details }` for the fresh challenge. Run
+   `prepareOfficeHandoff()` twice, including a lost insert response.
+   Read back one `telnyx_office` owner for that admission. Its
+   `pending_review` state proves preparation only. Verify that the
+   request count stayed fixed and no notification or contact data
+   entered the reporting rows.
+3. Call `takeOfficeDraft(result)` once in the same private process. Verify
+   the approved destination and final number. For internal review, verify
+   the number is absent. A copied result, second read, changed approval,
+   Stop, dispute or substituted details must withhold the draft. The
+   operator can repeat preparation against fresh evidence for the same
+   owner. The draft grants no dispatch authority.
+4. On a mismatch, disable this reader, preserve the owner and original
+   signed evidence, and reconcile privately. Before enabling delivery,
+   qualify a separate exclusive send claim, independent inbox receipt
+   and human acknowledgment. Keep callback completion separate.
+
 **Connected calls without a request.** Use a separate `recordDisposition()`
 composition with the original admission and terminal readers plus
 `readDisposition` and `readDispositionConfirmation`. The terminal and admission

@@ -1,5 +1,22 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Consent timing and private office review
+
+**Source tested.** The demo owner now binds consent to both the exact
+Gather operation and its opening time. Changed timing or an old admission
+holds the call for review. The free-test owner can prepare one private
+[office draft](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#private-office-review)
+from an already verified After-Hours request. The alert distinguishes a
+requested callback from internal review. A correction, Stop or changed
+activation withholds private details. The reporting records contain
+only commitments to those details.
+
+**Installation and acceptance held.** Keep practice isolated. Confirm
+carrier evidence and the pinned assistant on the approved route. The
+office owner still needs the protected source, independent confirmation,
+authorized send, independent receipt and separate human acknowledgment.
+A saved draft proves none of those effects.
+
 ## December 20, 2026 — Protect a request during recovery
 
 **Source tested.** The demo owner reproduced a stale notification when
