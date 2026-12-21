@@ -1518,15 +1518,34 @@ not grant permission to create an assistant, attach a number or call.
    does not guarantee a carrier disconnect. Require separate hang-up
    evidence and a working cutoff.
 3. For a separately authorized setup, collect the complete route resources
-   independently. Use `reviewedRouteConfigurationDigest(keySecret, resources, input, candidate)`
-   for a new assignment or voice approval. Supply the original private
+   independently. Await `reviewDevelopmentRoute(keySecret, resources, input, candidate, settings)`
+   for a new assignment or voice review. Supply the original private
    input and the proposed route fields including the exact assistant ID,
    version, timing budgets and template digest. The helper compares
    **both** reads with the prepared fields before returning a digest. It
    permits changing tool order, an omitted synchronous default and the
    separately checked generated phone application ID. Inspect additional
    provider settings privately. Never copy a read into the expected input.
-4. Check that changing the same wording, voice or tool reference in both
+4. Leave all three result fields off the candidate. Provide a trusted
+   clock (`now` in milliseconds), one deadline (`timeoutMs` up to 10 seconds)
+   and a separate, authorized, read-only Development `connection` with
+   a fixed account, connection ID, expiry and no retries. Its authenticated
+   `fetch` must enforce those limits and expose the actual URL, redirect
+   status, headers and raw response stream. In `settings.expected` bind
+   `accountRef`, `connectionId`, `noticeVersion`, `noticeMediaName`,
+   `contentType`, `updatedAt`, `byteLength` and `sha256` to the independently
+   approved release. Calculate length and hash from the reviewed local
+   audio, never from the download being checked.
+5. The [notice check](../scripts/review-demo-notice.js) compares the
+   named media metadata before and after one [binary download](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/media.ts#L63-L131).
+   Compare the returned hash to the approved original. Changing one byte
+   in a local test or changing either metadata read must stop review.
+   A matching digest only identifies the file at review time. The name
+   is mutable. Recheck before use and separately prove full playback,
+   fresh consent and the actual assistant version. Never fetch audio in
+   the inbound call path. The synchronous digest helper is for synthetic
+   fixtures only.
+6. Check that changing the same wording, voice or tool reference in both
    reads stops review. Recheck the approved configuration from a new worker,
    including the independent default-resource inventories below. Reject
    unknown settings or missing evidence. Keep the number disconnected,

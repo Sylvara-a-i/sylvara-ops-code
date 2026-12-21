@@ -66,7 +66,7 @@ function assistantCreateBody(input) {
 // A digest of two matching reads alone could pin the wrong private wording
 // or voice. Compare both to the operator's original request before returning
 // the existing route digest. This produces no authority to handle a call.
-function reviewedRouteConfigurationDigest(keySecret, resources, input, candidate) {
+function compareConfiguration(keySecret, resources, input, candidate) {
   try {
     const { tools, telephony_settings: phone, ...prepared } = assistantCreateBody(input);
     check(typeof keySecret === 'string' && keySecret.length >= 32
@@ -96,4 +96,27 @@ function reviewedRouteConfigurationDigest(keySecret, resources, input, candidate
   }
 }
 
-module.exports = { assistantCreateBody, reviewedRouteConfigurationDigest };
+// Preserve synchronous fixture comparisons. A Development pin must also
+// review the hosted audio and cannot inherit a previous verification flag.
+function reviewedRouteConfigurationDigest(keySecret, resources, input, candidate) {
+  if (candidate?.mode !== 'offline_synthetic_v04') throw new Error('Development requires an independent notice review.');
+  return compareConfiguration(keySecret, resources, input, candidate);
+}
+
+async function reviewDevelopmentRoute(keySecret, resources, input, candidate, settings) {
+  try {
+    check(['development_assignment_v04', 'development_voice_v04'].includes(candidate.mode)
+      && !['noticeSha256', 'noticeBytesVerified', 'configurationDigest'].some(key => Object.hasOwn(candidate, key)));
+    const configurationDigest = compareConfiguration(keySecret, resources, input, candidate);
+    const original = structuredClone({ resources, input, candidate });
+    const unchanged = () => isDeepStrictEqual(original, { resources, input, candidate });
+    const { verifyNotice } = require('./review-demo-notice');
+    const noticeSha256 = await verifyNotice(settings, original.candidate, original.resources.media, unchanged);
+    check(unchanged());
+    return Object.freeze({ configurationDigest, noticeSha256, noticeBytesVerified: true });
+  } catch {
+    throw new Error('Demo notice review unavailable.');
+  }
+}
+
+module.exports = { assistantCreateBody, reviewedRouteConfigurationDigest, reviewDevelopmentRoute };
