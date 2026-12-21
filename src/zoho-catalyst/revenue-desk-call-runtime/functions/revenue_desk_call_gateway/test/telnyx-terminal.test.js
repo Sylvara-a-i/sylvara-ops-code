@@ -3289,6 +3289,29 @@ test('office handoff reopens one private urgent draft across workers without a s
   assert.equal(officeRows(f).length, 1);
 });
 
+test('office handoff keeps one request owner across different calls and changed details', async () => {
+  const { f, details, refs, prepare } = await officeFixture();
+  await prepare();
+  await f.connected(2);
+  f.clock.value += 1000;
+  const candidate = f.candidate(2);
+  const [{ facts: connection }] = await candidate.readTerminal();
+  const context = { scope: id(canonicalJson(candidate.binding)), admissionDigest: connection.admissionDigest,
+    terminalDigest: id(canonicalJson(connection)), confirmedAt: connection.connectedAt + 500 };
+  const newer = { ...details, issueSummary: 'Updated water heater problem', callbackNumber: '+12025550107' };
+  const second = { ...officeReferences(context, newer), requestKind: refs.requestKind };
+  assert.notEqual(second.callbackRef, refs.callbackRef);
+  const duplicate = intakeInput(f, 2, { intake: second, confirmation: second });
+  await assert.rejects(intakeService(f, duplicate).recordIntake(), evidenceHeld);
+  assert.equal(second.requestRef, refs.requestRef);
+  assert.notEqual(officeReferences({ ...context, scope: id('other') }, newer).requestRef, refs.requestRef);
+  assert.notEqual(officeReferences(context, { ...newer, nonce: id('different') }).requestRef, refs.requestRef);
+  assert.equal(f.deployment.HANDLED_COUNT, 2);
+  assert.equal(requestOwners(f).length, 1);
+  assert.equal(officeRows(f).length, 1);
+  assert.equal(f.calls[1].OUTCOME, 'unresolved');
+});
+
 test('office handoff distinguishes an office review from permission to call back', async () => {
   const { prepare, details } = await officeFixture({ customerType: 'existing', requestedAction: 'information' });
   const pending = await prepare();

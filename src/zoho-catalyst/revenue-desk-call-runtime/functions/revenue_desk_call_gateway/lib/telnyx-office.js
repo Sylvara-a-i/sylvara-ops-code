@@ -29,10 +29,14 @@ function officeReferences({ scope, admissionDigest, terminalDigest, confirmedAt 
   requireOffice(safeLine(callerName, 96) && safeLine(issueSummary, 240)
     && (specificPersonRequested === null || safeLine(specificPersonRequested, 96))
     && !containsObviousSensitiveData([callerName, issueSummary, specificPersonRequested]));
-  const binding = [scope, admissionDigest, terminalDigest, confirmedAt];
-  const callbackRef = keyedDigest(nonce, 'telnyx-office-callback/1', [...binding, callbackNumber]);
-  const requestRef = keyedDigest(nonce, 'telnyx-office-request/1', [...binding, callbackRef,
-    canonicalJson({ callerName, issueSummary, specificPersonRequested })]);
+  // A second call or a correction still belongs to the original request.
+  // Bind mutable details to the independently confirmed callback, keeping
+  // the unique request claim stable for this deployment and source nonce.
+  const requestRef = keyedDigest(nonce, 'telnyx-office-request/1', [scope]);
+  const callbackRef = keyedDigest(nonce, 'telnyx-office-callback/1', [
+    scope, requestRef, admissionDigest, terminalDigest, confirmedAt, callbackNumber,
+    canonicalJson({ callerName, issueSummary, specificPersonRequested }),
+  ]);
   return Object.freeze({ requestRef, callbackRef });
 }
 

@@ -348,7 +348,10 @@ Keep Mail in dry-run mode. No public route or sender consumes this draft.
 1. In an approved synthetic run, retain the final confirmed details in
    the protected source. After disconnect and before signing, use
    `officeReferences` with the actual scope, admission and terminal digests,
-   confirmation time and a fresh random 32-byte nonce in lowercase hex.
+   confirmation time and a random 32-byte nonce in lowercase hex. Assign
+   it once to the source request. Reuse that nonce across retries, corrections
+   and later calls for the same request. Confirm a second call still counts
+   as a call and cannot claim the same request as a new opportunity.
    Include the caller name, confirmed E.164 number, short issue and optional
    requested person (null if absent). Keep the three text fields free of
    digits, links and sensitive details. Independently confirm the callback
