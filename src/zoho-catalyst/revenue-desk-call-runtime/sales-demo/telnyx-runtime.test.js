@@ -7225,6 +7225,90 @@ test('an incomplete handoff cannot fall back to an inline request or Mail send',
   }
 });
 
+test('the final signed settlement permit cannot hide a privacy stop from a second worker', async t => {
+  for (const edge of ['request', 'Mail', 'Mail with missing block']) {
+    await t.test(edge, async child => {
+      const { f, decision, done, finish, pickup, post, voice, scheduler } = await pendingSettlement(child, 'hangup');
+      const request = edge === 'request';
+      const fallback = edge === 'Mail with missing block';
+      let reads = 0, warning;
+      async function warn() {
+        // Both paths read the permit before rechecking authority and again
+        // afterward. Inject the signed veto during the second read.
+        if (!f.provider.rows.has(pickup) || ++reads !== 2) return;
+        delete decision.onQuery;
+        if (fallback) f.provider.state.rejectKind = 'call_progress';
+        try {
+          warning = await post(f.tool({ sensitive_data_detected: true }), {
+            path: '/final-intake', voice: voice.open(),
+          });
+        } finally { delete f.provider.state.rejectKind; }
+      }
+      if (request) decision.onQuery = warn;
+      else f.state.mailLookup = () => { decision.onQuery = warn; };
+      await finish();
+      await done;
+      assert.equal(warning, 409);
+      const veto = await f.provider.open().readProgress({ callKey: f.state.confirmation.callKey, stage: 'blocked' });
+      assert.ok(veto);
+      assert.equal(veto.sessionStopped === true, fallback);
+      assert.deepEqual(scheduler.closes, [['failure']]);
+      assert.equal(await voice.open().reconcileTerminal(), 'hold');
+      for (const kind of ['request', 'notification']) {
+        assert.equal(f.provider.state.attempts.filter(k => k === kind).length, request ? 0 : 1);
+      }
+      assert.equal(f.state.submitted.length, 0);
+    });
+  }
+});
+
+test('the final privacy lookup preserves the permit window, withdrawal and dispatch Stop', async t => {
+  for (const edge of ['expiry', 'withdrawal', 'Mail Stop', 'late permit']) {
+    await t.test(edge, async child => {
+      const worker = await unassignedWorker(child, undefined, true);
+      const { f } = worker;
+      const voice = privateVoice(worker);
+      const client = managedInventory(worker, voice, 'development_voice_v04');
+      const expiresAt = NOW + 15_000;
+      voice.settings.mail.approval = Object.freeze({ ...voice.settings.mail.approval, expiresAt });
+      voice.permit.expiresAt = expiresAt;
+      const decision = signedDecision(voice);
+      captureVoiceTransport(child, f, undefined, [client]);
+      worker.voice = voice.open();
+      const { post, terminal } = await callbackRequest(child, { worker, aliasOnly: true, deferTerminal: true });
+      let reads = 0, changed = false;
+      const mail = edge === 'Mail Stop';
+      function changeDuringLookup() {
+        if (++reads !== 2) return;
+        const { callKey } = f.state.confirmation;
+        const blocked = createEffectRows(keySecret).callOperation('101', 'progress/blocked', callKey);
+        f.provider.state.onRead = key => {
+          if (key !== blocked) return;
+          delete f.provider.state.onRead;
+          changed = true;
+          if (edge === 'expiry') f.state.at = expiresAt;
+          else if (edge === 'withdrawal') decision.withdraw();
+          else if (mail) decision.stopped = true;
+          else {
+            const tick = performance.now.bind(performance);
+            let elapsed = voice.settings.timeoutMs * 0.6;
+            child.mock.method(performance, 'now', () => tick() + elapsed);
+            decision.onQuery = () => { reads++; elapsed *= 2; };
+          }
+        };
+      }
+      if (mail) f.state.mailLookup = () => { decision.onQuery = changeDuringLookup; };
+      else decision.onQuery = changeDuringLookup;
+      const status = await post(terminal);
+      assert.ok(changed);
+      assert.equal(f.provider.state.attempts.filter(k => k === 'request').length, mail ? 1 : 0);
+      assert.equal(f.state.submitted.length, 0);
+      assert.equal(status, 409);
+      assert.equal(reads, edge === 'expiry' ? 2 : 3);
+    });
+  }
+});
+
 test('signed terminal Job pickup does not override later withdrawal before a request or Mail send', async t => {
   for (const edge of ['request', 'Mail', 'request owner', 'Mail owner', 'Mail scheduler']) {
     await t.test(edge, async child => {
