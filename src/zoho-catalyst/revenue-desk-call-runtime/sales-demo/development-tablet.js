@@ -23,6 +23,7 @@ if (review) {
 if (form) {
   const { companyName: company, services, serviceArea, hours } = form.elements;
   const picker = form.querySelector('[data-picker]');
+  let edited;
   function selectScenario(option) {
     // A practice scenario can suggest services. It never supplies or
     // replaces a business fact from CRM, including an intentionally blank one.
@@ -36,22 +37,28 @@ if (form) {
       company.value = company.defaultValue = option.dataset.company;
     }
     const choices = option.dataset.services.split(', ');
+    const { trade } = option.dataset;
+    if (edited?.trade !== trade) edited = undefined;
     const boxes = [];
+    const selected = () => choices.filter((_, i) => boxes[i].checked);
     const labels = choices.map((value, index) => {
       const label = document.createElement('label');
       const box = document.createElement('input');
       boxes.push(box);
       box.type = 'checkbox';
-      box.checked = index < 2;
+      box.checked = index === 0 || (edited ? edited.services.includes(value) : index === 1);
       box.disabled = index === 0;
       box.addEventListener('change', () => {
-        services.value = choices.filter((_, i) => boxes[i].checked).join(', ');
+        // Only an operator edit commits the checked set. A scenario's
+        // required service must not persist as a choice on switch-back.
+        edited = { trade, services: selected() };
+        services.value = edited.services.join(', ');
       });
       label.append(box, value + (index === 0 ? ' (required)' : ''));
       return label;
     });
     picker.querySelector('div').replaceChildren(...labels);
-    services.value = choices.slice(0, 2).join(', ');
+    services.value = selected().join(', ');
     services.type = 'hidden';
     services.parentElement.hidden = true;
     picker.hidden = false;
@@ -234,9 +241,10 @@ function prepare(base, proof, closed, leadDefaults, reviewPath) {
     services: first.required + ', ' + first.extra, serviceArea: '00010, 00011' };
   if (!['preset', 'companyName', 'hours', 'services', 'serviceArea'].every(key => typeof values?.[key] === 'string')
     || (values.preset && !Object.hasOwn(scenarios, values.preset))) throw new Error('Visit details unavailable.');
-  const presets = Object.entries(scenarios).map(([id, { label, company, required, extra, optional }], i) =>
+  const presets = Object.entries(scenarios).map(([id, { label, company, trade, required, extra, optional }], i) =>
     `<label><input name="preset" type="radio" value="${id}" data-company="${fromLead ? '' : escape(company)}"
-      data-services="${escape([required, extra, optional].filter(Boolean).join(', '))}"${values.preset === id ? ' checked' : ''}${fromLead && !i ? ' required' : ''}><span>${label}</span></label>`).join('');
+      data-services="${escape([required, extra, optional].filter(Boolean).join(', '))}"${fromLead ? '' : ' data-trade="' + escape(trade) + '"'}
+      ${values.preset === id ? ' checked' : ''}${fromLead && !i ? ' required' : ''}><span>${label}</span></label>`).join('');
   const status = closed === 'stopped' ? 'Visit stopped. No visit is active.'
     : closed === 'expired' ? 'The previous visit expired. No visit is active.' : '';
   const description = fromLead

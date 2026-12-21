@@ -75,6 +75,15 @@ operator can expand a fictional practice script for an unassigned visit.
 It must disappear on Clean display, on a held or linked visit and on expiry.
 The caller example grants no permission and supplies no request evidence.
 
+**Service corrections.** On Slow drain, clear Fixtures and choose Water
+heaters. Switch to Water heater leak and back. Drains and Water heaters
+must stay checked, with only the scenario service locked. Clear Water
+heaters, switch to its scenario and return. Only Drains should remain.
+Changing to No cooling must load the cooling and heating defaults.
+For a saved visit check the exact selection in Operations, stop once
+and confirm the next blank setup uses fresh defaults. When working from
+a Lead, verify a scenario switch never overwrites its prefilled services.
+
 **Timing a visit.** Open Prepare again just before each trial. Start a
 fictional visit and open Operations. **Prepare to Start · server** measures
 from issuing that form to handling its valid Start. It includes time spent
