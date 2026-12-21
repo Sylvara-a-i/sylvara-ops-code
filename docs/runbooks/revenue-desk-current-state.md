@@ -1,5 +1,17 @@
 # Revenue Desk Current Delivery State
 
+## December 21, 2026 — Verify the consent recording before a demo route review
+
+**Demo owner.** The [private review](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#prepare-and-compare-the-private-assistant)
+compares the approved audio with one bounded media download between
+two matching metadata reads. An existing verification flag, a changed
+recording or an expired grant stops review. Preserve the approved
+original separately. The same media name can be used for a replacement.
+
+**Held.** Confirm account access, cost, response format and actual notice
+playback before any phone test. This review grants no route access and
+provides no evidence of a caller's consent.
+
 ## December 21, 2026 — Keep corrected services when changing practice scenarios
 
 **Demo owner.** The [tablet form](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-tablet.js)

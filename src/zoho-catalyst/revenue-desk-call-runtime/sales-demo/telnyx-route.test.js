@@ -25,6 +25,145 @@ function reviewInput() {
   };
 }
 
+function noticeReview(mode = 'development_assignment_v04') {
+  const { approval, resources, state } = setup({ mode });
+  const { assistantCreateBody, reviewDevelopmentRoute } = require('../scripts/build-demo-assistant');
+  const input = reviewInput();
+  delete approval.noticeBytesVerified;
+  delete approval.noticeSha256;
+  delete approval.configurationDigest;
+  approval.webhookUrl = resources.application.webhook_event_url = input.origin + '/server/demo_voice/admit';
+  for (const row of [resources.assistant, resources.version]) {
+    Object.assign(row, structuredClone(assistantCreateBody(input)));
+    for (const tool of row.tools) tool.shared = false;
+  }
+  const audio = Buffer.from('synthetic file bytes only');
+  const expected = { accountRef, connectionId: 'media-review', noticeVersion: approval.noticeVersion,
+    noticeMediaName: resources.media.media_name, contentType: resources.media.content_type,
+    updatedAt: resources.media.updated_at, byteLength: audio.length,
+    sha256: require('node:crypto').createHash('sha256').update(audio).digest('hex') };
+  const url = 'https://api.telnyx.com/v2/media/' + expected.noticeMediaName;
+  const calls = [];
+  const connection = { enabled: true, readOnly: true, retries: 0, accountRef, environment: 'Development',
+    connectionId: expected.connectionId, expiresAt: approval.expiresAt, async fetch(target, init) {
+      calls.push(target);
+      const media = calls.length === 2;
+      assert.equal(target, url + (media ? '/download' : ''));
+      assert.equal(init.method, 'GET');
+      assert.equal(init.redirect, 'error');
+      assert.equal(init.cache, 'no-store');
+      assert.equal(init.headers.accept, media ? 'application/octet-stream' : 'application/json');
+      assert.equal(init.headers['accept-encoding'], 'identity');
+      assert.ok(init.signal instanceof AbortSignal);
+      const data = media ? audio : Buffer.from(JSON.stringify({ data: resources.media }));
+      const reply = { url: target, status: 200, redirected: false,
+        headers: new Headers({ 'content-type': init.headers.accept, 'content-length': String(data.length) }),
+        body: new Response(data).body };
+      return state.reply?.(reply, calls.length, init) ?? reply;
+    } };
+  const settings = { connection, now: () => state.at, timeoutMs: 1500, expected };
+  return { approval, resources, audio, calls, connection, input, settings, expected, state, url,
+    verify: () => reviewDevelopmentRoute(keySecret, resources, input, approval, settings) };
+}
+
+test('the private Development review hashes the approved notice between two matching metadata reads', async () => {
+  for (const mode of ['development_assignment_v04', 'development_voice_v04']) {
+    const f = noticeReview(mode);
+    f.expected.noticeVersion = f.approval.noticeVersion = 'notice-1.2';
+    f.state.reply = (reply, n) => {
+      if (n !== 2) return;
+      if (mode === 'development_voice_v04') {
+        reply.headers.set('content-type', 'audio/wav');
+        reply.headers.delete('content-length');
+      }
+      reply.body = new ReadableStream({ start(c) {
+        c.enqueue(f.audio.subarray(0, 4)); c.enqueue(f.audio.subarray(4)); c.close();
+      } });
+    };
+    const result = await f.verify();
+    assert.deepEqual(f.calls, [f.url, f.url + '/download', f.url]);
+    assert.ok(Object.isFrozen(result));
+    assert.deepEqual(result, { configurationDigest: routeConfigurationDigest(keySecret, f.resources),
+      noticeSha256: f.expected.sha256, noticeBytesVerified: true });
+    assert.equal(f.approval.noticeBytesVerified, undefined);
+    assert.throws(() => require('../scripts/build-demo-assistant').reviewedRouteConfigurationDigest(
+      keySecret, f.resources, f.input, { ...f.approval, ...result }));
+  }
+});
+
+test('private notice verification refuses unbound reviews and prefilled evidence before any GET', async () => {
+  for (const change of [
+    f => { f.approval.noticeBytesVerified = true; }, f => { f.approval.noticeSha256 = f.expected.sha256; },
+    f => { f.expected.noticeVersion = f.approval.noticeVersion = '_invalid'; },
+    f => { f.expected.accountRef = f.connection.accountRef = f.approval.accountRef = '_invalid'; },
+    f => { f.approval.mode = 'development_receipt_v04'; }, f => { f.approval.observedAt = f.state.at + 1; },
+    f => { f.expected.noticeVersion = 'other'; }, f => { f.expected.noticeMediaName = 'other.wav'; },
+    f => { f.expected.updatedAt = '2025-10-01T00:00:00Z'; }, f => { f.expected.contentType = 'audio/mp3'; },
+    f => { f.expected.sha256 = 'invalid'; }, f => { f.expected.byteLength = 0; },
+    f => { f.expected.byteLength = 20 * 1024 * 1024; }, f => { f.connection.environment = 'Production'; },
+    f => { f.connection.readOnly = false; }, f => { f.connection.accountRef = 'other'; },
+    f => { f.connection.retries = 1; }, f => { f.connection.connectionId = 'other'; },
+    f => { f.input.instructions += ' changed'; }, f => { f.settings.timeoutMs = 0; },
+    f => { f.state.at = f.approval.expiresAt; },
+    f => { f.resources.media.media_name = f.expected.noticeMediaName = f.approval.noticeMediaName = '../other'; },
+  ]) {
+    const f = noticeReview();
+    change(f);
+    await assert.rejects(f.verify(), { message: 'Demo notice review unavailable.' });
+    assert.equal(f.calls.length, 0);
+  }
+});
+
+test('a partial, changed, redirected or inaccessible notice cannot authorize the original route', async () => {
+  for (const change of [
+    r => { r.url += '?other'; }, r => { r.url = ''; }, r => { r.status = 206; }, r => { r.redirected = true; },
+    r => r.headers.set('content-encoding', 'gzip'), r => r.headers.set('content-range', 'bytes 0-1/2'),
+    r => r.headers.set('content-length', '9999'), r => r.headers.set('content-type', 'audio/mp3'),
+    r => { r.body = new Response('truncated').body; }, (r, f) => { r.body = new Response(Buffer.alloc(f.audio.length)).body; },
+    (r, f) => { r.body = new Response(Buffer.alloc(f.audio.length + 1)).body; },
+    (r, f) => { f.connection.enabled = false; }, (r, f) => { f.state.at = f.connection.expiresAt; },
+    (r, f) => { f.connection.fetch = async () => r; }, () => { throw Error('private failure detail'); },
+  ]) {
+    const f = noticeReview();
+    f.state.reply = (r, n) => { if (n === 2) change(r, f); };
+    await assert.rejects(f.verify(), { message: 'Demo notice review unavailable.' });
+    assert.equal(f.calls.length, 2);
+  }
+});
+
+test('a changed media revision or approved input during notice review is held without retry', async () => {
+  for (const step of [1, 3]) for (const change of [
+    (r, f) => { r.body = Response.json({ data: { ...f.resources.media, updated_at: '2025-01-01T00:00:00Z' } }).body; },
+    r => { r.body = new Response('{"data":{},"data":{}}').body; },
+    (r, f) => { f.approval.noticeVersion = 'other'; }, (r, f) => { f.expected.sha256 = 'a'.repeat(64); },
+    (r, f) => { f.resources.version.greeting += ' changed'; },
+  ]) {
+    const f = noticeReview();
+    f.state.reply = (r, n) => {
+      if (n !== step) return;
+      r.headers.delete('content-length');
+      change(r, f);
+    };
+    await assert.rejects(f.verify(), { message: 'Demo notice review unavailable.' });
+    assert.equal(f.calls.length, step);
+  }
+});
+
+test('a stalled notice download is cancelled under the original deadline without a later read', async () => {
+  const f = noticeReview();
+  let signal, cancelled = false;
+  f.settings.timeoutMs = 150;
+  f.state.reply = (r, n, init) => {
+    if (n !== 2) return;
+    signal = init.signal;
+    r.body = new ReadableStream({ cancel() { cancelled = true; } });
+  };
+  await assert.rejects(f.verify(), { message: 'Demo notice review unavailable.' });
+  assert.equal(signal.aborted, true);
+  assert.equal(cancelled, true);
+  assert.equal(f.calls.length, 2);
+});
+
 test('assistant creation produces a private request, distinct from both corresponding provider reads', async () => {
   const { assistantCreateBody, reviewedRouteConfigurationDigest } = require('../scripts/build-demo-assistant');
   for (const model of [template.model, 'moonshotai/Kimi-K2.6']) {
