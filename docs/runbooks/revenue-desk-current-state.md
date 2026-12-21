@@ -1,5 +1,18 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Compare both assistant reads with the prepared configuration
+
+**Demo owner.** The [private assistant builder](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#prepare-and-compare-the-private-assistant)
+prepares the complete request in memory. Compare the current and versioned
+assistant with that input before approving the provider configuration.
+For new calls require explicit speech settings, disabled prompt publication
+and a tool timeout within the assistant window. Preserve historical
+receipt and alias reviews without authorizing a new call.
+
+**Held.** Verify actual response defaults, model access, protected tool
+authentication, notice and keypad behavior, call-specific release evidence
+and physical hang-up. No assistant, account setting, cost or route changed.
+
 ## December 20, 2026 — Check office delivery through a managed Mail connection
 
 **Free-test owner.** The [office reader](../../src/zoho-catalyst/revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/telnyx-office-receipt.js)

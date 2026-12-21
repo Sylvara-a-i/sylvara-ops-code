@@ -17,14 +17,16 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
     description: 'Synthetic intake fixture', integrationSecretName: 'fixture', timeoutMs: 5000 });
   const agent = {
     id: 'agent', version_id: 'release-7', model: template.model,
+    llm_api_key_ref: 'synthetic_model', voice_settings: { voice: 'Telnyx.KokoroTTS.af_heart' },
+    transcription: { model: 'deepgram/flux', language: 'en' },
     greeting: 'Synthetic greeting for {{company_name}}.',
     instructions: 'Synthetic fixture: {{trade}}, {{services}}, {{business_hours}}, {{service_area}}.',
     enabled_features: ['telephony'], telephony_settings: { supports_unauthenticated_web_calls: false, disable_dtmf: true,
       time_limit_secs: 60, recording_settings: { enabled: false }, send_message_history_updates: false,
       send_conversation_message_events: false, conversation_ended_full_history: false },
     post_conversation_settings: { enabled: false }, privacy_settings: { data_retention: false, pii_redaction: 'redact' },
-    observability_settings: { status: 'disabled' },
-    tools: [{ type: 'hangup', shared: false }, { ...structuredClone(tool), shared: false }],
+    observability_settings: { status: 'disabled', prompt_sync: 'disabled' },
+    tools: [{ type: 'hangup', hangup: {}, shared: false }, { ...structuredClone(tool), shared: false }],
   };
   const resources = {
     number: { record_type: 'phone_number', id: 'number', status: 'active', phone_number: route.receivingLine,
