@@ -1,7 +1,12 @@
 'use strict';
 
 const { isDeepStrictEqual, types } = require('node:util');
-const { check } = require('./ledger');
+
+// Enrollment and the Mail challenge use the same invocation checks but
+// must never need the local call ledger or its database in their packages.
+function check(ok) {
+  if (!ok) throw new Error('Development invocation unavailable.');
+}
 
 // Keep the HTTP body, Telnyx and Mail headers out of SDK initialization.
 // A normalized header alone can hide duplicate values on the original request.

@@ -5,6 +5,7 @@ const { json } = require('../functions/revenue_desk_call_gateway/lib/http');
 const { challengeScope, createAliasChallenge } = require('./alias-challenge');
 const { developmentSdkReady } = require('./catalyst-insert');
 const { loadPrivateSource } = require('./development-private-source');
+const { callbackHost, invocationAdmin } = require('./development-invocation');
 
 const target = 'demo_mail_challenge';
 
@@ -45,7 +46,13 @@ function open({ binding: installed, host }) {
     settings: Object.freeze({ enabled: true, env: process.env, binding, timeoutMs: 4500 }),
     readCandidate,
     ready: () => developmentSdkReady() && isDeepStrictEqual(scope(), binding),
-    initialize: (req, options) => require('zcatalyst-sdk-node').initialize(req, options),
+    initialize(req) {
+      // Open a client only after signature and challenge verification.
+      // A warm delivery must use its own Catalyst context.
+      const invocation = callbackHost(req, installed.origin, installed.projectId);
+      const sdk = require('zcatalyst-sdk-node');
+      return invocationAdmin(invocation, installed.projectId, sdk.initialize.bind(sdk));
+    },
   });
 }
 
@@ -57,6 +64,7 @@ module.exports = async function challenge(req, res) {
     check(req.method === 'POST' && ['/arrival', '/server/demo_mail/arrival'].includes(req.url)
       && process.env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development' && developmentSdkReady());
     const source = loadPrivateSource(target);
+    callbackHost(req, source.binding.origin, source.binding.projectId);
     opened ??= { source, handler: open(source) };
     check(opened.source.binding === source.binding && opened.source.host === source.host);
     await opened.handler(req, res);

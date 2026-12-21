@@ -5,6 +5,7 @@ const { readRawBody, json } = require('../functions/revenue_desk_call_gateway/li
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { developmentSdkReady, tableInsert } = require('./catalyst-insert');
 const { wrapRegistration } = require('./alias-event');
+const { callbackHost, callbackReader, invocationAdmin } = require('./development-invocation');
 
 const TABLE = 'DemoMailEnrollmentV1';
 const ID = /^[1-9]\d{0,29}$/;
@@ -75,19 +76,23 @@ function createEnrollment({ binding, initialize, now = Date.now, ready = develop
       check(fields.get('host').toLowerCase().replace(/:443$/, '') === host
         && fields.get('x-zc-projectid') === projectId && fields.get('x-zc-environment').toLowerCase() === 'development'
         && fields.has('x-hook-secret') && fields.has('x-hook-signature'));
+      const invocation = callbackHost(req, snapshot.origin, projectId);
       const raw = await readRawBody(req, { maximumBytes: 8192, timeoutMs: remaining() });
       check(!req.aborted && !req.rawTrailers?.length);
       const owner = randomUUID();
       const content = wrapRegistration(raw, headers, key, label(owner));
       const row = Object.freeze({ OPERATION_KEY: operation, OWNER: owner, CONTENT: content });
       remaining();
-      const app = initialize(req, { scope: 'admin' });
-      const config = Object.freeze(app.config);
+      // The raw enrollment includes the one-time signing secret. Only the
+      // frozen platform headers can reach SDK initialization or storage.
+      const app = invocationAdmin(invocation, projectId, initialize);
+      const confirmHost = callbackReader(req, snapshot.origin, projectId, invocation, app);
+      const config = app.config;
       const active = () => {
         remaining();
-        check(app.config === config && config.projectId === projectId
+        check(confirmHost(req) === app && app.config === config && config.projectId === projectId
           && config.environment?.toLowerCase() === 'development' && app.credential.strictScope === true
-          && app.credential.getCurrentUser() === 'admin');
+          && app.credential.getCurrentUser() === 'admin' && app.credential.getCurrentUserType() === 'admin');
       };
       const read = async () => {
         active();

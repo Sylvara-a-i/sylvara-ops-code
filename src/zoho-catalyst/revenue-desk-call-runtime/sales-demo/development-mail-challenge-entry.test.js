@@ -45,8 +45,8 @@ function fixture() {
     },
   });
   const app = {
-    config: { projectId, environment: 'Development' },
-    credential: { strictScope: true, getCurrentUser: () => 'admin' },
+    config: { projectId, environment: 'Development', projectKey: 'fixture' },
+    credential: { strictScope: true, getCurrentUser: () => 'admin', getCurrentUserType: () => 'admin' },
     zcql: () => ({ executeZCQLQuery() {
       state.reads++;
       state.onRead?.();
@@ -77,7 +77,11 @@ function fixture() {
         assert.deepEqual(Object.keys(options).sort(), ['initialize', 'readCandidate', 'ready', 'settings']);
         return challenge.createAliasChallenge({ ...options, version: '24.22.1', now: clock.now, insert });
       } };
-      if (name === 'zcatalyst-sdk-node') return { initialize(_, options) { state.actors.push(options); return app; } };
+      if (name === 'zcatalyst-sdk-node') return { initialize(host, options) {
+        state.sdkHost = host;
+        state.actors.push(options);
+        return app;
+      } };
       return require(name);
     }, { env: state.env }, clock);
     return entry.exports;
@@ -86,11 +90,15 @@ function fixture() {
   state.post = async (handler = handle, url = '/server/demo_mail/arrival') => {
     const raw = Buffer.from(JSON.stringify({ fromAddress: keys.mailFrom, toAddress: keys.qaMailbox,
       subject: 'Demo internal QA request ' + reference, receivedTime: opensAt + 500 }));
-    const req = Object.assign(Readable.from([raw]), { method: 'POST', url, rawHeaders: Object.entries({
+    const headers = {
       host: new URL(origin).host, 'x-zc-projectid': projectId, 'x-zc-environment': 'Development',
       'content-length': String(raw.length), 'content-type': 'application/json',
       'x-hook-signature': createHmac('sha256', keys.signingKey).update(raw).digest('base64'),
-    }).flat() });
+    };
+    const req = Object.assign(Readable.from([raw]), { method: 'POST', url, headers,
+      headersDistinct: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, [v]])),
+      rawHeaders: Object.entries(headers).flat() });
+    state.prepare?.(req);
     const res = { headers: {}, setHeader(k, v) { this.headers[k] = v; }, end(body) { this.body = body; } };
     await handler(req, res);
     assert.equal(res.headers['cache-control'], 'no-store');
@@ -100,6 +108,20 @@ function fixture() {
   };
   return state;
 }
+
+test('challenge SDK receives only the original Catalyst context, never Mail headers or raw data', async () => {
+  const f = fixture();
+  assert.equal(await f.post(), 200);
+  assert.deepEqual(Object.keys(f.sdkHost), ['headers']);
+  assert.deepEqual(Object.keys(f.sdkHost.headers).sort(), ['x-zc-environment', 'x-zc-projectid']);
+  assert.ok(Object.isFrozen(f.sdkHost) && Object.isFrozen(f.sdkHost.headers));
+  const conflict = fixture();
+  conflict.prepare = req => req.headersDistinct['x-zc-projectid'].push('102');
+  assert.equal(await conflict.post(), 409);
+  assert.equal(conflict.actors.length, 0);
+  assert.equal(conflict.reads, 0);
+  assert.equal(conflict.attempts, 0);
+});
 
 test('the installed challenge can wait for authority, then stores exactly one proof across warm and cold callbacks', async () => {
   const f = fixture();
