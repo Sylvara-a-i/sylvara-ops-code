@@ -75,6 +75,9 @@ const TELNYX_REPORT_GROUPS = Object.freeze({
   owners: Object.freeze(['telnyx_session', 'telnyx_leg', 'telnyx_consent', 'provider_event']),
   calls: Object.freeze(['telnyx_admission', 'telnyx_conversation', 'telnyx_terminal', 'inbound_resolution']),
   office: Object.freeze(['telnyx_office', 'telnyx_office_claim', 'telnyx_office_accepted']),
+  // At 25 calls four rows per call would fill a page and lose the
+  // completeness proof. Read destination observations separately.
+  delivery: Object.freeze(['telnyx_office_inbox', 'telnyx_office_ack']),
   automatic: Object.freeze(['telnyx_intake', 'telnyx_request', 'telnyx_dispute']),
   manual: Object.freeze(['telnyx_intake', 'telnyx_request', 'telnyx_dispute', 'control_claim']),
 });

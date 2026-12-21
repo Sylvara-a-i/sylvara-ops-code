@@ -1,5 +1,28 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Independent office delivery
+
+**Free-test owner.** The [office reader](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#reconcile-office-delivery)
+checks the original alert in a dedicated destination after a single send
+claim. A verified arrival can resolve an uncertain response without
+another send or a fabricated provider acknowledgment. A separate signed
+human action records acknowledgment. Neither establishes a callback.
+The 25-call exercise reconciled 75 send records and 50 destination
+records in separate bounded reads. This was a synthetic test.
+
+**Development metadata verified.** The six existing call and reporting
+tables contained all 160 modeled columns with the expected types,
+declared lengths, required fields and uniqueness. The receipt data field
+is encrypted with audit consent. The shared Analytics queue still has
+28 additional fields, 17 mandatory. Preserve the legacy data and keep
+the [existing import hold](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#check-whether-the-outbox-can-accept-a-new-row).
+
+**Native proof outstanding.** Verify the separately controlled mailbox,
+original message format, read-only host and approved acknowledgment
+source before enabling. Test a delayed correction during readback,
+recovery after Stop and a missing receipt. No mailbox connection, alert,
+import, report publication or customer route was activated.
+
 ## December 20, 2026 — A notice completion can arrive during the start write
 
 **Demo owner.** The signed completion now waits briefly for the same

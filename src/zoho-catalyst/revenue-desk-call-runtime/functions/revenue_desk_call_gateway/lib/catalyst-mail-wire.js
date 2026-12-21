@@ -55,14 +55,18 @@ function verifiedResponse(response, message, projectId) {
   return matchesResponse(response, message, projectId, false);
 }
 
+function officeAddress(value) {
+  return typeof value === 'string' && value.length <= 254 && value.indexOf('@') <= 64
+    && /^[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)*@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(value)
+    && value.split('@')[1].split('.').every(label => label.length <= 63 && !/^-|-$/.test(label));
+}
+
 function officeEnvelope(message) {
-  const address = value => typeof value === 'string' && value.length <= 254
-    && /^[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)*@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(value);
   return message && Object.getPrototypeOf(message) === Object.prototype && Reflect.ownKeys(message).length === 5
     && ['from_email', 'to_email', 'subject', 'content', 'html_mode'].every(name =>
       Object.getOwnPropertyDescriptor(message, name)?.value !== undefined)
-    && message.html_mode === true && address(message.from_email)
-    && Array.isArray(message.to_email) && message.to_email.length === 1 && address(message.to_email[0])
+    && message.html_mode === true && officeAddress(message.from_email)
+    && Array.isArray(message.to_email) && message.to_email.length === 1 && officeAddress(message.to_email[0])
     && typeof message.subject === 'string' && message.subject.trim().length > 0
     && !/[\p{C}\p{Zl}\p{Zp}]/u.test(message.subject)
     && typeof message.content === 'string' && message.content.length > 0 && !message.content.includes('\0');
@@ -81,4 +85,4 @@ function verifiedOfficeResponse(response, message, projectId) {
     && Boolean(officeEnvelope(message)) && matchesResponse(response, message, projectId, true);
 }
 
-module.exports = { catalystBody, verifiedResponse, parseResponse, officeBody, verifiedOfficeResponse };
+module.exports = { catalystBody, verifiedResponse, parseResponse, officeBody, verifiedOfficeResponse, officeAddress };

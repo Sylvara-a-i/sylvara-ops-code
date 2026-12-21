@@ -1,15 +1,13 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
-const { catalystBody, verifiedResponse, parseResponse } = require('../catalyst-mail');
+const { catalystBody, verifiedResponse } = require('../catalyst-mail');
+const { mailbox, readMailJson } = require('../functions/revenue_desk_call_gateway/lib/zoho-inbox');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { bounded } = require('../launch-catch-handoff');
 const { exact } = require('./evidence');
-const { originalNotification } = require('./original-notification');
+const { readDemoInbox } = require('./original-notification');
 
-const origin = 'https://mail.zoho.com/api/accounts/';
-const pageSize = 50;
-const maxPages = 4;
 const id = value => typeof value === 'string' && /^[1-9][0-9]{0,29}$/.test(value);
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const unavailable = () => new Error('Demo mail evidence unconfirmed.');
@@ -18,34 +16,6 @@ const disabledSender = Object.freeze({ submit: disabled.submit });
 
 function requireMatch(condition) {
   if (!condition) throw unavailable();
-}
-
-function mailbox(value) {
-  return typeof value === 'string' && value.length <= 254 && value.indexOf('@') <= 64
-    && /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(value)
-    && value.split('@')[1].split('.').every(label => label.length <= 63 && !/^-|-$/.test(label));
-}
-
-async function request(client, url, signal, submission, limit = 16384) {
-  signal.throwIfAborted();
-  const init = submission || { method: 'GET', headers: { Accept: 'application/json' } };
-  const response = await client.fetch(url, { ...init, signal, redirect: 'error', cache: 'no-store' });
-  requireMatch((response.status === 200 || (submission && response.status === 201))
-    && !response.redirected && (!response.url || response.url === url)
-    && /^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(response.headers.get('content-type') || ''));
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of response.body) {
-    signal.throwIfAborted();
-    size += chunk.byteLength;
-    requireMatch(size <= limit);
-    chunks.push(chunk);
-  }
-  signal.throwIfAborted();
-  const result = parseResponse(Buffer.concat(chunks));
-  if (submission) return result;
-  requireMatch(result?.status?.code === 200 && result.status.description === 'success');
-  return result.data;
 }
 
 function validateKeys(subject, operationKey, messageKey, payloadDigest) {
@@ -59,48 +29,6 @@ function validateEnvelope(keySecret, operationKey, messageKey, payloadDigest, me
     && Buffer.byteLength(message.content) <= 4096 && !/[\p{Cc}\p{Cf}\p{Zp}\p{Zl}]/u.test(message.content.replaceAll('\n', ''))
     && messageKey === keyedDigest(keySecret, 'demo-envelope/1',
       [operationKey, payloadDigest, JSON.stringify(message)]));
-}
-
-const noCopies = data => ['ccAddress', 'bccAddress', 'replyTo', 'replyToAddress'].every(
-  name => data[name] === undefined || data[name] === '' || data[name] === 'Not Provided');
-
-function verifyTarget(hit, mailFrom, qaMailbox, claimed, now) {
-  // Zoho can return a single HTML-escaped display name and address. Never
-  // split a list or search for the intended recipient as a substring.
-  const recipient = typeof hit.toAddress === 'string' && hit.toAddress.length <= 512
-    && /^(?:&quot;[\p{L}\p{N} ._@'-]{1,128}&quot; ?)?&lt;([^&<>]+)&gt;$/u.exec(hit.toAddress);
-  requireMatch(hit.fromAddress === mailFrom && (hit.toAddress === qaMailbox || recipient?.[1] === qaMailbox)
-    && Object.hasOwn(hit, 'ccAddress') && noCopies(hit)
-    && hit.hasAttachment === '0' && hit.hasInline === 'false'
-    && typeof hit.receivedTime === 'string' && /^[1-9]\d{12}$/.test(hit.receivedTime)
-    && Number(hit.receivedTime) >= claimed && Number(hit.receivedTime) <= now);
-}
-
-// /messages/view has a 1-based start and no documented snapshot cursor.
-// Exhaust the small dedicated folder and require stable membership around the
-// content read. A full final page, duplicate ID or changing scan is ambiguous.
-async function scan(client, root, folderId, subject, signal) {
-  const ids = new Set();
-  let match;
-  for (let page = 0; page < maxPages; page++) {
-    const query = new URLSearchParams({ folderId, start: String(1 + page * pageSize), limit: String(pageSize),
-      sortBy: 'messageId', sortorder: 'false', includeto: 'true', includesent: 'false', status: 'all' });
-    const rows = await request(client, root + '/messages/view?' + query, signal, null, 262144);
-    requireMatch(Array.isArray(rows) && rows.length <= pageSize);
-    for (const row of rows) {
-      requireMatch(row.folderId === folderId && id(row.messageId) && !ids.has(row.messageId)
-        && typeof row.subject === 'string');
-      ids.add(row.messageId);
-      if (row.subject !== subject) continue;
-      requireMatch(!match);
-      match = row;
-    }
-    if (rows.length < pageSize) {
-      requireMatch(match);
-      return { match, membership: [...ids].join(',') };
-    }
-  }
-  throw unavailable();
 }
 
 // An alias sender has no mailbox grant. Pin the reviewed settings and
@@ -215,11 +143,15 @@ function createZohoMailAdapter(config = {}) {
       // an incomplete echo, is final for submission and eligible for readback.
       const boundary = 'demo-' + randomUUID();
       if (aliasOnly) verifyDispatch();
-      const result = await request(outbound, sender, signal, {
+      signal.throwIfAborted();
+      const response = await outbound.fetch(sender, {
+        signal, redirect: 'error', cache: 'no-store',
         method: 'POST', body: catalystBody(envelope, boundary),
         headers: { Accept: 'application/json', Environment: 'Development', 'CATALYST-ORG': orgId,
           'Content-Type': 'multipart/form-data; boundary=' + boundary },
       });
+      requireMatch(response.status === 200 || response.status === 201);
+      const result = await readMailJson(response, sender, signal, 16384);
       requireMatch(verifiedResponse(result, envelope, projectId));
       // Catalyst echoes the project and envelope, not a mailbox message ID.
       return { operationKey, messageKey, status: 'accepted',
@@ -229,7 +161,6 @@ function createZohoMailAdapter(config = {}) {
   }
 
   function readInbox(subject, context, checkAccess) {
-    const inbox = origin + inboxAccountId;
     // The narrower visit permission can end between two pages of a scan.
     const reader = { fetch(url, init) {
       checkAccess?.();
@@ -239,26 +170,14 @@ function createZohoMailAdapter(config = {}) {
     return run(async signal => {
       const { claimed, operationKey, messageKey, payloadDigest } = context;
       validateKeys(subject, operationKey, messageKey, payloadDigest);
-      requireMatch(Number.isSafeInteger(claimed) && claimed > 0 && claimed <= now());
-      const first = await scan(reader, inbox, inboxFolderId, subject, signal);
-      const hit = first.match;
-      verifyTarget(hit, mailFrom, qaMailbox, claimed, now());
-      // Original MIME uses an account-scoped URL. Both surrounding scans
-      // must independently place this exact message in the pinned folder.
-      const path = inbox + '/messages/' + hit.messageId + '/originalmessage';
-      const data = await request(reader, path, signal, null, 65536);
-      requireMatch(data.messageId === hit.messageId && typeof data.content === 'string');
-      const content = originalNotification(data.content, mailFrom, qaMailbox, subject);
-      validateEnvelope(keySecret, operationKey, messageKey, payloadDigest,
-        { from_email: mailFrom, to_email: [qaMailbox], subject, content, html_mode: false });
-      const last = await scan(reader, inbox, inboxFolderId, subject, signal);
-      verifyTarget(last.match, mailFrom, qaMailbox, claimed, now());
-      requireMatch(last.membership === first.membership && last.match.messageId === hit.messageId
-        && last.match.receivedTime === hit.receivedTime);
+      const { messageId, receivedAt, content } = await readDemoInbox({
+        client: reader, accountId: inboxAccountId, folderId: inboxFolderId,
+        sender: mailFrom, recipient: qaMailbox, subject, claimed, now, signal,
+      }, body => validateEnvelope(keySecret, operationKey, messageKey, payloadDigest,
+        { from_email: mailFrom, to_email: [qaMailbox], subject, content: body, html_mode: false }));
       const inboxRef = 'inbox_' + keyedDigest(keySecret, 'demo-mail-inbox/1',
-        [inboxAccountId, inboxFolderId, hit.messageId]);
-      return [{ inboxRef, receivedAt: Number(hit.receivedTime), from: mailFrom,
-        to: [qaMailbox], cc: [], bcc: [], subject, content }];
+        [inboxAccountId, inboxFolderId, messageId]);
+      return [{ inboxRef, receivedAt, from: mailFrom, to: [qaMailbox], cc: [], bcc: [], subject, content }];
     }, context?.signal, verifyInbox);
   }
 

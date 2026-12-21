@@ -3,6 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
+const { messageContent } = require('../functions/revenue_desk_call_gateway/lib/catalyst-mail');
+const { readOfficeInbox } = require('../functions/revenue_desk_call_gateway/lib/zoho-inbox');
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { catalystSender, originalMail, mailTarget, fixture, complete, NOW, keySecret, qaMailbox, mailFrom } = require('./demo-fixture');
 
@@ -248,7 +250,7 @@ test('folder scans are complete, stable and bound to independent content with a 
     assert.ok(!call.body);
   }
   const page = start => base + '200/messages/view?folderId=300&start=' + start
-    + '&limit=50&sortBy=messageId&sortorder=false&includeto=true&includesent=false&status=all';
+    + '&limit=50&sortBy=messageId&sortorder=false&includeto=true&includesent=false&includearchive=true&status=all';
   assert.deepEqual(calls.map(r => r.url), [page(1), page(51), base + '200/messages/' + inboxId
     + '/originalmessage', page(1), page(51)]);
 });
@@ -355,6 +357,96 @@ test('list summaries and matching subjects cannot substitute for exact content a
     await assert.rejects(f.adapter().readInbox(subject, context), held);
     assert.equal(f.calls.length, 2);
   }
+});
+
+const officeSubject = 'Sylvara Development Free Test tel_' + 'c'.repeat(64);
+const officeContent = '<p>Review this synthetic call.</p>';
+const officeHit = { ...hit, subject: officeSubject };
+const officeOriginal = originalMail({ subject: officeSubject, content: officeContent }).replace('text/plain', 'text/html');
+const unconfirmed = { message: 'Inbox observation unavailable.' };
+
+function officeReader() {
+  const f = clients();
+  f.state.list = () => success([officeHit]);
+  f.state.content = () => success({ messageId: inboxId, content: officeOriginal });
+  const read = change => readOfficeInbox({ client: f.audit, accountId: '200', folderId: '300',
+    sender: mailFrom, recipient: qaMailbox, subject: officeSubject, claimed: NOW, now: f.config.now,
+    signal: options.signal, ...change });
+  return { ...f, read };
+}
+
+test('office reader checks both full folder scans and returns only the original HTML observation', async () => {
+  const { read, state, calls } = officeReader();
+  const html = messageContent({
+    notificationPayloadVersion: 2, businessName: 'Synthetic & Sons', timeZone: 'America/Chicago',
+    callTimestamp: new Date(NOW).toISOString(), issueSummary: 'Leaking sink',
+  }, { reviewOnly: true });
+  const encoded = Buffer.from(html).toString('base64').match(/.{1,76}/g).join('\r\n');
+  state.list = start => success(start === 1 ? Array.from({ length: 50 }, (_, i) => row(i + 1)) : [officeHit]);
+  state.content = () => raw(JSON.stringify({ status, data: { messageId: inboxId,
+    content: officeOriginal.replace('8bit', 'base64').replace(officeContent, encoded) } })
+    .replace('"' + inboxId + '"', inboxId));
+  assert.deepEqual(await read(), { messageId: inboxId, receivedAt: NOW + 12000, content: html });
+  assert.deepEqual(calls.map(call => new URL(call.url).searchParams.get('start')), ['1', '51', null, '1', '51']);
+  assert.equal(calls[2].url, base + '200/messages/' + inboxId + '/originalmessage');
+  assert.ok(calls.filter(call => call.url.includes('/view?')).every(call =>
+    new URL(call.url).searchParams.get('includearchive') === 'true'));
+  assert.ok(calls.every(call => call.method === 'GET' && call.url.startsWith(base + '200/messages/')
+    && call.cache === 'no-store' && call.redirect === 'error' && !call.body));
+});
+
+test('office send and read keep the exact tagged destination and reject malformed labels before transport', async () => {
+  const { officeBody } = require('../functions/revenue_desk_call_gateway/lib/catalyst-mail-wire');
+  const { read, state, calls } = officeReader();
+  const envelope = recipient => ({ from_email: mailFrom, to_email: [recipient], html_mode: true,
+    content: officeContent, subject: officeSubject });
+  for (const recipient of ['a@-example.invalid', 'x'.repeat(65) + '@example.invalid']) {
+    assert.throws(() => officeBody(envelope(recipient), 'boundary'));
+    await assert.rejects(read({ recipient }), unconfirmed);
+  }
+  assert.equal(calls.length, 0);
+  const recipient = 'dispatch+urgent@example.invalid';
+  assert.ok(officeBody(envelope(recipient), 'boundary').includes(recipient));
+  state.list = () => success([{ ...officeHit, toAddress: recipient }]);
+  state.content = () => success({ messageId: inboxId, content: officeOriginal.replaceAll(qaMailbox, recipient) });
+  assert.equal((await read({ recipient })).content, officeContent);
+});
+
+test('office reader cannot accept demo plaintext, multipart mail, changed addressing or duplicate observations', async () => {
+  for (const content of [officeOriginal.replace('text/html', 'text/plain'),
+    officeOriginal.replace('text/html', 'multipart/alternative'), 'Cc: ' + mailFrom + '\r\n' + officeOriginal,
+    officeOriginal.replace(officeSubject, subject), officeOriginal.replace(qaMailbox, mailFrom),
+    officeOriginal.replace(mailFrom, qaMailbox), officeOriginal.replace(officeContent, '')]) {
+    const f = officeReader();
+    f.state.content = () => success({ messageId: inboxId, content });
+    await assert.rejects(f.read(), unconfirmed);
+    assert.equal(f.calls.length, 2);
+  }
+  for (const changed of [[row(5), officeHit], [officeHit, { ...officeHit, messageId: sentId }],
+    [{ ...officeHit, receivedTime: String(NOW - 1) }], [{ ...officeHit, ccAddress: mailFrom }]]) {
+    const f = officeReader();
+    let first = true;
+    f.state.list = () => { const rows = first ? [officeHit] : changed; first = false; return success(rows); };
+    await assert.rejects(f.read(), unconfirmed);
+    assert.equal(f.calls.length, 3);
+  }
+});
+
+test('office reader rejects unbound inputs before access and never retries an interrupted observation', async () => {
+  const f = officeReader();
+  for (const change of [{ subject }, { subject: officeSubject + 'x' }, { accountId: '../200' }, { folderId: '300&start=2' },
+    { recipient: mailFrom }, { claimed: NOW + 13000 }, { signal: AbortSignal.abort() }]) {
+    await assert.rejects(f.read(change), unconfirmed);
+  }
+  assert.equal(f.calls.length, 0);
+  f.state.list = () => { throw new Error('private provider error ' + qaMailbox); };
+  await assert.rejects(f.read(), unconfirmed);
+  assert.equal(f.calls.length, 1);
+  const g = officeReader();
+  const controller = new AbortController();
+  g.state.content = () => { controller.abort(); return success({ messageId: inboxId, content: officeOriginal }); };
+  await assert.rejects(g.read({ signal: controller.signal }), unconfirmed);
+  assert.equal(g.calls.length, 2);
 });
 
 test('demo ledger survives send response loss and restart, then records inbox proof without human acknowledgment', async t => {

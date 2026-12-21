@@ -419,7 +419,9 @@ against the original owner and fresh evidence before dispatch.
    Repeat the lookup after restart and verify no new Mail request.
 6. At close, compare both office snapshots with the original admission,
    activation, request and intake. An existing pending review or uncertain
-   send holds report preparation. A cohort without an office journal
+   send holds report preparation. For an office cohort require a matching
+   [inbox observation](#reconcile-office-delivery) for every request that
+   needs office follow-up. A cohort without an office journal
    retains its existing report contract and proves no delivery. An
    independent inbox observation and operator signoff remain necessary.
 
@@ -428,6 +430,59 @@ the claim and inspect the original provider and inbox evidence. Never
 reset the key or grant another attempt on a timeout. Independent reads
 cannot recall an in-flight message. No hosted worker, sender grant or
 customer delivery is established by these source checks.
+
+#### Reconcile office delivery
+
+Use a separate private Development host with no send grant, retries,
+request details or message submission method. Keep the existing practice
+app and alias listener separate. The reader can reconcile a previously
+claimed alert after Stop or expiration without restarting the test.
+
+1. Verify a dedicated, monitored US recipient mailbox, disabled forwarding,
+   the actual account, folder, environment, operator and read-only grant.
+   Zoho Mail messages read access is broader than a single folder. Only a
+   reviewed host may narrow it to this observation. Never attach a personal
+   mailbox or treat an alias event as independent contractor receipt.
+2. Use the original private terminal binding with signed request kinds,
+   admission reference, admission and terminal keys and readers. Supply
+   only the additional frozen `officeReceipt` settings defined in the
+   [reader](functions/revenue_desk_call_gateway/lib/telnyx-office-receipt.js).
+   Bind the physical claim and fingerprint. Pin the SHA-256 of canonical
+   JSON containing `access` and `signer` in
+   `REVENUE_DESK_OFFICE_READER_SHA256` for the approved window. The
+   signer is null for receipt alone. Keep the send approval absent.
+   The independent auditor must read the exact original event keys.
+   The private `ready` check verifies the reviewed mailbox, connection,
+   runtime and current permission on every request. Bind `fetch` to
+   that connection only. Honor abort and never follow a redirect.
+3. Call `reconcileOfficeReceipt()` with no arguments. Verify two complete
+   [folder listings](https://www.zoho.com/mail/help/api/get-emails-list.html)
+   including archived arrivals around one
+   [original MIME read](https://www.zoho.com/mail/help/api/get-original-message.html).
+   Compare the exact sole visible recipient, sender, claim subject, time,
+   and original single-part HTML against the immutable draft. Confirm the
+   real Catalyst envelope before enabling. A different MIME structure,
+   duplicate, changed folder membership, full final page or expired
+   authority holds the observation. Preserve the send claim in every case.
+4. For human acknowledgment only, separately pin the approved action
+   verifier's public key using the SHA-256 of its SPKI DER bytes as
+   `signer`. Require the named recipient's authenticated action on the
+   exact arrival. The independent reader must check its own durable
+   record before signing the arrival, fresh challenge, original action
+   reference, acknowledgment instant and `human_acknowledged` status
+   under the terminal reader's `office_ack` domain. A read flag, view
+   or callback request cannot establish that action.
+5. At the limit, verify all 25 calls including the final handoff. Compare
+   the original send journal and the separate arrival and acknowledgment
+   group twice. Confirm a lost submission response can have a real
+   arrival while provider acceptance remains unknown. Report preparation
+   still requires the original inventory and all existing approvals.
+
+On disagreement disable the reader and reconcile the physical rows and
+protected message in place. A late correction can invalidate an earlier
+observation. Independent reads cannot make a multi-table transaction.
+No contact details, raw HTML or mailbox identifiers belong in receipts,
+logs or the customer report.
 
 **Connected calls without a request.** Use a separate `recordDisposition()`
 composition with the original admission and terminal readers plus

@@ -218,6 +218,12 @@ function createTerminalReader(input, runtime) {
   const intakeOnly = ['readIntake', 'readConfirmation', 'postalSnapshot'].some(name => Object.hasOwn(input, name));
   const dispositionOnly = ['readDisposition', 'readDispositionConfirmation'].some(name => Object.hasOwn(input, name));
   const office = Object.hasOwn(input, 'readOfficeRequest');
+  const delivery = Object.hasOwn(input, 'officeReceipt');
+  if (delivery) {
+    admissionFields(input, ['binding', 'admissionKey', 'terminalKey', 'admissionRef',
+      'readAdmission', 'readTerminal', 'officeReceipt']);
+    requireEvidence(input.binding?.requestKindRequired === true);
+  }
   const readOfficeRequest = input.readOfficeRequest;
   if (office) requireEvidence(intakeOnly && !dispositionOnly && typeof readOfficeRequest === 'function'
     && typeof store.hasTelnyxAdmissionBlocker === 'function'
@@ -297,7 +303,7 @@ function createTerminalReader(input, runtime) {
     if (cutoffOnly || handlingOnly || stopOnly) return Object.freeze({ ...d, minimumCountVersion, activation });
     if (inventoryOnly) return Object.freeze({ ...d, minimumCountVersion, ...(requestKindRequired ? { activation } : {}) });
     verifyWindow(d, admission);
-    return includeManualRestoration || office ? Object.freeze({ ...d, minimumCountVersion, activation }) : d;
+    return includeManualRestoration || office || delivery ? Object.freeze({ ...d, minimumCountVersion, activation }) : d;
   }
 
   function verifyWindow(d, admission) {
@@ -803,6 +809,10 @@ function createTerminalReader(input, runtime) {
     requireEvidence(deployment.countedCallKeys.includes(callKey));
     const priorRequest = await originalRequest(prior);
     countedWindow(entry, terminal, pair, settled, initial, alreadyAnalyzed ? prior : null, now(), priorRequest);
+    if (delivery) {
+      requireEvidence(alreadyAnalyzed && prior && priorRequest && !noRequest(prior));
+      return reconcileOffice(entry, deployment, terminal, initial, settled, conversation, prior, priorRequest);
+    }
     const countedAt = alreadyAnalyzed ? stored(prior.EVENT_DATA_JSON).countedAt : initial.UPDATED_AT;
     const started = now();
     const readFacts = dispositionOnly ? verifiedDisposition : verifiedIntake;
@@ -1309,6 +1319,84 @@ function createTerminalReader(input, runtime) {
     return seal('office-activation/1', d.row.ROWID, pin.activationEventKey, canonicalJson(d.activation));
   }
 
+  // Reconcile a previous send even after the test stops. This reader has
+  // no issuance, intake mutation or mail submission capability. A current
+  // dispute or completed report still prevents a new observation.
+  async function reconcileOffice(entry, deployment, terminal, call, event, conversation, intake, request) {
+    const { officeReader } = require('./telnyx-office-receipt');
+    const { auditor, active, observe, acknowledge } = officeReader(input.officeReceipt, {
+      fields: admissionFields, pin, now, seal, signedRead, boundedRead, timeout: config.platformTimeoutMs,
+      sender: config.mailFrom, signers: [admissionKey, terminalKey], readers: [readAdmission, readTerminal],
+    });
+    const { admissionDigest } = entry;
+    const unique = auditor.unique;
+    requireEvidence(auditor !== store && unique !== store.unique);
+    const load = async kind => {
+      const key = keyFor(kind, admissionRef);
+      const [local, independent] = await Promise.all([find(key),
+        boundedRead(() => unique.call(auditor, receipts, 'EVENT_KEY', key), config.platformTimeoutMs)]);
+      requireEvidence(isDeepStrictEqual(local, independent) && unique === auditor.unique);
+      return structuredClone(local);
+    };
+    const audit = () => Promise.all(['office', 'office_claim', 'office_accepted', 'office_inbox', 'office_ack'].map(load));
+    const journal = await audit();
+    const [owner, claim, accepted] = journal;
+    requireEvidence(owner && claim);
+    const history = () => officeHistory(deployment, entry, intake, journal.filter(Boolean));
+    history();
+
+    // A signed correction can land during the slower independent reads.
+    // Check it last. Stop alone never invalidates an earlier delivery.
+    async function requireCurrent() {
+      const fresh = await approvedDeployment(entry.admission);
+      requireEvidence(activationOwner(fresh) === activationOwner(deployment)
+        && isDeepStrictEqual(fresh.configuration, deployment.configuration)
+        && fresh.countedCallKeys.includes(entry.callKey)
+        && await find(keyFor('intake-dispute', admissionRef)) === null);
+      active();
+    }
+
+    async function current() {
+      active();
+      const observed = await Promise.all([
+        readEntry(), signedRead(readTerminal, terminalKey, 'terminal', TERMINAL,
+          { scope, admissionRef, admissionDigest }, config.platformTimeoutMs),
+        store.unique(calls, 'CALL_KEY', entry.callKey), find(event.EVENT_KEY), find(conversation.EVENT_KEY),
+        find(intake.EVENT_KEY), find(request.EVENT_KEY), audit(),
+      ]);
+      requireEvidence(isDeepStrictEqual([entry, terminal, call, event, conversation, intake, request, journal], observed));
+      await requireCurrent();
+    }
+
+    async function retain(index, kind, data) {
+      const at = journal[index]?.RECEIVED_AT ?? new Date(active()).toISOString();
+      const expected = receipt(entry, kind, keyFor(kind, admissionRef),
+        { scope, admissionDigest, ...data, recordedAt: at }, at);
+      if (!journal[index]) {
+        await current();
+        journal[index] = structuredClone(await reserve(expected));
+      }
+      immutable(journal[index], expected);
+      history();
+      await current();
+    }
+
+    await requireCurrent();
+    const message = await observe(claim, deployment.configuration, stored(owner.EVENT_DATA_JSON).contentDigest);
+    await retain(3, 'office_inbox', { claim: officeClaimId(claim), ...message });
+    if (acknowledge) {
+      const arrival = officeArrivalId(journal[3]);
+      const action = await acknowledge(arrival);
+      requireEvidence(action.acknowledgedAt >= message.receivedAt);
+      await retain(4, 'office_ack', { arrival, ...action });
+    }
+    return Object.freeze({ status: 'OfficeReceiptVerified', providerAccepted: Boolean(accepted),
+      receivedAt: message.receivedAt, acknowledgedAt: journal[4] ? stored(journal[4].EVENT_DATA_JSON).acknowledgedAt : null });
+  }
+
+  const officeClaimId = row => seal('office-claim/1', row.ROWID, row.PAYLOAD_FINGERPRINT);
+  const officeArrivalId = row => seal('office-arrival/1', row.ROWID, row.PAYLOAD_FINGERPRINT);
+
   // Inspect the office journal independently of the legacy notification
   // table. A submission is never evidence of receipt or human follow-up.
   function officeHistory(d, entry, intake, list) {
@@ -1316,8 +1404,11 @@ function createTerminalReader(input, runtime) {
     const owner = kind('office');
     const claim = kind('office_claim');
     const accepted = kind('office_accepted');
-    requireEvidence(owner && intake && !noRequest(intake) && (!accepted || claim)
-      && list.length === 1 + Number(Boolean(claim)) + Number(Boolean(accepted)));
+    const inbox = kind('office_inbox');
+    const acknowledgment = kind('office_ack');
+    requireEvidence(owner && intake && !noRequest(intake) && (!(accepted || inbox) || claim)
+      && (!acknowledgment || inbox)
+      && list.length === [owner, claim, accepted, inbox, acknowledgment].filter(Boolean).length);
     const original = stored(intake.EVENT_DATA_JSON);
     const { admissionDigest, admission: { admissionRef: ref } } = entry;
     const identity = [];
@@ -1340,8 +1431,20 @@ function createTerminalReader(input, runtime) {
       check(claim, 'office_claim', data, owner.RECEIVED_AT);
       if (accepted) check(accepted, 'office_accepted', { ...data, claimRow: String(claim.ROWID) }, claim.RECEIVED_AT);
     }
-    return { digest: seal('office-history/1', ...identity),
-      status: accepted ? 'providerAccepted' : claim ? 'uncertain' : 'pendingReview' };
+    if (inbox) {
+      const { receivedAt, message } = stored(inbox.EVENT_DATA_JSON);
+      requireEvidence(digest(message) && Number.isSafeInteger(receivedAt)
+        && receivedAt >= timestamp(claim.RECEIVED_AT) && receivedAt <= timestamp(inbox.RECEIVED_AT));
+      check(inbox, 'office_inbox', { claim: officeClaimId(claim), receivedAt, message }, claim.RECEIVED_AT);
+      if (acknowledgment) {
+        const { acknowledgedAt, action } = stored(acknowledgment.EVENT_DATA_JSON);
+        requireEvidence(digest(action) && Number.isSafeInteger(acknowledgedAt)
+          && acknowledgedAt >= receivedAt && acknowledgedAt <= timestamp(acknowledgment.RECEIVED_AT));
+        check(acknowledgment, 'office_ack', { arrival: officeArrivalId(inbox), acknowledgedAt, action }, inbox.RECEIVED_AT);
+      }
+    }
+    return { digest: seal('office-history/1', ...identity), accepted: Boolean(accepted), received: Boolean(inbox),
+      acknowledged: Boolean(acknowledgment), uncertain: Boolean(claim && !accepted && !inbox), pending: !claim };
   }
 
   async function inventoryRows(d, admissionCount) {
@@ -1365,21 +1468,29 @@ function createTerminalReader(input, runtime) {
     const { rows, events, conversations, proofs, intakes, requests, owners } = snapshot;
     // Older read-only reporting views expose the per-kind selector only.
     // Choose up front. Never fall back after an incomplete grouped read.
-    let office = [];
-    if (requestKindRequired) {
-      if (store.queryTelnyxReportGroup) office = await store.queryTelnyxReportGroup(d.deploymentId, 'office');
-      else {
-        const sets = await Promise.all(TELNYX_REPORT_GROUPS.office.map(kind =>
+    async function officeGroup(name) {
+      const kinds = TELNYX_REPORT_GROUPS[name];
+      let page;
+      // The first inventory may have no preliminary admission page.
+      // Size both reads from their own verified proof rows so they use
+      // the same ordering even when 25 calls have 125 office records.
+      if (store.queryTelnyxReportGroup && proofs.length * kinds.length < JOURNAL_LIMIT) {
+        page = await store.queryTelnyxReportGroup(d.deploymentId, name);
+        requireEvidence(Array.isArray(page) && page.length < JOURNAL_LIMIT);
+      } else {
+        const sets = await Promise.all(kinds.map(kind =>
           store.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId, 'RECEIVED_AT', JOURNAL_LIMIT,
             { RECEIPT_KIND: kind })));
-        requireEvidence(sets.every((set, i) => Array.isArray(set)
-          && set.every(row => row.RECEIPT_KIND === TELNYX_REPORT_GROUPS.office[i])));
-        office = sets.flat();
+        requireEvidence(sets.every((set, i) => Array.isArray(set) && set.length < JOURNAL_LIMIT
+          && set.every(row => row.RECEIPT_KIND === kinds[i])));
+        page = sets.flat();
       }
+      requireEvidence(page.every(row => kinds.includes(row.RECEIPT_KIND) && row.DEPLOYMENT_ID === pin.deploymentId
+        && intakes.some(item => item.CALL_KEY === row.CALL_KEY)));
+      return page;
     }
-    requireEvidence(Array.isArray(office) && office.length < JOURNAL_LIMIT && office.every(row =>
-      TELNYX_REPORT_GROUPS.office.includes(row.RECEIPT_KIND) && row.DEPLOYMENT_ID === pin.deploymentId
-      && intakes.some(item => item.CALL_KEY === row.CALL_KEY)));
+    const office = requestKindRequired
+      ? (await Promise.all(['office', 'delivery'].map(officeGroup))).flat() : [];
     snapshot.office = office;
     const receiptRows = [events, conversations, proofs, ...owners, intakes, requests, office].flat();
     if (manual) receiptRows.push(snapshot.hold, snapshot.claim);
@@ -1714,7 +1825,7 @@ function createTerminalReader(input, runtime) {
     const byAdmission = new Map(terminals.entries.map(row => [row.admissionDigest, row]));
     const windows = new Map();
     const identities = [];
-    const officeCounts = { pendingReview: 0, uncertain: 0, providerAccepted: 0 };
+    const officeCounts = { pendingReview: 0, uncertain: 0, providerAccepted: 0, received: 0, acknowledged: 0 };
     const seen = new Set();
     function take(group, key) {
       const row = group.find(item => item.EVENT_KEY === key);
@@ -1755,7 +1866,11 @@ function createTerminalReader(input, runtime) {
       if (journal.length) {
         const history = officeHistory(d, entry, intake, journal);
         identity.push(history.digest);
-        officeCounts[history.status]++;
+        if (history.pending) officeCounts.pendingReview++;
+        if (history.uncertain) officeCounts.uncertain++;
+        if (history.accepted) officeCounts.providerAccepted++;
+        if (history.received) officeCounts.received++;
+        if (history.acknowledged) officeCounts.acknowledged++;
       }
       identities.push(identity);
     }
@@ -1803,7 +1918,9 @@ function createTerminalReader(input, runtime) {
     // Bracket all signed observations with one pair of complete local reads.
     await recheckClosedInventory(d, deploymentRow, before, started, observedAt);
     if (compareSources || prepareSources || enqueue) {
-      requireEvidence(!officeCounts.uncertain && !officeCounts.pendingReview);
+      requireEvidence(!officeCounts.uncertain && !officeCounts.pendingReview
+        && (!before.office.length || officeCounts.received === intakes.filter(row =>
+          stored(row.EVENT_DATA_JSON).officeFollowUpRequired === true).length));
     }
     if (enqueue) return {
       result, started, observedAt, deploymentRow, before,
@@ -1968,6 +2085,7 @@ function createTerminalReader(input, runtime) {
   if (inspectImport) return Object.freeze({ inspectImportedFinal: reconcileInventory });
   if (automaticOnly && !reconcileFinal) return Object.freeze({ observeAutomaticRestoration: reconcileInventory });
   if (office) return Object.freeze({ prepareOfficeHandoff: recordIntake });
+  if (delivery) return Object.freeze({ reconcileOfficeReceipt: recordIntake });
   if (intakeOnly) return Object.freeze({ recordIntake });
   if (dispositionOnly) return Object.freeze({ recordDisposition: recordIntake });
   if (reconcileFinal) return Object.freeze({ reconcileFinalSources: reconcileInventory });

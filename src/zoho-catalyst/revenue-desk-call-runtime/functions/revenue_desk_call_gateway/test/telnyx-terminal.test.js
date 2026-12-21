@@ -96,7 +96,7 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
   const selectors = createCatalystStore({ datastore() { assert.fail(); },
     zcql: () => ({ async executeZCQLQuery(statement) {
       if (statement.includes('RECEIPT_KIND =')) {
-        const selected = /^SELECT \* FROM RevenueDeskEventReceipts WHERE DEPLOYMENT_ID = '(telnyx_dev_v1_\w+)' AND \((RECEIPT_KIND = '\w+'(?: OR RECEIPT_KIND = '\w+'){2,3})\) ORDER BY RECEIVED_AT ASC, ROWID ASC LIMIT 100$/.exec(statement);
+        const selected = /^SELECT \* FROM RevenueDeskEventReceipts WHERE DEPLOYMENT_ID = '(telnyx_dev_v1_\w+)' AND \((RECEIPT_KIND = '\w+'(?: OR RECEIPT_KIND = '\w+'){1,3})\) ORDER BY RECEIVED_AT ASC, ROWID ASC LIMIT 100$/.exec(statement);
         assert.ok(selected);
         const kinds = [...selected[2].matchAll(/'(\w+)'/g)].map(match => match[1]);
         return rows('EVENT_RECEIPT_TABLE').filter(row => row.DEPLOYMENT_ID === selected[1]
@@ -3232,18 +3232,18 @@ function stopFixture({ approvedZip = false, actualStartAt, requestKindRequired =
   return { f, control, readStop, readRestoration, automatic, restoration, cutoff, cutoffInput };
 }
 
-async function officeFixture(intake = {}, { record = true } = {}) {
-  const { f, control } = stopFixture({ approvedZip: true, requestKindRequired: true });
-  await f.connected(1);
+async function officeFixture(intake = {}, { record = true, journey, index = 1 } = {}) {
+  const { f, control } = journey ?? stopFixture({ approvedZip: true, requestKindRequired: true });
+  await f.connected(index);
   f.clock.value += 1000;
-  const candidate = f.candidate();
+  const candidate = f.candidate(index);
   const [{ facts: connection }] = await candidate.readTerminal();
   const context = { scope: id(canonicalJson(candidate.binding)), admissionDigest: connection.admissionDigest,
     terminalDigest: id(canonicalJson(connection)), confirmedAt: connection.connectedAt + 500 };
-  const details = { nonce: id('private test nonce'), callerName: 'Terry Example', callbackNumber: '+12025550109',
+  const details = { nonce: id('private test nonce' + index), callerName: 'Terry Example', callbackNumber: '+12025550109',
     issueSummary: 'Water heater leaking <near sink>', specificPersonRequested: null };
   const refs = { ...officeReferences(context, details), requestKind: 'new_service_request' };
-  const inputs = intakeInput(f, 1, { intake: { ...refs, ...intake }, confirmation: refs });
+  const inputs = intakeInput(f, index, { intake: { ...refs, ...intake }, confirmation: refs });
   if (record) await intakeService(f, inputs).recordIntake();
   const readOfficeRequest = async (ref, signal) => {
     assert.ok(Object.isFrozen(ref) && !signal.aborted);
@@ -3304,12 +3304,12 @@ function privateMail(t) {
   return state;
 }
 
-async function mailFixture(state, intake) {
-  const source = await officeFixture(intake);
+async function mailFixture(state, intake, options) {
+  const source = await officeFixture(intake, options);
   const { prepare, f } = source;
   const { config, store } = f.host;
   const first = await prepare();
-  const [row] = officeRows(f);
+  const row = officeRows(f).at(-1);
   const key = generateKeyPairSync('ed25519');
   const approval = Object.freeze({ environment: 'Development', mailMode: 'send_development',
     projectId: config.projectId, sourceRevision: config.sourceRevision, orgId: '12345',
@@ -3435,6 +3435,182 @@ test('office Mail holds a lost or conflicting response across restart without an
   }
 });
 
+async function officeMailbox(t, { lost = false, stopped = false, journey, index = 1, state = privateMail(t) } = {}) {
+  const { f, send, first, settings } = await mailFixture(state, undefined, { journey, index });
+  state.lost = lost;
+  await send(first);
+  assert.equal(state.messages.length, index);
+  const message = state.messages.at(-1);
+  const claim = f.receipts.findLast(row => row.RECEIPT_KIND === 'telnyx_office_claim');
+  const arrived = f.clock.value;
+  if (stopped) await expire(f);
+  delete process.env.REVENUE_DESK_OFFICE_APPROVAL_SHA256;
+  const previous = process.env.REVENUE_DESK_OFFICE_READER_SHA256;
+  t.after(() => {
+    if (previous === undefined) delete process.env.REVENUE_DESK_OFFICE_READER_SHA256;
+    else process.env.REVENUE_DESK_OFFICE_READER_SHA256 = previous;
+  });
+  const operator = generateKeyPairSync('ed25519');
+  const { binding } = f.candidate(index);
+  const access = { projectId: binding.projectId, sourceRevision: binding.sourceRevision,
+    deploymentId: binding.deploymentId, claimRow: String(claim.ROWID), claimFingerprint: claim.PAYLOAD_FINGERPRINT,
+    accountId: '51234', folderId: '51235', recipient: message.to_email, sender: message.from_email,
+    connectionId: 'officeReader', scope: 'ZohoMail.messages.READ', dataCenter: 'US',
+    dedicated: true, forwardingDisabled: true, retries: 0, opensAt: f.clock.value, expiresAt: f.clock.value + 60000 };
+  let reads = 0;
+  const box = { message, claim, state, f, arrived, access, reads: () => reads };
+  async function fetch(url, options) {
+    reads++;
+    assert.equal(options.method, 'GET');
+    assert.equal(options.redirect, 'error');
+    const { subject, from_email: from, to_email: to, content } = message;
+    const root = 'https://mail.zoho.com/api/accounts/51234/messages/';
+    assert.ok(url.startsWith(root));
+    const messageId = String(51235 + index);
+    const mime = ['From: ' + from, 'To: ' + to, 'Subject: ' + subject, 'MIME-Version: 1.0',
+      'Content-Type: text/html; charset=utf-8', 'Content-Transfer-Encoding: base64', '',
+      ...Buffer.from(content).toString('base64').match(/.{1,76}/g), ''].join('\r\n');
+    const hit = { messageId, folderId: '51235', fromAddress: from, toAddress: to, subject, ccAddress: '',
+      hasAttachment: '0', hasInline: 'false', receivedTime: String(arrived), ...box.hit };
+    const data = url === root + messageId + '/originalmessage' ? { messageId, content: mime } : [hit];
+    box.onRead?.(reads);
+    return Response.json({ status: { code: 200, description: 'success' }, data });
+  }
+  function check({ ack = false, overrides, candidate } = {}) {
+    const grant = Object.freeze({ ...access });
+    const signer = ack ? sha256(operator.publicKey.export({ format: 'der', type: 'spki' })) : null;
+    process.env.REVENUE_DESK_OFFICE_READER_SHA256 = id(canonicalJson({ access: grant, signer }));
+    const officeReceipt = Object.freeze({ access: grant, auditor: settings.auditor, fetch, ready: () => !box.withdrawn,
+      ...(ack ? { key: operator.publicKey, async readAcknowledgment(ref) {
+        return signed('office_ack', { ...ref, status: 'human_acknowledged', action: id('operator click' + index),
+          acknowledgedAt: arrived, ...box.action }, operator);
+      } } : {}), ...overrides });
+    const service = intakeService(f, { ...(candidate ?? f.candidate(index)), officeReceipt });
+    assert.deepEqual(Object.keys(service), ['reconcileOfficeReceipt']);
+    return service.reconcileOfficeReceipt();
+  }
+  return Object.assign(box, { check });
+}
+
+test('office inbox keeps all 25 deliveries and acknowledgments across the normal call cutoff', async t => {
+  const state = privateMail(t);
+  const journey = stopFixture({ approvedZip: true, requestKindRequired: true });
+  const { f } = journey;
+  const calls = Array.from({ length: 25 }, (_, i) => i + 1);
+  for (const index of calls) {
+    const box = await officeMailbox(t, { state, index, journey });
+    await box.check({ ack: true });
+  }
+  assert.equal(state.messages.length, 25);
+  const pages = [];
+  const read = f.host.store.queryTelnyxReportGroup;
+  f.host.store.queryTelnyxReportGroup = async (...args) => {
+    const rows = await read(...args);
+    pages.push([args[1], rows.length]);
+    return rows;
+  };
+  const input = inventoryInput(f, calls);
+  const result = await inventory(f, input);
+  assert.equal(result.connectedCalls, 25);
+  assert.deepEqual(result.office, { pendingReview: 0, uncertain: 0, providerAccepted: 25, received: 25, acknowledged: 25 });
+  assert.deepEqual(pages, [['office', 75], ['delivery', 50], ['office', 75], ['delivery', 50]]);
+  delete f.host.store.queryTelnyxReportGroup;
+  assert.deepEqual(await inventory(f, input), result);
+});
+
+test('office inbox resolves a lost send reply after closure without inventing acceptance or a human action', async t => {
+  const { check, f, state, arrived, message } = await officeMailbox(t, { lost: true, stopped: true });
+  const input = inventoryInput(f, [1]);
+  const pending = await inventory(f, input);
+  assert.equal(pending.office.uncertain, 1);
+  const receipt = await check();
+  assert.deepEqual(receipt, { status: 'OfficeReceiptVerified', providerAccepted: false,
+    receivedAt: arrived, acknowledgedAt: null });
+  assert.deepEqual(await check(), receipt);
+  const verified = await inventory(f, input);
+  assert.deepEqual(verified.office, { pendingReview: 0, uncertain: 0, providerAccepted: 0, received: 1, acknowledged: 0 });
+  assert.notEqual(verified.inventoryDigest, pending.inventoryDigest);
+  const acknowledged = await check({ ack: true });
+  assert.deepEqual(acknowledged, { ...receipt, acknowledgedAt: arrived });
+  assert.deepEqual(await check({ ack: true }), acknowledged);
+  const final = await inventory(f, input);
+  assert.notEqual(final.inventoryDigest, verified.inventoryDigest);
+  assert.deepEqual(final.office, { ...verified.office, acknowledged: 1 });
+  const rows = f.receipts.filter(r => ['telnyx_office_inbox', 'telnyx_office_ack'].includes(r.RECEIPT_KIND));
+  assert.equal(rows.length, 2);
+  assert.doesNotMatch(JSON.stringify(rows), /@|callerName|callbackNumber|51236|Water heater/);
+  assert.ok(!JSON.stringify(rows).includes(message.content));
+  assert.equal(state.messages.length, 1);
+  assert.equal(state.lookups, 1);
+  rows[0].ROWID = '987654';
+  await assert.rejects(inventory(f, input), evidenceHeld);
+});
+
+test('office inbox holds a different message, reader, original claim or lost permission without sending', async t => {
+  const box = await officeMailbox(t);
+  const { check, access, message, f, state, reads } = box;
+  const pristine = { ...access };
+  for (const change of [{ dedicated: false }, { forwardingDisabled: false }, { claimRow: '9999' },
+    { recipient: 'wrong@example.invalid' }, { scope: 'ZohoMail.messages.ALL' }]) {
+    Object.assign(access, change);
+    await assert.rejects(check(), evidenceHeld);
+    Object.assign(access, pristine);
+  }
+  assert.equal(reads(), 0);
+  const original = message.content;
+  message.content += ' altered';
+  await assert.rejects(check(), evidenceHeld);
+  message.content = original;
+  box.onRead = () => { box.withdrawn = true; };
+  await assert.rejects(check(), evidenceHeld);
+  assert.equal(f.receipts.filter(r => r.RECEIPT_KIND === 'telnyx_office_inbox').length, 0);
+  box.onRead = undefined;
+  box.withdrawn = false;
+  await assert.rejects(check({ overrides: { auditor: f.host.store } }), evidenceHeld);
+  const receipt = await check();
+  assert.equal(receipt.providerAccepted, true);
+  assert.equal(receipt.acknowledgedAt, null);
+  assert.equal(state.messages.length, 1);
+});
+
+test('a dispute arriving during the last independent office lookup vetoes a new receipt', async t => {
+  const box = await officeMailbox(t);
+  const { f, check, state } = box;
+  const store = f.host.store;
+  const unique = store.unique.bind(store);
+  let contested, late = false;
+  // The original event key is opaque. Identify the empty dispute lookup
+  // by constructing it with the same private deployment binding.
+  const { binding, admissionRef } = f.candidate();
+  const key = 'tel_' + require('../lib/security').keyedDigest(f.host.config.eventSecret,
+    purpose + '/intake-dispute', [binding.accountRef, admissionRef]);
+  store.unique = async (table, field, value) => {
+    if (value === key && contested) return { EVENT_KEY: key };
+    return unique(table, field, value);
+  };
+  state.onRead = row => {
+    if (late && row?.RECEIPT_KIND === 'telnyx_office_claim') contested = true;
+    return row;
+  };
+  box.onRead = () => { late = true; };
+  await assert.rejects(check(), evidenceHeld);
+  assert.equal(contested, true);
+  assert.equal(f.receipts.filter(r => r.RECEIPT_KIND === 'telnyx_office_inbox').length, 0);
+});
+
+test('office inbox acknowledgment requires a separate signed action for that exact arrival', async t => {
+  const box = await officeMailbox(t);
+  const { check, f, state, arrived } = box;
+  for (const action of [{ acknowledgedAt: arrived - 1 }, { status: 'read' }, { arrival: id('different mailbox') },
+    { action: 'missing' }, { challenge: id('replay') }, { acknowledgedAt: arrived + 10000 }]) {
+    box.action = action;
+    await assert.rejects(check({ ack: true }), evidenceHeld);
+    assert.equal(f.receipts.filter(r => r.RECEIPT_KIND === 'telnyx_office_ack').length, 0);
+  }
+  assert.equal(f.receipts.filter(r => r.RECEIPT_KIND === 'telnyx_office_inbox').length, 1);
+  assert.equal(state.messages.length, 1);
+});
+
 test('office Mail keeps a separate closed history and holds missing, ambiguous or replaced owners', async t => {
   const state = privateMail(t);
   for (const stage of ['pendingReview', 'uncertain', 'providerAccepted']) {
@@ -3445,13 +3621,13 @@ test('office Mail keeps a separate closed history and holds missing, ambiguous o
     const input = inventoryInput(f, [1]);
     const result = await inventory(f, input);
     assert.equal(result.connectedCalls, 1);
-    assert.deepEqual(result.office, { pendingReview: 0, uncertain: 0, providerAccepted: 0, [stage]: 1 });
+    assert.deepEqual(result.office, { pendingReview: 0, uncertain: 0, providerAccepted: 0,
+      received: 0, acknowledged: 0, [stage]: 1 });
     assert.doesNotMatch(JSON.stringify(result), /callbackNumber|office_approved|@|callerName|permit|attempt/);
     assert.deepEqual(await inventory(f, input), result);
-    if (stage !== 'providerAccepted') {
-      const pending = intakeService(f, { ...input, prepareForInventoryDigest: result.inventoryDigest });
-      await assert.rejects(pending.prepareReportSources(), evidenceHeld);
-    } else {
+    const pending = intakeService(f, { ...input, prepareForInventoryDigest: result.inventoryDigest });
+    await assert.rejects(pending.prepareReportSources(), evidenceHeld);
+    if (stage === 'providerAccepted') {
       const [owner] = officeRows(f);
       const original = owner.ROWID;
       owner.ROWID = '777777';
