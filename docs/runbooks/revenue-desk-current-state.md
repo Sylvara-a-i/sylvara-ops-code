@@ -1,5 +1,17 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Preserve the original activation during manual restoration
+
+**Source tested.** The free-test owner bound the [operator restoration check](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md)
+to the physical deployment, signed activation and original Stop throughout
+the observation. A changed record or expired check withholds confirmation.
+An admitted call can still settle. Verify again after settlement without
+repeating Stop or changing the carrier twice.
+
+**Held.** Observe the actual original line under an approved isolated
+activation. Require independent settlement and reporting afterward.
+No carrier operation, activation or schedule was installed.
+
 ## December 20, 2026 — Stop a stale request after an invalid correction
 
 **Source tested.** The demo owner reproduced a stale address after a

@@ -255,8 +255,8 @@ function createTerminalReader(input, runtime) {
     // advances it again. Recovery and a separate stop can advance it further.
     const minimumCountVersion = activation.expectedDeploymentVersion + 1 + d.handledCount;
     requireEvidence(d.countVersion >= minimumCountVersion);
-    if (cutoffOnly || handlingOnly) return Object.freeze({ ...d, minimumCountVersion, activation });
-    if (inventoryOnly || stopOnly) return Object.freeze({ ...d, minimumCountVersion });
+    if (cutoffOnly || handlingOnly || stopOnly) return Object.freeze({ ...d, minimumCountVersion, activation });
+    if (inventoryOnly) return Object.freeze({ ...d, minimumCountVersion });
     verifyWindow(d, admission);
     return includeManualRestoration ? Object.freeze({ ...d, minimumCountVersion, activation }) : d;
   }
@@ -400,16 +400,30 @@ function createTerminalReader(input, runtime) {
       return Object.freeze({ status: 'AdmissionsHeld' });
     }
 
-    async function observeRestoration(...args) {
-      requireEvidence(!args.length && (await approvedDeployment()).coverageMode === 'AfterHoursOnly');
+    async function heldSnapshot() {
+      const d = await approvedDeployment();
+      requireEvidence(d.coverageMode === 'AfterHoursOnly' && /^[1-9][0-9]*$/.test(String(d.row.ROWID)));
+      const { row, activation } = structuredClone({ row: d.row, activation: d.activation });
       const owner = await readHold();
       requireEvidence(owner !== null);
-      const stopRef = seal('operator-stop-owner', owner.ROWID, owner.PAYLOAD_FINGERPRINT);
-      const observedAt = await restoredAt(stopRef, timestamp(owner.RECEIVED_AT));
-      await approvedDeployment();
-      const fresh = await readHold();
-      const age = now() - observedAt;
-      requireEvidence(isDeepStrictEqual(owner, fresh) && age >= 0 && age <= config.maxSignatureAgeMs);
+      return { row, activation, owner: structuredClone(owner) };
+    }
+
+    async function observeRestoration(...args) {
+      requireEvidence(!args.length);
+      const started = now();
+      const before = await heldSnapshot();
+      const { row, activation, owner } = before;
+      const stopRef = seal('operator-handling/1', scope, pin.activationEventKey, row.ROWID,
+        sha256(canonicalJson(activation)), owner.ROWID, owner.PAYLOAD_FINGERPRINT);
+      const at = now();
+      requireEvidence(at >= started && at - started <= config.maxSignatureAgeMs);
+      const observedAt = await restoredAt(stopRef, Math.max(at, timestamp(owner.RECEIVED_AT)));
+      // A late settlement invalidates this observation alone. The Stop remains permanent.
+      const after = await heldSnapshot();
+      const finished = now();
+      requireEvidence(isDeepStrictEqual(before, after) && finished >= observedAt
+        && finished - started <= config.maxSignatureAgeMs);
       return Object.freeze({ status: 'OriginalHandlingObserved' });
     }
     return Object.freeze({ holdAdmissions, observeRestoration });

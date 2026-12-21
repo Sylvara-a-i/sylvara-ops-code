@@ -5287,6 +5287,73 @@ test('private stop requires a fresh, matching independent observation even on re
   assert.equal(f.receipts.length, 1);
 });
 
+function changeVerifiedActivation(f) {
+  const { store, config } = f.host;
+  const activation = store.authorizationRows.find(row => row.EVENT_KEY === f.deployment.ACTIVATION_EVENT_KEY);
+  const data = JSON.parse(activation.EVENT_DATA_JSON);
+  data.controlBinding.idempotencyKey = '00000000-0000-4000-8000-000000000099';
+  activation.EVENT_DATA_JSON = JSON.stringify(data);
+  activation.PAYLOAD_FINGERPRINT = authorizationReceiptFingerprint(config.authorizationEventSecret,
+    activation.EVENT_DATA_JSON);
+}
+
+test('private stop holds restoration if the deployment, signed activation or Stop changes during observation', async () => {
+  for (const fault of ['deployment', 'activation', 'replaced stop', 'changed stop']) {
+    const { f, control, readRestoration } = stopFixture();
+    await control().holdAdmissions();
+    let observations = 0;
+    const service = control({ readRestoration: async ref => {
+      observations++;
+      const proof = await readRestoration(ref);
+      if (fault === 'deployment') f.deployment.ROWID = '777';
+      if (fault === 'activation') changeVerifiedActivation(f);
+      if (fault === 'replaced stop') f.receipts[0].ROWID = '778';
+      if (fault === 'changed stop') f.receipts[0].PAYLOAD_FINGERPRINT = id('wrong');
+      return proof;
+    } });
+    await assert.rejects(service.observeRestoration(), evidenceHeld);
+    assert.equal(observations, 1);
+    await assert.rejects(f.admit(2), evidenceHeld);
+    assert.equal(f.receipts.length, 1);
+  }
+});
+
+test('private stop includes both ownership reads in the restoration freshness window', async () => {
+  for (const overrun of ['before', 'after']) {
+    const { f, control, readRestoration } = stopFixture();
+    await control().holdAdmissions();
+    const { store, config } = f.host;
+    const query = store.queryBounded.bind(store);
+    let observations = 0;
+    store.queryBounded = async (...args) => {
+      if (args[5]?.RECEIPT_KIND === 'telnyx_operator_stop') {
+        f.clock.value += observations ? 1 : config.maxSignatureAgeMs + Number(overrun === 'before');
+      }
+      return query(...args);
+    };
+    const service = control({ readRestoration: ref => { observations++; return readRestoration(ref); } });
+    await assert.rejects(service.observeRestoration(), evidenceHeld);
+    assert.equal(observations, overrun === 'before' ? 0 : 1);
+  }
+});
+
+test('private stop keeps an in-flight settlement and needs a fresh restoration observation after it', async () => {
+  const { f, control, readRestoration } = stopFixture();
+  await f.admit(1);
+  f.clock.value += 10;
+  await control().holdAdmissions();
+  const service = control({ readRestoration: async ref => {
+    const proof = await readRestoration(ref);
+    await f.run(1);
+    return proof;
+  } });
+  await assert.rejects(service.observeRestoration(), evidenceHeld);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  assert.deepEqual(await control().observeRestoration(), { status: 'OriginalHandlingObserved' });
+  await assert.rejects(f.admit(2), evidenceHeld);
+  assert.equal(f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_operator_stop').length, 1);
+});
+
 test('private stop recovers a lost write reply through ownership readback without a second insert', async () => {
   const { f, control } = stopFixture();
   const insert = f.host.store.insertUnique.bind(f.host.store);
@@ -5801,15 +5868,7 @@ test('cutoff handling holds a concurrent operator Stop, changed activation, phys
       if (fault === 'stop') f.receipts.push(stop);
       if (fault === 'row') f.deployment.ROWID = '777';
       if (fault === 'stale') f.clock.value += f.host.config.maxSignatureAgeMs + 1;
-      if (fault === 'activation') {
-        const { store, config } = f.host;
-        const activation = store.authorizationRows.find(row => row.EVENT_KEY === f.deployment.ACTIVATION_EVENT_KEY);
-        const data = JSON.parse(activation.EVENT_DATA_JSON);
-        data.controlBinding.idempotencyKey = '00000000-0000-4000-8000-000000000099';
-        activation.EVENT_DATA_JSON = JSON.stringify(data);
-        activation.PAYLOAD_FINGERPRINT = authorizationReceiptFingerprint(config.authorizationEventSecret,
-          activation.EVENT_DATA_JSON);
-      }
+      if (fault === 'activation') changeVerifiedActivation(f);
       return proof;
     } });
     await assert.rejects(check.observeCutoffHandling(), evidenceHeld);
