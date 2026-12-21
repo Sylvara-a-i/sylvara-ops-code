@@ -447,14 +447,24 @@ claimed alert after Stop or expiration without restarting the test.
    admission reference, admission and terminal keys and readers. Supply
    only the additional frozen `officeReceipt` settings defined in the
    [reader](functions/revenue_desk_call_gateway/lib/telnyx-office-receipt.js).
-   Bind the physical claim and fingerprint. Pin the SHA-256 of canonical
-   JSON containing `access` and `signer` in
-   `REVENUE_DESK_OFFICE_READER_SHA256` for the approved window. The
-   signer is null for receipt alone. Keep the send approval absent.
+   Bind the physical claim and fingerprint. For a managed Connection,
+   supply the strict Development `app` with frozen project configuration
+   and the reviewed Connection link name in `access.connectionId`.
+   Pin the SHA-256 of canonical JSON containing `access`, `signer` and
+   `transport` set to `catalyst-mail-read/1` in
+   `REVENUE_DESK_OFFICE_READER_SHA256` for the approved window.
+   The signer is null for receipt alone. Keep the send approval absent.
    The independent auditor must read the exact original event keys.
    The private `ready` check verifies the reviewed mailbox, connection,
-   runtime and current permission on every request. Bind `fetch` to
-   that connection only. Honor abort and never follow a redirect.
+   runtime and current permission on every request. The SDK response
+   alone cannot prove the actual scope. The older, separately reviewed
+   host supplies `fetch` instead of `app` and pins only `access` and
+   `signer`. Do not interchange approvals or supply both transports.
+   For managed reads, verify one SDK credential lookup per observation.
+   Withdraw permission or expire the window during that lookup and
+   confirm zero Mail requests. The pinned SDK may retry its own
+   credential retrieval on network errors. Leave its retry override
+   absent and verify host behavior before qualifying a no-retry run.
 3. Call `reconcileOfficeReceipt()` with no arguments. Verify two complete
    [folder listings](https://www.zoho.com/mail/help/api/get-emails-list.html)
    including archived arrivals around one
@@ -462,8 +472,10 @@ claimed alert after Stop or expiration without restarting the test.
    If only `originalContent` is returned, also verify the
    [folder-scoped raw headers](https://www.zoho.com/mail/help/api/get-email-header.html)
    for that same mailbox ID. Require exact response URLs where an ID
-   is absent. Keep both scans within the original deadline, with at
-   most ten GETs and no retries. A mismatch requires private review.
+   is absent. The managed reader checks the actual HTTPS request URL
+   and full response for every GET. Keep both scans and credential
+   lookup within the original deadline, with at most ten Mail GETs,
+   no redirects and no Mail retries. A mismatch requires private review.
    Compare the exact sole visible recipient, sender, claim subject, time,
    and original single-part HTML against the immutable draft. Confirm the
    real Catalyst envelope before enabling. A different MIME structure,

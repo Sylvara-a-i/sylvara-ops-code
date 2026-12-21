@@ -3486,21 +3486,186 @@ async function officeMailbox(t, { lost = false, stopped = false, journey, index 
     box.onRead?.(reads);
     return Response.json({ status: { code: 200, description: 'success' }, data });
   }
-  function check({ ack = false, overrides, candidate } = {}) {
+  function check({ ack = false, overrides, candidate, app, managedGrant = Boolean(app), timeout } = {}) {
     const grant = Object.freeze({ ...access });
     const signer = ack ? sha256(operator.publicKey.export({ format: 'der', type: 'spki' })) : null;
-    process.env.REVENUE_DESK_OFFICE_READER_SHA256 = id(canonicalJson({ access: grant, signer }));
-    const officeReceipt = Object.freeze({ access: grant, auditor: settings.auditor, fetch, ready: () => !box.withdrawn,
+    process.env.REVENUE_DESK_OFFICE_READER_SHA256 = id(canonicalJson({ access: grant, signer,
+      ...(managedGrant ? { transport: 'catalyst-mail-read/1' } : {}) }));
+    const officeReceipt = Object.freeze({ access: grant, auditor: settings.auditor, ...(app ? { app } : { fetch }),
+      ready: () => !box.withdrawn,
       ...(ack ? { key: operator.publicKey, async readAcknowledgment(ref) {
         return signed('office_ack', { ...ref, status: 'human_acknowledged', action: id('operator click' + index),
           acknowledgedAt: arrived, ...box.action }, operator);
       } } : {}), ...overrides });
-    const service = intakeService(f, { ...(candidate ?? f.candidate(index)), officeReceipt });
+    const host = timeout ? { ...f, host: { ...f.host, config: { ...f.host.config, platformTimeoutMs: timeout } } } : f;
+    const service = intakeService(host, { ...(candidate ?? f.candidate(index)), officeReceipt });
     assert.deepEqual(Object.keys(service), ['reconcileOfficeReceipt']);
     return service.reconcileOfficeReceipt();
   }
   return Object.assign(box, { check });
 }
+
+// Exercise the private SDK and socket boundary without a live account.
+// The wire returns originalContent only, requiring a second folder-bound
+// header lookup before the final membership scan.
+function managedMailbox(t, box) {
+  const { EventEmitter } = require('node:events');
+  const { Readable } = require('node:stream');
+  const { access, arrived, message } = box;
+  const root = 'https://mail.zoho.com/api/accounts/51234';
+  const scan = root + '/messages/view?folderId=51235&start=1&limit=50&sortBy=messageId&sortorder=false'
+    + '&includeto=true&includesent=false&includearchive=true&status=all';
+  const original = root + '/messages/51236/originalmessage';
+  const headers = root + '/folders/51235/messages/51236/header?raw=true';
+  const expected = [scan, original, headers, scan];
+  const { subject, from_email: from, to_email: to, content } = message;
+  const hit = { messageId: '51236', folderId: '51235', fromAddress: from, toAddress: to, subject, ccAddress: '',
+    hasAttachment: '0', hasInline: 'false', receivedTime: String(arrived) };
+  const header = ['From: ' + from, 'To: ' + to, 'Subject: ' + subject, 'MIME-Version: 1.0',
+    'Message-ID: <sample@example.invalid>', 'Content-Type: text/html; charset=utf-8',
+    'Content-Transfer-Encoding: base64'].join('\r\n');
+  const mime = [header, '', ...Buffer.from(content).toString('base64').match(/.{1,76}/g), ''].join('\r\n');
+  const authorization = 'Zoho-oauthtoken ' + id('private synthetic reader');
+  const wire = { lookups: 0, urls: [], expected };
+  const app = { config: Object.freeze({ environment: 'development', projectId: access.projectId }),
+    credential: { strictScope: true, getCurrentUser: () => 'admin', getCurrentUserType: () => 'admin' },
+    connections: () => ({ async getConnectionCredentials(name) {
+      wire.lookups++;
+      assert.equal(name, 'officeReader');
+      await wire.lookup?.();
+      return wire.result ?? { parameters: {}, headers: { Authorization: authorization } };
+    } }) };
+  t.mock.method(require('node:https'), 'request', (url, options, reply) => {
+    wire.urls.push(url);
+    assert.ok(expected.includes(url));
+    assert.equal(options.method, 'GET');
+    assert.equal(options.agent, false);
+    assert.ok(options.signal instanceof AbortSignal && !options.signal.aborted);
+    assert.ok(options.headers.Authorization === authorization);
+    const target = new URL(url);
+    const req = Object.assign(new EventEmitter(), { protocol: target.protocol, host: target.host,
+      method: options.method, path: target.pathname + target.search, getHeader: () => target.host });
+    req.end = bytes => {
+      assert.equal(bytes, undefined);
+      if (wire.lost === url) return req.emit('error', new Error('Synthetic read interrupted.'));
+      const data = url === scan ? [hit] : url === original ? { originalContent: mime }
+        : { headerContent: header + (wire.changed ? ' changed' : '') };
+      const response = Readable.from([Buffer.from(JSON.stringify({ status: { code: 200, description: 'success' }, data }))]);
+      Object.assign(response, { req, statusCode: 200, complete: true,
+        headersDistinct: { 'content-type': ['application/json'] } });
+      wire.receive?.(response, url);
+      reply(response);
+    };
+    return req;
+  });
+  return Object.assign(wire, { app, observe: options => box.check({ app, ...options }) });
+}
+
+test('managed office reader binds original-only Mail to one claim after a lost send reply and Stop', async t => {
+  const box = await officeMailbox(t, { lost: true, stopped: true });
+  const { arrived, f, state } = box;
+  const wire = managedMailbox(t, box);
+  const receipt = await wire.observe();
+  assert.deepEqual(receipt, { status: 'OfficeReceiptVerified', providerAccepted: false,
+    receivedAt: arrived, acknowledgedAt: null });
+  assert.equal(wire.lookups, 1);
+  assert.deepEqual(wire.urls, wire.expected);
+  assert.deepEqual(await wire.observe({ ack: true }), { ...receipt, acknowledgedAt: arrived });
+  assert.equal(wire.lookups, 2);
+  assert.deepEqual(wire.urls, [...wire.expected, ...wire.expected]);
+  assert.equal(state.messages.length, 1);
+  assert.equal(state.lookups, 1);
+  assert.equal(box.reads(), 0);
+  for (const kind of ['claim', 'inbox', 'ack']) {
+    assert.equal(f.receipts.filter(r => r.RECEIPT_KIND === 'telnyx_office_' + kind).length, 1);
+  }
+  assert.doesNotMatch(JSON.stringify([f.receipts, receipt]), /Zoho-oauthtoken|example\.invalid|originalContent|headerContent/);
+});
+
+test('managed office reader cannot borrow a custom approval, sender or changed SDK context', async t => {
+  const box = await officeMailbox(t);
+  const wire = managedMailbox(t, box);
+  const { observe, app } = wire;
+  for (const options of [{ managedGrant: false }, { overrides: { fetch: async () => {} } },
+    { app: { ...app, config: Object.freeze({ ...app.config, projectId: '99' }) } },
+    { app: { ...app, config: Object.freeze({ ...app.config, environment: 'production' }) } },
+    { app: { ...app, credential: { ...app.credential, strictScope: false } } },
+    { app: { ...app, credential: { ...app.credential, getCurrentUserType: () => 'user' } } }]) {
+    await assert.rejects(observe(options), evidenceHeld);
+  }
+  await assert.rejects(box.check({ managedGrant: true }), evidenceHeld);
+  process.env.REVENUE_DESK_OFFICE_APPROVAL_SHA256 = id('sender');
+  await assert.rejects(observe(), evidenceHeld);
+  delete process.env.REVENUE_DESK_OFFICE_APPROVAL_SHA256;
+  assert.equal(wire.lookups, 0);
+  const original = { ...app };
+  const originalCredential = { ...app.credential };
+  for (const change of [() => { box.withdrawn = true; }, () => { app.connections = () => null; },
+    () => { app.config = Object.freeze({ ...app.config }); }, () => { app.credential = { ...app.credential }; },
+    () => { app.credential.getCurrentUser = () => 'admin'; }, () => { app.credential.getCurrentUserType = () => 'admin'; },
+    () => { delete process.env.REVENUE_DESK_OFFICE_READER_SHA256; },
+    () => { box.f.clock.value = box.access.expiresAt; }]) {
+    const before = wire.lookups;
+    wire.lookup = change;
+    await assert.rejects(observe(), evidenceHeld);
+    assert.equal(wire.lookups, before + 1);
+    box.withdrawn = false;
+    Object.assign(app, original);
+    Object.assign(app.credential, originalCredential);
+  }
+  assert.equal(wire.urls.length, 0);
+  assert.equal(box.reads(), 0);
+  assert.equal(box.state.messages.length, 1);
+});
+
+test('managed office reader rejects ambiguous credentials and never starts Mail after a timed out SDK lookup', async t => {
+  const box = await officeMailbox(t);
+  const wire = managedMailbox(t, box);
+  const headers = { Authorization: 'Zoho-oauthtoken ' + id('test only') };
+  for (const result of [{ headers, parameters: { account: '123' } },
+    { parameters: {}, headers: { ...headers, authorization: headers.Authorization } },
+    { parameters: {}, headers: { Authorization: 'Bearer invalid' } },
+    { parameters: {}, headers, unexpected: 'value' }]) {
+    wire.result = result;
+    await assert.rejects(wire.observe(), evidenceHeld);
+  }
+  wire.result = undefined;
+  let finish;
+  wire.lookup = () => new Promise(resolve => { finish = resolve; });
+  await assert.rejects(wire.observe({ timeout: 50 }), evidenceHeld);
+  assert.equal(wire.lookups, 5);
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(wire.urls.length, 0);
+  assert.equal(box.f.receipts.filter(r => r.RECEIPT_KIND === 'telnyx_office_inbox').length, 0);
+});
+
+test('managed office reader holds a lost reply, wrong final URL, partial response or changed headers without retry', async t => {
+  const box = await officeMailbox(t, { lost: true });
+  const wire = managedMailbox(t, box);
+  const [, original, headers] = wire.expected;
+  for (const reason of ['lost', 'redirect', 'finalUrl', 'truncated', 'wrongRequest', 'headers', 'withdrawal']) {
+    const before = wire.lookups;
+    wire.urls.length = 0;
+    wire.lost = reason === 'lost' ? headers : undefined;
+    wire.changed = reason === 'headers';
+    wire.receive = (response, url) => {
+      if (url !== original) return;
+      if (reason === 'redirect') response.statusCode = 302;
+      if (reason === 'finalUrl') response.req.path += '?different';
+      if (reason === 'truncated') response.complete = false;
+      if (reason === 'wrongRequest') response.req = {};
+      if (reason === 'withdrawal') box.withdrawn = true;
+    };
+    await assert.rejects(wire.observe({ ack: true }), evidenceHeld, reason);
+    assert.deepEqual(wire.urls, wire.expected.slice(0, wire.lost || wire.changed ? 3 : 2), reason);
+    assert.equal(wire.lookups, before + 1);
+  }
+  for (const kind of ['accepted', 'inbox', 'ack']) {
+    assert.equal(box.f.receipts.filter(r => r.RECEIPT_KIND === 'telnyx_office_' + kind).length, 0);
+  }
+  assert.equal(box.state.messages.length, 1);
+});
 
 async function officeReport(f, calls, input, observed = null) {
   const sources = await closedSources(f, calls, input, observed);

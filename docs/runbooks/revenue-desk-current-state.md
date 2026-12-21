@@ -1,5 +1,18 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Check office delivery through a managed Mail connection
+
+**Free-test owner.** The [office reader](../../src/zoho-catalyst/revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/telnyx-office-receipt.js)
+can use a separately approved Development connection to verify an
+original alert after a lost send response or Stop. It checks the sender,
+recipient, claim, content and folder before recording receipt. Human
+acknowledgment remains separate. The reader cannot send or resend.
+
+**Held.** Verify the dedicated inbox and read grant, SDK behavior,
+response format and timing on the approved host before enabling it.
+No installation, inbox access, grant or delivery is established by the
+source tests. Keep demo aliases separate from contractor mailboxes.
+
 ## December 20, 2026 — Verify the original Mail response without an echoed ID
 
 **Mail owner.** One historical synthetic message returned its original
