@@ -99,6 +99,32 @@ function validatePersonalization(row, variables, webhook) {
   checkText([row.description, row.voice_settings, row.telephony_settings.voicemail_detection, row.tools]);
 }
 
+// Use the same admission profile when preparing the private create body
+// and checking both provider reads. Two missing values can compare equal.
+function validateCallProfile(row, template, tool) {
+  const hook = tool.webhook;
+  const voice = row.voice_settings;
+  const stt = row.transcription;
+  const stop = row.tools.find(item => item.type === 'hangup');
+  // Publishing private instructions is a separate switch from tracing.
+  check(row.observability_settings.prompt_sync === 'disabled'
+    && !/^Bearer \{\{#integration_secret\}\}sk-/i.test(hook.headers[0].value));
+  const duration = integer(row.telephony_settings.time_limit_secs, 'assistant duration', 30, 3600);
+  integer(tool.timeout_ms, 'intake timeout', 1, duration * 1000);
+  check(row.model === template.model && (template.candidate === 'primary'
+    ? segment(row.llm_api_key_ref) && !/^sk-/i.test(row.llm_api_key_ref)
+    : empty(row.llm_api_key_ref)));
+  check(typeof voice?.voice === 'string' && /^Telnyx\.[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9_-]{1,128}$/.test(voice.voice)
+    && empty(voice.api_key_ref) && noItems(voice.language_voices)
+    && ['deepgram/flux', 'distil-whisper/distil-large-v2'].includes(stt?.model)
+    && stt.language === 'en' && empty(stt.api_key_ref)
+    && isPlainObject(stop?.hangup) && noItems(row.tool_ids));
+  if (template.candidate === 'primary') {
+    check(hook.headers[0].value !== 'Bearer {{#integration_secret}}' + row.llm_api_key_ref + '{{/integration_secret}}');
+  }
+  validatePersonalization(row, template.identity.businessVariables, hook);
+}
+
 function validateAssistant(row, a) {
   const t = row.telephony_settings;
   const profile = row.messaging_settings?.default_messaging_profile_id;
@@ -148,13 +174,14 @@ function validateAssistant(row, a) {
     && hook.headers[0].name === 'Authorization' && typeof hook.headers[0].value === 'string'
     && /^Bearer \{\{#integration_secret\}\}[a-zA-Z0-9_-]{1,128}\{\{\/integration_secret\}\}$/.test(hook.headers[0].value));
   if (a.mode !== 'development_receipt_v04' && a.mode !== 'development_alias_v04') {
-    validatePersonalization(row, template.identity.businessVariables, hook);
+    validateCallProfile(row, template, tool);
   }
   return tool;
 }
 
 function validateResources(resources, a, keySecret) {
   const { number, voice, voicemail, application, media, assistant, version, canary } = resources;
+  if (a.isolatedDefaults) validateIsolatedApplication(a, resources.texml);
   check(number.record_type === 'phone_number' && number.id === a.numberId && number.status === 'active'
     && number.phone_number === a.receivingLine && number.phone_number_type === 'local'
     && number.country_iso_alpha2 === 'US' && number.connection_id === a.connectionId
@@ -309,19 +336,21 @@ function routePaths(a) {
   return paths;
 }
 
-function isolatedApplication(a, [application, lines, phones, codes]) {
+function isolatedApplication([application, lines, phones, codes]) {
   // An inactive flag alone cannot establish that no number is attached.
   // Require current, exhaustive empty inventories on every pass.
   for (const page of [lines, phones, codes]) {
     check(Array.isArray(page.data) && page.data.length === 0 && page.meta?.page_number === 1
       && page.meta.total_results === 0 && [0, 1].includes(page.meta.total_pages));
   }
-  const t = application.data;
+  return application.data;
+}
+
+function validateIsolatedApplication(a, t) {
   check(t?.record_type === 'texml_application' && t.id === a.isolatedDefaults.texmlAppId
     && t.active === false && isPlainObject(t.inbound) && empty(t.inbound.sip_subdomain)
     && isPlainObject(t.outbound) && empty(t.outbound.outbound_voice_profile_id)
     && empty(t.voice_fallback_url) && time(t.updated_at) <= a.observedAt);
-  return t;
 }
 
 function routeReader({ accountRef, keySecret, request, connection, readApproval, now, timeoutMs }, mode) {
@@ -378,7 +407,7 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
       && Array.isArray(numbers.data) && numbers.data.length === 1);
     const result = validateResources({ number: numbers.data[0], voice: voice.data, voicemail: voicemail.data,
       application: application.data, media: media.data, assistant, version, canary,
-      ...(a.isolatedDefaults ? { texml: isolatedApplication(a, defaults) } : {}) }, a, keySecret);
+      ...(a.isolatedDefaults ? { texml: isolatedApplication(defaults) } : {}) }, a, keySecret);
     async function recheckApproval(deadline) {
       const until = deadline === signal ? end : performance.now() + timeoutMs;
       check(performance.now() < until);
@@ -599,4 +628,4 @@ function bindTelnyxReadback(settings) {
 }
 
 module.exports = { bindTelnyxReadback, bindReceiptReadback, bindAssignmentReadback, bindVoiceReadback,
-  createTelnyxRouteReader, routeConfigurationDigest, routePaths, callAction };
+  createTelnyxRouteReader, routeConfigurationDigest, routePaths, callAction, validateCallProfile, validateResources };

@@ -14,6 +14,120 @@ const ref = { routeId: route.routeId, visitKey: route.visitKey };
 const { routeFixture: setup, isolatedRoute, accountRef, canaryPath } = require('./telnyx-route-fixture');
 const updated_at = new Date(route.routeModifiedAt).toISOString();
 
+function reviewInput() {
+  return {
+    model: template.model, name: 'Synthetic Development', greeting: 'Synthetic {{company_name}}',
+    instructions: 'Synthetic {{trade}} {{services}} {{business_hours}} {{service_area}}',
+    origin: 'https://demo.development.catalystserverless.com', description: 'Synthetic review',
+    voice: 'Telnyx.KokoroTTS.af_heart', transcriptionModel: 'deepgram/flux',
+    llmSecretName: 'synthetic_model', integrationSecretName: 'synthetic_tool',
+    maxCallSeconds: 90, assistantSeconds: 60, timeoutMs: 5000, intakeReplyBudgetMs: 2500,
+  };
+}
+
+test('assistant creation produces a private request, distinct from both corresponding provider reads', async () => {
+  const { assistantCreateBody, reviewedRouteConfigurationDigest } = require('../scripts/build-demo-assistant');
+  for (const model of [template.model, 'moonshotai/Kimi-K2.6']) {
+    const input = { ...reviewInput(), model };
+    if (model !== template.model) delete input.llmSecretName;
+    const body = assistantCreateBody(input);
+    assert.ok(Object.isFrozen(body) && Object.isFrozen(body.tools[1].webhook.headers));
+    assert.equal(body.llm_api_key_ref, input.llmSecretName);
+    assert.equal(Object.hasOwn(body, 'llm_api_key_ref'), model === template.model);
+    assert.equal(body.transcription.model, input.transcriptionModel);
+    assert.equal(body.voice_settings.voice, input.voice);
+    assert.deepEqual(body.tools[0], { type: 'hangup', hangup: {} });
+    assert.equal(body.tools[1].timeout_ms, input.timeoutMs);
+    assert.equal(body.tools[1].webhook.preset_body_fields.visit_ref, '{{visit_ref}}');
+    assert.equal(body.tools[1].webhook.url, input.origin + '/server/demo_voice/final-intake');
+    assert.equal(body.tools[1].webhook.async, false);
+    assert.equal(body.telephony_settings.time_limit_secs, 60);
+    assert.deepEqual(body.observability_settings, { status: 'disabled', prompt_sync: 'disabled' });
+    assert.deepEqual(body.enabled_features, ['telephony']);
+    assert.doesNotMatch(JSON.stringify(body), /"shared"|"id"|"version_id"|"tool_ids"|"dynamic_variables"|"fallback_config"/);
+    const { approval, resources, read } = model === template.model ? setup() : isolatedRoute();
+    approval.model = model;
+    approval.templateDigest = receptionistTemplate(model).digest;
+    approval.webhookUrl = resources.application.webhook_event_url = input.origin + '/server/demo_voice/admit';
+    for (const row of [resources.assistant, resources.version]) {
+      for (const key of Object.keys(row)) if (!['id', 'version_id'].includes(key)) delete row[key];
+      Object.assign(row, JSON.parse(JSON.stringify(body)));
+      for (const tool of row.tools) tool.shared = false;
+      if (approval.isolatedDefaults) {
+        row.telephony_settings.default_texml_app_id = approval.isolatedDefaults.texmlAppId;
+        row.messaging_settings = { default_messaging_profile_id: approval.isolatedDefaults.messagingProfileId };
+      }
+    }
+    delete resources.version.tools[1].webhook.async;
+    resources.version.tools.reverse();
+    approval.configurationDigest = reviewedRouteConfigurationDigest(keySecret, resources, input, approval);
+    assert.equal(approval.configurationDigest, routeConfigurationDigest(keySecret, resources));
+    assert.equal((await read(ref)).length, 1);
+    if (approval.isolatedDefaults) {
+      const unsafe = { ...resources, texml: { ...resources.texml, active: true } };
+      assert.throws(() => reviewedRouteConfigurationDigest(keySecret, unsafe, input, approval));
+      const defaults = { ...approval.isolatedDefaults, alternateIngressExcluded: false };
+      assert.throws(() => reviewedRouteConfigurationDigest(keySecret, resources, input, { ...approval, isolatedDefaults: defaults }));
+    }
+    for (const change of [
+      row => { row.instructions += ' Changed'; }, row => { row.greeting += ' Changed'; },
+      row => { row.voice_settings.voice = 'Telnyx.Ultra.Asher'; },
+      row => { row.transcription.model = 'distil-whisper/distil-large-v2'; },
+      row => { row.telephony_settings.time_limit_secs = 50; },
+      row => { row.llm_api_key_ref = 'different'; },
+      row => { row.tools.find(t => t.type === 'webhook').webhook.description += ' Changed'; },
+      row => { row.tools.find(t => t.type === 'webhook').webhook.headers[0].value =
+        'Bearer {{#integration_secret}}other{{/integration_secret}}'; },
+      row => { row.fallback_config = {}; }, row => { row.observability_settings.prompt_sync = 'enabled'; },
+    ]) {
+      const changed = structuredClone(resources);
+      change(changed.assistant);
+      change(changed.version);
+      assert.throws(() => reviewedRouteConfigurationDigest(keySecret, changed, input, approval),
+        { message: 'Demo assistant review unavailable.' });
+    }
+    for (const overrides of [{ intakeReplyBudgetMs: 1000 }, { maxCallSeconds: 91 }, { mode: 'development_receipt_v04' }]) {
+      assert.throws(() => reviewedRouteConfigurationDigest(keySecret, resources, input, { ...approval, ...overrides }));
+    }
+  }
+});
+
+test('assistant creation rejects missing private inputs and unsafe overrides without echoing them', () => {
+  const { assistantCreateBody } = require('../scripts/build-demo-assistant');
+  const source = reviewInput();
+  for (const change of [
+    ...Object.keys(source).map(key => ({ [key]: undefined })),
+    { model: 'moonshotai/Kimi-K2.6' }, { model: 'other' }, { id: 'synthetic-id' }, { tools: [] },
+    { voice: 'Telnyx.Ultra.{{company_name}}' }, { transcriptionModel: 'fallback' },
+    { name: 'Synthetic\nName' }, { instructions: 'Unapproved {{visit_ref}}' },
+    { greeting: 'Static' }, { description: '{{visit_ref}}' }, { origin: 'https://example.invalid' },
+    { integrationSecretName: source.llmSecretName }, { llmSecretName: 'invalid reference' },
+    { integrationSecretName: 'sk-example' }, { llmSecretName: 'sk-example' },
+    { intakeReplyBudgetMs: source.timeoutMs }, { maxCallSeconds: 59 }, { assistantSeconds: 29 },
+    { timeoutMs: 90001 }, { timeoutMs: '5000' }, { maxCallSeconds: 3601 },
+  ]) assert.throws(() => assistantCreateBody({ ...source, ...change }), { message: 'Demo assistant configuration unavailable.' });
+});
+
+test('matching records with missing speech or model settings cannot admit a new call', async () => {
+  for (const change of [
+    row => { delete row.llm_api_key_ref; }, row => { row.llm_api_key_ref = ''; },
+    row => { delete row.voice_settings; }, row => { row.voice_settings.voice = ''; },
+    row => { row.voice_settings.voice = 'Telnyx.Ultra.{{company_name}}'; },
+    row => { row.voice_settings.api_key_ref = 'other'; }, row => { delete row.transcription; },
+    row => { delete row.transcription.model; }, row => { row.transcription.language = 'auto'; },
+    row => { row.transcription.api_key_ref = 'other'; }, row => { delete row.tools[0].hangup; },
+    row => { row.tools[0].hangup = null; }, row => { row.tool_ids = ['other']; },
+    row => { row.observability_settings.prompt_sync = 'enabled'; }, row => { delete row.observability_settings.prompt_sync; },
+    row => { row.telephony_settings.time_limit_secs = 29; }, row => { row.tools[1].timeout_ms = 61000; },
+    row => { row.tools[1].webhook.headers[0].value = 'Bearer {{#integration_secret}}sk-example{{/integration_secret}}'; },
+  ]) {
+    const f = setup();
+    for (const row of [f.resources.assistant, f.resources.version]) change(row);
+    f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+    assert.deepEqual(await f.read(ref), []);
+  }
+});
+
 test('the private final tool adds reviewed provider fields without changing the public schema', () => {
   const input = { model: template.model, origin: 'https://example.development.catalystserverless.com',
     description: 'Synthetic intake fixture', integrationSecretName: 'fixture', timeoutMs: 5000 };
@@ -199,6 +313,10 @@ test('old receipt reviews remain readable without granting another assignment', 
     delete f.approval.intakeReplyBudgetMs;
     for (const row of [f.resources.assistant, f.resources.version]) {
       delete row.tools[1].timeout_ms;
+      delete row.observability_settings.prompt_sync;
+      delete row.voice_settings;
+      delete row.transcription;
+      delete row.llm_api_key_ref;
       delete row.greeting;
       row.instructions = 'Historical synthetic fixture';
     }
@@ -762,7 +880,7 @@ test('version labels, timestamps and inline tool order can differ without changi
   const { approval, resources, read } = setup();
   for (const row of [resources.assistant, resources.version]) {
     row.greeting = 'Synthetic greeting {{company_name}}';
-    row.voice_settings = { voice: 'synthetic-voice' };
+    row.voice_settings = { voice: 'Telnyx.Ultra.Asher' };
     row.tools[0].hangup = { description: 'Synthetic stop' };
   }
   resources.version.version_name = 'Synthetic review';

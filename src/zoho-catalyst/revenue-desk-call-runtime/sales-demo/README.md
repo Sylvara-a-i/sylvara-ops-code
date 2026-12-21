@@ -1481,7 +1481,49 @@ The trusted host chooses the provider once at construction. With `telnyx` config
 5. The [conversation reader](telnyx-conversation.js) compares the [conversation](https://developers.telnyx.com/api-reference/conversations/get-a-conversation) to the [private call index](telnyx-call-index.js). Require independent per-call version evidence matching the approved release. Reconcile conversation completion and hang-up in either order. [Usage](telnyx-usage.js) requires positive measured AI duration bounded by the connected window. It never creates a charge.
 6. Only a routine in-area request for a callback can trigger the controlled notification. The [Catalyst sender and Zoho Mail reader](zoho-mail.js) require the [separate grants](#mail-and-evidence) above. Read back the exact plaintext content between two complete, stable folder scans. A folder containing 200 or more messages, missing metadata, inconsistent content or multiple matches needs private review. The tablet makes at most twelve automatic checks over a minute. Manual reconciliation never submits mail.
 
-Before review, construct the private tool with `finalIntakeTool` from
+### Prepare and compare the private assistant
+
+Use [the operator builder](../scripts/build-demo-assistant.js) in a
+private process. It prepares the
+[assistant request](https://developers.telnyx.com/api-reference/assistants/create-an-assistant)
+in memory. It has no API client. Do not log the input, body, reads or
+secret names, or submit the synthetic examples. A prepared body does
+not grant permission to create an assistant, attach a number or call.
+
+1. Pass `assistantCreateBody(input)` the reviewed `name`, `model`,
+   `greeting`, `instructions`, Development `origin`, tool `description`,
+   `integrationSecretName`, native `voice` and English `transcriptionModel`.
+   Use a separate `llmSecretName` only for the external model. Use
+   [integration references](https://developers.telnyx.com/docs/inference/ai-assistants/no-code-voice-assistant)
+   exclusively. Verify access, costs, spoken names and the
+   [transcription choice](https://developers.telnyx.com/docs/inference/ai-assistants/transcription-settings)
+   before any trial. Keep recording, retention and
+   [prompt publication](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/ai/assistants/assistants.ts#L3163-L3187)
+   off. The create request omits provider IDs and response-only
+   [tool sharing flags](https://developers.telnyx.com/docs/inference/ai-assistants/tools-library).
+2. Include integer `maxCallSeconds`, `assistantSeconds`, `timeoutMs` and
+   `intakeReplyBudgetMs`. The local assistant window starts at 30 seconds
+   and cannot exceed the approved call limit. Keep the reply budget
+   below the tool timeout and the timeout within that window. The
+   [assistant timer](https://developers.telnyx.com/docs/voice/programmable-voice/ai-assistant-start)
+   does not guarantee a carrier disconnect. Require separate hang-up
+   evidence and a working cutoff.
+3. For a separately authorized setup, collect the complete route resources
+   independently. Use `reviewedRouteConfigurationDigest(keySecret, resources, input, candidate)`
+   for a new assignment or voice approval. Supply the original private
+   input and the proposed route fields including the exact assistant ID,
+   version, timing budgets and template digest. The helper compares
+   **both** reads with the prepared fields before returning a digest. It
+   permits changing tool order, an omitted synchronous default and the
+   separately checked generated phone application ID. Inspect additional
+   provider settings privately. Never copy a read into the expected input.
+4. Check that changing the same wording, voice or tool reference in both
+   reads stops review. Recheck the approved configuration from a new worker,
+   including the independent default-resource inventories below. Reject
+   unknown settings or missing evidence. Keep the number disconnected,
+   withdraw any pending approval and retain prior evidence for reconciliation.
+
+The builder constructs the private tool with `finalIntakeTool` from
 [the template](telnyx-template.js). Supply the chosen model, exact origin,
 reviewed description, integration secret name and approved `timeoutMs`.
 The [Telnyx SDK](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/ai/assistants/assistants.ts#L2845-L2896)
@@ -1745,7 +1787,7 @@ Pass `telnyx.callIndex` instead of `readConversation` for the restart-safe local
 
 Only a signed creation event can populate the index. Store encrypted references and the event stamp together. On each lookup verify the original admission and obtain fresh consent including the bound `callKey` and measured `observedAt`. Require the shorter watchdog deadline until the creation event and the assistant start acknowledgment agree.
 
-Use [createTelnyxRouteReader](telnyx-route.js) for `telnyx.readRoute`. Supply a pinned account reference, private digest key, clock, bounded timeout, managed GET-only client and independently authenticated `readApproval`. The client denies redirects and retries and returns the verified account reference with the HTTP status and parsed body. Compare the grant both before and after reading the sole number, voice settings, voicemail, Call Control application, notice media, current assistant, exact assistant version and [traffic routing rules](https://developers.telnyx.com/api-reference/assistants/get-canary-deploy). When both assistant defaults are absent, use `routeConfigurationDigest` version 2 on these eight resources. Preserve neither private instructions nor provider secrets in evidence. Missing, contradictory, expired or multiple records stop admission. A live read must establish the actual response shapes before enabling any route.
+Use [createTelnyxRouteReader](telnyx-route.js) for `telnyx.readRoute`. Supply a pinned account reference, private digest key, clock, bounded timeout, managed GET-only client and independently authenticated `readApproval`. The client denies redirects and retries and returns the verified account reference with the HTTP status and parsed body. Compare the grant both before and after reading the sole number, voice settings, voicemail, Call Control application, notice media, current assistant, exact assistant version and [traffic routing rules](https://developers.telnyx.com/api-reference/assistants/get-canary-deploy). For new approvals, use the [private comparison](#prepare-and-compare-the-private-assistant) above. When both assistant defaults are absent, the reader checks the version 2 digest of these eight resources. Preserve neither private instructions nor provider secrets in evidence. Missing, contradictory, expired or multiple records stop admission. A live read must establish the actual response shapes before enabling any route.
 
 ##### Assistant defaults
 
