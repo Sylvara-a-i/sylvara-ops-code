@@ -663,6 +663,22 @@ test('only Operations measures hang-up to demo mailbox independently of send con
   }
 });
 
+test('a missing alias checkpoint permits only a same-visit read on a confirmed internal request', () => {
+  const options = { assignment: 'linked', linkedUntil: now + 5000, checkRef: 'd'.repeat(64),
+    request: { ...request, action: 'internal_review', callbackConfirmed: true, confirmedAt: now - 2000 },
+    delivery: { status: 'held', aliasCheckpointMissing: true } };
+  assert.match(render('request', options), /Check for update/);
+  for (const page of ['display', 'operations', 'proof', 'sample']) {
+    assert.doesNotMatch(render(page, options), /check-request|check-inbox|Check for update/);
+  }
+  for (const change of [{ assignment: 'held' }, { linkedUntil: now }, { checkRef: undefined },
+    { request: { ...options.request, action: 'outside_scope' } },
+    { request: { ...options.request, callbackConfirmed: false } },
+    { delivery: { status: 'held' } }, { delivery: { ...options.delivery, receivedAt: now } }]) {
+    assert.doesNotMatch(render('request', { ...options, ...change }), /check-request|check-inbox|Check for update/);
+  }
+});
+
 test('only the current linked request can show a demo mailbox observation or request a stored update', () => {
   const checkRef = 'd'.repeat(64);
   const options = { assignment: 'linked', linkedUntil: now + 5000, checkRef, receiptRef: 'e'.repeat(64),

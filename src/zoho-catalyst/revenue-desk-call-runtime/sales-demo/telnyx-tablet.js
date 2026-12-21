@@ -407,8 +407,13 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     await verifyRoute(plan);
     await effects.verify('request', row.operationKey, row.payloadDigest, row.report);
     const accepted = step(key, 'mail_accepted');
-    let status = mail && row.status === null && JSON.parse(row.report).action === 'internal_review'
-      ? { status: 'held' } : await delivery(plan, row, config, accepted, signal, checkInbox);
+    // The request can be verified before the sender records its first Mail
+    // checkpoint. Absence proves neither a send nor a right to retry it.
+    const noCheckpoint = mail && row.status === null && JSON.parse(row.report).action === 'internal_review';
+    let status = noCheckpoint ? { status: 'held' } : await delivery(plan, row, config, accepted, signal, checkInbox);
+    if (noCheckpoint && config.mailReaderOnly && config.mailAliasOnly && !config.onAlias) {
+      status.aliasCheckpointMissing = true;
+    }
     // The protected index rechecks admission, the paired reservation and
     // revocable consent. Never accept the unindexed conversation fallback.
     signal?.throwIfAborted();

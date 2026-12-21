@@ -1,6 +1,7 @@
 'use strict';
 
 const { timingSafeEqual } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { check } = require('./ledger');
 const { line, withoutNumbers, exact, servicePattern, zipPattern, screenText } = require('./evidence');
 const { displayName, normalizedIntake } = require('../launch-catch-handoff');
@@ -70,7 +71,11 @@ function prepareIntake(input) {
     callbackNumber: input.callback_number });
   const { customer_type: customerType, urgency, requested_action: requestedAction } = input;
   const summary = clean(input.summary, 160);
-  return function qualify(plan) {
+  function projection(service, fit, action) {
+    return { ...details, callerName: name, customerType, service, urgency, fit, summary, action, requestedAction };
+  }
+
+  function qualify(plan) {
     // Spoken labels have no reliable capitalization. Resolve only one
     // configured label, before comparing duplicate submissions or saving it.
     const matches = plan.services.filter(label => label.toLowerCase() === requested.toLowerCase());
@@ -81,12 +86,24 @@ function prepareIntake(input) {
     const action = urgency === 'urgent' ? 'urgent_unresolved'
       : fit !== 'in_area' ? 'outside_scope'
         : requestedAction === 'callback' ? 'internal_review' : 'no_callback';
-    return { ...details, callerName: name, customerType, service, urgency, fit, summary, action, requestedAction };
-  };
+    return projection(service, fit, action);
+  }
+
+  // A comparison can stop a stale intake but cannot grant a new one.
+  // Reuse only the two derived decisions and the approved service spelling.
+  function matches(staged, sealCallback) {
+    const { fit, action, service } = staged;
+    const label = fit !== 'unsupported_service' && requested.toLowerCase() === service.toLowerCase()
+      ? service : requested;
+    const { callbackNumber, ...facts } = projection(label, fit, action);
+    return isDeepStrictEqual(staged, { ...facts, callbackRef: sealCallback(callbackNumber) });
+  }
+
+  return { qualify, matches };
 }
 
 function intake(plan, input) {
-  return prepareIntake(input)(plan);
+  return prepareIntake(input).qualify(plan);
 }
 
 module.exports = { authenticateTool, intake, fields, IncompleteIntake, prepareIntake };

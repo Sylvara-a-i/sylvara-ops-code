@@ -1079,6 +1079,14 @@ The historical self-check and Form 2 do not use this flow.
    stored observation. Independent inbox receipt and office acknowledgment
    remain unverified.
 
+   Pause the sender after the request is stored and before it claims
+   the notification. Open **Request** from a fresh session for that visit.
+   A confirmed request for internal review should show **On hold** and
+   **Check for update**. This reads stored status only. Let the original
+   sender finish, then verify one request, one send and the matching
+   arrival. Reopen the old link after changing visits. It must show
+   neither company's details. Check that Clean display has no controls.
+
 ##### One-time Mail enrollment
 
 The [registration handler](alias-enrollment.js) is a separate, disabled
@@ -1499,6 +1507,12 @@ send or display the earlier request. If a submission was already in flight,
 preserve its claim and reconcile it privately. A stop cannot recall mail.
 Repeat with a valid duplicate during a route outage. The temporary read
 failure alone must never veto a matching submission.
+
+Repeat with a different valid address in the same ZIP, a new callback
+number and a changed service while the route lookup is down. After the
+reader recovers, each change must still block the original request and
+notification. A capitalization change to a configured service remains
+a duplicate. The comparison cannot authorize a new request.
 
 Only a signed tool request with the correct credential, preset reference and
 matching admitted assistant start can stop intake. A warning may arrive before

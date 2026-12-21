@@ -1389,6 +1389,40 @@ test('terminal recovery on a fresh worker settles delayed confirmation without a
   assert.equal(f.state.submitted.length, 1);
 });
 
+test('a cold tablet between request and alias claim can recheck only that visit without another send', async t => {
+  const fixture = await delayedConfirmation(t);
+  const { f, target, device } = fixture;
+  const reader = createDevelopmentLinkedOperator(aliasHost(fixture), { initialize: device.initialize, ready: () => true });
+  let early;
+  const worker = f.cold(aliasSender(f), {
+    async claimNotification(input) {
+      early = await linkedPage(reader, '/request');
+      return f.provider.open().claimNotification(input);
+    },
+  });
+  assert.equal(await worker.reconcileTerminal(target), 'created');
+  assert.ok(early.body.includes(finalNumber));
+  assert.match(early.body, /Mail submission<\/dt><dd>On hold/);
+  assert.doesNotMatch(early.body, /check-inbox|check-office|Received by Sylvara|Accepted ·/);
+  const path = /href="([^"]+)">Check for update/.exec(early.body)[1];
+  assert.equal(await aliasPost(fixture)(), 200);
+  const seen = await linkedPage(reader, path);
+  assert.ok(seen.body.includes(finalNumber));
+  assert.match(seen.body, /Received by Sylvara/);
+  assert.doesNotMatch(seen.body, /check-request|check-inbox|check-office/);
+  f.state.at++;
+  device.stop();
+  device.changeVisit({ ...device.scope.visit, companyName: 'Meadow Plumbing', expiresAt: f.state.at + 900000 });
+  const stale = await linkedPage(reader, path);
+  assert.equal(stale.statusCode, 409);
+  assert.doesNotMatch(stale.body, /Meadow Plumbing|5550109|Received by Sylvara/);
+  assert.equal(f.state.submitted.length, 1);
+  assert.equal(f.state.inboxReads, undefined);
+  for (const kind of ['request', 'notification', 'submission']) {
+    assert.equal([...f.provider.rows.values()].filter(row => row.KIND === kind).length, 1);
+  }
+});
+
 test('terminal recovery preserves a completed request when a slower worker reaches the claim late', async t => {
   const fixture = await delayedConfirmation(t);
   const { f, target, reconcile, device } = fixture;
@@ -4947,6 +4981,25 @@ test('a route lookup outage cannot hide a bad replacement or turn a valid replay
     await next(f.ended(), invalid ? 'hold' : 'waiting');
     await next(f.hangup(), invalid ? 'hold' : 'created');
     assert.equal(f.state.submitted.length, invalid ? 0 : 1);
+  }
+});
+
+test('a valid replacement during a route outage stops the original across workers but a duplicate survives', async t => {
+  for (const [change, duplicate] of [[{ service_address: '19 Example Lane 00010' }, false],
+    [{ callback_number: '+12025550107' }, false], [{ service: 'Heating' }, false], [{ service: 'drains' }, true]]) {
+    const { f, device, link, next } = await separateWorkers(t);
+    assert.equal(await f.cold().tool(f.tool()), 'waiting');
+    const readApproval = device.state.readApproval;
+    device.state.readApproval = () => [];
+    assert.equal(await f.cold().tool(f.tool(change)), 'hold');
+    device.state.readApproval = readApproval;
+    await next(f.ended(), duplicate ? 'waiting' : 'hold');
+    await next(f.hangup(), duplicate ? 'created' : 'hold');
+    assert.equal(f.state.submitted.length, duplicate ? 1 : 0);
+    if (!duplicate) {
+      await assert.rejects(f.cold().tablet.readResult(device.scope, link));
+      assert.ok(!f.provider.state.attempts.includes('request'));
+    }
   }
 });
 

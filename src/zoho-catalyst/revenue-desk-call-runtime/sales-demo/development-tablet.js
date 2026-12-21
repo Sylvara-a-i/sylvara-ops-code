@@ -378,9 +378,11 @@ function manualCheck(base, ref, receiptRef, assignment, request, delivery) {
   const waiting = !request && assignment === 'waiting';
   const pending = request && assignment === 'linked' && ['accepted', 'pending', 'uncertain'].includes(delivery?.status)
     && delivery.receiptCheckClosed !== true && delivery.receivedAt === undefined && delivery.acknowledgedAt === undefined;
-  if (!waiting && !pending) return null;
+  const missing = assignment === 'linked' && request?.action === 'internal_review' && request.callbackConfirmed === true
+    && delivery?.status === 'held' && delivery.aliasCheckpointMissing === true && Reflect.ownKeys(delivery).length === 2;
+  if (!waiting && !pending && !missing) return null;
   const returnTo = base + '/check-request/' + ref;
-  if (pending && delivery.aliasOnly === true) {
+  if (missing || (pending && delivery.aliasOnly === true)) {
     if (delivery.sylvaraObservedAt !== undefined || delivery.aliasWindowClosed) return null;
     return { returnTo, control: `<a class="button" href="${returnTo}">Check for update</a>` };
   }
