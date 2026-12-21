@@ -1455,6 +1455,14 @@ Expect one hangup command and no assistant, request or notification.
 Before any hosted trial, compare the full collection and callback latency
 with the admission deadline. Never extend a visit to accept late input.
 
+Each independent read must report the same Gather ID and keypad opening
+time. The observation time can advance. In an isolated check, change only
+the opening time on the second read, keeping it before the same press.
+Expect no assistant start, including after a replay. Repeat the change
+on a new worker before settlement. Expect no request or notification.
+The `admission/2` binding excludes earlier admissions that lack this
+evidence. Reconcile those calls privately without reopening their claims.
+
 ### Confirm the configured business before answering
 
 The reviewed assistant and its exact pinned version must both use

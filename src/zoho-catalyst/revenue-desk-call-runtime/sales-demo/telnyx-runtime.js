@@ -589,6 +589,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       && unixMillis(consent.observedAt, 'observation') >= requestedAt && consent.observedAt <= now());
     const press = consent.digits?.[0];
     const dtmf = step(key, 'call.dtmf.received');
+    const openedAt = unixMillis(consent.gatherOpenedAt, 'keypad start');
     check(consent.status === 'verified_active' && consent.visitKey === r.visitKey
       && consent.sessionId === event.sessionId && consent.legId === event.legId
       && consent.gatherId === end.gatherId && consent.noticeVersion === r.noticeVersion
@@ -596,12 +597,14 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       && consent.preConsentAudio === 'discarded' && consent.fullHistory === true
       && Array.isArray(consent.digits) && consent.digits.length === 1
       && press.digit === '1' && press.buffered === false && press.held === false
-      && unixMillis(consent.gatherOpenedAt, 'keypad start') >= step(key, 'command.gather').at
-      && unixMillis(press.at, 'press') > consent.gatherOpenedAt && unixMillis(press.releasedAt, 'release') > press.at
+      && openedAt >= step(key, 'command.gather').at
+      && unixMillis(press.at, 'press') > openedAt && unixMillis(press.releasedAt, 'release') > press.at
       && press.releasedAt <= at && (!dtmf || (dtmf.at >= press.at && dtmf.at <= press.releasedAt)));
     const receipt = identifier(consent.receiptRef, 'consent receipt');
-    const admissionKey = seal('admission', key, r.visitKey, release, start.id, end.id, id, receipt,
-      start.at, end.at, press.at, press.releasedAt, at);
+    // A fresh read may advance observedAt, never the keypad window on the
+    // same receipt. Earlier admissions without that binding stay on hold.
+    const admissionKey = seal('admission/2', key, r.visitKey, release, start.id, end.id, end.gatherId, id, receipt,
+      start.at, end.at, openedAt, press.at, press.releasedAt, at);
     const mapping = { callKey: key, admissionKey, provider: 'telnyx', journeyId: r.journeyId,
       authorizationId: r.authorizationId, operationKey: launchOperationKey(keySecret, r.binding, r.journeyId),
       carrierCallRef: seal('session', event.sessionId), carrierLegRef: seal('leg', event.legId),
