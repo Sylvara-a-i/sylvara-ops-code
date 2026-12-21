@@ -558,7 +558,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       if (page !== 'display') throw new Refusal('409');
       show = false;
     }
-    // The same-origin landing check establishes the Strict cookie. Leave
+    // Opening Prepare establishes the Strict cookie. Leave
     // practice independent of CRM until the operator explicitly asks.
     const reviewPath = resolveLead && page === 'prepare' && !state.visit
       ? returnPath('lead-review', nonce, user.user_id, state.revision) : undefined;

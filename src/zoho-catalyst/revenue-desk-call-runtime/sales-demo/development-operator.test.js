@@ -108,6 +108,9 @@ test('sample is a signed-in user-only GET with no visit, claim, proof or adminis
   assert.deepEqual(s.queries, []);
   assert.match(first.body, /Sample Seven-Day Report/);
   const prepare = await s.visit('/prepare');
+  assert.deepEqual(s.scopes, ['user', 'user', 'admin']);
+  assert.match(prepare.headers['Set-Cookie'], /Secure; HttpOnly; SameSite=Strict/);
+  assert.equal(s.writes, 0);
   assert.match(prepare.body, /href="\/server\/demo_operator\/sample"/);
   assert.equal((await s.visit('/start', { ...sample, proof: prepare.token })).statusCode, 303);
   s.scopes.length = s.queries.length = 0;

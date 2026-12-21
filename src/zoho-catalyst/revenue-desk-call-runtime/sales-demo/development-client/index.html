@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex,nofollow">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'self'; style-src 'sha256-+vjNAEWAagv7pc8NBCN+Th8Jf0bgon8JseCG6SrwQyQ='; script-src 'sha256-0gnBIKoHstR+bBF5t84HwC55Xs6/buP32itw6IIg+Y4='">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'self'; style-src 'sha256-+vjNAEWAagv7pc8NBCN+Th8Jf0bgon8JseCG6SrwQyQ='; script-src 'sha256-B2CZjiziaRIzlzlBEm29TvGNOLq8RwOczE9IsyUnnik='">
   <title>Sylvara Revenue Desk</title>
   <style>
     body { margin: 0; color: #122f44; background: #f2f6f6; font: 17px/1.5 -apple-system, system-ui, sans-serif }
@@ -31,6 +31,7 @@
   <script>
     'use strict';
     const prepare = '/server/demo_operator/prepare';
+    const access = '/server/demo_operator/sample';
     const message = document.getElementById('message');
     const retry = document.getElementById('retry');
     async function checkAccess() {
@@ -40,12 +41,12 @@
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 6000);
       try {
-        const response = await fetch(prepare, { method: 'GET', mode: 'same-origin', credentials: 'same-origin',
+        // The sample authenticates the operator without opening a visit.
+        const response = await fetch(access, { method: 'GET', mode: 'same-origin', credentials: 'same-origin',
           cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer', signal: controller.signal });
-        // Prepare may contain a visit. Only inspect the status, URL and media type.
         response.body?.cancel().catch(() => {});
         controller.signal.throwIfAborted();
-        if (response.status === 200 && response.url === location.origin + prepare && response.redirected === false
+        if (response.status === 200 && response.url === location.origin + access && response.redirected === false
           && response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'text/html') {
           message.textContent = 'Opening Revenue Desk…';
           location.replace(prepare);

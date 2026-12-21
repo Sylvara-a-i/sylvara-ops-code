@@ -24,6 +24,7 @@ const launchRoot = join(__dirname, 'development-client');
 const landing = readFileSync(join(launchRoot, 'index.html'), 'utf8').replaceAll('\r\n', '\n');
 const launchScript = landing.split('<script>')[1].split('</script>')[0];
 const prepare = '/server/demo_operator/prepare';
+const access = '/server/demo_operator/sample';
 const origin = 'https://demo.development.catalystserverless.com';
 
 test('the private Hosted login and its two-file client use only fixed routes and CSP-pinned assets', () => {
@@ -56,7 +57,7 @@ function launch() {
     fetch(path, options) {
       const pending = Promise.withResolvers();
       calls.push({ path, options, fail: pending.reject, finish(fields) {
-        pending.resolve({ status: 200, url: origin + prepare, redirected: false,
+        pending.resolve({ status: 200, url: origin + access, redirected: false,
           headers: new Headers({ 'content-type': tabletHeaders['Content-Type'] }),
           body: { async cancel() { state.cancelled++; } }, ...fields });
       } });
@@ -66,10 +67,10 @@ function launch() {
   return state;
 }
 
-test('one same-origin check discards the body and opens Prepare only after valid authenticated HTML', async () => {
+test('one user-only check discards the sample and opens the private visit exactly once', async () => {
   const f = launch();
   const [call] = f.calls;
-  assert.equal(call.path, prepare);
+  assert.equal(call.path, access);
   const { signal, ...options } = call.options;
   assert.deepEqual(options, { method: 'GET', mode: 'same-origin', credentials: 'same-origin',
     cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer' });
@@ -89,7 +90,8 @@ test('signed-out, denied, unexpected and failed checks never loop or follow anot
     [{ status: 401 }, /Sign in/], [{ status: 403 }, /denied/], [{ status: 503 }, /unavailable/],
     [{ status: 204 }, /unavailable/], [{ redirected: true }, /unavailable/],
     [{ url: origin + '/__catalyst/auth/login' }, /unavailable/],
-    [{ url: 'https://elsewhere.invalid' + prepare }, /unavailable/],
+    [{ url: origin + prepare }, /unavailable/],
+    [{ url: 'https://elsewhere.invalid' + access }, /unavailable/],
     [{ headers: new Headers({ 'content-type': 'application/json' }) }, /unavailable/],
     [{ headers: new Headers() }, /unavailable/], [null, /connection/],
   ]) {
@@ -116,7 +118,7 @@ test('a timeout rejects even a late success and only an explicit retry can reope
   assert.match(f.message.textContent, /timed out/);
   assert.deepEqual(f.destinations, []);
   const retried = f.retry.click();
-  assert.equal(f.calls[1].path, prepare);
+  assert.equal(f.calls[1].path, access);
   f.calls[1].finish({ body: null });
   await retried;
   assert.deepEqual(f.destinations, [prepare]);
