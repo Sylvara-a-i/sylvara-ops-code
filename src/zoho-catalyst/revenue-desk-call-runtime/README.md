@@ -26,9 +26,9 @@ signers. Never substitute a new route digest on an existing approval.
 ### Record the start of an After Hours Only test
 
 The [private recorder](functions/revenue_desk_call_gateway/lib/telnyx-activation.js)
-can record a verified route change in Development only. It cannot set up
-forwarding, issue an approval, open a line or promote an inactive CRM record.
-Keep the line closed until those steps and restoration are independently proven.
+records readiness and a later verified route change in separate Development
+operations. It cannot set up forwarding, open a line or write to CRM.
+Keep admissions closed until the full sequence and restoration are proven.
 
 1. Preserve the independently reviewed inactive claim and configuration
    on the same deployment. Leave both rows intact. Require a distinct
@@ -46,24 +46,54 @@ Keep the line closed until those steps and restoration are independently proven.
    physical rows and configuration but cannot verify the signature itself.
    The scope includes the original route evidence with both remaining
    key digests. Never relabel an approved deployment.
-3. Require a new Scheduled deployment with zero calls, one completed approval,
-   a monitored destination and one matching number owner. Supply only
-   `binding`, `admissionKey`, `terminalKey` and `activation` to the private
-   `telnyxTerminal` composition. Use a separately authenticated read-only
-   store exposing `unique` and `queryBounded`. A restricted object alone
-   does not establish independent credentials. The writer needs `unique`,
-   `insertUnique` and `conditionalUpdate`.
-4. Call `activate()` without arguments. Check fresh, independently signed
+3. Confirm one Ready for Approval deployment with zero calls, a monitored
+   destination and one matching number owner. Supply only `binding`,
+   `admissionKey`, `terminalKey` and **one** of `approval` or `activation`
+   to the private `telnyxTerminal` composition. Each operation takes the
+   original route, operator and observer keys, operator identity and intent
+   verifier, a reader and the three readers for authority, route and intent.
+   Only approval takes the reserved UUID as `idempotencyKey`. Authenticate
+   the read-only store separately. It exposes `unique` and `queryBounded`.
+   The writer needs `unique`, `insertUnique` and `conditionalUpdate`.
+4. Call `approve()` without arguments. Require fresh `approval_authority`
+   and `approval_route` observations, a signed approval intent, the original
+   setup, passed QA, Setup Pending in CRM and inactive forwarding. The
+   approval status must stay Not Ready or Pending Internal Approval. Both
+   clocks and all prior approval fields must be empty. Confirm one Prepared
+   receipt, the Scheduled row and the Completed receipt independently.
+   `ApprovalRecorded` and `ApprovalAlreadyRecorded` confirm the original
+   approval time. Neither permits a call.
+5. Record Internal Approval separately in CRM. Verify Setup and QA,
+   Scheduled and Approved, the same Deal and Journey, test number,
+   deployment, **business** version label, time and completed receipt.
+   Convert the [CRM Date/Time](https://www.zoho.com/crm/developer/docs/api/v8/insert-records.html)
+   to UTC at whole-second precision. Compare that exact second and keep
+   the original millisecond decision time in the completed receipt.
+   No test times may be populated. The runtime intent does not satisfy
+   the CRM Blueprint evidence format. Never submit it as that evidence.
+6. Call `activate()` without arguments. Check fresh, independently signed
    `activation_authority` and `activation_route` observations against the same
    readback fingerprint. Verify the separate operator intent for that exact
    deployment and first route observation. Start the 168 hours at that
    observation. Never move the clock on retry.
-5. Check the unique Prepared receipt, the versioned Live row and then the
+7. Check the unique Prepared receipt, the versioned Live row and then the
    Completed receipt on independent readback. Expect `ActivationRecorded`.
    A lost final response can return `ActivationAlreadyRecorded` for the
    same unexpired, unused deployment. This confirms history only. Reconcile
    a partial write, Stop, changed binding, conflicting owner or expired test
    privately. Keep admissions held and preserve all rows.
+
+Derive `crmBindingRef` independently from the CRM records. Hash the JSON
+array of purpose, `approval-crm/1`, Deal ID, Journey ID, deployment ID,
+business version label, setup submission ID and setup form version in
+that order. For activation, verify the completed approval first. Hash the
+JSON array of purpose, `approval-receipt/1`, approval event key, event
+hash and stored payload fingerprint for `approvalReceiptRef`. Compare
+the test phone through the same number lookup and digest as the route.
+Use SHA-256 for these references. Never sign values echoed by the caller.
+In the negative trial attempt activation before the manual CRM step.
+Require zero new writes and no route observation. Repeat after the step
+and verify the first forwarding observation sets the start time.
 
 Run the [activation tests](functions/revenue_desk_call_gateway/test/telnyx-activation.test.js)
 with the gateway tests. Before enabling the recorder, independently repeat

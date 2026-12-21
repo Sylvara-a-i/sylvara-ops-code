@@ -1,22 +1,23 @@
 'use strict';
 
-// Private Development recorder. Only a Scheduled deployment with an
-// independently signed approval can enter this transition. No route adapter,
-// assignment command, CRM writer or calendar action is available here.
+// Private Development recorder. Approval records readiness with forwarding
+// off. Only a separately composed activation can start the test clock.
+// Neither operation can change a provider route or write to CRM.
 const { isDeepStrictEqual: same } = require('node:util');
 const { sha256 } = require('./analytics-outbox');
-const { evaluateActivationTransition, authorizationReceiptRow, configurationSnapshotFingerprint } = require('./approval-control');
+const { evaluateApprovalTransition, evaluateActivationTransition, authorizationReceiptRow,
+  configurationSnapshotFingerprint, routeFromRows, routeFingerprint } = require('./approval-control');
 const { verifyAuthorizationReceiptIntegrity } = require('./authorization-receipt');
 const { APPROVED_TABLES } = require('./config');
 const { invariant } = require('./errors');
 const { keyedDigest } = require('./security');
-const { controlBinding, eventKey, validateCompletedApprovalReceipt, deploymentCasPredicates,
+const { controlBinding, eventKey, validateCommand, validateCompletedApprovalReceipt, deploymentCasPredicates,
   verifyDeploymentPoststate } = require('./route-control-service');
 const { deploymentFromRow, loadDeployment } = require('./runtime-service');
 const { assertExecutionTimingSupported, assertNotificationHandoffReady } = require('./validation');
 
 function check(ok) {
-  invariant(ok, 'TELNYX_EVIDENCE_HELD', 'Activation needs independent reconciliation.', { httpStatus: 409 });
+  invariant(ok, 'TELNYX_EVIDENCE_HELD', 'Route control needs independent reconciliation.', { httpStatus: 409 });
 }
 
 function identified(row) {
@@ -72,10 +73,13 @@ function predecessorReference(claim, inactive, successor, deployment) {
 }
 
 function createActivationRecorder(options, {
-  config, store, now, pin, approvalBinding, observe, routeReadback, stopKey, boundedRead,
+  phase, config, store, now, pin, approvalBinding, observe, routeReadback, stopKey, boundedRead,
 }) {
   const { reader, operatorIdHash, operatorVerificationSecret, operatorKey, observerKey, originalRoute,
-    readAuthorization, readRoute, readIntent } = options;
+    readAuthorization, readRoute, readIntent, idempotencyKey } = options;
+  const approving = phase === 'approval';
+  const action = approving ? 'approve' : 'activate';
+  check(approving ? typeof idempotencyKey === 'string' : phase === 'activation');
   const { DEPLOYMENT_TABLE: deployments, EVENT_RECEIPT_TABLE: receipts, CONFIGURATION_VERSION_TABLE: versions } = config.tables;
   const { deploymentId, configurationVersionId, activationEventKey, journeyId } = pin;
   const control = Object.freeze({ environment: config.environment, sourceRevision: config.sourceRevision,
@@ -121,7 +125,8 @@ function createActivationRecorder(options, {
     check(identified(row) && identified(version) && row.DEPLOYMENT_ID === deploymentId
       && row.ACTIVE_CONFIGURATION_VERSION_ID === configurationVersionId
       && row.CLIENT_ID === pin.clientId && row.COVERAGE_MODE === 'AfterHoursOnly'
-      && ['Scheduled', 'Live'].includes(row.TEST_STATUS) && !row.STOPPED_AT && !row.STOP_REASON
+      && (approving ? ['Ready for Approval', 'Scheduled'] : ['Scheduled', 'Live']).includes(row.TEST_STATUS)
+      && !row.STOPPED_AT && !row.STOP_REASON
       && stop === null && same(calls, []) && same(primaryRow, row) && same(primaryVersion, version)
       && same(primaryActivation, activation) && Array.isArray(history)
       && Array.isArray(versionsForLine) && versionsForLine.length === 2 && versionsForLine.some(r => same(r, version)));
@@ -137,26 +142,52 @@ function createActivationRecorder(options, {
     const inactive = versionsForLine.find(r => r.CONFIGURATION_VERSION_ID !== configurationVersionId);
     const predecessorRef = predecessorReference(claim, inactive, version, row);
     check(row.BINDING_ID === approvalBinding(predecessorRef)
-      && Date.parse(claim.RECEIVED_AT) <= Date.parse(d.goLiveApprovedAt));
-    check(d.capabilityProfile === 'call_gap_monitor_v1' && d.engagementType === 'free_test'
-      && d.handledCount === 0 && d.reportReconciliationVersion === 0 && d.approvalEventKey);
+      && d.capabilityProfile === 'call_gap_monitor_v1' && d.engagementType === 'free_test'
+      && d.handledCount === 0 && d.reportReconciliationVersion === 0);
+    const identity = { deploymentId, configurationVersionId, journeyId, dealId: d.crmDealId };
+    const command = approving ? validateCommand(action, { ...identity, idempotencyKey }) : null;
+    const approvalKey = approving ? eventKey(control, 'approve', idempotencyKey) : d.approvalEventKey;
+    if (approving) {
+      check(eventKey(control, 'activate', idempotencyKey) === activationEventKey
+        && activation === null && d.activationEventKey === null && d.approvedStartAt === null
+        && new Date(version.CREATED_AT).toISOString() === version.CREATED_AT
+        && new Date(row.UPDATED_AT).toISOString() === row.UPDATED_AT
+        && Date.parse(claim.RECEIVED_AT) <= Date.parse(version.CREATED_AT)
+        && Date.parse(version.CREATED_AT) <= Date.parse(row.UPDATED_AT) && Date.parse(row.UPDATED_AT) <= now());
+    }
+    if (d.testStatus === 'Ready for Approval') {
+      check(d.approvalStatus === 'Pending Internal Approval' && d.approvalEventKey === null && d.countVersion === 0);
+    } else {
+      check(approvalKey && d.approvalEventKey === approvalKey
+        && Date.parse(claim.RECEIVED_AT) <= Date.parse(d.goLiveApprovedAt));
+    }
     assertExecutionTimingSupported(d.configuration);
     assertNotificationHandoffReady(d.configuration, { now: now() });
     const [approval, primaryApproval, numberOwner,
       archivedClaim, primaryClaim, archivedVersion, primaryInactive] = await Promise.all([
-      byKey(d.approvalEventKey),
-      primary(receipts, 'EVENT_KEY', d.approvalEventKey),
+      byKey(approvalKey),
+      primary(receipts, 'EVENT_KEY', approvalKey),
       source.unique(deployments, 'NUMBER_LOOKUP_HASH', d.numberLookupHash), byKey(claim.EVENT_KEY),
       primary(receipts, 'EVENT_KEY', claim.EVENT_KEY),
       source.unique(versions, 'CONFIGURATION_VERSION_ID', inactive.CONFIGURATION_VERSION_ID),
       primary(versions, 'CONFIGURATION_VERSION_ID', inactive.CONFIGURATION_VERSION_ID),
     ]);
-    check(same(row, numberOwner) && approval && same(primaryApproval, approval)
+    check(same(row, numberOwner) && same(primaryApproval, approval)
       && same(archivedClaim, claim) && same(primaryClaim, claim)
       && same(archivedVersion, inactive) && same(primaryInactive, inactive)
-      && history.length === (activation === null ? 2 : 3) && history.some(r => same(r, approval))
+      && history.length === 1 + Number(approval !== null) + Number(activation !== null)
+      && (approval === null || history.some(r => same(r, approval)))
       && (activation === null || history.some(r => same(r, activation))));
-    const identity = { deploymentId, configurationVersionId, journeyId, dealId: d.crmDealId };
+    // CRM stores the business version label, not the successor's physical
+    // row ID. The independent reader derives this reference from CRM.
+    const crmBindingRef = sha256(JSON.stringify([pin.purpose, 'approval-crm/1', d.crmDealId, journeyId,
+      deploymentId, d.configurationVersion, d.configuration.setupFormSubmissionId, d.configuration.setupFormVersion]));
+    const state = { row, version, approval, activation, claim, inactive, predecessorRef, crmBindingRef };
+    if (approving) return { ...state, command };
+    return { ...state, ...approvedCommand(state, d, identity) };
+  }
+
+  function approvedCommand({ row, version, approval }, d, identity) {
     const { event, data } = validateCompletedApprovalReceipt(approval, { command: identity, config: control,
       deployment: row, configurationRow: version, expectedRouteFingerprint: d.approvedRouteFingerprint });
     exactReceipt(approval, authorizationReceiptRow(event, { ...control, controlBinding: data.controlBinding }));
@@ -169,14 +200,17 @@ function createActivationRecorder(options, {
       && d.countVersion === data.expectedDeploymentVersion + (d.testStatus === 'Live' ? 2 : 1)
       && row.UPDATED_AT === (d.actualStartAt ?? d.goLiveApprovedAt)
       && Date.parse(d.goLiveApprovedAt) <= now());
-    return { row, version, approval, activation, event, command, claim, inactive };
+    return { event, command };
   }
 
   async function record() {
     const started = now();
     const before = await snapshot();
     const { row, version, event, command } = before;
-    const fingerprint = routeReadback(row.APPROVED_ROUTE_FINGERPRINT);
+    const approvalKey = eventKey(control, 'approve', command.idempotencyKey);
+    const targetKey = approving ? approvalKey : activationEventKey;
+    const approvedRoute = approving ? routeFingerprint(routeFromRows(row, version)) : row.APPROVED_ROUTE_FINGERPRINT;
+    const fingerprint = routeReadback(approvedRoute);
     const reference = { readbackRef: sha256(fingerprint) };
     let last = started;
     function fresh() {
@@ -187,6 +221,14 @@ function createActivationRecorder(options, {
 
     async function confirm(current, status) {
       const d = await loadDeployment(source, current.row, config);
+      if (approving) {
+        const verified = approvedCommand(current, d, command);
+        check(d.testStatus === 'Scheduled' && d.approvalEvidenceValidated && !d.activationEvidenceValidated
+          && !d.rollbackClaimActive && d.approvalEventKey === approvalKey && d.actualStartAt === null
+          && same(verified.command, command) && same(current, await snapshot()));
+        fresh();
+        return Object.freeze({ status, approvedAt: d.goLiveApprovedAt });
+      }
       const { data, event: activated } = verifyAuthorizationReceiptIntegrity(current.activation, control.eventChainSecret);
       const binding = controlBinding('activate', command);
       exactReceipt(current.activation, authorizationReceiptRow(activated, { ...control, controlBinding: binding }));
@@ -203,46 +245,79 @@ function createActivationRecorder(options, {
 
     // Replays can only confirm the original result. Never resume an
     // interrupted Prepared owner or repeat its conditional updates.
+    if (approving && row.TEST_STATUS === 'Scheduled') return confirm(before, 'ApprovalAlreadyRecorded');
     if (row.TEST_STATUS === 'Live') return confirm(before, 'ActivationAlreadyRecorded');
-    check(before.activation === null);
+    check(before[phase] === null);
     async function observeRoute() {
-      const route = await observe(readRoute, observerKey, 'activation_route',
-        ['originalRoute', 'forwarding', 'accountRef', 'assistantRef', 'noticeRef', 'numberRef'], reference);
-      check(route.originalRoute === originalRoute && route.forwarding === 'AfterHoursOnly'
+      const route = await observe(readRoute, observerKey, phase + '_route',
+        ['originalRoute', 'forwarding', 'accountRef', 'assistantRef', 'noticeRef', 'numberRef',
+          ...(approving ? ['readiness'] : [])], reference);
+      check(route.originalRoute === originalRoute && route.forwarding === (approving ? 'inactive' : 'AfterHoursOnly')
+        && (!approving || route.readiness === 'ready')
         && route.accountRef === pin.accountRef && route.assistantRef === pin.assistantRef
         && route.noticeRef === pin.noticeRef && route.numberRef === sha256(row.NUMBER_LOOKUP_HASH));
       return route.observedAt;
     }
+    let initialApprovalStatus;
     async function currentAuthority() {
-      const facts = await observe(readAuthorization, operatorKey, 'activation_authority',
-        ['action', 'authorizationRef', 'approvalRef'], reference);
-      check(facts.action === 'activate' && facts.authorizationRef === pin.authorizationRef
-        && facts.approvalRef === sha256(row.APPROVAL_EVENT_KEY));
+      const facts = await observe(readAuthorization, operatorKey, phase + '_authority',
+        ['action', 'authorizationRef', 'approvalRef', 'setupRef', 'crmBindingRef', 'crmStage', 'testStatus',
+          'qa', 'testStartAt', 'testEndAt', 'approvalStatus', 'approvedAt', 'approvedDeploymentRef',
+          'approvedConfigurationRef', ...(approving ? [] : ['approvalReceiptRef', 'testPhoneRef'])], reference);
+      check(facts.action === action && facts.authorizationRef === pin.authorizationRef
+        && facts.approvalRef === sha256(approvalKey) && facts.setupRef === before.predecessorRef
+        && facts.crmBindingRef === before.crmBindingRef && facts.crmStage === 'Setup and QA'
+        && facts.qa === 'passed' && facts.testStartAt === null && facts.testEndAt === null);
+      if (approving) {
+        initialApprovalStatus ??= facts.approvalStatus;
+        check(facts.testStatus === 'Setup Pending'
+          && ['Not Ready', 'Pending Internal Approval'].includes(facts.approvalStatus)
+          && facts.approvalStatus === initialApprovalStatus && facts.approvedAt === null
+          && facts.approvedDeploymentRef === null && facts.approvedConfigurationRef === null);
+      } else {
+        // A Scheduled Catalyst row does not prove CRM's manual Record
+        // Internal Approval. Require its consumed receipt and Deal readback.
+        // CRM stores whole seconds. Compare its UTC projection exactly,
+        // while the receipt below still binds the full decision timestamp.
+        const crmSecond = new Date(row.GO_LIVE_APPROVED_AT);
+        crmSecond.setUTCMilliseconds(0);
+        check(facts.testStatus === 'Scheduled' && facts.approvalStatus === 'Approved'
+          && facts.approvedAt === crmSecond.toISOString()
+          && facts.approvedDeploymentRef === sha256(deploymentId)
+          && facts.approvedConfigurationRef === sha256(version.CONFIGURATION_VERSION)
+          && facts.testPhoneRef === sha256(row.NUMBER_LOOKUP_HASH)
+          && facts.approvalReceiptRef === sha256(JSON.stringify([pin.purpose, 'approval-receipt/1',
+            approvalKey, event.EVENT_HASH, before.approval.PAYLOAD_FINGERPRINT])));
+      }
     }
     await currentAuthority();
     const observedAt = await observeRoute();
     fresh();
-    check(observedAt >= started && observedAt >= Date.parse(row.GO_LIVE_APPROVED_AT)
+    check(observedAt >= started && observedAt >= Date.parse(approving ? row.UPDATED_AT : row.GO_LIVE_APPROVED_AT)
       && (!row.APPROVED_START_AT || observedAt >= Date.parse(row.APPROVED_START_AT)));
     const at = new Date(observedAt).toISOString();
-    const request = Object.freeze({ schema_version: 1, action: 'activate', event_id: activationEventKey,
+    const request = Object.freeze({ schema_version: 1, action, event_id: targetKey,
       deployment_id: deploymentId, configuration_version_id: configurationVersionId,
-      approval_event_key: row.APPROVAL_EVENT_KEY, operator_id_hash: operatorIdHash, evidence_revision: config.sourceRevision,
-      route_fingerprint: row.APPROVED_ROUTE_FINGERPRINT, route_readback_fingerprint: fingerprint,
-      evidence_observed_at: at, route_observed_at: at, expected_deployment_version: Number(row.COUNT_VERSION) });
+      operator_id_hash: operatorIdHash, evidence_revision: config.sourceRevision, route_fingerprint: approvedRoute,
+      evidence_observed_at: at, expected_deployment_version: Number(row.COUNT_VERSION),
+      ...(!approving ? { approval_event_key: approvalKey, route_readback_fingerprint: fingerprint, route_observed_at: at } : {}) });
     const { intent, signature } = structuredClone(await boundedRead(signal => readIntent(request, signal), config.platformTimeoutMs));
     fresh();
     check(same(intent, { ...request, requested_at: intent.requested_at })
       && Date.parse(intent.requested_at) >= observedAt && Date.parse(intent.requested_at) <= last);
-    // Anchor the full 168-hour clock and the immutable event to the first
-    // authoritative observation, not a later processing or retry time.
-    const decision = evaluateActivationTransition({ intent, signature, operatorVerificationSecret,
-      eventChainSecret: control.eventChainSecret, deployment: row, configurationVersion: version, existingEvents: [event],
-      evidence: { status: 'route_active', deployment_id: deploymentId, configuration_version_id: configurationVersionId,
-        approval_event_key: row.APPROVAL_EVENT_KEY, route_fingerprint: row.APPROVED_ROUTE_FINGERPRINT,
-        route_readback_fingerprint: fingerprint, source_revision: config.sourceRevision,
-        deployment_version: Number(row.COUNT_VERSION), observed_at: at }, nowMs: observedAt });
-    const completed = authorizationReceiptRow(decision.event, { ...control, controlBinding: controlBinding('activate', command) });
+    const transition = { intent, signature, operatorVerificationSecret,
+      eventChainSecret: control.eventChainSecret, deployment: row, configurationVersion: version };
+    const evidence = { deployment_id: deploymentId, configuration_version_id: configurationVersionId,
+      route_fingerprint: approvedRoute, source_revision: config.sourceRevision,
+      deployment_version: Number(row.COUNT_VERSION), observed_at: at };
+    // Approval leaves both clocks empty. Only activation anchors the full
+    // 168-hour clock to the first authoritative observation of forwarding.
+    const decision = approving
+      ? evaluateApprovalTransition({ ...transition, nowMs: last, evidence: { ...evidence, status: 'ready', handled_count: 0 } })
+      : evaluateActivationTransition({ ...transition, nowMs: observedAt, existingEvents: [event],
+        evidence: { ...evidence, status: 'route_active', approval_event_key: approvalKey,
+          route_readback_fingerprint: fingerprint } });
+    const completed = authorizationReceiptRow(decision.event, { ...control, controlBinding: controlBinding(action, command) });
     const prepared = { ...completed, STATUS: 'Prepared', PROCESSED_AT: null };
     const patch = { ...decision.deploymentPatch, COUNT_VERSION: Number(row.COUNT_VERSION) + 1 };
 
@@ -258,24 +333,24 @@ function createActivationRecorder(options, {
       Object.keys(prepared).filter(name => prepared[name] !== null));
     check(claim.inserted === true);
     exactReceipt(claim.row, prepared);
-    const pending = { ...before, activation: claim.row };
+    const pending = { ...before, [phase]: claim.row };
     await recheck(pending);
     const after = await store.conditionalUpdate(deployments, row.ROWID, patch, deploymentCasPredicates(row));
     // Catalyst can omit null timing and stop fields. Normalize only those
     // expected values so a populated field still signals a conflicting write.
-    verifyDeploymentPoststate({ APPROVED_START_AT: null, STOP_REASON: null, STOPPED_AT: null, ...row }, after, patch);
+    verifyDeploymentPoststate({ APPROVED_START_AT: null, ACTIVATION_EVENT_KEY: null, ACTUAL_START_AT: null,
+      EXPIRES_AT: null, STOP_REASON: null, STOPPED_AT: null, ...row }, after, patch);
     await recheck({ ...pending, row: after });
-    await store.conditionalUpdate(receipts, claim.row.ROWID, { STATUS: 'Completed', PROCESSED_AT: at },
-      { EVENT_KEY: activationEventKey, STATUS: 'Prepared', RECEIPT_VERSION: 1,
+    await store.conditionalUpdate(receipts, claim.row.ROWID, { STATUS: 'Completed', PROCESSED_AT: completed.PROCESSED_AT },
+      { EVENT_KEY: targetKey, STATUS: 'Prepared', RECEIPT_VERSION: 1,
         PAYLOAD_FINGERPRINT: prepared.PAYLOAD_FINGERPRINT });
     const final = await snapshot();
-    check(same(final.row, after) && same(final.approval, before.approval) && same(final.version, version)
-      && same(final.claim, before.claim) && same(final.inactive, before.inactive) && final.activation?.ROWID === claim.row.ROWID);
-    exactReceipt(final.activation, completed);
-    return confirm(final, 'ActivationRecorded');
+    check(same(final, { ...pending, row: after, [phase]: final[phase] }) && final[phase]?.ROWID === claim.row.ROWID);
+    exactReceipt(final[phase], completed);
+    return confirm(final, approving ? 'ApprovalRecorded' : 'ActivationRecorded');
   }
 
-  return Object.freeze({ async activate(...args) {
+  return Object.freeze({ async [action](...args) {
     check(!args.length);
     try { return await record(); }
     catch { check(false); }
