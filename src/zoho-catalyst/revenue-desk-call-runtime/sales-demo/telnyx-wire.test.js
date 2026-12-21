@@ -95,6 +95,23 @@ test('signed malformed JSON, duplicate names, invalid UTF-8, timestamps and cont
   }
 });
 
+test('a second playback source preserves the signed leg for hangup but cannot authorize keypad input', async () => {
+  const { trigger, command, requests } = fixture();
+  const fields = { media_name: config.noticeMediaName, status: 'completed', overlay: false };
+  for (const type of ['call.playback.started', 'call.playback.ended']) {
+    for (const media_url of ['https://example.invalid/other.wav', '', false, ['other']]) {
+      const event = trigger(type, { ...fields, media_url });
+      assert.equal(event.legId, 'leg-a');
+      assert.equal(Object.hasOwn(event.payload, 'media_url'), false);
+      assert.equal(Object.hasOwn(event.payload, 'media_name'), false);
+      await assert.rejects(command(event, 'gather', randomUUID(), { gather_id: randomUUID() }));
+    }
+    assert.equal(trigger(type, fields).payload.media_name, config.noticeMediaName);
+    assert.equal(trigger(type, { ...fields, media_url: null }).payload.media_name, config.noticeMediaName);
+  }
+  assert.equal(requests.length, 0);
+});
+
 test('project native lifecycle evidence without inferring a missing gather ID, digit or assistant ID', () => {
   const { verify } = fixture();
   const fields = {

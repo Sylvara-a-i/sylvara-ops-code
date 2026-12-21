@@ -68,6 +68,9 @@ function readEvent(raw) {
   const payload = { connection_id: token(source.connection_id) };
   for (const field of ['from', 'to', 'client_state', ...eventFields[type]]) {
     if (!Object.hasOwn(source, field) || source[field] === null) continue;
+    // A URL conflicts with our named recording. Preserve the signed leg for
+    // the existing refusal and hangup path without forwarding either source.
+    if (field === 'media_name' && source.media_url != null) continue;
     const value = source[field];
     check(field === 'overlay' ? typeof value === 'boolean' : typeof value === 'string' && value.length <= 512);
     payload[field] = value;

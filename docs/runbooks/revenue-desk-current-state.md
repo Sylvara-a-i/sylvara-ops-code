@@ -1,5 +1,17 @@
 # Revenue Desk Current Delivery State
 
+## December 21, 2026 — Reject conflicting playback sources
+
+**Demo voice owner.** The [named notice rule](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#verify-the-receiving-number)
+keeps the signed call identity for refusal and disconnect if a playback
+event reports both a recording name and a URL. The URL is discarded.
+A later valid event cannot rehabilitate the rejected start after restart.
+
+**Held.** Provider definitions distinguish the two source modes. Confirm
+the actual named recording and duration, early input rejection, audio
+isolation and disconnect on a separately approved controlled line. No
+line, caller, assistant, media or account settings changed.
+
 ## December 21, 2026 — Record an independently observed After Hours Only start
 
 **Free-test owner.** The [private Development recorder](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#record-the-start-of-an-after-hours-only-test)

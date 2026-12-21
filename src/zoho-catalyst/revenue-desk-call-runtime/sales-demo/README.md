@@ -1520,8 +1520,15 @@ Do not change provider settings to make a review pass.
 For a separately approved call with named media, capture independent
 evidence of the exact asset on both [start](https://developers.telnyx.com/api-reference/callbacks/call-playback-started)
 and [completion](https://developers.telnyx.com/api-reference/callbacks/call-playback-ended).
-The examples differ. A URL alone cannot establish a named asset.
-Keep consent closed if either event lacks the required identity.
+The [Telnyx event definitions](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/webhooks.ts#L1718-L1845)
+distinguish playback by name from playback by URL. Both fields are
+optional in the definitions. For a named notice, require the exact name
+on both events. Hold a URL alone or any non-null `media_url` alongside
+the name. The receiver retains the signed leg for refusal and hangup
+without forwarding the URL. Test a conflicting start, a conflicting end,
+delayed evidence and a replay after restart. Verify no keypad collection
+or assistant start. These definitions cannot prove the actual carrier
+played the full notice, isolated audio or rejected buffered input.
 
 ### Prepare and compare the private assistant
 

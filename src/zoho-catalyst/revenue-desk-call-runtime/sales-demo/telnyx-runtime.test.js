@@ -1280,7 +1280,7 @@ test('a signed notice end recovers the delayed playback start before one Gather 
 });
 
 test('a delayed playback start cannot authorize a missing or shortened notice, stale leg or expired wait', async t => {
-  for (const fault of ['missing', 'short', 'media', 'aborted', 'stopped', 'gone', 'expired', 'late']) {
+  for (const fault of ['missing', 'short', 'media', 'dual source', 'aborted', 'stopped', 'gone', 'expired', 'late']) {
     const { f, post, device, watch, operation, reveal } = await delayedNotice(t,
       fault === 'short' ? 301 : 200, fault === 'late' ? 3000 : 8000);
     let reads = 0;
@@ -1293,10 +1293,11 @@ test('a delayed playback start cannot authorize a missing or shortened notice, s
     };
     const fields = { ...f.playback };
     if (fault === 'media') fields.media_name = 'different.wav';
+    if (fault === 'dual source') fields.media_url = 'https://example.invalid/other.wav';
     if (fault === 'aborted') fields.status = 'aborted';
     assert.equal(await post(f.packet('playback.ended', 5300, fields)), 409, fault);
     delete f.provider.state.onRead;
-    if (['media', 'aborted', 'late'].includes(fault)) assert.equal(reads, 1, fault);
+    if (['media', 'dual source', 'aborted', 'late'].includes(fault)) assert.equal(reads, 1, fault);
     else if (fault === 'missing') assert.equal(reads, 4);
     else assert.ok(reads > 1, fault);
     assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start'], fault);
@@ -4076,6 +4077,7 @@ test('a cold worker verifies the acknowledged answer before playback and complet
 
 test('an invalid notice start stays blocked after restart even with a later matching start and end', async t => {
   for (const fields of [{}, { overlay: false }, { media_name: noticeMediaName },
+    { ...noticeStart, media_url: 'https://example.invalid/other.wav' },
     { ...noticeStart, media_name: 'other.wav' }, { ...noticeStart, overlay: true }]) {
     const { f, init } = await beginHandoff(t);
     assert.equal(await f.cold().receive(init), 'observed');
