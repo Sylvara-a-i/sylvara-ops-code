@@ -1541,6 +1541,10 @@ test('final sources recheck the approved closed cohort and match both consumers 
   assert.equal(summary.testStartAt, parsed.fact.TEST_STARTED_AT);
   assert.equal(summary.testEndAt, parsed.fact.TEST_ENDED_AT);
   assert.equal(summary.deploymentId, f.deployment.DEPLOYMENT_ID);
+  // CRM retains the signed business label. Analytics identifies the exact runtime row.
+  assert.equal(summary.configurationVersion, f.rows('CONFIGURATION_VERSION_TABLE')[0].CONFIGURATION_VERSION);
+  assert.equal(parsed.fact.CONFIGURATION_VERSION, f.deployment.ACTIVE_CONFIGURATION_VERSION_ID);
+  assert.notEqual(summary.configurationVersion, parsed.fact.CONFIGURATION_VERSION);
   f.clock.value += 60000;
   const repeat = await service.prepareFinalSources();
   assert.equal(repeat.finalSourceDigest, finalSourceDigest);
@@ -4952,11 +4956,13 @@ async function verifyPrivateArchive(options) {
   const records = [...runs.rows.values()].map(row => JSON.parse(row.ReportPayloadJson));
   const pair = records.find(row => row.state.kind === 'report_bundle_v1' && row.state.phase === 'accepted');
   assert.equal(pair.state.manifestSha256, result.evidenceDigest);
+  assert.equal(pair.state.identity.configurationVersionId, options.inventory.binding.configurationVersionId);
   for (const role of ['summary', 'supporting']) {
     const ref = pair.state.manifest.artifacts[role];
     const child = records.find(row => row.state.kind === 'workdrive_draft_v1'
       && row.state.phase === 'verified' && row.state.identity.generationKey === ref.generationKey);
     assert.equal(child.state.receipt.status, 'telnyx_private_review_archive_only');
+    assert.equal(child.state.identity.scope.configurationVersion, pair.state.identity.configurationVersionId);
     const reader = createReportDeliveryStorageReader({ reportRunStore: runs.store, workdrive: drive.workdrive,
       artifactRole: role, now: options.now, readDestinationBinding: drive.readDestinationBinding });
     const previousReads = runs.queries.length;

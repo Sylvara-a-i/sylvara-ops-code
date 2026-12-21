@@ -72,6 +72,29 @@ function predecessorReference(claim, inactive, successor, deployment) {
     inactive.ROWID, configurationSnapshotFingerprint(inactive)]));
 }
 
+// Ownership is a continuing condition. A separate number and deployment key
+// must never make either version usable by a second deployment. The original
+// stays unreferenced. Only the intended row can point to the successor, once
+// for staging and again through its approval field after approval succeeds.
+async function verifyVersionOwners(query, originalId, successorId, row) {
+  const approved = row?.TEST_STATUS === 'Scheduled' || row?.TEST_STATUS === 'Live';
+  check(originalId !== successorId && (row === null || (identified(row)
+    && (approved || row.TEST_STATUS === 'Ready for Approval')
+    && row.ACTIVE_CONFIGURATION_VERSION_ID === successorId
+    && (row.APPROVED_CONFIGURATION_VERSION_ID ?? null) === (approved ? successorId : null))));
+  const owner = row === null ? [] : [{ ROWID: row.ROWID }];
+  const references = [
+    ['ACTIVE_CONFIGURATION_VERSION_ID', originalId, []],
+    ['APPROVED_CONFIGURATION_VERSION_ID', originalId, []],
+    ['ACTIVE_CONFIGURATION_VERSION_ID', successorId, owner],
+    ['APPROVED_CONFIGURATION_VERSION_ID', successorId, approved ? owner : []],
+  ];
+  await Promise.all(references.map(async ([column, id, expected]) => {
+    const rows = await query(APPROVED_TABLES.DEPLOYMENT_TABLE, column, id, 'UPDATED_AT', 2);
+    check(same(rows, expected));
+  }));
+}
+
 function createActivationRecorder(options, {
   phase, config, store, now, pin, approvalBinding, observe, routeReadback, stopKey, boundedRead,
 }) {
@@ -171,6 +194,7 @@ function createActivationRecorder(options, {
       primary(receipts, 'EVENT_KEY', claim.EVENT_KEY),
       source.unique(versions, 'CONFIGURATION_VERSION_ID', inactive.CONFIGURATION_VERSION_ID),
       primary(versions, 'CONFIGURATION_VERSION_ID', inactive.CONFIGURATION_VERSION_ID),
+      verifyVersionOwners(source.queryBounded, inactive.CONFIGURATION_VERSION_ID, configurationVersionId, row),
     ]);
     check(same(row, numberOwner) && same(primaryApproval, approval)
       && same(archivedClaim, claim) && same(primaryClaim, claim)
@@ -357,4 +381,4 @@ function createActivationRecorder(options, {
   } });
 }
 
-module.exports = { createActivationRecorder, predecessorReference };
+module.exports = { createActivationRecorder, predecessorReference, verifyVersionOwners };

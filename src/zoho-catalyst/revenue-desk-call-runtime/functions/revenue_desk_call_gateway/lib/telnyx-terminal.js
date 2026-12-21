@@ -161,12 +161,12 @@ function createTerminalReader(input, runtime) {
   const { EVENT_RECEIPT_TABLE: receipts, CANONICAL_CALL_TABLE: calls } = config.tables;
   const { admissionKey, terminalKey, readAdmission, readTerminal, admissionRef } = input;
   const { readAdmissionInventory, readTerminalInventory, readCompleteScope, readSettledSources } = input;
-  const phase = Object.hasOwn(input, 'approval') ? 'approval' : Object.hasOwn(input, 'activation') ? 'activation' : null;
+  const phase = ['staging', 'approval', 'activation'].find(name => Object.hasOwn(input, name));
   if (phase) {
     admissionFields(input, ['binding', 'admissionKey', 'terminalKey', phase]);
-    admissionFields(input[phase], ['operatorKey', 'observerKey', 'originalRoute', 'operatorIdHash',
-      'operatorVerificationSecret', 'reader', 'readAuthorization', 'readRoute', 'readIntent',
-      ...(phase === 'approval' ? ['idempotencyKey'] : [])]);
+    admissionFields(input[phase], ['operatorKey', 'observerKey', 'originalRoute', 'reader', 'readAuthorization', 'readRoute',
+      ...(phase === 'staging' ? ['numberLookupHash'] : ['operatorIdHash', 'operatorVerificationSecret', 'readIntent']),
+      ...(phase === 'activation' ? [] : ['idempotencyKey'])]);
     admissionFields(input[phase].reader, ['unique', 'queryBounded']);
   }
   const stopOnly = Object.hasOwn(input, 'operatorKey');
@@ -2113,7 +2113,9 @@ function createTerminalReader(input, runtime) {
     const approvalBinding = predecessorRef => 'telnyx_' + sha256(JSON.stringify([
       PURPOSE, 'approval/1', scope, ...signerRefs, predecessorRef,
     ]));
-    return require('./telnyx-activation').createActivationRecorder(input[phase], {
+    const create = phase === 'staging' ? require('./telnyx-staging').createStagingRecorder
+      : require('./telnyx-activation').createActivationRecorder;
+    return create(input[phase], {
       phase, config, store, now, pin, approvalBinding, observe, routeReadback, stopKey, boundedRead,
     });
   }

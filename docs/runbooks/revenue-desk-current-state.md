@@ -1,5 +1,48 @@
 # Revenue Desk Current Delivery State
 
+## December 21, 2026 — Prepare the original After Hours Only configuration
+
+**Free-test owner.** The [private preparation step](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#prepare-a-reviewed-after-hours-only-configuration)
+preserves the signed setup rows and original CRM business version label.
+The next version has one owner and a distinct runtime ID for Analytics.
+A deployment in Ready for Approval cannot start a test. Verify both
+version references before approval and activation.
+
+**Local verification.** The lifecycle suite covers independent reads,
+simultaneous preparation, loss of either response, withdrawal, another
+deployment pointing to either version and repeated completed decisions.
+The reporting tests compare the CRM label and runtime ID with Analytics
+and both private archive files. No customer delivery is enabled.
+
+**Development observation.** The Catalyst console accepted both new
+row-ID lookups for an unassigned synthetic version. Each returned zero
+owners. The full-row queries on deployments and the Analytics queue
+accepted an empty selection. On one retained Development deployment the
+console returned all 31 application column names and four system columns.
+The table reader independently returned the same column count. The
+[documented projection limit](https://docs.catalyst.zoho.com/en/cloud-scale/help/zcql/select/)
+still warrants checking the actual SDK response under each worker role.
+No populated Analytics payload was inspected.
+
+**Held.** Prove the original signed setup, decision signers, independent
+read access, number ownership, actual provider behavior, manual CRM
+transitions and restoration before an isolated call. This source change
+created no hosted rows, route, message or Deal.
+
+## December 21, 2026 — Verify the service correction in Development
+
+**Operator owner.** Installed the [service correction](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/432)
+in the private Development operator only. A fresh package download
+matched the reviewed files. Signed-out access to Prepare was denied.
+An authenticated desktop browser switched scenarios, changed another
+selection, returned to the first scenario and saved only Drains. Stop
+removed the active visit. Independent storage readback confirmed one
+new Start and one matching Stop with all earlier rows unchanged.
+
+**Held.** The automated desktop setup took about 15 seconds. Measure
+three separate trials in Safari on the physical iPad. Telephone routing
+remained off. This practice produced no service request or notification.
+
 ## December 21, 2026 — Separate free-test approval from the start clock
 
 **Free-test owner.** The [private approval step](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#record-the-start-of-an-after-hours-only-test)
@@ -33,9 +76,10 @@ now remembers an excluded service even after another scenario temporarily
 requires it and the operator changes a different selection. Local checks
 cover both plumbing scenarios through Start, Operations and Stop.
 
-**Held.** Verify the selected services in the installed private application
-and on the physical iPad. The correction does not connect a telephone,
-write a Lead, send a message or prove a service request.
+**Held.** The private installation passed desktop verification above.
+Verify the selected services on the physical iPad. The correction does
+not connect a telephone, write a Lead, send a message or prove a service
+request.
 
 ## December 21, 2026 — Reject conflicting playback sources
 

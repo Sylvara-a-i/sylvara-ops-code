@@ -3,12 +3,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { generateKeyPairSync, sign } = require('node:crypto');
-const { createRuntimeService } = require('../lib/runtime-service');
+const { createRuntimeService, deploymentFromRow } = require('../lib/runtime-service');
 const { createCatalystStore } = require('../lib/catalyst-store');
 const { predecessorReference } = require('../lib/telnyx-activation');
 const { keyedDigest } = require('../lib/security');
-const { canonicalJson, sha256 } = require('../lib/analytics-outbox');
-const { routeFromRows, routeFingerprint, evaluateApprovalTransition, approvalIntentSignature,
+const { canonicalJson, sha256, opaqueKeys, deploymentFact } = require('../lib/analytics-outbox');
+const { routeFromRows, routeFingerprint, configurationSnapshotFingerprint, evaluateApprovalTransition, approvalIntentSignature,
   authorizationReceiptRow, activationIntentSignature } = require('../lib/approval-control');
 const { controlBinding, eventKey } = require('../lib/route-control-service');
 const { runtimeFixture } = require('./runtime-fixture');
@@ -26,7 +26,7 @@ function signed(kind, facts, key) {
 
 // Isolated activation tests can start from an existing approval. The SQL
 // lifecycle must always earn that approval from the retained original setup.
-function fixture(timeout = '3000', scheduled = true) {
+function fixture(timeout = '3000', scheduled = true, fromInactive = false) {
   const { config, store, clock } = runtimeFixture({ environment: { PLATFORM_OPERATION_TIMEOUT_MS: timeout } });
   const { DEPLOYMENT_TABLE: deployments, CONFIGURATION_VERSION_TABLE: versions,
     EVENT_RECEIPT_TABLE: receipts } = config.tables;
@@ -47,6 +47,23 @@ function fixture(timeout = '3000', scheduled = true) {
   };
   const identity = [config.environment, command.dealId, command.journeyId];
   command.deploymentId = 'telnyx_dev_v1_' + sha256(JSON.stringify(identity));
+  if (fromInactive) {
+    command.configurationVersionId = 'telnyx_cfg_v1_' + sha256(command.deploymentId);
+    version.CONFIGURATION_VERSION_ID = command.configurationVersionId;
+    const cfg = JSON.parse(version.CONFIGURATION_JSON);
+    const keys = opaqueKeys(config, cfg.clientId, command.deploymentId);
+    cfg.reportBaseline = { schemaVersion: 1, clientKey: keys.CLIENT_KEY, deploymentKey: keys.DEPLOYMENT_KEY,
+      configurationVersionId: command.configurationVersionId, configurationVersion: cfg.configurationVersion,
+      environment: 'development', coverageMode: cfg.coverageMode, capturedAt: '2026-08-20T11:40:00.000Z',
+      sourceModifiedAt: '2026-08-20T11:30:00.000Z', sourcePeriod: {
+        start: '2026-07-01T00:00:00.000Z', end: '2026-08-01T00:00:00.000Z' },
+      evidenceClass: 'customer_supplied_estimate', provenanceStatus: 'locally_consistent_not_authenticated',
+      comparisonStatus: 'context_only_not_before_after_proof', currency: null,
+      values: { currentCallHandling: 'Voicemail', monthlyInboundCalls: null, monthlyInboundCallBand: 'Under 20',
+        afterHoursCallBand: null, afterHoursCallShare: null, estimatedUnansweredCallRate: null,
+        averageJobValueMinorUnits: null, averageJobValueBand: null, currentMonthlyAnsweringCostMinorUnits: null } };
+    version.CONFIGURATION_JSON = JSON.stringify(cfg);
+  }
   deployment.DEPLOYMENT_KEY = 'cfgdeployment_' + keyedDigest(control.eventChainSecret,
     'revenue-desk-configuration-deployment-v1', identity);
   Object.assign(deployment, {
@@ -57,6 +74,7 @@ function fixture(timeout = '3000', scheduled = true) {
   version.DEPLOYMENT_ID = command.deploymentId;
   version.CONFIGURATION_JSON = JSON.stringify({ ...JSON.parse(version.CONFIGURATION_JSON), deploymentId: command.deploymentId });
   const original = JSON.parse(version.CONFIGURATION_JSON);
+  if (fromInactive) original.reportBaseline.configurationVersionId = version.CONFIGURATION_VERSION;
   original.approved = false;
   original.notificationRecipient.approved = false;
   const inactive = { ...version, ROWID: '5', CONFIGURATION_VERSION_ID: version.CONFIGURATION_VERSION,
@@ -101,12 +119,18 @@ function fixture(timeout = '3000', scheduled = true) {
     Object.assign(deployment, approval.deploymentPatch, { COUNT_VERSION: 1 });
   }
   const counters = { writes: [], calls: 0, intents: 0 };
-  const reader = Object.freeze({ unique: store.unique.bind(store), queryBounded: store.queryBounded.bind(store) });
+  const reader = Object.freeze({ unique: store.unique.bind(store), async queryBounded(...args) {
+    const rows = await store.queryBounded(...args);
+    // Match the narrow owner projection from Catalyst's SQL adapter.
+    return args[0] === deployments && ['ACTIVE_CONFIGURATION_VERSION_ID', 'APPROVED_CONFIGURATION_VERSION_ID'].includes(args[1])
+      ? rows.map(({ ROWID }) => ({ ROWID })) : rows;
+  } });
   const crmBindingRef = sha256(JSON.stringify([purpose, 'approval-crm/1', command.dealId, command.journeyId,
     command.deploymentId, original.configurationVersion, original.setupFormSubmissionId, original.setupFormVersion]));
   const crm = { setupRef, crmBindingRef, crmStage: 'Setup and QA', testStatus: 'Setup Pending', qa: 'passed',
     testStartAt: null, testEndAt: null, approvalStatus: 'Not Ready', approvedAt: null, approvedDeploymentRef: null,
     approvedConfigurationRef: null };
+  if (fromInactive) Object.assign(crm, { crmStage: 'Setup and Authorization', testStatus: 'Not Started', qa: 'pending' });
   function recordInternalApproval(row) {
     assert.equal(row.STATUS, 'Completed');
     assert.equal(row.EVENT_KEY, approvalKey);
@@ -194,8 +218,8 @@ test('one signed activation anchors the existing cutoff and restoration to the o
   assert.deepEqual([f.claim, f.inactive], predecessor);
 });
 
-function storedFixture(t) {
-  const f = fixture('3000', false);
+function storedFixture(t, fromInactive = false) {
+  const f = fixture('3000', false, fromInactive);
   const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
@@ -211,17 +235,20 @@ function storedFixture(t) {
       Object.keys(data).map(() => '?').join(', ') + ')').run(...Object.values(data)
       .map(value => typeof value === 'boolean' ? Number(value) : value));
   }
-  insert(DEPLOYMENT_TABLE, f.deployment);
-  insert(CONFIGURATION_VERSION_TABLE, f.version);
+  if (!fromInactive) {
+    insert(DEPLOYMENT_TABLE, f.deployment);
+    insert(CONFIGURATION_VERSION_TABLE, f.version);
+  }
   insert(CONFIGURATION_VERSION_TABLE, f.inactive);
   insert(EVENT_RECEIPT_TABLE, f.claim);
   const effects = [];
   const client = writable => createCatalystStore({
     datastore: () => ({ table(name) {
       assert.ok(writable);
-      assert.ok(name === EVENT_RECEIPT_TABLE || name === CANONICAL_CALL_TABLE);
+      assert.ok(name === EVENT_RECEIPT_TABLE || name === CANONICAL_CALL_TABLE
+        || (fromInactive && [CONFIGURATION_VERSION_TABLE, DEPLOYMENT_TABLE].includes(name)));
       return { async insertRow(data) {
-        effects.push(data.STATUS);
+        effects.push([CONFIGURATION_VERSION_TABLE, DEPLOYMENT_TABLE].includes(name) ? name : data.STATUS);
         insert(name, { ...data, CREATEDTIME: '2026-08-20 12:02:01', CREATORID: '1' });
       } };
     } }),
@@ -255,17 +282,67 @@ function storedFixture(t) {
   const writer = { unique: primary, insertUnique, conditionalUpdate };
   const approve = () => f.service({ approval: { ...f.pending, reader } }, writer).approve();
   const run = () => f.service({ activation: { ...f.activation, reader } }, writer).activate();
-  return { f, client, approve, run, db, unique, effects };
+  return { f, client, approve, run, db, unique, effects, reader, writer, insert };
+}
+
+function stagingFixture(t) {
+  const fixture = storedFixture(t, true);
+  const { f, reader, writer } = fixture;
+  const { binding, claim, inactive, pending, deployment, clock } = f;
+  const review = { status: 'inactive_configuration_revalidated', configurationFingerprint: configurationSnapshotFingerprint(inactive),
+    claimRowId: claim.ROWID, configurationRowId: inactive.ROWID, approved: false, active: false, providerVerified: false,
+    deploymentAuthorized: false, manualTransitionPending: true };
+  const numberRef = sha256(deployment.NUMBER_LOOKUP_HASH);
+  const authority = { action: 'stage', authorizationRef: binding.authorizationRef, setupRef: f.crm.setupRef,
+    approvalRef: sha256(eventKey({ eventChainSecret: f.config.authorizationEventSecret }, 'approve', pending.idempotencyKey)),
+    reviewRef: sha256(canonicalJson(review)), reviewedAt: f.start - 1000, authorizedAt: f.start, expiresAt: f.start + 120000,
+    manualTransition: 'pending', authorizationStatus: 'active', numberRef };
+  const route = { forwarding: 'inactive', readiness: 'ready', originalRoute, accountRef: binding.accountRef,
+    assistantRef: binding.assistantRef, noticeRef: binding.noticeRef, numberRef, monitoring: 'acknowledged' };
+  const staging = { ...restore, reader, idempotencyKey: pending.idempotencyKey,
+    numberLookupHash: deployment.NUMBER_LOOKUP_HASH,
+    readAuthorization: async ref => signed('staging_authority', {
+      ...ref, observedAt: clock.value, ...authority, crmStage: f.crm.crmStage }, operator),
+    readRoute: async ref => signed('staging_route', { ...ref, observedAt: clock.value, ...route }, observer) };
+  const stage = (...args) => f.service({ staging }, { unique: writer.unique, insertUnique: writer.insertUnique }).stage(...args);
+  return { ...fixture, stage, staging, authority, route };
 }
 
 test('Catalyst query allowlists, physical receipt uniqueness and conditional writes work with separate reads', async t => {
-  const { f, client, approve, run, db, unique, effects } = storedFixture(t);
+  const { f, client, approve, run, db, unique, effects, stage } = stagingFixture(t);
   const { DEPLOYMENT_TABLE, EVENT_RECEIPT_TABLE, CONFIGURATION_VERSION_TABLE } = f.config.tables;
   const original = () => Promise.all([unique(EVENT_RECEIPT_TABLE, 'EVENT_KEY', f.claim.EVENT_KEY),
     unique(CONFIGURATION_VERSION_TABLE, 'CONFIGURATION_VERSION_ID', f.inactive.CONFIGURATION_VERSION_ID)]);
   const retained = await original();
+  assert.equal(await unique(DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', f.binding.deploymentId), null);
+  assert.equal(await unique(CONFIGURATION_VERSION_TABLE, 'CONFIGURATION_VERSION_ID', f.binding.configurationVersionId), null);
+  await assert.rejects(approve());
   await assert.rejects(run(), { code: 'TELNYX_EVIDENCE_HELD' });
   assert.deepEqual(effects, []);
+  assert.deepEqual(await stage(), { status: 'ReadyForApproval' });
+  assert.deepEqual(await stage(), { status: 'AlreadyReadyForApproval' });
+  assert.deepEqual(await original(), retained);
+  const staged = await unique(DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', f.binding.deploymentId);
+  const successor = await unique(CONFIGURATION_VERSION_TABLE, 'CONFIGURATION_VERSION_ID', f.binding.configurationVersionId);
+  assert.equal(staged.TEST_STATUS, 'Ready for Approval');
+  assert.equal(staged.GO_LIVE_APPROVAL_STATUS, 'Pending Internal Approval');
+  assert.equal(staged.COUNT_VERSION, 0);
+  assert.equal(staged.CALL_LIMIT, 25);
+  for (const field of ['ACTUAL_START_AT', 'APPROVAL_EVENT_KEY', 'ACTIVATION_EVENT_KEY', 'EXPIRES_AT']) {
+    assert.equal(Object.hasOwn(staged, field), false);
+  }
+  assert.equal(successor.CONFIGURATION_VERSION, f.inactive.CONFIGURATION_VERSION);
+  assert.equal(successor.SOURCE_REVISION, f.config.sourceRevision);
+  assert.equal(Object.hasOwn(successor, 'ACTIVATED_AT'), false);
+  assert.deepEqual(JSON.parse(successor.CONFIGURATION_JSON).reportBaseline,
+    { ...JSON.parse(f.inactive.CONFIGURATION_JSON).reportBaseline, configurationVersionId: successor.CONFIGURATION_VERSION_ID });
+  // Separate manual CRM transitions, first to Test Authorized, then Setup and QA.
+  await assert.rejects(approve());
+  Object.assign(f.crm, { crmStage: 'Test Authorized', testStatus: 'Setup Pending' });
+  await assert.rejects(approve());
+  assert.deepEqual(effects, [CONFIGURATION_VERSION_TABLE, DEPLOYMENT_TABLE]);
+  Object.assign(f.crm, { crmStage: 'Setup and QA', qa: 'passed' });
+  await assert.rejects(stage());
   assert.deepEqual(await approve(), { status: 'ApprovalRecorded', approvedAt: new Date(f.start).toISOString() });
   assert.equal((await approve()).status, 'ApprovalAlreadyRecorded');
   const approved = await unique(DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', f.binding.deploymentId);
@@ -275,9 +352,10 @@ test('Catalyst query allowlists, physical receipt uniqueness and conditional wri
     assert.equal(Object.hasOwn(approved, field), false);
   }
   const writes = ['Prepared', DEPLOYMENT_TABLE, EVENT_RECEIPT_TABLE];
-  assert.deepEqual(effects, writes);
+  const beforeStart = [CONFIGURATION_VERSION_TABLE, DEPLOYMENT_TABLE, ...writes];
+  assert.deepEqual(effects, beforeStart);
   await assert.rejects(run(), { code: 'TELNYX_EVIDENCE_HELD' });
-  assert.deepEqual(effects, writes);
+  assert.deepEqual(effects, beforeStart);
   assert.equal(f.counters.calls, 0);
   assert.equal(f.counters.intents, 1);
   f.recordInternalApproval(await unique(EVENT_RECEIPT_TABLE, 'EVENT_KEY', approved.APPROVAL_EVENT_KEY));
@@ -287,7 +365,10 @@ test('Catalyst query allowlists, physical receipt uniqueness and conditional wri
   assert.equal(activated.actualStartAt, new Date(f.start + 60000).toISOString());
   assert.equal((await run()).status, 'ActivationAlreadyRecorded');
   await assert.rejects(approve(), { code: 'TELNYX_EVIDENCE_HELD' });
-  assert.deepEqual(effects, [...writes, ...writes]);
+  assert.deepEqual(effects, [...beforeStart, ...writes]);
+  const live = await unique(DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', f.binding.deploymentId);
+  const fact = deploymentFact(f.config, deploymentFromRow(live, successor, f.config), live);
+  assert.equal(fact.CONFIGURATION_VERSION, successor.CONFIGURATION_VERSION_ID);
   assert.deepEqual(await original(), retained);
   assert.equal((await unique(EVENT_RECEIPT_TABLE, 'EVENT_KEY', f.binding.activationEventKey)).STATUS, 'Completed');
   const readStop = async ref => signed('operator_stop', { ...ref, observedAt: f.clock.value,
@@ -298,10 +379,292 @@ test('Catalyst query allowlists, physical receipt uniqueness and conditional wri
   assert.equal((await stop.holdAdmissions()).status, 'AdmissionsHeld');
   assert.equal((await stop.holdAdmissions()).status, 'AdmissionsHeld');
   assert.equal((await stop.observeRestoration()).status, 'OriginalHandlingObserved');
-  assert.deepEqual(effects, [...writes, ...writes, 'Completed']);
+  assert.deepEqual(effects, [...beforeStart, ...writes, 'Completed']);
+  assert.deepEqual(await unique(CONFIGURATION_VERSION_TABLE, 'CONFIGURATION_VERSION_ID', f.binding.configurationVersionId), successor);
   db.prepare("UPDATE " + EVENT_RECEIPT_TABLE + " SET CALL_KEY = ? WHERE RECEIPT_KIND = ?")
     .run('unrelated', 'telnyx_operator_stop');
   await assert.rejects(stop.observeRestoration(), { code: 'TELNYX_EVIDENCE_HELD' });
+});
+
+test('staging rejects an unset internal agent revision before any read or write', t => {
+  const { f, staging, writer, effects } = stagingFixture(t);
+  const compose = sharedAgentVersion => createRuntimeService({
+    config: Object.freeze({ ...f.config, sharedAgentVersion }), store: writer, now: () => f.clock.value,
+    telnyxTerminal: { binding: f.binding, admissionKey: admission.publicKey, terminalKey: terminal.publicKey, staging },
+  });
+  for (const revision of [0, '1', 1.5, 100001]) {
+    assert.throws(() => compose(revision), { code: 'TELNYX_EVIDENCE_HELD' });
+  }
+  assert.equal(typeof compose(1).stage, 'function');
+  assert.deepEqual(effects, []);
+});
+
+test('staging requires the original signed review, separate staging intent and monitored inactive line', async t => {
+  const { f, stage, staging, authority, route, effects } = stagingFixture(t);
+  assert.throws(() => f.service({ staging, approval: f.pending }));
+  assert.throws(() => f.service({ staging: { ...staging, idempotencyKey: '00000000-0000-4000-8000-000000000004' } }));
+  assert.throws(() => f.service({ staging: { ...staging, reader: f.store } }));
+  assert.throws(() => f.service({ staging: { ...staging, readRoute: staging.readAuthorization } }));
+  assert.throws(() => f.service({ staging: { ...staging, observerKey: staging.operatorKey } }));
+  assert.throws(() => f.service({ staging: { ...staging, originalRoute: sha256('changed') } }));
+  await assert.rejects(stage({}));
+  const other = sha256('other');
+  for (const [target, changes] of [
+    [authority, { action: 'approve', approvalRef: other, setupRef: other, reviewRef: other, authorizationRef: other,
+      manualTransition: 'complete', authorizationStatus: 'revoked', reviewedAt: f.start - 999999,
+      authorizedAt: f.start + 1, expiresAt: f.start, numberRef: other, challenge: other }],
+    [route, { numberRef: other, originalRoute: other, assistantRef: other, accountRef: other, noticeRef: other,
+      readiness: 'pending', monitoring: 'unmonitored', forwarding: 'AfterHoursOnly' }],
+  ]) {
+    for (const [field, value] of Object.entries(changes)) {
+      const old = target[field];
+      target[field] = value;
+      await assert.rejects(stage(), { code: 'TELNYX_EVIDENCE_HELD' }, field);
+      if (old === undefined) delete target[field];
+      else target[field] = old;
+    }
+  }
+  const read = staging.readAuthorization;
+  staging.readAuthorization = async ref => signed('staging_authority', (await read(ref))[0].facts, observer);
+  await assert.rejects(stage());
+  assert.deepEqual(effects, []);
+});
+
+test('a withdrawn decision during independent readback or insufficient write time keeps both tables unchanged', async t => {
+  const { stage, f, staging, authority, reader, effects } = stagingFixture(t);
+  authority.expiresAt = f.start + 2 * f.config.platformTimeoutMs;
+  await assert.rejects(stage());
+  authority.expiresAt = f.start + 120000;
+  staging.reader = Object.freeze({ unique: reader.unique, async queryBounded(...args) {
+    const result = await reader.queryBounded(...args);
+    if (args[0] === f.config.tables.CANONICAL_CALL_TABLE) authority.authorizationStatus = 'revoked';
+    return result;
+  } });
+  await assert.rejects(stage());
+  assert.equal(authority.authorizationStatus, 'revoked');
+  assert.deepEqual(effects, []);
+});
+
+test('staging rejects a conflicting number owner, another provider or a replaced original setup', async t => {
+  const { f, stage, db, effects, insert } = stagingFixture(t);
+  const { DEPLOYMENT_TABLE, CONFIGURATION_VERSION_TABLE } = f.config.tables;
+  const prior = f.inactive;
+  const legacy = f.binding.deploymentId.replace('telnyx_dev_v1_', 'cfgdeploy_');
+  const substitute = { ...prior, CONFIGURATION_VERSION_ID: 'prior_version', ROWID: '17', DEPLOYMENT_ID: legacy };
+  insert(CONFIGURATION_VERSION_TABLE, substitute);
+  await assert.rejects(stage());
+  db.prepare('UPDATE ' + CONFIGURATION_VERSION_TABLE + ' SET DEPLOYMENT_ID = ? WHERE ROWID = 17').run('unrelated');
+  insert(DEPLOYMENT_TABLE, { ...f.deployment, DEPLOYMENT_KEY: 'other_key', DEPLOYMENT_ID: 'unrelated',
+    ACTIVE_CONFIGURATION_VERSION_ID: 'prior_version' });
+  await assert.rejects(stage());
+  db.prepare('UPDATE ' + DEPLOYMENT_TABLE + ' SET NUMBER_LOOKUP_HASH = ?').run('num_' + sha256('other number'));
+  db.prepare('UPDATE ' + CONFIGURATION_VERSION_TABLE + ' SET ROWID = 15 WHERE ROWID = 5').run();
+  await assert.rejects(stage());
+  db.prepare('UPDATE ' + CONFIGURATION_VERSION_TABLE + ' SET ROWID = 5 WHERE ROWID = 15').run();
+  assert.deepEqual(effects, []);
+  assert.equal((await stage()).status, 'ReadyForApproval');
+});
+
+function foreignReference({ f, insert }, column, original) {
+  insert(f.config.tables.DEPLOYMENT_TABLE, { ...f.deployment, ROWID: '41', DEPLOYMENT_ID: 'other_deployment',
+    DEPLOYMENT_KEY: 'other_key', NUMBER_LOOKUP_HASH: 'num_' + sha256('other number'),
+    ACTIVE_CONFIGURATION_VERSION_ID: 'other_version', APPROVED_CONFIGURATION_VERSION_ID: null,
+    [column]: original ? f.inactive.CONFIGURATION_VERSION_ID : f.binding.configurationVersionId });
+}
+
+test('foreign active or approved references block staging before each write and during confirmation', async t => {
+  for (const column of ['ACTIVE_CONFIGURATION_VERSION_ID', 'APPROVED_CONFIGURATION_VERSION_ID']) {
+    for (const original of [true, false]) {
+      for (const when of ['before', 'between', 'after', 'replay']) {
+        const context = stagingFixture(t);
+        const { f, stage, effects, writer } = context;
+        const { DEPLOYMENT_TABLE, CONFIGURATION_VERSION_TABLE } = f.config.tables;
+        const foreign = () => foreignReference(context, column, original);
+        if (when === 'before' || when === 'replay') {
+          if (when === 'replay') assert.equal((await stage()).status, 'ReadyForApproval');
+          foreign();
+        } else {
+          const save = writer.insertUnique;
+          writer.insertUnique = async (...args) => {
+            const result = await save(...args);
+            if (args[0] === (when === 'between' ? CONFIGURATION_VERSION_TABLE : DEPLOYMENT_TABLE)) foreign();
+            return result;
+          };
+        }
+        await assert.rejects(stage(), { code: 'TELNYX_EVIDENCE_HELD' }, [column, original, when].join('/'));
+        assert.deepEqual(effects, [CONFIGURATION_VERSION_TABLE, DEPLOYMENT_TABLE].slice(0,
+          when === 'before' ? 0 : when === 'between' ? 1 : 2));
+      }
+    }
+  }
+});
+
+// Each trial starts with only the original inactive review, then earns the
+// preceding decisions. CRM stores whole seconds even for a fractional approval.
+async function transitionFixture(t, phase) {
+  const context = stagingFixture(t);
+  const { f, approve, stage, run, effects, unique } = context;
+  assert.equal((await stage()).status, 'ReadyForApproval');
+  Object.assign(f.crm, { crmStage: 'Setup and QA', testStatus: 'Setup Pending', qa: 'passed' });
+  f.clock.value += 723;
+  if (phase === 'activation') {
+    assert.equal((await approve()).status, 'ApprovalRecorded');
+    const { DEPLOYMENT_TABLE, EVENT_RECEIPT_TABLE } = f.config.tables;
+    const row = await unique(DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', f.binding.deploymentId);
+    f.recordInternalApproval(await unique(EVENT_RECEIPT_TABLE, 'EVENT_KEY', row.APPROVAL_EVENT_KEY));
+    assert.equal(row.GO_LIVE_APPROVED_AT, new Date(f.clock.value).toISOString());
+    f.crm.approvedAt = new Date(f.start).toISOString();
+    f.clock.value += 60000;
+  }
+  const prior = effects.length;
+  return { ...context, record: phase === 'activation' ? run : approve, writes: () => effects.slice(prior) };
+}
+
+test('an unrelated deployment cannot claim either version before approval, activation or their read-only replay', async t => {
+  for (const phase of ['approval', 'activation']) {
+    for (const original of [true, false]) {
+      for (const column of ['ACTIVE_CONFIGURATION_VERSION_ID', 'APPROVED_CONFIGURATION_VERSION_ID']) {
+        const context = await transitionFixture(t, phase);
+        const { record, writes, db, f } = context;
+        const { DEPLOYMENT_TABLE } = f.config.tables;
+        foreignReference(context, column, original);
+        await assert.rejects(record(), { code: 'TELNYX_EVIDENCE_HELD' });
+        assert.deepEqual(writes(), []);
+        // Release the synthetic conflict and confirm normal ownership, then
+        // introduce it again after completion to exercise replay.
+        const update = db.prepare('UPDATE ' + DEPLOYMENT_TABLE + ' SET ' + column + ' = ? WHERE ROWID = 41');
+        update.run('unrelated_version');
+        assert.equal((await record()).status, phase === 'activation' ? 'ActivationRecorded' : 'ApprovalRecorded');
+        update.run(original ? f.inactive.CONFIGURATION_VERSION_ID : f.binding.configurationVersionId);
+        await assert.rejects(record(), { code: 'TELNYX_EVIDENCE_HELD' });
+        assert.equal(writes().length, 3);
+      }
+    }
+  }
+});
+
+test('approval and activation stop at every write boundary on conflicting pointers or a replaced successor', async t => {
+  for (const phase of ['approval', 'activation']) {
+    for (const boundary of [1, 2, 3]) {
+      for (const conflict of ['foreign', 'replaced']) {
+        const context = await transitionFixture(t, phase);
+        const { record, writes, writer, db, f } = context;
+        const { CONFIGURATION_VERSION_TABLE, DEPLOYMENT_TABLE, EVENT_RECEIPT_TABLE } = f.config.tables;
+        for (const method of ['insertUnique', 'conditionalUpdate']) {
+          const save = writer[method];
+          writer[method] = async (...args) => {
+            const row = await save(...args);
+            if (writes().length === boundary) {
+              if (conflict === 'foreign') foreignReference(context, 'APPROVED_CONFIGURATION_VERSION_ID', false);
+              else db.prepare('UPDATE ' + CONFIGURATION_VERSION_TABLE + ' SET ROWID = 39 WHERE CONFIGURATION_VERSION_ID = ?')
+                .run(f.binding.configurationVersionId);
+            }
+            return row;
+          };
+        }
+        await assert.rejects(record(), { code: 'TELNYX_EVIDENCE_HELD' }, [phase, boundary, conflict].join('/'));
+        assert.deepEqual(writes(), ['Prepared', DEPLOYMENT_TABLE, EVENT_RECEIPT_TABLE].slice(0, boundary));
+      }
+    }
+  }
+});
+
+test('deployment reference checks reveal only row IDs and require the single intended active owner', async t => {
+  const { stage, f, reader, staging, unique, effects } = stagingFixture(t);
+  const { DEPLOYMENT_TABLE, CONFIGURATION_VERSION_TABLE } = f.config.tables;
+  const id = f.binding.configurationVersionId;
+  const column = 'ACTIVE_CONFIGURATION_VERSION_ID';
+  const lookup = [DEPLOYMENT_TABLE, column, id, 'UPDATED_AT', 2];
+  assert.equal((await stage()).status, 'ReadyForApproval');
+  const { ROWID } = await unique(DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', f.binding.deploymentId);
+  assert.deepEqual(await reader.queryBounded(...lookup), [{ ROWID }]);
+  await assert.rejects(unique(DEPLOYMENT_TABLE, column, id), { code: 'INVALID_DATASTORE_QUERY' });
+  let reads = 0;
+  const unexpected = { datastore() {}, zcql: () => ({ async executeZCQLQuery() {
+    reads++;
+    return [{ [DEPLOYMENT_TABLE]: { ROWID, CLIENT_ID: 'unrequested' } }];
+  } }) };
+  for (const changed of [{ environment: 'production' }, { mailMode: 'enabled' }]) {
+    await assert.rejects(createCatalystStore(unexpected, { ...f.config, ...changed }).queryBounded(...lookup),
+      { code: 'INVALID_DATASTORE_QUERY' });
+  }
+  assert.equal(reads, 0);
+  await assert.rejects(createCatalystStore(unexpected, f.config).queryBounded(...lookup),
+    { code: 'CATALYST_RESPONSE_INVALID' });
+  assert.equal(reads, 1);
+  for (const args of [[...lookup, { DEPLOYMENT_ID: f.binding.deploymentId }], [CONFIGURATION_VERSION_TABLE, ...lookup.slice(1)],
+    [DEPLOYMENT_TABLE, column, id, 'UPDATED_AT', 1], [DEPLOYMENT_TABLE, column, id, 'UPDATED_AT', 3],
+    [DEPLOYMENT_TABLE, column, id, 'CREATED_AT', 2], [DEPLOYMENT_TABLE, column, '', 'UPDATED_AT', 2]]) {
+    await assert.rejects(reader.queryBounded(...args), { code: 'INVALID_DATASTORE_QUERY' });
+  }
+  for (const missing of [[], [{}], [{ ROWID: '99' }], [{ ROWID }, { ROWID }]]) {
+    staging.reader = Object.freeze({ unique, async queryBounded(...args) {
+      if (args[1] === column && args[2] === id) return missing;
+      return reader.queryBounded(...args);
+    } });
+    await assert.rejects(stage());
+  }
+  assert.deepEqual(effects, [CONFIGURATION_VERSION_TABLE, DEPLOYMENT_TABLE]);
+});
+
+test('a concurrent staging contender never advances on the winner’s version or reissues the deployment', async t => {
+  const { stage, effects, f, db } = stagingFixture(t);
+  const { DEPLOYMENT_TABLE, CONFIGURATION_VERSION_TABLE, EVENT_RECEIPT_TABLE } = f.config.tables;
+  const results = await Promise.allSettled([stage(), stage()]);
+  assert.equal(results.filter(result => result.value?.status === 'ReadyForApproval').length, 1);
+  assert.equal(effects.filter(name => name === DEPLOYMENT_TABLE).length, 1);
+  for (const [table, count] of [[DEPLOYMENT_TABLE, 1], [CONFIGURATION_VERSION_TABLE, 2], [EVENT_RECEIPT_TABLE, 1]]) {
+    assert.equal(db.prepare('SELECT COUNT(*) AS total FROM ' + table).get().total, count);
+  }
+  const attempts = effects.slice();
+  assert.equal((await stage()).status, 'AlreadyReadyForApproval');
+  assert.deepEqual(effects, attempts);
+});
+
+test('ambiguous or rejected version insertion, expiry or withdrawal holds the attempt without a deployment', async t => {
+  for (const failure of ['uncertain', 'rejected', 'expired', 'withdrawn', 'advanced', 'reader drift']) {
+    const { stage, f, writer, effects, authority, db, approve } = stagingFixture(t);
+    const { CONFIGURATION_VERSION_TABLE } = f.config.tables;
+    const insert = writer.insertUnique;
+    writer.insertUnique = async (...args) => {
+      const result = await insert(...args);
+      if (failure === 'uncertain') throw new Error('response lost');
+      if (failure === 'rejected') return { ...result, inserted: false };
+      if (failure === 'expired') f.clock.value = authority.expiresAt;
+      if (failure === 'withdrawn') authority.authorizationStatus = 'revoked';
+      if (failure === 'advanced') f.crm.crmStage = 'Test Authorized';
+      if (failure === 'reader drift') {
+        db.prepare('UPDATE ' + CONFIGURATION_VERSION_TABLE + ' SET ROWID = 27 WHERE CONFIGURATION_VERSION_ID = ?')
+          .run(f.binding.configurationVersionId);
+      }
+      return result;
+    };
+    await assert.rejects(stage(), { code: 'TELNYX_EVIDENCE_HELD' }, failure);
+    // A new composition and valid observations cannot resume a partial pair.
+    f.clock.value = f.start;
+    f.crm.crmStage = 'Setup and Authorization';
+    authority.authorizationStatus = 'active';
+    writer.insertUnique = insert;
+    await assert.rejects(stage());
+    await assert.rejects(approve());
+    assert.deepEqual(effects, [CONFIGURATION_VERSION_TABLE]);
+  }
+});
+
+test('a lost deployment acknowledgment permits only readback of the identical pair before a CRM transition', async t => {
+  const { stage, writer, f, db, effects } = stagingFixture(t);
+  const { CONFIGURATION_VERSION_TABLE, DEPLOYMENT_TABLE } = f.config.tables;
+  const insert = writer.insertUnique;
+  writer.insertUnique = async (...args) => {
+    const result = await insert(...args);
+    if (args[0] === DEPLOYMENT_TABLE) throw new Error('acknowledgment lost');
+    return result;
+  };
+  await assert.rejects(stage(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.equal((await stage()).status, 'AlreadyReadyForApproval');
+  db.prepare('UPDATE ' + DEPLOYMENT_TABLE + ' SET APPROVED_START_AT = ?').run(new Date(f.start).toISOString());
+  await assert.rejects(stage());
+  assert.deepEqual(effects, [CONFIGURATION_VERSION_TABLE, DEPLOYMENT_TABLE]);
 });
 
 test('approval is a separate argument-free operation bound to the original Journey, version and reserved UUID', async () => {
