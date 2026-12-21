@@ -6,6 +6,8 @@ const { generateKeyPairSync, sign } = require('node:crypto');
 const { canonicalJson, sha256, deploymentFact, callFact, createOutboxRow } = require('../lib/analytics-outbox');
 const { createRuntimeService, loadDeployment, resolverMetadata } = require('../lib/runtime-service');
 const { createAutomaticCutoffJobHandler } = require('../lib/job-handler');
+const { officeReferences } = require('../lib/telnyx-office');
+const { takeOfficeDraft } = require('../lib/telnyx-terminal');
 const { createSafeConsoleLogger } = require('../lib/logging');
 const { queryClientReport, isClientCallDetails, isTelnyxDraftDetails, telnyxDraftSnapshot,
   telnyxDraftCallbackRequests } = require('../lib/reporting');
@@ -3202,11 +3204,12 @@ test('signed intake requires the sealed receipt and analyzed call together at in
   }
 });
 
-function stopFixture({ approvedZip = false, actualStartAt } = {}) {
+function stopFixture({ approvedZip = false, actualStartAt, requestKindRequired = false } = {}) {
   const operator = generateKeyPairSync('ed25519');
   const observer = generateKeyPairSync('ed25519');
   const originalRoute = id('original after-hours handling');
-  const f = setup({ approvedZip, originalRoute, actualStartAt, operatorKey: operator.publicKey, observerKey: observer.publicKey });
+  const f = setup({ approvedZip, originalRoute, actualStartAt, requestKindRequired,
+    operatorKey: operator.publicKey, observerKey: observer.publicKey });
   const { binding, admissionKey, terminalKey } = f.candidate();
   const readStop = async (reference, changes = {}) => signed('operator_stop',
     { ...reference, action: 'stop_admissions', observedAt: f.clock.value, ...changes }, operator);
@@ -3228,6 +3231,207 @@ function stopFixture({ approvedZip = false, actualStartAt } = {}) {
   const cutoff = (changes = {}) => createRuntimeService({ ...f.host, telnyxTerminal: { ...cutoffInput, ...changes } });
   return { f, control, readStop, readRestoration, automatic, restoration, cutoff, cutoffInput };
 }
+
+async function officeFixture(intake = {}, { record = true } = {}) {
+  const { f, control } = stopFixture({ approvedZip: true, requestKindRequired: true });
+  await f.connected(1);
+  f.clock.value += 1000;
+  const candidate = f.candidate();
+  const [{ facts: connection }] = await candidate.readTerminal();
+  const context = { scope: id(canonicalJson(candidate.binding)), admissionDigest: connection.admissionDigest,
+    terminalDigest: id(canonicalJson(connection)), confirmedAt: connection.connectedAt + 500 };
+  const details = { nonce: id('private test nonce'), callerName: 'Terry Example', callbackNumber: '+12025550109',
+    issueSummary: 'Water heater leaking <near sink>', specificPersonRequested: null };
+  const refs = { ...officeReferences(context, details), requestKind: 'new_service_request' };
+  const inputs = intakeInput(f, 1, { intake: { ...refs, ...intake }, confirmation: refs });
+  if (record) await intakeService(f, inputs).recordIntake();
+  const readOfficeRequest = async (ref, signal) => {
+    assert.ok(Object.isFrozen(ref) && !signal.aborted);
+    assert.equal(ref.scope, context.scope);
+    assert.equal(ref.admissionDigest, context.admissionDigest);
+    assert.equal(ref.requestRef, refs.requestRef);
+    assert.equal(ref.callbackRef, refs.callbackRef);
+    return [{ challenge: ref.challenge, details: { ...details } }];
+  };
+  const prepare = (overrides = {}) => {
+    const service = intakeService(f, { ...inputs, readOfficeRequest, ...overrides });
+    assert.deepEqual(Object.keys(service), ['prepareOfficeHandoff']);
+    return service.prepareOfficeHandoff();
+  };
+  return { f, control, prepare, readOfficeRequest, inputs, details, refs };
+}
+
+const officeRows = f => f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_office');
+
+test('office handoff reopens one private urgent draft across workers without a send or a second count', async () => {
+  const { f, prepare, details, refs } = await officeFixture({ urgency: 'urgent' });
+  const original = structuredClone(f.calls);
+  const [a, b] = await Promise.all([prepare(), prepare()]);
+  assert.deepEqual(a, { status: 'OfficeReviewPending', urgency: 'urgent', callbackRequested: true });
+  assert.deepEqual(a, b);
+  const first = await takeOfficeDraft(a);
+  await assert.rejects(takeOfficeDraft(a), evidenceHeld);
+  await assert.rejects(takeOfficeDraft(structuredClone(b)), evidenceHeld);
+  assert.deepEqual(await takeOfficeDraft(b), first);
+  assert.equal(first.recipient, 'a@example.invalid');
+  for (const value of ['Terry Example', 'Recipient A', 'Water heater leaking &lt;near sink&gt;', '66215',
+    details.callbackNumber, 'urgent', 'America/Chicago', 'No dispatch']) assert.ok(first.content.includes(value), value);
+  assert.equal(officeRows(f).length, 1);
+  const stored = JSON.stringify([f.receipts, f.calls, a]);
+  for (const value of [...Object.values(details), first.recipient, refs.callbackRef, refs.requestRef]) {
+    if (value) assert.equal(stored.includes(value), false);
+  }
+  assert.deepEqual(f.calls, original);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+  await expire(f);
+  assert.deepEqual(await takeOfficeDraft(await prepare()), first);
+  assert.equal(officeRows(f).length, 1);
+});
+
+test('office handoff keeps one request owner across different calls and changed details', async () => {
+  const { f, details, refs, prepare } = await officeFixture();
+  await prepare();
+  await f.connected(2);
+  f.clock.value += 1000;
+  const candidate = f.candidate(2);
+  const [{ facts: connection }] = await candidate.readTerminal();
+  const context = { scope: id(canonicalJson(candidate.binding)), admissionDigest: connection.admissionDigest,
+    terminalDigest: id(canonicalJson(connection)), confirmedAt: connection.connectedAt + 500 };
+  const newer = { ...details, issueSummary: 'Updated water heater problem', callbackNumber: '+12025550107' };
+  const second = { ...officeReferences(context, newer), requestKind: refs.requestKind };
+  assert.notEqual(second.callbackRef, refs.callbackRef);
+  const duplicate = intakeInput(f, 2, { intake: second, confirmation: second });
+  await assert.rejects(intakeService(f, duplicate).recordIntake(), evidenceHeld);
+  assert.equal(second.requestRef, refs.requestRef);
+  assert.notEqual(officeReferences({ ...context, scope: id('other') }, newer).requestRef, refs.requestRef);
+  assert.notEqual(officeReferences(context, { ...newer, nonce: id('different') }).requestRef, refs.requestRef);
+  assert.equal(f.deployment.HANDLED_COUNT, 2);
+  assert.equal(requestOwners(f).length, 1);
+  assert.equal(officeRows(f).length, 1);
+  assert.equal(f.calls[1].OUTCOME, 'unresolved');
+});
+
+test('office handoff distinguishes an office review from permission to call back', async () => {
+  const { prepare, details } = await officeFixture({ customerType: 'existing', requestedAction: 'information' });
+  const pending = await prepare();
+  assert.equal(pending.callbackRequested, false);
+  const { content } = await takeOfficeDraft(pending);
+  assert.match(content, /No callback was requested/);
+  assert.doesNotMatch(content, /arrange human follow-up|Development callback request|Confirmed callback number/);
+  assert.equal(content.includes(details.callbackNumber), false);
+  const general = await officeFixture({ requestedAction: 'information' });
+  await assert.rejects(general.prepare(), evidenceHeld);
+  assert.equal(officeRows(general.f).length, 0);
+});
+
+test('office handoff holds missing intake, wrong details, stale lookups and conflicting sources', async () => {
+  const missing = await officeFixture({}, { record: false });
+  await assert.rejects(missing.prepare(), evidenceHeld);
+  assert.equal(intakeReceipts(missing.f).length, 0);
+  const { f, prepare, details, inputs } = await officeFixture();
+  for (const readOfficeRequest of [async () => [], async () => { throw new Error('restricted data'); },
+    async () => [{ challenge: id('old'), details }],
+    async ref => [1, 2].map(() => ({ challenge: ref.challenge, details })),
+    ...[{ callbackNumber: '+12025550107' }, { callerName: 'Another' }, { issueSummary: 'Replacement' },
+      { specificPersonRequested: 'Jordan' }, { nonce: id('another') }, { recipient: 'b@example.invalid' }]
+      .map(change => async ref => [{ challenge: ref.challenge, details: { ...details, ...change } }])]) {
+    await assert.rejects(prepare({ readOfficeRequest }), evidenceHeld);
+  }
+  assert.throws(() => prepare({ readOfficeRequest: inputs.readIntake }), evidenceHeld);
+  assert.equal(officeRows(f).length, 0);
+  const pending = await prepare();
+  await assert.rejects(intakeService(f, intentInput(f, 1, 'new_service_request')).recordIntake(), evidenceHeld);
+  assert.equal(disputes(f).length, 1);
+  await assert.rejects(takeOfficeDraft(pending), evidenceHeld);
+  await assert.rejects(prepare(), evidenceHeld);
+  assert.equal(officeRows(f).length, 1);
+});
+
+test('office handoff reconciles a lost insert reply and withholds changed or stopped work', async () => {
+  const { f, prepare, control } = await officeFixture();
+  const { store } = f.host;
+  const insert = store.insertUnique.bind(store);
+  let writes = 0;
+  store.insertUnique = async (...args) => {
+    const result = await insert(...args);
+    if (args[2].RECEIPT_KIND === 'telnyx_office') {
+      writes++;
+      throw new Error('lost reply');
+    }
+    return result;
+  };
+  await prepare();
+  f.clock.value++;
+  const pending = await prepare();
+  assert.equal(writes, 1);
+  await control().holdAdmissions();
+  await assert.rejects(takeOfficeDraft(pending), evidenceHeld);
+  await assert.rejects(prepare(), evidenceHeld);
+  assert.equal(writes, 1);
+  const changed = await officeFixture();
+  const draft = await changed.prepare();
+  changed.details.callbackNumber = '+12025550107';
+  await assert.rejects(takeOfficeDraft(draft), evidenceHeld);
+  assert.equal(changed.f.rows('NOTIFICATION_TABLE').length, 0);
+});
+
+test('office handoff withholds a draft when a signed correction lands during the final Stop lookup', async () => {
+  const { f, prepare } = await officeFixture();
+  const pending = await prepare();
+  const { store } = f.host;
+  const query = store.queryBounded.bind(store);
+  let stops = 0;
+  store.queryBounded = async (...args) => {
+    const rows = await query(...args);
+    if (args[5]?.RECEIPT_KIND === 'telnyx_operator_stop' && ++stops === 2) {
+      await assert.rejects(intakeService(f, intentInput(f, 1, 'new_service_request')).recordIntake(), evidenceHeld);
+    }
+    return rows;
+  };
+  await assert.rejects(takeOfficeDraft(pending), evidenceHeld);
+  assert.equal(disputes(f).length, 1);
+  assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+});
+
+test('office handoff rejects sensitive data before issuing protected references', () => {
+  const context = { scope: id('scope'), admissionDigest: id('admission'), terminalDigest: id('terminal'), confirmedAt: NOW };
+  const details = { nonce: id('synthetic'), callerName: 'Sample', callbackNumber: '+12025550109',
+    issueSummary: 'Water heater problem', specificPersonRequested: null };
+  for (const change of [{ callbackNumber: '+378282246310005' }, { issueSummary: 'password is abcd' },
+    { issueSummary: 'Call 202 555 0107' }, { callerName: 'A\nB' }]) {
+    assert.throws(() => officeReferences(context, { ...details, ...change }), evidenceHeld);
+  }
+});
+
+test('office handoff does not expose a stale owner, changed destination or mismatched request receipt', async () => {
+  for (const change of ['expired', 'destination', 'owner', 'pending', 'withdrawn', 'activation', 'deployment']) {
+    const { f, prepare, readOfficeRequest } = await officeFixture();
+    let reads = 0;
+    const pending = await prepare({ readOfficeRequest: async (...args) => {
+      reads++;
+      return readOfficeRequest(...args);
+    } });
+    const priorReads = reads;
+    if (change === 'destination') {
+      const [version] = f.rows('CONFIGURATION_VERSION_TABLE');
+      const original = JSON.parse(version.CONFIGURATION_JSON);
+      original.notificationRecipient.email = 'b@example.invalid';
+      version.CONFIGURATION_JSON = JSON.stringify(original);
+    } else if (change === 'expired') f.clock.value += f.host.config.maxSignatureAgeMs + 1;
+    else if (change === 'owner') requestOwners(f)[0].ROWID = '91919';
+    else if (change === 'pending') officeRows(f)[0].ROWID = '81818';
+    else if (change === 'activation') {
+      f.host.store.authorizationRows = structuredClone(f.host.store.authorizationRows);
+      changeVerifiedActivation(f);
+    }
+    else if (change === 'deployment') f.deployment.ROWID = '71717';
+    else f.deployment.GO_LIVE_APPROVAL_STATUS = 'Revoked';
+    await assert.rejects(takeOfficeDraft(pending), undefined, change);
+    if (change === 'expired') assert.equal(reads, priorReads);
+    assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+  }
+});
 
 // Synthetic persisted lifecycle evidence from the separate rollback authority.
 // No call to the Retell controller and no replacement for native qualification.

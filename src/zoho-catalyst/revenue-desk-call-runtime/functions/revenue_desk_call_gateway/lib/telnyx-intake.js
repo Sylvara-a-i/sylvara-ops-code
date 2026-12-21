@@ -95,10 +95,13 @@ async function verifiedIntake(context) {
     && request.confirmedAt >= terminal.connectedAt && request.confirmedAt <= request.capturedAt
     && request.capturedAt <= Math.min(terminal.conversationEndedAt, terminal.disconnectedAt));
   const { challenge, observedAt, ...stable } = request;
-  return { requestDigest: seal('intake-request', request.requestRef),
+  const facts = { requestDigest: seal('intake-request', request.requestRef),
     intakeDigest: seal('confirmed-intake', canonicalJson(stable)),
     ...(requestKindRequired ? { requestKind: request.requestKind } : {}),
     ...classify(configuration, request, input.postalSnapshot) };
+  // Keep the private lookup separate from the only projection permitted
+  // in durable call records. Recreate it from fresh signatures on each read.
+  return context.includeRequest ? { facts, request: Object.freeze(stable) } : facts;
 }
 
 // A completed conversation with no request still counts. Both sources must

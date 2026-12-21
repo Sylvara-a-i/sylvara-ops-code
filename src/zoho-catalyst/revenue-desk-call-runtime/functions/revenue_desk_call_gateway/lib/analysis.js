@@ -260,6 +260,6 @@ function makeNotificationPayload(call, configuration) {
 
 module.exports = {
   extractAnalysis, priorTerminalAnalysis, priorRequestIntentAnalysis, validateValueEvidence, triggerAllowedForMode,
-  makeNotificationPayload, isHighConfidencePaymentCard, VALUE_EVIDENCE_BY_SOURCE,
+  makeNotificationPayload, containsObviousSensitiveData, isHighConfidencePaymentCard, VALUE_EVIDENCE_BY_SOURCE,
   assertOutcomeUrgencyConsistency,
 };

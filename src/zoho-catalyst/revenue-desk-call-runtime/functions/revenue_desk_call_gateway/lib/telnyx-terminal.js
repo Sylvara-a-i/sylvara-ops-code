@@ -10,6 +10,7 @@ const { buildCrmReportSummary, buildCrmReportOperation, crmReportSourceSet, repo
   REPORT_SUMMARY_ACTION } = require('./crm-report-outbox');
 const { STOP_REASON_TO_CRM, ROLLBACK_CONTROL_REASON_TO_CRM } = require('./contracts');
 const { verifiedIntake, verifiedDisposition, projection } = require('./telnyx-intake');
+const { officeDraft } = require('./telnyx-office');
 const { keyedDigest, publicCorrelationId } = require('./security');
 const { invariant, RevenueDeskError } = require('./errors');
 const { assertStoppedReportEvidence } = require('./route-control-service');
@@ -24,6 +25,17 @@ const JOURNAL_LIMIT = 100; // A full page cannot prove completeness.
 // results. Only a successful, in-process final read can provide this proof.
 const privateCohorts = new WeakMap();
 const preparedChecks = new WeakMap();
+
+// A review result cannot be serialized into a send instruction. Only this
+// process can release its private content, after one last independent check.
+const officeDrafts = new WeakMap();
+
+async function takeOfficeDraft(result) {
+  const verify = officeDrafts.get(result);
+  requireEvidence(verify);
+  officeDrafts.delete(result);
+  return verify();
+}
 
 // A final insert can wait on SDK login. Recheck the exact original sources
 // under that transport's deadline without granting any reviewer a writer.
@@ -185,16 +197,23 @@ function createTerminalReader(input, runtime) {
   if (automaticOnly || manual) exact(restoration, ['operatorKey', 'observerKey', 'originalRoute', 'readRestoration']);
   const intakeOnly = ['readIntake', 'readConfirmation', 'postalSnapshot'].some(name => Object.hasOwn(input, name));
   const dispositionOnly = ['readDisposition', 'readDispositionConfirmation'].some(name => Object.hasOwn(input, name));
+  const office = Object.hasOwn(input, 'readOfficeRequest');
+  const readOfficeRequest = input.readOfficeRequest;
+  if (office) requireEvidence(intakeOnly && !dispositionOnly && typeof readOfficeRequest === 'function'
+    && typeof store.hasTelnyxAdmissionBlocker === 'function'
+    && input.binding?.requestKindRequired === true);
   let intakeReaders;
   if (intakeOnly || dispositionOnly) {
     const [source, reviewer] = dispositionOnly
       ? ['readDisposition', 'readDispositionConfirmation'] : ['readIntake', 'readConfirmation'];
     exact(input, ['binding', 'admissionKey', 'terminalKey', 'admissionRef', 'readAdmission', 'readTerminal', source, reviewer,
-      ...(!dispositionOnly && Object.hasOwn(input, 'postalSnapshot') ? ['postalSnapshot'] : [])]);
+      ...(!dispositionOnly && Object.hasOwn(input, 'postalSnapshot') ? ['postalSnapshot'] : []),
+      ...(office ? ['readOfficeRequest'] : [])]);
     intakeReaders = Object.freeze({ admissionKey, terminalKey, [source]: input[source], [reviewer]: input[reviewer],
       postalSnapshot: input.postalSnapshot });
     const readers = [readAdmission, readTerminal, intakeReaders[source], intakeReaders[reviewer]];
     requireEvidence(!inventoryOnly && readers.every(reader => typeof reader === 'function') && new Set(readers).size === 4);
+    if (office) requireEvidence(!readers.includes(readOfficeRequest));
   }
   if (inventoryOnly) exact(input, ['binding', 'admissionKey', 'terminalKey',
     'readAdmissionInventory', 'readTerminalInventory', ...(compareSources ? ['readCompleteScope'] : []),
@@ -258,7 +277,7 @@ function createTerminalReader(input, runtime) {
     if (cutoffOnly || handlingOnly || stopOnly) return Object.freeze({ ...d, minimumCountVersion, activation });
     if (inventoryOnly) return Object.freeze({ ...d, minimumCountVersion });
     verifyWindow(d, admission);
-    return includeManualRestoration ? Object.freeze({ ...d, minimumCountVersion, activation }) : d;
+    return includeManualRestoration || office ? Object.freeze({ ...d, minimumCountVersion, activation }) : d;
   }
 
   function verifyWindow(d, admission) {
@@ -767,12 +786,14 @@ function createTerminalReader(input, runtime) {
     const countedAt = alreadyAnalyzed ? stored(prior.EVENT_DATA_JSON).countedAt : initial.UPDATED_AT;
     const started = now();
     const readFacts = dispositionOnly ? verifiedDisposition : verifiedIntake;
-    const facts = await readFacts({
+    const readCurrent = () => readFacts({
       input: intakeReaders, reference: { scope, admissionDigest, challenge: sha256(randomUUID()) },
       terminal, terminalDigest: sha256(canonicalJson(terminal)), configuration: deployment.configuration,
       requestKindRequired, signedRead, seal, started, now, maxAge: config.maxSignatureAgeMs,
-      timeout: config.platformTimeoutMs,
+      timeout: config.platformTimeoutMs, includeRequest: office,
     });
+    const result = await readCurrent();
+    const facts = office ? result.facts : result;
     // A losing, independently signed final answer must survive a restart.
     // Keep the winner intact for settlement, but quarantine the report. Only
     // compare authenticated evidence after both fresh readers have agreed.
@@ -807,6 +828,94 @@ function createTerminalReader(input, runtime) {
         && isDeepStrictEqual(await find(pair.conversation.EVENT_KEY), conversation));
       const ended = now();
       requireEvidence(ended >= started && ended - started <= config.maxSignatureAgeMs);
+    }
+    if (office) {
+      // An operator review may consume only the exact existing owners. Missing
+      // or half-written intake must be reconciled by the original writer.
+      requireEvidence(alreadyAnalyzed && prior && priorRequest && !noRequest(prior)
+        && facts.officeFollowUpRequired === true);
+      const expected = intakeData(entry, pair, settled, initial, countedAt, facts, prior.RECEIVED_AT, priorRequest);
+      immutable(prior, receipt(entry, 'intake', key, expected, prior.RECEIVED_AT));
+      const activationOwner = d => {
+        requireEvidence(/^[1-9][0-9]*$/.test(String(d.row.ROWID)));
+        return seal('office-activation/1', d.row.ROWID, pin.activationEventKey, canonicalJson(d.activation));
+      };
+      const activation = activationOwner(deployment);
+      async function current() {
+        await recheck();
+        const d = await approvedDeployment(admission);
+        requireEvidence(d.testStatus !== 'Stopped' && !d.rollbackClaimActive && activationOwner(d) === activation
+          && isDeepStrictEqual(d.configuration, deployment.configuration));
+        assertNotificationHandoffReady(d.configuration, { now: now() });
+        const [call, intake, request, legacy] = await Promise.all([
+          readCall(), find(key), originalRequest(prior),
+          store.queryBounded(config.tables.NOTIFICATION_TABLE, 'DEPLOYMENT_ID', pin.deploymentId, 'UPDATED_AT', 1),
+        ]);
+        requireEvidence(isDeepStrictEqual(call, initial) && isDeepStrictEqual(intake, prior)
+          && isDeepStrictEqual(request, priorRequest) && !legacy.length && await readHold() === null);
+        // Check both vetoes in one final query. A correction may have arrived
+        // while the original Stop record was being independently inspected.
+        requireEvidence(await store.hasTelnyxAdmissionBlocker(stopKey, keyFor('intake-dispute', admissionRef)) === false);
+        const end = now();
+        requireEvidence(end >= started && end - started <= config.maxSignatureAgeMs);
+      }
+      async function draft() {
+        const { request } = result;
+        const lookup = Object.freeze({ scope, admissionDigest, requestRef: request.requestRef,
+          callbackRef: request.callbackRef, challenge: sha256(randomUUID()) });
+        return boundedRead(async signal => {
+          const rows = await readOfficeRequest(lookup, signal);
+          requireEvidence(Array.isArray(rows) && rows.length === 1);
+          const row = structuredClone(rows[0]);
+          exact(row, ['challenge', 'details']);
+          requireEvidence(row.challenge === lookup.challenge);
+          return officeDraft({ configuration: deployment.configuration, request, facts, details: row.details,
+            startedAt: initial.STARTED_AT, now: now(), seal });
+        }, config.platformTimeoutMs);
+      }
+      await current();
+      const prepared = await draft();
+      const ownerKey = keyFor('office', admissionRef);
+      const owner = at => receipt(entry, 'office', ownerKey, {
+        scope, admissionDigest, activation, requestOwner: expected.requestOwner,
+        intakeOwner: seal('intake-owner', prior.ROWID, prior.PAYLOAD_FINGERPRINT),
+        contentDigest: prepared.fingerprint, status: 'pending_review', recordedAt: at,
+      }, at);
+      // A lost acknowledgment can recover only the original stored draft.
+      // The unique insert never grants a right to dispatch a message.
+      await current();
+      let winner = await find(ownerKey);
+      if (!winner) {
+        try { await store.insertUnique(receipts, 'EVENT_KEY', owner(new Date(now()).toISOString()), RECEIPT_FIELDS); }
+        catch { /* A competing insert or uncertain acknowledgment requires independent readback. */ }
+        winner = await find(ownerKey);
+      }
+      requireEvidence(winner && timestamp(winner.RECEIVED_AT) >= timestamp(prior.RECEIVED_AT)
+        && timestamp(winner.RECEIVED_AT) <= now());
+      immutable(winner, owner(winner.RECEIVED_AT));
+      async function verifyDraft() {
+        // A pending draft may have been kept by the private operator. Check
+        // age and both vetoes before fetching any protected details again.
+        requireEvidence(now() >= started && now() - started <= config.maxSignatureAgeMs
+          && await store.hasTelnyxAdmissionBlocker(stopKey, keyFor('intake-dispute', admissionRef)) === false);
+        const approved = await approvedDeployment(admission);
+        requireEvidence(approved.testStatus !== 'Stopped' && !approved.rollbackClaimActive
+          && activationOwner(approved) === activation && isDeepStrictEqual(approved.configuration, deployment.configuration));
+        const latest = await signedRead(readTerminal, terminalKey, 'terminal', TERMINAL,
+          { scope, admissionRef, admissionDigest }, config.platformTimeoutMs);
+        requireEvidence(isDeepStrictEqual(latest, terminal) && isDeepStrictEqual(await readCurrent(), result)
+          && isDeepStrictEqual(await draft(), prepared)
+          && isDeepStrictEqual(await find(ownerKey), winner));
+        await current();
+      }
+      await verifyDraft();
+      const pending = Object.freeze({ status: 'OfficeReviewPending', urgency: facts.urgency,
+        callbackRequested: facts.callbackRequested });
+      officeDrafts.set(pending, async () => {
+        await verifyDraft();
+        return Object.freeze({ recipient: prepared.recipient, content: prepared.content });
+      });
+      return pending;
     }
     await recheck();
     // The request and admission are two different uniqueness boundaries.
@@ -1733,6 +1842,7 @@ function createTerminalReader(input, runtime) {
   if (stopOnly) return stopReader();
   if (inspectImport) return Object.freeze({ inspectImportedFinal: reconcileInventory });
   if (automaticOnly && !reconcileFinal) return Object.freeze({ observeAutomaticRestoration: reconcileInventory });
+  if (office) return Object.freeze({ prepareOfficeHandoff: recordIntake });
   if (intakeOnly) return Object.freeze({ recordIntake });
   if (dispositionOnly) return Object.freeze({ recordDisposition: recordIntake });
   if (reconcileFinal) return Object.freeze({ reconcileFinalSources: reconcileInventory });
@@ -1744,4 +1854,4 @@ function createTerminalReader(input, runtime) {
   return Object.freeze(inventoryOnly ? { reconcileInventory } : { admit, settle });
 }
 
-module.exports = { createTerminalReader, takeTelnyxDraftCohort, recheckPreparedFinal };
+module.exports = { createTerminalReader, takeTelnyxDraftCohort, takeOfficeDraft, recheckPreparedFinal };
