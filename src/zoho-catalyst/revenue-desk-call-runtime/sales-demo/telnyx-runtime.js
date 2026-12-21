@@ -57,7 +57,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     && typeof effects.verifyNotification === 'function');
   if (config.mailAliasOnly === true) {
     if (aliasReplay) exact(effects, ['projectId', 'readAnsweredCall', 'readProgress', 'readProgressBatch',
-      'verify', 'verifyNotification', 'readAliasArrival']);
+      'verify', 'verifyNotification', 'readAliasArrival', 'requireUnclaimedRequest']);
     check(t.tablet && typeof effects.readAliasArrival === 'function' && config.readInbox === undefined
       && config.readOffice === undefined && t.tablet.readOffice === undefined);
   } else if (t.tablet) {
@@ -74,7 +74,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   });
   if (handoff || receiptOnly) check(effects.projectId === t.tablet.projectId
     && (aliasReplay || typeof effects.recordProgress === 'function')
-    && ['readAnsweredCall', 'readProgress', 'readProgressBatch']
+    && ['readAnsweredCall', 'readProgress', 'readProgressBatch', 'requireUnclaimedRequest']
       .every(name => typeof effects[name] === 'function'));
   if (handoff) check(['recordAnswer', 'readAnswer', 'stopCall', 'stopReservedLeg', 'requireOpen', 'requireMonitor',
     'requireStartReservation', 'requirePlaybackReservation', 'requireGatherReservation']
@@ -375,6 +375,11 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         // failed request readback or conflicting confirmation stays held.
         if (!(error instanceof ConfirmationPending)) throw error;
       }
+    } else if (state.created) {
+      // Only signed creation supplies a conversation to look up. Recheck
+      // consent and ownership while intake is late, using terminal proof
+      // only once the corresponding end event has arrived.
+      await verifyConversation(key, state.created.stamp.conversation, Boolean(state.ended));
     }
     signal?.throwIfAborted();
     const fresh = await tablet.recoverAssignment({ visit: link.visitKey, revision: scope.revision });

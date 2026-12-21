@@ -275,13 +275,17 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     check(!await exists('SELECT OPERATION_KEY FROM ' + TABLE + ' WHERE ' + where + ' LIMIT 1'));
   }
 
-  // A fresh worker has no local claims. Require the original operation
-  // and any surviving children to be absent before requesting redelivery.
-  async function requireUnclaimedRequest(operationKey, callKey) {
+  // A fresh reader cannot infer absence from its local view. Check for
+  // surviving children too, even if the original request is missing.
+  async function requireUnclaimedRequest(operationKey, callKey, requireCurrent) {
     check(typeof operationKey === 'string' && /^demo_[a-f0-9]{64}$/.test(operationKey) && isCall(callKey));
+    requireCurrent?.();
     await requireAbsent(['request', 'notification'].map(kind => digest('operation', kind, operationKey)));
+    requireCurrent?.();
     await requireAbsent(MAIL_PROGRESS.map(stage => callOperation('progress/' + stage, callKey)));
+    requireCurrent?.();
     check(!await hasOutcome(operationKey));
+    requireCurrent?.();
   }
 
   // Only the original writer may cross the send boundary. Reading the same
@@ -716,7 +720,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
         signal, checkBeforeInsert, requireAssignment);
     },
   });
-  const reads = { projectId, readAnsweredCall, readProgress, readProgressBatch, verifyNotification,
+  const reads = { projectId, readAnsweredCall, readProgress, readProgressBatch, verifyNotification, requireUnclaimedRequest,
     readAliasArrival, verify: (kind, key, binding, report = null, evidence = null) =>
       commit(kind, key, binding, report, evidence, true) };
   if (aliasOnly) return Object.freeze(reader ? reads : { ...reads, recordAliasArrival });
@@ -724,8 +728,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     commit, claimCommand, claimNotification, recordAliasArrival,
     reserveInboxCheck: budget.reserveInboxCheck, readInboxClosed: budget.readInboxClosed,
     recordAnswer, readAnswer, recordProgress, stopCall, stopReservedLeg, requireOpen, requireMonitor,
-    requirePendingCommand, requireStartReservation, requirePlaybackReservation, requireGatherReservation, requireAnswerReservation,
-    requireUnclaimedRequest });
+    requirePendingCommand, requireStartReservation, requirePlaybackReservation, requireGatherReservation, requireAnswerReservation });
 }
 
 module.exports = { createCatalystEffects, createAliasEffects, isAliasEffects, createAssignmentEffects, isAssignmentEffects,

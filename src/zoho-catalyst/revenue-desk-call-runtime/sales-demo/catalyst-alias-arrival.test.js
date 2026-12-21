@@ -19,7 +19,7 @@ test('the alias tablet needs only the pinned auditor and the listener adds one o
   const display = createAliasEffects(settings);
   const listener = createAliasEffects({ ...settings, writer }, () => { writes++; });
   const methods = ['projectId', 'readAnsweredCall', 'readProgress', 'readProgressBatch',
-    'verify', 'verifyNotification', 'readAliasArrival'];
+    'verify', 'verifyNotification', 'readAliasArrival', 'requireUnclaimedRequest'];
   assert.deepEqual(Reflect.ownKeys(display).sort(), [...methods].sort());
   assert.deepEqual(Reflect.ownKeys(listener).sort(), [...methods, 'recordAliasArrival'].sort());
   for (const view of [display, listener]) {

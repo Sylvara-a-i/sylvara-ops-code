@@ -3,7 +3,7 @@
 const { isDeepStrictEqual } = require('node:util');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { notification, submissionEvidence } = require('./notifications');
-const { findLink, linkFor } = require('./tablet-binding');
+const { findLink, linkFor, selectedStart, selectedVisit } = require('./tablet-binding');
 const { boundedInsert, insertOperatorOnce } = require('./catalyst-insert');
 const { bounded } = require('../launch-catch-handoff');
 const { identifier } = require('../functions/revenue_desk_call_gateway/lib/validation');
@@ -168,10 +168,8 @@ function assignmentControls({ config, plans, progress, verifyRoute, requireHost,
         && [writer, auditor].every((app, i) => app.config === targets[i] && Object.isFrozen(app.config)
           && app.config.projectId === projectId && app.config.environment?.toLowerCase() === 'development'));
     }
-    confirmTargets();
-    const head = await current(auditor, operator, now);
-    check(head.visit && head.revision === revision);
-    const scope = { projectId, operator, revision, visit: head.visit };
+    const target = Object.freeze({ projectId, operator, revision });
+    const scope = await selectedStart(auditor, target, now, timeoutMs, confirmTargets);
     const plan = selectLinkedPlan(plans, keySecret, scope.visit, visitKey);
     const expected = linkFor(scope, plan, keySecret).CONTENT;
     const address = progress.address(visitKey, revision);
@@ -187,7 +185,7 @@ function assignmentControls({ config, plans, progress, verifyRoute, requireHost,
       // A Stop can arrive during carrier approval. The visit journal
       // remains the last remote read before either private insert.
       if (recheckRoute) await recheckRoute();
-      const fresh = await current(auditor, operator, now);
+      const fresh = await selectedStart(auditor, target, now, timeoutMs, requireCurrent);
       const at = now();
       check(fresh.revision === revision && isDeepStrictEqual(fresh.visit, scope.visit)
         && Number.isSafeInteger(at) && at >= plan.route.opensAt && at < plan.route.expiresAt);
@@ -235,6 +233,25 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
   check(typeof refreshReceipt === 'function');
   const { bindHosted, verifyApproval } = assignmentControls({ config, plans, progress, verifyRoute });
 
+  // Only the private receipt host has an independently pinned selector.
+  // Incoming calls and the authenticated operator keep their own admission
+  // and journal checks. A failed selected read never falls back to those.
+  const selection = config.mailReaderOnly === true && tablet.selector;
+  function snapshotFor(revision) {
+    if (!selection) return currentWithLink(tablet.auditor, operator, projectId, now, timeoutMs, revision);
+    check(selection.operator === operator && selection.projectId === projectId
+      && (revision === undefined || revision === selection.revision));
+    return selectedVisit(tablet.auditor, selection, now, timeoutMs, tablet.signal, tablet.requireAccess);
+  }
+  async function recheckVisit(scope, link) {
+    if (selection) {
+      const fresh = await snapshotFor(scope.revision);
+      check(isDeepStrictEqual(fresh.link, link) && isDeepStrictEqual(fresh.scope.visit, scope.visit));
+      return fresh.scope;
+    }
+    return current(tablet.auditor, operator, now);
+  }
+
   async function approved(scope, visitKey) {
     const saved = ledger.byVisit(visitKey);
     check(saved);
@@ -255,7 +272,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
   // Recover only the catalog entry committed by the original private link.
   // A current tablet visit alone never authorizes an incoming call.
   async function recoverAssignment({ visit, revision }) {
-    const snapshot = await currentWithLink(tablet.auditor, operator, projectId, now, timeoutMs, revision);
+    const snapshot = await snapshotFor(revision);
     return verifySnapshot(snapshot, visit, revision);
   }
 
@@ -265,7 +282,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
     check(now() < plan.route.expiresAt);
     await verifyRoute(plan);
     await verifyApproval(scope, plan);
-    const fresh = await current(tablet.auditor, operator, now);
+    const fresh = await recheckVisit(scope, link);
     check(fresh.visit && fresh.revision === revision && now() < plan.route.expiresAt);
     return plan;
   }
@@ -313,13 +330,13 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
   // The current setup is a revocation check only. It can never choose the
   // business for a call. Require its sealed link to the exact original plan.
   async function requireAssignment(plan, afterApproval) {
-    const { scope, link } = await currentWithLink(tablet.auditor, operator, projectId, now, timeoutMs);
+    const { scope, link } = await snapshotFor();
     check(linkFor(scope, plan, keySecret).CONTENT === JSON.stringify(link));
     await approved(scope, link.visitKey);
     // Check the callback after the grant, then the journal again in case
     // the operator stopped or replaced the visit while that read was pending.
     if (afterApproval) await afterApproval();
-    const fresh = await current(tablet.auditor, operator, now);
+    const fresh = await recheckVisit(scope, link);
     check(fresh.visit && fresh.revision === scope.revision);
     // An active setup can outlast its telephone assignment.
     ledger.active(plan);
@@ -386,7 +403,7 @@ function tabletReader({ config, ledger, plans, restore, verifyRoute, verifyConve
       await confirmLink();
       await approved(scope, link.visitKey);
       await verifyRequestCallback(row, signal);
-      const head = await current(tablet.auditor, operator, now);
+      const head = await recheckVisit(scope, link);
       signal?.throwIfAborted();
       check(head.revision === scope.revision && isDeepStrictEqual(head.visit, scope.visit));
       ledger.active(plan);
