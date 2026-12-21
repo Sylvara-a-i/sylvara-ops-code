@@ -459,6 +459,11 @@ claimed alert after Stop or expiration without restarting the test.
    [folder listings](https://www.zoho.com/mail/help/api/get-emails-list.html)
    including archived arrivals around one
    [original MIME read](https://www.zoho.com/mail/help/api/get-original-message.html).
+   If only `originalContent` is returned, also verify the
+   [folder-scoped raw headers](https://www.zoho.com/mail/help/api/get-email-header.html)
+   for that same mailbox ID. Require exact response URLs where an ID
+   is absent. Keep both scans within the original deadline, with at
+   most ten GETs and no retries. A mismatch requires private review.
    Compare the exact sole visible recipient, sender, claim subject, time,
    and original single-part HTML against the immutable draft. Confirm the
    real Catalyst envelope before enabling. A different MIME structure,

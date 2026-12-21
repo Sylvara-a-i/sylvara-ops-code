@@ -49,7 +49,9 @@ function clients() {
     scope: 'ZohoMail.messages.READ', dedicated: true, inboxFolderId: '300', forwardingDisabled: true,
     fetch(url, init) {
       calls.push({ url, ...init });
-      return url.endsWith('/originalmessage') ? state.content() : state.list(Number(new URL(url).searchParams.get('start')));
+      if (url.endsWith('/originalmessage')) return state.content(url);
+      if (url.endsWith('/header?raw=true')) return state.header(url);
+      return state.list(Number(new URL(url).searchParams.get('start')));
     } };
   const config = { enabled: true, environment: 'Development', dataCenter: 'US', keySecret, mailFrom, qaMailbox,
     ...mailTarget, inboxAccountId: '200', inboxFolderId: '300', now: () => NOW + 12000, outbound, audit };
@@ -374,6 +376,100 @@ function officeReader() {
     signal: options.signal, ...change });
   return { ...f, read };
 }
+
+// Exercise a managed reader that preserves the final URL when Zoho
+// returns the MIME source without echoing the numeric mailbox ID.
+function originalOnly(f, original) {
+  const header = 'Message-ID: <synthetic.77@example.invalid>\r\n';
+  const originalContent = header + original;
+  const headerContent = originalContent.split('\r\n\r\n')[0] + '\r\n';
+  const reply = (url, data) => Object.defineProperty(success(data), 'url', { value: url });
+  f.state.content = url => reply(url, { originalContent });
+  f.state.header = url => reply(url, { headerContent });
+  return { headerContent, originalContent, reply };
+}
+
+test('original-only Mail responses require a matching folder header between both scans', async () => {
+  const demo = clients();
+  originalOnly(demo, originalMail(message));
+  const [receipt] = await demo.adapter().readInbox(subject, context);
+  assert.equal(receipt.content, content);
+  assert.equal(receipt.inboxRef, 'inbox_' + keyedDigest(keySecret, 'demo-mail-inbox/1', ['200', '300', inboxId]));
+  const office = officeReader();
+  const { headerContent } = originalOnly(office, officeOriginal);
+  office.state.header = () => raw(JSON.stringify({ status, data: { messageId: inboxId,
+    headerContent: headerContent.slice(0, -2) } }).replace('"' + inboxId + '"', inboxId));
+  assert.deepEqual(await office.read(), { messageId: inboxId, receivedAt: NOW + 12000, content: officeContent });
+  for (const { calls } of [demo, office]) {
+    assert.equal(calls.length, 4);
+    assert.equal(calls[1].url, base + '200/messages/' + inboxId + '/originalmessage');
+    assert.equal(calls[2].url, base + '200/folders/300/messages/' + inboxId + '/header?raw=true');
+    assert.equal(calls[0].url, calls[3].url);
+    assert.ok(calls.every(c => c.method === 'GET' && c.redirect === 'error' && c.cache === 'no-store'));
+  }
+});
+
+test('the last complete inbox page permits exactly ten reads with an original-only response', async () => {
+  const f = officeReader();
+  originalOnly(f, officeOriginal);
+  const rows = Array.from({ length: 198 }, (_, i) => row(i + 1)).concat(officeHit);
+  f.state.list = start => success(rows.slice(start - 1, start + 49));
+  assert.equal((await f.read()).messageId, inboxId);
+  assert.equal(f.calls.length, 10);
+  assert.deepEqual(f.calls.slice(0, 4).map(c => c.url), f.calls.slice(-4).map(c => c.url));
+});
+
+test('unbound, mixed or disputed original mail never falls back to the documented variant or retries', async () => {
+  for (const change of [
+    ({ state, originalContent }) => { state.content = () => success({ originalContent }); },
+    ({ state, originalContent, reply }) => { state.content = url => reply(url, { originalContent, messageId: sentId }); },
+    ({ state, originalContent, reply }) => {
+      state.content = url => reply(url, { originalContent, content: officeOriginal, messageId: inboxId });
+    },
+    ({ state, headerContent }) => { state.header = () => success({ headerContent }); },
+    ({ state, headerContent, reply }) => { state.header = url => reply(url, { headerContent, messageId: sentId }); },
+    ({ state, headerContent, reply }) => { state.header = url => reply(url.replace('/300/', '/301/'), { headerContent }); },
+    ({ state, headerContent, reply }) => {
+      state.header = url => reply(url, { headerContent: headerContent.replace('synthetic.77', 'synthetic.88') });
+    },
+    ({ state, headerContent, reply }) => { state.header = url => reply(url, { headerContent: 'X-Other: 1\r\n' + headerContent }); },
+    ({ state }) => { state.header = () => new Response('', { status: 429 }); },
+  ]) {
+    const f = officeReader();
+    change({ state: f.state, ...originalOnly(f, officeOriginal) });
+    await assert.rejects(f.read(), unconfirmed);
+    assert.ok(f.calls.length <= 3);
+  }
+  for (const prefix of ['', 'Message-ID: invalid\r\n',
+    'Message-ID: <one@example.invalid>\r\nMessage-Id: <two@example.invalid>\r\n']) {
+    const f = officeReader();
+    const { reply } = originalOnly(f, officeOriginal);
+    const rawMail = prefix + officeOriginal;
+    f.state.content = url => reply(url, { originalContent: rawMail });
+    f.state.header = url => reply(url, { headerContent: rawMail.split('\r\n\r\n')[0] });
+    await assert.rejects(f.read(), unconfirmed);
+  }
+});
+
+test('the extra header lookup honors revocation and abort, and a changed final scan holds the receipt', async () => {
+  const demo = clients();
+  originalOnly(demo, originalMail(message));
+  await assert.rejects(demo.adapter().readInbox(subject, context, () => {
+    if (demo.calls.length === 2) throw new Error('Visit withdrawn');
+  }), held);
+  assert.equal(demo.calls.length, 2);
+  const f = officeReader();
+  const controller = new AbortController();
+  const { reply, headerContent } = originalOnly(f, officeOriginal);
+  f.state.header = url => { controller.abort(); return reply(url, { headerContent }); };
+  await assert.rejects(f.read({ signal: controller.signal }), unconfirmed);
+  assert.equal(f.calls.length, 3);
+  const changed = officeReader();
+  originalOnly(changed, officeOriginal);
+  changed.state.list = () => success(changed.calls.length === 1 ? [officeHit] : [officeHit, row(6)]);
+  await assert.rejects(changed.read(), unconfirmed);
+  assert.equal(changed.calls.length, 4);
+});
 
 test('office reader checks both full folder scans and returns only the original HTML observation', async () => {
   const { read, state, calls } = officeReader();
