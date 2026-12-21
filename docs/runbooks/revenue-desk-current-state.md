@@ -1,5 +1,20 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Verify the original Mail response without an echoed ID
+
+**Mail owner.** One historical synthetic message returned its original
+content without a numeric ID through the audit connector. A second read
+matched its raw headers up to the final line ending. The shared
+[reader](../../src/zoho-catalyst/revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/zoho-inbox.js)
+now requires a separate folder header check for this shape. Conflicting
+identities or headers hold the observation. Keep the existing sender,
+reader isolation and separate acknowledgment requirements.
+
+**Held.** Confirm the managed REST client's final URL, response shape,
+header fidelity, original body and timing on a controlled message before
+enabling. The historical plaintext observation does not qualify the
+HTML office alert, an alias webhook, a new delivery or a customer inbox.
+
 ## December 20, 2026 — Preserve a private report after manual Stop
 
 **Reporting owner.** The private Development reader can retrieve each

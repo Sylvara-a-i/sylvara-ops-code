@@ -1359,6 +1359,18 @@ stable scans the reader fetches the matching [original message](https://www.zoho
 once with the same read grant. A rendered message can contain HTML even when
 the original is plain text. Keep raw mail and routing headers in memory only.
 
+The documented response echoes the numeric mailbox ID with the content.
+An observed Mail connector response instead contained only
+`originalContent`. For that shape the managed client must preserve
+the exact response URL. Require a single Internet Message-ID and one
+additional [raw header read](https://www.zoho.com/mail/help/api/get-email-header.html)
+using the listed folder and mailbox ID. Match every header byte, allowing
+only the final line ending. Require a matching numeric ID or the exact
+response URL for that lookup. Never use the Internet Message-ID to
+construct a mailbox path. A conflict, stripped identity or changed
+grant holds the receipt. Keep both scans, the existing deadline and
+no retries. Allow at most ten GETs including the header read.
+
 For the first authorized request, verify the exact original message ID,
 single From and To, subject and complete decoded body against the reviewed
 envelope. Require a single UTF-8 text/plain part. The reader accepts 7bit,

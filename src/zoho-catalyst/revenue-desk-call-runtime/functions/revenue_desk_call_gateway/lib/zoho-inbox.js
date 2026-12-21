@@ -33,13 +33,19 @@ async function readMailJson(response, url, signal, limit) {
   return parseResponse(Buffer.concat(chunks));
 }
 
-async function read(client, url, signal, limit) {
+async function read(client, url, signal, limit, messageId) {
   signal.throwIfAborted();
   const response = await client.fetch(url, { method: 'GET', headers: { Accept: 'application/json' },
     signal, redirect: 'error', cache: 'no-store' });
   requireMatch(response.status === 200);
   const result = await readMailJson(response, url, signal, limit);
   requireMatch(result?.status?.code === 200 && result.status.description === 'success');
+  if (messageId) {
+    // An echoed mailbox ID must always match. Without one the managed
+    // reader must preserve the exact authenticated response URL.
+    requireMatch(result.data && typeof result.data === 'object' && !Array.isArray(result.data)
+      && (Object.hasOwn(result.data, 'messageId') ? result.data.messageId === messageId : response.url === url));
+  }
   return result.data;
 }
 
@@ -151,6 +157,31 @@ function originalNotification(raw, from, to, subject) {
   return decodeOriginal(raw, from, to, subject, false);
 }
 
+async function readOriginal(client, inbox, folderId, messageId, signal) {
+  const path = inbox + '/messages/' + messageId + '/originalmessage';
+  const data = await read(client, path, signal, 65536, messageId);
+  if (!Object.hasOwn(data, 'originalContent')) {
+    requireMatch(data.messageId === messageId && typeof data.content === 'string');
+    return data.content;
+  }
+
+  // The original-only response has no numeric ID. Bind its entire
+  // header block to a separate lookup inside the approved folder.
+  // The Internet Message-ID is not Zoho's numeric mailbox ID.
+  const raw = data.originalContent;
+  requireMatch(Object.keys(data).length === 1 && typeof raw === 'string');
+  const split = raw.indexOf('\r\n\r\n');
+  requireMatch(split > 0 && split <= 16384);
+  const headers = raw.slice(0, split);
+  const ids = headers.replace(/\r\n(?=[ \t])/g, '').split('\r\n').filter(line => /^message-id:/i.test(line));
+  requireMatch(ids.length === 1 && /^message-id:[ \t]*<[^<>@\s]+@[^<>@\s]+>$/i.test(ids[0]));
+  const url = inbox + '/folders/' + folderId + '/messages/' + messageId + '/header?raw=true';
+  const check = await read(client, url, signal, 32768, messageId);
+  requireMatch(Object.keys(check).every(key => key === 'headerContent' || key === 'messageId')
+    && (check.headerContent === headers || check.headerContent === headers + '\r\n'));
+  return raw;
+}
+
 async function observe({ client, accountId, folderId, sender, recipient, subject, claimed, now, signal }, html, validate) {
   const pattern = html ? /^Sylvara Development Free Test tel_[a-f0-9]{64}$/ : /^Demo internal QA request demo_[a-f0-9]{64}$/;
   const address = html ? officeAddress : mailbox;
@@ -170,11 +201,9 @@ async function observe({ client, accountId, folderId, sender, recipient, subject
 
   // The original is account-scoped. Both surrounding scans must independently
   // place the same single message in the approved recipient's folder.
-  const path = inbox + '/messages/' + hit.messageId + '/originalmessage';
-  const data = await read(client, path, signal, 65536);
-  requireMatch(data.messageId === hit.messageId && typeof data.content === 'string');
-  const content = html ? decodeOriginal(data.content, sender, recipient, subject, true)
-    : originalNotification(data.content, sender, recipient, subject);
+  const raw = await readOriginal(client, inbox, folderId, hit.messageId, signal);
+  const content = html ? decodeOriginal(raw, sender, recipient, subject, true)
+    : originalNotification(raw, sender, recipient, subject);
   requireMatch(content.length > 0 && !content.includes('\0'));
   if (validate) validate(content);
   const last = await scan(client, inbox, folderId, subject, signal);
