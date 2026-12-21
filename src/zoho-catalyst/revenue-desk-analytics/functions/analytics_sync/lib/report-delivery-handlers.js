@@ -3,6 +3,7 @@
 const HASH=/^[a-f0-9]{64}$/;
 const ID=/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/;
 const PROFILE='report_delivery_v1';
+const PROJECTABLE=new Set(['provider_accepted','provider_rejected','delivery_reconciliation_required']);
 const exact=(x,keys)=>x&&typeof x==='object'&&!Array.isArray(x)
   && Object.keys(x).sort().join(',')===[...keys].sort().join(',');
 function held(){throw Object.assign(new Error('REPORT_DELIVERY_HELD'),{code:'REPORT_DELIVERY_HELD'});}
@@ -45,7 +46,8 @@ function createReportDeliveryHandlers({control,readDealForScope,readSnapshot,sys
     }
     if(command.action==='prepare_resend')return control.prepareResend(request);
     const delivery=await control.confirmResend({...request,confirmationId:command.confirmationId,confirmed:command.confirmed});
-    if(projectReport!==null&&['provider_accepted','provider_rejected'].includes(delivery.status)){
+    if(projectReport!==null&&PROJECTABLE.has(delivery.status)){
+      if(!HASH.test(delivery.operationKey)||delivery.operationKey!==command.confirmationId)held();
       try{await projectReport({...request,deliveryOperationKey:delivery.operationKey});return {...delivery,crmProjectionStatus:'verified'};}
       catch{return {...delivery,crmProjectionStatus:'held'};}
     }return delivery;
@@ -94,8 +96,9 @@ function createReportDeliveryHandlers({control,readDealForScope,readSnapshot,sys
       // cannot label this corrected PDF or recipient as newly accepted.
       const sameSummary=['generationKey','documentSha256','privateReceiptKey'].every(k=>
         delivery.summary?.[k]===snapshot.report.summary[k]);
-      if(projectReport!==null&&['provider_accepted','provider_rejected'].includes(delivery.status)&&sameSummary
+      if(projectReport!==null&&PROJECTABLE.has(delivery.status)&&sameSummary
         &&delivery.recipientVerificationDigest===snapshot.recipient.verificationDigest){
+        if(!HASH.test(delivery.operationKey))held();
         try{await projectReport({dealId:selection.dealId,actor:systemActor,signal,deliveryOperationKey:delivery.operationKey});
           return {status:delivery.status,crmProjectionStatus:'verified'};}catch{return {status:delivery.status,crmProjectionStatus:'held'};}
       }

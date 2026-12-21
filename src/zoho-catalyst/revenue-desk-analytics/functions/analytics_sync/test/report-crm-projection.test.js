@@ -145,3 +145,87 @@ test('exact terminal rejection projects Failed once and malformed failure cannot
   else{assert.equal((await f.write()).status,'verified');assert.equal(f.records.deal.Test_Report_Delivery_Status,'Failed');await f.write();assert.equal(f.puts,1);}
  }
 });
+
+test('a settled resend retains its status across automatic replay and stale resend confirmation',async()=>{
+ for(const corrected of [false,true]){
+  const f=fixture(),at=f.options.now(),initial=hash('report-initial-delivery-v1\0'+f.snapshot.binding.deploymentId);
+  const snapshot=require('../lib/report-delivery-control').validateSnapshot(f.snapshot,at);
+  function save(key,createdAt,accepted,source=snapshot){
+   const provider=accepted?{accepted:true,messageReferenceDigest:hash('sent'),acceptedAt:at}
+    :{accepted:false,rejectionCode:'NOT_ALLOWED',rejectedAt:at};
+   f.rows.set(key,{key,version:2,state:{kind:'report_delivery_v1',mode:key===initial?'initial':'resend',
+    phase:accepted?'provider_accepted':'provider_rejected',claimToken:hash('owner'),createdAt,confirmBy:at,
+    snapshot:source,inboxReceipt:'unknown',readReceipt:'unknown',followUp:'unknown',provider}});
+  }
+  const original=clone(snapshot);
+  if(corrected)original.report.summary.documentSha256=hash('previous PDF');
+  save(initial,at-100,true,original);
+  await f.write();
+  const project=deliveryOperationKey=>createReportCrmProjectionWriter(f.options)({dealId:snapshot.binding.dealId,deliveryOperationKey});
+  const latest=hash('current resend'),stale=hash('previous resend');
+  save(stale,at-90,!corrected);
+  save(latest,at-50,corrected);
+  assert.equal((await project(latest)).status,'verified');
+  const status=corrected?'Provider Accepted':'Failed';
+  assert.equal(f.records.deal.Test_Report_Delivery_Status,status);
+  const before=f.puts;
+  const same=hash('same outcome'),tie=hash('tied confirmation');
+  save(same,at-10,corrected);
+  save(tie,at-10,!corrected);
+  assert.equal((await project(same)).status,'verified');
+  await assert.rejects(project(tie),{code:'REPORT_CRM_PROJECTION_HELD'});
+  await assert.rejects(f.write(),{code:'REPORT_CRM_PROJECTION_HELD'});
+  await assert.rejects(project(stale),{code:'REPORT_CRM_PROJECTION_HELD'});
+  assert.equal((await project(same)).status,'verified');
+  assert.equal(f.puts,before);assert.equal(f.records.deal.Test_Report_Delivery_Status,status);
+  // A subsequent distinct confirmation can supersede the settled status.
+  const next=hash('next resend');
+  save(next,at,!corrected);
+  assert.equal((await project(next)).status,'verified');
+  await assert.rejects(project(latest),{code:'REPORT_CRM_PROJECTION_HELD'});
+  assert.equal(f.records.deal.Test_Report_Delivery_Status,corrected?'Failed':'Provider Accepted');
+  assert.equal(f.puts,before+1);
+ }
+});
+
+test('CRM recipient limits apply before a projection claim and never truncate an address',async()=>{
+ for(const length of [100,101]){
+  const f=fixture(),suffix='@'+'b'.repeat(40)+'.invalid';
+  const address='a'.repeat(length-suffix.length)+suffix;
+  f.snapshot.recipient.address=f.records.contact.Email=address;
+  if(length===100){
+   assert.equal((await f.write()).status,'verified');
+   assert.equal(f.records.deal.Test_Report_Recipient_Email,address);
+   assert.equal(f.puts,1);
+  }else{
+   await assert.rejects(f.write(),{code:'REPORT_CRM_PROJECTION_HELD',ambiguous:false});
+   assert.equal(f.puts,0);assert.equal(f.rows.size,0);
+  }
+ }
+});
+
+test('unbound or conflicting delivery operations cannot acquire an Unknown CRM write',async()=>{
+ for(const fault of ['absent','wrong key','wrong mode','confirmation','different document','different recipient','contradictory proof']){
+  const f=fixture(),at=f.options.now(),key=hash('report-initial-delivery-v1\0'+f.snapshot.binding.deploymentId);
+  const snapshot=require('../lib/report-delivery-control').validateSnapshot(f.snapshot,at);
+  const state={kind:'report_delivery_v1',mode:'initial',phase:'dispatch_started',claimToken:hash('owner'),createdAt:at,
+   confirmBy:at,snapshot,inboxReceipt:'unknown',readReceipt:'unknown',followUp:'unknown'};
+  if(fault==='wrong mode')state.mode='resend';
+  if(fault==='confirmation')state.phase='confirmation';
+  if(fault==='different document')snapshot.report.summary.documentSha256=hash('changed');
+  if(fault==='different recipient')snapshot.recipient.verificationDigest=hash('changed');
+  if(fault==='contradictory proof')state.provider={accepted:true};
+  if(fault!=='absent')f.rows.set(key,{key:fault==='wrong key'?hash('foreign'):key,version:1,state});
+  const before=clone(f.rows);
+  await assert.rejects(createReportCrmProjectionWriter(f.options)({dealId:f.snapshot.binding.dealId,
+   deliveryOperationKey:key}),{code:'REPORT_CRM_PROJECTION_HELD'});
+  assert.deepEqual(f.rows,before);assert.equal(f.puts,0);
+ }
+});
+
+test('an Unknown CRM field without its encrypted owner cannot be overwritten by the initial projection',async()=>{
+ const f=fixture();
+ f.records.deal.Test_Report_Delivery_Status='Unknown';
+ await assert.rejects(f.write(),{code:'REPORT_CRM_PROJECTION_HELD',ambiguous:false});
+ assert.equal(f.puts,0);assert.equal(f.rows.size,0);
+});

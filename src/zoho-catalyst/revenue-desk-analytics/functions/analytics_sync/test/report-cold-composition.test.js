@@ -183,6 +183,7 @@ test('cold protected worker/default adapters publish private pair and deliver on
    const first=await x.boot()(x.f.identity);
    assert.equal(first.status,'report_pair_verified_not_for_delivery');
    assert.equal(first.deliveryStatus,outcome==='accepted'?'provider_accepted':'delivery_reconciliation_required');
+   assert.equal(x.records.deal.Test_Report_Delivery_Status,outcome==='accepted'?'Provider Accepted':'Unknown');
    assert.equal(x.mail.sends,1);assert.equal(x.mail.uploads,1);assert.equal(x.wd.uploads.length,2);
    const [summary,supporting]=[...x.wd.resources.values()].map(r=>r.bytes);
    assert.deepEqual(x.mail.file,summary);assert.notDeepEqual(x.mail.file,supporting);
@@ -194,6 +195,7 @@ test('cold protected worker/default adapters publish private pair and deliver on
    if(outcome==='unknown_send'){
     x.records.contact.Email_Opt_Out=true;x.f.runtime.clock.value+=900001;
     assert.equal((await x.boot()(x.f.identity)).deliveryStatus,'held');
+    assert.equal(x.records.deal.Test_Report_Delivery_Status,'Unknown');
     await assert.rejects(x.controller().handle({profile:'report_delivery_v1',action:'view',dealId:x.b.dealId},{actor:x.actor}));
     assert.equal(x.mail.details,0);assert.equal(x.mail.sends,1);
     x.records.contact.Email_Opt_Out=false;

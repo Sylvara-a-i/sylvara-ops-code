@@ -138,7 +138,7 @@ test('CRM report selection stops before reading a record outside the pinned sand
 
 // Join production readers and orchestration; only provider transport and sending
 // are synthetic. Every WorkDrive read parses the actual JSON:API/binary envelope.
-async function deliveryIntegration({unknownSend=false,unknownProjection=false,transportFactory=null}={}){
+async function deliveryIntegration({loseSendAt=0,loseProjectionAt=0,transportFactory=null}={}){
  const x=await fixture();let storageReads=0,sends=0,puts=0,acceptance=null;
  const nativeReader=x.options.readNativeConversion;
  x.options.readNativeConversion=async(...args)=>({...await nativeReader(...args),observedAt:x.f.now()});
@@ -175,7 +175,7 @@ async function deliveryIntegration({unknownSend=false,unknownProjection=false,tr
    sends++;assert.equal(crypto.createHash('sha256').update(bytes).digest('hex'),x.pair.manifest.artifacts.summary.documentSha256);
    acceptance={accepted:true,operationKey,documentSha256:snapshot.report.summary.documentSha256,
     recipientVerificationDigest:snapshot.recipient.verificationDigest,messageReferenceDigest:sha('synthetic acceptance'),acceptedAt:x.f.now()};
-   if(unknownSend)throw Error('synthetic lost send response');return acceptance;
+   if(sends===loseSendAt)throw Error('synthetic lost send response');return acceptance;
   },async lookupAcceptance(){return acceptance;}}});
  x.records.deal.Modified_Time='2026-08-27T12:00:00+00:00';
  const project=require('../lib/report-crm-projection').createReportCrmProjectionWriter({store:x.d.runs,
@@ -188,7 +188,7 @@ async function deliveryIntegration({unknownSend=false,unknownProjection=false,tr
    const body=JSON.parse(request.body);assert.deepEqual(body.trigger,[]);
    assert.equal(request.headers['If-Unmodified-Since'],x.records.deal.Modified_Time);
    for(const [key,value]of Object.entries(body.data[0]))if(key!=='skip_feature_execution')x.records.deal[key]=value;
-   if(unknownProjection&&puts===1)throw Error('synthetic lost conditional PUT response');
+   if(puts===loseProjectionAt)throw Error('synthetic lost conditional PUT response');
    return new Response(JSON.stringify({data:[{status:'success',code:'SUCCESS',details:{id:x.b.dealId}}]}),{headers:{'content-type':'application/json'}});
   }});
  const handlers=require('../lib/report-delivery-handlers').createReportDeliveryHandlers({control,
@@ -199,24 +199,55 @@ async function deliveryIntegration({unknownSend=false,unknownProjection=false,tr
 
 test('integrated pair receipts, advancing WorkDrive reads and CRM projection deliver once across resume',async()=>{
  for(const unknownSend of [false,true]){
-  const x=await deliveryIntegration({unknownSend}),first=await x.handlers.afterPair(x.f.identity,x.pair);
+  const x=await deliveryIntegration({loseSendAt:unknownSend?1:0}),first=await x.handlers.afterPair(x.f.identity,x.pair);
   assert.equal(first.status,unknownSend?'delivery_reconciliation_required':'provider_accepted');
+  assert.equal(x.records.deal.Test_Report_Delivery_Status,unknownSend?'Unknown':'Provider Accepted');
+  assert.equal(first.crmProjectionStatus,'verified');
   assert.equal(x.sends,1);assert.ok(x.storageReads>=12);
   x.f.runtime.clock.value+=1000;
   const resumed=await x.handlers.afterPair(x.f.identity,x.pair);
   assert.equal(resumed.status,'provider_accepted');assert.equal(resumed.crmProjectionStatus,'verified');
-  assert.equal(x.records.deal.Test_Report_Delivery_Status,'Provider Accepted');assert.equal(x.sends,1);assert.equal(x.puts,2);
-  assert.equal((await x.handlers.afterPair(x.f.identity,x.pair)).status,'provider_accepted');assert.equal(x.puts,2);
+  assert.equal(x.records.deal.Test_Report_Delivery_Status,'Provider Accepted');assert.equal(x.sends,1);assert.equal(x.puts,unknownSend?3:2);
+  assert.equal((await x.handlers.afterPair(x.f.identity,x.pair)).status,'provider_accepted');assert.equal(x.puts,unknownSend?3:2);
   assert.equal(x.d.uploads.length,2);
  }
 });
 
 test('integrated unknown conditional projection recovers by exact readback before initial delivery',async()=>{
- const x=await deliveryIntegration({unknownProjection:true});
+ const x=await deliveryIntegration({loseProjectionAt:1});
  assert.equal((await x.handlers.afterPair(x.f.identity,x.pair)).status,'held');assert.equal(x.sends,0);assert.equal(x.puts,1);
  x.f.runtime.clock.value+=1000;
  assert.equal((await x.handlers.afterPair(x.f.identity,x.pair)).status,'provider_accepted');
  assert.equal(x.sends,1);assert.equal(x.puts,2);assert.equal(x.records.deal.Test_Report_Delivery_Status,'Provider Accepted');
+});
+
+test('an old initial receipt cannot settle an uncertain resend, even after a lost status write response',async()=>{
+ for(const lost of [false,true]){
+  const x=await deliveryIntegration({loseSendAt:2,loseProjectionAt:lost?3:0});
+  assert.equal((await x.handlers.afterPair(x.f.identity,x.pair)).status,'provider_accepted');
+  const command={profile:'report_delivery_v1',dealId:x.b.dealId},context={actor:x.actor};
+  const {confirmationId}=await x.handlers.handle({...command,action:'prepare_resend'},context);
+  const confirm={...command,action:'confirm_resend',confirmationId,confirmed:true};
+  const pending=await x.handlers.handle(confirm,context);
+  assert.equal(pending.status,'delivery_reconciliation_required');
+  assert.equal(pending.crmProjectionStatus,lost?'held':'verified');
+  assert.equal(x.records.deal.Test_Report_Delivery_Status,'Unknown');
+  assert.equal((await x.handlers.afterPair(x.f.identity,x.pair)).status,'held');
+  assert.equal(x.records.deal.Test_Report_Delivery_Status,'Unknown');
+  assert.equal(x.puts,3);
+  if(lost){
+   // Even after provider recovery, a missing CRM update cannot be replayed.
+   x.records.deal.Test_Report_Delivery_Status='Provider Accepted';
+   const disputed=await x.handlers.handle(confirm,context);
+   assert.equal(disputed.status,'provider_accepted');assert.equal(disputed.crmProjectionStatus,'held');
+   assert.equal(x.puts,3);
+   x.records.deal.Test_Report_Delivery_Status='Unknown';
+  }
+  const reconciled=await x.handlers.handle(confirm,context);
+  assert.equal(reconciled.status,'provider_accepted');assert.equal(reconciled.crmProjectionStatus,'verified');
+  assert.equal(x.records.deal.Test_Report_Delivery_Status,'Provider Accepted');
+  assert.equal(x.puts,4);assert.equal(x.sends,2);assert.equal(x.d.uploads.length,2);
+ }
 });
 
 test('an accepted WorkDrive pair loses eligibility if its CRM call confirmation no longer matches',async()=>{
@@ -247,11 +278,11 @@ test('integrated expired authority and changed source cannot resume an ambiguous
  for(const mutate of [x=>{x.f.runtime.clock.value=x.proof.expiresAt;},
   x=>{x.f.imported.get('call').clear();},
   x=>{x.records.deal.Contact_Name.id='foreign';}]){
-  const x=await deliveryIntegration({unknownSend:true});
+  const x=await deliveryIntegration({loseSendAt:1});
   assert.equal((await x.handlers.afterPair(x.f.identity,x.pair)).status,'delivery_reconciliation_required');
   mutate(x);
   assert.equal((await x.handlers.afterPair(x.f.identity,x.pair)).status,'held');assert.equal(x.sends,1);
-  assert.equal(x.records.deal.Test_Report_Delivery_Status,'Held');assert.equal(x.d.uploads.length,2);
+  assert.equal(x.records.deal.Test_Report_Delivery_Status,'Unknown');assert.equal(x.d.uploads.length,2);
  }
 });
 
@@ -264,10 +295,10 @@ test('actual field-selected CRM readers and managed mail recover a lost send thr
  assert.equal(records.contact.Email,x.proof.recipient.address);assert.equal(request.Free_Test_Contact_Consent,true);
  assert.doesNotMatch(JSON.stringify({records,request}),/unrequested_private|synthetic must be discarded|\$layout/);
  assert.equal((await x.handlers.afterPair(x.f.identity,x.pair)).status,'delivery_reconciliation_required');
- assert.equal(t.uploads,1);assert.equal(t.sends,1);assert.equal(x.records.deal.Test_Report_Delivery_Status,'Held');
+ assert.equal(t.uploads,1);assert.equal(t.sends,1);assert.equal(x.records.deal.Test_Report_Delivery_Status,'Unknown');
  x.f.runtime.clock.value+=1000;
  assert.deepEqual(await x.handlers.afterPair(x.f.identity,x.pair),{status:'provider_accepted',crmProjectionStatus:'verified'});
- assert.equal(t.details,1);assert.equal(t.uploads,1);assert.equal(t.sends,1);assert.equal(x.puts,2);
+ assert.equal(t.details,1);assert.equal(t.uploads,1);assert.equal(t.sends,1);assert.equal(x.puts,3);
  assert.equal(crypto.createHash('sha256').update(t.file).digest('hex'),x.pair.manifest.artifacts.summary.documentSha256);
  assert.ok(t.calls.some(c=>c.query==='type=sent_from_crm&index=synthetic_next'));
  assert.ok(t.connections.includes('synthetic_report_read')&&t.connections.includes('synthetic_report_mail'));
@@ -296,7 +327,7 @@ test('real mail upload ambiguity and incomplete/mismatched email history cannot 
   x.f.runtime.clock.value+=1000;
   assert.equal((await x.handlers.afterPair(x.f.identity,x.pair)).status,expected);
   assert.equal(t.uploads,1);assert.equal(t.sends,outcome==='unknown_upload'?0:1);
-  assert.equal(x.records.deal.Test_Report_Delivery_Status,'Held');assert.equal(x.puts,1);
+  assert.equal(x.records.deal.Test_Report_Delivery_Status,'Unknown');assert.equal(x.puts,2);
  }
 });
 

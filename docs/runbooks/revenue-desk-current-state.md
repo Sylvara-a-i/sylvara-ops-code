@@ -1,5 +1,22 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Preserve uncertainty during private report delivery
+
+**Reporting owner.** The optional Development [CRM projection](../../src/zoho-catalyst/revenue-desk-analytics/REPORT-DELIVERY-V1.md)
+shows Unknown for an unresolved attachment or send. Only the same
+operation and summary can resolve it. A lost CRM response requires
+independent readback of the full patch before another status change.
+Replaying an earlier accepted send cannot clear an uncertain or rejected resend.
+
+**CRM metadata.** The live organization exposes all five report fields
+and the six expected statuses. Hold a recipient that exceeds the Deal
+field limit before reserving any update. No business records were read.
+
+**Held.** Validate the conditional status update, original delivery and
+separately approved resend against the dedicated Development records.
+No CRM update, WorkDrive upload or Mail dispatch ran. Private Telnyx test summaries
+remain separate from customer delivery and the initial send stays off.
+
 ## December 20, 2026 — Compare both assistant reads with the prepared configuration
 
 **Demo owner.** The [private assistant builder](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#prepare-and-compare-the-private-assistant)

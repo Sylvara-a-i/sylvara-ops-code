@@ -3468,7 +3468,10 @@ async function officeMailbox(t, { lost = false, stopped = false, journey, index 
     connectionId: 'officeReader', scope: 'ZohoMail.messages.READ', dataCenter: 'US',
     dedicated: true, forwardingDisabled: true, retries: 0, opensAt: f.clock.value, expiresAt: f.clock.value + 60000 };
   let reads = 0;
-  const box = { message, claim, state, f, arrived, access, reads: () => reads };
+  // A five-digit fixture ID can occur by chance inside an unrelated
+  // fingerprint. Check the full provider-sized string used on the wire.
+  const messageId = '51235' + String(index).padStart(14, '0');
+  const box = { message, messageId, claim, state, f, arrived, access, reads: () => reads };
   async function fetch(url, options) {
     reads++;
     assert.equal(options.method, 'GET');
@@ -3476,7 +3479,6 @@ async function officeMailbox(t, { lost = false, stopped = false, journey, index 
     const { subject, from_email: from, to_email: to, content } = message;
     const root = 'https://mail.zoho.com/api/accounts/51234/messages/';
     assert.ok(url.startsWith(root));
-    const messageId = String(51235 + index);
     const mime = ['From: ' + from, 'To: ' + to, 'Subject: ' + subject, 'MIME-Version: 1.0',
       'Content-Type: text/html; charset=utf-8', 'Content-Transfer-Encoding: base64', '',
       ...Buffer.from(content).toString('base64').match(/.{1,76}/g), ''].join('\r\n');
@@ -3883,7 +3885,7 @@ test('office inbox still requires each genuine request when a separate abandoned
 });
 
 test('office inbox resolves a lost send reply after closure without inventing acceptance or a human action', async t => {
-  const { check, f, state, arrived, message, access } = await officeMailbox(t, { lost: true, stopped: true });
+  const { check, f, state, arrived, message, messageId, access } = await officeMailbox(t, { lost: true, stopped: true });
   const input = inventoryInput(f, [1]);
   const pending = await inventory(f, input);
   assert.equal(pending.office.uncertain, 1);
@@ -3909,7 +3911,8 @@ test('office inbox resolves a lost send reply after closure without inventing ac
   await assert.rejects(preview(draft), draftHeld);
   const rows = f.receipts.filter(r => ['telnyx_office_inbox', 'telnyx_office_ack'].includes(r.RECEIPT_KIND));
   assert.equal(rows.length, 2);
-  assert.doesNotMatch(JSON.stringify(rows), /@|callerName|callbackNumber|51236|Water heater/);
+  assert.doesNotMatch(JSON.stringify(rows), /@|callerName|callbackNumber|Water heater/);
+  assert.ok(!JSON.stringify(rows).includes(messageId));
   assert.ok(!JSON.stringify(rows).includes(message.content));
   assert.equal(state.messages.length, 1);
   assert.equal(state.lookups, 1);
