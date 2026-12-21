@@ -5397,6 +5397,35 @@ test('a tablet stop during the last consent observation prevents AI start', asyn
   empty(f);
 });
 
+test('a changed keypad opening on the same receipt stops admission before assistant start', async t => {
+  const { f } = await beginHandoff(t);
+  await f.notice();
+  let reads = 0;
+  // Both times fall between the command and the lone press. The second
+  // reading contradicts the first without changing the receipt reference.
+  f.state.pauseConsent = () => { if (++reads === 2) f.consent.gatherOpenedAt = NOW + 5450; };
+  const packet = f.packet('gather.ended', 6700, f.gathered());
+  assert.equal(await f.app.telnyx.receive(packet), 'hold');
+  assert.equal(reads, 2);
+  f.consent.gatherOpenedAt = NOW + 5350;
+  assert.equal(await f.cold().receive(packet), 'hold');
+  assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start', 'gather', 'hangup']);
+  assert.equal(f.provider.state.attempts.filter(kind => kind === 'admission').length, 1);
+  empty(f);
+});
+
+test('a cold worker cannot settle a request with a changed keypad opening', async t => {
+  const { f, next } = await separateWorkers(t);
+  assert.equal(await f.cold().tool(f.tool()), 'waiting');
+  await next(f.ended(), 'waiting');
+  const reads = f.state.conversationReads.length;
+  f.consent.gatherOpenedAt = NOW + 5450;
+  await next(f.hangup(), 'hold');
+  assert.equal(f.state.conversationReads.length, reads);
+  assert.ok(!f.provider.state.attempts.includes('request'));
+  assert.equal(f.state.submitted.length, 0);
+});
+
 async function pauseAssistantStart(f) {
   const worker = f.restart({ timeoutMs: 3000 });
   const start = Promise.withResolvers();
