@@ -192,6 +192,14 @@ function validateResources(resources, a, keySecret) {
     && voice.call_forwarding?.call_forwarding_enabled === false && empty(voice.call_forwarding.forwards_to)
     && voice.call_recording?.inbound_call_recording_enabled === false && voice.inbound_call_screening === 'disabled'
     && empty(voice.translated_number) && voicemail.enabled === false);
+  if (a.mode === 'development_assignment_v04' || a.mode === 'development_voice_v04') {
+    // The voice GET can omit the number. Its ID and connection must still
+    // match above, and any echoed number must agree with the inventory.
+    // A pinned digest alone could approve a different billing or lookup setting.
+    check((!Object.hasOwn(voice, 'phone_number') || voice.phone_number === number.phone_number)
+      && voice.usage_payment_method === 'pay-per-minute'
+      && number.caller_id_name_enabled === false && voice.caller_id_name_enabled === false);
+  }
   check(application.record_type === 'call_control_application' && application.id === a.connectionId
     && application.active === true && time(application.updated_at) === a.modifiedAt
     && application.webhook_event_url === a.webhookUrl && application.webhook_api_version === '2'

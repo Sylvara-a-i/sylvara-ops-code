@@ -1,5 +1,18 @@
 # Revenue Desk Current Delivery State
 
+## December 21, 2026 — Check the receiving number before assignment
+
+**Demo voice owner.** New Development assignments and calls require
+[consistent number and voice settings](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#verify-the-receiving-number).
+Check per-minute billing, disabled caller-name lookup and agreement with
+the receiving line. A matching configuration digest alone is insufficient.
+Preserve previously settled receipt and alias reviews.
+
+**Held.** No line was purchased, assigned or tested. Verify the actual
+account terms and the two provider responses. Confirm the same reviewed
+notice is identified on both playback events and measure keypad behavior
+on the authorized route before admitting a call.
+
 ## December 21, 2026 — Separate Mail callback data from Catalyst initialization
 
 **Demo delivery owner.** The [enrollment and verification handlers](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#one-time-mail-enrollment)
