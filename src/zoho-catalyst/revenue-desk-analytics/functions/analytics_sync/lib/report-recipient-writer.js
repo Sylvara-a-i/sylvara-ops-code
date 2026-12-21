@@ -23,6 +23,13 @@ function createReportRecipientWriter({store,readSetup,authorityDigest,systemActo
    ||!/^[a-f0-9]{64}$/.test(proof.suppression.evidenceDigest||'')
    ||!Number.isSafeInteger(proof.suppression.expiresAt)||proof.suppression.expiresAt<=now())held();
   const identity=proof.identity,key=sha(`report-delivery-attestation-v1\0${identity?.dealId}\0${identity?.deploymentId}`);
+  // A scheduled Telnyx recipient has one signed delivery period. Truncating
+  // it to a shorter writer grant would strand an immutable, non-renewable row.
+  const scheduled=typeof identity?.deploymentId==='string'&&identity.deploymentId.startsWith('telnyx_dev_v1_');
+  if(scheduled&&(!Number.isSafeInteger(identity.latestStartAt)||now()>identity.latestStartAt
+   ||!Number.isSafeInteger(identity.reportWindowMs)||identity.reportWindowMs<=0
+   ||identity.recipientExpiresAt!==proof.suppression.expiresAt||expiresAt<identity.recipientExpiresAt
+   ||!['approvalReceiptRef','claimRef'].every(k=>/^[a-f0-9]{64}$/.test(identity[k]||''))))held();
   const selectionDigest=sha({identity,address:proof.recipientEmail,native:proof.nativeRelationshipEvidenceSha256,
    configuration:proof.configurationSourceDigest,suppression:proof.suppression.evidenceDigest,actor});
   const prior=await store.get(key,{signal});active();
@@ -30,13 +37,22 @@ function createReportRecipientWriter({store,readSetup,authorityDigest,systemActo
    try{const s=validate(row?.state,now());return s.authorityDigest===authorityDigest
     &&s.expiresAt<=Math.min(expiresAt,proof.suppression.expiresAt)
     &&s.recipient.expiresAt<=Math.min(expiresAt,proof.suppression.expiresAt)
+    &&(!scheduled||(s.expiresAt===identity.recipientExpiresAt&&s.recipient.expiresAt===identity.recipientExpiresAt))
     &&s.recipient.verificationDigest===selectionDigest
+    &&s.recipient.consentEvidenceDigest===proof.suppression.consentEvidenceDigest
+    &&s.recipient.preflightEvidenceDigest===proof.suppression.evidenceDigest
     &&canonicalJson(s.identity)===canonicalJson(identity)&&s.recipient.address===proof.recipientEmail
     &&s.configurationSourceDigest===proof.configurationSourceDigest
     &&s.nativeRelationshipEvidenceSha256===proof.nativeRelationshipEvidenceSha256
     &&JSON.stringify(s.actors.map(canonicalJson))===JSON.stringify([actor,systemActor].map(canonicalJson));}catch{return false;}
   };
-  if(prior){if(!matches(prior))held();return {status:'recipient_attested',replayed:true};}
+  // Both an existing row and a newly confirmed insert can arrive too late.
+  // Leave the immutable row for reconciliation without publishing a success.
+  const confirm=(row,replayed)=>{
+   if(!matches(row)||(scheduled&&now()>identity.latestStartAt))held();
+   return {status:'recipient_attested',replayed};
+  };
+  if(prior)return confirm(prior,true);
   const fresh=await readSetup({dealId:command.dealId,actor,signal});active();
   if(canonicalJson(fresh)!==canonicalJson(proof))held();
   const verifiedAt=Math.floor(now()/1000)*1000,expiry=Math.min(expiresAt,proof.suppression.expiresAt);
@@ -47,10 +63,11 @@ function createReportRecipientWriter({store,readSetup,authorityDigest,systemActo
     consentEvidenceDigest:proof.suppression.consentEvidenceDigest,preflightEvidenceDigest:proof.suppression.evidenceDigest,verificationDigest:selectionDigest,
     nativeRelationshipEvidenceSha256:proof.nativeRelationshipEvidenceSha256,verifiedAt,expiresAt:expiry}};
   validate(state,now());active();
+  if(scheduled&&now()>identity.latestStartAt)held();
   // Store.insert reconciles ambiguous acceptance by independent exact readback.
   // Never issue a second insertion after an unknown outcome in this request.
-  const accepted=await store.insert(key,state,{signal});active();if(!matches(accepted))held();
-  return {status:'recipient_attested',replayed:false};
+  const accepted=await store.insert(key,state,{signal});active();
+  return confirm(accepted,false);
  }
  return async function attest(command,{actor,signal}={}){
   if(signal!==undefined&&!(signal instanceof AbortSignal))held();
