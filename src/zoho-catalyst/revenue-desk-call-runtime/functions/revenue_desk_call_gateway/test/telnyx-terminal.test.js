@@ -4186,11 +4186,27 @@ async function publicationFixture(t, count, render) {
   const create = overrides => createTelnyxSummaryPublication({ ...archive.input, ...input, workdrive,
     reportRunStore: runs.make(), reviewKey: key.publicKey, readArchiveReview: (ref, signal) => decide(ref, signal),
     ...overrides });
-  return { f, archive, create, decide, release, runs, sends, drive, downloads, stages, workdrive, attempt };
+  // Open a fresh reader using only the returned publication and the
+  // existing durable records. Do not reconstruct a receipt from the draft.
+  function openPublished(output, verifySession) {
+    const pickup = { purpose: 'telnyx-development-published-summary-pickup-v1', role: 'summary',
+      projectId: approval.projectId, identitySha256: approval.identitySha256, manifestSha256: approval.manifestSha256,
+      recipientSha256: approval.ownerSha256, destination, output };
+    return createArchiveOwnerSummaryReader({ ...input, reportRunStore: runs.make(), verifySession,
+      workdrive: { ...input.workdrive, getMetadata: workdrive.getMetadata },
+      publication: { key: key.publicKey, keySha256: sha256(key.publicKey.export({ type: 'spki', format: 'der' })),
+        output, async read(ref, signal) {
+          assert.equal(signal.aborted, false);
+          const facts = { ...ref, observedAt: f.clock.value, approval: pickup };
+          return { facts, signature: sign(null, Buffer.from(pickup.purpose + '\0' + canonicalJson(facts)),
+            key.privateKey).toString('hex') };
+        } } });
+  }
+  return { f, archive, create, decide, release, runs, sends, drive, downloads, stages, workdrive, attempt, openPublished };
 }
 
 test('a separate internal publication renders only the reviewed synthetic summary and verifies its exact stored version', async t => {
-  const { create, runs, sends, drive, downloads, stages, release, archive } = await publicationFixture(t, 25);
+  const { create, runs, sends, drive, downloads, stages, release, archive, openPublished } = await publicationFixture(t, 25);
   const queries = runs.queries.length;
   const publish = create();
   await assert.rejects(publish({ role: 'supporting' }), draftHeld);
@@ -4213,6 +4229,17 @@ test('a separate internal publication renders only the reviewed synthetic summar
   assert.equal(version.state.receipt.status, 'telnyx_internal_qa_summary_only');
   assert.equal(sha256(canonicalJson(version.state.receipt)), result.receiptSha256);
   assert.equal(sha256(drive.resources.get('synthetic_resource_3').bytes), result.documentSha256);
+  const writes = runs.writes.length;
+  let sessions = 0;
+  const verifySession = async signal => { assert.equal(signal.aborted, false); sessions++; };
+  const issued = await openPublished(result, verifySession)();
+  assert.equal(sha256(issued), result.documentSha256);
+  assert.equal(sessions, 1);
+  await assert.rejects(openPublished({ ...result, receiptSha256: id('another receipt') }, verifySession)(),
+    { code: 'REPORT_DELIVERY_STORAGE_HELD' });
+  assert.deepEqual(downloads, ['synthetic_resource_1', 'synthetic_resource_3', 'synthetic_resource_3']);
+  assert.equal(runs.writes.length, writes);
+  assert.equal(sends.length, 3);
   assert.deepEqual(await create()(), { status: 'awaiting_reconciled_evidence' });
   assert.equal(drive.uploads.length, 3);
 });

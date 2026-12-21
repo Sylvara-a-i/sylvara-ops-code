@@ -37,12 +37,13 @@ function createReportingFactory(options) { return prepareReporting(options); }
 function createManagedTelnyxOwnerSummary(options) { return managedOwnerSummary(options); }
 
 function managedOwnerSummary({ app, workdriveBinding, acceptance, ownerKey, readOwnerReview,
-  ...extra } = {}, verifySession, signal) {
+  ...extra } = {}, verifySession, signal, publication) {
   const project = app?.config;
   const approved = structuredClone(acceptance);
   const storage = structuredClone(workdriveBinding);
   const review = approved?.ownerSummary;
   if (Object.keys(extra).length || !project || !storage || !review
+    || (Object.hasOwn(approved, 'summaryPublication') && !publication)
     || approved.environment !== 'development' || !/^[a-f0-9]{40}$/.test(ARTIFACT_SOURCE_REVISION)
     || approved.sourceRevision !== ARTIFACT_SOURCE_REVISION || review.identity?.sourceRevision !== approved.sourceRevision
     || !Number.isSafeInteger(approved.verifiedAt) || !Number.isSafeInteger(approved.expiresAt)
@@ -62,7 +63,7 @@ function managedOwnerSummary({ app, workdriveBinding, acceptance, ownerKey, read
     authorizationProvider: createConnectionAuthorizationProvider(app, storage.readConnectionReference, 3000),
     apiOrigin: storage.apiOrigin, downloadOrigin: storage.downloadOrigin, timeoutMs: storage.timeoutMs, now: active });
   return createArchiveOwnerSummaryReader({ reportRunStore: { get, storageRevision },
-    workdrive: { getMetadata, listVersions, downloadVersion }, ownerKey, readOwnerReview, verifySession, signal, now: active,
+    workdrive: { getMetadata, listVersions, downloadVersion }, ownerKey, readOwnerReview, verifySession, signal, publication, now: active,
     policy: { ...review, archiveKeySha256: approved.archive?.reviewKeySha256,
       workdriveContractDigest: approved.workdriveContractDigest } });
 }
@@ -87,7 +88,7 @@ function ownerSdk() {
  * binding. A browser cannot select the report, role, user or destination.
  */
 function createManagedTelnyxOwnerSummaryResponse({ origin, workdriveBinding, acceptance, ownerKey,
-  readOwnerReview, ...extra } = {}) {
+  readOwnerReview, publicationKey, readPublicationReview, ...extra } = {}) {
   const approved = structuredClone(acceptance);
   const storage = structuredClone(workdriveBinding);
   const owner = approved?.ownerSummary;
@@ -96,6 +97,16 @@ function createManagedTelnyxOwnerSummaryResponse({ origin, workdriveBinding, acc
     || !/^[a-f0-9]{40}$/.test(ARTIFACT_SOURCE_REVISION) || !/^[1-9]\d{2,29}$/.test(owner.projectId)
     || !Number.isSafeInteger(approved.verifiedAt) || !Number.isSafeInteger(approved.expiresAt)
     || typeof origin !== 'string' || !/^https:\/\/[a-z0-9-]+\.development\.catalystserverless\.com$/.test(origin)) fail();
+  // A protected publication binding always selects the issued edition.
+  // Incomplete setup can never silently select the earlier archive instead.
+  let publication;
+  if (Object.hasOwn(approved, 'summaryPublication') || publicationKey !== undefined || readPublicationReview !== undefined) {
+    const release = approved.summaryPublication;
+    if (!release?.output || !digest(release.keySha256)
+      || !(publicationKey instanceof KeyObject) || publicationKey.type !== 'public'
+      || typeof readPublicationReview !== 'function' || readPublicationReview === readOwnerReview) fail();
+    publication = { key: publicationKey, keySha256: release.keySha256, read: readPublicationReview, output: release.output };
+  }
   return Object.freeze(async function respond(req, res) {
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     res.setHeader('Referrer-Policy', 'no-referrer');
@@ -143,7 +154,7 @@ function createManagedTelnyxOwnerSummaryResponse({ origin, workdriveBinding, acc
           // Return authentication follows the last attempt reread below.
           if (ref.stage !== 'return') await authenticate(signal);
           return signed;
-        } }, authenticate, client.signal);
+        } }, authenticate, client.signal, publication);
       bytes = await read();
       active();
     } catch {

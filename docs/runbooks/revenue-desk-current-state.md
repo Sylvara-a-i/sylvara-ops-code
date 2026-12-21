@@ -1,5 +1,18 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Open the exact issued summary after restart
+
+**Source tested.** The reporting owner extended the [private owner viewer](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#open-the-published-edition-in-the-private-owner-viewer)
+to verify the separately published edition. The synthetic 25-call flow
+reopened the issued bytes using a fresh reader. A different receipt
+withheld access without falling back to the draft or uploading again.
+The authenticated response rechecks the original owner and approvals.
+
+**Held.** Qualify the exact user session, signing sources, private
+folder and immutable WorkDrive version in Development before enabling
+the reader. Owner retrieval cannot establish delivery to a customer or
+authorize a CRM transition.
+
 ## December 20, 2026 — Preserve the original activation during manual restoration
 
 **Source tested.** The free-test owner bound the [operator restoration check](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md)
