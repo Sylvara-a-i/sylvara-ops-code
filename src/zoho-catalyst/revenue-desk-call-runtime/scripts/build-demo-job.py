@@ -96,6 +96,7 @@ ASSIGNMENT_HOST_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
 CALL_SOURCES = (OPERATOR_SOURCES - {OPERATOR_ENTRY}) | {
     RECEIPT_SCHEMA,
     "catalyst-mail.js", f"{GATEWAY}/lib/catalyst-mail-wire.js", f"{GATEWAY}/lib/http.js",
+    f"{GATEWAY}/lib/zoho-inbox.js",
     *(f"sales-demo/{name}.js" for name in (
         "catalyst-effect-insert", "catalyst-effects",
         "notifications", "original-notification", "receipt-budget",

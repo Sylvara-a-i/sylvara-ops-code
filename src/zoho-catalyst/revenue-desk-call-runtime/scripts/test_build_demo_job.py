@@ -406,13 +406,16 @@ class DevelopmentBuildTests(unittest.TestCase):
                              for name in files))
         for name in ("index.js", "package.json", "catalyst-config.json", builder.OPERATOR_ENTRY,
                      builder.LINKED_READER, builder.ALIAS_HOST, builder.VOICE_HOST, builder.VOICE_COMMANDS,
-                     builder.VOICE_MAIL, "catalyst-mail.js", "sales-demo/zoho-mail.js", "sales-demo/telnyx-runtime.js"):
+                     builder.VOICE_MAIL, "catalyst-mail.js", "sales-demo/zoho-mail.js", "sales-demo/telnyx-runtime.js",
+                     f"{builder.GATEWAY}/lib/zoho-inbox.js"):
             self.assertNotIn(name, files)
         for library in (builder.linked_reader_files(), builder.alias_host_files(), builder.voice_host_files()):
             self.assertNotIn(builder.ASSIGNMENT_HOST, library)
             self.assertNotIn("sales-demo/development-assignment-inventory.js", library)
             self.assertIn(builder.TELNYX_INVENTORY, library)
             self.assertIn(builder.TELNYX_HEADER, library)
+            self.assertIn(f"{builder.GATEWAY}/lib/zoho-inbox.js", library)
+            self.assertNotIn(f"{builder.GATEWAY}/lib/telnyx-office-mail.js", library)
         self.smoke_library(files, """
             const assert = require('node:assert/strict');
             const library = require('./sales-demo/development-assignment');
