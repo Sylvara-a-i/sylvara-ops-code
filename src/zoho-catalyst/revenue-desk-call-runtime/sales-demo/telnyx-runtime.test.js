@@ -6869,7 +6869,13 @@ test('monitored pickup contains the original leg while Answer is in flight and n
   assert.equal(await answering, 409);
   assert.deepEqual(f.commands.map(c => c.action), ['answer', 'hangup']);
   assert.ok(!f.provider.state.attempts.includes('answer_receipt'));
+  const key = 'call_' + keyedDigest(f.config.eventSecret, 'telnyx-session/1', [f.record.session]);
+  const receipt = createEffectRows(keySecret).callOperation('101', 'progress/monitor_hangup', key);
+  const wrong = f.packet('hangup', 90, { call_leg_id: 'other-leg', hangup_cause: 'normal_clearing' });
+  assert.equal(await post(wrong), 409);
+  assert.ok(!f.provider.rows.has(receipt));
   assert.equal(await post(f.hangup()), 200);
+  assert.ok(f.provider.rows.has(receipt));
   watch.state.data = [];
   await waitForClosure(observer, supervisor);
   assert.ok(!f.provider.state.attempts.includes('request'));
@@ -6996,6 +7002,25 @@ async function pendingSettlement(t, last, onStarted, monitored = false) {
   assert.ok(!f.provider.rows.has(pickup));
   return { ...fixture, pickup, finish: () => deliver(last) };
 }
+
+test('a conversation disconnect alone cannot turn a monitor observation into a hangup acknowledgment', async t => {
+  const { f, scheduler, done, supervisor, observer, finish, watch } = await pendingSettlement(t, 'hangup', undefined, true);
+  const key = 'call_' + keyedDigest(f.config.eventSecret, 'telnyx-session/1', [f.record.session]);
+  const { callOperation } = createEffectRows(keySecret);
+  const has = stage => f.provider.rows.has(callOperation('101', 'progress/' + stage, key));
+  assert.ok(has('disconnect') && !has('blocked'));
+  f.provider.state.hideKind = 'answer_receipt';
+  assert.equal(await finish(), 409);
+  assert.ok(has('monitor_hangup') && !has('hangup'));
+  assert.equal(f.state.submitted.length, 0);
+  delete f.provider.state.hideKind;
+  watch.state.data = [];
+  assert.equal(await finish(), 200);
+  await waitForClosure(observer, supervisor);
+  await done;
+  assert.deepEqual(scheduler.closes, [['success']]);
+  assert.equal(f.state.submitted.length, 1);
+});
 
 test('monitored visit settles one request and notification while the observer confirms closure', async t => {
   const { f, scheduler, supervisor, done, observer, finish, watch } = await pendingSettlement(t, 'hangup', undefined, true);
@@ -7194,6 +7219,31 @@ test('the signed terminal Job alone settles one call in any final delivery order
       assert.equal(await voice.open().reconcileTerminal(), 'replay');
       for (const kind of ['request', 'notification']) {
         assert.equal(f.provider.state.attempts.filter(k => k === kind).length, 1);
+      }
+      assert.equal(f.state.submitted.length, 1);
+    });
+  }
+});
+
+test('late terminal replies retain the original Job and a fresh delivery cannot send twice', async t => {
+  for (const last of ['hangup', 'intake']) {
+    await t.test(last, async child => {
+      let tick = 0;
+      child.mock.method(performance, 'now', () => tick);
+      const { f, voice, scheduler, done, finish, pickup } = await pendingSettlement(child, last, ({ voice }) => {
+        const field = last === 'intake' ? 'intakeReplyBudgetMs' : 'eventReplyBudgetMs';
+        voice.source.approval[field] = 100;
+      });
+      // Simulate time spent recovering the authenticated call before pickup.
+      f.provider.state.onRead = () => { delete f.provider.state.onRead; tick += 100; };
+      assert.equal(await finish(), last === 'intake' ? 409 : 503);
+      await done;
+      assert.deepEqual(scheduler.closes, [['success']]);
+      assert.equal(await finish(), 200);
+      assert.equal(await voice.open().reconcileTerminal(), 'replay');
+      assert.equal(scheduler.inserts.filter(key => key === pickup).length, 1);
+      for (const kind of ['request', 'notification']) {
+        assert.equal(f.provider.state.attempts.filter(key => key === kind).length, 1);
       }
       assert.equal(f.state.submitted.length, 1);
     });

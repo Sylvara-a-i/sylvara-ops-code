@@ -4,6 +4,7 @@ const { randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { isDeepStrictEqual: same } = require('node:util');
 const { check } = require('./ledger');
+const { EffectPending } = require('./catalyst-effects');
 const { exact } = require('./evidence');
 const { bounded } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
@@ -12,14 +13,16 @@ const MAX_POLLS = 600;
 const INTERVAL_MS = 500;
 const RESERVE_MS = 15_000;
 const CONFIRM_MS = 1500;
+const PICKUP_MS = 1500;
+class WorkerWindowClosed extends Error {}
 const COMMAND_STAGES = new Map([['answer', 'terminal_answer'], ['ai_assistant_start', 'terminal_start']]);
 const MONITOR_STAGES = new Map([['answer', 'monitor_answer'], ['ai_assistant_start', 'monitor_start']]);
 
 // The signed decision binds one prestarted Function Job. This protocol
 // never submits a Job from a webhook. It only transfers a complete set of
 // immutable observations to a separately verified, already running worker.
-function terminalHandoff(settings, requirePermit, worker) {
-  const terminal = jobHandoff(settings, requirePermit, worker, false);
+function terminalHandoff(settings, requirePermit, worker, replyDeadline) {
+  const terminal = jobHandoff(settings, requirePermit, worker, false, replyDeadline);
   if (worker || !settings.monitor) return terminal;
   // A monitored visit needs two independent live replies to the same
   // command. Neither Job may acknowledge for its peer or extend its clock.
@@ -39,11 +42,15 @@ function terminalHandoff(settings, requirePermit, worker) {
       const approval = await progress.load(address, 'monitor_answer');
       check(approval?.action === 'answer' && approval.owner === target.owner && approval.binding === target.binding);
       const assigned = await progress.load(address, 'assigned');
-      check(assigned === null || (assigned === key && (await progress.load(key, 'blocked')
-        || await progress.load(key, 'disconnect'))));
+      check(assigned === null || assigned === key);
+      // A normal conversation end also requests disconnect. The monitor
+      // may close, but that marker cannot stand in for a business hangup.
+      const containmentOnly = assigned === null || Boolean(await progress.load(key, 'blocked'));
+      check(containmentOnly || await progress.load(key, 'disconnect'));
       // This separate fact can stop polling. It cannot supply a missing
       // business outcome or make an incomplete call eligible for settlement.
       await progress.save(key, 'monitor_hangup', { ...stamp, identity, owner: target.owner });
+      return containmentOnly;
     },
     async confirmCommand(...args) {
       const [settle, watch] = await Promise.all([terminal.confirmCommand(...args), monitor.confirmCommand(...args)]);
@@ -62,7 +69,7 @@ function monitorHandoff(settings, requirePermit, supervisor) {
   return jobHandoff(settings, requirePermit, supervisor, true);
 }
 
-function jobHandoff(settings, requirePermit, worker, monitoring) {
+function jobHandoff(settings, requirePermit, worker, monitoring, replyDeadline) {
   const { selector, permit, terminal, now } = settings;
   const { projectId, operator, visitKey, revision } = selector;
   const { poolId, functionId, jobName, opensAt, expiresAt } = monitoring ? settings.monitor : terminal;
@@ -74,9 +81,12 @@ function jobHandoff(settings, requirePermit, worker, monitoring) {
     projectId, operator, visitKey, revision, poolId, functionId, jobName, opensAt, expiresAt,
     permit.rowId, permit.review.sourceRevision, permit.review.decisionDigest,
   ]);
+  function windowOpen(at) {
+    return Number.isSafeInteger(at) && at >= opensAt && at < expiresAt;
+  }
   function current() {
     const at = now();
-    check(Number.isSafeInteger(at) && at >= opensAt && at < expiresAt);
+    if (!windowOpen(at)) throw new WorkerWindowClosed('Worker outside the approved window.');
     return at;
   }
 
@@ -150,19 +160,19 @@ function jobHandoff(settings, requirePermit, worker, monitoring) {
     check(false);
   }
 
-  async function pickedUp(progress, key, cohort) {
+  async function pickedUp(progress, key, cohort, read = operation => operation()) {
     current();
-    const receipt = await progress.load(key, 'terminal_pickup');
+    const receipt = await read(() => progress.load(key, 'terminal_pickup'));
     if (receipt === null) return false;
     exact(receipt, ['decision', 'job', 'nonce', 'startedAt', 'until', 'cohort']);
     const address = progress.address(visitKey, revision);
-    const winner = await owner(progress, address);
+    const winner = await read(() => owner(progress, address));
     check(receipt.decision === decision && receipt.cohort === cohort
       && receipt.job === winner.job && receipt.nonce === winner.nonce
       && receipt.startedAt === winner.startedAt && receipt.until === winner.until
       && (!worker || (worker.id === winner.job && same(pickup, receipt))));
-    check(await progress.load(address, 'assigned') === key);
-    await progress.requireClear(key);
+    check(await read(() => progress.load(address, 'assigned')) === key);
+    await read(() => progress.requireClear(key));
     current();
     return true;
   }
@@ -178,15 +188,47 @@ function jobHandoff(settings, requirePermit, worker, monitoring) {
   // A missing pickup permits only a fresh read of the same signed event.
   // Never fall back to inline dispatch. The worker may have won already.
   async function observe(progress, key, tool = false) {
-    const cohort = await progress.terminal(key);
-    if (!cohort) return 'waiting';
-    const deadline = performance.now() + 1500;
-    for (let attempt = 0; attempt < 6; attempt++) {
-      if (await pickedUp(progress, key, cohort)) return tool ? 'waiting' : 'observed';
-      if (attempt === 5 || performance.now() + 200 >= deadline) break;
-      await delay(200);
+    const until = performance.now() + PICKUP_MS;
+    const reply = replyDeadline(tool, until);
+    if (!Number.isFinite(reply)) return 'hold';
+    const deadline = Math.min(reply, until);
+    const elapsed = Symbol('pickup deadline');
+    // Bound each read so a late result cannot schedule another one. A
+    // blocked event loop may settle a promise before a waiting timer runs.
+    async function read(operation) {
+      current();
+      const left = deadline - performance.now();
+      if (left <= 0) throw elapsed;
+      let timer;
+      try {
+        const timeout = new Promise(resolve => { timer = setTimeout(resolve, Math.ceil(left), elapsed); });
+        const value = await Promise.race([timeout, operation()]);
+        current();
+        if (value === elapsed || performance.now() >= deadline) throw elapsed;
+        return value;
+      } catch (error) {
+        // A late transient lookup is still a timeout. Preserve a genuine conflict.
+        if (error instanceof EffectPending && performance.now() >= deadline) throw elapsed;
+        throw error;
+      } finally { clearTimeout(timer); }
     }
-    return tool ? 'hold' : 'retry_delivery';
+    try {
+      const cohort = await read(() => progress.terminal(key));
+      if (performance.now() >= deadline) throw elapsed;
+      if (!cohort) return 'waiting';
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const observed = await pickedUp(progress, key, cohort, read);
+        if (performance.now() >= deadline) break;
+        if (observed) return tool ? 'waiting' : 'observed';
+        if (attempt === 5 || performance.now() + 200 >= deadline) break;
+        await delay(200);
+      }
+    } catch (error) {
+      // Closing a read window is not evidence against the stored intake.
+      if (error instanceof WorkerWindowClosed) return 'hold';
+      if (error !== elapsed) throw error;
+    }
+    return tool || !windowOpen(now()) ? 'hold' : 'retry_pickup';
   }
   if (!worker) return Object.freeze({ observe, requirePickup, requireReady, confirmCommand });
 

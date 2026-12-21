@@ -538,7 +538,7 @@ test('Development voice pins one purpose, one account and separate command and e
   const reader = f.bind();
   assert.ok(Object.isFrozen(reader) && Object.isFrozen(reader.callIndex) && Object.isFrozen(reader.watchdog));
   assert.deepEqual(Object.keys(reader).sort(),
-    ['callIndex', 'current', 'readConsent', 'readRoute', 'request', 'requireAnswerWindow', 'watchdog']);
+    ['callIndex', 'current', 'readConsent', 'readRoute', 'replyDeadline', 'replyStatus', 'request', 'requireAnswerWindow', 'watchdog']);
   assert.throws(() => reader.watchdog.get({ method: 'GET', path: '/v2/connections/other/active_calls' }));
   assert.throws(() => reader.callIndex.get({ method: 'GET', path: '/v2/calls/call' }));
   await assert.rejects(reader.request(f.packet('answer')));
@@ -561,6 +561,54 @@ test('Development voice rechecks the pinned approval before handoff and again af
     await reader.request({ path, body, ...rest });
     assert.equal(f.observations.length, 4);
     assert.deepEqual(f.commands, [{ path, body }]);
+  }
+});
+
+test('a spent or expired reply window cannot cancel a saved intake or acknowledge it as timely', async t => {
+  let tick = 0;
+  t.mock.method(performance, 'now', () => tick);
+  for (const tool of [false, true]) {
+    const f = voiceFixture();
+    const reader = f.bind();
+    assert.equal(reader.replyStatus(tool), 409);
+    await reader.readRoute(ref);
+    assert.equal(reader.replyDeadline(tool, tick + 10), tick + 10);
+    assert.equal(reader.replyStatus(tool), 200);
+    tick += 10;
+    assert.equal(reader.replyStatus(tool), tool ? 409 : 503);
+    assert.equal(reader.replyDeadline(tool, tick + 1000), tick);
+    f.state.at = f.approval.expiresAt;
+    assert.equal(reader.replyDeadline(tool), null);
+    assert.equal(reader.replyStatus(tool), 409);
+  }
+});
+
+test('a nonterminal callback may not return success at its event deadline', async t => {
+  let tick = 0;
+  t.mock.method(performance, 'now', () => tick);
+  const f = voiceFixture();
+  const reader = f.bind();
+  await reader.readRoute(ref);
+  assert.equal(reader.replyStatus(false), 200);
+  tick = f.approval.eventReplyBudgetMs;
+  assert.equal(reader.replyStatus(false), 409);
+  assert.deepEqual(f.commands, []);
+});
+
+test('pickup deadlines retain the original event and tool budgets through route refresh', async t => {
+  let elapsed = 700;
+  t.mock.method(performance, 'now', () => elapsed);
+  const f = voiceFixture();
+  f.options.callbackStarted = 100;
+  const reader = f.bind();
+  assert.equal(reader.replyDeadline(false), null);
+  for (const at of [800, 1100]) {
+    elapsed = at;
+    const [result] = await reader.readRoute(ref);
+    assert.equal(result.eventReplyBudgetMs, undefined);
+    assert.equal(result.intakeReplyBudgetMs, undefined);
+    assert.equal(reader.replyDeadline(false), 100 + f.approval.eventReplyBudgetMs);
+    assert.equal(reader.replyDeadline(true), 100 + f.approval.intakeReplyBudgetMs);
   }
 });
 

@@ -964,10 +964,13 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
           // The normal path must reject a blocked or incomplete assignment.
           // Keep a signed hangup usable only for physical containment.
           if (type === 'call.hangup' && terminal?.recordContainment) {
-            await terminal.recordContainment(progress, key, identity(event), {
+            const containmentOnly = await terminal.recordContainment(progress, key, identity(event), {
               id, at, digest: seal('event', JSON.stringify(payload)),
             });
-            return 'stopped';
+            if (!containmentOnly) return 'hold';
+            // Only this persisted, exact-leg hangup can close an interrupted
+            // Answer without an active route. It cannot settle an intake.
+            return delivery ? 'contained' : 'stopped';
           }
           // A signed digit may beat the answer receipt. Inhibit only the
           // reserved leg so a delayed acknowledgment cannot permit playback.
