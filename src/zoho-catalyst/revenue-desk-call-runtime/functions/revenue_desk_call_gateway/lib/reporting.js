@@ -23,7 +23,7 @@ const telnyxDraftSnapshots = new WeakMap();
 // ordered source rows. This projection alone issues no document authority.
 function telnyxProjection(result, asOfMs) {
   const proof = require('./telnyx-terminal').takeTelnyxDraftCohort(result);
-  const { callbackRequestsByKey, ...cohort } = proof;
+  const { callbackRequestsByKey, officeByKey, ...cohort } = proof;
   const { partition, calls, started, finished } = cohort;
   invariant(Number.isSafeInteger(asOfMs)
     && asOfMs >= finished && asOfMs - started <= 300_000,
@@ -32,6 +32,13 @@ function telnyxProjection(result, asOfMs) {
     && calls.every(fact => typeof callbackRequestsByKey[fact.CALL_KEY] === 'boolean')
     && calls.filter(fact => callbackRequestsByKey[fact.CALL_KEY]).length === result.callbackRequests,
   'REPORT_RECONCILIATION_REQUIRED', 'Callback choices must match the verified call set.');
+  const receipts = Object.values(officeByKey);
+  invariant(receipts.length === (result.office?.received ?? 0)
+    && receipts.filter(r => r.providerAccepted).length === (result.office?.providerAccepted ?? 0)
+    && receipts.filter(r => r.acknowledged).length === (result.office?.acknowledged ?? 0)
+    && calls.filter(fact => fact.OFFICE_FOLLOW_UP_REQUIRED === true
+      && officeByKey[fact.CALL_KEY]?.received === true).length === receipts.length,
+  'REPORT_RECONCILIATION_REQUIRED', 'Office receipts must match the verified call set.');
   const rows = calls.map(fact => Object.freeze({
     // Final reconciliation requires version 3 signed intake on every call.
     fact, sourceVersion: 3, callerIntent: null, issueSummary: null, coverageTrigger: null, contentWithheld: true,
@@ -60,10 +67,18 @@ function telnyxDraftSnapshot(result, approvedReadbackDigest, asOfMs) {
 
 // Keep choices in the original in-memory proof. Serialized detail rows and
 // the existing checkpoint verification digest retain their historical shape.
-function telnyxDraftCallbackRequests(snapshot, deployment, finalResult) {
+function draftProof(snapshot, deployment, finalResult) {
   const proof = telnyxDraftSnapshots.get(snapshot);
   return proof && isDeepStrictEqual(proof.deployment, deployment)
-    && isDeepStrictEqual(proof.finalResult, finalResult) ? proof.callbackRequestsByKey : null;
+    && isDeepStrictEqual(proof.finalResult, finalResult) ? proof : null;
+}
+
+function telnyxDraftCallbackRequests(snapshot, deployment, finalResult) {
+  return draftProof(snapshot, deployment, finalResult)?.callbackRequestsByKey ?? null;
+}
+
+function telnyxDraftOfficeReceipts(snapshot, deployment, finalResult) {
+  return draftProof(snapshot, deployment, finalResult)?.officeByKey ?? null;
 }
 
 function isTelnyxDraftDetails(snapshot, deployment, finalResult) {
@@ -706,4 +721,5 @@ function reportToCsv(report) {
 }
 
 module.exports = { queryClientPortalCallCandidates, queryClientReport, queryClientCallDetails, isClientCallDetails,
-  telnyxCheckpointProjection, telnyxDraftSnapshot, isTelnyxDraftDetails, telnyxDraftCallbackRequests, reportToCsv, csvCell };
+  telnyxCheckpointProjection, telnyxDraftSnapshot, isTelnyxDraftDetails, telnyxDraftCallbackRequests,
+  telnyxDraftOfficeReceipts, reportToCsv, csvCell };

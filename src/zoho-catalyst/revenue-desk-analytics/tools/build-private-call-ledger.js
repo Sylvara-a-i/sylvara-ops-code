@@ -1,6 +1,6 @@
 'use strict';
 
-const { isClientCallDetails, telnyxDraftCallbackRequests } =
+const { isClientCallDetails, telnyxDraftCallbackRequests, telnyxDraftOfficeReceipts } =
   require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
 const { minimizeFact, canonicalJson } = require('../functions/analytics_sync/lib/facts');
 
@@ -15,6 +15,7 @@ function requireCondition(condition, code) {
  */
 function buildPrivateCallLedger(snapshot, calls, deployment, now, finalResult = null) {
   const callbackRequests = telnyxDraftCallbackRequests(snapshot, deployment, finalResult);
+  const office = telnyxDraftOfficeReceipts(snapshot, deployment, finalResult);
   requireCondition(isClientCallDetails(snapshot) || callbackRequests !== null,
     'REPORT_DETAILS_SOURCE_REQUIRED');
   const captured = Date.parse(snapshot.capturedAt);
@@ -49,8 +50,12 @@ function buildPrivateCallLedger(snapshot, calls, deployment, now, finalResult = 
     ...(callbackRequests ? { callbackRequested: callbackRequests[row.fact.CALL_KEY] } : {}),
     officeFollowUpRequired: row.fact.OFFICE_FOLLOW_UP_REQUIRED ?? null,
     notificationState: row.fact.NOTIFICATION_STATE ?? null,
-    // A flag or provider-accepted alert is not evidence of human completion.
-    inboxDelivery: null, businessAcknowledgment: null, completedFollowUp: null,
+    // Positive evidence only. A lost send response can have a confirmed
+    // arrival and a confirmed arrival can still lack a human action.
+    ...(office?.[row.fact.CALL_KEY]?.providerAccepted ? { providerAccepted: true } : {}),
+    inboxDelivery: office?.[row.fact.CALL_KEY]?.received || null,
+    businessAcknowledgment: office?.[row.fact.CALL_KEY]?.acknowledged || null,
+    completedFollowUp: null,
   })));
 }
 

@@ -204,22 +204,32 @@ function buildFreeTestReport(input, now = Date.now(), privateCallDetails = null,
     const date = call.STARTED_AT.slice(0, 10);
     daily.set(date, (daily.get(date) || 0) + 1);
   }
-  // This is a projection of the attested call facts, not a delivery receipt or
-  // a new owner-action record. Missing states cannot become unsent/sent claims.
-  const handoff = {
-    scope: 'unique_connected_calls',
-    notificationStates: [...NOTIFICATION_FACT_VALUES].map(([factValue, state]) => ({
-      state, calls: handled.filter((call) => call.NOTIFICATION_STATE === factValue).length,
-    })),
-    missingNotificationEvidenceCalls: handled.filter((call) => !Object.hasOwn(call, 'NOTIFICATION_STATE')).length,
-    inboxDeliveryVerifiedCalls: null, businessAcknowledgmentCalls: null, completedCallbackCalls: null,
-  };
   const telnyxDraft = isTelnyxDraftDetails(privateCallDetails, deployment, final);
   requireCondition(!telnyxDraft || opportunityReview === null
     || require('./read-reconciled-free-test-input').isTelnyxDraftReview(privateCallDetails, opportunityReview),
   'REPORT_RECONCILIATION_REQUIRED');
   const callDetails = privateCallDetails === null ? null
     : buildPrivateCallLedger(privateCallDetails, calls, deployment, now, final);
+  // Proofs are private and bound to the same connected calls. Preserve
+  // absence as unknown even when all inbox arrivals have been verified.
+  const arrivals = telnyxDraft ? callDetails.filter(call => call.inboxDelivery === true) : [];
+  const verified = field => arrivals.filter(call => call[field] === true).length || null;
+  const handoff = {
+    scope: 'unique_connected_calls',
+    notificationStates: [...NOTIFICATION_FACT_VALUES].map(([factValue, state]) => ({
+      state, calls: handled.filter((call) => call.NOTIFICATION_STATE === factValue).length,
+    })),
+    missingNotificationEvidenceCalls: telnyxDraft
+      ? callDetails.filter(call => call.connected && call.notificationState === null && !call.inboxDelivery).length
+      : handled.filter(call => !Object.hasOwn(call, 'NOTIFICATION_STATE')).length,
+    ...(arrivals.length ? { providerAcceptancesVerifiedCalls: verified('providerAccepted'),
+      // With an office journal, reconciliation requires every request-backed
+      // flag to have a receipt. Other flags are review-only dispositions.
+      reviewOnlyCalls: callDetails.filter(call => call.officeFollowUpRequired && !call.inboxDelivery).length } : {}),
+    inboxDeliveryVerifiedCalls: arrivals.length || null,
+    businessAcknowledgmentCalls: verified('businessAcknowledgment'),
+    completedCallbackCalls: null,
+  };
   let opportunityValue = null;
   if (callDetails !== null) {
     const derived = buildOpportunityValue({ calls,

@@ -72,9 +72,9 @@ ${details.length === 0 ? '<p>No observed calls in the reconciled test.</p>' : de
       ['Outcome', titleCase(call.outcome)], ['Urgency', call.urgency === null ? 'Unknown' : titleCase(call.urgency)],
       ...(Object.hasOwn(call, 'callbackRequested') ? [['Callback requested', call.callbackRequested ? 'Yes' : 'No']] : []),
       ['Flagged for Office Follow-Up', call.officeFollowUpRequired === null ? 'Unknown' : call.officeFollowUpRequired ? 'Yes' : 'No'],
-      ['Office alert', notification(call.notificationState)],
-      ['Inbox Receipt', unknown(call.inboxDelivery)],
-      ['Office Acknowledgment', unknown(call.businessAcknowledgment)],
+      ['Office alert', call.providerAccepted === true ? 'Provider accepted' : notification(call.notificationState)],
+      ['Inbox Receipt', call.inboxDelivery === true ? 'Verified' : 'Unknown'],
+      ['Office Acknowledgment', call.businessAcknowledgment === true ? 'Verified' : 'Unknown'],
       ['Completed Follow-Up', unknown(call.completedFollowUp)],
     ])}</section>`).join('')}</section>`;
 }
@@ -171,10 +171,13 @@ function renderClientSummary(report, { now, synthetic }) {
   for (const { state, calls } of during.handoff.notificationStates) {
     if (calls > 0) notes.push(`${calls} ${alertNotes[state]}.`);
   }
-  if (during.handoff.missingNotificationEvidenceCalls > 0) {
+  const office = require('./report-packet-layout').officeEvidence(during.handoff);
+  if (office) {
+    notes.push(office);
+  } else if (during.handoff.missingNotificationEvidenceCalls > 0) {
     notes.push(`Office-alert evidence is not available for ${during.handoff.missingNotificationEvidenceCalls} call(s).`);
   }
-  if (during.callsCaptured > 0) notes.push('Inbox receipt, office acknowledgment and completed callbacks are not verified by this report.');
+  if (!office && during.callsCaptured > 0) notes.push('Inbox receipt, office acknowledgment and completed callbacks are not verified by this report.');
   const baseline = report.beforeTest.values
     ? 'Pre-test context is not a like-for-like comparison. These results do not establish measured improvement.'
     : 'No pre-test baseline is available, so improvement over previous call handling cannot be measured.';

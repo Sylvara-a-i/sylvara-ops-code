@@ -1680,21 +1680,29 @@ function createTerminalReader(input, runtime) {
       finalResultCandidate, crmSummaryCandidate, finalSourceDigest });
   }
 
-  async function reportSources(d, deploymentRow, deployment, before, started, observedAt, result) {
+  async function reportSources(d, deploymentRow, deployment, before, started, observedAt, result, verifiedOffice) {
     // Count-only calls stay unresolved. Intake contributes verified
     // classifications only, never a duration estimate or recovered value.
     requireEvidence(timestamp(deploymentRow.UPDATED_AT) <= started);
     // Capture the signed choice before facts are sorted for export. The call
     // key joins it to the private draft without adding a column to Analytics.
     const callbackRequestsByKey = Object.create(null);
+    const officeByKey = Object.create(null);
     const facts = before.rows.map(row => {
       const canonical = stored(row.CANONICAL_CALL_JSON);
       const fact = normalizeFactTimestamps('call', callFact(config, row, canonical));
       requireEvidence(!Object.hasOwn(callbackRequestsByKey, fact.CALL_KEY)
         && (canonical.callbackRequested !== true || fact.OFFICE_FOLLOW_UP_REQUIRED === true));
       callbackRequestsByKey[fact.CALL_KEY] = canonical.callbackRequested;
+      // The journal uses a physical call key. Join before sorting the
+      // exported facts, keeping the evidence out of the Analytics rows.
+      if (verifiedOffice.has(row.CALL_KEY)) {
+        requireEvidence(fact.OFFICE_FOLLOW_UP_REQUIRED === true && fact.HANDLED_RECORDED === true);
+        officeByKey[fact.CALL_KEY] = verifiedOffice.get(row.CALL_KEY);
+      }
       return fact;
     });
+    requireEvidence(Object.keys(officeByKey).length === verifiedOffice.size);
     requireEvidence([deployment, ...facts].every(fact => Date.parse(fact.SOURCE_MODIFIED_AT) <= started
       && fact.SOURCE_MODIFIED_AT >= (fact.ENDED_AT || fact.STOPPED_AT)));
     const versions = before.rows.map(row => ['c:' + row.CALL_KEY.slice('call_'.length), Number(row.CALL_VERSION)])
@@ -1764,7 +1772,7 @@ function createTerminalReader(input, runtime) {
         finalReadbackDigest: seal('final-source-readback', expectedFinal, history.fullHistoryDigest, crmDigest) });
       privateCohorts.set(verified, Object.freeze({ partition, started, finished, finalResult,
         fullHistoryDigest: history.fullHistoryDigest, deployment: Object.freeze(deployment),
-        callbackRequestsByKey: Object.freeze(callbackRequestsByKey),
+        callbackRequestsByKey: Object.freeze(callbackRequestsByKey), officeByKey: Object.freeze(officeByKey),
         calls: Object.freeze(facts.map(fact => Object.freeze(fact))) }));
       return verified;
     }
@@ -1826,6 +1834,7 @@ function createTerminalReader(input, runtime) {
     const windows = new Map();
     const identities = [];
     const officeCounts = { pendingReview: 0, uncertain: 0, providerAccepted: 0, received: 0, acknowledged: 0 };
+    const verifiedOffice = new Map();
     const seen = new Set();
     function take(group, key) {
       const row = group.find(item => item.EVENT_KEY === key);
@@ -1866,6 +1875,9 @@ function createTerminalReader(input, runtime) {
       if (journal.length) {
         const history = officeHistory(d, entry, intake, journal);
         identity.push(history.digest);
+        if (history.received) verifiedOffice.set(entry.callKey, Object.freeze({
+          providerAccepted: history.accepted, received: true, acknowledged: history.acknowledged,
+        }));
         if (history.pending) officeCounts.pendingReview++;
         if (history.uncertain) officeCounts.uncertain++;
         if (history.accepted) officeCounts.providerAccepted++;
@@ -1918,13 +1930,16 @@ function createTerminalReader(input, runtime) {
     // Bracket all signed observations with one pair of complete local reads.
     await recheckClosedInventory(d, deploymentRow, before, started, observedAt);
     if (compareSources || prepareSources || enqueue) {
+      // A signed no-request disposition can flag an abandoned call for
+      // internal review. It has no request owner and cannot issue an alert.
+      // Every dispatchable follow-up still needs its own verified arrival.
       requireEvidence(!officeCounts.uncertain && !officeCounts.pendingReview
-        && (!before.office.length || officeCounts.received === intakes.filter(row =>
+        && (!before.office.length || officeCounts.received === intakes.filter(row => !noRequest(row) &&
           stored(row.EVENT_DATA_JSON).officeFollowUpRequired === true).length));
     }
     if (enqueue) return {
       result, started, observedAt, deploymentRow, before,
-      candidates: await reportSources(d, deploymentRow, deployment, before, started, observedAt, result),
+      candidates: await reportSources(d, deploymentRow, deployment, before, started, observedAt, result, verifiedOffice),
       recheck: () => recheckClosedInventory(d, deploymentRow, before, started, observedAt),
     };
     if (automaticOnly && !withFinal) return Object.freeze({ ...result, status: 'AutomaticRestorationObservedReportHeld' });
@@ -1932,7 +1947,7 @@ function createTerminalReader(input, runtime) {
       return Object.freeze({ ...result, status: 'ManualRestorationObservedReportHeld' });
     }
     return compareSources || prepareSources
-      ? reportSources(d, deploymentRow, deployment, before, started, observedAt, result) : result;
+      ? reportSources(d, deploymentRow, deployment, before, started, observedAt, result, verifiedOffice) : result;
   }
   // This private composition only stages the closed cohort before import.
   // A partial prefix can survive a lost reply. Never overwrite, re-date,

@@ -308,8 +308,22 @@ upload, publication or customer receipt is implied.
    distinct role identities, and native conversion input checks including
    inert content, packaged fonts and byte limits. The summary groups
    reviewed opportunities. The supporting document preserves individual
-   calls and callback choices. Neither proves completed callbacks or
-   recovered revenue. Never log the documents, private source or review.
+   calls and callback choices. When the original inventory includes
+   [office receipts](../revenue-desk-call-runtime/README.md#reconcile-office-delivery),
+   compare both documents with the counts from that inventory. Every
+   request requiring an alert must have a verified arrival. A signed
+   disposition without a request may still flag the call for internal
+   review. Keep it visible without attributing an arrival to it.
+   Neither document proves completed callbacks or recovered revenue.
+   Never log the documents, private source or review.
+
+   Rehearse one lost submission reply with a confirmed arrival and one
+   missing acknowledgment. Expect Unknown wherever no positive evidence
+   exists. Reorder the inventory and verify the same facts on each
+   supporting call. Check that the owner summary has only totals. A new
+   action invalidates an earlier review. Withhold the packet on mismatch,
+   retain the immutable history and reconcile before any further action.
+   Do not send another alert or edit Analytics to clear a hold.
    A valid PDF envelope still requires independent content and layout
    checks. The ordinary WorkDrive writer rejects these held sources and
    any PDF derived from them.
