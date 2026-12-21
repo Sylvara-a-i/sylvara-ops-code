@@ -275,7 +275,10 @@ class DevelopmentBuildTests(unittest.TestCase):
                 kind = "job" if worker in ("demo_assign_visit", "demo_call_watch", "demo_terminal_check") else "advancedio"
                 name = "demo_mail" if worker in builder.MAIL_ENTRIES else worker
                 self.assertEqual(builder.VISIT_PLAN in files, worker == "demo_assign_visit")
-                self.assertEqual(builder.INVOCATION_CLIENTS in files, worker != "demo_mail_challenge")
+                self.assertIn(builder.INVOCATION_CLIENTS, files)
+                if worker == "demo_mail_challenge":
+                    self.assertTrue(files.keys().isdisjoint({builder.VOICE_MAIL, builder.ENROLLMENT_ENTRY,
+                                                            builder.RECEIPT_SCHEMA, "sales-demo/ledger.js"}))
                 self.assertEqual(builder.VISIT_ATTEMPT in files,
                                  worker == "demo_assign_visit" or worker in builder.VOICE_ENTRIES)
                 if worker == "demo_assign_visit":
@@ -829,6 +832,7 @@ class DevelopmentBuildTests(unittest.TestCase):
     def test_disjoint_archives_without_installing_sdk_or_running_handlers(self):
         current = current_job()
         enrollment_sources = {
+            "sales-demo/development-invocation.js",
             "sales-demo/alias-enrollment.js", "sales-demo/alias-event.js", "sales-demo/catalyst-insert.js",
             "functions/revenue_desk_call_gateway/lib/http.js", "functions/revenue_desk_call_gateway/lib/errors.js",
             "functions/revenue_desk_call_gateway/lib/catalyst-store.js",

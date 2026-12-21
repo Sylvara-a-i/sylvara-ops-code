@@ -1,5 +1,17 @@
 # Revenue Desk Current Delivery State
 
+## December 21, 2026 — Separate Mail callback data from Catalyst initialization
+
+**Demo delivery owner.** The [enrollment and verification handlers](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#one-time-mail-enrollment)
+now pass only checked Catalyst headers to the SDK. The one-time Mail
+secret, signed body and signature stay with the callback verifier.
+A conflicting project or repeated platform header blocks storage.
+The private packages still exclude the sender.
+
+**Held.** Confirm protected key custody, callback behavior and actual
+message timing before activating the rule. No listener, inbox grant,
+message or new Job was installed or triggered.
+
 ## December 21, 2026 — Check Analytics storage before new work
 
 **Reporting owner.** The [Development queue review](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#isolated-development-successor-queue)

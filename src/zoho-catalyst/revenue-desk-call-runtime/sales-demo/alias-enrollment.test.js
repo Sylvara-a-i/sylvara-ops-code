@@ -19,8 +19,8 @@ const candidate = randomBytes(48).toString('base64url');
 
 function fixture() {
   const state = { at: opensAt, binding: { ...binding }, ready: true, rows: [], queries: [], writes: [], starts: [] };
-  const app = { config: { projectId: binding.projectId, environment: 'Development' },
-    credential: { strictScope: true, getCurrentUser: () => 'admin' },
+  const app = { config: { projectId: binding.projectId, environment: 'Development', projectKey: 'fixture' },
+    credential: { strictScope: true, getCurrentUser: () => 'admin', getCurrentUserType: () => 'admin' },
     zcql: () => ({ async executeZCQLQuery(sql) {
       state.queries.push(sql);
       const found = state.rows.map(row => ({ DemoMailEnrollmentV1: { ...row } }));
@@ -30,6 +30,7 @@ function fixture() {
   state.worker = () => createEnrollment({ binding: state.binding, version: '24.22.1',
     now: () => state.at, ready: () => state.ready,
     initialize(req, options) {
+      state.sdkHost = req;
       state.starts.push(options);
       return app;
     },
@@ -54,7 +55,8 @@ async function post(worker, { text = '{"event":"synthetic setup"}', signed = tex
     'x-hook-signature': createHmac('sha256', secret).update(signed).digest('base64'),
     'content-length': String(raw.length), ...headers };
   const req = Object.assign(Readable.from([raw.subarray(0, 2), raw.subarray(2)]), {
-    method: 'POST', url: '/server/demo_mail/arrival', rawHeaders: [...Object.entries(fields).flat(), ...extra], ...request });
+    method: 'POST', url: '/server/demo_mail/arrival', rawHeaders: [...Object.entries(fields).flat(), ...extra],
+    headers: fields, headersDistinct: Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, [v]])), ...request });
   const output = [], responseHeaders = {};
   const res = { setHeader(name, value) { responseHeaders[name] = value; }, end(value) { output.push(value); } };
   await worker(req, res);
@@ -64,6 +66,20 @@ async function post(worker, { text = '{"event":"synthetic setup"}', signed = tex
   assert.deepEqual(output, [JSON.stringify({ accepted: res.statusCode === 200 })]);
   return res.statusCode;
 }
+
+test('enrollment initializes the SDK without the registration secret, signature or message stream', async () => {
+  const f = fixture();
+  assert.equal(await post(f.worker()), 200);
+  assert.deepEqual(Object.keys(f.sdkHost), ['headers']);
+  assert.deepEqual(Object.keys(f.sdkHost.headers).sort(), ['x-zc-environment', 'x-zc-projectid']);
+  assert.ok(Object.isFrozen(f.sdkHost) && Object.isFrozen(f.sdkHost.headers));
+  for (const request of [{ headersDistinct: {} }, { headers: { adminToken: 'unexpected' } }]) {
+    const cold = fixture();
+    assert.equal(await post(cold.worker(), { request }), 409);
+    assert.equal(cold.starts.length, 0);
+    assert.equal(cold.writes.length, 0);
+  }
+});
 
 test('setup stores only a wrapped candidate, bound to the exact owner, project, rule, window and public key', async () => {
   const f = fixture();

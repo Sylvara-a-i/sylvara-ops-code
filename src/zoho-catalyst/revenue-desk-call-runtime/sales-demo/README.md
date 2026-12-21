@@ -1152,6 +1152,19 @@ wrapping key. Keep the private key outside the function and repository.
 Deploy no handler until custody, header forwarding, log redaction,
 request limits, callback access and immediate withdrawal have been proven.
 
+For enrollment and the verification message, qualify the
+[Catalyst context](development-invocation.js) on the target runtime.
+Require the original stream and unambiguous platform headers. Only
+the frozen Catalyst header subset goes to SDK initialization. In a
+controlled test, verify no Mail header or body reaches the initializer
+and no conflicting context opens a session or writes a row. Keep the
+rule disabled on any mismatch. A successful SDK check cannot establish
+the origin of the first signing key.
+
+Keep signing material out of [function environment variables](https://docs.catalyst.zoho.com/en/getting-started/secure-practices/).
+Collaborators can read those values through the console or API. A
+send-only connection supplies no authority to retrieve a webhook key.
+
 Require a separate restricted `DemoMailEnrollmentV1` with unique
 `OPERATION_KEY` (64 characters), `OWNER` (64 characters) and encrypted
 `CONTENT` (text, no search). Verify absence for this slot independently.
