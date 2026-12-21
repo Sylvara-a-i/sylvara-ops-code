@@ -96,8 +96,12 @@ function successorContract(base) {
       && column.unique === (column.api_name === 'OUTBOX_KEY'))
     && outbox.columns.some(column => column.api_name === 'PAYLOAD_JSON'
       && column.type === 'encrypted_text' && column.audit_consent === true));
-  const columns = outbox.columns.map(({ api_name, type, max_length = null, mandatory, unique, audit_consent = false }) =>
-    ({ api_name, type, max_length, mandatory, unique, audit_consent }));
+  // Match the native checks in all three writers. An unknown index or
+  // default must not look like a safe observation in the release review.
+  const columns = outbox.columns.map(({ api_name, type, max_length, mandatory, unique, audit_consent = false }) => ({
+    api_name, type, max_length: type === 'bigint' ? 19 : max_length, mandatory, unique, audit_consent,
+    default_value: null, ...(api_name === 'PAYLOAD_JSON' ? { search_index_enabled: false } : {}),
+  }));
   return { ...base, release_kind: KIND, environment_modes: { Development: 'synthetic-only' },
     // Both tables must still exist. Only the new one can receive this release's work.
     tables: [...base.tables, TARGET],

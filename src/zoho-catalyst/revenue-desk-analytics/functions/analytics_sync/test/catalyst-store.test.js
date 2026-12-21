@@ -4,8 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { DatabaseSync } = require('node:sqlite');
 const { createCatalystStore } = require('../lib/catalyst-store');
-const { outboxRow } = require('./helpers');
-const { callFact, MemoryStore, key, serviceConfig } = require('./helpers');
+const { callFact, MemoryStore, key, outboxColumns, outboxRow, serviceConfig } = require('./helpers');
 const { checkpointKey, checkpointRow, createOutboxRow } = require('../lib/facts');
 const { buildDailyMetricFact } = require('../lib/daily-rollup');
 const { createAnalyticsSyncService } = require('../lib/service');
@@ -15,13 +14,6 @@ const CHECKPOINT = 'AnalyticsSyncCheckpoints';
 
 function literal(statement, column) {
   return statement.match(new RegExp(`${column} = '([^']*)'`))?.[1];
-}
-
-function outboxColumns() {
-  const table = require('../../../config/datastore-schema.json').tables.find(item => item.api_name === OUTBOX);
-  return table.columns.map(column => ({
-    column_name: column.api_name, is_mandatory: column.mandatory, is_unique: column.unique,
-  }));
 }
 
 function fakeApp(initialRows = [], getAllColumns = outboxColumns) {
@@ -454,13 +446,34 @@ test('a readable v2 projection cannot hide an incompatible outbox insert or an o
 
 test('readiness accepts the declared outbox fields with or without Catalyst system columns', async () => {
   for (const system of [[], ['ROWID', 'CREATORID', 'CREATEDTIME', 'MODIFIEDTIME']]) {
-    const app = fakeApp([], () => [...outboxColumns(), ...system.map(column_name => ({ column_name }))]);
+    const app = fakeApp([], () => [...outboxColumns().reverse(), ...system.map(column_name => ({ column_name }))]);
     const reads = [];
     app.zcql = () => ({ executeZCQLQuery: async query => { reads.push(query); return []; } });
     assert.deepEqual(await store(app).readiness(), { tableCount: 2, rowSchemaVersion: 2 });
     assert.equal(reads.length, 2);
+    const names = outboxColumns().map(column => column.column_name).join(', ');
+    assert.equal(reads[0], `SELECT ${names} FROM ${OUTBOX} WHERE ROW_SCHEMA_VERSION = 2 LIMIT 1`);
     assert.equal(app.rows.length, 0);
   }
+});
+
+test('every modeled outbox type and width is checked before insertion', async () => {
+  for (const field of outboxColumns()) {
+    for (const drift of [{ data_type: 'text' }, { max_length: field.max_length + 1 }]) {
+      const app = fakeApp([], () => outboxColumns().map(column =>
+        column.column_name === field.column_name ? { ...column, ...drift } : column));
+      await assert.rejects(store(app).ensureOutbox(candidate()), { code: 'OUTBOX_SCHEMA_UNVERIFIED' }, field.column_name);
+      assert.equal(app.rows.length, 0);
+    }
+  }
+});
+
+test('the SDK may return canonical string widths and additional key audit consent', async () => {
+  const app = fakeApp([], () => outboxColumns().map(column => ({ ...column,
+    audit_consent: column.audit_consent || column.column_name === 'OUTBOX_KEY',
+    max_length: String(column.max_length) })));
+  await store(app).ensureOutbox(candidate());
+  assert.equal(app.rows.length, 1);
 });
 
 test('outbox insertion rechecks the physical columns while an exact replay stays readable', async () => {

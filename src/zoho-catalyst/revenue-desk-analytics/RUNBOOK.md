@@ -26,9 +26,14 @@ columns can succeed even when an insert would fail or start a legacy sync.
 The current outbox adapters require all 39 v2 fields, physically nullable,
 with only `OUTBOX_KEY` unique. They allow the four Catalyst system fields.
 An extra column, a duplicate or differently cased name, missing metadata,
-or an unverified constraint blocks new work. Check types, lengths, data
-classification and actual grants separately. A column check cannot prove
-ownership, freeze the schema or qualify the hosted insert.
+or an unverified constraint blocks new work. All three writers check
+the 39 data types and lengths on the same metadata read. Expect `bigint`
+width 19, each declared `varchar` width and `PAYLOAD_JSON` as
+`encrypted text` width 10000 with audit consent and search indexing off.
+Lengths may be numbers or their exact decimal strings. Additional key
+audit consent is permitted. Application columns must have no defaults.
+Verify data classification and effective grants separately. A column
+check cannot prove ownership, freeze the schema or qualify the hosted insert.
 
 The Development readiness Job reads outbox column metadata before its two
 projection queries. Include that extra read in the approved allocation.
@@ -85,7 +90,8 @@ drains, retries or deletes anything from the predecessor.
 4. Before any separately approved installation, review the derived
    `installation_scope.columns` against the 39 application columns of
    [the schema](config/datastore-schema.json). Require encrypted
-   `PAYLOAD_JSON`, its audit consent, the unique `OUTBOX_KEY`, no legacy
+   `PAYLOAD_JSON`, its audit consent, disabled payload search indexing,
+   the unique `OUTBOX_KEY`, no legacy
    defaults or additional application fields, no app-user access, and
    verified restricted grants. Preserve the four provider system columns.
 5. After a separately approved coordinated installation, run
@@ -93,8 +99,11 @@ drains, retries or deletes anything from the predecessor.
    Extend normal independent readback with `outbox.table`, `outbox.bindings`
    mapping all five participating function names to their observed
    `ANALYTICS_OUTBOX_TABLE`, and `outbox.columns`. Normalize each observed
-   application column to `api_name`, `type`, `max_length` (null if inapplicable),
-   `mandatory`, `unique` and `audit_consent`. Hold on unknown values. Never
+   application column to `api_name`, `type`, numeric `max_length` (19 for
+   `bigint`), `mandatory`, `unique`, `audit_consent` and `default_value`
+   (null for verified absence). Include `search_index_enabled` for
+   `PAYLOAD_JSON`. Older observations without these fields are incomplete.
+   Hold on unknown values. Never
    substitute intended settings for observations. Also verify private hooks
    and inactive state independently. A match proves only release parity.
 6. Require a separately authorized controlled insert, replay and lost-response

@@ -68,6 +68,20 @@ function outboxRow(overrides = {}, rowId = '1') {
     rowOverrides.CREATED_AT || '2026-08-24T12:06:00.000Z'), ROWID: rowId, ...rowOverrides };
 }
 
+// Build Catalyst's metadata response from the independent deployment schema,
+// including native type names and widths rather than the worker constants.
+function outboxColumns() {
+  const { tables } = require('../../../config/datastore-schema.json');
+  const outbox = tables.find(table => table.api_name === 'AnalyticsSyncOutbox');
+  return outbox.columns.map((column, i) => ({
+    table_id: '2001', column_id: String(3000 + i), column_sequence: String(5 + i), category: 0,
+    column_name: column.api_name, data_type: column.type === 'encrypted_text' ? 'encrypted text' : column.type,
+    max_length: column.type === 'bigint' ? 19 : column.max_length, decimal_digits: 0,
+    audit_consent: column.audit_consent === true, search_index_enabled: false,
+    is_mandatory: column.mandatory, is_unique: column.unique,
+  }));
+}
+
 class MemoryStore {
   constructor(rows = []) {
     this.rows = rows.map((row, index) => ({ ROWID: String(index + 1), ...row }));
@@ -257,4 +271,4 @@ function viewColumns(type) {
   }));
 }
 
-module.exports = { MemoryStore, callFact, key, outboxRow, serviceConfig, viewColumns };
+module.exports = { MemoryStore, callFact, key, outboxColumns, outboxRow, serviceConfig, viewColumns };

@@ -16,8 +16,10 @@ const { tables } = require("../../../../revenue-desk-analytics/config/datastore-
 
 function outboxColumns() {
   return tables.find((table) => table.api_name === "AnalyticsSyncOutbox").columns.map(
-    ({ api_name, mandatory, unique }) => ({
+    ({ api_name, mandatory, unique, type, max_length, audit_consent }) => ({
       column_name: api_name, is_mandatory: mandatory, is_unique: unique,
+      data_type: type === "encrypted_text" ? "encrypted text" : type, max_length: max_length ?? 19,
+      audit_consent: audit_consent === true, search_index_enabled: false,
     }),
   );
 }
@@ -145,7 +147,8 @@ test("check the V2 insert schema afresh and never gate recovery on a new metadat
     reads++;
     const system = ["ROWID", "CREATEDTIME", "MODIFIEDTIME", "CREATORID"];
     return reads === 1
-      ? [...system.map((column_name) => ({ column_name })), ...outboxColumns().reverse()]
+      ? [...system.map((column_name) => ({ column_name })), ...outboxColumns().reverse()
+        .map((c) => ({ ...c, max_length: String(c.max_length), default_value: null }))]
       : [...outboxColumns(), { column_name: "Status", is_mandatory: false, default_value: "Pending" }];
   };
   const insert = table.insertRow;
@@ -179,6 +182,15 @@ test("unknown, conflicting or legacy metadata blocks new conversion inserts with
     () => [...columns, columns[0]], () => [...columns, { column_name: "outbox_key" }],
     () => [...columns, { column_name: "ROWID" }, { column_name: "ROWID" }],
     () => change("OUTBOX_KEY", { column_name: "outbox_key" }),
+    () => change("OUTBOX_KEY", { max_length: "064" }),
+    () => change("ROW_SCHEMA_VERSION", { data_type: "varchar" }),
+    () => change("ROW_SCHEMA_VERSION", { max_length: 18 }),
+    () => change("PAYLOAD_JSON", { data_type: "text" }),
+    () => change("PAYLOAD_JSON", { max_length: 9999 }),
+    () => change("PAYLOAD_JSON", { audit_consent: false }),
+    () => change("PAYLOAD_JSON", { search_index_enabled: true }),
+    () => change("PAYLOAD_JSON", { search_index_enabled: undefined }),
+    () => change("SYNC_STATUS", { default_value: "Pending" }),
     () => change("OUTBOX_KEY", { is_unique: false }), () => change("RECORD_TYPE", { is_unique: true }),
     () => change("RECORD_KEY", { is_mandatory: true }), () => change("SYNC_STATUS", { is_mandatory: "false" }),
     () => [...columns, { column_name: "SyncKey", is_mandatory: true }],

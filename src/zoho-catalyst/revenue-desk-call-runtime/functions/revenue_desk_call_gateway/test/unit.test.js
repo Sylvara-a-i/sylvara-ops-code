@@ -183,6 +183,8 @@ function physicalOutbox() {
   const schema = require('../../../config/datastore-schema.json').tables.find(t => t.api_name === name);
   const columns = schema.columns.map(c => ({
     column_name: c.api_name, is_mandatory: c.mandatory, is_unique: c.unique === true,
+    data_type: c.type === 'encrypted_text' ? 'encrypted text' : c.type, max_length: c.max_length ?? 19,
+    audit_consent: c.audit_consent === true, search_index_enabled: false,
   }));
   const rows = [];
   const calls = [];
@@ -220,6 +222,10 @@ test('physical outbox checks only fresh inserts and independently reads the winn
     assert.equal(f.columns.length, 39);
     assert.deepEqual(new Set(Object.keys(f.candidate)), new Set(f.columns.map(c => c.column_name)));
     if (loseResponse) {
+      for (const column of f.columns) {
+        column.max_length = String(column.max_length);
+        column.default_value = null;
+      }
       for (const name of ['ROWID', 'CREATEDTIME', 'MODIFIEDTIME', 'CREATORID']) {
         f.columns.push({ column_name: name, is_mandatory: true, is_unique: name === 'ROWID' });
       }
@@ -258,7 +264,17 @@ test('physical outbox verifies current columns on each new write even after an e
 });
 
 test('physical outbox blocks incomplete metadata, legacy defaults and conflicting column flags before dispatch', async () => {
+  const payload = columns => columns.find(c => c.column_name === 'PAYLOAD_JSON');
   for (const change of [
+    columns => { payload(columns).data_type = 'text'; },
+    columns => { payload(columns).max_length = 9999; },
+    columns => { payload(columns).audit_consent = false; },
+    columns => { payload(columns).search_index_enabled = true; },
+    columns => { delete payload(columns).search_index_enabled; },
+    columns => { columns[0].max_length = '064'; },
+    columns => { columns[1].data_type = 'varchar'; },
+    columns => { columns[1].max_length = 18; },
+    columns => { columns.find(c => c.column_name === 'SYNC_STATUS').default_value = 'Pending'; },
     columns => columns.pop(),
     columns => columns.push({ ...columns[0] }),
     columns => columns.push({ ...columns[0], column_name: 'Outbox_Key' }),
