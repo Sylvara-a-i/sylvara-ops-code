@@ -74,6 +74,7 @@ const READINESS_SOURCE_LIMIT = 100;
 const TELNYX_REPORT_GROUPS = Object.freeze({
   owners: Object.freeze(['telnyx_session', 'telnyx_leg', 'telnyx_consent', 'provider_event']),
   calls: Object.freeze(['telnyx_admission', 'telnyx_conversation', 'telnyx_terminal', 'inbound_resolution']),
+  office: Object.freeze(['telnyx_office', 'telnyx_office_claim', 'telnyx_office_accepted']),
   automatic: Object.freeze(['telnyx_intake', 'telnyx_request', 'telnyx_dispute']),
   manual: Object.freeze(['telnyx_intake', 'telnyx_request', 'telnyx_dispute', 'control_claim']),
 });

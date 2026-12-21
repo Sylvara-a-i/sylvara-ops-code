@@ -343,7 +343,7 @@ reconcile both source journals manually. A missing row cannot prove agreement.
 
 Use the private terminal reader with the existing signed intake pair,
 `requestKindRequired` enabled and a separate `readOfficeRequest` reader.
-Keep Mail in dry-run mode. No public route or sender consumes this draft.
+Keep Mail in dry-run mode. No public route consumes this draft.
 
 1. In an approved synthetic run, retain the final confirmed details in
    the protected source. After disconnect and before signing, use
@@ -374,6 +374,60 @@ Keep Mail in dry-run mode. No public route or sender consumes this draft.
    signed evidence, and reconcile privately. Before enabling delivery,
    qualify a separate exclusive send claim, independent inbox receipt
    and human acknowledgment. Keep callback completion separate.
+
+#### One private Development office send
+
+No public handler, routine Job or demo function mounts this sender.
+Keep the terminal reader and legacy notification worker in dry-run mode.
+Only the separately reviewed office host can consume an approved draft
+with `dispatchOfficeDraft(result, settings)`. Send and review compete
+for the same local result. For a reviewed draft, repeat preparation
+against the original owner and fresh evidence before dispatch.
+
+1. Check the exact immutable draft owner, rendered content, sender and
+   controlled recipient against the operator's approval. Review the actual
+   project, organization, active SDK, approved build, independent read-only
+   auditor, monitored inbox, data handling, cost and rollback. A draft from
+   a previous build or a new recipient requires reconciliation.
+2. Match the frozen approval fields in the [sender](functions/revenue_desk_call_gateway/lib/telnyx-office-mail.js).
+   Use one US Development connection limited to email creation, no retry
+   and a window of at most 15 minutes. Require separate sender, domain
+   and test recipient verification. Keep the independent approval public
+   key distinct from both intake readers. Pin the SHA-256 of the canonical
+   object containing `approval` and `signer` in the private host's
+   `REVENUE_DESK_OFFICE_APPROVAL_SHA256`. The signer field is the SHA-256
+   of the public key's SPKI DER bytes. Leave the setting absent elsewhere.
+3. Supply a frozen private host with the approval, public key, independent
+   `readApproval`, auditor, scoped Catalyst application and a synchronous
+   `ready` check for the approved runtime and deployment. The reviewer
+   must independently match the stored approval, verify the original draft
+   and check withdrawal at each challenge. Only then sign the draft reference,
+   fresh challenge, exact permit digest and `approved_once` status under the
+   terminal reader's `office_approval` domain. Never sign by echoing a request.
+4. Race two workers. Verify one `telnyx_office_claim` using both storage
+   readers. Simulate withdrawal and Stop during lookup. Expect no submission.
+   Only the original random attempt can make one
+   [Catalyst Mail request](https://docs.catalyst.zoho.com/en/api/code-reference/cloud-scale/mail/send-email/).
+   The original call, approval, owner, corrected details, Stop and dispute
+   checks must succeed within the same 25-second budget. The connection
+   and provider request each have the shorter configured Mail deadline.
+   Measure the actual number of reads and elapsed time before activation.
+5. Confirm one exact synchronous echo and one `telnyx_office_accepted`
+   record. A missing or inconsistent response leaves the claim spent.
+   Compare the opaque subject in the authorized destination independently.
+   Acceptance cannot establish arrival, acknowledgment or a callback.
+   Repeat the lookup after restart and verify no new Mail request.
+6. At close, compare both office snapshots with the original admission,
+   activation, request and intake. An existing pending review or uncertain
+   send holds report preparation. A cohort without an office journal
+   retains its existing report contract and proves no delivery. An
+   independent inbox observation and operator signoff remain necessary.
+
+On disagreement disable the private sender, withdraw approval, preserve
+the claim and inspect the original provider and inbox evidence. Never
+reset the key or grant another attempt on a timeout. Independent reads
+cannot recall an in-flight message. No hosted worker, sender grant or
+customer delivery is established by these source checks.
 
 **Connected calls without a request.** Use a separate `recordDisposition()`
 composition with the original admission and terminal readers plus
