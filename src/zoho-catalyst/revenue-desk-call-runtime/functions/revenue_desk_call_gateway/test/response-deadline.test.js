@@ -60,7 +60,43 @@ test('both Retell ingress routes fail closed within the reserved provider-respon
   }
 });
 
-test('a late resolved inbound receipt remains an explicit terminal reconciliation gate', async () => {
+async function requireInsertBeforeResponse(insert, response) {
+  const first = await Promise.race([insert.then(() => 'receipt'), response.then(() => 'response')]);
+  assert.equal(first, 'receipt', 'Request finished before the durable insert');
+}
+
+test('an inbound deadline exhausted before service entry cannot persist a receipt', async () => {
+  const env = environment();
+  const app = application(env);
+  let started = false;
+  let entered = false;
+  const listener = createRequestListener({
+    catalystSdk: { initialize() { return app; } },
+    environment: env,
+    now: () => NOW,
+    monotonicNow() {
+      if (started) return 21;
+      started = true;
+      return 0;
+    },
+    artifactSourceRevision: SOURCE_REVISION,
+    storeFactory: () => ({}),
+    serviceFactory: () => ({ resolveInbound() { entered = true; } }),
+    retellResponseBudgetMs: 20,
+  });
+  const response = await invoke(listener, {
+    url: '/retell/inbound', payload: payloadInbound('A'), env, processJobs: false,
+  });
+  assert.equal(response.status, 503);
+  assert.equal(response.body.code, 'RETELL_RESPONSE_DEADLINE_EXCEEDED');
+  assert.equal(entered, false);
+});
+
+test('a late resolved inbound receipt remains an explicit terminal reconciliation gate', { timeout: 10000 }, async t => {
+  // Advance only after persistence. Under CPU contention the real deadline
+  // could otherwise expire before the service entered the insert barrier.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let elapsed = 0;
   const env = environment();
   const config = loadConfig(env, { artifactSourceRevision: SOURCE_REVISION });
   const store = new RuntimeMemoryStore(config);
@@ -90,6 +126,7 @@ test('a late resolved inbound receipt remains an explicit terminal reconciliatio
   let resolutionCompleted;
   const completed = new Promise((resolve) => { resolutionCompleted = resolve; });
   const listener = createRequestListener({
+    monotonicNow: () => elapsed,
     catalystSdk: { initialize() { return app; } },
     environment: env,
     now: () => clock.value,
@@ -114,7 +151,9 @@ test('a late resolved inbound receipt remains an explicit terminal reconciliatio
   const invocation = invoke(listener, {
     url: '/retell/inbound', payload: payloadInbound('A'), env, processJobs: false,
   });
-  await committed;
+  await requireInsertBeforeResponse(committed, invocation);
+  elapsed = 20;
+  t.mock.timers.tick(elapsed);
   const response = await invocation;
   assert.equal(response.status, 503);
   assert.equal(response.body.code, 'RETELL_RESPONSE_DEADLINE_EXCEEDED');
@@ -137,7 +176,7 @@ test('a late resolved inbound receipt remains an explicit terminal reconciliatio
     .filter((row) => row.RECORD_TYPE === 'final_test_result').length, 0);
 });
 
-test('a late committed receipt and concurrent provider retry submit and process exactly once', async t => {
+test('a late committed receipt and concurrent provider retry submit and process exactly once', { timeout: 10000 }, async t => {
   // Advance the deadline only after the first receipt is durable. CPU
   // contention must not turn the independent retry into a second timeout.
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -206,7 +245,7 @@ test('a late committed receipt and concurrent provider retry submit and process 
   };
 
   const firstInvocation = invoke(listener, request);
-  await firstInsertBarrier;
+  await requireInsertBeforeResponse(firstInsertBarrier, firstInvocation);
   elapsed = 20;
   t.mock.timers.tick(elapsed);
   const timedOut = await firstInvocation;

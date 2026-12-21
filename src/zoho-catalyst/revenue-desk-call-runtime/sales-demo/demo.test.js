@@ -347,7 +347,9 @@ test('timeout, receipt mismatch and failure after commit never grant another sub
 
 test('operator edits are restricted to the signed catalog and reflected in this one admission', async t => {
   const a = { ...company('a'), alternatives: { names: ['Harbor North'], hours: ['Sat 8-12 CT'] } };
-  const f = fixture(t, { plans: [a] });
+  // Use the application's admission budget here. The shorter fixture
+  // timeout can expire on a busy runner before the catalog is read.
+  const f = fixture(t, { plans: [a], timeoutMs: 2000 });
   const edits = { companyName: 'Harbor North', services: ['Fixtures'], hours: 'Sat 8-12 CT', serviceArea: ['00011'] };
   const edit = fields => f.post('prepare', 0, 'operations', f.app, origin, fields);
   for (const changes of [{ services: [] }, { companyName: 'Other' }, { serviceArea: ['12345'] },
