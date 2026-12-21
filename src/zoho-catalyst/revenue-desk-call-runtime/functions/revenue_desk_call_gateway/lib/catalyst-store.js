@@ -314,6 +314,39 @@ function createStore(app, config, tables, handoff = 'batch') {
     }
   }
 
+  // Approval and rollback decisions both use approval_ keys. Look up the
+  // two global owners without filtering out a duplicate in another scope.
+  // The caller still verifies each signed decision against its own chain.
+  async function queryTelnyxReportAuthorizationPair(deploymentId, decisionKey, activationKey) {
+    const table = tableName(config.tables.EVENT_RECEIPT_TABLE);
+    invariant(arguments.length === 3 && config.environment === 'development' && config.mailMode === 'dry_run'
+      && table === 'RevenueDeskEventReceipts' && typeof deploymentId === 'string' && deploymentId.length <= 100
+      && /^telnyx_dev_v1_[A-Za-z0-9_-]+$/.test(deploymentId)
+      && typeof decisionKey === 'string' && /^approval_[a-f0-9]{64}$/.test(decisionKey)
+      && typeof activationKey === 'string' && /^activation_[a-f0-9]{64}$/.test(activationKey),
+    'INVALID_DATASTORE_QUERY', 'Telnyx report authorization keys are invalid.', { httpStatus: 503 });
+    const statement = `SELECT * FROM ${table} WHERE EVENT_KEY = ${sqlValue(decisionKey)}`
+      + ` OR EVENT_KEY = ${sqlValue(activationKey)} LIMIT 3`;
+    try {
+      const rows = unwrapRows(await withTimeout(() => app.zcql().executeZCQLQuery(statement),
+        config.platformTimeoutMs), table);
+      const decision = rows.find(row => row.EVENT_KEY === decisionKey);
+      const activation = rows.find(row => row.EVENT_KEY === activationKey);
+      invariant(rows.length === 2 && ['approve', 'revoke'].includes(decision?.EVENT_TYPE)
+        && activation?.EVENT_TYPE === 'activate' && String(decision.ROWID) !== String(activation.ROWID)
+        && rows.every(row => row.DEPLOYMENT_ID === deploymentId && row.RECEIPT_KIND === 'authorization_event'
+          && row.SOURCE_REVISION === config.sourceRevision && row.SOURCE_ENVIRONMENT === 'development'
+          && row.STATUS === 'Completed' && (typeof row.ROWID === 'string' || Number.isSafeInteger(row.ROWID))
+          && /^[1-9][0-9]{0,29}$/.test(row.ROWID)),
+      'CATALYST_RESPONSE_INVALID', 'Telnyx report authorization pair is invalid.', { httpStatus: 503 });
+      return [decision, activation];
+    } catch (error) {
+      if (error instanceof RevenueDeskError) throw error;
+      throw new RevenueDeskError('CATALYST_QUERY_FAILED', 'Catalyst query failed.',
+        { cause: error, httpStatus: 503, retryable: true });
+    }
+  }
+
   async function unique(table, column, value) {
     const rows = await query(table, column, value);
     invariant(rows.length <= 1, 'AMBIGUOUS_DURABLE_OWNERSHIP',
@@ -588,7 +621,7 @@ function createStore(app, config, tables, handoff = 'batch') {
 
   return Object.freeze({
     query, queryBounded, unique, hasTelnyxAdmissionBlocker, uniqueOutboxProviderIdentity,
-    ...(!readOnly && config.mailMode === 'dry_run' ? { queryTelnyxReportGroup } : {}),
+    ...(!readOnly && config.mailMode === 'dry_run' ? { queryTelnyxReportGroup, queryTelnyxReportAuthorizationPair } : {}),
     insert, insertUnique, insertTelnyxOutboxOnce, verifyTelnyxOutbox, conditionalUpdate, mutate, readiness,
   });
 }

@@ -207,9 +207,20 @@ function telnyxSources(app, runtimeConfig, inventory, crm, approval) {
     return Date.now();
   };
   active();
-  const { unique, queryBounded, queryTelnyxReportGroup } = createGatewayStore(app, runtime);
+  const { unique, queryBounded, queryTelnyxReportGroup, queryTelnyxReportAuthorizationPair } =
+    createGatewayStore(app, runtime);
   const configuration = scope.configurationVersionId;
   const runtimeStore = Object.freeze({ queryBounded, queryTelnyxReportGroup,
+    ...(inventory.manualRestoration && scope.requestKindRequired === true ? {
+      async queryTelnyxReportAuthorizationPair(deploymentId, decisionKey, activationKey) {
+        active();
+        if (deploymentId !== scope.deploymentId || activationKey !== scope.activationEventKey) fail();
+        const rows = await queryTelnyxReportAuthorizationPair(deploymentId, decisionKey, activationKey);
+        active();
+        if (rows.some(row => row.CONFIGURATION_VERSION_ID !== configuration)) fail();
+        return rows;
+      },
+    } : {}),
     async unique(table, ...args) {
       const row = await unique(table, ...args);
       if (table === runtime.tables.DEPLOYMENT_TABLE && row?.ACTIVE_CONFIGURATION_VERSION_ID !== configuration) fail();

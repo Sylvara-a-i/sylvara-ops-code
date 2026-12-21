@@ -95,6 +95,15 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
   // transport is substituted, backed by the fixture's durable receipt rows.
   const selectors = createCatalystStore({ datastore() { assert.fail(); },
     zcql: () => ({ async executeZCQLQuery(statement) {
+      const pair = /^SELECT \* FROM RevenueDeskEventReceipts WHERE EVENT_KEY = '(approval_[a-f0-9]{64})' OR EVENT_KEY = '(activation_[a-f0-9]{64})' LIMIT 3$/.exec(statement);
+      if (pair) {
+        // The provider may return either order. Both reads use the same
+        // durable rows as the single-key reader, including revocations.
+        return [...rows('EVENT_RECEIPT_TABLE'), ...store.authorizationRows]
+          .filter(row => row.EVENT_KEY === pair[1] || row.EVENT_KEY === pair[2])
+          .sort((a, b) => a.EVENT_KEY.localeCompare(b.EVENT_KEY))
+          .slice(0, 3).map(row => ({ RevenueDeskEventReceipts: structuredClone(row) }));
+      }
       if (statement.includes('RECEIPT_KIND =')) {
         const selected = /^SELECT \* FROM RevenueDeskEventReceipts WHERE DEPLOYMENT_ID = '(telnyx_dev_v1_\w+)' AND \((RECEIPT_KIND = '\w+'(?: OR RECEIPT_KIND = '\w+'){1,3})\) ORDER BY RECEIVED_AT ASC, ROWID ASC LIMIT 100$/.exec(statement);
         assert.ok(selected);
@@ -111,6 +120,7 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
   }, config);
   store.hasTelnyxAdmissionBlocker = selectors.hasTelnyxAdmissionBlocker;
   store.queryTelnyxReportGroup = selectors.queryTelnyxReportGroup;
+  store.queryTelnyxReportAuthorizationPair = selectors.queryTelnyxReportAuthorizationPair;
   const [deployment] = rows('DEPLOYMENT_TABLE');
   const original = company => originalRoute ?? id('original after-hours handling ' + company);
   const verifierRefs = [operatorKey, observerKey].map(key => sha256(key.export({ format: 'der', type: 'spki' })));
@@ -3492,8 +3502,8 @@ async function officeMailbox(t, { lost = false, stopped = false, journey, index 
   return Object.assign(box, { check });
 }
 
-async function officeReport(f, calls, input) {
-  const sources = await closedSources(f, calls, input);
+async function officeReport(f, calls, input, observed = null) {
+  const sources = await closedSources(f, calls, input, observed);
   const prepared = await sources.service.prepareFinalSources();
   const { review, draft, reads } = await importFinal(f, sources, prepared);
   const verified = await review().reconcileFinalSources();
@@ -3512,7 +3522,7 @@ async function officeReport(f, calls, input) {
     /officeByKey|telnyx_office_|inboxDelivery|businessAcknowledgment|callbackNumber|claimRow|claimFingerprint/);
   assert.doesNotMatch(JSON.stringify([reads.data, cohort, details]),
     /providerAccepted|acknowledged|messageId|tel_[a-f0-9]{64}|a@example\.invalid|12025550109/);
-  return { ...draft, finalReadbackDigest: verified.finalReadbackDigest };
+  return { draft: { ...draft, finalReadbackDigest: verified.finalReadbackDigest }, cohort };
 }
 
 function checkOfficeTotals(html, received, acknowledged, accepted) {
@@ -3549,7 +3559,7 @@ test('office inbox keeps all 25 deliveries and acknowledgments across the normal
   delete f.host.store.queryTelnyxReportGroup;
   assert.deepEqual(await inventory(f, input), result);
   f.host.store.queryTelnyxReportGroup = read;
-  const draft = await officeReport(f, calls, input);
+  const { draft } = await officeReport(f, calls, input);
   const options = { ...draft, inventory: { ...input, automaticRestoration: journey.restoration } };
   const reviewed = await approveArchive(f, options);
   const { sends, usage } = reviewed.archive;
@@ -3575,6 +3585,75 @@ test('office inbox keeps all 25 deliveries and acknowledgments across the normal
   assert.equal(state.messages.length, 25);
 });
 
+test('manual Stop archives all 24 office receipts within the original budget and rejects a broken pair', async t => {
+  const state = privateMail(t);
+  const journey = stopFixture({ approvedZip: true, requestKindRequired: true });
+  const { f, control, restoration } = journey;
+  const { store } = f.host;
+  store.authorizationRows = store.authorizationRows.map((row, i) => Object.freeze({ ...row, ROWID: String(9001 + i) }));
+  const calls = Array.from({ length: 24 }, (_, i) => i + 1);
+  for (const index of calls) {
+    const box = await officeMailbox(t, { state, index, journey });
+    await box.check({ ack: true });
+  }
+  await control().holdAdmissions();
+  seedOperatorRollback(f);
+  f.clock.value += 1000;
+  const input = { ...inventoryInput(f, calls), manualRestoration: restoration };
+  const observed = await createRuntimeService({ ...f.host, telnyxTerminal: input }).observeManualRestoration();
+  assert.equal(observed.connectedCalls, 24);
+  assert.equal(observed.office.received, 24);
+  const { draft, cohort } = await officeReport(f, calls, input, observed);
+  const archive = await archiveFixture(draft);
+  const { drive, sends, stages, runs, execute, usage } = archive;
+  // The previous reader still works for a single inspection. Three full
+  // passes plus approvals would exceed the fixed archive budget.
+  const pair = store.queryTelnyxReportAuthorizationPair;
+  delete store.queryTelnyxReportAuthorizationPair;
+  const budget = packetBudget();
+  try {
+    await createTelnyxPrivatePacketReader(archive.input.packet)({ budget });
+    assert.equal(budget.snapshot().source_read, 80);
+    await assert.rejects(execute(), draftHeld);
+    assert.equal(stages.length + sends.length + runs.rows.size + drive.uploads.length, 0);
+  } finally { budget.close(); }
+  for (const [failAt, mode] of [[1, 'incomplete'], [1, 'foreign'], [2, 'incomplete'], [2, 'foreign'],
+    [1, 'replaced'], [2, 'replaced'], [6, 'replaced']]) {
+    let reads = 0;
+    store.queryTelnyxReportAuthorizationPair = async (...args) => {
+      reads++;
+      const [authorization, activation] = await pair(...args);
+      if (reads !== failAt) return [authorization, activation];
+      if (mode === 'replaced') return [authorization, { ...activation, ROWID: '390001' }];
+      return mode === 'incomplete' ? [authorization]
+        : [authorization, { ...activation, DEPLOYMENT_ID: 'telnyx_dev_v1_other' }];
+    };
+    await assert.rejects(execute(), draftHeld);
+    assert.equal(reads, failAt);
+    assert.equal(stages.length + sends.length + runs.rows.size + drive.uploads.length, 0);
+  }
+  store.queryTelnyxReportAuthorizationPair = pair;
+  assert.equal((await execute()).status, 'private_review_archive_verified_not_for_delivery');
+  assert.equal(usage().source_read, 237);
+  assert.equal(usage().analytics_read, 18);
+  assert.equal(drive.uploads.length, 2);
+  assert.equal(sends.length, 2);
+  for (const html of sends) checkOfficeTotals(html, 24, 24, 24);
+  assert.match(sends[1], /Stopped by Sylvara/);
+  assert.equal(sends[1].split('<section class="call-detail">').length - 1, 24);
+  // One approved grouping read per source pass uses the remaining
+  // three reads. Nothing in this run may increase the shared ceiling.
+  const { evidence, approved } = opportunityGroup(f, cohort, draft.finalReadbackDigest);
+  const grouped = await archiveFixture({ ...draft, ...approved(evidence) });
+  assert.equal((await grouped.execute()).status, 'private_review_archive_verified_not_for_delivery');
+  assert.equal(grouped.usage().source_read, 240);
+  assert.equal(grouped.usage().analytics_read, 18);
+  assert.equal(grouped.sends.length, 2);
+  for (const html of grouped.sends) checkOfficeTotals(html, 24, 24, 24);
+  assert.match(grouped.sends[0], />1<\/div><div class="label">Reviewed opportunity groups/);
+  assert.equal(state.messages.length, 24);
+});
+
 test('office inbox separates signed acknowledgment from acceptance and callback intent in display order', async t => {
   const state = privateMail(t);
   const journey = stopFixture({ approvedZip: true, requestKindRequired: true });
@@ -3592,7 +3671,7 @@ test('office inbox separates signed acknowledgment from acceptance and callback 
   await expire(f);
   // Reverse the admission journal relative to the displayed calls.
   const calls = [1, 2, 3, 4];
-  const draft = await officeReport(f, calls, inventoryInput(f, [4, 3, 2, 1], calls));
+  const { draft } = await officeReport(f, calls, inventoryInput(f, [4, 3, 2, 1], calls));
   const { result } = await preview(draft);
   checkOfficeTotals(result.html, 2, 1, 1);
   assert.ok(result.html.includes('Calls requesting a callback (1)'));
@@ -3650,7 +3729,7 @@ test('office inbox resolves a lost send reply after closure without inventing ac
   const verified = await inventory(f, input);
   assert.deepEqual(verified.office, { pendingReview: 0, uncertain: 0, providerAccepted: 0, received: 1, acknowledged: 0 });
   assert.notEqual(verified.inventoryDigest, pending.inventoryDigest);
-  const draft = await officeReport(f, [1], input);
+  const { draft } = await officeReport(f, [1], input);
   checkOfficeTotals((await preview(draft)).result.html, 1, 'Unknown', 'Unknown');
   // The synthetic import advanced past the first reader grant. A separate
   // signed action requires its own current reader window on the same claim.
@@ -5243,14 +5322,7 @@ test('99 signed admissions including disconnects retain a complete single read w
   } finally { budget.close(); }
 });
 
-test('private packet pair pins one review and holds stale, foreign, over-budget or expired sources', async t => {
-  const { f, bind, rows, sources, prepared, inventory } = await summaryHandoff(t, 2);
-  await bind().stageSummary();
-  const { review, draft, guard } = await importFinal(f, sources, prepared, rows[0]);
-  const verified = await review().reconcileFinalSources();
-  const { finalReadbackDigest } = verified;
-  const { cohort } = telnyxDraftSnapshot(verified, finalReadbackDigest, f.host.now());
-  const options = { ...draft, inventory, finalReadbackDigest };
+function opportunityGroup(f, cohort, finalReadbackDigest) {
   const evidence = { schemaVersion: 1, methodId: 'contractor-documented-opportunity-value', methodVersion: 1,
     scope: cohort.partition, callRowsetDigest: factRowsetDigest('call', cohort.calls),
     review: { status: 'reviewed', reviewedAt: new Date(f.host.now()).toISOString(), reviewerReference: id('reviewer') },
@@ -5262,6 +5334,18 @@ test('private packet pair pins one review and holds stale, foreign, over-budget 
     readOpportunityReview: async () => ({ finalReadbackDigest, bindingVerified: true,
       observedAt: f.host.now(), review: packet }),
   });
+  return { evidence, approved };
+}
+
+test('private packet pair pins one review and holds stale, foreign, over-budget or expired sources', async t => {
+  const { f, bind, rows, sources, prepared, inventory } = await summaryHandoff(t, 2);
+  await bind().stageSummary();
+  const { review, draft, guard } = await importFinal(f, sources, prepared, rows[0]);
+  const verified = await review().reconcileFinalSources();
+  const { finalReadbackDigest } = verified;
+  const { cohort } = telnyxDraftSnapshot(verified, finalReadbackDigest, f.host.now());
+  const options = { ...draft, inventory, finalReadbackDigest };
+  const { evidence, approved } = opportunityGroup(f, cohort, finalReadbackDigest);
   async function run(changes = {}, limits) {
     const budget = packetBudget(limits);
     try {

@@ -1,5 +1,18 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Preserve a private report after manual Stop
+
+**Reporting owner.** The private Development reader can retrieve each
+decision with the original activation. It checks that same physical
+activation independently between the two queries. The 24-call rehearsal
+retained all office arrivals in the private archive. The grouped review
+used the entire existing [read budget](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#prepare-a-held-telnyx-summary-and-supporting-packet).
+Missing or changed rows stopped the archive before any simulated upload.
+
+**Held.** Qualify actual query behavior, storage permissions and timing
+before any hosted use. Preserve the original release requirements for
+owner publication, completed tests and customer delivery.
+
 ## December 20, 2026 — Carry office evidence through private reporting
 
 **Free-test owner.** The [private packet](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#prepare-a-held-telnyx-summary-and-supporting-packet)
@@ -25,11 +38,16 @@ operator, browser and visit revision. The independent landing bookmark
 still opens the current state. Tests exercised both practice and linked
 visits without relying on messages between tabs.
 
-**Hosted verification.** Check the [two-company sequence](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#rehearse-an-assisted-visit)
-after installing the reviewed practice package. Preserve the prior
-archive and journal. A failed link must reveal neither business.
-Opening a saved screen or using Back must never submit a form.
-Physical iPad timing and telephone qualification remain separate.
+**Development practice verified.** The installed practice function
+matched every file in the reviewed build. Authentication remained
+required. In Chrome, after starting the second fictional company,
+the first company's management, request, operations and display links
+showed neither business and offered no Stop action. The saved bookmark
+recovered the second visit. Back after Stop hid the old screen.
+Independent journal readback showed just two starts and two stops,
+an unchanged earlier history and no active visit. Keep the previous
+package for rollback. The [assisted sequence](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#rehearse-an-assisted-visit),
+physical iPad timing and telephone qualification remain separate.
 
 ## December 20, 2026 — Independent office delivery
 

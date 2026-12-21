@@ -545,12 +545,21 @@ async function loadDeployment(store, row, config, {
     'Prepared', 'Completed', 'ReconciliationRequired',
   ]).has(claim.STATUS));
   const deployment = deploymentFromRow(row, configurationRow, config);
-  const approvalReceipt = deployment.approvalEventKey === null ? null : await store.unique(
-    config.tables.EVENT_RECEIPT_TABLE, 'EVENT_KEY', deployment.approvalEventKey,
-  );
-  const activationReceipt = deployment.activationEventKey === null ? null : await store.unique(
-    config.tables.EVENT_RECEIPT_TABLE, 'EVENT_KEY', deployment.activationEventKey,
-  );
+  let approvalReceipt, activationReceipt;
+  if (store.readManualReportAuthorizationPair) {
+    invariant(deployment.testStatus === 'Stopped' && deployment.stopReason === 'operator_requested'
+      && config.environment === 'development' && config.mailMode === 'dry_run',
+    'CONFIGURATION_UNAVAILABLE', 'Manual report authorization is unavailable.');
+    [approvalReceipt, activationReceipt] = await store.readManualReportAuthorizationPair(
+      deployment.deploymentId, deployment.approvalEventKey, deployment.activationEventKey);
+  } else {
+    approvalReceipt = deployment.approvalEventKey === null ? null : await store.unique(
+      config.tables.EVENT_RECEIPT_TABLE, 'EVENT_KEY', deployment.approvalEventKey,
+    );
+    activationReceipt = deployment.activationEventKey === null ? null : await store.unique(
+      config.tables.EVENT_RECEIPT_TABLE, 'EVENT_KEY', deployment.activationEventKey,
+    );
+  }
   const validated = validateAuthorizationEvidence(
     deployment, approvalReceipt, activationReceipt, config,
   );

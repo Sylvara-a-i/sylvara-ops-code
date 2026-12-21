@@ -1,5 +1,6 @@
 'use strict';
 
+const { isDeepStrictEqual } = require('node:util');
 const { canonicalJson, checkpointKey, compareWatermark, makeBatchKey, minimizeFact,
   parseOutboxRow, sha256 } = require('../functions/analytics_sync/lib/facts');
 const { REPORT_SOURCE_PAGE_SIZE } = require('../functions/analytics_sync/lib/catalyst-store');
@@ -597,6 +598,9 @@ function telnyxReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, 
   const [admission, terminal, , readDeal, readReportGuard] = readers;
   const pinned = { binding: Object.freeze({ ...inventory.binding }), admissionKey: inventory.admissionKey,
     terminalKey: inventory.terminalKey };
+  const pair = mode !== 'draft' && manual && pinned.binding.requestKindRequired === true
+    && typeof runtimeStore?.queryTelnyxReportAuthorizationPair === 'function'
+    ? runtimeStore.queryTelnyxReportAuthorizationPair : null;
   const crmConfig = { ...crm };
   return async function readTelnyxPrivateDraft(options) {
     try {
@@ -628,8 +632,35 @@ function telnyxReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, 
         budget.assertActive();
         return result;
       }
+      // A manual report rechecks the activation on each side of the
+      // independent key lookup. Keep the first image for comparison only.
+      let firstActivation;
+      function observeActivation(row) {
+        requireCondition(row?.EVENT_KEY === pinned.binding.activationEventKey && row.EVENT_TYPE === 'activate');
+        if (firstActivation === undefined) firstActivation = structuredClone(row);
+        else requireCondition(isDeepStrictEqual(firstActivation, row));
+      }
       const store = Object.freeze({
-        unique: (...args) => source(() => runtimeStore.unique(...args)),
+        async unique(...args) {
+          const row = await source(() => runtimeStore.unique(...args));
+          if (pair && args[0] === runtimeConfig.tables.EVENT_RECEIPT_TABLE && args[1] === 'EVENT_KEY'
+            && args[2] === pinned.binding.activationEventKey) observeActivation(row);
+          return row;
+        },
+        ...(pair ? {
+          async readManualReportAuthorizationPair(deploymentId, decisionKey, activationKey) {
+            requireCondition(runtimeStore.queryTelnyxReportAuthorizationPair === pair
+              && deploymentId === pinned.binding.deploymentId && activationKey === pinned.binding.activationEventKey);
+            const rows = await source(() => pair.call(runtimeStore, deploymentId, decisionKey, activationKey));
+            requireCondition(Array.isArray(rows) && rows.length === 2 && rows[0]?.EVENT_KEY === decisionKey
+              && rows.every(row => row?.DEPLOYMENT_ID === deploymentId
+                && row.CONFIGURATION_VERSION_ID === pinned.binding.configurationVersionId
+                && /^[1-9][0-9]{0,29}$/.test(row.ROWID))
+              && String(rows[0].ROWID) !== String(rows[1].ROWID));
+            observeActivation(rows[1]);
+            return rows;
+          },
+        } : {}),
         queryBounded: (...args) => source(() => runtimeStore.queryBounded(...args)),
         ...(mode !== 'draft' && typeof runtimeStore.queryTelnyxReportGroup === 'function' ? {
           queryTelnyxReportGroup: (...args) => source(() => runtimeStore.queryTelnyxReportGroup(...args)),
