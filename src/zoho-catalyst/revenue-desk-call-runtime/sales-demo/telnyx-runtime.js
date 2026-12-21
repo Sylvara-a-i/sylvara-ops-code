@@ -702,6 +702,14 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       { admissionKey, callbackNumber, confirmedAt, status: 'final_confirmed' }));
   }
 
+  // The signed visit check and the call veto use independent stores. A
+  // correction can finish on another worker while the permit read waits.
+  // Check both the sealed block and its session-stop fallback afterward.
+  async function requireSettlementPermit(key, dispatch) {
+    await t.requirePermit(undefined, dispatch, () => progress.requireClear(key));
+    check(!step(key, 'blocked'));
+  }
+
   async function settle(key, plan, { readOnly = false, signal, requireTarget, terminalState } = {}) {
     signal?.throwIfAborted();
     check(!step(key, 'blocked'));
@@ -775,7 +783,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         await verifySettlement(key, plan, confirmed);
         await progress.requireClear(key);
         if (terminal) await terminal.requirePickup(progress, key, terminalState, true);
-        await t.requirePermit();
+        await requireSettlementPermit(key, false);
         requireTarget?.();
         await effects.commit('request', mapping.operationKey, row.payloadDigest, row.report);
         put(key, 'request_claimed', row.payloadDigest);
@@ -809,7 +817,8 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       // Repeat only these reads after a managed Mail connection lookup.
       // Never write the winning claim or its progress checkpoint twice.
       let dispatchOwner;
-      async function confirmDispatch() {
+      let checkedAtDispatch = false;
+      async function checkDelivery() {
         if (development) await t.requirePermit();
         await tablet.requireAssignment(plan, async () => {
           if (development) check(isDeepStrictEqual(await verifyConversation(key, created.conversation, true), info));
@@ -819,23 +828,29 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
           if (terminal) await terminal.requirePickup(progress, key, terminalState, true);
           if (progress) await progress.requireClear(key);
         });
-        if (development) await t.requirePermit(undefined, true);
-        check(!step(key, 'blocked'));
+        if (development) await requireSettlementPermit(key, true);
+        else check(!step(key, 'blocked'));
         requireTarget?.();
-        return true;
       }
       const outcome = await notifyOnce(plan, row, ledger, config, {
         confirmAssignment: mail && (() => confirmAssignment(plan)),
-        confirmDispatch: mail && confirmDispatch,
+        confirmDispatch: mail && (async () => {
+          await checkDelivery();
+          checkedAtDispatch = true;
+          return true;
+        }),
         beforeSend: tablet ? async winner => {
           if (mail) await mail.beforeSend(plan, ledger.current(plan), winner);
           dispatchOwner = winner;
-          await confirmDispatch();
+          await checkDelivery();
         } : reconfirm,
         afterSend: mail && (winner => mail.afterSend(plan, ledger.current(plan), winner)),
         recordAcceptance: accepted => put(key, 'mail_accepted', accepted),
       });
       if (outcome === 'private_settlement') return outcome;
+      // The transport preserves a spent claim after every uncertain result.
+      // A veto during its final check must still fail the settlement Job.
+      if (development && dispatchOwner && !checkedAtDispatch) return 'hold';
     }
     return state;
   }

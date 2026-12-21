@@ -1,5 +1,25 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Saved Lead continuation and late privacy warnings
+
+**Demo owner.** A warning from another worker during a signed permit
+lookup could leave a request or allow an alert to leave. The final
+request and Mail checks now re-read the shared warning and its backup
+Stop record within the original permit deadline. A veto at dispatch
+holds the Job and leaves its send claim spent.
+
+**Onboarding owner.** The authenticated operator can package a
+[separate Form 1 bridge](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#assisted-form-1-after-a-saved-visit)
+with a previously selected test Lead. The read-only package cannot
+continue. A lost issuance response requires private reconciliation.
+
+**Installation held.** On the approved Development build, verify the
+original Lead, bridge and independent worker before Start. Test Stop,
+withdrawal and a second browser. Pause the last permit read and submit a
+controlled warning from a second worker. Check for zero sends, a held
+Job and no retry. Independent stores cannot recall a submission already
+in flight. Keep practice separate and preserve any disputed claims.
+
 ## December 20, 2026 — Consent timing and private office review
 
 **Source tested.** The demo owner now binds consent to both the exact

@@ -124,15 +124,34 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
 
   // A separate, revocable authorization is required even if the route exists.
   // Neither an active tablet session nor the managed GET grant can supply it.
-  async function requirePermit(signal = AbortSignal.timeout(timeoutMs), dispatch = false) {
-    requireHost();
-    signal.throwIfAborted();
-    const rows = await bounded(() => readPermit(Object.freeze({ ...selector }), signal, dispatch), timeoutMs);
-    signal.throwIfAborted();
-    requireHost();
-    const at = now();
-    check(Number.isSafeInteger(at) && at >= opensAt && at < expiresAt && at < readback.connection.expiresAt
-      && Array.isArray(rows) && rows.length === 1 && isDeepStrictEqual(rows[0], permit));
+  async function requirePermit(signal = AbortSignal.timeout(timeoutMs), dispatch = false, checkVeto) {
+    const ref = Object.freeze({ ...selector });
+    const limit = Math.min(expiresAt, readback.connection.expiresAt);
+    let previous = opensAt;
+    let deadline = performance.now() + timeoutMs;
+    function remaining() {
+      signal.throwIfAborted();
+      requireHost();
+      const at = now();
+      const tick = performance.now();
+      check(Number.isSafeInteger(at) && at >= previous && at < limit && tick < deadline);
+      previous = at;
+      deadline = Math.min(deadline, tick + (limit - at));
+      return Math.ceil(deadline - tick);
+    }
+    async function confirm() {
+      const rows = await bounded(() => readPermit(ref, signal, dispatch), remaining());
+      remaining();
+      check(Array.isArray(rows) && rows.length === 1 && isDeepStrictEqual(rows[0], permit));
+    }
+    await confirm();
+    if (checkVeto) {
+      // Recheck withdrawal and, for dispatch, tablet Stop exactly once.
+      // All three reads share the original deadline. Each store can prove
+      // only its own last observation, never an atomic cross-store decision.
+      await bounded(checkVeto, remaining());
+      await confirm();
+    }
   }
 
   async function request(packet, recheck, beforePost) {
