@@ -854,20 +854,31 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         await stopFinalIntake(key);
         return 'hold';
       }
-      let qualify;
-      try { qualify = prepareIntake(payload); }
+      let submitted;
+      try { submitted = prepareIntake(payload); }
       catch {
         await stopFinalIntake(key, true);
         return 'hold';
       }
-      const plan = progress ? (await recover(key, null, true)).plan : restoreCall(key);
+      const sealCallback = number => seal('callback', key, number);
+      let plan;
+      try { plan = progress ? (await recover(key, null, true)).plan : restoreCall(key); }
+      catch {
+        // A route outage must not erase a signed correction. Compare the
+        // authenticated original without allowing either version to settle.
+        if (progress) {
+          const original = await progress.load(key, 'intake');
+          if (original && !submitted.matches(original, sealCallback)) await stopFinalIntake(key);
+        }
+        return 'hold';
+      }
       const created = step(key, 'call.conversation.created');
       check(created && !step(key, 'blocked') && step(key, 'started')?.conversation === created.conversation);
       // Only the independent final confirmation can supply a durable phone
       // number. An earlier correction stays out of both the journal and mail.
       const previous = step(key, 'intake');
-      const { callbackNumber, ...details } = qualify(plan);
-      const fields = { ...details, callbackRef: seal('callback', key, callbackNumber) };
+      const { callbackNumber, ...details } = submitted.qualify(plan);
+      const fields = { ...details, callbackRef: sealCallback(callbackNumber) };
       if (previous && JSON.stringify(previous) !== JSON.stringify(fields)) {
         await vetoIntake(key, step(key, 'call.initiated').identity);
         return 'conflict';

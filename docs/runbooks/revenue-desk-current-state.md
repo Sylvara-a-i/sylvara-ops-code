@@ -1,5 +1,19 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Protect a request during recovery
+
+**Source tested.** The demo owner reproduced a stale notification when
+a signed correction arrived during a route lookup outage. Changes to the
+address, callback or service now stop the original across workers. A
+matching retry still resolves once. The linked tablet can also recheck
+the same request if it appears before the sender records its claim.
+This reads stored status without sending or scanning an inbox.
+
+**Held.** Run the [correction checks](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#sensitive-intake-stop)
+on an approved route and verify the tablet before and after a controlled
+delivery. A demo alias observation cannot establish office receipt.
+Keep the existing private practice deployment isolated.
+
 ## December 20, 2026 — Open the exact issued summary after restart
 
 **Source tested.** The reporting owner extended the [private owner viewer](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#open-the-published-edition-in-the-private-owner-viewer)
