@@ -1,5 +1,18 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Stop a stale request after an invalid correction
+
+**Source tested.** The demo owner reproduced a stale address after a
+signed ZIP correction. [Final intake](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#sensitive-intake-stop)
+now checks the submitted facts before route recovery. A verified invalid
+replacement holds the previous intake across workers. A rejected first
+answer remains correctable. Duplicate valid submissions and untrusted
+input cannot revoke the original merely because the route is unavailable.
+
+**Held.** Qualify corrected and rejected readbacks, shared storage, the
+independent call monitor and one controlled delivery on the approved
+route. Reconcile any prior dispatch. Do not send a second notification.
+
 ## December 20, 2026 — Verify a separate internal report summary
 
 **Source tested.** The reporting owner added an [internal release check](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#publish-one-reviewed-summary-for-internal-development-qa).

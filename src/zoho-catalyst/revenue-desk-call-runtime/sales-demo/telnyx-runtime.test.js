@@ -4896,6 +4896,101 @@ test('a project mismatch or missing send role cannot consume a fresh notificatio
   assert.equal([...f.provider.rows.values()].some(row => row.KIND === 'notification'), false);
 });
 
+test('an authenticated invalid replacement stops a staged intake across workers without retaining the correction', async t => {
+  for (const change of [{ zip: '00012' }, { service_address: undefined }, { requested_action: 'dispatch' }]) {
+    const { f, device, link } = await separateWorkers(t);
+    const rejected = f.tool({ ...change, issue: 'Discard this replacement' });
+    const original = f.tool();
+    assert.equal(await f.cold().tool(original), 'waiting');
+    const peer = f.cold();
+    assert.equal(await peer.tool(rejected), 'hold');
+    assert.doesNotMatch(JSON.stringify(peer.rows('DemoVoiceSteps')), /Discard this replacement/);
+    assert.equal(await f.cold().tool(original), 'hold');
+    assert.equal(await f.cold().receive(f.ended()), 'hold');
+    const hangup = f.hangup();
+    for (let i = 0; i < 2; i++) assert.equal(await f.cold().receive(hangup), 'hold');
+    await assert.rejects(f.cold().tablet.readResult(device.scope, link));
+    assert.equal(f.state.submitted.length, 0);
+    assert.ok(!f.provider.state.attempts.some(kind => ['request', 'notification', 'submission'].includes(kind)));
+  }
+});
+
+test('invalid first input can be corrected and untrusted replacements cannot veto the final intake', async t => {
+  const { f, next } = await separateWorkers(t);
+  const invalid = { zip: '00012' };
+  assert.equal(await f.cold().tool(f.tool(invalid)), 'hold');
+  assert.equal(await f.cold().tool(f.tool({ service_address: undefined })), 'hold');
+  assert.equal(await f.cold().tool(f.tool()), 'waiting');
+  const tampered = f.tool(invalid);
+  tampered.body = Buffer.concat([tampered.body, Buffer.from(' ')]);
+  const before = f.provider.state.attempts.length;
+  for (const packet of [tampered, f.tool(invalid, 'wrong'), f.tool({ ...invalid, visit_ref: '0'.repeat(64) }),
+    f.tool({ ...invalid, destination: 'other' }), f.tool({ zip: undefined }, 'wrong')]) {
+    assert.equal(await f.cold().tool(packet), 'hold');
+  }
+  assert.equal(f.provider.state.attempts.length, before);
+  await next(f.ended(), 'waiting');
+  await next(f.hangup(), 'created');
+  assert.equal(f.state.submitted.length, 1);
+});
+
+test('a route lookup outage cannot hide a bad replacement or turn a valid replay into a veto', async t => {
+  for (const invalid of [true, false]) {
+    const { f, device, next } = await separateWorkers(t);
+    assert.equal(await f.cold().tool(f.tool()), 'waiting');
+    const readApproval = device.state.readApproval;
+    device.state.readApproval = () => [];
+    if (invalid) f.provider.state.rejectKind = 'call_progress';
+    assert.equal(await f.cold().tool(f.tool(invalid ? { zip: '00012' } : {})), 'hold');
+    delete f.provider.state.rejectKind;
+    device.state.readApproval = readApproval;
+    await next(f.ended(), invalid ? 'hold' : 'waiting');
+    await next(f.hangup(), invalid ? 'hold' : 'created');
+    assert.equal(f.state.submitted.length, invalid ? 0 : 1);
+  }
+});
+
+test('two competing intake writers retain a shared stop when the conflict record cannot be stored', async t => {
+  const { f, device, link, next } = await separateWorkers(t);
+  const effects = f.provider.open();
+  let winner, blocks = 0;
+  const late = f.cold({}, {
+    async recordProgress(input, signal) {
+      if (input.stage === 'intake') winner = await f.cold().tool(f.tool());
+      if (input.stage === 'blocked') {
+        blocks++;
+        throw new Error('block storage unavailable');
+      }
+      return effects.recordProgress(input, signal);
+    },
+  });
+  assert.equal(await late.tool(f.tool({ issue: 'Different fictional problem' })), 'hold');
+  assert.equal(winner, 'waiting');
+  assert.equal(blocks, 1);
+  await next(f.ended(), 'hold');
+  await next(f.hangup(), 'hold');
+  await assert.rejects(f.cold().tablet.readResult(device.scope, link));
+  assert.equal(f.state.submitted.length, 0);
+  assert.ok(!f.provider.state.attempts.includes('request'));
+});
+
+test('an invalid address correction during the notification claim prevents the original send', async t => {
+  const { f, device, link, next } = await separateWorkers(t);
+  assert.equal(await f.cold().tool(f.tool()), 'waiting');
+  await next(f.ended(), 'waiting');
+  f.provider.state.pauseAction = 'notification';
+  let correction;
+  f.provider.state.pauseCommand = async () => {
+    correction = await f.cold().tool(f.tool({ zip: '00012' }));
+  };
+  const terminal = f.hangup();
+  assert.equal(await f.cold().receive(terminal), 'hold');
+  assert.equal(correction, 'hold');
+  assert.equal(await f.cold().receive(terminal), 'hold');
+  assert.equal(f.state.submitted.length, 0);
+  await assert.rejects(f.cold().tablet.readResult(device.scope, link));
+});
+
 test('a cold tablet never sends or publishes details after a competing intake or damaged progress', async t => {
   const { f, device, link } = await separateWorkers(t);
   await f.cold().tool(f.tool());

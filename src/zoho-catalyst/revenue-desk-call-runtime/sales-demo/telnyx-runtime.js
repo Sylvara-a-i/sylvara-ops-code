@@ -5,7 +5,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { isDeepStrictEqual } = require('node:util');
 const { check } = require('./ledger');
 const { lineKey, variables, evidenceDigest, exact } = require('./evidence');
-const { authenticateTool, intake } = require('./telnyx-intake');
+const { authenticateTool, prepareIntake, IncompleteIntake } = require('./telnyx-intake');
 const { createTelnyxWire } = require('./telnyx-wire');
 const { createTelnyxCallIndex } = require('./telnyx-call-index');
 const { projectTelnyxUsage } = require('./telnyx-usage');
@@ -439,7 +439,10 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     }
   }
 
-  async function stopFinalIntake(key) {
+  async function stopFinalIntake(key, onlyIfStaged = false) {
+    // The first invalid answer can still be corrected. A later invalid
+    // answer must revoke the earlier one, even during a route read outage.
+    if (onlyIfStaged && !(progress ? await progress.load(key, 'intake') : step(key, 'intake'))) return;
     if (!progress) {
       const plan = restoreCall(key);
       const mapping = ledger.admissions(plan).find(key)?.mapping;
@@ -453,12 +456,17 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
     // withdrawn tablet approval. No fresh permission to settle is needed.
     const { answer, legRef } = await originalAnswer(null, key);
     await progress.requireWarningTarget(key, answer, legRef);
+    await vetoIntake(key, answer.identity);
+  }
+
+  async function vetoIntake(key, identity) {
+    if (!progress) return blockLocal(key);
     // A cold worker has no SQLite call row. Neither a missing cache nor a
     // failed stop of the physical leg may suppress the shared veto. Never
     // retry an uncertain block insert. Close the session separately.
     await Promise.allSettled([
       progress.save(key, 'blocked', true).catch(() => effects.stopCall(key)),
-      effects.stopCall('call_' + answer.identity, key),
+      effects.stopCall('call_' + identity, key),
       Promise.resolve().then(() => { if (voice.find(key)) blockLocal(key); }),
     ]);
   }
@@ -832,7 +840,13 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
   async function tool(request) {
     let stagedKey;
     try {
-      const payload = authenticateTool(wire.verifyTool(request), toolSecret);
+      let payload;
+      try { payload = authenticateTool(wire.verifyTool(request), toolSecret); }
+      catch (error) {
+        if (!(error instanceof IncompleteIntake)) throw error;
+        await stopFinalIntake('call_' + error.visitRef, true);
+        return 'hold';
+      }
       const key = 'call_' + payload.visit_ref;
       // The tool is for the final readback only. A signed negative answer
       // must also invalidate an earlier positive result on another worker.
@@ -840,16 +854,22 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
         await stopFinalIntake(key);
         return 'hold';
       }
+      let qualify;
+      try { qualify = prepareIntake(payload); }
+      catch {
+        await stopFinalIntake(key, true);
+        return 'hold';
+      }
       const plan = progress ? (await recover(key, null, true)).plan : restoreCall(key);
       const created = step(key, 'call.conversation.created');
       check(created && !step(key, 'blocked') && step(key, 'started')?.conversation === created.conversation);
       // Only the independent final confirmation can supply a durable phone
       // number. An earlier correction stays out of both the journal and mail.
-      const { callbackNumber, ...details } = intake(plan, payload);
-      const fields = { ...details, callbackRef: seal('callback', key, callbackNumber) };
       const previous = step(key, 'intake');
+      const { callbackNumber, ...details } = qualify(plan);
+      const fields = { ...details, callbackRef: seal('callback', key, callbackNumber) };
       if (previous && JSON.stringify(previous) !== JSON.stringify(fields)) {
-        await block(key);
+        await vetoIntake(key, step(key, 'call.initiated').identity);
         return 'conflict';
       }
       stagedKey = key;
@@ -862,7 +882,7 @@ function createTelnyxRuntime({ config, ledger, plans, restore, refreshReceipt })
       // An authenticated tool can be the final input. A contradictory final
       // read must stop this call just as it would on a terminal webhook.
       if (stagedKey && !(error instanceof PendingRead || error instanceof EffectPending)) {
-        await block(stagedKey);
+        await vetoIntake(stagedKey, step(stagedKey, 'call.initiated').identity);
       }
       return 'hold';
     }

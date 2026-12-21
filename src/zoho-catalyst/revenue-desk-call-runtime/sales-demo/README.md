@@ -1489,6 +1489,17 @@ with different capitalization, a near match and conflicting ZIP codes.
 Expect one request for the first case, an unsupported service for the
 second and no accepted intake for the third.
 
+Repeat the ZIP mismatch **after** a valid intake on a different worker.
+Also omit a required answer, interrupt the route lookup and submit a
+conflicting correction during the notification claim. A first malformed
+submission can be corrected. A signed replacement with an unambiguous
+call reference and known fields must prevent use of the superseded intake.
+Verify the shared stop independently after restart. No later worker may
+send or display the earlier request. If a submission was already in flight,
+preserve its claim and reconcile it privately. A stop cannot recall mail.
+Repeat with a valid duplicate during a route outage. The temporary read
+failure alone must never veto a matching submission.
+
 Only a signed tool request with the correct credential, preset reference and
 matching admitted assistant start can stop intake. A warning may arrive before
 the conversation creation event, during a delayed start reply or while the

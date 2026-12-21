@@ -10,6 +10,15 @@ const { displayName, normalizedIntake } = require('../launch-catch-handoff');
 const fields = Object.freeze(['caller_name', 'customer_type', 'callback_number', 'callback_confirmed',
   'service_address', 'zip', 'service', 'issue', 'urgency', 'summary', 'requested_action', 'sensitive_data_detected']);
 
+// Only a unique, authenticated reference can put an earlier submission
+// on hold. Do not carry any of the rejected answers into error handling.
+class IncompleteIntake extends Error {
+  constructor(ref) {
+    super('Incomplete final intake');
+    Object.defineProperty(this, 'visitRef', { value: ref });
+  }
+}
+
 function authenticateTool({ body, headers }, toolSecret) {
   check(Buffer.isBuffer(body) && body.length <= 4096 && headers instanceof Headers
     && headers.get('content-type')?.split(';')[0].trim() === 'application/json');
@@ -30,11 +39,14 @@ function authenticateTool({ body, headers }, toolSecret) {
   if (payload.sensitive_data_detected === true || payload.callback_confirmed === false) {
     return { visit_ref: payload.visit_ref, stop: true };
   }
+  if (names.length !== fields.length + 1) throw new IncompleteIntake(payload.visit_ref);
   exact(payload, ['visit_ref', ...fields]);
   return payload;
 }
 
-function intake(plan, input) {
+// Validate the submitted facts before a route read can fail. Only the
+// recovered, approved plan can determine service fit and the next action.
+function prepareIntake(input) {
   check(input.sensitive_data_detected === false && input.callback_confirmed === true
     && ['new', 'existing'].includes(input.customer_type)
     && ['routine', 'urgent'].includes(input.urgency)
@@ -54,20 +66,27 @@ function intake(plan, input) {
   screenText(requested);
   check(!/\p{Nd}/u.test(name)
     && servicePattern.test(requested) && zipPattern.test(zip) && address.endsWith(' ' + zip));
-  // Spoken labels have no reliable capitalization. Resolve only one
-  // configured label, before comparing duplicate submissions or saving it.
-  const matches = plan.services.filter(label => label.toLowerCase() === requested.toLowerCase());
-  check(matches.length <= 1);
-  const service = matches[0] ?? requested;
   const details = normalizedIntake({ issue: clean(input.issue, 240), serviceAddress: address,
     callbackNumber: input.callback_number });
-  const fit = !matches.length ? 'unsupported_service'
-    : !plan.serviceArea.includes(zip) ? 'out_of_area' : 'in_area';
-  const action = input.urgency === 'urgent' ? 'urgent_unresolved'
-    : fit !== 'in_area' ? 'outside_scope'
-      : input.requested_action === 'callback' ? 'internal_review' : 'no_callback';
-  return { ...details, callerName: name, customerType: input.customer_type, service,
-    urgency: input.urgency, fit, summary: clean(input.summary, 160), action, requestedAction: input.requested_action };
+  const { customer_type: customerType, urgency, requested_action: requestedAction } = input;
+  const summary = clean(input.summary, 160);
+  return function qualify(plan) {
+    // Spoken labels have no reliable capitalization. Resolve only one
+    // configured label, before comparing duplicate submissions or saving it.
+    const matches = plan.services.filter(label => label.toLowerCase() === requested.toLowerCase());
+    check(matches.length <= 1);
+    const service = matches[0] ?? requested;
+    const fit = !matches.length ? 'unsupported_service'
+      : !plan.serviceArea.includes(zip) ? 'out_of_area' : 'in_area';
+    const action = urgency === 'urgent' ? 'urgent_unresolved'
+      : fit !== 'in_area' ? 'outside_scope'
+        : requestedAction === 'callback' ? 'internal_review' : 'no_callback';
+    return { ...details, callerName: name, customerType, service, urgency, fit, summary, action, requestedAction };
+  };
 }
 
-module.exports = { authenticateTool, intake, fields };
+function intake(plan, input) {
+  return prepareIntake(input)(plan);
+}
+
+module.exports = { authenticateTool, intake, fields, IncompleteIntake, prepareIntake };
