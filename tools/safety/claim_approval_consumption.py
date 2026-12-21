@@ -18,9 +18,10 @@ import stat
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, NoReturn, Sequence
+from typing import Any, Iterator, Mapping, NoReturn, Sequence
 
 
 SCHEMA = "sylvara.local-approval-consumption-ledger.v2"
@@ -936,6 +937,78 @@ class _DirectoryAnchor:
     windows: bool
 
 
+_CLAIM_WAIT_MS = 30_000
+
+
+@contextmanager
+def _claim_guard(anchor: _DirectoryAnchor) -> Iterator[None]:
+    """Keep cooperating claimants out of each other's journal inspection.
+
+    SQLite serializes the transaction, but the file and permission checks on
+    either side can otherwise see a journal mid-creation or mid-removal. This
+    lock never proves trust or ownership. Keep every ledger check in place.
+    """
+    if not anchor.windows:
+        try:
+            import fcntl
+
+            deadline = time.monotonic() + _CLAIM_WAIT_MS / 1000
+            while True:
+                try:
+                    fcntl.flock(anchor.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        _fail(UnsafeLedger)
+                    time.sleep(0.01)
+        except (ImportError, OSError):
+            _fail(UnsafeLedger)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(anchor.handle, fcntl.LOCK_UN)
+            except OSError:
+                _fail(UnsafeLedger)
+        return
+
+    from ctypes import wintypes
+
+    # Bind the transient mutex to the volume and directory file ID across
+    # sessions. Do not put a private path or an approval in the object name.
+    identity = hashlib.sha256(repr(anchor.identity).encode("ascii")).hexdigest()
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexExW.argtypes = [
+        wintypes.LPVOID, wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD
+    ]
+    kernel.CreateMutexExW.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.ReleaseMutex.argtypes = kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.ReleaseMutex.restype = kernel.CloseHandle.restype = wintypes.BOOL
+    synchronize, modify = 0x00100000, 0x0001
+    handle = kernel.CreateMutexExW(
+        None, "Global\\SylvaraLedger-" + identity, 0, synchronize | modify
+    )
+    if not handle:
+        _fail(UnsafeLedger)
+    try:
+        result = kernel.WaitForSingleObject(handle, _CLAIM_WAIT_MS)
+        acquired, abandoned = 0, 0x80
+        try:
+            if result != acquired:
+                _fail(UnsafeLedger)
+            yield
+        finally:
+            # WAIT_ABANDONED also transfers ownership. Release it without
+            # attempting to recover or consume an uncertain operation.
+            if result in (acquired, abandoned) and not kernel.ReleaseMutex(handle):
+                _fail(UnsafeLedger)
+    finally:
+        if not kernel.CloseHandle(handle):
+            _fail(UnsafeLedger)
+
+
 def _windows_handle_identity(handle: int) -> tuple[int, ...]:
     from ctypes import wintypes
 
@@ -1336,26 +1409,27 @@ def _claim_approval_consumption(
     anchor = _open_directory_anchor(ledger)
     outcome: str | None = None
     try:
-        _verify_directory_identity(ledger, anchor)
-        _validate_ledger_contents(ledger, database_required=False)
-        database, created_database = _ensure_database_file(ledger, anchor)
-        _validate_storage_file(database, allow_empty=True)
-        outcome = _transactional_claim(
-            database,
-            validated_digest,
-            validated_authority,
-            allow_initialize=created_database,
-        )
-        _fsync_directory(anchor)
-        _validate_storage_file(database, allow_empty=False)
-        _validate_ledger_contents(ledger, database_required=True)
+        with _claim_guard(anchor):
+            try:
+                _verify_directory_identity(ledger, anchor)
+                _validate_ledger_contents(ledger, database_required=False)
+                database, created_database = _ensure_database_file(ledger, anchor)
+                _validate_storage_file(database, allow_empty=True)
+                outcome = _transactional_claim(
+                    database,
+                    validated_digest,
+                    validated_authority,
+                    allow_initialize=created_database,
+                )
+                _fsync_directory(anchor)
+                _validate_storage_file(database, allow_empty=False)
+                _validate_ledger_contents(ledger, database_required=True)
+            finally:
+                # Verify identity even after a database error, before a peer
+                # can start its own inspection.
+                _verify_directory_identity(ledger, anchor)
     finally:
-        try:
-            # Verify the anchored identity even after a database error. A path
-            # swap must never be masked as an ordinary retryable failure.
-            _verify_directory_identity(ledger, anchor)
-        finally:
-            _close_directory_anchor(anchor)
+        _close_directory_anchor(anchor)
 
     if outcome == ALREADY_CONSUMED:
         _fail(ApprovalAlreadyConsumed)
