@@ -289,12 +289,12 @@ function stopForm(base, proof) {
   return `<form method="post" action="${base}/stop">${proofField(proof)}<button class="stop" type="submit">Stop visit</button></form>`;
 }
 
-function configuration(visit, base, proof, end, setupMs) {
+function configuration(visit, base, proof, end, requestUrl, setupMs) {
   return `<section class="card"><div class="heading"><h2>Visit details</h2>
     <span class="tag">Ends ${escape(time(end))}</span></div>
     ${facts([['Business', visit.companyName], ['Hours', visit.hours], ['Services', visit.services.join(', ')],
       ['Service ZIP codes', visit.serviceArea.join(', ')], ...elapsed('Prepare to Start · server', setupMs)])}
-    <div class="actions"><a class="button" href="${base}/request">View request</a>
+    <div class="actions"><a class="button" href="${requestUrl}">View request</a>
       ${stopForm(base, proof)}
     </div></section>`;
 }
@@ -449,7 +449,8 @@ function channelAttribute(name, revision) {
 
 // Authentication, record ownership and receipt verification belong to the
 // host. Never fall back from an empty visit to a standalone synthetic record.
-function renderTablet({ page, basePath = '', proof, officeProof, displayRef, checkRef, receiptRef, assignmentPath, managePath, hasReader, visit, closed, request,
+function renderTablet({ page, basePath = '', proof, officeProof, displayRef, checkRef, receiptRef, visitPaths,
+  assignmentPath = visitPaths?.request, managePath = visitPaths?.prepare, hasReader, visit, closed, request,
   delivery, notice, setupMs, hangupAt, pendingHangupAt, assignment, linkedUntil, visitRevision, previousRevision,
   leadReview, leadDefaults, leadProof, leadUntil, leadRef, reviewPath, serviceChoices, now = Date.now() }) {
   const review = page === 'lead-review';
@@ -457,6 +458,13 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
     || (!Object.hasOwn(pages, page) && page !== 'display' && !review) || !instant(now)) throw new Error('Tablet view unavailable.');
   const base = basePath.replace(/\/$/, '');
   const display = page === 'display';
+  function pageUrl(name) {
+    if (visitPaths === undefined || name === 'sample') return base + '/' + name;
+    const path = visitPaths[name];
+    const route = typeof path === 'string' && /^\/([a-z]+)\/[a-f0-9]{64}$/.exec(path);
+    if (!route || route[1] !== (name === 'prepare' ? 'manage' : name)) throw new Error('Visit navigation unavailable.');
+    return base + path;
+  }
   const end = visit?.expiresAt ?? visit?.activeUntil;
   const linked = ['request', 'display', 'operations'].includes(page)
     && (assignment === 'linked' || assignment === 'waiting');
@@ -476,7 +484,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   const assignmentUrl = active && page === 'request' && hasReader === true && assignment === 'unassigned' && !request
     && typeof assignmentPath === 'string' && /^\/request\/[a-f0-9]{64}$/.test(assignmentPath)
     ? base + assignmentPath : undefined;
-  const manage = active && page === 'request' && typeof managePath === 'string' && /^\/manage\/[a-f0-9]{64}$/.test(managePath)
+  const manage = active && !display && typeof managePath === 'string' && /^\/manage\/[a-f0-9]{64}$/.test(managePath)
     ? base + managePath : undefined;
   // Back from Clean display can restore an already blanked Request.
   // Without a pending, visit-bound GET, offer only explicit navigation
@@ -498,13 +506,13 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
       + requestPanel(request, delivery, now, 'Example callback');
   } else if (page === 'operations') {
     body = introduction('Internal only', 'Operations', 'Only the current visit is shown.' + routing)
-      + (active ? `<div class="split">${configuration(visit, base, proof, end, setupMs)}
+      + (active ? `<div class="split">${configuration(visit, base, proof, end, pageUrl('request'), setupMs)}
           ${request ? deliveryPanel(delivery, now, { base, proof: officeProof, hangupAt }) : emptyRequest(assignment, true, pendingMs)}</div>`
         : `<section class="card"><h2>No active visit</h2><a href="${base}/prepare">Prepare a visit</a></section>`)
-      + `<div class="actions"><a href="${base}/proof">Storage proof</a>Historical test only</div>`;
+      + `<div class="actions"><a href="${pageUrl('proof')}">Storage proof</a>Historical test only</div>`;
   } else if (page === 'prepare') {
     body = active ? introduction('Active setup', visit.companyName, 'Stop this visit before changing its details.' + routing)
-      + configuration(visit, base, proof, end) : prepare(base, proof, closed, leadDefaults, reviewPath);
+      + configuration(visit, base, proof, end, pageUrl('request')) : prepare(base, proof, closed, leadDefaults, reviewPath);
   } else if (active) {
     const link = typeof displayRef === 'string' && /^[0-9a-f]{64}$/.test(displayRef)
       ? `<a class="button" href="${base}/display/${displayRef}">Clean display</a>` : '';
@@ -528,7 +536,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   }
   const nav = display || business || page === 'sample' ? '' : '<nav aria-label="Revenue Desk">' + Object.entries(pages)
     .filter(([path]) => path !== 'proof').map(([path, label]) =>
-    `<a href="${base}/${path}"${page === path ? ' aria-current="page"' : ''}>${label}</a>`).join('') + '</nav>';
+    `<a href="${pageUrl(path)}"${page === path ? ' aria-current="page"' : ''}>${label}</a>`).join('') + '</nav>';
   const status = notice && !display && page !== 'sample' ? `<p role="status" class="warning">${escape(notice)}</p>` : '';
   const privatePage = review ? ' data-business-review="Review closed. Reopen the selected Lead in Zoho CRM."'
     : business ? ' data-business-setup' : active && linked ? ' data-linked' : '';

@@ -829,7 +829,7 @@ test('native visit transitions survive restart, reject old controls and isolate 
   const first = await cleanLink(s);
   assert.match((await s.visit(first)).body, /Seabird Plumbing/);
   const ops = await s.visit('/operations');
-  assert.match(ops.body, /href="\/server\/demo_operator\/proof">Storage proof<\/a>Historical test only/);
+  assert.match(ops.body, /href="\/server\/demo_operator\/proof\/[a-f0-9]{64}">Storage proof<\/a>Historical test only/);
   assert.match(ops.body, /Seabird/);
   assert.equal((await s.visit('/stop', { proof: ops.token })).statusCode, 303);
   assert.match((await s.visit(first)).body, /No active visit/);
@@ -1033,8 +1033,10 @@ function revise(row, change) {
 // looking for those digits. Check all other leaks against the raw page.
 function assertNoRequest(html, otherLeaks) {
   assert.doesNotMatch(html, otherLeaks);
-  const opaque = /( href="\/server\/demo_operator\/display\/| data-(?:watch|clear)="|<input type="hidden" name="proof" value=")[a-f0-9]{64}"/g;
-  const content = html.replace(opaque, '$1"');
+  const content = html
+    .replace(/( href="\/server\/demo_operator\/(?:display|manage|request|operations|proof)\/)[a-f0-9]{64}"/g, '$1"')
+    .replace(/( data-(?:manage|return-to)="\/server\/demo_operator\/manage\/)[a-f0-9]{64}"/g, '$1"')
+    .replace(/( data-(?:watch|clear)="|<input type="hidden" name="proof" value=")[a-f0-9]{64}"/g, '$1"');
   assert.doesNotMatch(content, /0109/);
 }
 
@@ -1044,9 +1046,15 @@ test('callback privacy checks distinguish opaque controls from leaked digits', (
   const other = /Slow drain|check-office/;
   assertNoRequest(control + '<body data-watch="' + ref + '" data-clear="' + ref + '">'
     + '<input type="hidden" name="proof" value="' + ref + '">', other);
+  for (const page of ['manage', 'request', 'operations', 'proof']) {
+    assertNoRequest('<a href="/server/demo_operator/' + page + '/' + ref + '">', other);
+  }
+  const manage = '/server/demo_operator/manage/' + ref;
+  assertNoRequest('<body data-manage="' + manage + '" data-return-to="' + manage + '">', other);
   for (const leak of ['0109', '+12025550109', 'Slow drain', 'check-office',
     '<span title="' + ref + '">', '<span data-href="/server/demo_operator/display/' + ref + '">',
-    '<a href="/server/demo_operator/display/0109">']) {
+    '<a href="/server/demo_operator/display/0109">', '<a href="/server/demo_operator/unknown/' + ref + '">',
+    '<body data-manage="/server/demo_operator/manage/0109">']) {
     assert.throws(() => assertNoRequest(control + leak, other), { code: 'ERR_ASSERTION' });
   }
   assert.throws(() => assertNoRequest(control, /href=/), { code: 'ERR_ASSERTION' });
@@ -1125,6 +1133,58 @@ test('Request can confirm Stop but its old tab cannot manage, view or stop a rep
     assert.doesNotMatch((await s.visit(clean)).body, /Beacon|Harbor|<form/);
     assert.match((await s.visit(next.headers.Location)).body, /Beacon Plumbing/);
     assert.equal(s.writes, 3);
+  }
+});
+
+test('active navigation stays on the original visit even when a tab misses Stop and the next Start', async () => {
+  for (const linked of [false, true]) {
+    const s = linked ? await officeVisit() : setup();
+    if (!linked) await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
+    const first = await s.visit('/request');
+    const { path, proof } = requestControls(first);
+    const controls = page => Object.fromEntries([...page.body.matchAll(/<a [^>]*href="([^"]+)"[^>]*>([^<]+)<\/a>/g)]
+      .map(([, href, label]) => [label, href]));
+    const menu = controls(first);
+    const setupPage = await s.visit(path);
+    const ops = await s.visit(menu.Operations);
+    const storage = await s.visit(controls(ops)['Storage proof']);
+    assert.match(storage.body, /Fictional slow drain/);
+    assert.doesNotMatch(storage.body, /Harbor|Confirmed callback|<form/);
+    const original = [first, setupPage, ops, storage];
+    for (const page of original) {
+      const links = controls(page);
+      assert.equal(links.Visit, path);
+      assert.equal(links.Request, menu.Request);
+      assert.equal(links.Operations, menu.Operations);
+      assert.equal(links['Sample report'], '/server/demo_operator/sample');
+      if (page === setupPage || page === ops) assert.equal(links['View request'], menu.Request);
+      if (page !== storage) assert.ok(page.body.includes('data-return-to="' + path + '"'));
+    }
+    const routes = [menu.Visit, menu.Request, menu.Operations, controls(ops)['Storage proof']];
+    for (const url of routes) {
+      assert.equal((await s.visit(url)).statusCode, 200);
+      assert.equal((await s.visit(url, undefined, { cookie: '' })).statusCode, 409);
+    }
+    assert.equal((await s.visit(menu.Request.replace('/request/', '/operations/'))).statusCode, 409);
+    const stopped = await s.visit('/stop', { proof });
+    const idle = await s.visit(stopped.headers.Location);
+    assert.equal(controls(idle).Operations, '/server/demo_operator/operations');
+    const next = await s.visit('/start', { ...sample, companyName: 'Beacon Plumbing', proof: idle.token });
+    assert.equal(next.statusCode, 303);
+    for (const url of routes) {
+      const stale = await s.visit(url);
+      assert.equal(stale.statusCode, 409);
+      assert.doesNotMatch(stale.body, /Beacon|Harbor|<form|<nav|href=/);
+    }
+    const example = await s.visit(menu['Sample report']);
+    assert.match(example.body, /Sample Seven-Day Report/);
+    assert.doesNotMatch(example.body, /Beacon|Harbor|<nav|href=/);
+    const current = controls(await s.visit('/prepare'));
+    assert.equal(current.Request, next.headers.Location);
+    assert.match((await s.visit(current.Request)).body, /Beacon Plumbing/);
+    assert.match((await s.visit(current.Operations)).body, /Beacon Plumbing/);
+    assert.equal(s.writes, 3);
+    if (linked) assert.deepEqual(s.calls, []);
   }
 });
 

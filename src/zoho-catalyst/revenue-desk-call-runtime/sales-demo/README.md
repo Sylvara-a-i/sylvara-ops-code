@@ -13,6 +13,15 @@ The local composition has a disabled Telnyx candidate and separate historical Re
 3. **To present** open Request and choose Clean display. It hides the controls while the operator stays signed in. Keep the device in your hands. The display link requires both the original browser cookie and the same active visit. A hidden display clears its details. Refresh it to recheck that visit. After stopping A and starting B, reopening A's old display must show a closed screen. A generic display bookmark cannot select a company.
 4. **To finish** return to Request. Check the business and visit end time and tap **Stop visit** once. Confirm Operations shows no active visit. If the form is stale or the outcome is uncertain, reopen the landing page from the bookmark. Check Operations and the stored revisions before doing anything else. Storage proof and the sample report are separate examples and never stand in for a current request.
 
+**When switching companies** leave a copy of A's Request screen open in
+a separate tab. After stopping A and starting B, try A's Visit, Request,
+Operations, View request and Storage proof links. Include Back and tab
+restoration with tab notifications unavailable. The old links must refuse
+access without showing B's name, request or Stop control. Only the
+deliberately reopened landing bookmark should select the current visit.
+Test the same links during A to verify they work before Stop. The sample
+report remains independent of either visit.
+
 **When the request view expires** choose **Open Prepare** on the operator
 screen. A shorter phone window can close while the visit is still active.
 The link rechecks that same visit and cannot stop it, open a replacement,

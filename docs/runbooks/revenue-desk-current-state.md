@@ -1,5 +1,20 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Keep iPad navigation on the original visit
+
+**Demo owner.** A stale tab could open the next business through the
+menu and obtain its Stop control. The active menu, request shortcut,
+storage example and recovery links now verify the same signed-in
+operator, browser and visit revision. The independent landing bookmark
+still opens the current state. Tests exercised both practice and linked
+visits without relying on messages between tabs.
+
+**Hosted verification.** Check the [two-company sequence](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#rehearse-an-assisted-visit)
+after installing the reviewed practice package. Preserve the prior
+archive and journal. A failed link must reveal neither business.
+Opening a saved screen or using Back must never submit a form.
+Physical iPad timing and telephone qualification remain separate.
+
 ## December 20, 2026 — Independent office delivery
 
 **Free-test owner.** The [office reader](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#reconcile-office-delivery)

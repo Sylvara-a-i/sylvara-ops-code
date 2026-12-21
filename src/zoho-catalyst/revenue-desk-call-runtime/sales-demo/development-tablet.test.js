@@ -605,6 +605,29 @@ test('Request expires to a manual visit check, discarding any pending assignment
   }
 });
 
+test('operator re-entry without tab messaging keeps visit links and leaves the sample independent', () => {
+  const { open } = browser();
+  const visitPaths = { prepare: '/manage/' + 'a'.repeat(64), request: '/request/' + 'b'.repeat(64),
+    operations: '/operations/' + 'c'.repeat(64), proof: '/proof/' + 'd'.repeat(64) };
+  const options = { visitPaths, assignment: 'linked', linkedUntil: now + 5000 };
+  for (const page of ['prepare', 'operations', 'request']) {
+    const tab = open(page, options, null);
+    assert.doesNotMatch(tab.html, /href="[^"]*\/(?:prepare|request|operations|proof)"/);
+    assert.ok(tab.html.includes('href="' + basePath + '/sample"'));
+    tab.leave();
+    tab.restore();
+    assert.equal(tab.body.children[1].href, basePath + visitPaths.prepare);
+    tab.timers[0].fn();
+    assert.equal(tab.body.children[1].href, basePath + visitPaths.prepare);
+  }
+  for (const page of ['display', 'sample']) {
+    assert.doesNotMatch(render(page, options), /data-manage|data-return-to|href=|<nav|<form/);
+  }
+  for (const request of [undefined, '/request', visitPaths.operations, visitPaths.request + '?x', 'https://example.invalid']) {
+    assert.throws(() => render('operations', { visitPaths: { ...visitPaths, request } }), /unavailable/);
+  }
+});
+
 test('Check assignment is a visit-specific manual action on the active connected operator screen only', () => {
   const path = '/request/' + 'd'.repeat(64);
   const options = { assignment: 'unassigned', request: null, hasReader: true, assignmentPath: path };
