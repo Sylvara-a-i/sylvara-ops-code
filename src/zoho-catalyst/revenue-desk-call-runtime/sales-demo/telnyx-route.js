@@ -425,7 +425,8 @@ function routeReader({ accountRef, keySecret, request, connection, readApproval,
     await recheckApproval(signal);
     if (mode === 'development_voice_v04') {
       return [Object.freeze({ result, approvalUntil: a.expiresAt, recheckApproval,
-        firstCommandBudgetMs: a.firstCommandBudgetMs })];
+        firstCommandBudgetMs: a.firstCommandBudgetMs, eventReplyBudgetMs: a.eventReplyBudgetMs,
+        intakeReplyBudgetMs: a.intakeReplyBudgetMs })];
     }
     if (mode === 'development_receipt_v04' || mode === 'development_assignment_v04'
       || mode === 'development_alias_v04') {
@@ -542,6 +543,8 @@ function bindVoiceReadback(settings) {
   // The host binds once per callback before it reads the HTTP body. Count
   // that time even if the wall clock stalls during grant or worker checks.
   const started = performance.now();
+  const { callbackStarted = started } = settings;
+  check(Number.isFinite(callbackStarted) && callbackStarted >= 0 && callbackStarted <= started);
   const { telnyx, mode, now, timeoutMs, readConfirmation } = settings;
   const { connectionId, request, watchdog, tablet } = telnyx;
   check(mode === 'development_voice_v04' && settings.mailReaderOnly === undefined
@@ -566,6 +569,26 @@ function bindVoiceReadback(settings) {
     initiatedAt ??= at;
     check(at === initiatedAt && observed - at < grant.firstCommandBudgetMs
       && Math.max(0, openedAt - at) + (performance.now() - started) < grant.firstCommandBudgetMs);
+  }
+  // The entry starts this clock before SDK binding and the body read. A
+  // route refresh cannot restart it. Private settlement of a closed visit
+  // has no current route approval and cannot supply a callback deadline.
+  let pickupUntil;
+  function replyDeadline(tool, cutoff) {
+    if (!grant) return null;
+    // A missing or expired reply grant cannot contradict an intake that
+    // was already saved. The original worker verifies its own permissions.
+    try { current(); } catch { return null; }
+    if (cutoff !== undefined) pickupUntil = Math.min(pickupUntil ?? cutoff, cutoff);
+    const deadline = callbackStarted + (tool ? grant.intakeReplyBudgetMs : grant.eventReplyBudgetMs);
+    return Math.min(deadline, pickupUntil ?? deadline);
+  }
+  function replyStatus(tool) {
+    const deadline = replyDeadline(tool);
+    if (!Number.isFinite(deadline)) return 409;
+    if (performance.now() < deadline) return 200;
+    // Only a signed event with a pending worker pickup can request redelivery.
+    return !tool && pickupUntil !== undefined ? 503 : 409;
   }
   async function readRoute(ref, signal) {
     try {
@@ -608,7 +631,7 @@ function bindVoiceReadback(settings) {
     current();
     return request(packet, recheck, beforePost);
   }
-  return Object.freeze({ current, requireAnswerWindow, readRoute, readConsent: account.readConsent,
+  return Object.freeze({ current, requireAnswerWindow, replyDeadline, replyStatus, readRoute, readConsent: account.readConsent,
     callIndex: Object.freeze(account.callIndex), request: send,
     // A withdrawn route prohibits new work. Only the independent GET
     // permission is needed to confirm a live leg for containment.

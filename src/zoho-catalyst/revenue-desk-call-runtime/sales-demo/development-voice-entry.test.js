@@ -73,9 +73,14 @@ function fixture(target) {
       const { initialize, timeoutMs } = args[0];
       // Use the deployed adapter's actual path, header and raw-body checks.
       const runtime = { inspect() {}, tablet: { readResult() {} },
-        receive(packet) { state.delivered.push(['event', packet.body]); return 'waiting'; },
+        receive(packet) { state.delivered.push(['event', packet.body]); return state.outcome ?? 'waiting'; },
         tool(packet) { state.delivered.push(['tool', packet.body]); return 'waiting'; } };
-      return { callback: catalystCallback({ origin, projectId, env, initialize, timeoutMs, runtime }) };
+      const invoke = catalystCallback({ origin, projectId, env, initialize, timeoutMs, runtime,
+        replyStatus(tool) { return state.finish ? state.finish(tool) : 200; } });
+      return { callback(req, res, started) {
+        state.started = started;
+        return invoke(req, res);
+      } };
     },
   };
   const jobFactory = (name, ...args) => {
@@ -161,6 +166,48 @@ test('callback resolves each invocation without request input and delegates only
   assert.ok(clients.every(client => Object.isFrozen(client.config)));
   assert.equal(f.settings.writer.app, undefined);
   assert.equal(f.settings.telnyx.readback.grant.app, undefined);
+});
+
+test('the HTTP reply checks the clock after the final async dispatch', async () => {
+  const f = fixture(callback);
+  const seen = [];
+  f.finish = tool => {
+    seen.push([tool, f.delivered.length]);
+    return tool ? 409 : 503;
+  };
+  assert.equal(await f.request('/admit'), 503);
+  assert.equal(await f.request('/final-intake'), 409);
+  assert.deepEqual(seen, [[false, 1], [true, 2]]);
+  f.finish = () => { throw new Error('reply unavailable'); };
+  assert.equal(await f.request('/admit'), 409);
+  f.finish = () => Promise.resolve(200);
+  assert.equal(await f.request('/admit'), 409);
+});
+
+test('a pickup retry rechecks approval while an independent Answer read race remains retryable', async () => {
+  const f = fixture(callback);
+  f.outcome = 'retry_pickup';
+  f.finish = () => 200;
+  assert.equal(await f.request('/admit'), 503);
+  f.finish = () => 503;
+  assert.equal(await f.request('/admit'), 503);
+  f.finish = () => 409;
+  assert.equal(await f.request('/admit'), 409);
+  f.outcome = 'retry_delivery';
+  assert.equal(await f.request('/admit'), 503);
+});
+
+test('pickup deadline starts at the private callback entry before binding the SDK clients', async t => {
+  const f = fixture(callback);
+  let tick = 10;
+  t.mock.method(performance, 'now', () => tick);
+  f.open = app => { tick += 25; return app; };
+  for (const path of ['/admit', '/final-intake']) {
+    const start = tick;
+    assert.equal(await f.request(path), 200);
+    assert.equal(f.started, start);
+    assert.ok(tick > start);
+  }
 });
 
 test('a callback cannot change the project, shadow SDK fields or substitute a reader during binding', async () => {

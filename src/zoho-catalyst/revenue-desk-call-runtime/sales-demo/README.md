@@ -2191,7 +2191,22 @@ must support the reviewed runtime and two independent storage roles.
    and disconnect timing and hold the visit if worker health is uncertain.
 4. After the signed events and confirmed intake arrive, the Job binds its
    pickup to that exact call and four stored facts. The final callback
-   checks the receipt before acknowledging the handoff. The Job rechecks
+   checks the receipt before acknowledging the handoff. The private
+   function starts its clock before SDK setup and the body read.
+   Verifying pickup has at most 1.5 seconds, including its first read,
+   and only the time left in the approved event or intake reply budget.
+   A route refresh cannot reset either limit. Check again immediately
+   before replying. Only a late event awaiting pickup can request
+   redelivery for timing. Hold late intake replies and missing or expired
+   approvals without vetoing a stored intake. A signed hangup that matches
+   the monitor's interrupted Answer can still close that monitor after
+   its own receipt is saved. It cannot authorize service or settlement.
+   The original worker may have picked up the call. Never repeat its Job,
+   request or notification to recover an acknowledgment. Test each
+   final input with delayed storage, then verify the original claim on
+   a fresh worker. Measure provider receipt separately.
+
+   The Job rechecks
    the original authorization and ownership before creating a request or
    submitting Mail. Disconnect and refusal stay synchronous. Verify the
    request, submission, separate inbox receipt and iPad result individually.

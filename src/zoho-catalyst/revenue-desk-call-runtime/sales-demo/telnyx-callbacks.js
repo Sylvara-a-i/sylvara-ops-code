@@ -22,15 +22,31 @@ function validateHeaders(headers, tool) {
     && headers.has('authorization') === tool);
 }
 
-async function dispatch(runtime, tool, body, headers) {
-  const outcome = await (tool ? runtime.tool({ body, headers }) : runtime.receive({ body, headers }, true));
-  // Telnyx treats 409 as permanent. Only a verified read race can ask
-  // for the same signed event again. Tool calls are never retried here.
+function deliver(runtime, tool, body, headers) {
+  return tool ? runtime.tool({ body, headers }) : runtime.receive({ body, headers }, true);
+}
+
+function deliveryStatus(outcome, tool, replyStatus) {
+  // This receipt only closes the independent monitor. Answer may have
+  // stopped before its receipt, so there may be no route grant to refresh.
+  if (!tool && outcome === 'contained') return 200;
+  // Only a verified read race can request redelivery of the same signed
+  // event. Tool calls are never retried here.
   if (!tool && outcome === 'retry_delivery') return 503;
+  if (!tool && outcome === 'retry_pickup') {
+    const status = replyStatus?.(false);
+    return status === 200 || status === 503 ? 503 : 409;
+  }
   // A held, conflicting or unknown result is never a delivery acknowledgment.
   check(['waiting', 'created', 'replay', 'private_settlement'].includes(outcome)
     || (!tool && ['started', 'observed', 'stopped'].includes(outcome)));
-  return 200;
+  const status = replyStatus === undefined ? 200 : replyStatus(tool);
+  check(status === 200 || status === 409 || (!tool && status === 503));
+  return status;
+}
+
+async function dispatch(runtime, tool, body, headers) {
+  return deliveryStatus(await deliver(runtime, tool, body, headers), tool);
 }
 
 // Node's normalized map can discard repeated Authorization and Host fields.
@@ -45,7 +61,7 @@ function field(req, name, required = true) {
 
 // An Advanced I/O adapter for the isolated Development worker. It does not
 // initialize a provider, expose a listener or authorize a telephone route.
-function catalystCallback({ origin, projectId, env, initialize, runtime, timeoutMs }) {
+function catalystCallback({ origin, projectId, env, initialize, runtime, timeoutMs, replyStatus }) {
   check(callbackUrls(origin).catalyst && typeof initialize === 'function'
     && typeof projectId === 'string' && /^[1-9]\d{0,29}$/.test(projectId)
     && typeof runtime.inspect === 'function' && typeof runtime.tablet?.readResult === 'function');
@@ -86,7 +102,10 @@ function catalystCallback({ origin, projectId, env, initialize, runtime, timeout
         && body.length > 0 && (length === undefined || body.length === Number(length)));
       const app = initialize(req);
       check(app.config.projectId === projectId && app.config.environment.toLowerCase() === 'development');
-      status = await dispatch(runtime, tool, body, headers);
+      const outcome = await deliver(runtime, tool, body, headers);
+      // A queued task may have consumed the remaining budget after the
+      // last read. Keep this check synchronous through response creation.
+      status = deliveryStatus(outcome, tool, replyStatus);
     } catch { /* Never reflect provider or SDK errors, input, or identifiers. */ }
     json(res, status, { accepted: status === 200 });
   };

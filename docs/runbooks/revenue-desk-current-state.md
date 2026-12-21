@@ -1,5 +1,22 @@
 # Revenue Desk Current Delivery State
 
+## December 21, 2026 — Check the reply deadline at the last read
+
+**Demo voice owner.** The [Development callback](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#independent-call-monitor)
+starts the reply clock before SDK setup. Confirming pickup shares the
+original time limit with the rest of the callback. Rechecking a route
+cannot extend the limit. A late event may request another delivery of
+the same signed event. Hold a late intake without starting another Job.
+
+**Local verification.** Delayed reads, timer stalls and lost responses
+preserved one worker, request and notification. A signed hangup on the
+original leg could close the monitor when Answer was interrupted. A
+different leg failed. Neither case created a service request.
+
+**Held.** Confirm callback budgets and redelivery behavior on the actual
+route. Measure fresh and returning workers, receipt in the controlled
+inbox and the iPad result separately. No trigger, call or email enabled.
+
 ## December 21, 2026 — Prepare the original After Hours Only configuration
 
 **Free-test owner.** The [private preparation step](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#prepare-a-reviewed-after-hours-only-configuration)

@@ -176,9 +176,9 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
     });
   }
 
-  async function run(operation, monitor = false, watchTarget) {
+  async function run(operation, monitor = false, watchTarget, callbackStarted) {
     requireHost();
-    const account = bindVoiceReadback({ mode, now, timeoutMs, keySecret, readConfirmation,
+    const account = bindVoiceReadback({ mode, now, timeoutMs, keySecret, readConfirmation, callbackStarted,
       telnyx: { ...telnyx, readback, request } });
     const effects = createCatalystEffects({ environment: 'development', table: 'DemoVoiceEffectsV1',
       writer, auditor, keySecret, timeoutMs }, insert, (worker || supervisor) && requireHost);
@@ -191,7 +191,7 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
     const config = { mode, now, timeoutMs, keySecret, eventSecret, readConfirmation, mailFrom, qaMailbox, ...delivery,
       telnyx: { ...Object.fromEntries(releaseFields.map(key => [key, telnyx[key]])), ...account,
         effects, requirePermit, catalyst: { env },
-        ...(scheduled && !monitor ? { terminal: terminalHandoff(settings, requirePermit, worker) } : {}),
+        ...(scheduled && !monitor ? { terminal: terminalHandoff(settings, requirePermit, worker, account.replyDeadline) } : {}),
         ...(supervisor && !watchTarget ? { supervisor: monitorHandoff(settings, requirePermit, supervisor) } : {}),
         ...(watchTarget ? { watchTarget } : {}),
         tablet: { projectId, operator, auditor: tablet.auditor,
@@ -204,7 +204,7 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
       const runtime = createTelnyxRuntime({ config, ledger, plans: [plan],
         restore: (row, historical) => restorePlan(ledger, [plan], keySecret, row, historical),
         refreshReceipt: () => { throw new Error('Receipt reader unavailable.'); } });
-      return operation(runtime);
+      return operation(runtime, account.replyStatus);
     });
   }
 
@@ -221,9 +221,11 @@ function createDevelopmentVoiceHost(settings, { ready = developmentSdkReady, ins
     },
   });
   return Object.freeze({
-    async callback(req, res) {
+    async callback(req, res, callbackStarted = performance.now()) {
       try {
-        await run(runtime => catalystCallback({ origin, projectId, env, initialize, runtime, timeoutMs })(req, res));
+        await run((runtime, replyStatus) => catalystCallback({ origin, projectId, env, initialize, runtime, timeoutMs,
+          replyStatus })(req, res),
+          false, undefined, callbackStarted);
       } catch {
         if (!res.headersSent && !res.writableEnded) json(res, 409, { accepted: false });
       }
