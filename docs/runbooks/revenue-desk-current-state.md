@@ -1,5 +1,31 @@
 # Revenue Desk Current Delivery State
 
+## December 21, 2026 — Separate free-test approval from the start clock
+
+**Free-test owner.** The [private approval step](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#record-the-start-of-an-after-hours-only-test)
+requires signed readiness, the original inactive setup and forwarding off.
+Scheduling records the decision and leaves the clock empty. Activation
+requires fresh evidence that CRM separately recorded the same completed
+approval, business version, deployment and test line.
+
+**Local verification.** With CRM still at Setup Pending, the attempted
+start made no new writes and requested no route observation or operator
+intent. After the separate CRM transition the first verified observation
+of forwarding started the 168 hours. Race and interrupted-write tests
+confirm a completed result or hold for reconciliation.
+
+**Observed.** A read-only comparison matched the thirteen field types on
+the CRM Deal layout, including four text fields large enough for the
+deployment IDs and configuration labels. The pipeline and Setup and QA
+stage carry the expected reference labels. The internal picklist names
+can differ. Confirm the actual record and its version before signing.
+No Deal was retrieved for this layout check.
+
+**Held.** Independently verify the original signed setup, the new runtime
+version, both CRM transitions and restricted readers. Prove the actual
+route, ownership and restoration in isolation before admitting calls.
+No CRM, provider or hosted function changed for this approval step.
+
 ## December 21, 2026 — Keep explicit service corrections on the iPad
 
 **Operator owner.** [Prepare a visit](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md)

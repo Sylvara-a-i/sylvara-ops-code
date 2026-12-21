@@ -161,12 +161,13 @@ function createTerminalReader(input, runtime) {
   const { EVENT_RECEIPT_TABLE: receipts, CANONICAL_CALL_TABLE: calls } = config.tables;
   const { admissionKey, terminalKey, readAdmission, readTerminal, admissionRef } = input;
   const { readAdmissionInventory, readTerminalInventory, readCompleteScope, readSettledSources } = input;
-  const activationOnly = Object.hasOwn(input, 'activation');
-  if (activationOnly) {
-    admissionFields(input, ['binding', 'admissionKey', 'terminalKey', 'activation']);
-    admissionFields(input.activation, ['operatorKey', 'observerKey', 'originalRoute', 'operatorIdHash',
-      'operatorVerificationSecret', 'reader', 'readAuthorization', 'readRoute', 'readIntent']);
-    admissionFields(input.activation.reader, ['unique', 'queryBounded']);
+  const phase = Object.hasOwn(input, 'approval') ? 'approval' : Object.hasOwn(input, 'activation') ? 'activation' : null;
+  if (phase) {
+    admissionFields(input, ['binding', 'admissionKey', 'terminalKey', phase]);
+    admissionFields(input[phase], ['operatorKey', 'observerKey', 'originalRoute', 'operatorIdHash',
+      'operatorVerificationSecret', 'reader', 'readAuthorization', 'readRoute', 'readIntent',
+      ...(phase === 'approval' ? ['idempotencyKey'] : [])]);
+    admissionFields(input[phase].reader, ['unique', 'queryBounded']);
   }
   const stopOnly = Object.hasOwn(input, 'operatorKey');
   if (stopOnly) exact(input, ['binding', 'admissionKey', 'terminalKey', 'operatorKey',
@@ -265,7 +266,7 @@ function createTerminalReader(input, runtime) {
   // The admission and activation already bind the entire scope. A reader
   // cannot switch a cohort to or from signed request kinds after activation.
   const requestKindRequired = Object.hasOwn(pin, 'requestKindRequired');
-  if (activationOnly) requireEvidence(requestKindRequired);
+  if (phase) requireEvidence(requestKindRequired);
   if (requestKindRequired) requireEvidence(pin.requestKindRequired === true);
   const stringPins = ['purpose', 'projectId', 'sourceRevision', 'clientId', 'deploymentId', 'configurationVersionId',
     'journeyId', 'activationEventKey', 'routeEvidenceRef', 'accountRef', 'assistantRef',
@@ -276,7 +277,7 @@ function createTerminalReader(input, runtime) {
     && pin.purpose === PURPOSE && pin.projectId === config.projectId && pin.sourceRevision === config.sourceRevision
     && runtime.isTelnyxDeployment(pin.deploymentId) && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(pin.deploymentId)
     && [pin.routeEvidenceRef, pin.accountRef, pin.assistantRef, pin.authorizationRef, pin.noticeRef].every(digest)
-    && (activationOnly || stopOnly || cutoffOnly || handlingOnly || (inventoryOnly
+    && (phase || stopOnly || cutoffOnly || handlingOnly || (inventoryOnly
       ? [readAdmissionInventory, readTerminalInventory].every(reader => typeof reader === 'function')
         && readAdmissionInventory !== readTerminalInventory
       : digest(admissionRef) && [readAdmission, readTerminal].every(reader => typeof reader === 'function')
@@ -2105,15 +2106,15 @@ function createTerminalReader(input, runtime) {
       verifyQueuedSources: (...args) => handoff(false, args),
     });
   }
-  if (activationOnly) {
-    verifyRestorationBinding(input.activation);
+  if (phase) {
+    verifyRestorationBinding(input[phase]);
     // BINDING_ID is part of the signed approval. A later activation cannot
     // substitute the original route, authorization, assistant or any signer.
     const approvalBinding = predecessorRef => 'telnyx_' + sha256(JSON.stringify([
       PURPOSE, 'approval/1', scope, ...signerRefs, predecessorRef,
     ]));
-    return require('./telnyx-activation').createActivationRecorder(input.activation, {
-      config, store, now, pin, approvalBinding, observe, routeReadback, stopKey, boundedRead,
+    return require('./telnyx-activation').createActivationRecorder(input[phase], {
+      phase, config, store, now, pin, approvalBinding, observe, routeReadback, stopKey, boundedRead,
     });
   }
   if (enqueue) return outboxHandoff();

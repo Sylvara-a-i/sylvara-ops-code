@@ -24,9 +24,9 @@ function signed(kind, facts, key) {
     key.privateKey).toString('hex') }];
 }
 
-// Start with a scheduled, approved successor. Never seed an activation or
-// use the historical Retell controller to provision the reserved cohort.
-function fixture(timeout = '3000') {
+// Isolated activation tests can start from an existing approval. The SQL
+// lifecycle must always earn that approval from the retained original setup.
+function fixture(timeout = '3000', scheduled = true) {
   const { config, store, clock } = runtimeFixture({ environment: { PLATFORM_OPERATION_TIMEOUT_MS: timeout } });
   const { DEPLOYMENT_TABLE: deployments, CONFIGURATION_VERSION_TABLE: versions,
     EVENT_RECEIPT_TABLE: receipts } = config.tables;
@@ -78,28 +78,49 @@ function fixture(timeout = '3000') {
       keyRef(operator.publicKey), keyRef(observer.publicKey)])),
     accountRef: sha256('test account'), authorizationRef: sha256('test consent'), assistantRef: sha256('test agent'),
     noticeRef: sha256('notice'), requestKindRequired: true };
+  const setupRef = predecessorReference(claim, inactive, version, deployment);
   deployment.BINDING_ID = 'telnyx_' + sha256(JSON.stringify([purpose, 'approval/1',
     sha256(canonicalJson(binding)), keyRef(admission.publicKey), keyRef(terminal.publicKey),
-    predecessorReference(claim, inactive, version, deployment)]));
-  const fingerprint = routeFingerprint(routeFromRows(deployment, version));
-  const intent = { schema_version: 1, event_id: eventKey(control, 'approve', command.idempotencyKey),
-    action: 'approve', deployment_id: command.deploymentId, configuration_version_id: command.configurationVersionId,
-    route_fingerprint: fingerprint, evidence_revision: config.sourceRevision, evidence_observed_at: reviewedAt,
-    requested_at: reviewedAt, operator_id_hash: operatorIdHash, expected_deployment_version: 0 };
-  const approval = evaluateApprovalTransition({ intent, signature: approvalIntentSignature(intent, operatorVerificationSecret),
-    operatorVerificationSecret, eventChainSecret: control.eventChainSecret, deployment, configurationVersion: version,
-    evidence: { status: 'ready', deployment_id: command.deploymentId, configuration_version_id: command.configurationVersionId,
-      route_fingerprint: fingerprint, source_revision: config.sourceRevision, deployment_version: 0,
-      observed_at: reviewedAt, handled_count: 0 }, nowMs: Date.parse(reviewedAt) });
-  const receipt = { ...authorizationReceiptRow(approval.event, { ...control, controlBinding: controlBinding('approve', command) }),
-    ROWID: '7' };
-  rows(receipts).push(receipt);
-  Object.assign(deployment, approval.deploymentPatch, { COUNT_VERSION: 1 });
+    setupRef]));
+  const approvalKey = eventKey(control, 'approve', command.idempotencyKey);
+  let receipt;
+  if (scheduled) {
+    const fingerprint = routeFingerprint(routeFromRows(deployment, version));
+    const intent = { schema_version: 1, event_id: approvalKey,
+      action: 'approve', deployment_id: command.deploymentId, configuration_version_id: command.configurationVersionId,
+      route_fingerprint: fingerprint, evidence_revision: config.sourceRevision, evidence_observed_at: reviewedAt,
+      requested_at: reviewedAt, operator_id_hash: operatorIdHash, expected_deployment_version: 0 };
+    const approval = evaluateApprovalTransition({ intent, signature: approvalIntentSignature(intent, operatorVerificationSecret),
+      operatorVerificationSecret, eventChainSecret: control.eventChainSecret, deployment, configurationVersion: version,
+      evidence: { status: 'ready', deployment_id: command.deploymentId, configuration_version_id: command.configurationVersionId,
+        route_fingerprint: fingerprint, source_revision: config.sourceRevision, deployment_version: 0,
+        observed_at: reviewedAt, handled_count: 0 }, nowMs: Date.parse(reviewedAt) });
+    receipt = { ...authorizationReceiptRow(approval.event, { ...control, controlBinding: controlBinding('approve', command) }),
+      ROWID: '7' };
+    rows(receipts).push(receipt);
+    Object.assign(deployment, approval.deploymentPatch, { COUNT_VERSION: 1 });
+  }
   const counters = { writes: [], calls: 0, intents: 0 };
   const reader = Object.freeze({ unique: store.unique.bind(store), queryBounded: store.queryBounded.bind(store) });
+  const crmBindingRef = sha256(JSON.stringify([purpose, 'approval-crm/1', command.dealId, command.journeyId,
+    command.deploymentId, original.configurationVersion, original.setupFormSubmissionId, original.setupFormVersion]));
+  const crm = { setupRef, crmBindingRef, crmStage: 'Setup and QA', testStatus: 'Setup Pending', qa: 'passed',
+    testStartAt: null, testEndAt: null, approvalStatus: 'Not Ready', approvedAt: null, approvedDeploymentRef: null,
+    approvedConfigurationRef: null };
+  function recordInternalApproval(row) {
+    assert.equal(row.STATUS, 'Completed');
+    assert.equal(row.EVENT_KEY, approvalKey);
+    const { eventHash, decidedAt } = JSON.parse(row.EVENT_DATA_JSON);
+    Object.assign(crm, { testStatus: 'Scheduled', approvalStatus: 'Approved', approvedAt: decidedAt,
+      approvedDeploymentRef: sha256(command.deploymentId), approvedConfigurationRef: sha256(original.configurationVersion),
+      testPhoneRef: sha256(deployment.NUMBER_LOOKUP_HASH),
+      approvalReceiptRef: sha256(JSON.stringify([purpose, 'approval-receipt/1', approvalKey, eventHash, row.PAYLOAD_FINGERPRINT])) });
+  }
+  if (scheduled) recordInternalApproval(receipt);
   const activation = { ...restore, reader, operatorIdHash, operatorVerificationSecret,
     readAuthorization: async ref => signed('activation_authority', { ...ref, observedAt: clock.value, action: 'activate',
-      authorizationRef: binding.authorizationRef, approvalRef: sha256(receipt.EVENT_KEY) }, operator),
+      authorizationRef: binding.authorizationRef, approvalRef: sha256(approvalKey),
+      approvalReceiptRef: null, testPhoneRef: null, ...crm }, operator),
     readRoute: async ref => {
       counters.calls++;
       const observedAt = clock.value;
@@ -113,18 +134,31 @@ function fixture(timeout = '3000') {
       const candidate = { ...request, requested_at: new Date(clock.value).toISOString() };
       return { intent: candidate, signature: activationIntentSignature(candidate, operatorVerificationSecret) };
     } };
+  const pending = { ...activation, idempotencyKey: command.idempotencyKey,
+    readAuthorization: async ref => signed('approval_authority', { ...ref, observedAt: clock.value, action: 'approve',
+      authorizationRef: binding.authorizationRef, approvalRef: sha256(approvalKey), ...crm }, operator),
+    readRoute: async ref => signed('approval_route', { ...ref, observedAt: clock.value, forwarding: 'inactive',
+      readiness: 'ready', originalRoute, accountRef: binding.accountRef, assistantRef: binding.assistantRef, noticeRef: binding.noticeRef,
+      numberRef: sha256(deployment.NUMBER_LOOKUP_HASH) }, observer),
+    readIntent: async request => {
+      counters.intents++;
+      const candidate = { ...request, requested_at: new Date(clock.value).toISOString() };
+      return { intent: candidate, signature: approvalIntentSignature(candidate, operatorVerificationSecret) };
+    } };
   const insert = store.insertUnique.bind(store);
   store.insertUnique = async (...args) => { counters.writes.push('reserve'); return insert(...args); };
   store.conditionalUpdate = async (table, rowId, patch, expected) => {
     const row = rows(table).find(x => x.ROWID === rowId);
     assert.ok(row && Object.entries(expected).every(([field, value]) => row[field] === value));
-    counters.writes.push(table === deployments ? 'live' : 'complete');
+    counters.writes.push(table === deployments ? patch.TEST_STATUS.toLowerCase() : 'complete');
     Object.assign(row, patch);
     return structuredClone(row);
   };
   const service = (options, writer = store) => createRuntimeService({ config, store: writer, now: () => clock.value,
     telnyxTerminal: { binding, admissionKey: admission.publicKey, terminalKey: terminal.publicKey, ...options } });
-  return { binding, deployment, receipt, version, clock, counters, store, config, activation, claim, inactive,
+  return { binding, deployment, receipt, version, clock, counters, store, config, activation, claim, inactive, pending,
+    crm, recordInternalApproval,
+    approve: () => service({ approval: pending }).approve(),
     receipts: rows(receipts), start, service, activate: () => service({ activation }).activate() };
 }
 
@@ -161,7 +195,7 @@ test('one signed activation anchors the existing cutoff and restoration to the o
 });
 
 function storedFixture(t) {
-  const f = fixture();
+  const f = fixture('3000', false);
   const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
@@ -181,7 +215,6 @@ function storedFixture(t) {
   insert(CONFIGURATION_VERSION_TABLE, f.version);
   insert(CONFIGURATION_VERSION_TABLE, f.inactive);
   insert(EVENT_RECEIPT_TABLE, f.claim);
-  insert(EVENT_RECEIPT_TABLE, f.receipt);
   const effects = [];
   const client = writable => createCatalystStore({
     datastore: () => ({ table(name) {
@@ -218,17 +251,44 @@ function storedFixture(t) {
   }, f.config);
   const { unique, queryBounded } = client(false);
   const { unique: primary, insertUnique, conditionalUpdate } = client(true);
-  const activation = { ...f.activation, reader: Object.freeze({ unique, queryBounded }) };
-  const run = () => f.service({ activation }, { unique: primary, insertUnique, conditionalUpdate }).activate();
-  return { f, client, run, db, unique, effects };
+  const reader = Object.freeze({ unique, queryBounded });
+  const writer = { unique: primary, insertUnique, conditionalUpdate };
+  const approve = () => f.service({ approval: { ...f.pending, reader } }, writer).approve();
+  const run = () => f.service({ activation: { ...f.activation, reader } }, writer).activate();
+  return { f, client, approve, run, db, unique, effects };
 }
 
 test('Catalyst query allowlists, physical receipt uniqueness and conditional writes work with separate reads', async t => {
-  const { f, client, run, db, unique, effects } = storedFixture(t);
-  const { DEPLOYMENT_TABLE, EVENT_RECEIPT_TABLE } = f.config.tables;
-  assert.equal((await run()).status, 'ActivationRecorded');
+  const { f, client, approve, run, db, unique, effects } = storedFixture(t);
+  const { DEPLOYMENT_TABLE, EVENT_RECEIPT_TABLE, CONFIGURATION_VERSION_TABLE } = f.config.tables;
+  const original = () => Promise.all([unique(EVENT_RECEIPT_TABLE, 'EVENT_KEY', f.claim.EVENT_KEY),
+    unique(CONFIGURATION_VERSION_TABLE, 'CONFIGURATION_VERSION_ID', f.inactive.CONFIGURATION_VERSION_ID)]);
+  const retained = await original();
+  await assert.rejects(run(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.deepEqual(effects, []);
+  assert.deepEqual(await approve(), { status: 'ApprovalRecorded', approvedAt: new Date(f.start).toISOString() });
+  assert.equal((await approve()).status, 'ApprovalAlreadyRecorded');
+  const approved = await unique(DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', f.binding.deploymentId);
+  assert.equal(approved.TEST_STATUS, 'Scheduled');
+  assert.equal(approved.GO_LIVE_APPROVAL_STATUS, 'Approved');
+  for (const field of ['ACTIVATION_EVENT_KEY', 'ACTUAL_START_AT', 'APPROVED_START_AT', 'EXPIRES_AT']) {
+    assert.equal(Object.hasOwn(approved, field), false);
+  }
+  const writes = ['Prepared', DEPLOYMENT_TABLE, EVENT_RECEIPT_TABLE];
+  assert.deepEqual(effects, writes);
+  await assert.rejects(run(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.deepEqual(effects, writes);
+  assert.equal(f.counters.calls, 0);
+  assert.equal(f.counters.intents, 1);
+  f.recordInternalApproval(await unique(EVENT_RECEIPT_TABLE, 'EVENT_KEY', approved.APPROVAL_EVENT_KEY));
+  f.clock.value += 60000;
+  const activated = await run();
+  assert.equal(activated.status, 'ActivationRecorded');
+  assert.equal(activated.actualStartAt, new Date(f.start + 60000).toISOString());
   assert.equal((await run()).status, 'ActivationAlreadyRecorded');
-  assert.deepEqual(effects, ['Prepared', DEPLOYMENT_TABLE, EVENT_RECEIPT_TABLE]);
+  await assert.rejects(approve(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.deepEqual(effects, [...writes, ...writes]);
+  assert.deepEqual(await original(), retained);
   assert.equal((await unique(EVENT_RECEIPT_TABLE, 'EVENT_KEY', f.binding.activationEventKey)).STATUS, 'Completed');
   const readStop = async ref => signed('operator_stop', { ...ref, observedAt: f.clock.value,
     action: 'stop_admissions' }, operator);
@@ -238,10 +298,112 @@ test('Catalyst query allowlists, physical receipt uniqueness and conditional wri
   assert.equal((await stop.holdAdmissions()).status, 'AdmissionsHeld');
   assert.equal((await stop.holdAdmissions()).status, 'AdmissionsHeld');
   assert.equal((await stop.observeRestoration()).status, 'OriginalHandlingObserved');
-  assert.deepEqual(effects, ['Prepared', DEPLOYMENT_TABLE, EVENT_RECEIPT_TABLE, 'Completed']);
+  assert.deepEqual(effects, [...writes, ...writes, 'Completed']);
   db.prepare("UPDATE " + EVENT_RECEIPT_TABLE + " SET CALL_KEY = ? WHERE RECEIPT_KIND = ?")
     .run('unrelated', 'telnyx_operator_stop');
   await assert.rejects(stop.observeRestoration(), { code: 'TELNYX_EVIDENCE_HELD' });
+});
+
+test('approval is a separate argument-free operation bound to the original Journey, version and reserved UUID', async () => {
+  const isolated = fixture('3000', false);
+  const service = isolated.service({ approval: isolated.pending });
+  assert.deepEqual(Object.keys(service), ['approve']);
+  await assert.rejects(service.approve({}), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.throws(() => isolated.service({ approval: isolated.pending, activation: isolated.activation }));
+  assert.throws(() => isolated.service({ approval: { ...isolated.pending, changeRoute: async () => {} } }));
+  assert.deepEqual(isolated.counters.writes, []);
+  for (const change of [
+    f => { f.pending.idempotencyKey = '00000000-0000-4000-8000-000000000003'; },
+    f => { f.pending.operatorKey = terminal.publicKey; },
+    f => { f.pending.observerKey = operator.publicKey; },
+    f => { f.pending.reader = f.store; },
+    f => { f.binding.journeyId = 'journey_b'; },
+    f => { f.deployment.DEPLOYMENT_KEY += 'x'; },
+    f => { f.deployment.BINDING_ID = 'telnyx_' + sha256('another setup'); },
+    f => { f.claim.PAYLOAD_FINGERPRINT = sha256('other signature'); },
+    f => { f.claim.EVENT_KEY = 'cfgstage_' + sha256('another journey'); },
+    f => { f.inactive.ROWID = '91'; }, f => { f.inactive.STATUS = 'Active'; },
+    f => { f.version.CREATED_AT = new Date(f.start + 1).toISOString(); },
+    f => { f.version.CONFIGURATION_JSON = f.version.CONFIGURATION_JSON.replace('synthetic_form2_A', 'another'); },
+    f => { f.deployment.COUNT_VERSION++; },
+    f => { f.deployment.APPROVED_START_AT = new Date(f.start).toISOString(); },
+    f => { f.deployment.GO_LIVE_APPROVAL_STATUS = 'Revoked'; },
+    f => { f.receipts.push({ ...f.claim, ROWID: '9', EVENT_KEY: f.binding.activationEventKey }); },
+    f => { f.store.rows.get(f.config.tables.CANONICAL_CALL_TABLE).push({ DEPLOYMENT_ID: f.binding.deploymentId }); },
+    f => { f.store.unique = async () => null; },
+  ]) {
+    const f = fixture('3000', false);
+    change(f);
+    await assert.rejects(async () => f.approve());
+    assert.equal(f.counters.intents, 0);
+    assert.deepEqual(f.counters.writes, []);
+  }
+});
+
+function replaceObservation(read, kind, key, change) {
+  return async ref => {
+    const [{ facts }] = await read(ref);
+    return signed(kind, { ...facts, ...change }, key);
+  };
+}
+
+test('approval rejects valid signatures on inconsistent CRM, readiness, authorization or active forwarding', async () => {
+  for (const [name, kind, signer, cases] of [
+    ['readAuthorization', 'approval_authority', operator, [
+      { action: 'activate' }, { observedAt: 0 }, { setupRef: sha256('other setup') },
+      { authorizationRef: sha256('revoked') }, { approvalRef: sha256('another approval') },
+      { crmBindingRef: sha256('another Deal') }, { crmStage: 'Test Authorized' }, { testStatus: 'Scheduled' },
+      { qa: 'pending' }, { approvalStatus: 'Approved' }, { approvedAt: 1 }, { approvedDeploymentRef: 'other' },
+      { approvedConfigurationRef: 'other' }, { testStartAt: 1 }, { testEndAt: 1 },
+    ]],
+    ['readRoute', 'approval_route', observer, [
+      { readiness: 'pending' }, { forwarding: 'AfterHoursOnly' }, { accountRef: sha256('other account') },
+      { noticeRef: sha256('other notice') }, { originalRoute: sha256('other line') },
+      { numberRef: sha256('another number') }, { assistantRef: sha256('another agent') },
+      { readbackRef: sha256('another version') }, { challenge: sha256('old') },
+    ]],
+  ]) {
+    for (const change of cases) {
+      const f = fixture('3000', false);
+      f.pending[name] = replaceObservation(f.pending[name], kind, signer, change);
+      await assert.rejects(f.approve(), { code: 'TELNYX_EVIDENCE_HELD' });
+      assert.equal(f.counters.intents, 0);
+      assert.deepEqual(f.counters.writes, []);
+    }
+  }
+});
+
+test('wrong signer, substituted operator intent or stale response cannot reserve an approval', async () => {
+  for (const change of [
+    f => { f.pending.readRoute = replaceObservation(f.pending.readRoute, 'approval_route', operator, {}); },
+    f => { f.pending.readAuthorization = f.activation.readAuthorization; },
+    f => { f.pending.readIntent = f.activation.readIntent; },
+    f => { const sign = f.pending.readIntent; f.pending.readIntent = body => sign({ ...body, expected_deployment_version: 1 }); },
+    f => { const sign = f.pending.readIntent; f.pending.readIntent = body => {
+      f.clock.value += f.config.maxSignatureAgeMs + 1; return sign(body);
+    }; },
+  ]) {
+    const f = fixture('3000', false);
+    change(f);
+    await assert.rejects(f.approve(), { code: 'TELNYX_EVIDENCE_HELD' });
+    assert.deepEqual(f.counters.writes, []);
+  }
+});
+
+test('concurrent approval has one winner and can only confirm its original completed receipt', async () => {
+  const f = fixture('3000', false);
+  const results = await Promise.allSettled([f.approve(), f.approve()]);
+  assert.equal(results.filter(r => r.value?.status === 'ApprovalRecorded').length, 1);
+  assert.equal(results.filter(r => r.reason?.code === 'TELNYX_EVIDENCE_HELD').length, 1);
+  assert.equal(f.counters.writes.filter(stage => stage === 'scheduled').length, 1);
+  assert.equal(f.counters.writes.filter(stage => stage === 'complete').length, 1);
+  assert.equal(f.receipts.length, 2);
+  const counters = structuredClone(f.counters);
+  assert.equal((await f.approve()).status, 'ApprovalAlreadyRecorded');
+  f.receipts[1].EVENT_DATA_JSON += ' ';
+  await assert.rejects(f.approve(), { code: 'TELNYX_EVIDENCE_HELD' });
+  await assert.rejects(f.activate(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.deepEqual(f.counters, counters);
 });
 
 test('an omitted deployment field becoming populated during activation still holds completion', async () => {
@@ -351,6 +513,44 @@ test('reject another tenant, incomplete approval or conflicting activation befor
   }
 });
 
+test('CRM returns the approval second while the completed receipt keeps the exact decision time', async t => {
+  const { f, approve, run, unique, effects } = storedFixture(t);
+  const { DEPLOYMENT_TABLE, EVENT_RECEIPT_TABLE } = f.config.tables;
+  f.clock.value += 987;
+  const { approvedAt } = await approve();
+  assert.equal(approvedAt, new Date(f.start + 987).toISOString());
+  const scheduled = await unique(DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', f.binding.deploymentId);
+  f.recordInternalApproval(await unique(EVENT_RECEIPT_TABLE, 'EVENT_KEY', scheduled.APPROVAL_EVENT_KEY));
+  f.clock.value += 60000;
+  const prior = [...effects];
+  for (const offset of [-1000, 1, 1000]) {
+    f.crm.approvedAt = new Date(f.start + offset).toISOString();
+    await assert.rejects(run(), { code: 'TELNYX_EVIDENCE_HELD' });
+  }
+  assert.deepEqual(effects, prior);
+  assert.equal(f.counters.calls, 0);
+  f.crm.approvedAt = new Date(f.start).toISOString();
+  const { actualStartAt } = await run();
+  assert.equal(actualStartAt, new Date(f.start + 60987).toISOString());
+  assert.equal((await unique(DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', f.binding.deploymentId)).GO_LIVE_APPROVED_AT, approvedAt);
+});
+
+test('activation requires fresh CRM evidence of the same completed approval and business version', async () => {
+  for (const change of [
+    { crmBindingRef: sha256('another Journey') }, { setupRef: sha256('another setup') },
+    { crmStage: 'Test Live' }, { testStatus: 'Setup Pending' }, { qa: 'pending' },
+    { approvalStatus: 'Pending Internal Approval' }, { approvedAt: '2026-08-20T12:01:01.000Z' },
+    { approvedDeploymentRef: sha256('another deployment') }, { approvedConfigurationRef: sha256('another label') },
+    { approvalReceiptRef: sha256('another receipt') }, { testPhoneRef: sha256('another line') },
+    { testStartAt: 1 }, { testEndAt: 1 }, { observedAt: 0 },
+  ]) {
+    const f = fixture();
+    Object.assign(f.crm, change);
+    await assert.rejects(f.activate(), { code: 'TELNYX_EVIDENCE_HELD' });
+    assert.deepEqual(f.counters, { writes: [], calls: 0, intents: 0 });
+  }
+});
+
 test('wrong route, authority, challenge, freshness or intent are held before reserving', async () => {
   for (const change of [
     f => { f.activation.readAuthorization = async () => []; },
@@ -373,7 +573,10 @@ test('wrong route, authority, challenge, freshness or intent are held before res
 });
 
 test('activation, late terminal replay and the 25th connected call use one deployment', async t => {
-  const { f, client, run, unique } = storedFixture(t);
+  const { f, client, approve, run, unique } = storedFixture(t);
+  assert.equal((await approve()).status, 'ApprovalRecorded');
+  const scheduled = await unique(f.config.tables.DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', f.binding.deploymentId);
+  f.recordInternalApproval(await unique(f.config.tables.EVENT_RECEIPT_TABLE, 'EVENT_KEY', scheduled.APPROVAL_EVENT_KEY));
   assert.equal((await run()).status, 'ActivationRecorded');
   const writer = client(true);
   const scope = sha256(canonicalJson(f.binding));
@@ -422,29 +625,70 @@ test('only one concurrent recorder can apply an activation', async () => {
 });
 
 test('uncertain writes are never repeated and only completed readback can be recovered', async () => {
-  for (const stage of ['reserve', 'live', 'complete']) {
-    const f = fixture();
-    for (const name of ['insertUnique', 'conditionalUpdate']) {
+  for (const [action, next, replay] of [['approve', 'scheduled', 'ApprovalAlreadyRecorded'],
+    ['activate', 'live', 'ActivationAlreadyRecorded']]) {
+    for (const stage of ['reserve', next, 'complete']) {
+      const f = fixture('3000', action === 'activate');
+      for (const name of ['insertUnique', 'conditionalUpdate']) {
+        const write = f.store[name];
+        f.store[name] = async (...args) => {
+          const answer = await write(...args);
+          if (f.counters.writes.at(-1) === stage) throw Error('lost acknowledgement');
+          return answer;
+        };
+      }
+      await assert.rejects(f[action](), { code: 'TELNYX_EVIDENCE_HELD' });
+      const writes = [...f.counters.writes];
+      assert.equal(writes.at(-1), stage);
+      if (stage === 'complete') {
+        assert.equal((await f[action]()).status, replay);
+        f.binding.assistantRef = sha256('another assistant');
+        await assert.rejects(f[action]());
+      } else {
+        await assert.rejects(f[action]());
+        if (action === 'approve') await assert.rejects(f.activate());
+        await assert.rejects(f.service({ automaticCutoff: restore }).checkAutomaticCutoff());
+        assert.equal(f.receipts.at(-1).STATUS, 'Prepared');
+      }
+      assert.deepEqual(f.counters.writes, writes);
+      assert.equal(f.counters.intents, 1);
+    }
+  }
+});
+
+test('a changed approval prestate or withdrawal at either write boundary leaves a held receipt', async () => {
+  for (const stage of ['reserve', 'scheduled']) {
+    for (const change of [
+      f => { f.deployment.COUNT_VERSION++; },
+      f => { f.deployment.APPROVED_START_AT = new Date(f.start).toISOString(); },
+      f => { f.claim.ROWID = '11'; }, f => { f.inactive.CONFIGURATION_JSON = f.version.CONFIGURATION_JSON; },
+      f => { f.receipts[1].EVENT_DATA_JSON += ' '; },
+      f => { f.receipts.push({ DEPLOYMENT_ID: f.binding.deploymentId, RECEIPT_KIND: 'telnyx_operator_stop' }); },
+      f => { f.binding.authorizationRef = sha256('withdrawn'); },
+      f => { f.binding.noticeRef = sha256('another notice'); },
+      f => { f.crmChanged = true; },
+      f => { f.forwarding = true; },
+    ]) {
+      const f = fixture('3000', false);
+      const { readAuthorization, readRoute } = f.pending;
+      f.pending.readAuthorization = ref => f.crmChanged
+        ? replaceObservation(readAuthorization, 'approval_authority', operator, { approvalStatus: 'Pending Internal Approval' })(ref)
+        : readAuthorization(ref);
+      f.pending.readRoute = ref => f.forwarding
+        ? replaceObservation(readRoute, 'approval_route', observer, { forwarding: 'AfterHoursOnly' })(ref)
+        : readRoute(ref);
+      const name = stage === 'reserve' ? 'insertUnique' : 'conditionalUpdate';
       const write = f.store[name];
       f.store[name] = async (...args) => {
-        const answer = await write(...args);
-        if (f.counters.writes.at(-1) === stage) throw Error('lost acknowledgement');
-        return answer;
+        const result = await write(...args);
+        if (f.counters.writes.at(-1) === stage) change(f);
+        return result;
       };
+      await assert.rejects(f.approve(), { code: 'TELNYX_EVIDENCE_HELD' });
+      await assert.rejects(f.activate(), { code: 'TELNYX_EVIDENCE_HELD' });
+      assert.equal(f.counters.writes.at(-1), stage);
+      assert.equal(f.receipts[1].STATUS, 'Prepared');
     }
-    await assert.rejects(f.activate(), { code: 'TELNYX_EVIDENCE_HELD' });
-    const writes = [...f.counters.writes];
-    if (stage === 'complete') {
-      assert.equal((await f.activate()).status, 'ActivationAlreadyRecorded');
-      f.binding.assistantRef = sha256('another assistant');
-      await assert.rejects(f.activate());
-    } else {
-      await assert.rejects(f.activate());
-      await assert.rejects(f.service({ automaticCutoff: restore }).checkAutomaticCutoff());
-      assert.equal(f.receipts[2].STATUS, 'Prepared');
-    }
-    assert.deepEqual(f.counters.writes, writes);
-    assert.equal(f.counters.intents, 1);
   }
 });
 
@@ -454,6 +698,8 @@ test('withdrawal or deployment drift between reservation and completion withhold
       f => { f.deployment.COUNT_VERSION++; }, f => { f.version.STATUS = 'Inactive'; },
       f => { f.claim.ROWID = '22'; }, f => { f.inactive.SOURCE_REVISION = 'e'.repeat(40); },
       f => { f.receipt.EVENT_DATA_JSON += ' '; }, f => { f.clock.value += 400000; },
+      f => { f.crm.approvedConfigurationRef = sha256(f.version.CONFIGURATION_VERSION_ID); },
+      f => { f.crm.approvalReceiptRef = null; }, f => { f.crm.testStartAt = 1; },
       f => { f.receipts.push({ DEPLOYMENT_ID: f.binding.deploymentId, RECEIPT_KIND: 'telnyx_operator_stop' }); },
       f => { f.receipts.push({ DEPLOYMENT_ID: f.binding.deploymentId, RECEIPT_KIND: 'control_claim' }); },
       f => { f.binding.authorizationRef = sha256('withdrawn'); },
