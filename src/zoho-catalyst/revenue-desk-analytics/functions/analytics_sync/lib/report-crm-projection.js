@@ -13,6 +13,9 @@ function projection(state){
  if(state?.kind!=='report_crm_projection_v1'||!['dispatch_claimed','verified'].includes(state.phase)
   ||!HASH.test(state.owner||'')||!s||!p||Object.keys(p).sort().join(',')!==[...FIELDS].sort().join(',')
   ||p.Test_Report_Revision!==s.report?.manifestSha256||p.Test_Report_Recipient_Email!==s.recipient?.address
+  ||((p.Test_Report_Delivery_Status==='Unknown'||Object.hasOwn(state,'deliveryOperationKey')||Object.hasOwn(state,'deliveryCreatedAt'))
+    &&(typeof state.deliveryOperationKey!=='string'||!HASH.test(state.deliveryOperationKey)
+      ||!Number.isSafeInteger(state.deliveryCreatedAt)||state.deliveryCreatedAt>state.at))
   ||!Number.isSafeInteger(state.at))throw held();
  validateSnapshot({...s,report:{...s.report,completed:true,fresh:true,validated:true},
   recipient:{...s.recipient,explicitlySelected:true,verified:true,eligible:true,suppressed:null}},state.at);
@@ -22,6 +25,23 @@ function projection(state){
   ReconciliationStatus:state.phase==='verified'?'Verified':'Pending',ActualEstimatedSeparated:true,
   CrossClientIsolationPassed:true,DuplicateSendGuardPassed:false,ReportTotalsReconciled:true,
   AutoDeliveryEnabledAtRun:false,SchemaVersion:2,ReportFormat:'pdf',ReportObjectKey:canonicalJson(s.report)};
+}
+// The initial projection can precede a send or describe a corrected revision.
+// A named delivery, including a resend, must match the full current snapshot.
+function deliveryStatus(row,snapshot,initialKey,operationKey){
+ if(row===null&&operationKey===undefined)return 'Held';
+ const key=operationKey??initialKey;
+ if(row?.key!==key||row.state?.mode!==(key===initialKey?'initial':'resend'))throw held();
+ const state=validState(row.state);
+ if(state.phase==='confirmation'||canonicalJson(state.snapshot.binding)!==canonicalJson(snapshot.binding))throw held();
+ if(canonicalJson(state.snapshot)!==canonicalJson(snapshot)){
+  if(operationKey!==undefined||state.phase==='dispatch_started')throw held();
+  return 'Held';
+ }
+ if(state.phase==='provider_rejected')return 'Failed';
+ if(state.phase==='provider_accepted')return 'Provider Accepted';
+ if(state.phase!=='dispatch_started'||Object.hasOwn(state,'provider'))throw held();
+ return 'Unknown';
 }
 /** One scoped conditional PUT after a durable claim. Unknown outcomes only read
  * back; they never repeat PUT. Independent reads own CRM relationship evidence.
@@ -50,25 +70,24 @@ function createReportCrmProjectionWriter({store,readRecords,readProjection,autho
   try{
    active();const selected=await bounded(()=>readProjection({dealId,signal:c.signal}));active();
    const snapshot=validateSnapshot(selected.snapshot,now()),link=structuredClone(selected.link);
+   // The Deal field is shorter than the delivery address contract. Reject
+   // before consuming a CRM write claim. Never truncate the recipient.
+   if(snapshot.recipient.address.length>100)throw held();
    if(snapshot.recipient.verifiedAt%1000!==0||snapshot.binding.dealId!==dealId||!/^[1-9]\d{7,29}$/.test(dealId||''))throw held();
    let url;try{url=new URL(link?.url);}catch{throw held();}
    if(link.access!=='authenticated_private'||link.url.length>450||url.origin!=='https://workdrive.zoho.com'
     ||url.username||url.password||link.manifestSha256!==snapshot.report.manifestSha256
     ||link.documentSha256!==snapshot.report.summary.documentSha256||!HASH.test(link.qualificationDigest||'')
     ||!Number.isSafeInteger(link.expiresAt)||link.expiresAt<=now())throw held();
-   // Sending acceptance is projected only from an exact immutable delivery row.
-   if(deliveryOperationKey!==undefined&&!HASH.test(deliveryOperationKey))throw held();
-   const deliveryKey=deliveryOperationKey||sha(`report-initial-delivery-v1\0${snapshot.binding.deploymentId}`);
+   if(deliveryOperationKey!==undefined&&(typeof deliveryOperationKey!=='string'||!HASH.test(deliveryOperationKey)))throw held();
+   const initialKey=sha(`report-initial-delivery-v1\0${snapshot.binding.deploymentId}`);
+   const deliveryKey=deliveryOperationKey??initialKey;
    const delivery=await bounded(()=>store.get(deliveryKey,options));active();
-   if(delivery?.state?.kind==='report_delivery_v1')validState(delivery.state);
-   const rejected=delivery?.state?.phase==='provider_rejected'&&delivery.state.kind==='report_delivery_v1'
-    &&canonicalJson(delivery.state.snapshot)===canonicalJson(snapshot);
-   const accepted=delivery?.state?.phase==='provider_accepted'&&delivery.state.kind==='report_delivery_v1'
-    &&canonicalJson(delivery.state.snapshot)===canonicalJson(snapshot);
+   const status=deliveryStatus(delivery,snapshot,initialKey,deliveryOperationKey);
    const patch={Test_Report_PDF_URL:link.url,Test_Report_Revision:snapshot.report.manifestSha256,
     Test_Report_Recipient_Email:snapshot.recipient.address,
     Test_Report_Recipient_Verified_At:new Date(snapshot.recipient.verifiedAt).toISOString().replace(/\.\d{3}Z$/,'+00:00'),
-    Test_Report_Delivery_Status:rejected?'Failed':accepted?'Provider Accepted':'Held'};
+    Test_Report_Delivery_Status:status};
    // One durable admission slot per Deal/test serializes corrections and status changes.
    const key=sha(`report-crm-projection-v1\0${dealId}\0${snapshot.binding.deploymentId}`);
    const exact=record=>record?.deal?.id===dealId&&record.deal.Deployment_Record_ID===snapshot.binding.deploymentId
@@ -76,27 +95,57 @@ function createReportCrmProjectionWriter({store,readRecords,readProjection,autho
     &&record.deal.Account_Name?.id===snapshot.binding.accountId&&record.deal.Contact_Name?.id===snapshot.binding.contactId
     &&record.contact?.id===snapshot.binding.contactId&&record.contact.Account_Name?.id===snapshot.binding.accountId
     &&record.contact.Email===snapshot.recipient.address;
-   const matches=record=>exact(record)&&FIELDS.every(k=>k==='Test_Report_Recipient_Verified_At'
-    ?Date.parse(record.deal[k])===snapshot.recipient.verifiedAt:record.deal[k]===patch[k]);
+   const matches=(record,expected=patch,verifiedAt=snapshot.recipient.verifiedAt)=>exact(record)&&FIELDS.every(k=>
+    k==='Test_Report_Recipient_Verified_At'?Date.parse(record.deal[k])===verifiedAt:record.deal[k]===expected[k]);
    let row=await bounded(()=>store.get(key,options));active();
    let cohort=await bounded(()=>readRecords(dealId,options));active();if(!exact(cohort))throw held();
+   const resend=deliveryKey!==initialKey;
    const state={kind:'report_crm_projection_v1',phase:'dispatch_claimed',owner:crypto.randomBytes(32).toString('hex'),
-    snapshot,patch,at:now()};
+    snapshot,patch,at:now(),...(status==='Unknown'||resend?{deliveryOperationKey:deliveryKey,deliveryCreatedAt:delivery.state.createdAt}:{})};
    if(row){
     if(row.state.kind!=='report_crm_projection_v1')throw held(true);
-    const same=canonicalJson(row.state.patch)===canonicalJson(patch)&&canonicalJson(row.state.snapshot)===canonicalJson(snapshot);
+    const sameSnapshot=canonicalJson(row.state.snapshot)===canonicalJson(snapshot);
+    // Once a resend owns this snapshot, even a settled rejection must
+    // survive replay of the initial send or an older confirmation.
+    const uncertain=row.state.patch.Test_Report_Delivery_Status==='Unknown';
+    const prior=row.state.deliveryOperationKey;
+    if(uncertain&&(!sameSnapshot||prior!==deliveryKey||status==='Held'))throw held(true);
+    if(sameSnapshot&&prior&&prior!==initialKey&&prior!==deliveryKey
+      &&(!resend||delivery.state.createdAt<=row.state.deliveryCreatedAt))throw held(true);
+    const same=canonicalJson(row.state.patch)===canonicalJson(patch)&&sameSnapshot;
     if(same){
      if(!matches(cohort))throw held(true);
-     if(row.state.phase==='dispatch_claimed')row=await bounded(()=>store.compareAndSwap(row,{...row.state,phase:'verified'},options));
+     // An identical CRM status needs no PUT. Still retain the newer
+     // confirmation so a delayed one cannot replace its outcome.
+     if(resend&&prior!==deliveryKey){
+      if(row.state.phase!=='verified')throw held(true);
+      const seen={...state,phase:'verified'};
+      row=await bounded(()=>store.compareAndSwap(row,seen,options));
+      if(!row||canonicalJson(row.state)!==canonicalJson(seen))throw held(true);
+     }else if(row.state.phase==='dispatch_claimed')row=await bounded(()=>store.compareAndSwap(row,{...row.state,phase:'verified'},options));
      active();if(row?.state?.phase!=='verified')throw held(true);return {status:'verified'};
     }
     // A prior unknown dispatch blocks every later patch; only independently
     // verified history can advance, under the same compare-and-swap fence.
-    if(row.state.phase!=='verified'||!FIELDS.every(k=>k==='Test_Report_Recipient_Verified_At'
-     ?Date.parse(cohort.deal[k])===row.state.snapshot.recipient.verifiedAt:cohort.deal[k]===row.state.patch[k]))throw held(true);
+    if(!matches(cohort,row.state.patch,row.state.snapshot.recipient.verifiedAt))throw held(true);
+    // A resend may reconcile before CRM confirms the previous Unknown PUT.
+    // Settle that exact write from independent readback without repeating it.
+    if(uncertain&&row.state.phase==='dispatch_claimed'){
+     row=await bounded(()=>store.compareAndSwap(row,{...row.state,phase:'verified'},options));active();
+    }
+    if(row?.state?.phase!=='verified')throw held(true);
     row=await bounded(()=>store.compareAndSwap(row,state,options));active();
    }else{
-    if(matches(cohort))return {status:'verified'};
+    // CRM alone cannot identify which consumed operation owns Unknown.
+    if(cohort.deal.Test_Report_Delivery_Status==='Unknown')throw held(true);
+    if(matches(cohort)){
+     if(resend){
+      const seen={...state,phase:'verified'};
+      row=await bounded(()=>store.insert(key,seen,options));active();
+      if(!row||canonicalJson(row.state)!==canonicalJson(seen))throw held(true);
+     }
+     return {status:'verified'};
+    }
     row=await bounded(()=>store.insert(key,state,options));active();
    }
    if(!row||canonicalJson(row.state)!==canonicalJson(state))throw held();

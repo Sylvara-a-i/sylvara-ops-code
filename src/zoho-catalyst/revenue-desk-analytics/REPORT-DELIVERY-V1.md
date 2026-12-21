@@ -1,8 +1,10 @@
 # Deal-bound test report delivery
 
-Status: offline source wiring. The five optional Deal fields were independently
-created/read back by the owner-side connector on2026-09-30. Buttons, protected
-readers, sender/storage grants, terminal binding and live delivery are not installed.
+The delivery path remains disabled. The owner-side connector verified
+the five optional Deal fields on September 30, 2026. A metadata check on
+December 20 confirmed all five field types and all six delivery statuses
+on the same layout in the live organization. This establishes neither
+Development schema parity nor the delivery worker's permissions.
 
 The Free-Test Deal owns each report pair and send history. Existing Account_Name,
 Contact_Name, Deployment_Record_ID and Configuration_Version remain authoritative
@@ -10,19 +12,20 @@ join fields. Lead conversion uses verified native lineage, not email matching or
 the mutable Account lookup alone. Repeated tests retain separate deployment and
 report histories; correcting an artifact does not repeat its initial send.
 
-## Proposed CRM fields and buttons
+## CRM fields and proposed buttons
 
-Prior full metadata found no report PDF link or report-recipient field to reuse.
-These API names are candidates, not observed fields. Before a live proposal,
-re-read exact field collisions, layout/profile access, URL limits and dependencies.
+Before enabling the projection, recheck the target layout, dependencies
+and effective profile access. Confirm the URL supports 450 characters,
+the revision supports 64 and the recipient supports 100. Hold longer
+addresses before claiming the update. Never shorten or substitute one.
 
-| Deal candidate | Type | Purpose |
+| Deal field | Type | Purpose |
 |---|---|---|
 | Test_Report_PDF_URL | URL, optional | Authenticated private exact summary revision. Populate only after actual WorkDrive version-link semantics and permissions pass. Never public-share a report. |
 | Test_Report_Revision | Text64, optional | Exact canonical manifest digest, never an HTML generation key or latest-file guess. |
 | Test_Report_Recipient_Email | Email, sensitive, optional | Explicit selected report recipient bound to this test and verified native Contact relationship. No alert/signer/Account-email fallback. |
 | Test_Report_Recipient_Verified_At | DateTime, optional | Display verification time; encrypted canonical evidence digest and recipient revision remain in ReportRuns. The timestamp alone confers no authority. |
-| Test_Report_Delivery_Status | Picklist, optional | Held, Pending, Provider Accepted, Inbox Receipt Verified, Failed, Unknown. Never silently label acceptance as delivered or read. Exact live picklist values require metadata qualification. |
+| Test_Report_Delivery_Status | Picklist, optional | Held, Pending, Provider Accepted, Inbox Receipt Verified, Failed, Unknown. Never label provider acceptance as delivered or read. Verify the target picklist before use. |
 
 View Test Results opens this Deal's exact stored summary, after authorized scope,
 immutable bytes and revision verification. The iPad handoff must prove readable
@@ -156,6 +159,24 @@ known rejection to Failed. Pending does not mean sent. Inbox Receipt Verified is
 reserved for a separately qualified receipt contract and is never synthesized.
 The canonical encrypted delivery ledger remains authoritative over these display
 fields. CRM verification time alone cannot authorize delivery.
+
+With CRM projection enabled, a lost attachment or send response can add one
+conditional update to show Unknown. Verify the exact operation, private
+summary revision and recipient against the encrypted ledger. A replay of
+an accepted initial send cannot clear an unresolved or rejected resend.
+Keep the last resend confirmation for the same revision and recipient
+even if CRM already shows the expected status. An earlier or tied
+confirmation cannot supersede it. Reconcile the original operation
+under current authority. If CRM also lost the update
+response, independently match all five fields before advancing the status.
+Never repeat an uncertain update, upload or send.
+
+During controlled Development acceptance, check the initial delivery and a
+separately confirmed resend. Verify Unknown while the outcome is unresolved,
+then Provider Accepted only after exact provider evidence. Confirm there was
+one attachment and one send per successful operation. Leave an uncertain
+upload unresolved if no exact receipt exists. Keep the private Telnyx QA
+summary outside these delivery operations.
 
 Ordinary optional schema/layout/button and existing configuration work is within
 the authorized no-cost milestone. New persistent Mail, WorkDrive or PDF OAuth
