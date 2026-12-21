@@ -161,6 +161,13 @@ function createTerminalReader(input, runtime) {
   const { EVENT_RECEIPT_TABLE: receipts, CANONICAL_CALL_TABLE: calls } = config.tables;
   const { admissionKey, terminalKey, readAdmission, readTerminal, admissionRef } = input;
   const { readAdmissionInventory, readTerminalInventory, readCompleteScope, readSettledSources } = input;
+  const activationOnly = Object.hasOwn(input, 'activation');
+  if (activationOnly) {
+    admissionFields(input, ['binding', 'admissionKey', 'terminalKey', 'activation']);
+    admissionFields(input.activation, ['operatorKey', 'observerKey', 'originalRoute', 'operatorIdHash',
+      'operatorVerificationSecret', 'reader', 'readAuthorization', 'readRoute', 'readIntent']);
+    admissionFields(input.activation.reader, ['unique', 'queryBounded']);
+  }
   const stopOnly = Object.hasOwn(input, 'operatorKey');
   if (stopOnly) exact(input, ['binding', 'admissionKey', 'terminalKey', 'operatorKey',
     'observerKey', 'originalRoute', 'readStop', 'readRestoration']);
@@ -258,6 +265,7 @@ function createTerminalReader(input, runtime) {
   // The admission and activation already bind the entire scope. A reader
   // cannot switch a cohort to or from signed request kinds after activation.
   const requestKindRequired = Object.hasOwn(pin, 'requestKindRequired');
+  if (activationOnly) requireEvidence(requestKindRequired);
   if (requestKindRequired) requireEvidence(pin.requestKindRequired === true);
   const stringPins = ['purpose', 'projectId', 'sourceRevision', 'clientId', 'deploymentId', 'configurationVersionId',
     'journeyId', 'activationEventKey', 'routeEvidenceRef', 'accountRef', 'assistantRef',
@@ -268,7 +276,7 @@ function createTerminalReader(input, runtime) {
     && pin.purpose === PURPOSE && pin.projectId === config.projectId && pin.sourceRevision === config.sourceRevision
     && runtime.isTelnyxDeployment(pin.deploymentId) && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(pin.deploymentId)
     && [pin.routeEvidenceRef, pin.accountRef, pin.assistantRef, pin.authorizationRef, pin.noticeRef].every(digest)
-    && (stopOnly || cutoffOnly || handlingOnly || (inventoryOnly
+    && (activationOnly || stopOnly || cutoffOnly || handlingOnly || (inventoryOnly
       ? [readAdmissionInventory, readTerminalInventory].every(reader => typeof reader === 'function')
         && readAdmissionInventory !== readTerminalInventory
       : digest(admissionRef) && [readAdmission, readTerminal].every(reader => typeof reader === 'function')
@@ -281,6 +289,9 @@ function createTerminalReader(input, runtime) {
   // by presenting a valid Retell activation with a matching phone number.
   const signerRefs = [admissionKey, terminalKey].map(key =>
     sha256(key.export({ format: 'der', type: 'spki' })));
+  const routeReadback = fingerprint => 'readback_' + sha256(JSON.stringify([
+    PURPOSE, 'route', fingerprint, scope, ...signerRefs,
+  ]));
   const restoredAt = automaticOnly || manual ? restorationReader(restoration) : null;
   if (includeManualRestoration && !cutoffOnly) verifyAdmissionPins();
 
@@ -293,9 +304,7 @@ function createTerminalReader(input, runtime) {
       && d.approvalEvidenceValidated && d.activationEvidenceValidated && d.clientId === pin.clientId
       && d.configurationVersionId === pin.configurationVersionId && d.activationEventKey === pin.activationEventKey
       && activation.controlBinding.journeyId === pin.journeyId
-      && activation.routeReadbackFingerprint === 'readback_' + sha256(JSON.stringify([
-        PURPOSE, 'route', d.approvedRouteFingerprint, scope, ...signerRefs,
-      ])));
+      && activation.routeReadbackFingerprint === routeReadback(d.approvedRouteFingerprint));
     // Activation advances the signed prestate by one. Every distinct count
     // advances it again. Recovery and a separate stop can advance it further.
     const minimumCountVersion = activation.expectedDeploymentVersion + 1 + d.handledCount;
@@ -319,7 +328,10 @@ function createTerminalReader(input, runtime) {
   // authenticator still holds the receipt for independent reconciliation.
   const stopKey = 'tel_' + sha256(JSON.stringify([PURPOSE, 'operator-stop', pin.projectId, pin.deploymentId]));
   const find = key => store.unique(receipts, 'EVENT_KEY', key);
-  const matches = (row, expected) => RECEIPT_FIELDS.every(column => row?.[column] === expected[column]);
+  // A deployment-wide Stop has no call or correlation ID. A missing value
+  // is equivalent only to an explicitly null expectation, never a bound ID.
+  const matches = (row, expected) => RECEIPT_FIELDS.every(column => row?.[column] === expected[column]
+    || (expected[column] === null && row?.[column] === undefined));
   const ownerKinds = ['session', 'leg', 'consent'];
 
   function receipt(binding, kind, key, data, at) {
@@ -436,7 +448,10 @@ function createTerminalReader(input, runtime) {
         // the verified held state, never ownership or permission to act.
         const candidate = holdRow({ ...facts, recordedAt });
         let reply;
-        try { reply = await store.insertUnique(receipts, 'EVENT_KEY', candidate, RECEIPT_FIELDS); }
+        try {
+          reply = await store.insertUnique(receipts, 'EVENT_KEY', candidate,
+            RECEIPT_FIELDS.filter(field => candidate[field] !== null));
+        }
         catch { /* Verify the winner after a conflict or lost reply. Never retry. */ }
         const winner = await readHold();
         requireEvidence(winner !== null && (!reply || isDeepStrictEqual(reply.row, winner)));
@@ -705,7 +720,7 @@ function createTerminalReader(input, runtime) {
         && row.ENGAGEMENT_TYPE === deployment.engagementType && row.CAPABILITY_PROFILE === deployment.capabilityProfile
         && row.SOURCE_REVISION === config.sourceRevision && row.SOURCE_ENVIRONMENT === 'development'
         && row.CANONICAL_CALL_JSON === JSON.stringify(expected) && row.STARTED_AT === canonical.startedAt
-        && row.ENDED_AT === canonical.endedAt && row.OUTCOME === expected.outcome && row.NOTIFICATION_STATE === null
+        && row.ENDED_AT === canonical.endedAt && row.OUTCOME === expected.outcome && row.NOTIFICATION_STATE == null
         && row.PROCESSING_STATE === (intake ? 'Analyzed' : 'AwaitingAnalysis') && typeof row.HANDLED_RECORDED === 'boolean');
     }
     return { event, conversation, canonical, checkCall };
@@ -717,7 +732,7 @@ function createTerminalReader(input, runtime) {
     const workerFields = ['LEASE_TOKEN', 'LEASE_EXPIRES_AT', 'LAST_ERROR_CODE',
       'NEXT_ATTEMPT_AT', 'JOB_REFERENCE', 'ENQUEUED_AT'];
     requireEvidence(received >= terminal.disconnectedAt && received <= observedBy
-      && workerFields.every(field => row[field] === null));
+      && workerFields.every(field => row[field] == null));
   }
 
   function noConnectedWork(snapshot, callKey) {
@@ -732,7 +747,7 @@ function createTerminalReader(input, runtime) {
     const processed = timestamp(settled?.PROCESSED_AT);
     requireEvidence(matches(settled, pair.event) && settled.STATUS === 'Completed'
       && Number(settled.RECEIPT_VERSION) >= 3 && Number(settled.ATTEMPT_COUNT) >= 1
-      && settled.LEASE_EXPIRES_AT === null && settled.LAST_ERROR_CODE === null
+      && settled.LEASE_EXPIRES_AT == null && settled.LAST_ERROR_CODE == null
       && received >= Math.max(terminal.conversationEndedAt, terminal.disconnectedAt)
       && processed >= received && processed <= observedBy && row?.HANDLED_RECORDED === true);
     let countedAt = row.UPDATED_AT;
@@ -2088,6 +2103,17 @@ function createTerminalReader(input, runtime) {
     return Object.freeze({
       ...(canWrite ? { enqueueReportSources: (...args) => handoff(true, args) } : {}),
       verifyQueuedSources: (...args) => handoff(false, args),
+    });
+  }
+  if (activationOnly) {
+    verifyRestorationBinding(input.activation);
+    // BINDING_ID is part of the signed approval. A later activation cannot
+    // substitute the original route, authorization, assistant or any signer.
+    const approvalBinding = predecessorRef => 'telnyx_' + sha256(JSON.stringify([
+      PURPOSE, 'approval/1', scope, ...signerRefs, predecessorRef,
+    ]));
+    return require('./telnyx-activation').createActivationRecorder(input.activation, {
+      config, store, now, pin, approvalBinding, observe, routeReadback, stopKey, boundedRead,
     });
   }
   if (enqueue) return outboxHandoff();

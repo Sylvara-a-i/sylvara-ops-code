@@ -2716,6 +2716,11 @@ module.exports = Object.freeze({
   assertStoppedReportEvidence,
   isStoppedReportEvidence,
   validateCommand,
+  // The private Telnyx recorder shares the signed approval chain and
+  // key namespace, never the Retell command or its provider dispatch.
+  eventKey,
+  controlBinding,
+  validateCompletedApprovalReceipt,
   deploymentCasPredicates,
   verifyDeploymentPoststate,
 });

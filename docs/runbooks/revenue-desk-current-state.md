@@ -1,5 +1,34 @@
 # Revenue Desk Current Delivery State
 
+## December 21, 2026 — Record an independently observed After Hours Only start
+
+**Free-test owner.** The [private Development recorder](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#record-the-start-of-an-after-hours-only-test)
+uses a separately approved Scheduled deployment. Bind the original inactive
+setup, successor version, number, Journey, assistant, notice and four
+verifier identities before approval. The first verified route observation
+starts the 168 hours. Confirm a completed result without repeating its
+writes. Hold an incomplete reservation for independent reconciliation.
+
+**Local verification.** The gateway tests cover activation and readback
+when the store omits empty columns. They exercise a repeated operator
+Stop, a restoration observation and both automatic limits. A Stop with a
+call ID or a conflicting time still fails verification. These are synthetic
+checks using local records.
+
+**Development observation.** A read-only comparison of the four existing
+[runtime tables](../../src/zoho-catalyst/revenue-desk-call-runtime/config/datastore-schema.json)
+for deployments, configuration versions, event receipts and calls matched
+all 96 application columns by name, type, declared size, required flag and
+uniqueness. Each of the four encrypted payloads had audit consent enabled
+and search indexing disabled. No record contents were requested. This
+check establishes the table layout only.
+
+**Held.** Verify the signed setup, manual CRM sequence, separate runtime
+version, approval and monitored destination on one Journey. Prove storage
+ownership, actual forwarding, cutoff at expiry or 25 connected calls,
+restoration and reporting before allowing customer traffic. This change
+does not install a function, set up a route or transition any CRM record.
+
 ## December 21, 2026 — Check the receiving number before assignment
 
 **Demo voice owner.** New Development assignments and calls require
