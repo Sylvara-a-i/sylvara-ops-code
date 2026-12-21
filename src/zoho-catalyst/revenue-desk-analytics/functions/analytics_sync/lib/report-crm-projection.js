@@ -59,7 +59,7 @@ function createReportCrmProjectionWriter({store,readRecords,readProjection,autho
   ||!Number.isSafeInteger(b.verifiedAt)||!Number.isSafeInteger(b.expiresAt)||b.expiresAt<=b.verifiedAt
   ||!Number.isSafeInteger(b.timeoutMs)||b.timeoutMs<1||b.timeoutMs>15000)throw held();
  return async function project({dealId,signal,deliveryOperationKey,actor}={}){
-  const c=new AbortController(),start=now(),wall=performance.now()+b.timeoutMs;let reader,dispatched=false;
+  const c=new AbortController(),start=now(),wall=performance.now()+b.timeoutMs;let reader,dispatched=false,unresolved=false;
   let rejectCancelled;const cancelled=new Promise((_,reject)=>{rejectCancelled=reject;});cancelled.catch(()=>{});
   const cancel=()=>{c.abort();rejectCancelled(held(dispatched));};signal?.addEventListener('abort',cancel,{once:true});if(signal?.aborted)cancel();
   const timer=setTimeout(cancel,b.timeoutMs);
@@ -74,12 +74,19 @@ function createReportCrmProjectionWriter({store,readRecords,readProjection,autho
    // before consuming a CRM write claim. Never truncate the recipient.
    if(snapshot.recipient.address.length>100)throw held();
    if(snapshot.recipient.verifiedAt%1000!==0||snapshot.binding.dealId!==dealId||!/^[1-9]\d{7,29}$/.test(dealId||''))throw held();
+   if(deliveryOperationKey!==undefined&&(typeof deliveryOperationKey!=='string'||!HASH.test(deliveryOperationKey)))throw held();
+   // After checking identity, recover the Deal/test claim before checking
+   // the link or delivery. Neither can resolve a previous owner's lost PUT.
+   const key=sha(`report-crm-projection-v1\0${dealId}\0${snapshot.binding.deploymentId}`);
+   const claimed=r=>r?.state?.kind==='report_crm_projection_v1'&&r.state.phase==='dispatch_claimed';
+   let row=await bounded(()=>store.get(key,options));
+   unresolved=claimed(row);
+   active();
    let url;try{url=new URL(link?.url);}catch{throw held();}
    if(link.access!=='authenticated_private'||link.url.length>450||url.origin!=='https://workdrive.zoho.com'
     ||url.username||url.password||link.manifestSha256!==snapshot.report.manifestSha256
     ||link.documentSha256!==snapshot.report.summary.documentSha256||!HASH.test(link.qualificationDigest||'')
     ||!Number.isSafeInteger(link.expiresAt)||link.expiresAt<=now())throw held();
-   if(deliveryOperationKey!==undefined&&(typeof deliveryOperationKey!=='string'||!HASH.test(deliveryOperationKey)))throw held();
    const initialKey=sha(`report-initial-delivery-v1\0${snapshot.binding.deploymentId}`);
    const deliveryKey=deliveryOperationKey??initialKey;
    const delivery=await bounded(()=>store.get(deliveryKey,options));active();
@@ -88,8 +95,6 @@ function createReportCrmProjectionWriter({store,readRecords,readProjection,autho
     Test_Report_Recipient_Email:snapshot.recipient.address,
     Test_Report_Recipient_Verified_At:new Date(snapshot.recipient.verifiedAt).toISOString().replace(/\.\d{3}Z$/,'+00:00'),
     Test_Report_Delivery_Status:status};
-   // One durable admission slot per Deal/test serializes corrections and status changes.
-   const key=sha(`report-crm-projection-v1\0${dealId}\0${snapshot.binding.deploymentId}`);
    const exact=record=>record?.deal?.id===dealId&&record.deal.Deployment_Record_ID===snapshot.binding.deploymentId
     &&record.deal.Configuration_Version===snapshot.binding.configurationVersion&&record.deal.Test_Status==='Completed'
     &&record.deal.Account_Name?.id===snapshot.binding.accountId&&record.deal.Contact_Name?.id===snapshot.binding.contactId
@@ -97,11 +102,28 @@ function createReportCrmProjectionWriter({store,readRecords,readProjection,autho
     &&record.contact.Email===snapshot.recipient.address;
    const matches=(record,expected=patch,verifiedAt=snapshot.recipient.verifiedAt)=>exact(record)&&FIELDS.every(k=>
     k==='Test_Report_Recipient_Verified_At'?Date.parse(record.deal[k])===verifiedAt:record.deal[k]===expected[k]);
-   let row=await bounded(()=>store.get(key,options));active();
    let cohort=await bounded(()=>readRecords(dealId,options));active();if(!exact(cohort))throw held();
    const resend=deliveryKey!==initialKey;
    const state={kind:'report_crm_projection_v1',phase:'dispatch_claimed',owner:crypto.randomBytes(32).toString('hex'),
     snapshot,patch,at:now(),...(status==='Unknown'||resend?{deliveryOperationKey:deliveryKey,deliveryCreatedAt:delivery.state.createdAt}:{})};
+   async function saveClaim(operation,expected){
+    // Once storage starts, a failed winner read can hide another worker's PUT.
+    // Keep that possibility open through a timeout or thrown readback error.
+    const saved=await bounded(()=>{unresolved=true;return operation();});
+    // Some stores return the winner, others return null. A missing or
+    // unreadable winner can never prove that a competing PUT did not run.
+    if(saved===null){
+     const observed=await bounded(()=>store.get(key,options));
+     if(observed?.state?.kind==='report_crm_projection_v1'&&(observed.state.phase==='verified'
+      ||canonicalJson(observed.state)===canonicalJson(expected)))unresolved=false;
+     throw held(); // This lookup classifies the hold only. Never acquire ownership from it.
+    }
+    if(saved?.state?.kind!=='report_crm_projection_v1')throw held();
+    if(saved.state.phase==='verified')unresolved=false;
+    if(canonicalJson(saved.state)!==canonicalJson(expected))throw held();
+    unresolved=false;
+    return saved;
+   }
    if(row){
     if(row.state.kind!=='report_crm_projection_v1')throw held(true);
     const sameSnapshot=canonicalJson(row.state.snapshot)===canonicalJson(snapshot);
@@ -120,8 +142,7 @@ function createReportCrmProjectionWriter({store,readRecords,readProjection,autho
      if(resend&&prior!==deliveryKey){
       if(row.state.phase!=='verified')throw held(true);
       const seen={...state,phase:'verified'};
-      row=await bounded(()=>store.compareAndSwap(row,seen,options));
-      if(!row||canonicalJson(row.state)!==canonicalJson(seen))throw held(true);
+      row=await saveClaim(()=>store.compareAndSwap(row,seen,options),seen);
      }else if(row.state.phase==='dispatch_claimed')row=await bounded(()=>store.compareAndSwap(row,{...row.state,phase:'verified'},options));
      active();if(row?.state?.phase!=='verified')throw held(true);return {status:'verified'};
     }
@@ -134,21 +155,20 @@ function createReportCrmProjectionWriter({store,readRecords,readProjection,autho
      row=await bounded(()=>store.compareAndSwap(row,{...row.state,phase:'verified'},options));active();
     }
     if(row?.state?.phase!=='verified')throw held(true);
-    row=await bounded(()=>store.compareAndSwap(row,state,options));active();
+    unresolved=false;
+    row=await saveClaim(()=>store.compareAndSwap(row,state,options),state);active();
    }else{
     // CRM alone cannot identify which consumed operation owns Unknown.
     if(cohort.deal.Test_Report_Delivery_Status==='Unknown')throw held(true);
     if(matches(cohort)){
      if(resend){
       const seen={...state,phase:'verified'};
-      row=await bounded(()=>store.insert(key,seen,options));active();
-      if(!row||canonicalJson(row.state)!==canonicalJson(seen))throw held(true);
+      row=await saveClaim(()=>store.insert(key,seen,options),seen);active();
      }
      return {status:'verified'};
     }
-    row=await bounded(()=>store.insert(key,state,options));active();
+    row=await saveClaim(()=>store.insert(key,state,options),state);active();
    }
-   if(!row||canonicalJson(row.state)!==canonicalJson(state))throw held();
    // Reattest after claim/auth: no email/recipient/link/body supplied by HTTP.
    const authorization=await bounded(()=>authorizationProvider());active();
    if(!/^Zoho-oauthtoken [A-Za-z0-9._-]{20,4096}$/.test(authorization||''))throw held();
@@ -183,7 +203,7 @@ function createReportCrmProjectionWriter({store,readRecords,readProjection,autho
    const after=await bounded(()=>readRecords(dealId,options));active();if(!matches(after))throw held(true);
    const saved=await bounded(()=>store.compareAndSwap(row,{...state,phase:'verified'},options));active();
    if(saved?.state?.phase!=='verified')throw held(true);return {status:'verified'};
-  }catch{throw held(dispatched);}finally{clearTimeout(timer);signal?.removeEventListener('abort',cancel);c.abort();
+  }catch{throw held(dispatched||unresolved);}finally{clearTimeout(timer);signal?.removeEventListener('abort',cancel);c.abort();
    try{Promise.resolve(reader?.cancel()).catch(()=>{});}catch{}}
  };
 }
