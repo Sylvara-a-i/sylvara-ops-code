@@ -1,5 +1,18 @@
 # Revenue Desk Current Delivery State
 
+## December 21, 2026 — Keep corrected services when changing practice scenarios
+
+**Demo owner.** The [tablet form](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/development-tablet.js)
+preserves deliberate service selections within a trade. The current
+scenario keeps its required service. Switching trades loads fresh defaults.
+The selection stays in the form until Start. Lead prefill and corrections
+remain separate.
+
+**Verification.** Rehearse the [same-trade switch](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#rehearse-an-assisted-visit)
+on the authenticated practice build and the physical tablet. Confirm the
+correct services in Operations and verify Stop. This change grants no
+telephone, Mail or CRM access.
+
 ## December 20, 2026 — Preserve uncertainty during private report delivery
 
 **Reporting owner.** The optional Development [CRM projection](../../src/zoho-catalyst/revenue-desk-analytics/REPORT-DELIVERY-V1.md)

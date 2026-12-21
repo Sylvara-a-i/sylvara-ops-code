@@ -193,8 +193,8 @@ function browser() {
       replaceChildren(...items) { this.children = items; }, setCustomValidity(message) { this.error = message; } });
     const form = createElement('form');
     const picker = createElement('fieldset');
-    const optionsById = new Map([...html.matchAll(/value="([a-z]+)" data-company="([^"]*)"\s+data-services="([^"]+)"/g)]
-      .map(([, id, company, services]) => [id, { name: 'preset', dataset: { company: company.replaceAll('&amp;', '&'), services } }]));
+    const optionsById = new Map([...html.matchAll(/value="([a-z]+)" data-company="([^"]*)"\s+data-services="([^"]+)"(?: data-trade="([a-z_]+)")?/g)]
+      .map(([, id, company, services, trade]) => [id, { name: 'preset', dataset: { company: company.replaceAll('&amp;', '&'), services, trade } }]));
     const hint = {}, preview = {};
     let selected = optionsById.get(/name="preset"[^>]*value="([a-z]+)"[^>]* checked/.exec(html)?.[1]);
     const fields = Object.fromEntries(['companyName', 'services', 'serviceArea', 'hours'].map(name => {
@@ -322,6 +322,12 @@ test('Lead preparation preserves unknowns and never replaces business details wi
   const values = { companyName: 'Example Plumbing', hours: 'Daily', services: 'Drains', serviceArea: '00012', preset: 'drain' };
   const setup = open('prepare', { visit: null, leadDefaults: values });
   assert.equal(setup.submit(), true);
+  setup.select('heater');
+  assert.equal(setup.fields.services.value, 'Drains');
+  assert.equal(setup.submit(), false);
+  setup.select('drain');
+  assert.equal(setup.fields.services.value, 'Drains');
+  assert.equal(setup.submit(), true);
   setup.select('cooling');
   assert.match(setup.hint.textContent, /Cooling/);
   for (const [name, field] of Object.entries(setup.fields)) assert.equal(field.value, values[name]);
@@ -367,6 +373,40 @@ test('demo wording is visible before Start without editing the original form val
   tab.edit('companyName', 'Harbor (Plumbing');
   assert.equal(tab.submit(), false);
   assert.equal(tab.preview.textContent, '');
+});
+
+test('switching plumbing scenarios keeps the chosen services without adding defaults to a corrected visit', () => {
+  const { fields, picker, select, submit } = browser().open('prepare', { visit: null });
+  const boxes = () => picker.children.map(label => label.children[0]);
+  function choose(index, checked) {
+    const box = boxes()[index];
+    assert.equal(box.disabled, false);
+    box.checked = checked;
+    box.dispatchEvent(new Event('change'));
+  }
+  select('heater');
+  assert.equal(fields.services.value, 'Water heaters, Fixtures');
+  select('drain');
+  choose(1, false);
+  choose(2, true);
+  select('heater');
+  assert.equal(fields.services.value, 'Water heaters, Drains');
+  assert.deepEqual(boxes().map(box => box.checked), [true, false, true]);
+  assert.equal(boxes()[0].disabled, true);
+  select('drain');
+  assert.equal(fields.services.value, 'Drains, Water heaters');
+  choose(2, false);
+  select('heater');
+  assert.ok(boxes()[0].checked && boxes()[0].disabled);
+  assert.ok(fields.services.value.includes('Water heaters'));
+  // A forced choice in the other scenario never changes an explicit deselection.
+  select('drain');
+  assert.equal(fields.services.value, 'Drains');
+  assert.equal(submit(), true);
+  select('cooling');
+  assert.equal(fields.services.value, 'Cooling, Heating');
+  select('drain');
+  assert.equal(fields.services.value, 'Drains, Fixtures');
 });
 
 test('the live setup script offers only matching services and catches bad ZIPs before POST', () => {
