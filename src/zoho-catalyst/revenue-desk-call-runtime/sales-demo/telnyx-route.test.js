@@ -98,6 +98,9 @@ test('private notice verification refuses unbound reviews and prefilled evidence
     f => { f.expected.accountRef = f.connection.accountRef = f.approval.accountRef = '_invalid'; },
     f => { f.approval.mode = 'development_receipt_v04'; }, f => { f.approval.observedAt = f.state.at + 1; },
     f => { f.expected.noticeVersion = 'other'; }, f => { f.expected.noticeMediaName = 'other.wav'; },
+    f => { f.resources.voice.phone_number = f.approval.testCaller; },
+    f => { f.resources.number.caller_id_name_enabled = true; },
+    f => { f.resources.voice.usage_payment_method = 'channel'; },
     f => { f.expected.updatedAt = '2025-10-01T00:00:00Z'; }, f => { f.expected.contentType = 'audio/mp3'; },
     f => { f.expected.sha256 = 'invalid'; }, f => { f.expected.byteLength = 0; },
     f => { f.expected.byteLength = 20 * 1024 * 1024; }, f => { f.connection.environment = 'Production'; },
@@ -403,6 +406,32 @@ function voiceFixture() {
   return { ...f, options, bind, telnyx, connection, commands, packet };
 }
 
+test('Development assignment and voice require the reviewed number with metered usage and no name lookup', async () => {
+  const { bindAssignmentReadback } = require('./telnyx-route');
+  for (const purpose of ['assignment', 'voice']) {
+    for (const [resource, field, value, accepted] of [
+      ['voice', 'phone_number', undefined, true],
+      ['voice', 'phone_number', route.receivingLine, true],
+      ['voice', 'phone_number', route.testCaller, false],
+      ['voice', 'phone_number', null, false],
+      ['voice', 'usage_payment_method', 'channel', false],
+      ['voice', 'usage_payment_method', undefined, false],
+      ...['number', 'voice'].flatMap(source =>
+        [true, 'false', undefined].map(v => [source, 'caller_id_name_enabled', v, false])),
+    ]) {
+      const f = voiceFixture();
+      f.approval.mode = 'development_' + purpose + '_v04';
+      if (value === undefined) delete f.resources[resource][field];
+      else f.resources[resource][field] = value;
+      f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
+      const reader = purpose === 'assignment' ? bindAssignmentReadback(f.options, () => {}) : f.bind();
+      assert.equal((await reader.readRoute(ref)).length, accepted ? 1 : 0, [purpose, resource, field, value].join(' '));
+      if (!accepted && purpose === 'voice') await assert.rejects(reader.request(f.packet('answer')));
+      assert.deepEqual(f.commands, []);
+    }
+  }
+});
+
 test('a reviewed application must fit both the first command and event reply budgets', async () => {
   for (const [first, webhook, accepted] of [
     [4, 7, true], [4, 30, true], [3, 7, false], [2, 30, false], [10, 6, false], [10, 1, false],
@@ -460,6 +489,9 @@ test('old receipt reviews remain readable without granting another assignment', 
       row.instructions = 'Historical synthetic fixture';
     }
     delete f.resources.application.webhook_timeout_secs;
+    delete f.resources.number.caller_id_name_enabled;
+    delete f.resources.voice.caller_id_name_enabled;
+    delete f.resources.voice.usage_payment_method;
     f.approval.configurationDigest = routeConfigurationDigest(keySecret, f.resources);
     const reader = purpose === 'assignment' ? bindAssignmentReadback(f.options, () => {})
       : bindReceiptReadback(f.options, purpose === 'alias' ? () => {} : undefined);

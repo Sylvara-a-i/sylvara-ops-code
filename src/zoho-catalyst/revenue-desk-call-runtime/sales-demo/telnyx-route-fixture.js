@@ -30,9 +30,11 @@ function routeFixture({ route = preparePlan(company('a'), keySecret).route,
   };
   const resources = {
     number: { record_type: 'phone_number', id: 'number', status: 'active', phone_number: route.receivingLine,
+      caller_id_name_enabled: false,
       country_iso_alpha2: 'US', phone_number_type: 'local', connection_id: connectionId, updated_at,
       call_forwarding_enabled: false, call_recording_enabled: false, inbound_call_screening: 'disabled' },
     voice: { record_type: 'voice_settings', id: 'number', connection_id: connectionId, inbound_call_screening: 'disabled',
+      caller_id_name_enabled: false, usage_payment_method: 'pay-per-minute',
       call_forwarding: { call_forwarding_enabled: false }, call_recording: { inbound_call_recording_enabled: false } },
     voicemail: { enabled: false },
     application: { record_type: 'call_control_application', id: connectionId, active: true, updated_at,

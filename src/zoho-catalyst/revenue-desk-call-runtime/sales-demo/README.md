@@ -1503,6 +1503,26 @@ The trusted host chooses the provider once at construction. With `telnyx` config
 5. The [conversation reader](telnyx-conversation.js) compares the [conversation](https://developers.telnyx.com/api-reference/conversations/get-a-conversation) to the [private call index](telnyx-call-index.js). Require independent per-call version evidence matching the approved release. Reconcile conversation completion and hang-up in either order. [Usage](telnyx-usage.js) requires positive measured AI duration bounded by the connected window. It never creates a charge.
 6. Only a routine in-area request for a callback can trigger the controlled notification. The [Catalyst sender and Zoho Mail reader](zoho-mail.js) require the [separate grants](#mail-and-evidence) above. Read back the exact plaintext content between two complete, stable folder scans. A folder containing 200 or more messages, missing metadata, inconsistent content or multiple matches needs private review. The tablet makes at most twelve automatic checks over a minute. Manual reconciliation never submits mail.
 
+### Verify the receiving number
+
+For each new Development assignment and voice approval, read the
+[number inventory](https://developers.telnyx.com/api-reference/phone-number-configurations/list-phone-numbers)
+and [voice settings](https://developers.telnyx.com/api-reference/phone-number-configurations/retrieve-a-phone-number-with-voice-settings)
+independently. Check the inventory number, resource ID and connection.
+The voice response must repeat the ID and connection. Any included
+`phone_number` must match. Require `caller_id_name_enabled` to be false
+in both reads and `usage_payment_method` to be `pay-per-minute` on
+the voice resource. Caller-name lookup and listing are different settings.
+These checks do not prove a price, account tier or spending approval.
+On drift, keep the route disconnected and recheck the approved setup.
+Do not change provider settings to make a review pass.
+
+For a separately approved call with named media, capture independent
+evidence of the exact asset on both [start](https://developers.telnyx.com/api-reference/callbacks/call-playback-started)
+and [completion](https://developers.telnyx.com/api-reference/callbacks/call-playback-ended).
+The examples differ. A URL alone cannot establish a named asset.
+Keep consent closed if either event lacks the required identity.
+
 ### Prepare and compare the private assistant
 
 Use [the operator builder](../scripts/build-demo-assistant.js) in a
