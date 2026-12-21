@@ -8,8 +8,18 @@ const digest=x=>crypto.createHash('sha256').update(typeof x==='string'||Buffer.i
 function held(){throw Object.assign(new Error('REPORT_DELIVERY_STORAGE_HELD'),{code:'REPORT_DELIVERY_STORAGE_HELD'});}
 const ARCHIVE = 'telnyx-development-review-archive-v1';
 const PICKUP = 'telnyx-development-owner-summary-v1';
+const PUBLICATION = 'telnyx-development-publish-summary-v1';
+const PUBLISHED_PICKUP = 'telnyx-development-published-summary-pickup-v1';
 const exact = (value, keys) => value && Object.getPrototypeOf(value) === Object.prototype
   && Object.keys(value).sort().join(',') === keys;
+
+// Bind the issuing identities and original archive grant as well as the
+// selected hashes. A new signer cannot adopt a previously issued edition.
+function publicationDigest(selection, output, policy, signer, archiveDestination) {
+  return digest({ ...selection, ...output, projectId: policy.projectId, archiveKeySha256: policy.archiveKeySha256,
+    ownerKeySha256: policy.ownerKeySha256, publicationKeySha256: digest(signer.export({ type: 'spki', format: 'der' })),
+    archiveDestinationSha256: digest(archiveDestination) });
+}
 
 // Archive and owner pickup use independent signers and purposes. Neither
 // reviewer receives expected identities, version metadata or a destination.
@@ -40,7 +50,7 @@ async function readSignedReview(purpose, stage, reader, key, budget, now) {
 
 // Cold, owner-only selection. Resolve the attempt from its original scope
 // instead of accepting a file, role, URL or caller-selected report snapshot.
-function createArchiveOwnerSummaryReader({ reportRunStore, workdrive, policy, ownerKey, readOwnerReview, verifySession, signal,
+function createArchiveOwnerSummaryReader({ reportRunStore, workdrive, policy, ownerKey, readOwnerReview, verifySession, signal, publication,
   now = Date.now, timeoutMs = 15000 } = {}) {
   const reviewed = structuredClone(policy ?? {});
   const { identity, projectId, ownerSha256, manifestSha256, ownerKeySha256,
@@ -65,7 +75,24 @@ function createArchiveOwnerSummaryReader({ reportRunStore, workdrive, policy, ow
   const expected = { purpose: PICKUP, projectId, ownerSha256, role: 'summary', manifestSha256,
     identitySha256: digest(identity) };
   const attemptKey = digest(ARCHIVE + '\0report-attempt-v1\0' + canonicalJson(identity));
+  let published, originalDestination;
+  if (publication !== undefined) {
+    const { key, keySha256, read, output } = publication;
+    if (typeof verifySession !== 'function' || typeof read !== 'function' || read === readOwnerReview
+      || !(key instanceof crypto.KeyObject) || key.type !== 'public' || key.asymmetricKeyType !== 'ed25519'
+      || digest(key.export({ format: 'der', type: 'spki' })) !== keySha256
+      || [ownerKeySha256, archiveKeySha256].includes(keySha256)
+      || !exact(output, 'documentSha256,generationKey,receiptSha256,status')
+      || output.status !== 'internal_qa_summary_verified_not_for_delivery'
+      || ![output.generationKey, output.documentSha256, output.receiptSha256].every(pin)) held();
+    published = { key, read, output: structuredClone(output), recipientSha256: ownerSha256,
+      proof: selection => publicationDigest(selection, published.output, reviewed, key, originalDestination),
+      attemptKey: digest(PUBLICATION + '\0report-attempt-v1\0' + canonicalJson(identity)) };
+  }
   async function approval(stage, budget) {
+    // An upload approval covers neither this later session nor the output.
+    // Verify the completed publication first, then reauthenticate the owner.
+    const release = published && await readSignedReview(PUBLISHED_PICKUP, stage, published.read, published.key, budget, now);
     const facts = await readSignedReview(PICKUP, stage, readOwnerReview, ownerKey, budget, now);
     if (!exact(facts.approval, 'destination,identitySha256,manifestSha256,ownerSha256,projectId,purpose,role')) held();
     const { destination, ...selection } = facts.approval;
@@ -75,10 +102,22 @@ function createArchiveOwnerSummaryReader({ reportRunStore, workdrive, policy, ow
       || !Number.isSafeInteger(destination.verifiedAt) || !Number.isSafeInteger(destination.expiresAt)
       || destination.deploymentId !== identity.deploymentId || destination.verifiedAt > facts.observedAt
       || destination.contractQualificationDigest !== workdriveContractDigest) held();
-    return destination;
+    if (!published) return destination;
+    const { destination: target, output, ...selected } = release.approval;
+    if (canonicalJson(output) !== canonicalJson(published.output)
+      || canonicalJson(selected) !== canonicalJson({ purpose: PUBLISHED_PICKUP, projectId, role: 'summary',
+        identitySha256: expected.identitySha256, manifestSha256, recipientSha256: ownerSha256 })
+      || (originalDestination && canonicalJson(originalDestination) !== canonicalJson(destination))
+      || target.clientId !== identity.clientId || target.deploymentId !== identity.deploymentId
+      || target.parentId === destination.parentId || target.organizationId !== destination.organizationId
+      || target.contractQualificationDigest !== workdriveContractDigest
+      || !Number.isSafeInteger(target.verifiedAt) || target.verifiedAt > release.observedAt
+      || !Number.isSafeInteger(target.expiresAt) || target.expiresAt > destination.expiresAt) held();
+    originalDestination = destination;
+    return target;
   }
   const read = storedReader({ reportRunStore, workdrive, now, timeoutMs },
-    { identity, attemptKey, manifestSha256, approval, verifySession });
+    { identity, attemptKey, manifestSha256, approval, verifySession, published });
   return Object.freeze(async function readOwnerSummary(...args) {
     if (args.length) held();
     return read({ signal });
@@ -102,6 +141,24 @@ function checkArchiveBundle(bundle, identity) {
       || generationKey !== digest('free-test-client-pdf-v2\0' + canonicalJson(pdf))) held();
   }
 }
+
+// Publication has a single PDF and a separate attempt. It has no ordinary
+// delivery bundle. The original archive still owns the reviewed pair.
+function publishedSummaryReference(archive, attempt, bundle) {
+  const { published: { attemptKey, output, recipientSha256 }, identity, manifestSha256 } = archive;
+  const { artifacts } = bundle.state.manifest;
+  const selection = { recipientSha256, manifestSha256, reviewedSummarySha256: artifacts.summary.documentSha256,
+    summarySourceKey: bundle.state.identity.artifacts.summary.sourceGenerationKey };
+  if (attempt?.storageRevision !== REPORT_SUCCESSOR_REVISION || attempt.key !== attemptKey
+    || attempt.state.kind !== 'report_attempt_v1' || attempt.state.phase !== 'verified'
+    || canonicalJson(attempt.state.identity) !== canonicalJson(identity)
+    || attempt.state.lastGenerationKey !== output.generationKey
+    || attempt.state.publicationSha256 !== archive.published.proof(selection)
+    || Object.values(artifacts).some(item => item.documentSha256 === output.documentSha256
+      || item.generationKey === output.generationKey)) held();
+  return { ...output, privateReceiptKey: digest('workdrive-draft-v1\0' + output.generationKey) };
+}
+
 /** Read-only bridge from accepted ReportRuns to actual immutable WorkDrive bytes.
  * No filename discovery, rendering, upload, shared URL or missing-receipt recovery.
  * The caller has already authorized its exact Deal snapshot; this adapter also
@@ -121,10 +178,12 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
    if(binding&&(at<binding.verifiedAt||at>=binding.expiresAt))held();
    return at;
   }
-  // Four immutable successor reads plus two attempt reads for owner pickup.
+  // Each successor read costs two queries. Publication repeats both
+  // attempt reads and both approvals, with no extra WorkDrive requests.
+  const published=archive?.published;
   const budget=createReportAttemptBudget({signal,timeoutMs,now:accessClock,limits:{...REPORT_ATTEMPT_MAXIMUMS,
-   analytics_read:0,source_read:archive?3:0,checkpoint_write:0,workdrive_read:6,workdrive_write:0,
-   report_run_read:archive?12:8,report_run_write:0}});
+   analytics_read:0,source_read:published?6:archive?3:0,checkpoint_write:0,workdrive_read:6,workdrive_write:0,
+   report_run_read:published?16:archive?12:8,report_run_write:0}});
   const options={signal:budget.signal,budget};
   const active=()=>budget.assertActive();
   try{
@@ -147,10 +206,14 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
     ||state.manifestSha256!==report.manifestSha256
     ||digest(m)!==report.manifestSha256||m.initialDeliveryArtifact!=='summary'||m.supportingAvailability!=='private'
     ||Object.keys(m.artifacts||{}).sort().join(',')!=='summary,supporting')held();
-   const ref=m.artifacts[artifactRole];
+   let ref=m.artifacts[artifactRole],publicationAttempt;
    if(archive){
     if(bundle.key!==report.generationKey)held();
     checkArchiveBundle(bundle,b);
+    if(published){
+     publicationAttempt=await runs.get(published.attemptKey,options);active();
+     ref=publishedSummaryReference(archive,publicationAttempt,bundle);
+    }
    }
    const fields=['generationKey','documentSha256','privateReceiptKey'];
    if(!fields.every(k=>HASH.test(ref[k]||''))
@@ -161,14 +224,21 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
    if(d?.kind!=='workdrive_draft_v1'||d.phase!=='verified'||i?.format!=='pdf'||i.generationKey!==ref.generationKey
     ||i.documentSha256!==ref.documentSha256||i.clientId!==b.clientId||i.deploymentId!==b.deploymentId
     ||i.periodStart!==b.periodStart||i.periodEnd!==b.periodEnd||!Number.isSafeInteger(i.byteLength)||i.byteLength<9||i.byteLength>2*1024*1024
-    ||!r||r.status!==(archive?'telnyx_private_review_archive_only':'draft_generated_owner_review_required_delivery_not_authorized')
+    ||!r||r.status!==(published?'telnyx_internal_qa_summary_only':archive?'telnyx_private_review_archive_only':'draft_generated_owner_review_required_delivery_not_authorized')
     ||r.documentSha256!==ref.documentSha256||r.parentId!==i.parentId||digest(r)!==ref.receiptSha256)held();
    if(archive){
     const pdf=state.identity.artifacts.summary;
     if(draft.storageRevision!==REPORT_SUCCESSOR_REVISION||draft.key!==ref.privateReceiptKey
      ||i.scope?.environment!=='development'||i.scope.sourceRevision!==b.sourceRevision
-     ||i.filename!=='free-test-'+ref.generationKey+'.pdf'
-     ||!Object.keys(pdf).every(k=>i[k]===pdf[k]))held();
+     ||i.filename!=='free-test-'+ref.generationKey+'.pdf')held();
+    if(published){
+     const { sourceGenerationKey, rendererVersion, rendererQualificationDigest }=i;
+     if(!HASH.test(sourceGenerationKey)||!HASH.test(rendererQualificationDigest)
+      ||rendererQualificationDigest!==pdf.rendererQualificationDigest
+      ||rendererVersion!==pdf.rendererVersion.replace('free-test-packet-v1.summary.', 'free-test-qa-summary-v1.')
+      ||i.parentParentId!==binding.parentParentId
+      ||digest('free-test-client-pdf-v2\0'+canonicalJson({sourceGenerationKey,rendererVersion,rendererQualificationDigest}))!==ref.generationKey)held();
+    }else if(!Object.keys(pdf).every(k=>i[k]===pdf[k]))held();
    }else binding=structuredClone(await readDestinationBinding(i.scope,options));
    active();
    const validBinding=value=>value&&value.environment==='development'&&value.company==='Sylvara'
@@ -210,6 +280,10 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
     // A rerun can claim this attempt while the owner approval is pending.
     const current=await runs.get(archive.attemptKey,options);active();
     if(canonicalJson(current)!==canonicalJson(attempt))held();
+    if(published){
+     const latest=await runs.get(published.attemptKey,options);active();
+     if(canonicalJson(latest)!==canonicalJson(publicationAttempt))held();
+    }
     // The authenticated response must recheck its user after the final
     // storage await, while the attempt and destination deadlines still apply.
     if(archive.verifySession){await archive.verifySession(budget.signal);active();}
@@ -219,4 +293,5 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
   }catch{held();}finally{budget.close();}
  };
 }
-module.exports={createReportDeliveryStorageReader,createArchiveOwnerSummaryReader,readSignedReview,ARCHIVE,PICKUP};
+module.exports={createReportDeliveryStorageReader,createArchiveOwnerSummaryReader,readSignedReview,publicationDigest,
+ ARCHIVE,PICKUP,PUBLICATION};

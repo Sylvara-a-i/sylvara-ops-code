@@ -9,7 +9,7 @@ const { prepareFreeTestDocument, prepareFreeTestPdfDocument, pdfDocumentIdentity
   preparePdfFromSource, preparePublishedSummary } = require('./prepare-free-test-draft');
 const { createWorkDriveDraftWriter, requireDraftDestination } = require('./prepare-workdrive-draft');
 const { createReportDeliveryStorageReader, createArchiveOwnerSummaryReader, readSignedReview,
-  ARCHIVE, PICKUP } = require('../functions/analytics_sync/lib/report-delivery-storage');
+  ARCHIVE, PICKUP, PUBLICATION, publicationDigest } = require('../functions/analytics_sync/lib/report-delivery-storage');
 const { REPORT_SUCCESSOR_REVISION } = require('../functions/analytics_sync/lib/report-successor-store');
 const LIMITS = REPORT_ATTEMPT_MAXIMUMS;
 const WAITING = Object.freeze({ status: 'awaiting_reconciled_evidence' });
@@ -18,7 +18,6 @@ function fail() { throw Object.assign(new Error('DRAFT_RECONCILIATION_REQUIRED')
 
 const archiveAccess = new WeakSet();
 const digest = value => crypto.createHash('sha256').update(canonicalJson(value)).digest('hex');
-const PUBLICATION = 'telnyx-development-publish-summary-v1';
 const keyed = (prefix, identity) => crypto.createHash('sha256').update(prefix + '\0' + canonicalJson(identity)).digest('hex');
 
 // Anchor the new edition to the current reviewed pair, including the private
@@ -97,7 +96,7 @@ async function openArchive(archive, identity, pair, budget) {
   }
   const destination = await check('begin');
   const access = Object.freeze({ budget, destination, check, pdfRenderer, publication: original?.selection,
-    priorDocuments: original?.priorDocuments, active() {
+    archiveDestination: original?.destination, priorDocuments: original?.priorDocuments, active() {
     budget.assertActive();
     if (now() < destination.verifiedAt || now() >= destination.expiresAt) fail();
   } });
@@ -404,12 +403,20 @@ function compose({ runtimeStore, runtimeConfig, analyticsStore,
       }
       const finished = { ...claim, phase: 'verified', failures: 0,
         nextAttemptAt: now() + 900000, lastGenerationKey: result.generationKey };
+      let output;
+      if (publishing) {
+        output = Object.freeze({ status: 'internal_qa_summary_verified_not_for_delivery',
+          generationKey: result.generationKey, documentSha256: result.documentSha256, receiptSha256: result.receiptSha256 });
+        // Bind the original owner and reviewed archive without another write.
+        // This row precedes final approval and cannot authorize pickup alone.
+        finished.publicationSha256 = publicationDigest(access.publication, output, archive.publication.policy,
+          archive.reviewKey, access.archiveDestination);
+      }
       if (!await runs.compareAndSwap(row, finished, context)) fail();
       budget.assertActive();
       if (publishing) {
         await access.check('return');
-        return Object.freeze({ status: 'internal_qa_summary_verified_not_for_delivery',
-          generationKey: result.generationKey, documentSha256: result.documentSha256, receiptSha256: result.receiptSha256 });
+        return output;
       }
       return archive ? Object.freeze({ status: 'private_review_archive_verified_not_for_delivery',
         evidenceDigest: result.manifestSha256 }) : result;

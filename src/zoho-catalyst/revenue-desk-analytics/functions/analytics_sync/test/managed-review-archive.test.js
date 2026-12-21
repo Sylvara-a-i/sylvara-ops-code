@@ -89,7 +89,7 @@ function stagedArchive(t, gatewayRevision = 'a'.repeat(40), factory = 'createMan
 
 // Keep the reader, signature checks and final attempt reread real. Only
 // replace the provider boundaries inside this temporary cold package.
-function ownerResponseFixture(t) {
+function ownerResponseFixture(t, published = false) {
   const { input: { app, acceptance, workdriveBinding } } = archiveFixture();
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const { projectId } = app.config;
@@ -108,13 +108,15 @@ function ownerResponseFixture(t) {
     verifiedAt: acceptance.verifiedAt, expiresAt: acceptance.expiresAt };
   const hash = value => sha256(canonicalJson(value));
   const pdf = role => {
-    const value = { rendererVersion: 'free-test-packet-v1.' + role + '.pdf.synthetic', sourceGenerationKey: sha256(role) };
+    const value = { rendererVersion: role === 'published' ? 'free-test-qa-summary-v1.pdf.synthetic'
+      : 'free-test-packet-v1.' + role + '.pdf.synthetic', sourceGenerationKey: sha256(role),
+      rendererQualificationDigest: acceptance.pdfRendererDigest };
     return { ...value, generationKey: sha256('free-test-client-pdf-v2\0' + canonicalJson(value)) };
   };
   const summary = pdf('summary'), supporting = pdf('supporting');
-  const bytes = Buffer.from('%PDF-1.7 synthetic summary only');
-  const resourceId = 'summary';
-  const receipt = { status: 'telnyx_private_review_archive_only', documentSha256: sha256(bytes),
+  let bytes = Buffer.from('%PDF-1.7 synthetic summary only');
+  let resourceId = 'summary';
+  let receipt = { status: 'telnyx_private_review_archive_only', documentSha256: sha256(bytes),
     parentId: destination.parentId, resourceId, versionId: 'version', versionNumber: 1 };
   const privateReceiptKey = sha256('workdrive-draft-v1\0' + summary.generationKey);
   const bundle = { ...identity, rendererVersion: 'free-test-pair-v1', artifacts: { summary, supporting },
@@ -129,7 +131,7 @@ function ownerResponseFixture(t) {
   const attemptKey = sha256(prefix + 'report-attempt-v1\0' + canonicalJson(identity));
   const lastGenerationKey = sha256(prefix + 'report-pdf-pair-v1\0' + canonicalJson(bundle));
   const attempt = { kind: 'report_attempt_v1', phase: 'verified', identity, lastGenerationKey };
-  const filename = 'free-test-' + summary.generationKey + '.pdf';
+  let filename = 'free-test-' + summary.generationKey + '.pdf';
   const records = new Map([
     [attemptKey, attempt],
     [lastGenerationKey, { kind: 'report_bundle_v1', phase: 'accepted', identity: bundle, manifest, manifestSha256 }],
@@ -158,6 +160,44 @@ function ownerResponseFixture(t) {
     return { facts, signature: sign(null, Buffer.from(approval.purpose + '\0' + canonicalJson(facts)),
       privateKey).toString('hex') };
   } };
+  let folder = destination, publication;
+  if (published) {
+    const keys = generateKeyPairSync('ed25519');
+    const edition = pdf('published');
+    const { generationKey } = edition;
+    const selection = { manifestSha256, reviewedSummarySha256: receipt.documentSha256,
+      recipientSha256: ownerSha256, summarySourceKey: summary.sourceGenerationKey };
+    folder = { ...destination, parentId: 'published', accessApprovalDigest: sha256('pickup') };
+    bytes = Buffer.from('%PDF-1.7 approved synthetic edition');
+    resourceId = 'released';
+    filename = 'free-test-' + generationKey + '.pdf';
+    receipt = { status: 'telnyx_internal_qa_summary_only', documentSha256: sha256(bytes), parentId: folder.parentId,
+      resourceId, versionId: 'edition', versionNumber: '1' };
+    const output = { status: 'internal_qa_summary_verified_not_for_delivery', documentSha256: receipt.documentSha256,
+      generationKey, receiptSha256: hash(receipt) };
+    const key = sha256('telnyx-development-publish-summary-v1\0report-attempt-v1\0' + canonicalJson(identity));
+    const keySha256 = sha256(keys.publicKey.export({ type: 'spki', format: 'der' }));
+    const issued = { ...attempt, lastGenerationKey: generationKey,
+      publicationSha256: hash({ ...selection, ...output, projectId, archiveKeySha256: acceptance.archive.reviewKeySha256,
+        ownerKeySha256: acceptance.ownerSummary.ownerKeySha256, publicationKeySha256: keySha256,
+        archiveDestinationSha256: hash(destination) }) };
+    records.set(key, issued);
+    const draft = { kind: 'workdrive_draft_v1', phase: 'verified', receipt, identity: { ...folder, ...edition,
+      documentSha256: receipt.documentSha256, filename, byteLength: bytes.length, format: 'pdf' } };
+    records.set(sha256('workdrive-draft-v1\0' + generationKey), draft);
+    acceptance.summaryPublication = { keySha256, output };
+    options.publicationKey = keys.publicKey;
+    const release = { purpose: 'telnyx-development-published-summary-pickup-v1', projectId, role: 'summary',
+      manifestSha256, recipientSha256: ownerSha256, identitySha256: hash(identity), destination: folder, output };
+    options.readPublicationReview = async ref => {
+      effects.push('release-' + ref.stage);
+      change('release-' + ref.stage);
+      const facts = { ...ref, observedAt: Date.now(), approval: release };
+      return { facts, signature: sign(null, Buffer.from(release.purpose + '\0' + canonicalJson(facts)),
+        keys.privateKey).toString('hex') };
+    };
+    publication = { key, issued, draft, release, approval };
+  }
   const create = stagedArchive(t, undefined, 'createManagedTelnyxOwnerSummaryResponse', stage => {
     const sdk = require(path.join(stage.controller, 'node_modules/zcatalyst-sdk-node'));
     const lib = name => require(path.join(stage.analytics, 'functions/analytics_sync/lib', name));
@@ -167,23 +207,30 @@ function ownerResponseFixture(t) {
     });
     const store = lib('report-successor-store');
     t.mock.method(store, 'createReportSuccessorStore', () => ({
-      storageRevision: store.REPORT_SUCCESSOR_REVISION, async get(key) {
+      storageRevision: store.REPORT_SUCCESSOR_REVISION, async get(key, { budget }) {
+        budget.consume('report_run_read', 2);
         if (effects.includes('disconnected')) effects.push('late-read');
         if (key === attemptKey) {
           if (effects.includes('attempt')) change('final-attempt');
           effects.push('attempt');
+        }
+        if (key === publication?.key) {
+          if (effects.includes('issued')) change('final-publication');
+          effects.push('issued');
         }
         return { key, storageRevision: store.REPORT_SUCCESSOR_REVISION, state: structuredClone(records.get(key)) };
       } }));
     t.mock.method(lib('workdrive-client'), 'createWorkDriveClient', () => ({
       async getMetadata(id) {
         if (effects.includes('disconnected')) effects.push('late-read');
-        const base = { id, organizationId: destination.organizationId, teamFolderId: destination.teamFolderId };
+        const base = { id, organizationId: folder.organizationId, teamFolderId: folder.teamFolderId };
         return id === resourceId ? { ...base, isFolder: false, name: filename, sizeBytes: bytes.length,
-          parentId: destination.parentId } : { ...base, isFolder: true, parentId: destination.parentParentId };
+          parentId: folder.parentId } : { ...base, isFolder: true, parentId: folder.parentParentId };
       },
       async listVersions() { return [{ ...receipt, sizeBytes: bytes.length }]; },
       async downloadVersion(id, selector, { signal }) {
+        assert.equal(id, resourceId);
+        assert.equal(selector.versionId, receipt.versionId);
         change('downloading');
         effects.push(signal.aborted ? 'cancelled' : 'bytes');
         return bytes; // Even a late transport result must not start another read.
@@ -197,11 +244,12 @@ function ownerResponseFixture(t) {
     else process.env.X_ZOHO_CATALYST_ENVIRONMENT = previous;
   });
   const respond = create(options);
-  async function open({ request = {}, patch = {}, drift, revoke, rerun = false, disconnect = false } = {}) {
+  async function open({ request = {}, patch = {}, drift, revoke, rerun = false, disconnect = false, mutate } = {}) {
     effects.length = 0;
     user = { ...owner, ...patch };
     attempt.phase = 'verified';
     change = stage => {
+      mutate?.(stage);
       if (stage === drift) user = revoke ? { ...user, ...revoke } : null;
       if (stage === 'return' && rerun) attempt.phase = 'working';
       if (stage === 'downloading' && disconnect) {
@@ -215,7 +263,7 @@ function ownerResponseFixture(t) {
     await respond({ method: 'POST', url: '/', headers: { origin, 'content-length': '0' }, ...request }, response);
     return { status: response.statusCode, body: response.body, headers, effects: [...effects] };
   }
-  return { open, bytes, origin, create, options };
+  return { open, bytes, origin, create, options, publication };
 }
 
 test('private owner response serves only the signed summary with fresh user checks and no cache or link', async t => {
@@ -236,6 +284,65 @@ test('private owner response serves only the signed summary with fresh user chec
   for (const field of ['role', 'app', 'initialize', 'readSummary']) {
     assert.throws(() => create({ ...options, [field]: blocked }), REQUIRED);
   }
+});
+
+test('an authorized owner can retrieve the exact published edition after restart without opening the draft', async t => {
+  const { open, bytes, options, create } = ownerResponseFixture(t, true);
+  const result = await open();
+  assert.equal(result.status, 200, result.effects.join(' '));
+  assert.deepEqual(result.body, bytes);
+  assert.equal(sha256(result.body), options.acceptance.summaryPublication.output.documentSha256);
+  assert.match(result.headers['Cache-Control'], /no-store/);
+  assert.equal(result.headers.Location, undefined);
+  assert.deepEqual(result.effects, ['user', 'auth', 'admin', 'release-begin', 'begin', 'auth', 'attempt', 'issued',
+    'release-download', 'download', 'auth', 'bytes', 'release-return', 'return', 'attempt', 'issued', 'auth', 'end']);
+  const incomplete = structuredClone(options.acceptance);
+  delete incomplete.summaryPublication.output;
+  for (const extra of [{ acceptance: incomplete }, { readPublicationReview: undefined },
+    { readPublicationReview: options.readOwnerReview }, { publicationKey: undefined }]) {
+    assert.throws(() => create({ ...options, ...extra }), REQUIRED);
+  }
+});
+
+test('published pickup refuses a different approval, missing publication proof or changed folder without draft fallback', async t => {
+  const { open, publication: { release, approval, issued, draft } } = ownerResponseFixture(t, true);
+  const other = sha256('different');
+  for (const [record, key, value] of [
+    [release, 'recipientSha256', other], [release, 'manifestSha256', other], [release, 'role', 'supporting'],
+    [release.output, 'status', 'provider_accepted'], [release.output, 'receiptSha256', other],
+    [release.output, 'generationKey', other], [release.output, 'documentSha256', other],
+    [release.destination, 'externalSharing', true], [release.destination, 'parentParentId', 'moved'],
+    [release.destination, 'expiresAt', approval.destination.expiresAt + 1],
+    [approval, 'ownerSha256', other], [approval.destination, 'parentId', 'other_archive'],
+    [issued, 'publicationSha256', undefined], [issued, 'lastGenerationKey', other],
+    [draft.receipt, 'status', 'telnyx_private_review_archive_only'], [draft.identity, 'sourceGenerationKey', other],
+  ]) {
+    const saved = record[key];
+    record[key] = value;
+    const result = await open();
+    record[key] = saved;
+    assert.equal(result.status, 403, key);
+    assert.equal(result.body, undefined);
+    assert.equal(result.effects.includes('bytes'), false);
+  }
+});
+
+test('published pickup withholds bytes on lost authority, superseded attempts or a disconnected browser', async t => {
+  const { open, publication: { release, issued } } = ownerResponseFixture(t, true);
+  const recipient = release.recipientSha256;
+  for (const options of [{ drift: 'download' }, { drift: 'final-publication' }, { rerun: true },
+    { mutate(stage) { if (stage === 'release-return') release.recipientSha256 = sha256('revoked'); } },
+    { mutate(stage) { if (stage === 'return') issued.phase = 'working'; } }]) {
+    const result = await open(options);
+    release.recipientSha256 = recipient;
+    issued.phase = 'verified';
+    assert.equal(result.status, 403);
+    assert.equal(result.body, undefined);
+    assert.equal(result.effects.includes('bytes'), options.drift !== 'download');
+  }
+  const closed = await open({ disconnect: true });
+  assert.equal(closed.body, undefined);
+  assert.deepEqual(closed.effects.slice(-2), ['disconnected', 'cancelled']);
 });
 
 test('owner response withholds bytes for links, changed users, lost access and a superseding archive', async t => {

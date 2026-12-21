@@ -547,6 +547,39 @@ generation, document and receipt digests. The stored
 `telnyx_internal_qa_summary_only` receipt cannot prove customer delivery.
 No recipient access change, customer link, email or CRM transition occurs.
 
+#### Open the published edition in the private owner viewer
+
+Use the same authenticated `createManagedTelnyxOwnerSummaryResponse`
+and empty same-origin POST described above. Keep the host disconnected
+until the Development session, reviewers and managed read access are
+qualified. The browser has no document selector.
+
+- For the original archive viewer, omit `summaryPublication` from its
+  protected settings. For the published edition, supply the original
+  `acceptance.summaryPublication.keySha256` and pin `output` beside it
+  to the **complete successful return** from the publication operation.
+  Preserve its status, `generationKey`, `documentSha256` and
+  `receiptSha256`. Never reconstruct that return from ReportRuns. The
+  verified attempt precedes final approval. A missing reply, an older
+  attempt without the publication digest or incomplete settings withhold
+  access. Keep the viewer disabled on uncertainty.
+- Retain the original owner, three signing identities, manifest and archive
+  destination approval. Supply `publicationKey` and a distinct
+  `readPublicationReview` alongside the existing owner reader. For
+  `begin`, `download` and `return`, use fresh signed challenge facts with
+  purpose `telnyx-development-published-summary-pickup-v1`. Approval binds
+  the purpose, `projectId`, `identitySha256`, `manifestSha256`, role
+  `summary`, the same owner's `recipientSha256`, exact `output` and the
+  independently approved publication `destination`. Recheck original
+  owner access on each stage. The 15-second reader window allows six
+  signed decisions, 16 successor queries and six WorkDrive reads.
+- After a cold restart, compare the PDF digest with the published output.
+  Confirm that only its immutable version was downloaded. Verify an empty
+  403 for a withdrawn decision, moved folder, superseded attempt or
+  changed user. Check that disconnect cancels retrieval. Never fall back
+  to the archive, rerender, send, share or mark a customer receipt.
+  Disconnect the viewer and preserve both attempts on failure.
+
 #### Shared checkpoint ownership during a successor import
 
 Budget two additional bounded reads of `AnalyticsSyncCheckpoints` and
