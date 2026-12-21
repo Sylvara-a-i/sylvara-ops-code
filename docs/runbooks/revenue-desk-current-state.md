@@ -1,5 +1,21 @@
 # Revenue Desk Current Delivery State
 
+## December 20, 2026 — Carry office evidence through private reporting
+
+**Free-test owner.** The [private packet](../../src/zoho-catalyst/revenue-desk-analytics/RUNBOOK.md#prepare-a-held-telnyx-summary-and-supporting-packet)
+now separates confirmed inbox receipts, signed office acknowledgments
+and provider acceptances. Unconfirmed actions stay unknown. A flagged
+call with a signed no-request outcome remains visible for review.
+An incomplete handoff for an actual request still holds the office
+cohort. Keep the existing Analytics schema and CRM summary unchanged.
+
+**Synthetic verification.** The 25-call exercise carried the evidence
+through both documents, internal publication and reopening the exact
+summary. A mixed cohort checked the joins in reverse journal order.
+Require independent mailbox, authorization, import, storage and reader
+verification before using this with a contractor. No completed callback,
+customer delivery, revenue or release acceptance follows from these tests.
+
 ## December 20, 2026 — Keep iPad navigation on the original visit
 
 **Demo owner.** A stale tab could open the next business through the

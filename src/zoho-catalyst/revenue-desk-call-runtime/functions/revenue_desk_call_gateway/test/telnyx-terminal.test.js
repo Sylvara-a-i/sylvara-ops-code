@@ -10,7 +10,7 @@ const { officeReferences } = require('../lib/telnyx-office');
 const { takeOfficeDraft, dispatchOfficeDraft } = require('../lib/telnyx-terminal');
 const { createSafeConsoleLogger } = require('../lib/logging');
 const { queryClientReport, isClientCallDetails, isTelnyxDraftDetails, telnyxDraftSnapshot,
-  telnyxDraftCallbackRequests } = require('../lib/reporting');
+  telnyxDraftCallbackRequests, telnyxDraftOfficeReceipts } = require('../lib/reporting');
 const { projectRawUsageEvidence } = require('../lib/raw-usage-evidence');
 const { createCatalystStore, createTelnyxFinalStore } = require('../lib/catalyst-store');
 const { keyedDigest } = require('../lib/security');
@@ -3435,8 +3435,8 @@ test('office Mail holds a lost or conflicting response across restart without an
   }
 });
 
-async function officeMailbox(t, { lost = false, stopped = false, journey, index = 1, state = privateMail(t) } = {}) {
-  const { f, send, first, settings } = await mailFixture(state, undefined, { journey, index });
+async function officeMailbox(t, { lost = false, stopped = false, journey, index = 1, state = privateMail(t), intake } = {}) {
+  const { f, send, first, settings } = await mailFixture(state, intake, { journey, index });
   state.lost = lost;
   await send(first);
   assert.equal(state.messages.length, index);
@@ -3492,6 +3492,38 @@ async function officeMailbox(t, { lost = false, stopped = false, journey, index 
   return Object.assign(box, { check });
 }
 
+async function officeReport(f, calls, input) {
+  const sources = await closedSources(f, calls, input);
+  const prepared = await sources.service.prepareFinalSources();
+  const { review, draft, reads } = await importFinal(f, sources, prepared);
+  const verified = await review().reconcileFinalSources();
+  // Only the branded private report can add the independently observed
+  // office facts. Do not repurpose the legacy Analytics notification state.
+  const { cohort, details } = telnyxDraftSnapshot(verified, verified.finalReadbackDigest, f.host.now());
+  const { deployment, finalResult } = cohort;
+  const evidence = telnyxDraftOfficeReceipts(details, deployment, finalResult);
+  assert.ok(Object.isFrozen(evidence) && Object.values(evidence).every(Object.isFrozen));
+  assert.equal(Object.keys(evidence).length, verified.office.received);
+  assert.equal(telnyxDraftOfficeReceipts(structuredClone(details), deployment, finalResult), null);
+  assert.equal(telnyxDraftOfficeReceipts(details, { ...deployment, CLIENT_KEY: id('another') }, finalResult), null);
+  assert.equal(telnyxDraftOfficeReceipts(details, deployment, { ...finalResult, CALLS_CAPTURED: -1 }), null);
+  assert.ok(reads.data.call.every(row => row.NOTIFICATION_STATE === null));
+  assert.doesNotMatch(JSON.stringify([sources.settled, prepared, verified, reads.data, cohort, details]),
+    /officeByKey|telnyx_office_|inboxDelivery|businessAcknowledgment|callbackNumber|claimRow|claimFingerprint/);
+  assert.doesNotMatch(JSON.stringify([reads.data, cohort, details]),
+    /providerAccepted|acknowledged|messageId|tel_[a-f0-9]{64}|a@example\.invalid|12025550109/);
+  return { ...draft, finalReadbackDigest: verified.finalReadbackDigest };
+}
+
+function checkOfficeTotals(html, received, acknowledged, accepted) {
+  assert.ok(html.includes('Verified inbox receipts (' + received + ')'));
+  assert.ok(html.includes('Verified office acknowledgments (' + acknowledged + ')'));
+  assert.ok(html.includes('Verified provider acceptances (' + accepted + ')'));
+  assert.ok(html.includes('Completed callbacks and unhandled attempts remain unknown.'));
+  assert.doesNotMatch(html, /Alert evidence: Unknown|Office-alert evidence is not available|Inbox receipt, office acknowledgment and completed callbacks are not verified/);
+  assert.doesNotMatch(html, /Terry Example|Water heater leaking|12025550109|a@example\.invalid|telnyx_dev_v1_|tel_[a-f0-9]{64}|telnyx_office_/);
+}
+
 test('office inbox keeps all 25 deliveries and acknowledgments across the normal call cutoff', async t => {
   const state = privateMail(t);
   const journey = stopFixture({ approvedZip: true, requestKindRequired: true });
@@ -3516,10 +3548,98 @@ test('office inbox keeps all 25 deliveries and acknowledgments across the normal
   assert.deepEqual(pages, [['office', 75], ['delivery', 50], ['office', 75], ['delivery', 50]]);
   delete f.host.store.queryTelnyxReportGroup;
   assert.deepEqual(await inventory(f, input), result);
+  f.host.store.queryTelnyxReportGroup = read;
+  const draft = await officeReport(f, calls, input);
+  const options = { ...draft, inventory: { ...input, automaticRestoration: journey.restoration } };
+  const reviewed = await approveArchive(f, options);
+  const { sends, usage } = reviewed.archive;
+  assert.equal(usage().source_read, 234);
+  assert.equal(sends.length, 2);
+  for (const html of sends) checkOfficeTotals(html, 25, 25, 25);
+  assert.doesNotMatch(sends[0], /C-0001|class="call-detail"/);
+  const records = sends[1].split('<section class="call-detail">').slice(1);
+  assert.equal(records.length, 25);
+  for (const record of records) {
+    assert.match(record, /Inbox Receipt<\/th><td>Verified/);
+    assert.match(record, /Office Acknowledgment<\/th><td>Verified/);
+    assert.match(record, /Completed Follow-Up<\/th><td>Unknown/);
+  }
+  const { create, openPublished } = bindPublication(reviewed);
+  const published = await create()();
+  assert.equal(published.status, 'internal_qa_summary_verified_not_for_delivery');
+  assert.equal(usage().source_read, 236);
+  assert.equal(sends.length, 3);
+  checkOfficeTotals(sends[2], 25, 25, 25);
+  assert.doesNotMatch(sends[2], /C-0001|class="call-detail"/);
+  assert.equal(sha256(await openPublished(published, async signal => assert.ok(!signal.aborted))()), published.documentSha256);
+  assert.equal(state.messages.length, 25);
+});
+
+test('office inbox separates signed acknowledgment from acceptance and callback intent in display order', async t => {
+  const state = privateMail(t);
+  const journey = stopFixture({ approvedZip: true, requestKindRequired: true });
+  const { f } = journey;
+  const first = await officeMailbox(t, { state, journey, lost: true,
+    intake: { customerType: 'existing', requestedAction: 'information' } });
+  await first.check({ ack: true });
+  const second = await officeMailbox(t, { state, journey, index: 2 });
+  await second.check();
+  await f.connected(3);
+  await intakeService(f, dispositionInput(f, 3,
+    { shared: { outcome: 'spam', officeFollowUp: 'none' } })).recordDisposition();
+  await f.connected(4);
+  await intakeService(f, dispositionInput(f, 4)).recordDisposition();
+  await expire(f);
+  // Reverse the admission journal relative to the displayed calls.
+  const calls = [1, 2, 3, 4];
+  const draft = await officeReport(f, calls, inventoryInput(f, [4, 3, 2, 1], calls));
+  const { result } = await preview(draft);
+  checkOfficeTotals(result.html, 2, 1, 1);
+  assert.ok(result.html.includes('Calls requesting a callback (1)'));
+  const records = result.html.split('<section class="call-detail">').slice(1);
+  assert.equal(records.length, 4);
+  assert.match(records[0], /Callback requested<\/th><td>No/);
+  assert.match(records[0], /Office alert<\/th><td>Unknown/);
+  assert.match(records[0], /Office Acknowledgment<\/th><td>Verified/);
+  assert.match(records[1], /Callback requested<\/th><td>Yes/);
+  assert.match(records[1], /Office alert<\/th><td>Provider accepted/);
+  assert.match(records[1], /Office Acknowledgment<\/th><td>Unknown/);
+  assert.match(records[2], /Outcome<\/th><td>Spam/);
+  assert.match(records[2], /Inbox Receipt<\/th><td>Unknown/);
+  assert.match(records[2], /Office Acknowledgment<\/th><td>Unknown/);
+  assert.match(records[3], /Outcome<\/th><td>Caller Abandoned/);
+  assert.match(records[3], /Flagged for Office Follow-Up<\/th><td>Yes/);
+  assert.match(records[3], /Callback requested<\/th><td>No/);
+  assert.match(records[3], /Inbox Receipt<\/th><td>Unknown/);
+  assert.match(records[3], /Office Acknowledgment<\/th><td>Unknown/);
+  assert.match(records[3], /Completed Follow-Up<\/th><td>Unknown/);
+  for (const record of records.slice(0, 2)) {
+    assert.match(record, /Inbox Receipt<\/th><td>Verified/);
+    assert.match(record, /Completed Follow-Up<\/th><td>Unknown/);
+  }
+  assert.equal(state.messages.length, 2);
+});
+
+test('office inbox still requires each genuine request when a separate abandoned call needs review', async t => {
+  const journey = stopFixture({ approvedZip: true, requestKindRequired: true });
+  const { f } = journey;
+  const first = await officeMailbox(t, { journey });
+  await first.check();
+  // The second request has no send or arrival. The third call has a
+  // review flag but cannot generate an alert for a nonexistent request.
+  await officeFixture({}, { journey, index: 2 });
+  await f.connected(3);
+  await intakeService(f, dispositionInput(f, 3)).recordDisposition();
+  await expire(f);
+  const input = inventoryInput(f, [1, 2, 3]);
+  const proof = await inventory(f, input);
+  assert.equal(proof.office.received, 1);
+  await assert.rejects(preparation(f, input, proof.inventoryDigest).prepareReportSources(), evidenceHeld);
+  assert.equal(first.state.messages.length, 1);
 });
 
 test('office inbox resolves a lost send reply after closure without inventing acceptance or a human action', async t => {
-  const { check, f, state, arrived, message } = await officeMailbox(t, { lost: true, stopped: true });
+  const { check, f, state, arrived, message, access } = await officeMailbox(t, { lost: true, stopped: true });
   const input = inventoryInput(f, [1]);
   const pending = await inventory(f, input);
   assert.equal(pending.office.uncertain, 1);
@@ -3530,12 +3650,19 @@ test('office inbox resolves a lost send reply after closure without inventing ac
   const verified = await inventory(f, input);
   assert.deepEqual(verified.office, { pendingReview: 0, uncertain: 0, providerAccepted: 0, received: 1, acknowledged: 0 });
   assert.notEqual(verified.inventoryDigest, pending.inventoryDigest);
+  const draft = await officeReport(f, [1], input);
+  checkOfficeTotals((await preview(draft)).result.html, 1, 'Unknown', 'Unknown');
+  // The synthetic import advanced past the first reader grant. A separate
+  // signed action requires its own current reader window on the same claim.
+  await assert.rejects(check({ ack: true }), evidenceHeld);
+  Object.assign(access, { opensAt: f.clock.value, expiresAt: f.clock.value + 60000 });
   const acknowledged = await check({ ack: true });
   assert.deepEqual(acknowledged, { ...receipt, acknowledgedAt: arrived });
   assert.deepEqual(await check({ ack: true }), acknowledged);
   const final = await inventory(f, input);
   assert.notEqual(final.inventoryDigest, verified.inventoryDigest);
   assert.deepEqual(final.office, { ...verified.office, acknowledged: 1 });
+  await assert.rejects(preview(draft), draftHeld);
   const rows = f.receipts.filter(r => ['telnyx_office_inbox', 'telnyx_office_ack'].includes(r.RECEIPT_KIND));
   assert.equal(rows.length, 2);
   assert.doesNotMatch(JSON.stringify(rows), /@|callerName|callbackNumber|51236|Water heater/);
@@ -4645,7 +4772,11 @@ async function reviewedArchive(t, count = 0, render) {
   await bind().stageSummary();
   const { review, draft } = await importFinal(f, sources, prepared, rows[0]);
   const { finalReadbackDigest } = await review().reconcileFinalSources();
-  const archive = await archiveFixture({ ...draft, inventory, finalReadbackDigest }, render);
+  return approveArchive(f, { ...draft, inventory, finalReadbackDigest }, render);
+}
+
+async function approveArchive(f, draft, render) {
+  const archive = await archiveFixture(draft, render);
   const { evidenceDigest } = await archive.execute();
   const { drive, runs } = archive;
   const saved = [...runs.rows.values()].map(row => JSON.parse(row.ReportPayloadJson));
@@ -4751,7 +4882,10 @@ test('private owner pickup reopens only the exact summary bytes from the durable
 });
 
 async function publicationFixture(t, count, render) {
-  const { f, input, archive, approval, manifest, downloads, attempt } = await reviewedArchive(t, count, render);
+  return bindPublication(await reviewedArchive(t, count, render));
+}
+
+function bindPublication({ f, input, archive, approval, manifest, downloads, attempt }) {
   const { drive, runs, sends } = archive;
   const key = generateKeyPairSync('ed25519');
   const destination = { ...drive.binding, parentId: 'synthetic_publication_folder', accessApprovalDigest: id('publication') };
