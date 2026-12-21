@@ -33,6 +33,28 @@ different leg failed. Neither case created a service request.
 route. Measure fresh and returning workers, receipt in the controlled
 inbox and the iPad result separately. No trigger, call or email enabled.
 
+## December 21, 2026 — Preserve uncertainty about the CRM report update
+
+**Reporting owner.** Recover the [original update claim](../../src/zoho-catalyst/revenue-desk-analytics/functions/analytics_sync/lib/report-crm-projection.js)
+after verifying the Deal and test. Expiry of a WorkDrive link or a
+missing delivery row cannot clear an earlier uncertain update. If another
+worker owns the operation, its record can explain the hold. It can never
+authorize a second update. When ownership cannot be confirmed, reconcile
+the original records before proceeding.
+
+**Observed.** Metadata on the active CRM layouts matched the twelve Deal
+and three Contact fields needed for this check and recipient review.
+The URL, revision and email lengths matched the application limits.
+The four delivery values and Scheduled and Completed statuses matched
+their API values. No customer or test records were read for this comparison.
+
+**Verification.** Synthetic tests cover cancellation before dispatch,
+a delayed reply, conflict with another writer and an unavailable owner
+read. Separate provider delay from test-machine scheduling time in the
+cold worker check. Retain the production deadlines. The writer still
+requires a qualified Development connection. Layout agreement cannot
+establish that permission, workflow suppression or a verified update.
+
 ## December 21, 2026 — Prepare the original After Hours Only configuration
 
 **Free-test owner.** The [private preparation step](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#prepare-a-reviewed-after-hours-only-configuration)

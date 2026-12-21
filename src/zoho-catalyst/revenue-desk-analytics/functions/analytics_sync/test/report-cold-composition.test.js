@@ -10,6 +10,7 @@ const {observeColdDelivery}=require('./helpers/cold-delivery-diagnostics');
 const {createReconciledReportFixture}=require('./helpers/reconciled-report-fixture');
 const {createCrmReportDeliveryTransport}=require('./helpers/crm-report-delivery-transport-fixture');
 const {requestEvidence}=require('./helpers/report-recipient-fixture');
+const wallNow=performance.now.bind(performance);
 
 // This stages the reviewed release closure, not a deployed artifact. Both protected
 // factories execute their defaults; SDK HTTPS and provider fetch are intercepted.
@@ -23,7 +24,7 @@ async function coldFixture(outcome){
  try{
  diagnostics=observeColdDelivery({
   handlers:require(path.join(pkg.analytics,'functions/analytics_sync/lib/report-delivery-handlers')),
-  projection:require(path.join(pkg.analytics,'functions/analytics_sync/lib/report-crm-projection')),now:f.now});
+  projection:require(path.join(pkg.analytics,'functions/analytics_sync/lib/report-crm-projection')),now:f.now,wallNow});
  const b={...f.identity,dealId:ids.deal,accountId:ids.account,contactId:ids.contact,
   configurationVersionId:'configuration_A',configurationVersion:f.scope.CONFIGURATION_VERSION,
   originalLeadId:'19000000004',intakeSubmissionId:'synthetic_journey_A'};
@@ -177,9 +178,19 @@ async function coldFixture(outcome){
 }
 
 test('cold protected worker/default adapters publish private pair and deliver once; new Controller and worker resume exact state',async(t)=>{
+ // Charge the same synthetic transport time to both deadline checks and
+ // cancellation. Keep host scheduling time separate in failure diagnostics.
+ let elapsed=0;
+ t.mock.timers.enable({apis:['setTimeout']});
+ t.mock.method(performance,'now',()=>elapsed);
  for(const outcome of ['accepted','unknown_send']){
   const x=await coldFixture(outcome);
   try{
+   let at=x.f.now();
+   Object.defineProperty(x.f.runtime.clock,'value',{
+    get:()=>at,
+    set(next){const delta=next-at;at=next;elapsed+=delta;t.mock.timers.tick(delta);}
+   });
    const first=await x.boot()(x.f.identity);
    assert.equal(first.status,'report_pair_verified_not_for_delivery');
    assert.equal(first.deliveryStatus,outcome==='accepted'?'provider_accepted':'delivery_reconciliation_required');
