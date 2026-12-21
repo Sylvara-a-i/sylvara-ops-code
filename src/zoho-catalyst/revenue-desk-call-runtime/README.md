@@ -15,13 +15,63 @@ projections reject the reserved cohort even if admission rows are missing.
 The legacy controller rejects these identifiers before approval, activation
 or rollback can replay a decision, mutate CRM, claim a rollback or select
 a provider number. Test both staged and unstaged records. Preserve the
-existing signed history. This fence supplies no Telnyx activation or
-restoration path. Prove each separately before allowing a call.
+existing signed history. Prove physical activation and restoration
+separately before allowing a call.
 
 Before approval, bind the digest of the original After Hours Only handling
 and the operator and observer public keys into the signed route evidence.
 Keep both keys separate from each other and from the admission and terminal
 signers. Never substitute a new route digest on an existing approval.
+
+### Record the start of an After Hours Only test
+
+The [private recorder](functions/revenue_desk_call_gateway/lib/telnyx-activation.js)
+can record a verified route change in Development only. It cannot set up
+forwarding, issue an approval, open a line or promote an inactive CRM record.
+Keep the line closed until those steps and restoration are independently proven.
+
+1. Preserve the independently reviewed inactive claim and configuration
+   on the same deployment. Leave both rows intact. Require a distinct
+   successor version ID for the runtime and Analytics. Preserve the business
+   version label and the original event chain, even across code revisions.
+   Verify the manual CRM sequence separately. The Deal's configuration
+   version must match that label at setup. Compare the approved version
+   only after the separate internal approval is recorded.
+2. Before approval, reserve the approval UUID and derive the activation
+   event key with that UUID in the separate activation namespace. Require
+   signed request kinds. Set `BINDING_ID` from the complete Telnyx scope
+   and admission and terminal key digests plus the retained setup reference
+   using the `approval/1` calculation. Derive that reference with
+   `predecessorReference` after the signed setup review. It binds the
+   physical rows and configuration but cannot verify the signature itself.
+   The scope includes the original route evidence with both remaining
+   key digests. Never relabel an approved deployment.
+3. Require a new Scheduled deployment with zero calls, one completed approval,
+   a monitored destination and one matching number owner. Supply only
+   `binding`, `admissionKey`, `terminalKey` and `activation` to the private
+   `telnyxTerminal` composition. Use a separately authenticated read-only
+   store exposing `unique` and `queryBounded`. A restricted object alone
+   does not establish independent credentials. The writer needs `unique`,
+   `insertUnique` and `conditionalUpdate`.
+4. Call `activate()` without arguments. Check fresh, independently signed
+   `activation_authority` and `activation_route` observations against the same
+   readback fingerprint. Verify the separate operator intent for that exact
+   deployment and first route observation. Start the 168 hours at that
+   observation. Never move the clock on retry.
+5. Check the unique Prepared receipt, the versioned Live row and then the
+   Completed receipt on independent readback. Expect `ActivationRecorded`.
+   A lost final response can return `ActivationAlreadyRecorded` for the
+   same unexpired, unused deployment. This confirms history only. Reconcile
+   a partial write, Stop, changed binding, conflicting owner or expired test
+   privately. Keep admissions held and preserve all rows.
+
+Run the [activation tests](functions/revenue_desk_call_gateway/test/telnyx-activation.test.js)
+with the gateway tests. Before enabling the recorder, independently repeat
+the two-owner race, lost responses, expiry during readback, 25th connected
+call, cutoff and restoration on the approved isolated route. Local storage
+checks cannot qualify Catalyst concurrency or carrier behavior.
+
+### Admit and settle calls
 
 For `admit()`, supply the same three values as `admissionRestoration` with
 only `originalRoute`, `operatorKey` and `observerKey`. Keep stop and restoration
@@ -89,8 +139,9 @@ For a private After Hours Only test stopped by the operator before expiry,
 keep the original admission hold. Wait for an independently verified
 Stopped deployment, signed revocation and completed rollback claim. The
 hold and the initial route observation alone cannot establish any of these.
-There is no approved Telnyx lifecycle writer here. Never substitute a
-different provider's activation or invoke its rollback.
+The start recorder cannot close a deployment. There is no approved
+Telnyx rollback writer here. Never substitute a different provider's
+activation or invoke its rollback.
 
 Use `manualRestoration` in the inventory inputs, with the four fields
 described below for automatic restoration. Call `observeManualRestoration()`

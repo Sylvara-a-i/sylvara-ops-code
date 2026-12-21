@@ -1460,7 +1460,8 @@ function createRuntimeService({
     'CONFIGURATION_UNAVAILABLE', 'Deployment changed during limit evaluation.');
     const expired = Date.parse(current.EXPIRES_AT) <= Date.parse(observedAt);
     if (!expired && !reachedCallLimit) return null;
-    invariant(current.STOP_REASON === null && current.STOPPED_AT === null,
+    // The Data Store may omit both empty columns, as in deploymentFromRow.
+    invariant(current.STOP_REASON == null && current.STOPPED_AT == null,
       'CONFIGURATION_UNAVAILABLE', 'Active deployment stop state is inconsistent.');
     return {
       TEST_STATUS: 'Completed',
