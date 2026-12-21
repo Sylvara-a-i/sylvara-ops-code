@@ -86,6 +86,49 @@ async function reconciledTerminalAnalyticsFixture() {
   return { fixture, service, finalRow };
 }
 
+test('private report pairs read exactly one current decision and activation in Development', async () => {
+  const config = loadConfig(environment());
+  const deployment = 'telnyx_dev_v1_synthetic';
+  const decision = 'approval_' + 'a'.repeat(64);
+  const activation = 'activation_' + 'b'.repeat(64);
+  const statements = [];
+  let response;
+  const app = { datastore: assert.fail, zcql: () => ({ async executeZCQLQuery(sql) {
+    statements.push(sql);
+    return response;
+  } }) };
+  const row = { RECEIPT_KIND: 'authorization_event', DEPLOYMENT_ID: deployment, STATUS: 'Completed',
+    SOURCE_ENVIRONMENT: 'development', SOURCE_REVISION };
+  const original = { ...row, ROWID: '1', EVENT_KEY: decision, EVENT_TYPE: 'approve' };
+  const active = { ...row, ROWID: '2', EVENT_KEY: activation, EVENT_TYPE: 'activate' };
+  const read = createCatalystStore(app, config).queryTelnyxReportAuthorizationPair;
+  for (const change of [{ environment: 'production' }, { mailMode: 'send' }]) {
+    assert.equal(createCatalystStore(app, { ...config, ...change }).queryTelnyxReportAuthorizationPair, undefined);
+  }
+  for (const args of [['other', decision, activation], [deployment, activation, decision],
+    [deployment, decision, activation + "'"], [deployment, decision, decision],
+    [deployment, decision, activation, 'extra']]) {
+    await assert.rejects(read(...args), { code: 'INVALID_DATASTORE_QUERY' });
+  }
+  assert.deepEqual(statements, []);
+  for (const first of [original, { ...original, EVENT_TYPE: 'revoke', EVENT_KEY: 'approval_' + 'c'.repeat(64) }]) {
+    response = [active, first].map(item => ({ RevenueDeskEventReceipts: item }));
+    assert.deepEqual(await read(deployment, first.EVENT_KEY, activation), [first, active]);
+    assert.equal(statements.at(-1), "SELECT * FROM RevenueDeskEventReceipts WHERE EVENT_KEY = '"
+      + first.EVENT_KEY + "' OR EVENT_KEY = '" + activation + "' LIMIT 3");
+  }
+  assert.equal(statements.length, 2);
+  for (response of [[], [original], [active, active], [active, original, original],
+    ...[{ ROWID: '1' }, { ROWID: null }, { ROWID: '0' }, { EVENT_TYPE: 'approve' },
+      { DEPLOYMENT_ID: deployment + '_other' }, { EVENT_KEY: decision }, { SOURCE_ENVIRONMENT: 'production' },
+      { SOURCE_REVISION: 'a'.repeat(40) }, { STATUS: 'Prepared' }, { RECEIPT_KIND: 'control_claim' }]
+      .map(change => [original, { ...active, ...change }])]) {
+    const before = statements.length;
+    await assert.rejects(read(deployment, decision, activation), { code: 'CATALYST_RESPONSE_INVALID' });
+    assert.equal(statements.length, before + 1);
+  }
+});
+
 test('integration: Catalyst adapter uses allowlisted ZCQL and unique insert readback', async () => {
   const config = loadConfig(environment());
   const statements = [];

@@ -431,12 +431,21 @@ async function assertStoppedReportEvidence(store, deployment, config) {
     && exactTimestamp(claim.RECEIVED_AT) && exactTimestamp(claim.PROCESSED_AT)
     && Date.parse(claim.RECEIVED_AT) <= Date.parse(deployment.stoppedAt)
     && Date.parse(claim.PROCESSED_AT) >= Date.parse(deployment.stoppedAt));
-  const receipt = await store.unique(config.tables.EVENT_RECEIPT_TABLE,
-    'EVENT_KEY', eventKey(controlConfig, 'rollback', command.idempotencyKey));
+  // Only a verified command claim supplies the second decision key.
+  // Fetch the activation again here, never reuse the approval read.
+  const rollbackKey = eventKey(controlConfig, 'rollback', command.idempotencyKey);
+  let receipt, activation;
+  if (store.readManualReportAuthorizationPair) {
+    requireProof(config.environment === 'development' && config.mailMode === 'dry_run'
+      && deployment.stopReason === 'operator_requested' && rollbackKey !== deployment.approvalEventKey);
+    [receipt, activation] = await store.readManualReportAuthorizationPair(
+      deployment.deploymentId, rollbackKey, deployment.activationEventKey);
+  } else receipt = await store.unique(config.tables.EVENT_RECEIPT_TABLE, 'EVENT_KEY', rollbackKey);
   const patch = decisionPatch('rollback', receipt, command, controlConfig);
   const data = receiptData(receipt, controlConfig);
-  const activation = await store.unique(config.tables.EVENT_RECEIPT_TABLE,
-    'EVENT_KEY', deployment.activationEventKey);
+  if (!store.readManualReportAuthorizationPair) {
+    activation = await store.unique(config.tables.EVENT_RECEIPT_TABLE, 'EVENT_KEY', deployment.activationEventKey);
+  }
   const activationData = receiptData(activation, controlConfig);
   requireProof(receipt.STATUS === 'Completed' && receipt.LAST_ERROR_CODE === null
     && receipt.PROCESSED_AT === deployment.stoppedAt && data.decidedAt === deployment.stoppedAt

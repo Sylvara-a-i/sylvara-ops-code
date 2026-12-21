@@ -337,11 +337,24 @@ not retry a failed group with a different query. For 34–99 admissions
 choose individual receipt queries from the outset. Early hangups consume
 receipt capacity even when the connected-call count is small.
 
+For signed request kinds, include separate dispatch and arrival groups.
+For a manually stopped test, the Development report reader may also
+read the exact approval and activation in one query, then the separate
+rollback decision and activation in another. The completed control
+claim determines the rollback key. Keep the intervening independent
+activation lookup. All physical activation rows must agree, including
+their row IDs. Each pair must have exactly two distinct owners for the
+same deployment, configuration and source. A missing, duplicate or
+changed row ends the attempt. Never retry with a weaker query.
+
 | Offline fixture | Source reads for one pair | Three full passes and one deployment lookup |
 | --- | ---: | ---: |
 | Automatic restoration, zero or 25 calls | 67 | 202 |
 | Automatic restoration with opportunity review | 68 | 205 |
 | Operator stop, two calls | 74 | 223 |
+| Automatic restoration, 25 verified office arrivals | 73 | 220 |
+| Operator stop, 24 verified office arrivals, paired reads | 74 | 223 |
+| Same operator stop with one opportunity review per pass | 75 | 226 |
 | 99 admissions with 98 early disconnects | 91 | Exceeds 240 so delivery stays held |
 
 The shared budget also counted six Analytics reads per pass. These
@@ -349,6 +362,16 @@ measure local read operations only. No storage, checkpoint or delivery
 write ran. The source ceiling remains 240. Reserve the full worst case
 before any future dispatch. A single successful read cannot approve
 both uploads. Keep the durable WorkDrive workflow disconnected.
+
+In separate synthetic archive rehearsals the approval checks added 14
+reads. The 24-call operator stop used 237 including these checks, or
+exactly 240 with opportunity review. The original unpaired path needed
+80 reads for one pass and held before any archive attempt. Check the
+paired query, row types, deadlines, consumed budget and unchanged
+activation after each read against the authorized Development project.
+If the host cannot honor the complete budget, retain the original Stop,
+withdraw archive access and reconcile the stored claims. A stopped
+test cannot use the completed-test publication path.
 
 Development metadata included the deployment, receipt kind, event key
 and ordering columns. This does not prove the grouped query runs. Check
