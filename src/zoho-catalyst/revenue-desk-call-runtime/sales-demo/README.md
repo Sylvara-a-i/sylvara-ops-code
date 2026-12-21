@@ -866,6 +866,28 @@ operator source. Leave the practice installation unchanged during qualification.
 
 #### Linked display and Mail readers
 
+With a managed grant bound to one visit, [the private reader](tablet-binding.js)
+requests the two newest visit revisions and creation times, the selected
+Start and assignment, then the identifiers for any successor or competing
+owner. Another business's details never belong in the latest-visit check.
+The first Start must point to the original empty journal. Later Starts
+must follow the exact previous revision. Hold a tie, a different head,
+another column, a missing row or a Stop. Keep the authenticated operator's
+own session and Stop checks. Projection limits the data requested by this
+code. Verify the reader's effective permissions separately.
+
+Before an assignment exists, restrict the private worker to the selected
+Start. Keep the separate assignment lookup and original write checks.
+Repeat with a new Start during approval and with access withdrawn between
+lookups. Require no new link, progress or read of the next business.
+
+For a signed hangup that arrives before final intake, require the same
+call, current consent and an unclaimed request. Check any available
+confirmation and conversation evidence. A pending result may be refreshed
+without acquiring the request or notifying anyone. Hold conflicting,
+revoked or consumed evidence. After a switch to another business, deliver
+a delayed arrival for the first visit. Expect no disclosure or new effect.
+
 For the demo alias, a trusted Development host calls
 `createDevelopmentLinkedOperator(reader)` from the
 [linked operator](development-linked-operator.js). Supply only the reviewed
@@ -1543,6 +1565,15 @@ played the full notice, isolated audio or rejected buffered input.
 
 ### Prepare and compare the private assistant
 
+**Stop before provisioning.** The [inbound interface](../../../../docs/runbooks/revenue-desk-telnyx-qualification.md#carrier-evidence-before-a-direct-call)
+does not supply a separate key release or a per-call assistant version
+selector. Matching configuration reads do not establish a lock. Do not
+use synthetic approval flags on a hosted route. The [model table](https://developers.telnyx.com/docs/inference/ai-assistants/no-code-voice-assistant)
+lists the primary option with a separate provider key. The native
+comparison option cannot close either telephone gap. Keep the reviewed
+read-only REST boundary. The [AI connector](https://developers.telnyx.com/docs/development/mcp/ai-connector)
+requests write scopes.
+
 Use [the operator builder](../scripts/build-demo-assistant.js) in a
 private process. It prepares the
 [assistant request](https://developers.telnyx.com/api-reference/assistants/create-an-assistant)
@@ -2117,6 +2148,17 @@ The private Development monitor is source only. No Job is scheduled by
 this library. A monitored call requires two distinct prestarted Jobs
 and a separate carrier cutoff. A single callback process cannot supply
 either of those protections.
+
+**Capacity.** The [monitored path](development-terminal-handoff.js) needs
+both Jobs running when the HTTP handler asks them to verify a command.
+Before scheduling, read the configured memory for each Job and its
+assigned Function pool. Follow [Zoho's sizing guidance](https://docs.catalyst.zoho.com/en/job-scheduling/help/jobpool/key-concepts/)
+for every pool. Leave room above the sum of all functions that can run
+together, including unrelated work. An idle queue or a Job accepted for
+later dispatch cannot confirm concurrent readiness. Check the callback
+budget separately. A queued or late worker must leave Answer and agent
+start withheld. The current demonstration permits one assigned call.
+Never use this sizing check to authorize a second call.
 
 1. Qualify two concurrent Function Jobs and the complete cost and request
    limits before scheduling anything. Add a frozen `monitor` binding to the

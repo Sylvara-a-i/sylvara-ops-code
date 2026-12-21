@@ -1,11 +1,16 @@
 # Revenue Desk · Telnyx and Zoho qualification sequence
 
-**Scope as of December 20, 2026.** This is an engineering candidate. The
+**Scope as of December 21, 2026.** This is an engineering candidate. The
 [release contract](../product/free-revenue-leak-test-release-contract.md)
 controls release acceptance. No resource removal, provider action, customer
 traffic or financial effect is enabled by this document.
 
 ## v0.4 · Independent demonstration
+
+**Keep the telephone route off.** The current inbound interface cannot
+establish two required facts on its own. Review the [carrier evidence](#carrier-evidence-before-a-direct-call)
+before ordering a number, authorizing credentials or deploying a listener.
+The isolated tablet can still prepare and stop a practice visit.
 
 Use a dedicated inbound Call Control application and one isolated demo
 assistant derived from the shared receptionist template. Pass the approved
@@ -86,10 +91,35 @@ or enable fallback to make a test pass.
 
 ### Carrier evidence before a direct call
 
-The December 15 review separates the published interface from a qualified
-route. Keep the same-leg Call Control candidate disabled. Prioritize an
-operator-only, direct inbound call with fictional details. Do not turn on a
-second vendor, a forwarding rule or an automatic fallback to fill a gap.
+Two requirements in the [release contract](../product/free-revenue-leak-test-release-contract.json)
+remain open after reviewing the public interface on December 21.
+
+1. **Key release.** A [digit event](https://developers.telnyx.com/api-reference/callbacks/call-dtmf-received)
+   reports an occurrence. Neither the [streaming event](https://developers.telnyx.com/docs/voice/programmable-voice/media-streaming)
+   nor the end of a [Gather](https://developers.telnyx.com/api-reference/callbacks/call-gather-ended)
+   proves the physical key was released. [Canceling a collection](https://developers.telnyx.com/api-reference/call-commands/gather-stop)
+   can itself end it. Never use the event time, the next event or a
+   timer to supply the missing release. A carrier can also relay a
+   [fixed-duration tone](https://developer.vonage.com/en/voice/voice-api/concepts/websockets).
+2. **Release lock.** [Call Control start](https://developers.telnyx.com/api-reference/call-commands/start-ai-assistant)
+   selects an assistant by ID. The version parameter for an
+   [outbound AI call](https://developers.telnyx.com/api-reference/texml-rest-commands/initiate-an-outbound-ai-call)
+   does not apply to the original inbound leg. [Conversation metadata](https://developers.telnyx.com/api-reference/conversations/list-conversations)
+   can corroborate the served version after startup. A live
+   configuration read or a matching version after startup cannot
+   exclude changes between inspection and the first audio.
+
+Hold both admission and the later free-test readiness decision. A revised
+control needs a separate review and decision. Preserve the existing
+defaults, disabled fallback and original telephone handling.
+
+For an authorized internal test, compare the signed callbacks with the
+[carrier event history](https://github.com/team-telnyx/telnyx-node/blob/master/src/resources/call-events.ts)
+for exactly the same call session and leg. Check each command and event
+in carrier time. Reject any early media command, gap, conflict or
+unfinished page. Raw metadata can include private data. Retain only the
+reviewed, minimized result. A quiet timeline cannot attest to internal
+carrier processing. Verify those controls independently before testing.
 
 | Control | What the public interface supports | What must be proved on the approved route |
 | --- | --- | --- |
@@ -101,7 +131,8 @@ second vendor, a forwarding rule or an automatic fallback to fill a gap.
 | Privacy | [Retention controls](https://developers.telnyx.com/docs/inference/data-residency) leave live webhook data unredacted and can retain tool responses. [Quality records](https://developers.telnyx.com/docs/inference/ai-insights/call-quality) require conversation retention. | Disable retention, recording and history delivery separately. Require stored response redaction and return an opaque result. Test the independent call lookup, release and measured duration with retention off. Never enable retention to obtain a missing receipt. |
 | Disconnect | [Application limits](https://developers.telnyx.com/api-reference/call-control-applications/retrieve-a-call-control-application) support one inbound channel. The assistant timer can leave a billable call connected. | Require one claimed [hangup](https://developers.telnyx.com/api-reference/call-commands/hangup-call), signed terminal event, independent status and active-list reconciliation. Prove a provider-enforced cutoff when the controller and monitor are both down. Neither concurrency nor an outbound spending limit bounds this duration. |
 
-**Before allocating a trial number.** The [trial limits](https://developers.telnyx.com/docs/account-setup/levels-and-capabilities/trial)
+**Before allocating a trial number.** Resolve the two open requirements
+first. The [trial limits](https://developers.telnyx.com/docs/account-setup/levels-and-capabilities/trial)
 allow one local number over the trial lifetime. It cannot be ported out and
 can be reclaimed within 30 days. Check inbound eligibility for the one
 verified caller before ordering. An empty outbound Caller ID list alone

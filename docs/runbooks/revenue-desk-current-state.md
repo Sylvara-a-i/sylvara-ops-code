@@ -2,6 +2,36 @@
 
 [Release checklist, implementation owners and next proofs](#december-17-2026--engineering-roadmap-and-release-checklist)
 
+## December 21, 2026 — Read only the assigned visit while intake settles
+
+**Demo delivery owner.** The [selected readers](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#linked-display-and-mail-readers)
+bind assignment, Mail arrival and the result to the original visit. When hangup
+precedes intake, allow a refresh only while that request remains
+unclaimed and every available observation agrees. A stopped visit, a
+replaced configuration or withdrawn consent holds the result.
+
+**Development observation.** The ZCQL console accepted all four
+bounded query shapes with unmatched inputs. One metadata-only read
+returned two descending revisions and timestamps, wrapped under the
+table name. The JSON result separated milliseconds with a colon.
+Local tests now cover that format, tied times, an older competing row,
+late assignment or arrival during a switch and withdrawal between reads.
+
+**Held.** Verify the actual restricted reader, SDK response and delayed
+arrival before enabling either private worker. The [current phone interface](revenue-desk-telnyx-qualification.md#carrier-evidence-before-a-direct-call)
+does not establish the required key release and pre-media version lock.
+Do not approve an assignment, trial number or a free-test route on the
+strength of a synthetic result.
+
+**Operator installation.** [Bookmark v1.0.2](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/437) was installed
+in the isolated Development project. The downloaded files and served
+page matched the reviewed revision. A signed-out browser could retrieve
+the landing page. Both private pages denied access. Signed-in Chrome
+reached Prepare, with all visible controls inside the page at widths
+of 622, 768 and 1024 pixels. The visit journal was unchanged and
+telephone routing remained off. Keep v1.0.1 available for rollback.
+Physical iPad testing is still required.
+
 ## December 21, 2026 — Open Prepare once
 
 **Operator owner.** The [Development bookmark](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md)
@@ -1712,8 +1742,8 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 
 | Priority and owner | Source and boundary | Observed outside tests | Next proof |
 | --- | --- | --- | --- |
-| v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery. A single account-bound reader now covers route, monitor and conversation checks in synthetic tests | No qualified receiving line, worker read grant or released assistant | Verify the extra read permissions, media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
-| v0.4 · Operator | The private bookmark checks the invited operator, then opens Prepare once. Keep the physical iPad with its operator | [Service corrections](#december-21-2026--verify-the-service-correction-in-development) and Stop passed in authenticated desktop Chrome. The installed practice tool has no telephone assignment | Verify saved bookmark reuse, sign-in, expiry, Stop, two businesses and three timed setups in iPad Safari. Verify an approved call, actual notification and visible result separately |
+| v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) checks the assigned visit, consent, request and delivery | [Direct inbound qualification is blocked](revenue-desk-telnyx-qualification.md#carrier-evidence-before-a-direct-call). Published callbacks lack key release. Assistant selection by ID cannot lock its version before audio | Resolve those evidence gaps before provisioning. Then verify media isolation, final callback, access, bounded cost, cutoff and restoration on an approved line |
+| v0.4 · Operator | The private bookmark checks the invited operator, then opens Prepare once. Keep the physical iPad with its operator | [Bookmark v1.0.2](#december-21-2026--read-only-the-assigned-visit-while-intake-settles) verified in Development. Signed-in Chrome reached Prepare. Signed-out access to both private pages was denied. [Service corrections and Stop](#december-21-2026--verify-the-service-correction-in-development) passed separately. Routing remains off | Verify sign-in, expiry, Stop, two businesses and three timed preparations in iPad Safari. Verify an approved call, inbox receipt and visible result separately |
 | v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with separate demo alias and independent receipt paths | Verified Development domain and sender. One send-only Connection. Empty restricted enrollment table verified. The no-send Job resolved the existing connection. No connected mailbox reader or outgoing rule. The owner diagnostic is closed | Qualify sender eligibility, key enrollment and signed limited payload for the demo. Keep independent receipt, failure recovery and human acknowledgment as separate gates |
 | v0.5 · Assisted onboarding | [Live CRM Lead actions](../../src/zoho-crm/free-revenue-leak-test/README.md#verify-an-assisted-form-1-launch) use the existing assisted request path. [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) sandbox readers remain separate | Desktop launch, both prefill pages, one saved entry, session consumption and the original Lead update verified for a separate fictional trial | Preserve the earlier duplicate rejection. Verify the iPad handoff separately. Qualification, conversion and signed setup remain open |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |

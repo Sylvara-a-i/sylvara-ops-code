@@ -6,6 +6,7 @@ const { bounded } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { check } = require('./ledger');
+const { hash, visitRecord } = require('./visit-journal');
 
 const TABLE = 'DemoOperatorEventsV1';
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -91,4 +92,87 @@ function decodeLink(rows, key) {
   return Object.freeze({ visitKey, seal });
 }
 
-module.exports = { findLink, linkAndSuccessor, linkFor };
+// Compare Catalyst calendar values on the same clock. Do not let a
+// workstation timezone or a lexical fractional-second suffix break ties.
+function creationTime(value) {
+  const parts = typeof value === 'string'
+    && /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})(?:\.(\d{1,3})|:(\d{3}))?$/.exec(value);
+  check(parts);
+  // ZCQL returns :SSS in Development. Only decimal fractions can omit
+  // trailing zeroes without changing their meaning.
+  const millis = parts[4] ?? (parts[3] || '').padEnd(3, '0');
+  const iso = parts[1] + 'T' + parts[2] + '.' + millis + 'Z';
+  const time = Date.parse(iso);
+  check(Number.isSafeInteger(time) && new Date(time).toISOString() === iso);
+  return time;
+}
+
+// An assignment or signed arrival can be delayed until the next business
+// starts. Never use that business as a fallback, even temporarily.
+async function selectedJournal(reader, selection, now, timeoutMs, requireAccess, linked) {
+  const { operator, projectId, revision, visitKey } = selection;
+  const key = selector(selection);
+  const { config } = reader;
+  function current() {
+    requireAccess();
+    check(reader.config === config && config.projectId === projectId
+      && config.environment?.toLowerCase() === 'development');
+  }
+  async function lookup(fields, where) {
+    const sql = 'SELECT ' + fields.join(', ') + ' FROM ' + TABLE + ' WHERE ' + where;
+    const result = await bounded(() => {
+      // The deadline wrapper schedules work on a later microtask. Recheck
+      // the grant here, including before the final ownership query.
+      current();
+      return reader.zcql().executeZCQLQuery(sql);
+    }, timeoutMs);
+    current();
+    const rows = unwrapRows(result, TABLE);
+    // The SDK can return flat rows or one table wrapper. Reject renamed
+    // columns and unexpected payloads instead of guessing a field alias.
+    check(result.every(entry => !Object.hasOwn(entry, TABLE) || Object.keys(entry).length === 1)
+      && rows.every(row => Object.keys(row).length === fields.length && fields.every(k => Object.hasOwn(row, k))));
+    return rows;
+  }
+  // A tied, missing or different head is insufficient evidence. Do not
+  // follow an unknown chain. Only the approved Start and link need content.
+  const [head, rows] = await Promise.all([
+    lookup(['REVISION_KEY', 'CREATEDTIME'], "EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 2"),
+    lookup(['ROWID', 'OPERATION_KEY', 'REVISION_KEY', 'EVENT_KIND', 'CONTENT'], "REVISION_KEY = '" + revision
+      + (linked ? "' OR OPERATION_KEY = '" + key + "' LIMIT 3" : "' LIMIT 2")),
+  ]);
+  check((head.length === 1 || head.length === 2) && head[0].REVISION_KEY === revision
+    && rows.length === (linked ? 2 : 1) && rows.every(row => typeof row.ROWID === 'string')
+    && new Set(rows.map(row => row.ROWID)).size === rows.length);
+  const start = rows.find(row => row.REVISION_KEY === revision);
+  const newest = creationTime(head[0].CREATEDTIME);
+  check(start && typeof start.OPERATION_KEY === 'string' && start.OPERATION_KEY !== revision && start.OPERATION_KEY !== key
+    && (head.length === 1 ? start.OPERATION_KEY === hash('visit-v1:' + operator)
+      : start.OPERATION_KEY === head[1].REVISION_KEY && newest > creationTime(head[1].CREATEDTIME)));
+  const { visit } = visitRecord(start, operator, now);
+  const link = linked ? decodeLink(rows.filter(row => row !== start), key) : null;
+  check(visit && visit.expiresAt > now() && (!linked || (link && link.visitKey === visitKey)));
+  // A successor (including Stop) or a second claimant on the predecessor
+  // closes this read. Ask for identifiers only, even if the successor
+  // belongs to a different company. Do not rely on ROWID sorting.
+  const owners = await lookup(['ROWID'], "OPERATION_KEY = '" + start.OPERATION_KEY
+    + "' OR OPERATION_KEY = '" + revision + "' LIMIT 2");
+  check(owners.length === 1 && owners[0].ROWID === start.ROWID && visit.expiresAt > now());
+  return { scope: { operator, projectId, revision, visit }, link };
+}
+
+// Before assignment there is no link to follow. Its own preimage and
+// readback stay separate so a concurrent claimant cannot authorize a repair.
+async function selectedStart(reader, selection, now, timeoutMs, requireAccess) {
+  const { scope } = await selectedJournal(reader, selection, now, timeoutMs, requireAccess, false);
+  return scope;
+}
+
+function selectedVisit(reader, selection, now, timeoutMs, signal, requireAccess) {
+  return selectedJournal(reader, selection, now, timeoutMs, () => {
+    signal.throwIfAborted();
+    requireAccess();
+  }, true);
+}
+
+module.exports = { findLink, linkAndSuccessor, linkFor, selectedStart, selectedVisit };

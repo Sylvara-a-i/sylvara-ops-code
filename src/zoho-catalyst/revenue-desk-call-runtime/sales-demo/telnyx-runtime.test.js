@@ -66,6 +66,7 @@ function cloud() {
     assert.ok(keys.length > 0 && keys.length <= 5);
     assert.equal(new Set(keys).size, keys.length);
     if (q.startsWith('SELECT OPERATION_KEY FROM DemoVoiceEffectsV1 WHERE ')) {
+      state.onAbsenceRead?.();
       if (binding) assert.equal(keys.length, 4);
       else assert.equal(q, 'SELECT OPERATION_KEY FROM DemoVoiceEffectsV1 WHERE '
         + keys.map(key => "OPERATION_KEY = '" + key + "'").join(' OR ') + ' LIMIT 1');
@@ -322,8 +323,23 @@ async function linkedTablet(f, readOffice, selection, { startVisit = true } = {}
   const config = { projectId: '101', environment: 'Development' };
   const auditor = { config, zcql: () => ({ executeZCQLQuery(sql) {
     state.reads++;
-    assert.ok(sql.startsWith('SELECT * FROM DemoOperatorEventsV1 WHERE '));
     state.onLookup?.(sql);
+    if (sql.startsWith('SELECT REVISION_KEY, ') || sql.startsWith('SELECT ROWID ')
+        || sql.startsWith('SELECT ROWID, OPERATION_KEY, REVISION_KEY, EVENT_KIND, CONTENT ')) {
+      // Execute the actual projection against the current physical journal.
+      // A stub returning complete rows could hide reads of the next business.
+      const db = new DatabaseSync(':memory:');
+      try {
+        db.exec('CREATE TABLE DemoOperatorEventsV1 (ROWID TEXT, OPERATION_KEY, REVISION_KEY, EVENT_KIND, CONTENT, CREATEDTIME)');
+        const insert = db.prepare('INSERT INTO DemoOperatorEventsV1 VALUES (?, ?, ?, ?, ?, ?)');
+        journal.forEach((r, i) => insert.run(r.ROWID, r.OPERATION_KEY, r.REVISION_KEY, r.EVENT_KIND, r.CONTENT,
+          r.CREATEDTIME ?? new Date(NOW + i * 1000).toISOString().slice(0, 19).replace('T', ' ')));
+        const rows = db.prepare(sql).all();
+        state.onSelectedRows?.(sql, rows);
+        return rows.map(r => ({ DemoOperatorEventsV1: r }));
+      } finally { db.close(); }
+    }
+    assert.ok(sql.startsWith('SELECT * FROM DemoOperatorEventsV1 WHERE '));
     const pair = /WHERE OPERATION_KEY = '([a-f0-9]{64})' OR OPERATION_KEY = '([a-f0-9]{64})' LIMIT 3$/.exec(sql);
     if (pair) {
       assert.notEqual(pair[1], pair[2]);
@@ -641,6 +657,33 @@ test('the private assignment survives both lost replies and a restart and is rea
     assert.deepEqual(f.commands.map(c => c.action), ['answer']);
     await assert.rejects(bind());
     assert.equal(device.state.inserts, 1);
+  }
+});
+
+test('a delayed private assignment never reads the next company or a replacement during approval', async t => {
+  for (const when of ['before', 'approval']) {
+    const fixture = await unassignedWorker(t);
+    const { device, f } = fixture;
+    const { state, scope } = device;
+    const queries = [], results = [];
+    const replace = () => {
+      device.stop();
+      device.changeVisit({ ...scope.visit, companyName: 'Another company' });
+    };
+    if (when === 'before') replace();
+    else state.readApproval = () => {
+      replace();
+      return [state.authority];
+    };
+    state.onLookup = sql => queries.push(sql);
+    state.onSelectedRows = (sql, rows) => results.push(rows);
+    await assert.rejects(createDevelopmentAssignment(assignmentHost(fixture), device.insertAssignment).bind());
+    assert.equal(state.inserts, 0);
+    assert.equal(f.provider.rows.size, 0);
+    assert.equal(f.commands.length, 0);
+    assert.equal(queries.some(sql => sql.startsWith('SELECT *')), false);
+    assert.ok(queries.some(sql => sql.endsWith("WHERE REVISION_KEY = '" + scope.revision + "' LIMIT 2")));
+    assert.equal(JSON.stringify(results).includes('Another company'), false);
   }
 });
 
@@ -1060,7 +1103,7 @@ function receiptHost({ f, device, env }, effects = f.provider.open()) {
 }
 
 async function callbackRequest(t, { acceptanceDelay = 0, selection, aliasOnly = false, lost = false,
-  deferTerminal = false, worker } = {}) {
+  deferTerminal = false, deferConversation = false, worker } = {}) {
   const fixture = await callbackFixture(t, selection, aliasOnly, worker);
   const { f, device, post, init } = fixture;
   f.state.acceptanceDelay = acceptanceDelay;
@@ -1074,6 +1117,7 @@ async function callbackRequest(t, { acceptanceDelay = 0, selection, aliasOnly = 
   assert.equal(await post(f.packet('playback.ended', 5300, f.playback)), 200);
   assert.equal(await post(f.packet('dtmf.received', 5500, { digit: '1' })), 200);
   assert.equal(await post(f.packet('gather.ended', 6700, f.gathered())), 200);
+  if (deferConversation) return fixture;
   assert.equal(await post(f.packet('conversation.created', 6800, { conversation_id: f.record.conversation })), 200);
   const tool = f.tool();
   assert.equal(await post(tool, { path: '/final-intake', duplicates: { authorization: ['one', 'two'] } }), 409);
@@ -1431,6 +1475,112 @@ async function delayedConfirmation(t, options) {
   delete f.state.readConfirmation;
   return { ...fixture, open, reconcile, target };
 }
+
+test('a Development alias tablet can refresh a pending hangup only for an unclaimed approved call', async t => {
+  const fixture = await delayedConfirmation(t);
+  const { f, device, reconcile } = fixture;
+  // The worker has observed an empty confirmation. The display must see
+  // that same absence until independent confirmation actually arrives.
+  delete f.state.confirmation;
+  const display = managedDisplay(fixture);
+  const page = (path = '/request') => linkedPage(display.open(), path);
+  const rows = structuredClone(f.provider.rows);
+  const attempts = f.provider.state.attempts.length;
+  const pending = await createDevelopmentReceiptReader(display.host)(device.scope, fixture.link, AbortSignal.timeout(5000));
+  assert.equal(pending.pendingHangupAt, f.state.at);
+  const waiting = await page();
+  assert.equal(waiting.statusCode, 200);
+  assert.ok(waiting.body.includes('Call ended. Check for a verified request'));
+  const refresh = /href="([^"]+)">Check for request/.exec(waiting.body)[1];
+  assert.doesNotMatch(waiting.body, /5550109|Fictional slow drain|check-inbox|Received by Sylvara/);
+  for (const [subject, key, value] of [
+    [f.provider.state, 'outcomesUnavailable', true],
+    [f.state, 'conversationPatch', { callKey: 'call_' + 'f'.repeat(64) }],
+    [f.state, 'conversationPatch', { consentStatus: 'revoked' }],
+    [device.state.authority, 'status', 'revoked'],
+  ]) {
+    const original = subject[key];
+    subject[key] = value;
+    const held = await page();
+    assert.ok(held.body.includes('Request verification on hold'), key);
+    assert.doesNotMatch(held.body, /Check for request|Call ended|5550109|Fictional slow drain/);
+    assert.notEqual((await page(refresh)).statusCode, 200);
+    subject[key] = original;
+  }
+  const controller = new AbortController();
+  let absenceReads = 0;
+  f.provider.state.onAbsenceRead = () => { absenceReads++; controller.abort(); };
+  await assert.rejects(createDevelopmentReceiptReader(display.host)(device.scope, fixture.link, controller.signal));
+  delete f.provider.state.onAbsenceRead;
+  assert.equal(absenceReads, 1);
+  assert.deepEqual(f.provider.rows, rows);
+  assert.equal(f.provider.state.attempts.length, attempts);
+  assert.equal(f.state.submitted.length, 0);
+  assert.equal(await reconcile(), 'created');
+  const result = await page(refresh);
+  assert.equal(result.statusCode, 200);
+  assert.ok(result.body.includes(finalNumber));
+  assert.doesNotMatch(result.body, /Check for request|Call ended|Received by Sylvara/);
+  delete f.state.confirmation;
+  // A partial restore can retain just one claim, checkpoint or outcome.
+  // Each one independently rules out the unclaimed waiting screen.
+  const effects = [...f.provider.rows].filter(([key]) => !rows.has(key));
+  assert.deepEqual(effects.map(([, row]) => row.KIND), ['request', 'notification', 'call_progress', 'submission', 'call_progress']);
+  for (const [key] of effects) f.provider.rows.delete(key);
+  for (const [key, row] of effects) {
+    f.provider.rows.set(key, row);
+    const hidden = await page();
+    assert.ok(hidden.body.includes('Request verification on hold'), row.KIND);
+    assert.doesNotMatch(hidden.body, /Check for request|Call ended|5550109|Fictional slow drain/);
+    f.provider.rows.delete(key);
+  }
+  assert.equal(f.state.submitted.length, 1);
+  assert.equal(f.state.inboxReads, undefined);
+});
+
+test('a Development receipt reader waits for late intake without querying the inbox or spending a claim', async t => {
+  const fixture = await callbackRequest(t, { deferConversation: true });
+  const { f, device, post } = fixture;
+  const created = f.packet('conversation.created', 6800, { conversation_id: f.record.conversation });
+  assert.equal(await post(f.hangup()), 200);
+  const settings = receiptHost(fixture);
+  const stages = [];
+  const { callIndex } = settings.telnyx;
+  settings.telnyx.callIndex = { ...callIndex, readEvidence(ref, signal) {
+    stages.push(ref.terminal);
+    return callIndex.readEvidence(ref, signal);
+  } };
+  let scans = 0;
+  settings.mail.audit.fetch = () => { scans++; throw new Error('unexpected lookup'); };
+  const reader = createDevelopmentReceiptReader(settings);
+  assert.equal((await reader(device.scope, fixture.link, AbortSignal.timeout(5000))).pendingHangupAt, f.state.at);
+  assert.equal(f.state.conversationReads, undefined);
+  assert.equal(await post(created), 200);
+  const early = await device.page('/request', reader);
+  assert.ok(early.body.includes('Check for request'));
+  assert.equal(await post(f.ended()), 200);
+  const before = structuredClone(f.provider.rows);
+  const waiting = await device.page('/request', reader);
+  assert.ok(waiting.body.includes('Call ended. Check for a verified request'));
+  assert.deepEqual(stages, [false, true]);
+  const refresh = /href="([^"]+)">Check for request/.exec(waiting.body)[1];
+  for (const conflict of [{ callKey: 'call_' + 'f'.repeat(64) }, { assistantId: 'another' },
+    { assistantVersionId: 'another' }, { consentStatus: 'revoked' }]) {
+    f.state.conversationPatch = conflict;
+    const held = await device.page('/request', reader);
+    assert.ok(held.body.includes('Request verification on hold'), Object.keys(conflict)[0]);
+    assert.doesNotMatch(held.body, /Check for request|Call ended|Confirmed callback/);
+    delete f.state.conversationPatch;
+  }
+  assert.deepEqual(f.provider.rows, before);
+  assert.equal(f.state.submitted.length, 0);
+  assert.equal(await post(f.tool(), { path: '/final-intake' }), 200);
+  const result = await device.page(refresh, reader);
+  assert.equal(result.statusCode, 200);
+  assert.ok(result.body.includes(finalNumber));
+  assert.equal(f.state.submitted.length, 1);
+  assert.equal(scans, 0);
+});
 
 test('terminal recovery on a fresh worker settles delayed confirmation without another provider callback', async t => {
   const fixture = await delayedConfirmation(t);
@@ -2908,6 +3058,140 @@ test('an authenticated linked operator lazily resolves only the assigned display
   assert.doesNotMatch(stale.body, /5550109|Fictional slow drain/);
   assert.equal(lookups.length, 2);
   assert.equal(fixture.f.provider.state.attempts.length, attempts);
+});
+
+test('the selected display and signed arrival never read the next business or trust a disconnected Start', async t => {
+  const fixture = await callbackRequest(t, { aliasOnly: true });
+  const { f, device, link } = fixture;
+  const { state, scope } = device;
+  const display = managedDisplay(fixture);
+  const receiver = managedReceipt(fixture, true);
+  const readers = [managedInventory(fixture, display, 'development_receipt_v04'),
+    managedInventory(fixture, receiver, 'development_alias_v04')];
+  captureVoiceTransport(t, f, undefined, readers);
+  const read = () => createDevelopmentReceiptReader(display.host, () => true)(scope, link, AbortSignal.timeout(4500));
+  const post = aliasPost(fixture);
+  const arrive = () => post({}, { settings: receiver.host, arrivalHost: createDevelopmentAliasHost });
+  const [start, assignment] = state.journal;
+  const snapshots = [], queries = [];
+  state.onLookup = sql => queries.push(sql);
+  state.onSelectedRows = (sql, rows) => snapshots.push([sql, rows]);
+  assert.equal((await read()).request.callbackNumber, finalNumber);
+  const before = f.provider.state.attempts.length;
+  const lookups = readers.map(r => r.logins);
+  const original = state.onSelectedRows;
+  state.onSelectedRows = (sql, rows) => {
+    original(sql, rows);
+    if (sql.startsWith('SELECT REVISION_KEY,')) rows.length = 0;
+  };
+  await assert.rejects(read());
+  state.onSelectedRows = original;
+  const fork = { ...start, ROWID: '82', REVISION_KEY: hash('competing Start'), CONTENT: 'Unrelated business' };
+  state.journal.unshift(fork);
+  await assert.rejects(read());
+  state.journal.shift();
+  for (const [prefix, change] of [
+    ['SELECT REVISION_KEY,', row => { row.CREATEDTIME = '2026-02-31 09:18:11'; }],
+    ['SELECT REVISION_KEY,', row => { row['REVISION_KEY:'] = row.REVISION_KEY; delete row.REVISION_KEY; }],
+    ['SELECT REVISION_KEY,', row => { row.CONTENT = 'extra'; }],
+    ['SELECT ROWID,', row => { row.ROWID = Number(row.ROWID); }],
+    ['SELECT ROWID FROM', row => { row.rowid = row.ROWID; delete row.ROWID; }],
+  ]) {
+    state.onSelectedRows = (sql, rows) => { if (sql.startsWith(prefix)) change(rows[0]); };
+    await assert.rejects(read());
+  }
+  state.onSelectedRows = (sql, rows) => {
+    original(sql, rows);
+    if (sql.startsWith('SELECT REVISION_KEY,')) {
+      state.onSelectedRows = original;
+      device.stop();
+      device.changeVisit({ ...scope.visit, companyName: 'Unrelated business' });
+    }
+  };
+  await assert.rejects(read());
+  assert.equal(await arrive(), 409);
+  assert.equal(f.provider.state.attempts.length, before);
+  assert.deepEqual(readers.map(r => r.logins), lookups);
+  assert.ok(snapshots.some(([sql]) => sql.startsWith('SELECT ROWID ')));
+  assert.ok(snapshots.some(([sql]) => sql === "SELECT REVISION_KEY, CREATEDTIME FROM DemoOperatorEventsV1 WHERE EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 2"));
+  for (const [sql, rows] of snapshots) {
+    assert.equal(JSON.stringify(rows).includes('Unrelated business'), false);
+    if (sql.includes('CONTENT')) assert.equal(sql,
+      "SELECT ROWID, OPERATION_KEY, REVISION_KEY, EVENT_KIND, CONTENT FROM DemoOperatorEventsV1 WHERE REVISION_KEY = '" + scope.revision
+        + "' OR OPERATION_KEY = '" + assignment.OPERATION_KEY + "' LIMIT 3");
+  }
+  assert.ok(queries.every(sql => !sql.startsWith('SELECT *') || sql.includes(assignment.OPERATION_KEY)));
+});
+
+for (const consumer of ['display', 'arrival']) {
+  test('the selected reader stops before checking ownership after withdrawal during the ' + consumer, async t => {
+    const fixture = await callbackRequest(t, { aliasOnly: true });
+    const { f, device: { state, scope }, link } = fixture;
+    const listener = consumer === 'arrival';
+    const target = managedReceipt(fixture, listener);
+    const { host } = target;
+    const client = managedInventory(fixture, target, listener ? 'development_alias_v04' : 'development_receipt_v04');
+    captureVoiceTransport(t, f, undefined, [client]);
+    const before = f.provider.state.attempts.length;
+    const projections = [];
+    state.onSelectedRows = sql => {
+      projections.push(sql);
+      if (sql.startsWith('SELECT ROWID, ')) host.mail.enabled = false;
+    };
+    if (listener) {
+      assert.equal(await aliasPost(fixture)({}, { settings: host, arrivalHost: createDevelopmentAliasHost }), 409);
+    } else {
+      await assert.rejects(createDevelopmentReceiptReader(host, () => true)(scope, link, AbortSignal.timeout(4500)));
+    }
+    assert.equal(host.mail.enabled, false);
+    assert.equal(projections.filter(sql => sql.startsWith('SELECT ROWID FROM')).length, 0);
+    assert.equal(client.logins, 0);
+    assert.equal(f.provider.state.attempts.length, before);
+  });
+}
+
+test('the selected reader requires a unique newer Start and the exact predecessor even when the row IDs decrease', async t => {
+  const { linkFor, selectedVisit } = require('./tablet-binding');
+  const { f, device, bind } = await unassignedWorker(t);
+  await bind();
+  const { auditor, scope, state, visitKey } = device;
+  const [original] = state.journal;
+  const prior = { ...original, ROWID: '92', CREATEDTIME: '2026-06-01 09:00:00', CONTENT: 'prior business' };
+  const revision = hash(JSON.stringify(['visit', prior.REVISION_KEY, original.CONTENT]));
+  const start = { ...original, ROWID: '41', CREATEDTIME: '2026-06-01 09:00:00.001',
+    OPERATION_KEY: prior.REVISION_KEY, REVISION_KEY: revision };
+  const plan = preparePlan(f.config.plans[0], keySecret, scope.visit);
+  const link = linkFor({ ...scope, revision }, plan, keySecret);
+  // Give the selected Start the first physical position. It would win
+  // a one-row lookup even when the database considers both times equal.
+  state.journal.splice(0, 2, start, prior, { ...link, ROWID: '39' });
+  const selection = Object.freeze({ ...device.selector, revision, visitKey });
+  const read = () => selectedVisit(auditor, selection, f.config.now, 500, AbortSignal.timeout(1000), () => {});
+  assert.equal((await read()).scope.revision, revision);
+  // The Development ZCQL console returns a colon before milliseconds,
+  // including in its JSON output. Do not interpret ambiguous widths.
+  prior.CREATEDTIME = '2026-06-01 09:00:00:089';
+  start.CREATEDTIME = '2026-06-01 09:00:00:091';
+  assert.equal((await read()).scope.revision, revision);
+  for (const time of ['09:00:00:089', '09:00:00:91', '09:00:00:0110', '09:00:00:bad']) {
+    start.CREATEDTIME = '2026-06-01 ' + time;
+    await assert.rejects(read());
+  }
+  prior.CREATEDTIME = '2026-06-01 09:00:00';
+  start.CREATEDTIME = '2026-06-01 09:00:00.001';
+  // An older competing claimant does not change either of the two head
+  // digests. The separate ownership read still has to reject it.
+  state.journal.push({ ...start, ROWID: '27', REVISION_KEY: hash('fork'), CREATEDTIME: '2026-06-01 08:59:59' });
+  await assert.rejects(read());
+  state.journal.pop();
+  prior.CREATEDTIME = '2026-06-01 09:00:00.001';
+  await assert.rejects(read());
+  prior.CREATEDTIME = '2026-06-01 09:00:00';
+  start.CREATEDTIME = '2026-06-01 09:00:00.000';
+  await assert.rejects(read());
+  start.CREATEDTIME = '2026-06-01 09:00:01';
+  prior.REVISION_KEY = hash('other chain');
+  await assert.rejects(read());
 });
 
 test('managed inventory withholds the request when the account, visit or read access changes', async t => {

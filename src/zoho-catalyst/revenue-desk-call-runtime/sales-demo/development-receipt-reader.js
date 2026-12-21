@@ -11,7 +11,7 @@ const { developmentSdkReady } = require('./catalyst-insert');
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { refreshReceipt } = require('./notifications');
 const { current } = require('./development-operator');
-const { findLink } = require('./tablet-binding');
+const { findLink, selectedVisit } = require('./tablet-binding');
 const { createAliasVerifier } = require('./alias-challenge');
 const { isAliasEffects } = require('./catalyst-effects');
 
@@ -26,7 +26,7 @@ function requireAliasMail(mail) {
 // Keep reservation, proof and encrypted checkpoint writes tied to the
 // verified request. No assignment, command, send or human action is exposed.
 function receiptEffects(store, signal, active, checkInbox, aliasOnly) {
-  let call, operation;
+  let call, admittedOperation, operation;
   const read = method => async (...args) => {
     active();
     const value = await method(...args);
@@ -44,13 +44,23 @@ function receiptEffects(store, signal, active, checkInbox, aliasOnly) {
       call = key;
       return result;
     },
-    async verify(kind, key, ...facts) {
-      const result = await read(store.verify)(kind, key, ...facts);
+    async verify(kind, key, binding, report, evidence) {
+      const result = await read(store.verify)(kind, key, binding, report, evidence);
+      if (kind === 'admission') {
+        check(call && evidence.callKey === call && (!admittedOperation || admittedOperation === evidence.operationKey));
+        admittedOperation = evidence.operationKey;
+      }
       if (kind === 'request') {
-        check(call && (!operation || operation === key));
+        check(admittedOperation === key && (!operation || operation === key));
         operation = key;
       }
       return result;
+    },
+    // Only the original verified admission can explain a pending hangup.
+    // A display check cannot inspect other calls or acquire a dispatch claim.
+    requireUnclaimedRequest(key, callKey) {
+      check(call && callKey === call && admittedOperation === key && !operation && !checkInbox);
+      return read(store.requireUnclaimedRequest)(key, call, active);
     },
   };
   // Even the receiver's replay is read-only. The arrival write remains
@@ -85,7 +95,7 @@ function receiptEffects(store, signal, active, checkInbox, aliasOnly) {
 // Private host composition only. Supply the returned function as readResult
 // to the authenticated operator. Never load these dependencies from an HTTP
 // request or install the telephone listener in the operator.
-function createReader(settings, readCandidate, ready = developmentSdkReady) {
+function createReader(settings, readCandidate, ready = developmentSdkReady, aliasVerifier) {
   if (settings?.enabled !== true) return undefined;
   const listener = readCandidate !== undefined;
   exact(settings, ['enabled', 'env', 'binding', 'now', 'timeoutMs', 'keySecret', 'eventSecret', 'plans',
@@ -132,7 +142,7 @@ function createReader(settings, readCandidate, ready = developmentSdkReady) {
   if (aliasOnly) check(isAliasEffects(effects, listener) && typeof orgId === 'string'
     && /^[1-9]\d{0,29}$/.test(orgId) && mailFrom.toLowerCase() !== qaMailbox.toLowerCase());
   else check(!listener && mail.aliasOnly === undefined
-    && ['readAnsweredCall', 'readProgress', 'readProgressBatch', 'verify', 'verifyNotification',
+    && ['readAnsweredCall', 'readProgress', 'readProgressBatch', 'verify', 'verifyNotification', 'requireUnclaimedRequest',
       'reserveInboxCheck', 'readInboxClosed', 'commit', 'recordProgress'].every(name => typeof effects[name] === 'function'));
   function requireTarget() {
     inventory?.current();
@@ -183,6 +193,7 @@ function createReader(settings, readCandidate, ready = developmentSdkReady) {
     }
     const active = () => {
       checkAccess();
+      if (listener) aliasVerifier.active(signal);
       // Verify the original grant before reserving a scarce check as well
       // as before each folder or message read.
       inbox?.verifyInbox();
@@ -227,7 +238,8 @@ function createReader(settings, readCandidate, ready = developmentSdkReady) {
       mailProjectId: projectId, mailAliasOnly: aliasOnly, onAlias,
       readInbox: checkInbox ? (subject, context) => inbox.readInbox(subject, context, checkAccess) : undefined,
       telnyx: { ...release, readRoute: authorizedRoute, readConsent: guarded(readConsent),
-        tablet: { auditor, operator, projectId, readApproval: guarded(readApproval) },
+        tablet: { auditor, operator, projectId, readApproval: guarded(readApproval),
+          ...(selected ? { selector, signal, requireAccess: active } : {}) },
         effects: receiptEffects(effects, signal, active, checkInbox, aliasOnly),
         callIndex: { key: indexKey, readEvidence: guarded(readEvidence), get(input) {
           active();
@@ -267,12 +279,13 @@ function createDevelopmentAliasReceiver(settings, qualification, ready) {
   const { operatorDigest: operator, job: { projectId } } = binding;
   const { mailFrom: from, qaMailbox: to } = mail;
   const { effects, tablet: { auditor } } = telnyx;
+  const selector = telnyx.readback?.grant && telnyx.readback.selector;
   requireAliasMail(mail);
   check(isAliasEffects(effects, true) && effects.projectId === projectId);
   const { origin } = binding;
   const verifier = createAliasVerifier({ qualification, auditor, projectId, origin, mailFrom: from,
     qaMailbox: to, now, separateKeys: [settings.keySecret, settings.eventSecret, telnyx.callIndex.key].map(k => Buffer.from(k)) });
-  const read = createReader(settings, qualification.readCandidate, ready);
+  const read = createReader(settings, qualification.readCandidate, ready, verifier);
   function active(signal) {
     verifier.active(signal);
     read.requireCurrent?.();
@@ -307,11 +320,17 @@ function createDevelopmentAliasReceiver(settings, qualification, ready) {
       check(await effects.recordAliasArrival(row, winner, observedAt, signal, confirm, requireCurrent) === observedAt);
       recorded = true;
     };
-    const head = await current(auditor, operator, now);
-    check(head.visit);
-    const scope = { projectId, operator, revision: head.revision, visit: head.visit };
-    const link = await findLink(auditor, scope, timeoutMs);
-    check(link);
+    let scope, link;
+    if (selector) {
+      ({ scope, link } = await selectedVisit(auditor, selector, now, timeoutMs, signal, () => active(signal)));
+    } else {
+      const head = await current(auditor, operator, now);
+      check(head.visit);
+      scope = { projectId, operator, revision: head.revision, visit: head.visit };
+      link = await findLink(auditor, scope, timeoutMs);
+      check(link);
+    }
+    active(signal);
     const result = await read(scope, link, signal, false, recordArrival);
     check(result.delivery?.aliasOnly && recorded);
     active(signal);
