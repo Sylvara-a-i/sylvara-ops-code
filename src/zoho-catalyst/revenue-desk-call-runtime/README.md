@@ -68,6 +68,14 @@ Use the separate private After Hours Only stop reader for the following checks.
 3. Call `observeRestoration()` only after the originating provider restores
    the original handling. Require a new signed observation tied to that
    stop and matching the original route with forwarding inactive.
+4. In an isolated test, change the deployment row, signed activation or
+   Stop receipt during the observation. Repeat with a delayed first or
+   last read that takes the full check past its freshness window. Each
+   case must withhold confirmation and keep admissions closed.
+5. Let a previously admitted call settle during a separate observation.
+   Verify the count advances once and the observation is held. After
+   reconciliation, obtain a fresh observation on the same Stop without
+   repeating either the Stop or the carrier change. Keep reporting on hold.
 
 These methods have no carrier or CRM write path. A matching observation
 cannot close the deployment, release a report or prove physical routing.
