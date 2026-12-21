@@ -79,6 +79,10 @@ The caller example grants no permission and supplies no request evidence.
 heaters. Switch to Water heater leak and back. Drains and Water heaters
 must stay checked, with only the scenario service locked. Clear Water
 heaters, switch to its scenario and return. Only Drains should remain.
+On a fresh Slow drain form, choose Water heaters and then clear it.
+Switch to Water heater leak, clear Fixtures and switch back to Slow drain.
+Only Drains should remain. Repeat in reverse, expecting only Water heaters.
+Temporarily requiring a service must not reverse an earlier correction.
 Changing to No cooling must load the cooling and heating defaults.
 For a saved visit check the exact selection in Operations, stop once
 and confirm the next blank setup uses fresh defaults. When working from

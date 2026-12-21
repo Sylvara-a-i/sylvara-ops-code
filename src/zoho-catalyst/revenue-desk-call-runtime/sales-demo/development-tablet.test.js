@@ -229,6 +229,12 @@ function browser() {
         Object.defineProperty(event, 'target', { value: selected });
         form.dispatchEvent(event);
       },
+      choose(index, checked) {
+        const box = picker.children[index].children[0];
+        assert.equal(box.disabled, false);
+        box.checked = checked;
+        box.dispatchEvent(new Event('change'));
+      },
       hide(hidden = true) {
       document.hidden = hidden;
       document.dispatchEvent(new Event('visibilitychange'));
@@ -376,14 +382,8 @@ test('demo wording is visible before Start without editing the original form val
 });
 
 test('switching plumbing scenarios keeps the chosen services without adding defaults to a corrected visit', () => {
-  const { fields, picker, select, submit } = browser().open('prepare', { visit: null });
+  const { fields, picker, select, choose, submit } = browser().open('prepare', { visit: null });
   const boxes = () => picker.children.map(label => label.children[0]);
-  function choose(index, checked) {
-    const box = boxes()[index];
-    assert.equal(box.disabled, false);
-    box.checked = checked;
-    box.dispatchEvent(new Event('change'));
-  }
   select('heater');
   assert.equal(fields.services.value, 'Water heaters, Fixtures');
   select('drain');
@@ -407,6 +407,31 @@ test('switching plumbing scenarios keeps the chosen services without adding defa
   assert.equal(fields.services.value, 'Cooling, Heating');
   select('drain');
   assert.equal(fields.services.value, 'Drains, Fixtures');
+});
+
+test('editing Fixtures while another service is required preserves an earlier exclusion', () => {
+  for (const [first, other, required, excluded] of [
+    ['drain', 'heater', 'Drains', 'Water heaters'],
+    ['heater', 'drain', 'Water heaters', 'Drains'],
+  ]) {
+    const { fields, picker, select, choose, submit } = browser().open('prepare', { visit: null });
+    select(first);
+    choose(2, true);
+    choose(2, false);
+    select(other);
+    assert.equal(fields.services.value, [excluded, 'Fixtures', required].join(', '));
+    choose(1, false);
+    assert.equal(fields.services.value, [excluded, required].join(', '));
+    assert.equal(submit(), true);
+    select(first);
+    assert.equal(fields.services.value, required);
+    assert.deepEqual(picker.children.map(label => label.children[0].checked), [true, false, false]);
+    assert.equal(submit(), true);
+    choose(2, true);
+    select(other);
+    select(first);
+    assert.equal(fields.services.value, [required, excluded].join(', '));
+  }
 });
 
 test('the live setup script offers only matching services and catches bad ZIPs before POST', () => {

@@ -46,13 +46,16 @@ if (form) {
       const box = document.createElement('input');
       boxes.push(box);
       box.type = 'checkbox';
-      box.checked = index === 0 || (edited ? edited.services.includes(value) : index === 1);
+      box.checked = index === 0 || (edited ? edited.services.has(value) : index === 1);
       box.disabled = index === 0;
       box.addEventListener('change', () => {
-        // Only an operator edit commits the checked set. A scenario's
-        // required service must not persist as a choice on switch-back.
-        edited = { trade, services: selected() };
-        services.value = edited.services.join(', ');
+        // After the first edit, remember only the changed option. A temporary
+        // requirement belongs in this submission but cannot undo a correction.
+        const current = selected();
+        if (!edited) edited = { trade, services: new Set(current) };
+        else if (box.checked) edited.services.add(value);
+        else edited.services.delete(value);
+        services.value = current.join(', ');
       });
       label.append(box, value + (index === 0 ? ' (required)' : ''));
       return label;
