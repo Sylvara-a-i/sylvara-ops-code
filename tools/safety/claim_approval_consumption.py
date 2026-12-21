@@ -1080,14 +1080,13 @@ def _verify_directory_identity(path: Path, anchor: _DirectoryAnchor) -> None:
             _fail(UnsafeLedger)
 
 
-def _validate_storage_file(
-    path: Path, *, allow_empty: bool, allow_missing: bool = False
-) -> None:
+def _validated_storage_size(path: Path, *, allow_missing: bool) -> int | None:
+    """Return a size only after the file passes the full storage checks."""
     try:
         metadata = os.lstat(path)
     except FileNotFoundError:
         if allow_missing:
-            return
+            return None
         _fail(UnsafeLedger)
     except OSError:
         _fail(UnsafeLedger)
@@ -1097,7 +1096,7 @@ def _validate_storage_file(
         or stat.S_ISLNK(metadata.st_mode)
         or getattr(metadata, "st_file_attributes", 0) & reparse_flag
         or metadata.st_nlink != 1
-        or (not allow_empty and metadata.st_size <= 0)
+        or metadata.st_size < 0
     ):
         _fail(UnsafeLedger)
     if os.name == "nt":
@@ -1112,6 +1111,26 @@ def _validate_storage_file(
             or stat.S_IMODE(metadata.st_mode) != 0o600
         ):
             _fail(UnsafeLedger)
+    return metadata.st_size
+
+
+def _validate_storage_file(
+    path: Path, *, allow_empty: bool, allow_missing: bool = False
+) -> None:
+    size = _validated_storage_size(path, allow_missing=allow_missing)
+    if size == 0 and not allow_empty:
+        _fail(UnsafeLedger)
+
+
+def _validate_optional_journal(journal: Path) -> None:
+    # SQLite can create the rollback journal before writing its first byte.
+    # Recheck only this state. Each observation revalidates the file, and
+    # the final check still rejects an empty journal. Never retry a claim.
+    for _ in range(20):
+        if _validated_storage_size(journal, allow_missing=True) != 0:
+            return
+        time.sleep(0.01)
+    _validate_storage_file(journal, allow_empty=False, allow_missing=True)
 
 
 def _validate_ledger_contents(ledger: Path, *, database_required: bool) -> None:
@@ -1135,7 +1154,7 @@ def _validate_ledger_contents(ledger: Path, *, database_required: bool) -> None:
         # metadata inspection. An absent journal is normal; a missing database,
         # unreadable journal or unsafe file is not. The claim still requires the
         # normal SQLite lock, exact schema and integrity checks afterward.
-        _validate_storage_file(journal, allow_empty=False, allow_missing=True)
+        _validate_optional_journal(journal)
 
 
 def _ensure_database_file(

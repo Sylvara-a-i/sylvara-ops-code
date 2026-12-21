@@ -645,6 +645,63 @@ class ApprovalConsumptionTests(unittest.TestCase):
                 self.assertFalse(journal.exists())
                 self.assertEqual(before, self.rows())
 
+    def test_empty_journal_during_first_write_can_clear_before_one_replay(self) -> None:
+        ledger_tool.claim_approval_consumption(self.ledger, DIGEST, AUTHORITY_ID)
+        before = self.rows()
+        journal = self.ledger / (ledger_tool.DATABASE_NAME + "-journal")
+        journal.touch(mode=0o600, exist_ok=False)
+
+        # Model the other SQLite writer finishing between metadata reads.
+        def finish_writer(_seconds: float) -> None:
+            self.assertEqual(self.ledger.resolve(), journal.resolve().parent)
+            self.assertEqual(0, journal.stat().st_size)
+            journal.unlink()
+
+        with mock.patch.object(ledger_tool.time, "sleep", side_effect=finish_writer) as wait:
+            with mock.patch.object(
+                ledger_tool, "_transactional_claim", wraps=ledger_tool._transactional_claim
+            ) as claim:
+                with self.assertRaises(ledger_tool.ApprovalAlreadyConsumed):
+                    ledger_tool.claim_approval_consumption(self.ledger, DIGEST, AUTHORITY_ID)
+        wait.assert_called_once()
+        claim.assert_called_once()
+        self.assertEqual(before, self.rows())
+
+    def test_persistent_empty_journal_stops_before_sqlite_and_remains_intact(self) -> None:
+        ledger_tool.claim_approval_consumption(self.ledger, DIGEST, AUTHORITY_ID)
+        journal = self.ledger / (ledger_tool.DATABASE_NAME + "-journal")
+        journal.touch(mode=0o600, exist_ok=False)
+        with mock.patch.object(ledger_tool, "_transactional_claim") as claim:
+            with self.assertRaises(ledger_tool.UnsafeLedger):
+                ledger_tool.claim_approval_consumption(self.ledger, OTHER_DIGEST, OTHER_AUTHORITY_ID)
+        claim.assert_not_called()
+        self.assertEqual(b"", journal.read_bytes())
+
+    def test_journal_read_error_during_recheck_never_reaches_sqlite(self) -> None:
+        ledger_tool.claim_approval_consumption(self.ledger, DIGEST, AUTHORITY_ID)
+        journal = self.ledger / (ledger_tool.DATABASE_NAME + "-journal")
+        journal.touch(mode=0o600, exist_ok=False)
+        original = os.lstat
+        denied = False
+
+        def read(path, *args, **kwargs):
+            if denied and Path(path) == journal:
+                raise PermissionError
+            return original(path, *args, **kwargs)
+
+        def deny(_seconds: float) -> None:
+            nonlocal denied
+            denied = True
+
+        with mock.patch.object(ledger_tool.time, "sleep", side_effect=deny) as wait:
+            with mock.patch.object(os, "lstat", side_effect=read):
+                with mock.patch.object(ledger_tool, "_transactional_claim") as claim:
+                    with self.assertRaises(ledger_tool.UnsafeLedger):
+                        ledger_tool.claim_approval_consumption(self.ledger, DIGEST, AUTHORITY_ID)
+        wait.assert_called_once()
+        claim.assert_not_called()
+        self.assertEqual(b"", journal.read_bytes())
+
     def test_optional_journal_disappearance_does_not_allow_other_storage_errors(self) -> None:
         journal = self.ledger / (ledger_tool.DATABASE_NAME + "-journal")
         with self.assertRaises(ledger_tool.UnsafeLedger):

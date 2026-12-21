@@ -98,6 +98,13 @@ identity checks pass. The utility never deletes, replaces, migrates, or repairs
 the ledger; malformed, partial, unexpected, or tampered state remains a hard stop
 for private operator investigation.
 
+During a concurrent first write, SQLite can briefly expose an empty rollback
+journal. Only a regular journal with the expected ownership and permissions
+gets up to twenty additional metadata checks, ten milliseconds apart.
+The journal must be absent or nonempty before proceeding. Persistent empty
+files, unreadable metadata and unsafe files stop the operation. The check
+leaves the file untouched and never repeats the claim or an external action.
+
 This is only a **single local host and operating-system account** durability
 boundary. Another host, another account, or a restored/copied ledger is not
 coordinated by it. It does not independently authenticate the approver,
