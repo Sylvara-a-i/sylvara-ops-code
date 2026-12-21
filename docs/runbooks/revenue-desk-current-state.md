@@ -1,5 +1,21 @@
 # Revenue Desk Current Delivery State
 
+[Release checklist, implementation owners and next proofs](#december-17-2026--engineering-roadmap-and-release-checklist)
+
+## December 21, 2026 — Open Prepare once
+
+**Operator owner.** The [Development bookmark](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md)
+uses the protected sample page to check access. It discards the body.
+Only a direct authenticated HTML response can open Prepare. The
+browser no longer retrieves a private visit just to decide where to go.
+Prepare verifies the operator again and reads the current visit.
+
+**Source checks.** Denied sessions stay at sign-in. Redirects, timeouts
+and unexpected responses cannot open the private screen. Review the
+downloaded client, signed-out denial and signed-in navigation in
+Development before testing the physical iPad. No change to sign-in
+policy, the operator function or phone routing.
+
 ## December 21, 2026 — Check the reply deadline at the last read
 
 **Demo voice owner.** The [Development callback](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#independent-call-monitor)
@@ -1675,7 +1691,7 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | Priority and owner | Source and boundary | Observed outside tests | Next proof |
 | --- | --- | --- | --- |
 | v0.4 · Voice | [Telnyx runtime](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md) handles consent, intake, request and recovery. A single account-bound reader now covers route, monitor and conversation checks in synthetic tests | No qualified receiving line, worker read grant or released assistant | Verify the extra read permissions, media isolation, fresh keypad input, version lock, independent confirmation, permitted costs and immediate disconnect before internal QA |
-| v0.4 · Operator | Private tablet, timed screens and recovery after a lost Stop redirect | [Practice update](#december-20-2026--private-ipad-visit-recovery) installed and checked in Chrome. Two visits isolated and stopped. Earlier build had signed-out denial and owner iPad checks. Lost responses tested offline | Verify expiry and recovery on Safari, including a second visit and a stale display. Confirm fresh sign-in and saved bookmark reuse. Bind one approved call and measure setup, receipt and visible result |
+| v0.4 · Operator | The private bookmark checks the invited operator, then opens Prepare once. Keep the physical iPad with its operator | [Service corrections](#december-21-2026--verify-the-service-correction-in-development) and Stop passed in authenticated desktop Chrome. The installed practice tool has no telephone assignment | Verify saved bookmark reuse, sign-in, expiry, Stop, two businesses and three timed setups in iPad Safari. Verify an approved call, actual notification and visible result separately |
 | v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with separate demo alias and independent receipt paths | Verified Development domain and sender. One send-only Connection. Empty restricted enrollment table verified. The no-send Job resolved the existing connection. No connected mailbox reader or outgoing rule. The owner diagnostic is closed | Qualify sender eligibility, key enrollment and signed limited payload for the demo. Keep independent receipt, failure recovery and human acknowledgment as separate gates |
 | v0.5 · Assisted onboarding | [Live CRM Lead actions](../../src/zoho-crm/free-revenue-leak-test/README.md#verify-an-assisted-form-1-launch) use the existing assisted request path. [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) sandbox readers remain separate | Desktop launch, both prefill pages, one saved entry, session consumption and the original Lead update verified for a separate fictional trial | Preserve the earlier duplicate rejection. Verify the iPad handoff separately. Qualification, conversion and signed setup remain open |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
@@ -2558,11 +2574,11 @@ decisions separate.
 - Overall classification: **v0.5 and v1.0 acceptance remain open**
 - This record grants no deployment, activation, spending, charging, customer-delivery, or launch authority.
 
-Use this record for the current delivery checkpoint. The [release contract](../product/free-revenue-leak-test-release-contract.md) defines required target behavior, not installed state. Dated deployment records remain evidence only for their recorded revision, environment, observation, and limits. A source merge, offline test, or green CI run does not prove native deployment or acceptance.
+The [release contract](../product/free-revenue-leak-test-release-contract.md) defines the target behavior. Dated deployment records apply only to the recorded revision, environment, observations and limits. Verify installation and acceptance separately.
 
 ## December 10, 2026 UTC: Current Release Checkpoint
 
-**Verified milestones: v0.5 6/10 (60%); v1.0 3/7 (43%).** No new official milestone passed. Use this section for current status. The December 5 and November sections preserve historical observations, not current instructions.
+**Historical evidence counts at this checkpoint were v0.5 6/10 and v1.0 3/7.** They do not estimate remaining work. Use the [release checklist](#december-17-2026--engineering-roadmap-and-release-checklist) and later observations for current decisions.
 
 | Workstream | Verified evidence to reuse | Remaining acceptance and next action |
 | --- | --- | --- |

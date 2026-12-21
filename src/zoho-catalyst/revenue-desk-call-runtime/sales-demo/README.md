@@ -135,13 +135,20 @@ when the protected operator function works.
 Verify the isolated Development project, client history and existing private
 operator first. Stage only the two files in `development-client/` as the
 client source. Deploy only the client. Keep the registered client name
-stable. Version 1.0.1 checks the fixed Prepare URL with a same-origin GET.
-Only a direct HTML success opens the operator. The page never renders the
-response or consumes a return URL. A failed check leaves the hosted sign-in
-link in reach. Sign-in needs a tap to prevent redirect loops. Both Catalyst
-and the operator still check access.
+stable. Version 1.0.2 checks the fixed sample path with a same-origin GET.
+The sample must require the same confirmed operator, use only the user
+client and read no visit or CRM data. A direct HTML success opens Prepare
+once. The landing page discards the body without showing the sample or
+accepting a return URL. A failed check leaves the hosted sign-in link
+in reach. Sign-in needs a tap to prevent redirect loops.
 
-Check signed-out Prepare returns 401 and the bookmarked page stays on
+Prepare checks the operator again, reads the journal and establishes the
+private visit cookie. A successful access check proves nothing about
+storage. On a journal error use the recovery page and confirm Operations
+before taking action. Check an empty journal and a returning visit. The
+bookmark alone must never create or stop a visit.
+
+Check signed-out Sample and Prepare return 401 and the bookmarked page stays on
 screen with a sign-in option. Check that hosted login shows the form,
 and that an existing session reaches Prepare without a loop or a visit
 change. Repeat on the iPad after a fresh login. On a failure record only
@@ -226,8 +233,8 @@ prove effective permissions or change the practice package.
 
 Use the [Hosted Login](https://docs.catalyst.zoho.com/en/tutorials/hosted-login-app/nodejs/configure-client/)
 landing page at `/app/index.html` in the same browser. A cross-site click
-can omit the Strict visit cookie. The landing page checks Prepare on its own
-origin first. Keep the address fixed. Never pass a customer identifier, login
+can omit the Strict visit cookie. The landing page checks access on its own
+origin before opening Prepare. Keep the address fixed. Never pass a customer identifier, login
 credential or return URL. This page cannot pair a Lead to a browser by itself.
 If the CRM app opens a separate browser, verify the original selection in
 that session before continuing. Never recreate a consumed launch.
