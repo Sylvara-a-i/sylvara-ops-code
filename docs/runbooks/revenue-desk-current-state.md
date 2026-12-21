@@ -1,5 +1,16 @@
 # Revenue Desk Current Delivery State
 
+## December 21, 2026 — Keep explicit service corrections on the iPad
+
+**Operator owner.** [Prepare a visit](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md)
+now remembers an excluded service even after another scenario temporarily
+requires it and the operator changes a different selection. Local checks
+cover both plumbing scenarios through Start, Operations and Stop.
+
+**Held.** Verify the selected services in the installed private application
+and on the physical iPad. The correction does not connect a telephone,
+write a Lead, send a message or prove a service request.
+
 ## December 21, 2026 — Reject conflicting playback sources
 
 **Demo voice owner.** The [named notice rule](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#verify-the-receiving-number)
