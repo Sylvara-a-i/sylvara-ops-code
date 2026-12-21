@@ -98,12 +98,16 @@ identity checks pass. The utility never deletes, replaces, migrates, or repairs
 the ledger; malformed, partial, unexpected, or tampered state remains a hard stop
 for private operator investigation.
 
-During a concurrent first write, SQLite can briefly expose an empty rollback
-journal. Only a regular journal with the expected ownership and permissions
-gets up to twenty additional metadata checks, ten milliseconds apart.
-The journal must be absent or nonempty before proceeding. Persistent empty
-files, unreadable metadata and unsafe files stop the operation. The check
-leaves the file untouched and never repeats the claim or an external action.
+Local claimants take turns from the first directory check through the
+last identity verification. This prevents a peer from inspecting the
+rollback journal during creation or removal. POSIX uses the directory
+handle with [flock](https://docs.python.org/3/library/fcntl.html#fcntl.flock).
+Windows uses a [mutex](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createmutexexw)
+bound to the directory identity across sessions. A timeout or an
+[abandoned mutex](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject)
+stops the attempt. Neither path creates a sidecar file. All file,
+permission and SQLite checks remain mandatory. The guard never repeats
+the claim or proves that a prior external action succeeded.
 
 This is only a **single local host and operating-system account** durability
 boundary. Another host, another account, or a restored/copied ledger is not

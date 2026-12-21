@@ -567,6 +567,72 @@ class ApprovalConsumptionTests(unittest.TestCase):
                 _secure_directory(self.ledger)
                 self._assert_concurrent_claim_outcomes()
 
+    def test_busy_ledger_stops_a_peer_before_inventory_and_releases_afterward(self) -> None:
+        # Hold the same directory in this process. The other interpreter
+        # must time out before it can inspect the first writer's journal.
+        probe = """
+import sys
+from tools.safety import claim_approval_consumption as ledger
+ledger._CLAIM_WAIT_MS = 80
+def unexpected(*args, **kwargs):
+    raise AssertionError("peer reached ledger inventory")
+ledger._validate_ledger_contents = unexpected
+try:
+    ledger._claim_approval_consumption(sys.argv[1], sys.argv[2], sys.argv[3])
+except ledger.UnsafeLedger:
+    raise SystemExit(0)
+raise SystemExit(1)
+"""
+        anchor = ledger_tool._open_directory_anchor(self.ledger)
+        try:
+            with ledger_tool._claim_guard(anchor):
+                peer = subprocess.run(
+                    [sys.executable, "-c", probe, str(self.ledger), DIGEST, AUTHORITY_ID],
+                    cwd=REPOSITORY_ROOT,
+                    capture_output=True,
+                    timeout=15,
+                )
+                self.assertEqual(0, peer.returncode)
+                self.assertEqual([], list(self.ledger.iterdir()))
+        finally:
+            ledger_tool._close_directory_anchor(anchor)
+        ledger_tool.claim_approval_consumption(self.ledger, DIGEST, AUTHORITY_ID)
+        with self.assertRaises(ledger_tool.ApprovalAlreadyConsumed):
+            ledger_tool.claim_approval_consumption(self.ledger, DIGEST, AUTHORITY_ID)
+        self.assertEqual(1, len(self.rows()))
+
+    def test_claim_guard_covers_inventory_and_final_verification_even_after_failure(self) -> None:
+        original = ledger_tool._claim_guard
+        verify = ledger_tool._verify_directory_identity
+        order = []
+
+        @contextlib.contextmanager
+        def traced(anchor):
+            with original(anchor):
+                order.append("acquire")
+                try:
+                    yield
+                finally:
+                    order.append("release")
+
+        def verified(*args):
+            verify(*args)
+            order.append("verify")
+
+        def refuse(*args, **kwargs):
+            order.append("inventory")
+            raise ledger_tool.UnsafeLedger
+
+        with mock.patch.object(ledger_tool, "_claim_guard", traced), \
+                mock.patch.object(ledger_tool, "_verify_directory_identity", verified), \
+                mock.patch.object(ledger_tool, "_validate_ledger_contents", refuse):
+            with self.assertRaises(ledger_tool.UnsafeLedger):
+                ledger_tool.claim_approval_consumption(self.ledger, DIGEST, AUTHORITY_ID)
+        self.assertEqual(["acquire", "verify", "inventory", "verify", "release"], order)
+        self.assertEqual([], list(self.ledger.iterdir()))
+        ledger_tool.claim_approval_consumption(self.ledger, DIGEST, AUTHORITY_ID)
+        self.assertEqual(1, len(self.rows()))
+
     def _assert_concurrent_claim_outcomes(self) -> None:
         workers = 10
         commands = [
@@ -644,63 +710,6 @@ class ApprovalConsumptionTests(unittest.TestCase):
                 self.assertEqual([phase], inspected)
                 self.assertFalse(journal.exists())
                 self.assertEqual(before, self.rows())
-
-    def test_empty_journal_during_first_write_can_clear_before_one_replay(self) -> None:
-        ledger_tool.claim_approval_consumption(self.ledger, DIGEST, AUTHORITY_ID)
-        before = self.rows()
-        journal = self.ledger / (ledger_tool.DATABASE_NAME + "-journal")
-        journal.touch(mode=0o600, exist_ok=False)
-
-        # Model the other SQLite writer finishing between metadata reads.
-        def finish_writer(_seconds: float) -> None:
-            self.assertEqual(self.ledger.resolve(), journal.resolve().parent)
-            self.assertEqual(0, journal.stat().st_size)
-            journal.unlink()
-
-        with mock.patch.object(ledger_tool.time, "sleep", side_effect=finish_writer) as wait:
-            with mock.patch.object(
-                ledger_tool, "_transactional_claim", wraps=ledger_tool._transactional_claim
-            ) as claim:
-                with self.assertRaises(ledger_tool.ApprovalAlreadyConsumed):
-                    ledger_tool.claim_approval_consumption(self.ledger, DIGEST, AUTHORITY_ID)
-        wait.assert_called_once()
-        claim.assert_called_once()
-        self.assertEqual(before, self.rows())
-
-    def test_persistent_empty_journal_stops_before_sqlite_and_remains_intact(self) -> None:
-        ledger_tool.claim_approval_consumption(self.ledger, DIGEST, AUTHORITY_ID)
-        journal = self.ledger / (ledger_tool.DATABASE_NAME + "-journal")
-        journal.touch(mode=0o600, exist_ok=False)
-        with mock.patch.object(ledger_tool, "_transactional_claim") as claim:
-            with self.assertRaises(ledger_tool.UnsafeLedger):
-                ledger_tool.claim_approval_consumption(self.ledger, OTHER_DIGEST, OTHER_AUTHORITY_ID)
-        claim.assert_not_called()
-        self.assertEqual(b"", journal.read_bytes())
-
-    def test_journal_read_error_during_recheck_never_reaches_sqlite(self) -> None:
-        ledger_tool.claim_approval_consumption(self.ledger, DIGEST, AUTHORITY_ID)
-        journal = self.ledger / (ledger_tool.DATABASE_NAME + "-journal")
-        journal.touch(mode=0o600, exist_ok=False)
-        original = os.lstat
-        denied = False
-
-        def read(path, *args, **kwargs):
-            if denied and Path(path) == journal:
-                raise PermissionError
-            return original(path, *args, **kwargs)
-
-        def deny(_seconds: float) -> None:
-            nonlocal denied
-            denied = True
-
-        with mock.patch.object(ledger_tool.time, "sleep", side_effect=deny) as wait:
-            with mock.patch.object(os, "lstat", side_effect=read):
-                with mock.patch.object(ledger_tool, "_transactional_claim") as claim:
-                    with self.assertRaises(ledger_tool.UnsafeLedger):
-                        ledger_tool.claim_approval_consumption(self.ledger, DIGEST, AUTHORITY_ID)
-        wait.assert_called_once()
-        claim.assert_not_called()
-        self.assertEqual(b"", journal.read_bytes())
 
     def test_optional_journal_disappearance_does_not_allow_other_storage_errors(self) -> None:
         journal = self.ledger / (ledger_tool.DATABASE_NAME + "-journal")
