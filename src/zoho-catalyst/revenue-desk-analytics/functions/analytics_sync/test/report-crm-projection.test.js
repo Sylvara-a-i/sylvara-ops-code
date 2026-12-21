@@ -47,6 +47,60 @@ test('five-field conditional PUT suppresses workflows/cadences, verifies and nev
 });
 test('concurrent repeats own one claim and PUT',async()=>{const f=fixture();const results=await Promise.allSettled([f.write(),f.write()]);
  assert.equal(f.puts,1);assert.equal(results.filter(x=>x.status==='fulfilled').length,1);});
+test('a competing unresolved claim between lookup and insert or correction stays ambiguous',async()=>{
+ for(const conflict of ['winner returned','lost insert','lost correction','unreadable insert','unreadable correction']){
+  const f=fixture(),store=f.options.store,send=f.options.fetchImpl;
+  const uncertain={code:'REPORT_CRM_PROJECTION_HELD',ambiguous:true};
+  const correction=conflict.endsWith('correction');
+  if(correction){
+   await f.write();
+   f.snapshot.report.manifestSha256=f.link.manifestSha256=hash('corrected');
+  }
+  const before=f.puts,method=correction?'compareAndSwap':'insert',save=store[method];
+  f.options.fetchImpl=async(...args)=>{await send(...args);throw Error('lost response');};
+  // Let another writer take the same slot after this writer saw the old head.
+  store[method]=async(...args)=>{
+   store[method]=save;
+   await assert.rejects(f.write(),uncertain);
+   if(conflict.startsWith('unreadable'))throw Error('winner lookup unavailable');
+   const result=await save(...args);
+   return conflict==='lost insert'?null:result;
+  };
+  await assert.rejects(f.write(),uncertain);
+  assert.equal([...f.rows.values()][0].state.phase,'dispatch_claimed');
+  assert.deepEqual(await f.write(),{status:'verified'});
+  assert.equal(f.puts,before+1);
+ }
+});
+test('a null claim response and unavailable winner read keep the competing CRM effect unresolved',async()=>{
+ for(const failure of ['empty','unavailable']){
+  const f=fixture(),store=f.options.store,save=store.insert,read=store.get,send=f.options.fetchImpl;
+  const uncertain={code:'REPORT_CRM_PROJECTION_HELD',ambiguous:true};
+  let lookups=0;
+  f.options.fetchImpl=async(...args)=>{await send(...args);throw Error('lost response');};
+  store.insert=async()=>{
+   store.insert=save;
+   await assert.rejects(f.write(),uncertain);
+   store.get=async()=>{lookups++;if(failure==='empty')return null;throw Error('unavailable');};
+   return null;
+  };
+  await assert.rejects(f.write(),uncertain);
+  assert.equal(lookups,1);
+  assert.equal(f.puts,1);
+  store.get=read;
+  assert.deepEqual(await f.write(),{status:'verified'});
+  assert.equal(f.puts,1);
+ }
+});
+test('reading our own claim after a null insert cannot authorize a PUT or make this attempt ambiguous',async()=>{
+ const f=fixture(),save=f.options.store.insert;
+ f.options.store.insert=async(...args)=>{await save(...args);return null;};
+ await assert.rejects(f.write(),{code:'REPORT_CRM_PROJECTION_HELD',ambiguous:false});
+ const consumed=clone(f.rows);
+ assert.equal([...consumed.values()][0].state.phase,'dispatch_claimed');
+ await assert.rejects(f.write(),{code:'REPORT_CRM_PROJECTION_HELD',ambiguous:true});
+ assert.deepEqual(f.rows,consumed);assert.equal(f.puts,0);
+});
 test('ambiguous response with exact independent readback settles without another PUT',async()=>{
  const f=fixture(),send=f.options.fetchImpl;f.options.fetchImpl=async(...args)=>{await send(...args);throw Error('lost response');};
  await assert.rejects(f.write(),{code:'REPORT_CRM_PROJECTION_HELD',ambiguous:true});
@@ -54,7 +108,35 @@ test('ambiguous response with exact independent readback settles without another
 });
 test('unknown outcome without matching readback remains held without replay',async()=>{
  const f=fixture();let requests=0;f.options.fetchImpl=async()=>{requests++;throw Error('unknown');};
- await assert.rejects(f.write());await assert.rejects(f.write());assert.equal(requests,1);
+ const uncertain={code:'REPORT_CRM_PROJECTION_HELD',ambiguous:true};
+ await assert.rejects(f.write(),uncertain);
+ await assert.rejects(f.write(),uncertain);
+ f.options.readRecords=async()=>{throw Error('independent read unavailable');};
+ await assert.rejects(f.write(),uncertain);
+ assert.equal(requests,1);
+});
+test('an expired link or unavailable delivery cannot clear uncertainty about a previous PUT',async()=>{
+ for(const fault of ['link','delivery']){
+  const f=fixture(),send=f.options.fetchImpl,get=f.options.store.get,expiry=f.link.expiresAt;
+  const uncertain={code:'REPORT_CRM_PROJECTION_HELD',ambiguous:true};
+  f.options.fetchImpl=async(...args)=>{await send(...args);throw Error('lost response');};
+  await assert.rejects(f.write(),uncertain);
+  const consumed=clone(f.rows),[key]=f.rows.keys();
+  if(fault==='link')f.link.expiresAt=f.options.now();
+  else f.options.store.get=async id=>{if(id!==key)throw Error('delivery unavailable');return get(id);};
+  await assert.rejects(f.write(),uncertain);
+  assert.deepEqual(f.rows,consumed);
+  f.link.expiresAt=expiry;f.options.store.get=get;
+  assert.deepEqual(await f.write(),{status:'verified'});
+  assert.equal(f.puts,1);
+ }
+});
+test('a different Deal cannot read the projection claim',async()=>{
+ const f=fixture();let reads=0;
+ f.options.store.get=async()=>{reads++;return null;};
+ await assert.rejects(createReportCrmProjectionWriter(f.options)({dealId:'19000004'}),
+  {code:'REPORT_CRM_PROJECTION_HELD',ambiguous:false});
+ assert.equal(reads,0);assert.equal(f.puts,0);
 });
 test('foreign relationship, stale source, recipient mismatch or public link cannot PUT',async()=>{
  for(const change of [f=>f.records.deal.Deployment_Record_ID='foreign',f=>f.snapshot.report.fresh=false,
@@ -66,11 +148,33 @@ test('cohort drift after durable claim cannot PUT',async()=>{
  const f=fixture(),read=f.options.readRecords;let reads=0;f.options.readRecords=async()=>{if(++reads===2)f.records.deal.Modified_Time='2026-09-08T00:00:01+00:00';return read();};
  await assert.rejects(f.write());assert.equal(f.puts,0);
 });
-test('timeout cancels native request and a late result cannot verify or dispatch another PUT',async()=>{
- const f=fixture();f.options.binding.timeoutMs=15;let requests=0,signal;
- f.options.fetchImpl=async(url,request)=>{requests++;signal=request.signal;return new Promise(()=>{});};
- await assert.rejects(f.write(),{code:'REPORT_CRM_PROJECTION_HELD',ambiguous:true});assert.equal(signal.aborted,true);
- await assert.rejects(f.write());assert.equal(requests,1);
+test('deadline before CRM dispatch has a definite outcome and performs no PUT',async t=>{
+ const f=fixture();let elapsed=0;
+ t.mock.method(performance,'now',()=>elapsed);
+ f.options.authorize=async()=>{elapsed=f.options.binding.timeoutMs;return true;};
+ await assert.rejects(f.write(),{code:'REPORT_CRM_PROJECTION_HELD',ambiguous:false});
+ assert.equal(f.puts,0);
+});
+test('timeout cancels native request and a late result cannot verify or dispatch another PUT',async t=>{
+ // Expire only after the transport has started. Wall-clock time under
+ // load could otherwise cancel a preparatory read and never test a PUT.
+ const f=fixture(),started=Promise.withResolvers(),late=Promise.withResolvers();
+ let requests=0,elapsed=0;
+ t.mock.timers.enable({apis:['setTimeout']});
+ t.mock.method(performance,'now',()=>elapsed);
+ f.options.fetchImpl=async(url,request)=>{requests++;started.resolve(request.signal);return late.promise;};
+ const pending=f.write();
+ const signal=await Promise.race([started.promise,pending]);
+ assert.equal(signal.aborted,false);
+ elapsed=f.options.binding.timeoutMs;
+ t.mock.timers.tick(elapsed);
+ await assert.rejects(pending,{code:'REPORT_CRM_PROJECTION_HELD',ambiguous:true});
+ assert.equal(signal.aborted,true);
+ late.resolve(new Response(JSON.stringify({data:[{status:'success',code:'SUCCESS',details:{id:f.records.deal.id}}]}),
+  {status:200,headers:{'content-type':'application/json'}}));
+ await assert.rejects(f.write(),{code:'REPORT_CRM_PROJECTION_HELD',ambiguous:true});
+ assert.equal(requests,1);
+ assert.equal([...f.rows.values()][0].state.phase,'dispatch_claimed');
 });
 test('already cancelled operation performs no store or network operation',async()=>{
  const f=fixture(),c=new AbortController();c.abort();let reads=0;f.options.readProjection=async()=>{reads++;throw Error('unexpected');};
