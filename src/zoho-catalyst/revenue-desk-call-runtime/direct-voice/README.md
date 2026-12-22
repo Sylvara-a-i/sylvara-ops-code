@@ -276,6 +276,36 @@ of the host, a missed termination signal or an uncertain result.
 
 ## Qualification before activation
 
+### Check the local recordings
+
+For a new WAV review, use the private
+[media comparison](../scripts/review-direct-media.js) before approving
+the line. Keep the independent review, audio and populated settings
+outside the repository. Earlier releases keep their existing identifiers.
+
+1. Obtain independent lowercase SHA-256 digests for the approved disclosure
+   and alternative as `expected = { noticeSha256, alternativeSha256 }`.
+   Set `source.route.noticeVersion = directNoticeVersion(expected)` before
+   preparing the new visit. The order of the two recordings matters.
+   Bind the optional cue separately as described below.
+2. Use the exact private inputs to `directVisit` plus the independently
+   pinned `release` as `binding`. Supply `media.notice`, `media.alternative`
+   and, only when configured, `media.keypadCue`. Each has exactly `url`,
+   `contentType` and `bytes` as a Node Buffer. Use approved local copies
+   with the observed URLs and content types.
+3. Run `reviewDirectMedia(binding, expected, media)`. The local check
+   accepts uncompressed PCM16 WAV, mono or stereo at 8–48 kHz, up to
+   8 MiB per file. It verifies the exact frame duration of the disclosure
+   and optional cue and reports the alternative's duration. Allow time for
+   that full alternative and disconnect during refusal tests.
+
+Run `node --test direct-voice/media-review.test.js` from the runtime root.
+Change one file at the same URL and confirm review stops. Recheck the
+content and prepare a new release after any change. A local match makes
+no network request and grants no approval. Confirm the hosted bytes,
+meaning and actual playback independently, including cold and cached
+requests. If they differ, leave the route disabled.
+
 ### Optional keypad cue
 
 Keep the entire disclosure in the first recording. A key pressed while
