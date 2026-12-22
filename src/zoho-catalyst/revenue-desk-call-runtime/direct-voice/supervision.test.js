@@ -315,19 +315,37 @@ function independentReceipts(f, extra = []) {
   });
 }
 
-test('corrected intake groups its revision checks and rechecks the screen with each tool and reply owner', async () => {
-  const f = fixture();
-  await f.connect();
-  f.state.at = NOW + 15000;
-  assert.equal(await f.tool(1, false, { callback_number: disputed, callback_confirmed: false }), 'received');
-  const reads = { accept: [], screen: [], final: [], 'revision/1': [] };
-  const names = Object.keys(reads);
+function traceReceipts(f, names) {
+  const reads = Object.fromEntries(names.map(name => [name, []]));
   const keys = independentReceipts(f, names).slice(-names.length);
   // The synthetic auditor advances reads once per query, even for missing rows.
   f.db.state.onRead = key => {
     const name = names[keys.indexOf(key)];
     if (name) reads[name].push(f.db.state.reads);
   };
+  return reads;
+}
+
+test('Live admission reads the original parent with consent and the initiated child with its vetoes', async () => {
+  const f = fixture();
+  await f.dial();
+  const reads = traceReceipts(f, ['parent', 'notice', 'consent', 'dial', 'child', 'accept', 'answered']);
+  assert.equal(await f.voice().incoming(f.incoming()), 'attached');
+  delete f.db.state.onRead;
+  assert.ok(reads.parent[0] > 0 && reads.child[0] > reads.parent[0]);
+  assert.equal(reads.parent[0], reads.notice[0]);
+  assert.equal(reads.parent[0], reads.consent[0]);
+  assert.equal(reads.parent[0], reads.dial[0]);
+  assert.equal(reads.child[0], reads.accept[0]);
+  assert.equal(reads.child[0], reads.answered[0]);
+});
+
+test('corrected intake groups its revision checks and rechecks the screen with each tool and reply owner', async () => {
+  const f = fixture();
+  await f.connect();
+  f.state.at = NOW + 15000;
+  assert.equal(await f.tool(1, false, { callback_number: disputed, callback_confirmed: false }), 'received');
+  const reads = traceReceipts(f, ['accept', 'screen', 'final', 'revision/1']);
   f.state.at = NOW + 22000;
   assert.equal(await f.tool(2, true), 'received');
   delete f.db.state.onRead;
