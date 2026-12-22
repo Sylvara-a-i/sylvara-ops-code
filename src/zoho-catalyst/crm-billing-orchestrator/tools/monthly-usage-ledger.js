@@ -28,14 +28,22 @@ function reviewTransaction(db, operation) {
     if (error.code !== "ERR_SQLITE_ERROR" || ![5, 6].includes(error.errcode)) throw error;
     return held("ledger_busy");
   }
+  let retainedEnd = false;
   try {
-    const result = operation();
+    const result = operation(() => {
+      // The independently verified cancellation must survive a usage hold.
+      // At this point no allowance, usage or invoice record has been touched.
+      db.exec("SAVEPOINT verified_end");
+      retainedEnd = true;
+    });
     db.exec("COMMIT");
     return freeze({ ...disabled, ...result });
   } catch (error) {
-    if (db.isTransaction) db.exec("ROLLBACK");
     if (!(error instanceof ReviewHold)) throw error;
+    if (retainedEnd) db.exec("ROLLBACK TO verified_end; COMMIT");
     return held(error.message);
+  } finally {
+    if (db.isTransaction) db.exec("ROLLBACK");
   }
 }
 
@@ -67,11 +75,11 @@ function verifyMonth(scope, scenario, mapping, snapshot, preview, observedAtMs) 
   requireEvidence(validEntry(entry, scope, service.acceptedAtMs)
     && entry.kind === service.origin && entry.evidenceKey === service.entryEvidenceKey,
   "entry_evidence_invalid");
-  // A later cancellation does not erase a completed historical month. Never
-  // allocate a fresh allowance, split a call or guess a partial-period rate.
+  // Validate the end independently of whether this particular allowance
+  // period was fully covered. Even a partial period can prove cancellation.
   const { status, cancellationAtMs, termChangeAtMs } = snapshot.billing.subscription;
   requireEvidence((status === "active" && cancellationAtMs === null)
-    || (status === "canceled" && time(cancellationAtMs) && cancellationAtMs >= endMs
+    || (status === "canceled" && time(cancellationAtMs) && cancellationAtMs >= service.startedAtMs
       && cancellationAtMs <= observedAtMs),
   "cancellation_or_subscription_unresolved");
   requireEvidence(termChangeAtMs === null || (time(termChangeAtMs)
@@ -85,10 +93,8 @@ function verifyMonth(scope, scenario, mapping, snapshot, preview, observedAtMs) 
         !Object.hasOwn(item, key) || item[key] === snapshot.billing.subscription[key]), "subscription_read_conflict");
     }
   }
-  // Preserve exact intervals even when the existing preview holds per-call
-  // fractions. No other missing or contradictory evidence can be set aside.
-  const holds = preview.allowanceScenario.holds.filter(h => h !== "fractional_voice_rounding_unresolved");
-  requireEvidence(!holds.length, holds[0]);
+  requireEvidence(!preview.allowanceScenario.holds.includes("monthly_allowance_window_unresolved"),
+    "monthly_allowance_window_unresolved");
   return link;
 }
 
@@ -165,12 +171,16 @@ function createMonthlyUsageLedger(db, owner) {
   if (!validReviewOwner(owner)) {
     throw new TypeError("Development TEST owner required");
   }
-  // Never backfill missing location or activation evidence from a later month.
+  // A missing end register cannot distinguish an active service from a
+  // cancellation that an older ledger could not retain.
   // Preserve older files unchanged for independent reconciliation.
   const columns = db.prepare("PRAGMA table_info(allowance_owners)").all();
   const months = db.prepare("PRAGMA table_info(usage_months)").all();
-  if ((columns.length || months.length) && (!columns.some(column => column.name === "location" && column.notnull)
-    || !["activation", "provenance"].every(key => months.some(column => column.name === key && column.notnull)))) {
+  const ends = db.prepare("PRAGMA table_info(activation_ends)").all();
+  const required = (fields, keys) => keys.every(key => fields.some(column => column.name === key && column.notnull));
+  if ((columns.length || months.length || ends.length) && (!required(columns, ["location"])
+    || !required(months, ["activation", "provenance"])
+    || !required(ends, ["activation", "subscription", "provenance", "ended_ms"]))) {
     throw new TypeError("Prior ledger requires independent ownership reconciliation");
   }
   const scope = Object.freeze({ ...owner });
@@ -194,6 +204,10 @@ function createMonthlyUsageLedger(db, owner) {
     CREATE INDEX IF NOT EXISTS usage_windows ON usage_months(subscription, start_ms, end_ms);
     CREATE INDEX IF NOT EXISTS activation_history ON usage_months(activation, provenance);
     CREATE INDEX IF NOT EXISTS customer_owners ON usage_months(customer, company);
+    CREATE TABLE IF NOT EXISTS activation_ends (
+      activation TEXT PRIMARY KEY NOT NULL, subscription TEXT UNIQUE NOT NULL,
+      provenance TEXT NOT NULL, ended_ms INTEGER NOT NULL
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS allowance_owners (
       month TEXT PRIMARY KEY REFERENCES usage_months(month), deal TEXT NOT NULL,
       deployment TEXT NOT NULL, reference TEXT NOT NULL, location TEXT NOT NULL
@@ -258,7 +272,18 @@ function createMonthlyUsageLedger(db, owner) {
     return false;
   }
 
-  function bindMonth(link, period, mapping, { service, entry }) {
+  function verifiedEnd(subscription, activation, provenance) {
+    const rows = db.prepare("SELECT * FROM activation_ends WHERE subscription = ? OR activation = ? LIMIT 2")
+      .all(subscription, activation);
+    if (!rows.length) return null;
+    const [saved] = rows;
+    requireEvidence(rows.length === 1 && saved.subscription === subscription && saved.activation === activation
+      && saved.provenance === provenance && time(saved.ended_ms), "activation_history_conflict");
+    return saved.ended_ms;
+  }
+
+  function bindMonth(link, batch, retainEnd) {
+    const { scenario: { period }, mapping, snapshot: { service, entry, billing }, observedAtMs } = batch;
     const subscription = subscriptionKey(link.billingSubscriptionId);
     const { startMs, endMs } = period;
     const month = digest(subscription, startMs);
@@ -292,15 +317,30 @@ function createMonthlyUsageLedger(db, owner) {
       WHERE m.subscription <> ? AND m.start_ms < ? AND m.end_ms > ?
         AND (o.month IS NULL OR o.deal = ? OR o.deployment = ? OR o.reference = ? OR o.location = ?)`)
       .get(subscription, endMs, startMs, deal, deployment, referenceKey, location), "subscription_replacement_unverified");
-    if (!prior) {
-      db.prepare("INSERT INTO usage_months VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(month, subscription, company, customer, binding, terms, startMs, endMs, activation, provenance);
-      db.prepare("INSERT INTO allowance_owners VALUES (?, ?, ?, ?, ?)").run(month, deal, deployment, referenceKey, location);
-    } else {
+    if (prior) {
       // An orphaned or contradictory owner is not a fresh assignment.
       requireEvidence(db.prepare(`SELECT 1 FROM allowance_owners
         WHERE month = ? AND deal = ? AND deployment = ? AND reference = ? AND location = ?`)
         .get(month, deal, deployment, referenceKey, location), "allowance_owner_conflict");
+    }
+    const saved = verifiedEnd(subscription, activation, provenance);
+    const { cancellationAtMs } = billing.subscription;
+    if (saved !== null) {
+      // A delayed active observation from before the end can describe a
+      // covered month. No new observation can erase or move the verified end.
+      requireEvidence(cancellationAtMs === saved || (cancellationAtMs === null && observedAtMs < saved),
+        "cancellation_history_conflict");
+    } else if (cancellationAtMs !== null) {
+      db.prepare("INSERT INTO activation_ends VALUES (?, ?, ?, ?)")
+        .run(activation, subscription, provenance, cancellationAtMs);
+      retainEnd();
+    }
+    const end = saved ?? cancellationAtMs;
+    requireEvidence(end === null || endMs <= end, "cancellation_or_subscription_unresolved");
+    if (!prior) {
+      db.prepare("INSERT INTO usage_months VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(month, subscription, company, customer, binding, terms, startMs, endMs, activation, provenance);
+      db.prepare("INSERT INTO allowance_owners VALUES (?, ?, ?, ?, ?)").run(month, deal, deployment, referenceKey, location);
     }
     return month;
   }
@@ -323,10 +363,14 @@ function createMonthlyUsageLedger(db, owner) {
       if (!(error instanceof TypeError)) throw error;
       return held("usage_snapshot_invalid");
     }
-    return reviewTransaction(db, () => {
+    return reviewTransaction(db, retainEnd => {
       const link = verifyMonth(scope, scenario, mapping, snapshot, preview, observedAtMs);
       const { startMs, endMs } = scenario.period;
-      const month = bindMonth(link, scenario.period, mapping, snapshot);
+      const month = bindMonth(link, batch, retainEnd);
+      // Usage can be incomplete even when the subscription end is known.
+      // Preserve exact intervals for aggregate rounding and hold all other gaps.
+      const holds = preview.allowanceScenario.holds.filter(h => h !== "fractional_voice_rounding_unresolved");
+      requireEvidence(!holds.length, holds[0]);
       const sessions = sessionIndex(snapshot.voice, scope, scenario, snapshot.service);
       const monthlyVoice = monthlyVoiceScenario(preview);
       const lastRead = db.prepare("SELECT MAX(observed_ms) AS observed FROM usage_snapshots WHERE month=?")
@@ -444,6 +488,8 @@ function createMonthlyUsageLedger(db, owner) {
     requireEvidence(month && month.binding === binding && month.subscription === subscriptionKey(event.subscriptionKey)
       && event.period?.startMs === month.start_ms && event.period.endMs === month.end_ms,
     "invoice_usage_unverified");
+    const end = verifiedEnd(month.subscription, month.activation, month.provenance);
+    requireEvidence(end === null || month.end_ms <= end, "cancellation_or_subscription_unresolved");
     return row;
   }
 
