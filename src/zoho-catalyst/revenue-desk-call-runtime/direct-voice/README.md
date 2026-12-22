@@ -82,6 +82,12 @@ If the platform cannot preserve these, leave the route disabled.
   existing `settle_visit` mode. Monitor its own running identity before
   waiting, before storage and before submission. Account for the bounded
   three-second reads of the original visit and call in the approved budget.
+  The [Dial action can be absent after caller hangup](https://help.twilio.com/articles/55048623661851).
+  When the signed parent and child completions allow that order, the Job
+  must also match the original SIP leg to an independent completed Call
+  read. Both paths still require screening, final session evidence and a
+  separately witnessed media interval and confirmation. A reported bridge
+  failure blocks new effects even if both Calls show completed.
   A previous claim, failed read, missing receipt or unknown response requires
   private review. The Job cannot start a call, change routing or hang up.
 

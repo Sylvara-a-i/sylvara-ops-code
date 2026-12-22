@@ -202,6 +202,24 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
     return end;
   }
 
+  // The Dial action may never run if the original caller disconnects first.
+  // Match the signed completion to a second Call read, using the exact SIP
+  // leg previously admitted and screened. This is not a bridge event.
+  async function childEnd(call, ended, signal, verify) {
+    const { callKey, parentSid } = call;
+    const { sid, seconds, at } = ended;
+    if (verify) {
+      const data = await bounded(() => readCall(sid, signal), timeoutMs);
+      check(data?.status === 'completed' && data.direction === 'outbound-dial'
+        && data.sid === sid && data.account_sid === accountSid && data.parent_call_sid === parentSid
+        && data.duration === String(seconds) && progressTime(data.end_time) === at && at <= guard.current(signal));
+      await record('child_end', callKey, { sid, parentSid, seconds, at }, signal);
+    }
+    const end = await read('child_end', callKey);
+    check(end?.sid === sid && end.parentSid === parentSid && end.seconds === seconds && end.at === at);
+    return end;
+  }
+
   async function parentClosed(signal) {
     const { parentSid, offeredAt } = await original();
     const data = await bounded(() => readCall(parentSid, signal), timeoutMs);
@@ -314,7 +332,8 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
     return hangup;
   }
 
-  return Object.freeze({ handle, original, admitted, match, authorizeAccept, open, active, observation, stop, parentEnd, parentClosed });
+  return Object.freeze({ handle, original, admitted, match, authorizeAccept, open, active, observation, stop,
+    parentEnd, childEnd, parentClosed });
 }
 
 module.exports = { createCarrier };

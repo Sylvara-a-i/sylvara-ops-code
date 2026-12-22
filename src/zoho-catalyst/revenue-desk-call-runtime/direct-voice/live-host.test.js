@@ -75,18 +75,20 @@ function privateJob(f) {
   context.closeWithFailure = () => 'held';
   context.closeWithSuccess = () => 'accepted';
   const { reader } = hostKeys();
-  const { plan, release, accountSid } = directVisit(f.options);
+  const { release, accountSid } = directVisit(f.options);
   const { mailFrom, qaMailbox, enabled, ...assignment } = f.delivery;
   const settings = { enabled, accountSid, release, assignment: { ...assignment, effects: f.db.open() },
     binding, notification: f.sender() };
   const reads = [];
   const fetchImpl = (url, init) => {
     reads.push(init.method);
-    assert.ok(url.endsWith('/Calls/' + parent + '.json'));
     assert.equal(init.method, 'GET');
-    return Object.defineProperty(Response.json({ account_sid: accountSid, sid: parent,
-      direction: 'inbound', parent_call_sid: null, to: plan.route.receivingLine, from: plan.route.testCaller,
-      ...f.state.completed }), 'url', { value: url });
+    const child = 'CA' + '2'.repeat(32);
+    const sid = url.endsWith('/Calls/' + child + '.json') ? child : parent;
+    assert.ok(url.endsWith('/Calls/' + sid + '.json'));
+    const call = f.voiceOptions().readCall(sid);
+    assert.equal(call.account_sid, accountSid);
+    return Object.defineProperty(Response.json(call), 'url', { value: url });
   };
   const build = (change = {}, credentials = {}) => createDirectTerminalJob({ ...settings, ...change },
     { initialize, reader, ...credentials }, { offline: true, env, ready, version, fetchImpl });
@@ -295,6 +297,80 @@ test('a single pre-armed private Job settles the split visit without polling the
   const result = await f.read();
   assert.equal(result.request.callbackNumber, finalNumber);
   assert.equal(result.delivery.sylvaraObservedAt, state.at);
+});
+
+async function callerFirst(change = {}) {
+  const f = fixture();
+  await f.corrected();
+  const final = new Date(f.state.at).toUTCString();
+  f.state.completed = { status: 'completed', end_time: final, duration: '32' };
+  await f.post('closed', { CallStatus: 'completed', CallDuration: '32' });
+  await f.close();
+  f.state.at += 1000;
+  f.state.child = { status: 'completed', end_time: new Date(f.state.at).toUTCString(), duration: '21', ...change };
+  await f.post('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '21' });
+  return f;
+}
+
+test('a caller-first close without a Dial action uses both independent Call reads and one delivery claim', async () => {
+  const f = await callerFirst();
+  const { invoke, reads } = privateJob(f);
+  assert.equal(await invoke(), 'accepted');
+  assert.deepEqual(reads, ['GET', 'GET']);
+  assert.equal(f.count('request'), 1);
+  assert.equal(f.count('notification'), 1);
+  assert.equal(await f.dispatch(), 'replay');
+  assert.equal(f.state.messages.length, 1);
+  await f.receive();
+  assert.equal((await f.read()).delivery.sylvaraObservedAt, f.state.at);
+});
+
+test('a bridge denial during caller-first verification blocks storage and a later denial blocks a cold send', async () => {
+  const deny = f => f.post('exit', { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
+    DialSipCallId: 'leg@example.invalid', DialBridged: 'false' });
+  const f = await callerFirst();
+  const read = f.voiceOptions().readCall;
+  const result = await f.voice({ async readCall(sid) {
+    if (sid !== parent) await deny(f);
+    return read(sid);
+  } }).settle();
+  assert.equal(result, 'held');
+  assert.equal(f.count('request'), 0);
+  const g = await callerFirst();
+  assert.equal(await g.voice().settle(), 'stored');
+  await deny(g);
+  assert.equal(await g.dispatch(), 'held');
+  assert.equal(g.count('notification'), 0);
+  assert.equal(await g.read(), null);
+});
+
+test('a missing Dial action cannot mask a different leg, missing media, an earlier child end or a bridge denial', async () => {
+  const f = await callerFirst();
+  const { state } = f;
+  const child = state.child;
+  for (const change of [{ status: 'in-progress' }, { direction: 'inbound' }, { duration: '20' },
+    { sid: parent }, { account_sid: 'AC' + 'b'.repeat(32) }, { parent_call_sid: null },
+    { end_time: state.completed.end_time }]) {
+    state.child = { ...child, ...change };
+    assert.equal(await f.voice().settle(), 'held');
+  }
+  state.child = child;
+  assert.equal(await f.voice({ readConfirmation: () => [] }).settle(), 'held');
+  state.confirmed.connectedAtMs = NOW + 9000;
+  assert.equal(await f.voice().settle(), 'held');
+  state.confirmed = {};
+  await f.post('exit', { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
+    DialSipCallId: 'leg@example.invalid', DialBridged: 'false' });
+  assert.equal(await f.voice().settle(), 'held');
+  assert.equal(f.count('request'), 0);
+  assert.equal(state.messages.length, 0);
+
+  const early = await callerFirst();
+  early.state.at += 1000;
+  early.state.completed.end_time = new Date(early.state.at).toUTCString();
+  early.state.confirmed.closedAtMs = NOW + 32500;
+  assert.equal(await early.voice().settle(), 'held');
+  assert.equal(early.count('request'), 0);
 });
 
 test('the Job cannot select a different account, project, destination, caller or unbound sender', () => {

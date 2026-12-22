@@ -108,10 +108,11 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     await owner(binding);
     const { session, child } = binding;
     const hangup = await carrier.parentEnd(call, receipt, signal, verify);
-    check([ready, screen, bridged, final, terminal].every(row => row?.session === session)
+    check([ready, screen, final, terminal].every(row => row?.session === session)
       && initiated?.sid === child && initiated.sequence === 0 && initiated.at <= answered?.at
       && initiated.at >= Math.floor(dialAt / 1000) * 1000
-      && answered?.sid === child && ended?.sid === child && bridged.child === child && hangup?.sid === parentSid
+      && answered?.sid === child && ended?.sid === child && hangup?.sid === parentSid
+      && (bridged === null ? hangup.at <= ended.at : bridged.session === session && bridged.child === child)
       && terminal.verified === true && terminal.reason === 'remote_hangup'
       && dialAt <= ready.at && ready.at <= screen.at && screen.at <= final.at
       && answered.at >= Math.floor(dialAt / 1000) * 1000 && answered.at <= screen.at
@@ -153,6 +154,11 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     if (final.ended || final.at >= disconnectedBy || Object.hasOwn(observed, 'finalIntake')) {
       check(same(observed.finalIntake, final.facts));
     }
+    // Only a positively observed media interval and matching signed ends
+    // can use the caller-first path. An explicit denial still vetoes the
+    // call through carrier.open, including during a delayed REST read.
+    const childEnd = bridged === null ? await carrier.childEnd(call, ended, signal, verify) : null;
+    if (childEnd) await carrier.open(callKey, signal);
     const report = JSON.stringify({ ...final.facts, callbackConfirmed: true, confirmedAt });
     const usage = Object.freeze({ connectedAtMs, closedAtMs, durationMs: closedAtMs - connectedAtMs,
       supplierSeconds: terminal.supplierSeconds, carrierSeconds: hangup.seconds,
@@ -167,6 +173,7 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       ['visit', guard.permit, call], ['session', session, callKey], ['webhook', binding.webhook, session],
       ['event', binding.event, session], ['revision/' + final.revision, callKey, revision],
       ['tool', final.event, callKey], ['parent_end', callKey, hangup],
+      ...(childEnd ? [['child_end', callKey, childEnd]] : []),
       ['request', operationKey, { evidenceKey, usage }],
     ];
     inspections.set(row, { target, admission, confirmation: structuredClone(observed), keys, events, owners });
@@ -254,7 +261,7 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
         ['ended', 'hangup', 'bridged', 'terminal', 'final'].map(key => [key, callKey]));
       check(ended || parent || bridged || terminal);
       if (terminal) check(terminal.session === binding.session && terminal.verified === true);
-      if (!ended || !parent || !bridged || !terminal || !final) continue;
+      if (!ended || !parent || !terminal || !final) continue;
       const rows = await bounded(() => readConfirmation(target, signal), timeoutMs);
       check(Array.isArray(rows) && rows.length <= 1);
       if (rows.length === 1) {
