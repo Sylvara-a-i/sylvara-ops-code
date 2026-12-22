@@ -9,15 +9,21 @@ and [operator runbook](../../src/zoho-catalyst/revenue-desk-release/free-test-op
 govern the next tests. Keep new routes disabled. No customer contact, rollout
 or billing is authorized.
 
-The next integrated check covers three timing failures. Measure parent
-duration from [inbound receipt](../../src/zoho-catalyst/revenue-desk-call-runtime/direct-voice/README.md),
-recheck [original forwarding](../../src/zoho-catalyst/revenue-desk-call-runtime/functions/revenue_desk_call_gateway/CONTRACTOR-LINE-REVIEW.md)
-after the local Stop or cutoff check and require a timely
+The integration owner repeated the packaged simulation on [#472 · f2e0459](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/f2e045932e26ecbed11c08c723a8cfbb2ba1de62).
+Three visits used one line. Two competing workers and a lost delivery response
+produced one request and one submission. The [inbound timing check](../../src/zoho-catalyst/revenue-desk-call-runtime/direct-voice/README.md)
+still needs a verified carrier disconnect. Recheck [original forwarding](../../src/zoho-catalyst/revenue-desk-call-runtime/functions/revenue_desk_call_gateway/CONTRACTOR-LINE-REVIEW.md)
+after Stop or cutoff and require a timely
 [office receipt](../../src/zoho-catalyst/revenue-desk-call-runtime/paid-agent-acceptance/README.md)
 before confirming delivery. A delivery receipt proves neither a human response
 nor an appointment change. These checks still need independent provider evidence.
 
-The integration owner checked the combined source at [`6e631770a5f32f382f135c4df2049aad52d9966e`](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/6e631770a5f32f382f135c4df2049aad52d9966e). Each row links
+The billing owner must [match carrier legs](../../src/zoho-catalyst/revenue-desk-release/carrier-statement-review.md#call-evidence-before-monthly-review)
+to each paid session before reviewing usage. Keep the carrier estimate
+separate from the customer's allowance and independently confirm any
+credits, payment and posting. No provider synchronization is enabled.
+
+Each row links
 to the reviewed commits on main. Local runs used fictional records,
 loopback connections and simulated provider responses. The new builds
 have no verified installation or live acceptance. Actual provider costs

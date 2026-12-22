@@ -184,6 +184,19 @@ outside Git.
   Hold implausible session seconds and missing or changed allowance ownership.
   The AI interval ends at the earlier of closure or the handoff boundary. It
   excludes ringing, notice, downstream transfer time and supplier rounding.
+- For [carrier-backed review](../../revenue-desk-release/carrier-statement-review.md#call-evidence-before-monthly-review),
+  supply `snapshot.voice.carrierAccountKey` and the exact allowance start,
+  end and observed milliseconds in `carrierRead`. Each session carries
+  `carrierParentKey` and `carrierLegsKey`. The three keys are opaque
+  references of 64 lowercase hex characters. The trusted source must
+  establish the provider account and original inbound parent. Keep raw provider
+  IDs and individual legs outside the usage snapshot. All companies and periods
+  sharing a provider account must use the same ledger and stable references.
+  The first covered activation pins the account. Each parent can own only one
+  logical call and session, including through corrections and invoice review.
+  Preserve the two carrier ownership tables with the ledger. Older synthetic
+  snapshots that omit all carrier fields retain their session-only checks. A
+  coverage change on an existing activation requires separate reconciliation.
 - Sum distinct milliseconds once. `monthlyVoice.warning` identifies a reached or
   exceeded allowance locally. No message is queued. `basePlusVoiceMinor` is a
   monthly, whole-aggregate illustration excluding tax, setup and SMS. Fractional

@@ -98,20 +98,38 @@ function verifyMonth(scope, scenario, mapping, snapshot, preview, observedAtMs) 
   return link;
 }
 
-function sessionIndex(voice, scope, scenario, service) {
+// The trusted projection supplies opaque references, never raw carrier IDs.
+// Legacy synthetic snapshots have no carrier references.
+function carrierReference(row, field) {
+  if (!row || !(field in Object(row))) return null;
+  const { value, enumerable } = Object.getOwnPropertyDescriptor(row, field) ?? {};
+  requireEvidence(enumerable && typeof value === "string" && /^[a-f0-9]{64}$/.test(value),
+    "carrier_parent_unverified");
+  return value;
+}
+
+function sessionIndex(voice, scope, scenario, service, account) {
   requireEvidence(voice?.complete === true && isDeepStrictEqual(voice.scope, scope)
     && voice.activationReference === service.activationReference
     && voice.subscriptionKey === service.subscriptionKey && voice.revision === scenario.snapshot.revision
     && Array.isArray(voice.sessions) && voice.sessions.length <= 10000, "session_snapshot_unverified");
+  requireEvidence(!Object.hasOwn(voice, "carrierParentKey") && !Object.hasOwn(voice, "carrierLegsKey"),
+    "carrier_parent_unverified");
   const sessions = new Map();
   for (const session of voice.sessions) {
     requireEvidence(id(session?.callKey) && id(session.sessionKey), "session_link_invalid");
     requireEvidence(session.engagementType === "paid_service" && isDeepStrictEqual(session.scope, scope)
       && session.activationReference === service.activationReference
       && session.subscriptionKey === service.subscriptionKey, "session_scope_conflict");
+    const ref = carrierReference(session, "carrierParentKey");
+    const legs = carrierReference(session, "carrierLegsKey");
+    requireEvidence(!Object.hasOwn(session, "carrierAccountKey") && !Object.hasOwn(session, "carrierRead")
+      && (ref === null) === (account === null) && (legs === null) === (account === null),
+      "carrier_parent_unverified");
+    const parent = ref && digest("carrier-parent-v1", account, ref);
     const prior = sessions.get(session.callKey);
-    requireEvidence(!prior || isDeepStrictEqual(prior, session), "session_link_conflict");
-    sessions.set(session.callKey, session);
+    requireEvidence(!prior || isDeepStrictEqual(prior.session, session), "session_link_conflict");
+    sessions.set(session.callKey, { session, parent });
   }
   return sessions;
 }
@@ -144,7 +162,8 @@ function verifySession(session, row, observedAtMs, activatedAtMs) {
     && session.supplierSeconds <= Math.ceil((carrierEndedAtMs - carrierConnectedAtMs) / 1000),
   "session_usage_conflict");
   return digest(session.sessionKey, carrierConnectedAtMs, carrierEndedAtMs, noticeCompletedAtMs, consentAtMs,
-    connectedAtMs, closedAtMs, handoffAtMs, session.supplierSeconds);
+    connectedAtMs, closedAtMs, handoffAtMs, session.supplierSeconds,
+    ...(session.carrierLegsKey ? [session.carrierLegsKey] : []));
 }
 
 function monthlyVoiceScenario(preview) {
@@ -244,6 +263,24 @@ function createMonthlyUsageLedger(db, owner) {
   const latest = db.prepare("SELECT * FROM usage_history WHERE usage = ? ORDER BY version DESC LIMIT 1");
   const claimSession = db.prepare("INSERT INTO session_owners VALUES (?, ?) ON CONFLICT DO NOTHING");
   const sessionOwner = db.prepare("SELECT session FROM session_owners WHERE usage = ?");
+  // Check inside the transaction. Another connection may have registered
+  // the first covered call since this ledger was opened. Legacy and read-only
+  // reviews never initialize or backfill carrier ownership.
+  const parentTables = db.prepare(`SELECT COUNT(*) AS count FROM sqlite_schema WHERE type='table'
+    AND name IN ('carrier_activation_accounts', 'carrier_parent_owners')`);
+  function parentOwners(create = false) {
+    const { count } = parentTables.get();
+    requireEvidence(count !== 1, "carrier_parent_owner_conflict");
+    if (!count) {
+      if (!create) return null;
+      db.exec(`CREATE TABLE carrier_activation_accounts (activation TEXT PRIMARY KEY, account TEXT NOT NULL) STRICT;
+        CREATE TABLE carrier_parent_owners (usage TEXT PRIMARY KEY, parent TEXT UNIQUE NOT NULL) STRICT;`);
+    }
+    return { read: db.prepare("SELECT parent FROM carrier_parent_owners WHERE usage = ?"),
+      accountForMonth: db.prepare(`SELECT account FROM carrier_activation_accounts a
+        JOIN usage_months m ON m.activation = a.activation WHERE m.month = ?`),
+      claim: create && db.prepare("INSERT INTO carrier_parent_owners VALUES (?, ?) ON CONFLICT DO NOTHING") };
+  }
   const allowanceOwner = db.prepare(`SELECT reference FROM allowance_owners
     WHERE month = ? AND deal = ? AND deployment = ? AND location = ?`);
   const conflictingOwner = db.prepare(`SELECT 1 FROM usage_history
@@ -279,11 +316,12 @@ function createMonthlyUsageLedger(db, owner) {
   function aligned(invoice) {
     let replacement;
     let complete = true;
+    const parents = parentOwners();
     for (const { usage } of members.iterate(invoice)) {
       const current = lastInvoice(usage);
       const row = latest.get(usage);
       // A pending sibling cannot hide lost ownership on another line.
-      verifyRetainedOwner(row);
+      verifyRetainedOwner(row, parents);
       if (current.state !== "corrected" || current.version !== row.version
         || retired.get(current.invoice) || (replacement && replacement !== current.invoice)) complete = false;
       replacement = current.invoice;
@@ -318,18 +356,21 @@ function createMonthlyUsageLedger(db, owner) {
   // Corrections can change quantities, never the allowance or original session.
   // Invoice events carry neither owner. Compare the retained pair with every
   // revision before reserving a provider key or acknowledging a replay.
-  function usageOwner(usage, kind, month, reference, session) {
-    const proof = digest("usage-owner-v1", binding, month, usage, kind, reference, session);
+  function usageOwner(usage, kind, month, reference, session, parent, account) {
+    const proof = digest("usage-owner-v1", binding, month, usage, kind, reference, session,
+      ...(parent ? [account, parent] : []));
     requireEvidence(!conflictingOwner.get(usage, month, kind, proof), "usage_owner_conflict");
     return proof;
   }
 
-  function verifyRetainedOwner(row) {
+  function verifyRetainedOwner(row, parents = parentOwners()) {
     requireEvidence(row && ["voice", "sms"].includes(row.kind), "invoice_usage_unverified");
     const reference = retainedReference(row.month);
     const session = sessionOwner.get(row.usage);
     requireEvidence(Boolean(session) === (row.kind === "voice"), "session_owner_conflict");
-    usageOwner(row.usage, row.kind, row.month, reference, session?.session ?? null);
+    const parent = parents?.read.get(row.usage)?.parent ?? null;
+    const account = parent && parents.accountForMonth.get(row.month)?.account;
+    usageOwner(row.usage, row.kind, row.month, reference, session?.session ?? null, parent, account);
   }
 
   function bindMonth(link, batch, retainEnd) {
@@ -389,12 +430,23 @@ function createMonthlyUsageLedger(db, owner) {
     }
     const end = saved ?? cancellationAtMs;
     requireEvidence(end === null || endMs <= end, "cancellation_or_subscription_unresolved");
+    // Pin coverage once per paid activation, after retaining any verified
+    // cancellation. A later month cannot opt out or backfill old evidence.
+    const account = carrierReference(batch.snapshot.voice, "carrierAccountKey");
+    const parents = parentOwners(Boolean(retainEnd && account));
+    const recorded = parents && db.prepare("SELECT account FROM carrier_activation_accounts WHERE activation = ?")
+      .get(activation);
+    if (retainEnd && account && !recorded) {
+      requireEvidence(!db.prepare("SELECT 1 FROM usage_months WHERE activation = ?").get(activation),
+        "activation_history_conflict");
+      db.prepare("INSERT INTO carrier_activation_accounts VALUES (?, ?)").run(activation, account);
+    } else requireEvidence((recorded?.account ?? null) === account, "activation_history_conflict");
     if (!prior) {
       db.prepare("INSERT INTO usage_months VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(month, subscription, company, customer, binding, terms, startMs, endMs, activation, provenance);
       db.prepare("INSERT INTO allowance_owners VALUES (?, ?, ?, ?, ?)").run(month, deal, deployment, referenceKey, location);
     }
-    return { month, referenceKey };
+    return { month, referenceKey, account, parents };
   }
 
   function bindSnapshot(month, kind, revision, rows, observedAtMs, existingOnly) {
@@ -463,12 +515,16 @@ function createMonthlyUsageLedger(db, owner) {
         && preview.commercialTermsPreview.basePeriodMonths === 1, "invoice_month_unverified");
       else if (comparing) requireEvidence(snapshot.service.startedAtMs < startMs && observedAtMs >= endMs,
         "invoice_month_unverified");
-      const { month, referenceKey } = bindMonth(link, batch, retainEnd);
+      const { month, referenceKey, account, parents } = bindMonth(link, batch, retainEnd);
       // Usage can be incomplete even when the subscription end is known.
       // Preserve exact intervals for aggregate rounding and hold all other gaps.
       const holds = preview.allowanceScenario.holds.filter(h => h !== "fractional_voice_rounding_unresolved");
       requireEvidence(!holds.length, holds[0]);
-      const sessions = sessionIndex(snapshot.voice, scope, scenario, snapshot.service);
+      const sessions = sessionIndex(snapshot.voice, scope, scenario, snapshot.service, account);
+      // A retained projection cannot be moved to another allowance or
+      // re-dated to satisfy a fresh invoice comparison.
+      requireEvidence(account ? isDeepStrictEqual(snapshot.voice.carrierRead, { startMs, endMs, observedAtMs })
+        : !Object.hasOwn(snapshot.voice, "carrierRead"), "carrier_read_unverified");
       const monthlyVoice = monthlyVoiceScenario(preview);
       const lastRead = db.prepare("SELECT MAX(observed_ms) AS observed FROM usage_snapshots WHERE month=?")
         .get(month);
@@ -510,17 +566,22 @@ function createMonthlyUsageLedger(db, owner) {
         if (invoice) observations.set(usage, invoice);
         else invoiceItems.unobserved++;
         requireEvidence((invoice?.observed_ms ?? 0) <= observedAtMs, "incomplete_or_stale_month");
-        let sessionProof = null, sessionKey = null;
+        let sessionProof = null, sessionKey = null, parent = null;
         if (kind === "voice") {
-          const session = sessions.get(key);
+          const entry = sessions.get(key);
+          const session = entry?.session;
           sessionProof = verifySession(session, row, observedAtMs, snapshot.service.startedAtMs);
           sessions.delete(key);
           sessionKey = digest("session-v1", session.sessionKey);
+          parent = entry.parent;
           // Only new usage can acquire a session. A later snapshot cannot
           // reconstruct a missing owner or adopt an orphaned reservation.
           if (!previous) requireEvidence(claimSession.run(usage, sessionKey).changes === 1, "session_owner_conflict");
+          if (parent && !previous) requireEvidence(parents.claim.run(usage, parent).changes === 1,
+            "carrier_parent_owner_conflict");
         }
         requireEvidence((sessionOwner.get(usage)?.session ?? null) === sessionKey, "session_owner_conflict");
+        requireEvidence((parents?.read.get(usage)?.parent ?? null) === parent, "carrier_parent_owner_conflict");
         const fingerprint = digest(occurred, ended, quantity, sessionProof);
         sourceRows[kind].push(digest(usage, row.version, fingerprint));
         const change = amendments.get(usage);
@@ -530,7 +591,7 @@ function createMonthlyUsageLedger(db, owner) {
           requireEvidence(previous.month === month && previous.occurred_ms === occurred,
             "original_usage_binding_conflict");
         }
-        const ownership = usageOwner(usage, kind, month, referenceKey, sessionKey);
+        const ownership = usageOwner(usage, kind, month, referenceKey, sessionKey, parent, account);
         if (previous?.version === row.version) {
           requireEvidence(previous.fingerprint === fingerprint && (!change
             || (previous.correction === correction && change.previousVersion + 1 === row.version)),
