@@ -21,31 +21,29 @@ The existing practice operator and earlier carrier adapters remain independent.
    expiry. Fingerprint the exact approved account, session configuration,
    media and call duration. Keep the policy, secrets and destinations private.
    An operator click cannot create an authorization.
-3. Construct `createDirectHost(options, keys)` with the private project key
-   and distinct Twilio read and disconnect credentials. Keep the signing
+3. Construct `createDirectHost(options, keys, link)` in Catalyst with
+   distinct Twilio read and disconnect credentials. Keep the signing
    credentials separate. Register this same worker with `createVisitOwner`
    and the assignment writer. The operator's signed **Link approved test line**
    action consumes a unique owner and verifies both sides of the link.
    A partial reservation needs investigation. Never rebuild it from a new
    Start or a caller-supplied choice.
-4. Give the trusted HTTP server only `createDirectService({ enabled: true,
-   workers }).handle`. The immutable table pins exact HTTPS callback URLs,
-   including the parent completion callback and the project's incoming event.
+4. Give the carrier ingress only the `handle` returned by
+   `createDirectService({ enabled: true, workers })`. The immutable table pins
+   exact HTTPS callback URLs, including the parent completion callback.
    Preserve the original body, method and public URL. Disable body logging,
    redirects, caching, automatic command retries and request inspection.
    Use the same durable effects namespace across workers. Concurrent assignments
    require distinct routing scopes. A later visit cannot take over an old one.
-5. Before the first webhook, a separately authorized private host may pair
-   the worker with the [notification role](../sales-demo/direct-delivery.md)
-   using `createVisitReconciler(voice, sender)`. Retain the promise returned
-   by one explicit `arm()` call. Supervision wakes it at verified closure.
-   The wake-up confers no permission. The worker rereads both terminals,
+5. Use the [separate hosts](#separate-hosts) and the private Job below.
+   A wake-up confers no permission. The worker rereads both terminals,
    original ownership, current consent, final corrected intake, independent
    confirmation and media timing before persistence. It checks the stored
    request again before attempting the original notification claim.
    Observe the result privately. Never block the HTTP response on this task.
-6. On worker loss or a delayed event, inspect the original records. The same
-   private reconciler can run once on a cold host. Its `afterDisconnect()`
+6. On worker loss or a delayed event, inspect the original records. With
+   separate authority, `createVisitReconciler(voice, sender)` can run once
+   on a cold host. Its `afterDisconnect()`
    variant waits briefly for missing evidence only. Neither operation may
    repeat an attempted submission. A missing command result stays uncertain.
    Never use the tablet as a delivery trigger.
@@ -55,6 +53,43 @@ The existing practice operator and earlier carrier adapters remain independent.
    Keep office acknowledgment, follow-up and the fictional seven-day sample
    separate. The [analytics projection](../sales-demo/analytics-projection.js)
    contains demo timing only and cannot authorize paid usage.
+
+## Separate hosts
+
+Use [the raw Node adapter](node-handler.js) before parsing a request or
+rewriting its path. Pin one public origin per ingress. Never reconstruct it
+from proxy headers. Test raw bytes, the public path, initial receipt time,
+cancellation, header preservation and the response timeout on each host.
+If the platform cannot preserve these, leave the route disabled.
+
+- Catalyst owns the assignment, both carrier legs and the durable veto.
+  Mount the returned `controlHandle` separately from carrier and tablet
+  routes. Bind one new service credential and an exact HTTPS URL to the
+  release on both hosts. Prevent logging or caching at every proxy.
+- Render owns [the Live session](live-host.js). Give it the selected
+  configuration, project credential, incoming signature verifier and private
+  link. Mount only its `handle` for the signed incoming event. Give it no
+  Catalyst SDK, storage, carrier or Mail credentials. Both hosts verify the
+  incoming signature. A worker must win durable admission, recheck permission
+  within the original ring window and prove the selected policy before
+  screening can release the caller. Connection loss requires containment.
+  A replacement process cannot take over an existing session.
+- The [private Development Job](terminal-job.js) uses the existing
+  `demo_terminal_check` identity. Bind `createDirectTerminalJob` to a frozen
+  Job window, the same release, restricted assignment, read-only carrier
+  client and [original sender](../sales-demo/direct-delivery.md). Authorize
+  one immediate invocation with zero retries, no callback and only the
+  existing `settle_visit` mode. Monitor its own running identity before
+  waiting, before storage and before submission. Account for the bounded
+  three-second reads of the original visit and call in the approved budget.
+  A previous claim, failed read, missing receipt or unknown response requires
+  private review. The Job cannot start a call, change routing or hang up.
+
+The existing single-process adapter without a link still supports the
+offline integration cases. Only that adapter supports `arm()` for an
+in-memory closure signal. Never run two settlement triggers for one visit.
+Approval of this source does not install a Job, change a scheduler, issue a
+credential or authorize a send.
 
 ## Qualification before activation
 

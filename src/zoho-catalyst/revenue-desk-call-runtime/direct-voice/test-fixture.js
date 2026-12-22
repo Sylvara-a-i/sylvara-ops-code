@@ -103,8 +103,8 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
     readConfirmation: target => [{ ...target, status: 'final_confirmed', revision: 2, callbackNumber: finalNumber,
       connectedAtMs: NOW + 12500, closedAtMs: NOW + 31500, confirmedAt: NOW + 21000, ...state.confirmed }] };
   const privateOptions = () => ({ ...options, effects: db.open(), webhookSecret });
-  function voice(change = {}) {
-    return createDirectVoice({ ...privateOptions(),
+  function voiceOptions(change = {}) {
+    return { ...privateOptions(),
       transport: {
         request(input) {
           state.requests.push(input);
@@ -128,8 +128,9 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
         from: route.testCaller, date_created: new Date(NOW + (sid === parent ? 0 : 10000)).toUTCString(),
         direction: sid === parent ? 'inbound' : 'outbound-dial', ...state.rest,
         ...(sid === parent ? state.completed : state.child) }),
-      endCall: sid => state.end.push(sid), ...change });
+      endCall: sid => state.end.push(sid), ...change };
   }
+  const voice = change => createDirectVoice(voiceOptions(change));
   function twilio(step, fields = {}) {
     const url = route.inboundWebhookUrl + (step === 'inbound' ? '' : '/' + step);
     const leg = step === 'screen' || step === 'leg';
@@ -235,7 +236,7 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
     return receiver.receive(raw, ['x-hook-signature', signature]);
   }
   const count = kind => [...db.rows.values()].filter(row => row.KIND === kind).length;
-  return { state, voice, options, privateOptions, delivery, sender, twilio, post, consent, dial, incoming, screen, send, connect, corrected,
+  return { state, voice, voiceOptions, options, privateOptions, delivery, sender, twilio, post, consent, dial, incoming, screen, send, connect, corrected,
     tool, close, hangup, dispatch, receive, read, db, count, scope, link, start,
     witness: () => intake(plan, data) };
 }

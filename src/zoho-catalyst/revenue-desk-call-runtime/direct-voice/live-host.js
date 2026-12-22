@@ -1,0 +1,142 @@
+'use strict';
+
+const { randomBytes } = require('node:crypto');
+const { bounded } = require('../launch-catch-handoff');
+const { check } = require('../sales-demo/ledger');
+const { exact } = require('../sales-demo/evidence');
+const { createHostClient } = require('./host-link');
+const { createWebhooks } = require('./webhooks');
+const { createOpenAISession, verifyIncoming } = require('./openai-session');
+const { createOpenAITransport } = require('./openai-transport');
+const { policyDigest, webhookKey } = require('./openai-protocol');
+const { watchSession } = require('./session-watch');
+
+// One private Render worker for one preselected release. No Catalyst SDK,
+// data-store key, carrier token, mail destination or permission to settle.
+function createLiveHost(options = {}, keys, dependencies) {
+  if (options.enabled !== true) return undefined;
+  exact(options, ['enabled', 'base', 'project', 'policy', 'release', 'expiresAt', 'maxCallSeconds',
+    'webhookSecret', 'link', 'now', 'timeoutMs']);
+  const { base, project, release, expiresAt, maxCallSeconds, webhookSecret, now, timeoutMs } = options;
+  const { origin, pathname, protocol } = new URL(base);
+  check(protocol === 'https:' && base === origin + pathname && /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(pathname)
+    && typeof project === 'string' && /^proj_[A-Za-z0-9_-]{1,96}$/.test(project)
+    && Number.isSafeInteger(expiresAt) && Number.isSafeInteger(maxCallSeconds)
+    && maxCallSeconds > 0 && maxCallSeconds <= 900);
+  exact(options.policy, ['enabled', 'instructions', 'voice', 'backendModel', 'backendInstructions']);
+  const policy = Object.freeze({ ...options.policy });
+  const approved = policyDigest({ policy, project, expiresAt, maxCallSeconds });
+  webhookKey(webhookSecret).fill(0);
+  exact(options.link, ['url', 'credential']);
+  exact(keys, ['apiKey']);
+  check(options.link.credential !== keys.apiKey && options.link.credential !== webhookSecret);
+  if (dependencies !== undefined) {
+    exact(dependencies, ['offline', 'fetchImpl', 'transport']);
+    check(dependencies.offline === true && !process.env.X_ZOHO_CATALYST_ENVIRONMENT
+      && new URL(options.link.url).hostname.endsWith('.invalid') && new URL(base).hostname.endsWith('.invalid')
+      && typeof dependencies.fetchImpl === 'function' && typeof dependencies.transport?.request === 'function'
+      && typeof dependencies.transport?.attach === 'function');
+  }
+  const transport = dependencies ? dependencies.transport : createOpenAITransport(keys);
+  const send = createHostClient({ ...options.link, release, now, timeoutMs }, dependencies?.fetchImpl);
+  let owner, connection, stopping, cancelWatch;
+  let stopped = false;
+  let last = 0;
+
+  function current() {
+    const at = now();
+    check(!stopped && Number.isSafeInteger(at) && at > 0 && at >= last && at < expiresAt);
+    last = at;
+    return at;
+  }
+
+  function stop() {
+    stopped = true;
+    cancelWatch?.();
+    if (!owner) return Promise.resolve('stop_unconfirmed');
+    // Loss of the authority link must not strand the owned Live session.
+    // Never infer that either leg ended from the response to a command.
+    stopping ??= Promise.resolve().then(async () => {
+      const [state] = await Promise.all([send('stop', owner, AbortSignal.timeout(timeoutMs)),
+        connection?.stop().catch(() => {})]);
+      return state === 'stop' ? 'restoration_pending' : 'stop_unconfirmed';
+    });
+    return stopping;
+  }
+
+  function callbacks(identity, notAfter) {
+    let accepted = false;
+    async function authorize({ action, sessionId, signal }) {
+      check(identity === owner && sessionId === identity.sessionId);
+      if (action === 'hangup') {
+        check(accepted);
+        accepted = false;
+        void stop();
+        return true;
+      }
+      // Tool and terminal authorization share the server-side operation
+      // with the corresponding write. Avoid a second round trip and a gap.
+      if (action === 'terminal') return true;
+      current();
+      if (action === 'accept') {
+        check(!accepted && current() < notAfter);
+        const decision = await send('accept', { ...identity, notAfter }, signal);
+        check(decision === 'ok' && current() < notAfter);
+        accepted = true;
+        return true;
+      }
+      if (action === 'tool') return true;
+      check(['attach', 'start', 'reply'].includes(action));
+      const state = await send(action === 'start' ? 'ready' : action, identity, signal);
+      current();
+      if (action === 'reply' && state === 'ended') return 'ended';
+      return state === 'ok';
+    }
+    async function commit(action, { sessionId, signal, ...event }) {
+      check(identity === owner && sessionId === identity.sessionId);
+      if (action === 'tool') current();
+      return await send(action, { ...identity, ...event }, signal) === 'ok';
+    }
+    return { authorize, onTool: event => commit('tool', event), onTerminal: event => commit('terminal', event) };
+  }
+
+  async function incoming(request, ingress) {
+    const instance = randomBytes(32).toString('hex');
+    const started = performance.now();
+    const budget = Math.min(timeoutMs, maxCallSeconds * 1000);
+    const deadline = AbortSignal.any([ingress, AbortSignal.timeout(budget)]);
+    try {
+      const { rawBody, headers } = await request;
+      if (stopped || owner || deadline.aborted) return 'held';
+      const began = current();
+      const notAfter = Math.min(began + budget, expiresAt);
+      const verified = verifyIncoming({ rawBody, headers, webhookSecret, nowMs: began });
+      check(verified && !deadline.aborted && !owner);
+      const signed = Object.fromEntries(['content-type', 'webhook-id', 'webhook-signature', 'webhook-timestamp']
+        .map(name => [name, headers.get(name)]));
+      const result = await send('admission', { instance, headers: signed, body: rawBody.toString('base64'),
+        policyDigest: approved }, deadline);
+      if (result === 'pending' && !owner && !stopped) return 'pending';
+      if (result !== 'ok' || owner) return 'held';
+      owner = Object.freeze({ instance, sessionId: verified.sessionId });
+      const remaining = Math.min(notAfter - current(), budget - (performance.now() - started));
+      check(remaining > 0 && !deadline.aborted);
+      connection = createOpenAISession({ incoming: verified, policy, transport, timeoutMs, ...callbacks(owner, notAfter) });
+      check(await bounded(() => connection.accept(deadline), remaining) === 'attached');
+      check(current() < notAfter && !deadline.aborted);
+      cancelWatch = watchSession({ began, started, now, timeoutMs, maxCallSeconds, expiresAt, stop,
+        inspect: overdue => send('observe', { ...owner, overdue }, AbortSignal.timeout(timeoutMs)),
+        done: () => { cancelWatch = undefined; } });
+      return 'attached';
+    } catch {
+      // A duplicate, failed verification or unknown match cannot stop the
+      // legitimate worker. Only the positive admission winner owns cleanup.
+      if (owner?.instance === instance) await stop();
+      return 'held';
+    }
+  }
+
+  return Object.freeze({ handle: createWebhooks({ base, incoming, stopped: () => stopped, timeoutMs }), stop });
+}
+
+module.exports = { createLiveHost };

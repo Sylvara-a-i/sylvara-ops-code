@@ -4,7 +4,7 @@ const { randomBytes } = require('node:crypto');
 const { setTimeout: pause } = require('node:timers/promises');
 const { check } = require('../sales-demo/ledger');
 const { bounded } = require('../launch-catch-handoff');
-const { hangup, progressTime } = require('./twilio');
+const { hangup, progressTime, ringSeconds } = require('./twilio');
 
 // This private application handles one reviewed assignment. Configuration
 // selection happens outside the call, never from a SIP header or caller ID.
@@ -228,11 +228,22 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
     }
   }
 
+  async function authorizeAccept(callKey, signal, notAfter) {
+    const dial = await read('dial', callKey);
+    const at = await active(callKey, signal);
+    check(Number.isSafeInteger(dial?.at) && dial.at <= at);
+    const limit = Math.min(dial.at + ringSeconds * 1000, expiresAt);
+    check(at < limit);
+    // A remote worker must consume the answer within the remaining ring
+    // window, even when delivery of the private approval is delayed.
+    if (notAfter !== undefined) check(Number.isSafeInteger(notAfter) && at < notAfter && notAfter <= limit);
+  }
+
   async function match(incoming, signal) {
     const { parentSid, callKey } = await original();
     const { dial } = await admitted(callKey, signal);
     const hints = Object.fromEntries(incoming.sipHeaders.map(({ name, value }) => [name, value]));
-    const ringing = () => guard.current(signal) - dial.at < 10000;
+    const ringing = () => guard.current(signal) - dial.at < ringSeconds * 1000;
     check(hints['x-sylvara-link'] === dial.link && hints['call-id']
       && incoming.createdAt >= Math.floor(dial.at / 1000) && ringing());
     check(await read('accept', callKey) === null);
@@ -303,7 +314,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
     return hangup;
   }
 
-  return Object.freeze({ handle, original, admitted, match, open, active, observation, stop, parentEnd, parentClosed });
+  return Object.freeze({ handle, original, admitted, match, authorizeAccept, open, active, observation, stop, parentEnd, parentClosed });
 }
 
 module.exports = { createCarrier };

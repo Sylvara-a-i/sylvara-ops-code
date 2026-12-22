@@ -1,6 +1,7 @@
 'use strict';
 
 const { check } = require('../sales-demo/ledger');
+const { exact } = require('../sales-demo/development-job/job-identity');
 const { parseTelnyxJson: parseUniqueJson } = require('../sales-demo/telnyx-wire');
 const { readBody } = require('./http-body');
 
@@ -11,25 +12,21 @@ function credential(input) {
   return 'Basic ' + Buffer.from(keySid + ':' + secret, 'ascii').toString('base64');
 }
 
-/**
- * One subaccount, independent read and containment keys. The private caller
- * supplies only a bound Call SID. No create, list, redirect or recording API.
- */
-function createTwilioTransport({ accountSid, reader, controller, fetchImpl = globalThis.fetch }) {
+// Bind the operation and its one credential at construction. A caller can
+// supply only a Call SID and cancellation signal, never the HTTP method.
+function callOperation(accountSid, key, fetchImpl, terminate) {
   check(typeof accountSid === 'string' && /^AC[a-fA-F0-9]{32}$/.test(accountSid)
     && typeof fetchImpl === 'function');
-  const read = credential(reader);
-  const end = credential(controller);
-  check(reader.keySid !== controller.keySid && reader.secret !== controller.secret);
+  const authorization = credential(key);
   const base = 'https://api.twilio.com/2010-04-01/Accounts/' + accountSid + '/Calls/';
 
-  async function call(sid, external, terminate) {
+  return async function call(sid, external) {
     try {
       check(external instanceof AbortSignal && !external.aborted && process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0'
         && typeof sid === 'string' && /^CA[a-fA-F0-9]{32}$/.test(sid));
       const signal = AbortSignal.any([external, AbortSignal.timeout(5000)]);
       const url = base + sid + '.json';
-      const headers = { Authorization: terminate ? end : read, Accept: 'application/json', 'Accept-Encoding': 'identity' };
+      const headers = { Authorization: authorization, Accept: 'application/json', 'Accept-Encoding': 'identity' };
       const init = { method: terminate ? 'POST' : 'GET', headers, signal, redirect: 'error',
         credentials: 'omit', cache: 'no-store' };
       if (terminate) {
@@ -62,12 +59,24 @@ function createTwilioTransport({ accountSid, reader, controller, fetchImpl = glo
       // Even provider error bodies and request URLs can identify the caller.
       throw new Error('Carrier evidence unavailable.');
     }
-  }
+  };
+}
 
+/** A private settlement worker must never receive a disconnect credential. */
+function createTwilioReader(options) {
+  exact(options, Object.hasOwn(options, 'fetchImpl') ? ['accountSid', 'reader', 'fetchImpl'] : ['accountSid', 'reader']);
+  const { accountSid, reader, fetchImpl = globalThis.fetch } = options;
+  exact(reader, ['keySid', 'secret']);
+  return Object.freeze({ readCall: callOperation(accountSid, reader, fetchImpl, false) });
+}
+
+/** One subaccount, independent read and containment keys. */
+function createTwilioTransport({ accountSid, reader, controller, fetchImpl = globalThis.fetch }) {
+  check(reader.keySid !== controller.keySid && reader.secret !== controller.secret);
   return Object.freeze({
-    readCall: (sid, signal) => call(sid, signal, false),
-    endCall: (sid, signal) => call(sid, signal, true),
+    readCall: callOperation(accountSid, reader, fetchImpl, false),
+    endCall: callOperation(accountSid, controller, fetchImpl, true),
   });
 }
 
-module.exports = { createTwilioTransport };
+module.exports = { createTwilioTransport, createTwilioReader };

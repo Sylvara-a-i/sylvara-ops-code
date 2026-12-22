@@ -2,6 +2,7 @@
 
 const { check } = require('../sales-demo/ledger');
 const { TTL } = require('../sales-demo/visit-journal');
+const { watchSession } = require('./session-watch');
 
 // Only an exact, durable veto or a separately read suspended grant proves
 // that new workers cannot admit the original visit. Neither proves hangup.
@@ -12,7 +13,7 @@ function createSupervision({ carrier, within, guard, journal, timeoutMs, visit, 
   let connection;
   let stopping;
   let timer;
-  let limit;
+  let cancelWatch;
   let fallbackSpent = false;
   let retries = 0;
   let armed = false;
@@ -96,62 +97,38 @@ function createSupervision({ carrier, within, guard, journal, timeoutMs, visit, 
     stopped = true;
     complete?.(false);
     clearTimeout(timer);
-    clearTimeout(limit);
+    cancelWatch?.();
     stopping = contain();
     return stopping;
   }
 
+  async function observe(callKey, overdue, signal) {
+    const [terminal, ended, hangup, bridged] = await journal.batch(
+      ['terminal', 'ended', 'hangup', 'bridged'].map(name => [name, callKey]));
+    if (terminal && !terminal.verified) return 'stop';
+    // Late child callbacks or stale REST cannot undo a signed parent
+    // disconnect. Settlement independently requires the complete chain.
+    if (terminal && hangup) return 'done';
+    await carrier.open(callKey, signal);
+    if (!(terminal || ended || hangup || bridged)) return 'active';
+    // A closed parent cannot substitute for missing final Live usage.
+    // Once the grace expires, contain an unaccounted session immediately.
+    if (overdue) return terminal && await carrier.parentClosed(signal) ? 'done' : 'stop';
+    return 'ended';
+  }
+
   function watch(callKey, began, started) {
-    let incompleteSince;
-    const duration = visit.maxCallSeconds * 1000;
-    const remaining = Math.min(duration, visit.plan.route.expiresAt - began);
-    function schedule() {
-      if (stopped) return;
-      timer = setTimeout(inspect, 1000);
-      timer.unref();
-    }
-    async function inspect() {
-      if (stopped) return;
-      const state = await within(async signal => {
-        const [terminal, ended, hangup, bridged] = await journal.batch(
-          ['terminal', 'ended', 'hangup', 'bridged'].map(name => [name, callKey]));
-        if (terminal && !terminal.verified) return 'hold';
-        // Verified AI closure and a signed parent hangup end live supervision.
-        // Child callbacks can be late and the Call resource can still look
-        // active. Settlement independently requires both before any delivery.
-        if (terminal && hangup) return 'done';
-        await carrier.open(callKey, signal);
-        if (terminal || ended || hangup || bridged) {
-          incompleteSince ??= performance.now();
-          if (performance.now() - incompleteSince >= timeoutMs) {
-            // A delayed webhook cannot revive an ended call. Keep that
-            // evidence recoverable while the missing signed event is in flight.
-            if (!await carrier.parentClosed(signal)) return 'hold';
-            if (terminal) return 'done';
-          }
-        }
-        return now() - began >= remaining ? 'hold' : 'active';
-      }, 'hold');
-      if (state === 'active') schedule();
-      else if (state === 'hold') await stop();
-      else {
-        clearTimeout(limit);
-        complete?.(!stopped);
-      }
-    }
-    // A hung provider read or a missing close event cannot extend the cap.
-    const elapsed = Math.max(now() - began, performance.now() - started);
-    check(elapsed >= 0 && elapsed < remaining);
-    limit = setTimeout(stop, remaining - elapsed);
-    limit.unref();
-    schedule();
+    cancelWatch = watchSession({ began, started, now, timeoutMs, stop,
+      maxCallSeconds: visit.maxCallSeconds, expiresAt: visit.plan.route.expiresAt,
+      inspect: overdue => within(signal => observe(callKey, overdue, signal), 'stop'),
+      done: () => complete?.(!stopped) });
   }
 
   function bind(session) {
     check(!connection && !stopped);
     connection = session;
   }
-  return Object.freeze({ bind, watch, waitForEnd, stop, stopped: () => stopped, attached: () => !!connection });
+  return Object.freeze({ bind, watch, waitForEnd, observe, stop, stopped: () => stopped, attached: () => !!connection });
 }
 
 module.exports = { createSupervision };

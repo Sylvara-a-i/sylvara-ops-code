@@ -52,10 +52,12 @@ function context(options, visit) {
  * from a pinned endpoint and account before looking at any call metadata.
  * No HTTP listener, credential discovery, mail sender or default activation.
  */
-function createDirectVoice(options = {}) {
+function createDirectVoice(options = {}, link) {
   if (options.enabled !== true) return undefined;
   const { webhookSecret, transport, readCall, endCall, effects } = options;
-  check([transport?.request, transport?.attach, readCall, endCall, effects?.commit, effects?.recordProgress]
+  if (link === undefined) check(typeof transport?.request === 'function' && typeof transport?.attach === 'function');
+  else check(!Object.hasOwn(options, 'transport'));
+  check([readCall, endCall, effects?.commit, effects?.recordProgress]
     .every(fn => typeof fn === 'function'));
   webhookKey(webhookSecret).fill(0);
   const scope = context(options, directVisit(options));
@@ -63,7 +65,7 @@ function createDirectVoice(options = {}) {
   const control = createSupervision(scope, options);
   const { stopped, stop } = control;
 
-  async function incoming(request) {
+  async function incoming(request, ingress) {
     // A losing webhook worker must not reject, hang up or reattach to the
     // winner. Unmatched requests have no command permission on another call.
     let session;
@@ -81,16 +83,16 @@ function createDirectVoice(options = {}) {
       control.bind(session);
       const began = guard.current(signal);
       const started = performance.now();
-      check(await session.accept() === 'attached' && !stopped());
+      check(await session.accept(signal) === 'attached' && !stopped());
       guard.current(signal);
       control.watch(binding.callKey, began, started);
       return 'attached';
-    }, 'held');
+    }, 'held', ingress);
     if (session && result !== 'attached') await stop();
     return result;
   }
 
-  async function twilio(step, request) {
+  async function twilio(step, request, ingress) {
     // Timestamp ingress before even the first asynchronous read. Slow
     // approval or storage must not turn early input into valid consent.
     let receivedAt;
@@ -100,7 +102,7 @@ function createDirectVoice(options = {}) {
       guard.current(signal);
       check(!stopped() || ['leg', 'exit', 'closed'].includes(step));
       return carrier.handle(step, packet, signal, receivedAt);
-    }, hangup);
+    }, hangup, ingress);
     // Stop is synchronous here even while its durable veto is in flight.
     return stopped() ? hangup : xml;
   }
@@ -118,22 +120,34 @@ function createDirectVoice(options = {}) {
     return expected ? settleRequest(expected) : 'held';
   }
 
-  const handle = createWebhooks({ base: visit.plan.route.inboundWebhookUrl, twilio, incoming, stopped, timeoutMs });
+  const handle = createWebhooks({ base: visit.plan.route.inboundWebhookUrl, twilio,
+    incoming: link === undefined ? incoming : undefined, stopped, timeoutMs });
   const routing = require('./service').routingScope(scope, options.carrier.project, webhookSecret);
+  if (link !== undefined) {
+    const controlHandle = require('./call-authority').createCallAuthority(scope, control, options, link);
+    return bind('voice', visit.release, { handle, controlHandle, settle: () => settleRequest(), stop },
+      routing, settleAfterDisconnect);
+  }
   return bind('voice', visit.release, { handle, twilio, incoming, settle: () => settleRequest(), stop },
     routing, settleAfterDisconnect, control.waitForEnd);
 }
 
 /** Private deployment entry. Expose only handle to the trusted HTTP server.
  * Inject approved credentials at startup. No environment lookup or listener. */
-function createDirectHost(options = {}, keys) {
+function createDirectHost(options = {}, keys, link) {
   if (options.enabled !== true) return undefined;
   for (const field of ['readCall', 'endCall', 'transport', 'submit', 'readInbox', 'authenticateArrival']) {
     check(!Object.hasOwn(options, field));
   }
   const { apiKey, reader, controller } = keys;
-  const transport = createOpenAITransport({ apiKey });
   const calls = createTwilioTransport({ accountSid: options.carrier.accountSid, reader, controller });
+  // A Catalyst-only worker receives no OpenAI command credential. Its
+  // private control path is separate from public signed carrier callbacks.
+  if (link !== undefined) {
+    check(!Object.hasOwn(keys, 'apiKey'));
+    return createDirectVoice({ ...options, ...calls }, link);
+  }
+  const transport = createOpenAITransport({ apiKey });
   const voice = createDirectVoice({ ...options, ...calls, transport });
   const { handle, stop, settle } = voice;
   const { release, routing, settleAfterDisconnect, waitForEnd } = bindings.get(voice);
@@ -194,7 +208,8 @@ function deliveryRole(options, dependencies, analytics) {
   }
 
   if (submit) return bind('notification', visit.release, {
-    dispatch: () => within(async signal => worker.dispatch(plan, (await intake.stored(signal)).row, signal), 'held'),
+    dispatch: external => within(async signal =>
+      worker.dispatch(plan, (await intake.stored(signal)).row, signal), 'held', external),
   });
   if (readInbox) return Object.freeze({
     observeInbox: () => within(async signal => worker.observeInbox(plan, (await intake.stored(signal)).row, signal), null),
@@ -254,7 +269,7 @@ function createVisitReconciler(voice, notification) {
   reconcile.afterDisconnect = async () => deliver(await source.settleAfterDisconnect());
   // Explicit private opt-in, outside the HTTP path. The same worker must
   // own the Live session. Never retry delivery from a timer or webhook.
-  reconcile.arm = async (...args) => {
+  if (source.waitForEnd) reconcile.arm = async (...args) => {
     try {
       if (!args.length && await source.waitForEnd()) return await reconcile.afterDisconnect();
     } catch { /* Unknown result requires private reconciliation. */ }
@@ -263,5 +278,10 @@ function createVisitReconciler(voice, notification) {
   return Object.freeze(reconcile);
 }
 
-module.exports = { createDirectVoice, createDirectHost, createDirectService, createVisitDelivery,
+function createDirectTerminalJob(options = {}, keys, offline) {
+  if (options.enabled !== true) return undefined;
+  return require('./terminal-job').terminalJob(options, keys, offline, context, bindings.get(options.notification));
+}
+
+module.exports = { createDirectVoice, createDirectHost, createDirectService, createDirectTerminalJob, createVisitDelivery,
   createVisitAnalytics, createVisitReconciler, createVisitOwner, isVisitOwner };

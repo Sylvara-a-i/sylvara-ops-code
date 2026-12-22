@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { randomBytes } = require('node:crypto');
-const { createTwilioTransport } = require('./twilio-transport');
+const { createTwilioTransport, createTwilioReader } = require('./twilio-transport');
 
 function setup() {
   const sid = 'CA' + '1'.repeat(32);
@@ -44,6 +44,65 @@ test('the independent Call reader projects only evidence, and containment has on
   assert.equal(end.method, 'POST');
   assert.equal(end.headers['Content-Type'], 'application/x-www-form-urlencoded');
   assert.equal(end.body, 'Status=completed');
+});
+
+test('the settlement reader exposes one bound GET and only the original call evidence', async () => {
+  const f = setup();
+  const { controller, ...options } = f.options;
+  const worker = createTwilioReader(options);
+  assert.ok(Object.isFrozen(worker));
+  assert.deepEqual(Object.keys(worker), ['readCall']);
+  const { subresource_uris, caller_name, ...expected } = f.resource;
+  const result = await worker.readCall(f.sid, f.signal, true);
+  assert.ok(Object.isFrozen(result));
+  assert.deepEqual(result, expected);
+  assert.equal(f.state.requests.length, 1);
+  const [request] = f.state.requests;
+  assert.equal(request.url, 'https://api.twilio.com/2010-04-01/Accounts/' + f.accountSid + '/Calls/' + f.sid + '.json');
+  assert.equal(request.method, 'GET');
+  assert.equal(request.body, undefined);
+  assert.equal(request.redirect, 'error');
+  assert.equal(request.cache, 'no-store');
+  f.state.reply.status = 404;
+  assert.equal(await worker.readCall(f.sid, f.signal), null);
+});
+
+test('the settlement role rejects a controller, extra authority and unscoped lookups', async () => {
+  const f = setup();
+  const { controller, ...options } = f.options;
+  for (const change of [{ controller }, { controller: undefined }, { endCall: f.endCall },
+    { reader: { ...options.reader, controller } }, { accountSid: f.accountSid + '/Calls' }, { reader: {} }]) {
+    assert.throws(() => createTwilioReader({ ...options, ...change }));
+  }
+  const { readCall } = createTwilioReader(options);
+  for (const sid of [undefined, '', f.sid + '/Recordings', f.sid + '?other']) {
+    await assert.rejects(readCall(sid, f.signal), /^Error: Carrier evidence unavailable\.$/);
+  }
+  await assert.rejects(readCall(f.sid, AbortSignal.abort()), /^Error: Carrier evidence unavailable\.$/);
+  assert.equal(f.state.requests.length, 0);
+});
+
+test('canceling an active settlement read drops the stream, never retries and exposes no provider details', async () => {
+  const f = setup();
+  const { controller, ...options } = f.options;
+  const { readCall } = createTwilioReader(options);
+  const pending = Promise.withResolvers();
+  let canceled = 0;
+  f.state.reply.body = new ReadableStream({
+    pull() { pending.resolve(); },
+    cancel() { canceled++; },
+  }, { highWaterMark: 0 });
+  const abort = new AbortController();
+  const result = readCall(f.sid, abort.signal);
+  await pending.promise;
+  abort.abort();
+  await assert.rejects(result, /^Error: Carrier evidence unavailable\.$/);
+  assert.equal(canceled, 1);
+  assert.equal(f.state.requests.length, 1);
+  assert.ok(f.state.requests[0].signal.aborted);
+  f.state.lost = true;
+  await assert.rejects(readCall(f.sid, f.signal), /^Error: Carrier evidence unavailable\.$/);
+  assert.equal(f.state.requests.length, 2);
 });
 
 test('only an exact read-only 404 denotes a temporarily absent resource', async () => {

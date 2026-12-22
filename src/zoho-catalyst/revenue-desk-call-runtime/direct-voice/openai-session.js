@@ -66,12 +66,12 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     }, timeoutMs);
   }
 
-  function post(action, body) {
+  function post(action, body, extra) {
     return guarded(action, async signal => {
       if (action === 'accept') accepting = true;
       const result = await transport.request({ method: 'POST', path: path + action, body, signal });
       check(result?.status === 200 && (result.body == null || result.body === ''));
-    });
+    }, extra);
   }
 
   function closeSocket() {
@@ -116,7 +116,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     return chain;
   }
 
-  function decide(action) {
+  function decide(action, ingress) {
     if (phase !== 'new') return Promise.resolve('hold');
     phase = 'deciding';
     return enqueue(async () => {
@@ -127,7 +127,10 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
       }
       check(incoming.sipHeaders.length === 2);
       session = configuration(approved);
-      await post('accept', { session: structuredClone(session) });
+      // Request cancellation only governs startup. A successful HTTP
+      // response ends the request while the accepted socket stays live.
+      const startup = ingress ? [ingress] : [];
+      await post('accept', { session: structuredClone(session) }, startup);
       // The replay window is finite. A late sideband cannot infer setup
       // from a tool event, a successful HTTP status or the final snapshot.
       phase = 'attaching';
@@ -138,7 +141,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
         if (signal.aborted) connection?.close();
         check(!signal.aborted && typeof connection?.send === 'function' && typeof connection.close === 'function');
         socket = connection;
-      });
+      }, startup);
       phase = 'attached';
       return phase;
     });
@@ -273,7 +276,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     } catch { return halt(false); }
   }
 
-  return Object.freeze({ accept: () => decide('accept'), reject: () => decide('reject'),
+  return Object.freeze({ accept: ingress => decide('accept', ingress), reject: () => decide('reject'),
     receive, disconnect, stop });
 }
 

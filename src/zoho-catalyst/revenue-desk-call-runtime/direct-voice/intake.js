@@ -29,7 +29,7 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
   function sessionHandlers(binding, contain) {
     const { callKey, session } = binding;
     let acceptedHere = false;
-    async function authorize({ action, sessionId, signal }) {
+    async function authorize({ action, sessionId, signal, notAfter }) {
       check(seal('session', sessionId) === session);
       if (action === 'hangup') {
         // Only the worker that won and re-read the durable accept reservation
@@ -51,8 +51,10 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
         const { ended } = await carrier.observation(callKey, signal);
         return ended && action === 'reply' ? 'ended' : true;
       } else check(action === 'accept' || action === 'attach');
-      await carrier.active(callKey, signal);
-      if (action === 'accept') acceptedHere = true;
+      if (action === 'accept') {
+        await carrier.authorizeAccept(callKey, signal, notAfter);
+        acceptedHere = true;
+      } else await carrier.active(callKey, signal);
       return true;
     }
 

@@ -1,5 +1,7 @@
 'use strict';
 
+const ringSeconds = 10;
+
 const { createHmac, timingSafeEqual } = require('node:crypto');
 const { check } = require('../sales-demo/ledger');
 const { line } = require('../sales-demo/evidence');
@@ -111,7 +113,8 @@ function createTwilio({ route, accountSid, authToken, project, notice, alternati
       && Number.isSafeInteger(seconds) && seconds > 0 && seconds <= maxCallSeconds);
     // The called leg must execute screening TwiML before the caller joins.
     // A SIP X-header is only a lookup hint, never a company or permission.
-    return xml('<Dial callerId="Sylvara" timeout="10" answerOnBridge="true" record="do-not-record" timeLimit="' + seconds
+    return xml('<Dial callerId="Sylvara" timeout="' + ringSeconds
+      + '" answerOnBridge="true" record="do-not-record" timeLimit="' + seconds
       + '" method="POST" action="' + url('exit') + '"><Sip url="' + url('screen') + '" method="POST"'
       + ' statusCallback="' + url('leg') + '" statusCallbackMethod="POST"'
       + ' statusCallbackEvent="initiated answered completed">' + destination(link) + '</Sip></Dial><Hangup/>');
@@ -119,4 +122,4 @@ function createTwilio({ route, accountSid, authToken, project, notice, alternati
   return Object.freeze({ read, play, collect, decline, dial, matchesTarget, bridge: xml('') });
 }
 
-module.exports = { createTwilio, hangup, progressTime, routes: Object.freeze(routes) };
+module.exports = { createTwilio, hangup, progressTime, ringSeconds, routes: Object.freeze(routes) };

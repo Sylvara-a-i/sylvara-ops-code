@@ -12,8 +12,9 @@ function reply(status, xml = null) {
 /** Pin all URLs to one verified assignment. Only this function is an HTTP
  * surface. No dispatch, settlement, administrative or arbitrary tool route. */
 function createWebhooks({ base, twilio, incoming, stopped, timeoutMs }) {
-  const targets = new Map(routes.map(step => [step === 'inbound' ? base : base + '/' + step, step]));
-  targets.set(base + '/live', 'live');
+  const targets = new Map();
+  if (twilio) for (const step of routes) targets.set(step === 'inbound' ? base : base + '/' + step, step);
+  if (incoming) targets.set(base + '/live', 'live');
 
   return async function handle(request) {
     let step;
@@ -33,10 +34,10 @@ function createWebhooks({ base, twilio, incoming, stopped, timeoutMs }) {
       if (live) {
         // A duplicate receives no new command. Acknowledging receipt does
         // not grant media or disclose which sessions are already attached.
-        const result = await incoming(packet);
+        const result = await incoming(packet, signal);
         return reply(result === 'pending' && !stopped() ? 503 : 204);
       }
-      const xml = await twilio(step, packet);
+      const xml = await twilio(step, packet, signal);
       if (step === 'closed' || step === 'leg') return reply(204);
       return reply(200, stopped() ? hangup : xml);
     } catch {

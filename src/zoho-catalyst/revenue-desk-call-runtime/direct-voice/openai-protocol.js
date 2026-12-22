@@ -1,6 +1,6 @@
 'use strict';
 
-const { createHmac, timingSafeEqual } = require('node:crypto');
+const { createHmac, createHash, timingSafeEqual } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { check } = require('../sales-demo/ledger');
 const { exact, line } = require('../sales-demo/evidence');
@@ -94,6 +94,13 @@ function configuration(policy) {
       tools: [tool('submit_intake', argumentsList), tool('withdraw_consent', [])] } } };
 }
 
+// Compare the two independently provisioned host settings before any
+// acceptance. No prompt or destination is returned by the control endpoint.
+function policyDigest({ policy, project, expiresAt, maxCallSeconds }) {
+  return createHash('sha256').update(JSON.stringify([project, expiresAt, maxCallSeconds, configuration(policy)]))
+    .digest('hex');
+}
+
 function matchesSession(actual, sessionId, expected) {
   const backend = actual?.delegation?.responses;
   const planned = expected.delegation.responses;
@@ -132,4 +139,5 @@ function toolArguments({ name, arguments: raw, status }) {
   return Object.freeze(args);
 }
 
-module.exports = { verifyIncoming, consumeIncoming, configuration, matchesSession, parseFrame, toolArguments, token, webhookKey };
+module.exports = { verifyIncoming, consumeIncoming, configuration, policyDigest, matchesSession, parseFrame,
+  toolArguments, token, webhookKey };
