@@ -8,6 +8,11 @@ const { exact } = require('../sales-demo/evidence');
 const { intake } = require('../sales-demo/telnyx-intake');
 const { requiredMedia } = require('./openai-protocol');
 
+// A single in-process Job can hand the *expected* observations to its
+// private sender. Neither the scheduler ID nor a serialized row can do so.
+// The sender still rereads the original evidence before any notification.
+const jobRequests = new WeakMap();
+
 // Admit only the reviewed observation before taking even an in-memory
 // copy. Neither provider diagnostics nor a transcript belong to this Job.
 function confirmation(row, final) {
@@ -46,7 +51,7 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       && (!requireScreen || screen?.session === session));
   }
 
-  function sessionHandlers(binding, contain) {
+  function sessionHandlers(binding, contain, command) {
     const { callKey, session } = binding;
     let acceptedHere = false;
     async function authorize({ action, sessionId, signal, notAfter }) {
@@ -60,6 +65,11 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
         return true;
       }
       const requireScreen = action === 'tool' || action === 'reply';
+      if (action === 'accept') {
+        await carrier.authorizeAccept(callKey, signal, notAfter, command, () => owner(binding));
+        acceptedHere = true;
+        return true;
+      }
       await owner(binding, requireScreen);
       if (action === 'terminal') return true;
       if (action === 'start') {
@@ -70,11 +80,8 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
         // its evidence can still be observed. Never reply to an ended call.
         const { ended } = await carrier.observation(callKey, signal);
         return ended && action === 'reply' ? 'ended' : true;
-      } else check(action === 'accept' || action === 'attach');
-      if (action === 'accept') {
-        await carrier.authorizeAccept(callKey, signal, notAfter);
-        acceptedHere = true;
-      } else await carrier.active(callKey, signal);
+      } else check(action === 'attach');
+      await carrier.active(callKey, signal, action === 'attach' ? command : undefined);
       return true;
     }
 
@@ -186,9 +193,15 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     check(answered.at < sipEnd && Math.abs(sipEnd - answered.at - ended.seconds * 1000) <= 2000
       && sipEnd - hangup.at <= 2000 && (bridged !== null || hangup.at <= sipEnd));
     await carrier.open(callKey, signal);
-    const [revision, tool] = await batch([['revision/' + final.revision, callKey], ['tool', final.event]]);
+    // Both remote commands must still belong to the exact worker. For a
+    // co-located call, all three split-only records must remain absent.
+    const [revision, tool, priorOwner, acceptedBy, attachedBy] = await batch([
+      ['revision/' + final.revision, callKey], ['tool', final.event],
+      ['live_worker', callKey], ['live_accept', callKey], ['live_attached', callKey],
+    ]);
+    const worker = carrier.workerOwner(binding, priorOwner);
     check(revision?.terminal === true && revision.session === session && revision.event === final.event
-      && tool === callKey);
+      && tool === callKey && acceptedBy === worker && attachedBy === worker);
 
     // A model's boolean cannot certify the final spoken digits. The private
     // reader must independently bind the corrected callback and observed
@@ -235,6 +248,8 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       ['event', binding.event, session], ['revision/' + final.revision, callKey, revision],
       ['tool', final.event, callKey], ['parent_end', callKey, hangup],
       ['child_end', callKey, childEnd],
+      ['live_worker', callKey, priorOwner], ['live_accept', callKey, acceptedBy],
+      ['live_attached', callKey, attachedBy],
       ['request', operationKey, intent],
     ];
     inspections.set(row, { target, admission, confirmation: structuredClone(observed), keys, events, owners });
@@ -291,7 +306,20 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     check(same(await read('request', operationKey), intent));
     await effects.verify('request', operationKey, payloadDigest, report);
     await carrier.open(callKey, signal);
+    if (insert && job && visit.mode !== 'qualification') {
+      check(!jobRequests.has(job));
+      jobRequests.set(job, { effects, release, row, inspection: inspections.get(row) });
+    }
     return { row, created, usage };
+  }
+
+  function takeJobRequest(job) {
+    const saved = jobRequests.get(job);
+    jobRequests.delete(job);
+    check(saved && saved.effects === effects && saved.release === release
+      && saved.row.operationKey === operationKey);
+    inspections.set(saved.row, saved.inspection);
+    return saved.row;
   }
 
   async function confirmCurrent(original, row, signal) {
@@ -307,9 +335,13 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
   }
 
   async function waiting(signal) {
-    await guard.verify(signal);
+    // A saved intent always requires full reconstruction, even after a
+    // partial restore lost the visit's call. Never suggest a fresh attempt.
+    const [intent] = await guard.observe(signal, [['request', operationKey]]);
+    if (intent !== null) return null;
     const call = await carrier.original(true);
     if (!call) return { request: null };
+    // Settlement can start while the parent lookup is in flight.
     const [request, end, stopped, consent, hangup, ended, bridged, terminal, binding, child] = await batch([
       ['request', operationKey], ...['parent_end', 'stop', 'consent', 'hangup', 'ended', 'bridged', 'terminal',
         'accept', 'child'].map(key => [key, call.callKey])]);
@@ -384,7 +416,7 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     return null;
   }
 
-  return Object.freeze({ sessionHandlers, stored, waiting, confirmCurrent, awaitClosure, confirmClosed });
+  return Object.freeze({ sessionHandlers, stored, waiting, confirmCurrent, awaitClosure, confirmClosed, takeJobRequest });
 }
 
 module.exports = { createIntake };

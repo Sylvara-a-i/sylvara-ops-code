@@ -54,11 +54,14 @@ function deliveryContext(options, dependencies) {
 }
 
 // Keep the terminal Job's sender independent of carrier commands and the
-// Live host. Every path reloads the original durable request before Mail.
+// Live host. A cold sender reconstructs the full request. The same Job
+// instead supplies its original comparison values for confirmCurrent.
 function createVisitSender(options, dependencies) {
   check(options.submit && !options.readInbox && !options.authenticateArrival);
   const { visit, intake, within, worker } = deliveryContext(options, dependencies);
   return Object.freeze({ release: visit.release,
+    dispatchJob: (external, job) => within(signal =>
+      worker.dispatch(visit.plan, intake.takeJobRequest(job), signal, job), 'held', external),
     dispatch: (external, job) => within(async signal =>
       worker.dispatch(visit.plan, (await intake.stored(signal)).row, signal, job), 'held', external) });
 }

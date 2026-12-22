@@ -91,7 +91,9 @@ function prepareSettlement({ accountSid, assignment, binding, release }, reader,
       worker.verify();
       return;
     }
-    const result = await sender.dispatch(AbortSignal.timeout(worker.verify()), worker);
+    // The separately mounted legacy sender has only the cold dispatch path.
+    const dispatch = sender.dispatchJob ?? sender.dispatch;
+    const result = await dispatch(AbortSignal.timeout(worker.verify()), worker);
     worker.verify();
     // A prior claim alone does not prove acceptance.
     check(result === 'accepted');

@@ -44,13 +44,12 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
     check(payload.policyDigest === configured && !control.stopped());
     const incoming = signedPacket(payload, webhookSecret, guard.current(signal));
     check(incoming);
-    const binding = await carrier.match(incoming, signal);
+    // Bind the authenticated worker in the winning call receipt itself.
+    // match rechecks the live veto after independent insert readback.
+    const binding = await carrier.match(incoming, signal, payload.instance);
     if (!binding) return 'pending';
-    const { session, callKey } = binding;
-    const owner = journal.seal('live-worker', release, session, payload.instance);
-    check(await journal.claim('live_worker', callKey, owner, signal));
-    await carrier.active(callKey, signal);
-    check(!control.stopped());
+    check(binding.worker === journal.seal('live-worker', release, binding.session, payload.instance)
+      && !control.stopped());
     return 'ok';
   }
 
@@ -86,7 +85,8 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
     check(binding?.callKey === callKey && binding.session === session && binding.release === release
       && owner === journal.seal('live-worker', release, session, instance));
     const names = ['instance', 'sessionId'];
-    const handlers = intake.sessionHandlers(binding, control.stop);
+    const command = { binding, owner };
+    const handlers = intake.sessionHandlers(binding, control.stop, command);
     const allow = step => handlers.authorize({ action: step, sessionId, signal });
     if (action === 'stop' || action === 'retire') {
       exact(payload, names);
@@ -118,7 +118,7 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
       exact(payload, names);
       check(proof === owner
         && await allow('attach') && await journal.claim('live_attached', callKey, owner, signal));
-      await carrier.active(callKey, signal);
+      await carrier.active(callKey, signal, { ...command, attached: true });
       return 'ok';
     }
     check(phase === 'live_attached' && proof === owner);
