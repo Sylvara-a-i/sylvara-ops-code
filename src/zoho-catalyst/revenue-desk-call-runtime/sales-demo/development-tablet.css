@@ -72,6 +72,9 @@ small { display: block; font-size: 14px; font-weight: 450 }
 .stop { background: #fbeeea; color: #973a28 }
 .stop:hover { background: #f9dfd6 }
 .actions { gap: 20px; margin-top: 20px }
+.result-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 16px 24px; margin-bottom: 20px }
+.result-controls .actions { margin-top: 0 }
+.result-controls .bar { flex: auto; border: 0; padding: 0 }
 .split { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); align-items: start; gap: 18px }
 .heading { margin-bottom: 16px }
 .heading h2 { margin-bottom: 0 }
@@ -120,6 +123,7 @@ aside, .warning { padding: 16px 18px; border-left: 4px solid #177e71; background
   /* Keep the receipt and follow-up rows visible on a portrait tablet. */
   [data-display] main { padding-block: 24px calc(20px + env(safe-area-inset-bottom)) }
   [data-display] dl div { padding-block: 9px }
+  [data-direct][data-display] dl div { padding-block: 7px }
 }
 @media (max-width: 680px) {
   .fields, .delivery dl { grid-template-columns: 1fr }

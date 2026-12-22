@@ -86,6 +86,11 @@ Each exports a frozen object with only the indicated method.
    Both use the same scheduler target. Confirm the approved
    [Job build](direct-delivery.md#private-development-packages), the single
    execution and time remaining. Keep the call paused on any mismatch.
+   When the phone link ends before the visit, Request and Operations
+   show the earlier time under **Link expires**. If the link has expired,
+   use **Manage visit** to check whether you still need to stop the visit.
+   Allow enough time on both the link and the Job for notice, connection,
+   conversation and settlement. Checking the service extends neither window.
    On Request, select **Check request service**.
    This explicit check asks for the original reservation and one fresh
    scheduler observation. It cannot launch, retry or extend a Job. Verify

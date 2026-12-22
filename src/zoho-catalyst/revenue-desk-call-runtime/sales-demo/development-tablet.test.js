@@ -830,6 +830,27 @@ test('missing or invalid elapsed time cannot reveal linked or unlinked private d
   }
 });
 
+test('operator shows the earlier test link deadline while the longer visit stays available to manage', () => {
+  const linkedUntil = now + 5000;
+  const early = /Link expires [^<]*12:00:05\s*PM\s*CST/;
+  const later = /12:01:12\s*PM\s*CST/;
+  for (const assignment of ['waiting', 'linked', 'end_reported', 'outcome_review', 'declined', 'no_consent']) {
+    const options = { linkedUntil, assignment, refreshOnly: true, request: assignment === 'linked' ? request : null };
+    for (const page of ['request', 'operations']) {
+      const html = render(page, options);
+      assert.ok(early.test(html), page + ' ' + assignment);
+      assert.ok(!later.test(html));
+      assert.ok(html.includes('Stop visit'));
+    }
+    assert.doesNotMatch(render('display', options), /Link expires|Visit ends|12:00:05|12:01:12/);
+  }
+  for (const html of [render('prepare'), render('request', { assignment: 'unassigned' }),
+    render('operations', { assignment: 'linked', linkedUntil: visit.expiresAt })]) {
+    assert.ok(later.test(html));
+    assert.doesNotMatch(html, /Link expires/);
+  }
+});
+
 test('linked views expire at the telephone deadline including page load time', () => {
   const linkedUntil = now + 5000;
   const { open } = browser();
@@ -868,7 +889,7 @@ test('Request expires to a manual visit check, discarding any pending assignment
     const options = { ...state, managePath };
     for (const hidden of [false, true]) {
       const tab = open('request', options);
-      assert.match(tab.html, /Visit ends [^<]*12:01:12/);
+      assert.match(tab.html, state.linkedUntil ? /Link expires [^<]*12:00:05/ : /Visit ends [^<]*12:01:12/);
       assert.match(tab.html, /action="\/server\/demo\/stop"><input type="hidden" name="proof" value="private-proof">/);
       assert.ok(tab.html.includes('href="' + basePath + managePath + '">Manage visit</a>'));
       if (hidden) {
@@ -885,7 +906,7 @@ test('Request expires to a manual visit check, discarding any pending assignment
       assert.equal(tab.body.children[1].href, basePath + managePath);
     }
     const clean = open('display', options);
-    assert.doesNotMatch(clean.html, /data-manage|\/manage\/|Visit ends|Stop visit|private-proof|<form|<a /);
+    assert.doesNotMatch(clean.html, /data-manage|\/manage\/|Visit ends|Link expires|Stop visit|private-proof|<form|<a /);
     clean.hide();
     clean.timers[0].fn();
     assert.equal(clean.body.children.length, 1);
@@ -960,7 +981,7 @@ test('only Operations measures hang-up to demo mailbox independently of send con
     const label = 'Hang-up to demo mailbox</dt><dd>' + (ms / 1000).toFixed(3) + ' s';
     const html = render('operations', linked);
     assert.ok(html.includes(label));
-    assert.match(html, /Inbox receipt<\/dt><dd>Unverified/);
+    assert.match(html, /Office inbox receipt<\/dt><dd>Unverified/);
     assert.match(html, /Office acknowledgment<\/dt><dd>Unconfirmed/);
     assert.doesNotMatch(html, /Hang-up to inbox/);
     for (const page of ['request', 'display', 'prepare', 'sample', 'proof']) {
@@ -990,6 +1011,28 @@ test('a missing alias checkpoint permits only a same-visit read on a confirmed i
   }
 });
 
+test('a direct result keeps Stop and its read-only controls ahead of long request details', () => {
+  const linked = { refreshOnly: true, assignment: 'linked', linkedUntil: now + 5000,
+    displayRef: 'c'.repeat(64), checkRef: 'd'.repeat(64),
+    request: { ...request, confirmedAt: now - 2000, callbackConfirmed: true } };
+  for (const delivery of [{ status: 'not_sent' }, { status: 'uncertain', aliasOnly: true },
+    { status: 'accepted', aliasOnly: true, providerAcceptedAt: now - 500, sylvaraObservedAt: now }]) {
+    const view = { ...linked, delivery };
+    const html = render('request', view);
+    const panel = html.indexOf('<div class="eyebrow">Service request</div>');
+    assert.ok(panel > 0);
+    for (const label of ['>Stop visit', '>Clean display', '>Manage visit', '>Link expires']) {
+      assert.equal(html.split(label).length, 2, label);
+      assert.ok(html.indexOf(label) < panel, label);
+    }
+    assert.equal(html.includes('Check for update'), delivery.status === 'uncertain');
+    if (delivery.status === 'uncertain') assert.ok(html.indexOf('Check for update') < panel);
+    assert.deepEqual(html.match(/<form[^>]*>/g), ['<form method="post" action="' + basePath + '/stop">']);
+    assert.doesNotMatch(render('display', view), /<form|Check for update|Stop visit|Manage visit|Clean display/);
+    assert.doesNotMatch(render('request', { ...view, linkedUntil: now }), /<form|Check for update|Stop visit|Clean display/);
+  }
+});
+
 test('only the current linked request can show a demo mailbox observation or request a stored update', () => {
   const checkRef = 'd'.repeat(64);
   const options = { assignment: 'linked', linkedUntil: now + 5000, checkRef, receiptRef: 'e'.repeat(64),
@@ -1002,7 +1045,11 @@ test('only the current linked request can show a demo mailbox observation or req
     assert.doesNotMatch(page, /Received by Sylvara|check-inbox|check-office|fetch\(|setInterval\(/);
     assert.deepEqual(page.match(/<form[^>]*>/g), ['<form method="post" action="' + basePath + '/stop">']);
     const waiting = render('display', pending);
-    assert.match(waiting, /Demo mailbox<\/dt><dd>Awaiting receipt as of [^<]*12:00:00/);
+    for (const view of [page, waiting, render('operations', pending)]) {
+      assert.match(view, /Demo mailbox<\/dt><dd>Awaiting receipt as of [^<]*12:00:00/);
+      assert.match(view, /Office inbox receipt<\/dt><dd>Unverified/);
+      assert.doesNotMatch(view, /<dt>Inbox receipt|Received by Sylvara/);
+    }
     assert.doesNotMatch(waiting, /Received by Sylvara|Do not resend|original message|Check for update/);
     assert.doesNotMatch(render('request', { ...pending, checkRef: undefined }), /Check for update|check-inbox/);
     const closed = { ...pending, request: { ...pending.request, confirmedAt: now - 65_000 },
@@ -1013,7 +1060,8 @@ test('only the current linked request can show a demo mailbox observation or req
       const html = render(view, closed);
       assert.match(html, /Demo mailbox window closed\. Review the original message\. Do not resend\./);
       assert.equal(html.match(/Do not resend/g).length, 1);
-      assert.match(html, /Inbox receipt<\/dt><dd>Unverified/);
+      assert.match(html, /Office inbox receipt<\/dt><dd>Unverified/);
+      assert.doesNotMatch(html, /Awaiting receipt|<dt>Inbox receipt/);
       assert.match(html, /Office acknowledgment<\/dt><dd>Unconfirmed/);
       assert.doesNotMatch(html, /Check for update|Received by Sylvara|Inbox check window closed|check-request|check-inbox|check-office/);
     }
@@ -1025,8 +1073,9 @@ test('only the current linked request can show a demo mailbox observation or req
       const html = render(view, observed);
       assert.match(html, /Received by Sylvara<\/dt><dd>[^<]*11:59:59[^<]* · Demo mailbox only/);
       assert.doesNotMatch(html, /check-inbox|check-office|check-request|Verified ·|Acknowledged ·|Hang-up to inbox/);
+      assert.match(html, /Office inbox receipt<\/dt><dd>Unverified/);
+      assert.doesNotMatch(html, /Awaiting receipt|<dt>Inbox receipt/);
       if (view === 'display') {
-        assert.match(html, /Office inbox receipt<\/dt><dd>Unverified/);
         assert.match(html, /Office acknowledgment<\/dt><dd>Unconfirmed/);
         assert.match(html, /Human follow-up<\/dt><dd>Unverified/);
         assert.doesNotMatch(html, /Do not resend|original message|Awaiting receipt|<nav|<form|href=/);
