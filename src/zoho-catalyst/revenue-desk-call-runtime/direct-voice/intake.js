@@ -5,6 +5,7 @@ const { setTimeout: pause } = require('node:timers/promises');
 const { bounded, launchOperationKey, intakeDigest } = require('../launch-catch-handoff');
 const { check } = require('../sales-demo/ledger');
 const { intake } = require('../sales-demo/telnyx-intake');
+const { requiredMedia } = require('./openai-protocol');
 
 // Carrier delivery, Live closure and independent callback confirmation can
 // arrive in any order. Reconstruct from the original append-only observations
@@ -22,7 +23,8 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     const [key, accepted, delivered, created] = await batch([
       ['session', session], ['accept', callKey], ['webhook', webhook], ['event', event],
     ]);
-    check(binding.release === release && key === callKey && same(accepted, binding)
+    check(binding.release === release && binding.mediaSecurity === requiredMedia
+      && key === callKey && same(accepted, binding)
       && delivered === session && created === session);
   }
 

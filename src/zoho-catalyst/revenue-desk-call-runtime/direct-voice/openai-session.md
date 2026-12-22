@@ -14,6 +14,13 @@ node --test openai-session.test.js openai-transport.test.js
   the selected Responses backend, authenticated call controls and sideband.
   Include the backend and any mirrored data in the cost and privacy review.
   Require TLS signaling and SRTP media. Keep other incoming handlers off.
+- Both hosts require the [signed Live incoming event](https://developers.openai.com/api/reference/resources/webhooks)
+  to report `data.sip_media_security` as `srtp` on the original SIP session.
+  A carrier request for encryption or a SIP header cannot replace this
+  observation. Unknown, absent or clear media blocks acceptance. This proves
+  negotiation on that leg only. Verify signaling and actual audio timing
+  separately. Drain previous workers and review a fresh visit fingerprint
+  on both hosts before enabling. Never backfill old acceptance records.
 - Deliver the complete approved notice and collect fresh permission at the
   carrier. Independently match the provider leg and original, active visit.
   The two SIP headers only locate candidate evidence. Even a signed webhook

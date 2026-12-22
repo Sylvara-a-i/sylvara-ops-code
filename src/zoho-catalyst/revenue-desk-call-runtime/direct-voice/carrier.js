@@ -5,6 +5,7 @@ const { setTimeout: pause } = require('node:timers/promises');
 const { check } = require('../sales-demo/ledger');
 const { bounded } = require('../launch-catch-handoff');
 const { hangup, progressTime, ringSeconds } = require('./twilio');
+const { requiredMedia } = require('./openai-protocol');
 
 // This private application handles one reviewed assignment. Configuration
 // selection happens outside the call, never from a SIP header or caller ID.
@@ -260,6 +261,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
   }
 
   async function match(incoming, signal) {
+    check(incoming.mediaSecurity === requiredMedia);
     const { parentSid, callKey } = await original();
     const { dial } = await admitted(callKey, signal);
     const hints = Object.fromEntries(incoming.sipHeaders.map(({ name, value }) => [name, value]));
@@ -282,7 +284,8 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
     const sip = seal('sip', hints['call-id']);
     const webhook = seal('webhook', incoming.webhookId);
     const event = seal('event', incoming.eventId);
-    const binding = { callKey, session, sip, child: child.sid, release, webhook, event };
+    const binding = { callKey, session, sip, child: child.sid, release, webhook, event,
+      mediaSecurity: incoming.mediaSecurity };
     // The reverse reservation prevents one project session or event from
     // authorizing another visit even after the worker process disappears.
     check(await claim('session', session, callKey, signal));
@@ -297,7 +300,8 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
   async function screen(call, input, signal) {
     const { callKey, parentSid } = call;
     const binding = await read('accept', callKey);
-    check(binding && input.CallSid === binding.child && input.SipCallId
+    check(binding?.release === release && binding.mediaSecurity === requiredMedia
+      && input.CallSid === binding.child && input.SipCallId
       && seal('sip', input.SipCallId) === binding.sip);
     const ready = await observe('ready', callKey, signal);
     check(ready?.session === binding.session && await read('session', binding.session) === callKey);

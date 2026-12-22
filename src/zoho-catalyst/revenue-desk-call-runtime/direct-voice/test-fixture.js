@@ -151,10 +151,10 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
       headers: new Headers({ 'content-type': 'application/x-www-form-urlencoded', 'x-twilio-signature': hmac.digest('base64') }) };
   }
   const post = (step, fields, worker = voice()) => worker.twilio(step, twilio(step, fields));
-  function incoming(hint = state.hint, headers = []) {
+  function incoming(hint = state.hint, headers = [], mediaSecurity = 'srtp') {
     const seconds = Math.floor(now() / 1000);
     const rawBody = Buffer.from(JSON.stringify({ object: 'event', type: 'live.transport.incoming', id: eventId,
-      created_at: seconds, data: { type: 'sip', session_id: sessionId, sip_headers: [
+      created_at: seconds, data: { type: 'sip', session_id: sessionId, sip_media_security: mediaSecurity, sip_headers: [
         { name: 'X-Sylvara-Link', value: hint }, { name: 'Call-ID', value: sip }, ...headers,
       ] } }));
     const signature = createHmac('sha256', secret).update(webhookId + '.' + seconds + '.').update(rawBody).digest('base64');

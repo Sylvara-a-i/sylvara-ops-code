@@ -2,11 +2,13 @@
 
 const assert = require('node:assert/strict');
 const { setTimeout: pause } = require('node:timers/promises');
+const { createHash } = require('node:crypto');
 const test = require('node:test');
 const { createDirectHost, createVisitReconciler, createDirectTerminalJob } = require('./index');
 const { createLiveHost } = require('./live-host');
 const { terminalFixture } = require('../sales-demo/terminal-fixture');
 const { directVisit } = require('./visit');
+const { configuration, policyDigest } = require('./openai-protocol');
 const { fixture, NOW, parent, disputed, finalNumber } = require('./test-fixture');
 const { hostKeys, signingMaterial } = require('./wire-fixture');
 const { split } = require('./split-fixture');
@@ -114,6 +116,33 @@ test('split hosts reject mismatched policy, project, secret, expiry, release and
   assert.deepEqual(Object.keys(managed).sort(), ['controlHandle', 'handle', 'settle', 'stop']);
   assert.equal((await incoming(render())).status, 204);
   assert.equal(state.requests.length, 1);
+});
+
+test('a signed unencrypted offer reaches neither worker admission nor a Live command', async () => {
+  const { f, state, dial, actions, render, incoming } = split();
+  await dial();
+  const event = f.incoming(state.hint, [], 'rtp');
+  assert.equal((await incoming(render(), event)).status, 204);
+  assert.equal(actions.length, 0);
+  assert.equal(state.requests.length, 0);
+  assert.equal(f.count('request'), 0);
+  assert.equal(f.count('notification'), 0);
+});
+
+test('the independent authority requires SRTP on the original event and the matching worker policy', async () => {
+  const { f, state, run, dial, settings } = split();
+  await dial();
+  const { policy, project, expiresAt, maxCallSeconds } = settings;
+  const legacy = createHash('sha256').update(JSON.stringify(
+    [project, expiresAt, maxCallSeconds, configuration(policy)])).digest('hex');
+  const submit = (event, digest) => run('admission', { instance: 'a'.repeat(64),
+    headers: Object.fromEntries(event.headers), body: event.rawBody.toString('base64'), policyDigest: digest });
+  const before = f.db.rows.size;
+  assert.equal(await submit(f.incoming(), legacy), 'held');
+  assert.equal(await submit(f.incoming(state.hint, [], 'rtp'), policyDigest(settings)), 'held');
+  assert.equal(f.db.rows.size, before);
+  assert.equal(await submit(f.incoming(), policyDigest(settings)), 'ok');
+  assert.equal(state.requests.length, 0);
 });
 
 test('lost admission response cannot retry acceptance or grant a different worker a command', async () => {
