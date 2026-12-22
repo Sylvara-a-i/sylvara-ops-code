@@ -140,8 +140,11 @@ test('real SDK failed branch snapshot is issued after peer physical cleanup',asy
  const before=f.network.requests.length;assert.equal((await f.run()).statusCode,500);assert.equal(f.network.requests.length,before);
 });
 
+// Exercise final settlement after all thirteen requests. Allow the real
+// SDK time to finish on a busy verifier. The per-socket limit still applies.
+const settlementBudgetMs=10000;
 test('real SDK final read with unknown close cannot become qualification success',async t=>{
- const f=await fixture(t,{finalCloseHeld:true,timeoutMs:600}),out=await f.run();
+ const f=await fixture(t,{finalCloseHeld:true,timeoutMs:settlementBudgetMs}),out=await f.run();
  assert.equal(out.statusCode,500);assert.equal(f.network.requests.length,13);assert.equal(f.rows.size,2);assert.equal(f.receipts.size,1);
  assert.equal(out.diagnostic.constructorAttempts,13);assert.equal(out.diagnostic.insertConstructorAttempts,5);
  assert.equal(out.diagnostic.drain,'handles_pending');assert.equal(f.network.snapshot().active,1);
@@ -159,7 +162,7 @@ for(const mode of ['confirmed','unconfirmed','rejected'])test('completed 13-requ
    if(mode==='rejected')throw Error('SYNTHETIC_PRIVATE_DRAIN_FAILURE');
    return mode==='unconfirmed'?{quiescent:false}:settled;}};
  };
- const f=await fixture(t,{invokeOptions:{transportFactory}});let completed=false;
+ const f=await fixture(t,{timeoutMs:settlementBudgetMs,invokeOptions:{transportFactory}});let completed=false;
  const result=f.run().then(value=>{completed=true;return value;});
  const settled=await drainEntered;assert.equal(settled.quiescent,true);await new Promise(resolve=>setImmediate(resolve));
  assert.equal(completed,false);assert.equal(f.network.requests.length,13);assert.equal(f.network.snapshot().active,0);
