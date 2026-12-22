@@ -256,9 +256,13 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
     ||meta.organizationId!==binding.organizationId||meta.teamFolderId!==binding.teamFolderId
     ||meta.sizeBytes!==i.byteLength||meta.name!==i.filename)held();
    const versions=await workdrive.listVersions(r.resourceId,options);active();
-   const selected=Array.isArray(versions)?versions.filter(v=>v.resourceId===r.resourceId&&v.versionId===r.versionId
-    &&v.versionNumber===r.versionNumber&&v.sizeBytes===i.byteLength):[];
-   if(selected.length!==1)held();
+   // A conflicting row can claim either selector. Compare text for collisions
+   // without rounding large IDs or removing decimal zeros from version numbers.
+   const candidates=Array.isArray(versions)?versions.filter(v=>String(v.versionId)===String(r.versionId)
+    ||String(v.versionNumber)===String(r.versionNumber)):[];
+   const [selected]=candidates;
+   if(candidates.length!==1||selected.resourceId!==r.resourceId||selected.versionId!==r.versionId
+    ||selected.versionNumber!==r.versionNumber||selected.sizeBytes!==i.byteLength)held();
    if(archive&&canonicalJson(await archive.approval('download',budget))!==canonicalJson(binding))held();
    active();
    const downloaded=await workdrive.downloadVersion(r.resourceId,{versionId:r.versionId,versionNumber:r.versionNumber},options);active();

@@ -125,6 +125,31 @@ test('incorrect bundle manifest or receipt hash is held',async()=>{const f=fixtu
 test('unverified or non-PDF stored draft is held',async()=>{for(const [key,value]of [['phase','upload_started'],['format','html']]){const f=fixture();if(key==='phase')f.draft.state[key]=value;else f.draft.state.identity[key]=value;await held(f.read());assert.equal(f.downloads,0);}});
 test('wrong parent lineage or scope cannot dispatch download',async()=>{const f=fixture();f.parent.parentId='other_client';await held(f.read());assert.equal(f.downloads,0);const g=fixture();g.binding.scope.configurationVersion='other';await held(g.read());assert.equal(g.downloads,0);});
 test('missing or ambiguous exact version is held',async()=>{const f=fixture();f.versions.length=0;await held(f.read());const g=fixture();g.versions.push(clone(g.versions[0]));await held(g.read());assert.equal(g.downloads,0);});
+test('a second row claiming either selector blocks download even when an exact row exists',async()=>{
+ for(const patch of [{versionNumber:'2'},{versionId:'other'},{versionId:'other',versionNumber:1},
+  {versionId:42,versionNumber:'2'},{sizeBytes:1},{resourceId:'other_file'},
+  {versionNumber:'2',resourceId:'other_file',sizeBytes:1}]){
+  const f=fixture({versionId:'42'});
+  f.versions.unshift({...f.versions[0],...patch});
+  await held(f.read());
+  assert.equal(f.downloads,0);
+ }
+});
+test('a single partial match cannot substitute for the approved version',async()=>{
+ for(const patch of [{versionNumber:'2'},{versionId:'other'},{versionNumber:1},
+  {sizeBytes:1},{resourceId:'other_file'}]){
+  const f=fixture();
+  Object.assign(f.versions[0],patch);
+  await held(f.read());
+  assert.equal(f.downloads,0);
+ }
+});
+test('unrelated history preserves the exact decimal selector and large version ID',async()=>{
+ const f=fixture({versionId:'9007199254740993',versionNumber:'3.0'});
+ f.versions.push({...f.versions[0],versionId:'9007199254740992',versionNumber:'4.0',sizeBytes:1});
+ assert.deepEqual(await f.read(),f.bytes);
+ assert.equal(f.downloads,1);
+});
 test('actual stored byte mismatch is never accepted',async()=>{const f=fixture();f.options.workdrive.downloadVersion=async()=>Buffer.from('%PDF-1.7\nwrong\n%%EOF');await held(f.read());});
 test('concurrent receipt or bundle correction is detected after content read',async()=>{for(const row of ['draft','bundle']){const f=fixture();f.options.workdrive.downloadVersion=async()=>{f[row].version++;return f.bytes;};await held(f.read());}});
 test('expired binding or changed parent after download is held',async()=>{const f=fixture();f.options.workdrive.downloadVersion=async()=>{f.advance(60001);return f.bytes;};await held(f.read());const g=fixture();g.options.workdrive.downloadVersion=async()=>{g.parent.parentId='moved';return g.bytes;};await held(g.read());});
