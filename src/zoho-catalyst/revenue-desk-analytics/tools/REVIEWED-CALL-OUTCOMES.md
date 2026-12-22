@@ -13,6 +13,16 @@ from opportunity counts. Supply a separately approved digest computed with
 Nested review field order is significant. Never create the expected digest
 from the response being verified.
 
+For a pilot with signed request kinds, use `createTelnyxOutcomeReader` in
+[read-reconciled-free-test-input.js](./read-reconciled-free-test-input.js).
+Supply the restored inventory and the independently reviewed final source,
+readback and outcome digests. The reader checks the signed call inventory,
+CRM summary and Analytics checkpoints before reading outcomes. It keeps
+each request kind and callback choice with the original call in memory.
+An unknown signed choice stays unknown. Earlier pilots without signed
+intent remain on their original review path. The `PrivateOutcomesHeld`
+result contains aggregate totals only and cannot release a report.
+
 The host must authenticate the independent sources. Each receives only an
 abort signal. The outcome reader verifies the current complete review and
 history, including original caller intent, callback choice and source
@@ -33,7 +43,9 @@ remain unknown. An estimate, alert or acknowledged message cannot establish
 a booking, completed job or collection. No result grants permission to share.
 
 Run `node --test test/reviewed-call-outcomes.test.js` from
-`functions/analytics_sync`. Before any separately approved integration,
+`functions/analytics_sync`. From the call gateway, also run
+`node --test --test-name-pattern="restored pilot outcomes" test/telnyx-terminal.test.js`.
+Before any separately approved integration,
 exercise revoked access, stale history, corrected records and reversals with
 synthetic data. On a hold, retain the original history and reconcile it
 privately. Omit this calculation to return to the existing estimate-only path.

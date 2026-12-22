@@ -44,7 +44,7 @@ function originalRouteReference(input) {
   return sha256('contractor-after-hours/1\0' + canonicalJson({ ...plan, original: canonicalJson(original) }));
 }
 
-function verifyTests(report, approval, plan, line, observedAt, restoring) {
+function verifyTests(report, approval, plan, line, observedAt, restoring, stoppedAt) {
   const { independentLineRef, receipts, testsApprovalRef, revisionRef } = report;
   check(testsApprovalRef === approval.testsApprovalRef && revisionRef === line.revisionRef && reference(independentLineRef)
     && ![plan.mainRef, plan.numberRef, ...plan.advertisingRefs, ...plan.alternative].includes(independentLineRef));
@@ -56,6 +56,7 @@ function verifyTests(report, approval, plan, line, observedAt, restoring) {
     exact(test, ['receiptRef', 'testedAt', 'passed']);
     check(test.passed === true && reference(test.receiptRef) && !unique.has(test.receiptRef)
       && instant(test.testedAt) && Math.max(line.appliedAt, approval.validFrom) <= test.testedAt
+      && (!restoring || (instant(stoppedAt) && test.testedAt > stoppedAt))
       && test.testedAt <= observedAt);
     unique.add(test.receiptRef);
   }
@@ -68,7 +69,7 @@ function reviewedReader(review, phase, options, clientRef, now) {
   const active = phase === 'activation';
   const { originalRoute, observerKey } = options;
   const observe = restoring ? options.readRestoration : options.readRoute;
-  return async (ref, signal) => {
+  return async (ref, signal, stoppedAt) => {
     const { enabled, plan: retained, readPermission, readTests } = review;
     check(enabled === true && !signal.aborted);
     const plan = structuredClone(retained);
@@ -123,7 +124,7 @@ function reviewedReader(review, phase, options, clientRef, now) {
     if (active || restoring) {
       if (active) check(line.appliedAt >= approval.validFrom);
       const tests = await read(readTests, plan.testerRef, ['independentLineRef', 'receipts', 'testsApprovalRef', 'revisionRef']);
-      verifyTests(tests.facts, approval, plan, line, observedAt, restoring);
+      verifyTests(tests.facts, approval, plan, line, observedAt, restoring, stoppedAt);
     }
     check(same(approval, await permission()) && review.enabled === true && now() < approval.validUntil
       && review.readPermission === readPermission && review.readTests === readTests
