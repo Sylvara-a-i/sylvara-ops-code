@@ -7,35 +7,23 @@ const { createTerminalIdentity } = require('../sales-demo/development-job/termin
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { deliveryVisit } = require('./visit');
 const { createTwilioReader } = require('./twilio-transport');
+const { context } = require('./visit-context');
 
 // One private Function Job for a preselected visit. The scheduler supplies
 // only its own identity. The carrier and the Live process have no way to
 // invoke the Job or pass it a destination. No timer submits another Job.
-function terminalJob(options, keys, offline, context, sender) {
-  exact(options, ['enabled', 'binding', 'assignment', 'accountSid', 'release', 'notification']);
-  exact(keys, ['initialize', 'reader']);
-  const { accountSid, assignment, binding, release, notification } = options;
-  const { initialize, reader } = keys;
-  const { keySecret, now, timeoutMs } = assignment;
+function prepareSettlement({ accountSid, assignment, binding, release }, reader, sender, fetchImpl) {
+  const { keySecret, timeoutMs } = assignment;
   const fields = ['source', 'selected', 'selector', 'keySecret', 'review', 'mode', 'reader',
     'now', 'timeoutMs', 'readApproval', 'readConfirmation', 'effects'];
   exact(assignment, fields);
   const visit = deliveryVisit(assignment);
-  check(sender?.role === 'notification' && sender.release === release && visit.release === release
+  check(sender.release === release && visit.release === release && typeof sender.dispatch === 'function'
     && binding.projectId === visit.selection.projectId && Object.isFrozen(binding)
-    && typeof initialize === 'function'
     && visit.review.account === keyedDigest(keySecret, 'direct-demo-account/1', [accountSid]));
-
-  let identity = {};
-  if (offline !== undefined) {
-    exact(offline, ['offline', 'env', 'ready', 'version', 'fetchImpl']);
-    const { env, ready, version, fetchImpl } = offline;
-    check(offline.offline === true && !process.env.X_ZOHO_CATALYST_ENVIRONMENT
-      && new URL(visit.plan.route.inboundWebhookUrl).hostname.endsWith('.invalid')
-      && typeof ready === 'function' && typeof fetchImpl === 'function');
-    identity = { env, ready, version };
-  }
-  const { readCall } = createTwilioReader({ reader, accountSid, ...(offline && { fetchImpl: offline.fetchImpl }) });
+  if (fetchImpl) check(!process.env.X_ZOHO_CATALYST_ENVIRONMENT
+    && new URL(visit.plan.route.inboundWebhookUrl).hostname.endsWith('.invalid'));
+  const { readCall } = createTwilioReader({ reader, accountSid, ...(fetchImpl && { fetchImpl }) });
   const runtime = context({ ...assignment, readCall }, Object.freeze({ ...visit, accountSid }));
   const { within, journal, guard, carrier, intake } = runtime;
 
@@ -44,6 +32,15 @@ function terminalJob(options, keys, offline, context, sender) {
   async function waitForEnd(worker) {
     const deadline = AbortSignal.timeout(worker.verify());
     check(await within(guard.verify, null, deadline));
+    // Reserve once before polling. A cold process has no memory of a lost
+    // Job response and may not spend another pair of carrier reads.
+    const attempt = journal.seal('settlement', release, worker.id);
+    check(await within(async signal => {
+      worker.verify();
+      check(await journal.claim('settlement', guard.permit, attempt, signal));
+      check(await journal.read('settlement', guard.permit) === attempt);
+      return guard.verify(signal);
+    }, null, deadline));
     let callKey;
     while (!deadline.aborted) {
       const left = worker.verify();
@@ -72,25 +69,43 @@ function terminalJob(options, keys, offline, context, sender) {
     check(false);
   }
 
+  return async function run(worker) {
+    await worker.running();
+    await waitForEnd(worker);
+    const expected = await within(intake.awaitClosure, null, AbortSignal.timeout(worker.verify()));
+    check(expected && await worker.running() > timeoutMs);
+    const stored = await within(signal => intake.stored(signal, true, expected, worker), null,
+      AbortSignal.timeout(worker.verify()));
+    check(stored && await worker.running() > timeoutMs);
+    const result = await sender.dispatch(AbortSignal.timeout(worker.verify()), worker);
+    worker.verify();
+    // A prior claim alone does not prove acceptance.
+    check(result === 'accepted');
+  };
+}
+
+function terminalJob(options, keys, offline, sender) {
+  exact(options, ['enabled', 'binding', 'assignment', 'accountSid', 'release', 'notification']);
+  exact(keys, ['initialize', 'reader']);
+  const { binding, assignment: { now }, notification } = options;
+  const { initialize, reader } = keys;
+  check(sender?.role === 'notification' && typeof initialize === 'function');
+  let identity = {};
+  if (offline !== undefined) {
+    exact(offline, ['offline', 'env', 'ready', 'version', 'fetchImpl']);
+    const { env, ready, version, fetchImpl } = offline;
+    check(offline.offline === true && typeof ready === 'function' && typeof fetchImpl === 'function');
+    identity = { env, ready, version };
+  }
+  const run = prepareSettlement(options, reader,
+    { release: sender.release, dispatch: notification.dispatch }, offline?.fetchImpl);
   let spent = false;
   return async function settle(job, host) {
     try {
       check(!spent && arguments.length === 2);
       spent = true;
       const worker = createTerminalIdentity({ job, context: host, binding, initialize, now, ...identity });
-      await worker.running();
-      await waitForEnd(worker);
-      const expected = await within(intake.awaitClosure, null, AbortSignal.timeout(worker.verify()));
-      check(expected && await worker.running() > timeoutMs);
-      // Recheck the executing Job independently before each new effect.
-      // A lost result is never a reason to repeat an attempted submission.
-      const stored = await within(signal => intake.stored(signal, true, expected), null,
-        AbortSignal.timeout(worker.verify()));
-      check(stored && await worker.running() > timeoutMs);
-      const result = await notification.dispatch(AbortSignal.timeout(worker.verify()));
-      worker.verify();
-      // A prior claim alone does not prove acceptance.
-      check(result === 'accepted');
+      await run(worker);
     } catch {
       return host.closeWithFailure();
     }
@@ -98,4 +113,4 @@ function terminalJob(options, keys, offline, context, sender) {
   };
 }
 
-module.exports = { terminalJob };
+module.exports = { terminalJob, prepareSettlement };

@@ -9,6 +9,7 @@ const modes = Object.freeze({
   demo_progress_check: 'verify_reader',
   demo_assign_visit: 'assign_visit',
   demo_terminal_check: 'settle_visit',
+  demo_direct_settle: 'settle_visit',
   demo_call_watch: 'watch_visit',
 });
 const validId = id => typeof id === 'string' && /^[1-9][0-9]{0,29}$/.test(id);

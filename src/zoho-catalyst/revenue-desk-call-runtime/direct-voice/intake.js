@@ -251,13 +251,17 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       && same(reservations, owners.map(([, , value]) => value)));
   }
 
-  async function stored(signal, insert = false, expectedConfirmation) {
+  async function stored(signal, insert = false, expectedConfirmation, job) {
     const { row, usage, intent } = await evidence(signal, insert, expectedConfirmation);
     const { callKey, payloadDigest, report } = row;
     let created = false;
     if (insert && await claim('request', operationKey, intent, signal)) {
       await checkSource(row, signal);
+      // Independent reads can outlive the running Job that requested them.
+      // Loss of that Job leaves its reservation spent for reconciliation.
+      if (job) await job.running();
       await carrier.open(row.callKey, signal);
+      job?.verify();
       created = await effects.commit('request', operationKey, payloadDigest, report, null, false, signal);
     }
     // A crash between reservation and insertion is a hold for reconciliation.

@@ -172,7 +172,7 @@ function createDirectDelivery(settings = {}, dependencies) {
     return action({ plan, row, request, packet, delivery, claimed, progress, active, confirm, confirmReceipt, signal });
   }
 
-  async function dispatch({ plan, row, packet, claimed, progress, active, confirm, signal }) {
+  async function dispatch({ plan, row, packet, claimed, progress, active, confirm, signal }, job) {
     if (!packet) return 'not_sent';
     if (claimed) return 'replay';
     let pending, checked = false;
@@ -188,7 +188,15 @@ function createDirectDelivery(settings = {}, dependencies) {
         return { claimedAt: claim.claimed };
       },
       current() { active(); return pending; },
-      async confirmDispatch() { checked = await confirm(); return checked; },
+      async confirmDispatch() {
+        // This guard runs after credential lookup. The scheduler may have
+        // cancelled the Job while the original Mail claim was in flight.
+        if (job) await job.running();
+        await confirm();
+        job?.verify();
+        checked = true;
+        return true;
+      },
       async settle({ winner, messageKey, operationKey, receipt, rejection }) {
         const at = active();
         // A sender that skipped the final managed-connection guard cannot
@@ -260,7 +268,8 @@ function createDirectDelivery(settings = {}, dependencies) {
     finally { controller.abort(); }
   }
 
-  if (submit) return Object.freeze({ dispatch: (plan, row, signal) => perform(plan, row, dispatch, signal) });
+  if (submit) return Object.freeze({ dispatch: (plan, row, signal, job) =>
+    perform(plan, row, state => dispatch(state, job), signal) });
   if (readInbox) return Object.freeze({ observeInbox: (plan, row, signal) => perform(plan, row, observeInbox, signal) });
   if (authenticateArrival) return Object.freeze({ receive: (plan, row, raw, headers, signal) =>
     perform(plan, row, null, signal, { raw, headers }) });

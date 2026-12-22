@@ -3,7 +3,7 @@
 const { check } = require('../sales-demo/ledger');
 const { exact } = require('../sales-demo/evidence');
 const { directVisit } = require('./visit');
-const { context, deliveryContext, createVisitDisplay } = require('./visit-context');
+const { context, deliveryContext, createVisitDisplay, createVisitSender, createVisitReceiver } = require('./visit-context');
 const { webhookKey } = require('./openai-protocol');
 const { createSupervision } = require('./supervision');
 const { verifyIncoming, createOpenAISession } = require('./openai-session');
@@ -200,6 +200,14 @@ function deliveryRole(options, dependencies, analytics) {
   const { submit, authenticateArrival, readInbox } = options;
   if (analytics) check(!submit && !authenticateArrival && !readInbox);
   else if (!submit && !authenticateArrival && !readInbox) return createVisitDisplay(options, dependencies);
+  if (submit) {
+    const { release, dispatch } = createVisitSender(options, dependencies);
+    return bind('notification', release, { dispatch });
+  }
+  if (authenticateArrival) {
+    const { receive } = createVisitReceiver(options, dependencies);
+    return Object.freeze({ receive });
+  }
   const { visit, intake, guard, within, worker } = deliveryContext(options, dependencies);
   const { plan } = visit;
   if (analytics) {
@@ -211,17 +219,8 @@ function deliveryRole(options, dependencies, analytics) {
     }, null) });
   }
 
-  if (submit) return bind('notification', visit.release, {
-    dispatch: external => within(async signal =>
-      worker.dispatch(plan, (await intake.stored(signal)).row, signal), 'held', external),
-  });
   if (readInbox) return Object.freeze({
     observeInbox: () => within(async signal => worker.observeInbox(plan, (await intake.stored(signal)).row, signal), null),
-  });
-  if (authenticateArrival) return Object.freeze({
-    // The receiver authenticates the signed event before reading a request.
-    receive: (raw, headers, external) => within(signal => worker.receive(plan,
-      async inner => (await intake.stored(inner)).row, raw, headers, signal), null, external),
   });
 }
 
@@ -253,7 +252,7 @@ function createVisitReconciler(voice, notification) {
 
 function createDirectTerminalJob(options = {}, keys, offline) {
   if (options.enabled !== true) return undefined;
-  return require('./terminal-job').terminalJob(options, keys, offline, context, bindings.get(options.notification));
+  return require('./terminal-job').terminalJob(options, keys, offline, bindings.get(options.notification));
 }
 
 module.exports = { createDirectVoice, createDirectHost, createDirectService, createDemoLine, createAuthorityEndpoints,

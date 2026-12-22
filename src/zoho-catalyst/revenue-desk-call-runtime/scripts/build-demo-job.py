@@ -131,28 +131,42 @@ DIRECT_OPERATOR = "demo_direct_operator"
 DIRECT_ENTRY = "sales-demo/development-direct-operator-entry.js"
 DIRECT_DISPLAY = "sales-demo/private-visit-display.js"
 DIRECT_CONTROL = "sales-demo/private-visit-control.js"
-DIRECT_SOURCES = COMMON | VISIT_SOURCES | {
-    DIRECT_ENTRY, LINKED_READER, TABLET, STYLESHEET, RECEIPT_SCHEMA, JOB_IDENTITY,
+DIRECT_SETTLE = "demo_direct_settle"
+DIRECT_SETTLE_ENTRY = "sales-demo/development-job/direct-settle-entry.js"
+DIRECT_ARRIVAL = "demo_direct_arrival"
+DIRECT_ARRIVAL_ENTRY = "sales-demo/development-direct-arrival-entry.js"
+DIRECT_COMMON = COMMON | VISIT_SOURCES | {
+    RECEIPT_SCHEMA, JOB_IDENTITY,
     "launch-phone-admission.js", f"{GATEWAY}/lib/analysis.js",
     *(f"sales-demo/{name}.js" for name in (
-        "catalyst-effect-insert", "catalyst-effects", "development-operator", "direct-delivery",
-        "direct-failure-review", "direct-mail-roles", "direct-operator", "direct-readers", "evidence", "notifications",
+        "catalyst-effect-insert", "catalyst-effects", "direct-delivery",
+        "direct-mail-roles", "direct-readers", "evidence", "notifications",
         "receipt-budget", "telnyx-intake", "telnyx-progress", "telnyx-watchdog", "telnyx-wire",
     )),
     *(f"direct-voice/{name}.js" for name in (
-        "business-policy", "carrier", "host-link", "http-body", "intake", "journal",
-        "openai-protocol", "operator-link", "twilio", "visit-context", "visit",
+        "business-policy", "carrier", "intake", "journal",
+        "openai-protocol", "twilio", "visit-context", "visit",
     )),
+}
+DIRECT_SOURCES = DIRECT_COMMON | {
+    DIRECT_ENTRY, LINKED_READER, TABLET, STYLESHEET, "sales-demo/development-operator.js",
+    "sales-demo/direct-failure-review.js", "sales-demo/direct-operator.js",
+    "direct-voice/host-link.js", "direct-voice/http-body.js", "direct-voice/operator-link.js",
 }
 # Only these lazy references may be absent. The pinned private modules
 # arrive after the public smoke test. Other roles never ship in this build.
+MAIL_CALLBACK_IMPORTS = ("./alias-arrival", "./alias-challenge")
+MAIL_TRANSPORT_IMPORTS = ("./development-mail-transport", "./zoho-mail")
 DIRECT_SEPARATE = {
-    DIRECT_ENTRY: ("./private-visit-display.js", "./private-visit-control.js"),
-    LINKED_READER: ("./development-receipt-reader", "./lead-saved-visit"),
-    "sales-demo/development-operator.js": ("./development-delivery-proof",),
-    "sales-demo/direct-operator.js": ("../direct-voice", "./lead-correction"),
-    "sales-demo/direct-mail-roles.js": (
-        "./development-mail-transport", "./alias-arrival", "./alias-challenge", "./zoho-mail"),
+    DIRECT_ENTRY: {
+        DIRECT_ENTRY: ("./private-visit-display.js", "./private-visit-control.js"),
+        LINKED_READER: ("./development-receipt-reader", "./lead-saved-visit"),
+        "sales-demo/development-operator.js": ("./development-delivery-proof",),
+        "sales-demo/direct-operator.js": ("../direct-voice", "./lead-correction"),
+        "sales-demo/direct-mail-roles.js": MAIL_CALLBACK_IMPORTS + MAIL_TRANSPORT_IMPORTS,
+    },
+    DIRECT_SETTLE_ENTRY: {"sales-demo/direct-mail-roles.js": MAIL_CALLBACK_IMPORTS},
+    DIRECT_ARRIVAL_ENTRY: {"sales-demo/direct-mail-roles.js": MAIL_TRANSPORT_IMPORTS},
 }
 # No registration, Lead reader or deployable entry belongs in this library.
 ALIAS_HOST_SOURCES = REPLAY_SOURCES | {ALIAS_HOST, "sales-demo/alias-webhook.js"}
@@ -165,7 +179,7 @@ ENROLLMENT_SOURCES = {
     *(f"{GATEWAY}/lib/{name}.js" for name in ("http", "errors", "catalyst-store")),
 }
 
-# Keep the two Mail receivers on the enrolled mount, in separate archives.
+# Keep the alternative Mail receivers on the enrolled mount, in separate archives.
 # The signed observer, settlement function and HTTP callback must each have
 # exactly one entry. This is an assembly map, never a route registration.
 PRIVATE_LOADER = "sales-demo/development-private-source.js"
@@ -174,12 +188,21 @@ PRIVATE_HOST = "sales-demo/private-worker.js"
 VOICE_SETTINGS = "sales-demo/development-voice-settings.js"
 VISIT_PLAN = "sales-demo/development-visit-plan.js"
 VISIT_ATTEMPT = "sales-demo/development-visit-attempt.js"
+DIRECT_SETTLE_SOURCES = DIRECT_COMMON | {
+    TERMINAL_IDENTITY, VISIT_ATTEMPT, VOICE_MAIL, "sales-demo/zoho-mail.js", "sales-demo/original-notification.js",
+    "catalyst-mail.js", f"{GATEWAY}/lib/catalyst-mail-wire.js", f"{GATEWAY}/lib/zoho-inbox.js",
+    "direct-voice/http-body.js", "direct-voice/terminal-job.js", "direct-voice/twilio-transport.js",
+}
+DIRECT_ARRIVAL_SOURCES = DIRECT_COMMON | {
+    "sales-demo/alias-arrival.js", "sales-demo/alias-challenge.js", "sales-demo/alias-event.js", f"{GATEWAY}/lib/http.js",
+}
 VOICE_ENTRIES = {
     "demo_voice": ("sales-demo/development-voice-entry.js", VOICE_HOST_SOURCES),
     "demo_call_watch": ("sales-demo/development-job/monitor-entry.js", MONITOR_JOB_SOURCES),
     "demo_terminal_check": ("sales-demo/development-job/terminal-entry.js", TERMINAL_JOB_SOURCES),
 }
 MAIL_ENTRIES = {
+    DIRECT_ARRIVAL: (DIRECT_ARRIVAL_ENTRY, DIRECT_ARRIVAL_SOURCES),
     "demo_mail_arrival": ("sales-demo/development-mail-arrival-entry.js", ALIAS_HOST_SOURCES),
     "demo_mail_challenge": ("sales-demo/development-mail-challenge-entry.js",
                             (ENROLLMENT_SOURCES - {ENROLLMENT_ENTRY}) |
@@ -187,6 +210,7 @@ MAIL_ENTRIES = {
 }
 WORKERS = {
     **VOICE_ENTRIES, **MAIL_ENTRIES,
+    DIRECT_SETTLE: (DIRECT_SETTLE_ENTRY, DIRECT_SETTLE_SOURCES),
     "demo_assign_visit": ("sales-demo/development-job/assignment-entry.js",
                           ASSIGNMENT_HOST_SOURCES | {JOB_IDENTITY, TERMINAL_IDENTITY, VISIT_PLAN, VISIT_ATTEMPT}),
 }
@@ -503,13 +527,14 @@ def linked_source(name):
 
 def collect_sources(entry, binding, sources, allow_transport):
     files, pending = {}, [entry]
+    separate_roles = DIRECT_SEPARATE.get(entry, {})
     while pending:
         name = pending.pop()
         if name in files:
             continue
         check(name in sources, "Unreviewed Development dependency.")
         files[name] = linked_source(name)
-        if name == VOICE_MAIL and VOICE_HOST in sources:
+        if name == VOICE_MAIL and (VOICE_HOST in sources or entry == DIRECT_SETTLE_ENTRY):
             files[name] = voice_mail_source(files[name])
         if name.endswith(".js"):
             js = files[name].decode()
@@ -517,10 +542,9 @@ def collect_sources(entry, binding, sources, allow_transport):
             check(len(imports) == len(re.findall(r"\brequire\s*\(", js)), "Dynamic import refused.")
             if name == entry and binding is not None:
                 check(imports.count(binding) == 1, "Missing or duplicate private binding.")
-            if entry == DIRECT_ENTRY:
-                for separate in DIRECT_SEPARATE.get(name, ()):
-                    check(imports.count(separate) == 1, "Unexpected direct operator dependency.")
-                    imports.remove(separate)
+            for separate in separate_roles.get(name, ()):
+                check(imports.count(separate) == 1, "Unexpected direct role dependency.")
+                imports.remove(separate)
             if name == entry == LINKED_ENTRY:
                 for private in ("./private-display-host.js", "./private-lead-host.js", "./private-form1-host.js"):
                     check(imports.count(private) == 1, "Missing or duplicate private operator host.")
@@ -623,12 +647,13 @@ def package(files, stage, operator=False, progress=False, enrollment=False, mail
              "typeof require('zcatalyst-sdk-node').initialize !== 'function') process.exit(1);")
     if operator or progress or enrollment or mail_connection or reader or linked_operator or worker or direct_operator:
         smoke += f"for (const path of {json.dumps(sorted(TRANSPORT_SDK))}) require(path);"
-    if mail_connection or reader or worker in ("demo_assign_visit", "demo_call_watch", "demo_terminal_check"):
+    if mail_connection or reader or worker in ("demo_assign_visit", "demo_call_watch", "demo_terminal_check", DIRECT_SETTLE):
         # Both services are loaded lazily. Use the SDK's current job() method.
         smoke += ("if (typeof require('zcatalyst-sdk-node/lib/job-scheduling/index').JobScheduling"
                   ".prototype.job !== 'function' || typeof require('zcatalyst-sdk-node/lib/job-scheduling/job')"
                   ".default.prototype.getJob !== 'function') process.exit(1);")
-    if mail_connection or linked_operator or worker in VOICE_ENTRIES or worker in ("demo_assign_visit", "demo_mail_arrival"):
+    if (mail_connection or linked_operator or worker in VOICE_ENTRIES
+            or worker in ("demo_assign_visit", "demo_mail_arrival", DIRECT_SETTLE)):
         smoke += ("if (typeof require('zcatalyst-sdk-node/lib/connections/connections').Connections"
                   ".prototype.getConnectionCredentials !== 'function') process.exit(1);")
     if reader or linked_operator or worker or direct_operator:
@@ -692,6 +717,8 @@ def main():
         check(binding.is_relative_to(PRIVATE), "Keep the worker binding outside the source tree.")
         verify_worker_source(files, data["sourceRevision"])
         methods = {"demo_assign_visit": ("resolveAssignment",),
+                   DIRECT_SETTLE: ("resolveSettlement",),
+                   DIRECT_ARRIVAL: ("resolveDirectArrival",),
                    "demo_mail_challenge": ("currentChallenge", "readCandidate"),
                    "demo_mail_arrival": ("resolveArrival",)}.get(args.worker, ("resolveVoice",))
         host = private_source(PRIVATE / args.worker / "private-worker.js", data["hostSha256"], methods,

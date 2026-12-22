@@ -53,6 +53,26 @@ function deliveryContext(options, dependencies) {
   return { visit, intake, guard, within, timeoutMs, keySecret, worker };
 }
 
+// Keep the terminal Job's sender independent of carrier commands and the
+// Live host. Every path reloads the original durable request before Mail.
+function createVisitSender(options, dependencies) {
+  check(options.submit && !options.readInbox && !options.authenticateArrival);
+  const { visit, intake, within, worker } = deliveryContext(options, dependencies);
+  return Object.freeze({ release: visit.release,
+    dispatch: (external, job) => within(async signal =>
+      worker.dispatch(visit.plan, (await intake.stored(signal)).row, signal, job), 'held', external) });
+}
+
+// Authenticate the raw alias event before loading a request. The private
+// HTTP mount must require the recorded timestamp, including on a replay.
+function createVisitReceiver(options, dependencies) {
+  check(options.authenticateArrival && !options.submit && !options.readInbox);
+  const { visit, intake, within, worker } = deliveryContext(options, dependencies);
+  return Object.freeze({ release: visit.release,
+    receive: (raw, headers, external) => within(signal => worker.receive(visit.plan,
+      async inner => (await intake.stored(inner)).row, raw, headers, signal), null, external) });
+}
+
 function createVisitDisplay(options = {}, dependencies) {
   if (options.enabled !== true) return undefined;
   check(!options.submit && !options.authenticateArrival && !options.readInbox);
@@ -91,4 +111,4 @@ function createVisitDisplay(options = {}, dependencies) {
   return Object.freeze({ readResult: Object.freeze(readResult) });
 }
 
-module.exports = { context, deliveryContext, createVisitDisplay };
+module.exports = { context, deliveryContext, createVisitDisplay, createVisitSender, createVisitReceiver };

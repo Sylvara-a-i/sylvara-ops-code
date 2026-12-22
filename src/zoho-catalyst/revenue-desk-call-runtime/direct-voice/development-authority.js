@@ -1,12 +1,13 @@
 'use strict';
 
-const { isDeepStrictEqual: same, types } = require('node:util');
+const { isDeepStrictEqual: same } = require('node:util');
 const { check } = require('../sales-demo/ledger');
 const { exact } = require('../sales-demo/development-job/job-identity');
 const { HEX, ID } = require('../sales-demo/visit-journal');
 const { createCatalystEffects, TABLE } = require('../sales-demo/catalyst-effects');
 const { developmentSdkReady } = require('../sales-demo/catalyst-insert');
 const { bindDirectReaders } = require('../sales-demo/direct-readers');
+const { pinAdmin } = require('../sales-demo/development-invocation');
 const { createDirectHost, createDemoLine, createAuthorityEndpoints } = require('./index');
 const { directVisit } = require('./visit');
 
@@ -17,29 +18,13 @@ function runtime() {
     && (!env.ZC_LOG_LVL || env.ZC_LOG_LVL === 'NONE') && !env.DEBUG && developmentSdkReady());
 }
 
-// SDK configuration is mutable unless frozen by the private host. Pin both
-// identities as well as the methods that choose their actual authority.
-function writerPin(app, projectId) {
-  check(!types.isProxy(app) && !types.isProxy(app.credential));
-  const { config, credential, datastore, authenticateRequest } = app;
-  const { getCurrentUser, getCurrentUserType } = credential;
-  check(Object.isFrozen(config) && typeof datastore === 'function' && typeof authenticateRequest === 'function');
-  return function current() {
-    check(app.config === config && config.projectId === projectId && config.environment === 'Development'
-      && app.credential === credential && app.datastore === datastore
-      && app.authenticateRequest === authenticateRequest && credential.strictScope === true
-      && credential.getCurrentUser === getCurrentUser && credential.getCurrentUserType === getCurrentUserType
-      && credential.getCurrentUser() === 'admin' && credential.getCurrentUserType() === 'admin');
-  };
-}
-
 function storage(binding, projectId) {
   const { reader, effectAuditor, assignmentWriter, effectWriter, keySecret, timeoutMs } = binding;
   const clients = [reader, effectAuditor, assignmentWriter, effectWriter];
   check(new Set(clients).size === clients.length
     && new Set(clients.map(app => app.credential)).size === clients.length);
-  const assignment = writerPin(assignmentWriter, projectId);
-  const effects = writerPin(effectWriter, projectId);
+  const assignment = pinAdmin(assignmentWriter, projectId, 'datastore');
+  const effects = pinAdmin(effectWriter, projectId, 'datastore');
   const reads = bindDirectReaders({ projectId, reader, effectAuditor }, () => {
     runtime();
     assignment();

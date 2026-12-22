@@ -1,0 +1,196 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { randomBytes } = require('node:crypto');
+const { EventEmitter } = require('node:events');
+const { readFileSync } = require('node:fs');
+const { createRequire } = require('node:module');
+const { Readable } = require('node:stream');
+const test = require('node:test');
+const { compileFunction } = require('node:vm');
+const { createCatalystEffects, TABLE } = require('../sales-demo/catalyst-effects');
+const { createDirectSettlementIdentity } = require('../sales-demo/development-job/terminal-identity');
+const { catalystSender, mailTarget } = require('../sales-demo/demo-fixture');
+const { terminalFixture } = require('../sales-demo/terminal-fixture');
+const { directVisit } = require('./visit');
+const { prepareSettlement } = require('./terminal-job');
+const { fixture, finalNumber, disputed } = require('./test-fixture');
+const { hostKeys } = require('./wire-fixture');
+
+// Keep the real handler, Job checks, independent queries, two Call reads
+// and multipart sender. Substitute provider I/O locally to each instance.
+function load(path, imports, runtime, now) {
+  const file = require.resolve(path);
+  const local = createRequire(file);
+  const mod = {};
+  compileFunction(readFileSync(file, 'utf8'), ['module', 'require', 'process', 'Date'])(
+    mod, name => Object.hasOwn(imports, name) ? imports[name] : local(name), runtime, { now });
+  return mod.exports;
+}
+
+function mount(f = fixture()) {
+  const { db, state } = f;
+  const { release, accountSid, plan } = directVisit(f.options);
+  const { visitKey, opensAt, expiresAt } = plan.route;
+  const { enabled, mode, mailFrom, qaMailbox, now, ...assignment } = f.delivery;
+  const id = terminalFixture(opensAt, assignment.selector.projectId);
+  const { job, env, ready, context } = id.options;
+  env.SYLVARA_DIRECT_SETTLE = 'enabled';
+  const runtime = { env, versions: { node: '24.24.0' } };
+  for (const row of [id.meta, id.scheduler]) row.target_details.target_name = 'demo_direct_settle';
+  context.closeWithFailure = () => 'held';
+  context.closeWithSuccess = () => 'accepted';
+  const binding = { projectId: id.binding.projectId, origin: 'https://demo.development.catalystserverless.com',
+    sourceRevision: 'a'.repeat(40) };
+  const mail = Object.freeze({ ...mailTarget, mailFrom, qaMailbox, visitKey, opensAt, expiresAt,
+    dataCenter: 'US', environment: 'Development', connectionLinkName: 'synthetic_link',
+    scope: 'ZohoCatalyst.email.CREATE', retries: 0, senderVerified: true, domainVerified: true, builtIn: true });
+  const effectAuditor = { ...db.options.auditor, credential: { ...assignment.reader.credential } };
+  const input = { ...assignment, release, accountSid, effectAuditor, mail, callReader: Object.freeze(hostKeys().reader),
+    origin: binding.origin, sourceRevision: binding.sourceRevision, job: Object.freeze({ ...id.binding, expiresAt }) };
+  const counts = { resolved: 0, clients: 0, reads: 0, grants: 0, posts: 0 };
+  const source = { loadPrivateSource(target) {
+    assert.equal(target, 'demo_direct_settle');
+    return { binding, host: { resolveSettlement(...args) {
+      assert.equal(args.length, 0);
+      counts.resolved++;
+      return Object.freeze({ ...input });
+    } } };
+  } };
+  const scheduler = id.app;
+  scheduler.config.projectKey = 'synthetic';
+  const admin = { config: { ...scheduler.config }, authenticateRequest: assert.fail };
+  const writer = { ...admin, credential: { ...scheduler.credential }, datastore: assert.fail };
+  const sender = { ...admin, credential: { ...scheduler.credential }, connections: () => ({
+    async getConnectionCredentials(name) {
+      counts.grants++;
+      assert.equal(name, mail.connectionLinkName);
+      await state.duringLookup?.();
+      return { headers: { Authorization: 'Zoho-oauthtoken ' + randomBytes(16).toString('hex') }, parameters: {} };
+    },
+  }) };
+  const sdk = { initialize(host, options) {
+    assert.equal(host.headers, context.headers);
+    assert.deepEqual(options, { scope: 'admin' });
+    return [scheduler, writer, sender][counts.clients++];
+  } };
+  const store = { TABLE, createCatalystEffects(options, insert, current) {
+    assert.equal(insert, undefined);
+    assert.equal(options.writer.app, writer);
+    return createCatalystEffects(options, async (target, row, beforeWrite) => {
+      await state.duringInsert?.(row.KIND);
+      assert.equal(beforeWrite(), true);
+      return db.insert(db.options.writer, row);
+    }, current);
+  } };
+  const http = { request(url, init, receive) {
+    const req = new EventEmitter();
+    req.end = body => {
+      counts.posts++;
+      const fake = catalystSender({}, data => {
+        state.sent = data;
+        if (state.lost) return req.emit('error', new Error('Synthetic lost reply'));
+        const bytes = Buffer.from(JSON.stringify({ status: 'success', data }));
+        receive(Object.assign(Readable.from([bytes]), { statusCode: 200,
+          headersDistinct: { 'content-type': ['application/json'] } }));
+      });
+      fake.fetch(String(url), { ...init, body }).catch(error => req.emit('error', error));
+    };
+    return req;
+  } };
+  const transport = load('../sales-demo/development-mail-transport',
+    { 'node:https': http, './catalyst-insert': { developmentSdkReady: ready } }, runtime, now);
+  const roles = load('../sales-demo/direct-mail-roles', { './development-mail-transport': transport }, runtime, now);
+  const direct = load('../sales-demo/direct-delivery', { './direct-mail-roles': roles }, runtime, now);
+  const visit = load('./visit-context', { '../sales-demo/direct-delivery': direct }, runtime, now);
+  const entry = load('../sales-demo/development-job/direct-settle-entry', {
+    'zcatalyst-sdk-node': sdk, '../development-private-source': source, '../catalyst-effects': store,
+    './terminal-identity': { createDirectSettlementIdentity: options =>
+      createDirectSettlementIdentity({ ...options, env, ready, now, version: runtime.versions.node }) },
+    '../../direct-voice/visit-context': visit,
+    '../../direct-voice/terminal-job': { prepareSettlement(options, reader, notification) {
+      return prepareSettlement(options, reader, notification, (url, init) => {
+        counts.reads++;
+        assert.equal(init.method, 'GET');
+        const call = f.voiceOptions().readCall(url.slice(-39, -5));
+        return Object.defineProperty(Response.json(call), 'url', { value: url });
+      });
+    } },
+  }, runtime, now);
+  return { f, runtime, input, counts, writer, sender, id, invoke: () => entry(job, context) };
+}
+
+async function completed() {
+  const f = fixture();
+  await f.corrected();
+  await f.close();
+  await f.hangup();
+  return f;
+}
+
+test('the dedicated handler spends one Job and sends only the independently confirmed callback', async () => {
+  const { f, counts, id, invoke } = mount(await completed());
+  assert.equal(await invoke(), 'accepted');
+  assert.equal(id.state.reads.length, 5);
+  assert.deepEqual(counts, { resolved: 1, clients: 3, reads: 2, grants: 1, posts: 1 });
+  assert.ok(f.state.sent.content.includes(finalNumber) && !f.state.sent.content.includes(disputed));
+  assert.equal(await invoke(), 'held');
+  assert.equal(counts.resolved, 1);
+  assert.equal(f.count('request'), 1);
+  assert.equal(f.count('submission'), 1);
+  assert.equal(f.count('alias_arrival'), 0);
+});
+
+test('disabled, local, stale or legacy Job settings cannot select a direct visit', async () => {
+  for (const change of [
+    m => { delete m.runtime.env.SYLVARA_DIRECT_SETTLE; },
+    m => { m.runtime.env.X_ZOHO_CATALYST_ENVIRONMENT = 'Production'; },
+    m => { m.runtime.versions.node = '24.19.0'; },
+    m => { m.runtime.env.X_ZOHO_CATALYST_IS_LOCAL = 'true'; },
+    m => { m.id.scheduler.target_details.target_name = 'demo_terminal_check'; },
+    m => { m.input.release = 'f'.repeat(64); },
+    m => { m.input.sourceRevision = 'b'.repeat(40); },
+    m => { m.input.controller = {}; },
+    m => { m.input.effectAuditor.credential = m.input.reader.credential; },
+    m => { m.input.mail = Object.freeze({ ...m.input.mail, visitKey: 'b'.repeat(64) }); },
+    m => { m.input.job = Object.freeze({ ...m.input.job, expiresAt: m.input.job.expiresAt - 1 }); },
+  ]) {
+    const m = mount();
+    const initial = m.f.db.rows.size;
+    change(m);
+    assert.equal(await m.invoke(), 'held');
+    assert.equal(m.f.db.rows.size, initial);
+    assert.equal(m.counts.reads + m.counts.grants + m.counts.posts, 0);
+  }
+});
+
+test('SDK scope changes at the last write or Mail check close the handler before the effect', async () => {
+  for (const stage of ['writer', 'reader', 'sender', 'switch', 'scheduler']) {
+    const { f, counts, input, writer, sender, runtime, id, invoke } = mount(await completed());
+    if (stage === 'writer') f.state.duringInsert = kind => {
+      if (kind === 'request') writer.datastore = () => {};
+    };
+    f.state.duringLookup = () => {
+      if (stage === 'reader') input.effectAuditor.credential = input.reader.credential;
+      if (stage === 'sender') sender.credential.getCurrentUserType = () => 'user';
+      if (stage === 'switch') delete runtime.env.SYLVARA_DIRECT_SETTLE;
+      if (stage === 'scheduler') id.record.job_status = 'CANCELLED';
+    };
+    assert.equal(await invoke(), 'held', stage);
+    assert.equal(f.count('request'), stage === 'writer' ? 0 : 1, stage);
+    assert.equal(counts.grants, stage === 'writer' ? 0 : 1, stage);
+    assert.equal(counts.posts + f.count('submission'), 0, stage);
+  }
+});
+
+test('an ambiguous Mail response leaves one spent claim after a cold restart', async () => {
+  const { f, counts, invoke } = mount(await completed());
+  f.state.lost = true;
+  assert.equal(await invoke(), 'held');
+  assert.equal(counts.posts, 1);
+  const cold = mount(f);
+  assert.equal(await cold.invoke(), 'held');
+  assert.equal(cold.counts.reads + cold.counts.posts, 0);
+  assert.equal(f.count('notification'), 1);
+  assert.equal(f.count('alias_arrival'), 0);
+});

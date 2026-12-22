@@ -33,6 +33,98 @@ authenticated alias observation supports “Received by Sylvara” for the demo
 mailbox alone. A dedicated receipt requires one matching original message.
 Neither path verifies an office acknowledgment or human follow-up.
 
+## Private Development packages
+
+For a separately approved internal visit, use these two builds for the direct call path. Neither package has an automatic trigger.
+Keep the historical call packages off this visit. Use the same reviewed
+source as the [operator](direct-operator.md) and [authority](../direct-voice/development-authority.md).
+
+| Build choice | Deployment target | Allowed capability |
+| --- | --- | --- |
+| [demo_direct_settle](development-job/direct-settle-entry.js) | Dedicated Function Job of that name | Read the original two carrier Calls, verify closure, preserve one request and attempt one approved alias submission. |
+| [demo_direct_arrival](development-direct-arrival-entry.js) | `demo_mail` on its enrolled arrival path | Authenticate the narrow signed event and read back the matching receipt. No send, registration, mailbox or carrier client. |
+
+These are independent roles. The arrival package replaces a receiver at
+the **same** mount. It must never run alongside registration, the challenge
+or the older receiver. Identify the installed archive, route, signing
+enrollment, all consumers and a verified restoration path first. If the
+mount still serves another workflow, withhold installation. Keep the
+approved sender and alias destination fixed throughout the visit.
+
+Run the [isolated builder](../scripts/build-demo-job.py) from the runtime
+root, using the reviewed commit and offline dependency cache. Keep each
+binding, reviewed private module and unused output under the checkout's
+ignored `.codex-tmp`. No private settings belong in the command line.
+
+```powershell
+python -B scripts/build-demo-job.py --worker demo_direct_settle --binding $jobBinding --output $jobZip
+python -B scripts/build-demo-job.py --worker demo_direct_arrival --binding $arrivalBinding --output $arrivalZip
+```
+
+Each binding names its own build choice as `target`, the exact Development
+`origin` and `projectId`, reviewed `sourceRevision` and the `hostSha256`
+of `.codex-tmp/<target>/private-worker.js`. Check each private implementation
+and its provider permissions separately. The builder verifies the public
+inputs against the commit, checks the private file and smoke-tests the
+public package before adding private material. It cannot establish
+provider permissions or verify native delivery.
+
+Both modules resolve one exact release, selector, approved business and
+policy fingerprints. They must supply the original visit and effect
+readers with separate restricted identities, plus independent current
+approval, spoken correction and connected-time evidence. Never hand the
+resolver invocation credentials or select a visit using incoming fields,
+a timestamp, the current screen or a fallback company.
+
+### One settlement
+
+Require the frozen `resolveSettlement()` result described by the Job
+entry. Bind the scheduler pool, function ID, unique Job name, visit window,
+read-only carrier role and original Mail approval. The Job creates its
+own scheduler, effect writer and managed Mail clients from the verified
+invocation. These distinct SDK objects can share provider authority.
+Qualify the underlying rights independently. Never give this Job a
+disconnect key, inbound signing secret, Live role or inbox access.
+
+Leave `SYLVARA_DIRECT_SETTLE` unset. Only after separate approval of the
+Job, one submission and its downstream effects may it equal `enabled`.
+Confirm the Link and approval first. Allow one immediate `settle_visit`
+invocation with zero retries and no callback. Reserve the whole window
+for the original Job. Include polling, evidence checks, effect inserts,
+two Call GETs and five executing-Job reads in the approved budget.
+Verify the original settlement owner before authorizing the inbound test.
+
+The first owner spends the settlement slot before polling. The Job checks
+its running state again after terminal evidence arrives, at the request
+write, before notification and after managed credential lookup. A cold
+process cannot retry a spent slot. If a read, claim, acknowledgment or
+submission is uncertain, inspect the original rows independently. Do not
+submit a replacement Job or infer receipt from a successful return.
+
+### One alias receipt
+
+Leave `SYLVARA_DIRECT_ARRIVAL` unset outside the approved receipt window.
+The separate `resolveDirectArrival()` must bind the original release, the
+qualified enrollment and a third restricted enrollment reader. Verify
+the actual [outgoing webhook](https://www.zoho.com/mail/help/dev-platform/webhook.html)
+uses all approved recipient, sender and subject filters together and the
+limited data option. Confirm the exact signed bytes and field types in an
+authorized challenge before enabling the arrival role with `enabled`.
+Never broaden the rule to diagnose missing evidence. The receiving
+function has no authority to register a rule or send a challenge.
+
+Check the signed event against the original envelope and observation
+time. Read back the single stored arrival through the independent reader.
+Refresh the original tablet. Test a late receipt during a different visit,
+a repeated event, a changed reader and withdrawal during insert. Keep
+provider acceptance, receipt, human acknowledgment and follow-up separate.
+
+To contain either role, block new invocations, withdraw the private
+enablement and verify pending effects independently. Contain the line
+and confirm phone handling separately. Restore the previous reviewed
+receiver only after checking the enrollment and authorization again.
+Keep all claimed operations, unresolved results and original evidence.
+
 ## Verification and containment
 
 Run `node --test direct-delivery.test.js` here with the repository's pinned

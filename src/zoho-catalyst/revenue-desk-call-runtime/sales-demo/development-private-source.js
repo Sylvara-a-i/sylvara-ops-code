@@ -10,6 +10,8 @@ const targets = new Map([
   ['demo_assign_visit', ['resolveAssignment']],
   ['demo_voice', ['resolveVoice']],
   ['demo_terminal_check', ['resolveVoice']],
+  ['demo_direct_settle', ['resolveSettlement']],
+  ['demo_direct_arrival', ['resolveDirectArrival']],
   ['demo_call_watch', ['resolveVoice']],
   ['demo_mail_challenge', ['currentChallenge', 'readCandidate']],
   ['demo_mail_arrival', ['resolveArrival']],

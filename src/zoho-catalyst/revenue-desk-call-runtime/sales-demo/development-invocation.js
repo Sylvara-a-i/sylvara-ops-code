@@ -52,6 +52,24 @@ function invocationAdmin(host, projectId, initialize) {
   return app;
 }
 
+// SDK configuration and methods are mutable. Keep the original writer
+// or managed connection bound through the last check before each effect.
+function pinAdmin(app, projectId, service, environment = 'Development') {
+  check(['datastore', 'connections'].includes(service) && !types.isProxy(app) && !types.isProxy(app.credential));
+  const { config, credential, authenticateRequest } = app;
+  const method = app[service];
+  const { getCurrentUser, getCurrentUserType } = credential;
+  check(['Development', 'development'].includes(environment)
+    && Object.isFrozen(config) && typeof method === 'function' && typeof authenticateRequest === 'function');
+  return function current() {
+    check(app.config === config && config.projectId === projectId && config.environment === environment
+      && app.credential === credential && app[service] === method
+      && app.authenticateRequest === authenticateRequest && credential.strictScope === true
+      && credential.getCurrentUser === getCurrentUser && credential.getCurrentUserType === getCurrentUserType
+      && credential.getCurrentUser() === 'admin' && credential.getCurrentUserType() === 'admin');
+  };
+}
+
 // Recheck after the stream ends. Reuse the scoped client instead of
 // opening the default SDK app on an unfiltered request.
 function callbackReader(req, origin, projectId, invocation, app) {
@@ -61,4 +79,4 @@ function callbackReader(req, origin, projectId, invocation, app) {
   };
 }
 
-module.exports = { callbackHost, callbackReader, invocationAdmin };
+module.exports = { callbackHost, callbackReader, invocationAdmin, pinAdmin };
