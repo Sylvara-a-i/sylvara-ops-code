@@ -5,7 +5,8 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { installOfflineGuard } = require('../../../../revenue-desk-release/test/helpers/offline-guard');
 const guard = installOfflineGuard();
-const { queryClientPortalCallCandidates, queryClientReport, queryClientCallDetails, isClientCallDetails, reportToCsv } = require('../lib/reporting');
+const { queryClientPortalCallCandidates, queryClientPortalConversationCandidate, queryClientReport,
+  queryClientCallDetails, isClientCallDetails, reportToCsv } = require('../lib/reporting');
 const { callFact, opaqueKeys, normalizeFactTimestamps } = require('../lib/analytics-outbox');
 const { runtimeFixture, invoke, payloadInbound, eventPayload } = require('./runtime-fixture');
 
@@ -214,6 +215,55 @@ test('portal candidates contain only bounded minimized rows with immutable confi
     assert.equal(Object.isFrozen(value), true);
   }
   assert.equal(isClientCallDetails(candidates), false);
+});
+
+test('a selected conversation candidate uses one canonical snapshot without revealing private detail', async () => {
+  for (const sensitive of [true, false]) {
+    const fixture = runtimeFixture();
+    const inbound = await invoke(fixture.listener, { url: '/retell/inbound',
+      payload: payloadInbound('A'), env: fixture.env });
+    assert.equal(inbound.status, 200);
+    const send = async event => {
+      const result = await invoke(fixture.listener, { url: '/retell/events',
+        payload: eventPayload(event, 'delayed_analysis', inbound.body.call_inbound.metadata, 'A',
+          { sensitive_data_detected: sensitive, bookable_opportunity: true,
+            office_follow_up_required: true, workflow_failure_code: null, workflow_failure_text: null }),
+        env: fixture.env, signatureTimestamp: fixture.clock.value });
+      assert.equal(result.status, 200);
+      assert.deepEqual(fixture.workerErrors, []);
+    };
+    fixture.clock.value += 61_000;
+    await send('call_ended');
+    const pending = await readPortalCandidates(fixture);
+    const { callKey } = pending.items[0];
+    const read = key => queryClientPortalConversationCandidate(fixture.store, fixture.config,
+      'client_A', 'deployment_A', fixture.clock.value + 10, key);
+    assert.equal(fixture.store.rows.get('RevenueDeskCalls')[0].PROCESSING_STATE, 'AwaitingAnalysis');
+    assert.deepEqual(await read(callKey), { ...pending, detail: null });
+
+    fixture.clock.value += 1_000;
+    await send('call_analyzed');
+    const list = await readPortalCandidates(fixture);
+    assert.equal(list.items[0].callKey, callKey);
+    assert.ok(Date.parse(list.items[0].endedAt) <= Date.parse(list.watermark));
+    assert.ok(Date.parse(list.watermark) <= Date.parse(list.observedAt));
+    const original = fixture.store.query.bind(fixture.store);
+    let reads = 0;
+    fixture.store.query = (...args) => {
+      if (args[0] === fixture.config.tables.CANONICAL_CALL_TABLE) reads++;
+      return original(...args);
+    };
+    const { detail, ...unchanged } = await read(callKey);
+    assert.deepEqual(unchanged, list);
+    assert.equal(reads, 1);
+    assert.deepEqual(detail, { callKey, clientId: list.clientId, deploymentId: list.deploymentId,
+      configurationVersion: list.configurationVersion, sourceRevision: list.sourceRevision,
+      sourceVersion: fixture.store.rows.get('RevenueDeskCalls')[0].CALL_VERSION,
+      handled: true, analysisComplete: true, contentWithheld: sensitive });
+    assert.equal(Object.isFrozen(detail), true);
+    assert.equal((await read('0'.repeat(64))).detail, null);
+    await assert.rejects(read(null));
+  }
 });
 
 test('portal candidates preserve unhandled attempts, null ends and deterministic ordering', async () => {

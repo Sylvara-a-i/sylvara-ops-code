@@ -2,11 +2,13 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { prepareCompanyCallsPage, prepareFilteredCompanyCallsPage,
-  prepareReleasedReportsPage } = require("../company-call-report-projection");
+  prepareReleasedReportsPage, prepareReviewedConversationRead, verifyReviewedConversationReadBytes } =
+  require("../company-call-report-projection");
 const ERROR = /^Invalid company call\/report projection evidence$/;
 
 function fixture(resource = "calls", suffix = "a") {
@@ -55,6 +57,135 @@ function frozen(value) {
     for (const child of Object.values(value)) frozen(child);
   }
 }
+
+const syntheticBytes = () => Buffer.from([7, 41, 19, 83]);
+
+function conversation(suffix = "a") {
+  const f = fixture("calls", suffix);
+  const target = f.evidence.items[0];
+  target.endedAt = "2026-10-12T10:01:00.000Z";
+  target.outcome = "potential_job";
+  f.input = { Account: f.input.Account, callKey: target.callKey };
+  const { clientId, deploymentId, configurationVersion, sourceRevision, observedAt } = f.evidence;
+  const selected = { callKey: target.callKey, clientId, deploymentId, configurationVersion, sourceRevision,
+    sourceVersion: 3 };
+  f.evidence.detail = { ...selected, handled: true, analysisComplete: true, contentWithheld: false };
+  f.trusted.conversationView = { ...selected, environment: f.evidence.environment,
+    organizationId: f.evidence.organizationId, observedAt, complete: true,
+    principalId: f.trusted.company.principalId, creatorAccountId: f.input.Account,
+    crmAccountId: f.trusted.company.contact.accountId, operation: "calls.conversation.view",
+    active: true, revision: "view-1", consent: "retention_and_company_view", review: "released", coverage: "complete",
+    reviewedAt: "2026-10-12T10:05:00.000Z", validUntil: "2026-10-13T00:00:00.000Z",
+    retentionUntil: "2026-10-14T00:00:00.000Z", sha256: createHash("sha256").update(syntheticBytes()).digest("hex") };
+  return f;
+}
+const planView = f => prepareReviewedConversationRead(f.input, f.trusted, f.evidence, f.policy);
+const viewError = error => error instanceof TypeError && ERROR.test(error.message);
+
+test("conversation view matches an exact company and a reviewed version without changing lists", () => {
+  const a = conversation("a"), b = conversation("b");
+  for (const f of [a, b]) {
+    const plan = planView(f);
+    assert.equal(plan.callKey, f.input.callKey);
+    assert.equal(plan.sha256, f.trusted.conversationView.sha256);
+    assert.equal(plan.operation, "calls.conversation.view");
+    assert.equal(plan.clientId, f.trusted.sourceBinding.clientId);
+    assert.doesNotMatch(JSON.stringify(plan), /text|transcript|recording|url|intent|summary|phone/i);
+    frozen(plan);
+    denied(f);
+  }
+  for (const mutate of [
+    f => { f.input.Account = b.input.Account; },
+    f => { f.trusted.conversationView = b.trusted.conversationView; },
+    f => { f.evidence.detail = b.evidence.detail; },
+    f => { f.evidence = b.evidence; },
+    f => { f.evidence.items[1] = b.evidence.items[1]; },
+  ]) {
+    const f = conversation();
+    mutate(f);
+    assert.throws(() => planView(f), viewError);
+  }
+});
+
+test("conversation view denies missing, withheld, unreviewed or unconsented content", () => {
+  for (const mutate of [
+    f => { delete f.trusted.conversationView; },
+    f => { f.trusted.readGrant.active = false; },
+    f => { f.trusted.conversationView.operation = "calls.read"; },
+    f => { f.trusted.conversationView.active = false; },
+    f => { f.trusted.conversationView.consent = "withdrawn"; },
+    f => { f.trusted.conversationView.coverage = "partial"; },
+    f => { f.trusted.conversationView.review = "pending"; },
+    f => { f.trusted.conversationView.validUntil = f.policy.asOf; },
+    f => { f.trusted.conversationView.retentionUntil = f.policy.asOf; },
+    f => { f.trusted.conversationView.observedAt = "2026-10-12T11:00:00.000Z"; },
+    f => { f.trusted.conversationView.observedAt = f.policy.asOf; },
+    f => { f.trusted.conversationView.reviewedAt = "2026-10-12T09:00:00.000Z"; },
+    f => { f.trusted.conversationView.sha256 = ""; },
+    f => { f.evidence.complete = false; },
+    f => { f.evidence.detail = null; },
+    f => { f.evidence.detail.handled = false; },
+    f => { delete f.evidence.detail.analysisComplete; },
+    f => { f.evidence.detail.analysisComplete = false; },
+    f => { f.evidence.detail.contentWithheld = true; },
+    f => { f.evidence.detail.sourceVersion++; },
+    f => { f.evidence.items[0].outcome = "sensitive_data_ended"; },
+    f => { f.evidence.items[0].outcome = "configuration_failure"; },
+    f => { f.evidence.items[0].endedAt = null; },
+    f => { f.input.callKey = f.evidence.items[1].callKey; },
+    f => { f.input.operation = "calls.read"; },
+    f => { f.evidence.detail.text = "forbidden"; },
+    f => { f.evidence = null; },
+    f => { f.trusted.sourceBinding = null; },
+  ]) {
+    const f = conversation();
+    mutate(f);
+    assert.throws(() => planView(f), viewError);
+  }
+});
+
+test("conversation view rechecks the selected digest, revocation and correction after a delayed read", () => {
+  const initial = conversation(), plan = planView(initial);
+  const fresh = (suffix = "a") => {
+    const f = conversation(suffix);
+    f.evidence.observedAt = f.trusted.observedAt = f.trusted.conversationView.observedAt =
+      f.policy.asOf = "2026-10-12T12:00:31.000Z";
+    return f;
+  };
+  const finish = (f, started = planView(initial), bytes = syntheticBytes()) => verifyReviewedConversationReadBytes(
+    started, bytes, f.input, f.trusted, f.evidence, f.policy);
+  assert.throws(() => finish(initial), viewError);
+  assert.throws(() => finish(fresh(), structuredClone(plan)), viewError);
+  assert.throws(() => finish(fresh("b")), viewError);
+  for (const value of [plan.sha256, Buffer.alloc(0), Buffer.alloc(4), new Uint8Array(syntheticBytes()),
+    Buffer.from(new SharedArrayBuffer(4)), Buffer.alloc(2 * 1024 * 1024 + 1)]) {
+    const started = planView(initial);
+    assert.throws(() => finish(fresh(), started, value), viewError);
+    assert.throws(() => finish(fresh(), started), viewError);
+  }
+  for (const mutate of [
+    f => { f.trusted.conversationView.consent = "withdrawn"; },
+    f => { f.trusted.conversationView.revision = "view-2"; },
+    f => { f.trusted.conversationView.active = false; },
+    f => { f.trusted.conversationView.observedAt = plan.checkedAt; },
+    f => { f.trusted.conversationView.retentionUntil = f.policy.asOf; },
+    f => { f.trusted.sourceBinding.revision = "changed"; },
+    f => { f.evidence.items[0].outcome = "spam"; },
+    f => { f.evidence.detail.sourceVersion = f.trusted.conversationView.sourceVersion = 4; },
+    f => { f.trusted.conversationView.sha256 = "e".repeat(64); },
+    f => { f.evidence.detail.contentWithheld = true; },
+    f => { f.evidence.detail.analysisComplete = false; },
+  ]) {
+    const f = fresh();
+    mutate(f);
+    assert.throws(() => finish(f), viewError);
+  }
+  const original = syntheticBytes(), copy = finish(fresh(), plan, original);
+  original.fill(0);
+  assert.deepEqual(copy, syntheticBytes());
+  assert.notEqual(copy.buffer, original.buffer);
+  assert.throws(() => finish(fresh(), plan), viewError);
+});
 
 function filteredFixture() {
   const f = fixture();

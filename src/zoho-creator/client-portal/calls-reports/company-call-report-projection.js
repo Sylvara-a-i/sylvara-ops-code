@@ -4,8 +4,9 @@ const { createHash } = require("node:crypto");
 const { assertCompanyIdentity } = require("../company-settings-requests/service-area-request-contract");
 const continuations = new WeakMap();
 const reportReads = new WeakMap();
+const conversationReads = new WeakMap();
 // Same maximum as the existing immutable report-delivery storage reader.
-const MAX_REPORT_BYTES = 2 * 1024 * 1024;
+const MAX_PRIVATE_BYTES = 2 * 1024 * 1024;
 const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
 const byteLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength").get;
 const byteOffset = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteOffset").get;
@@ -99,11 +100,14 @@ function callFilters(value) {
 function project(resource, input, trusted, evidence, policy, mode = "list") {
   try {
     const withPreference = mode === "preferred", withCallFilters = mode === "filtered", withRead = mode === "read";
+    const withConversation = mode === "conversation";
     const withEntitlement = withPreference || withRead;
-    const request = record(input, withRead ? ["Account", "reportKey", "operation"] :
+    const request = record(input, withConversation ? ["Account", "callKey"] :
+      withRead ? ["Account", "reportKey", "operation"] :
       ["Account", "limit", "cursor", ...(withPreference ? ["preference"] : []),
       ...(withCallFilters ? ["filters"] : [])]);
-    if (withRead) {
+    if (withConversation) hash(request.callKey);
+    else if (withRead) {
       id(request.reportKey);
       if (!["reports.view", "reports.download"].includes(request.operation)) deny();
     } else if (!Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > 100) deny();
@@ -122,7 +126,7 @@ function project(resource, input, trusted, evidence, policy, mode = "list") {
       return r;
     }
     const t = receipt(trusted, ["company", "readGrant", "sourceBinding", "reportGrants",
-      ...(withEntitlement ? ["reportEntitlement"] : [])]);
+      ...(withEntitlement ? ["reportEntitlement"] : []), ...(withConversation ? ["conversationView"] : [])]);
     const accountId = assertCompanyIdentity(t.company, request.Account);
     const crmAccountId = t.company.contact.accountId;
     // Also reject aliases of the canonical CRM account in the complete mapping.
@@ -151,7 +155,7 @@ function project(resource, input, trusted, evidence, policy, mode = "list") {
     }
 
     if (t.sourceBinding === null) {
-      if (withRead || evidence !== null || t.reportGrants !== null || request.cursor !== null) deny();
+      if (withRead || withConversation || evidence !== null || t.reportGrants !== null || request.cursor !== null) deny();
       return freeze({ state: "unknown", sourceState: "unknown", observedAt: authorityObservedAt,
         watermark: null, items: null, hasMore: false, nextCursor: null });
     }
@@ -181,12 +185,12 @@ function project(resource, input, trusted, evidence, policy, mode = "list") {
     }
     reportGrants.sort((a, b) => compare(a.reportKey, b.reportKey) || compare(a.operation, b.operation));
     if (evidence === null) {
-      if (withRead || request.cursor !== null) deny();
+      if (withRead || withConversation || request.cursor !== null) deny();
       return freeze({ state: "unknown", sourceState: "unknown", observedAt: authorityObservedAt,
         watermark: null, items: null, hasMore: false, nextCursor: null });
     }
     const source = receipt(evidence, ["snapshotId", "watermark", "sourceRevision", "clientId", "deploymentId",
-      "configurationVersion", "items"]);
+      "configurationVersion", "items", ...(withConversation ? ["detail"] : [])]);
     owner(source);
     id(source.snapshotId);
     if (source.sourceRevision !== binding.sourceRevision) deny();
@@ -227,6 +231,38 @@ function project(resource, input, trusted, evidence, policy, mode = "list") {
       return r;
     });
     const key = resource === "calls" ? "callKey" : "reportKey";
+    if (withConversation) {
+      const target = rows.find(c => c.callKey === request.callKey);
+      if (!target?.endedAt || ["sensitive_data_ended", "configuration_failure"].includes(target.outcome)) deny();
+      const selected = ["callKey", "clientId", "deploymentId", "configurationVersion", "sourceRevision", "sourceVersion"];
+      const detail = record(source.detail, [...selected, "handled", "analysisComplete", "contentWithheld"]);
+      owner(detail);
+      if (detail.callKey !== target.callKey || detail.sourceRevision !== binding.sourceRevision ||
+          !Number.isSafeInteger(detail.sourceVersion) || detail.sourceVersion < 1 ||
+          detail.handled !== true || detail.analysisComplete !== true || detail.contentWithheld !== false) deny();
+      // calls.read covers the list only. Require a separate, current decision
+      // for the exact reviewed, company-visible revision of this call.
+      const view = receipt(t.conversationView, [...selected, "principalId", "creatorAccountId",
+        "crmAccountId", "operation", "active", "revision", "consent", "review", "reviewedAt", "coverage",
+        "validUntil", "retentionUntil", "sha256"]);
+      id(view.revision); hash(view.sha256);
+      if (selected.some(k => view[k] !== detail[k]) || view.principalId !== t.company.principalId ||
+          view.creatorAccountId !== accountId || view.crmAccountId !== crmAccountId ||
+          view.operation !== "calls.conversation.view" || view.active !== true ||
+          view.consent !== "retention_and_company_view" || view.review !== "released" || view.coverage !== "complete" ||
+          instant(view.observedAt) > instant(t.observedAt) ||
+          instant(view.reviewedAt) < instant(target.endedAt) || instant(view.reviewedAt) > instant(view.observedAt) ||
+          instant(view.validUntil) <= asOf || instant(view.retentionUntil) <= asOf) deny();
+      const { observedAt, ...stableView } = view;
+      const plan = freeze({ method: "GET", resource: "reviewed-conversation", operation: view.operation,
+        environment: p.expectedEnvironment, organizationId: p.expectedOrganizationId,
+        clientId: binding.clientId, deploymentId: binding.deploymentId, configurationVersion: binding.configurationVersion,
+        sourceRevision: binding.sourceRevision, callKey: target.callKey,
+        sourceVersion: detail.sourceVersion, revision: view.revision, sha256: view.sha256, checkedAt: p.asOf,
+        observedAt: new Date(Math.min(instant(t.observedAt), instant(source.observedAt), instant(observedAt))).toISOString() });
+      conversationReads.set(plan, digest([p.maxAgeMs, identity, binding, target, stableView]));
+      return plan;
+    }
     rows.sort((a, b) => compare(a[key], b[key]));
     function permitted(row, operation) {
       return reportGrants.some(g => g.reportKey === row.reportKey && g.operation === operation && g.active &&
@@ -324,6 +360,40 @@ function prepareReleasedReportRead(input, trusted, evidence, policy) {
   return project("reports", input, trusted, evidence, policy, "read");
 }
 
+function prepareReviewedConversationRead(input, trusted, evidence, policy) {
+  return project("calls", input, trusted, evidence, policy, "conversation");
+}
+
+// The protected reader obtains fresh authority after fetching the reviewed
+// copy. Each attempt consumes its plan, including a revoked or failed read.
+function verifyReviewedConversationReadBytes(plan, bytes, input, trusted, evidence, policy) {
+  try {
+    const initial = conversationReads.get(plan);
+    if (!initial) deny();
+    conversationReads.delete(plan);
+    const current = prepareReviewedConversationRead(input, trusted, evidence, policy);
+    if (conversationReads.get(current) !== initial || instant(current.observedAt) <= instant(plan.checkedAt)) deny();
+    return copyVerifiedBytes(bytes, current.sha256);
+  } catch { deny(); }
+}
+
+function copyVerifiedBytes(bytes, expectedSha256) {
+  if (!Buffer.isBuffer(bytes) || Object.getPrototypeOf(bytes) !== Buffer.prototype) deny();
+  // Native accessors avoid invoking caller-owned length/buffer properties.
+  // Reject shared backing memory; copy before hashing so the returned bytes
+  // cannot subsequently change through the provider's original buffer.
+  const length = byteLength.call(bytes), buffer = backingBuffer.call(bytes);
+  if (length < 1 || length > MAX_PRIVATE_BYTES) deny();
+  arrayBufferLength.call(buffer); // Rejects SharedArrayBuffer without consulting its prototype.
+  const copy = Buffer.allocUnsafeSlow(length);
+  Uint8Array.prototype.set.call(copy, new Uint8Array(buffer, byteOffset.call(bytes), length));
+  if (createHash("sha256").update(copy).digest("hex") !== expectedSha256) {
+    copy.fill(0);
+    deny();
+  }
+  return copy;
+}
+
 // Offline completion consistency only. The protected adapter must obtain the
 // current envelopes AFTER its read and supply an honest current clock. This
 // synchronous check cannot establish that ordering or authenticate any receipt.
@@ -335,20 +405,11 @@ function verifyReleasedReportReadBytes(plan, bytes, input, trusted, evidence, po
     if (reportReads.get(current) !== initialBinding || current.operation !== plan.operation ||
         instant(current.checkedAt) < instant(plan.checkedAt) ||
         instant(current.observedAt) < instant(plan.checkedAt)) deny();
-    if (!Buffer.isBuffer(bytes) || Object.getPrototypeOf(bytes) !== Buffer.prototype) deny();
-    // Native accessors avoid invoking caller-owned length/buffer properties.
-    // Reject shared backing memory; copy before hashing so the returned bytes
-    // cannot subsequently change through the provider's original buffer.
-    const length = byteLength.call(bytes), buffer = backingBuffer.call(bytes);
-    if (length < 1 || length > MAX_REPORT_BYTES) deny();
-    arrayBufferLength.call(buffer); // Rejects SharedArrayBuffer without consulting its prototype.
-    const copy = Buffer.allocUnsafeSlow(length);
-    Uint8Array.prototype.set.call(copy, new Uint8Array(buffer, byteOffset.call(bytes), length));
-    if (createHash("sha256").update(copy).digest("hex") !== current.artifact.sha256) deny();
-    return copy;
+    return copyVerifiedBytes(bytes, current.artifact.sha256);
   } catch { deny(); }
 }
 
 module.exports = { prepareCompanyCallsPage, prepareFilteredCompanyCallsPage,
+  prepareReviewedConversationRead, verifyReviewedConversationReadBytes,
   prepareReleasedReportsPage, preparePreferredReleasedReportsPage, prepareReleasedReportRead,
   verifyReleasedReportReadBytes };
