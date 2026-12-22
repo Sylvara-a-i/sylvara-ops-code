@@ -973,6 +973,59 @@ test('cold qualification keeps the encrypted archive on the private control role
   assert.equal(await client.stop(), 'restoration_pending');
 });
 
+test('a private qualification pins one signing key for all seven carrier callbacks across cold starts', async () => {
+  const ingress = 'https://authority.example.invalid';
+  const id = () => 'webhooks_sharedkey_' + randomBytes(13).toString('hex');
+  const webhookKey = { id: id(), secret: randomBytes(32).toString('base64') };
+  const material = { ...signingMaterial(), webhookKey };
+  const shared = { writers: new Map(), rows: [], mode: 'qualification', material };
+  const { open, initial, cold, live, connect, arm, state } = setup(shared, undefined, ingress);
+  const { carrier, keys } = initial;
+  for (const other of [undefined, { ...webhookKey, id: id() }, { ...webhookKey, id: 'bad' },
+    { ...webhookKey, secret: ' '.repeat(32) }, { ...webhookKey, secret: keys.controller.secret },
+    { ...webhookKey, extra: true }]) {
+    await assert.rejects(open({ carrier: { ...carrier, webhookKey: other } }), unavailable);
+  }
+  await assert.rejects(open({ carrier: { ...carrier, authToken: material.twilio } }), unavailable);
+  assert.throws(() => fixture('a', undefined, { material, mode: 'alias' }));
+  assert.equal(state.assigned, null);
+
+  const header = 'x-twilio-webhooks-signature-settings';
+  const { endpoints, clients } = cold('mounted');
+  const legacy = setup(undefined, undefined, ingress);
+  const request = live.f.twilio('inbound', { Other: 'one + two & three' });
+  const value = request.headers.get(header);
+  for (const other of [null, value.replace(webhookKey.id, id()), value.replace('SHA256', 'SHA1'),
+    value + ',extra=unexpected', value + ', ' + value]) {
+    const headers = new Headers(request.headers);
+    if (other === null) headers.delete(header);
+    else headers.set(header, other);
+    assert.equal((await post(endpoints.carrier, { ...request, headers })).status, 403);
+  }
+  const altered = Buffer.concat([request.rawBody, Buffer.from('&Additional=changed')]);
+  assert.equal((await post(endpoints.carrier, { ...request, rawBody: altered })).status, 403);
+  const original = legacy.live.f.twilio('inbound');
+  assert.equal((await post(endpoints.carrier, original)).status, 403);
+  assert.equal(clients.size, 0);
+  const old = legacy.cold('public');
+  original.headers.set(header, value);
+  assert.equal((await post(old.endpoints.carrier, original)).status, 403);
+  assert.equal(old.clients.size, 0);
+
+  request.headers.set(header, value.replace(',', ', '));
+  assert.equal(await (await post(endpoints.carrier, request)).text(), hangup);
+  assert.equal(clients.size, 2);
+  const client = connect(cold('public'));
+  assert.equal(await client.link(), 'prepared');
+  await arm();
+  await live.dial();
+  assert.equal((await live.incoming(live.render())).status, 204);
+  await live.screen();
+  state.at = NOW + 32000;
+  await live.finishCarrier();
+  assert.equal(state.messages.length, 0);
+});
+
 test('phone-only admission pins the purpose through a cold restart and a running Job check', async () => {
   const shared = { writers: new Map(), material: signingMaterial(), rows: [], mode: 'qualification' };
   const { open, cold, initial, connect, live, arm, state, pending } =

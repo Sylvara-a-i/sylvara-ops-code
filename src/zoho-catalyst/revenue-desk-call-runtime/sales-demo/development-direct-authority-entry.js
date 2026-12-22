@@ -46,7 +46,7 @@ function destination(origin, target, channel, pathMode, initial, path) {
   const base = route.inboundWebhookUrl;
   const step = routes.find(name => url === (name === 'inbound' ? base : base + '/' + name));
   check(step);
-  const verifier = createTwilio({ ...initial.carrier, route });
+  const verifier = createTwilio({ ...initial.carrier, route }, initial.mode);
   return { url, allowed: packet => verifier.read(step, packet) !== null };
 }
 

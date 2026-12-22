@@ -46,9 +46,9 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
   const webhookId = 'msg_' + label;
   const eventId = 'evt_' + label;
   const project = secondLine ? 'proj_other' : 'proj_test';
-  const { bytes: secret, twilio: authToken, openai: webhookSecret } = material;
+  const { bytes: secret, twilio: authToken, openai: webhookSecret, webhookKey } = material;
   const mailKey = randomBytes(32);
-  const carrier = { accountSid, authToken, project,
+  const carrier = { accountSid, project, ...(webhookKey ? { webhookKey } : { authToken }),
     notice: 'https://media.example.invalid/disclose', alternative: 'https://media.example.invalid/fallback',
     maxCallSeconds: 60, ...(parentBudgetSeconds !== undefined && { parentBudgetSeconds }),
     ...(applyParentLimit !== undefined && { applyParentLimit }), ...(keypadCue !== undefined && { keypadCue }),
@@ -170,10 +170,12 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
         : { CallSid: parent, Direction: 'inbound', From: route.testCaller, To: route.receivingLine }),
       ...(progress && { CallbackSource: 'call-progress-events', SequenceNumber: '0', Timestamp: new Date(now()).toUTCString() }),
       ...fields };
-    const hmac = createHmac('sha1', carrier.authToken).update(url);
-    for (const key of Object.keys(params).sort()) hmac.update(key + params[key]);
-    return { method: 'POST', url, rawBody: Buffer.from(new URLSearchParams(params).toString()),
-      headers: new Headers({ 'content-type': 'application/x-www-form-urlencoded', 'x-twilio-signature': hmac.digest('base64') }) };
+    const hmac = webhookKey ? createHmac('sha256', webhookKey.secret) : createHmac('sha1', authToken);
+    hmac.update(url + Object.keys(params).sort().map(key => key + params[key]).join(''));
+    const headers = new Headers({ 'content-type': 'application/x-www-form-urlencoded',
+      'x-twilio-signature': hmac.digest('base64') });
+    if (webhookKey) headers.set('x-twilio-webhooks-signature-settings', 'key=' + webhookKey.id + ',algorithm=HMAC_SHA256');
+    return { method: 'POST', url, rawBody: Buffer.from(new URLSearchParams(params).toString()), headers };
   }
   const post = (step, fields, worker = voice()) => worker.twilio(step, twilio(step, fields));
   function incoming(hint = state.hint, headers = [], mediaSecurity = 'srtp') {

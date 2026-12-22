@@ -4,7 +4,8 @@ const { check } = require('../sales-demo/ledger');
 const { readBody } = require('./http-body');
 
 const maximum = 112 * 1024;
-const allowed = new Set(['content-type', 'content-length', 'x-twilio-signature',
+const twilioSettings = 'x-twilio-webhooks-signature-settings';
+const allowed = new Set(['content-type', 'content-length', 'x-twilio-signature', twilioSettings,
   'webhook-id', 'webhook-signature', 'webhook-timestamp', 'authorization']);
 const forbidden = new Set(['content-encoding', 'content-transfer-encoding', 'content-range',
   'trailer', 'upgrade', 'expect', 'x-http-method-override']);
@@ -25,12 +26,14 @@ function headersFrom(raw) {
     if (name === 'transfer-encoding') check(/^chunked$/i.test(value));
     if (name === 'connection') check(/^(?:close|keep-alive)$/i.test(value));
     if (!allowed.has(name)) continue;
-    check(value && value === value.trim() && (name === 'webhook-signature' || !value.includes(',')));
+    check(value && value === value.trim()
+      && (name === 'webhook-signature' || name === twilioSettings || !value.includes(',')));
     headers.set(name, value);
   }
   const length = headers.get('content-length');
   check(length === null || (!seen.has('transfer-encoding') && /^[1-9]\d{0,5}$/.test(length)
     && Number(length) <= maximum));
+  check(!seen.has(twilioSettings) || seen.has('x-twilio-signature'));
   check([seen.has('authorization'), seen.has('x-twilio-signature'),
     seen.has('webhook-id') || seen.has('webhook-timestamp') || seen.has('webhook-signature')].filter(Boolean).length <= 1);
   return headers;

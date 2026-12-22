@@ -5,6 +5,7 @@ const ringSeconds = 10;
 const { createHmac, timingSafeEqual } = require('node:crypto');
 const { check } = require('../sales-demo/ledger');
 const { line } = require('../sales-demo/evidence');
+const { exact } = require('../sales-demo/development-job/job-identity');
 
 const account = /^AC[a-fA-F0-9]{32}$/;
 const call = /^CA[a-fA-F0-9]{32}$/;
@@ -12,15 +13,36 @@ const routes = ['inbound', 'notice', 'choice', 'leg', 'screen', 'exit', 'closed'
 const xml = value => '<Response>' + value + '</Response>';
 const hangup = xml('<Hangup/>');
 
+// Pick a single verifier at startup. An incoming header can confirm the
+// approved key and algorithm, but it cannot select another credential.
+function signingCredential(carrier, mode) {
+  const shared = Object.hasOwn(carrier, 'webhookKey');
+  check(shared !== Object.hasOwn(carrier, 'authToken'));
+  if (!shared) {
+    const secret = carrier.authToken;
+    check(typeof secret === 'string' && /^[A-Za-z0-9_-]{32,128}$/.test(secret));
+    return { secret, algorithm: 'sha1', settings: null };
+  }
+  check(mode === 'qualification');
+  exact(carrier.webhookKey, ['id', 'secret']);
+  const { id, secret } = carrier.webhookKey;
+  check(typeof id === 'string' && /^webhooks_sharedkey_[A-Za-z0-9]{26}$/.test(id)
+    && typeof secret === 'string' && /^[!-~]{32,256}$/.test(secret));
+  return { secret, algorithm: 'sha256', settings: 'key=' + id + ',algorithm=HMAC_SHA256' };
+}
+
 // Twilio signs the public URL and *all* decoded POST fields, even ones that
 // we do not consume. Never reconstruct the URL from forwarding headers.
-function verifyPost(request, url, authToken) {
+function verifyPost(request, url, { secret, algorithm, settings }) {
   const { method, headers, rawBody } = request;
   check(method === 'POST' && request.url === url && headers instanceof Headers
     && /^application\/x-www-form-urlencoded(?:\s*;\s*charset=utf-8)?$/i.test(headers.get('content-type'))
     && Buffer.isBuffer(rawBody) && rawBody.length > 0 && rawBody.length <= 16384);
+  const supplied = headers.get('x-twilio-webhooks-signature-settings');
+  check(supplied === settings || (settings !== null && supplied === settings.replace(',', ', ')));
   const signature = headers.get('x-twilio-signature');
-  check(typeof signature === 'string' && /^[A-Za-z0-9+/]{27}=$/.test(signature));
+  check(typeof signature === 'string' && /^[A-Za-z0-9+/]+=$/.test(signature)
+    && signature.length === (settings === null ? 28 : 44));
   const fields = Object.create(null);
   const names = new Set();
   const data = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(rawBody);
@@ -35,7 +57,7 @@ function verifyPost(request, url, authToken) {
     names.add(key.toLowerCase());
     fields[key] = value;
   }
-  const mac = createHmac('sha1', authToken).update(url);
+  const mac = createHmac(algorithm, secret).update(url);
   for (const key of Object.keys(fields).sort()) mac.update(key).update(fields[key]);
   check(timingSafeEqual(Buffer.from(signature), Buffer.from(mac.digest('base64'))));
   return fields;
@@ -58,10 +80,11 @@ function progressTime(value) {
 }
 
 /** Fixed subaccount and approved notice for a single private visit. */
-function createTwilio({ route, accountSid, authToken, project, notice, alternative, keypadCue, maxCallSeconds }) {
-  check([accountSid, authToken, project].every(value => typeof value === 'string')
-    && account.test(accountSid) && /^[A-Za-z0-9_-]{32,128}$/.test(authToken)
-    && /^proj_[A-Za-z0-9_-]{1,96}$/.test(project)
+function createTwilio(carrier, mode) {
+  const { route, accountSid, project, notice, alternative, keypadCue, maxCallSeconds } = carrier;
+  const signing = signingCredential(carrier, mode);
+  check(typeof accountSid === 'string' && account.test(accountSid)
+    && typeof project === 'string' && /^proj_[A-Za-z0-9_-]{1,96}$/.test(project)
     && Number.isSafeInteger(maxCallSeconds) && maxCallSeconds > 0 && maxCallSeconds <= 900
     && route.keypadWindowMs % 1000 === 0 && route.keypadWindowMs <= 30000);
   const base = mediaUrl(route.inboundWebhookUrl);
@@ -72,7 +95,7 @@ function createTwilio({ route, accountSid, authToken, project, notice, alternati
   function read(step, request) {
     try {
       check(routes.includes(step));
-      const input = verifyPost(request, url(step), authToken);
+      const input = verifyPost(request, url(step), signing);
       check(input.AccountSid === accountSid && call.test(input.CallSid)
         && !Object.keys(input).some(key => /^recording/i.test(key)));
       if (step === 'leg' || step === 'screen') {

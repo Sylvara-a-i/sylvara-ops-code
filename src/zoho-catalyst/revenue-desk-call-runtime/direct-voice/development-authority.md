@@ -36,6 +36,28 @@ Keep the practice client and its journal independent.
    `release`, `observedAt` in Unix milliseconds and `record`, the independently
    fetched scheduler response. Keep scheduler data out of logs.
 
+### Pin the carrier signature
+
+For an isolated phone-only qualification, the private carrier binding can
+use `webhookKey` with exactly `id` and `secret`. Omit `authToken` in that
+binding. Keep the [Twilio signing key](https://www.twilio.com/docs/usage/webhooks/webhook-shared-keys)
+separate from both call API roles. Use the original secret string and
+`HMAC_SHA256`. The release binds the key identifier and algorithm. The
+existing account-token binding remains separate and accepts no shared-key
+header. Neither mode falls back to another credential.
+
+Before routing, independently check that the intended subaccount and Voice
+events support this setting. Under separate approval, test the setting on
+a private receiver with no effects. Confirm delivery and local signature
+validation independently. Verify exact URL coverage for the inbound path
+and all six child callbacks using the [rule configuration](https://www.twilio.com/docs/usage/webhooks/webhook-rules).
+Avoid account defaults. Wait for the operation to complete and read back
+the effective configuration. Confirm that the installed host preserves
+both signature headers, the public path and the original form fields.
+Suspend and drain the visit before changing keys or rules. Require a new
+review and Link after rotation. On missing or mixed signatures keep the
+line closed and reconcile the configuration before retrying.
+
 ### Verify the direct effect reader
 
 Use the restricted effects auditor against the existing unique varchar
