@@ -55,7 +55,7 @@ function createDirectVoice(options = {}, link) {
       const started = performance.now();
       check(await session.accept(signal) === 'attached' && !stopped());
       guard.current(signal);
-      control.watch(binding.callKey, began, started);
+      control.watch(binding, began, started);
       return 'attached';
     }, 'held', ingress);
     if (session && result !== 'attached') await stop();

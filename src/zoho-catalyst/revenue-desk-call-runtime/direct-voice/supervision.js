@@ -3,6 +3,7 @@
 const { check } = require('../sales-demo/ledger');
 const { TTL } = require('../sales-demo/visit-journal');
 const { watchSession } = require('./session-watch');
+const observationStages = Object.freeze(['terminal', 'ended', 'hangup', 'bridged']);
 
 // Only an exact, durable veto or a separately read suspended grant proves
 // that new workers cannot admit the original visit. Neither proves hangup.
@@ -104,10 +105,12 @@ function createSupervision({ carrier, within, guard, journal, timeoutMs, visit, 
     return stopping;
   }
 
-  async function observe(callKey, overdue, signal) {
-    const [terminal, ended, hangup, bridged] = await journal.batch(
-      ['terminal', 'ended', 'hangup', 'bridged'].map(name => [name, callKey]));
-    if (terminal && !terminal.verified) return 'stop';
+  async function observe({ callKey, session }, overdue, signal, receipts) {
+    // Local sockets read here. Split workers use only the receipts that
+    // the authority read for this action, never data from the socket host.
+    const [terminal, ended, hangup, bridged] = receipts
+      ?? await journal.batch(observationStages.map(name => [name, callKey]));
+    if (terminal && (terminal.session !== session || terminal.verified !== true)) return 'stop';
     // Late child callbacks or stale REST cannot undo a signed parent
     // disconnect. Settlement independently requires the complete chain.
     if (terminal && hangup) return 'done';
@@ -119,10 +122,10 @@ function createSupervision({ carrier, within, guard, journal, timeoutMs, visit, 
     return 'ended';
   }
 
-  function watch(callKey, began, started) {
+  function watch(binding, began, started) {
     cancelWatch = watchSession({ began, started, now, timeoutMs, stop,
       maxCallSeconds: visit.maxCallSeconds, expiresAt: visit.plan.route.expiresAt,
-      inspect: overdue => within(signal => observe(callKey, overdue, signal), 'stop'),
+      inspect: overdue => within(signal => observe(binding, overdue, signal), 'stop'),
       done: () => complete?.(!stopped) });
   }
 
@@ -133,4 +136,4 @@ function createSupervision({ carrier, within, guard, journal, timeoutMs, visit, 
   return Object.freeze({ bind, watch, waitForEnd, observe, stop, stopped: () => stopped, attached: () => !!connection });
 }
 
-module.exports = { createSupervision };
+module.exports = { createSupervision, observationStages };

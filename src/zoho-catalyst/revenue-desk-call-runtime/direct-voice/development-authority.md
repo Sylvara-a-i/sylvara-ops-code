@@ -36,6 +36,29 @@ Keep the practice client and its journal independent.
    `release`, `observedAt` in Unix milliseconds and `record`, the independently
    fetched scheduler response. Keep scheduler data out of logs.
 
+### Verify the direct effect reader
+
+Use the restricted effects auditor against the existing unique varchar
+`OPERATION_KEY`. For a direct decision with more than five keys the reader
+uses a single [ZCQL list condition](https://docs.catalyst.zoho.com/en/cloud-scale/help/zcql/where/).
+This requires compatible [column and parser behavior](https://docs.catalyst.zoho.com/en/cloud-scale/help/zcql/syntax-exceptions/).
+Encrypted `CONTENT` stays out of the predicate. Other progress groups
+keep their existing reads.
+
+The Live monitor reads the original call, worker and closure records
+together. Both local and remote monitors must stop on a final record
+from another session. A continuing call still requires a fresh tablet
+approval and an independent check for withdrawal and Stop.
+
+Before enabling a line, use an authorized isolated fixture to read six,
+seven and fifteen operation keys with known present and absent events.
+Verify the exact matching keys, row identities, seals and missing results
+against the independent record. Reject a partial or failed query. Never
+retry with a different filter or infer success from response order.
+Confirm that Stop and withdrawal still prevent later effects. If the
+provider cannot prove these reads, keep admission disabled and retain the
+previous package. Local tests do not establish provider behavior or cost.
+
 ### Restricted scheduler reader
 
 For a US Development project, use `settlementAccess` in place of

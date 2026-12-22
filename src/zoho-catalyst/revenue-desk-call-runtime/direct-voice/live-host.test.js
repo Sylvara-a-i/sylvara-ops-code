@@ -124,8 +124,8 @@ test('each cold Live check reads the original parent and worker together before 
     const { state: audit } = f.db;
     const before = audit.reads, begin = audit.batches.length;
     assert.equal(await run('observe', { ...identity, overdue: false }), 'active');
-    assert.ok(audit.reads - before <= 5);
-    assert.equal(audit.batches[begin], 3);
+    assert.equal(audit.reads - before, 3);
+    assert.deepEqual(audit.batches.slice(begin), [7, 5]);
     const next = audit.batches.length;
     assert.equal(await run('reply', identity), 'ok');
     assert.equal(audit.batches[next], 4);
@@ -208,6 +208,31 @@ function workerRecord(f, instance) {
   const owner = journal.seal('live-worker', release, session, instance);
   return { journal, callKey, owner };
 }
+
+test('a worker observation checks withdrawal after its read and cannot close on another session', async () => {
+  const { f, dial, run, settings, state } = split();
+  await dial();
+  const identity = { instance: 'a'.repeat(64), sessionId: 'live_test' };
+  const { journal, callKey } = workerRecord(f, identity.instance);
+  const event = f.incoming();
+  assert.equal(await run('admission', { instance: identity.instance, policyDigest: policyDigest(settings),
+    headers: Object.fromEntries(event.headers), body: event.rawBody.toString('base64') }), 'ok');
+  const observe = { ...identity, overdue: false };
+  f.db.state.onProgressBatch = () => { state.approval = false; };
+  assert.equal(await run('observe', observe), 'held');
+  f.db.state.onProgressBatch = undefined;
+  state.approval = true;
+  assert.equal(await run('observe', observe), 'active');
+
+  const session = journal.seal('session', 'earlier');
+  assert.ok(await journal.record('terminal', callKey, { session, event: journal.seal('terminal', session, 'prior'),
+    verified: true, reason: 'remote_hangup', supplierSeconds: 20, backendTokens: { inputTokens: 1, outputTokens: 1 } }));
+  assert.ok(await journal.record('hangup', callKey, { sid: parent, seconds: 20 }));
+  const writes = f.db.state.attempts.length;
+  assert.equal(await run('observe', observe), 'stop');
+  assert.equal(f.db.state.attempts.length, writes);
+  assert.equal(state.requests.length, 0);
+});
 
 test('the original offer and worker win one publication even if its acknowledgment is lost', async () => {
   const { f, dial, run, settings, state } = split();

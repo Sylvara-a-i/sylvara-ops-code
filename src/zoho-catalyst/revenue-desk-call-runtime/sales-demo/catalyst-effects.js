@@ -588,14 +588,19 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
   async function readProgressSet(entries) {
     const operations = entries.map(({ stage, callKey }) => callOperation('progress/' + stage, callKey));
     check(new Set(operations).size === operations.length);
-    // ZCQL allows five WHERE conditions. Require every bounded read to
-    // succeed and match its own keys before restoring any command.
+    // One direct decision can include preparation, both stops, the worker
+    // and final evidence. Match the bounded set of varchar keys together.
+    // Keep the existing five-condition reads for the other progress groups.
+    const direct = entries.every(entry => entry.stage === 'direct_event');
+    const width = direct ? operations.length : MAX_WHERE_CONDITIONS;
     const chunks = [];
-    for (let i = 0; i < operations.length; i += MAX_WHERE_CONDITIONS) {
-      chunks.push(operations.slice(i, i + MAX_WHERE_CONDITIONS));
+    for (let i = 0; i < operations.length; i += width) {
+      chunks.push(operations.slice(i, i + width));
     }
     const batches = await Promise.all(chunks.map(async keys => {
-      const where = keys.map(operation => 'OPERATION_KEY = ' + sqlValue(operation)).join(' OR ');
+      const where = keys.length > MAX_WHERE_CONDITIONS
+        ? 'OPERATION_KEY IN (' + keys.map(key => sqlValue(key)).join(', ') + ')'
+        : keys.map(operation => 'OPERATION_KEY = ' + sqlValue(operation)).join(' OR ');
       const rows = await queryRows('SELECT * FROM ' + TABLE + ' WHERE ' + where + ' LIMIT ' + (keys.length + 1));
       check(rows.length <= keys.length);
       for (const row of rows) check(keys.includes(row.OPERATION_KEY));
