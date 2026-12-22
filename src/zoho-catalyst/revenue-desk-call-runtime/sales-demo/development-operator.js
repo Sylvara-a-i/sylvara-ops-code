@@ -4,14 +4,14 @@ const { createHmac, randomBytes, randomUUID } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { renderTablet, renderVisitRecovery, tabletHeaders, validAliasProjection } = require('./development-tablet');
-const { findLink: practiceLink, directVisits, linkAndSuccessor } = require('./tablet-binding');
+const { findLink: practiceLink, directVisits, current, currentWithLink } = require('./tablet-binding');
 const { boundedInsert, insertOperatorOnce, insertDirectVisitOnce } = require('./catalyst-insert');
 const { companyPattern, hoursPattern } = require('./evidence');
 const { validateScenario, demoCompany, demoHours, demoArea } = require('./visit-scenarios');
 
 const practiceMount = Object.freeze({ base: '/server/demo_operator', cookieName: '__Host-sylvara-visit' });
 const directMount = Object.freeze({ base: '/server/demo_direct_operator', cookieName: '__Host-sylvara-direct-visit' });
-const { EVENTS, DIRECT_EVENTS, TTL, HEX, ID, hash, Refusal, requireState, configuration, visitRecord, visitTransition } =
+const { EVENTS, TTL, HEX, ID, hash, Refusal, requireState, configuration, visitTransition } =
   require('./visit-journal');
 const io = (operation, remaining = 4500) => bounded(operation, Math.min(4500, remaining));
 
@@ -35,7 +35,8 @@ async function form(req, action) {
   }
   const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
   const names = action === 'start' ? ['proof', 'companyName', 'hours', 'preset', 'services', 'serviceArea']
-    : action === 'lead-review' ? ['proof', 'companyName', 'primaryServiceArea', 'hours', 'services'] : ['proof'];
+    : action === 'lead-review' ? ['proof', 'companyName', 'primaryServiceArea', 'hours', 'services']
+      : action === 'pair' ? ['pair'] : ['proof'];
   requireState(params.size === names.length && names.every(key => params.has(key)), 400);
   const values = Object.fromEntries(params);
   requireState(Object.values(values).every(value => !/[\x00-\x1f\x7f\ufffd]/.test(value)), 400);
@@ -52,74 +53,16 @@ function event(previous, operator, visit, at, setupMs, source) {
     EVENT_KIND: 'visit', CONTENT: content };
 }
 
-function decodeVisit(row, operator, now) {
-  const { visit, setupMs, source } = visitRecord(row, operator, now);
-  // Only the authenticated journal can confirm closure. A redirect, a
-  // browser parameter or a timed-out Stop response is not a receipt.
-  const active = visit?.expiresAt > now();
-  return { revision: row.REVISION_KEY, previousRevision: row.OPERATION_KEY, visit: active ? visit : null,
-    setupMs: active ? setupMs : undefined,
-    ...(active && source && { source }),
-    closed: active ? undefined : visit === null ? 'stopped' : 'expired' };
-}
-
-async function current(app, operator, now, direct = false) {
-  return (await readJournal(app, operator, now, undefined, direct)).state;
-}
-
-// A telephone worker needs both facts at the beginning of its check. It
-// still reads the journal independently after approval and before acting.
-async function currentWithLink(app, operator, projectId, now, timeoutMs, revision) {
-  const { state, link } = await readJournal(app, operator, now, { projectId, timeoutMs, revision });
-  requireState(link && state.visit?.expiresAt > now());
-  return { scope: { operator, projectId, ...state }, link };
-}
-
-async function readJournal(app, operator, now, phone, direct = false) {
-  const table = direct ? DIRECT_EVENTS : EVENTS;
-  requireState(!direct || !phone);
-  async function one(sql) {
-    const rows = unwrapRows(await io(() => app.zcql().executeZCQLQuery(sql)), table);
-    requireState(rows.length <= 1);
-    return rows[0];
-  }
-  // Real Catalyst ROWIDs can decrease between inserts. Creation time gives
-  // a starting point only. The unique predecessor decides the actual order,
-  // including ties and an insert racing the first query.
-  const row = await one("SELECT * FROM " + table + " WHERE EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1");
-  let state = row ? decodeVisit(row, operator, now) : { revision: hash('visit-v1:' + operator), visit: null };
-  for (let step = 0; step < 4; step++) {
-    requireState(HEX.test(state.revision));
-    // A tied head may precede the expected visit. Walk past it without
-    // looking up another visit's link. Never carry a link across revisions.
-    const includeLink = phone && state.visit && (phone.revision === undefined || phone.revision === state.revision);
-    const { successor, link } = includeLink
-      ? await linkAndSuccessor(app, { operator, projectId: phone.projectId, revision: state.revision },
-        Math.min(4500, phone.timeoutMs))
-      : { successor: await one("SELECT * FROM " + table + " WHERE OPERATION_KEY = '" + state.revision + "' LIMIT 2") };
-    if (!successor) {
-      if (state.closed === 'stopped') {
-        // A lone Stop row cannot certify which visit was closed.
-        const { next } = await visitTransition(app, operator, state.previousRevision, now, 4500, table);
-        requireState(next?.revision === state.revision && next.visit === null);
-      }
-      return { state, link };
-    }
-    requireState(successor.OPERATION_KEY === state.revision);
-    state = decodeVisit(successor, operator, now);
-  }
-  // Never display an older business when the latest revision cannot be proven.
-  throw new Refusal('503');
-}
-
 function cookie(req, name) {
   const matches = (req.headers.cookie || '').split(/;\s*/).filter(x => x.startsWith(name + '='));
   const value = matches[0]?.slice(name.length + 1);
   return matches.length === 1 && HEX.test(value) ? value : null;
 }
 
-function challenge(key, subject, state, issuedAt) {
-  const action = state.visit ? ['stop'] : ['start', issuedAt];
+function challenge(key, subject, state, issuedAt, selection) {
+  // A saved form must never become an isolated Start when part of the
+  // submitted proof is missing. Keep legacy Stop and practice proofs intact.
+  const action = state.visit ? ['stop'] : selection ? ['start-selected', issuedAt, selection] : ['start', issuedAt];
   const digest = createHmac('sha256', key).update(JSON.stringify([subject, state.revision, ...action])).digest('hex');
   // This measures a server interval, not a device render time or a grant.
   // Bind the form issue time to this browser and the same predecessor.
@@ -267,14 +210,20 @@ function returnPath(page, key, subject, revision) {
   return '/' + page + '/' + ref;
 }
 
-async function save(app, binding, state, row, readCurrent, insertVisit, checkActor) {
+async function save(app, binding, state, row, readCurrent, insertVisit, checkActor, checkLead) {
   const { projectId } = binding.job;
   // Each attempt has a unique event ID, even when two tabs submit identical
   // details. Pin its revision before handing the row to the SDK.
   const expected = row.REVISION_KEY;
   const target = Object.freeze({ app, projectId });
   const outcome = await boundedInsert({ bounded, insert: insertVisit, target, row, timeoutMs: 4500,
-    requireCurrent: checkActor ?? (() => checkProject(app, binding)) });
+    requireCurrent() {
+      if (checkActor) checkActor();
+      else checkProject(app, binding);
+      // The SDK can still be acquiring its credential at the end of a
+      // review window. Once dispatched, always reconcile the original row.
+      checkLead?.();
+    } });
   checkActor?.();
   const head = await readCurrent();
   requireState((outcome === 'success' || outcome === 'unknown')
@@ -309,7 +258,7 @@ async function transportNotice(app, operationKey, operator, now) {
 }
 
 async function handle(req, res, { initialize, binding, env, now = Date.now, readResult, reconcileOffice,
-  insertVisit: injectedInsert, leadVisit, resolveLead, correction = false }) {
+  insertVisit: injectedInsert, leadVisit, resolveLead, pairTablet, correction = false }) {
   for (const [key, value] of Object.entries(tabletHeaders)) res.setHeader(key, value);
   const hasLead = leadVisit || typeof resolveLead === 'function';
   let path = '';
@@ -342,7 +291,10 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const containment = returning?.[1]?.startsWith('phone-');
     const corrected = returning?.[1] === 'lead-saved';
     const checking = req.method === 'POST' && path === '/check-service';
-    const page = checking ? 'request' : manage || containment || corrected ? 'prepare' : returning ? returning[1] : resume ? 'lead-prepare' : refresh ? 'request'
+    const canPair = mounted && direct && resolveLead && typeof pairTablet === 'function'
+      && env.SYLVARA_DIRECT_SAVED_LEAD === 'enabled';
+    const pairing = req.method === 'POST' && path === '/pair' && canPair;
+    const page = checking ? 'request' : manage || containment || corrected || pairing ? 'prepare' : returning ? returning[1] : resume ? 'lead-prepare' : refresh ? 'request'
       : display ? 'display' : path === '/' ? 'prepare' : path.slice(1);
     const post = req.method === 'POST';
     const openSaved = returning?.[1] === 'lead-review';
@@ -357,7 +309,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     requireState(path.startsWith('/') && (post ? ['start', 'stop'].includes(page) || (page === 'check-office' && canCheckOffice)
       || (page === 'take-review' && canReview)
       || (page === 'assign-call' && ownsVisit)
-      || (checking && canInspect)
+      || (checking && canInspect) || pairing
       || (page === 'check-inbox' && !refreshOnly && typeof readResult === 'function')
       || ((leadVisit || (correction && refreshOnly && resolveLead)) && page === 'lead-review')
       || (hasLead && page === 'lead-continue')
@@ -422,7 +374,11 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       return latest.revision === state.revision && Boolean(latest.visit) === Boolean(state.visit);
     }
     const actor = hasLead && key && state && Object.freeze({ projectId: binding.job.projectId,
-      operator: binding.operatorDigest, browser: hash(JSON.stringify([user.user_id, key])), revision: state.revision,
+      operator: binding.operatorDigest, revision: state.revision,
+      browser: hash(JSON.stringify(mounted
+        ? ['direct-tablet-browser/1', binding.job.projectId, binding.operatorDigest,
+          state.visit ? state.previousRevision : state.revision, user.user_id, key]
+        : [user.user_id, key])),
       async stillCurrent() {
         const unchanged = await sameVisit();
         checkLead?.();
@@ -485,13 +441,24 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         }
         requireState(resume[1] === leadRef, 409);
         result = { page: 'prepare', leadDefaults: saved.leadDefaults, leadUntil: saved.leadUntil,
-          leadRef, proof: challenge(key, user.user_id, state, now()) + saved.proof };
+          leadRef, proof: challenge(key, user.user_id, state, now(), saved.proof) + saved.proof };
       }
       const html = renderTablet({ ...result, basePath: base, now: now(), visitRevision: state.revision, refreshOnly });
       res.statusCode = 200;
       return res.end(html);
     }
-    if (post && !checking) {
+    if (pairing) {
+      const values = await bounded(() => form(req, 'pair'), 3500);
+      requireState(actor && !state.visit && '/pair/' + values.pair === returnPath('pair', key, subject, state.revision), 409);
+      const { projectId, operator, browser, revision } = actor;
+      const scope = Object.freeze({ projectId, operator, browser, revision, action: 'pair' });
+      try {
+        requireState(await actor.stillCurrent());
+        const paired = await linkedIo(signal => pairTablet(scope, signal, checkActor), 4500);
+        requireState(paired === true && await actor.stillCurrent());
+      } catch { throw new Refusal('409'); }
+    }
+    if (post && !checking && !pairing) {
       const values = await bounded(() => form(req, page), 3500);
       if (page === 'assign-call') {
         requireState(selector && key && values.proof === assignmentRef(key, subject, selector)
@@ -560,7 +527,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       const visitProof = reviewed ? values.proof.slice(0, 78) : values.proof;
       requireState(key && (page === 'start') === !state.visit
         && (state.visit || (Number.isSafeInteger(issuedAt) && issuedAt > 0 && issuedAt <= at))
-        && visitProof === challenge(key, user.user_id, state, issuedAt), 409);
+        && visitProof === challenge(key, user.user_id, state, issuedAt, reviewed ? values.proof.slice(78) : undefined), 409);
       // Keep old revisions readable and stoppable. New visits must also
       // pass the exact telephone projection before taking the slot.
       let visit = null;
@@ -590,7 +557,8 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       let destination = visit ? 'request' : 'prepare';
       checkActor();
       try {
-        await save(app, binding, state, Object.freeze(row), readCurrent, insertVisit, refreshOnly ? checkActor : undefined);
+        await save(app, binding, state, Object.freeze(row), readCurrent, insertVisit,
+          refreshOnly ? checkActor : undefined, refreshOnly && reviewed ? checkLead : undefined);
         // Closing the tablet journal cannot confirm a phone Stop. Without
         // the owner, only a verified absence of the original link identifies
         // practice. A missing reader or ambiguous link leaves calls on hold.
@@ -767,7 +735,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     }
     // Opening Prepare establishes the Strict cookie. Leave
     // practice independent of CRM until the operator explicitly asks.
-    const reviewPath = resolveLead && page === 'prepare' && !state.visit
+    const reviewPath = resolveLead && (!mounted || canPair) && page === 'prepare' && !state.visit
       ? returnPath('lead-review', nonce, user.user_id, state.revision) : undefined;
     // Tab broadcasts can be missed. Bind every active view's navigation
     // to the same Start, even when the next page has no visit details.
@@ -778,6 +746,8 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       ...(!refreshOnly && { proof: returnPath('proof', nonce, user.user_id, state.revision) }),
     } : undefined;
     const html = renderTablet({ page, basePath: base, now: renderedAt, visit: show ? state?.visit : null, reviewPath,
+      pairing: canPair && reviewPath ? { paired: pairing,
+        proof: returnPath('pair', nonce, subject, state.revision).split('/').at(-1) } : undefined,
       visitRevision: show ? state?.revision : undefined, previousRevision: show ? state?.previousRevision : undefined,
       closed: show ? state?.closed : undefined,
       displayRef: page === 'request' ? ref : undefined, visitPaths,
@@ -794,6 +764,9 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     return res.end(html);
   } catch (error) {
     res.statusCode = error instanceof Refusal ? Number(error.message) : 503;
+    if (path === '/pair' && res.statusCode === 409) {
+      return res.end('Pairing not confirmed. Check the original tablet and current visit before continuing.');
+    }
     if (res.statusCode === 422) return res.end('This company name needs a separate display name. No Lead was changed.');
     if (hasLead && /^\/lead-(?:review(?:\/[a-f0-9]{64})?|continue|prepare\/[a-f0-9]{64})$/.test(path)) {
       return res.end('Lead not confirmed. Check the original Lead and any prior request before continuing.');

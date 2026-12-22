@@ -123,9 +123,10 @@ REPLAY_SOURCES = CALL_SOURCES | {
     "sales-demo/alias-arrival.js", "sales-demo/alias-challenge.js", "sales-demo/alias-event.js",
     "sales-demo/development-receipt-reader.js", TELNYX_HEADER, TELNYX_INVENTORY,
 }
-LINKED_SOURCES = REPLAY_SOURCES | {
+SAVED_VISIT = "sales-demo/lead-saved-visit.js"
+SAVED_LEAD_SOURCES = {SAVED_VISIT, "sales-demo/lead-business.js", "sales-demo/lead-claims.js"}
+LINKED_SOURCES = REPLAY_SOURCES | SAVED_LEAD_SOURCES | {
     LINKED_READER, FORM1_NAVIGATION, PACKAGED_VALIDATOR,
-    "sales-demo/lead-business.js", "sales-demo/lead-claims.js", "sales-demo/lead-saved-visit.js",
 }
 DIRECT_OPERATOR = "demo_direct_operator"
 DIRECT_ENTRY = "sales-demo/development-direct-operator-entry.js"
@@ -137,6 +138,8 @@ DIRECT_PROBE = "demo_direct_probe"
 DIRECT_PROBE_ENTRY = "sales-demo/development-job/direct-probe-entry.js"
 DIRECT_ARRIVAL = "demo_direct_arrival"
 DIRECT_ARRIVAL_ENTRY = "sales-demo/development-direct-arrival-entry.js"
+DIRECT_SELECT = "demo_direct_select"
+DIRECT_SELECT_ENTRY = "sales-demo/development-direct-selection-entry.js"
 AUTHORITY_TARGETS = ("demo_direct_carrier", "demo_direct_control", "demo_direct_link")
 AUTHORITY_ENTRY = "sales-demo/development-direct-authority-entry.js"
 DIRECT_COMMON = COMMON | VISIT_SOURCES | {
@@ -169,9 +172,11 @@ AUTHORITY_SOURCES = DIRECT_COMMON | {
 MAIL_CALLBACK_IMPORTS = ("./alias-arrival", "./alias-challenge")
 MAIL_TRANSPORT_IMPORTS = ("./development-mail-transport", "./zoho-mail")
 DIRECT_SEPARATE = {
+    DIRECT_SELECT_ENTRY: {SAVED_VISIT: ("./lead-form1-navigation",)},
     DIRECT_ENTRY: {
-        DIRECT_ENTRY: ("./private-visit-display.js", "./private-visit-control.js"),
-        LINKED_READER: ("./development-receipt-reader", "./lead-saved-visit"),
+        DIRECT_ENTRY: ("./private-visit-display.js", "./private-visit-control.js", "./private-lead-host.js"),
+        LINKED_READER: ("./development-receipt-reader",),
+        SAVED_VISIT: ("./lead-form1-navigation",),
         "sales-demo/development-operator.js": ("./development-delivery-proof",),
         "sales-demo/direct-operator.js": ("../direct-voice", "./lead-correction"),
         "sales-demo/direct-mail-roles.js": MAIL_CALLBACK_IMPORTS + MAIL_TRANSPORT_IMPORTS,
@@ -218,6 +223,12 @@ DIRECT_SETTLE_SOURCES = DIRECT_PROBE_SOURCES | {
 DIRECT_ARRIVAL_SOURCES = DIRECT_COMMON | {
     "sales-demo/alias-arrival.js", "sales-demo/alias-challenge.js", "sales-demo/alias-event.js", f"{GATEWAY}/lib/http.js",
 }
+# The CRM action can reserve a selection. It has no call effects, tablet
+# renderer, correction or assisted enrollment role.
+DIRECT_SELECT_SOURCES = (COMMON - {"sales-demo/catalyst-effect-records.js"}) | VISIT_SOURCES | SAVED_LEAD_SOURCES | {
+    LEAD_SELECTION, JOB_IDENTITY, RECEIPT_SCHEMA, "sales-demo/evidence.js", "launch-phone-admission.js",
+    f"{GATEWAY}/lib/analysis.js",
+}
 VOICE_ENTRIES = {
     "demo_voice": ("sales-demo/development-voice-entry.js", VOICE_HOST_SOURCES),
     "demo_call_watch": ("sales-demo/development-job/monitor-entry.js", MONITOR_JOB_SOURCES),
@@ -235,6 +246,7 @@ WORKERS = {
     **dict.fromkeys(AUTHORITY_TARGETS, (AUTHORITY_ENTRY, AUTHORITY_SOURCES)),
     DIRECT_SETTLE: (DIRECT_SETTLE_ENTRY, DIRECT_SETTLE_SOURCES),
     DIRECT_PROBE: (DIRECT_PROBE_ENTRY, DIRECT_PROBE_SOURCES),
+    DIRECT_SELECT: (DIRECT_SELECT_ENTRY, DIRECT_SELECT_SOURCES),
     "demo_assign_visit": ("sales-demo/development-job/assignment-entry.js",
                           ASSIGNMENT_HOST_SOURCES | {JOB_IDENTITY, TERMINAL_IDENTITY, VISIT_PLAN, VISIT_ATTEMPT}),
 }
@@ -339,7 +351,7 @@ def validate_binding(data, operator=False, progress=False, enrollment=False, mai
                      linked_operator=False, worker=None, direct_operator=False):
     package_target(operator, progress, enrollment, mail_connection, reader, linked_operator, worker, direct_operator)
     if direct_operator:
-        check(isinstance(data, dict) and set(data) == {"operator", "displaySha256", "controlSha256"},
+        check(isinstance(data, dict) and set(data) - {"savedLead"} == {"operator", "displaySha256", "controlSha256"},
               "Expected a direct operator and two reviewed private hosts.")
         target = data["operator"]
         check(isinstance(target, dict) and set(target) == {
@@ -348,8 +360,13 @@ def validate_binding(data, operator=False, progress=False, enrollment=False, mai
             and DEVELOPMENT_ORIGIN.fullmatch(target["origin"]) and re.fullmatch(r"[1-9][0-9]{0,29}", target["projectId"]),
             "Invalid direct operator binding.")
         pins = [data["displaySha256"], data["controlSha256"], target["operatorDigest"], target["operatorSubjectDigest"]]
+        if "savedLead" in data:
+            saved = data["savedLead"]
+            check(isinstance(saved, dict) and set(saved) == {"hostSha256", "receiptKeySha256", "selectionKeySha256"},
+                  "Invalid direct saved Lead binding.")
+            pins.extend(saved.values())
         check(all(isinstance(pin, str) and re.fullmatch(r"[a-f0-9]{64}", pin) for pin in pins)
-              and len(set(pins)) == 4, "Require distinct direct operator and host pins.")
+              and len(set(pins)) == len(pins), "Require distinct direct operator and host pins.")
         return
     if worker is not None:
         check(isinstance(data, dict) and set(data) == {"projectId", "target", "origin", "sourceRevision", "hostSha256"}
@@ -431,8 +448,8 @@ def source_files(operator=False, progress=False, enrollment=False, mail_connecti
     _, entry, binding, sources = package_target(operator, progress, enrollment, mail_connection, reader,
                                                 linked_operator, worker, direct_operator)
     if saved_lead:
-        check(linked_operator, "Saved Lead selection requires the linked operator.")
-        sources = sources | {LEAD_SELECTION}
+        check(linked_operator or direct_operator, "Saved Lead selection requires a linked or direct operator.")
+        sources = sources | SAVED_LEAD_SOURCES | {LEAD_SELECTION}
     return collect_sources(entry, binding, sources,
                            operator or progress or enrollment or mail_connection or reader or linked_operator
                            or bool(worker) or direct_operator)
@@ -574,11 +591,16 @@ def collect_sources(entry, binding, sources, allow_transport):
                 for private in ("./private-display-host.js", "./private-lead-host.js", "./private-form1-host.js"):
                     check(imports.count(private) == 1, "Missing or duplicate private operator host.")
                     imports.remove(private)
+            if name == entry and entry in (LINKED_ENTRY, DIRECT_ENTRY):
                 # Private modules are bound separately after the public
                 # assembly. Only the saved-Lead variant ships the resolver.
                 check(imports.count("./lead-selection") == 1, "Missing or duplicate saved Lead selector.")
                 if LEAD_SELECTION not in sources:
                     imports.remove("./lead-selection")
+            if entry == DIRECT_ENTRY and name == LINKED_READER:
+                check(imports.count("./lead-saved-visit") == 1, "Missing or duplicate saved visit dependency.")
+                if LEAD_SELECTION not in sources:
+                    imports.remove("./lead-saved-visit")
             if name == PRIVATE_LOADER:
                 for private in ("./private-worker.js", "./private-deployment.json"):
                     check(imports.count(private) == 1, "Missing or duplicate private dependency.")
@@ -614,7 +636,7 @@ def add_manifest(files, operator=False, progress=False, enrollment=False, mail_c
     name, entry, _, _ = package_target(operator, progress, enrollment, mail_connection, reader, linked_operator,
                                        worker, direct_operator)
     http = (operator or enrollment or linked_operator or direct_operator or worker in MAIL_ENTRIES
-            or worker in AUTHORITY_TARGETS or worker == "demo_voice")
+            or worker in AUTHORITY_TARGETS or worker in ("demo_voice", DIRECT_SELECT))
     kind = "advancedio" if http else "job"
     entry = entry.removesuffix("/index.js")
     raw = safe(LOCK).read_bytes().replace(b"\r\n", b"\n")
@@ -697,7 +719,8 @@ def main():
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--operator", action="store_true", help="Build demo_operator instead of the request Job.")
     target.add_argument("--linked-operator", action="store_true", help="Build demo_operator with a pinned private reader.")
-    target.add_argument("--direct-operator", action="store_true", help="Build the separate fictional visit operator.")
+    target.add_argument("--direct-operator", action="store_true",
+                        help="Build the direct operator with optional saved Lead selection.")
     target.add_argument("--worker", choices=sorted(WORKERS), help="Assemble one reviewed private Development function.")
     target.add_argument("--progress", action="store_true", help="Build the private demo_progress_check Job.")
     target.add_argument("--reader", action="store_true", help="Build a read-only check on demo_progress_check.")
@@ -726,8 +749,8 @@ def main():
         modes += (None, True)
         check(binding.is_relative_to(PRIVATE), "Keep the direct operator binding outside the source tree.")
     validate_binding(data, *modes)
-    saved_lead = args.linked_operator and "savedLead" in data
-    assisted = saved_lead and "form1HostSha256" in data["savedLead"]
+    saved_lead = (args.linked_operator or args.direct_operator) and "savedLead" in data
+    assisted = args.linked_operator and saved_lead and "form1HostSha256" in data["savedLead"]
     files = source_files(*modes, saved_lead=saved_lead)
     if args.linked_operator or args.direct_operator:
         verify_worker_source(files, args.revision[0])
@@ -738,7 +761,8 @@ def main():
     host = private_display_host(data["hostSha256"]) if args.linked_operator else None
     if saved_lead:
         check(binding.is_relative_to(PRIVATE), "Keep the saved Lead binding outside the source tree.")
-        lead_host = private_source(PRIVATE / "linked-operator" / "private-lead-host.js",
+        operator_root = PRIVATE / ("direct-operator" if args.direct_operator else "linked-operator")
+        lead_host = private_source(operator_root / "private-lead-host.js",
                                    data["savedLead"]["hostSha256"], ("resolveSelection",), sdk=True)
     if assisted:
         form1_host = private_source(PRIVATE / "linked-operator" / "private-form1-host.js",
@@ -751,6 +775,7 @@ def main():
                    DIRECT_SETTLE: ("resolveSettlement",),
                    DIRECT_PROBE: ("resolveProbe",),
                    DIRECT_ARRIVAL: ("resolveDirectArrival",),
+                   DIRECT_SELECT: ("resolveLeadAction",),
                    "demo_mail_challenge": ("currentChallenge", "readCandidate"),
                    "demo_mail_arrival": ("resolveArrival",)}.get(args.worker, ("resolveVoice",))
         host = private_source(PRIVATE / args.worker / "private-worker.js", data["hostSha256"], methods,

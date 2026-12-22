@@ -5,8 +5,7 @@ const { isDeepStrictEqual: same } = require('node:util');
 const { bounded } = require('../launch-catch-handoff');
 const { exact } = require('./evidence');
 const { leadDefaults } = require('./lead-business');
-const { createLeadClaims } = require('./lead-claims');
-const { form1Navigation } = require('./lead-form1-navigation');
+const { createLeadClaims, createDirectLeadClaims } = require('./lead-claims');
 const { HEX, ID, hash, requireState } = require('./visit-journal');
 
 // Only the detached data from an approved launch crosses the issuer
@@ -19,12 +18,16 @@ function freezeEvidence(value) {
   return value;
 }
 
+function savedActionKey(projectId, launchKey, action) {
+  return hash(JSON.stringify(['lead-action/1', projectId, launchKey, action]));
+}
+
 // The operator and the independent journal reader must agree on the exact
 // launch and action owners, including across separate cold processes.
 function savedVisitKeys(grant, keySecret) {
   const seal = (...parts) => createHmac('sha256', keySecret)
     .update(JSON.stringify(['saved-lead/1', grant, ...parts])).digest('hex');
-  const slot = action => hash(JSON.stringify(['lead-action/1', grant.projectId, grant.launchKey, action]));
+  const slot = action => savedActionKey(grant.projectId, grant.launchKey, action);
   return { seal, slot, proof: seal('start') };
 }
 
@@ -93,9 +96,12 @@ function createSavedLeadVisit(settings, claimTransport) {
     check(form.enabled === true && grant.form1.destinationDigest === hash(accessPage)
       && [readApproval, issueOrResume, verifyIssued].every(fn => typeof fn === 'function')
       && new Set([authorize, read, audit, readApproval, issueOrResume, verifyIssued]).size === 6);
+    // A direct saved-only operator has no continuation module or issuer.
+    const { form1Navigation } = require('./lead-form1-navigation');
     navigate = form1Navigation(accessPage, target);
   }
-  const { history: readHistory, reserve } = createLeadClaims(claims, claimTransport);
+  const openClaims = binding.target === 'demo_direct_operator' ? createDirectLeadClaims : createLeadClaims;
+  const { history: readHistory, reserve } = openClaims(claims, claimTransport);
   // Share the existing action slots, including across worker restarts.
   // A disputed edit or issue can never become a new saved-only launch.
   const { seal, slot, proof } = savedVisitKeys(grant, keySecret);
@@ -283,4 +289,4 @@ function createSavedLeadVisit(settings, claimTransport) {
   return Object.freeze({ review: prepare, resume: prepare, attach, continuation, assertIdle, confirm() { check(false); } });
 }
 
-module.exports = { createSavedLeadVisit, savedLaunchDefaults, savedVisitKeys };
+module.exports = { createSavedLeadVisit, savedLaunchDefaults, savedVisitKeys, savedActionKey };

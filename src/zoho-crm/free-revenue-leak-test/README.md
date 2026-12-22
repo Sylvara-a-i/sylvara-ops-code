@@ -40,6 +40,39 @@ cross-application handoff requires separate verification.
    synthetic record and prior action evidence. Repeat on iPad
    before relying on the native action during a visit.
 
+## Run demo from a saved Sandbox Lead
+
+[Run demo](functions/run_demo.deluge) is an unbound selection template.
+It leaves **Prepare demo**, both existing form actions and telephone
+assignment unchanged. Installation and each native test need separate
+approval for the exact CRM Sandbox and Catalyst Development project.
+
+1. Configure a separate, Administrator-only [Button Function](https://help.zoho.com/portal/en/kb/crm/customize-crm-account/custom-links-and-buttons/articles/custom-buttons)
+   on the Leads detail page with a string return type. Map the string
+   arguments `record_id`, `user_id` and `organization_id` to the saved Lead
+   ID, clicking CRM user's ID and CRM organization ID respectively. Verify
+   the actual actor mapping independently of the owner, Connection and
+   Catalyst identity. Preserve every digit.
+2. Render privately using the approved Development origin without a
+   trailing slash and a dedicated [Connection](https://www.zoho.com/crm/developer/docs/functions/security.html)
+   for the selection POST. Verify the target, access, saved function,
+   mappings and profile restrictions. Keep the button disabled until
+   the private reviewer, independent CRM readers and
+   [browser-bound selection](../../zoho-catalyst/revenue-desk-call-runtime/sales-demo/direct-operator.md#optional-run-demo-from-a-saved-lead)
+   are verified. Never store a rendered copy here.
+3. On an approved synthetic Lead, pair one idle Safari operator first.
+   Check one click on iPad against one independently verified selection.
+   Only HTTP 200 with the exact plain text `selected` permits
+   [openUrl](https://www.zoho.com/deluge/help/openurl.html) to the fixed
+   `/app/index.html`. Verify the same saved version and no other effects.
+   Check stale, foreign, competing and signed-out cases remain blocked.
+   An exact replay can confirm the same selection only. Verify the
+   original claim remains the only one.
+4. A new window may open outside the paired session. If navigation fails
+   or the result is unclear, use the original Safari bookmark to verify
+   the selection. Never repeat the POST. Disable this button and preserve
+   the original claims for independent reconciliation on any mismatch.
+
 ## Verify an assisted Form 1 launch
 
 **Live CRM trial.** Use the approved fictional Lead on the Standard

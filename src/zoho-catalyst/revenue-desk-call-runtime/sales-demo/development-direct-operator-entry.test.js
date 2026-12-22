@@ -2,12 +2,15 @@
 
 const assert = require('node:assert/strict');
 const { randomBytes } = require('node:crypto');
+const { Readable } = require('node:stream');
 const { readFileSync } = require('node:fs');
 const { compileFunction } = require('node:vm');
 const test = require('node:test');
 const { createDirectOperator } = require('./direct-operator');
 const { tablet } = require('./direct-operator-fixture');
-const { hash } = require('./visit-journal');
+const { DIRECT_EVENTS, hash } = require('./visit-journal');
+const { createDirectLeadClaims, createLeadClaims } = require('./lead-claims');
+const { pairDirectTablet, resolveSavedLead, savedLeadDecision, directDecisions, directSelectionReference } = require('./lead-selection');
 const { createVisitControl } = require('../direct-voice');
 const { createOperatorClient } = require('../direct-voice/operator-link');
 const { split } = require('../direct-voice/split-fixture');
@@ -38,7 +41,21 @@ function mount(source, receive, grant) {
   } };
   function resolve(name) {
     if (name === 'node:fs') return { readFileSync: file =>
-      Buffer.from(file.endsWith('private-visit-display.js') ? state.display : state.control) };
+      Buffer.from(file.endsWith('private-lead-host.js') ? state.leadBytes :
+        file.endsWith('private-visit-display.js') ? state.display : state.control) };
+    if (name === './private-lead-host.js') return Object.freeze({ resolveSelection(scope, signal) {
+      signal.throwIfAborted();
+      if (scope.action === 'pair') {
+        const { auditor, claimKey, timeoutMs } = state.selection;
+        return Object.freeze({ enabled: true, auditor, claimKey, timeoutMs });
+      }
+      state.selections.push(scope);
+      return state.selection;
+    } });
+    if (name === './lead-selection') return {
+      pairDirectTablet, resolveSavedLead: input => resolveSavedLead(input, source.transport.ready),
+    };
+    if (name === 'zcatalyst-sdk-node') return { initialize: () => state.client() };
     if (name === './direct-operator-binding.json') return config;
     if (name === './private-visit-display.js') return Object.freeze({
       resolveDisplay(selector, signal) {
@@ -54,7 +71,9 @@ function mount(source, receive, grant) {
       },
     });
     if (name === './direct-operator') return { createDirectOperator(host, unused, options) {
-      return createDirectOperator(host, source.transport, options);
+      const transport = host.savedLead
+        ? { ...source.transport, insertClaim: source.transport.insertVisit } : source.transport;
+      return createDirectOperator(host, transport, options);
     } };
     if (name === '../direct-voice/operator-link') return {
       createOperatorClient: options => createOperatorClient(options, dependencies),
@@ -396,4 +415,468 @@ test('a cold signed Start reaches one split call, corrected display, verified ar
   assert.doesNotMatch((await open(waiting.display)).html, /Harbor Plumbing|Slow drain/);
   assert.deepEqual(actions, ['assignVisit', 'stopVisit'].map(action => ({ action, payload: f.delivery.selector })));
   assert.deepEqual([f.count('request'), f.count('notification'), f.state.messages.length], [1, 1, 1]);
+});
+
+const plumbingStart = { companyName: 'Harbor Plumbing LLC', hours: 'Mon-Fri 8 AM-5 PM CT',
+  preset: 'drain', services: 'Drains, Fixtures', serviceArea: '00010, 00011' };
+
+// Keep the actual mounted operator, private cookie and separate journal.
+// Only the CRM snapshots, project SDK and already reviewed host are synthetic.
+async function selectedLead(paired = true) {
+  const source = tablet();
+  const t = mount(source);
+  const { config, env, open } = t;
+  const { projectId, operatorDigest: operator } = config.operator;
+  const { rows, user, transport } = source;
+  rows.length = 0;
+  const selectionKey = hash('selection');
+  const claimKey = hash('claims');
+  t.reads = [];
+  t.selections = [];
+  t.tables = new Set();
+  t.rows = rows;
+  t.source = source;
+  t.clock = source.host.now;
+  t.leadBytes = 'private selection';
+  env.SYLVARA_DIRECT_SAVED_LEAD = 'enabled';
+  config.savedLead = { hostSha256: hash(t.leadBytes), receiptKeySha256: hash(source.f.delivery.keySecret),
+    selectionKeySha256: hash(selectionKey) };
+  const landing = await open(base + '/prepare');
+  assert.equal(landing.statusCode, 200);
+  t.reviewPath = /href="([^"]+)">Review saved Lead/.exec(landing.html)[1];
+  const key = /^__Host-sylvara-direct-visit=([a-f0-9]{64});/.exec(landing.headers['Set-Cookie'])[1];
+  const at = source.host.now();
+  const fields = { Company: 'Harbor Plumbing, LLC', Normal_Business_Hours: plumbingStart.hours,
+    Services_Handled: ['Drain Cleaning', 'Sewer Service', 'Fixtures & Faucets'], Primary_Service_Area: '00010; 00011' };
+  const saved = { target: { orgHash: hash('711223344'), module: 'Leads', leadId: '1010101010' },
+    modifiedTime: '2025-03-09T00:00:00+00:00', fields, environment: 'sandbox', eligible: true, unconverted: true };
+  const predecessor = hash('visit-v1:' + operator);
+  const browser = hash(JSON.stringify(['direct-tablet-browser/1', projectId, operator, predecessor, user.user_id, key]));
+  const launch = { projectId, operator, browser, predecessor, launchKey: hash('selected'), environment: 'Development',
+    crmEnvironment: 'sandbox', synthetic: true, automationContained: true, schemaVerified: true,
+    issuedAt: at, expiresAt: at + 900000, serviceChoices: fields.Services_Handled.slice(), saved };
+  const review = { launch, owner: '00000000-0000-4000-8000-000000000023' };
+  t.client = () => ({
+    config: Object.freeze({ projectId, environment: 'Development' }),
+    credential: { strictScope: true, getCurrentUser: () => 'admin' },
+    zcql: () => ({ executeZCQLQuery(sql) {
+      t.onLookup?.(sql);
+      const journal = /FROM (\w+)/.exec(sql)[1];
+      t.tables.add(journal);
+      if (sql.includes("EVENT_KIND = 'visit' ORDER BY")) {
+        return rows.filter(row => row.EVENT_KIND === 'visit').slice(-1).map(row => ({ [journal]: { ...row } }));
+      }
+      const filters = [...sql.matchAll(/(OPERATION_KEY|REVISION_KEY) (?:= ('[a-f0-9]{64}')|IN \(([^)]+)\))/g)];
+      return rows.filter(row => filters.some(([, name, one, list]) =>
+        (one ?? list).split(',').includes("'" + row[name] + "'")))
+        .map(row => ({ [journal]: { ...row } }));
+    } }),
+  });
+  const auditor = t.client();
+  t.selection = Object.freeze({ enabled: true, review, auditor, claimKey, selectionKey,
+    keySecret: hash('business'), timeoutMs: 1000, authorize: () => !t.revoked,
+    read(target) { t.reads.push(target); return saved; },
+    audit(target) { t.reads.push(target); return t.fresh ?? saved; } });
+  const claims = { enabled: true, env, projectId, auditor, writer: t.client(), keySecret: claimKey, timeoutMs: 1000 };
+  const insert = (ref, row) => transport.insertVisit(ref, row);
+  t.decide = (action, store = createDirectLeadClaims) => store(claims, { ready: transport.ready, insert })
+    .reserve(store === createLeadClaims ? savedLeadDecision(review, selectionKey, action)
+      : directDecisions(review, selectionKey)[action === 'select' ? 'selected' : 'veto']);
+  const pair = /name="pair" value="([a-f0-9]{64})"/.exec(landing.html)[1];
+  t.connect = (proof = pair) => open(base + '/pair', { pair: proof });
+  if (paired) {
+    const receipt = await t.connect();
+    assert.equal(receipt.statusCode, 200);
+    assert.match(receipt.html, /Paired for this visit/);
+    assert.ok(!receipt.html.includes(key) && !receipt.html.includes(browser));
+  }
+  t.prepare = async () => {
+    const reviewed = await open(t.reviewPath);
+    assert.equal(reviewed.statusCode, 303, reviewed.html);
+    assert.match(reviewed.headers.Location, /^\/server\/demo_direct_operator\/lead-prepare\/[a-f0-9]{64}$/);
+    const prepared = await open(reviewed.headers.Location);
+    assert.equal(prepared.statusCode, 200, prepared.html);
+    assert.match(prepared.html, /value="Harbor Plumbing LLC" readonly/);
+    for (const detail of [plumbingStart.services, plumbingStart.serviceArea, plumbingStart.hours, 'Sewer Service']) {
+      assert.ok(prepared.html.includes(detail));
+    }
+    return prepared;
+  };
+  return t;
+}
+
+test('the direct mount reopens the same approved company and starts a single personalized visit', async () => {
+  const t = await selectedLead();
+  assert.deepEqual([t.selections, t.reads], [[], []]);
+  assert.equal(await t.decide('select'), 'inserted');
+  const prepared = await t.prepare();
+  const start = { ...plumbingStart, proof: prepared.proof };
+  const started = await t.open(base + '/start', start);
+  assert.equal(started.statusCode, 303);
+  assert.equal((await t.open(base + '/start', start)).statusCode, 409);
+  const visits = t.rows.filter(row => row.EVENT_KIND === 'visit');
+  assert.equal(visits.length, 1);
+  assert.equal(JSON.parse(visits[0].CONTENT).source, 'selected');
+  assert.equal(JSON.parse(visits[0].CONTENT).visit.companyName, start.companyName);
+  assert.equal(t.rows.filter(row => row.EVENT_KIND === 'lead_claim').length, 3);
+  assert.deepEqual([...t.tables], [DIRECT_EVENTS]);
+  assert.deepEqual(t.selections.map(item => item.action), ['lead-review', 'lead-prepare', 'start']);
+  const { target } = t.selection.review.launch.saved;
+  assert.ok(t.reads.length >= 8 && t.reads.every(value => value.leadId === target.leadId));
+  const count = t.reads.length;
+  t.leadBytes = 'offline';
+  const request = await t.open(started.headers.Location);
+  assert.equal(request.statusCode, 200);
+  const clean = await t.open(request.display);
+  const manage = await t.open(base + '/prepare');
+  assert.equal((await t.open(base + '/stop', manage.stop ?? manage.proof)).statusCode, 303);
+  assert.equal(t.reads.length, count);
+  assert.equal(t.selections.length, 3);
+  assert.doesNotMatch(clean.html, /Sewer Service|lead-review|lead-continue|Review saved Lead/);
+  for (const value of [target.leadId, target.orgHash, t.selection.review.launch.browser]) {
+    assert.ok(!JSON.stringify([t.reviewPath, prepared, started, request, clean, t.rows.slice(1)]).includes(value));
+  }
+  assert.ok(!t.rows[0].CONTENT.includes(target.leadId) && !t.rows[0].CONTENT.includes(target.orgHash));
+  assert.deepEqual(t.actions, []);
+});
+
+test('a genuine personalized Start checks plumbing fit before any further Lead lookup', async () => {
+  const t = await selectedLead();
+  await t.decide('select');
+  const { proof } = await t.prepare();
+  for (const changes of [{ preset: 'garage', services: 'Garage doors' }, { hours: 'Dispatch in 5 minutes' },
+    { preset: 'heater' }, { services: 'Drains, Heating' }, { services: 'Drains, Drains' }]) {
+    const rejected = await t.open(base + '/start', { ...plumbingStart, ...changes, proof });
+    assert.equal(rejected.statusCode, 400);
+    assert.doesNotMatch(rejected.html, /Harbor Plumbing|Dispatch in 5 minutes|<form|<input|<script/);
+  }
+  assert.deepEqual(t.selections.map(item => item.action), ['lead-review', 'lead-prepare']);
+  assert.equal(t.rows.length, 2);
+});
+
+test('a stale or withdrawn saved Lead and a changed company cannot enter the direct journal', async () => {
+  for (const fault of ['stale', 'withdrawn', 'company', 'truncated']) {
+    const t = await selectedLead();
+    await t.decide('select');
+    const { proof } = await t.prepare();
+    const values = { ...plumbingStart, proof };
+    if (fault === 'stale') t.fresh = { ...t.selection.review.launch.saved, unconverted: false };
+    if (fault === 'withdrawn') await t.decide('withdraw');
+    if (fault === 'company') values.companyName = 'Meadow Plumbing';
+    if (fault === 'truncated') values.proof = proof.slice(0, 78);
+    assert.equal((await t.open(base + '/start', values)).statusCode, 409, fault);
+    assert.ok(t.rows.every(row => row.EVENT_KIND === 'lead_claim'));
+  }
+});
+
+test('a practice selection, a disabled host and drifted role pins never supply a direct prefill', async () => {
+  const t = await selectedLead();
+  assert.equal(await t.decide('select', createLeadClaims), 'inserted');
+  assert.equal((await t.open(t.reviewPath)).statusCode, 409);
+  // Even a copied practice claim cannot occupy the direct decision slot.
+  assert.equal(await t.decide('select'), 'inserted');
+  const pins = t.config.savedLead;
+  for (const [object, key, value, status] of [
+    [t.env, 'SYLVARA_DIRECT_SAVED_LEAD', undefined, 409],
+    [t, 'leadBytes', 'changed', 409],
+    [pins, 'selectionKeySha256', hash('changed'), 409],
+    [pins, 'receiptKeySha256', hash(t.selection.claimKey), 409],
+    [pins, 'form1HostSha256', hash('issuer'), 503],
+    [pins, 'selectionKeySha256', t.config.controlSha256, 503],
+  ]) {
+    const original = object[key];
+    object[key] = value;
+    assert.equal((await t.open(t.reviewPath)).statusCode, status, key);
+    if (original === undefined) delete object[key];
+    else object[key] = original;
+  }
+  assert.deepEqual(t.reads, []);
+});
+
+// Run the CRM request and tablet over the same direct journal. No real
+// connection, environment, browser session or CRM record is available here.
+function button(t) {
+  const loadSelection = compileFunction(readFileSync(require.resolve('./development-direct-selection-entry'), 'utf8'),
+    ['module', 'require', 'process', 'Date', 'performance']);
+  const { origin, projectId } = t.config.operator;
+  const identity = { user_id: '208', status: 'ACTIVE', is_confirmed: true, role_details: { role_name: 'App User' } };
+  const { review, read, audit, authorize, auditor, claimKey, selectionKey } = t.selection;
+  const { operator, saved } = review.launch;
+  const organizationId = '711223344', userId = '55555';
+  const body = { crmModule: 'Leads', recordId: saved.target.leadId, organizationId, userId };
+  const binding = { origin, projectId, sourceRevision: 'a'.repeat(40) };
+  const source = Object.freeze({ origin, sourceRevision: binding.sourceRevision, operator, auditor, read, audit,
+    authorize, claimKey, selectionKey, timeoutMs: 1000, orgHash: hash(organizationId),
+    connectionSubjectDigest: hash(JSON.stringify(['crm-demo-connection/1', projectId, identity.user_id])),
+    crmUserDigest: hash(JSON.stringify([organizationId, userId])),
+    readReview(query, signal) {
+      signal.throwIfAborted();
+      t.pairReads++;
+      if (t.pair) return t.pair(query, t.pairReads);
+      return [review];
+    } });
+  const initialize = (request, { scope }) => ({
+    config: { projectId, environment: 'Development', projectKey: 'synthetic' },
+    credential: { strictScope: true, getCurrentUser: () => scope, getCurrentUserType: () => scope },
+    userManagement: () => ({ getCurrentUser: () => identity }), authenticateRequest() {}, datastore() {},
+  });
+  t.pairReads = t.reservations = 0;
+  const env = { ...t.env, SYLVARA_DIRECT_SELECT: 'enabled' };
+  const entry = {};
+  loadSelection(entry, name => {
+    if (name === 'zcatalyst-sdk-node') return { initialize };
+    if (name === './catalyst-insert') return { developmentSdkReady: () => true };
+    if (name === './development-private-source') return { loadPrivateSource(role) {
+      assert.equal(role, 'demo_direct_select');
+      return { binding, host: { resolveLeadAction: () => source } };
+    } };
+    if (name === './lead-claims') return { createDirectLeadClaims: (settings, transport) =>
+      createDirectLeadClaims(settings, { ...transport, insert(_, row) {
+        t.reservations++;
+        if (t.rows.some(old => old.OPERATION_KEY === row.OPERATION_KEY || old.REVISION_KEY === row.REVISION_KEY)) {
+          return 'duplicate';
+        }
+        t.rows.push({ ROWID: String(t.rows.length + 1), ...row });
+        if (t.onReserve) t.onReserve();
+        return 'success';
+      } }) };
+    return require(name);
+  }, { env, versions: t.versions }, { now: t.clock }, { now: () => t.elapsed ?? 0 });
+  async function send({ data = JSON.stringify(body), url = '/server/demo_direct_select', extra = {} } = {}) {
+    const headers = { host: new URL(origin).host, 'x-zc-projectid': projectId,
+      'x-zc-environment': 'Development', 'content-type': 'application/json', ...extra };
+    const req = Object.assign(Readable.from([Buffer.from(data)]), { url, method: 'POST', headers,
+      headersDistinct: Object.fromEntries(Object.entries(headers).map(([key, value]) => [key, [value]])) });
+    const res = { headers: {}, setHeader(key, value) { this.headers[key] = value; }, end(value) { this.body = value; } };
+    await entry.exports(req, res);
+    assert.equal(res.headers['Cache-Control'], 'no-store');
+    assert.equal(res.headers['Content-Type'], 'text/plain; charset=utf-8');
+    assert.equal(res.body, res.statusCode === 200 ? 'selected' : 'unconfirmed');
+    return res.statusCode;
+  }
+  return { send, body, identity, env, review };
+}
+
+test('only the original authenticated tablet can pair and receive a selection on its idle revision', async () => {
+  const t = await selectedLead(false);
+  const { send } = button(t);
+  assert.equal(await send(), 409);
+  assert.equal((await t.connect(hash('wrong'))).statusCode, 409);
+  assert.equal((await t.open(base + '/pair')).statusCode, 404);
+  assert.equal(t.rows.length, 0);
+  assert.equal((await t.connect()).statusCode, 200);
+  assert.equal((await t.connect()).statusCode, 200);
+  assert.equal(t.rows.length, 1);
+  assert.deepEqual(t.reads, []);
+  const other = await selectedLead(false);
+  other.rows.push({ ...t.rows[0] });
+  assert.equal((await other.connect()).statusCode, 409);
+  assert.equal(await button(other).send(), 409);
+  assert.equal(other.rows.length, 1);
+  assert.equal(await send(), 200);
+  other.rows.push({ ...t.rows[1] });
+  assert.equal((await other.open(other.reviewPath)).statusCode, 409);
+  assert.equal(other.reads.length, 0);
+});
+
+function replacement(t, id) {
+  const original = t.selection.review;
+  const expired = [...(original.expired ?? []), directSelectionReference(original)];
+  const issuedAt = original.launch.expiresAt;
+  t.source.state.at = issuedAt;
+  const launch = structuredClone(original.launch);
+  Object.assign(launch, { issuedAt, expiresAt: issuedAt + 900000, launchKey: hash('new selection ' + id) });
+  launch.saved.target.leadId = String(2020202000 + id);
+  launch.saved.fields.Company = 'Pine Service ' + id;
+  const review = { owner: '00000000-0000-4000-8000-' + String(id).padStart(12, '0'), launch, expired };
+  t.selection = Object.freeze({ ...t.selection, review, read: () => launch.saved, audit: () => launch.saved });
+  return review;
+}
+
+test('a fresh approval can replace expired unused selections without starting a fictional visit', async () => {
+  const t = await selectedLead();
+  const original = button(t);
+  assert.equal(await original.send(), 200);
+  const { proof } = await t.prepare();
+  const firstRows = structuredClone(t.rows);
+  for (const id of [1, 2]) {
+    const { expired } = replacement(t, id);
+    assert.ok(!JSON.stringify(expired).includes('Plumbing'));
+    const action = button(t);
+    assert.equal(await action.send(), 200);
+    assert.equal(await action.send(), 200);
+    assert.equal(t.reservations, 1);
+    assert.deepEqual(t.rows.slice(0, 2), firstRows);
+  }
+  assert.equal(await original.send(), 409);
+  assert.equal((await t.open(base + '/start', { ...plumbingStart, proof })).statusCode, 409);
+  assert.ok(t.rows.every(row => row.EVENT_KIND === 'lead_claim'));
+  assert.doesNotMatch(JSON.stringify(t.rows), /Plumbing|Pine Service/);
+  const review = await t.open(t.reviewPath);
+  assert.equal(review.statusCode, 303);
+  const prepared = await t.open(review.headers.Location);
+  assert.match(prepared.html, /value="Pine Service 2" readonly/);
+  assert.doesNotMatch(prepared.html, /Harbor Plumbing|Pine Service 1/);
+  const started = await t.open(base + '/start', { ...plumbingStart, proof: prepared.proof, companyName: 'Pine Service 2' });
+  assert.equal(started.statusCode, 303);
+  assert.equal(t.rows.filter(row => row.EVENT_KIND === 'visit').length, 1);
+  assert.deepEqual(t.actions, []);
+});
+
+test('an expired selection never excuses a missing, competing, vetoed or spent decision', async () => {
+  for (const fault of ['missing', 'changed', 'overlap', 'reused launch', 'reused owner', 'veto', 'spent', 'competing']) {
+    const t = await selectedLead();
+    const action = button(t);
+    assert.equal(await action.send(), 200);
+    if (fault === 'veto') await t.decide('withdraw');
+    if (fault === 'spent') {
+      const { proof } = await t.prepare();
+      const insert = t.source.transport.insertVisit;
+      t.source.transport.insertVisit = (target, row) => {
+        if (row.EVENT_KIND === 'visit') throw Error('no acknowledgment');
+        return insert(target, row);
+      };
+      assert.equal((await t.open(base + '/start', { ...plumbingStart, proof })).statusCode, 503);
+      assert.equal(t.rows.length, 3);
+    }
+    const next = replacement(t, 1);
+    if (fault === 'missing') t.rows.pop();
+    if (fault === 'changed') next.expired[0] = { ...next.expired[0], digest: hash('other') };
+    if (fault === 'overlap') next.launch.issuedAt--;
+    if (fault === 'reused launch') next.launch.launchKey = next.expired[0].launchKey;
+    if (fault === 'reused owner') next.owner = next.expired[0].owner;
+    if (fault === 'competing') {
+      assert.equal(await button(t).send(), 200);
+      next.launch.launchKey = hash('competing');
+    }
+    const rows = structuredClone(t.rows);
+    assert.equal(await button(t).send(), 409, fault);
+    assert.equal(t.reservations, 0, fault);
+    assert.deepEqual(t.rows, rows);
+  }
+});
+
+test('a direct Start rechecks the saved selection before both the claim and journal write', async () => {
+  for (const phase of ['claim', 'visit']) for (const change of ['expired', 'disabled']) {
+    const t = await selectedLead();
+    assert.equal(await button(t).send(), 200);
+    const { proof } = await t.prepare();
+    let changed = false;
+    function invalidate() {
+      changed = true;
+      if (change === 'expired') t.source.state.at = t.selection.review.launch.expiresAt;
+      else delete t.env.SYLVARA_DIRECT_SAVED_LEAD;
+    }
+    if (phase === 'claim') {
+      t.onLookup = sql => {
+        if (sql.includes('WHERE OPERATION_KEY = ') && sql.includes(' OR REVISION_KEY = ')) invalidate();
+      };
+    } else {
+      const insert = t.source.transport.insertVisit;
+      t.source.transport.insertVisit = (target, row, beforeWrite) => {
+        if (row.EVENT_KIND === 'visit') {
+          invalidate();
+          beforeWrite();
+        }
+        return insert(target, row);
+      };
+    }
+    const result = await t.open(base + '/start', { ...plumbingStart, proof });
+    assert.equal(changed, true);
+    assert.equal(t.rows.filter(row => row.EVENT_KIND === 'visit').length, 0);
+    assert.equal(t.rows.length, phase === 'visit' ? 3 : 2);
+    assert.ok([409, 503].includes(result.statusCode));
+  }
+});
+
+test('the independent journal cannot reuse one row identity for both pairing and selection', async () => {
+  const t = await selectedLead();
+  const { send } = button(t);
+  assert.equal(await send(), 200);
+  t.rows[1].ROWID = t.rows[0].ROWID;
+  assert.equal(await send(), 409);
+  assert.equal((await t.open(t.reviewPath)).statusCode, 409);
+  assert.equal(t.reservations, 1);
+});
+
+test('the CRM action checks its full time budget even if a timer callback is late', async () => {
+  for (const phase of ['review', 'reservation']) {
+    const t = await selectedLead();
+    const { send, review } = button(t);
+    const expire = () => { t.elapsed = 12000; };
+    if (phase === 'review') t.pair = () => { expire(); return [review]; };
+    else t.onReserve = expire;
+    assert.equal(await send(), 409);
+    assert.equal(t.reservations, phase === 'review' ? 0 : 1);
+  }
+});
+
+test('Run demo selects the reviewed record once, then only the prepaired tablet can start', async () => {
+  const t = await selectedLead();
+  const { send } = button(t);
+  t.onReserve = () => { throw new Error('lost acknowledgment'); };
+  assert.equal(await send(), 200);
+  assert.equal(await send({ url: '/' }), 200);
+  assert.equal(t.reservations, 1);
+  assert.equal(t.rows.length, 2);
+  assert.equal(t.rows[0].EVENT_KIND, 'lead_claim');
+  const prepared = await t.prepare();
+  const start = await t.open(base + '/start', { ...plumbingStart, proof: prepared.proof });
+  assert.equal(start.statusCode, 303);
+  assert.equal(await send(), 409);
+  assert.equal(t.reservations, 1);
+  assert.equal(t.rows.filter(row => row.EVENT_KIND === 'visit').length, 1);
+  assert.deepEqual([...t.tables], [DIRECT_EVENTS]);
+  assert.deepEqual(t.actions, []);
+});
+
+test('CRM action denies an ambiguous pairing, changed Lead, withdrawal or selection lost during readback', async () => {
+  for (const issue of ['two tablets', 'mixed', 'changed', 'veto', 'another start', 'switch tablet', 'withdrawn']) {
+    const t = await selectedLead();
+    const { send, review } = button(t);
+    if (issue === 'two tablets') t.pair = () => [review, review];
+    if (issue === 'mixed') t.pair = () => {
+      const other = structuredClone(review);
+      other.launch.saved.target.leadId = '2020202020';
+      return [other];
+    };
+    if (issue === 'changed') t.fresh = { ...review.launch.saved, eligible: false };
+    if (issue === 'veto') await t.decide('withdraw');
+    if (issue === 'another start') {
+      const page = await t.open(base + '/prepare');
+      assert.equal((await t.open(base + '/start', { ...plumbingStart, companyName: 'Other Plumbing',
+        proof: page.proof })).statusCode, 303);
+    }
+    if (issue === 'switch tablet') t.pair = (_, count) => {
+      const other = structuredClone(review);
+      if (count > 1) other.launch.browser = hash('other');
+      return [other];
+    };
+    if (issue === 'withdrawn') t.onReserve = () => { t.revoked = true; };
+    assert.equal(await send(), 409, issue);
+    assert.equal(t.reservations, issue === 'withdrawn' ? 1 : 0, issue);
+    const denied = await t.open(t.reviewPath);
+    assert.equal(denied.statusCode, 409, issue);
+    assert.doesNotMatch(denied.html, /Harbor Plumbing|Other Plumbing/);
+  }
+});
+
+test('a CRM browser, arbitrary URL, wrong account or malformed detail request cannot select a company', async () => {
+  const t = await selectedLead();
+  const { body, env, identity, send } = button(t);
+  for (const request of [
+    { extra: { cookie: 'browser' } }, { extra: { origin: 'https://crm.example.invalid' } },
+    { extra: { 'x-zc-environment': 'Production' } }, { extra: { 'content-length': '12' } },
+    { extra: { 'content-type': 'text/plain' } }, { url: '/server/demo_direct_select?visit=latest' },
+    { data: JSON.stringify({ ...body, userId: '789' }) }, { data: JSON.stringify({ ...body, organizationId: '89' }) },
+    { data: JSON.stringify({ ...body, recordId: 1010101010 }) }, { data: JSON.stringify({ ...body, crmModule: 'Deals' }) },
+    { data: JSON.stringify({ ...body, browser: hash('tab') }) }, { data: ' '.repeat(600) + JSON.stringify(body) },
+    { data: '{"userId":"55555",' + JSON.stringify(body).slice(1) },
+  ]) assert.equal(await send(request), 409);
+  identity.user_id = '207';
+  assert.equal(await send(), 409);
+  identity.user_id = '208';
+  env.SYLVARA_DIRECT_SELECT = undefined;
+  assert.equal(await send(), 409);
+  assert.deepEqual([t.reservations, t.pairReads, t.reads.length, t.rows.length], [0, 0, 0, 1]);
 });

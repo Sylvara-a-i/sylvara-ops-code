@@ -1,11 +1,12 @@
 # Private direct visit operator
 
 The [entry](development-direct-operator-entry.js) is a disabled Development
-candidate for one internal fictional visit at a time. Use the same hosted
-sign-in and [bookmark](development-client/index.html). The previous
-`demo_operator` and its journal stay available for practice. This package
-cannot select Leads, continue enrollment, issue carrier commands, read
-mailboxes or send messages. A private adapter needs separate source review.
+candidate for one internal visit at a time. Use the same hosted sign-in
+and [bookmark](development-client/index.html). The previous `demo_operator`
+and its journal stay available for practice. Start with a fictional
+business or separately qualify the optional saved Lead flow below.
+The operator cannot change CRM, issue a form, read mailboxes or send
+messages. A private adapter needs separate source review.
 A matching digest alone does not qualify its behavior.
 
 ## Installation prerequisites
@@ -28,7 +29,8 @@ before use.
 
 - Restrict journal inserts to the authenticated operator's server-side
   Start, Stop and manual review, plus the independent assignment worker's
-  single Link. No direct access for the operator's browser identity.
+  single Link. If the separate saved Lead path is authorized, permit
+  its narrow claim writes below. No direct access for the browser identity.
 - Require two separate restricted read identities, one for the direct
   journal and another for the approved demo effects. Verify SELECT only,
   project and environment, query shape, original source and denied writes
@@ -65,6 +67,87 @@ Each exports a frozen object with only the indicated method.
 | --- | --- |
 | `private-visit-display.js` | `resolveDisplay(selector, signal)` verifies the exact project, operator, revision and link. Return the frozen display inputs specified in [displayFor](development-direct-operator-entry.js). The embedded approval selector excludes the visit key. Keep the two strict read clients separate. Supply independent correction and connection evidence and no writer. |
 | `private-visit-control.js` | `resolveControl(selector, signal)` resolves the exact original three-field selector even after tablet closure. Return the frozen selector, fixed private URL, release and credential required by the [private client](../direct-voice/operator-link.js). Never select a successor by time. |
+
+## Optional Run demo from a saved Lead
+
+Default builds have no Lead host. The opt-in is limited to a synthetic,
+unconverted CRM Sandbox Lead with approved business fields and contained
+automation. Confirm the exact CRM organization, company and actor, the
+Development project and both independent CRM views. Never equate a
+Connection owner with the person who clicked. Keep the private review
+and both snapshots on the server.
+
+1. Sign in before the meeting. In **Direct visit** tap **Pair this iPad**
+   in Safari. One browser owns this operator's idle revision. The journal
+   gets one sealed pairing. No CRM read occurs during pairing.
+2. On the saved Lead, tap **Run demo** once. The [Sandbox button](../../../zoho-crm/free-revenue-leak-test/README.md#run-demo-from-a-saved-sandbox-lead)
+   submits a single managed request to the separate
+   [selection function](development-direct-selection-entry.js).
+   It opens only the fixed bookmark after confirmation. If CRM opens a
+   different browser, return to the paired Safari tab. Never put an ID,
+   approval or session value in a link. Reconcile an uncertain response
+   independently instead of repeating the POST.
+3. Choose **Direct visit** and **Review saved Lead** on the paired iPad.
+   Check the business name, hours, supported services and ZIP codes.
+   Resolve missing facts with the operator. An incompatible scenario
+   blocks Start and never adds a service to the shop. Edit business facts
+   in CRM separately and obtain a new review. Visit edits stay local.
+4. **Start visit** freezes one setup for 15 minutes. The line still needs
+   the separately approved Link and phone checks below. Show only **Clean
+   display** to the prospect. Stop the original visit before preparing
+   another. Use **Practice with a sample** only for an intentional
+   fictional setup. Never start a visit to clear a selection.
+
+### Private builds and containment
+
+Add `savedLead` with exactly `hostSha256`, `receiptKeySha256` and
+`selectionKeySha256` to the direct operator binding. All seven digests
+must be distinct. Use a separately reviewed `private-lead-host.js`
+beside the other private operator modules. Its frozen export provides
+`resolveSelection(scope, signal, predecessor)`. Pair needs only the
+[restricted pairing role](lead-selection.js). Review, prefill and Start
+resolve the one matching saved launch, independent authorization, two
+readers and separate secrets for claims, selection and the visit. Never
+supply a CRM writer, enrollment grant or message sender.
+
+Build the selection function separately from the same reviewed commit.
+Use a private binding with `target` set to `demo_direct_select`,
+`projectId`, `origin`, `sourceRevision` and `hostSha256`. Place the
+reviewed frozen `resolveLeadAction()` export in
+`.codex-tmp/demo_direct_select/private-worker.js`. Verify its dedicated
+App User, CRM actor and organization pins against the [entry](development-direct-selection-entry.js).
+The reviewer returns exactly one immutable match to the current pairing,
+revision, saved version and approved scope. Recheck eligibility and
+withdrawal on each use. A button or connection alone grants no approval.
+
+```powershell
+python -B scripts/build-demo-job.py --worker demo_direct_select --binding $selectionBinding --output $unusedSelectionZip
+```
+
+Keep `SYLVARA_DIRECT_SAVED_LEAD` off on both functions and
+`SYLVARA_DIRECT_SELECT` off on the selector until separately authorized.
+Each switch uses `enabled`. Allow only authenticated managed POST on the
+selector. Require independent, restricted journal readback for both
+functions. The optional roles may add only the sealed pairing, selection
+and visit claims to `DemoDirectVisitsV1`. Never consult the practice table.
+An identical confirmed selection can be read back without a second insert.
+
+A fresh private review after expiry must name each earlier unused selection
+on this idle revision in order. Retain only the references returned by
+`directSelectionReference` in its optional `expired` list. Require a new
+owner and launch key, the same paired browser and CRM organization, and
+nonoverlapping windows. The single bounded lookup supports up to four
+earlier decisions. A missing or disputed row, prior Start claim, withdrawal,
+changed pairing or longer history requires reconciliation. Never renew
+a grant, move an active visit or discard history to unblock a tablet.
+
+Before enabling, verify a lost reply, a second browser, two competing
+Leads, a changed saved record, an expired review and a late Start.
+Confirm no visit appears before Start, only the confirmed setup reaches the visit, no form is issued and no message or call occurs. Inspect actual
+Sandbox connection behavior and signed-out iPad handling separately.
+For containment, disable the button and selection switches, keep original
+Stop available and verify the journal. Restore the prior reviewed
+operator build only after reconciling pending actions.
 
 ## Test and contain
 

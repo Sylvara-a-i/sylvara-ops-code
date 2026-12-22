@@ -61,6 +61,10 @@ small { display: block; font-size: 14px; font-weight: 450 }
 .practice summary { padding-block: 15px; font-weight: 650; color: var(--accent); cursor: pointer }
 .practice[open] { padding-bottom: 20px }
 .practice dl { margin: 12px 0 }
+.crm-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 22px }
+.crm-steps p, .crm-steps form, .crm-steps .button { margin-top: 12px }
+.crm-steps [role="status"] { color: var(--accent); font-weight: 650 }
+.practice .setup { box-shadow: none; padding: 0; border: 0 }
 .bar, .heading { justify-content: space-between; gap: 12px }
 .bar { border-top: 1px solid var(--line); padding-top: 20px }
 .bar div { flex: 1 1 360px }
@@ -69,6 +73,8 @@ small { display: block; font-size: 14px; font-weight: 450 }
   justify-content: center; border: 0; padding: 12px 24px; min-height: 50px; border-radius: 12px;
   text-decoration: none; font-weight: 650 }
 .button:hover, button:hover { background: #07544c }
+.setup button:disabled { color: #425765; background: #e2e9ec; cursor: not-allowed }
+.setup .conflict { color: #973a28; font-weight: 650 }
 .stop { background: #fbeeea; color: #973a28 }
 .stop:hover { background: #f9dfd6 }
 .actions { gap: 20px; margin-top: 20px }
@@ -103,6 +109,9 @@ aside, .warning { padding: 16px 18px; border-left: 4px solid #177e71; background
   .intro { margin-bottom: 18px }
   .card { padding: 22px }
   .fields { margin: 18px 0; row-gap: 14px }
+  [data-business-setup] .fields { margin: 10px 0; row-gap: 10px }
+  [data-business-setup] .bar { padding-top: 10px }
+  [data-business-setup] .fields input { margin-block: 5px }
   dl div { padding: 8px 0 }
 }
 @media (min-width: 951px) and (max-width: 1080px) {

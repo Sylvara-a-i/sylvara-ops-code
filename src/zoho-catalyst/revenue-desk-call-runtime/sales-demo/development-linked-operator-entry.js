@@ -81,31 +81,10 @@ async function resolveSaved(binding, saved, req, scope, signal, predecessor) {
   check(Object.isFrozen(host) && typeof host.resolveSelection === 'function');
   const source = await host.resolveSelection(scope, signal, predecessor);
   signal.throwIfAborted();
-  const names = ['enabled', 'review', 'authorize', 'read', 'audit', 'auditor', 'keySecret',
-    'claimKey', 'selectionKey', 'timeoutMs'];
-  exact(source, names);
-  check(Object.isFrozen(source) && Reflect.ownKeys(source).length === names.length
-    && names.every(name => Object.hasOwn(Object.getOwnPropertyDescriptor(source, name), 'value')));
-  const { review, authorize, read, audit, auditor, keySecret, claimKey, selectionKey, timeoutMs } = source;
-  const { launch } = review;
-  const secrets = [keySecret, claimKey, selectionKey];
-  check(source.enabled === true && Object.hasOwn(launch, 'form1') === assisted
-    && secrets.every(key => typeof key === 'string' && key.length >= 32)
-    && new Set([...secrets.map(hash), saved.receiptKeySha256, saved.eventKeySha256]).size === 5);
-  const writer = require('zcatalyst-sdk-node').initialize(req, { scope: 'admin' });
-  Object.freeze(writer.config);
-  const { projectId } = scope;
-  check(writer.config.projectId === projectId && writer.config.environment.toLowerCase() === 'development'
-    && writer.credential.strictScope === true && writer.credential.getCurrentUser() === 'admin'
-    && writer !== auditor && writer.credential !== auditor.credential);
-  const common = { enabled: true, env: process.env };
-  const { createSavedLeadSelection } = require('./lead-selection');
-  const selection = createSavedLeadSelection({ ...common, now: Date.now, review, authorize, auditor,
-    claimKey, selectionKey, timeoutMs });
-  const claims = Object.freeze({ ...common, projectId, writer, auditor, keySecret: claimKey, timeoutMs });
-  const lead = Object.freeze({ ...common, now: Date.now, binding, launch, keySecret, authorize, read, audit, claims,
-    ...(assisted ? { form1: form1Bridge(launch, saved.form1HostSha256) } : {}) });
-  return selection.resolver(lead)(scope, signal, predecessor);
+  const { resolveSavedLead } = require('./lead-selection');
+  return resolveSavedLead({ binding, saved, scope, source, signal, predecessor,
+    env: process.env, now: Date.now, form1Bridge,
+    openWriter: () => require('zcatalyst-sdk-node').initialize(req, { scope: 'admin' }) });
 }
 
 module.exports = async function linkedOperator(req, res) {
