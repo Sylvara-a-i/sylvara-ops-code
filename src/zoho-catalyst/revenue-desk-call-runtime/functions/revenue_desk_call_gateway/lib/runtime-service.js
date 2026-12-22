@@ -2202,9 +2202,12 @@ function createRuntimeService({
     return deploymentId;
   }
 
-  function expiryPatch(current, deployment) {
+  function expiryPatch(current, deployment, connectionLimitAt = null) {
     const observedAt = new Date(now()).toISOString();
-    const stop = firstLimitPatch(current, deployment, observedAt);
+    // An independently recorded 25th connection can precede its terminal
+    // by minutes. Recovery must keep that first observation across expiry.
+    const stop = connectionLimitAt === null ? firstLimitPatch(current, deployment, observedAt)
+      : firstLimitPatch(current, deployment, new Date(connectionLimitAt).toISOString(), true);
     return stop && { ...stop, UPDATED_AT: nextMutationTimestamp(current.UPDATED_AT, observedAt) };
   }
 
