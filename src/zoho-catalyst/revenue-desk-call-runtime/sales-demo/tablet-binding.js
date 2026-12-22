@@ -6,11 +6,71 @@ const { bounded } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { check } = require('./ledger');
-const { hash, visitRecord, visitTransition, EVENTS, DIRECT_EVENTS } = require('./visit-journal');
+const { hash, visitRecord, visitTransition, EVENTS, DIRECT_EVENTS, HEX, Refusal, requireState } = require('./visit-journal');
 const { boundedInsert, insertOperatorOnce, insertDirectVisitOnce } = require('./catalyst-insert');
 
 const DIGEST = /^[a-f0-9]{64}$/;
 const digest = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+
+function decodeVisit(row, operator, now) {
+  const { visit, setupMs, source } = visitRecord(row, operator, now);
+  // Only the authenticated journal can confirm closure. A redirect, a
+  // browser parameter or a timed-out Stop response is not a receipt.
+  const active = visit?.expiresAt > now();
+  return { revision: row.REVISION_KEY, previousRevision: row.OPERATION_KEY, visit: active ? visit : null,
+    setupMs: active ? setupMs : undefined,
+    ...(active && source && { source }),
+    closed: active ? undefined : visit === null ? 'stopped' : 'expired' };
+}
+
+async function current(app, operator, now, direct = false) {
+  return (await readJournal(app, operator, now, undefined, direct)).state;
+}
+
+// A telephone worker needs both facts at the beginning of its check. It
+// still reads the journal independently after approval and before acting.
+async function currentWithLink(app, operator, projectId, now, timeoutMs, revision) {
+  const { state, link } = await readJournal(app, operator, now, { projectId, timeoutMs, revision });
+  requireState(link && state.visit?.expiresAt > now());
+  return { scope: { operator, projectId, ...state }, link };
+}
+
+async function readJournal(app, operator, now, phone, direct = false) {
+  const table = direct ? DIRECT_EVENTS : EVENTS;
+  requireState(!direct || !phone);
+  async function one(sql) {
+    const rows = unwrapRows(await bounded(() => app.zcql().executeZCQLQuery(sql), 4500), table);
+    requireState(rows.length <= 1);
+    return rows[0];
+  }
+  // Real Catalyst ROWIDs can decrease between inserts. Creation time gives
+  // a starting point only. The unique predecessor decides the actual order,
+  // including ties and an insert racing the first query.
+  const row = await one("SELECT * FROM " + table + " WHERE EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1");
+  let state = row ? decodeVisit(row, operator, now) : { revision: hash('visit-v1:' + operator), visit: null };
+  for (let step = 0; step < 4; step++) {
+    requireState(HEX.test(state.revision));
+    // A tied head may precede the expected visit. Walk past it without
+    // looking up another visit's link. Never carry a link across revisions.
+    const includeLink = phone && state.visit && (phone.revision === undefined || phone.revision === state.revision);
+    const { successor, link } = includeLink
+      ? await linkAndSuccessor(app, { operator, projectId: phone.projectId, revision: state.revision },
+        Math.min(4500, phone.timeoutMs))
+      : { successor: await one("SELECT * FROM " + table + " WHERE OPERATION_KEY = '" + state.revision + "' LIMIT 2") };
+    if (!successor) {
+      if (state.closed === 'stopped') {
+        // A lone Stop row cannot certify which visit was closed.
+        const { next } = await visitTransition(app, operator, state.previousRevision, now, 4500, table);
+        requireState(next?.revision === state.revision && next.visit === null);
+      }
+      return { state, link };
+    }
+    requireState(successor.OPERATION_KEY === state.revision);
+    state = decodeVisit(successor, operator, now);
+  }
+  // Never display an older business when the latest revision cannot be proven.
+  throw new Refusal('503');
+}
 
 function selector({ projectId, operator, revision }) {
   check(typeof projectId === 'string' && /^[1-9]\d{0,29}$/.test(projectId)
@@ -233,4 +293,5 @@ function bindings(table, write) {
 }
 
 const directVisits = bindings(DIRECT_EVENTS, insertDirectVisitOnce);
-module.exports = { ...bindings(EVENTS, insertOperatorOnce), linkAndSuccessor, linkFor, directVisits };
+module.exports = { ...bindings(EVENTS, insertOperatorOnce), linkAndSuccessor, linkFor, directVisits,
+  current, currentWithLink };

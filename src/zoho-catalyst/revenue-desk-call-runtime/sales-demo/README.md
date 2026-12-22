@@ -138,6 +138,11 @@ separately authorized installation. Keep the registered name `SylvaraOperator`,
 the hosted endpoint `/__catalyst/auth/login` and the return page `index.html`.
 Stage only the two files in `development-client/` for a client-only release.
 
+With the [optional direct Lead workflow](direct-operator.md#optional-run-demo-from-a-saved-lead),
+pair the same Safari tab before choosing **Run demo** in CRM. Use **Direct
+visit** after returning. If the device opens a different browser, switch
+back to the paired tab. The ordinary practice path remains separate.
+
 Opening the bookmark or returning from sign-in waits for a choice.
 **Direct visit** checks `/server/demo_direct_operator/sample` and opens
 `/server/demo_direct_operator/prepare`. **Practice** checks
@@ -212,6 +217,11 @@ Neither the browser nor the selected Lead controls the telephone assignment.
 The installed practice entry point does not mount these private capabilities.
 
 #### Verify a saved Lead selection
+
+The steps below cover the linked operator. For the two direct packages
+and their independent journal, follow [Run demo](direct-operator.md#optional-run-demo-from-a-saved-lead).
+Direct selection always requires its current tablet pairing and excludes
+the enrollment grant.
 
 Use the [private selection reader](lead-selection.js) with a separately
 reviewed launch. The host keeps the complete original launch, the two CRM

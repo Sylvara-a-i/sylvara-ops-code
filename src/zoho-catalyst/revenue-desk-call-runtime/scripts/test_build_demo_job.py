@@ -248,6 +248,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                    "demo_direct_settle": "resolveSettlement() {}",
                    "demo_direct_probe": "resolveProbe() {}",
                    "demo_direct_arrival": "resolveDirectArrival() {}",
+                   "demo_direct_select": "resolveLeadAction() { return require('zcatalyst-sdk-node'); }",
                    "demo_mail_challenge": "currentChallenge() {}, readCandidate() {}"}
         for worker, (entry, _) in builder.WORKERS.items():
             with self.subTest(worker=worker), tempfile.TemporaryDirectory() as folder:
@@ -337,6 +338,12 @@ class DevelopmentBuildTests(unittest.TestCase):
                         assert.deepEqual(Reflect.ownKeys(host), ['resolveDirectArrival']);
                         assert.throws(() => loadPrivateSource('demo_mail_arrival'));
                         workerModule.exports = Object.freeze({ ...host, resolveArrival() {} });
+                        assert.throws(() => loadPrivateSource(binding.target));
+                    }
+                    if (binding.target === 'demo_direct_select') {
+                        assert.deepEqual(Reflect.ownKeys(host), ['resolveLeadAction']);
+                        assert.throws(() => loadPrivateSource('demo_direct_link'));
+                        workerModule.exports = Object.freeze({ ...host, resolveSelection() {} });
                         assert.throws(() => loadPrivateSource(binding.target));
                     }
                     const name = Object.keys(host).find(key => key !== 'readCandidate');
@@ -501,10 +508,38 @@ class DevelopmentBuildTests(unittest.TestCase):
             assert.equal(typeof require('./sales-demo/alias-challenge').createAliasVerifier, 'function');
         """)
 
+    def test_direct_selection_is_a_separate_http_worker_with_no_operator_or_delivery_roles(self):
+        target = "demo_direct_select"
+        entry = "sales-demo/development-direct-selection-entry.js"
+        files = builder.source_files(worker=target)
+        self.assertEqual({path for path in files if path.startswith("sales-demo/")}, {
+            entry, builder.PRIVATE_LOADER, builder.INVOCATION_CLIENTS, builder.JOB_IDENTITY, builder.RECEIPT_SCHEMA,
+            "sales-demo/catalyst-insert.js", "sales-demo/evidence.js", "sales-demo/ledger.js",
+            "sales-demo/lead-business.js", "sales-demo/lead-claims.js", "sales-demo/lead-saved-visit.js",
+            "sales-demo/lead-selection.js", "sales-demo/tablet-binding.js", "sales-demo/visit-journal.js",
+            "sales-demo/visit-scenarios.js",
+        })
+        self.assertFalse(any(name.startswith("direct-voice/") or "mail" in name for name in files))
+        for operator in ("direct_operator", "linked_operator"):
+            for saved in (False, True):
+                self.assertNotIn(entry, builder.source_files(**{operator: True}, saved_lead=saved))
+            with self.assertRaises(SystemExit):
+                builder.source_files(worker=target, **{operator: True})
+        with self.assertRaises(SystemExit):
+            builder.source_files(worker=target, saved_lead=True)
+        different_head = subprocess.CompletedProcess([], 0, stdout=b"b" * 40)
+        with patch.object(subprocess, "run", return_value=different_head), self.assertRaisesRegex(SystemExit, "Checkout"):
+            builder.verify_worker_source(files, "a" * 40)
+        self.assert_worker_sdk(files, target, job=False, connections=False)
+        builder.add_manifest(files, worker=target)
+        self.assertEqual(json.loads(files["catalyst-config.json"])["deployment"],
+                         {"name": target, "stack": "node24", "type": "advancedio"})
+        self.assertEqual(files["index.js"], f"'use strict';\nmodule.exports = require('./{entry}');\n".encode())
+
     def test_direct_workers_reject_legacy_bindings_and_hosts_before_packaging(self):
         cases = {**dict.fromkeys(AUTHORITY_TARGETS, "resolveVoice"),
                  "demo_direct_settle": "resolveVoice", "demo_direct_arrival": "resolveArrival",
-                 "demo_direct_probe": "resolveSettlement"}
+                 "demo_direct_probe": "resolveSettlement", "demo_direct_select": "resolveSelection"}
         for target, method in cases.items():
             with self.subTest(worker=target):
                 self.assert_wrong_worker(target, method)
@@ -849,13 +884,18 @@ class DevelopmentBuildTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "Stale Form 1"):
                 verify(files)
 
-    def test_direct_operator_is_a_separate_inert_build_without_a_voice_or_mail_transport(self):
+    def direct_operator(self):
         operator = {"target": builder.DIRECT_OPERATOR, "origin": OPERATOR["origin"], "projectId": JOB["projectId"],
                     "operatorDigest": OPERATOR["operatorDigest"], "operatorSubjectDigest": "b" * 64}
         display = b"module.exports = Object.freeze({ resolveDisplay() { throw Error('unavailable'); } });"
         control = b"module.exports = Object.freeze({ resolveControl() { throw Error('unavailable'); } });"
         binding = {"operator": operator, "displaySha256": hashlib.sha256(display).hexdigest(),
                    "controlSha256": hashlib.sha256(control).hexdigest()}
+        return binding, display, control
+
+    def test_direct_operator_is_a_separate_inert_build_without_a_voice_or_mail_transport(self):
+        binding, display, control = self.direct_operator()
+        operator = binding["operator"]
         for changed in (OPERATOR, dict(operator, target=builder.OPERATOR), dict(operator, origin="https://example.invalid"),
                         dict(operator, operatorSubjectDigest=operator["operatorDigest"]), dict(operator, job=JOB)):
             with self.assertRaises(SystemExit):
@@ -866,6 +906,58 @@ class DevelopmentBuildTests(unittest.TestCase):
         for mode in ({"operator": True}, {"linked_operator": True}, {"worker": "demo_voice"}):
             with self.assertRaises(SystemExit):
                 builder.source_files(**mode, direct_operator=True)
+        self.check_direct_archive(binding, display, control)
+
+    def test_direct_saved_lead_requires_separate_pins_without_form1_or_an_event_key(self):
+        binding, display, control = self.direct_operator()
+        lead = (b"const sdk = require('zcatalyst-sdk-node');\n"
+                b"module.exports = Object.freeze({ resolveSelection() { throw Error('unavailable'); } });")
+        saved = {"hostSha256": hashlib.sha256(lead).hexdigest(), "receiptKeySha256": "1" * 64,
+                 "selectionKeySha256": "2" * 64}
+        binding["savedLead"] = saved
+        builder.validate_binding(binding, direct_operator=True)
+        origin = "https://" + "s" * 63 + ".development.catalystserverless.com"
+        largest = dict(binding, operator=dict(binding["operator"], projectId="9" * 30, origin=origin))
+        builder.validate_binding(largest, direct_operator=True)
+        self.assertLessEqual(len(builder.encode(largest)), 1024)
+        for value in (None, {}, dict(saved, eventKeySha256="3" * 64), dict(saved, form1HostSha256="3" * 64),
+                      dict(saved, correction=True), dict(saved, selectionKeySha256=None), dict(saved, hostSha256="A" * 64)):
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                builder.validate_binding(dict(binding, savedLead=value), direct_operator=True)
+        pins = (binding["operator"]["operatorDigest"], binding["operator"]["operatorSubjectDigest"],
+                binding["controlSha256"], binding["displaySha256"])
+        for key in saved:
+            missing = {k: v for k, v in saved.items() if k != key}
+            with self.subTest(missing=key), self.assertRaises(SystemExit):
+                builder.validate_binding(dict(binding, savedLead=missing), direct_operator=True)
+            for pin in (*missing.values(), *pins):
+                with self.subTest(collision=key), self.assertRaises(SystemExit):
+                    builder.validate_binding(dict(binding, savedLead={**saved, key: pin}), direct_operator=True)
+        with self.assertRaises(SystemExit):
+            builder.validate_binding({"operator": OPERATOR, "hostSha256": "3" * 64, "savedLead": saved},
+                                     linked_operator=True)
+        self.check_direct_archive(binding, display, control, lead)
+
+    def test_direct_saved_lead_refuses_duplicate_lazy_imports_or_new_roles(self):
+        source = builder.linked_source
+        for name, dependency in (
+            (builder.DIRECT_ENTRY, "./private-lead-host.js"),
+            (builder.DIRECT_ENTRY, "./lead-selection"),
+            (builder.LINKED_READER, "./lead-saved-visit"),
+            (builder.SAVED_VISIT, "./lead-form1-navigation"),
+            (builder.LEAD_SELECTION, "./lead-correction"),
+        ):
+            def changed(path):
+                return source(path) + (f"\nrequire('{dependency}');\n".encode() if path == name else b"")
+
+            with self.subTest(dependency=dependency), patch.object(builder, "linked_source", changed), \
+                    self.assertRaises(SystemExit):
+                builder.source_files(direct_operator=True, saved_lead=True)
+
+    def check_direct_archive(self, binding, display, control, lead=None):
+        selection = {"sales-demo/lead-selection.js", "sales-demo/lead-saved-visit.js",
+                     "sales-demo/lead-business.js", "sales-demo/lead-claims.js"}
+        public = builder.DIRECT_SOURCES | (selection if lead else set())
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             private = root / "direct-operator"
@@ -876,7 +968,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                     "--output", str(output)]
 
             def manifest(files, stage, *modes):
-                self.assertEqual(files.keys(), builder.DIRECT_SOURCES)
+                self.assertEqual(files.keys(), public)
                 builder.add_manifest(files, *modes)
 
             with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
@@ -889,7 +981,27 @@ class DevelopmentBuildTests(unittest.TestCase):
                     builder.main()
                 self.assertFalse(output.exists())
                 (private / "private-visit-control.js").write_bytes(control)
+                if lead:
+                    other = root / "linked-operator"
+                    other.mkdir()
+                    (other / "private-lead-host.js").write_bytes(lead)
+                    with self.assertRaisesRegex(SystemExit, "Missing reviewed private saved Lead"):
+                        builder.main()
+                    host = private / "private-lead-host.js"
+                    host.write_bytes(lead + b" ")
+                    with self.assertRaisesRegex(SystemExit, "Private saved Lead host differs"):
+                        builder.main()
+                    extra = lead + b"require('./writer');"
+                    host.write_bytes(extra)
+                    changed = dict(binding["savedLead"], hostSha256=hashlib.sha256(extra).hexdigest())
+                    source.write_bytes(builder.encode(dict(binding, savedLead=changed)))
+                    with self.assertRaisesRegex(SystemExit, "Unexpected private saved Lead dependency"):
+                        builder.main()
+                    self.assertFalse(output.exists())
+                    source.write_bytes(builder.encode(binding))
+                    host.write_bytes(lead)
                 pin.reset_mock()
+                pin.side_effect = lambda files, revision: self.assertEqual(files.keys(), public)
                 builder.main()
                 pin.assert_called_once()
                 self.assertEqual(pin.call_args.args[1], "c" * 40)
@@ -897,13 +1009,18 @@ class DevelopmentBuildTests(unittest.TestCase):
                 files = {name: archive.read(name) for name in archive.namelist()}
             self.assertEqual(json.loads(files["catalyst-config.json"])["deployment"],
                              {"name": "demo_direct_operator", "type": "advancedio", "stack": "node24"})
-            self.assertEqual(files.keys(), builder.DIRECT_SOURCES | {
+            self.assertEqual(files.keys(), public | ({builder.PRIVATE_LEAD} if lead else set()) | {
                 builder.DIRECT_DISPLAY, builder.DIRECT_CONTROL, "index.js", "package.json", "package-lock.json",
                 "catalyst-config.json", "sales-demo/direct-operator-binding.json"})
             self.assertEqual(files[builder.DIRECT_DISPLAY], display)
             self.assertEqual(files[builder.DIRECT_CONTROL], control)
+            self.assertEqual(json.loads(files["sales-demo/direct-operator-binding.json"]), binding)
+            self.assertEqual(files.get(builder.PRIVATE_LEAD), lead)
+            self.assertEqual({name for name in files if name.startswith("sales-demo/lead-")}, selection if lead else set())
             self.assertTrue(files.keys().isdisjoint({
                 builder.OPERATOR_ENTRY, builder.LINKED_ENTRY, builder.VOICE_COMMANDS, builder.TERMINAL_JOB,
+                builder.FORM1_NAVIGATION, builder.PACKAGED_VALIDATOR, builder.PRIVATE_FORM1, builder.PRIVATE_DISPLAY,
+                "sales-demo/development-receipt-reader.js", "sales-demo/alias-arrival.js",
                 "sales-demo/development-delivery-proof.js", "sales-demo/lead-correction.js", "sales-demo/zoho-mail.js",
                 "sales-demo/development-mail-transport.js", "direct-voice/index.js", "direct-voice/openai-transport.js",
                 "direct-voice/twilio-transport.js", "direct-voice/live-server.js", "direct-voice/terminal-job.js"}))
@@ -912,6 +1029,14 @@ class DevelopmentBuildTests(unittest.TestCase):
                 delete process.env.SYLVARA_DIRECT_OPERATOR;
                 const handler = require('./index');
                 const res = { setHeader() {}, end(value) { this.body = value; } };
+                const config = require('./sales-demo/direct-operator-binding.json');
+                if (config.savedLead) {
+                    const name = './sales-demo/lead-selection';
+                    assert.ok(!require.cache[require.resolve(name)]);
+                    assert.equal(typeof require(name).resolveSavedLead, 'function');
+                    assert.equal(typeof require(name).createDirectLeadSelection, 'function');
+                    assert.ok(!require.cache[require.resolve('./sales-demo/private-lead-host.js')]);
+                }
                 handler({ method: 'GET', url: '/prepare' }, res).then(() => {
                     assert.equal(res.statusCode, 503);
                     assert.equal(res.body, 'Operator unavailable.');
@@ -987,7 +1112,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                 });
             """)
 
-    def test_saved_lead_is_a_separate_opt_in_for_the_linked_operator_only(self):
+    def test_saved_lead_is_a_separate_opt_in_for_the_linked_operator(self):
         display = b"module.exports = Object.freeze({ resolveReader() { throw Error(); } });"
         lead = b"module.exports = Object.freeze({ resolveSelection() { throw Error(); } });"
         saved = {"hostSha256": hashlib.sha256(lead).hexdigest(), "receiptKeySha256": "1" * 64,

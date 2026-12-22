@@ -6,7 +6,7 @@ const { bounded } = require('../launch-catch-handoff');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { developmentSdkReady, tableInsert } = require('./catalyst-insert');
-const { EVENTS, HEX, ID, hash, requireState } = require('./visit-journal');
+const { EVENTS, DIRECT_EVENTS, HEX, ID, hash, requireState } = require('./visit-journal');
 
 const KIND = 'lead_claim';
 const OWNER = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -21,11 +21,13 @@ function exact(value, fields) {
 
 // Lead actions share the operator table but neither unique column may be
 // supplied directly. Changing the storage seal key cannot open a fresh slot.
-function slot(projectId, key) {
+function slot(projectId, key, journal = EVENTS) {
+  requireState(journal === EVENTS || journal === DIRECT_EVENTS);
+  const direct = journal === DIRECT_EVENTS;
   requireState(typeof key === 'string' && HEX.test(key));
   return {
-    OPERATION_KEY: hash(JSON.stringify(['lead-claim/1', projectId, key])),
-    REVISION_KEY: hash(JSON.stringify(['lead-claim-revision/1', projectId, key])),
+    OPERATION_KEY: hash(JSON.stringify([direct ? 'direct-lead-claim/1' : 'lead-claim/1', projectId, key])),
+    REVISION_KEY: hash(JSON.stringify([direct ? 'direct-lead-claim-revision/1' : 'lead-claim-revision/1', projectId, key])),
     EVENT_KIND: KIND,
   };
 }
@@ -40,8 +42,8 @@ function encode(secret, projectId, keys, owner, content, attempt) {
 
 // Use the same row checks for individual receipts and the private
 // multi-key visit read. A hit on just one unique index is a conflict.
-function openClaim(row, projectId, keySecret, key) {
-  const keys = slot(projectId, key);
+function openClaim(row, projectId, keySecret, key, journal = EVENTS) {
+  const keys = slot(projectId, key, journal);
   requireState(typeof row.ROWID === 'string' && ID.test(row.ROWID)
     && Object.keys(keys).every(name => row[name] === keys[name])
     && typeof row.CONTENT === 'string' && row.CONTENT.length <= 300);
@@ -52,7 +54,17 @@ function openClaim(row, projectId, keySecret, key) {
 
 // The broker supplies two separate admin apps and an independent storage
 // seal key. createLeadVisit supplies a stable action key, sealed content and random owner.
-function createLeadClaims(settings, { insert, ready = developmentSdkReady } = {}) {
+function createLeadClaims(settings, transport) {
+  return claimsFor(EVENTS, settings, transport);
+}
+
+// The private operator mount fixes the journal. A Direct Start never checks
+// the practice revision, even if both tabs have the same first predecessor.
+function createDirectLeadClaims(settings, transport) {
+  return claimsFor(DIRECT_EVENTS, settings, transport);
+}
+
+function claimsFor(journal, settings, { insert, ready = developmentSdkReady } = {}) {
   if (settings?.enabled !== true) return undefined;
   exact(settings, SETTINGS);
   const { env, projectId, writer, auditor, keySecret, timeoutMs } = settings;
@@ -78,10 +90,10 @@ function createLeadClaims(settings, { insert, ready = developmentSdkReady } = {}
   // in the predicate so a partial match cannot masquerade as an empty slot.
   async function history(review, confirmed, visit, form1) {
     const keys = [review, confirmed, visit, form1];
-    const slots = keys.map(key => slot(projectId, key));
+    const slots = keys.map(key => slot(projectId, key, journal));
     requireState(new Set(keys).size === keys.length);
     const list = column => slots.map(entry => "'" + entry[column] + "'").join(',');
-    const query = 'SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY IN ('
+    const query = 'SELECT * FROM ' + journal + ' WHERE OPERATION_KEY IN ('
       + list('OPERATION_KEY') + ') OR REVISION_KEY IN (' + list('REVISION_KEY') + ') LIMIT 5';
     try {
       const result = await bounded(() => {
@@ -89,21 +101,21 @@ function createLeadClaims(settings, { insert, ready = developmentSdkReady } = {}
         return auditor.zcql().executeZCQLQuery(query);
       }, timeoutMs);
       active();
-      const rows = unwrapRows(result, EVENTS);
+      const rows = unwrapRows(result, journal);
       requireState(rows.length <= keys.length && new Set(rows.map(row => row.ROWID)).size === rows.length);
       const found = keys.map(() => null);
       for (const row of rows) {
         const index = slots.findIndex(entry => entry.OPERATION_KEY === row.OPERATION_KEY);
         requireState(index >= 0 && found[index] === null);
-        found[index] = openClaim(row, projectId, keySecret, keys[index]).claim;
+        found[index] = openClaim(row, projectId, keySecret, keys[index], journal).claim;
       }
       return found;
     } catch { throw new Error('Lead action unconfirmed.'); }
   }
 
   async function run(key, item) {
-    const keys = slot(projectId, key);
-    const query = "SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '" + keys.OPERATION_KEY
+    const keys = slot(projectId, key, journal);
+    const query = "SELECT * FROM " + journal + " WHERE OPERATION_KEY = '" + keys.OPERATION_KEY
       + "' OR REVISION_KEY = '" + keys.REVISION_KEY + "' LIMIT 2";
     let closed = false;
     const check = () => { requireState(!closed); active(); };
@@ -111,10 +123,10 @@ function createLeadClaims(settings, { insert, ready = developmentSdkReady } = {}
       check();
       const result = await auditor.zcql().executeZCQLQuery(query);
       check();
-      const rows = unwrapRows(result, EVENTS);
+      const rows = unwrapRows(result, journal);
       if (!rows.length) return null;
       requireState(rows.length === 1);
-      return openClaim(rows[0], projectId, keySecret, key);
+      return openClaim(rows[0], projectId, keySecret, key, journal);
     }
     async function execute() {
       const prior = await read();
@@ -124,7 +136,7 @@ function createLeadClaims(settings, { insert, ready = developmentSdkReady } = {}
       // their action owner is identical and both acknowledgments are lost.
       const attempt = randomUUID();
       const row = Object.freeze({ ...keys, CONTENT: encode(keySecret, projectId, keys, item.owner, item.content, attempt) });
-      const write = insert ?? tableInsert(EVENTS, COLUMNS, (candidate, app) => {
+      const write = insert ?? tableInsert(journal, COLUMNS, (candidate, app) => {
         check();
         return app === writer && COLUMNS.every(name => candidate[name] === row[name]);
       });
@@ -156,4 +168,4 @@ function createLeadClaims(settings, { insert, ready = developmentSdkReady } = {}
   });
 }
 
-module.exports = { createLeadClaims, claimSlot: slot, openClaim };
+module.exports = { createLeadClaims, createDirectLeadClaims, claimSlot: slot, openClaim };

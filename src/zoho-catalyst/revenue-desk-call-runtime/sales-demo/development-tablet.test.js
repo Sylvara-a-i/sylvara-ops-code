@@ -307,7 +307,7 @@ function browser() {
     const picker = createElement('fieldset');
     const optionsById = new Map([...html.matchAll(/value="([a-z]+)" data-company="([^"]*)"\s+data-services="([^"]+)"(?: data-trade="([a-z_]+)")?/g)]
       .map(([, id, company, services, trade]) => [id, { name: 'preset', dataset: { company: company.replaceAll('&amp;', '&'), services, trade } }]));
-    const hint = {}, preview = {}, exclusions = {};
+    const hint = {}, preview = {}, exclusions = {}, start = {};
     let selected = optionsById.get(/name="preset"[^>]*value="([a-z]+)"[^>]* checked/.exec(html)?.[1]);
     const fields = Object.fromEntries(['companyName', 'services', 'serviceArea', 'hours'].map(name => {
       const value = html.match(new RegExp('name="' + name + '"[^>]*?value="([^"]*)"'))?.[1];
@@ -315,7 +315,8 @@ function browser() {
     }));
     form.elements = fields;
     form.querySelector = selector => selector === '[data-picker]' ? picker : selector === '[data-options]' ? hint
-      : selector === '[data-preview]' ? preview : selector === '[data-exclusions]' ? exclusions : selected;
+      : selector === '[data-preview]' ? preview : selector === '[data-exclusions]' ? exclusions
+      : selector === 'button[type=submit]' ? start : selected;
     picker.querySelector = () => picker;
     form.reportValidity = () => Object.values(fields).every(field => !field.error);
     const stop = html.includes('class="stop"') ? createElement('form') : null;
@@ -329,7 +330,7 @@ function browser() {
       document, window, BroadcastChannel: api,
       setTimeout: (fn, delay) => timers.push({ fn, delay }), Date: { now: () => clock },
     }, { timeout: 1000 });
-    return { html, body, timers, fields, picker, hint, preview, exclusions, stop,
+    return { html, body, timers, fields, picker, hint, preview, exclusions, start, stop,
       notify(key) { window.dispatchEvent(Object.assign(new Event('storage'), { key, storageArea: storage,
         newValue: records.get(key) ?? null })); },
       submit: () => form.dispatchEvent(new Event('submit', { cancelable: true })),
@@ -431,6 +432,34 @@ test('a hidden Lead setup clears immediately and offers only its original recove
     tab.timers[0].fn();
     assert.equal(tab.body.children.length, 1);
   }
+});
+
+test('a saved Lead shows a scenario conflict before Start without changing the reviewed services', () => {
+  const leadDefaults = { companyName: 'Sample Plumbing', hours: 'Daily', services: 'Drains, Fixtures',
+    serviceArea: '00012', preset: 'drain' };
+  const page = browser().open('prepare', { visit: null, leadDefaults });
+  assert.match(page.html, /aria-describedby="service-hint"/);
+  assert.equal(page.start.disabled, false);
+  page.select('heater');
+  assert.equal(page.start.disabled, true);
+  assert.equal(page.fields.services.value, 'Drains, Fixtures');
+  assert.match(page.hint.textContent, /needs Water heaters/);
+  assert.equal(page.fields.services.error, page.hint.textContent);
+  assert.equal(page.submit(), false);
+  page.select('drain');
+  assert.equal(page.start.disabled, false);
+  assert.equal(page.fields.services.error, '');
+  for (const invalid of ['Drains, Drains', 'Drains, Cooling', '']) {
+    page.edit('services', invalid);
+    assert.equal(page.start.disabled, true);
+    assert.equal(page.submit(), false);
+  }
+  page.edit('services', 'Water heaters, Fixtures');
+  assert.equal(page.start.disabled, true);
+  page.select('heater');
+  assert.equal(page.start.disabled, false);
+  assert.equal(page.submit(), true);
+  assert.equal(leadDefaults.services, 'Drains, Fixtures');
 });
 
 test('Lead preparation preserves unknowns and never replaces business details with the selected scenario', () => {

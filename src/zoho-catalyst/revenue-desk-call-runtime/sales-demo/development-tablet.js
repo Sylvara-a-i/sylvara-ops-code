@@ -31,17 +31,22 @@ if (form) {
     const excluded = choices.filter(name => !included.includes(name)).sort();
     form.querySelector('[data-exclusions]').textContent = !choices.length ? 'Select a scenario to review exclusions.'
       : 'Excluded services · ' + (excluded.join(', ') || 'None in this scenario');
+    if (!fromLead) return;
+    const problem = !choices.length ? 'Choose a scenario first.'
+      : !included.includes(choices[0]) ? 'This scenario needs ' + choices[0] + '. Switch scenarios or confirm the service with the shop.'
+      : new Set(included).size !== included.length || included.some(name => !choices.includes(name))
+      ? 'List each service once. Choose from ' + choices.join(', ') + '.' : '';
+    services.setCustomValidity(problem);
+    const hint = form.querySelector('[data-options]');
+    hint.textContent = problem || 'Choose from ' + choices.join(', ') + '.';
+    hint.className = problem ? 'conflict' : '';
+    form.querySelector('button[type=submit]').disabled = Boolean(problem);
   }
   let edited;
   function selectScenario(option) {
     // A practice scenario can suggest services. It never supplies or
     // replaces a business fact from CRM, including an intentionally blank one.
-    if (fromLead) {
-      services.setCustomValidity('');
-      if (option) form.querySelector('[data-options]').textContent =
-        'Include ' + option.dataset.services.split(', ')[0] + '. Choose from ' + option.dataset.services + '.';
-      return;
-    }
+    if (fromLead) return;
     if (company.value === company.defaultValue) {
       company.value = company.defaultValue = option.dataset.company;
     }
@@ -98,12 +103,7 @@ if (form) {
     preview();
   });
   form.addEventListener('submit', event => {
-    if (fromLead) {
-      const allowed = form.querySelector('input[name=preset]:checked')?.dataset.services.split(', ') || [];
-      const chosen = services.value.split(',').map(value => value.trim());
-      services.setCustomValidity(chosen.includes(allowed[0]) && new Set(chosen).size === chosen.length
-        && chosen.every(value => allowed.includes(value)) ? '' : 'Use the services listed for this scenario.');
-    }
+    if (fromLead) showExclusions();
     company.setCustomValidity(demoCompany(company.value) ? '' : 'Use a short name starting with a letter or number. Check spaces, commas and parentheses.');
     hours.setCustomValidity(demoHours(hours.value) ? '' : 'Use 24/7 or enter a schedule with the time zone.');
     serviceArea.setCustomValidity(demoArea(serviceArea.value) ? '' : 'Enter 1 to 32 different five-digit ZIP codes.');
@@ -304,7 +304,28 @@ function reviewLead(base, proof, details, choices) {
     </form>`;
 }
 
-function prepare(base, proof, closed, leadDefaults, reviewPath, direct) {
+function pairingSteps(base, pairing, reviewPath) {
+  if (!pairing) {
+    return reviewPath ? `<div class="intro"><a class="button" href="${base}${reviewPath}">Review saved Lead</a></div>` : '';
+  }
+  if (!reviewPath || typeof pairing.proof !== 'string' || !/^[a-f0-9]{64}$/.test(pairing.proof)) {
+    throw new Error('Pairing unavailable.');
+  }
+  return `<section class="card crm-steps" aria-label="Use a saved Lead">
+    <div><strong>1. Connect this browser</strong>
+      ${pairing.paired ? '<p role="status">Paired for this visit</p>'
+        : `<form method="post" action="${base}/pair"><button name="pair" value="${pairing.proof}" type="submit">Pair this iPad</button></form>`}
+    </div>
+    <div><strong>2. Choose the business</strong>
+      <p>Open the Lead in Zoho CRM and tap <b>Run demo</b>.</p>
+    </div>
+    <div><strong>3. Confirm the details</strong>
+      <a class="button" href="${base}${reviewPath}">Review saved Lead</a>
+    </div>
+  </section>`;
+}
+
+function prepare(base, proof, closed, leadDefaults, reviewPath, direct, pairing) {
   const fromLead = leadDefaults !== undefined;
   if (reviewPath !== undefined && (fromLead || typeof reviewPath !== 'string'
     || !/^\/lead-review\/[a-f0-9]{64}$/.test(reviewPath))) throw new Error('Review unavailable.');
@@ -327,11 +348,13 @@ function prepare(base, proof, closed, leadDefaults, reviewPath, direct) {
     : closed === 'expired' ? 'The previous visit expired. No visit is active.' : '';
   const description = fromLead
     ? 'Check that this is the right business. Changes here apply only to this 15-minute demonstration.'
+    : pairing ? 'Use one signed-in browser for this visit. Confirm the shop before you start.'
     : reviewPath ? 'Check your selection from Zoho CRM or practice with fictional details below.'
     : 'Start a 15-minute visit when you’re ready to practice.';
   return `${introduction('Operator only', 'Prepare a visit', description)}
     ${status ? `<aside role="status">${status}</aside>` : ''}
-    ${reviewPath ? `<div class="intro"><a class="button" href="${base}${reviewPath}">Review saved Lead</a></div>` : ''}
+    ${pairingSteps(base, pairing, reviewPath)}
+    ${pairing ? '<details class="practice"><summary>Practice with a sample</summary>' : ''}
     ${fromLead && values.crmOnlyServices ? `<aside class="intro"><strong>Services outside this demo</strong>
       <p>${escape(values.crmOnlyServices)}</p><p>These stay on the Lead. This visit uses the services listed below.</p></aside>` : ''}
     <form method="post" action="${base}/start" autocomplete="off" data-setup class="card setup">
@@ -343,8 +366,8 @@ function prepare(base, proof, closed, leadDefaults, reviewPath, direct) {
           <small>${fromLead ? 'Demo wording for the confirmed Lead. The original name stays in CRM.' : 'Use a fictional business. Commas and parentheses become spaces in the demo.'}</small></label>
         <label>Business hours<input required name="hours" maxlength="120" value="${escape(values.hours)}">
           <small>Enter 24/7 or include the time zone with your schedule.</small></label>
-        <label>Services<input required name="services" value="${escape(values.services)}">
-          ${fromLead ? '<small data-options aria-live="polite">Select a scenario to see available services.</small>'
+        <label>Services<input required name="services" value="${escape(values.services)}"${fromLead ? ' aria-describedby="service-hint"' : ''}>
+          ${fromLead ? '<small id="service-hint" data-options aria-live="polite">Select a scenario to see available services.</small>'
             : '<small>Use services from one trade. Include the service in your scenario.</small>'}</label>
         <fieldset data-picker hidden><legend>Services</legend><div></div></fieldset>
         <label>Service ZIP codes<input required name="serviceArea" value="${escape(values.serviceArea)}">
@@ -355,7 +378,7 @@ function prepare(base, proof, closed, leadDefaults, reviewPath, direct) {
       <div class="bar"><div><strong>${direct ? 'Visit setup only' : 'Telephone routing is off'}</strong>
         <p>Starting saves this setup for one visit. No calls or messages are sent.</p></div>
         <button type="submit">Start visit</button></div>
-    </form>`;
+    </form>${pairing ? '</details>' : ''}`;
 }
 
 function practiceGuide(visit) {
@@ -572,7 +595,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
   assignmentPath = visitPaths?.request, managePath = visitPaths?.prepare, hasReader, visit, closed, request,
   serviceProof, serviceCheckedAt,
   delivery, notice, setupMs, hangupAt, pendingHangupAt, assignment, linkedUntil, visitRevision, previousRevision,
-  leadReview, leadDefaults, leadProof, leadUntil, leadRef, reviewPath, serviceChoices, now = Date.now() }) {
+  leadReview, leadDefaults, leadProof, leadUntil, leadRef, reviewPath, pairing, serviceChoices, now = Date.now() }) {
   const review = page === 'lead-review';
   if ((refreshOnly && page === 'proof') || (!Object.hasOwn(pages, page) && page !== 'display' && !review)
     || !instant(now)) throw new Error('Tablet view unavailable.');
@@ -638,7 +661,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
   } else if (page === 'prepare') {
     body = active ? introduction('Active setup', visit.companyName, 'Stop this visit before changing its details.' + routing)
       + configuration(visit, base, proof, deadline('Ends'), pageUrl('request'))
-      : prepare(base, proof, closed, leadDefaults, reviewPath, refreshOnly === true);
+      : prepare(base, proof, closed, leadDefaults, reviewPath, refreshOnly === true, pairing);
   } else if (active) {
     const link = typeof displayRef === 'string' && /^[0-9a-f]{64}$/.test(displayRef)
       ? `<a class="button" href="${base}/display/${displayRef}">Clean display</a>` : '';

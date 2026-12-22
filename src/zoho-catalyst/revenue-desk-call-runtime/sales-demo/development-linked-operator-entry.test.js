@@ -8,7 +8,7 @@ const { compileFunction } = require('node:vm');
 const { hash, EVENTS } = require('./visit-journal');
 const { assistedApprovalId, createDevelopmentLinkedOperator } = require('./development-linked-operator');
 const { createLeadClaims } = require('./lead-claims');
-const { createSavedLeadSelection, savedLeadDecision } = require('./lead-selection');
+const { resolveSavedLead, savedLeadDecision } = require('./lead-selection');
 const { createSavedForm1Authority, savedForm1Decision } = require('./lead-form1-authority');
 const { fixture: issuer } =
   require('../../revenue-leak-test-request-form/functions/revenue_leak_test_request_form/test/saved-lead-fixture');
@@ -103,7 +103,7 @@ function tablet() {
         return state.selection;
       } });
       if (name === './lead-selection') return {
-        createSavedLeadSelection: settings => createSavedLeadSelection(settings, transport.ready) };
+        resolveSavedLead: settings => resolveSavedLead(settings, transport.ready) };
       if (name === './development-linked-operator') return { assistedApprovalId,
         createDevelopmentLinkedOperator: reader => createDevelopmentLinkedOperator(reader, saved
           ? { ...transport, insertClaim: transport.insertVisit } : transport) };

@@ -1,0 +1,61 @@
+/*
+Zoho CRM Sandbox, Leads detail, Run demo. String Button Function body, once per click.
+Map record_id, user_id and organization_id as strings from the saved Lead ID,
+clicking CRM user ID and CRM organization ID. Keep this template unbound.
+Only a separately approved private Development render may use the dedicated
+Connection. Catalyst must authorize the saved version and previously paired
+browser before reserving the operator's idle revision and reading it back.
+One selection POST, no CRM write, call or intake issuance. No logs or retry.
+Only HTTP 200 and the exact plain text selected permit fixed navigation.
+For setup and synthetic checks see Run demo in README.md. Disable this button
+on uncertainty and reconcile the original claim without replacing it.
+*/
+verify_message = "Check the original Safari session for the selection. Do not press Run demo again.";
+result = verify_message;
+try
+{
+	origin = "{{DEMO_DEVELOPMENT_ORIGIN}}";
+	lead_id = ifnull(input.record_id,"");
+	operator_id = ifnull(input.user_id,"");
+	org_id = ifnull(input.organization_id,"");
+	valid_origin = origin.matches("^https://[a-z0-9-]+[.]development[.]catalystserverless[.]com$");
+	// A numeric mapping may already have lost precision. Require the original strings.
+	valid_lead = lead_id.equals(lead_id.toString()) && lead_id.matches("^[1-9][0-9]{9,29}$");
+	valid_user = operator_id.equals(operator_id.toString()) && operator_id.matches("^[1-9][0-9]{0,29}$");
+	valid_org = org_id.equals(org_id.toString()) && org_id.matches("^[1-9][0-9]{0,29}$");
+	if(valid_origin && valid_lead && valid_user && valid_org)
+	{
+		payload = Map();
+		payload.put("crmModule","Leads");
+		payload.put("recordId",lead_id);
+		payload.put("userId",operator_id);
+		payload.put("organizationId",org_id);
+		request_headers = Map();
+		request_headers.put("Content-Type","application/json");
+		response = invokeurl
+		[
+			url : origin + "/server/demo_direct_select"
+			type : POST
+			body : payload.toString()
+			headers : request_headers
+			connection : "{{DEMO_SELECT_CONNECTION_LINK_NAME}}"
+			detailed : true
+			response-format : STRING
+		];
+		if(response != null && response.containKey("responseHeader") && response.containKey("responseText") && response.containKey("responseCode"))
+		{
+			media_type = ifnull(response.get("responseHeader").get("content-type"),"").toLowerCase();
+			// The body is an exact acknowledgment. Never trim it or navigate to response data.
+			if(response.get("responseCode").equals(200) && media_type.matches("^text/plain(; ?charset=utf-8)?$") && response.get("responseText").equals("selected"))
+			{
+				result = "";
+				openUrl(origin + "/app/index.html","new window");
+			}
+		}
+	}
+}
+catch(failure)
+{
+	result = verify_message;
+}
+return result;

@@ -13,6 +13,7 @@ const targets = new Map([
   ['demo_direct_settle', ['resolveSettlement']],
   ['demo_direct_probe', ['resolveProbe']],
   ['demo_direct_arrival', ['resolveDirectArrival']],
+  ['demo_direct_select', ['resolveLeadAction']],
   ['demo_direct_carrier', ['resolveAuthority']],
   ['demo_direct_control', ['resolveAuthority']],
   ['demo_direct_link', ['resolveAuthority']],

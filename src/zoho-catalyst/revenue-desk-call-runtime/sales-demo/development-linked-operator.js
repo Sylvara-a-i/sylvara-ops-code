@@ -54,9 +54,13 @@ function createDevelopmentLinkedOperator(reader, transport = sdk, directReader, 
     let resolveLead;
     if (saved) {
       const assisted = Object.hasOwn(savedLead, 'form1HostSha256');
-      const fields = ['hostSha256', 'receiptKeySha256', 'eventKeySha256', ...(assisted ? ['form1HostSha256'] : [])];
+      // A mounted direct selection has its own seal and no legacy event credential.
+      const mounted = direct && reader.binding.target === 'demo_direct_operator';
+      check(!mounted || (!assisted && !correction));
+      const separation = mounted ? 'selectionKeySha256' : 'eventKeySha256';
+      const fields = ['hostSha256', 'receiptKeySha256', separation, ...(assisted ? ['form1HostSha256'] : [])];
       exact(savedLead, fields);
-      const { receiptKeySha256, eventKeySha256 } = savedLead;
+      const { receiptKeySha256 } = savedLead;
       check(Object.isFrozen(savedLead) && Object.values(savedLead).every(pin => typeof pin === 'string' && HEX.test(pin))
         && new Set(Object.values(savedLead)).size === fields.length);
       // Unlike a fixed reader, the lazy reader and the saved Lead may never
@@ -66,15 +70,22 @@ function createDevelopmentLinkedOperator(reader, transport = sdk, directReader, 
           && Object.hasOwn(lead, 'form1') === assisted
           && (!assisted || (Object.isFrozen(lead.form1)
             && lead.launch.form1.approvalId === assistedApprovalId(lead.launch, savedLead.form1HostSha256)))
-          && new Set([hash(lead.keySecret), hash(lead.claims.keySecret), receiptKeySha256, eventKeySha256]).size === 4);
+          && new Set([hash(lead.keySecret), hash(lead.claims.keySecret), receiptKeySha256, savedLead[separation]]).size === 4);
       }, selectCorrection);
     }
     const { ready, insertVisit } = transport;
     if (direct) {
       // Keep the private composition outside the deployed reader's
       // import list. A configuration flag alone cannot load a new role.
+      const pairTablet = saved && reader.binding.target === 'demo_direct_operator'
+        ? async (scope, signal, checkActor) => {
+          const pair = await reader.resolve(scope, signal, scope.revision);
+          signal.throwIfAborted();
+          check(reader.savedLead === savedLead && typeof pair === 'function');
+          return pair(claims, checkActor);
+        } : undefined;
       return operator(reader, transport, () => ({
-        readResult: directReader(reader, resolveReader, savedLead), insertVisit, resolveLead, correction,
+        readResult: directReader(reader, resolveReader, savedLead), insertVisit, resolveLead, correction, pairTablet,
       }));
     }
     // Resolve only for an authenticated, assigned visit. An expired reader
@@ -192,7 +203,11 @@ function savedLeadResolver(host, names, claims, separate, selectCorrection) {
         && Number.isSafeInteger(at) && at >= lead.launch.issuedAt && at < lead.launch.expiresAt);
     }
     assertCurrent();
-    const saved = createSavedLeadVisit(lead, claims);
+    // The visit claim can wait on both an empty-slot read and an SDK
+    // login. Recheck the same sealed selection before the actual insert.
+    const transport = binding.target === 'demo_direct_operator'
+      ? { ...claims, ready() { assertCurrent(); return claims.ready(); } } : claims;
+    const saved = createSavedLeadVisit(lead, transport);
     if (!selectCorrection || !['lead-review', 'lead-prepare', 'start'].includes(scope.action)) {
       return { visit: saved, assertCurrent };
     }

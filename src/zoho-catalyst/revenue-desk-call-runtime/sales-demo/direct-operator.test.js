@@ -626,17 +626,16 @@ test('direct Start checks the plumbing policy before reserving a visit or lookin
     { preset: 'heater' }, { services: 'Drains, Heating' }, { services: 'Drains, Drains' },
     { companyName: 'Example ' + finalNumber.slice(1) }, { hours: 'Dispatch in 5 minutes' }, { hours: 'Mon 555-0101 CT' },
   ]) {
-    // Both forms carry the browser's real Start proof. Even the reviewed
-    // form must pass local validation before resolving its second proof.
-    for (const proof of [page.proof, page.proof + hash('selection')]) {
-      const rejected = await open('/start', { ...values, ...changes, proof });
-      assert.equal(rejected.statusCode, 400);
-      assert.match(rejected.html, /residential plumbing/);
-      assert.match(rejected.html, /24\/7/);
-      assert.ok(rejected.html.includes('href="./prepare">Return to Prepare</a>'));
-      assert.doesNotMatch(rejected.html, /<form|<input|<script/);
-      assert.doesNotMatch(rejected.html, /555-0101|Dispatch in 5 minutes/);
-    }
+    const rejected = await open('/start', { ...values, ...changes, proof: page.proof });
+    assert.equal(rejected.statusCode, 400);
+    assert.match(rejected.html, /residential plumbing/);
+    assert.match(rejected.html, /24\/7/);
+    assert.ok(rejected.html.includes('href="./prepare">Return to Prepare</a>'));
+    assert.doesNotMatch(rejected.html, /<form|<input|<script/);
+    assert.doesNotMatch(rejected.html, /555-0101|Dispatch in 5 minutes/);
+    // An isolated setup proof cannot be upgraded into a saved-Lead Start.
+    assert.equal((await open('/start', { ...values, ...changes,
+      proof: page.proof + hash('selection') })).statusCode, 409);
   }
   assert.equal(state.leadLookups, 0);
   assert.equal(rows.length, 0);
