@@ -11,7 +11,7 @@ const { linkFor } = require('./tablet-binding');
 const { mailboxSettings } = require('./demo-fixture');
 const { createVisitDelivery, createVisitOwner, createVisitReconciler } = require('../direct-voice');
 const { deliveryVisit } = require('../direct-voice/visit');
-const { fixture, disputed, finalNumber, unassignedVisit, parent } = require('../direct-voice/test-fixture');
+const { fixture, disputed, finalNumber, unassignedVisit, parent, sharedJournal } = require('../direct-voice/test-fixture');
 
 // Use the call worker's original assignment and restricted reader. Only
 // the operator's browser session and legacy journal SDK are simulated here.
@@ -299,23 +299,6 @@ test('without a phone owner, only a verified unassigned visit gets ordinary prac
   }
 });
 
-// Query the same operator event history from the restricted telephone
-// reader. A worker cannot keep reading a private copy of its former head.
-function sharedJournal(rows) {
-  return () => ({ executeZCQLQuery(sql) {
-    if (sql.startsWith('SELECT REVISION_KEY, CREATEDTIME')) {
-      return rows.filter(row => row.EVENT_KIND === 'visit').slice(-2).reverse().map(row => ({
-        REVISION_KEY: row.REVISION_KEY,
-        CREATEDTIME: new Date(JSON.parse(row.CONTENT).at).toISOString().slice(0, -1).replace('T', ' '),
-      }));
-    }
-    const matches = [...sql.matchAll(/(OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})'/g)];
-    assert.ok(matches.length);
-    const found = rows.filter(row => matches.some(([, field, key]) => row[field] === key));
-    return sql.startsWith('SELECT ROWID FROM') ? found.map(({ ROWID }) => ({ ROWID })) : found;
-  } });
-}
-
 for (const transition of ['stop', 'expiry']) {
   test('a second business after ' + transition + ' owns the same tablet without inheriting the first call', async () => {
     const { f, rows, state, open, lookups, host, transport, target } = tablet();
@@ -382,6 +365,10 @@ for (const transition of ['stop', 'expiry']) {
     assert.doesNotMatch(display.html, /Harbor|Slow drain|Received by Sylvara|<form/);
     assert.ok(!display.html.includes(finalNumber));
 
+    // The provider's whole-second timestamp must be unambiguously inside B.
+    b.state.rest = { date_created: new Date(now()).toUTCString() };
+    assert.match(await b.post('inbound', {}, voice), /<Hangup\/>/);
+    state.at += 1000;
     b.state.rest = { date_created: new Date(now()).toUTCString() };
     assert.match(await b.post('inbound', {}, voice), /<Play>/);
     state.at += 5000;

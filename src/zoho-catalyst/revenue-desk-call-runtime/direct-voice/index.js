@@ -125,8 +125,11 @@ function createDirectVoice(options = {}, link) {
   const routing = require('./service').routingScope(scope, options.carrier.project, webhookSecret);
   if (link !== undefined) {
     const controlHandle = require('./call-authority').createCallAuthority(scope, control, options, link);
-    return bind('voice', visit.release, { handle, controlHandle, settle: () => settleRequest(), stop },
+    const worker = bind('voice', visit.release, { handle, controlHandle, settle: () => settleRequest(), stop },
       routing, settleAfterDisconnect);
+    bindings.get(worker).line = Object.freeze({ scope, routing, reader: options.reader, keySecret: options.keySecret,
+      channel: link.url, credential: scope.journal.seal('line-channel', link.credential) });
+    return worker;
   }
   return bind('voice', visit.release, { handle, twilio, incoming, settle: () => settleRequest(), stop },
     routing, settleAfterDisconnect, control.waitForEnd);
@@ -169,6 +172,19 @@ function createVisitOwner(options, dependencies) {
 
 function isVisitOwner(owner) {
   return bindings.get(owner)?.role === 'owner';
+}
+
+function createDemoLine(options, dependencies) {
+  const line = require('./demo-line').createDemoLine(options, entry => {
+    const snapshot = { ...entry };
+    const owner = createVisitOwner({ enabled: true, visits: [snapshot] }, dependencies);
+    const { voice } = snapshot;
+    const target = bindings.get(voice)?.line;
+    check(target);
+    return { ...target, owner, voice };
+  });
+  if (line) bindings.set(line.owner, { role: 'owner' });
+  return line;
 }
 
 /**
@@ -283,5 +299,5 @@ function createDirectTerminalJob(options = {}, keys, offline) {
   return require('./terminal-job').terminalJob(options, keys, offline, context, bindings.get(options.notification));
 }
 
-module.exports = { createDirectVoice, createDirectHost, createDirectService, createDirectTerminalJob, createVisitDelivery,
+module.exports = { createDirectVoice, createDirectHost, createDirectService, createDemoLine, createDirectTerminalJob, createVisitDelivery,
   createVisitAnalytics, createVisitReconciler, createVisitOwner, isVisitOwner };

@@ -58,9 +58,11 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
     if (data === null) return false;
     const at = guard.current(signal);
     const created = progressTime(data?.date_created);
+    // The Call resource has whole-second precision. Do not round a new
+    // visit down to authorize an unclaimed call from the previous one.
     check(data?.account_sid === accountSid && data.sid === sid
       && ['ringing', 'in-progress'].includes(data.status)
-      && Number.isSafeInteger(created) && created <= at && created >= Math.floor(opensAt / 1000) * 1000);
+      && Number.isSafeInteger(created) && created <= at && created >= opensAt);
     if (parent) check(data.direction === 'outbound-dial' && data.parent_call_sid === parent
       && created >= Math.floor(dial.at / 1000) * 1000 && twilio.matchesTarget(data.to, dial.link));
     else check(data.direction === 'inbound' && data.parent_call_sid === null

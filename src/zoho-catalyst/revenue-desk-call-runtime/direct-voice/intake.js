@@ -92,6 +92,44 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     return Object.freeze({ authorize, onTool, onTerminal });
   }
 
+  function requestRecord(target, final, terminal, ended, hangup, usage, confirmedAt) {
+    const report = JSON.stringify({ ...final.facts, callbackConfirmed: true, confirmedAt });
+    const evidenceKey = seal('request', release, target, final.event, terminal.event,
+      final.revision, ended, hangup, usage, report);
+    const { issue, serviceAddress, callbackNumber } = final.facts;
+    const payloadDigest = intakeDigest(keySecret, { issue, serviceAddress, callbackNumber }, evidenceKey);
+    return Object.freeze({ operationKey, callKey: target.callKey, evidenceKey, payloadDigest, report,
+      hangupAt: Math.max(hangup.at, usage.closedAtMs) });
+  }
+
+  // Private retirement only. Reconstruct the original sealed request from
+  // existing observations without re-opening a stopped visit or exposing
+  // any of its contents. A reservation alone cannot prove persistence.
+  async function confirmClosed(opensAt, signal) {
+    const call = await carrier.original();
+    const { callKey } = call;
+    const [binding, screen, end, receipt, bridged, terminal, final, dial, intent] = await batch([
+      ...['accept', 'screen', 'ended', 'hangup', 'bridged', 'terminal', 'final', 'dial'].map(key => [key, callKey]),
+      ['request', operationKey],
+    ]);
+    await owner(binding);
+    const { session, child } = binding;
+    const hangup = await carrier.parentEnd(call, receipt, signal, false);
+    check(binding.callKey === callKey && screen?.session === session && end?.sid === child
+      && terminal?.session === session && terminal.verified === true && terminal.reason === 'remote_hangup'
+      && final?.session === session && dial?.admission.callKey === callKey && Number.isSafeInteger(intent?.confirmedAt)
+      && Math.max(hangup.at, end.at, intent.usage.closedAtMs) + 1000 <= opensAt);
+    if (bridged === null) {
+      check(hangup.at <= end.at);
+      await carrier.childEnd(call, end, signal, false);
+    } else check(bridged.session === session && bridged.child === child);
+    const target = { callKey, sessionKey: session, admissionKey: dial.admission.admissionKey };
+    const row = requestRecord(target, final, terminal, end, hangup, intent.usage, intent.confirmedAt);
+    check(row.evidenceKey === intent.evidenceKey);
+    signal.throwIfAborted();
+    await effects.verify('request', operationKey, row.payloadDigest, row.report);
+  }
+
   async function evidence(signal, verify, expectedConfirmation) {
     const call = await carrier.original();
     const { callKey, parentSid, offeredAt } = call;
@@ -159,25 +197,20 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     // call through carrier.open, including during a delayed REST read.
     const childEnd = bridged === null ? await carrier.childEnd(call, ended, signal, verify) : null;
     if (childEnd) await carrier.open(callKey, signal);
-    const report = JSON.stringify({ ...final.facts, callbackConfirmed: true, confirmedAt });
     const usage = Object.freeze({ connectedAtMs, closedAtMs, durationMs: closedAtMs - connectedAtMs,
       supplierSeconds: terminal.supplierSeconds, carrierSeconds: hangup.seconds,
       sipSeconds: ended.seconds, backendTokens: terminal.backendTokens });
-    const evidenceKey = seal('request', release, target, final.event, terminal.event,
-      final.revision, ended, hangup, usage, report);
-    const { issue, serviceAddress } = final.facts;
-    const payloadDigest = intakeDigest(keySecret, { issue, serviceAddress, callbackNumber }, evidenceKey);
-    const row = Object.freeze({ operationKey, callKey, evidenceKey, payloadDigest, report,
-      hangupAt: Math.max(hangup.at, closedAtMs) });
+    const row = requestRecord(target, final, terminal, ended, hangup, usage, confirmedAt);
+    const intent = { evidenceKey: row.evidenceKey, usage, confirmedAt };
     const owners = [
       ['visit', guard.permit, call], ['session', session, callKey], ['webhook', binding.webhook, session],
       ['event', binding.event, session], ['revision/' + final.revision, callKey, revision],
       ['tool', final.event, callKey], ['parent_end', callKey, hangup],
       ...(childEnd ? [['child_end', callKey, childEnd]] : []),
-      ['request', operationKey, { evidenceKey, usage }],
+      ['request', operationKey, intent],
     ];
     inspections.set(row, { target, admission, confirmation: structuredClone(observed), keys, events, owners });
-    return { row, usage };
+    return { row, usage, intent };
   }
 
   // Both directions of each reservation matter. A surviving forward row
@@ -195,9 +228,8 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
   }
 
   async function stored(signal, insert = false, expectedConfirmation) {
-    const { row, usage } = await evidence(signal, insert, expectedConfirmation);
-    const { callKey, payloadDigest, report, evidenceKey } = row;
-    const intent = { evidenceKey, usage };
+    const { row, usage, intent } = await evidence(signal, insert, expectedConfirmation);
+    const { callKey, payloadDigest, report } = row;
     let created = false;
     if (insert && await claim('request', operationKey, intent, signal)) {
       await checkSource(row, signal);
@@ -274,7 +306,7 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     return null;
   }
 
-  return Object.freeze({ sessionHandlers, stored, waiting, confirmCurrent, awaitClosure });
+  return Object.freeze({ sessionHandlers, stored, waiting, confirmCurrent, awaitClosure, confirmClosed });
 }
 
 module.exports = { createIntake };

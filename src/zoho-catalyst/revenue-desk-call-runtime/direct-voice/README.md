@@ -97,6 +97,40 @@ in-memory closure signal. Never run two settlement triggers for one visit.
 Approval of this source does not install a Job, change a scheduler, issue a
 credential or authorize a send.
 
+## Reusing the internal test line
+
+One demo number and one Live project can serve consecutive, separately
+approved visits. Keep concurrent lines separate. Mount only the public
+`handle` functions. The private provisioning host keeps both `advance`
+methods, the Catalyst control receiver and the original worker references.
+
+1. In Catalyst, build `createDemoLine({ enabled: true, initial: { assignment, voice } })`
+   with the split voice worker. Pass its stable `owner` to the operator and
+   mount its `controlHandle` only on the private host link. On Render mount
+   `createLiveLine({ enabled: true, initial: live })` with the matching Live
+   worker. Use the normal, independently approved Link for the first visit.
+2. Confirm the first call ended and reconcile its original outcome. Stop
+   the visit or let its window expire. Check the prior handling and any
+   pending delivery independently. Never use a tablet redirect as proof of
+   disconnection. Missing closure evidence requires manual containment.
+3. For the new signed Start, privately prepare the new workers and a new
+   host-link credential. Keep the same operator, effects namespace, project,
+   number, account and URLs. Call Catalyst `advance(previousVoice, entry, signal)`.
+   It reserves a single successor without linking the line or making a call.
+   An ambiguous result permits readback of that exact choice only.
+4. After **Link approved test line**, call Render `advance(previousLive, nextLive, signal)`.
+   The private link checks the new policy and stored assignment. Require both
+   selections and verify both hosts and the independent stop path before a
+   call. Keep readers, terminal Jobs and delivery workers bound to their
+   own release. The listener selection is local to each process. Drain
+   every older replica and verify the same selection on every serving
+   instance, including the private receiver. After a restart reload the
+   approved pair and confirm the recorded successor before serving traffic.
+   Do not derive it from a webhook, the newest visit or an earlier Job.
+
+If a step fails, withhold the call, isolate the affected release and reconcile
+the recorded selection. Never reset a consumed worker or reissue its effects.
+
 ## Qualification before activation
 
 Use isolated internal participants and separately scoped permission for each
