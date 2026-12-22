@@ -74,10 +74,12 @@ async function mount(f, alias = undefined) {
     } };
     if (name === './catalyst-insert') return { developmentSdkReady: () => state.ready };
     if (name === 'zcatalyst-sdk-node') return sdk;
-    if (name === './catalyst-effect-insert') return { async insertEffectOnce(writer, row, beforeWrite) {
+    if (name === './catalyst-effect-insert') return { async insertEffectOnce(writer, row, beforeWrite, confirmAlias) {
       assert.equal(writer.app, state.writer);
       assert.equal(row.KIND, 'alias_arrival');
       await state.beforeWrite?.();
+      assert.equal(beforeWrite(), true);
+      assert.equal(await confirmAlias(), true);
       assert.equal(beforeWrite(), true);
       state.writes++;
       const result = await f.db.insert(f.db.options.writer, row);
@@ -201,7 +203,10 @@ test('a late authenticated event from A cannot create or replace the receipt for
   const prior = await mount(a, alias);
   const event = prior.sign();
   const b = await delivered('b', a.db, { laterVisit: 40000 });
-  a.state.head = b.scope.revision;
+  prior.state.beforeWrite = () => { a.state.head = b.scope.revision; };
+  assert.equal(await prior.post(event), 409);
+  assert.equal(a.state.head, b.scope.revision);
+  assert.equal(prior.state.writes, 0);
   const { post, sign, state } = await mount(b, alias);
   assert.equal(await prior.post(event), 409);
   assert.equal(await post(event), 409);
@@ -246,6 +251,32 @@ test('losing any reader or the invocation during enrollment or final SDK authent
   assert.equal(attempts, 7);
   assert.equal(state.writes, 0);
   assert.equal(f.count('alias_arrival'), 0);
+});
+
+test('Stop during SDK authentication blocks the original alias receipt', async () => {
+  const f = await delivered();
+  const { post, state } = await mount(f);
+  state.beforeWrite = () => { f.state.active = false; };
+  assert.equal(await post(), 409);
+  assert.equal(f.state.active, false);
+  assert.equal(state.writes, 0);
+  assert.equal(f.count('alias_arrival'), 0);
+});
+
+test('the final mail and visit reads cannot release a changed winner or a stopped visit', async () => {
+  for (const change of ['winner', 'visit']) {
+    const f = await delivered();
+    const { post, state } = await mount(f);
+    const [key] = [...f.db.rows].find(([, row]) => row.KIND === 'notification');
+    state.beforeWrite = () => {
+      if (change === 'winner') f.db.rows.delete(key);
+      else f.db.state.onNotificationRead = () => { f.state.active = false; };
+    };
+    assert.equal(await post(), 409);
+    assert.equal(state.writes, 0);
+    assert.equal(f.count('alias_arrival'), 0);
+    if (change === 'visit') assert.equal(f.state.active, false);
+  }
 });
 
 test('a changed invocation after insert or at response holds acknowledgement and never repeats a write', async () => {

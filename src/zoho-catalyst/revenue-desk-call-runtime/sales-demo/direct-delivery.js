@@ -133,15 +133,21 @@ function createDirectDelivery(settings = {}, dependencies) {
       check(same({ ...snapshot, inbox: expectedInbox }, latest));
     }
 
-    // A delayed rejection can overtake either the independent mail lookup
-    // or the last asynchronous visit check. Reconcile both boundaries.
-    async function confirmReceipt(expectedInbox = inbox) {
-      await confirm();
+    // At body handoff the original visit must be the last authority read.
+    async function confirmDelivery(expectedInbox = inbox) {
+      active();
       check(await effects.verifyNotification(claimed) === claim.winner);
       active();
       await sameMail(expectedInbox);
       active();
+      return confirm();
+    }
+
+    // A delayed rejection can overtake either the independent mail lookup
+    // or the last asynchronous visit check. Reconcile both boundaries.
+    async function confirmReceipt(expectedInbox = inbox) {
       await confirm();
+      await confirmDelivery(expectedInbox);
       if (result === null) {
         await sameMail(expectedInbox);
         active();
@@ -169,7 +175,8 @@ function createDirectDelivery(settings = {}, dependencies) {
         return true;
       });
     }
-    return action({ plan, row, request, packet, delivery, claimed, progress, active, confirm, confirmReceipt, signal });
+    return action({ plan, row, request, packet, delivery, claimed, progress, active, confirm,
+      confirmDelivery, confirmReceipt, signal });
   }
 
   async function dispatch({ plan, row, packet, claimed, progress, active, confirm, signal }, job) {
@@ -247,7 +254,7 @@ function createDirectDelivery(settings = {}, dependencies) {
         check(typeof match === 'function');
         const original = typeof row === 'function' ? await row(signal) : row;
         current(signal, plan.route);
-        return run(plan, original, signal, async ({ claimed, delivery, active, confirmReceipt }) => {
+        return run(plan, original, signal, async ({ claimed, delivery, active, confirmDelivery, confirmReceipt }) => {
           check(claimed && delivery.aliasOnly);
           const { observedAt } = match({ claimed: claimed.claimed, operationKey: claimed.operationKey,
             expiresAt: plan.route.expiresAt });
@@ -257,7 +264,7 @@ function createDirectDelivery(settings = {}, dependencies) {
           }
           requireWindow();
           const saved = await effects.recordAliasArrival(claimed, claimed.winner, observedAt, signal,
-            async () => { await confirmReceipt(); requireWindow(); }, requireWindow);
+            async () => { await confirmReceipt(); requireWindow(); }, requireWindow, confirmDelivery);
           check(saved === observedAt && await effects.readAliasArrival(claimed, claimed.winner, signal) === observedAt);
           await confirmReceipt();
           requireWindow();

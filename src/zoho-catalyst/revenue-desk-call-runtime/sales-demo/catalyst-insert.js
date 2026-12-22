@@ -71,7 +71,7 @@ function client({ app, projectId }, name) {
 // A timeout does not cancel a pending SDK login. Close the attempt before
 // independent readback, even if that login completes after an empty lookup.
 // Hosts supply their existing timer and synchronous, throw-on-failure guard.
-async function boundedInsert({ bounded, insert, target, row, timeoutMs, requireCurrent }) {
+async function boundedInsert({ bounded, insert, target, row, timeoutMs, requireCurrent, confirmAlias }) {
   const deadline = performance.now() + timeoutMs;
   let open = true;
   let attempted = false;
@@ -85,6 +85,7 @@ async function boundedInsert({ bounded, insert, target, row, timeoutMs, requireC
     return await bounded(() => {
       beforeWrite();
       attempted = true;
+      if (confirmAlias !== undefined) return insert(target, row, beforeWrite, confirmAlias);
       return insert(target, row, beforeWrite);
     }, timeoutMs);
   } catch (error) {
@@ -103,17 +104,19 @@ function tableInsert(name, columns, accepts) {
     throw new Error('Invalid Development table.');
   }
   const fields = Object.freeze([...columns]);
-  return async (writer, row, beforeWrite) => {
+  return async (writer, row, beforeWrite, confirmAlias) => {
     try {
       const copy = snapshot(row, fields);
       const { app, projectId } = writer;
       if (!copy || !accepts(copy, app)) return 'unknown';
+      if (confirmAlias !== undefined && (name !== 'DemoVoiceEffectsV1' || copy.KIND !== 'alias_arrival'
+        || typeof beforeWrite !== 'function' || typeof confirmAlias !== 'function')) return 'unknown';
       const { config, credential } = app;
       const requester = client(writer, name);
       if (requester) return await send(requester, name, copy, () =>
         writer.app === app && writer.projectId === projectId && app.config === config
         && app.credential === credential && client(writer, name) === requester && accepts(copy, app)
-        && (beforeWrite === undefined || beforeWrite() === true));
+        && (beforeWrite === undefined || beforeWrite() === true), confirmAlias);
     } catch {
       // No provider error objects or payloads cross this boundary. Never replay.
     }
@@ -121,16 +124,32 @@ function tableInsert(name, columns, accepts) {
   };
 }
 
-// These are transport outcomes only. The independent reader must verify
-// the complete winner before the caller acts on any saved record.
-async function send(requester, name, row, beforeWrite) {
-  const bytes = Buffer.from(JSON.stringify([row]));
-  // SDK 3.4.0 authenticates before consuming the body. Check at first
-  // pull without an asynchronous gap between the guard and the row.
-  const data = Readable.from((function* () {
+// SDK 3.4.0 authenticates before consuming the body. A different worker
+// can Stop the direct visit during login. Keep the proof inside the same
+// insert deadline, with a synchronous final check immediately before push.
+function insertBody(bytes, beforeWrite, confirmAlias) {
+  if (confirmAlias) return new Readable({
+    async read() {
+      try {
+        if (!beforeWrite() || await confirmAlias() !== true || this.destroyed || !beforeWrite()) {
+          throw new Error('Development insert unavailable.');
+        }
+        this.push(bytes);
+        this.push(null);
+      } catch { this.destroy(new Error('Development insert unavailable.')); }
+    },
+  });
+  return Readable.from((function* () {
     if (beforeWrite() !== true) throw new Error('Development insert unavailable.');
     yield bytes;
   })());
+}
+
+// These are transport outcomes only. The independent reader must verify
+// the complete winner before the caller acts on any saved record.
+async function send(requester, name, row, beforeWrite, confirmAlias) {
+  const bytes = Buffer.from(JSON.stringify([row]));
+  const data = insertBody(bytes, beforeWrite, confirmAlias);
   // On a body error the SDK ends the request with a nonzero Content-Length.
   // Cancel that socket first so the peer cannot wait for the missing bytes.
   const pipe = data.pipe;

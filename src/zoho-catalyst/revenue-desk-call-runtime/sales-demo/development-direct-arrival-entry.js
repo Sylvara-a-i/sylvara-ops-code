@@ -78,12 +78,12 @@ async function observe(req) {
       return Date.now();
     }
     const effects = createAliasEffects({ environment: 'development', table: TABLE, keySecret, timeoutMs,
-      writer: Object.freeze({ projectId, app }), auditor: reads.effectAuditor }, (writer, row, beforeWrite) => {
-      check(row.KIND === 'alias_arrival' && writer.app === app);
+      writer: Object.freeze({ projectId, app }), auditor: reads.effectAuditor }, (writer, row, beforeWrite, confirmAlias) => {
+      check(row.KIND === 'alias_arrival' && writer.app === app && typeof confirmAlias === 'function');
       return insertEffectOnce(writer, row, () => {
         now();
         return beforeWrite();
-      });
+      }, confirmAlias);
     });
     const authenticateArrival = Object.freeze({ qualification, auditor: reads.enrollmentAuditor, separateKeys });
     const receiver = createVisitReceiver({ ...approved, reader: reads.reader, effects, authenticateArrival, now });
