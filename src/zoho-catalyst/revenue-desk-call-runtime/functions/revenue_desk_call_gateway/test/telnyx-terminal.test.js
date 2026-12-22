@@ -3,14 +3,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { generateKeyPairSync, sign } = require('node:crypto');
-const { canonicalJson, sha256, deploymentFact, callFact, createOutboxRow } = require('../lib/analytics-outbox');
+const { canonicalJson, sha256, deploymentFact, callFact, createOutboxRow, opaqueKeys } = require('../lib/analytics-outbox');
 const { createRuntimeService, loadDeployment, resolverMetadata } = require('../lib/runtime-service');
 const { createAutomaticCutoffJobHandler } = require('../lib/job-handler');
 const { officeReferences } = require('../lib/telnyx-office');
 const { takeOfficeDraft, dispatchOfficeDraft } = require('../lib/telnyx-terminal');
 const { createSafeConsoleLogger } = require('../lib/logging');
 const { queryClientReport, isClientCallDetails, isTelnyxDraftDetails, telnyxDraftSnapshot,
-  telnyxDraftCallbackRequests, telnyxDraftOfficeReceipts } = require('../lib/reporting');
+  telnyxDraftCallbackRequests, telnyxDraftOfficeReceipts, telnyxDraftRequestKinds } = require('../lib/reporting');
 const { projectRawUsageEvidence } = require('../lib/raw-usage-evidence');
 const { createCatalystStore, createTelnyxFinalStore } = require('../lib/catalyst-store');
 const { keyedDigest } = require('../lib/security');
@@ -28,7 +28,7 @@ const { parseOutboxRow, targetRow, readbackColumns } = require('../../../../reve
 const { createAnalyticsSyncService } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/service');
 const { MemoryStore, serviceConfig, viewColumns } = require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers');
 const { createTelnyxSettledSourceReader, createTelnyxFinalSourceReader, createTelnyxCrmProjectionReader,
-  createTelnyxPrivateDraftReader, createTelnyxPrivatePacketReader, takeTelnyxPacketSources } =
+  createTelnyxPrivateDraftReader, createTelnyxOutcomeReader, createTelnyxPrivatePacketReader, takeTelnyxPacketSources } =
   require('../../../../revenue-desk-analytics/tools/read-reconciled-free-test-input');
 const { isPreparedFreeTestDocument, pdfDocumentIdentity, preparePdfFromSource, prepareTelnyxPacketPdfs } =
   require('../../../../revenue-desk-analytics/tools/prepare-free-test-draft');
@@ -74,7 +74,7 @@ function signed(kind, facts, key) {
 }
 
 function setup({ historical = false, legacyId = false, approvedZip = false, routeEvidenceRef, actualStartAt,
-  requestKindRequired = false,
+  requestKindRequired = false, connectionFenceRequired = false,
   terminalSigner = terminal, operatorKey = operatorVerifier, observerKey = restorationVerifier, originalRoute,
   zipConfirmedAt = '2026-08-20T11:30:00.000Z' } = {}) {
   const { config, store, clock, env, catalystSdk } = runtimeFixture();
@@ -103,6 +103,14 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
           .filter(row => row.EVENT_KEY === pair[1] || row.EVENT_KEY === pair[2])
           .sort((a, b) => a.EVENT_KEY.localeCompare(b.EVENT_KEY))
           .slice(0, 3).map(row => ({ RevenueDeskEventReceipts: structuredClone(row) }));
+      }
+      if (statement.includes("RECEIPT_KIND = 'telnyx_connection'") && statement.includes('WHERE EVENT_KEY =')) {
+        const selector = /^SELECT \* FROM RevenueDeskEventReceipts WHERE EVENT_KEY = '(tel_[a-f0-9]{64})' OR EVENT_KEY = '(tel_[a-f0-9]{64})' OR \(DEPLOYMENT_ID = '(telnyx_dev_v1_\w+)' AND RECEIPT_KIND = 'telnyx_connection'(?: AND CALL_KEY = '(call_[a-f0-9]{64})')?\) LIMIT 100$/.exec(statement);
+        assert.ok(selector);
+        return rows('EVENT_RECEIPT_TABLE').filter(row => row.EVENT_KEY === selector[1] || row.EVENT_KEY === selector[2]
+          || (row.DEPLOYMENT_ID === selector[3] && row.RECEIPT_KIND === 'telnyx_connection'
+            && (!selector[4] || row.CALL_KEY === selector[4])))
+          .toReversed().slice(0, 100).map(row => ({ RevenueDeskEventReceipts: structuredClone(row) }));
       }
       if (statement.includes('RECEIPT_KIND =')) {
         const selected = /^SELECT \* FROM RevenueDeskEventReceipts WHERE DEPLOYMENT_ID = '(telnyx_dev_v1_\w+)' AND \((RECEIPT_KIND = '\w+'(?: OR RECEIPT_KIND = '\w+'){1,3})\) ORDER BY RECEIVED_AT ASC, ROWID ASC LIMIT 100$/.exec(statement);
@@ -134,7 +142,8 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
       activationEventKey: selected.ACTIVATION_EVENT_KEY,
       routeEvidenceRef: routeEvidenceRef ?? id(JSON.stringify([purpose, 'after-hours-stop/1', original(company), ...verifierRefs])),
       accountRef: id('account'), assistantRef: id('assistant'), authorizationRef: id('authority'),
-      noticeRef: id('notice'), ...(requestKindRequired ? { requestKindRequired: true } : {}), ...pin,
+      noticeRef: id('notice'), ...(requestKindRequired ? { requestKindRequired: true } : {}),
+      ...(connectionFenceRequired ? { connectionFenceRequired: true } : {}), ...pin,
     };
     const admissionRef = id('admission' + index);
     const entry = {
@@ -1828,6 +1837,7 @@ test('Telnyx private draft details require a fresh original result, never a copy
   assert.equal(isTelnyxDraftDetails(details, cohort.deployment, { ...cohort.finalResult, CALLS_CAPTURED: 2 }), false);
   const [row] = details.rows;
   const callbacks = telnyxDraftCallbackRequests(details, cohort.deployment, cohort.finalResult);
+  assert.equal(telnyxDraftRequestKinds(details, cohort.deployment, cohort.finalResult), null);
   assert.ok(Object.isFrozen(callbacks));
   assert.equal(callbacks[row.fact.CALL_KEY], true);
   assert.equal(telnyxDraftCallbackRequests(structuredClone(details), cohort.deployment, cohort.finalResult), null);
@@ -2689,6 +2699,104 @@ test('signed request kind separates new work from follow-up in Analytics, CRM an
   assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
 });
 
+test('restored pilot outcomes keep signed request kinds private and separate callback proof from recovered work', async () => {
+  const { f, connect, restoration, cutoff } = pilotFixture();
+  for (const i of [1, 2, 3]) {
+    await f.admit(i);
+    f.clock.value += 1000;
+    await connect(i);
+    await f.run(i);
+    if (i === 3) {
+      const spam = dispositionInput(f, i, { shared: { outcome: 'spam', officeFollowUp: 'none' } });
+      await intakeService(f, spam).recordDisposition();
+    } else {
+      const kind = i === 1 ? 'new_service_request' : 'existing_job_follow_up';
+      await intakeService(f, intentInput(f, i, kind, { customerType: 'existing' })).recordIntake();
+    }
+  }
+  f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+  await cutoff().checkAutomaticCutoff();
+  const sources = await closedSources(f, [3, 1, 2]);
+  const { draft, review, reads, batch } = await importFinal(f, sources, await sources.service.prepareFinalSources());
+  const inventory = { ...sources.input, automaticRestoration: restoration };
+  const verified = await review({ automaticRestoration: restoration }).reconcileFinalSources();
+  const { finalReadbackDigest } = verified;
+  const { cohort, details } = telnyxDraftSnapshot(verified, finalReadbackDigest, draft.now());
+  const { deployment, finalResult } = cohort;
+  const kinds = telnyxDraftRequestKinds(details, deployment, finalResult);
+  const lookup = outcome => cohort.calls.find(fact => fact.OUTCOME === outcome).CALL_KEY;
+  const demand = lookup('potential_job'), existing = lookup('existing_customer'), spam = lookup('spam');
+  assert.ok(Object.isFrozen(kinds));
+  assert.deepEqual({ ...kinds }, { [demand]: 'new_service_request', [existing]: 'existing_job_follow_up', [spam]: 'unknown' });
+  assert.equal(telnyxDraftRequestKinds(structuredClone(details), deployment, finalResult), null);
+  assert.equal(telnyxDraftRequestKinds(details, { ...deployment, CLIENT_KEY: id('other') }, finalResult), null);
+  assert.equal(telnyxDraftRequestKinds(details, deployment, { ...finalResult, CALLS_CAPTURED: 2 }), null);
+  assert.doesNotMatch(JSON.stringify([verified, cohort, details, reads.data]),
+    /requestKindsByKey|requestKind|new_service_request|existing_job_follow_up/);
+  const reviewedAt = new Date(draft.now()).toISOString();
+  const calls = [existing, spam, demand].map(callKey => ({ callKey, sourceVersion: 3,
+    kind: callKey === demand ? 'new_request' : callKey === existing ? 'existing_update' : 'spam',
+    intentReference: id('intent-' + callKey), requestKind: kinds[callKey], callbackRequested: callKey !== spam,
+    groupKey: callKey === demand ? id('new-work') : null }));
+  const evidence = { status: 'reviewed', reviewedAt, reviewerReference: id('outcome-reviewer'), calls, confirmations: [],
+    rowsets: Object.fromEntries(Object.entries(reads.data).map(([type, rows]) => [type, readbackRowsetDigest(type, rows)])) };
+  const unchanged = () => structuredClone([f.host.store.rows, batch.store.rows, batch.store.checkpoints, batch.submissions]);
+  const before = unchanged();
+  let readsMade = 0;
+  const reviewDigest = () => sha256(canonicalJson({ purpose: 'private-call-outcomes-v1', review: evidence }));
+  const compose = (changes = {}) => createTelnyxOutcomeReader({ ...draft, inventory, finalReadbackDigest,
+    reviewDigest: reviewDigest(),
+    readOutcomes: async options => {
+      assert.deepEqual(Object.keys(options), ['signal']);
+      readsMade++;
+      return { bindingVerified: true, historyComplete: true, observedAt: draft.now(), review: evidence };
+    }, ...changes });
+  async function run(changes) {
+    const budget = packetBudget();
+    try { return await compose(changes)({ budget }); }
+    finally { budget.close(); }
+  }
+  assert.throws(() => compose({ inventory: sources.input }), draftHeld);
+  const { requestKindRequired, ...legacy } = inventory.binding;
+  assert.throws(() => compose({ inventory: { ...inventory, binding: legacy } }), draftHeld);
+  assert.throws(() => compose({ pdfRenderer: null }), draftHeld);
+  assert.throws(() => compose({ readOutcomes: draft.crm.readDeal }), draftHeld);
+  await assert.rejects(run({ finalReadbackDigest: id('foreign') }), draftHeld);
+  await assert.rejects(run({ inventory: { ...inventory, automaticRestoration: {
+    ...restoration, readRestoration: () => [] } } }), draftHeld);
+  assert.equal(readsMade, 0);
+  const result = await run();
+  assert.deepEqual(result, { status: 'PrivateOutcomesHeld', totals: { capturedCalls: 3, spamCalls: 1,
+    staffTestCalls: 0, unsuitableCalls: 0, existingUpdates: 1, repeatCalls: 0, unclassifiedCalls: 0,
+    qualifiedOpportunities: 1, callbackRequests: 2, completedCallbacks: null, completedFollowUps: null,
+    confirmedBookings: null, recoveredJobs: null, invoiced: null, collected: null } });
+  assert.throws(() => takeTelnyxPacketSources(result), draftHeld);
+  for (const [index, change] of [[2, { requestKind: 'existing_job_follow_up', kind: 'existing_update', groupKey: null }],
+    [1, { requestKind: 'new_service_request' }], [0, { callbackRequested: false }]]) {
+    const prior = calls[index];
+    calls[index] = { ...prior, ...change };
+    await assert.rejects(run(), draftHeld);
+    calls[index] = prior;
+  }
+  const completion = { recordKey: id('record'), evidenceReference: id('confirmation'), callKey: existing,
+    kind: 'callback_completed', status: 'confirmed', source: 'customer_crm', revision: 1, previous: null, observedAt: reviewedAt };
+  evidence.confirmations.push(completion);
+  const confirmed = await run();
+  assert.deepEqual(confirmed.totals, { ...result.totals, completedCallbacks: 1, completedFollowUps: 1 });
+  completion.kind = 'attributed_job_completed';
+  await assert.rejects(run(), draftHeld);
+  Object.assign(completion, { kind: 'collected', callKey: demand, source: 'customer_ledger',
+    amountMinorUnits: 1200, currency: 'USD' });
+  await assert.rejects(run(), draftHeld);
+  let grants = 0;
+  const readFinancialPermission = async () => ({ approved: ++grants === 1, bindingVerified: true,
+    authorizerReference: id('finance'), purpose: 'private_financial_outcomes', reviewDigest: reviewDigest(),
+    observedAt: draft.now(), expiresAt: draft.now() + 1000 });
+  await assert.rejects(run({ readFinancialPermission }), draftHeld);
+  assert.equal(grants, 2);
+  assert.deepEqual(unchanged(), before);
+});
+
 test('signed request kind is fixed by the original activation and cannot upgrade a legacy receipt', async () => {
   const f = setup({ approvedZip: true });
   await assert.rejects(f.admit(1, { pin: { requestKindRequired: true } }), evidenceHeld);
@@ -3218,11 +3326,11 @@ test('signed intake requires the sealed receipt and analyzed call together at in
   }
 });
 
-function stopFixture({ approvedZip = false, actualStartAt, requestKindRequired = false } = {}) {
+function stopFixture({ approvedZip = false, actualStartAt, requestKindRequired = false, connectionFenceRequired = false } = {}) {
   const operator = generateKeyPairSync('ed25519');
   const observer = generateKeyPairSync('ed25519');
   const originalRoute = id('original after-hours handling');
-  const f = setup({ approvedZip, originalRoute, actualStartAt, requestKindRequired,
+  const f = setup({ approvedZip, originalRoute, actualStartAt, requestKindRequired, connectionFenceRequired,
     operatorKey: operator.publicKey, observerKey: observer.publicKey });
   const { binding, admissionKey, terminalKey } = f.candidate();
   const readStop = async (reference, changes = {}) => signed('operator_stop',
@@ -3246,9 +3354,493 @@ function stopFixture({ approvedZip = false, actualStartAt, requestKindRequired =
   return { f, control, readStop, readRestoration, automatic, restoration, cutoff, cutoffInput };
 }
 
+function pilotFixture() {
+  const fixture = stopFixture({ approvedZip: true, requestKindRequired: true, connectionFenceRequired: true });
+  const { f } = fixture;
+  function input(index = 1, changes = {}, signer = terminal) {
+    const { readTerminal, ...candidate } = f.admissionCandidate(index);
+    const readConnection = async reference => {
+      const [{ facts }] = await readTerminal();
+      const { admissionDigest, admissionSeal, sessionRef, legRef, conversationRef, connectedAt } = facts;
+      return signed('connection', { ...reference, admissionDigest, admissionSeal, sessionRef, legRef,
+        conversationRef, connectedAt, status: 'connected', observedAt: f.clock.value, ...changes }, signer);
+    };
+    return { ...candidate, readConnection, includeManualRestoration: true };
+  }
+  const connect = (...args) => createRuntimeService({ ...f.host, telnyxTerminal: input(...args) }).recordConnection();
+  return { ...fixture, input, connect };
+}
+
+test('pilot connection requires the signed activation, sealed original admission and independent live evidence', async () => {
+  const { f, input, connect } = pilotFixture();
+  await assert.rejects(connect(), evidenceHeld);
+  await f.admit();
+  f.clock.value += 1000;
+  const request = input();
+  const service = createRuntimeService({ ...f.host, telnyxTerminal: request });
+  assert.deepEqual(Object.keys(service), ['recordConnection']);
+  await assert.rejects(service.recordConnection({}), evidenceHeld);
+  delete request.binding.connectionFenceRequired;
+  assert.throws(() => createRuntimeService({ ...f.host, telnyxTerminal: request }), evidenceHeld);
+  const downgraded = f.admissionCandidate(2);
+  delete downgraded.binding.connectionFenceRequired;
+  await assert.rejects(createRuntimeService({ ...f.host, telnyxTerminal: downgraded }).admit(), evidenceHeld);
+  await assert.rejects(connect(1, {}, admission), evidenceHeld);
+  for (const changes of [{ connectedAt: f.clock.value + 1 }, { connectedAt: f.clock.value - 1001 },
+    { observedAt: f.clock.value - 1 }, { scope: id('foreign') }, { admissionSeal: id('foreign') },
+    { legRef: id('another-leg') }, { status: 'ringing' }, { conversationRef: null }]) {
+    await assert.rejects(connect(1, changes), evidenceHeld);
+  }
+  await assert.rejects(f.run(), { code: 'PILOT_CONNECTION_HELD' });
+  assert.equal(f.receipts.length, 4);
+  assert.deepEqual(await connect(), { status: 'ConnectionRecorded' });
+  assert.deepEqual(await connect(), { status: 'ConnectionRecorded' });
+  await assert.rejects(connect(1, { conversationRef: id('changed') }), { code: 'PILOT_CONNECTION_HELD' });
+  await assert.rejects(f.run(1, { ended: disconnected }), { code: 'PILOT_CONNECTION_HELD' });
+  assert.equal(f.deployment.HANDLED_COUNT + f.calls.length, 0);
+  assert.equal((await f.run()).duplicate, false);
+  assert.equal((await f.run()).duplicate, true);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  assert.equal(f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_connection').length, 1);
+});
+
+test('pilot connection cannot supersede a disconnected terminal, Stop or expiry', async () => {
+  const { f, connect, control } = pilotFixture();
+  await f.admit(1);
+  await f.run(1, { ended: disconnected });
+  await assert.rejects(connect(1), { code: 'PILOT_CONNECTION_HELD' });
+  await f.admit(2);
+  await f.admit(3);
+  f.clock.value += 1000;
+  await connect(2);
+  f.clock.value++;
+  await control().holdAdmissions();
+  await control().holdAdmissions();
+  await assert.rejects(connect(3, { connectedAt: f.clock.value }), evidenceHeld);
+  await assert.rejects(f.admit(4), evidenceHeld);
+  await f.run(2);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  // Unlike an automatic count cutoff, a same-instant operator Stop
+  // cannot establish that a competing connection was authorized first.
+  const tied = pilotFixture();
+  await tied.f.admit(1);
+  tied.f.clock.value += 1000;
+  await tied.connect(1);
+  await tied.control().holdAdmissions();
+  await assert.rejects(tied.f.run(1), evidenceHeld);
+  assert.equal(tied.f.deployment.HANDLED_COUNT, 0);
+  const late = pilotFixture();
+  late.f.clock.value = Date.parse(late.f.deployment.EXPIRES_AT) - 1000;
+  await late.f.admit(2);
+  late.f.clock.value += 1000;
+  await assert.rejects(late.connect(2), evidenceHeld);
+  assert.equal((await late.cutoff().checkAutomaticCutoff()).stopReason, 'seven_day_limit_reached');
+});
+
+// Exercise the production COUNT_VERSION UPDATE and its readback. Hold two
+// requests after their SELECTs, then let SQLite enforce the predicates.
+function raceCutoff(t, f) {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const { config, store } = f.host;
+  const table = config.tables.DEPLOYMENT_TABLE;
+  const columns = Object.keys(f.deployment);
+  db.exec('CREATE TABLE ' + table + ' (' + columns.map(c => c === 'ROWID' ? 'ROWID INTEGER PRIMARY KEY' : c).join() + ')');
+  db.prepare('INSERT INTO ' + table + ' VALUES (' + columns.map(() => '?').join() + ')')
+    .run(...Object.values(f.deployment).map(v => typeof v === 'boolean' ? Number(v) : v));
+  const results = [];
+  const barrier = Promise.withResolvers();
+  let pending = 0;
+  const client = createCatalystStore({ datastore() { assert.fail(); }, zcql: () => ({
+    async executeZCQLQuery(sql) {
+      if (sql.startsWith('UPDATE ')) {
+        assert.match(sql, /WHERE ROWID = \d+ AND COUNT_VERSION = \d+$/);
+        if (++pending === 2) barrier.resolve();
+        await barrier.promise;
+        results.push(db.prepare(sql).run().changes);
+        const row = db.prepare('SELECT * FROM ' + table).get();
+        Object.assign(f.deployment, { ...row, ROWID: String(row.ROWID) });
+        return [];
+      }
+      return db.prepare(sql).all().map(row => ({ [table]: { ...row, ROWID: String(row.ROWID) } }));
+    },
+  }) }, config);
+  const local = store.mutate;
+  store.mutate = client.mutate;
+  return () => { store.mutate = local; assert.deepEqual(results.sort(), [0, 1]); };
+}
+
+test('pilot connection closes at the 25th before hangup and survives a real CAS loser, replay and later overshoot', async t => {
+  const fixture = pilotFixture();
+  const { f, connect, automatic, cutoff } = fixture;
+  const indexes = Array.from({ length: 26 }, (_, i) => i + 1);
+  for (const i of indexes) await f.admit(i);
+  f.clock.value += 1000;
+  for (const i of indexes.slice(0, 24)) await connect(i);
+  assert.equal((await cutoff().checkAutomaticCutoff()).status, 'AutomaticCutoffNotDue');
+  const endRace = raceCutoff(t, f);
+  const results = await Promise.all([connect(25), connect(26)]);
+  endRace();
+  const stoppedAt = new Date(f.clock.value).toISOString();
+  for (const outcome of results) {
+    assert.equal(outcome.status, 'AutomaticCutoffRestorationRequired');
+    assert.equal(outcome.manualRestoration.status, 'ManualRestorationRequired');
+    assert.equal(outcome.stopReason, 'call_limit_reached');
+    assert.equal(outcome.stoppedAt, stoppedAt);
+    assert.equal(outcome.connectedCalls, 26);
+    assert.equal(outcome.settledCalls, 0);
+    assert.equal(outcome.inFlightOvershoot, 1);
+  }
+  assert.equal(f.deployment.HANDLED_COUNT + f.calls.length, 0);
+  assert.deepEqual(await connect(25), results[0]);
+  await assert.rejects(f.admit(27));
+  await assert.rejects(f.admit(1));
+  assert.deepEqual(await cutoffHandling(fixture).observeCutoffHandling(), { status: 'OriginalHandlingObserved' });
+  const journal = inventoryInput(f, indexes);
+  await assert.rejects(automatic(journal).observeAutomaticRestoration());
+  for (const i of indexes.toReversed()) await f.run(i);
+  assert.equal((await f.run(25)).duplicate, true);
+  assert.equal(f.deployment.STOPPED_AT, stoppedAt);
+  assert.equal(f.deployment.HANDLED_COUNT, 26);
+  const settled = await automatic(journal).observeAutomaticRestoration();
+  assert.equal(settled.connectedCalls, 26);
+  assert.equal(settled.inFlightOvershoot, 1);
+  assert.equal((await cutoff().checkAutomaticCutoff()).settledCalls, 26);
+  f.receipts.find(row => row.RECEIPT_KIND === 'telnyx_connection').EVENT_DATA_JSON = '{}';
+  await assert.rejects(automatic(journal).observeAutomaticRestoration());
+});
+
+test('pilot connection survives lost cutoff confirmation without readmitting at 24 or replacing the first threshold', async () => {
+  const { f, cutoff, connect } = pilotFixture();
+  const indexes = Array.from({ length: 25 }, (_, i) => i + 1);
+  for (const i of indexes) await f.admit(i);
+  f.clock.value += 1000;
+  for (const i of indexes.slice(0, 24)) await connect(i);
+  await assert.rejects(f.admit(1), evidenceHeld);
+  await assert.rejects(connect(25, { conversationRef: id('conversation1') }), { code: 'PILOT_CONNECTION_HELD' });
+  const { store } = f.host;
+  const { mutate, hasTelnyxAdmissionBlocker, queryBounded } = store;
+  let writes = 0;
+  store.mutate = async (...args) => {
+    assert.equal(args[4](structuredClone(f.deployment)).STOP_REASON, 'call_limit_reached');
+    writes++;
+    throw new Error('conditional update outcome unavailable');
+  };
+  let reads = 0;
+  store.hasTelnyxAdmissionBlocker = async (...args) => {
+    // The 26th caller reached the last independent blocker read at 24.
+    // Lose the deployment write after the 25th fact becomes durable.
+    if (++reads === 1) return hasTelnyxAdmissionBlocker(...args);
+    store.hasTelnyxAdmissionBlocker = hasTelnyxAdmissionBlocker;
+    await assert.rejects(connect(25), evidenceHeld);
+    return hasTelnyxAdmissionBlocker(...args);
+  };
+  await assert.rejects(f.admit(26), evidenceHeld);
+  assert.equal(writes, 1);
+  assert.equal(f.deployment.TEST_STATUS, 'Live');
+  assert.equal(f.deployment.HANDLED_COUNT, 0);
+  assert.equal(reads, 2);
+  // The filtered page is stale across a restart. The exact owner remains
+  // present under its physical EVENT_KEY, including before any settlement.
+  const last = f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_connection').at(-1);
+  store.queryBounded = async (...args) => {
+    const page = await queryBounded.call(store, ...args);
+    return args[5]?.RECEIPT_KIND === 'telnyx_connection'
+      ? page.filter(row => row.EVENT_KEY !== last.EVENT_KEY) : page;
+  };
+  await assert.rejects(f.admit(27), evidenceHeld);
+  await assert.rejects(cutoff().checkAutomaticCutoff(), evidenceHeld);
+  assert.equal(f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_connection').length, 25);
+  const stoppedAt = new Date(f.clock.value).toISOString();
+  store.mutate = mutate;
+  // A cold cutoff worker may run after the quiet-line expiry. The earlier
+  // connection threshold must still win without another connection insert.
+  f.clock.value = Date.parse(f.deployment.EXPIRES_AT) + 1;
+  await assert.rejects(createRuntimeService(f.host).rebuildReport(f.deployment.DEPLOYMENT_ID),
+    { code: 'REPORT_RECONCILIATION_REQUIRED' });
+  assert.equal(f.deployment.TEST_STATUS, 'Live');
+  const result = await cutoff().checkAutomaticCutoff();
+  assert.equal(result.stoppedAt, stoppedAt);
+  assert.equal(result.stopReason, 'call_limit_reached');
+  assert.equal(result.connectedCalls, 25);
+  assert.deepEqual(await cutoff().checkAutomaticCutoff(), result);
+  assert.equal(f.deployment.COUNT_VERSION, 3);
+});
+
+test('pilot connection respects the durable threshold even when the deployment update is lost', async () => {
+  const { f, connect, cutoff } = pilotFixture();
+  for (let i = 1; i <= 26; i++) await f.admit(i);
+  f.clock.value += 1000;
+  for (let i = 1; i <= 24; i++) await connect(i);
+  const { store } = f.host;
+  const { mutate } = store;
+  store.mutate = async (...args) => {
+    assert.equal(args[4](structuredClone(f.deployment)).STOP_REASON, 'call_limit_reached');
+    throw new Error('write unavailable');
+  };
+  await assert.rejects(connect(25), evidenceHeld);
+  store.mutate = mutate;
+  const stoppedAt = new Date(f.clock.value).toISOString();
+  f.clock.value++;
+  const before = structuredClone(f.receipts);
+  await assert.rejects(connect(26, { connectedAt: f.clock.value }), evidenceHeld);
+  assert.deepEqual(f.receipts, before);
+  const result = await cutoff().checkAutomaticCutoff();
+  assert.equal(result.stoppedAt, stoppedAt);
+  assert.equal(result.connectedCalls, 25);
+  // A later receipt at the same connection instant remains legitimate.
+  assert.equal((await connect(26)).inFlightOvershoot, 1);
+  await f.run(26);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+});
+
+test('pilot connection holds a later start racing the threshold insert but still requires restoration', async () => {
+  const fixture = pilotFixture();
+  const { f, connect, cutoff } = fixture;
+  for (let i = 1; i <= 26; i++) await f.admit(i);
+  f.clock.value += 1000;
+  for (let i = 1; i <= 24; i++) await connect(i);
+  const { store } = f.host;
+  const { insertUnique } = store;
+  const paused = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let first = true;
+  store.insertUnique = async (...args) => {
+    if (args[2].RECEIPT_KIND === 'telnyx_connection') {
+      if (first) {
+        first = false;
+        paused.resolve();
+        await resume.promise;
+      } else {
+        store.insertUnique = insertUnique;
+        resume.resolve();
+      }
+    }
+    return insertUnique.call(store, ...args);
+  };
+  const stoppedAt = new Date(f.clock.value).toISOString();
+  const earlier = connect(25);
+  await paused.promise;
+  const connectedAt = ++f.clock.value;
+  const results = await Promise.allSettled([earlier, connect(26, { connectedAt })]);
+  assert.equal(results[1].status, 'rejected');
+  assert.equal(f.deployment.STOPPED_AT, stoppedAt);
+  const result = await cutoff().checkAutomaticCutoff();
+  assert.equal(result.status, 'AutomaticCutoffRestorationRequired');
+  assert.equal(result.connectionReviewRequired, true);
+  assert.equal(Object.hasOwn(result, 'connectedCalls'), false);
+  assert.equal(Object.hasOwn(result, 'inFlightOvershoot'), false);
+  assert.deepEqual(await cutoffHandling(fixture).observeCutoffHandling(), { status: 'OriginalHandlingObserved' });
+  await assert.rejects(f.run(26, { ended: { connectedAt } }), evidenceHeld);
+  assert.equal(f.calls.length, 0);
+  await f.run(25);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  await assert.rejects(f.admit(27));
+});
+
+test('pilot connection preserves an earlier connection through expiry and excludes pre-connection hangup', async () => {
+  const fixture = pilotFixture();
+  const { f, cutoff, connect, automatic } = fixture;
+  f.clock.value = Date.parse(f.deployment.EXPIRES_AT) - 2000;
+  await f.admit(2);
+  await f.admit(3);
+  f.clock.value += 1000;
+  await connect(2);
+  f.clock.value += 1000;
+  const ended = await cutoff().checkAutomaticCutoff();
+  assert.equal(ended.stopReason, 'seven_day_limit_reached');
+  assert.equal(ended.connectedCalls, 1);
+  assert.equal(ended.settledCalls, 0);
+  await f.run(3, { ended: disconnected });
+  await f.run(2);
+  assert.equal((await cutoff().checkAutomaticCutoff()).settledCalls, 1);
+  const result = await automatic(disconnectJournal(f, [2, 3], [3])).observeAutomaticRestoration();
+  assert.equal(result.connectedCalls, 1);
+  assert.equal(f.calls.length, 1);
+});
+
+test('pilot connection keeps the exact expiry when the first settling worker observes it', async () => {
+  const { f, cutoff, connect, automatic } = pilotFixture();
+  f.clock.value = Date.parse(f.deployment.EXPIRES_AT) - 2000;
+  await f.admit(2);
+  f.clock.value += 1000;
+  await connect(2);
+  await f.run(2);
+  const result = await cutoff().checkAutomaticCutoff();
+  assert.equal(result.stoppedAt, f.deployment.EXPIRES_AT);
+  assert.equal(result.stopReason, 'seven_day_limit_reached');
+  assert.equal(result.settledCalls, 1);
+  assert.equal((await automatic(inventoryInput(f, [2])).observeAutomaticRestoration()).connectedCalls, 1);
+});
+
+test('pilot connection keeps the earlier observation when two connection inserts finish out of order', async () => {
+  const fixture = pilotFixture();
+  const { f, connect, cutoff, automatic } = fixture;
+  const indexes = Array.from({ length: 26 }, (_, i) => i + 1);
+  for (const index of indexes) await f.admit(index);
+  f.clock.value += 1000;
+  for (const index of indexes.slice(0, 24)) await connect(index);
+  const { store } = f.host;
+  const { insertUnique } = store;
+  const paused = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  store.insertUnique = async (...args) => {
+    if (args[2].RECEIPT_KIND === 'telnyx_connection') {
+      store.insertUnique = insertUnique;
+      paused.resolve(args[2].RECEIVED_AT);
+      await resume.promise;
+    }
+    return insertUnique.call(store, ...args);
+  };
+  f.clock.value++;
+  const delayed = connect(25);
+  const earlier = await paused.promise;
+  f.clock.value += 2;
+  const later = await connect(26);
+  assert.equal(later.stopReason, 'call_limit_reached');
+  assert.equal(later.stoppedAt, new Date(f.clock.value).toISOString());
+  resume.resolve();
+  await assert.rejects(delayed, evidenceHeld);
+  const version = f.deployment.COUNT_VERSION;
+  const history = structuredClone(f.receipts);
+  await assert.rejects(cutoffHandling(fixture).observeCutoffHandling(), evidenceHeld);
+  await assert.rejects(f.admit(27));
+  // A later arbitrary timestamp is not evidence of a real competing winner.
+  f.deployment.STOPPED_AT = new Date(f.clock.value - 1).toISOString();
+  await assert.rejects(cutoff().checkAutomaticCutoff(), evidenceHeld);
+  assert.equal(f.deployment.COUNT_VERSION, version);
+  f.deployment.STOPPED_AT = later.stoppedAt;
+  const recovered = await cutoff().checkAutomaticCutoff();
+  assert.equal(recovered.stoppedAt, earlier);
+  assert.equal(recovered.stopReason, 'call_limit_reached');
+  assert.equal(recovered.inFlightOvershoot, 1);
+  assert.deepEqual(await cutoff().checkAutomaticCutoff(), recovered);
+  assert.equal(f.deployment.COUNT_VERSION, version + 1);
+  assert.deepEqual(f.receipts, history);
+  assert.deepEqual(await cutoffHandling(fixture).observeCutoffHandling(), { status: 'OriginalHandlingObserved' });
+  for (const index of indexes) await f.run(index);
+  assert.equal((await automatic(inventoryInput(f, indexes)).observeAutomaticRestoration()).connectedCalls, 26);
+  assert.equal(f.deployment.STOPPED_AT, earlier);
+});
+
+for (const worker of ['settlement', 'expiry']) {
+  test('pilot connection recovers an earlier threshold after a stale ' + worker + ' worker closes at expiry', async () => {
+    const fixture = pilotFixture();
+    const { f, connect, cutoff, automatic } = fixture;
+    const expiry = Date.parse(f.deployment.EXPIRES_AT);
+    f.clock.value = expiry - 6000;
+    const indexes = Array.from({ length: 25 }, (_, i) => i + 2);
+    for (const index of indexes) await f.admit(index);
+    f.clock.value += 5000;
+    for (const index of indexes.slice(0, 24)) await connect(index);
+    const reachedAt = new Date(f.clock.value).toISOString();
+    const { store, config } = f.host;
+    const { mutate, queryBounded } = store;
+    const paused = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    let waiting = true;
+    async function pause() {
+      waiting = false;
+      paused.resolve();
+      await resume.promise;
+    }
+    store.queryBounded = async (...args) => {
+      const rows = await queryBounded.call(store, ...args);
+      if (waiting && worker === 'expiry' && args[5]?.RECEIPT_KIND === 'telnyx_operator_stop') await pause();
+      return rows;
+    };
+    store.mutate = async (...args) => {
+      if (args[0] === config.tables.DEPLOYMENT_TABLE) {
+        if (waiting && worker === 'settlement') await pause();
+        else if (f.clock.value < expiry) {
+          assert.equal(args[4](structuredClone(f.deployment)).STOP_REASON, 'call_limit_reached');
+          throw new Error('cutoff unavailable');
+        }
+      }
+      return mutate.call(store, ...args);
+    };
+    const stale = worker === 'settlement' ? f.run(2) : cutoff().checkAutomaticCutoff();
+    await paused.promise;
+    await assert.rejects(connect(26), evidenceHeld);
+    assert.equal(f.deployment.TEST_STATUS, 'Live');
+    f.clock.value = expiry + 1;
+    resume.resolve();
+    if (worker === 'expiry') await assert.rejects(stale, evidenceHeld);
+    else await stale;
+    store.mutate = mutate;
+    store.queryBounded = queryBounded;
+    assert.equal(f.deployment.STOPPED_AT, f.deployment.EXPIRES_AT);
+    const version = f.deployment.COUNT_VERSION;
+    await assert.rejects(cutoffHandling(fixture).observeCutoffHandling(), evidenceHeld);
+    await assert.rejects(f.admit(27));
+    const proof = f.receipts.find(row => row.RECEIPT_KIND === 'telnyx_connection');
+    const original = proof.PAYLOAD_FINGERPRINT;
+    proof.PAYLOAD_FINGERPRINT = id('changed');
+    await assert.rejects(cutoff().checkAutomaticCutoff());
+    assert.equal(f.deployment.COUNT_VERSION, version);
+    proof.PAYLOAD_FINGERPRINT = original;
+    // An exported partition must be reconciled independently. Never
+    // change an already published cutoff to fit a later reader.
+    const outbox = f.rows('ANALYTICS_OUTBOX_TABLE');
+    outbox.push(opaqueKeys(config, f.deployment.CLIENT_ID, f.deployment.DEPLOYMENT_ID));
+    await assert.rejects(cutoff().checkAutomaticCutoff(), evidenceHeld);
+    assert.equal(f.deployment.COUNT_VERSION, version);
+    outbox.pop();
+    store.mutate = async (...args) => {
+      store.mutate = mutate;
+      await mutate.call(store, ...args);
+      throw new Error('correction acknowledgement lost');
+    };
+    const repaired = await cutoff().checkAutomaticCutoff();
+    assert.equal(repaired.stopReason, 'call_limit_reached');
+    assert.equal(repaired.stoppedAt, reachedAt);
+    assert.equal(repaired.connectedCalls, 25);
+    assert.equal(repaired.settledCalls, worker === 'expiry' ? 0 : 1);
+    assert.deepEqual(await cutoff().checkAutomaticCutoff(), repaired);
+    assert.equal(f.deployment.COUNT_VERSION, version + 1);
+    assert.deepEqual(await cutoffHandling(fixture).observeCutoffHandling(), { status: 'OriginalHandlingObserved' });
+    await assert.rejects(automatic(inventoryInput(f, indexes)).observeAutomaticRestoration());
+    for (const index of indexes) await f.run(index);
+    const restored = await automatic(inventoryInput(f, indexes)).observeAutomaticRestoration();
+    assert.equal(restored.connectedCalls, 25);
+    assert.equal(f.deployment.STOPPED_AT, reachedAt);
+  });
+}
+
+test('pilot connection holds intake and office release when the connection owner disappears', async () => {
+  const { f, prepare, inputs } = await officeFixture({}, { journey: pilotFixture(), record: false });
+  const i = f.receipts.findIndex(row => row.RECEIPT_KIND === 'telnyx_connection');
+  const [connection] = f.receipts.splice(i, 1);
+  await assert.rejects(intakeService(f, inputs).recordIntake());
+  assert.equal(f.receipts.some(row => row.RECEIPT_KIND === 'telnyx_intake'), false);
+  f.receipts.splice(i, 0, connection);
+  await intakeService(f, inputs).recordIntake();
+  const pending = await prepare();
+  f.receipts.splice(i, 1);
+  await assert.rejects(prepare());
+  await assert.rejects(takeOfficeDraft(pending));
+});
+
+test('pilot connection holds an already reviewed draft if evidence changes at dispatch', async t => {
+  const state = privateMail(t);
+  const { f, first, send } = await mailFixture(state, {}, { journey: pilotFixture() });
+  state.onLookup = () => {
+    f.receipts.find(row => row.RECEIPT_KIND === 'telnyx_connection').EVENT_DATA_JSON = '{}';
+  };
+  assert.equal((await send(first)).status, 'OfficeMailReconciliationRequired');
+  assert.equal(state.lookups, 1);
+  assert.equal(state.messages.length, 0);
+});
+
 async function officeFixture(intake = {}, { record = true, journey, index = 1 } = {}) {
   const { f, control } = journey ?? stopFixture({ approvedZip: true, requestKindRequired: true });
-  await f.connected(index);
+  if (journey?.connect) {
+    await f.admit(index);
+    f.clock.value += 1000;
+    await journey.connect(index);
+    await f.run(index);
+  } else await f.connected(index);
   f.clock.value += 1000;
   const candidate = f.candidate(index);
   const [{ facts: connection }] = await candidate.readTerminal();
@@ -3705,15 +4297,58 @@ function checkOfficeTotals(html, received, acknowledged, accepted) {
   assert.doesNotMatch(html, /Terry Example|Water heater leaking|12025550109|a@example\.invalid|telnyx_dev_v1_|tel_[a-f0-9]{64}|telnyx_office_/);
 }
 
-test('office inbox keeps all 25 deliveries and acknowledgments across the normal call cutoff', async t => {
+function testOfficeArchive(name, run) {
+  test(name, t => run(t, stopFixture({ approvedZip: true, requestKindRequired: true })));
+  test('signed pilot connections: ' + name, t => run(t, pilotFixture()));
+}
+
+async function checkPilotPacketPages(options) {
+  const { runtimeStore: store } = options;
+  const read = store.queryTelnyxReportGroup;
+  const pdfRenderer = packetRenderer(options.runtimeConfig.projectId, []);
+  // A full first page, an omitted owner (even if its key still resolves),
+  // or a replaced physical receipt at the final read must hold the packet.
+  for (const [pass, alter] of [
+    [0, null],
+    [1, rows => rows.concat(rows.slice(0, 100 - rows.length))],
+    [2, (rows, i) => rows.toSpliced(i, 1)],
+    [3, (rows, i) => rows.with(i, { ...rows[i], ROWID: '990001' })],
+  ]) {
+    const pages = [];
+    const budget = packetBudget();
+    try {
+      store.queryTelnyxReportGroup = async (...args) => {
+        const rows = await read(...args);
+        if (args[1] !== 'pilotDelivery') return rows;
+        pages.push(rows.length);
+        return pages.length === pass ? alter(rows, rows.findIndex(row => row.RECEIPT_KIND === 'telnyx_connection')) : rows;
+      };
+      const packet = createTelnyxPrivatePacketReader({ ...options, pdfRenderer })({ budget });
+      if (pass) await assert.rejects(packet, draftHeld);
+      else {
+        await packet;
+        assert.equal(budget.snapshot().source_read, 73);
+      }
+      assert.deepEqual(pages, Array(pass || 3).fill(76));
+    } finally {
+      store.queryTelnyxReportGroup = read;
+      budget.close();
+    }
+  }
+}
+
+testOfficeArchive('office inbox keeps all 25 deliveries and acknowledgments across the normal call cutoff', async (t, journey) => {
   const state = privateMail(t);
-  const journey = stopFixture({ approvedZip: true, requestKindRequired: true });
   const { f } = journey;
   const calls = Array.from({ length: 25 }, (_, i) => i + 1);
   for (const index of calls) {
+    // A pre-cutoff admission can settle after the last counted call
+    // without ever connecting or producing intake or office mail.
+    if (journey.connect && index === 25) await f.admit(26);
     const box = await officeMailbox(t, { state, index, journey });
     await box.check({ ack: true });
   }
+  if (journey.connect) await f.run(26, { ended: disconnected });
   assert.equal(state.messages.length, 25);
   const pages = [];
   const read = f.host.store.queryTelnyxReportGroup;
@@ -3722,7 +4357,7 @@ test('office inbox keeps all 25 deliveries and acknowledgments across the normal
     pages.push([args[1], rows.length]);
     return rows;
   };
-  const input = inventoryInput(f, calls);
+  const input = journey.connect ? disconnectJournal(f, [26, ...calls], [26]) : inventoryInput(f, calls);
   const result = await inventory(f, input);
   assert.equal(result.connectedCalls, 25);
   assert.deepEqual(result.office, { pendingReview: 0, uncertain: 0, providerAccepted: 25, received: 25, acknowledged: 25 });
@@ -3732,6 +4367,7 @@ test('office inbox keeps all 25 deliveries and acknowledgments across the normal
   f.host.store.queryTelnyxReportGroup = read;
   const { draft } = await officeReport(f, calls, input);
   const options = { ...draft, inventory: { ...input, automaticRestoration: journey.restoration } };
+  if (journey.connect) await checkPilotPacketPages(options);
   const reviewed = await approveArchive(f, options);
   const { sends, usage } = reviewed.archive;
   assert.equal(usage().source_read, 234);
@@ -3756,9 +4392,8 @@ test('office inbox keeps all 25 deliveries and acknowledgments across the normal
   assert.equal(state.messages.length, 25);
 });
 
-test('manual Stop archives all 24 office receipts within the original budget and rejects a broken pair', async t => {
+testOfficeArchive('manual Stop archives all 24 office receipts within the original budget and rejects a broken pair', async (t, journey) => {
   const state = privateMail(t);
-  const journey = stopFixture({ approvedZip: true, requestKindRequired: true });
   const { f, control, restoration } = journey;
   const { store } = f.host;
   store.authorizationRows = store.authorizationRows.map((row, i) => Object.freeze({ ...row, ROWID: String(9001 + i) }));

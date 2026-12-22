@@ -20,12 +20,13 @@ const { callFact, opaqueKeys, normalizeFactTimestamps, sha256 } = require('./ana
 // hashes and rendered ledgers must retain the historical serialized shape.
 const clientCallDetailSnapshots = new WeakMap();
 const telnyxDraftSnapshots = new WeakMap();
+const REQUEST_KINDS = new Set(CONTRACT.optional_handoff_analysis.request_kind.values);
 
 // Inspection and the independently approved draft must attest the same
 // ordered source rows. This projection alone issues no document authority.
 function telnyxProjection(result, asOfMs) {
   const proof = require('./telnyx-terminal').takeTelnyxDraftCohort(result);
-  const { callbackRequestsByKey, officeByKey, ...cohort } = proof;
+  const { callbackRequestsByKey, requestKindsByKey, officeByKey, ...cohort } = proof;
   const { partition, calls, started, finished } = cohort;
   invariant(Number.isSafeInteger(asOfMs)
     && asOfMs >= finished && asOfMs - started <= 300_000,
@@ -34,6 +35,9 @@ function telnyxProjection(result, asOfMs) {
     && calls.every(fact => typeof callbackRequestsByKey[fact.CALL_KEY] === 'boolean')
     && calls.filter(fact => callbackRequestsByKey[fact.CALL_KEY]).length === result.callbackRequests,
   'REPORT_RECONCILIATION_REQUIRED', 'Callback choices must match the verified call set.');
+  invariant(requestKindsByKey === null || (Object.keys(requestKindsByKey).length === calls.length
+    && calls.every(fact => REQUEST_KINDS.has(requestKindsByKey[fact.CALL_KEY]))),
+  'REPORT_RECONCILIATION_REQUIRED', 'Signed request kinds must match the verified call set.');
   const receipts = Object.values(officeByKey);
   invariant(receipts.length === (result.office?.received ?? 0)
     && receipts.filter(r => r.providerAccepted).length === (result.office?.providerAccepted ?? 0)
@@ -77,6 +81,10 @@ function draftProof(snapshot, deployment, finalResult) {
 
 function telnyxDraftCallbackRequests(snapshot, deployment, finalResult) {
   return draftProof(snapshot, deployment, finalResult)?.callbackRequestsByKey ?? null;
+}
+
+function telnyxDraftRequestKinds(snapshot, deployment, finalResult) {
+  return draftProof(snapshot, deployment, finalResult)?.requestKindsByKey ?? null;
 }
 
 function telnyxDraftOfficeReceipts(snapshot, deployment, finalResult) {
@@ -193,7 +201,7 @@ function structuredReportFields(call) {
   'REPORT_DATA_INVALID', 'Canonical customer or urgency classification is invalid.');
   assertOutcomeUrgencyConsistency(call.outcome, call.urgency, 'REPORT_DATA_INVALID');
   const requestKind = call.requestKind ?? 'unknown';
-  invariant(new Set(['new_service_request', 'existing_job_follow_up', 'unknown']).has(requestKind),
+  invariant(REQUEST_KINDS.has(requestKind),
     'REPORT_DATA_INVALID', 'Canonical request kind is invalid.');
   invariant(call.bookableOpportunity !== true || requestKind !== 'existing_job_follow_up',
     'REPORT_DATA_INVALID', 'Existing-job follow-up conflicts with opportunity evidence.');
@@ -730,6 +738,6 @@ function reportToCsv(report) {
 }
 
 module.exports = { queryClientPortalCallCandidates, queryClientReport, queryClientCallDetails, isClientCallDetails,
-  clientCallRequestKinds,
+  clientCallRequestKinds, telnyxDraftRequestKinds,
   telnyxCheckpointProjection, telnyxDraftSnapshot, isTelnyxDraftDetails, telnyxDraftCallbackRequests,
   telnyxDraftOfficeReceipts, reportToCsv, csvCell };

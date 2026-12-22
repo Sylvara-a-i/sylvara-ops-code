@@ -105,14 +105,25 @@ function buildFreeTestReport(input, now = Date.now(), privateCallDetails = null,
       && fact.SOURCE_REVISION === approvedRevision, 'REPORT_OWNERSHIP_CONFLICT');
     requireCondition(Date.parse(fact.SOURCE_MODIFIED_AT) <= now, 'REPORT_FUTURE_SOURCE');
   }
+  const countCutoff = deployment.STOP_REASON === 'call_limit_reached';
+  const observedBy = calls.length ? Math.min(now, Date.parse(scope.checkpoints.call.last_reconciled_at)) : null;
   for (const call of calls) {
     requireCondition(supportedOutcomes.has(call.OUTCOME), 'REPORT_UNKNOWN_OUTCOME');
+    requireCondition(call.HANDLED_RECORDED ? call.CALL_STATUS === 'ended'
+      : ['not_connected', 'error'].includes(call.CALL_STATUS), 'REPORT_CALL_STATUS_CONFLICT');
     requireCondition(!Object.hasOwn(call, 'NOTIFICATION_STATE')
       || NOTIFICATION_FACT_VALUES.has(call.NOTIFICATION_STATE), 'REPORT_UNKNOWN_NOTIFICATION_STATE');
     requireCondition(!Object.hasOwn(call, 'COVERAGE_MODE')
       || call.COVERAGE_MODE === deployment.COVERAGE_MODE, 'REPORT_CALL_COVERAGE_CONFLICT');
-    requireCondition(call.STARTED_AT >= final.TEST_STARTED_AT
-      && call.STARTED_AT <= final.TEST_ENDED_AT, 'REPORT_CALL_PERIOD_CONFLICT');
+    // The threshold connection can itself close the test. Other stops and
+    // expiry exclude new starts. An earlier call may finish after either.
+    requireCondition(call.STARTED_AT >= final.TEST_STARTED_AT && call.STARTED_AT < deployment.EXPIRES_AT
+      && (call.STARTED_AT < final.TEST_ENDED_AT || (countCutoff && call.STARTED_AT === final.TEST_ENDED_AT)),
+      'REPORT_CALL_PERIOD_CONFLICT');
+    // Legacy terminal records can omit the provider time. When present it
+    // must already have occurred by the independent call readback.
+    if (call.ENDED_AT !== undefined) requireCondition(
+      call.ENDED_AT >= call.STARTED_AT && Date.parse(call.ENDED_AT) <= observedBy, 'REPORT_CALL_PERIOD_CONFLICT');
   }
   const handled = calls.filter((call) => call.HANDLED_RECORDED);
   requireCondition(handled.length === final.CALLS_CAPTURED
@@ -123,7 +134,7 @@ function buildFreeTestReport(input, now = Date.now(), privateCallDetails = null,
   requireCondition(final.CALL_LIMIT === runtimeContract.handled_call_limit
     && Date.parse(deployment.EXPIRES_AT) - Date.parse(deployment.ACTUAL_START_AT)
       === runtimeContract.test_duration_days * 86_400_000, 'REPORT_LIMIT_CONFLICT');
-  if (deployment.STOP_REASON === 'call_limit_reached') requireCondition(
+  if (countCutoff) requireCondition(
     handled.length >= final.CALL_LIMIT && deployment.STOPPED_AT < deployment.EXPIRES_AT,
     'REPORT_LIMIT_CONFLICT');
   if (deployment.STOP_REASON === 'seven_day_limit_reached') requireCondition(

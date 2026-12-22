@@ -88,17 +88,67 @@ test('zero-call report requires explicit fresh zero evidence, never an invented 
   assert.throws(() => buildFreeTestReport(f, NOW), { code: 'REPORT_RECONCILIATION_REQUIRED' });
 });
 
-test('only distinct handled calls can support a call-limit stop before expiry', () => {
+function countFixture(count) {
   const f = overshootFixture();
-  for (const count of [25, 24]) {
-    for (const call of f.calls.slice(count)) call.HANDLED_RECORDED = false;
-    f.deployment.HANDLED_COUNT = f.finalResult.CALLS_CAPTURED = count;
-    f.finalResult.BOOKABLE_OPPORTUNITIES = f.finalResult.QUALIFIED_OPPORTUNITIES =
-      f.calls.filter(call => call.HANDLED_RECORDED && call.BOOKABLE_OPPORTUNITY).length;
-    f.finalResult.IN_FLIGHT_OVERSHOOT = 0;
+  for (const [index, call] of f.calls.slice(count).entries()) {
+    Object.assign(call, { HANDLED_RECORDED: false, CALL_STATUS: index ? 'error' : 'not_connected' });
+    delete call.ENDED_AT;
+  }
+  f.deployment.HANDLED_COUNT = f.finalResult.CALLS_CAPTURED = count;
+  f.finalResult.BOOKABLE_OPPORTUNITIES = f.finalResult.QUALIFIED_OPPORTUNITIES =
+    f.calls.filter(call => call.HANDLED_RECORDED && call.BOOKABLE_OPPORTUNITY).length;
+  f.finalResult.IN_FLIGHT_OVERSHOOT = 0;
+  refreshDigests(f);
+  return f;
+}
+
+test('only distinct handled calls can support a call-limit stop before expiry', () => {
+  const report = buildFreeTestReport(countFixture(25), NOW).duringTest;
+  assert.equal(report.callsCaptured, 25);
+  assert.equal(report.unhandledAttempts, 2);
+  const short = countFixture(24);
+  assert.throws(() => buildFreeTestReport(short, NOW), { code: 'REPORT_LIMIT_CONFLICT' });
+});
+
+test('the matched 25-call rowset must agree with each terminal status', () => {
+  for (const [index, status] of [[24, 'not_connected'], [24, 'error'], [24, 'in_progress'], [25, 'ended']]) {
+    const f = countFixture(25);
+    f.calls[index].CALL_STATUS = status;
     refreshDigests(f);
-    if (count === 25) assert.equal(buildFreeTestReport(f, NOW).duringTest.unhandledAttempts, 2);
-    else assert.throws(() => buildFreeTestReport(f, NOW), { code: 'REPORT_LIMIT_CONFLICT' });
+    assert.throws(() => buildFreeTestReport(f, NOW), { code: 'REPORT_CALL_STATUS_CONFLICT' });
+  }
+});
+
+test('only the count cutoff includes a connection starting exactly at the threshold', () => {
+  const manual = fixture();
+  manual.deployment.STOP_REASON = 'operator_requested';
+  manual.finalResult.TEST_END_REASON = 'sylvara_stopped';
+  manual.deployment.STOPPED_AT = manual.finalResult.TEST_ENDED_AT = '2026-08-31T10:00:00.000Z';
+  for (const f of [manual, fixture(), countFixture(25)]) {
+    const cutoff = Date.parse(f.deployment.STOPPED_AT);
+    const call = f.calls[f.deployment.HANDLED_COUNT - 1];
+    for (const offset of [-1, 0, 1]) {
+      call.STARTED_AT = new Date(cutoff + offset).toISOString();
+      call.ENDED_AT = new Date(cutoff + offset + 180_000).toISOString();
+      refreshDigests(f);
+      if (offset < 0 || (offset === 0 && f.deployment.STOP_REASON === 'call_limit_reached')) {
+        assert.equal(buildFreeTestReport(f, NOW).duringTest.callsCaptured, f.deployment.HANDLED_COUNT);
+      } else assert.throws(() => buildFreeTestReport(f, NOW), { code: 'REPORT_CALL_PERIOD_CONFLICT' });
+    }
+  }
+});
+
+test('a supplied hangup must be observable by reconciliation, while legacy records may omit it', () => {
+  const f = fixture();
+  const call = f.calls[0];
+  delete call.ENDED_AT;
+  refreshDigests(f);
+  assert.equal(buildFreeTestReport(f, NOW).duringTest.callsCaptured, f.calls.length);
+  const readAt = Date.parse(f.evidence.scopes[0].checkpoints.call.last_reconciled_at);
+  for (const at of [Date.parse(call.STARTED_AT) - 1, readAt + 1, NOW + 1]) {
+    call.ENDED_AT = new Date(at).toISOString();
+    refreshDigests(f);
+    assert.throws(() => buildFreeTestReport(f, NOW), { code: 'REPORT_CALL_PERIOD_CONFLICT' });
   }
 });
 

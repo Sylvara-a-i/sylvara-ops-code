@@ -1,6 +1,7 @@
 'use strict';
 
 const { Readable } = require('node:stream');
+const { isDeepStrictEqual } = require('node:util');
 const { RevenueDeskError, invariant } = require('./errors');
 
 const TABLE_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
@@ -84,6 +85,9 @@ const TELNYX_REPORT_GROUPS = Object.freeze({
   // At 25 calls four rows per call would fill a page and lose the
   // completeness proof. Read destination observations separately.
   delivery: Object.freeze(['telnyx_office_inbox', 'telnyx_office_ack']),
+  // A closed pilot has one signed connection decision per admission.
+  // The report reader sizes this group from all admissions, including drops.
+  pilotDelivery: Object.freeze(['telnyx_office_inbox', 'telnyx_office_ack', 'telnyx_connection']),
   automatic: Object.freeze(['telnyx_intake', 'telnyx_request', 'telnyx_dispute']),
   manual: Object.freeze(['telnyx_intake', 'telnyx_request', 'telnyx_dispute', 'control_claim']),
 });
@@ -378,20 +382,43 @@ function createStore(app, config, tables, handoff = 'batch') {
     return rows[0] || null;
   }
 
-  // A stop and a terminal receipt are independent owners. Reading one and
-  // then the other leaves a window for the first owner to change unnoticed.
-  async function hasTelnyxAdmissionBlocker(stopKey, terminalKey) {
+  // A stop, a terminal and a connection may each commit during separate
+  // reads. Verify the whole pilot ledger (or the one office handoff owner)
+  // in the same bounded lookup as both vetoes. Never return caller data.
+  async function hasTelnyxAdmissionBlocker(stopKey, terminalKey, fence = null) {
     const table = tableName(config.tables.EVENT_RECEIPT_TABLE);
     invariant(stopKey !== terminalKey && [stopKey, terminalKey].every(key =>
       typeof key === 'string' && /^tel_[a-f0-9]{64}$/.test(key)),
     'INVALID_DATASTORE_QUERY', 'Telnyx receipt keys are invalid.', { httpStatus: 503 });
-    const statement = `SELECT EVENT_KEY FROM ${table} WHERE EVENT_KEY = ${sqlValue(stopKey)}`
-      + ` OR EVENT_KEY = ${sqlValue(terminalKey)} LIMIT 1`;
+    const veto = 'EVENT_KEY = ' + sqlValue(stopKey) + ' OR EVENT_KEY = ' + sqlValue(terminalKey);
+    let statement = 'SELECT EVENT_KEY FROM ' + table + ' WHERE ' + veto + ' LIMIT 1';
+    if (fence !== null) {
+      invariant(config.environment === 'development' && config.mailMode === 'dry_run'
+        && table === 'RevenueDeskEventReceipts' && typeof fence.deploymentId === 'string'
+        && /^telnyx_dev_v1_[A-Za-z0-9_-]+$/.test(fence.deploymentId) && fence.deploymentId.length <= 100
+        && Array.isArray(fence.rows) && fence.rows.length < 100
+        && (fence.callKey === undefined || (typeof fence.callKey === 'string'
+          && /^call_[a-f0-9]{64}$/.test(fence.callKey) && fence.rows.length === 1))
+        && fence.rows.every(row => row.RECEIPT_KIND === 'telnyx_connection' && row.DEPLOYMENT_ID === fence.deploymentId
+          && (!fence.callKey || row.CALL_KEY === fence.callKey) && ![stopKey, terminalKey].includes(row.EVENT_KEY)),
+      'INVALID_DATASTORE_QUERY', 'Pilot connection snapshot is invalid.', { httpStatus: 503 });
+      const own = fence.callKey ? ' AND CALL_KEY = ' + sqlValue(fence.callKey) : '';
+      statement = 'SELECT * FROM ' + table + ' WHERE ' + veto + ' OR (DEPLOYMENT_ID = '
+        + sqlValue(fence.deploymentId) + " AND RECEIPT_KIND = 'telnyx_connection'" + own + ') LIMIT 100';
+    }
     try {
       const result = await withTimeout(
         () => app.zcql().executeZCQLQuery(statement), config.platformTimeoutMs,
       );
-      return unwrapRows(result, table).length !== 0;
+      const rows = unwrapRows(result, table);
+      if (fence === null) return rows.length !== 0;
+      const expected = new Map(fence.rows.map(row => [row.EVENT_KEY, row]));
+      if (rows.length !== fence.rows.length || expected.size !== rows.length) return true;
+      for (const row of rows) {
+        if (!isDeepStrictEqual(row, expected.get(row.EVENT_KEY))) return true;
+        expected.delete(row.EVENT_KEY);
+      }
+      return false;
     } catch (error) {
       if (error instanceof RevenueDeskError) throw error;
       throw new RevenueDeskError('CATALYST_QUERY_FAILED', 'Catalyst query failed.',
