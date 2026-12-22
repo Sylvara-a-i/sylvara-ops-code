@@ -209,6 +209,29 @@ test('a delayed inbound Call from the ambiguous opening second does not consume 
   assert.match(await carrier('inbound'), /<Play>/);
 });
 
+test('a host shutdown wins over an in-flight line replacement without spending the successor', async () => {
+  const { first, second, live, link, stop, replace, signal } = consecutive();
+  await link(first);
+  await demonstration(first, live);
+  assert.equal(await live.shutdown(), 'reconciliation_pending');
+  await stop(first);
+  assert.equal(await replace(), 'selected');
+  await link(second);
+  const prior = first.render();
+  const cold = createLiveLine({ enabled: true, initial: prior });
+  const update = () => cold.advance(prior, second.live, signal());
+  let shutdown;
+  second.state.afterControl = action => {
+    if (action === 'handoff') shutdown = cold.shutdown();
+  };
+  assert.equal(await update(), 'held');
+  assert.equal(cold.shutdown(), shutdown);
+  assert.equal(await shutdown, 'no_local_session');
+  assert.equal(await update(), 'held');
+  assert.deepEqual(second.actions.map(row => row.action), ['handoff']);
+  assert.equal(second.state.requests.length + second.state.end.length, 0);
+});
+
 test('a lost handoff reply cannot switch the Live host until it reads back the same approved Link', async () => {
   const { first, second, live, link, replace, update, stop } = consecutive();
   await link(first);

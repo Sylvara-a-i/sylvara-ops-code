@@ -276,8 +276,11 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     } catch { return halt(false); }
   }
 
+  // A final frame can be queued before its asynchronous write even starts.
+  // Shutdown may drain this exact queue, never wait for a future close.
+  const pendingClose = () => finalQueued ? chain : undefined;
   return Object.freeze({ accept: ingress => decide('accept', ingress), reject: () => decide('reject'),
-    receive, disconnect, stop });
+    receive, disconnect, pendingClose, stop });
 }
 
 module.exports = { createOpenAISession, verifyIncoming };
