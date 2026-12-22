@@ -149,14 +149,49 @@ methods, the Catalyst control receiver and the original worker references.
 If a step fails, withhold the call, isolate the affected release and reconcile
 the recorded selection. Never reset a consumed worker or reissue its effects.
 
+## Single-release Live server
+
+The [standalone Node entry](live-server.js) is for one separately authorized
+internal call on the split hosts. It has no deployment hook, public control
+route or automatic recovery. Importing the module opens no port. Keep the
+existing practice app separate. Do not provision a service or traffic to
+test the source.
+
+- From the runtime root the entry is `node direct-voice/live-server.js`.
+  Preserve the relative directory tree. Use a reviewed, patched Node 24
+  release at least 24.22.1. No framework, provider SDK or npm install is
+  required for this process. The repository verifier uses its own pin.
+- For an approved deployment only, require `SYLVARA_DEMO_LIVE` equal to
+  `enabled` and the host's decimal `PORT`. The
+  [Render listener](https://render.com/docs/web-services#port-binding)
+  binds that single port on all interfaces. Expose only the pinned HTTPS
+  base path followed by `/live` for the signed POST. Use a transport-level
+  port check. Never add an unauthenticated application health or Stop route.
+- Provision two [private files](https://render.com/docs/configure-environment-variables#secret-files).
+  In `/etc/secrets/sylvara-demo-live.json` supply exactly `base`, `project`,
+  the already compiled `policy`, `release`, `expiresAt`, `maxCallSeconds`,
+  `webhookSecret`, `link` and `timeoutMs` from the reviewed Live host settings.
+  Use a separate authority origin and a dedicated release credential in
+  `link`. Supply only the `apiKey` field of the project command role in
+  `/etc/secrets/sylvara-demo-command.json`. Keep these files off the checkout,
+  command line, build image and logs. The process supplies its own clock.
+- A disabled or invalid configuration must exit without listening. In a
+  separately approved isolated rehearsal, verify an exact signed event,
+  a repeated event, a wrong path, an idle replica and termination during
+  admission and after the final event. Inspect the original effect owner,
+  leg states and send claim independently. Replace a fixed release only
+  after confirming the previous outcome. The private line adapter above
+  supports explicit successor selection outside this standalone process.
+
 ## Live worker shutdown
 
-Wire the private server's [termination handler](https://render.com/docs/websocket#handling-instance-shutdown)
-to close HTTP ingress and await `line.shutdown()` on each serving Live line.
-For a standalone Live worker use its own `shutdown()`. Keep these methods off
-every route. Do not force an early process exit. Allow the bounded ownership,
-control and disconnect operations to finish inside the host shutdown window.
-Verify shutdown on the exact host before approving a call.
+The standalone entry handles SIGTERM and SIGINT, refuses new requests and
+awaits both listener close and worker shutdown. It stops waiting after
+25 seconds and reports `stop_unconfirmed` on a timeout or listener error.
+Confirm the [host shutdown delay](https://render.com/docs/deploys#graceful-shutdown)
+leaves time to finish before approving any call. For a private multi-visit
+server, close ingress and await `line.shutdown()` for each serving Live line.
+Keep these methods off every route. Do not force an early process exit.
 
 Shutdown closes local admission and replacement immediately. A worker that
 owns an unfinished call attempts containment once. An idle replica reports
