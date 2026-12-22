@@ -229,6 +229,15 @@ outside Git.
   illustration with `pending_invoice_review`. It neither reserves the key nor
   confirms an invoice. Independent base, charge, invoice and posting evidence
   remains necessary outside the ledger.
+- For an initial monthly Launch plan, call `reviewInitialBase(batch, invoiceKey)`
+  only after the ordinary review has recorded the exact paid activation
+  and both current source snapshots. Activation must coincide with the
+  start of the period. The comparison checks the initial fee separately
+  from later calls, including those already over the allowance. An existing
+  usage invoice observation or an ambiguous current revision holds the
+  comparison. It cannot reserve a document or close a usage period. The
+  [first invoice check](../../revenue-desk-release/README.md#first-invoice-check)
+  separately verifies the observed dispatch and accounting evidence.
 
 Zoho documents [automatic initial invoicing for metered billing](https://www.zoho.com/us/billing/help/settings/preferences/metered-billing.html)
 and [usage billing triggered by subscription changes](https://www.zoho.com/us/billing/help/sales/subscriptions/usage-billing.html).

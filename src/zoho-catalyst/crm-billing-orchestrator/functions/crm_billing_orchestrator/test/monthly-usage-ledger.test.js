@@ -72,6 +72,57 @@ function emptyMonth(options) {
   return { ...month(scenario), observedAtMs: scenario.period.endMs + 1 };
 }
 
+test("a first base can be compared before month end only against the recorded activation and current reads", t => {
+  const { db, reviewMonth, reviewInitialBase, reviewEmptyMonth } = setup(t);
+  const first = emptyMonth();
+  first.snapshot.service.startedAtMs = january.startMs;
+  first.observedAtMs = january.startMs + 60000;
+  hold(reviewInitialBase(first, "candidate"), "invoice_month_unverified");
+  assert.equal(reviewMonth(first).uniqueItems, 0);
+  db.exec("PRAGMA query_only=ON");
+  const initial = reviewInitialBase(first, "candidate");
+  noncharging(initial);
+  assert.equal(initial.status, "pending_invoice_review");
+  assert.equal(initial.usageReview, "separate");
+  assert.equal(initial.baseMinor, 10000);
+  assert.equal(initial.monthlyVoice, undefined);
+  hold(reviewEmptyMonth(first, "candidate"), "invoice_month_unverified");
+  hold(reviewInitialBase(first, null), "invoice_observation_invalid");
+  const changed = structuredClone(first);
+  changed.scenario.smsSnapshot.revision = "c".repeat(64);
+  hold(reviewInitialBase(changed, "candidate"), "snapshot_revision_conflict");
+  db.exec("PRAGMA query_only=OFF");
+  assert.equal(reviewMonth(changed).uniqueItems, 0);
+  hold(reviewInitialBase(first, "candidate"), "snapshot_revision_conflict");
+  hold(reviewInitialBase(changed, "candidate"), "snapshot_revision_conflict");
+  changed.observedAtMs++;
+  assert.equal(reviewMonth(changed).uniqueItems, 0);
+  assert.deepEqual(reviewInitialBase(changed, "candidate"), initial);
+  hold(reviewInitialBase(first, "candidate"), "incomplete_or_stale_month");
+});
+
+test("an initial comparison cannot substitute a renewal, annual plan, different activation or partial end", t => {
+  const first = emptyMonth();
+  first.snapshot.service.startedAtMs = january.startMs;
+  const annual = emptyMonth({ frequency: "annual" });
+  annual.snapshot.service.startedAtMs = january.startMs;
+  const otherPlan = emptyMonth({ plan: "Growth" });
+  otherPlan.snapshot.service.startedAtMs = january.startMs;
+  for (const batch of [annual, otherPlan, emptyMonth()]) {
+    const ledger = setup(t);
+    assert.equal(ledger.reviewMonth(batch).uniqueItems, 0);
+    hold(ledger.reviewInitialBase(batch, "candidate"), "invoice_month_unverified");
+  }
+  const { reviewMonth, reviewInitialBase } = setup(t);
+  assert.equal(reviewMonth(first).uniqueItems, 0);
+  const changed = structuredClone(first);
+  changed.mapping.activationReference = changed.snapshot.service.activationReference = "another_start";
+  hold(reviewInitialBase(changed, "candidate"), "month_binding_conflict");
+  const ended = canceled(structuredClone(first), january.endMs - 1);
+  hold(reviewMonth(ended), "cancellation_or_subscription_unresolved");
+  hold(reviewInitialBase(ended, "candidate"), "cancellation_or_subscription_unresolved");
+});
+
 test("a recorded empty recurring month yields only a read-only base illustration", t => {
   const { db, reviewMonth, reviewInvoicedMonth, reviewEmptyMonth } = setup(t);
   const batch = emptyMonth();

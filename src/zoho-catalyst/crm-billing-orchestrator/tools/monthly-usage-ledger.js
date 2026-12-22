@@ -435,6 +435,13 @@ function createMonthlyUsageLedger(db, owner) {
     return reviewPeriod(batch, { proposed: digest(scope.billingOrganizationId, invoiceKey) });
   }
 
+  // The initial metered invoice covers the plan at activation. Even a
+  // matching total cannot assign later usage to that document.
+  function reviewInitialBase(batch, invoiceKey) {
+    if (!id(invoiceKey)) return held("invoice_observation_invalid");
+    return reviewPeriod(batch, { initial: digest(scope.billingOrganizationId, invoiceKey) });
+  }
+
   function reviewPeriod(batch, expectedInvoice) {
     const { scenario, mapping, snapshot, observedAtMs, corrections = [] } = batch ?? {};
     let preview;
@@ -445,12 +452,16 @@ function createMonthlyUsageLedger(db, owner) {
     }
     const comparing = expectedInvoice !== null;
     const empty = comparing && Object.hasOwn(expectedInvoice, "proposed");
+    const initial = comparing && Object.hasOwn(expectedInvoice, "initial");
     return reviewTransaction(db, retainEnd => {
       const link = verifyMonth(scope, scenario, mapping, snapshot, preview, observedAtMs);
       const { startMs, endMs } = scenario.period;
       // Retain activation-month usage, but the first invoice needs separate
       // review whether or not the customer used any minutes.
-      if (comparing) requireEvidence(snapshot.service.startedAtMs < startMs && observedAtMs >= endMs,
+      if (initial) requireEvidence(scenario.plan === "Launch" && scenario.frequency === "monthly"
+        && snapshot.service.startedAtMs === startMs
+        && preview.commercialTermsPreview.basePeriodMonths === 1, "invoice_month_unverified");
+      else if (comparing) requireEvidence(snapshot.service.startedAtMs < startMs && observedAtMs >= endMs,
         "invoice_month_unverified");
       const { month, referenceKey } = bindMonth(link, batch, retainEnd);
       // Usage can be incomplete even when the subscription end is known.
@@ -556,6 +567,22 @@ function createMonthlyUsageLedger(db, owner) {
         "incomplete_or_stale_month");
       bindSnapshot(month, "voice", scenario.snapshot.revision, sourceRows.voice, observedAtMs, comparing);
       bindSnapshot(month, "sms", scenario.smsSnapshot.revision, sourceRows.sms, observedAtMs, comparing);
+      if (initial || empty) {
+        // Either plan-only comparison needs a single current snapshot
+        // from each source. Equal timestamps cannot order competing reads.
+        const { count } = db.prepare("SELECT COUNT(*) AS count FROM usage_snapshots WHERE month=? AND observed_ms=?")
+          .get(month, observedAtMs);
+        requireEvidence(count === 2, "snapshot_revision_conflict");
+        requireEvidence(!db.prepare("SELECT 1 FROM invoice_history WHERE invoice = ? LIMIT 1")
+          .get(expectedInvoice.initial ?? expectedInvoice.proposed), "invoice_already_bound");
+      }
+      if (initial) {
+        // Keep the first base comparison read-only and separate from the
+        // allowance, usage, rounding and any later invoice observations.
+        requireEvidence(!observations.size && !scenario.smsRecords.length, "invoice_month_unverified");
+        return { status: "pending_invoice_review", currency: preview.currency,
+          baseMinor: preview.commercialTermsPreview.baseChargeMinor, usageReview: "separate" };
+      }
       const checked = new Map();
       for (const [usage, invoice] of observations) {
         if (heldByVoid(usage, checked)) {
@@ -568,14 +595,9 @@ function createMonthlyUsageLedger(db, owner) {
       const unresolved = review.has("submission_unconfirmed") || review.has("voided_invoice_review")
         || review.has("invoice_revision_unresolved") || monthlyVoice.minutes === null;
       if (empty) {
-        // Both exact revisions above must be the only current pair. Older
-        // snapshots must agree that the month has always had no usage.
-        const evidence = db.prepare(`SELECT COUNT(*) FILTER (WHERE observed_ms = ?) AS current_count,
-          COUNT(*) FILTER (WHERE fingerprint <> ?) AS nonempty FROM usage_snapshots WHERE month = ?`)
-          .get(observedAtMs, digest([]), month);
-        requireEvidence(evidence.current_count === 2 && evidence.nonempty === 0, "snapshot_revision_conflict");
-        requireEvidence(!db.prepare("SELECT 1 FROM invoice_history WHERE invoice = ? LIMIT 1")
-          .get(expectedInvoice.proposed), "invoice_already_bound");
+        // An empty renewal also requires every earlier snapshot to agree.
+        requireEvidence(!db.prepare("SELECT 1 FROM usage_snapshots WHERE month=? AND fingerprint <> ? LIMIT 1")
+          .get(month, digest([])), "snapshot_revision_conflict");
       } else if (comparing) {
         requireEvidence(!unresolved
           && seen.size > 0 && observations.size === seen.size && Array.from(observations.values()).every(item =>
@@ -678,7 +700,7 @@ function createMonthlyUsageLedger(db, owner) {
     });
   }
 
-  return Object.freeze({ reviewMonth, observeInvoice, reviewInvoicedMonth, reviewEmptyMonth });
+  return Object.freeze({ reviewMonth, observeInvoice, reviewInvoicedMonth, reviewEmptyMonth, reviewInitialBase });
 }
 
 module.exports = { createMonthlyUsageLedger };

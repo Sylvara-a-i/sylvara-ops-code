@@ -85,9 +85,29 @@ partial or the document has a predecessor. Compare the capture, payment
 applications and balanced posting as usual. Never create a zero-length
 call or a new invoice to fill a missing link.
 
-Verify the [first invoice](https://www.zoho.com/us/billing/help/settings/preferences/metered-billing.html)
-separately before any use of metering. Its automatic delivery can have
-external effects. Partial periods, other services, fractional usage, split payments,
+### First invoice check
+
+The [initial plan invoice](https://www.zoho.com/us/billing/help/settings/preferences/metered-billing.html)
+can go out automatically. Keeping [automatic collection](https://www.zoho.com/billing/api/v1/subscription/)
+off does not establish that delivery is off. Do not create a subscription to
+try this comparison. Use only normalized synthetic observations.
+
+1. Record the original paid activation with a full monthly Launch period
+   starting at activation. Supply both current usage snapshots. The first
+   plan review may happen before the end of the period.
+2. Pin the intended synthetic recipient independently with
+   `initialRecipientKey` when creating the reviewer. Supply `initial` in
+   place of `renewal`. Require a complete matching period of kind
+   `initial`, a single `initial_base` line, `autoCollect` set to false
+   and one observed dispatch to the intended recipient. A provider send
+   proves no inbox arrival. Missing, duplicate or uncertain dispatches
+   require reconciliation with no retry.
+3. Compare the capture, both payment applications and the posting as above.
+   A match covers the upfront plan alone. Keep activation-month usage for
+   separate review, including any excess. Never treat it as billed by the
+   initial document or create a second plan charge to reconcile it.
+
+These checks grant no native test. Partial periods, other services, fractional usage, split payments,
 credits and refunds remain outside this comparison. Keep all provider actions
 disabled until the independent reader, actual posting, correction and
 cancellation behavior have separate approval and evidence.

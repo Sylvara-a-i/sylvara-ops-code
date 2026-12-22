@@ -149,6 +149,88 @@ function recurringInvoice(batch) {
   return packet;
 }
 
+function firstCycle(t, minutes = 0) {
+  const { batch, db, options, ledger, seed, observe } = setup(t, minutes);
+  for (const row of batch.scenario.records) {
+    row.startMs += 60000;
+    row.endMs += 60000;
+  }
+  Object.assign(batch, month(batch.scenario));
+  batch.snapshot.service.startedAtMs = january.startMs;
+  const packet = recurringInvoice(batch);
+  const [invoice] = packet.billing.invoices;
+  invoice.lines[0].kind = 'initial_base';
+  const { customerKey, invoiceKey } = invoice;
+  packet.initial = packet.renewal;
+  delete packet.renewal;
+  packet.initial.periods[0].kind = 'initial';
+  packet.initial.autoCollect = false;
+  packet.initial.dispatches = [{ customerKey, invoiceKey, messageKey: 'first_notice', recipientKey: 'office_a',
+    status: 'sent', sentAtMs: january.startMs + 1 }];
+  const review = createInvoicePostingReview({ ...options, initialRecipientKey: 'office_a' });
+  return { batch, db, options, ledger, seed, observe, packet, review };
+}
+
+test('an initial plan charge is separate from usage even with an overage in the activation month', t => {
+  for (const minutes of [0, 51]) {
+    const { batch, db, ledger, seed, review, packet } = firstCycle(t, minutes);
+    seed();
+    const prior = ledger.reviewMonth(batch);
+    assert.equal(prior.uniqueItems, minutes ? 1 : 0);
+    db.exec('PRAGMA query_only = ON');
+    const result = review(batch, packet);
+    check(result);
+    assert.equal(result.basis, 'initial_base');
+    assert.equal(result.dispatchCount, 1);
+    assert.equal(result.usageItems, undefined);
+    assert.equal(result.usageReview, 'separate');
+    assert.doesNotMatch(JSON.stringify(result), /office_a|first_notice/);
+    assert.deepEqual(review(batch, packet), result);
+    db.exec('PRAGMA query_only = OFF');
+    assert.deepEqual(ledger.reviewMonth(batch), prior);
+  }
+});
+
+test('an initial invoice needs one independently confirmed dispatch to the pinned recipient', t => {
+  const { batch, options, seed, packet, review } = firstCycle(t);
+  seed();
+  check(createInvoicePostingReview(options)(batch, packet), 'initial_unresolved');
+  for (const change of [
+    x => { x.autoCollect = true; },
+    x => { x.periods[0].kind = 'renewal'; },
+    x => { x.periods[0].activationReference = 'other'; },
+    x => { x.dispatches = []; },
+    x => { x.dispatches.push({ ...x.dispatches[0] }); },
+    x => { x.dispatches[0].status = 'unknown'; },
+    x => { x.dispatches[0].customerKey = 'other'; },
+    x => { x.dispatches[0].invoiceKey = 'other'; },
+    x => { x.dispatches[0].recipientKey = 'other'; },
+    x => { x.dispatches[0].sentAtMs = january.startMs - 1; },
+    x => { x.dispatches[0].sentAtMs = x.observedAtMs + 1; },
+  ]) {
+    const copy = structuredClone(packet);
+    change(copy.initial);
+    check(review(batch, copy), 'initial_unresolved');
+  }
+  const extra = structuredClone(packet);
+  extra.renewal = packet.initial;
+  check(review(batch, extra), 'scope_or_period');
+  const line = structuredClone(packet);
+  line.billing.invoices[0].lines[0].kind = 'recurring_base';
+  check(review(batch, line), 'initial_unresolved');
+  check(review(batch, packet));
+});
+
+test('the first plan invoice cannot be a renewal or an observed usage document', t => {
+  const { batch, seed, packet, review, observe } = firstCycle(t, 51);
+  seed();
+  const renewal = structuredClone(batch);
+  renewal.snapshot.service.startedAtMs--;
+  check(review(renewal, packet), 'usage_unresolved');
+  assert.equal(observe('inv_a').state, 'invoiced');
+  check(review(batch, packet), 'usage_unresolved');
+});
+
 test('one exact recurring plan line can reconcile a confirmed empty month without creating usage', t => {
   const { seed, batch, db, review, options } = setup(t, 0);
   const packet = recurringInvoice(batch);
