@@ -300,6 +300,21 @@ If the host is unavailable, use the independent suspension and carrier
 controls. Withdraw the private binding and return to the previously verified
 practice build. Do not remove a line, release data or replace missing proof.
 
+### Property access
+
+Use the reviewed human process for any entry instructions. Never ask the
+caller to speak a security code, read one back based on caller ID, or put
+one into a request, message, voicemail or report. The server checks for
+explicit entry and alarm code labels even when the agent omits its warning.
+That check cannot recognize every way to describe access. It supplements
+the approved conversation policy and sensitive-data stop.
+
+Test a correction containing a fictional access instruction. Expect the
+direct call to stop before storing the final request, with no notification.
+Verify a normal equipment error code can still reach ordinary intake.
+Handle any actual exposure privately. Hold pending delivery, preserve
+the original claim and review retention before reopening the visit.
+
 ## Offline regression
 
 From the call runtime directory, use the repository's pinned Node runtime.

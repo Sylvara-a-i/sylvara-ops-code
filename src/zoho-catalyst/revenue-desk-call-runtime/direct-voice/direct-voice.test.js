@@ -357,6 +357,18 @@ test('a minimal parent callback blocks the leg but only completed REST evidence 
   assert.equal((await f.read()).hangupAt, NOW + 32000);
 });
 
+test('an unmarked property code on the corrected request stops the call before final storage', async () => {
+  const f = fixture();
+  await f.connect();
+  f.state.at += 2000;
+  assert.equal(await f.tool(1, false), 'received');
+  f.state.at += 1000;
+  assert.equal(await f.tool(2, true, { summary: 'Side door PIN provided' }), 'hold');
+  assert.equal(f.state.requests.filter(command => command.path.endsWith('/hangup')).length, 1);
+  assert.equal(await f.voice().settle(), 'held');
+  for (const kind of ['request', 'notification', 'submission']) assert.equal(f.count(kind), 0);
+});
+
 test('a stale tool revision, a post-final correction or explicit withdrawal closes intake', async () => {
   for (const choice of ['stale', 'replacement', 'withdraw']) {
     const f = fixture();

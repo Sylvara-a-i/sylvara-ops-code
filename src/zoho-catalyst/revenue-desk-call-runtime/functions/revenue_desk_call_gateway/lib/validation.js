@@ -98,6 +98,15 @@ function e164(value, name) {
   return result;
 }
 
+// Hold a labelled entry instruction even when the caller spoke the value
+// as words. Never extract a code or include the source text in a diagnostic.
+function hasPropertyAccessDetails(value) {
+  const text = value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ');
+  return /\b(?:door|gate|entry|entrance|access|alarm|disarm|garage|security|buzzer|intercom|key ?pad|key ?safe|lock ?box|smart ?lock) ?(?:code|pin|pass ?code|password|combination|combo)s?\b/.test(text)
+    || /\b(?:code|pin|combination|combo) (?:for|to) (?:the )?(?:(?:side|front|back|rear|main|garage|security) )?(?:door|gate|alarm|buzzer|entry|intercom|key ?pad|key ?safe|lock ?box)\b/.test(text)
+    || /\b(?:key ?pad|lock ?box|key ?safe) (?:is |number )?\p{Nd}/u.test(text);
+}
+
 function stringArray(value, name, options = {}) {
   invariant(Array.isArray(value), 'INVALID_SCHEMA', `${name} must be an array.`);
   const minimum = options.minimum || 0;
@@ -429,6 +438,7 @@ module.exports = {
   timestamp,
   unixMillis,
   e164,
+  hasPropertyAccessDetails,
   stringArray,
   enumValue,
   validateConfiguration,
