@@ -208,7 +208,12 @@ async function linkedRequest(app, binding, state, readResult, now, check, prepar
   });
   requireState(result?.revision === scope.revision && Number.isSafeInteger(result.linkedUntil)
     && result.linkedUntil > now() && result.linkedUntil <= state.visit.expiresAt, 409);
-  const { linkedUntil, pendingHangupAt, callDisposition } = result;
+  const { linkedUntil, pendingHangupAt, callDisposition, pendingEnd } = result;
+  if (pendingEnd !== undefined) {
+    requireState(readResult.refreshOnly === true && !checkInbox && result.request === null
+      && callDisposition === undefined && (pendingEnd === 'outcome_review'
+        || (pendingEnd === 'end_reported' && pendingHangupAt === undefined)), 409);
+  }
   if (callDisposition !== undefined) {
     requireState(readResult.refreshOnly === true && !checkInbox && result.request === null
       && result.delivery === undefined && result.hangupAt === undefined && pendingHangupAt === undefined
@@ -221,7 +226,7 @@ async function linkedRequest(app, binding, state, readResult, now, check, prepar
       requireState(!checkInbox && Number.isSafeInteger(pendingHangupAt)
         && pendingHangupAt >= state.visit.expiresAt - TTL && pendingHangupAt <= now(), 409);
     }
-    return { assignment: 'waiting', scope, link, linkedUntil, pendingHangupAt };
+    return { assignment: pendingEnd ?? 'waiting', scope, link, linkedUntil, pendingHangupAt };
   }
   requireState(pendingHangupAt === undefined && result.request?.callbackConfirmed === true
     && result.delivery && Number.isSafeInteger(result.request.confirmedAt)
@@ -640,7 +645,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
           if (canCheckOffice && !linked.delivery?.aliasOnly) officeProof = officeChallenge(nonce, user.user_id, linked, now);
         }
         assignment = linked.assignment;
-        if (assignment === 'declined' || assignment === 'no_consent') {
+        if (['declined', 'no_consent', 'end_reported', 'outcome_review'].includes(assignment)) {
           leadProof = undefined;
           if (page === 'display') show = false;
         }

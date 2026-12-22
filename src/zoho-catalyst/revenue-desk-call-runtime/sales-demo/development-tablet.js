@@ -391,14 +391,20 @@ function deliveryPanel(delivery, now, { base, proof, reviewProof, hangupAt, disp
     </section>`;
 }
 
+const waitingStates = new Set(['waiting', 'end_reported', 'outcome_review']);
+
 function emptyRequest(assignment, operations = false, pendingMs) {
-  const disconnected = assignment === 'waiting' && Number.isSafeInteger(pendingMs) && pendingMs >= 0;
+  const disconnected = ['waiting', 'outcome_review'].includes(assignment)
+    && Number.isSafeInteger(pendingMs) && pendingMs >= 0;
+  const ended = !disconnected ? '' : pendingMs <= 30000 ? 'Call ended. ' : 'Call ended over 30 seconds ago. ';
   const timing = disconnected && operations ? facts(elapsed('Hang-up to this check', pendingMs)) : '';
   const messages = {
     unassigned: 'No telephone assignment for this visit. Starting a visit saves the setup. Only a verified call can create a request.',
     waiting: !disconnected ? 'Waiting for a verified request.'
-      : pendingMs <= 30000 ? 'Call ended. Check for a verified request without calling again.'
-        : 'Call ended over 30 seconds ago. Review this visit. Do not redial or resend.',
+      : ended + (pendingMs <= 30000 ? 'Check for a verified request without calling again.'
+        : 'Review this visit. Do not redial or resend.'),
+    end_reported: 'An end signal arrived. Review this visit. Do not redial or resend.',
+    outcome_review: ended + 'Request on hold. Review this visit. Do not redial or resend.',
     held: 'Review the original records. Do not repeat the call or resend a notification.',
     declined: 'The caller chose the alternative. Stop this visit and do not redial.',
     no_consent: 'The keypad response did not confirm consent. Stop this visit and do not redial.',
@@ -410,7 +416,7 @@ function emptyRequest(assignment, operations = false, pendingMs) {
 
 function manualCheck(base, ref, receiptRef, assignment, request, delivery, refreshOnly) {
   if (typeof ref !== 'string' || !/^[a-f0-9]{64}$/.test(ref)) return null;
-  const waiting = !request && assignment === 'waiting';
+  const waiting = !request && waitingStates.has(assignment);
   const pending = request && assignment === 'linked' && ['accepted', 'pending', 'uncertain'].includes(delivery?.status)
     && delivery.receiptCheckClosed !== true && delivery.receivedAt === undefined && delivery.acknowledgedAt === undefined;
   const missing = assignment === 'linked' && request?.action === 'internal_review' && request.callbackConfirmed === true
@@ -505,7 +511,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
   }
   const end = visit?.expiresAt ?? visit?.activeUntil;
   const linked = ['request', 'display', 'operations'].includes(page)
-    && ['linked', 'waiting', 'declined', 'no_consent'].includes(assignment);
+    && (waitingStates.has(assignment) || ['linked', 'declined', 'no_consent'].includes(assignment));
   const visibleUntil = linked ? linkedUntil : end;
   const active = instant(end) && instant(visibleUntil) && visibleUntil <= end && visibleUntil > now
     && !review && !['proof', 'sample'].includes(page);
@@ -567,7 +573,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
       : 'Keep the iPad with you. Clean display hides controls while you stay signed in.') + routing)
       + (practice ? `<section class="card empty"><h2>Practice setup only</h2>
           <p>This visit shows the business setup. A service request appears only after a verified call.</p></section>`
-        : requestPanel(request, delivery, now, 'Confirmed callback', display && assignment === 'held' ? undefined : assignment, display, pendingMs))
+        : requestPanel(request, delivery, now, 'Confirmed callback', display && assignment !== 'waiting' ? undefined : assignment, display, pendingMs))
       + (!display && !request && assignment === 'unassigned' ? practiceGuide(visit) : '')
       + (display ? '' : `<div class="actions">${assignmentUrl
         ? `<a class="button" href="${assignmentUrl}">Check assignment</a>` : ''}${assign}${recheck?.control ?? ''}${link}${continueLead}

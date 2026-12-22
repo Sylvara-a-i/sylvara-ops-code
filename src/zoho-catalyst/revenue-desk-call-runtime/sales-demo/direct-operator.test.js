@@ -383,6 +383,67 @@ for (const transition of ['stop', 'expiry']) {
   });
 }
 
+test('each authenticated end signal prompts private review without inventing a hang-up time', async () => {
+  for (const ending of ['parent', 'child', 'bridge', 'terminal']) {
+    const { f, open, target, state } = tablet();
+    await f.corrected();
+    let confirmations = 0;
+    target.readConfirmation = () => { confirmations++; return []; };
+    const waiting = await open('/request');
+    assert.match(waiting.html, /Waiting for a verified request/);
+    if (ending === 'parent') await f.post('closed', { CallStatus: 'completed', CallDuration: '32' });
+    if (ending === 'child') await f.post('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
+    if (ending === 'bridge') await f.post('exit', { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
+      DialSipCallId: 'leg@example.invalid', DialBridged: 'true' });
+    if (ending === 'terminal') assert.equal(await f.close(), 'closed');
+    const before = f.db.state.attempts.slice();
+    const result = await open(waiting.refresh);
+    assert.equal(result.refresh, waiting.refresh);
+    assert.ok(result.stop);
+    for (const page of [result, await open('/operations')]) {
+      assert.match(page.html, /An end signal arrived\. Review this visit/);
+      assert.doesNotMatch(page.html, /Waiting for|Call ended|Hang-up to|Slow drain|Received by Sylvara|lead-continue/);
+    }
+    const clean = await open(waiting.display);
+    assert.doesNotMatch(clean.html, /end signal|Review this visit|Slow drain|Harbor Plumbing|<form|check-request/);
+    assert.equal(confirmations, 0);
+    assert.deepEqual(f.db.state.attempts, before);
+    assert.equal(state.messages.length, 0);
+    assert.equal((await open('/stop', result.stop)).statusCode, 303);
+    assert.equal((await open(waiting.refresh)).statusCode, 409);
+  }
+});
+
+test('two end records hold the original request until independent confirmation and settlement', async () => {
+  const { f, state, open } = tablet();
+  const waiting = await open('/request');
+  await f.corrected();
+  await f.hangup();
+  assert.match((await open(waiting.refresh)).html, /Request on hold\. Review this visit/);
+  assert.equal(await f.close(), 'closed');
+  const pending = await open(waiting.refresh);
+  assert.match(pending.html, /Request on hold\. Review this visit/);
+  assert.equal(pending.refresh, waiting.refresh);
+  assert.doesNotMatch((await open('/operations')).html, /Hang-up to|Call ended|Waiting for/);
+  assert.doesNotMatch((await open(waiting.display)).html, /Harbor Plumbing|on hold|Review this visit|<form/);
+
+  // Only reconciliation reads the parent Call resource. Its confirmed
+  // end time survives a missing witness without certifying the request.
+  assert.equal(await f.voice({ readConfirmation: () => [] }).settle(), 'held');
+  state.at += 11000;
+  const ops = await open('/operations');
+  assert.match(ops.html, /Hang-up to this check<\/dt><dd>11\.000 s/);
+  assert.match(ops.html, /Call ended\. Request on hold/);
+  state.at += 20000;
+  assert.match((await open(pending.refresh)).html, /Call ended over 30 seconds ago\. Request on hold/);
+  assert.equal(f.count('request'), 0);
+  assert.equal(await f.voice().settle(), 'stored');
+  const verified = await open(pending.refresh);
+  assert.match(verified.html, /Slow drain/);
+  assert.doesNotMatch(verified.html, /Request on hold|Received by Sylvara|end signal/);
+  assert.equal(state.messages.length, 0);
+});
+
 test('a verified refusal is visible only to the original operator and never offers another call', async () => {
   for (const [digits, explanation] of [['0', /chose the alternative/], ['11', /did not confirm consent/]]) {
     const { open, f, state } = tablet();

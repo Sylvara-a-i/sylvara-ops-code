@@ -260,8 +260,9 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     await guard.verify(signal);
     const call = await carrier.original(true);
     if (!call) return { request: null };
-    const [request, end, stopped, consent] = await batch([['request', operationKey],
-      ...['parent_end', 'stop', 'consent'].map(key => [key, call.callKey])]);
+    const [request, end, stopped, consent, hangup, ended, bridged, terminal, binding, child] = await batch([
+      ['request', operationKey], ...['parent_end', 'stop', 'consent', 'hangup', 'ended', 'bridged', 'terminal',
+        'accept', 'child'].map(key => [key, call.callKey])]);
     // A declined or invalid decision ends this attempt. An operator can
     // distinguish it from a missing request only on the original active
     // visit, with positive refusal evidence and no later engagement.
@@ -273,9 +274,23 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       await guard.verify(signal);
       return { request: null, callDisposition: consent.disposition };
     }
-    await carrier.open(call.callKey, signal);
+    const now = await carrier.open(call.callKey, signal);
     if (request) return null;
-    return { request: null, ...(end && { pendingHangupAt: end.at }) };
+    // Any signed end marker is reason to review this visit. Only the
+    // independently matched parent end supplies a clock. Do not consult
+    // the final intake or confirmation reader while waiting for a request.
+    if (hangup) check(hangup.sid === call.parentSid);
+    if (end) check(hangup && end.sid === call.parentSid && end.seconds === hangup.seconds
+      && Number.isSafeInteger(end.at) && end.at >= call.offeredAt && end.at <= now);
+    if (binding) check(binding.callKey === call.callKey && binding.release === release);
+    if (ended) check((!binding || ended.sid === binding.child) && (!child || ended.sid === child.sid));
+    if (bridged) check(binding && bridged.session === binding.session && bridged.child === binding.child);
+    if (terminal) check(binding && terminal.session === binding.session);
+    const signals = [hangup, ended || bridged, terminal].filter(Boolean).length;
+    let pendingEnd;
+    if (signals > 1 || (terminal && !terminal.verified)) pendingEnd = 'outcome_review';
+    else if (signals && !end) pendingEnd = 'end_reported';
+    return { request: null, ...(end && { pendingHangupAt: end.at }), ...(pendingEnd && { pendingEnd }) };
   }
 
   // A trusted worker may start one reconciliation when either side closes.
