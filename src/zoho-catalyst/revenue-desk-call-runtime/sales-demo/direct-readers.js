@@ -19,8 +19,8 @@ function restricted(reader, projectId) {
   };
 }
 
-// Catalyst clients can change scope between awaits. Neither user reader
-// may continue a lookup or return its result after either identity changes.
+// Catalyst clients can change scope between awaits. No reader may
+// continue a lookup or return its result after any identity changes.
 function readOnly(client, current) {
   const { config, credential } = client;
   return Object.freeze({ config, credential, zcql: () => ({
@@ -36,19 +36,20 @@ function readOnly(client, current) {
 }
 
 // The host supplies a synchronous assertion for its own authority. Keep it
-// separate from the two independent, read-only Catalyst identities.
-function bindDirectReaders({ reader, effectAuditor, projectId }, checkHost = () => {}) {
+// separate from the read-only identities. Only arrival needs enrollment.
+function bindDirectReaders({ reader, effectAuditor, enrollmentAuditor, projectId }, checkHost = () => {}) {
   check(typeof projectId === 'string' && ID.test(projectId) && typeof checkHost === 'function');
-  const checkReader = restricted(reader, projectId);
-  const checkAuditor = restricted(effectAuditor, projectId);
+  const identities = [reader, effectAuditor];
+  if (enrollmentAuditor !== undefined) identities.push(enrollmentAuditor);
+  const guards = identities.map(client => restricted(client, projectId));
   function current() {
     checkHost();
-    checkReader();
-    checkAuditor();
-    check(reader.credential !== effectAuditor.credential);
+    for (const guard of guards) guard();
+    check(new Set(identities.map(client => client.credential)).size === identities.length);
   }
   current();
-  return Object.freeze({ reader: readOnly(reader, current), effectAuditor: readOnly(effectAuditor, current), current });
+  return Object.freeze({ reader: readOnly(reader, current), effectAuditor: readOnly(effectAuditor, current),
+    ...(enrollmentAuditor !== undefined && { enrollmentAuditor: readOnly(enrollmentAuditor, current) }), current });
 }
 
 module.exports = { bindDirectReaders };

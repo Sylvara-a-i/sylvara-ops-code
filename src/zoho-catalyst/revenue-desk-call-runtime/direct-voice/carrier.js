@@ -9,7 +9,7 @@ const { requiredMedia } = require('./openai-protocol');
 
 // This private application handles one reviewed assignment. Configuration
 // selection happens outside the call, never from a SIP header or caller ID.
-function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) {
+function createCarrier({ visit, guard, journal, effects, readCall, readRunningSettlement, timeoutMs }) {
   const { plan: { route }, release } = visit;
   const { opensAt, expiresAt, receivingLine, testCaller, keypadWindowMs, noticeDurationMs, visitKey } = route;
   const { accountSid, maxCallSeconds, twilio } = visit;
@@ -17,6 +17,18 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
   const { permit } = guard;
   const keyOf = sid => 'call_' + seal('carrier', visit.review.account, sid);
   const remaining = signal => expiresAt - guard.current(signal);
+
+  // Only the private Development authority requires a dedicated Job. Link
+  // must remain possible before it starts, and a failed Job must never
+  // prevent refusal, withdrawal, Stop or terminal readback.
+  async function requireSettlement(signal) {
+    if (readRunningSettlement === undefined) return;
+    const attempt = await read('settlement', permit);
+    check(attempt !== null);
+    const id = await readRunningSettlement(signal);
+    guard.current(signal);
+    check(attempt === seal('settlement', release, id));
+  }
 
   async function original(optional = false) {
     const call = await read('visit', permit);
@@ -83,6 +95,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
     const parentSid = input.CallSid;
     const callKey = keyOf(parentSid);
     await guard.verify(signal);
+    await requireSettlement(signal);
     check(await live(parentSid, null, signal));
     const offeredAt = await open(callKey, signal);
     check(await claim('parent', callKey, permit, signal));
@@ -136,6 +149,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
     const consentReceiptRef = seal('consent', callKey, decision);
     const admissionKey = seal('admission', release, callKey, carrierLegRef, consentReceiptRef);
     const admission = { provider: 'twilio', callKey, carrierLegRef, consentReceiptRef, admissionKey };
+    await requireSettlement(signal);
     await active(callKey, signal);
     check(await effects.commit('admission', visitKey, admissionKey, null, admission, false, signal));
     await effects.verify('admission', visitKey, admissionKey, null, admission);
@@ -259,6 +273,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
 
   async function authorizeAccept(callKey, signal, notAfter) {
     const dial = await read('dial', callKey);
+    await requireSettlement(signal);
     // Sample the answer in the final veto batch, after any slow approval.
     const { at, ended } = await status(callKey, signal, [...terminalEvents, 'answered']);
     check(!ended && Number.isSafeInteger(dial?.at) && dial.at <= at);
@@ -316,6 +331,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
     check(ready?.session === binding.session && await read('session', binding.session) === callKey);
     check(await live(parentSid, null, signal));
     await admitted(callKey, signal);
+    await requireSettlement(signal);
     await active(callKey, signal);
     check(await claim('screen', callKey, { session: binding.session, at: guard.current(signal) }, signal));
     await active(callKey, signal);

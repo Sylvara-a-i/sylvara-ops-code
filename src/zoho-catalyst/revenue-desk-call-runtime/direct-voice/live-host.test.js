@@ -4,29 +4,44 @@ const assert = require('node:assert/strict');
 const { setTimeout: pause } = require('node:timers/promises');
 const { createHash } = require('node:crypto');
 const test = require('node:test');
-const { createDirectHost, createVisitReconciler, createDirectTerminalJob } = require('./index');
+const { createDirectHost, createVisitReconciler, createDirectTerminalJob, createVisitDelivery } = require('./index');
 const { createLiveHost } = require('./live-host');
 const { terminalFixture } = require('../sales-demo/terminal-fixture');
+const { takeAliasDispatch } = require('../sales-demo/notifications');
 const { directVisit } = require('./visit');
 const { configuration, policyDigest } = require('./openai-protocol');
 const { fixture, NOW, parent, disputed, finalNumber } = require('./test-fixture');
 const { hostKeys, signingMaterial } = require('./wire-fixture');
 const { split } = require('./split-fixture');
 
-function privateJob(f) {
+function privateJob(f, { id = '77', afterCredential, onFirstRead } = {}) {
   const worker = terminalFixture(NOW, f.delivery.selector.projectId);
+  for (const row of [worker.details, worker.record]) Object.assign(row, { job_id: id, parent_job_id: id });
   const { options: { job, context, initialize, env, ready, version }, binding } = worker;
   context.closeWithFailure = () => 'held';
   context.closeWithSuccess = () => 'accepted';
   const { reader } = hostKeys();
-  const { release, accountSid } = directVisit(f.options);
+  const { release, accountSid, plan } = directVisit(f.options);
   const { mailFrom, qaMailbox, enabled, ...assignment } = f.delivery;
+  const notification = !afterCredential ? f.sender() : createVisitDelivery({ ...f.delivery, effects: f.db.open(),
+    async submit(packet, options) {
+      // The managed sender takes this one-shot guard before awaiting the
+      // connection lookup, then invokes it immediately before the send.
+      const recheck = takeAliasDispatch(packet, options, plan.route.visitKey);
+      await Promise.resolve();
+      afterCredential(worker);
+      await recheck(options.signal);
+      f.state.messages.push(packet);
+      return { status: 'accepted', operationKey: packet.operationKey,
+        messageKey: packet.messageKey, receiptRef: 'synthetic-acceptance' };
+    } }, { offline: true });
   const settings = { enabled, accountSid, release, assignment: { ...assignment, effects: f.db.open() },
-    binding, notification: f.sender() };
+    binding, notification };
   const reads = [];
-  const fetchImpl = (url, init) => {
+  const fetchImpl = async (url, init) => {
     reads.push(init.method);
     assert.equal(init.method, 'GET');
+    if (reads.length === 1) await onFirstRead?.();
     const child = 'CA' + '2'.repeat(32);
     const sid = url.endsWith('/Calls/' + child + '.json') ? child : parent;
     assert.ok(url.endsWith('/Calls/' + sid + '.json'));
@@ -397,7 +412,7 @@ test('a single pre-armed private Job settles the split visit without polling the
   assert.equal(await f.close(), 'closed');
   assert.equal(await pending, 'accepted');
   assert.deepEqual(reads, ['GET', 'GET']);
-  assert.deepEqual(worker.state.reads, ['77', '77', '77']);
+  assert.deepEqual(worker.state.reads, Array(5).fill('77'));
   assert.equal(f.count('request'), 1);
   assert.equal(f.count('notification'), 1);
   assert.equal(state.messages.length, 1);
@@ -596,13 +611,12 @@ test('the Job cannot select a different account, project, destination, caller or
 });
 
 test('scheduler drift or lost submission cannot repeat a claim or imply a receipt', async () => {
-  for (const phase of ['before', 'store', 'mail', 'lost']) {
+  for (const [phase, index] of Object.entries({ before: 1, evidence: 2, commit: 3, mail: 4, dispatch: 5, lost: 0 })) {
     const f = fixture();
     await f.corrected();
     await f.close();
     await f.hangup();
     const { worker, invoke } = privateJob(f);
-    const index = ['before', 'store', 'mail'].indexOf(phase) + 1;
     worker.state.read = () => {
       if (index === worker.state.reads.length) worker.record.job_status = 'CANCELLED';
       return structuredClone(worker.record);
@@ -610,13 +624,85 @@ test('scheduler drift or lost submission cannot repeat a claim or imply a receip
     f.state.lost = phase === 'lost';
     assert.equal(await invoke(), 'held', phase);
     assert.equal(await invoke(), 'held');
-    assert.equal(f.count('request'), ['mail', 'lost'].includes(phase) ? 1 : 0);
+    assert.equal(f.count('request'), ['mail', 'dispatch', 'lost'].includes(phase) ? 1 : 0, phase);
+    assert.equal(f.count('notification'), ['dispatch', 'lost'].includes(phase) ? 1 : 0, phase);
     assert.equal(f.state.messages.length, phase === 'lost' ? 1 : 0);
     if (phase === 'lost') {
       assert.equal(await privateJob(f).invoke(), 'held');
       assert.equal(f.state.messages.length, 1);
       assert.equal(f.count('notification'), 1);
     }
+  }
+});
+
+for (const [change, invalidate] of Object.entries({
+  cancellation(worker) { worker.record.job_status = 'CANCELLED'; },
+  principal(worker) { worker.app.credential.getCurrentUserType = () => 'user'; },
+  runtime(worker) { worker.state.ready = false; },
+})) {
+  test('Job ' + change + ' during the final confirmation cannot commit a request', async () => {
+    const f = fixture();
+    await f.corrected();
+    await f.close();
+    await f.hangup();
+    const read = f.delivery.readConfirmation;
+    let confirmations = 0;
+    f.delivery.readConfirmation = async (...args) => {
+      const observed = await read(...args);
+      // Read two authorizes evidence collection. The second independent
+      // confirmation in that phase checks the reserved request before commit.
+      if (worker.state.reads.length === 2 && ++confirmations === 2) invalidate(worker);
+      return observed;
+    };
+    const { worker, invoke } = privateJob(f);
+    assert.equal(await invoke(), 'held');
+    assert.equal(confirmations, 2);
+    assert.equal(f.count('request'), 0);
+    assert.equal(f.count('notification') + f.state.messages.length, 0);
+  });
+
+  test('Job ' + change + ' during the managed credential wait cannot release Mail', async () => {
+    const f = fixture();
+    await f.corrected();
+    await f.close();
+    await f.hangup();
+    let lookups = 0;
+    const { invoke } = privateJob(f, { afterCredential(worker) { lookups++; invalidate(worker); } });
+    assert.equal(await invoke(), 'held');
+    assert.equal(lookups, 1);
+    assert.equal(f.count('request'), 1);
+    assert.equal(f.count('notification'), 1);
+    assert.equal(f.state.messages.length, 0);
+    assert.equal(f.count('submission'), 0);
+  });
+}
+
+test('a cold overlapping Job and a spent replay cannot repeat either Call read or the Mail attempt', async () => {
+  for (const lost of [false, true]) {
+    const f = fixture();
+    await f.corrected();
+    await f.close();
+    await f.hangup();
+    f.state.lost = lost;
+    const other = privateJob(f, { id: '78' });
+    let overlap;
+    const first = privateJob(f, { async onFirstRead() { overlap = await other.invoke(); } });
+    assert.equal(await first.invoke(), lost ? 'held' : 'accepted');
+    assert.equal(overlap, 'held');
+    assert.deepEqual(other.reads, []);
+    assert.deepEqual(first.reads, ['GET', 'GET']);
+    const reads = () => [first.worker.state.reads.length, other.worker.state.reads.length, f.db.state.reads];
+    const before = reads();
+    assert.equal(await first.invoke(), 'held');
+    assert.equal(await other.invoke(), 'held');
+    assert.deepEqual(reads(), before);
+    const cold = privateJob(f);
+    assert.equal(await cold.invoke(), 'held');
+    assert.deepEqual(cold.reads, []);
+    assert.deepEqual(first.reads, ['GET', 'GET']);
+    assert.equal(f.count('request'), 1);
+    assert.equal(f.count('notification'), 1);
+    assert.equal(f.state.messages.length, 1);
   }
 });
 

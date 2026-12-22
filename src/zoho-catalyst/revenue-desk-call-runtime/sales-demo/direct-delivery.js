@@ -133,15 +133,21 @@ function createDirectDelivery(settings = {}, dependencies) {
       check(same({ ...snapshot, inbox: expectedInbox }, latest));
     }
 
-    // A delayed rejection can overtake either the independent mail lookup
-    // or the last asynchronous visit check. Reconcile both boundaries.
-    async function confirmReceipt(expectedInbox = inbox) {
-      await confirm();
+    // At body handoff the original visit must be the last authority read.
+    async function confirmDelivery(expectedInbox = inbox) {
+      active();
       check(await effects.verifyNotification(claimed) === claim.winner);
       active();
       await sameMail(expectedInbox);
       active();
+      return confirm();
+    }
+
+    // A delayed rejection can overtake either the independent mail lookup
+    // or the last asynchronous visit check. Reconcile both boundaries.
+    async function confirmReceipt(expectedInbox = inbox) {
       await confirm();
+      await confirmDelivery(expectedInbox);
       if (result === null) {
         await sameMail(expectedInbox);
         active();
@@ -169,10 +175,11 @@ function createDirectDelivery(settings = {}, dependencies) {
         return true;
       });
     }
-    return action({ plan, row, request, packet, delivery, claimed, progress, active, confirm, confirmReceipt, signal });
+    return action({ plan, row, request, packet, delivery, claimed, progress, active, confirm,
+      confirmDelivery, confirmReceipt, signal });
   }
 
-  async function dispatch({ plan, row, packet, claimed, progress, active, confirm, signal }) {
+  async function dispatch({ plan, row, packet, claimed, progress, active, confirm, signal }, job) {
     if (!packet) return 'not_sent';
     if (claimed) return 'replay';
     let pending, checked = false;
@@ -188,7 +195,15 @@ function createDirectDelivery(settings = {}, dependencies) {
         return { claimedAt: claim.claimed };
       },
       current() { active(); return pending; },
-      async confirmDispatch() { checked = await confirm(); return checked; },
+      async confirmDispatch() {
+        // This guard runs after credential lookup. The scheduler may have
+        // cancelled the Job while the original Mail claim was in flight.
+        if (job) await job.running();
+        await confirm();
+        job?.verify();
+        checked = true;
+        return true;
+      },
       async settle({ winner, messageKey, operationKey, receipt, rejection }) {
         const at = active();
         // A sender that skipped the final managed-connection guard cannot
@@ -239,7 +254,7 @@ function createDirectDelivery(settings = {}, dependencies) {
         check(typeof match === 'function');
         const original = typeof row === 'function' ? await row(signal) : row;
         current(signal, plan.route);
-        return run(plan, original, signal, async ({ claimed, delivery, active, confirmReceipt }) => {
+        return run(plan, original, signal, async ({ claimed, delivery, active, confirmDelivery, confirmReceipt }) => {
           check(claimed && delivery.aliasOnly);
           const { observedAt } = match({ claimed: claimed.claimed, operationKey: claimed.operationKey,
             expiresAt: plan.route.expiresAt });
@@ -249,7 +264,7 @@ function createDirectDelivery(settings = {}, dependencies) {
           }
           requireWindow();
           const saved = await effects.recordAliasArrival(claimed, claimed.winner, observedAt, signal,
-            async () => { await confirmReceipt(); requireWindow(); }, requireWindow);
+            async () => { await confirmReceipt(); requireWindow(); }, requireWindow, confirmDelivery);
           check(saved === observedAt && await effects.readAliasArrival(claimed, claimed.winner, signal) === observedAt);
           await confirmReceipt();
           requireWindow();
@@ -260,7 +275,8 @@ function createDirectDelivery(settings = {}, dependencies) {
     finally { controller.abort(); }
   }
 
-  if (submit) return Object.freeze({ dispatch: (plan, row, signal) => perform(plan, row, dispatch, signal) });
+  if (submit) return Object.freeze({ dispatch: (plan, row, signal, job) =>
+    perform(plan, row, state => dispatch(state, job), signal) });
   if (readInbox) return Object.freeze({ observeInbox: (plan, row, signal) => perform(plan, row, observeInbox, signal) });
   if (authenticateArrival) return Object.freeze({ receive: (plan, row, raw, headers, signal) =>
     perform(plan, row, null, signal, { raw, headers }) });

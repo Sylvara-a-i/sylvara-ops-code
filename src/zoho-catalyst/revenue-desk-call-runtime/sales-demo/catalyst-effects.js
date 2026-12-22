@@ -240,8 +240,9 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
   }
 
   async function recordAliasArrival({ operationKey, payloadDigest, report, messageKey, claimed },
-    winner, observedAt, signal, confirm, requireCurrent) {
+    winner, observedAt, signal, confirm, requireCurrent, confirmAlias) {
     if (aliasOnly) check(typeof requireCurrent === 'function');
+    if (confirmAlias !== undefined) check(aliasOnly && typeof confirmAlias === 'function');
     const row = { operationKey, payloadDigest, report, messageKey, claimed };
     const candidate = aliasRow(aliasIdentity(row, winner), observedAt, randomUUID());
     const prior = await readAliasArrival(row, winner, signal);
@@ -253,7 +254,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     await confirm();
     signal?.throwIfAborted();
     if (prior === null) {
-      const stored = matchEffect(candidate, await insertAndRead(candidate, signal, requireCurrent));
+      const stored = matchEffect(candidate, await insertAndRead(candidate, signal, requireCurrent, undefined, confirmAlias));
       signal?.throwIfAborted();
       check(isOwner(stored.OWNER));
       await confirm();
@@ -691,11 +692,11 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     if (beforeBindingCall) check(!(await callRecordExists('answer_receipt', beforeBindingCall)));
   }
 
-  async function insertAndRead(row, signal, requireAssignment, stage) {
+  async function insertAndRead(row, signal, requireAssignment, stage, confirmAlias) {
     check(target && (!aliasOnly || row.KIND === 'alias_arrival'));
     if (assignmentKey) check(row.KIND === 'call_progress'
       && row.OPERATION_KEY === callOperation('progress/prepared', assignmentKey));
-    const outcome = await boundedInsert({ bounded, insert, target, row, timeoutMs, requireCurrent() {
+    const outcome = await boundedInsert({ bounded, insert, target, row, timeoutMs, confirmAlias, requireCurrent() {
       signal?.throwIfAborted();
       requireTarget();
       requireAssignment?.();

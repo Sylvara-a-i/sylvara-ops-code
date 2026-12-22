@@ -25,6 +25,15 @@ Keep the practice client and its journal independent.
    media reader, and a suspension operation scoped to this release. Verify
    that a lost suspension response can be reconciled without repeating the
    command. These private capabilities cannot be supplied by an HTTP client.
+5. Supply the frozen `settlementJob` binding used by the
+   [direct Job](../sales-demo/direct-delivery.md#one-settlement). Match its
+   project, Function, pool, unique Job name and visit window. Provide a
+   separate read-only `readSettlement(selection, signal)` for that one
+   release. Resolve only the privately recorded execution ID. Do not accept
+   an ID from a callback, search for the latest Job or submit a Job on a
+   missing read. Return an array with exactly one fresh observation carrying
+   `release`, `observedAt` in Unix milliseconds and `record`, the independently
+   fetched scheduler response. Keep scheduler data out of logs.
 
 ## Start and switch
 
@@ -53,6 +62,17 @@ call the private host's `advance(currentRelease, nextBinding, signal)`.
 Keep the same listener budgets and paths. A cold successor can confirm
 an existing Link. An incomplete selection needs independent reconciliation
 from the original pair. Never repair an ambiguous write with a second Link.
+
+After Link and before opening the line, verify the running settlement Job,
+its remaining execution time and its independently readable reservation.
+The authority checks the same reservation, execution and scheduler policy
+before playing the greeting, admitting an affirmative keypad choice,
+authorizing Live acceptance and releasing the screened call. Include these
+four additional read pairs in the normal one-call budget. Repeated signed
+events can require additional reads. Test timing and actual permissions
+before enabling the line. If the Job is unavailable, keep the alternative,
+Stop and original terminal readback working. A running observation cannot
+guarantee completion. Reconcile missing evidence without reissuing the Job.
 
 ## Contain and withdraw
 

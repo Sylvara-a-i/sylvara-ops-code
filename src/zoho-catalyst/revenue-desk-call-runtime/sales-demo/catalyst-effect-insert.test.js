@@ -240,6 +240,33 @@ sdkTest('the alias observation transport accepts only an epoch millisecond strin
   assert.deepEqual(JSON.parse(requests[0].body), [alias]);
 });
 
+sdkTest('direct alias bytes wait for the original proof and a final synchronous guard after SDK login', async () => {
+  for (const outcome of ['active', 'stopped', 'unavailable', 'cancelled']) {
+    const { writer, row, requests, insertEffectOnce } = fixture({ scope: 'admin' });
+    const alias = { ...row, KIND: 'alias_arrival', CONTENT: String(Date.UTC(2026, 0, 1)) };
+    const checking = Promise.withResolvers();
+    const proof = Promise.withResolvers();
+    let current = true;
+    const confirmAlias = () => { checking.resolve(); return proof.promise; };
+    assert.equal(await insertEffectOnce(writer, row, () => current, confirmAlias), 'unknown');
+    assert.equal(requests.length, 0);
+    const attempt = insertEffectOnce(writer, alias, () => current, confirmAlias);
+    await bounded(() => checking.promise, 1000);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].bytes, 0);
+    if (outcome === 'cancelled') current = false;
+    if (outcome === 'unavailable') proof.reject(new Error('Unavailable'));
+    else proof.resolve(outcome !== 'stopped');
+    assert.equal(await bounded(() => attempt, 1000), outcome === 'active' ? 'success' : 'unknown');
+    assert.equal(requests.length, 1);
+    if (outcome === 'active') assert.deepEqual(JSON.parse(requests[0].body), [alias]);
+    else {
+      assert.equal(requests[0].bytes, 0);
+      assert.equal(requests[0].closed, true);
+    }
+  }
+});
+
 sdkTest('only an explicit Catalyst conflict is a duplicate and only one coherent row is success', async () => {
   for (const [status, body, expected = 'unknown'] of [
     [409, duplicate, 'duplicate'], [400, duplicate], [409, { data: { error_code: 'INVALID_DATA' } }],

@@ -89,13 +89,18 @@ If the platform cannot preserve these, leave the route disabled.
   within the original ring window and prove the selected policy before
   screening can release the caller. Connection loss requires containment.
   A replacement process cannot take over an existing session.
-- The [private Development Job](terminal-job.js) uses the existing
-  `demo_terminal_check` identity. Bind `createDirectTerminalJob` to a frozen
-  Job window, the same release, restricted assignment, read-only carrier
-  client and [original sender](../sales-demo/direct-delivery.md). Authorize
+- Use the [dedicated direct Job](../sales-demo/direct-delivery.md#private-development-packages)
+  for a separately approved Development test. It shares the
+  [settlement logic](terminal-job.js) with the existing library adapter.
+  The older `demo_terminal_check` package remains separate. Bind the Job
+  window, release, restricted assignment, read-only carrier client and
+  [original sender](../sales-demo/direct-delivery.md) together. Authorize
   one immediate invocation with zero retries, no callback and only the
-  existing `settle_visit` mode. Monitor its own running identity before
-  waiting, before storage and before submission. Account for the bounded
+  existing `settle_visit` mode. Verify the durable settlement reservation
+  and running Job before permitting a call. The [Development authority](development-authority.md)
+  independently checks both at the greeting, affirmative keypad decision,
+  acceptance and release of the screened call. Budget those reads separately
+  from the worker's own scheduler checks. Account for the bounded
   three-second reads of the original visit and call in the approved budget.
   Match both signed completions to two independent completed Call reads
   under the original approval. The Job checks the SIP destination against
@@ -168,7 +173,8 @@ existing practice app separate. Do not provision a service or traffic to
 test the source.
 
 - From the runtime root the entry is `node direct-voice/live-server.js`.
-  Preserve the relative directory tree. Use a reviewed, patched Node 24
+  Export the [reviewed file list](live-sources.txt) with the relative
+  directory tree intact. Use a reviewed, patched Node 24
   release at least 24.22.1. No framework, provider SDK or npm install is
   required for this process. The repository verifier uses its own pin.
 - For an approved deployment only, require `SYLVARA_DEMO_LIVE` equal to
@@ -203,6 +209,31 @@ test the source.
   leg states and send claim independently. Replace a fixed release only
   after confirming the previous outcome. The private line adapter above
   supports explicit successor selection outside this standalone process.
+
+### Prepare a public-only Live archive
+
+From the runtime root in a clean checkout, use the exact reviewed commit
+and an unused output path in the checkout's ignored `.codex-tmp`. Include
+both JSON contracts. The shared validators with historical carrier names
+are still required. Exclude the rest of the checkout and every private
+setting. No command below installs or starts a service.
+
+```powershell
+if ($reviewedCommit -cnotmatch '^[a-f0-9]{40}$' -or (Test-Path -LiteralPath $unusedZip)) { throw 'Check revision and output' }
+$prefix = git --no-replace-objects rev-parse --show-prefix
+$files = git --no-replace-objects show "$reviewedCommit`:${prefix}direct-voice/live-sources.txt"
+if ($LASTEXITCODE -or !$files) { throw 'Missing reviewed list' }
+git --no-replace-objects --literal-pathspecs archive --format=zip --output=$unusedZip $reviewedCommit -- $files
+if ($LASTEXITCODE) { throw 'Archive failed' }
+Get-FileHash -Algorithm SHA256 -LiteralPath $unusedZip
+```
+
+Verify the unpacked names and bytes against the reviewed blobs. From the
+unpacked root run `node --no-global-search-paths --permission --allow-fs-read=. -e "require('./direct-voice/live-server')"`
+in isolation. Importing the entry loads its dependencies without opening
+a listener. The disabled command-line entry deliberately exits nonzero.
+Record the hash privately and keep the service disabled pending native
+approval of this exact build.
 
 ## Live worker shutdown
 

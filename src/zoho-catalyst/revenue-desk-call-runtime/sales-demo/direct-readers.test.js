@@ -49,6 +49,20 @@ test('drift during query preparation blocks execution even when the other user c
   assert.deepEqual(state.reads, []);
 });
 
+test('only the arrival binding exposes an enrollment reader and its guard covers every role', async () => {
+  const { options, state } = fixture();
+  assert.deepEqual(Object.keys(bindDirectReaders(options)), ['reader', 'effectAuditor', 'current']);
+  options.enrollmentAuditor = { ...options.reader, credential: { ...options.reader.credential } };
+  const bound = bindDirectReaders(options);
+  assert.ok(Object.isFrozen(bound.enrollmentAuditor));
+  await bound.enrollmentAuditor.zcql().executeZCQLQuery('proof');
+  options.enrollmentAuditor.credential.getCurrentUserType = () => 'user';
+  for (const role of ['reader', 'effectAuditor', 'enrollmentAuditor']) {
+    await assert.rejects(bound[role].zcql().executeZCQLQuery('blocked'));
+  }
+  assert.deepEqual(state.reads, ['proof']);
+});
+
 test('host revocation or reader replacement during an awaited lookup withholds its result', async () => {
   for (const revoke of ['host', 'auditor']) {
     const { options, state } = fixture();

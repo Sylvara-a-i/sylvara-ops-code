@@ -9,6 +9,7 @@ const modes = Object.freeze({
   demo_progress_check: 'verify_reader',
   demo_assign_visit: 'assign_visit',
   demo_terminal_check: 'settle_visit',
+  demo_direct_settle: 'settle_visit',
   demo_call_watch: 'watch_visit',
 });
 const validId = id => typeof id === 'string' && /^[1-9][0-9]{0,29}$/.test(id);
@@ -175,6 +176,24 @@ function checkJob(job, binding, mark, pinMeta, target) {
   return jobId;
 }
 
+function checkScheduled(record, binding, invocation, target, pinMeta, mark) {
+  mark('scheduler_identity');
+  check(invocation && record.job_id === invocation && record.parent_job_id === invocation
+    && running(record.job_status) && record.retried_count === 0);
+  checkDetails(record, binding, target);
+  checkMetadata(record.job_meta_details, binding, invocation, pinMeta, name => mark('scheduler_' + name), 'scheduler', target);
+}
+
+// The admission reader has no invocation credentials. Validate the same
+// scheduler record as the running worker, then match its ID to the private
+// reservation made by that worker. A matching Job name alone is insufficient.
+function directSettlementId(record, binding) {
+  const id = record.job_id;
+  check(validId(id));
+  checkScheduled(record, binding, id, 'demo_direct_settle', meta => check(validId(meta)), () => {});
+  return id;
+}
+
 function createJobIdentity(target, { job, binding, context, env, ready, mark = () => {} }) {
   check(typeof target === 'string' && Object.hasOwn(modes, target));
   let host;
@@ -203,13 +222,9 @@ function createJobIdentity(target, { job, binding, context, env, ready, mark = (
   }
 
   function scheduled(record) {
-    mark('scheduler_identity');
-    check(invocation && record.job_id === invocation && record.parent_job_id === invocation
-      && running(record.job_status) && record.retried_count === 0);
-    checkDetails(record, binding, target);
-    checkMetadata(record.job_meta_details, binding, invocation, pinMeta, name => mark('scheduler_' + name), 'scheduler', target);
+    checkScheduled(record, binding, invocation, target, pinMeta, mark);
   }
   return Object.freeze({ verify, scheduled, get host() { return host; }, get id() { return invocation; } });
 }
 
-module.exports = { createJobIdentity, checkBinding, checkRuntime, development, exact };
+module.exports = { createJobIdentity, checkBinding, checkRuntime, development, directSettlementId, exact };

@@ -3,6 +3,8 @@
 const assert = require('node:assert/strict');
 const { randomBytes } = require('node:crypto');
 const { EventEmitter } = require('node:events');
+const { readFileSync } = require('node:fs');
+const { join, relative, sep } = require('node:path');
 const { Readable } = require('node:stream');
 const test = require('node:test');
 const { setImmediate: tick } = require('node:timers/promises');
@@ -14,6 +16,26 @@ const { disputed } = require('./test-fixture');
 
 const env = { SYLVARA_DEMO_LIVE: 'enabled', PORT: '10000' };
 const version = '24.24.0';
+
+test('the standalone archive contains exactly the public Live dependencies', () => {
+  const root = join(__dirname, '..');
+  const list = readFileSync(join(__dirname, 'live-sources.txt'), 'utf8').trim().split(/\r?\n/);
+  // Follow only this entry's children. The same test process can load
+  // Catalyst and Mail for other roles without shipping them to this host.
+  const visited = new Set();
+  function collect(mod) {
+    if (visited.has(mod)) return;
+    visited.add(mod);
+    mod.children.forEach(collect);
+  }
+  collect(require.cache[require.resolve('./live-server')]);
+  const files = [...visited].map(mod => relative(root, mod.filename).split(sep).join('/')).sort();
+  assert.deepEqual(list, files);
+  for (const file of list) {
+    assert.match(file, /^(?:[a-z0-9_-]+\/)*[a-z0-9-]+\.(?:js|json)$/);
+    assert.doesNotMatch(file, /node_modules|fixture|private-|\.test\.|mail-|twilio-transport|development-operator/);
+  }
+});
 
 function command(apiKey) {
   return JSON.stringify({ apiKey });

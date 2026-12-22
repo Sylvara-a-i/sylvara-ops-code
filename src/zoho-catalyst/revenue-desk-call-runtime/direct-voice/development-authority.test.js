@@ -7,6 +7,7 @@ const { compileFunction } = require('node:vm');
 const test = require('node:test');
 const { createCatalystEffects, TABLE } = require('../sales-demo/catalyst-effects');
 const { hash } = require('../sales-demo/visit-journal');
+const { terminalFixture } = require('../sales-demo/terminal-fixture');
 const { operatorClient, post, relay } = require('./authority-fixture');
 const { fixture, pendingAssignment, sharedJournal, disputed, finalNumber } = require('./test-fixture');
 const { signingMaterial } = require('./wire-fixture');
@@ -75,10 +76,26 @@ function setup(shared = { writers: new Map(), material: signingMaterial(), rows:
   const effectAuditor = { ...db.options.auditor, credential: { ...reader.credential } };
   const operatorLink = { url: 'https://authority.example.invalid/operator', credential: randomBytes(32).toString('hex') };
   const target = Object.freeze({ ...operatorLink, release, selector: Object.freeze({ ...selector }) });
+  const job = terminalFixture(source.route.opensAt, selector.projectId);
+  job.scheduler.target_details.target_name = 'demo_direct_settle';
+  const settlementJob = Object.freeze({ ...job.binding, expiresAt: source.route.expiresAt });
+  state.schedulerReads = 0;
+  async function readSettlement(selection, signal) {
+    assert.deepEqual(selection, { ...selector, visitKey: pending.value.visitKey });
+    signal.throwIfAborted();
+    state.schedulerReads++;
+    const observation = { release, observedAt: now(), record: structuredClone(job.record) };
+    return state.schedulerResult ? state.schedulerResult(observation) : [observation];
+  }
+  async function arm() {
+    const { journal, permit } = pending;
+    const attempt = journal.seal('settlement', release, job.record.job_id);
+    assert.ok(await journal.claim('settlement', permit, attempt, signal()));
+  }
   const key = () => ({ keySid: 'SK' + randomBytes(16).toString('hex'), secret: randomBytes(24).toString('hex') });
   const initial = { selector, release, source, selected, keySecret, carrier, policy, timeoutMs, link, operatorLink,
     keys: { reader: key(), controller: key() }, assignmentWriter: writer, effectWriter, effectAuditor, reader,
-    webhookSecret, readApproval, readConfirmation, suspendVisit };
+    webhookSecret, readApproval, readConfirmation, suspendVisit, settlementJob, readSettlement };
   const config = { enabled: true, projectId: selector.projectId, previousRelease: null };
   const open = (patch = {}, changes = {}, external = signal()) =>
     openDevelopmentAuthority({ ...config, initial: Object.freeze({ ...initial, ...patch }), ...changes }, external);
@@ -95,7 +112,7 @@ function setup(shared = { writers: new Map(), material: signingMaterial(), rows:
     rows.push(close);
     return setup(shared, close.REVISION_KEY);
   }
-  return { pending, initial, live, state, db, env, open, connect, next };
+  return { pending, initial, live, state, db, env, open, connect, next, arm, job };
 }
 
 test('the private authority is dark by default and refuses runtime, scope and release mismatches before a write', async () => {
@@ -121,6 +138,10 @@ test('the private authority is dark by default and refuses runtime, scope and re
     { previousRelease: '9'.repeat(64) }, { initial }, { extra: true }]) await assert.rejects(open({}, params), unavailable);
   for (const patch of [{ release: '1'.repeat(64) }, { timeoutMs: 5001 }, { submit: assert.fail },
     { readConfirmation: initial.readApproval }, { effectWriter: initial.assignmentWriter },
+    { readSettlement: undefined }, { readSettlement: initial.readApproval },
+    { settlementJob: { ...initial.settlementJob } },
+    { settlementJob: Object.freeze({ ...initial.settlementJob, projectId: '102' }) },
+    { settlementJob: Object.freeze({ ...initial.settlementJob, opensAt: initial.settlementJob.opensAt - 1 }) },
     { effectWriter: { ...initial.effectWriter, credential: initial.assignmentWriter.credential } },
     { assignmentWriter: { ...initial.assignmentWriter, config: Object.freeze({ projectId: '102', environment: 'Development' }) } },
     { effectAuditor: { ...initial.effectAuditor, credential: initial.reader.credential } },
@@ -160,33 +181,121 @@ test('a cold host only reads the exact saved channels, even after closure when t
   assert.equal(state.messages.length, 0);
 });
 
-test('the three mounted listeners serve the same signed release and a cold Stop contains it', async () => {
+test('Link alone cannot admit a call when the dedicated Job has no reservation', async () => {
   const { open, connect, live, state, pending } = setup();
+  const client = connect(await open());
+  assert.equal(await client.link(), 'prepared');
+  assert.equal(await live.carrier('inbound'), hangup);
+  assert.equal(state.schedulerReads, 0);
+  assert.equal(await pending.journal.read('visit', pending.permit), null);
+  assert.equal(state.requests.length + state.messages.length, 0);
+  assert.equal(await client.stop(), 'restoration_pending');
+});
+
+test('an old reservation cannot substitute for one fresh, matching running settlement Job', async () => {
+  const { open, connect, live, state, pending, arm } = setup();
+  const client = connect(await open());
+  assert.equal(await client.link(), 'prepared');
+  await arm();
+  const failures = [
+    () => [], row => [row, row], () => { throw new Error('Unavailable'); },
+    row => [{ ...row, observedAt: state.at - 1 }], row => [{ ...row, observedAt: state.at + 1 }],
+    row => [{ ...row, release: '0'.repeat(64) }],
+    row => [{ ...row, record: { ...row.record, job_status: 'CANCELLED' } }],
+    row => [{ ...row, record: { ...row.record, job_id: '78', parent_job_id: '78' } }],
+    row => [{ ...row, record: { ...row.record, retried_count: 1 } }],
+    row => { row.record.job_meta_details.target_details.target_name = 'demo_terminal_check'; return [row]; },
+    row => { row.record.job_meta_details.job_config.number_of_retries = 1; return [row]; },
+    row => { row.record.job_meta_details.jobpool_details.project_details.environment = 'Production'; return [row]; },
+  ];
+  for (const result of failures) {
+    state.schedulerResult = result;
+    assert.equal(await live.carrier('inbound'), hangup);
+    assert.equal(await pending.journal.read('visit', pending.permit), null);
+  }
+  assert.equal(state.schedulerReads, failures.length);
+  assert.equal(state.requests.length + state.messages.length, 0);
+  assert.equal(await client.stop(), 'restoration_pending');
+});
+
+test('lost Job evidence blocks Dial but never prevents the keypad alternative or Stop', async () => {
+  for (const digit of ['1', '0']) {
+    const { open, connect, live, state, job, arm } = setup();
+    const client = connect(await open());
+    assert.equal(await client.link(), 'prepared');
+    await arm();
+    assert.match(await live.carrier('inbound'), /<Play>/);
+    state.at += 5000;
+    assert.match(await live.carrier('notice'), /<Gather /);
+    state.at += 5000;
+    job.record.job_status = 'FAILED';
+    const reply = await live.carrier('choice', { Digits: digit });
+    if (digit === '1') assert.equal(reply, hangup);
+    else assert.match(reply, /<Play>/);
+    assert.equal(state.schedulerReads, digit === '1' ? 2 : 1);
+    assert.equal(state.requests.length, 0);
+    assert.equal(await client.stop(), 'restoration_pending');
+  }
+});
+
+test('a cancelled Job blocks Live acceptance or media release after a valid Dial', async () => {
+  for (const phase of ['accept', 'screen']) {
+    const { open, connect, live, state, job, arm } = setup();
+    const client = connect(await open());
+    assert.equal(await client.link(), 'prepared');
+    await arm();
+    await live.dial();
+    if (phase === 'accept') {
+      job.record.job_status = 'CANCELLED';
+      await live.incoming(live.render());
+      assert.equal(state.requests.length, 0);
+    } else {
+      assert.equal((await live.incoming(live.render())).status, 204);
+      state.at += 1000;
+      assert.equal(await live.f.send('session.started', { session: state.snapshot }), 'ready');
+      await live.carrier('leg', { SequenceNumber: '1' });
+      const headers = JSON.parse(live.f.incoming().rawBody).data.sip_headers;
+      const sip = headers.find(h => h.name === 'Call-ID').value;
+      job.record.job_status = 'CANCELLED';
+      assert.equal(await live.carrier('screen', { SipCallId: sip }), hangup);
+    }
+    assert.equal(state.messages.length, 0);
+    assert.equal(await client.stop(), 'restoration_pending');
+  }
+});
+
+test('the three mounted listeners serve the same signed release and a cold Stop contains it', async () => {
+  const { open, connect, live, state, pending, arm } = setup();
   const host = await open();
   const { link } = connect(host);
   const { f, dial, screen, incoming, render } = live;
   assert.equal(await (await post(host.endpoints.carrier, f.twilio('inbound'))).text(), hangup);
   assert.equal(await link(), 'prepared');
+  await arm();
+  assert.equal(state.schedulerReads, 0);
   await dial();
   assert.equal((await incoming(render())).status, 204);
   await screen();
+  assert.equal(state.schedulerReads, 4);
   assert.equal(state.requests.length, 1);
   const after = connect(await open());
   assert.equal(await after.stop(), 'restoration_pending');
   assert.equal(await pending.journal.read('revoked', pending.permit), true);
   assert.equal(state.end.length, 1);
+  assert.equal(state.schedulerReads, 4);
   assert.equal(state.messages.length, 0);
 });
 
 for (const field of ['link', 'operatorLink']) {
   for (const action of ['stop', 'take carrier traffic', 'admit']) {
     test('a pre-Link replica with a different ' + field + ' cannot ' + action + ' for the selected visit', async () => {
-      const { open, connect, initial, state, pending, live } = setup();
+      const { open, connect, initial, state, pending, live, arm } = setup();
       const changed = { ...initial, [field]: { ...initial[field], credential: randomBytes(32).toString('hex') } };
       const [a, b] = await Promise.all([open(), open(changed)]);
       const owner = connect(a);
       const loser = connect(b, changed.operatorLink);
       assert.equal(await owner.link(), 'prepared');
+      await arm();
       assert.equal(await loser.link(), 'held');
       if (action === 'stop') assert.equal(await loser.stop(), 'stop_unconfirmed');
       if (action === 'take carrier traffic') {
@@ -249,6 +358,7 @@ test('one corrected request survives cold readback and the approved successor us
   const host = await first.open();
   const original = first.connect(host);
   assert.equal(await original.link(), 'prepared');
+  await first.arm();
   await live.dial();
   assert.equal((await live.incoming(live.render())).status, 204);
   await live.screen();

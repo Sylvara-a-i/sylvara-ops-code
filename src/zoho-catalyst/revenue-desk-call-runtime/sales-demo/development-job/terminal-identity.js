@@ -134,5 +134,6 @@ function createIdentity(target, options) {
 module.exports = {
   createAssignmentIdentity: options => createIdentity('demo_assign_visit', options),
   createTerminalIdentity: options => createIdentity('demo_terminal_check', options),
+  createDirectSettlementIdentity: options => createIdentity('demo_direct_settle', options),
   createMonitorIdentity: options => createIdentity('demo_call_watch', options),
 };

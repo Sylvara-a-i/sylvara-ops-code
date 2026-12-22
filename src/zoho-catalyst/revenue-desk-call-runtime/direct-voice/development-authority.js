@@ -1,12 +1,13 @@
 'use strict';
 
-const { isDeepStrictEqual: same, types } = require('node:util');
+const { isDeepStrictEqual: same } = require('node:util');
 const { check } = require('../sales-demo/ledger');
-const { exact } = require('../sales-demo/development-job/job-identity');
+const { checkBinding, directSettlementId, exact } = require('../sales-demo/development-job/job-identity');
 const { HEX, ID } = require('../sales-demo/visit-journal');
 const { createCatalystEffects, TABLE } = require('../sales-demo/catalyst-effects');
 const { developmentSdkReady } = require('../sales-demo/catalyst-insert');
 const { bindDirectReaders } = require('../sales-demo/direct-readers');
+const { pinAdmin } = require('../sales-demo/development-invocation');
 const { createDirectHost, createDemoLine, createAuthorityEndpoints } = require('./index');
 const { directVisit } = require('./visit');
 
@@ -17,29 +18,13 @@ function runtime() {
     && (!env.ZC_LOG_LVL || env.ZC_LOG_LVL === 'NONE') && !env.DEBUG && developmentSdkReady());
 }
 
-// SDK configuration is mutable unless frozen by the private host. Pin both
-// identities as well as the methods that choose their actual authority.
-function writerPin(app, projectId) {
-  check(!types.isProxy(app) && !types.isProxy(app.credential));
-  const { config, credential, datastore, authenticateRequest } = app;
-  const { getCurrentUser, getCurrentUserType } = credential;
-  check(Object.isFrozen(config) && typeof datastore === 'function' && typeof authenticateRequest === 'function');
-  return function current() {
-    check(app.config === config && config.projectId === projectId && config.environment === 'Development'
-      && app.credential === credential && app.datastore === datastore
-      && app.authenticateRequest === authenticateRequest && credential.strictScope === true
-      && credential.getCurrentUser === getCurrentUser && credential.getCurrentUserType === getCurrentUserType
-      && credential.getCurrentUser() === 'admin' && credential.getCurrentUserType() === 'admin');
-  };
-}
-
 function storage(binding, projectId) {
   const { reader, effectAuditor, assignmentWriter, effectWriter, keySecret, timeoutMs } = binding;
   const clients = [reader, effectAuditor, assignmentWriter, effectWriter];
   check(new Set(clients).size === clients.length
     && new Set(clients.map(app => app.credential)).size === clients.length);
-  const assignment = writerPin(assignmentWriter, projectId);
-  const effects = writerPin(effectWriter, projectId);
+  const assignment = pinAdmin(assignmentWriter, projectId, 'datastore');
+  const effects = pinAdmin(effectWriter, projectId, 'datastore');
   const reads = bindDirectReaders({ projectId, reader, effectAuditor }, () => {
     runtime();
     assignment();
@@ -53,16 +38,34 @@ function storage(binding, projectId) {
 // The suspension path must survive a broken journal reader. It can only
 // suspend this release and the supervisor requires a separate fresh read.
 function witnesses(binding, visit, current) {
-  const { readApproval, readConfirmation, suspendVisit } = binding;
-  const roles = [readApproval, readConfirmation, suspendVisit];
+  const { readApproval, readConfirmation, suspendVisit, settlementJob, readSettlement } = binding;
+  const roles = [readApproval, readConfirmation, suspendVisit, readSettlement];
   check(roles.every(fn => typeof fn === 'function' && fn !== globalThis.fetch) && new Set(roles).size === roles.length);
   const { selection, release } = visit;
+  exact(settlementJob, ['projectId', 'poolId', 'functionId', 'jobName', 'opensAt', 'expiresAt']);
+  checkBinding(settlementJob);
+  check(Object.isFrozen(settlementJob) && settlementJob.projectId === selection.projectId
+    && settlementJob.opensAt === visit.plan.route.opensAt && settlementJob.expiresAt === visit.plan.route.expiresAt);
   function original(target, signal) {
     signal.throwIfAborted();
     runtime();
     check(same(target, selection));
   }
   return {
+    async readRunningSettlement(signal) {
+      current();
+      signal.throwIfAborted();
+      const since = Date.now();
+      const rows = await readSettlement(selection, signal);
+      current();
+      signal.throwIfAborted();
+      check(Array.isArray(rows) && rows.length === 1);
+      const [observed] = rows;
+      exact(observed, ['release', 'observedAt', 'record']);
+      check(observed.release === release && Number.isSafeInteger(observed.observedAt)
+        && observed.observedAt >= since && observed.observedAt <= Date.now());
+      return directSettlementId(observed.record, settlementJob);
+    },
     async readApproval(target, signal) {
       original(target, signal);
       const rows = await readApproval(selection, signal);
@@ -89,7 +92,7 @@ function entry(binding, projectId) {
   runtime();
   exact(binding, ['release', 'selector', 'source', 'selected', 'policy', 'carrier', 'keySecret', 'webhookSecret',
     'keys', 'link', 'operatorLink', 'timeoutMs', 'reader', 'effectAuditor', 'assignmentWriter', 'effectWriter',
-    'readApproval', 'suspendVisit', 'readConfirmation']);
+    'readApproval', 'suspendVisit', 'readConfirmation', 'settlementJob', 'readSettlement']);
   const { release, timeoutMs, keySecret, webhookSecret, keys, assignmentWriter } = binding;
   check(Object.isFrozen(binding) && binding.selector.projectId === projectId && Number.isSafeInteger(timeoutMs)
     && timeoutMs > 0 && timeoutMs <= 5000);
