@@ -10,7 +10,7 @@ const { bounded } = require('../launch-catch-handoff');
 const { mailboxSettings } = require('./demo-fixture');
 const { createVisitDelivery, createVisitOwner, createVisitReconciler } = require('../direct-voice');
 const { deliveryVisit } = require('../direct-voice/visit');
-const { fixture, disputed, finalNumber, unassignedVisit, parent, sharedJournal } = require('../direct-voice/test-fixture');
+const { fixture, disputed, finalNumber, unassignedVisit, parent, sharedJournal, NOW } = require('../direct-voice/test-fixture');
 
 const directBase = '/server/demo_direct_operator';
 function mountedTablet(source) {
@@ -874,3 +874,41 @@ test('a concurrent Stop on the last journal read hides even a verified result', 
   assert.doesNotMatch(clean.html, /Harbor Plumbing|Slow drain|Fiction Lane/);
   assert.ok(!clean.html.includes(finalNumber));
 });
+
+for (const page of ['display', 'request', 'operations', 'held request']) {
+  test('Stop during the final receipt recheck closes the original ' + page, async () => {
+    const { f, open, state, rows, lookups } = await submitted('accepted', false);
+    assert.equal(await f.receive(), state.at);
+    const prior = await open('/request');
+    assert.ok(prior.html.includes('Received by Sylvara'));
+    const writes = f.db.state.attempts.slice();
+    state.onHead = () => {
+      if (lookups.length < 2) return;
+      state.onHead = null;
+      // Stop after the first journal check, while the effect reader still
+      // has a valid receipt for A. A replacement must not inherit this view.
+      f.db.state.onNotificationRead = () => {
+        f.db.state.onNotificationRead = null;
+        const CONTENT = JSON.stringify({ operator: f.scope.operator, at: state.at, visit: null });
+        const OPERATION_KEY = f.scope.revision;
+        const REVISION_KEY = hash(JSON.stringify(['visit', OPERATION_KEY, CONTENT]));
+        rows.push({ ROWID: '3', EVENT_KIND: 'visit', OPERATION_KEY, CONTENT, REVISION_KEY });
+        state.active = false;
+        if (page === 'held request') throw new Error('Receipt unavailable');
+        state.at++;
+        rows.push(fixture('b', f.db, { prepared: false, laterVisit: state.at + 5 - NOW, previous: REVISION_KEY }).start);
+      };
+    };
+    const clean = page === 'display';
+    const result = await open(clean ? prior.display : page === 'operations' ? '/operations' : '/request');
+    assert.equal(f.db.state.onNotificationRead, null);
+    assert.equal(state.active, false);
+    assert.equal(rows.length, page === 'held request' ? 3 : 4);
+    assert.equal(lookups.length, 2);
+    assert.deepEqual(f.db.state.attempts, writes);
+    assert.ok(!/Harbor Plumbing|Pine &amp; Vale|Slow drain|Fiction Lane|Received by Sylvara/.test(result.html));
+    assert.ok(!result.html.includes(finalNumber));
+    if (clean) assert.ok(/No active visit|Please return the iPad/.test(result.html));
+    else assert.equal(result.statusCode, 409);
+  });
+}

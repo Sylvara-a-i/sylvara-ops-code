@@ -666,6 +666,13 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         notice = 'Request verification on hold. Check the original visit before taking further action.';
       }
     }
+    async function confirmView() {
+      if (!await sameVisit() || state.visit.expiresAt <= now()) {
+        show = false;
+        if (page !== 'display') throw new Refusal('409');
+      }
+      if (refreshOnly) checkActor();
+    }
     if (show && state?.visit && ['request', 'operations', 'display'].includes(page)) {
       let selected = false;
       try {
@@ -707,20 +714,19 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         // unreadable. A clean display never shows a partial result.
         holdResult();
       }
-      if (!await sameVisit() || state.visit.expiresAt <= now()) {
-        show = false;
-        if (page !== 'display') throw new Refusal('409');
-      }
-      if (refreshOnly) checkActor();
-    }
-    if (leadProof) {
-      try { checkLead?.(); } catch { leadProof = undefined; }
+      await confirmView();
     }
     if (linkedUntil !== undefined && typeof readResult?.recheck === 'function') {
       try {
         await linkedIo(signal => readResult.recheck(signal), linkedUntil - now());
         checkActor();
       } catch { holdResult(); }
+      // The last receipt read can overlap Stop or a successor Start. Even
+      // a held operator page must not show the former company's details.
+      if (refreshOnly) await confirmView();
+    }
+    if (leadProof) {
+      try { checkLead?.(); } catch { leadProof = undefined; }
     }
     const renderedAt = now();
     if (assignment === 'held' || (offerUntil !== undefined && renderedAt >= offerUntil)) leadProof = undefined;
