@@ -297,6 +297,22 @@ test('exact allowance and overage match one charge and one invoice posting witho
   }
 });
 
+test('a credit note cannot stand in for cash when both invoices show paid', t => {
+  const { batch, seed, observe, review } = setup(t);
+  seed();
+  observe('inv_a');
+  const packet = records(batch);
+  check(review(batch, packet));
+  packet.processor.charges[0].amountMinor -= 100;
+  for (const source of [packet.billing, packet.books]) {
+    source.payments[0].appliedMinor -= 100;
+    source.payments[0].amountMinor -= 100;
+  }
+  check(review(batch, packet), 'payment_mismatch');
+  packet.billing.creditNotes = [{ appliedMinor: 100 }];
+  check(review(batch, packet), 'independent_readback');
+});
+
 test('usage after activation is retained but only a later month can match a recurring invoice', t => {
   for (const initial of [false, true]) {
     const { batch, seed, observe, review, ledger } = setup(t);

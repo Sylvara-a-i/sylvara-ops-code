@@ -15,6 +15,46 @@ Use the response envelope's `updatedOn` and verify coverage through the last
 UTC day before marking a page complete. An API estimate can change. Only the
 final invoice or usage statement establishes the supplier's billed amount.
 
+## Call evidence before monthly review
+
+Use [`projectTwilioVoice`](lib/twilio-usage-review.js) for an offline
+Development and Billing TEST comparison. The [synthetic cases](test/twilio-usage-review.test.js)
+demonstrate one inbound call, one screened SIP leg and at most one completed
+transfer per session. This code has no provider client or financial writer.
+
+1. Pin the paid company, service activation, subscription, actual allowance
+   period, carrier account, currency and maximum evidence age independently.
+   The allowance can follow the subscription anniversary. Keep the supplier
+   statement on its own calendar. Do not infer an anniversary, time zone or
+   proration from the call date.
+2. Supply a full voice snapshot plus the matching, independently verified
+   call bindings and [Call resource](https://www.twilio.com/docs/voice/api/call-resource)
+   fields. Use the original admission and terminal evidence to identify
+   each parent, child, duration and AI session. Authenticate the account,
+   route, consent and association upstream. Neither a phone number nor
+   similar timestamps prove that two calls belong together. Exclude
+   telephone numbers, destinations, text, audio and authorization material.
+3. Call `projectTwilioVoice(pin, voice, evidence)`. Hold mismatched revisions,
+   incomplete or foreign rows, unsupported legs and ambiguous handoffs.
+   Treat a missing price as pending. Keep the connectivity estimate private.
+   It covers only the matched call legs and excludes other fees. An empty
+   source needs positive completeness evidence and produces no estimate.
+4. On `projected`, supply only `result.voice` as `batch.snapshot.voice` to
+   the [monthly ledger](../crm-billing-orchestrator/tools/commercial-terms-v2.md).
+   Keep the period, observation time and binding intact. The ledger checks
+   each exact AI interval, correction and customer link. Preserve independent
+   cancellation evidence even when a call holds. Never fall back to an
+   unbound snapshot, repeat a submission or generate a replacement invoice.
+
+Run `node --test test/twilio-usage-review.test.js`. For any future approved
+private test, compare a call with a handoff to both independent terminal
+sources. Change a session identity in a local copy and confirm the original
+parent cannot be counted twice. Re-read a delayed price and confirm the
+usage is unchanged. Follow a single reviewed Billing invoice through the
+Books mirror and the actual payment evidence. Hold credit applications,
+refunds and split payments for separate review. Roll back by withholding
+the projection and preserving the original ledger and evidence.
+
 ## Private input
 
 Call `reviewCarrierStatement(scope, { pages, statement })` with plain,

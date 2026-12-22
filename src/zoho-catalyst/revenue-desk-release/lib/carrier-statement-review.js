@@ -1,10 +1,7 @@
 'use strict';
 
-const { types } = require('node:util');
+const { disabled, reference, Hold, requireEvidence, exact, records, decimal, format } = require('./carrier-evidence');
 
-const disabled = Object.freeze({ billingAuthority: false, postingCapability: false,
-  synchronizationAttempted: false, chargeMinor: null });
-const reference = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const envelope = ['groupRef', 'startOn', 'endOn', 'product', 'currency', 'sourceRef',
   'observedAtMs', 'complete', 'items'];
 const pageFields = [...envelope, 'aggregationPeriod', 'updatedOn', 'pageSize', 'pageRef', 'nextRef'];
@@ -12,43 +9,6 @@ const statementFields = [...envelope, 'kind', 'current', 'issuedAtMs', 'voiceSub
 const itemFields = ['categoryRef', 'product', 'startOn', 'endOn', 'currency', 'unit', 'quantity', 'amount'];
 const maxCategories = 10000;
 const day = ms => new Date(ms).toISOString().slice(0, 10);
-
-class Hold extends Error {}
-
-function requireEvidence(ok, reason) {
-  if (!ok) throw new Hold(reason);
-}
-
-function exact(value, fields) {
-  if (!value || types.isProxy(value) || Object.getPrototypeOf(value) !== Object.prototype
-    || Reflect.ownKeys(value).length !== fields.length) return false;
-  const entries = Object.getOwnPropertyDescriptors(value);
-  return fields.every(key => entries[key]?.enumerable && Object.hasOwn(entries[key], 'value'));
-}
-
-function records(rows, max) {
-  requireEvidence(Array.isArray(rows) && !types.isProxy(rows) && Object.getPrototypeOf(rows) === Array.prototype
-    && rows.length > 0 && rows.length <= max && Reflect.ownKeys(rows).length === rows.length + 1, 'incomplete');
-  for (let i = 0; i < rows.length; i++) {
-    const field = Object.getOwnPropertyDescriptor(rows, i);
-    requireEvidence(field?.enumerable && Object.hasOwn(field, 'value'), 'incomplete');
-  }
-  return rows;
-}
-
-// Preserve both fractional usage and sub-cent estimates. Never round a
-// category or convert a parsed JavaScript number back into a decimal.
-function decimal(value) {
-  requireEvidence(typeof value === 'string' && /^(?:0|[1-9]\d{0,23})(?:\.\d{1,12})?$/.test(value), 'decimal');
-  const [whole, fraction = ''] = value.split('.');
-  return BigInt(whole + fraction.padEnd(12, '0'));
-}
-
-function format(value) {
-  const digits = (value < 0n ? -value : value).toString().padStart(13, '0');
-  const fraction = digits.slice(-12).replace(/0+$/, '');
-  return (value < 0n ? '-' : '') + digits.slice(0, -12) + (fraction ? '.' + fraction : '');
-}
 
 /** Compare one complete voice subtotal. Never partition a group by customer or call. */
 function reviewCarrierStatement(scope, evidence, now = Date.now) {

@@ -166,6 +166,13 @@ credits and refunds remain outside this comparison. Keep all provider actions
 disabled until the independent reader, actual posting, correction and
 cancellation behavior have separate approval and evidence.
 
+### Carrier costs and customer usage
+
+Use the [Twilio call review](carrier-statement-review.md#call-evidence-before-monthly-review)
+before the monthly ledger. Only the original connected AI interval can use
+the customer's allowance. Compare carrier costs separately with the final
+supplier statement. Never copy per-leg prices onto a customer invoice.
+
 ### Offline raw usage and Billing link reconciliation
 
 [`lib/noncharging-usage-reconciliation.js`](lib/noncharging-usage-reconciliation.js)

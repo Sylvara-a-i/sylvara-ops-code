@@ -1102,6 +1102,106 @@ test("one session cannot acquire a second call identity or change during a corre
   assert.equal(reopen().reviewMonth(original).revisionCount, 2);
 });
 
+function withParent(batch = month(), parent = "a".repeat(64), account = "b".repeat(64)) {
+  batch.snapshot.voice.carrierAccountKey = account;
+  batch.snapshot.voice.carrierRead = { ...batch.scenario.period, observedAtMs: batch.observedAtMs };
+  for (const row of batch.snapshot.voice.sessions) {
+    row.carrierParentKey = parent;
+    row.carrierLegsKey = "e".repeat(64);
+  }
+  return batch;
+}
+
+test("one carrier parent cannot double a caller interval under a new call and session", t => {
+  const { db, reviewMonth } = setup(t);
+  const scenario = input({ plan: "Launch", voiceMinutes: 1 });
+  scenario.smsRecords = [];
+  scenario.records.push(call("second_leg", 60000));
+  const batch = withParent(month(scenario));
+  hold(reviewMonth(batch), "carrier_parent_owner_conflict");
+  assert.equal(db.prepare("SELECT count(*) n FROM usage_history").get().n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM session_owners").get().n, 0);
+  delete batch.snapshot.voice.sessions[1].carrierParentKey;
+  hold(reviewMonth(batch), "carrier_parent_unverified");
+  batch.scenario.records[1] = structuredClone(batch.scenario.records[0]);
+  batch.snapshot.voice.sessions[1] = structuredClone(batch.snapshot.voice.sessions[0]);
+  const one = reviewMonth(batch);
+  assert.equal(one.uniqueItems, 1);
+  assert.equal(one.monthlyVoice.durationMs, 60000);
+  assert.equal(reviewMonth(batch).added, 0);
+  noncharging(one);
+});
+
+test("carrier parent proof requires opaque complete references and stable activation coverage", t => {
+  const { reviewMonth } = setup(t);
+  for (const change of [
+    voice => { delete voice.carrierAccountKey; },
+    voice => { delete voice.sessions[0].carrierParentKey; },
+    voice => { delete voice.sessions[0].carrierLegsKey; },
+    voice => { voice.carrierAccountKey = "AC" + "1".repeat(32); },
+    voice => { voice.sessions[0].carrierParentKey = "CA" + "2".repeat(32); },
+    voice => { voice.sessions[0].carrierParentKey = null; },
+    voice => { voice.sessions[0].carrierAccountKey = "c".repeat(64); },
+  ]) {
+    const batch = withParent();
+    change(batch.snapshot.voice);
+    hold(reviewMonth(batch), "carrier_parent_unverified");
+  }
+  assert.equal(reviewMonth(withParent()).added, 2);
+  hold(reviewMonth(month()), "activation_history_conflict");
+  hold(reviewMonth(withParent(month(), undefined, "c".repeat(64))), "activation_history_conflict");
+  const legacy = setup(t);
+  assert.equal(legacy.reviewMonth(month()).added, 2);
+  hold(legacy.reviewMonth(withParent()), "activation_history_conflict");
+  assert.equal(legacy.reviewMonth(month()).added, 0);
+});
+
+test("carrier parent ownership survives restart, correction and the next allowance period", t => {
+  const reopen = persistentLedger(t);
+  assert.equal(reopen().reviewMonth(withParent()).added, 2);
+  assert.equal(reopen().reviewMonth(withParent()).added, 0);
+  hold(reopen().reviewMonth(withParent(correction(), "c".repeat(64))), "carrier_parent_owner_conflict");
+  assert.equal(reopen().reviewMonth(withParent(correction())).corrected, 1);
+  assert.equal(reopen().reviewMonth(withParent(correction())).corrected, 0);
+  const period = { startMs: january.endMs, endMs: Date.UTC(2026, 2, 1) };
+  const scenario = input({ period });
+  scenario.records[0].callKey = "different_call";
+  scenario.smsRecords = [];
+  hold(reopen().reviewMonth(month(scenario)), "activation_history_conflict");
+  hold(reopen().reviewMonth(withParent(month(scenario))), "carrier_parent_owner_conflict");
+  assert.equal(reopen().reviewMonth(withParent(month(scenario), "c".repeat(64))).added, 1);
+});
+
+test("a carrier parent coverage conflict cannot conceal an independently observed cancellation", t => {
+  const reopen = persistentLedger(t);
+  assert.equal(reopen().reviewMonth(withParent()).added, 2);
+  hold(reopen().reviewMonth(canceled(month())), "activation_history_conflict");
+  hold(reopen().reviewMonth(withParent(nextMonth(), "c".repeat(64))), "cancellation_history_conflict");
+  assert.equal(reopen().reviewMonth(withParent(canceled(month()))).added, 0);
+});
+
+test("carrier parent ownership spans companies in one provider account and survives invoice replay", t => {
+  const { db, reviewMonth, observeInvoice } = setup(t);
+  assert.equal(reviewMonth(withParent()).added, 2);
+  const other = { ...owner, clientId: "other_company", crmAccountId: "other_account",
+    crmDealId: "10000003", deploymentId: "other_deployment", billingOrganizationId: "other_org" };
+  const peer = createMonthlyUsageLedger(db, other);
+  const batch = otherSubscription(other, "other_reference", "other_customer");
+  hold(peer.reviewMonth(withParent(batch)), "carrier_parent_owner_conflict");
+  assert.equal(peer.reviewMonth(withParent(batch, undefined, "c".repeat(64))).added, 2);
+  const observed = invoice(1, "invoiced", "first");
+  assert.equal(observeInvoice(observed).state, "invoiced");
+  const alter = db.prepare("UPDATE carrier_activation_accounts SET account = ? WHERE account = ?");
+  alter.run("d".repeat(64), "b".repeat(64));
+  hold(observeInvoice(observed), "usage_owner_conflict");
+  alter.run("b".repeat(64), "d".repeat(64));
+  assert.equal(observeInvoice(observed).state, "invoiced");
+  db.exec("DELETE FROM carrier_parent_owners");
+  hold(observeInvoice(observed), "usage_owner_conflict");
+  hold(reviewMonth(withParent({ ...month(), observedAtMs: observed.observedAtMs })), "carrier_parent_owner_conflict");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM carrier_parent_owners").get().n, 0);
+});
+
 test("concurrent access cannot report a duplicate while ownership is uncommitted", t => {
   const directory = mkdtempSync(join(tmpdir(), "billing-lock-"));
   const file = join(directory, "ledger.sqlite");
