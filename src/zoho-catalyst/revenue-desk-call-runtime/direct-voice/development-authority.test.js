@@ -33,7 +33,7 @@ function load(path, imports, env, now) {
 function setup(shared = { writers: new Map(), material: signingMaterial(), rows: [] }, previous, ingress) {
   const { material, rows, writers } = shared;
   const pending = pendingAssignment(fixture(previous ? 'b' : 'a', shared.db,
-    { material, prepared: false, ingress, ...(previous && { laterVisit: 40000, previous }) }));
+    { material, prepared: false, ingress, mode: shared.mode, ...(previous && { laterVisit: 40000, previous }) }));
   const { f, state, offline, options } = pending;
   const { db } = f;
   rows.push(f.start);
@@ -100,6 +100,7 @@ function setup(shared = { writers: new Map(), material: signingMaterial(), rows:
   const key = () => ({ keySid: 'SK' + randomBytes(16).toString('hex'), secret: randomBytes(24).toString('hex') });
   const initial = { selector, release, source, selected, keySecret, carrier, policy, timeoutMs, link, operatorLink,
     keys: { reader: key(), controller: key() }, assignmentWriter: writer, effectWriter, effectAuditor, reader,
+    ...(f.delivery.mode === 'qualification' && { mode: 'qualification' }),
     webhookSecret, readApproval, readConfirmation, suspendVisit, settlementJob, readSettlement };
   const config = { enabled: true, projectId: selector.projectId, previousRelease: null };
   const open = (patch = {}, changes = {}, external = signal()) =>
@@ -406,8 +407,8 @@ test('credential loss during an SDK login vetoes both an effect and a subsequent
   }
 });
 
-async function completeVisit(ingress) {
-  const first = setup(undefined, undefined, ingress);
+async function completeVisit(ingress, shared) {
+  const first = setup(shared, undefined, ingress);
   const { pending, live, state } = first;
   const host = ingress ? first.cold('mounted') : await first.open();
   const original = first.connect(host);
@@ -428,13 +429,16 @@ async function completeVisit(ingress) {
   await live.carrier('closed', { CallStatus: 'completed', CallDuration: '32' });
   await live.carrier('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
   assert.equal(await live.authority().settle(), 'stored');
-  assert.equal(await f.dispatch(), 'accepted');
-  assert.equal(await f.dispatch(), 'replay');
-  await f.receive();
-  const { request, delivery } = await f.read();
-  assert.equal(request.callbackNumber, finalNumber);
-  assert.equal(delivery.sylvaraObservedAt, state.at);
-  assert.equal(state.messages.length, 1);
+  if (shared?.mode === 'qualification') assert.equal(state.messages.length, 0);
+  else {
+    assert.equal(await f.dispatch(), 'accepted');
+    assert.equal(await f.dispatch(), 'replay');
+    await f.receive();
+    const { request, delivery } = await f.read();
+    assert.equal(request.callbackNumber, finalNumber);
+    assert.equal(delivery.sylvaraObservedAt, state.at);
+    assert.equal(state.messages.length, 1);
+  }
   assert.equal(pending.inserts.length, 1);
   assert.equal(await original.stop(), 'restoration_pending');
   return { first, host, original, f };
@@ -559,6 +563,54 @@ for (const mode of ['public', 'mounted']) {
     assert.equal(state.messages.length, 0);
   });
 }
+
+test('phone-only admission pins the purpose through a cold restart and a running Job check', async () => {
+  const shared = { writers: new Map(), material: signingMaterial(), rows: [], mode: 'qualification' };
+  const { open, cold, initial, connect, live, arm, state, pending } =
+    setup(shared, undefined, 'https://authority.example.invalid');
+  const { mode, ...wrong } = initial;
+  assert.equal(mode, 'qualification');
+  await assert.rejects(open({}, { initial: Object.freeze(wrong) }), unavailable);
+  await assert.rejects(open({ mode: 'alias' }), unavailable);
+  const first = connect(cold('public'));
+  assert.equal(await first.link(), 'prepared');
+  assert.equal(await live.carrier('inbound'), hangup);
+  await arm();
+  const original = connect(cold('public'));
+  assert.equal(await original.link(), 'verified');
+  await live.dial();
+  assert.equal((await live.incoming(live.render())).status, 204);
+  await live.screen();
+  assert.equal(state.schedulerReads, 4);
+  assert.equal(await original.stop(), 'restoration_pending');
+  assert.equal(await pending.journal.read('revoked', pending.permit), true);
+  assert.equal(state.messages.length, 0);
+});
+
+test('an approved delivery visit can follow a closed qualification only with a fresh Link and Job', async () => {
+  const shared = { writers: new Map(), material: signingMaterial(), rows: [], mode: 'qualification' };
+  const { first, f } = await completeVisit('https://authority.example.invalid', shared);
+  shared.mode = 'alias';
+  const second = first.next();
+  const { release } = first.initial;
+  assert.notEqual(second.initial.release, release);
+  const prior = first.privateRelease(null);
+  const { mode, ...wrong } = prior.initial;
+  assert.equal(mode, 'qualification');
+  assert.equal(await second.connect(second.cold('public', release,
+    Object.freeze({ ...prior, initial: Object.freeze(wrong) }))).link(), 'held');
+  assert.equal(await second.connect(second.cold('public', release, prior)).link(), 'prepared');
+  const client = second.connect(second.cold('public', release));
+  assert.equal(await client.link(), 'verified');
+  assert.equal(await second.live.carrier('inbound'), hangup);
+  await second.arm();
+  await second.live.dial();
+  assert.equal((await second.live.incoming(second.live.render())).status, 204);
+  await second.live.screen();
+  assert.equal(await client.stop(), 'restoration_pending');
+  assert.equal(f.count('request'), 1);
+  assert.equal(f.count('notification'), 0);
+});
 
 test('a cold authorization read and delayed POST body cannot make an early digit timely', async () => {
   const { live, connect, cold, state, arm } = setup(undefined, undefined, 'https://authority.example.invalid');

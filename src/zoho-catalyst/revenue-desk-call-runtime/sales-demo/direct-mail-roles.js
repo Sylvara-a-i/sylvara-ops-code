@@ -33,7 +33,11 @@ function bindMailRole(settings, dependencies) {
     ...(listener && !offline ? ['origin'] : [])]);
   const { effects, keySecret, mailFrom, qaMailbox, now, timeoutMs, mode = 'alias' } = settings;
   const { projectId } = effects;
-  check(['alias', 'dedicated'].includes(mode) && names.length <= 1);
+  const qualification = mode === 'qualification';
+  // This release can only display an independently read request. It may
+  // never be given a sender, mailbox, receipt listener or inbox reader.
+  if (qualification) check(!name && mailFrom === undefined && qaMailbox === undefined);
+  else check(['alias', 'dedicated'].includes(mode) && names.length <= 1);
   if (!name || listener) check(isAliasEffects(effects, listener) && (!listener || mode === 'alias'));
   else if (name === 'submit') check(typeof effects.claimNotification === 'function');
   else check(mode === 'dedicated' && typeof effects.reserveInboxCheck === 'function');
@@ -43,7 +47,7 @@ function bindMailRole(settings, dependencies) {
   if (offline) {
     pin(dependencies, ['offline']);
     check(dependencies.offline === true && !process.env.X_ZOHO_CATALYST_ENVIRONMENT
-      && [mailFrom, qaMailbox].every(address => address.endsWith('.invalid'))
+      && (qualification || [mailFrom, qaMailbox].every(address => address.endsWith('.invalid')))
       && (!name || typeof role === 'function'));
     client = name && { [name]: role };
   } else if (name === 'submit') {

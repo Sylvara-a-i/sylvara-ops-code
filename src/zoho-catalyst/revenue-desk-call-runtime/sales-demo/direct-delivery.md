@@ -35,16 +35,20 @@ Neither path verifies an office acknowledgment or human follow-up.
 
 ## Private Development packages
 
-For a separately approved internal visit, use these two builds for the direct call path. Neither package has an automatic trigger.
+Choose one reviewed Job for the separately approved internal visit.
+Only a delivery visit uses an arrival receiver. No package schedules a Job.
 Keep the historical call packages off this visit. Use the same reviewed
 source as the [operator](direct-operator.md) and [authority](../direct-voice/development-authority.md).
 
 | Build choice | Deployment target | Allowed capability |
 | --- | --- | --- |
+| [demo_direct_probe](development-job/direct-probe-entry.js) | `demo_direct_settle` | Check both carrier Calls, verify closure and preserve one request without a Mail client. |
 | [demo_direct_settle](development-job/direct-settle-entry.js) | Dedicated Function Job of that name | Read the original two carrier Calls, verify closure, preserve one request and attempt one approved alias submission. |
 | [demo_direct_arrival](development-direct-arrival-entry.js) | `demo_mail` on its enrolled arrival path | Authenticate the narrow signed event and read back the matching receipt. No send, registration, mailbox or carrier client. |
 
-These are independent roles. The arrival package replaces a receiver at
+The two alternative Job builds share **one** mount and the same single-use
+settlement ledger. Never install both or replace an active Job. The arrival
+package replaces a receiver at
 the **same** mount. It must never run alongside registration, the challenge
 or the older receiver. Identify the installed archive, route, signing
 enrollment, all consumers and a verified restoration path first. If the
@@ -57,6 +61,10 @@ binding, reviewed private module and unused output under the checkout's
 ignored `.codex-tmp`. No private settings belong in the command line.
 
 ```powershell
+# Phone qualification only
+python -B scripts/build-demo-job.py --worker demo_direct_probe --binding $probeBinding --output $probeZip
+
+# Separate delivery visit only
 python -B scripts/build-demo-job.py --worker demo_direct_settle --binding $jobBinding --output $jobZip
 python -B scripts/build-demo-job.py --worker demo_direct_arrival --binding $arrivalBinding --output $arrivalZip
 ```
@@ -69,16 +77,48 @@ inputs against the commit, checks the private file and smoke-tests the
 public package before adding private material. It cannot establish
 provider permissions or verify native delivery.
 
-Both modules resolve one exact release, selector, approved business and
+All private modules resolve one exact release, selector, approved business and
 policy fingerprints. They must supply the original visit and effect
 readers with separate restricted identities, plus independent current
 approval, spoken correction and connected-time evidence. Never hand the
 resolver invocation credentials or select a visit using incoming fields,
 a timestamp, the current screen or a fallback company.
 
+### Phone qualification without Mail
+
+Prove the call path with a separately approved synthetic call. Keep the
+same operator, carrier, supervisor, consent, screening, independent evidence,
+running Job checks and Stop procedure. This build does not grant authority
+to place a call, incur usage, install a function or contact anyone.
+
+1. Bind `mode: 'qualification'` in the private authority's `initial` and
+   operator's `resolveDisplay` result. Omit both `mailFrom` and `qaMailbox`
+   on that display. The release seal includes the mode. Pin that exact
+   release to the operator control, Live supervisor, approval and Job.
+2. Select only the probe archive. Its private module exports a synchronous
+   `resolveProbe()`. Return the frozen settings of the
+   [shared Job](development-job/direct-settle-worker.js) without `mail` or a
+   mode field. Keep the sender, receiver, Mail grants and connection out of
+   this release. Inspect the installed archive and the actual permissions.
+3. Leave both Job switches unset by default. With separate approval, set
+   only `SYLVARA_DIRECT_PROBE` to `enabled`. Confirm Link, then one immediate
+   `settle_visit` execution on `demo_direct_settle`. Use zero retries and
+   no callback. Include the original reservation, bounded polling, effect
+   reads and inserts, four authority checks, four executing Job reads and
+   two terminal Call reads in the approved budget.
+4. Verify one independently confirmed corrected request and no notification,
+   submission, inbox, receipt or office activity. The display must show
+   **Not sent**. Treat conflicting or unavailable evidence as a hold.
+   Neither a successful Job nor this view proves mailbox delivery.
+5. Stop, independently confirm both legs ended and verify restoration.
+   Reconcile the original execution and stored effects before withdrawing
+   the private settings. A later delivery test requires a fresh, separately
+   approved visit, Link, release, Job and call. Never add Mail to this one.
+
 ### One settlement
 
-Require the frozen `resolveSettlement()` result described by the Job
+For delivery, leave `SYLVARA_DIRECT_PROBE` unset. Require the frozen
+`resolveSettlement()` result described by the Job
 entry. Bind the scheduler pool, function ID, unique Job name, visit window,
 read-only carrier role and original Mail approval. The Job creates its
 own scheduler, effect writer and managed Mail clients from the verified

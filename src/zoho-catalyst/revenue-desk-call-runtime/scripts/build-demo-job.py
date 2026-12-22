@@ -133,6 +133,8 @@ DIRECT_DISPLAY = "sales-demo/private-visit-display.js"
 DIRECT_CONTROL = "sales-demo/private-visit-control.js"
 DIRECT_SETTLE = "demo_direct_settle"
 DIRECT_SETTLE_ENTRY = "sales-demo/development-job/direct-settle-entry.js"
+DIRECT_PROBE = "demo_direct_probe"
+DIRECT_PROBE_ENTRY = "sales-demo/development-job/direct-probe-entry.js"
 DIRECT_ARRIVAL = "demo_direct_arrival"
 DIRECT_ARRIVAL_ENTRY = "sales-demo/development-direct-arrival-entry.js"
 AUTHORITY_TARGETS = ("demo_direct_carrier", "demo_direct_control", "demo_direct_link")
@@ -175,6 +177,7 @@ DIRECT_SEPARATE = {
         "sales-demo/direct-mail-roles.js": MAIL_CALLBACK_IMPORTS + MAIL_TRANSPORT_IMPORTS,
     },
     DIRECT_SETTLE_ENTRY: {"sales-demo/direct-mail-roles.js": MAIL_CALLBACK_IMPORTS},
+    DIRECT_PROBE_ENTRY: {"sales-demo/direct-mail-roles.js": MAIL_CALLBACK_IMPORTS + MAIL_TRANSPORT_IMPORTS},
     DIRECT_ARRIVAL_ENTRY: {"sales-demo/direct-mail-roles.js": MAIL_TRANSPORT_IMPORTS},
     AUTHORITY_ENTRY: {
         "sales-demo/direct-mail-roles.js": MAIL_CALLBACK_IMPORTS + MAIL_TRANSPORT_IMPORTS,
@@ -202,10 +205,15 @@ PRIVATE_HOST = "sales-demo/private-worker.js"
 VOICE_SETTINGS = "sales-demo/development-voice-settings.js"
 VISIT_PLAN = "sales-demo/development-visit-plan.js"
 VISIT_ATTEMPT = "sales-demo/development-visit-attempt.js"
-DIRECT_SETTLE_SOURCES = DIRECT_COMMON | {
-    TERMINAL_IDENTITY, VISIT_ATTEMPT, VOICE_MAIL, "sales-demo/zoho-mail.js", "sales-demo/original-notification.js",
-    "catalyst-mail.js", f"{GATEWAY}/lib/catalyst-mail-wire.js", f"{GATEWAY}/lib/zoho-inbox.js",
+# Both alternatives use the same Job identity. Only the delivery archive
+# carries the sender and managed connection transport.
+DIRECT_PROBE_SOURCES = DIRECT_COMMON | {
+    TERMINAL_IDENTITY, VISIT_ATTEMPT, "sales-demo/development-job/direct-settle-worker.js",
     "direct-voice/http-body.js", "direct-voice/terminal-job.js", "direct-voice/twilio-transport.js",
+}
+DIRECT_SETTLE_SOURCES = DIRECT_PROBE_SOURCES | {
+    VOICE_MAIL, "sales-demo/zoho-mail.js", "sales-demo/original-notification.js",
+    "catalyst-mail.js", f"{GATEWAY}/lib/catalyst-mail-wire.js", f"{GATEWAY}/lib/zoho-inbox.js",
 }
 DIRECT_ARRIVAL_SOURCES = DIRECT_COMMON | {
     "sales-demo/alias-arrival.js", "sales-demo/alias-challenge.js", "sales-demo/alias-event.js", f"{GATEWAY}/lib/http.js",
@@ -226,6 +234,7 @@ WORKERS = {
     **VOICE_ENTRIES, **MAIL_ENTRIES,
     **dict.fromkeys(AUTHORITY_TARGETS, (AUTHORITY_ENTRY, AUTHORITY_SOURCES)),
     DIRECT_SETTLE: (DIRECT_SETTLE_ENTRY, DIRECT_SETTLE_SOURCES),
+    DIRECT_PROBE: (DIRECT_PROBE_ENTRY, DIRECT_PROBE_SOURCES),
     "demo_assign_visit": ("sales-demo/development-job/assignment-entry.js",
                           ASSIGNMENT_HOST_SOURCES | {JOB_IDENTITY, TERMINAL_IDENTITY, VISIT_PLAN, VISIT_ATTEMPT}),
 }
@@ -268,7 +277,8 @@ def package_target(operator, progress, enrollment=False, mail_connection=False, 
         sources = library | {entry, PRIVATE_LOADER, INVOCATION_CLIENTS}
         if worker in VOICE_ENTRIES:
             sources.update({VOICE_SETTINGS, VISIT_ATTEMPT})
-        return (ENROLLMENT if worker in MAIL_ENTRIES else worker), entry, None, sources
+        name = ENROLLMENT if worker in MAIL_ENTRIES else worker
+        return (DIRECT_SETTLE if worker == DIRECT_PROBE else name), entry, None, sources
     if linked_operator:
         return OPERATOR, LINKED_ENTRY, "./linked-operator-binding.json", LINKED_SOURCES | {LINKED_ENTRY}
     if reader:
@@ -666,7 +676,8 @@ def package(files, stage, operator=False, progress=False, enrollment=False, mail
              "typeof require('zcatalyst-sdk-node').initialize !== 'function') process.exit(1);")
     if operator or progress or enrollment or mail_connection or reader or linked_operator or worker or direct_operator:
         smoke += f"for (const path of {json.dumps(sorted(TRANSPORT_SDK))}) require(path);"
-    if mail_connection or reader or worker in ("demo_assign_visit", "demo_call_watch", "demo_terminal_check", DIRECT_SETTLE):
+    if mail_connection or reader or worker in (
+            "demo_assign_visit", "demo_call_watch", "demo_terminal_check", DIRECT_SETTLE, DIRECT_PROBE):
         # Both services are loaded lazily. Use the SDK's current job() method.
         smoke += ("if (typeof require('zcatalyst-sdk-node/lib/job-scheduling/index').JobScheduling"
                   ".prototype.job !== 'function' || typeof require('zcatalyst-sdk-node/lib/job-scheduling/job')"
@@ -738,6 +749,7 @@ def main():
         methods = {**dict.fromkeys(AUTHORITY_TARGETS, ("resolveAuthority",)),
                    "demo_assign_visit": ("resolveAssignment",),
                    DIRECT_SETTLE: ("resolveSettlement",),
+                   DIRECT_PROBE: ("resolveProbe",),
                    DIRECT_ARRIVAL: ("resolveDirectArrival",),
                    "demo_mail_challenge": ("currentChallenge", "readCandidate"),
                    "demo_mail_arrival": ("resolveArrival",)}.get(args.worker, ("resolveVoice",))

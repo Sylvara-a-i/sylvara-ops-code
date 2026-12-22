@@ -37,7 +37,8 @@ function directReader(host, resolve, savedLead, verifyHost, manualReview, visitO
     check(target && !types.isProxy(target));
     // Accept only the display role. The resolver receives no request,
     // destination, carrier settings, or credentials from the browser.
-    const names = ['enabled', 'source', 'selector', 'keySecret', 'review', 'mailFrom', 'qaMailbox',
+    const names = ['enabled', 'source', 'selector', 'keySecret', 'review',
+      ...(target.mode === 'qualification' ? [] : ['mailFrom', 'qaMailbox']),
       'reader', 'effects', 'now', 'timeoutMs', 'readApproval', 'readConfirmation',
       ...['selected', 'mode'].filter(name => Object.hasOwn(target, name))];
     fields(target, names);

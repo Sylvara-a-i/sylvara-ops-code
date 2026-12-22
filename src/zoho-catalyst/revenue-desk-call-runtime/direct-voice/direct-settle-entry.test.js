@@ -28,30 +28,31 @@ function load(path, imports, runtime, now) {
   return mod.exports;
 }
 
-function mount(f = fixture()) {
+function mount(f = fixture(), probe = false) {
   const { db, state } = f;
   const { release, accountSid, plan } = directVisit(f.options);
   const { visitKey, opensAt, expiresAt } = plan.route;
   const { enabled, mode, mailFrom, qaMailbox, now, ...assignment } = f.delivery;
   const id = terminalFixture(opensAt, assignment.selector.projectId);
   const { job, env, ready, context } = id.options;
-  env.SYLVARA_DIRECT_SETTLE = 'enabled';
+  env[probe ? 'SYLVARA_DIRECT_PROBE' : 'SYLVARA_DIRECT_SETTLE'] = 'enabled';
   const runtime = { env, versions: { node: '24.24.0' } };
   for (const row of [id.meta, id.scheduler]) row.target_details.target_name = 'demo_direct_settle';
   context.closeWithFailure = () => 'held';
   context.closeWithSuccess = () => 'accepted';
   const binding = { projectId: id.binding.projectId, origin: 'https://demo.development.catalystserverless.com',
     sourceRevision: 'a'.repeat(40) };
-  const mail = Object.freeze({ ...mailTarget, mailFrom, qaMailbox, visitKey, opensAt, expiresAt,
+  const mail = probe ? undefined : Object.freeze({ ...mailTarget, mailFrom, qaMailbox, visitKey, opensAt, expiresAt,
     dataCenter: 'US', environment: 'Development', connectionLinkName: 'synthetic_link',
     scope: 'ZohoCatalyst.email.CREATE', retries: 0, senderVerified: true, domainVerified: true, builtIn: true });
   const effectAuditor = { ...db.options.auditor, credential: { ...assignment.reader.credential } };
-  const input = { ...assignment, release, accountSid, effectAuditor, mail, callReader: Object.freeze(hostKeys().reader),
+  const input = { ...assignment, release, accountSid, effectAuditor, ...(probe ? {} : { mail }),
+    callReader: Object.freeze(hostKeys().reader),
     origin: binding.origin, sourceRevision: binding.sourceRevision, job: Object.freeze({ ...id.binding, expiresAt }) };
   const counts = { resolved: 0, clients: 0, reads: 0, grants: 0, posts: 0 };
   const source = { loadPrivateSource(target) {
-    assert.equal(target, 'demo_direct_settle');
-    return { binding, host: { resolveSettlement(...args) {
+    assert.equal(target, probe ? 'demo_direct_probe' : 'demo_direct_settle');
+    return { binding, host: { [probe ? 'resolveProbe' : 'resolveSettlement'](...args) {
       assert.equal(args.length, 0);
       counts.resolved++;
       return Object.freeze({ ...input });
@@ -61,7 +62,7 @@ function mount(f = fixture()) {
   scheduler.config.projectKey = 'synthetic';
   const admin = { config: { ...scheduler.config }, authenticateRequest: assert.fail };
   const writer = { ...admin, credential: { ...scheduler.credential }, datastore: assert.fail };
-  const sender = { ...admin, credential: { ...scheduler.credential }, connections: () => ({
+  const sender = probe ? undefined : { ...admin, credential: { ...scheduler.credential }, connections: () => ({
     async getConnectionCredentials(name) {
       counts.grants++;
       assert.equal(name, mail.connectionLinkName);
@@ -83,6 +84,27 @@ function mount(f = fixture()) {
       return db.insert(db.options.writer, row);
     }, current);
   } };
+  const worker = load('../sales-demo/development-job/direct-settle-worker', {
+    'zcatalyst-sdk-node': sdk, '../development-private-source': source, '../catalyst-effects': store,
+    './terminal-identity': { createDirectSettlementIdentity: options =>
+      createDirectSettlementIdentity({ ...options, env, ready, now, version: runtime.versions.node }) },
+    '../../direct-voice/visit-context': probe ? require('./visit-context') : mailContext(state, counts, runtime, ready, now),
+    '../../direct-voice/terminal-job': { prepareSettlement(options, reader, notification) {
+      return prepareSettlement(options, reader, notification, (url, init) => {
+        counts.reads++;
+        assert.equal(init.method, 'GET');
+        const call = f.voiceOptions().readCall(url.slice(-39, -5));
+        return Object.defineProperty(Response.json(call), 'url', { value: url });
+      });
+    } },
+  }, runtime, now);
+  const entry = load(probe ? '../sales-demo/development-job/direct-probe-entry'
+    : '../sales-demo/development-job/direct-settle-entry', { './direct-settle-worker': worker }, runtime, now);
+  return { f, runtime, input, counts, writer, sender, id, invoke: () => entry(job, context) };
+}
+
+// The qualification archive omits the Mail transport entirely.
+function mailContext(state, counts, runtime, ready, now) {
   const http = { request(url, init, receive) {
     const req = new EventEmitter();
     req.end = body => {
@@ -102,26 +124,10 @@ function mount(f = fixture()) {
     { 'node:https': http, './catalyst-insert': { developmentSdkReady: ready } }, runtime, now);
   const roles = load('../sales-demo/direct-mail-roles', { './development-mail-transport': transport }, runtime, now);
   const direct = load('../sales-demo/direct-delivery', { './direct-mail-roles': roles }, runtime, now);
-  const visit = load('./visit-context', { '../sales-demo/direct-delivery': direct }, runtime, now);
-  const entry = load('../sales-demo/development-job/direct-settle-entry', {
-    'zcatalyst-sdk-node': sdk, '../development-private-source': source, '../catalyst-effects': store,
-    './terminal-identity': { createDirectSettlementIdentity: options =>
-      createDirectSettlementIdentity({ ...options, env, ready, now, version: runtime.versions.node }) },
-    '../../direct-voice/visit-context': visit,
-    '../../direct-voice/terminal-job': { prepareSettlement(options, reader, notification) {
-      return prepareSettlement(options, reader, notification, (url, init) => {
-        counts.reads++;
-        assert.equal(init.method, 'GET');
-        const call = f.voiceOptions().readCall(url.slice(-39, -5));
-        return Object.defineProperty(Response.json(call), 'url', { value: url });
-      });
-    } },
-  }, runtime, now);
-  return { f, runtime, input, counts, writer, sender, id, invoke: () => entry(job, context) };
+  return load('./visit-context', { '../sales-demo/direct-delivery': direct }, runtime, now);
 }
 
-async function completed() {
-  const f = fixture();
+async function completed(f = fixture()) {
   await f.corrected();
   await f.close();
   await f.hangup();
@@ -141,9 +147,66 @@ test('the dedicated handler spends one Job and sends only the independently conf
   assert.equal(f.count('alias_arrival'), 0);
 });
 
+test('phone qualification stores the corrected request once without a Mail client or notification', async () => {
+  const f = await completed(fixture('a', undefined, { mode: 'qualification' }));
+  const { counts, id, input, invoke, sender } = mount(f, true);
+  assert.equal(Object.hasOwn(input, 'mail'), false);
+  assert.equal(Object.hasOwn(input, 'mode'), false);
+  assert.equal(sender, undefined);
+  assert.equal(await invoke(), 'accepted');
+  assert.equal(id.state.reads.length, 4);
+  assert.deepEqual(counts, { resolved: 1, clients: 2, reads: 2, grants: 0, posts: 0 });
+  assert.equal(await invoke(), 'held');
+  assert.equal(counts.resolved, 1);
+  const cold = mount(f, true);
+  assert.equal(await cold.invoke(), 'held');
+  assert.equal(cold.counts.reads + cold.counts.grants + cold.counts.posts, 0);
+  assert.equal(f.count('request'), 1);
+  const saved = [...f.db.rows.values()].find(row => row.KIND === 'request');
+  const request = JSON.parse(saved.CONTENT);
+  assert.equal(request.callbackNumber, finalNumber);
+  assert.equal(request.callbackConfirmed, true);
+  assert.ok(!saved.CONTENT.includes(disputed));
+  for (const kind of ['notification', 'submission', 'alias_arrival', 'inbox']) assert.equal(f.count(kind), 0);
+  assert.equal(f.state.messages.length, 0);
+});
+
+test('qualification cannot confirm success when the independent no-send read is unavailable', async () => {
+  const f = await completed(fixture('a', undefined, { mode: 'qualification' }));
+  const visit = mount(f, true);
+  f.db.state.outcomesUnavailable = true;
+  assert.equal(await visit.invoke(), 'held');
+  assert.equal(f.count('request'), 1);
+  f.db.state.outcomesUnavailable = false;
+  assert.equal(await mount(f, true).invoke(), 'held');
+  assert.equal(f.count('notification'), 0);
+});
+
+test('qualification rejects delivery releases, Mail settings and conflicting or inactive enables', async () => {
+  const f = await completed(fixture('a', undefined, { mode: 'qualification' }));
+  for (const change of [
+    m => { delete m.runtime.env.SYLVARA_DIRECT_PROBE; },
+    m => { m.runtime.env.SYLVARA_DIRECT_PROBE = 'true'; },
+    m => { m.runtime.env.SYLVARA_DIRECT_SETTLE = 'enabled'; },
+    m => { m.runtime.env.X_ZOHO_CATALYST_ENVIRONMENT = 'Production'; },
+    m => { m.input.release = directVisit({ ...f.options, mode: 'alias' }).release; },
+    m => { m.input.mail = Object.freeze({ ...mailTarget }); },
+    m => { m.input.mode = 'qualification'; },
+  ]) {
+    const m = mount(f, true);
+    change(m);
+    const initial = f.db.rows.size;
+    assert.equal(await m.invoke(), 'held');
+    assert.equal(m.counts.clients + m.counts.reads + m.counts.grants + m.counts.posts, 0);
+    assert.equal(f.db.rows.size, initial);
+  }
+});
+
 test('disabled, local, stale or legacy Job settings cannot select a direct visit', async () => {
   for (const change of [
     m => { delete m.runtime.env.SYLVARA_DIRECT_SETTLE; },
+    m => { m.runtime.env.SYLVARA_DIRECT_PROBE = 'enabled'; },
+    m => { m.input.release = directVisit({ ...m.f.options, mode: 'qualification' }).release; },
     m => { m.runtime.env.X_ZOHO_CATALYST_ENVIRONMENT = 'Production'; },
     m => { m.runtime.versions.node = '24.19.0'; },
     m => { m.runtime.env.X_ZOHO_CATALYST_IS_LOCAL = 'true'; },

@@ -143,6 +143,12 @@ from the original pair. Never repair an ambiguous write with a second Link.
 
 ## Check readiness after Link
 
+For a [phone-only qualification](../sales-demo/direct-delivery.md#phone-qualification-without-mail),
+pin `mode: 'qualification'` on the original private binding and preserve
+it on any predecessor. Omit that field on an alias delivery visit. Changing
+the purpose requires a new signed visit. Verify which Job build is installed
+independently of scheduler status.
+
 After Link and before opening the line, verify the running settlement Job,
 its remaining execution time and its independently readable reservation.
 The authority checks the same reservation, execution and scheduler policy

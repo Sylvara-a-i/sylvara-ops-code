@@ -95,7 +95,8 @@ function entry(binding, projectId, invocation) {
   runtime();
   exact(binding, ['release', 'selector', 'source', 'selected', 'policy', 'carrier', 'keySecret', 'webhookSecret',
     'keys', 'link', 'operatorLink', 'timeoutMs', 'reader', 'effectAuditor', 'assignmentWriter', 'effectWriter',
-    'readApproval', 'suspendVisit', 'readConfirmation', 'settlementJob', 'readSettlement']);
+    'readApproval', 'suspendVisit', 'readConfirmation', 'settlementJob', 'readSettlement',
+    ...(binding?.mode === 'qualification' ? ['mode'] : [])]);
   const { release, timeoutMs, keySecret, webhookSecret, keys, assignmentWriter } = binding;
   check(Object.isFrozen(binding) && binding.selector.projectId === projectId && Number.isSafeInteger(timeoutMs)
     && timeoutMs > 0 && timeoutMs <= 5000);
@@ -113,7 +114,7 @@ function entry(binding, projectId, invocation) {
     selector: binding.selector, source: binding.source, selected: binding.selected,
     policy: binding.policy, carrier: binding.carrier,
   });
-  const settings = { selector, source, selected, keySecret, mode: 'alias' };
+  const settings = { selector, source, selected, keySecret, mode: binding.mode ?? 'alias' };
   const visit = directVisit({ ...settings, policy, carrier });
   check(visit.release === release);
   const { reader, effects, current } = storage(binding, projectId, invocation);
