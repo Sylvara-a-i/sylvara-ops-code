@@ -163,9 +163,11 @@ Each transition requires a distinct event key and semantic fingerprint.
 explicit paid activation, historical company, location, configuration, terms,
 subscription and allowance period. Supply a dedicated local Node SQLite database
 and preserve it across reviews. Leave older ledgers missing location ownership,
-activation history, the cancellation register or invoice customer evidence
-intact for independent reconciliation. Never backfill them from a later
-snapshot. Keep databases and journals outside Git.
+activation history, the cancellation register, invoice customer evidence or
+the per-revision `usage_history.owner_binding` intact for independent
+reconciliation. Never infer earlier ownership from current reservations or
+backfill these records from a later snapshot. Keep databases and journals
+outside Git.
 
 - Supply the same scoped entry evidence used for prior acceptance in
   `snapshot.entry`. Match its kind and evidence key to `service.origin` and
@@ -196,6 +198,11 @@ snapshot. Keep databases and journals outside Git.
   month. Recheck the same match on replay, void and replacement. A fresh
   invoice identifier cannot establish ownership. Retain only the scoped
   digest. A lost response carries no confirmed customer or provider keys.
+- Before accepting any invoice observation, recheck the allowance and original
+  session against the ownership digest on every revision of that usage item.
+  SMS has no voice session. A shared void also requires all linked owners to
+  match. If an owner is missing or changed, preserve the prior invoice history
+  and leave any proposed provider and invoice keys unclaimed.
 - A verified cancellation survives incomplete usage and a restart. It binds
   the original subscription and activation. Keep partially covered periods
   and later allowances or invoice observations on hold. Review corrections

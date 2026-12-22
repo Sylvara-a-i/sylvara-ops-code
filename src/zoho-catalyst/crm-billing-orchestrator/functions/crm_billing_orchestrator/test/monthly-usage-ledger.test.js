@@ -319,6 +319,28 @@ test("a shared void holds every linked line through reopen until one replacement
   assert.equal(verified.uniqueItems, 2);
 });
 
+test("an SMS correction cannot clear a shared void after the voice line loses its session", t => {
+  for (const replay of [false, true]) {
+    const { db, reviewMonth, observeInvoice } = setup(t);
+    assert.equal(reviewMonth(month()).added, 2);
+    for (const line of [smsInvoice, invoice]) {
+      assert.equal(observeInvoice(line(1, "invoiced", "first")).state, "invoiced");
+    }
+    for (const line of [smsInvoice, invoice]) {
+      assert.equal(observeInvoice(line(2, "void_pending", "first")).state, "void_pending");
+    }
+    assert.equal(observeInvoice(invoice(3, "corrected", "second")).state, "corrected");
+    const replacement = smsInvoice(3, "corrected", "second");
+    if (replay) assert.equal(observeInvoice(replacement).status, "pending_invoice_review");
+    db.exec("DELETE FROM session_owners");
+    const before = db.prepare("SELECT * FROM invoice_history").all();
+    const reopened = createMonthlyUsageLedger(db, owner);
+    hold(reopened.observeInvoice(smsInvoice(2, "void_pending", "first")), "session_owner_conflict");
+    hold(reopened.observeInvoice(replacement), "session_owner_conflict");
+    assert.deepEqual(db.prepare("SELECT * FROM invoice_history").all(), before);
+  }
+});
+
 test("retired invoices reject new links before and after replacement without holding unrelated usage", t => {
   const { reviewMonth, observeInvoice } = setup(t);
   const batch = month();
@@ -725,6 +747,65 @@ test("an earlier invoice customer conflict cannot be hidden by a later matching 
   hold(reopened.observeInvoice(linked), "invoice_customer_conflict");
   hold(reopened.observeInvoice(invoice(4, "void_pending", "original")), "invoice_customer_conflict");
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM invoice_history").get().n, 3);
+});
+
+test("invoice observation, replay and void cannot adopt missing or changed usage owners", t => {
+  for (const [sql, reason] of [
+    ["DELETE FROM session_owners", "session_owner_conflict"],
+    ["UPDATE session_owners SET session = lower(hex(zeroblob(32)))", "usage_owner_conflict"],
+    ["DELETE FROM allowance_owners", "allowance_owner_conflict"],
+    ["UPDATE allowance_owners SET deployment = 'other'", "allowance_owner_conflict"],
+    ["UPDATE allowance_owners SET reference = lower(hex(zeroblob(32)))", "usage_owner_conflict"]
+  ]) {
+    for (const linked of [false, true]) {
+      const { db, reviewMonth, observeInvoice } = setup(t);
+      assert.equal(reviewMonth(month()).added, 2);
+      const original = invoice(1, "invoiced", "original");
+      if (linked) assert.equal(observeInvoice(original).state, "invoiced");
+      db.exec(sql);
+      const reopened = createMonthlyUsageLedger(db, owner);
+      const before = db.prepare("SELECT total_changes() AS changes").get();
+      hold(reopened.observeInvoice(original), reason);
+      if (linked) hold(reopened.observeInvoice(invoice(2, "void_pending", "original")), reason);
+      else hold(reopened.observeInvoice(invoice(1, "lost_response")), reason);
+      if (sql.includes("allowance_owners")) {
+        hold(reopened.observeInvoice(smsInvoice(1, "invoiced", "other")), reason);
+      }
+      assert.deepEqual(db.prepare("SELECT total_changes() AS changes").get(), before);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM invoice_history").get().n, Number(linked));
+    }
+  }
+});
+
+test("a correction cannot conceal an older ownership conflict from invoice replay or void", t => {
+  const { db, reviewMonth, observeInvoice } = setup(t);
+  assert.equal(reviewMonth(month()).added, 2);
+  const original = invoice(1, "invoiced", "original");
+  assert.equal(observeInvoice(original).state, "invoiced");
+  const amended = correction();
+  amended.observedAtMs = original.observedAtMs + 1;
+  assert.equal(reviewMonth(amended).corrected, 1);
+  assert.equal(observeInvoice(original).duplicate, true);
+  db.exec(`UPDATE usage_history SET owner_binding = (SELECT owner_binding FROM usage_history WHERE kind = 'sms')
+    WHERE kind = 'voice' AND version = 1`);
+  const reopened = createMonthlyUsageLedger(db, owner);
+  hold(reopened.observeInvoice(original), "usage_owner_conflict");
+  hold(reopened.observeInvoice(invoice(2, "void_pending", "original")), "usage_owner_conflict");
+  hold(reopened.reviewMonth(amended), "usage_owner_conflict");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM invoice_history").get().n, 1);
+});
+
+test("an old ledger cannot infer missing usage ownership from the current reservations", t => {
+  const { db, reviewMonth, observeInvoice } = setup(t);
+  assert.equal(reviewMonth(month()).added, 2);
+  assert.equal(observeInvoice(invoice(1, "invoiced", "original")).state, "invoiced");
+  db.exec("ALTER TABLE usage_history DROP COLUMN owner_binding");
+  const schema = db.prepare("PRAGMA table_info(usage_history)").all();
+  const rows = db.prepare("SELECT * FROM usage_history").all();
+  assert.throws(() => createMonthlyUsageLedger(db, owner), /independent ownership reconciliation/);
+  assert.deepEqual(db.prepare("PRAGMA table_info(usage_history)").all(), schema);
+  assert.deepEqual(db.prepare("SELECT * FROM usage_history").all(), rows);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM invoice_history").get().n, 1);
 });
 
 test("a missing or conflicting allowance owner cannot be silently recreated on replay", t => {
