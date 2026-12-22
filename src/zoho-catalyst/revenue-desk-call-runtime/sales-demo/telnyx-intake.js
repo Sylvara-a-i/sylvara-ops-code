@@ -55,18 +55,24 @@ function prepareIntake(input) {
   const name = displayName(line(input.caller_name, 96), 'caller');
   const requested = line(input.service, 48);
   const zip = line(input.zip, 5);
-  const clean = (value, maximum) => {
-    const text = line(value, maximum).normalize('NFKC');
+  const clean = (value, maximum, addressZip) => {
+    let text = line(value, maximum).normalize('NFKC');
     screenText(text);
+    if (addressZip !== undefined) {
+      check(zipPattern.test(addressZip) && text.endsWith(' ' + addressZip));
+      // A short, labelled unit and the ZIP can look like one local phone
+      // number. Separate only that suffix before masking the whole address.
+      text = text.replace(/ (?:apt\.?|apartment|unit|suite) [0-9]{2,4}(?= [0-9]{5}$)/i, '$&,');
+    }
     const result = withoutNumbers(text);
     check(/\p{L}/u.test(result.replaceAll('[number removed]', '')) && result.length <= maximum);
     return result;
   };
-  const address = clean(input.service_address, 200);
+  const address = clean(input.service_address, 200, zip);
   screenText(name);
   screenText(requested);
   check(!/\p{Nd}/u.test(name)
-    && servicePattern.test(requested) && zipPattern.test(zip) && address.endsWith(' ' + zip));
+    && servicePattern.test(requested) && address.endsWith(' ' + zip));
   const details = normalizedIntake({ issue: clean(input.issue, 240), serviceAddress: address,
     callbackNumber: input.callback_number });
   const { customer_type: customerType, urgency, requested_action: requestedAction } = input;
