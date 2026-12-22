@@ -45,7 +45,7 @@ test('the branded operator links exactly one visit and stops its original call a
   const owner = createVisitOwner({ enabled: true, visits: [{ assignment: options, voice }] }, offline);
   const { client, selector, packets, resolutions } = channel(Object.freeze({ ...options.selector }), owner);
   const remote = client();
-  assert.deepEqual(Object.keys(remote).sort(), ['assign', 'stop']);
+  assert.deepEqual(Object.keys(remote).sort(), ['assign', 'inspect', 'stop']);
   assert.ok(Object.isFrozen(remote) && isOperatorClient(remote));
   for (const value of [owner, { ...remote }, new Proxy(remote, {}), null]) assert.equal(isOperatorClient(value), false);
   state.approval = false;
@@ -102,7 +102,7 @@ test('Live and operator receivers reject the other role even with a correctly ad
   for (const action of ['admission', 'accept', 'stop', 'retire', 'handoff', 'tool']) {
     assert.equal((await handle(request(action))).status, 403);
   }
-  for (const action of ['assignVisit', 'stopVisit']) {
+  for (const action of ['assignVisit', 'inspectVisit', 'stopVisit']) {
     assert.equal((await live(request(action))).status, 403);
     assert.equal((await handle(request(action, selector, hex()))).status, 403);
     for (const change of [{ revision: hex() }, { projectId: '102' }, { operator: hex() }, { operation: 'accept' }]) {
@@ -121,10 +121,11 @@ test('a lost reply or a status from another operation grants no confirmation and
   assert.equal(await lost.assign(selector, signal()), 'held');
   assert.equal(await lost.stop(selector, signal()), 'stop_unconfirmed');
   assert.deepEqual(calls, ['assign', 'stop']);
-  for (const status of ['prepared', 'restoration_pending', 'ok', 'stop']) {
+  for (const status of ['prepared', 'restoration_pending', 'ok', 'stop', 'job_observed']) {
     const remote = client({}, (url, init) => delivered(url,
       Response.json({ version: 1, requestId: JSON.parse(init.body).requestId, status })));
     if (status !== 'prepared') assert.equal(await remote.assign(selector, signal()), 'held');
+    if (status !== 'job_observed') assert.equal(await remote.inspect(selector, signal()), 'job_unconfirmed');
     if (status !== 'restoration_pending') assert.equal(await remote.stop(selector, signal()), 'stop_unconfirmed');
   }
 });

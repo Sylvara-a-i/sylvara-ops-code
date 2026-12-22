@@ -38,6 +38,18 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     return call;
   }
 
+  // A private tablet observation can corroborate a running Job only. It
+  // must neither create a reservation nor grant a subsequent admission.
+  async function inspectSettlement(signal) {
+    check(typeof readRunningSettlement === 'function');
+    await guard.verify(signal);
+    check(await original(true) === null);
+    await requireSettlement(signal);
+    await guard.verify(signal);
+    check(await original(true) === null);
+    guard.current(signal);
+  }
+
   const terminalEvents = ['ended', 'hangup', 'bridged', 'terminal'];
   async function status(callKey, signal, observe = []) {
     await guard.verify(signal);
@@ -373,7 +385,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     return hangup;
   }
 
-  return Object.freeze({ handle, original, admitted, match, authorizeAccept, open, active, observation, stop,
+  return Object.freeze({ handle, original, inspectSettlement, admitted, match, authorizeAccept, open, active, observation, stop,
     parentEnd, childEnd, parentClosed });
 }
 

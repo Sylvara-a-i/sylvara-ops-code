@@ -60,7 +60,8 @@ function createOperatorClient(options, dependencies) {
     };
   }
 
-  const client = Object.freeze({ assign: command('assignVisit', 'held'), stop: command('stopVisit', 'stop_unconfirmed') });
+  const client = Object.freeze({ assign: command('assignVisit', 'held'),
+    inspect: command('inspectVisit', 'job_unconfirmed'), stop: command('stopVisit', 'stop_unconfirmed') });
   clients.add(client);
   return client;
 }
@@ -73,12 +74,13 @@ function isOperatorClient(value) {
  * still targets that owner after the tablet journal has moved forward. */
 function createOperatorReceiver(options, selector, owner) {
   const expected = pin(selector);
-  exact(owner, ['assign', 'stop']);
-  const { assign, stop } = owner;
+  exact(owner, Object.hasOwn(owner, 'inspect') ? ['assign', 'inspect', 'stop'] : ['assign', 'stop']);
+  const { assign, inspect, stop } = owner;
   check(typeof assign === 'function' && typeof stop === 'function');
   return createVisitReceiver(options, async (action, payload, signal) => {
     check(same(pin(payload), expected));
     if (action === 'stopVisit') return stop(expected, signal);
+    if (action === 'inspectVisit') return typeof inspect === 'function' ? inspect(expected, signal) : 'job_unconfirmed';
     check(action === 'assignVisit');
     const result = await assign(expected, signal);
     return result === 'held' ? 'assignment_held' : result;

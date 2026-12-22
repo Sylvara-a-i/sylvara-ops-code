@@ -565,6 +565,7 @@ function tabletBase(basePath) {
 // host. Never fall back from an empty visit to a standalone synthetic record.
 function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, assignProof, displayRef, checkRef, receiptRef, visitPaths, refreshOnly,
   assignmentPath = visitPaths?.request, managePath = visitPaths?.prepare, hasReader, visit, closed, request,
+  serviceProof, serviceCheckedAt,
   delivery, notice, setupMs, hangupAt, pendingHangupAt, assignment, linkedUntil, visitRevision, previousRevision,
   leadReview, leadDefaults, leadProof, leadUntil, leadRef, reviewPath, serviceChoices, now = Date.now() }) {
   const review = page === 'lead-review';
@@ -634,6 +635,13 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
     const link = typeof displayRef === 'string' && /^[0-9a-f]{64}$/.test(displayRef)
       ? `<a class="button" href="${base}/display/${displayRef}">Clean display</a>` : '';
     const practice = display && !request && assignment === 'unassigned';
+    const inspect = page === 'request' && refreshOnly && !request && assignment === 'waiting'
+      && pendingHangupAt === undefined && /^[a-f0-9]{64}$/.test(serviceProof);
+    const service = inspect ? `<form method="post" action="${base}/check-service">${proofField(serviceProof)}
+      <button type="submit">Check request service</button></form>` : '';
+    if (inspect && instant(serviceCheckedAt) && serviceCheckedAt <= now) {
+      notice = `Request service was running for this visit when checked ${time(serviceCheckedAt)}. ` + notice;
+    }
     const assign = page === 'request' && assignmentUrl && refreshOnly && /^[a-f0-9]{64}$/.test(assignProof)
       ? `<form method="post" action="${base}/assign-call">${proofField(assignProof)}
           <button type="submit">Link approved test line</button></form>` : '';
@@ -648,7 +656,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
         : requestPanel(request, delivery, now, 'Confirmed callback', display && assignment !== 'waiting' ? undefined : assignment, display, pendingMs))
       + (!display && !request && assignment === 'unassigned' ? practiceGuide(visit) : '')
       + (display ? '' : `<div class="actions">${assignmentUrl
-        ? `<a class="button" href="${assignmentUrl}">Check assignment</a>` : ''}${assign}${recheck?.control ?? ''}${link}${continueLead}
+        ? `<a class="button" href="${assignmentUrl}">Check assignment</a>` : ''}${assign}${service}${recheck?.control ?? ''}${link}${continueLead}
         <a href="${manage ?? base + '/prepare'}">Manage visit</a></div>
         <div class="bar"><span class="tag">Visit ends ${escape(time(end))}</span>${stopForm(base, proof)}</div>`);
   } else {

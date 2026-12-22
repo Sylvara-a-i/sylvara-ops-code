@@ -18,6 +18,7 @@ const live = new Map(Array.from(actions, action => [action, statuses]));
 // authenticated packet must belong to the listener's fixed role.
 const visits = new Map([
   ['assignVisit', new Set(['prepared', 'verified', 'assignment_held'])],
+  ['inspectVisit', new Set(['job_observed', 'job_unconfirmed'])],
   ['stopVisit', new Set(['restoration_pending', 'stop_unconfirmed'])],
 ]);
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;

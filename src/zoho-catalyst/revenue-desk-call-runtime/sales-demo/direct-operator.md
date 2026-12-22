@@ -80,8 +80,15 @@ Each exports a frozen object with only the indicated method.
    If that Start closes or expires before Link, keep the line on hold.
    Do not delete its history, issue a second Start as the first, or use
    the practice journal to resume. Reconcile the original before reuse.
-3. Verify a signed **Link approved test line** once, then independently
-   confirm the selected release and both hosts before any authorized call.
+3. Verify a signed **Link approved test line** once. Confirm the approved
+   [Job build](direct-delivery.md#private-development-packages), the single
+   execution and time remaining. On Request, select **Check request service**.
+   This explicit check asks for the original reservation and one fresh
+   scheduler observation. It cannot launch, retry or extend a Job. Verify
+   the selected release, both hosts and the actual line independently
+   before any authorized call. Keep calls paused on an unconfirmed result.
+   A call can end before the greeting without leaving a parent record.
+   Never redial or restart the Job to recover a missing result.
    Test rejection of stale controls, ambiguous Link, interrupted display,
    lost replies, operator replacement and a cold host. Keep the original
    visit for reconciliation. Never repeat a submission to recover a result.

@@ -98,6 +98,10 @@ function directReader(host, resolve, savedLead, verifyHost, manualReview, visitO
   };
   if (manualReview) readResult.takeForReview = (...args) => review.take(...args);
   if (visitOwner) {
+    if (typeof visitOwner.inspect === 'function') readResult.inspect = (selector, signal) => {
+      active();
+      return visitOwner.inspect(selector, signal);
+    };
     readResult.assign = (selector, signal) => {
       active();
       return visitOwner.assign(selector, signal);

@@ -151,6 +151,7 @@ function transitionReceiver(options, active, line, invocation) {
   check(invocation.channel === 'operator' && previousRelease);
   return createOperatorReceiver({ ...active.operatorLink, release: initial.release, now: Date.now }, initial.selector, {
     stop: line.owner.stop,
+    inspect: line.owner.inspect,
     async assign(selector, signal) {
       invocation.requireCurrent();
       const prior = invocation.predecessor;

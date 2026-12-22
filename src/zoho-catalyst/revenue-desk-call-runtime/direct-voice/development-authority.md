@@ -151,6 +151,14 @@ independently of scheduler status.
 
 After Link and before opening the line, verify the running settlement Job,
 its remaining execution time and its independently readable reservation.
+The operator can use **Check request service** for the running observation.
+Budget one additional scheduler read per explicit check of a reserved Job.
+The operator channel checks its existing Link, reservation, original release
+and absence of a caller. It returns only the result. The timestamp marks
+the operator server's response observation. A passed check cannot establish
+the installed build, time left, voice service, actual route or permission to
+call. The display and normal request refresh never start this lookup.
+
 The authority checks the same reservation, execution and scheduler policy
 before playing the greeting, admitting an affirmative keypad choice,
 authorizing Live acceptance and releasing the screened call. Include these

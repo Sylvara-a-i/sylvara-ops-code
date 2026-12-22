@@ -513,10 +513,13 @@ test('private direct checks distinguish a link from the original incoming call a
   const cold = createDirectOperator(host, transport);
   for (const page of [waiting, await open(waiting.refresh, null, cold), await open('/operations')]) {
     assert.match(page.html, /Verify the line and voice service before the first call/);
+    assert.match(page.html, /request service/i);
+    assert.match(page.html, /before the greeting/);
+    assert.match(page.html, /time remaining/);
     assert.match(page.html, /do not redial/i);
     assert.doesNotMatch(page.html, /Call received|Call ended/);
   }
-  const privateDetails = /Call received|voice service|redial|after hangup|Check for request|<form|<nav/i;
+  const privateDetails = /Call received|voice service|request service|redial|after hangup|Check for request|<form|<nav/i;
   assert.doesNotMatch((await open(waiting.display)).html, privateDetails);
   assert.match(await f.post('inbound'), /<Play>/);
   const before = f.db.state.attempts.slice();

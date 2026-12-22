@@ -69,11 +69,11 @@ function mount(source, receive, grant) {
   return state;
 }
 
-function host(started) {
+function host(started, overrides) {
   const target = unassignedVisit('alias', started);
   const { f, options: assignment, offline } = target;
   const group = split(f);
-  const voice = group.authority();
+  const voice = group.authority(overrides);
   const source = tablet('alias', null, false, { ...target, voice });
   const link = { url: 'https://authority.example.invalid/visit',
     credential: randomBytes(32).toString('hex'), timeoutMs: 3000 };
@@ -85,8 +85,92 @@ function host(started) {
   } };
   const receive = createVisitControl(options, deps);
   const grant = { url: link.url, credential: link.credential, release: group.settings.release };
-  return Object.assign(mount(source, receive, grant), { f, grant, group, source, options, deps, inserts: target.inserts });
+  return Object.assign(mount(source, receive, grant), { f, grant, group, source, options, deps, target, inserts: target.inserts });
 }
+
+test('the private service check is explicit, visit-bound and never a signal to place or repeat a call', async () => {
+  let reads = 0;
+  const app = host(undefined, { readRunningSettlement: async () => { reads++; return '77'; } });
+  const { open, actions, f, grant, target, inserts } = app;
+  const endpoint = base + '/check-service';
+  const setup = await open(base + '/request');
+  assert.doesNotMatch(setup.html, /Check request service/);
+  const link = await open(base + '/assign-call', setup.assign);
+  const waiting = await open(link.headers.Location);
+  const inspect = /action="[^"]+\/check-service"[^>]*>[\s\S]*?name="proof" value="([a-f0-9]{64})"/.exec(waiting.html)?.[1];
+  assert.ok(inspect);
+  assert.match(waiting.html, /Check request service/);
+  assert.equal((await open(endpoint)).statusCode, 404);
+  for (const wrong of [waiting.stop, setup.assign, waiting.refresh.split('/').at(-1)]) {
+    assert.equal((await open(endpoint, wrong)).statusCode, 409);
+  }
+  assert.equal((await open(base + '/stop', inspect)).statusCode, 409);
+  assert.doesNotMatch((await open(waiting.display)).html, /request service|do not redial|check-service/i);
+  assert.equal(actions.length, 1);
+  const held = await open(endpoint, inspect);
+  assert.match(held.html, /Request service unconfirmed/);
+  assert.ok(held.stop && held.refresh);
+  assert.equal(reads, 0);
+  const { journal, permit } = target;
+  const attempt = journal.seal('settlement', grant.release, '77');
+  assert.ok(await journal.claim('settlement', permit, attempt, AbortSignal.timeout(2000)));
+  const before = [...f.db.rows];
+  const checked = await open(endpoint, inspect);
+  assert.match(checked.html, /Request service was running for this visit/);
+  assert.match(checked.html, /time remaining/);
+  assert.match(checked.html, /do not redial/i);
+  assert.doesNotMatch(checked.html, /ready to call|ready for a call|routing verified|Received by Sylvara/i);
+  assert.deepEqual([...f.db.rows], before);
+  assert.equal(reads, 1);
+  assert.deepEqual(actions.map(row => row.action), ['assignVisit', 'inspectVisit', 'inspectVisit']);
+  assert.doesNotMatch((await open(waiting.refresh)).html, /was running/);
+  await f.post('inbound');
+  const arrived = await open(endpoint, inspect);
+  assert.match(arrived.html, /Call received\. Do not redial/);
+  assert.doesNotMatch(arrived.html, /check-service|was running/);
+  assert.equal(actions.length, 3);
+  assert.equal(inserts.length, 1);
+  assert.equal(f.state.requests.length + f.state.messages.length, 0);
+  assert.ok(arrived.stop);
+  assert.equal((await open(base + '/stop', arrived.stop)).statusCode, 303);
+  assert.equal((await open(endpoint, inspect)).statusCode, 409);
+  assert.equal(reads, 1);
+});
+
+test('a late service result cannot survive Stop or a failed independent operator check', async () => {
+  for (const closed of [false, true]) {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const { open, f, target, grant, actions } = host(undefined, { async readRunningSettlement() {
+      started.resolve('reading');
+      await release.promise;
+      return '77';
+    } });
+    const link = await open(base + '/assign-call', (await open(base + '/request')).assign);
+    const waiting = await open(link.headers.Location);
+    const inspect = /action="[^"]+\/check-service"[^>]*>[\s\S]*?name="proof" value="([a-f0-9]{64})"/.exec(waiting.html)?.[1];
+    const { journal, permit } = target;
+    assert.ok(await journal.claim('settlement', permit, journal.seal('settlement', grant.release, '77'),
+      AbortSignal.timeout(2000)));
+    const pending = open(base + '/check-service', inspect);
+    try {
+      assert.equal(await Promise.race([started.promise, pending]), 'reading');
+      if (closed) assert.equal((await open(base + '/stop', waiting.stop)).statusCode, 303);
+      else f.state.approval = false;
+    } finally { release.resolve(); }
+    const result = await pending;
+    assert.doesNotMatch(result.html, /was running|check-service|Confirmed callback/);
+    if (closed) {
+      assert.equal(result.statusCode, 409);
+      assert.doesNotMatch(result.html, /Harbor Plumbing/);
+    } else {
+      assert.match(result.html, /on hold/);
+      assert.ok(result.stop);
+    }
+    assert.equal(actions.filter(row => row.action === 'inspectVisit').length, 1);
+    assert.equal(f.state.requests.length + f.state.messages.length, 0);
+  }
+});
 
 test('a phone-only operator shows one corrected request without any Mail approval or receipt', async () => {
   const source = tablet('qualification');

@@ -44,11 +44,15 @@ async function reserve(entry, kind, id, signal) {
   if (entry.channels) entry.channels.confirmed = true;
 }
 
-async function verifyChannel(entry) {
+async function checkChannel(entry) {
   const { journal, visit } = entry.scope;
   const prior = entry.previousRelease;
   const proof = prior ? await journal.read('line_successor', prior) : await journal.read('line_initial', visit.release);
   check(same(proof, channelProof(entry)));
+}
+
+async function verifyChannel(entry) {
+  await checkChannel(entry);
   entry.channels.confirmed = true;
 }
 
@@ -119,6 +123,17 @@ function bindEntry(entry, bind, initial, previousRelease) {
   // A cold process cannot mount a successor as its first visit. Only a
   // verified advance supplies that grant. Stop remains independent of Start.
   const bound = Object.freeze({
+    inspect(value, external, ...extra) {
+      if (extra.length || !(external instanceof AbortSignal) || !same(value, selector)) return 'job_unconfirmed';
+      return within(async signal => {
+        // An inspection must never reserve, confirm or advance a channel.
+        check(!channels.canceled);
+        await checkChannel(configured);
+        await scope.carrier.inspectSettlement(signal);
+        check(!channels.canceled);
+        return 'job_observed';
+      }, 'job_unconfirmed', external);
+    },
     assign(value, external, ...extra) {
       if (extra.length || !(external instanceof AbortSignal) || !same(value, selector)) return Promise.resolve('held');
       return within(async signal => {
@@ -179,6 +194,7 @@ function createDemoLine(options, bind) {
   }
   const owner = Object.freeze({
     assign: (...args) => current.owner.assign(...args),
+    ...(current.operatorHandle && { inspect: (...args) => current.owner.inspect(...args) }),
     stop: (...args) => current.owner.stop(...args),
   });
 
