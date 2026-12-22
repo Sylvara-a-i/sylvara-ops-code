@@ -1,7 +1,40 @@
 # Free-test preparation and operator walkthrough
 
-Owner: Sylvara operator (Gabriel). Updated: 2026-12-15. Status: pre-call preparation;
-not a customer launch, provider change, or spending authorization.
+Sylvara operator Gabriel owns this pre-call checklist. Updated 2026-12-21.
+It grants no authority to launch, change a provider or spend money.
+
+## Internal phone qualification
+
+Keep the practice app available and all live routes off. Use revision 2 of
+the [release criteria](../../../docs/product/free-revenue-leak-test-release-contract.md#first-release-acceptance).
+Older Telnyx and Retell instructions apply only to their original evidence.
+
+1. Before any paid or hosted step, verify the exact isolated project,
+   carrier account, authorized caller, approved media, private processing
+   terms, costs and attempt limits. Verify the alternative and independent
+   readers. Suppress recording, production effects and alternate senders.
+2. Under separate approval, bind one plumbing visit to one controlled line.
+   Authenticate Twilio, play the entire disclosure and open a new keypad
+   step. A single 1 continues. A single 0 takes the approved alternative.
+   End on silence, extra input, stale approval, withdrawal or missing proof.
+3. Verify encrypted SIP and the signed OpenAI event against the active
+   carrier legs and single-use visit. Prove the caller stays isolated until
+   the correct policy and model are confirmed. Hold on disagreement.
+4. Correct the callback, close both legs and reconcile final usage. Verify
+   one stored request and one Mail owner. Observe the original tablet and
+   independent receipt. A verified alias can show “Received by Sylvara”
+   only. Keep human acknowledgment and follow-up separate.
+5. Rehearse interruption, lost replies, reversed arrivals, overlapping
+   workers, restart, failed delivery, expired access and a second business.
+   Repeat three consecutive normal visits on the actual iPad. Record setup,
+   hangup, display and receipt times privately. Require a separate decision
+   for prospect participation.
+6. On Stop, withdraw admission, isolate outstanding calls and preserve
+   ambiguous effects for review. Check the originating provider against its
+   saved schedule, exceptions, timers and fallback. Keep “Restoration pending”
+   visible and alert the operator until confirmed. Retain the destination
+   while any number still forwards to it. Do not replay a send or switch
+   carriers automatically.
 
 ## Initial assisted release
 

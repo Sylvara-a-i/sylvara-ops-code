@@ -22,15 +22,26 @@ using it. Prior installation receipts describe only the old scope.
   Verify carrier permission before the first agent audio and independently join
   the session, leg, controller and conversation to terminal and intake evidence.
   A transfer also requires independent proof of the bridge and other leg.
-  The disabled Telnyx candidate attaches the assistant only after consent.
-  Preserve historical Retell verification separately. Test expiry while a
-  previously admitted call settles. Show only the current visit on the iPad.
+  In revision 2 the disabled candidate uses Twilio Programmable Voice and
+  GPT-Live 1.2 over encrypted SIP. One shared Render service supervises the
+  session and tools. Catalyst owns assignment, consent, admission, intake,
+  dispatch and reconciliation. The carrier plays the complete notice before
+  a separate single-digit decision. Reject premature or repeated input.
+  Verify both signed sources, live legs and a single-use server assignment.
+  Screen the leg before joining the caller until direct isolation is proven.
+  Neither a physical key-release test nor a routine conference is required.
+  Keep the Telnyx fallback and Retell history disabled. Preserve their
+  original contracts and evidence. Test expiry while a previously admitted
+  call settles. Show only the current visit on the iPad.
 - **v0.5** accepts assisted Route A. Preserve public Route B under historical G1
   and keep public sharing closed. Reuse the original conversion for the
   internal Journey. Require the native signed submission, independent V3
   verification, inactive staging, configuration approval and fresh activation
   readback in order. Qualify After Hours Only first. Test originating-provider
   timing, staff-answer suppression and restoration before adding overflow.
+  Stop must close AI admission immediately. Keep restoration pending until
+  an independent check confirms the original handling. Preserve the signed
+  report destination and window through the full test and private handoff.
 - **v1.0** accepts a reviewed test or independently verified direct-paid
   onboarding. Only the first origin requires a completed test and results
   review. Both require separate paid acceptance. Qualify a second company on
