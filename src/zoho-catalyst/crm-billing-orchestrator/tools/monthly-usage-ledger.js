@@ -448,7 +448,10 @@ function createMonthlyUsageLedger(db, owner) {
     return reviewTransaction(db, retainEnd => {
       const link = verifyMonth(scope, scenario, mapping, snapshot, preview, observedAtMs);
       const { startMs, endMs } = scenario.period;
-      if (comparing) requireEvidence(observedAtMs >= endMs, "invoice_month_unverified");
+      // Retain activation-month usage, but the first invoice needs separate
+      // review whether or not the customer used any minutes.
+      if (comparing) requireEvidence(snapshot.service.startedAtMs < startMs && observedAtMs >= endMs,
+        "invoice_month_unverified");
       const { month, referenceKey } = bindMonth(link, batch, retainEnd);
       // Usage can be incomplete even when the subscription end is known.
       // Preserve exact intervals for aggregate rounding and hold all other gaps.
@@ -462,9 +465,8 @@ function createMonthlyUsageLedger(db, owner) {
       const amendments = new Map();
       requireEvidence(Array.isArray(corrections) && corrections.length <= 20000, "invalid_correction");
       if (empty) {
-        // Even zero-unit records and unattached sessions are activity. The
-        // first service period and annual base require separate evidence.
-        requireEvidence(snapshot.service.startedAtMs < startMs && monthlyVoice.basePlusVoiceMinor !== null
+        // Even zero-unit records and unattached sessions are activity.
+        requireEvidence(monthlyVoice.basePlusVoiceMinor !== null
           && !scenario.records.length && !scenario.smsRecords.length && !sessions.size && !corrections.length,
         "invoice_month_unverified");
       }

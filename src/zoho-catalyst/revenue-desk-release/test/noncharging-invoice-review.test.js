@@ -118,6 +118,22 @@ test('exact allowance and overage match one charge and one invoice posting witho
   }
 });
 
+test('usage after activation is retained but only a later month can match a recurring invoice', t => {
+  for (const initial of [false, true]) {
+    const { batch, seed, observe, review, ledger } = setup(t);
+    // Put the entire call, including the carrier answer, after the month boundary.
+    const [row] = batch.scenario.records;
+    row.startMs += 60000;
+    row.endMs += 60000;
+    Object.assign(batch, month(batch.scenario));
+    if (initial) batch.snapshot.service.startedAtMs = january.startMs;
+    seed();
+    assert.equal(observe('inv_a').state, 'invoiced');
+    check(review(batch, records(batch)), initial ? 'usage_unresolved' : null);
+    assert.equal(ledger.reviewMonth(batch).uniqueItems, 1);
+  }
+});
+
 function recurringInvoice(batch) {
   const packet = records(batch, 'inv_a', 10000);
   const invoice = packet.billing.invoices[0];
