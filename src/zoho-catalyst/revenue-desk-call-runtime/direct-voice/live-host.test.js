@@ -549,6 +549,61 @@ test('one private Job can await a delayed parent within the signed Dial response
   assert.equal(state.messages.length, 1);
 });
 
+test('the original signed answer can trail both completions without spending a premature Call read', async () => {
+  const f = fixture('a', undefined, { deferAnswer: true });
+  await f.corrected();
+  await f.close();
+  await f.hangup();
+  const { invoke, reads } = privateJob(f);
+  const pending = invoke();
+  await pause(200);
+  const premature = reads.length;
+  await f.voice().twilio('leg', f.state.answer);
+  assert.equal(await pending, 'accepted');
+  assert.equal(premature, 0);
+  assert.deepEqual(reads, ['GET', 'GET']);
+  assert.equal(f.count('request'), 1);
+  assert.equal(f.state.messages.length, 1);
+  assert.equal(await privateJob(f).invoke(), 'held');
+  assert.equal(f.state.messages.length, 1);
+});
+
+test('missing or unrelated answers cannot spend carrier reads or release an intake', async () => {
+  for (const other of [false, true]) {
+    const f = fixture('a', undefined, { deferAnswer: true });
+    await f.corrected();
+    await f.close();
+    await f.hangup();
+    if (other) await f.post('leg', { CallSid: 'CA' + '4'.repeat(32), SequenceNumber: '1',
+      Timestamp: new Date(NOW + 12000).toUTCString() });
+    const { invoke, reads } = privateJob(f);
+    assert.equal(await invoke(), 'held');
+    assert.deepEqual(reads, []);
+    assert.equal(f.count('request') + f.state.messages.length, 0);
+    await f.voice().twilio('leg', f.state.answer);
+    assert.equal(await privateJob(f).invoke(), 'held');
+    assert.equal(f.count('request') + f.state.messages.length, 0);
+  }
+});
+
+test('only a matching affirmative Dial action may arrive during a verified caller-first close', async () => {
+  for (const match of [true, false]) {
+    const f = await callerFirst();
+    const { invoke, reads } = privateJob(f, { onFirstRead: () => f.post('exit', {
+      DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
+      DialSipCallId: match ? 'leg@example.invalid' : 'other@example.invalid', DialBridged: 'true',
+    }) });
+    assert.equal(await invoke(), match ? 'accepted' : 'held');
+    if (match) assert.deepEqual(reads, ['GET', 'GET']);
+    assert.equal(f.count('request'), Number(match));
+    assert.equal(f.state.messages.length, Number(match));
+    const cold = privateJob(f);
+    assert.equal(await cold.invoke(), 'held');
+    assert.deepEqual(cold.reads, []);
+    assert.equal(f.state.messages.length, Number(match));
+  }
+});
+
 test('a bridge denial during caller-first verification blocks storage and a later denial blocks a cold send', async () => {
   const deny = f => f.post('exit', { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
     DialSipCallId: 'leg@example.invalid', DialBridged: 'false' });
