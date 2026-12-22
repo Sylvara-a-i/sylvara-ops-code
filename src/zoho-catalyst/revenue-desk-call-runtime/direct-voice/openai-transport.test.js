@@ -5,8 +5,16 @@ const test = require('node:test');
 const { installOfflineGuard } = require('../../revenue-desk-release/test/helpers/offline-guard');
 const { createOpenAITransport } = require('./openai-transport');
 
-const guard = installOfflineGuard();
-test.after(() => { guard.restore(); assert.deepEqual(guard.blocked, []); });
+// The canonical verifier runs the real SDK contract in this same process.
+// Keep the extra package and network veto inside each transport exercise.
+function offlineTest(name, run) {
+  test(name, async t => {
+    const guard = installOfflineGuard();
+    t.after(() => { guard.restore(); assert.deepEqual(guard.blocked, []); });
+    await run();
+  });
+}
+
 const base = '/v1/live/sessions/live_synthetic/';
 const apiKey = 'synthetic-secret-value';
 const unavailable = { message: 'Live transport unavailable.' };
@@ -41,7 +49,7 @@ function fixture(fetch = success) {
   return { posts, frames, sockets, request, attach, controller, signal, disconnected: () => disconnected };
 }
 
-test('fixed HTTPS accepts only the three SIP controls and strips unrelated arguments', async () => {
+offlineTest('fixed HTTPS accepts only the three SIP controls and strips unrelated arguments', async () => {
   const f = fixture();
   const session = { type: 'live', model: 'gpt-live-1.2', store: false };
   assert.deepEqual(await f.request('accept', { session, ignored: 'discard' }), { status: 200 });
@@ -61,7 +69,7 @@ test('fixed HTTPS accepts only the three SIP controls and strips unrelated argum
   }
 });
 
-test('invalid session targets, unexpected operations, bad credentials and cancellation cannot dispatch', async () => {
+offlineTest('invalid session targets, unexpected operations, bad credentials and cancellation cannot dispatch', async () => {
   const f = fixture();
   for (const path of [base + 'hangup?next=1', base + 'attach', base + 'transfer',
     base + '../other/hangup', '//example.invalid/hangup', base + 'hangup#suffix']) {
@@ -81,7 +89,7 @@ test('invalid session targets, unexpected operations, bad credentials and cancel
   assert.deepEqual([f.posts, f.sockets], [[], []]);
 });
 
-test('ambiguous or nonempty responses fail once without exposing provider data or retrying', async () => {
+offlineTest('ambiguous or nonempty responses fail once without exposing provider data or retrying', async () => {
   for (const fetch of [url => success(url, 'discard'), url => success(url, 'discard', 429),
     url => success(url, '', 307), () => success('https://example.invalid/'),
     () => { throw new Error('discard'); }]) {
@@ -91,7 +99,7 @@ test('ambiguous or nonempty responses fail once without exposing provider data o
   }
 });
 
-test('WSS arms listeners before replay and does not reuse the attach deadline during the call', async () => {
+offlineTest('WSS arms listeners before replay and does not reuse the attach deadline during the call', async () => {
   const f = fixture();
   const attached = f.attach();
   const [socket] = f.sockets;
@@ -114,7 +122,7 @@ test('WSS arms listeners before replay and does not reuse the attach deadline du
   assert.deepEqual([socket.closes, f.disconnected(), f.frames.length], [1, 0, 1]);
 });
 
-test('cancellation during WSS upgrade or early loss cannot reconnect or leak a late socket', async () => {
+offlineTest('cancellation during WSS upgrade or early loss cannot reconnect or leak a late socket', async () => {
   for (const event of ['abort', 'error', 'close']) {
     const f = fixture();
     const opening = f.attach();
@@ -127,7 +135,7 @@ test('cancellation during WSS upgrade or early loss cannot reconnect or leak a l
   }
 });
 
-test('an established connection reports one disconnect on malformed input or transport failure', async () => {
+offlineTest('an established connection reports one disconnect on malformed input or transport failure', async () => {
   for (const event of ['binary', 'error', 'close', 'reader']) {
     const f = fixture();
     const opening = f.attach(event === 'reader' ? { receive: async () => { throw new Error('discard'); } } : {});
