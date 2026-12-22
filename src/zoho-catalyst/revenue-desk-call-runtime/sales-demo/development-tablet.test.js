@@ -143,6 +143,22 @@ test('Development setup uses a scoped POST, editable fixture presets and an expi
   assert.throws(() => render('prepare', { proof: undefined }));
 });
 
+test('direct preparation shows only plumbing presets and never substitutes a different saved trade', () => {
+  const saved = { companyName: 'Sample LLC', hours: 'Daily 7-4 CT', services: 'Water heaters',
+    serviceArea: '00012', preset: 'heater' };
+  const prepare = leadDefaults => render('prepare', { visit: null, request: null, refreshOnly: true, leadDefaults });
+  for (const page of [prepare(), prepare(saved), prepare({ ...saved, services: '', preset: '' })]) {
+    assert.match(page, /value="drain"/);
+    assert.match(page, /value="heater"/);
+    assert.doesNotMatch(page, /value="(?:garage|cooling)"|No cooling|Noisy garage door/);
+    assert.match(page, /residential plumbing/i);
+  }
+  assert.match(prepare(saved), /value="Sample LLC" readonly/);
+  const unsupported = prepare({ ...saved, preset: 'cooling', services: 'Cooling' });
+  assert.match(unsupported, /plumbing Lead/);
+  assert.doesNotMatch(unsupported, /name="proof"|value="Cooling"|Start visit/);
+});
+
 test('display only exposes projected request fields and expires without navigating to another visit', () => {
   const html = render('display', { request: { ...request, rawEvent: 'arbitrary provider evidence' },
     delivery: { status: 'not_sent', officeRef: 'private reference' }, notice: 'private notice' });

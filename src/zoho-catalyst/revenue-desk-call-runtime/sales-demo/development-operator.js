@@ -460,7 +460,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         result = { page: 'prepare', leadDefaults: saved.leadDefaults, leadUntil: saved.leadUntil,
           leadRef, proof: challenge(key, user.user_id, state, now()) + saved.proof };
       }
-      const html = renderTablet({ ...result, basePath: BASE, now: now(), visitRevision: state.revision });
+      const html = renderTablet({ ...result, basePath: BASE, now: now(), visitRevision: state.revision, refreshOnly });
       res.statusCode = 200;
       return res.end(html);
     }
@@ -536,14 +536,21 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         && visitProof === challenge(key, user.user_id, state, issuedAt), 409);
       // Keep old revisions readable and stoppable. New visits must also
       // pass the exact telephone projection before taking the slot.
+      let visit = null;
       if (page === 'start') {
-        values.companyName = demoCompany(values.companyName);
-        values.hours = demoHours(values.hours);
-        values.serviceArea = demoArea(values.serviceArea);
-        requireState(companyPattern.test(values.companyName) && hoursPattern.test(values.hours), 400);
+        try {
+          values.companyName = demoCompany(values.companyName);
+          values.hours = demoHours(values.hours);
+          values.serviceArea = demoArea(values.serviceArea);
+          requireState(companyPattern.test(values.companyName) && hoursPattern.test(values.hours), 400);
+          visit = { ...configuration(values), expiresAt: at + TTL };
+          requireState(refreshOnly ? readResult.supportsSetup(visit) : validateScenario(visit), 400);
+        } catch (error) {
+          if (!refreshOnly || !(error instanceof Refusal) || error.message !== '400') throw error;
+          res.statusCode = 400;
+          return res.end(renderVisitRecovery(400, false));
+        }
       }
-      const visit = page === 'start' ? { ...configuration(values), expiresAt: at + TTL } : null;
-      if (visit) requireState(validateScenario(visit), 400);
       // An unreviewed Start cannot consult a saved Lead, even if one becomes
       // available after a restart. No browser input selects this marker.
       const source = visit && refreshOnly ? (reviewed ? 'selected' : 'isolated') : undefined;

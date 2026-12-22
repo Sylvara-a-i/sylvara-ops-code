@@ -461,6 +461,55 @@ test('a verified refusal is visible only to the original operator and never offe
   }
 });
 
+test('direct Start checks the plumbing policy before reserving a visit or looking up an approved Lead', async () => {
+  const { rows, open, state } = tablet('alias', 'pinned');
+  rows.length = 0;
+  const page = await open('/prepare');
+  assert.match(page.html, /residential plumbing/i);
+  assert.doesNotMatch(page.html, /value="(?:cooling|garage)"/);
+  const values = { companyName: 'Example Plumbing', hours: 'Daily 7-4 CT', services: 'Drains',
+    preset: 'drain', serviceArea: '00010' };
+  for (const changes of [
+    { preset: 'cooling', services: 'Cooling' }, { preset: 'garage', services: 'Garage doors' },
+    { preset: 'heater' }, { services: 'Drains, Heating' }, { services: 'Drains, Drains' },
+    { companyName: 'Example ' + finalNumber.slice(1) }, { hours: 'Dispatch in 5 minutes' }, { hours: 'Mon 555-0101 CT' },
+  ]) {
+    // Both forms carry the browser's real Start proof. Even the reviewed
+    // form must pass local validation before resolving its second proof.
+    for (const proof of [page.proof, page.proof + hash('selection')]) {
+      const rejected = await open('/start', { ...values, ...changes, proof });
+      assert.equal(rejected.statusCode, 400);
+      assert.match(rejected.html, /residential plumbing/);
+      assert.match(rejected.html, /24\/7/);
+      assert.doesNotMatch(rejected.html, /555-0101|Dispatch in 5 minutes/);
+    }
+  }
+  assert.equal(state.leadLookups, 0);
+  assert.equal(rows.length, 0);
+  const start = await open('/start', { ...values, proof: page.proof, preset: 'heater', services: 'Water heaters, Fixtures',
+    companyName: 'Example Plumbing, LLC', hours: '24/7' });
+  assert.equal(start.statusCode, 303);
+  const { visit } = JSON.parse(rows[0].CONTENT);
+  assert.equal(visit.companyName, 'Example Plumbing LLC');
+  assert.equal(visit.hours, '24 hours a day, 7 days a week');
+  assert.deepEqual(visit.services, ['Water heaters', 'Fixtures']);
+});
+
+test('a previously saved practice visit remains readable and stoppable outside the direct catalog', async () => {
+  const { rows, open } = tablet();
+  rows.pop();
+  const row = rows[0];
+  const previous = JSON.parse(row.CONTENT);
+  Object.assign(previous.visit, { companyName: 'Sample Garage', preset: 'garage', services: ['Garage doors'] });
+  row.CONTENT = JSON.stringify(previous);
+  row.REVISION_KEY = hash(JSON.stringify(['visit', row.OPERATION_KEY, row.CONTENT]));
+  const page = await open('/prepare');
+  assert.match(page.html, /Sample Garage/);
+  assert.match(page.html, /Garage doors/);
+  assert.equal((await open('/stop', page.stop)).statusCode, 303);
+  assert.equal(JSON.parse(rows.at(-1).CONTENT).visit, null);
+});
+
 test('a fictional Start stays independent of saved Lead resolution even after reopening', async () => {
   const { state, rows, open } = tablet('alias', 'pinned');
   rows.length = 0;
