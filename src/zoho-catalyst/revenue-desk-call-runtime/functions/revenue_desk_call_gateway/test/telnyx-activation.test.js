@@ -506,6 +506,85 @@ test('the existing recipient writer can match a private selection only under the
   assert.deepEqual(effects, before);
 });
 
+// Exercise the actual connection witness before hangup. A settled counter
+// cannot establish which cutoff closed this signed activation first.
+async function connectPilot(f, writer, index) {
+  const at = f.clock.value;
+  const admissionRef = sha256('admission' + index);
+  const entry = { scope: sha256(canonicalJson(f.binding)), admissionRef, sessionRef: sha256('session' + index),
+    legRef: sha256('leg' + index), consentRef: sha256('consent' + index), decision: 'after_hours_admitted',
+    preConsentMedia: 'isolated', consent: 'full_notice_single_fresh_affirmative',
+    consentedAt: at - 100, admittedAt: at, handledCount: 0 };
+  const base = { admissionRef, admissionRestoration: restore, readAdmission: () => signed('admission', entry, admission) };
+  const { admissionSeal } = await f.service({ ...base, readTerminal: assert.fail }, writer).admit();
+  f.clock.value += 1000;
+  const readConnection = ref => signed('connection', { ...ref, admissionDigest: sha256(canonicalJson(entry)),
+    admissionSeal, sessionRef: entry.sessionRef, legRef: entry.legRef, conversationRef: sha256('conversation' + index),
+    status: 'connected', connectedAt: f.clock.value, observedAt: f.clock.value }, terminal);
+  return f.service({ ...base, readConnection }, writer).recordConnection();
+}
+
+for (const [count, reason] of [[1, 'seven_day_limit_reached'], [25, 'call_limit_reached']]) {
+  test('fenced report origin verifies the signed cutoff for ' + reason, async t => {
+    const { createReportAttemptBudget, REPORT_ATTEMPT_MAXIMUMS } =
+      require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-attempt-budget');
+    const { f, schedule, read, dealId, actor, access, reader, run, client, effects } = await reportRecipient(t);
+    f.binding.connectionFenceRequired = true;
+    f.recordInternalApproval(await schedule());
+    const selection = await read();
+    const activation = await run();
+    const writer = client(true);
+    let cutoff;
+    for (let i = 0; i < count; ++i) cutoff = await connectPilot(f, writer, i);
+    if (count < 25) {
+      f.clock.value = Date.parse(activation.expiresAt);
+      cutoff = await f.service({ automaticCutoff: restore }, writer).checkAutomaticCutoff();
+    }
+    assert.equal(cutoff.stopReason, reason);
+    assert.equal(cutoff.settledCalls, 0);
+    const before = [...effects];
+    let queries = 0, beforeConnections, fault;
+    const watch = (read, primary = false) => async (...args) => {
+      const index = queries++;
+      const result = await read(...args);
+      if (args[5]?.RECEIPT_KIND === 'telnyx_connection') {
+        beforeConnections ??= index;
+        if (fault === 'lag' || fault === 'missing') return result.slice(1);
+      }
+      if (result?.RECEIPT_KIND === 'telnyx_connection' && (fault === 'missing' || (fault === 'disputed' && primary))) {
+        return null;
+      }
+      return result;
+    };
+    const { binding, admissionKey, terminalKey } = access.telnyxTerminal;
+    const { readScheduledOrigin } = createRuntimeService({ config: access.config, now: access.now,
+      store: Object.freeze({ unique: watch(access.store.unique, true) }), telnyxTerminal: { binding, admissionKey, terminalKey,
+        reportOrigin: { ...restore, operatorIdHash: actor.identity,
+          reader: Object.freeze({ unique: watch(reader.unique), queryBounded: watch(reader.queryBounded) }) } } });
+    async function inspect(limit = REPORT_ATTEMPT_MAXIMUMS.source_read) {
+      queries = 0;
+      const budget = createReportAttemptBudget({ timeoutMs: 10000, now: access.now,
+        limits: { ...REPORT_ATTEMPT_MAXIMUMS, source_read: limit } });
+      try { return await readScheduledOrigin({ dealId, deploymentId: binding.deploymentId }, { budget }); }
+      finally { budget.close(); assert.equal(budget.snapshot().source_read, queries); }
+    }
+    const origin = await inspect();
+    assert.equal(origin.approvalReceiptRef, selection.identity.approvalReceiptRef);
+    assert.equal(origin.actualStartAt, Date.parse(activation.actualStartAt));
+    await assert.rejects(inspect(beforeConnections), { code: 'TELNYX_EVIDENCE_HELD' });
+    assert.equal(queries, beforeConnections);
+    fault = 'lag';
+    assert.deepEqual(await inspect(), origin);
+    fault = 'missing';
+    await assert.rejects(inspect(), { code: 'TELNYX_EVIDENCE_HELD' });
+    if (count === 25) {
+      fault = 'disputed';
+      await assert.rejects(inspect(), { code: 'TELNYX_EVIDENCE_HELD' });
+    }
+    assert.deepEqual(effects, before);
+  });
+}
+
 test('one signed SQL selection survives activation and cutoff as read-only origin evidence', async t => {
   const { createReportDeliveryAttestationReader } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-delivery-attestation');
   const { createReportDeliveryReaders } = require('../../../../revenue-desk-analytics/tools/create-report-delivery-readers');

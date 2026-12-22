@@ -351,8 +351,12 @@ function createTerminalReader(input, runtime) {
   const matches = (row, expected) => RECEIPT_FIELDS.every(column => row?.[column] === expected[column]
     || (expected[column] === null && row?.[column] === undefined));
   const ownerKinds = ['session', 'leg', 'consent'];
-  const connections = fenced && createPilotConnections({ scope, store, table: receipts, kind: 'telnyx_connection',
-    admissionKind: 'telnyx_admission', limit: JOURNAL_LIMIT, now, keyFor, seal, receipt, immutable, find });
+  function connectionLedger(source) {
+    return createPilotConnections({ scope, store: source, table: receipts, kind: 'telnyx_connection',
+      admissionKind: 'telnyx_admission', limit: JOURNAL_LIMIT, now, keyFor, seal, receipt, immutable,
+      find: key => source.unique(receipts, 'EVENT_KEY', key) });
+  }
+  const connections = fenced && connectionLedger(store);
 
   function receipt(binding, kind, key, data, at) {
     const terminal = kind === 'terminal';
@@ -1369,6 +1373,22 @@ function createTerminalReader(input, runtime) {
       inFlightOvershoot: Math.max(0, connectedCalls - after.callLimit) });
   }
 
+  // The historical role has no primary scan or write capability. Use the
+  // budgeted independent pages and dual-store lookups from the signed chain.
+  async function verifyReportClosure(d, source) {
+    if (!fenced) return requireAutomaticClosure(d);
+    const audit = connectionLedger(source);
+    const admissions = await source.queryBounded(receipts, 'DEPLOYMENT_ID', d.deploymentId, 'RECEIVED_AT',
+      JOURNAL_LIMIT, { RECEIPT_KIND: 'telnyx_admission' });
+    requireEvidence(Array.isArray(admissions));
+    const ledger = await audit.read(d, admissions, timestamp(d.stoppedAt));
+    // An unobserved admission might have changed the first cutoff. Never
+    // infer a disconnect from a missing receipt or a later handled count.
+    requireEvidence(ledger.rows.length === admissions.length);
+    requireAutomaticClosure(d, ledger);
+    if (d.stopReason === 'call_limit_reached') requireEvidence(await audit.witnessed(ledger, d.stoppedAt));
+  }
+
   function requireAutomaticClosure(d, ledger) {
     requireClosedState(d, ledger);
     if (fenced) {
@@ -2256,7 +2276,7 @@ function createTerminalReader(input, runtime) {
     const create = phase === 'staging' ? require('./telnyx-staging').createStagingRecorder
       : require('./telnyx-activation').createActivationRecorder;
     return create(input[phase], {
-      phase, config, store, now, pin, approvalBinding, observe, routeReadback, stopKey, boundedRead, requireAutomaticClosure,
+      phase, config, store, now, pin, approvalBinding, observe, routeReadback, stopKey, boundedRead, verifyReportClosure,
     });
   }
   if (enqueue) return outboxHandoff();
