@@ -73,8 +73,21 @@ can share records. Two synchronized invoice views alone cannot prove payment.
 Run `node --test src/zoho-catalyst/revenue-desk-release/test/noncharging-invoice-review.test.js`
 from the repository root. The tests include an observation with SQLite writes
 disabled. The supplied readback markers are fixtures. A match proves neither
-native identity nor collection. Review the initial and base-only invoices
-separately. Partial periods, other services, fractional usage, split payments,
+native identity nor collection.
+
+For a recurring month with no activity, preserve both final, empty
+source snapshots. Supply a separate complete subscription-period read
+as `renewal`. It must identify one existing renewal invoice for the
+same activation, terms, period and customer. Require its full line set
+to contain only the matching recurring fee for that service period.
+Reject a base-only comparison if a usage item exists, the period is
+partial or the document has a predecessor. Compare the capture, payment
+applications and balanced posting as usual. Never create a zero-length
+call or a new invoice to fill a missing link.
+
+Verify the [first invoice](https://www.zoho.com/us/billing/help/settings/preferences/metered-billing.html)
+separately before any use of metering. Its automatic delivery can have
+external effects. Partial periods, other services, fractional usage, split payments,
 credits and refunds remain outside this comparison. Keep all provider actions
 disabled until the independent reader, actual posting, correction and
 cancellation behavior have separate approval and evidence.

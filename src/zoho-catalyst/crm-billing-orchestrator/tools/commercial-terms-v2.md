@@ -210,6 +210,18 @@ snapshot. Keep databases and journals outside Git.
   Pass the exact set of earlier voided documents. The
   [separate comparison](../../revenue-desk-release/README.md#offline-invoice-and-posting-comparison)
   owns the synthetic accounting checks. Keep Books out of this orchestrator.
+- For a recurring month with no usage, first record both complete post-close
+  reads with `reviewMonth`. Then call `reviewEmptyMonth(batch, invoiceKey)`
+  with the same evidence and a proposed invoice key. The recorded month must
+  start strictly after paid service began, have a monthly base and be fully
+  covered by that activation. Both final snapshots must be current and
+  unambiguous. Any voice or SMS record, session, correction or earlier
+  evidence of activity in that month holds the comparison, even at zero units.
+  The key must be absent from all usage invoice history for the organization,
+  including voids and replacements. This read-only check returns a base-only
+  illustration with `pending_invoice_review`. It neither reserves the key nor
+  confirms an invoice. Independent base, charge, invoice and posting evidence
+  remains necessary outside the ledger.
 
 Zoho documents [automatic initial invoicing for metered billing](https://www.zoho.com/us/billing/help/settings/preferences/metered-billing.html)
 and [usage billing triggered by subscription changes](https://www.zoho.com/us/billing/help/sales/subscriptions/usage-billing.html).
@@ -223,8 +235,10 @@ For a local smoke test from `functions/crm_billing_orchestrator`, run
 `node --test test/paid-eligibility.test.js test/monthly-usage-ledger.test.js`
 with Node 24. Check that demo and pilot records stay held, repeated snapshots
 add zero usage after reopening and a first invoice for a different customer
-leaves both histories unchanged. Confirm that lost-response and void scenarios
-retain their holds. Every case leaves payment and posting disabled.
+leaves both histories unchanged. Confirm that the empty-month comparison
+succeeds with SQLite writes disabled and holds after a late event. Confirm
+that lost-response and void scenarios retain their holds. Every case leaves
+payment and posting disabled.
 To roll back, stop using the offline tools and preserve the private history.
 
 Run the commercial-v2, usage-preview-v2 and existing usage-preview tests, then

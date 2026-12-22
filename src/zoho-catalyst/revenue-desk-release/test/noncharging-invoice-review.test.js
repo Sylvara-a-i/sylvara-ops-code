@@ -118,6 +118,105 @@ test('exact allowance and overage match one charge and one invoice posting witho
   }
 });
 
+function recurringInvoice(batch) {
+  const packet = records(batch, 'inv_a', 10000);
+  const invoice = packet.billing.invoices[0];
+  const { customerKey, subscriptionKey, invoiceKey, currency } = invoice;
+  const { activationReference, termsVersion, policyReviewVersion } = batch.snapshot.service;
+  // A second read of the subscription period identifies the renewal.
+  // Do not invent an empty call or infer a plan line from a matching total.
+  packet.renewal = { accountKey: packet.billing.accountKey, customerKey, observedAtMs: end + 600,
+    complete: true, readback: 'independent', periods: [{ kind: 'renewal', customerKey, subscriptionKey, invoiceKey,
+      activationReference, termsVersion, policyReviewVersion, period: { ...january } }] };
+  invoice.lines = [{ lineKey: 'synthetic_plan_line', kind: 'recurring_base', subscriptionKey,
+    period: { ...january }, currency, quantity: 1, amountMinor: invoice.subtotalMinor }];
+  return packet;
+}
+
+test('one exact recurring plan line can reconcile a confirmed empty month without creating usage', t => {
+  const { seed, batch, db, review, options } = setup(t, 0);
+  const packet = recurringInvoice(batch);
+  check(review(batch, packet), 'scope_or_period');
+  check(review({ ...batch, observedAtMs: end + 400 }, packet), 'usage_unresolved');
+  seed();
+  const again = createInvoicePostingReview(options);
+  db.exec('PRAGMA query_only=ON');
+  const count = () => db.prepare('SELECT total_changes() AS n').get().n;
+  const before = count();
+  for (const run of [review, again]) {
+    const result = run(batch, packet);
+    check(result);
+    assert.equal(result.usageItems, 0);
+    assert.equal(result.basis, 'recurring_base');
+    assert.doesNotMatch(JSON.stringify(result), /plan_line|10000|synthetic_subscription/);
+  }
+  assert.equal(count(), before);
+  for (const table of ['usage_history', 'invoice_history']) {
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM ' + table).get().n, 0);
+  }
+});
+
+test('an empty month needs independent renewal evidence and a single unmodified base line', t => {
+  const { seed, batch, review } = setup(t, 0);
+  seed();
+  for (const change of [
+    p => { p.renewal.accountKey = 'another'; },
+    p => { p.renewal.customerKey = 'another'; },
+    p => { p.renewal.complete = false; },
+    p => { p.renewal.observedAtMs = end + 399; },
+    p => { p.renewal.observedAtMs = end + 1001; },
+    p => { p.renewal.readback = 'cached'; },
+    p => { p.renewal.periods = []; },
+    p => { p.renewal.periods.push(p.renewal.periods[0]); },
+    p => { delete p.billing.invoices[0].lines; },
+    p => { p.billing.invoices[0].lines.push(p.billing.invoices[0].lines[0]); },
+    p => {
+      const old = replaced(batch, 10000);
+      p.billing.voided = old.billing.voided;
+      p.books.voided = old.books.voided;
+      p.billing.voided[0].invoiceKey = p.books.voided[0].billingInvoiceKey = 'prior';
+    },
+  ]) {
+    const packet = recurringInvoice(batch);
+    change(packet);
+    assert.equal(review(batch, packet).evidenceStatus, 'held');
+  }
+  for (const patch of [{ kind: 'initial' }, { invoiceKey: 'other' }, { subscriptionKey: 'other' },
+    { activationReference: 'other' }, { termsVersion: 'other' }, { policyReviewVersion: 'other' },
+    { period: { ...january, endMs: end - 1 } }, { customerKey: 'other' }, { priorInvoice: 'other' }]) {
+    const packet = recurringInvoice(batch);
+    Object.assign(packet.renewal.periods[0], patch);
+    check(review(batch, packet), 'renewal_unresolved');
+  }
+  for (const patch of [{ kind: 'setup' }, { kind: 'usage' }, { amountMinor: 10001 }, { currency: 'other' },
+    { subscriptionKey: 'other' }, { lineKey: '' }, { quantity: 2 }, { discountMinor: 1 },
+    { period: { ...january, startMs: january.startMs + 1000 } }]) {
+    const packet = recurringInvoice(batch);
+    Object.assign(packet.billing.invoices[0].lines[0], patch);
+    check(review(batch, packet), 'renewal_unresolved');
+  }
+});
+
+test('recurring base evidence never substitutes for usage, a capture or an accounting entry', t => {
+  const paid = setup(t, 50);
+  paid.seed();
+  paid.observe('inv_a');
+  const packet = recurringInvoice(paid.batch);
+  check(paid.review(paid.batch, packet), 'renewal_unresolved');
+  const empty = setup(t, 0);
+  empty.seed();
+  const late = structuredClone(empty.batch);
+  late.scenario.records = structuredClone(paid.batch.scenario.records);
+  late.snapshot.voice.sessions = structuredClone(paid.batch.snapshot.voice.sessions);
+  check(empty.review(late, packet), 'renewal_unresolved');
+  const evidence = recurringInvoice(empty.batch);
+  evidence.books.postings.length = 0;
+  check(empty.review(empty.batch, evidence), 'posting_mismatch');
+  const second = recurringInvoice(empty.batch);
+  second.processor.charges.push(second.processor.charges[0]);
+  check(empty.review(empty.batch, second), 'payment_mismatch');
+});
+
 test('every independent read needs one result for the fixed customer, even with matching totals', t => {
   const { batch, seed, observe, review } = setup(t);
   seed();
