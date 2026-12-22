@@ -710,9 +710,12 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
                 if (status === 'job_observed') serviceCheckedAt = now();
               }
             }
+            const purpose = readResult.visitPurpose?.();
+            const cue = purpose === 'qualification' ? 'Phone-only visit. No notification will be sent. '
+              : purpose === 'delivery' ? 'Delivery test. Check the notification status after hangup. ' : '';
             notice = (checking ? (serviceCheckedAt ? '' : 'Request service unconfirmed. Keep calls paused. ')
               : 'Link confirmed for this visit only. Confirm the request service. ')
-              + 'Verify the line and voice service before the first call. Check the approved version and time remaining. '
+              + cue + 'Verify the line and voice service before the first call. Check the approved version and time remaining. '
               + 'A call can end before the greeting without appearing here. If you called, do not redial or restart the service.';
           }
         }

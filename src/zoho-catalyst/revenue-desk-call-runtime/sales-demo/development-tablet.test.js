@@ -20,6 +20,23 @@ const request = intake(visit, { caller_name: 'Alex Sample', customer_type: 'new'
 const render = (page, args = {}) => renderTablet({ now, page, basePath, visit, request, proof: 'private-proof',
   leadUntil: now + 60000, ...args });
 
+test('request and clean display label the confirmed number and only explicitly reported customer types', () => {
+  const { customerType, ...unclassified } = request;
+  assert.equal(customerType, 'new');
+  for (const page of ['request', 'display']) {
+    const show = value => render(page, { refreshOnly: true, request: value });
+    for (const [type, label] of [['new', 'New customer'], ['existing', 'Existing customer']]) {
+      const html = show({ ...unclassified, customerType: type });
+      assert.ok(html.includes('<dt>Customer type</dt><dd>' + label + '</dd>'));
+      assert.match(html, /Confirmed callback number<\/dt><dd>\+12025550109/);
+    }
+    for (const value of [unclassified, Object.assign(Object.create({ customerType: 'new' }), unclassified),
+      ...[null, ['existing'], 'Existing', 'other', 'new '].map(customerType => ({ ...unclassified, customerType }))]) {
+      assert.doesNotMatch(show(value), /Customer type|New customer|Existing customer/);
+    }
+  }
+});
+
 test('direct mount tablet disallows the historical proof and keeps setup recovery on the fixed function', () => {
   const basePath = '/server/demo_direct_operator';
   assert.throws(() => render('proof', { basePath, refreshOnly: true }), /Tablet view unavailable/);

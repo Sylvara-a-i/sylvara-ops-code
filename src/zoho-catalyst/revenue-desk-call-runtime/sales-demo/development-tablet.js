@@ -498,8 +498,11 @@ function manualCheck(base, ref, receiptRef, assignment, request, delivery, refre
   return { returnTo, control };
 }
 
-function requestPanel(report, delivery, now, callbackLabel, assignment, display = false, pendingMs) {
+function requestPanel(report, delivery, now, { example, direct, assignment, display = false, pendingMs }) {
   if (!report) return emptyRequest(assignment, false, display ? undefined : pendingMs);
+  const callbackLabel = example ? 'Example callback' : direct ? 'Confirmed callback number' : 'Confirmed callback';
+  const type = !example && Object.hasOwn(report, 'customerType') && report.customerType;
+  const customer = type === 'new' ? 'New customer' : type === 'existing' ? 'Existing customer' : undefined;
   const fit = choice({ in_area: 'In service area', unsupported_service: 'Service unavailable',
     out_of_area: 'Outside service area' }, report.fit);
   const action = choice({ callback: 'Call back', information: 'Provide information', none: 'No action requested' }, report.requestedAction);
@@ -509,6 +512,7 @@ function requestPanel(report, delivery, now, callbackLabel, assignment, display 
       <div class="eyebrow">Service request</div><span class="tag">${choice({ urgent: 'Urgent', routine: 'Routine' }, report.urgency)}</span>
     </div><h2>${escape(report.issue)}</h2><p>${escape(report.summary)}</p>
     ${facts([['Caller', report.callerName], [callbackLabel, report.callbackNumber],
+      ...(customer ? [['Customer type', customer]] : []),
       ['Service address', report.serviceAddress], ['Service', report.service], ['Service fit', fit], ['Caller request', action]])}
     <aside><strong>${next}</strong><p>No callback, booking or dispatch has been arranged.</p></aside></section>
     ${deliveryPanel(delivery, now, { display })}</div>`;
@@ -620,7 +624,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
     body = sample();
   } else if (page === 'proof') {
     body = introduction('Synthetic data', 'Storage proof', 'This separate Development check uses a fictional request. It did not come from a telephone call.')
-      + requestPanel(request, delivery, now, 'Example callback');
+      + requestPanel(request, delivery, now, { example: true });
   } else if (page === 'operations') {
     body = introduction('Internal only', 'Operations', 'Only the current visit is shown.' + routing)
       + (active ? `<div class="split">${configuration(visit, base, proof, end, pageUrl('request'), setupMs)}
@@ -653,7 +657,8 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
       : 'Keep the iPad with you. Clean display hides controls while you stay signed in.') + routing)
       + (practice ? `<section class="card empty"><h2>Practice setup only</h2>
           <p>This visit shows the business setup. A service request appears only after a verified call.</p></section>`
-        : requestPanel(request, delivery, now, 'Confirmed callback', display && assignment !== 'waiting' ? undefined : assignment, display, pendingMs))
+        : requestPanel(request, delivery, now, { direct: refreshOnly, display, pendingMs,
+          assignment: display && assignment !== 'waiting' ? undefined : assignment }))
       + (!display && !request && assignment === 'unassigned' ? practiceGuide(visit) : '')
       + (display ? '' : `<div class="actions">${assignmentUrl
         ? `<a class="button" href="${assignmentUrl}">Check assignment</a>` : ''}${assign}${service}${recheck?.control ?? ''}${link}${continueLead}

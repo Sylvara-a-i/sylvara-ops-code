@@ -19,7 +19,7 @@ function fields(value, names) {
  * Only the result lookup uses this separate, writer-free user reader.
  */
 function directReader(host, resolve, savedLead, verifyHost, manualReview, visitOwner) {
-  let used = false, requireCurrent, review, recheck;
+  let used = false, requireCurrent, review, recheck, purpose;
   function active() {
     verifyHost();
     check(host.enabled === true && host.resolveDirect === resolve && host.savedLead === savedLead);
@@ -65,6 +65,8 @@ function directReader(host, resolve, savedLead, verifyHost, manualReview, visitO
     const result = await confirm(signal);
     signal.throwIfAborted();
     requireCurrent();
+    // The signed visit defines the purpose. Both builds share a scheduler target.
+    if (result) purpose = options.mode === 'qualification' ? 'qualification' : 'delivery';
     let saved;
     if (manualReview && result?.delivery?.status === 'failed') {
       review = failureReview(options, scope, link, result, requireCurrent, confirm);
@@ -91,6 +93,10 @@ function directReader(host, resolve, savedLead, verifyHost, manualReview, visitO
   // Old visits and Stop must still work if the voice package is unavailable.
   readResult.supportsSetup = visit => require('../direct-voice/business-policy').supportsSetup(visit);
   readResult.requireCurrent = () => requireCurrent();
+  readResult.visitPurpose = () => {
+    requireCurrent();
+    return purpose;
+  };
   readResult.recheck = async signal => {
     requireCurrent();
     check(await recheck(signal) === true);

@@ -80,9 +80,13 @@ Each exports a frozen object with only the indicated method.
    If that Start closes or expires before Link, keep the line on hold.
    Do not delete its history, issue a second Start as the first, or use
    the practice journal to resume. Reconcile the original before reuse.
-3. Verify a signed **Link approved test line** once. Confirm the approved
+3. Verify a signed **Link approved test line** once. Read the private
+   purpose on Request. A phone-only visit cannot send a notification.
+   A delivery test can attempt the original authorized notification.
+   Both use the same scheduler target. Confirm the approved
    [Job build](direct-delivery.md#private-development-packages), the single
-   execution and time remaining. On Request, select **Check request service**.
+   execution and time remaining. Keep the call paused on any mismatch.
+   On Request, select **Check request service**.
    This explicit check asks for the original reservation and one fresh
    scheduler observation. It cannot launch, retry or extend a Job. Verify
    the selected release, both hosts and the actual line independently
@@ -92,8 +96,11 @@ Each exports a frozen object with only the indicated method.
    Test rejection of stale controls, ambiguous Link, interrupted display,
    lost replies, operator replacement and a cold host. Keep the original
    visit for reconciliation. Never repeat a submission to recover a result.
-4. Compare the confirmed callback and verified [delivery](direct-delivery.md)
-   with the original visit. A manual review records responsibility for a
+4. Compare the confirmed callback number and customer type on Request and
+   Clean display with the original visit. The private visit purpose and
+   service checks must stay off Clean display. Check the separate
+   [delivery evidence](direct-delivery.md) for the approved mode.
+   A manual review records responsibility for a
    verified failure. Verify the same review receipt survives refresh. A
    missing, changed or duplicate receipt holds the display and preserves
    Stop. Review never resends. Present the separate fictional sample.
