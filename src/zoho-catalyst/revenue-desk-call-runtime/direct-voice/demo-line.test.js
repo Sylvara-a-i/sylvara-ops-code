@@ -5,7 +5,7 @@ const { randomBytes } = require('node:crypto');
 const test = require('node:test');
 const { createDemoLine, createVisitControl, isVisitOwner } = require('./index');
 const { createOperatorClient } = require('./operator-link');
-const { createLiveLine } = require('./live-host');
+const { createLiveLine, verifyLiveStart } = require('./live-host');
 const { fixture, pendingAssignment, sharedJournal, NOW, disputed, finalNumber } = require('./test-fixture');
 const { hash } = require('../sales-demo/visit-journal');
 const { createEffectRows } = require('../sales-demo/catalyst-effect-records');
@@ -261,12 +261,19 @@ test('three signed visits survive a cold restart without changing the prior chan
     credential: randomBytes(32).toString('hex') } });
   const a = first.settings.release;
   const b = second.settings.release;
+  // Read the real operator decision at the standalone worker boundary.
+  // Each restart gets only the current worker and its predecessor digest.
+  await assert.rejects(verifyLiveStart(first.render(), null, signal()));
   assert.equal(await link(first), 'prepared');
+  await verifyLiveStart(first.render(), null, signal());
   assert.equal(await open(changed(first.entry)).owner.assign(first.pending.options.selector, signal()), 'held');
   await finish(first, live, null, finalNumber);
+  await assert.rejects(verifyLiveStart(first.render(), null, signal()));
   assert.equal(await replace(second, open(changed(first.entry))), 'held');
   assert.equal(await replace(), 'selected');
+  await assert.rejects(verifyLiveStart(second.render(), a, signal()));
   assert.equal(await link(second), 'prepared');
+  await verifyLiveStart(second.render(), a, signal());
   assert.equal(await update(), 'selected');
   await finish(second, live, first, disputed);
   const third = addThird();
@@ -311,6 +318,9 @@ test('three signed visits survive a cold restart without changing the prior chan
   assert.equal(await replica.advance(prior.voice, third.entry, signal()), 'selected');
   mounted.line = replica;
   assert.equal(await link(third), 'verified');
+  await assert.rejects(verifyLiveStart(third.render(), a, signal()));
+  await assert.rejects(verifyLiveStart(third.render(), null, signal()));
+  await verifyLiveStart(third.render(), b, signal());
   await finish(third, restarted, second, '+12025550106');
   assert.equal(messages.size, 3);
   assert.equal(third.f.count('request'), 3);
