@@ -18,13 +18,28 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
   const { seal, read, batch, record, claim } = journal;
   const { permit } = guard;
   const keyOf = sid => 'call_' + seal('carrier', visit.review.account, sid);
-  const greetingMs = noticeDurationMs + keypadWindowMs;
+  const { parentBudgetSeconds } = visit.review;
+  // With no finish key the Gather can wait again after the first digit.
+  const collectMs = parentBudgetSeconds ? 2 * keypadWindowMs + timeoutMs : keypadWindowMs;
+  const greetingMs = noticeDurationMs + collectMs;
+  function parentDeadline(call) {
+    check(Number.isSafeInteger(call.createdAt) && Number.isSafeInteger(call.offeredAt)
+      && call.createdAt >= opensAt && call.createdAt <= call.offeredAt);
+    return call.createdAt + parentBudgetSeconds * 1000;
+  }
   // Preserve the carrier ring buffer, screening deadline and response
   // allowance. Do not spend a greeting or admission if even the earliest
   // Dial would have no whole second left. Slow reads can change this result.
   const setupMs = ringSeconds * 1000 + 5000 + 3000 + timeoutMs;
-  function dialSeconds(at, leadMs = 0) {
-    const seconds = Math.floor((expiresAt - at - leadMs - setupMs) / 1000);
+  function dialSeconds(at, leadMs = 0, call) {
+    // Reserve a separate post-Dial response for the parent. This tightens
+    // the outbound limit only. It cannot enforce a carrier-side disconnect.
+    let deadline = expiresAt;
+    if (parentBudgetSeconds) {
+      const end = call ? parentDeadline(call) : at + parentBudgetSeconds * 1000;
+      deadline = Math.min(deadline, end - timeoutMs);
+    }
+    const seconds = Math.floor((deadline - at - leadMs - setupMs) / 1000);
     check(seconds > 0);
     return Math.min(maxCallSeconds, seconds);
   }
@@ -147,14 +162,14 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
       && created >= Math.floor(dial.at / 1000) * 1000 && twilio.matchesTarget(data.to, dial.link));
     else check(data.direction === 'inbound' && data.parent_call_sid === null
       && data.to === receivingLine && data.from === testCaller);
-    return true;
+    return { created };
   }
 
   async function stop(callKey, signal) {
     await record('stop', callKey, true, signal);
   }
 
-  async function inbound(input, signal) {
+  async function inbound(input, signal, receivedAt) {
     check(!Object.hasOwn(input, 'Digits'));
     dialSeconds(guard.current(signal), greetingMs);
     const parentSid = input.CallSid;
@@ -165,28 +180,38 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     };
     await unclaimed();
     await requireSettlement(signal);
-    check(await live(parentSid, null, signal, unclaimed));
-    const offeredAt = await open(callKey, signal);
-    dialSeconds(offeredAt, greetingMs);
+    const parent = await live(parentSid, null, signal, unclaimed);
+    check(parent);
+    const call = { parentSid, callKey, release, offeredAt: receivedAt };
+    if (parentBudgetSeconds) call.createdAt = parent.created;
+    dialSeconds(await open(callKey, signal), greetingMs, call);
     check(await claim('parent', callKey, permit, signal));
-    check(await claim('visit', permit, { parentSid, callKey, release, offeredAt }, signal));
+    // Admission can consume part of an answered call. Preserve trusted
+    // ingress independently of the earlier carrier creation timestamp.
+    check(await claim('visit', permit, call, signal));
     // Anchor the minimum playback interval after the admission reads.
     const at = await active(callKey, signal);
-    dialSeconds(at, greetingMs);
+    dialSeconds(at, greetingMs, call);
     await record('notice', callKey, { at, revision: route.noticeVersion }, signal);
-    dialSeconds(await active(callKey, signal), greetingMs);
+    dialSeconds(await active(callKey, signal), greetingMs, call);
     return twilio.play;
   }
 
-  async function noticeComplete(callKey, input, signal, receivedAt) {
+  async function noticeComplete(call, input, signal, receivedAt) {
+    const { callKey } = call;
     const notice = await read('notice', callKey);
     const at = await active(callKey, signal);
     if (Object.hasOwn(input, 'Digits') || !notice || receivedAt < notice.at + noticeDurationMs
-      || at + keypadWindowMs >= expiresAt || !await claim('keypad', callKey, { at }, signal)) {
+      || at + keypadWindowMs >= expiresAt || (parentBudgetSeconds && at + collectMs >= parentDeadline(call))
+      || !await claim('keypad', callKey, { at }, signal)) {
       await stop(callKey, signal);
       return hangup;
     }
-    await active(callKey, signal);
+    const confirmed = await active(callKey, signal);
+    if (parentBudgetSeconds && confirmed + collectMs >= parentDeadline(call)) {
+      await stop(callKey, signal);
+      return hangup;
+    }
     return twilio.collect;
   }
 
@@ -214,14 +239,14 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
       return won && disposition === 'declined' ? twilio.decline : hangup;
     }
     // Refusal and the approved alternative never depend on time for AI.
-    dialSeconds(guard.current(signal));
+    dialSeconds(guard.current(signal), 0, call);
     check(await live(parentSid, null, signal, () => active(callKey, signal)));
     const carrierLegRef = seal('leg', accountSid, parentSid);
     const consentReceiptRef = seal('consent', callKey, decision);
     const admissionKey = seal('admission', release, callKey, carrierLegRef, consentReceiptRef);
     const admission = { provider: 'twilio', callKey, carrierLegRef, consentReceiptRef, admissionKey };
     await requireSettlement(signal);
-    dialSeconds(await active(callKey, signal));
+    dialSeconds(await active(callKey, signal), 0, call);
     check(await effects.commit('admission', visitKey, admissionKey, null, admission, false, signal));
     await effects.verify('admission', visitKey, admissionKey, null, admission);
     const link = randomBytes(32).toString('hex');
@@ -229,9 +254,9 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     // Bind all approved carrier representations to this one dial in advance.
     const destinations = twilio.targets(link).map(to => seal('sip-target', to));
     const dialAt = await active(callKey, signal);
-    dialSeconds(dialAt);
+    dialSeconds(dialAt, 0, call);
     check(await claim('dial', callKey, { admission, link, destinations, at: dialAt }, signal));
-    return twilio.dial(link, dialSeconds(await active(callKey, signal)));
+    return twilio.dial(link, dialSeconds(await active(callKey, signal), 0, call));
   }
 
   async function offeredChild(callKey, signal) {
@@ -300,10 +325,15 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
         && data.account_sid === accountSid && data.parent_call_sid === null
         && data.to === receivingLine && data.from === testCaller && data.duration === String(receipt.seconds)
         && at >= offeredAt && at <= guard.current(signal));
+      if (parentBudgetSeconds) check(progressTime(data.date_created) === call.createdAt);
       await record('parent_end', callKey, { ...receipt, at }, signal);
     }
     const end = await read('parent_end', callKey);
     check(end?.sid === parentSid && end.seconds === receipt.seconds);
+    // A whole-second end timestamp can hide an overrun within that second.
+    // Retain the true closure even when it cannot qualify the test.
+    if (parentBudgetSeconds) check(end.seconds <= parentBudgetSeconds && Number.isSafeInteger(end.at)
+      && end.at + 1000 <= parentDeadline(call));
     return end;
   }
 
@@ -427,18 +457,22 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     await requireSettlement(signal);
     await active(callKey, signal);
     check(await claim('screen', callKey, { session: binding.session, at: guard.current(signal) }, signal));
-    await active(callKey, signal);
+    const at = await active(callKey, signal);
+    if (parentBudgetSeconds && at + timeoutMs + 1000 > parentDeadline(call)) {
+      await stop(callKey, signal);
+      return hangup;
+    }
     return twilio.bridge;
   }
 
   async function handle(step, request, signal, receivedAt) {
     const input = twilio.read(step, request);
     if (!input) return hangup;
-    if (step === 'inbound') return inbound(input, signal);
+    if (step === 'inbound') return inbound(input, signal, receivedAt);
     const call = await original();
     const { callKey, parentSid } = call;
     check((input.ParentCallSid || input.CallSid) === parentSid);
-    if (step === 'notice') return noticeComplete(callKey, input, signal, receivedAt);
+    if (step === 'notice') return noticeComplete(call, input, signal, receivedAt);
     if (step === 'choice') return choice(call, input, signal, receivedAt);
     if (step === 'leg' || step === 'closed') {
       // An exact replay is harmless. A conflicting scoped and signed

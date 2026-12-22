@@ -623,6 +623,35 @@ test('a caller-first close without a Dial action uses both independent Call read
   assert.equal((await f.read()).delivery.sylvaraObservedAt, f.state.at);
 });
 
+test('inbound admission latency counts toward the independently verified parent duration', async () => {
+  for (const [duration, expected] of [['35', 'stored'], ['38', 'held']]) {
+    const { f, state, dial, incoming, render, screen, carrier, authority } = split();
+    const approve = f.options.readApproval;
+    f.options.readApproval = (...args) => {
+      if (state.at === NOW) state.at += 3000;
+      return approve(...args);
+    };
+    state.child = { date_created: new Date(NOW + 13000).toUTCString() };
+    await dial();
+    assert.equal(state.at, NOW + 14000);
+    assert.equal((await incoming(render())).status, 204);
+    await screen();
+    state.at += 3000;
+    assert.equal(await f.tool(1, false, { callback_number: disputed, callback_confirmed: false }), 'received');
+    state.at += 7000;
+    assert.equal(await f.tool(2, true), 'received');
+    state.confirmed = { connectedAtMs: NOW + 15500, confirmedAt: NOW + 24000, closedAtMs: NOW + 34500 };
+    state.at += 10000;
+    assert.equal(await f.close(), 'closed');
+    state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration };
+    state.child = { ...state.child, ...state.completed, duration: '20' };
+    await carrier('closed', { CallStatus: 'completed', CallDuration: duration });
+    await carrier('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
+    assert.equal(await authority().settle(), expected);
+    assert.equal(f.count('request'), Number(expected === 'stored'));
+  }
+});
+
 test('a delayed progress timestamp cannot determine which Call ended first', async () => {
   for (const [second, expected] of [[32, 'stored'], [31, 'held'], [34, 'held']]) {
     const f = await callerFirst({ end_time: new Date(NOW + second * 1000).toUTCString() });

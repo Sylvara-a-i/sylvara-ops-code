@@ -124,7 +124,9 @@ function createRestoredFinalHandoff({ config, outboxApp, runtimeStore, analytics
         requirePending(owner, expected, saved.rowId);
         await target.verifyFinal(expected, async () => {
           await authorize(async () => {
-            await recheckPreparedFinal(prepared);
+            // Both a lost reply and a cold restart can outlive the line
+            // observation that preceded this final permission check.
+            await Promise.all([recheckPreparedFinal(prepared), restored()]);
             requirePending(await lookup(expected), expected, owner.ROWID);
             return true;
           });
