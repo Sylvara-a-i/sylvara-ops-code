@@ -18,9 +18,11 @@ function createCarrier({ visit, guard, journal, effects, readCall, limitParent, 
   const { seal, read, batch, record, claim } = journal;
   const { permit } = guard;
   const keyOf = sid => 'call_' + seal('carrier', visit.review.account, sid);
-  const { parentBudgetSeconds, applyParentLimit } = visit.review;
-  // With no finish key the Gather can wait again after the first digit.
-  const collectMs = parentBudgetSeconds ? 2 * keypadWindowMs + timeoutMs : keypadWindowMs;
+  const { parentBudgetSeconds, applyParentLimit, keypadCueMs = 0 } = visit.review;
+  // A first key interrupts the cue and starts the inter-digit wait.
+  // Only the upper bound includes the full cue and both waiting windows.
+  const latestChoiceMs = keypadCueMs + 2 * keypadWindowMs + timeoutMs;
+  const collectMs = parentBudgetSeconds || keypadCueMs ? latestChoiceMs : keypadWindowMs;
   const greetingMs = noticeDurationMs + collectMs;
   function parentDeadline(call) {
     check(Number.isSafeInteger(call.createdAt) && Number.isSafeInteger(call.offeredAt)
@@ -201,14 +203,16 @@ function createCarrier({ visit, guard, journal, effects, readCall, limitParent, 
     const { callKey } = call;
     const notice = await read('notice', callKey);
     const at = await active(callKey, signal);
+    const tooLate = time => (keypadCueMs > 0 && time + collectMs >= expiresAt)
+      || (parentBudgetSeconds && time + collectMs >= parentDeadline(call));
     if (Object.hasOwn(input, 'Digits') || !notice || receivedAt < notice.at + noticeDurationMs
-      || at + keypadWindowMs >= expiresAt || (parentBudgetSeconds && at + collectMs >= parentDeadline(call))
+      || at + keypadWindowMs >= expiresAt || tooLate(at)
       || !await claim('keypad', callKey, { at }, signal)) {
       await stop(callKey, signal);
       return hangup;
     }
     const confirmed = await active(callKey, signal);
-    if (parentBudgetSeconds && confirmed + collectMs >= parentDeadline(call)) {
+    if (tooLate(confirmed)) {
       await stop(callKey, signal);
       return hangup;
     }
@@ -222,7 +226,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, limitParent, 
     const elapsed = receivedAt - keypad?.at;
     // With finishOnKey disabled and a two-digit ceiling, a single digit
     // cannot terminate the Gather early. Fail closed on truncated callbacks.
-    const eligible = elapsed >= keypadWindowMs && elapsed <= 2 * keypadWindowMs + timeoutMs
+    const eligible = elapsed >= keypadWindowMs && elapsed <= latestChoiceMs
       && !Object.hasOwn(input, 'SpeechResult') && !Object.hasOwn(input, 'UnstableSpeechResult');
     const disposition = eligible && input.Digits === '1' ? 'accepted'
       : eligible && input.Digits === '0' ? 'declined' : 'invalid';
@@ -289,7 +293,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, limitParent, 
       && keypad?.at >= notice.at + noticeDurationMs
       && decision?.disposition === 'accepted' && decision.notice === notice.revision
       && decision.receivedAt >= keypad.at + keypadWindowMs
-      && decision.receivedAt <= keypad.at + 2 * keypadWindowMs + timeoutMs
+      && decision.receivedAt <= keypad.at + latestChoiceMs
       && decision.at >= decision.receivedAt && dial?.at >= decision.at
       && (applyParentLimit ? dial.acknowledgedLimit === parentBudgetSeconds : !Object.hasOwn(dial, 'acknowledgedLimit'))
       && dial.admission.callKey === callKey && dial.admission.consentReceiptRef === seal('consent', callKey, decision));

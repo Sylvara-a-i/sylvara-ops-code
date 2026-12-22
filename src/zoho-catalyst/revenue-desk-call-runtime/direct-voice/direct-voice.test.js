@@ -109,6 +109,119 @@ function capped(seconds = 60) {
   return fixture('a', undefined, { mode: 'qualification', parentBudgetSeconds: seconds, applyParentLimit: true });
 }
 
+const cue = Object.freeze({ url: 'https://media.example.invalid/ready.wav', durationMs: 800, sha256: 'c'.repeat(64) });
+const cued = (options = {}) => fixture('a', undefined, { keypadCue: { ...cue }, ...options });
+
+async function gather(f) {
+  const play = await f.post('inbound');
+  assert.match(play, /<Play>.*disclose<\/Play><Redirect/);
+  assert.doesNotMatch(play, /ready\.wav|Gather|Dial/);
+  f.state.at += 5000;
+  return f.post('notice');
+}
+
+test('only the approved cue and duration can enter the second step or be replayed by settlement', async () => {
+  const f = cued();
+  const { carrier } = f.options;
+  const { release, review } = directVisit(f.options);
+  assert.equal(deliveryVisit(f.delivery).release, release);
+  assert.equal(review.keypadCueMs, cue.durationMs);
+  assert.doesNotMatch(JSON.stringify(review), /ready\.wav|sha256/);
+  const { keypadCueMs, ...prior } = review;
+  assert.notEqual(deliveryVisit({ ...f.delivery, review: prior }).release, release);
+  for (const duration of [0, 1.2, '800', 3001]) {
+    assert.throws(() => deliveryVisit({ ...f.delivery, review: { ...review, keypadCueMs: duration } }));
+  }
+  for (const keypadCue of [null, undefined, {}, { ...cue, extra: 1 }, { ...cue, durationMs: 0 },
+    { ...cue, sha256: 'bad' }, { ...cue, url: carrier.notice }, { ...cue, url: carrier.alternative },
+    { ...cue, url: cue.url + '?other' }, { ...cue, url: 'http://media.example.invalid/ready.wav' }]) {
+    assert.throws(() => directVisit({ ...f.options, carrier: { ...carrier, keypadCue } }));
+  }
+  for (const change of [{ durationMs: 801 }, { url: cue.url + '.new' }, { sha256: 'd'.repeat(64) }]) {
+    const changed = { ...carrier, keypadCue: { ...cue, ...change } };
+    assert.notEqual(directVisit({ ...f.options, carrier: changed }).release, release);
+    assert.equal(await f.post('inbound', {}, f.voice({ carrier: changed })), hangup);
+  }
+  assert.equal(f.db.rows.size, 2);
+  const ready = await gather(f);
+  assert.match(ready, /<Gather input="dtmf" finishOnKey="" numDigits="2" timeout="5" actionOnEmptyResult="true"/);
+  assert.ok(ready.endsWith('><Play>' + cue.url + '</Play></Gather><Hangup/></Response>'));
+  assert.equal(await f.post('notice'), hangup);
+});
+
+test('silent callbacks with no Digits spend the choice both with and without a cue', async () => {
+  for (const f of [fixture(), cued()]) {
+    const ready = await gather(f);
+    if (!f.options.carrier.keypadCue) assert.match(ready, /actionOnEmptyResult="true".*choice"\/><Hangup\/>/);
+    f.state.at += 5800;
+    assert.equal(await f.post('choice', {}), hangup);
+    assert.equal((await f.read()).callDisposition, 'invalid');
+    assert.equal(await f.post('choice', { Digits: '1' }), hangup);
+    assert.equal(f.count('admission'), 0);
+  }
+});
+
+test('a first key can interrupt the cue, or arrive after it and the full keypad window', async () => {
+  for (const elapsed of [5000, 14800]) {
+    for (const Digits of ['0', '1']) {
+      const f = cued({ mode: 'qualification', parentBudgetSeconds: 60, applyParentLimit: true });
+      assert.match(await gather(f), /ready\.wav/);
+      f.state.at += elapsed;
+      const result = await f.post('choice', { Digits });
+      if (Digits === '0') assert.match(result, /fallback<\/Play><Hangup\/>/);
+      else {
+        assert.match(result, elapsed === 5000 ? /timeLimit="24"/ : /timeLimit="14"/);
+        f.state.hint = result.match(/X-Sylvara-Link=([a-f0-9]{64})/)[1];
+        f.state.child = { date_created: new Date(f.state.at).toUTCString() };
+        await f.post('leg', { CallStatus: 'initiated' });
+        f.state.at += 1000;
+        assert.equal(await f.voice().incoming(f.incoming()), 'attached');
+      }
+      assert.equal(await f.post('choice', { Digits }), hangup);
+      assert.equal(f.count('admission'), Number(Digits === '1'));
+      assert.equal(f.state.limits ?? 0, Number(Digits === '1'));
+    }
+  }
+});
+
+test('a cue cannot reopen an early, expired, malformed, withdrawn or stopped choice', async () => {
+  for (const [elapsed, fields] of [[4999, { Digits: '1' }], [14801, { Digits: '1' }], [14801, { Digits: '0' }],
+    [6000, { Digits: '11' }], [6000, { Digits: '1', SpeechResult: 'unexpected' }]]) {
+    const f = cued();
+    await gather(f);
+    f.state.at += elapsed;
+    assert.equal(await f.post('choice', fields), hangup);
+    f.state.at++;
+    assert.equal(await f.post('choice', { Digits: '1' }), hangup);
+    assert.equal(f.count('admission'), 0);
+  }
+  const stopped = cued();
+  await gather(stopped);
+  await stopped.voice().stop();
+  stopped.state.at += 5000;
+  assert.equal(await stopped.post('choice', { Digits: '1' }), hangup);
+  assert.equal(stopped.count('admission'), 0);
+  const withdrawn = cued();
+  await withdrawn.corrected();
+  assert.equal(await withdrawn.post('choice', { Digits: '0' }), hangup);
+  await withdrawn.close();
+  await withdrawn.hangup();
+  assert.equal(await withdrawn.voice().settle(), 'held');
+  assert.equal(withdrawn.count('request'), 0);
+});
+
+test('notice and keypad checks reserve the cue before promising time to collect input', async () => {
+  assert.match(await budgeted(46).post('inbound'), /<Play>/);
+  const short = cued({ mode: 'qualification', parentBudgetSeconds: 46 });
+  assert.equal(await short.post('inbound'), hangup);
+  for (const options of [{}, { mode: 'qualification', parentBudgetSeconds: 60 }]) {
+    const f = cued(options);
+    assert.match(await f.post('inbound'), /<Play>/);
+    f.state.at += (options.parentBudgetSeconds ?? 120) * 1000 - 14800;
+    assert.equal(await f.post('notice'), hangup);
+  }
+});
+
 test('a carrier duration command needs its own reviewed qualification and cannot be injected into a worker', () => {
   const f = capped();
   const { applyParentLimit, ...prior } = f.delivery.review;

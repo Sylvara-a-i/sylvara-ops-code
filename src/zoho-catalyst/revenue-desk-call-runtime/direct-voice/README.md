@@ -276,6 +276,33 @@ of the host, a missed termination signal or an uncertain result.
 
 ## Qualification before activation
 
+### Optional keypad cue
+
+Keep the entire disclosure in the first recording. A key pressed while
+the host handles the signed callback can be missed. To signal when the
+[Gather](https://www.twilio.com/docs/voice/twiml/gather#nest-other-verbs)
+is open, the private reviewer can
+approve a separate short cue inside that Gather. The original silent
+keypad step and release are unchanged when the setting is omitted.
+
+Supply `carrier.keypadCue` with exactly `url`, `durationMs` (an integer from
+1 through 3000) and `sha256` (the lowercase hexadecimal digest of the audio
+file). Use a distinct, immutable HTTPS URL and supported
+[WAV media](https://www.twilio.com/docs/voice/twiml/play#supported-audio-file-types).
+Verify the served bytes, duration and content type as part of the existing
+notice review. Twilio fetches the audio. The application binds the approved
+values to the release and cannot attest which bytes were played. Pass the
+resulting `review` unchanged to the read-only Job. Any change needs a new
+release. Omit the cue on a later reviewed release to restore silent input.
+
+The first key can interrupt the cue. Reserve the full cue, both keypad
+waits and callback allowance. Verify playback with cold and cached media,
+silence, a key during disclosure, a key during the cue, conflicting keys,
+the alternative and Stop. The signed callback reports collected digits.
+The host timestamps receipt and cannot establish physical key-down time.
+
+### Phone-only timing
+
 For a phone-only qualification, an optional reviewed `carrier.parentBudgetSeconds`
 also binds the independent settlement worker. Choose a fresh release for
 every change. The gate counts from carrier creation, reserves setup and exit
