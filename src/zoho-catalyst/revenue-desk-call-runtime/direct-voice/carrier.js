@@ -83,11 +83,10 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
 
   const terminalEvents = ['ended', 'hangup', 'bridged', 'terminal'];
   async function status(callKey, signal, observe = []) {
-    await guard.verify(signal);
-    const keys = [['revoked', permit], ['stop', callKey], ['control_stop', callKey]];
+    const keys = [['stop', callKey], ['control_stop', callKey]];
     keys.push(...observe.map(kind => [kind, callKey]));
-    const [revoked, stopped, controlStop, ...terminal] = await batch(keys);
-    check(revoked === null && stopped === null && controlStop === null);
+    const [stopped, controlStop, ...terminal] = await guard.observe(signal, keys);
+    check(stopped === null && controlStop === null);
     return { at: guard.current(signal), ended: terminal.some(value => value !== null) };
   }
 

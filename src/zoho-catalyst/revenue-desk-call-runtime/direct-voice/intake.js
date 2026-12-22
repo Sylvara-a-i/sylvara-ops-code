@@ -8,6 +8,11 @@ const { exact } = require('../sales-demo/evidence');
 const { intake } = require('../sales-demo/telnyx-intake');
 const { requiredMedia } = require('./openai-protocol');
 
+// A single in-process Job can hand the *expected* observations to its
+// private sender. Neither the scheduler ID nor a serialized row can do so.
+// The sender still rereads the original evidence before any notification.
+const jobRequests = new WeakMap();
+
 // Admit only the reviewed observation before taking even an in-memory
 // copy. Neither provider diagnostics nor a transcript belong to this Job.
 function confirmation(row, final) {
@@ -299,7 +304,20 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     check(same(await read('request', operationKey), intent));
     await effects.verify('request', operationKey, payloadDigest, report);
     await carrier.open(callKey, signal);
+    if (insert && job && visit.mode !== 'qualification') {
+      check(!jobRequests.has(job));
+      jobRequests.set(job, { effects, release, row, inspection: inspections.get(row) });
+    }
     return { row, created, usage };
+  }
+
+  function takeJobRequest(job) {
+    const saved = jobRequests.get(job);
+    jobRequests.delete(job);
+    check(saved && saved.effects === effects && saved.release === release
+      && saved.row.operationKey === operationKey);
+    inspections.set(saved.row, saved.inspection);
+    return saved.row;
   }
 
   async function confirmCurrent(original, row, signal) {
@@ -315,9 +333,13 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
   }
 
   async function waiting(signal) {
-    await guard.verify(signal);
+    // A saved intent always requires full reconstruction, even after a
+    // partial restore lost the visit's call. Never suggest a fresh attempt.
+    const [intent] = await guard.observe(signal, [['request', operationKey]]);
+    if (intent !== null) return null;
     const call = await carrier.original(true);
     if (!call) return { request: null };
+    // Settlement can start while the parent lookup is in flight.
     const [request, end, stopped, consent, hangup, ended, bridged, terminal, binding, child] = await batch([
       ['request', operationKey], ...['parent_end', 'stop', 'consent', 'hangup', 'ended', 'bridged', 'terminal',
         'accept', 'child'].map(key => [key, call.callKey])]);
@@ -392,7 +414,7 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     return null;
   }
 
-  return Object.freeze({ sessionHandlers, stored, waiting, confirmCurrent, awaitClosure, confirmClosed });
+  return Object.freeze({ sessionHandlers, stored, waiting, confirmCurrent, awaitClosure, confirmClosed, takeJobRequest });
 }
 
 module.exports = { createIntake };

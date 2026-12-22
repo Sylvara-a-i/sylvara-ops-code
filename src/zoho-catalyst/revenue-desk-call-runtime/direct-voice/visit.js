@@ -97,7 +97,8 @@ function createVisitGuard({ visit, reader, readApproval, effects, keySecret, now
   }
 
   const expected = { release, visitKey: route.visitKey };
-  const preparation = () => journal.batch([['prepare_owner', permit], ['prepared', permit], ['revoked', permit]]);
+  const preparation = (extra = []) =>
+    journal.batch([['prepare_owner', permit], ['prepared', permit], ['revoked', permit], ...extra]);
 
   async function authority(signal, phase) {
     await approval(signal);
@@ -114,18 +115,36 @@ function createVisitGuard({ visit, reader, readApproval, effects, keySecret, now
 
   // A link can outlive a lost acknowledgment during preparation. Require the
   // original owner and independent completion evidence for this exact release.
-  async function verify(signal) {
-    const [, { scope, link }, [owner, ready, revoked]] = await Promise.all([
+  async function linked(signal) {
+    const [, { scope, link }] = await Promise.all([
       approval(signal),
       selectedVisit(reader, selection, now, timeoutMs, signal, () => current(signal)),
-      preparation(),
     ]);
-    check(revoked === null && same(owner, expected) && same(ready, expected)
-      && same(link, JSON.parse(linkFor(scope, plan, keySecret).CONTENT)));
+    check(same(link, JSON.parse(linkFor(scope, plan, keySecret).CONTENT)));
+    current(signal);
+  }
+
+  async function prepared(extra) {
+    const [owner, ready, revoked, ...rows] = await preparation(extra);
+    check(revoked === null && same(owner, expected) && same(ready, expected));
+    return rows;
+  }
+
+  async function verify(signal) {
+    await Promise.all([linked(signal), prepared()]);
     return current(signal);
   }
 
-  return Object.freeze({ current, authority, verify, permit });
+  // Check both preparation receipts after any slow approval. Their three
+  // keys and the two call stops fit in the same bounded observation.
+  async function observe(signal, extra) {
+    await linked(signal);
+    const rows = await prepared(extra);
+    current(signal);
+    return rows;
+  }
+
+  return Object.freeze({ current, authority, verify, observe, permit });
 }
 
 module.exports = { directVisit, deliveryVisit, createVisitGuard };

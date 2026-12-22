@@ -147,6 +147,38 @@ test('the dedicated handler spends one Job and sends only the independently conf
   assert.equal(f.count('alias_arrival'), 0);
 });
 
+test('the running Job compares the saved request with its original proof before notification', async () => {
+  for (const change of ['approval', 'correction', 'request', 'none']) {
+    const { f, counts, id, input, invoke } = mount(await completed());
+    let lookups = 0;
+    const approval = input.readApproval;
+    input.readApproval = (...args) => {
+      if (id.state.reads.length === 4 && !f.count('notification')) lookups++;
+      return approval(...args);
+    };
+    id.state.read = () => {
+      if (id.state.reads.length === 4) {
+        assert.equal(f.count('request'), 1);
+        if (change === 'approval') f.state.suspended = true;
+        if (change === 'correction') f.state.confirmed = { callbackNumber: disputed };
+        if (change === 'request') {
+          const [key] = [...f.db.rows].find(([, row]) => row.KIND === 'request');
+          f.db.rows.delete(key);
+        }
+      }
+      return structuredClone(id.record);
+    };
+    const unchanged = change === 'none';
+    assert.equal(await invoke(), unchanged ? 'accepted' : 'held');
+    assert.equal(f.count('notification'), Number(unchanged));
+    assert.equal(counts.grants, Number(unchanged));
+    assert.equal(counts.posts, Number(unchanged));
+    // Verify on entry and again after loading delivery state. The
+    // separate post-claim checks start once the notification exists.
+    if (unchanged) assert.equal(lookups, 2);
+  }
+});
+
 test('phone qualification stores the corrected request once without a Mail client or notification', async () => {
   const f = await completed(fixture('a', undefined, { mode: 'qualification' }));
   const { counts, id, input, invoke, sender } = mount(f, true);

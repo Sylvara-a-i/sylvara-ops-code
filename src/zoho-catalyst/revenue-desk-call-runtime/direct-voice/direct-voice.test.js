@@ -5,7 +5,14 @@ const test = require('node:test');
 const { renderTablet } = require('../sales-demo/development-tablet');
 const { hangup } = require('./twilio');
 const { createDirectVoice, createVisitDelivery, createVisitAnalytics } = require('./index');
-const { fixture, disputed, NOW, parent, finalNumber } = require('./test-fixture');
+const { fixture, disputed, NOW, parent, finalNumber, pendingAssignment } = require('./test-fixture');
+const { createEffectRows } = require('../sales-demo/catalyst-effect-records');
+
+function visitReceipt(f, kind) {
+  const { options, journal, permit } = pendingAssignment(f);
+  const { callOperation } = createEffectRows(options.keySecret);
+  return callOperation(options.effects.projectId, 'progress/direct_event', 'call_' + journal.seal('journal', kind, permit));
+}
 
 for (const first of ['carrier', 'session']) {
   test(first + ' closes first, one corrected request survives restart and appears on the original tablet', async () => {
@@ -66,6 +73,39 @@ test('only the original admitted parent can mark a visit as having received its 
   assert.equal(closing.callStarted, undefined);
   assert.equal(closing.pendingEnd, 'end_reported');
   assert.equal(f.count('request') + f.count('notification'), 0);
+});
+
+test('a surviving request without its original call cannot reopen a waiting display', async () => {
+  const f = fixture();
+  await f.corrected();
+  await f.close();
+  await f.hangup();
+  assert.equal(await f.voice().settle(), 'stored');
+  assert.ok(f.db.rows.delete(visitReceipt(f, 'visit')));
+  assert.ok(await f.read() === null);
+  assert.equal(f.count('request'), 1);
+  assert.equal(f.count('notification'), 0);
+});
+
+test('loss of either preparation receipt during the last inbound approval withholds the greeting', async () => {
+  for (const kind of ['prepare_owner', 'prepared']) {
+    const f = fixture();
+    const original = visitReceipt(f, kind);
+    let checks = 0;
+    const voice = f.voice({ readApproval: async (...args) => {
+      const grant = f.options.readApproval(...args);
+      // The last observation follows the parent, visit and notice writes.
+      if (++checks === 4) {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.ok(f.db.rows.delete(original));
+      }
+      return grant;
+    } });
+    const greeting = await f.post('inbound', {}, voice);
+    assert.equal(checks, 4);
+    assert.ok(!greeting.includes('<Play>'));
+    assert.equal(greeting, hangup);
+  }
 });
 
 test('disabled, stale and ambiguous configurations have no call effects', async () => {
