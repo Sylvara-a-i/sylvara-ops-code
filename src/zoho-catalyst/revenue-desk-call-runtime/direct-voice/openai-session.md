@@ -1,8 +1,12 @@
 # Inbound GPT-Live session
 
 [The adapter](openai-session.js) is disabled by default. It installs no
-listener, credentials, transport, or route. Run `node --test openai-session.test.js`
-in this directory with Node 24. These fixtures exercise protocol behavior only.
+listener, credentials or route. Run the following in this directory with
+Node 24. Both suites use synthetic data and injected transports.
+
+```sh
+node --test openai-session.test.js openai-transport.test.js
+```
 
 ## Before allowing a call
 
@@ -34,17 +38,23 @@ under one durable decision with independent readback before any POST.
 A repeated or uncertain decision requires reconciliation. Never retry an
 accept, reject, tool result or hangup to discover what happened.
 
-Inject a private transport pinned to OpenAI's API host, using the same
-project authentication for HTTPS and WSS. Disable redirects and retries.
-Honor each operation's abort signal. Return only HTTP status and the empty
-success body. Attach once, install the supplied receive and disconnect
-handlers before resolving with the socket, and deliver raw frames only
-from that socket. Do not await replay processing during attachment. No
-second session start is sent. Missing the initial snapshot stops the call.
+Inject [`createOpenAITransport({ apiKey })`](openai-transport.js) using
+the protected project key. HTTPS controls and the WSS attachment are
+restricted to OpenAI's Live session paths. The transport uses the
+[Node 24 bundled Undici upgrade](https://github.com/nodejs/undici/blob/v7.16.0/lib/web/websocket/connection.js)
+with an authorization header and redirect rejection. Verify the runtime
+image supports this extension, uses standard TLS verification and has no
+custom dispatcher, retry layer or request logging. Test the private host
+with a separately approved isolated call before any route release.
+Attachment installs both handlers before returning and never issues a
+second start. Missing the initial snapshot stops the call.
 
 The host's `authorize` must return exactly `true` for each action on the
 pinned session. Independently recheck the active visit and consent before
-acceptance, attachment, start, tools, replies and settlement. After Stop
+acceptance, attachment, start, tools, replies and settlement. The `start`
+action follows the checked `session.started` snapshot. Only a durable,
+independently confirmed decision at that boundary may release carrier
+screening. HTTP success and WSS attachment alone are insufficient. After Stop
 only scoped containment and unverified usage readback may remain. Maintain
 a separate carrier watchdog for revocation, expiry, lost connectivity and
 host failure. A successful hangup response is insufficient to prove that
