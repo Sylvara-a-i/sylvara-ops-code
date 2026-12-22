@@ -197,7 +197,7 @@ function browser() {
     const picker = createElement('fieldset');
     const optionsById = new Map([...html.matchAll(/value="([a-z]+)" data-company="([^"]*)"\s+data-services="([^"]+)"(?: data-trade="([a-z_]+)")?/g)]
       .map(([, id, company, services, trade]) => [id, { name: 'preset', dataset: { company: company.replaceAll('&amp;', '&'), services, trade } }]));
-    const hint = {}, preview = {};
+    const hint = {}, preview = {}, exclusions = {};
     let selected = optionsById.get(/name="preset"[^>]*value="([a-z]+)"[^>]* checked/.exec(html)?.[1]);
     const fields = Object.fromEntries(['companyName', 'services', 'serviceArea', 'hours'].map(name => {
       const value = html.match(new RegExp('name="' + name + '"[^>]*?value="([^"]*)"'))?.[1];
@@ -205,7 +205,7 @@ function browser() {
     }));
     form.elements = fields;
     form.querySelector = selector => selector === '[data-picker]' ? picker : selector === '[data-options]' ? hint
-      : selector === '[data-preview]' ? preview : selected;
+      : selector === '[data-preview]' ? preview : selector === '[data-exclusions]' ? exclusions : selected;
     picker.querySelector = () => picker;
     form.reportValidity = () => Object.values(fields).every(field => !field.error);
     const document = Object.assign(new EventTarget(), { hidden: false, body, createElement,
@@ -217,7 +217,8 @@ function browser() {
       document, window, BroadcastChannel: api,
       setTimeout: (fn, delay) => timers.push({ fn, delay }), Date: { now: () => clock },
     }, { timeout: 1000 });
-    return { html, body, timers, fields, picker, hint, preview, submit: () => form.dispatchEvent(new Event('submit', { cancelable: true })),
+    return { html, body, timers, fields, picker, hint, preview, exclusions,
+      submit: () => form.dispatchEvent(new Event('submit', { cancelable: true })),
       advance(ms) { clock += ms; },
       edit(name, value) {
         fields[name].value = value;
@@ -381,6 +382,19 @@ test('demo wording is visible before Start without editing the original form val
   tab.edit('companyName', 'Harbor (Plumbing');
   assert.equal(tab.submit(), false);
   assert.equal(tab.preview.textContent, '');
+});
+
+test('preparation shows exactly which services are excluded from the selected scenario', () => {
+  const { exclusions, choose, select } = browser().open('prepare', { visit: null });
+  assert.equal(exclusions.textContent, 'Excluded services · Water heaters');
+  choose(1, false);
+  assert.equal(exclusions.textContent, 'Excluded services · Fixtures, Water heaters');
+  choose(2, true);
+  assert.equal(exclusions.textContent, 'Excluded services · Fixtures');
+  select('heater');
+  assert.equal(exclusions.textContent, 'Excluded services · Fixtures');
+  choose(1, true);
+  assert.equal(exclusions.textContent, 'Excluded services · None in this scenario');
 });
 
 test('switching plumbing scenarios keeps the chosen services without adding defaults to a corrected visit', () => {

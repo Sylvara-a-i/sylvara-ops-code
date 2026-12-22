@@ -1,0 +1,504 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { Readable } = require('node:stream');
+const test = require('node:test');
+const { createDevelopmentLinkedOperator } = require('./development-linked-operator');
+const { createDirectOperator } = require('./direct-operator');
+const { hash } = require('./visit-journal');
+const { bounded } = require('../launch-catch-handoff');
+const { linkFor } = require('./tablet-binding');
+const { mailboxSettings } = require('./demo-fixture');
+const { createVisitDelivery, createVisitOwner, createVisitReconciler } = require('../direct-voice');
+const { deliveryVisit } = require('../direct-voice/visit');
+const { fixture, disputed, finalNumber, unassignedVisit, parent } = require('../direct-voice/test-fixture');
+
+// Use the call worker's original assignment and restricted reader. Only
+// the operator's browser session and legacy journal SDK are simulated here.
+function tablet(mode = 'alias', saved, manualReview = false, assignment) {
+  const f = assignment?.f ?? fixture('a', undefined, { mode });
+  const { scope, delivery, db, state } = f;
+  const { projectId, operator } = scope;
+  const { plan } = deliveryVisit(delivery);
+  const rows = [
+    f.start,
+    { ROWID: '2', ...linkFor(scope, plan, delivery.keySecret) },
+  ];
+  const target = { ...delivery, effects: db.alias(false) };
+  if (manualReview) {
+    const select = target.reader.zcql;
+    target.reader.zcql = () => ({ executeZCQLQuery(sql) {
+      const key = /^SELECT \* FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
+      if (!key) return select().executeZCQLQuery(sql);
+      return rows.filter(row => row.OPERATION_KEY === key[1] && (row.EVENT_KIND !== 'failure_review' || !state.hideReview));
+    } });
+  }
+  const user = { status: 'ACTIVE', is_confirmed: true, email_id: 'operator-a', user_id: '99',
+    role_details: { role_name: 'App User' } };
+  const binding = { operatorDigest: operator, job: { projectId }, origin: 'https://demo.development.catalystserverless.com' };
+  const env = { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' };
+  const lookups = [];
+  const host = { enabled: true, now: delivery.now, env, binding,
+    async resolveDirect(selector, signal) {
+      lookups.push(selector);
+      assert.ok(Object.isFrozen(selector) && !signal.aborted);
+      if (state.unavailable) throw new Error('private reader failure');
+      return target;
+    } };
+  if (saved) {
+    host.savedLead = Object.freeze({ hostSha256: hash('saved-host'), eventKeySha256: hash('saved-event'),
+      receiptKeySha256: hash(saved === 'pinned' ? delivery.keySecret : 'different') });
+    host.resolve = async () => { state.leadLookups++; throw new Error('no current CRM selection'); };
+    state.leadLookups = 0;
+  }
+  const config = { environment: 'Development', projectId };
+  const transport = {
+    ready: () => true,
+    initialize(req, { scope }) {
+      if (scope === 'user') return { config, userManagement: () => ({ getCurrentUser: () => user }) };
+      assert.equal(scope, 'admin');
+      return { config, zcql: () => ({ executeZCQLQuery(sql) {
+        const byKey = /WHERE (OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
+        if (byKey) return rows.filter(row => row[byKey[1]] === byKey[2]);
+        assert.match(sql, /EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1$/);
+        state.onHead?.();
+        return rows.filter(row => row.EVENT_KIND === 'visit').slice(-1);
+      } }) };
+    },
+    insertVisit(_, row) {
+      if (rows.some(previous => previous.OPERATION_KEY === row.OPERATION_KEY)) return 'duplicate';
+      rows.push({ ...row, ROWID: String(rows.length + 1) });
+      if (row.EVENT_KIND === 'failure_review' && state.reviewLost) throw new Error('lost response');
+      return 'success';
+    },
+  };
+  let visitOwner;
+  if (assignment) {
+    rows.pop();
+    const { insertAssignment } = assignment.offline;
+    const offline = { offline: true, async insertAssignment(...args) {
+      const result = await insertAssignment(...args);
+      rows.push(state.assigned);
+      return result;
+    } };
+    visitOwner = createVisitOwner({ enabled: true, visits: [{ assignment: assignment.options,
+      voice: assignment.voice }] }, offline);
+  }
+  const handler = createDirectOperator(host, transport, { manualReview, visitOwner });
+  let cookie = '';
+  async function open(url, proof) {
+    const body = typeof proof === 'object' ? new URLSearchParams(proof).toString() : proof ? 'proof=' + proof : '';
+    const req = Object.assign(Readable.from([Buffer.from(body)]), {
+      url, method: proof ? 'POST' : 'GET', headers: { cookie, origin: binding.origin,
+        'content-type': 'application/x-www-form-urlencoded' },
+    });
+    const response = { headers: {}, setHeader(key, value) { this.headers[key] = value; },
+      end(html = '') {
+        this.html = html;
+        this.proof = /name="proof" value="([a-f0-9]+)"/.exec(html)?.[1];
+        this.review = /action="[^"]+\/take-review"[^>]*>[\s\S]*?name="proof" value="([a-f0-9]{64})"/.exec(html)?.[1];
+        this.assign = /action="[^"]+\/assign-call"[^>]*>[\s\S]*?name="proof" value="([a-f0-9]{64})"/.exec(html)?.[1];
+        this.stop = /action="[^"]+\/stop"[^>]*>[\s\S]*?name="proof" value="([a-f0-9]{64})"/.exec(html)?.[1];
+        this.refresh = /href="([^"]+\/check-request\/[a-f0-9]{64})"/.exec(html)?.[1];
+        this.display = /href="([^"]+\/display\/[a-f0-9]{64})"/.exec(html)?.[1];
+      } };
+    await handler(req, response);
+    cookie = response.headers['Set-Cookie']?.split(';')[0] ?? cookie;
+    return response;
+  }
+  return { f, state, target, user, rows, lookups, host, transport, open };
+}
+
+test('private direct selection requires sign-in and the original assignment, never a browser-supplied selector', async () => {
+  const { host, transport, rows, user, lookups, open } = tablet();
+  assert.equal(createDirectOperator({ ...host, enabled: false }, transport), undefined);
+  assert.throws(() => createDevelopmentLinkedOperator(host, transport));
+  assert.throws(() => createDirectOperator({ ...host, resolveReader() {} }, transport));
+  user.status = 'PENDING';
+  assert.equal((await open('/request')).statusCode, 403);
+  user.status = 'ACTIVE';
+  assert.equal((await open('/request?visitKey=other')).statusCode, 404);
+  assert.equal((await open('/check-request/' + 'a'.repeat(64))).statusCode, 409);
+  assert.equal((await open('/check-inbox', 'a'.repeat(64))).statusCode, 404);
+  assert.equal((await open('/check-office', 'a'.repeat(64))).statusCode, 404);
+  assert.equal((await open('/prepare')).statusCode, 200);
+  rows.pop();
+  const practice = await open('/request');
+  assert.match(practice.html, /No telephone assignment/);
+  assert.match((await open(practice.display)).html, /Practice setup only/);
+  assert.deepEqual(lookups, []);
+});
+
+for (const mode of ['alias', 'dedicated']) {
+  test(mode + ' displays the original corrected request by GET without spending a mailbox check', async () => {
+    const { f, state, open, lookups } = tablet(mode);
+    const waiting = await open('/request');
+    assert.equal(waiting.statusCode, 200);
+    assert.match(waiting.html, /Check for request/);
+    assert.deepEqual(lookups, [{ ...f.delivery.selector, visitKey: f.link.visitKey }]);
+    await f.corrected();
+    await f.hangup();
+    assert.equal(await f.close(), 'closed');
+    assert.equal(await f.voice().settle(), 'stored');
+    assert.equal(await f.dispatch(), 'accepted');
+    const before = f.db.state.attempts.slice();
+    const result = await open(waiting.refresh);
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.refresh, waiting.refresh);
+    assert.ok(result.html.includes(finalNumber) && !result.html.includes(disputed));
+    assert.match(result.html, /Check for update/);
+    for (const page of [result, await open(result.display), await open('/operations')]) {
+      assert.doesNotMatch(page.html, /check-inbox|check-office|Check inbox receipt|Check office acknowledgment/);
+      assert.doesNotMatch(page.html, /@example\.invalid|synthetic-workflow|live_test/);
+    }
+    assert.equal((await open('/check-inbox', waiting.refresh.split('/').at(-1))).statusCode, 404);
+    assert.deepEqual(f.db.state.attempts, before);
+    assert.equal(state.messages.length, 1);
+    if (mode === 'alias') {
+      state.at += 1000;
+      assert.equal(await f.receive(), state.at);
+      assert.match((await open(result.refresh)).html, /Received by Sylvara/);
+    } else {
+      assert.equal(f.count('inbox_check'), 0);
+      state.submitted = state.messages.map(packet => packet.message);
+      state.arrived = ++state.at;
+      const { projectId, orgId, inboxAccountId, inboxFolderId, audit } = mailboxSettings({ state, config: f.delivery }, true);
+      const { mailFrom, qaMailbox } = f.delivery;
+      const observer = createVisitDelivery({ ...f.delivery, effects: f.db.open(),
+        readInbox: { projectId, orgId, mailFrom, qaMailbox, inboxAccountId, inboxFolderId, audit } });
+      assert.equal(await observer.observeInbox(), state.arrived);
+      const receipt = await open(result.refresh);
+      assert.match(receipt.html, /Verified · /);
+      assert.doesNotMatch(receipt.html, /Check for update|check-inbox|check-office/);
+      assert.equal(f.count('inbox_check'), 1);
+      assert.equal(f.count('inbox'), 1);
+      const seen = lookups.length;
+      state.onHead = () => {
+        if (lookups.length === seen) return;
+        state.onHead = null;
+        for (const [key, row] of f.db.rows) if (row.KIND === 'inbox') f.db.rows.delete(key);
+      };
+      const held = await open(receipt.display);
+      assert.equal(state.onHead, null);
+      assert.doesNotMatch(held.html, /Verified · |Fiction Lane/);
+      assert.ok(!held.html.includes(finalNumber));
+      assert.equal(f.count('inbox_check'), 1);
+    }
+    assert.equal(state.messages.length, 1);
+  });
+}
+
+async function submitted(outcome, enabled = true) {
+  const testCase = tablet('alias', undefined, enabled);
+  const { f, state } = testCase;
+  await f.corrected();
+  await f.hangup();
+  await f.close();
+  await f.voice().settle();
+  state.lost = outcome === 'uncertain';
+  state.rejected = outcome === 'failed';
+  assert.equal(await f.dispatch(), outcome);
+  return testCase;
+}
+
+test('only a failed, verified handoff enables one explicit signed-in manual review without resending', async () => {
+  const { f, rows, open, state } = await submitted('failed');
+  const request = await open('/request');
+  const ops = await open('/operations');
+  assert.ok(ops.review);
+  assert.equal(request.review, undefined);
+  assert.notEqual(ops.proof, ops.review);
+  assert.equal((await open('/take-review', ops.proof)).statusCode, 409);
+  assert.equal((await open('/take-review', request.display.split('/').at(-1))).statusCode, 409);
+  state.reviewLost = true;
+  const responses = await Promise.all([open('/take-review', ops.review), open('/take-review', ops.review)]);
+  assert.equal(responses.filter(r => r.statusCode === 303).length, 1);
+  const [record] = rows.filter(r => r.EVENT_KIND === 'failure_review');
+  assert.ok(record && !record.CONTENT.includes(finalNumber));
+  assert.equal(rows.length, 3);
+  const restored = await open('/operations');
+  assert.match(restored.html, /took this request for manual review/);
+  assert.match(restored.html, /Failed/);
+  assert.match(restored.html, /Unconfirmed/);
+  assert.match(restored.html, /Human follow-up/);
+  assert.doesNotMatch(restored.html, /Received by Sylvara|take-review/);
+  assert.doesNotMatch((await open(request.display)).html, /manual review|take-review|Review the delivery failure/);
+  assert.equal((await open('/take-review', ops.review)).statusCode, 409);
+  assert.equal(await f.dispatch(), 'replay');
+  assert.equal(f.state.messages.length, 1);
+  assert.equal(rows.length, 3);
+  record.CONTENT = '{}';
+  assert.match((await open('/operations')).html, /on hold/i);
+});
+
+test('unconfirmed, accepted or disabled delivery cannot grant recovery and revoked actions stay blocked', async () => {
+  for (const result of ['accepted', 'uncertain', 'disabled']) {
+    const { open, rows } = await submitted(result === 'disabled' ? 'failed' : result, result !== 'disabled');
+    const ops = await open('/operations');
+    assert.equal(ops.review, undefined);
+    assert.equal((await open('/take-review', ops.proof)).statusCode, result === 'disabled' ? 404 : 409);
+    assert.equal(rows.length, 2);
+  }
+  const { open, state, rows, user } = await submitted('failed');
+  const { review } = await open('/operations');
+  user.status = 'PENDING';
+  assert.equal((await open('/take-review', review)).statusCode, 403);
+  user.status = 'ACTIVE';
+  state.approval = false;
+  assert.notEqual((await open('/take-review', review)).statusCode, 303);
+  assert.equal(rows.length, 2);
+  assert.equal(state.messages.length, 1);
+});
+
+test('a missing independent review receipt never reports success or triggers another send', async () => {
+  const { open, state, rows } = await submitted('failed');
+  const { review } = await open('/operations');
+  state.hideReview = true;
+  assert.notEqual((await open('/take-review', review)).statusCode, 303);
+  assert.equal(rows.length, 3);
+  state.hideReview = false;
+  assert.match((await open('/operations')).html, /took this request for manual review/);
+  assert.equal(state.messages.length, 1);
+});
+
+test('an unavailable direct reader cannot expose a partial result or prevent Stop', async () => {
+  const { open, state, rows, lookups } = tablet();
+  const initial = await open('/request');
+  state.unavailable = true;
+  const held = await open(initial.refresh);
+  assert.match(held.html, /Request verification on hold/);
+  assert.doesNotMatch(held.html, /private reader failure|Practice setup only/);
+  assert.doesNotMatch((await open(initial.display)).html, /Harbor Plumbing/);
+  const reads = lookups.length;
+  assert.equal((await open('/stop', held.proof)).statusCode, 303);
+  assert.equal(JSON.parse(rows.at(-1).CONTENT).visit, null);
+  assert.equal((await open(initial.refresh)).statusCode, 409);
+  assert.equal(lookups.length, reads);
+});
+
+test('a verified refusal is visible only to the original operator and never offers another call', async () => {
+  for (const [digits, explanation] of [['0', /chose the alternative/], ['11', /did not confirm consent/]]) {
+    const { open, f, state } = tablet();
+    const waiting = await open('/request');
+    await f.consent(digits);
+    const result = await open(waiting.refresh);
+    assert.match(result.html, explanation);
+    assert.match((await open('/operations')).html, explanation);
+    assert.ok(result.stop && !result.assign && !result.refresh);
+    assert.doesNotMatch(result.html, /Check for request|Waiting for|lead-continue|take-review/);
+    assert.doesNotMatch((await open(waiting.display)).html, /Harbor Plumbing|alternative|consent|keypad/);
+    state.approval = false;
+    assert.doesNotMatch((await open('/request')).html, explanation);
+    assert.equal(f.count('admission') + f.count('request') + state.messages.length, 0);
+  }
+});
+
+test('a fictional Start stays independent of saved Lead resolution even after reopening', async () => {
+  const { state, rows, open } = tablet('alias', 'pinned');
+  rows.length = 0;
+  const page = await open('/prepare');
+  const proof = /name="proof" value="([a-f0-9]{78})"/.exec(page.html)[1];
+  const values = { proof, companyName: 'Harbor Plumbing', hours: 'Mon-Fri 8 AM-5 PM CT', services: 'Drains',
+    preset: 'drain', serviceArea: '00010' };
+  assert.equal((await open('/start', { ...values, source: 'selected' })).statusCode, 400);
+  const start = await open('/start', values);
+  assert.equal(start.statusCode, 303);
+  assert.equal(JSON.parse(rows[0].CONTENT).source, 'isolated');
+  assert.doesNotMatch((await open(start.headers.Location)).html, /lead-continue/);
+  assert.equal((await open('/lead-continue', 'a'.repeat(64))).statusCode, 409);
+  assert.equal((await open('/request')).statusCode, 200);
+  assert.equal(state.leadLookups, 0);
+});
+
+test('a signed fictional Start survives a cold host and ends on its original display with a separate sample', async () => {
+  const first = tablet('alias', 'pinned');
+  first.rows.length = 0;
+  first.state.at -= 18005;
+  const prepare = await first.open('/prepare');
+  const proof = /name="proof" value="([a-f0-9]{78})"/.exec(prepare.html)[1];
+  first.state.at += 18000;
+  const started = await first.open('/start', { proof, companyName: 'Harbor Plumbing', hours: 'Mon-Fri 8 AM-5 PM CT',
+    preset: 'drain', services: 'Drains', serviceArea: '00010' });
+  assert.equal(started.statusCode, 303);
+  assert.equal(first.rows.length, 1);
+  assert.equal(JSON.parse(first.rows[0].CONTENT).setupMs, 18000);
+  assert.equal(first.state.leadLookups, 0);
+
+  // Reopen from the operator's actual immutable row. The browser cannot
+  // supply the assignment, grant, telephone or destination.
+  const target = unassignedVisit('alias', structuredClone(first.rows[0]));
+  const { f } = target;
+  target.voice = f.voice();
+  const { open, lookups } = tablet('alias', 'pinned', false, target);
+  const page = await open('/request');
+  const linked = await open('/assign-call', page.assign);
+  assert.equal(linked.statusCode, 303);
+  const waiting = await open(linked.headers.Location);
+  assert.match(waiting.html, /Check for request/);
+  const completion = createVisitReconciler(target.voice, f.sender()).arm();
+  await f.corrected(target.voice);
+  await f.close();
+  await f.hangup();
+  assert.deepEqual(await bounded(() => completion, 8000), { request: 'stored', delivery: 'accepted' });
+  const request = await open(waiting.refresh);
+  assert.match(request.html, /Slow drain/);
+  assert.doesNotMatch(request.html, /Received by Sylvara/);
+  f.state.at += 11000;
+  assert.equal(await f.receive(), f.state.at);
+  const shown = await open(waiting.display);
+  assert.ok(shown.html.includes(finalNumber) && !shown.html.includes(disputed));
+  assert.match(shown.html, /Received by Sylvara/);
+  assert.doesNotMatch(shown.html, /<form|assign-call|check-inbox|@example\.invalid|synthetic-workflow/);
+  assert.ok(lookups.every(row => row.revision === first.rows[0].REVISION_KEY));
+  const sample = await open('/sample');
+  assert.match(sample.html, /Sample Seven-Day Report/);
+  assert.ok(!sample.html.includes(finalNumber));
+  assert.equal((await open('/stop', request.stop)).statusCode, 303);
+  assert.doesNotMatch((await open(waiting.display)).html, /Harbor Plumbing|Slow drain/);
+  assert.equal(f.state.messages.length, 1);
+  assert.equal(f.count('request'), 1);
+  assert.equal(f.count('notification'), 1);
+});
+
+test('only a signed operator POST links the approved assignment and Stop contains the original connected call', async () => {
+  const target = unassignedVisit();
+  const { f, inserts } = target;
+  target.voice = f.voice();
+  const { open, host, transport, state, rows } = tablet('alias', null, false, target);
+  assert.throws(() => createDirectOperator(host, transport, { visitOwner: { assign() {}, stop() {} } }));
+  const page = await open('/request');
+  assert.ok(page.assign && page.stop && page.assign !== page.stop);
+  assert.equal((await open(page.display)).assign, undefined);
+  assert.equal((await open('/assign-call')).statusCode, 404);
+  assert.equal((await open('/assign-call', page.stop)).statusCode, 409);
+  assert.equal(inserts.length, 0);
+  const linked = await open('/assign-call', page.assign);
+  assert.equal(linked.statusCode, 303);
+  assert.equal((await open('/assign-call', page.assign)).statusCode, 409);
+  assert.equal(inserts.length, 1);
+  const ready = await open(linked.headers.Location);
+  assert.equal(ready.assign, undefined);
+  assert.match(ready.html, /Check for request/);
+  await f.dial();
+  assert.equal(await target.voice.incoming(f.incoming()), 'attached');
+  await f.screen();
+  state.unavailable = true;
+  const closed = await open('/stop', ready.stop);
+  assert.equal(closed.statusCode, 303);
+  assert.equal(JSON.parse(rows.at(-1).CONTENT).visit, null);
+  assert.deepEqual(state.end, [parent]);
+  assert.match((await open(closed.headers.Location)).html, /Restoration pending/);
+  assert.equal((await open('/assign-call', page.assign)).statusCode, 409);
+  assert.equal(await f.voice().settle(), 'held');
+  assert.equal(state.messages.length, 0);
+});
+
+test('an optional saved Lead cannot supply the direct key or block an independently verified result', async () => {
+  for (const saved of ['pinned', 'mismatched']) {
+    const { state, open } = tablet('alias', saved);
+    await open('/prepare');
+    assert.equal(state.leadLookups, 0);
+    const result = await open('/request');
+    assert.equal(state.leadLookups, 0);
+    assert.match(result.html, saved === 'pinned' ? /Check for request/ : /Request verification on hold/);
+    assert.doesNotMatch(result.html, /lead-continue|no current CRM selection/);
+    assert.equal((await open('/stop', result.proof)).statusCode, 303);
+    assert.equal(state.leadLookups, 0);
+  }
+});
+
+test('a changed selector, writer, carrier option or substituted reader cannot authorize the display', async () => {
+  for (const change of [
+    t => { t.selector = { ...t.selector, revision: hash('other') }; },
+    t => { t.selector = { ...t.selector, projectId: '102' }; },
+    t => { t.selector = { ...t.selector, operator: hash('other') }; },
+    t => { t.source = fixture('b').delivery.source; },
+    (t, f) => { t.effects = f.db.open(); },
+    (t, f) => { t.effects = f.db.alias(true); },
+    t => { t.carrier = {}; }, t => { t.submit = () => {}; }, t => { t.readInbox = () => {}; },
+    t => { Object.defineProperty(t, 'destination', { value: 'other@example.invalid' }); },
+    t => { t.reader = { ...t.reader, writer: true }; },
+  ]) {
+    const { f, target, open } = tablet();
+    change(target, f);
+    assert.match((await open('/request')).html, /Request verification on hold/);
+    assert.deepEqual(f.db.state.attempts, []);
+  }
+  const { target, state, open, lookups } = tablet();
+  state.onHead = () => { if (lookups.length) target.reader = { ...target.reader }; };
+  assert.match((await open('/request')).html, /Request verification on hold/);
+});
+
+test('a missing admission at final readback hides a previously verified request', async () => {
+  const { f, open, state, lookups } = tablet();
+  const { display } = await open('/request');
+  const prepared = new Map(f.db.rows);
+  await f.corrected();
+  await f.hangup();
+  assert.equal(await f.close(), 'closed');
+  assert.equal(await f.voice().settle(), 'stored');
+  state.onHead = () => {
+    if (lookups.length < 2) return;
+    state.onHead = null;
+    // Simulate a stale effect reader that only sees the pre-call assignment.
+    for (const key of f.db.rows.keys()) if (!prepared.has(key)) f.db.rows.delete(key);
+  };
+  const clean = await open(display);
+  assert.equal(state.onHead, null);
+  assert.equal(f.db.rows.size, prepared.size);
+  assert.doesNotMatch(clean.html, /Slow drain|Fiction Lane/);
+  assert.ok(!clean.html.includes(finalNumber));
+});
+
+test('a surviving admission cannot release a changed request, submission or receipt on the last journal read', async () => {
+  for (const kind of ['request', 'notification', 'submission', 'alias_arrival', 'confirmation', 'late_rejection']) {
+    const late = kind === 'late_rejection';
+    const { f, state, open, lookups } = await submitted(late ? 'failed' : 'accepted', false);
+    const rows = f.db.rows;
+    const withheld = [...rows].slice(-2);
+    if (late) for (const [key] of withheld) rows.delete(key);
+    state.at += 1000;
+    assert.equal(await f.receive(), state.at);
+    const request = await open('/request');
+    assert.match(request.html, /Received by Sylvara/);
+    const before = f.db.state.attempts.slice();
+    state.onHead = () => {
+      if (lookups.length < 2) return;
+      state.onHead = null;
+      if (kind === 'confirmation') state.confirmed.callbackNumber = disputed;
+      else if (late) {
+        for (const [key, row] of withheld) rows.set(key, row);
+      } else {
+        for (const [key, row] of rows) if (row.KIND === kind) rows.delete(key);
+      }
+    };
+    const clean = await open(request.display);
+    assert.equal(state.onHead, null);
+    assert.doesNotMatch(clean.html, /Slow drain|Fiction Lane|Received by Sylvara/, kind);
+    assert.ok(!clean.html.includes(finalNumber));
+    assert.deepEqual(f.db.state.attempts, before);
+    assert.equal(state.messages.length, 1);
+  }
+});
+
+test('a concurrent Stop on the last journal read hides even a verified result', async () => {
+  const { f, open, state, rows, lookups } = tablet();
+  const { display } = await open('/request');
+  await f.corrected();
+  await f.hangup();
+  assert.equal(await f.close(), 'closed');
+  assert.equal(await f.voice().settle(), 'stored');
+  state.onHead = () => {
+    if (lookups.length < 2) return;
+    state.onHead = null;
+    const CONTENT = JSON.stringify({ operator: f.scope.operator, at: state.at, visit: null });
+    const OPERATION_KEY = f.scope.revision;
+    rows.push({ ROWID: '3', EVENT_KIND: 'visit', OPERATION_KEY, CONTENT,
+      REVISION_KEY: hash(JSON.stringify(['visit', OPERATION_KEY, CONTENT])) });
+  };
+  const clean = await open(display);
+  assert.equal(lookups.length, 2);
+  assert.equal(rows.length, 3);
+  assert.doesNotMatch(clean.html, /Harbor Plumbing|Slow drain|Fiction Lane/);
+  assert.ok(!clean.html.includes(finalNumber));
+});

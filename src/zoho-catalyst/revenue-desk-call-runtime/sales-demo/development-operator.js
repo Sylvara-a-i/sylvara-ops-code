@@ -46,21 +46,22 @@ async function form(req, action) {
 
 // Only an explicit operator action may append a successor. The predecessor is
 // unique at the database, so concurrent starts and stale stops cannot both win.
-function event(previous, operator, visit, at, setupMs) {
+function event(previous, operator, visit, at, setupMs, source) {
   // Keep the diagnostic outside the immutable business configuration. Old
   // records without timings stay readable and can still be stopped.
-  const content = JSON.stringify({ operator, at, id: randomUUID(), visit, setupMs });
+  const content = JSON.stringify({ operator, at, id: randomUUID(), visit, setupMs, source });
   return { OPERATION_KEY: previous, REVISION_KEY: hash(JSON.stringify(['visit', previous, content])),
     EVENT_KIND: 'visit', CONTENT: content };
 }
 
 function decodeVisit(row, operator, now) {
-  const { visit, setupMs } = visitRecord(row, operator, now);
+  const { visit, setupMs, source } = visitRecord(row, operator, now);
   // Only the authenticated journal can confirm closure. A redirect, a
   // browser parameter or a timed-out Stop response is not a receipt.
   const active = visit?.expiresAt > now();
   return { revision: row.REVISION_KEY, previousRevision: row.OPERATION_KEY, visit: active ? visit : null,
     setupMs: active ? setupMs : undefined,
+    ...(active && source && { source }),
     closed: active ? undefined : visit === null ? 'stopped' : 'expired' };
 }
 
@@ -154,7 +155,19 @@ function requestRef(key, subject, scope, link, inbox = false) {
     scope.operator, scope.revision, link.visitKey, link.seal])).digest('hex');
 }
 
-async function linkedRequest(app, binding, state, readResult, now, check, prepareOffer) {
+function reviewRef(key, subject, scope, link, receipt) {
+  return receipt + createHmac('sha256', key).update(JSON.stringify(['manual-review-v1', subject, scope.projectId,
+    scope.operator, scope.revision, link.visitKey, link.seal, receipt])).digest('hex').slice(0, 32);
+}
+
+function reviewChallenge(key, subject, { request, scope, link, delivery, hangupAt }) {
+  if (!request || delivery?.status !== 'failed' || delivery.manualReviewAt !== undefined) return null;
+  const receipt = createHmac('sha256', key).update(JSON.stringify(['failed-handoff-v1', request, hangupAt]))
+    .digest('hex').slice(0, 32);
+  return reviewRef(key, subject, scope, link, receipt);
+}
+
+async function linkedRequest(app, binding, state, readResult, now, check, prepareOffer, beforeRead) {
   const scope = Object.freeze({ projectId: binding.job.projectId, operator: binding.operatorDigest, revision: state.revision,
     visit: Object.freeze({ ...state.visit, services: Object.freeze([...state.visit.services]),
       serviceArea: Object.freeze([...state.visit.serviceArea]) }) });
@@ -170,7 +183,8 @@ async function linkedRequest(app, binding, state, readResult, now, check, prepar
   const checkInbox = check?.inbox === true;
   if (check) {
     const { key, subject, ref } = check;
-    const expected = check.office ? officeRef(key, subject, scope, link, ref.slice(0, 32))
+    const expected = check.review ? reviewRef(key, subject, scope, link, ref.slice(0, 32))
+      : check.office ? officeRef(key, subject, scope, link, ref.slice(0, 32))
       : requestRef(key, subject, scope, link, checkInbox);
     requireState(ref === expected, 409);
   }
@@ -181,6 +195,7 @@ async function linkedRequest(app, binding, state, readResult, now, check, prepar
   await prepareOffer?.();
   requireState(state.visit.expiresAt > now(), 409);
   const result = await linkedIo(async signal => {
+    beforeRead?.();
     const observed = await readResult(scope, link, signal, checkInbox);
     signal.throwIfAborted();
     // A waiting result also issues a visit-specific action. Verify the
@@ -193,7 +208,13 @@ async function linkedRequest(app, binding, state, readResult, now, check, prepar
   });
   requireState(result?.revision === scope.revision && Number.isSafeInteger(result.linkedUntil)
     && result.linkedUntil > now() && result.linkedUntil <= state.visit.expiresAt, 409);
-  const { linkedUntil, pendingHangupAt } = result;
+  const { linkedUntil, pendingHangupAt, callDisposition } = result;
+  if (callDisposition !== undefined) {
+    requireState(readResult.refreshOnly === true && !checkInbox && result.request === null
+      && result.delivery === undefined && result.hangupAt === undefined && pendingHangupAt === undefined
+      && ['declined', 'invalid'].includes(callDisposition), 409);
+    return { assignment: callDisposition === 'declined' ? 'declined' : 'no_consent', linkedUntil };
+  }
   if (result.request === null) {
     requireState(result.delivery === undefined && result.hangupAt === undefined, 409);
     if (pendingHangupAt !== undefined) {
@@ -220,6 +241,11 @@ async function linkedRequest(app, binding, state, readResult, now, check, prepar
 // and cannot be used as a start/stop proof or as a link to the next visit.
 function displayRef(key, subject, revision) {
   return createHmac('sha256', key).update(JSON.stringify(['display-v1', subject, revision])).digest('hex');
+}
+
+function assignmentRef(key, subject, selector) {
+  return createHmac('sha256', key).update(JSON.stringify(['assign-call-v1', subject, selector.projectId,
+    selector.operator, selector.revision])).digest('hex');
 }
 
 // A browser can follow a 303 long after another tab has changed the visit.
@@ -270,7 +296,7 @@ async function transportNotice(app, operationKey, operator, now) {
 }
 
 async function handle(req, res, { initialize, binding, env, now = Date.now, readResult, reconcileOffice,
-  insertVisit = insertOperatorOnce, leadVisit, resolveLead }) {
+  insertVisit = insertOperatorOnce, leadVisit, resolveLead, correction = false }) {
   for (const [key, value] of Object.entries(tabletHeaders)) res.setHeader(key, value);
   const hasLead = leadVisit || typeof resolveLead === 'function';
   try {
@@ -285,17 +311,27 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const display = /^\/display\/([a-f0-9]{64})$/.exec(path);
     const refresh = /^\/check-request\/([a-f0-9]{64})$/.exec(path);
     const resume = /^\/lead-prepare\/([a-f0-9]{64})$/.exec(path);
-    const returning = /^\/(request|prepare|manage|operations|proof|lead-review)\/[a-f0-9]{64}$/.exec(path);
+    const returning = /^\/(request|prepare|manage|operations|proof|lead-review|lead-saved|phone-hold|phone-pending)\/[a-f0-9]{64}$/.exec(path);
     const manage = returning?.[1] === 'manage';
-    const page = manage ? 'prepare' : returning ? returning[1] : resume ? 'lead-prepare' : refresh ? 'request'
+    const containment = returning?.[1]?.startsWith('phone-');
+    const corrected = returning?.[1] === 'lead-saved';
+    const page = manage || containment || corrected ? 'prepare' : returning ? returning[1] : resume ? 'lead-prepare' : refresh ? 'request'
       : display ? 'display' : path === '/' ? 'prepare' : path.slice(1);
     const post = req.method === 'POST';
     const openSaved = returning?.[1] === 'lead-review';
     if (openSaved) requireState(typeof resolveLead === 'function' && !post, 404);
-    const canCheckOffice = typeof reconcileOffice === 'function' && typeof readResult === 'function';
+    const refreshOnly = readResult?.refreshOnly === true;
+    const ownsVisit = refreshOnly && typeof readResult.assign === 'function' && typeof readResult.stop === 'function';
+    if (containment) requireState(!post && refreshOnly, 404);
+    if (corrected) requireState(!post && correction && refreshOnly, 404);
+    const canReview = refreshOnly && typeof readResult.takeForReview === 'function';
+    const canCheckOffice = !refreshOnly && typeof reconcileOffice === 'function' && typeof readResult === 'function';
     requireState(path.startsWith('/') && (post ? ['start', 'stop'].includes(page) || (page === 'check-office' && canCheckOffice)
-      || (page === 'check-inbox' && typeof readResult === 'function')
-      || (leadVisit && page === 'lead-review') || (hasLead && page === 'lead-continue')
+      || (page === 'take-review' && canReview)
+      || (page === 'assign-call' && ownsVisit)
+      || (page === 'check-inbox' && !refreshOnly && typeof readResult === 'function')
+      || ((leadVisit || (correction && refreshOnly && resolveLead)) && page === 'lead-review')
+      || (hasLead && page === 'lead-continue')
       : req.method === 'GET' && (['prepare', 'request', 'display', 'operations', 'proof', 'sample'].includes(page)
         || (hasLead && (page === 'lead-review' || resume)))), 404);
     if (post) requireState(req.headers.origin === binding.origin, 403);
@@ -335,11 +371,14 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       // revision to reach Prepare without reading a result or selecting a successor.
       requireState(key && path === returnPath(returning[1], key, user.user_id, state.revision)
         && (manage ? state.visit || state.closed === 'expired'
-          : openSaved ? !state.visit : page === 'prepare' ? state.closed === 'stopped' : state.visit), 409);
+          : openSaved || corrected ? !state.visit : page === 'prepare' ? state.closed === 'stopped' : state.visit), 409);
     }
     // Only the private host can supply a Lead binding after authenticated
     // exchange. A CRM identifier or a company name in a form is never a selector.
     let checkLead;
+    const selector = ownsVisit && state?.visit && Object.freeze({
+      projectId: binding.job.projectId, operator: binding.operatorDigest, revision: state.revision,
+    });
     function checkActor() {
       checkProject(app, binding);
       requireState(authenticated() && user.user_id === subject && cookie(req) === key
@@ -389,10 +428,18 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       if (post) {
         const { proof, ...edits } = await bounded(() => form(req, page), 3500);
         requireState(HEX.test(proof), 400);
+        requireState(typeof leadVisit.confirm === 'function', 409);
         saved = await leadVisit.confirm(actor, proof, edits);
       } else saved = await (resume ? leadVisit.resume(actor) : leadVisit.review(actor));
       requireState(await actor.stillCurrent(), 409);
       await requireIdleSelection();
+      if (post && correction && saved.status === 'SavedAwaitingApproval') {
+        // The old version is spent. A GET can reopen the same selection
+        // only after independent approval of the corrected version.
+        res.statusCode = 303;
+        res.setHeader('Location', BASE + returnPath('lead-saved', key, subject, state.revision));
+        return res.end();
+      }
       // The URL is a comparison value only. A second tab can replace the
       // active CRM launch. Never display its details through an older link.
       let result = { page, ...saved };
@@ -414,8 +461,20 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     }
     if (post) {
       const values = await bounded(() => form(req, page), 3500);
+      if (page === 'assign-call') {
+        requireState(selector && key && values.proof === assignmentRef(key, subject, selector)
+          && !await findLink(app, selector, 3500) && await sameVisit(), 409);
+        checkActor();
+        const bound = await linkedIo(signal => readResult.assign(selector, signal), state.visit.expiresAt - now());
+        requireState(['prepared', 'verified'].includes(bound) && await findLink(app, selector, 3500)
+          && await sameVisit() && state.visit.expiresAt > now(), 409);
+        checkActor();
+        res.statusCode = 303;
+        res.setHeader('Location', BASE + returnPath('request', key, subject, state.revision));
+        return res.end();
+      }
       if (page === 'lead-continue') {
-        requireState(actor && state.visit && HEX.test(values.proof), 409);
+        requireState(actor && state.visit && HEX.test(values.proof) && (!refreshOnly || state.source === 'selected'), 409);
         await selectLead();
         const next = await leadVisit.continuation(actor, values.proof, startedAt);
         requireState(await actor.stillCurrent(), 409);
@@ -431,17 +490,26 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         res.setHeader('Content-Security-Policy', next.policy);
         return res.end(next.html);
       }
-      if (page === 'check-office' || page === 'check-inbox') {
+      if (page === 'check-office' || page === 'check-inbox' || page === 'take-review') {
         requireState(key && state.visit && HEX.test(values.proof), 409);
         const office = page === 'check-office';
+        const review = page === 'take-review';
         const linked = await linkedRequest(app, binding, state, readResult, now,
-          { key, subject: user.user_id, ref: values.proof, office, inbox: !office });
+          { key, subject: user.user_id, ref: values.proof, office, review, inbox: !office && !review });
         requireState(linked.request, 409);
+        if (review) requireState(values.proof === reviewChallenge(key, subject, linked), 409);
         if (office) requireState(values.proof === officeChallenge(key, user.user_id, linked, now), 409);
         const { scope, link } = linked;
         const after = await current(app, binding.operatorDigest, now);
         const at = now();
         requireState(after.revision === scope.revision && after.visit?.expiresAt > at && linked.linkedUntil > at, 409);
+        if (review) {
+          checkActor();
+          const taken = await linkedIo(signal => readResult.takeForReview(app, insertVisit, checkActor, signal),
+            linked.linkedUntil - at);
+          checkActor();
+          requireState(taken === true, 409);
+        }
         if (office) {
           const { receivedAt } = linked.delivery;
           const confirmed = await linkedIo(signal => reconcileOffice(scope, link, receivedAt, signal), linked.linkedUntil - at);
@@ -449,7 +517,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         }
         // Reloading the result after a missing receipt cannot spend another check.
         res.statusCode = 303;
-        res.setHeader('Location', BASE + (office ? returnPath('operations', key, user.user_id, scope.revision)
+        res.setHeader('Location', BASE + (office || review ? returnPath('operations', key, user.user_id, scope.revision)
           : '/check-request/' + requestRef(key, user.user_id, scope, link)));
         return res.end();
       }
@@ -471,19 +539,41 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       }
       const visit = page === 'start' ? { ...configuration(values), expiresAt: at + TTL } : null;
       if (visit) requireState(validateScenario(visit), 400);
-      const row = event(state.revision, binding.operatorDigest, visit, at, visit ? at - issuedAt : undefined);
+      // An unreviewed Start cannot consult a saved Lead, even if one becomes
+      // available after a restart. No browser input selects this marker.
+      const source = visit && refreshOnly ? (reviewed ? 'selected' : 'isolated') : undefined;
+      const row = event(state.revision, binding.operatorDigest, visit, at, visit ? at - issuedAt : undefined, source);
       if (reviewed) {
         await selectLead();
         await leadVisit.attach(actor, values.proof.slice(78), row.REVISION_KEY, visit);
         await requireIdleSelection();
       }
-      await save(app, binding, state, Object.freeze(row), now, insertVisit);
+      let destination = visit ? 'request' : 'prepare';
+      checkActor();
+      try {
+        await save(app, binding, state, Object.freeze(row), now, insertVisit);
+      } finally {
+        // A lost journal acknowledgement must not strand the original call.
+        // The owner cannot look up a successor or reopen the closed visit.
+        if (!visit && selector) {
+          destination = 'phone-hold';
+          try {
+            const status = await linkedIo(signal => readResult.stop(selector, signal), 4000);
+            if (status === 'restoration_pending') destination = 'phone-pending';
+          } catch { /* Surface the unconfirmed phone state independently. */ }
+        }
+      }
       res.statusCode = 303;
-      res.setHeader('Location', BASE + returnPath(visit ? 'request' : 'prepare', key, user.user_id, row.REVISION_KEY));
+      res.setHeader('Location', BASE + returnPath(destination, key, user.user_id, row.REVISION_KEY));
       return res.end();
     }
     if (refresh) requireState(key && state.visit && typeof readResult === 'function', 409);
     let request, notice, assignment, officeProof, hangupAt, pendingHangupAt, checkRef, receiptRef, linkedUntil;
+    let reviewProof;
+    if (corrected) notice = 'Corrections saved. Wait for verification, then review the saved Lead. Do not submit the changes again.';
+    if (containment) notice = returning[1] === 'phone-pending'
+      ? 'Restoration pending. Confirm the original phone handling before another call.'
+      : 'Phone Stop unconfirmed. Keep calls paused and check the original line now.';
     let delivery = { status: 'held' };
     if (page === 'proof') {
       const proof = await readDevelopmentProof(app, binding, now);
@@ -511,20 +601,38 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         if (HEX.test(token)) leadProof = token;
       } catch { /* Keep the result available without Continue. */ }
     }
+    function holdResult() {
+      request = delivery = hangupAt = pendingHangupAt = linkedUntil = undefined;
+      reviewProof = officeProof = checkRef = receiptRef = leadProof = undefined;
+      if (page === 'display') show = false;
+      else {
+        assignment = 'held';
+        notice = 'Request verification on hold. Check the original visit before taking further action.';
+      }
+    }
     if (show && state?.visit && ['request', 'operations', 'display'].includes(page)) {
+      let selected = false;
       try {
         const linked = await linkedRequest(app, binding, state, readResult, now,
           refresh && { key, subject: user.user_id, ref: refresh[1] },
-          actor && page === 'request' ? prepareOffer : undefined);
+          actor && page === 'request' && (!refreshOnly || state.source === 'selected') ? prepareOffer : undefined,
+          refreshOnly ? () => { checkActor(); selected = true; } : undefined);
         if (page === 'request' && linked.link) {
           checkRef = requestRef(nonce, user.user_id, linked.scope, linked.link);
-          if (linked.request && !linked.delivery.aliasOnly) receiptRef = requestRef(nonce, user.user_id, linked.scope, linked.link, true);
+          if (!refreshOnly && linked.request && !linked.delivery.aliasOnly) {
+            receiptRef = requestRef(nonce, user.user_id, linked.scope, linked.link, true);
+          }
         }
         if (page === 'operations') {
           hangupAt = linked.hangupAt;
+          if (canReview && linked.request) reviewProof = reviewChallenge(nonce, subject, linked);
           if (canCheckOffice && !linked.delivery?.aliasOnly) officeProof = officeChallenge(nonce, user.user_id, linked, now);
         }
         assignment = linked.assignment;
+        if (assignment === 'declined' || assignment === 'no_consent') {
+          leadProof = undefined;
+          if (page === 'display') show = false;
+        }
         if (page !== 'display') pendingHangupAt = linked.pendingHangupAt;
         linkedUntil = linked.linkedUntil;
         request = linked.request;
@@ -532,26 +640,36 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       } catch (error) {
         // A rejected refresh must never fall through to another visit's
         // operator screen, even when the new visit has no assignment.
-        if (refresh) throw error;
+        if (refresh && !selected) throw error;
         // Preserve the operator's Stop action even if a linked record is
         // unreadable. A clean display never shows a partial result.
-        if (page === 'display') show = false;
-        else {
-          assignment = 'held';
-          notice = 'Request verification on hold. Check the original visit before taking further action.';
-        }
+        holdResult();
       }
       if (!await sameVisit() || state.visit.expiresAt <= now()) {
         show = false;
         if (page !== 'display') throw new Refusal('409');
       }
+      if (refreshOnly) checkActor();
     }
     if (leadProof) {
       try { checkLead?.(); } catch { leadProof = undefined; }
     }
+    if (linkedUntil !== undefined && typeof readResult?.recheck === 'function') {
+      try {
+        await linkedIo(signal => readResult.recheck(signal), linkedUntil - now());
+        checkActor();
+      } catch { holdResult(); }
+    }
     const renderedAt = now();
     if (assignment === 'held' || (offerUntil !== undefined && renderedAt >= offerUntil)) leadProof = undefined;
-    if (linkedUntil !== undefined) readResult.requireCurrent?.();
+    if (linkedUntil !== undefined) {
+      if (refreshOnly) {
+        try {
+          readResult.requireCurrent();
+          requireState(renderedAt < linkedUntil);
+        } catch { holdResult(); }
+      } else readResult.requireCurrent?.();
+    }
     // The final journal read may cross the phone deadline while the
     // operator still has time to manage or stop this visit.
     if (linkedUntil !== undefined && renderedAt >= linkedUntil) {
@@ -576,7 +694,10 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       displayRef: page === 'request' ? ref : undefined, visitPaths,
       proof: state && challenge(nonce, user.user_id, state, renderedAt), request: show ? request : null, notice,
       setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt, pendingHangupAt,
-      delivery, assignment, linkedUntil, officeProof, checkRef, receiptRef, leadProof, hasReader: typeof readResult === 'function' });
+      delivery, assignment, linkedUntil, officeProof, reviewProof, checkRef, receiptRef, leadProof, refreshOnly,
+      assignProof: selector && page === 'request' && assignment === 'unassigned'
+        ? assignmentRef(nonce, subject, selector) : undefined,
+      hasReader: typeof readResult === 'function' });
     res.statusCode = 200;
     return res.end(html);
   } catch (error) {
