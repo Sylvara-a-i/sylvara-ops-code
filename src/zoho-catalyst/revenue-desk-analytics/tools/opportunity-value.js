@@ -170,7 +170,9 @@ function settledCalls(input, details, now) {
   // checkpoint freshness and the in-process canonical ledger. Never reconstruct
   // private call facts from a caller-supplied list of favorable outcomes.
   const { buildFreeTestReport } = require('./build-free-test-report');
+  const { clientCallRequestKinds } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
   const report = buildFreeTestReport(input, now, details);
+  const requestKinds = clientCallRequestKinds(details);
   held(['completed', 'stopped'].includes(input.deployment.DEPLOYMENT_STATUS)
     && input.calls.length === details.rows.length && details.rows.length <= MAX_GROUPS);
   const { analytics_readback: readback, checkpoints } = input.evidence.scopes[0];
@@ -183,7 +185,8 @@ function settledCalls(input, details, now) {
     if (!fact.HANDLED_RECORDED) continue;
     held(fact.CALL_STATUS === 'ended' && validInstant(fact.ENDED_AT) && fact.ENDED_AT >= fact.STARTED_AT
       && Date.parse(fact.ENDED_AT) <= now && !calls.has(fact.CALL_KEY));
-    calls.set(fact.CALL_KEY, { fact, sourceVersion, callback: report.callDetails[index].callbackRequested });
+    calls.set(fact.CALL_KEY, { fact, sourceVersion, intent: requestKinds?.[fact.CALL_KEY] ?? 'unknown',
+      callback: report.callDetails[index].callbackRequested });
   }
   held(calls.size === input.finalResult.CALLS_CAPTURED);
   return { calls, rowsets, settledAt };
@@ -195,11 +198,12 @@ function classify(review, cohort, reserve) {
   for (const row of review.calls) {
     held(exactObject(row, ['callKey', 'sourceVersion', 'kind', 'requestKind', 'intentReference',
       'callbackRequested', 'groupKey']) && cohort.calls.has(row.callKey) && !rows.has(row.callKey));
-    const { fact, sourceVersion, callback } = cohort.calls.get(row.callKey);
+    const { fact, sourceVersion, callback, intent } = cohort.calls.get(row.callKey);
     const { kind, requestKind, groupKey, callbackRequested } = row;
     reserve(row.intentReference);
     held(row.sourceVersion === sourceVersion && fact.ENDED_AT <= review.reviewedAt
       && fact.SOURCE_MODIFIED_AT <= review.reviewedAt && (callback === undefined || callback === callbackRequested)
+      && (intent === 'unknown' || intent === requestKind)
       && ['new_service_request', 'existing_job_follow_up', 'unknown'].includes(requestKind)
       && (!['unresolved', 'configuration_failure', 'sensitive_data_ended', 'caller_abandoned'].includes(fact.OUTCOME)
         || kind === 'unknown')
@@ -218,8 +222,11 @@ function classify(review, cohort, reserve) {
           && (fact.OUTCOME === 'existing_customer' || QUALIFYING_OUTCOMES.has(fact.OUTCOME)))
         || (kind === 'unsuitable' && ['out_of_area', 'unsupported_service', 'other_general_inquiry'].includes(fact.OUTCOME))));
     }
-    held((demand || kind === 'existing_update') ? typeof callbackRequested === 'boolean'
-      : callbackRequested === false || callbackRequested === null);
+    // An explicit callback can still be due for an unserviceable request.
+    const needsChoice = demand || kind === 'existing_update';
+    const canRequest = needsChoice || kind === 'unsuitable' || fact.OUTCOME === 'unresolved';
+    held(callbackRequested === false || (canRequest && callbackRequested === true)
+      || (!needsChoice && callbackRequested === null));
     rows.set(row.callKey, row);
   }
   // Only one serviceable new request can own a reviewed group. Repeat calls
@@ -242,7 +249,7 @@ function latestConfirmations(review, cohort, rows, reserve) {
     held(exactObject(item, fields));
     const { recordKey, callKey, observedAt, kind, source, status, revision } = item;
     const row = rows.get(callKey);
-    held(row && (row.groupKey || row.kind === 'existing_update') && validInstant(observedAt)
+    held(row && validInstant(observedAt)
       && cohort.calls.get(callKey).fact.ENDED_AT <= observedAt && observedAt <= review.reviewedAt
       && ['confirmed', 'reversed'].includes(status));
     reserve(item.evidenceReference);
@@ -250,7 +257,8 @@ function latestConfirmations(review, cohort, rows, reserve) {
       held(row.groupKey && source === 'customer_ledger' && typeof item.currency === 'string'
         && /^[A-Z]{3}$/.test(item.currency) && Number.isSafeInteger(item.amountMinorUnits) && item.amountMinorUnits >= 0);
     } else {
-      held(['customer_crm', 'customer_fsm'].includes(source) && (kind === 'follow_up_completed'
+      held(['customer_crm', 'customer_fsm'].includes(source) && ((kind === 'follow_up_completed'
+        && (row.groupKey || row.kind === 'existing_update'))
         || (kind === 'callback_completed' && row.callbackRequested)
         || (row.groupKey && ['booked', 'attributed_job_completed'].includes(kind))));
     }
@@ -338,6 +346,14 @@ async function reviewCallOutcomes({ input, details, budget }, {
       && sha256(canonicalJson({ purpose: 'private-call-outcomes-v1', review: source.review })) === reviewDigest);
     return source;
   }
+  async function permission() {
+    const grant = await read(readFinancialPermission);
+    held(exactObject(grant, ['bindingVerified', 'observedAt', 'purpose', 'approved', 'reviewDigest',
+      'authorizerReference', 'expiresAt']) && grant.approved === true
+      && grant.purpose === 'private_financial_outcomes' && grant.reviewDigest === reviewDigest
+      && Number.isSafeInteger(grant.expiresAt) && clock() < grant.expiresAt);
+    return grant;
+  }
   try {
     held(isReportAttemptBudget(budget) && reference(reviewDigest));
     budget.assertActive();
@@ -358,16 +374,15 @@ async function reviewCallOutcomes({ input, details, budget }, {
     let expiry = Infinity;
     if (review.confirmations.some(item => financial(item.kind))) {
       held(typeof readFinancialPermission === 'function' && readFinancialPermission !== readOutcomes);
-      const grant = await read(readFinancialPermission);
-      held(exactObject(grant, ['bindingVerified', 'observedAt', 'purpose', 'approved', 'reviewDigest',
-        'authorizerReference', 'expiresAt']) && grant.approved === true
-        && grant.purpose === 'private_financial_outcomes' && grant.reviewDigest === reviewDigest
-        && grant.observedAt >= source.observedAt && Number.isSafeInteger(grant.expiresAt));
+      const grant = await permission();
       reserve(grant.authorizerReference);
       expiry = grant.expiresAt;
-      // A correction or reversal during authorization invalidates that grant.
-      held(clock() < expiry);
+      // A correction can arrive during permission lookup. Permission can
+      // likewise be withdrawn while the complete history is rechecked.
       await readPinned();
+      held(clock() < expiry);
+      const final = await permission();
+      held(final.authorizerReference === grant.authorizerReference && final.expiresAt === expiry);
     }
     const current = settledCalls(input, details, clock());
     held(canonicalJson(current.rowsets) === canonicalJson(cohort.rowsets) && current.settledAt === cohort.settledAt);

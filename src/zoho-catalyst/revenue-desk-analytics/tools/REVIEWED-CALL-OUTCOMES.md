@@ -16,13 +16,18 @@ from the response being verified.
 The host must authenticate the independent sources. Each receives only an
 abort signal. The outcome reader verifies the current complete review and
 history, including original caller intent, callback choice and source
-versions. Use one stable opaque record key per contractor record and a fresh
-evidence reference per version. Corrections must name the previous version.
+versions. A known request kind stays bound to the original private snapshot.
+Correct conflicting intent at its source and review the corrected cohort.
+An explicit callback can be completed outside service coverage without
+counting a job or attributing revenue. Use one stable opaque record key per
+contractor record and a fresh evidence reference per version. Corrections
+must name the previous version.
 A reversal cancels that record, including any earlier corrections.
 
 Any invoice or payment history also requires a distinct permission reader
 and authorizer for the exact review digest and private financial purpose.
-The worker reads that history again after authorization and checks expiry.
+The worker reads that history again after authorization, then rechecks
+the same permission, authorizer and expiry before returning any totals.
 Report amounts in integer minor units by currency. Missing confirmations
 remain unknown. An estimate, alert or acknowledged message cannot establish
 a booking, completed job or collection. No result grants permission to share.

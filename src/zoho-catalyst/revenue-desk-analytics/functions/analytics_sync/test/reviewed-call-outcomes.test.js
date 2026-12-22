@@ -126,6 +126,38 @@ test('staff and unsuitable calls cannot create demand and an unknown review keep
   assert.equal((await f.run()).callbackRequests, null);
 });
 
+test('an explicit callback can be completed outside service coverage without crediting a job', async () => {
+  for (const outcome of ['out_of_area', 'unsupported_service', 'unresolved']) {
+    const f = await fixture([{ outcome, request_kind: 'new_service_request' }]);
+    const kind = outcome === 'unresolved' ? 'unknown' : 'unsuitable';
+    Object.assign(f.calls[0], { kind, requestKind: 'new_service_request', callbackRequested: true });
+    f.review.confirmations = [f.event('callback_completed', 'response', kind)];
+    const summary = await f.run();
+    assert.equal(summary.callbackRequests, 1);
+    assert.equal(summary.completedCallbacks, 1);
+    assert.equal(summary.completedFollowUps, 1);
+    assert.equal(summary.qualifiedOpportunities, kind === 'unknown' ? null : 0);
+    for (const type of ['booked', 'attributed_job_completed', 'invoiced', 'collected']) {
+      f.review.confirmations = [f.event(type, 'credit', kind)];
+      await assert.rejects(f.approved(), held);
+    }
+  }
+});
+
+test('an existing job cannot become new demand by substituting intent or copying the private snapshot', async () => {
+  const f = await fixture([{ request_kind: 'existing_job_follow_up', bookable_opportunity: false }]);
+  assert.equal(f.input.calls[0].OUTCOME, 'potential_job');
+  assert.equal(JSON.stringify(f.details).includes('existing_job_follow_up'), false);
+  await assert.rejects(f.run(), held);
+  Object.assign(f.calls[0], { kind: 'existing_update', groupKey: null, requestKind: 'existing_job_follow_up' });
+  assert.equal((await f.run()).qualifiedOpportunities, 0);
+  for (const details of [{ ...f.details }, structuredClone(f.details)]) {
+    await assert.rejects(f.run({}, { details }), held);
+  }
+  f.review.confirmations = [f.event('collected', 'payment', 'existing_update')];
+  await assert.rejects(f.approved(), held);
+});
+
 test('each contractor outcome requires its own record and repeated calls cannot multiply jobs', async () => {
   const f = await fixture();
   const confirmations = f.review.confirmations;
@@ -228,6 +260,25 @@ test('a reversal arriving during permission lookup invalidates the earlier amoun
     return grant;
   } }), held);
   assert.deepEqual(f.history, ['review', 'review']);
+});
+
+test('revocation or grant substitution during history recheck blocks financial disclosure', async () => {
+  for (const patch of [{ approved: false }, { authorizerReference: key('other') },
+    { expiresAt: 1 }, { expiresAt: Number.MAX_SAFE_INTEGER }, { purpose: 'estimate' },
+    { reviewDigest: key('another') }, { bindingVerified: false }]) {
+    const f = await fixture();
+    f.review.confirmations = [f.event('invoiced', 'invoice')];
+    let reads = 0, permissions = 0;
+    const grant = f.permission();
+    await assert.rejects(f.run({
+      readOutcomes() {
+        if (++reads === 2) Object.assign(grant, patch);
+        return f.source;
+      },
+      readFinancialPermission() { permissions++; return grant; },
+    }), held);
+    assert.deepEqual([reads, permissions], [2, 2]);
+  }
 });
 
 test('replays, conflicting revisions, cross-call corrections and unsafe totals all hold', async () => {
