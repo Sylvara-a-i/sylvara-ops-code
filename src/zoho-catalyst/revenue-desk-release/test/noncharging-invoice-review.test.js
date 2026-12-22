@@ -1,0 +1,299 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { DatabaseSync } = require('node:sqlite');
+const test = require('node:test');
+const { installOfflineGuard } = require('./helpers/offline-guard');
+const guard = installOfflineGuard();
+const { createInvoicePostingReview } = require('../lib/noncharging-invoice-review');
+const { createMonthlyUsageLedger } = require('../../crm-billing-orchestrator/tools/monthly-usage-ledger');
+const { owner, month } = require('../../crm-billing-orchestrator/functions/crm_billing_orchestrator/test/helpers-billing-review');
+const { input, call, january } = require('../../crm-billing-orchestrator/functions/crm_billing_orchestrator/test/helpers-usage-allowance');
+test.after(() => { assert.deepEqual(guard.blocked, []); guard.restore(); });
+
+const end = january.endMs;
+const mapping = { crmAccountId: owner.crmAccountId, billingCustomerId: 'synthetic_customer',
+  booksOrganizationId: 'test_books', booksCustomerId: 'books_client',
+  processorAccountKey: 'test_processor', processorCustomerKey: 'processor_client' };
+
+function setup(t, minutes = 51) {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const ledger = createMonthlyUsageLedger(db, owner);
+  const scenario = input({ plan: 'Launch', voiceMinutes: minutes });
+  scenario.smsRecords = [];
+  if (!minutes) scenario.records = [];
+  const batch = month(scenario);
+  const options = { db, scope: { ...owner }, mapping: { ...mapping }, now: () => end + 1000, maxAgeMs: 1000 };
+  function observe(invoiceKey, sequence = 1, state = 'invoiced', version = 1, index = 0) {
+    const lost = state === 'lost_response';
+    return ledger.observeInvoice({ scope: { ...owner }, period: { ...january }, kind: 'voice',
+      sourceKey: batch.scenario.records[index].callKey, subscriptionKey: batch.mapping.billingSubscriptionId,
+      sequence, state, version, invoiceKey, billingCustomerId: lost ? null : mapping.billingCustomerId,
+      complete: !lost, exactMatches: lost ? null : 1, observedAtMs: end + sequence * 100,
+      readback: lost ? null : 'independent', providerUsageKey: lost ? null : 'provider_' + index });
+  }
+  function seed() {
+    assert.equal(ledger.reviewMonth(batch).added, batch.scenario.records.length);
+    batch.observedAtMs = end + 400;
+    assert.equal(ledger.reviewMonth(batch).added, 0);
+  }
+  const review = createInvoicePostingReview(options);
+  return { batch, ledger, db, options, seed, observe, review };
+}
+
+// Deliberately different provider keys. All prices belong to the fictional
+// commercial fixture. Tax is an observed comparison value only.
+function records(batch, invoiceKey = 'inv_a', subtotalMinor = 10037) {
+  const currency = 'USD', totalMinor = subtotalMinor + 3;
+  const source = (accountKey, customerKey) => ({ accountKey, customerKey,
+    observedAtMs: end + 500, complete: true, readback: 'independent' });
+  const totals = { currency, subtotalMinor, taxMinor: 3, totalMinor, balanceMinor: 0, status: 'paid' };
+  const charge = { chargeKey: 'payment_capture', currency, amountMinor: totalMinor };
+  const payment = { ...charge, appliedMinor: totalMinor };
+  const billing = source(owner.billingOrganizationId, mapping.billingCustomerId);
+  const books = source(mapping.booksOrganizationId, mapping.booksCustomerId);
+  const processor = source(mapping.processorAccountKey, mapping.processorCustomerKey);
+  billing.voided = [];
+  books.voided = [];
+  billing.invoices = [{ ...totals, invoiceKey, customerKey: billing.customerKey,
+    subscriptionKey: batch.mapping.billingSubscriptionId, period: { ...january } }];
+  books.invoices = [{ ...totals, invoiceKey: 'books_a', customerKey: books.customerKey, billingInvoiceKey: invoiceKey }];
+  processor.charges = [{ ...charge, customerKey: processor.customerKey, billingInvoiceKey: invoiceKey, status: 'captured' }];
+  billing.payments = [{ ...payment, invoiceKey, paymentKey: 'billing_payment', customerKey: billing.customerKey }];
+  books.payments = [{ ...payment, invoiceKey: 'books_a', paymentKey: 'books_payment',
+    customerKey: books.customerKey, billingPaymentKey: 'billing_payment' }];
+  books.postings = [{ postingKey: 'books_entry', invoiceKey: 'books_a', customerKey: books.customerKey,
+    status: 'posted', currency, debitMinor: totalMinor, creditMinor: totalMinor }];
+  return { scope: { ...owner }, period: { ...january }, billing, books, processor };
+}
+
+function check(result, reason) {
+  assert.ok(Object.isFrozen(result));
+  assert.equal(result.billingAuthority, false);
+  assert.equal(result.postingCapability, false);
+  assert.equal(result.automaticBilling, false);
+  assert.equal(result.synchronizationAttempted, false);
+  assert.equal(result.resubmit, false);
+  assert.equal(result.chargeMinor, null);
+  if (reason) {
+    assert.equal(result.evidenceStatus, 'held');
+    assert.equal(result.reason, reason);
+    assert.equal(result.postingCount, undefined);
+    return;
+  }
+  assert.equal(result.evidenceStatus, 'synthetic_match');
+  assert.equal(result.invoiceReview, 'pending');
+  assert.equal(result.invoiceCount, 1);
+  assert.equal(result.chargeCount, 1);
+  assert.equal(result.postingCount, 1);
+  assert.doesNotMatch(JSON.stringify(result), /synthetic_customer|inv_a|books_|processor_|payment_capture|10037/);
+}
+
+function replaced(batch, subtotal) {
+  const next = records(batch, 'inv_b', subtotal);
+  const original = { invoiceKey: 'inv_a', customerKey: mapping.billingCustomerId,
+    currency: 'USD', status: 'void', appliedMinor: 0 };
+  next.billing.voided.push(original);
+  next.books.voided.push({ ...original, invoiceKey: 'books_prior', customerKey: mapping.booksCustomerId,
+    billingInvoiceKey: 'inv_a', remainingReceivableMinor: 0, remainingSalesMinor: 0 });
+  return next;
+}
+
+test('exact allowance and overage match one charge and one invoice posting without another effect', t => {
+  for (const [minutes, subtotal] of [[50, 10000], [51, 10037]]) {
+    const { seed, observe, batch, options, review, db } = setup(t, minutes);
+    seed();
+    const packet = records(batch, 'inv_a', subtotal);
+    check(review(batch, packet), 'usage_unresolved');
+    assert.equal(observe('inv_a').state, 'invoiced');
+    const watermark = () => db.prepare('SELECT * FROM usage_snapshots ORDER BY kind').all();
+    const before = watermark();
+    check(review(batch, packet));
+    check(createInvoicePostingReview(options)(batch, packet));
+    assert.deepEqual(watermark(), before);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM invoice_history').get().n, 1);
+    check(review(batch, records(batch, 'inv_a', subtotal + 1)), 'usage_unresolved');
+    check(review(batch, records(batch, 'inv_b', subtotal)), 'usage_unresolved');
+  }
+});
+
+test('every independent read needs one result for the fixed customer, even with matching totals', t => {
+  const { batch, seed, observe, review } = setup(t);
+  seed();
+  observe('inv_a');
+  for (const [source, rows, reason] of [
+    ['billing', 'invoices', 'invoice_mismatch'], ['books', 'invoices', 'invoice_mismatch'],
+    ['billing', 'payments', 'payment_mismatch'], ['books', 'payments', 'payment_mismatch'],
+    ['processor', 'charges', 'payment_mismatch'], ['books', 'postings', 'posting_mismatch'],
+  ]) {
+    for (const change of [r => r.pop(), r => r.push({ ...r[0] }), r => { r[0].customerKey = 'another_customer'; }]) {
+      const packet = records(batch);
+      change(packet[source][rows]);
+      check(review(batch, packet), reason);
+    }
+    for (const change of [{ readback: 'writer' }, { complete: false }, { observedAtMs: end + 399 },
+      { observedAtMs: end + 1001 }, { customerKey: 'other' }, { accountKey: 'other' }]) {
+      const packet = records(batch);
+      Object.assign(packet[source], change);
+      check(review(batch, packet), 'independent_readback');
+    }
+  }
+  check(review(batch, records(batch)));
+});
+
+test('unposted, partial, cross-period, unmatched, duplicated and reversed evidence stay held', t => {
+  const { options, review, batch, seed, observe } = setup(t);
+  seed();
+  observe('inv_a');
+  for (const [source, rows, changes, reason] of [
+    ['billing', 'invoices', [{ period: { ...january, startMs: end } }, { subscriptionKey: 'other' },
+      { balanceMinor: 1 }, { taxMinor: -1 }, { totalMinor: 0 }, { status: 'void' }], 'invoice_mismatch'],
+    ['books', 'invoices', [{ billingInvoiceKey: 'other' }, { currency: 'CAD' }, { subtotalMinor: 0 }], 'invoice_mismatch'],
+    ['books', 'payments', [{ appliedMinor: 1 }, { invoiceKey: 'other' },
+      { billingPaymentKey: 'other' }, { amountMinor: 0 }], 'payment_mismatch'],
+    ['billing', 'payments', [{ currency: 'CAD' }, { chargeKey: 'other' }], 'payment_mismatch'],
+    ['processor', 'charges', [{ status: 'refunded' }, { status: 'pending' },
+      { amountMinor: '10040' }, { billingInvoiceKey: 'other' }], 'payment_mismatch'],
+    ['books', 'postings', [{ status: 'draft' }, { status: 'void' }, { debitMinor: 1, creditMinor: 1 },
+      { creditMinor: 2 }, { invoiceKey: 'other' }], 'posting_mismatch'],
+  ]) {
+    for (const patch of changes) {
+      const evidence = records(batch);
+      Object.assign(evidence[source][rows][0], patch);
+      check(review(batch, evidence), reason);
+    }
+  }
+  const evidence = records(batch);
+  evidence.scope.clientId = 'other_company';
+  check(review(batch, evidence), 'scope_or_period');
+  assert.throws(() => createInvoicePostingReview({ ...options, scope: { ...owner, billingMode: 'live' } }));
+  const late = createInvoicePostingReview({ ...options, now: () => end + 1500 });
+  check(late(batch, records(batch)), 'scope_or_period');
+});
+
+test('lost responses and voided invoices require independent replacement evidence', t => {
+  const { review, batch, seed, observe } = setup(t);
+  seed();
+  assert.equal(observe(null, 1, 'lost_response').status, 'reconciliation_required');
+  check(review(batch, records(batch)), 'usage_unresolved');
+  assert.equal(observe('inv_a', 2).state, 'invoiced');
+  check(review(batch, records(batch)));
+  assert.equal(observe('inv_a', 3, 'void_pending').state, 'void_pending');
+  check(review(batch, records(batch)), 'usage_unresolved');
+  assert.equal(observe('inv_b', 4, 'corrected').state, 'corrected');
+  check(review(batch, records(batch)), 'usage_unresolved');
+  check(review(batch, records(batch, 'inv_b')), 'usage_unresolved');
+  const next = replaced(batch);
+  const incomplete = structuredClone(next);
+  incomplete.books.voided = [];
+  check(review(batch, incomplete), 'prior_invoice_unresolved');
+  check(review(batch, next));
+  for (const patch of [{ appliedMinor: 1 }, { remainingReceivableMinor: 1 }, { remainingSalesMinor: 1 },
+    { invoiceKey: 'books_a' }, { status: 'paid' }, { customerKey: 'other' }, { billingInvoiceKey: 'other' }]) {
+    const changed = structuredClone(next);
+    Object.assign(changed.books.voided[0], patch);
+    check(review(batch, changed), 'prior_invoice_unresolved');
+  }
+  next.billing.voided[0].invoiceKey = 'unrelated';
+  next.books.voided[0].billingInvoiceKey = 'unrelated';
+  check(review(batch, next), 'usage_unresolved');
+});
+
+test('a corrected amount after service ends requires the recorded end and the replacement version', t => {
+  const { review, ledger, batch, observe, db } = setup(t);
+  assert.equal(ledger.reviewMonth(batch).added, 1);
+  assert.equal(observe('inv_a').state, 'invoiced');
+  batch.observedAtMs = end + 110;
+  assert.equal(ledger.reviewMonth(batch).added, 0);
+  check(review(batch, records(batch)));
+  const closed = structuredClone(batch);
+  closed.observedAtMs = end + 120;
+  Object.assign(closed.snapshot.billing.subscription, { status: 'canceled', cancellationAtMs: end });
+  check(review(closed, records(closed)), 'usage_unresolved');
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM activation_ends').get().n, 0);
+  assert.equal(ledger.reviewMonth(closed).added, 0);
+  check(review(closed, records(closed)));
+  const corrected = structuredClone(closed.scenario);
+  corrected.records[0] = { ...call('synthetic_call', 52 * 60000), version: 2 };
+  corrected.snapshot.revision = 'c'.repeat(64);
+  const amendment = month(corrected);
+  amendment.snapshot.billing.subscription = closed.snapshot.billing.subscription;
+  amendment.corrections = [{ kind: 'voice', sourceKey: 'synthetic_call', previousVersion: 1,
+    correctionKey: 'evidenced_change' }];
+  amendment.observedAtMs = end + 180;
+  check(review(amendment, replaced(amendment, 10074)), 'usage_unresolved');
+  assert.equal(ledger.reviewMonth(amendment).corrected, 1);
+  check(review(amendment, records(amendment)), 'usage_unresolved');
+  assert.equal(observe('inv_a', 2, 'void_pending').state, 'void_pending');
+  assert.equal(observe('inv_b', 3, 'corrected', 2).state, 'corrected');
+  amendment.observedAtMs = end + 400;
+  assert.equal(ledger.reviewMonth(amendment).corrected, 0);
+  check(review(amendment, replaced(amendment)), 'usage_unresolved');
+  check(review(amendment, replaced(amendment, 10074)));
+  check(review(closed, records(closed)), 'usage_unresolved');
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM activation_ends').get().n, 1);
+});
+
+test('the comparison uses a fixed target and runs with all SQLite writes disabled', t => {
+  const { review, batch, observe, seed, db, options } = setup(t);
+  seed();
+  observe('inv_a');
+  db.exec('PRAGMA query_only = ON');
+  const original = records(batch);
+  const before = structuredClone({ batch, original });
+  options.scope.crmAccountId = 'other_company';
+  options.mapping.booksCustomerId = 'other_books_customer';
+  check(review(batch, original));
+  const other = records(batch);
+  other.books.customerKey = options.mapping.booksCustomerId;
+  for (const rows of [other.books.invoices, other.books.payments, other.books.postings]) {
+    rows[0].customerKey = other.books.customerKey;
+  }
+  check(review(batch, other), 'independent_readback');
+  assert.deepEqual({ batch, original }, before);
+  assert.equal(db.isTransaction, false);
+});
+
+test('a complete usage month must link every line to one original invoice', t => {
+  for (const key of ['inv_a', 'inv_b', null]) {
+    const { seed, batch, review, observe } = setup(t, 50);
+    batch.scenario.records.push(call('extra', 60000, january.startMs + 3600000));
+    Object.assign(batch, month(batch.scenario));
+    seed();
+    observe('inv_a');
+    if (key) observe(key, 1, 'invoiced', 1, 1);
+    check(review(batch, records(batch)), key === 'inv_a' ? null : 'usage_unresolved');
+  }
+});
+
+test('advancing only the batch time does not turn pre-close usage into final evidence', t => {
+  const { db, review, ledger, batch, observe } = setup(t);
+  assert.equal(ledger.reviewMonth(batch).added, 1);
+  assert.equal(observe('inv_a').state, 'invoiced');
+  batch.observedAtMs = end + 400;
+  const packet = records(batch);
+  check(review(batch, packet), 'usage_unresolved');
+  assert.equal(db.prepare('SELECT MAX(observed_ms) AS seen FROM usage_snapshots').get().seen, end - 1);
+  assert.equal(ledger.reviewMonth(batch).added, 0);
+  check(review(batch, packet));
+});
+
+test('usage cannot certify a base-only invoice, a new snapshot or a mid-cycle cancellation', t => {
+  const zero = setup(t, 0);
+  zero.seed();
+  check(zero.review(zero.batch, records(zero.batch, 'inv_a', 10000)), 'usage_unresolved');
+  const { review, seed, batch, observe, db } = setup(t);
+  seed();
+  observe('inv_a');
+  const changed = structuredClone(batch);
+  changed.scenario.snapshot.revision = 'd'.repeat(64);
+  changed.snapshot.voice.revision = changed.scenario.snapshot.revision;
+  check(review(changed, records(changed)), 'usage_unresolved');
+  const canceled = structuredClone(batch);
+  canceled.snapshot.billing.subscription.status = 'canceled';
+  canceled.snapshot.billing.subscription.cancellationAtMs = end - 5000;
+  check(review(canceled, records(canceled)), 'usage_unresolved');
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM activation_ends').get().n, 0);
+  check(review(batch, records(batch)));
+});

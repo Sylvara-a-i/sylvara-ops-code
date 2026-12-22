@@ -45,6 +45,40 @@ read, and a final comparison to the original inert state. Preserve the claim.
 Do not infer engine overlap, inbox receipt from a send response, or a release
 pass from a consistent projection. Keep all actual receipts private.
 
+### Offline invoice and posting comparison
+
+[Invoice review](lib/noncharging-invoice-review.js) compares normalized
+synthetic evidence for one settled, recurring voice month in Development
+and Billing TEST. A match leaves invoice review pending. There are no
+provider clients, financial writes, resubmissions or synchronization actions.
+The [Billing and Books integration](https://www.zoho.com/us/billing/help/integrations/zoho-books.html)
+can share records. Two synchronized invoice views alone cannot prove payment.
+
+1. Pin the CRM account and original Billing, Books and processor identities
+   independently. Retain the [monthly history](../crm-billing-orchestrator/tools/commercial-terms-v2.md#offline-paid-review-and-monthly-history).
+   Record independent invoice observations against each usage revision and
+   review both complete usage sources at or after month end.
+2. Supply the same batch and complete, fresh reads for that period and
+   customer. Require one Billing invoice and its matching Books invoice,
+   an independent capture, the exact payment application in both systems
+   and one balanced invoice journal. Count the journal as a group, separate
+   from the payment entry. Compare integer amounts, currency and observed
+   tax. Do not infer tax treatment or general ledger account classification.
+3. For a replacement, match both void histories to the original ledger.
+   Require no residual application, receivable or sale on a retired document.
+   Hold incomplete, stale, conflicting or duplicate evidence. Preserve the
+   original records for independent reconciliation. Never generate a second
+   invoice to resolve a difference.
+
+Run `node --test src/zoho-catalyst/revenue-desk-release/test/noncharging-invoice-review.test.js`
+from the repository root. The tests include an observation with SQLite writes
+disabled. The supplied readback markers are fixtures. A match proves neither
+native identity nor collection. Review the initial and base-only invoices
+separately. Partial periods, other services, fractional usage, split payments,
+credits and refunds remain outside this comparison. Keep all provider actions
+disabled until the independent reader, actual posting, correction and
+cancellation behavior have separate approval and evidence.
+
 ### Offline raw usage and Billing link reconciliation
 
 [`lib/noncharging-usage-reconciliation.js`](lib/noncharging-usage-reconciliation.js)
