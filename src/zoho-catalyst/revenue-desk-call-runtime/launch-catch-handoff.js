@@ -246,6 +246,21 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
     return result('handoff_uncertain', request.operationKey, true);
   }
 
+  async function officeDecision(request, budget) {
+    try {
+      const decision = await bounded(() => resolveEligibility(request), budget);
+      const fields = ['status', 'operationKey', 'binding', 'payloadDigest', 'ruleVersion'];
+      exactObject(decision, [...fields, 'confirmedCallbackNumber'], fields);
+      const { status, ruleVersion } = decision;
+      if (decision.operationKey !== request.operationKey || decision.payloadDigest !== request.payloadDigest
+        || JSON.stringify(snapshotBinding(decision.binding)) !== bindingJson) return null;
+      reference(ruleVersion);
+      if (status !== 'urgent_destination_unavailable' && (status !== 'eligible_normal_intake'
+        || decision.confirmedCallbackNumber !== request.intake.callbackNumber)) return null;
+      return { status, ruleVersion };
+    } catch { return null; }
+  }
+
   async function handle(input, readOnly) {
     let logicalRequestId;
     let intake;
@@ -265,20 +280,9 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
     // different bridge cannot satisfy this attempt, even for identical facts.
     const payloadDigest = intakeDigest(keySecret, intake, phoneEvidenceKey);
     const request = Object.freeze({ operationKey, binding, intake, payloadDigest });
-    let eligibility;
-    try {
-      eligibility = await bounded(() => resolveEligibility(request), timeoutMs);
-      const evidenceFields = ['status', 'operationKey', 'binding', 'payloadDigest', 'ruleVersion'];
-      exactObject(eligibility, [...evidenceFields, 'confirmedCallbackNumber'], evidenceFields);
-      if (eligibility.operationKey !== operationKey || eligibility.payloadDigest !== payloadDigest
-        || JSON.stringify(snapshotBinding(eligibility.binding)) !== bindingJson) return result('eligibility_hold', operationKey);
-      reference(eligibility.ruleVersion);
-      // The reviewed eligibility source owns urgency and destination availability.
-      // An unavailable urgent route cannot fall through to an ordinary send.
-      if (eligibility.status === 'urgent_destination_unavailable') return result('urgent_unresolved', operationKey);
-      if (eligibility.status !== 'eligible_normal_intake'
-        || eligibility.confirmedCallbackNumber !== intake.callbackNumber) return result('eligibility_hold', operationKey);
-    } catch { return result('eligibility_hold', operationKey); }
+    const eligibility = await officeDecision(request, timeoutMs);
+    if (!eligibility) return result('eligibility_hold', operationKey);
+    if (eligibility.status === 'urgent_destination_unavailable') return result('urgent_unresolved', operationKey);
 
     const token = randomBytes(16).toString('hex');
     const at = clock();
@@ -293,6 +297,7 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
         return row ? readResult(row, expected, request) : result('storage_hold', operationKey);
       } catch { return result('storage_hold', operationKey); }
     }
+    const started = performance.now();
     const proposed = { ...expected, OPERATION_VERSION: 1, STATUS: 'Sending', SEND_TOKEN: token,
       PROVIDER_RESULT_REFERENCE: null, ACCEPTANCE_JSON: null,
       CLAIM_EXPIRES_AT: new Date(at + timeoutMs).toISOString(),
@@ -317,24 +322,39 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
             PROVIDER_RESULT_REFERENCE: receipt ? receipt.receiptRef : null,
             ACCEPTANCE_JSON: receipt ? JSON.stringify(receipt) : null, UPDATED_AT: new Date(clock()).toISOString() };
         });
-        return readResult(settled, expected, request);
+        return await readResult(settled, expected, request);
       } catch { return result('storage_hold', operationKey, true); }
     }
 
-    // A slow/uncertain claim readback cannot start an expired invocation.
-    const remaining = Date.parse(claim.CLAIM_EXPIRES_AT) - clock();
-    if (!Number.isFinite(remaining) || remaining <= 0 || remaining > timeoutMs) return settle(null);
+    // Only the winner rechecks. Permission, urgency or the confirmed number
+    // can change during insert and readback. A failed review spends the claim.
+    let last = at;
+    function remaining() {
+      const current = clock();
+      if (current < last) return 0;
+      last = current;
+      return timeoutMs - Math.max(current - at, Math.floor(performance.now() - started));
+    }
     let acceptance = null;
     try {
+      const reviewBudget = remaining();
+      if (reviewBudget <= 0) return settle(null);
+      const decision = await officeDecision(request, reviewBudget);
+      const sendBudget = remaining();
+      if (!decision || decision.ruleVersion !== expected.QUALIFICATION_VERSION || sendBudget <= 0) return settle(null);
+      if (decision.status === 'urgent_destination_unavailable') {
+        const stopped = await settle(null);
+        return stopped.outcome === 'handoff_uncertain' ? result('urgent_unresolved', operationKey, true) : stopped;
+      }
+      // Finish the bounded review before scheduling any invocation. A late
+      // eligibility promise must never resume directly into a provider call.
       const receipt = await bounded(() => {
-        invariant(clock() < Date.parse(claim.CLAIM_EXPIRES_AT),
-          'LAUNCH_CLAIM_EXPIRED', 'Launch claim expired before invocation.');
-        // Only the trusted adapter receives the verification context, never
-        // the office payload, agent metadata or caller-facing response.
-        return handoff(request, { signal: AbortSignal.timeout(remaining),
+        const left = remaining();
+        invariant(left > 0, 'LAUNCH_CLAIM_EXPIRED', 'Launch claim expired before invocation.');
+        return handoff(request, { signal: AbortSignal.timeout(left),
           ...(phoneEvidenceKey === null ? {} : { phoneEvidenceKey }) });
-      }, remaining);
-      if (clock() < Date.parse(claim.CLAIM_EXPIRES_AT) && validReceipt(receipt, request, 'accepted')) {
+      }, sendBudget);
+      if (remaining() > 0 && validReceipt(receipt, request, 'accepted')) {
         // Snapshot the exact validated echo; mutable adapter objects cannot alter
         // the evidence later while durable settlement awaits readback.
         acceptance = Object.freeze({ status: 'accepted', operationKey, binding,

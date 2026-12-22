@@ -71,6 +71,26 @@ The optional `createLaunchQaMailEnvelope` prepares plain-text Catalyst Mail fiel
 
 One key identifies a company and logical request, independently of destination, configuration, intake or rule version. Those mutable values are bound immutably inside the record; a changed replay conflicts. A unique insert persists the invocation token before any effect. Only an exact readback of that claim may invoke the destination. Tests prove that duplicates, concurrent requests through separate SQLite connections in one process, and a fresh runtime with a reopened store never obtain another attempt. A lost reply, expired claim or unverifiable acknowledgment remains uncertain. A crash after claim but before invocation can therefore leave **zero** effects; this intentionally sacrifices automatic recovery rather than risk a duplicate. Keep the secret and logical-request identity stable across restarts; rotation and upstream request-ID derivation have no approved native implementation here.
 
+Before any office effect, the winner calls the same read-only eligibility
+resolver again with the original request. Both decisions must agree on the
+binding, operation, intake, confirmed callback and rule version. The second
+read and the adapter share the time left on the claim. The resolver must
+check the current permission and disposition on each read. Count both
+lookups when qualifying a private test.
+
+If the second decision changes, expires or fails, the adapter receives
+nothing. Keep the request and the spent claim. The existing `Ambiguous`
+state also covers a claim stopped before invocation. An unavailable urgent
+destination still needs immediate operator attention. Check the original
+claim, office outcome and current authority independently before any manual
+action. Restoring permission never grants a second attempt.
+
+For a local smoke test, run `node --test launch-catch-handoff.test.js` here.
+In the release package run `node --test test/launch-office-policy.test.js`.
+The combined test withdraws one office during capture while another company
+continues normally. Verify the first has no delivery, including after
+reopening, and the second receives its own request once.
+
 | Behavior | Offline evidence | Native/customer-facing status |
 | --- | --- | --- |
 | Capture eligible normalized intake and route once | PASS when the Launch group passes: one durable row, one observed invocation and one mock effect; exact bound destination; accepted replay and independent connection/restart checks | HOLD: approved intake/notice rules, extraction, binding, storage partition and adapter absent |
