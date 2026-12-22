@@ -27,13 +27,19 @@ function assistedApprovalId(launch, form1HostSha256) {
 // The private host supplies a reader once. Neither a request nor a visit can
 // select a provider, approval, sender or recipient. The existing operator
 // retains authenticated Start and Stop and owns the linked lookup deadline.
-function createDevelopmentLinkedOperator(reader, transport = sdk) {
+function createDevelopmentLinkedOperator(reader, transport = sdk, directReader, selectCorrection) {
   if (reader?.enabled !== true) return undefined;
-  if (Object.hasOwn(reader, 'resolveReader')) {
+  const direct = typeof directReader === 'function';
+  check(direct === Object.hasOwn(reader, 'resolveDirect'));
+  const correction = selectCorrection !== undefined;
+  if (correction) check(direct && typeof selectCorrection === 'function' && reader.savedLead
+    && !Object.hasOwn(reader.savedLead, 'form1HostSha256'));
+  if (direct || Object.hasOwn(reader, 'resolveReader')) {
     const saved = Object.hasOwn(reader, 'savedLead');
-    const names = ['enabled', 'binding', 'env', 'now', 'resolveReader', ...(saved ? ['resolve', 'savedLead'] : [])];
+    const role = direct ? 'resolveDirect' : 'resolveReader';
+    const names = ['enabled', 'binding', 'env', 'now', role, ...(saved ? ['resolve', 'savedLead'] : [])];
     exact(reader, names);
-    const { resolveReader, savedLead } = reader;
+    const { [role]: resolveReader, savedLead } = reader;
     check(typeof resolveReader === 'function' && typeof reader.now === 'function'
       && resolveReader !== reader.resolve && (saved || !Object.hasOwn(transport, 'insertClaim')));
     const claims = claimTransport(transport);
@@ -53,9 +59,16 @@ function createDevelopmentLinkedOperator(reader, transport = sdk) {
           && (!assisted || (Object.isFrozen(lead.form1)
             && lead.launch.form1.approvalId === assistedApprovalId(lead.launch, savedLead.form1HostSha256)))
           && new Set([hash(lead.keySecret), hash(lead.claims.keySecret), receiptKeySha256, eventKeySha256]).size === 4);
-      });
+      }, selectCorrection);
     }
     const { ready, insertVisit } = transport;
+    if (direct) {
+      // Keep the private composition outside the deployed reader's
+      // import list. A configuration flag alone cannot load a new role.
+      return operator(reader, transport, () => ({
+        readResult: directReader(reader, resolveReader, savedLead), insertVisit, resolveLead, correction,
+      }));
+    }
     // Resolve only for an authenticated, assigned visit. An expired reader
     // must never disable Stop or turn a failed lookup into a practice visit.
     return operator(reader, transport, () => {
@@ -143,7 +156,7 @@ function createDevelopmentResolvedOperator(host, transport = sdk, reader) {
   return operator(host, transport, { resolveLead, readResult, insertVisit: transport.insertVisit });
 }
 
-function savedLeadResolver(host, names, claims, separate) {
+function savedLeadResolver(host, names, claims, separate, selectCorrection) {
   const { env, binding, now, resolve } = host;
   const { origin, operatorDigest, job: { projectId } } = binding;
   check(typeof now === 'function' && typeof resolve === 'function');
@@ -171,7 +184,14 @@ function savedLeadResolver(host, names, claims, separate) {
         && Number.isSafeInteger(at) && at >= lead.launch.issuedAt && at < lead.launch.expiresAt);
     }
     assertCurrent();
-    return { visit: createSavedLeadVisit(lead, claims), assertCurrent };
+    const saved = createSavedLeadVisit(lead, claims);
+    if (!selectCorrection || !['lead-review', 'lead-prepare', 'start'].includes(scope.action)) {
+      return { visit: saved, assertCurrent };
+    }
+    const visit = await selectCorrection({ lead, claims, scope, signal, saved });
+    signal.throwIfAborted();
+    assertCurrent();
+    return { visit, assertCurrent };
   };
 }
 

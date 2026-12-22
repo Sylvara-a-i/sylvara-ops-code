@@ -1,0 +1,116 @@
+'use strict';
+
+const { check } = require('../sales-demo/ledger');
+const { exact } = require('../sales-demo/evidence');
+const { HEX } = require('../sales-demo/visit-journal');
+const { createHostReceiver } = require('./host-link');
+const { policyDigest, verifyIncoming, token, toolArguments } = require('./openai-protocol');
+
+function signedPacket(payload, webhookSecret, nowMs) {
+  const { body, headers } = payload;
+  exact(headers, ['content-type', 'webhook-id', 'webhook-signature', 'webhook-timestamp']);
+  check(Object.values(headers).every(v => typeof v === 'string') && typeof body === 'string');
+  const rawBody = Buffer.from(body, 'base64');
+  check(rawBody.toString('base64') === body);
+  return verifyIncoming({ rawBody, headers: new Headers(headers), webhookSecret, nowMs });
+}
+
+function terminalEvidence(data) {
+  const { reason, usageSeconds, verified, backendTokens } = data;
+  exact(backendTokens, ['inputTokens', 'outputTokens']);
+  check(['remote_hangup', 'close_requested', 'expired', 'content', 'connection_lost', 'unknown'].includes(reason)
+    && typeof verified === 'boolean' && Object.values(backendTokens).every(x => Number.isSafeInteger(x) && x >= 0)
+    && Number.isSafeInteger(backendTokens.inputTokens + backendTokens.outputTokens)
+    && (usageSeconds === null || (Number.isSafeInteger(usageSeconds) && usageSeconds >= 0))
+    && (!verified || (reason === 'remote_hangup' && usageSeconds > 0)));
+  return { eventId: token(data.eventId), reason, usageSeconds, verified, backendTokens };
+}
+
+// Stateless Catalyst side. Each request can reach a fresh process. A new
+// carrier/Live pairing must win the existing admission before any session
+// command. Later operations can only use that exact signed call and owner.
+function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier: settings }, link) {
+  const { visit, now, timeoutMs, guard, carrier, intake, journal } = scope;
+  const { release, policy, maxCallSeconds, plan: { route } } = visit;
+  exact(link, ['url', 'credential']);
+  check(![webhookSecret, keySecret, settings.authToken].includes(link.credential));
+  const configured = policyDigest({ policy, project: settings.project, expiresAt: route.expiresAt, maxCallSeconds });
+
+  async function admit(payload, signal) {
+    exact(payload, ['instance', 'policyDigest', 'body', 'headers']);
+    check(payload.policyDigest === configured && !control.stopped());
+    const incoming = signedPacket(payload, webhookSecret, guard.current(signal));
+    check(incoming);
+    const binding = await carrier.match(incoming, signal);
+    if (!binding) return 'pending';
+    const { session, callKey } = binding;
+    const owner = journal.seal('live-worker', release, session, payload.instance);
+    check(await journal.claim('live_worker', callKey, owner, signal));
+    await carrier.active(callKey, signal);
+    check(!control.stopped());
+    return 'ok';
+  }
+
+  async function dispatch(action, payload, signal) {
+    const { instance, sessionId } = payload;
+    check(typeof instance === 'string' && HEX.test(instance));
+    if (action === 'admission') return admit(payload, signal);
+    const session = journal.seal('session', token(sessionId));
+    const { callKey } = await carrier.original();
+    const [binding, owner] = await journal.batch([['accept', callKey], ['live_worker', callKey]]);
+    check(binding?.callKey === callKey && binding.session === session && binding.release === release
+      && owner === journal.seal('live-worker', release, session, instance));
+    const names = ['instance', 'sessionId'];
+    const handlers = intake.sessionHandlers(binding, control.stop);
+    const allow = step => handlers.authorize({ action: step, sessionId, signal });
+    if (action === 'stop') {
+      exact(payload, names);
+      // End the original call even if the ordinary approval just expired.
+      return await control.stop() === 'restoration_pending' ? 'stop' : 'held';
+    }
+    if (action === 'observe') {
+      exact(payload, [...names, 'overdue']);
+      check(typeof payload.overdue === 'boolean');
+      return control.observe(callKey, payload.overdue, signal);
+    }
+    if (action === 'accept') {
+      exact(payload, [...names, 'notAfter']);
+      const { notAfter } = payload;
+      check(Number.isSafeInteger(notAfter) && guard.current(signal) < notAfter
+        && await journal.claim('live_accept', callKey, owner, signal));
+      // Admission binds identity. Separately re-read the veto, original
+      // dial deadline and worker before permitting one accept command.
+      check(await handlers.authorize({ action, sessionId, notAfter, signal }) && !control.stopped());
+      return 'ok';
+    }
+    if (action === 'attach') {
+      exact(payload, names);
+      check(await journal.read('live_accept', callKey) === owner
+        && await allow('attach') && await journal.claim('live_attached', callKey, owner, signal));
+      await carrier.active(callKey, signal);
+      return 'ok';
+    }
+    check(await journal.read('live_attached', callKey) === owner);
+    if (action === 'ready' || action === 'reply') {
+      exact(payload, names);
+      const status = await allow(action === 'ready' ? 'start' : 'reply');
+      if (status === 'ended') return 'ended';
+      check(status === true);
+    } else if (action === 'tool') {
+      exact(payload, [...names, 'eventId', 'callId', 'name', 'args']);
+      const { eventId, callId, name } = payload;
+      const args = toolArguments({ name, status: 'completed', arguments: JSON.stringify(payload.args) });
+      check(await allow('tool') && await handlers.onTool({
+        eventId: token(eventId), callId: token(callId), name, args, signal }));
+    } else {
+      check(action === 'terminal');
+      exact(payload, [...names, 'eventId', 'reason', 'usageSeconds', 'verified', 'backendTokens']);
+      const evidence = terminalEvidence(payload);
+      check(await allow('terminal') && await handlers.onTerminal({ ...evidence, signal }));
+    }
+    return 'ok';
+  }
+  return createHostReceiver({ ...link, release, now, timeoutMs }, dispatch);
+}
+
+module.exports = { createCallAuthority };

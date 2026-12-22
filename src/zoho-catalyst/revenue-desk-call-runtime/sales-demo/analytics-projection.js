@@ -76,15 +76,15 @@ function callFacts(ledger, plan, row, keySecret, now) {
   return { callStatus: 'completed', connectedCalls: 1, aiDurationMs: usage.aiDurationMs, endedAt: hangup.at };
 }
 
-function requestFacts(row) {
-  if (!row?.report) return { serviceRequests: 0, callbackRequests: 0, urgentRequests: 0,
+function requestFacts(request, notified) {
+  if (!request) return { serviceRequests: 0, callbackRequests: 0, urgentRequests: 0,
     wrongFitCalls: 0, existingCustomerCalls: 0 };
-  const r = JSON.parse(row.report);
-  check(row.events === 2 && r.callbackConfirmed === true && ['urgent', 'routine'].includes(r.urgency)
+  const r = request;
+  check(r.callbackConfirmed === true && ['urgent', 'routine'].includes(r.urgency)
     && ['in_area', 'unsupported_service', 'out_of_area'].includes(r.fit)
     && [undefined, 'callback', 'information', 'none'].includes(r.requestedAction)
     && [undefined, 'new', 'existing'].includes(r.customerType)
-    && (!row.status || r.action === 'internal_review'));
+    && (!notified || r.action === 'internal_review'));
   return { serviceRequests: 1, urgentRequests: Number(r.urgency === 'urgent'), wrongFitCalls: Number(r.fit !== 'in_area'),
     existingCustomerCalls: r.customerType === undefined ? null : Number(r.customerType === 'existing'),
     callbackRequests: r.requestedAction === undefined ? null : Number(r.requestedAction === 'callback') };
@@ -122,7 +122,9 @@ function projectDemoAnalytics({ ledger, plan, keySecret, now }) {
     check(!row?.conflict);
     const at = unixMillis(now(), 'projection time');
     const { callStatus, connectedCalls, aiDurationMs = null, endedAt } = callFacts(ledger, plan, row, keySecret, at);
-    snapshot = Object.freeze({ ...base, callStatus, connectedCalls, aiDurationMs, ...requestFacts(row),
+    check(!row?.report || row.events === 2);
+    snapshot = Object.freeze({ ...base, callStatus, connectedCalls, aiDurationMs,
+      ...requestFacts(row?.report ? JSON.parse(row.report) : null, row?.status),
       ...deliveryFacts(row, endedAt, at) });
     check(isDeepStrictEqual(row, ledger.current(plan)));
   } catch {
@@ -134,4 +136,26 @@ function projectDemoAnalytics({ ledger, plan, keySecret, now }) {
   return snapshot;
 }
 
-module.exports = { projectDemoAnalytics };
+// Only the private reader calls this after verifying one complete request.
+// The QA alias is never a contractor inbox or evidence of human follow-up.
+function projectDirectDemo({ request, delivery, hangupAt }, usage, now) {
+  const { connectedAtMs, closedAtMs, durationMs, supplierSeconds, carrierSeconds, sipSeconds } = usage;
+  const { status, aliasOnly, sylvaraObservedAt, receivedAt } = delivery;
+  check(request && ['accepted', 'pending', 'uncertain', 'failed', 'not_sent', 'held'].includes(status)
+    && [connectedAtMs, closedAtMs, durationMs, supplierSeconds, carrierSeconds, sipSeconds, hangupAt, now]
+      .every(value => Number.isSafeInteger(value) && value > 0)
+    && closedAtMs - connectedAtMs === durationMs && closedAtMs <= hangupAt && hangupAt <= now);
+  const receipt = aliasOnly ? sylvaraObservedAt : receivedAt;
+  check((aliasOnly ? receivedAt : sylvaraObservedAt) === undefined
+    && (receipt === undefined || (['accepted', 'pending', 'uncertain'].includes(status)
+      && Number.isSafeInteger(receipt) && receipt >= hangupAt && receipt <= now)));
+  const observed = receipt !== undefined;
+  const elapsed = observed ? receipt - hangupAt : null;
+  return Object.freeze({ ...base, callStatus: 'completed', connectedCalls: 1, aiDurationMs: durationMs,
+    supplierSeconds, carrierSeconds, sipSeconds, ...requestFacts(request, !['not_sent', 'held'].includes(status)),
+    notificationStatus: status, officeAcknowledged: false,
+    inboxVerified: !aliasOnly && observed, hangupToInboxMs: aliasOnly ? null : elapsed,
+    demoMailboxVerified: Boolean(aliasOnly && observed), hangupToDemoMailboxMs: aliasOnly ? elapsed : null });
+}
+
+module.exports = { projectDemoAnalytics, projectDirectDemo };

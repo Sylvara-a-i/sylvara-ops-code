@@ -25,6 +25,14 @@ function validateScenario({ preset, services }) {
     && services.every(item => item === required || item === extra || (optional !== undefined && item === optional));
 }
 
+// Report only the complement of the supported practice catalog. An invalid
+// selection must remain distinct from a valid selection with no exclusions.
+function excludedServices(preset, services) {
+  if (!validateScenario({ preset, services })) return null;
+  const { required, extra, optional } = scenarios[preset];
+  return [required, extra, optional].filter(item => item !== undefined && !services.includes(item)).sort();
+}
+
 // Demo wording only. Keep these helpers self-contained so the tablet
 // preview can use the same code as the independent server checks.
 function demoCompany(value) {
@@ -54,4 +62,4 @@ function demoArea(value) {
     && new Set(codes).size === codes.length ? codes.join(', ') : '';
 }
 
-module.exports = { scenarios, validateScenario, demoCompany, demoHours, demoArea };
+module.exports = { scenarios, validateScenario, excludedServices, demoCompany, demoHours, demoArea };

@@ -13,6 +13,19 @@ function developmentHost(origin, projectId) {
   return new URL(origin).host;
 }
 
+function requireArrivalHeaders(rawHeaders, host, projectId) {
+  check(Array.isArray(rawHeaders) && rawHeaders.length % 2 === 0);
+  const fields = new Map();
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    const name = rawHeaders[i].toLowerCase();
+    check(!fields.has(name) && !['authorization', 'cookie', 'x-hook-secret', 'content-encoding'].includes(name));
+    fields.set(name, rawHeaders[i + 1]);
+  }
+  check(fields.get('host').toLowerCase().replace(/:443$/, '') === host
+    && fields.get('x-zc-projectid') === projectId && fields.get('x-zc-environment').toLowerCase() === 'development'
+    && fields.has('content-type') && fields.has('x-hook-signature'));
+}
+
 // Only the wire boundary is shared. An isolated challenge worker must not
 // load delivery, telephone, visit or registration handlers.
 function createArrival({ origin, projectId, env, timeoutMs, open }) {
@@ -24,15 +37,7 @@ function createArrival({ origin, projectId, env, timeoutMs, open }) {
       && req.method === 'POST' && ['/arrival', '/server/demo_mail/arrival'].includes(req.url)
       && req.body === undefined && req.rawBody === undefined && !req.readableEncoding && !req.aborted);
     const rawHeaders = [...req.rawHeaders];
-    const fields = new Map();
-    for (let i = 0; i < rawHeaders.length; i += 2) {
-      const name = rawHeaders[i].toLowerCase();
-      check(!fields.has(name) && !['authorization', 'cookie', 'x-hook-secret', 'content-encoding'].includes(name));
-      fields.set(name, rawHeaders[i + 1]);
-    }
-    check(fields.get('host').toLowerCase().replace(/:443$/, '') === host
-      && fields.get('x-zc-projectid') === projectId && fields.get('x-zc-environment').toLowerCase() === 'development'
-      && fields.has('content-type') && fields.has('x-hook-signature'));
+    requireArrivalHeaders(rawHeaders, host, projectId);
     const receive = open(req, signal);
     const raw = await readRawBody(req, { maximumBytes: 8192, timeoutMs });
     signal.throwIfAborted();
@@ -62,4 +67,4 @@ function createArrival({ origin, projectId, env, timeoutMs, open }) {
   };
 }
 
-module.exports = { createArrival, developmentHost };
+module.exports = { createArrival, developmentHost, requireArrivalHeaders };
