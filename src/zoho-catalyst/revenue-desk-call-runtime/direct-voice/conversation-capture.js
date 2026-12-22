@@ -66,7 +66,8 @@ function createCapture() {
     finally { discard(); }
   }
 
-  return Object.freeze({ append, finish, discard, has: id => events.has(id) });
+  return Object.freeze({ append, finish, discard, has: id => events.has(id),
+    awaitingCaller: () => !discarded && rows.every(row => row.speaker === 'assistant') });
 }
 
 module.exports = { createCapture };

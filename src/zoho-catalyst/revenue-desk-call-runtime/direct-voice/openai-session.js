@@ -27,7 +27,7 @@ function usageSeconds(usage, previous) {
  * No listener, account, credentials, retries or default transport.
  */
 function createOpenAISession({ incoming, policy, authorize, transport, onTool, onTerminal,
-  onConversation, canCapture, timeoutMs = 2500 }) {
+  onConversation, canCapture, onHandset, timeoutMs = 2500 }) {
   check([authorize, transport?.request, transport?.attach, onTool, onTerminal].every(fn => typeof fn === 'function')
     && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
   const sessionId = consumeIncoming(incoming);
@@ -35,6 +35,9 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
   const capture = approved.captureTranscript === true ? createCapture() : null;
   if (capture) check(typeof onConversation === 'function' && typeof canCapture === 'function');
   const committed = capture ? Promise.withResolvers() : null;
+  const handset = approved.handsetCheck === true;
+  if (handset) check(typeof onHandset === 'function');
+  let awaitingKey = false;
   const path = '/v1/live/sessions/' + sessionId + '/';
   const lifetime = new AbortController();
   const intake = new AbortController();
@@ -205,7 +208,10 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
       const delivery = await reply({ type: 'response.item.create', item: {
         type: 'function_call_output', call_id: callId, output: '{"status":"received"}',
       } });
-      if (delivery !== 'ended') await reply({ type: 'response.create' });
+      if (delivery !== 'ended') {
+        await reply({ type: 'response.create' });
+        if (handset && args.revision === 2 && !args.terminal) awaitingKey = true;
+      }
       return 'received';
     } catch {
       // Keep the queued withdrawal observable even when it canceled intake.
@@ -262,6 +268,12 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
         seconds = usageSeconds(frame.usage, seconds);
         check(seconds !== null);
         return 'usage';
+      case 'transport.dtmf.received':
+        // Only the ordered queue knows whether an earlier delegation has closed.
+        check(handset && !finalQueued && !responses.size && await guarded('tool', signal => onHandset({
+          sessionId, eventId: frame.event_id, signal,
+        }), [intake.signal]) === true);
+        return 'acknowledged';
       case 'response.event':
         return respond(frame);
       case 'session.delegation.created':
@@ -294,7 +306,10 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
         return Promise.resolve('ignored');
       }
       const id = token(frame.event_id);
-      if (capture?.has(id)) capture.discard();
+      if (capture?.has(id)) {
+        if (frame.type === 'transport.dtmf.received') return halt(false);
+        capture.discard();
+      }
       const digest = createHash('sha256').update(raw).digest('hex');
       if (events.has(id)) {
         check(events.get(id) === digest);
@@ -302,6 +317,13 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
       }
       check(!finalQueued && events.size < 4096);
       events.set(id, digest);
+      if (frame.type === 'transport.dtmf.received') {
+        // Check at ingress. A key buffered during attachment or a slow draft
+        // must never become eligible by waiting behind another operation.
+        check(handset && phase === 'ready' && awaitingKey && !intake.signal.aborted
+          && frame.event === '2' && Object.keys(frame).length === 3);
+        awaitingKey = false;
+      }
       if (frame.type === 'response.event' && frame.event?.type === 'response.output_item.done'
         && frame.event.item?.name === 'withdraw_consent') {
         capture?.discard();
@@ -320,7 +342,9 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     return committed ? Promise.race([committed.promise, chain]) : chain;
   }
   return Object.freeze({ accept: ingress => decide('accept', ingress), reject: () => decide('reject'),
-    receive, disconnect, pendingClose, stop });
+    receive, disconnect, pendingClose, stop,
+    awaitingSpeech: () => handset && phase === 'ready' && !finalQueued && !intake.signal.aborted
+      && capture?.awaitingCaller() === true });
 }
 
 module.exports = { createOpenAISession, verifyIncoming };

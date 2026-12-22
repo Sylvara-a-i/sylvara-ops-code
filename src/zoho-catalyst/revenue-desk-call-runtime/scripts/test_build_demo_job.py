@@ -429,7 +429,7 @@ class DevelopmentBuildTests(unittest.TestCase):
                           builder.TERMINAL_IDENTITY, builder.JOB_IDENTITY})
         self.assertEqual({name for name in files if name.startswith("direct-voice/")}, {
             f"direct-voice/{module}.js" for module in (
-                "business-policy", "carrier", "http-body", "intake", "journal", "openai-protocol",
+                "business-policy", "carrier", "handset", "http-body", "intake", "journal", "openai-protocol",
                 "terminal-job", "twilio", "twilio-transport", "visit", "visit-context",
             )
         })
@@ -447,7 +447,7 @@ class DevelopmentBuildTests(unittest.TestCase):
         self.assertNotIn(entry, legacy)
         self.assertFalse(any(name.startswith("direct-voice/") for name in legacy))
         for sources in (files.keys() - {builder.VOICE_MAIL}, files.keys() - {"direct-voice/terminal-job.js"},
-                        files.keys() | {"sales-demo/alias-arrival.js"}):
+                        files.keys() - {"direct-voice/handset.js"}, files.keys() | {"sales-demo/alias-arrival.js"}):
             with self.assertRaises(SystemExit):
                 builder.collect_sources(entry, None, sources, True)
         self.smoke_library(files, """

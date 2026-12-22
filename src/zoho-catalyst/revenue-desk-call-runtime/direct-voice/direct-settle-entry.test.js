@@ -14,7 +14,8 @@ const { catalystSender, mailTarget } = require('../sales-demo/demo-fixture');
 const { terminalFixture } = require('../sales-demo/terminal-fixture');
 const { directVisit } = require('./visit');
 const { prepareSettlement } = require('./terminal-job');
-const { fixture, finalNumber, disputed } = require('./test-fixture');
+const { fixture, finalNumber, disputed, NOW } = require('./test-fixture');
+const { split } = require('./split-fixture');
 const { hostKeys } = require('./wire-fixture');
 
 // Keep the real handler, Job checks, independent queries, two Call reads
@@ -199,6 +200,39 @@ test('phone qualification stores the corrected request once without a Mail clien
   assert.equal(request.callbackNumber, finalNumber);
   assert.equal(request.callbackConfirmed, true);
   assert.ok(!saved.CONTENT.includes(disputed));
+  for (const kind of ['notification', 'submission', 'alias_arrival', 'inbox']) assert.equal(f.count(kind), 0);
+  assert.equal(f.state.messages.length, 0);
+});
+
+test('the phone-only Job can confirm the corrected request without manufacturing chargeable minutes', async t => {
+  const f = fixture('a', undefined, { mode: 'qualification', handset: true, timing: 'hold' });
+  const s = split(f);
+  await s.dial();
+  const worker = s.render();
+  t.after(() => worker.shutdown());
+  assert.equal((await s.incoming(worker)).status, 204);
+  await s.screen();
+  f.state.at = NOW + 15000;
+  assert.equal(await f.tool(1, false, { callback_number: disputed, callback_confirmed: false }), 'received');
+  f.state.at = NOW + 19000;
+  assert.equal(await f.tool(2, false, { callback_confirmed: false }), 'received');
+  f.state.at = NOW + 21000;
+  assert.equal(await f.send('transport.dtmf.received', { event: '2' }), 'acknowledged');
+  f.state.at = NOW + 22000;
+  assert.equal(await f.tool(3, true), 'received');
+  f.state.at = NOW + 32000;
+  assert.equal(await f.close(), 'closed');
+  await s.finishCarrier();
+
+  const { counts, invoke, sender } = mount(f, true);
+  assert.equal(sender, undefined);
+  assert.equal(await invoke(), 'accepted');
+  assert.equal(await invoke(), 'held');
+  assert.equal(await mount(f, true).invoke(), 'held');
+  assert.deepEqual(counts, { resolved: 1, clients: 2, reads: 2, grants: 0, posts: 0 });
+  assert.equal(f.count('request'), 1);
+  const saved = [...f.db.rows.values()].find(row => row.KIND === 'request');
+  assert.equal(JSON.parse(saved.CONTENT).callbackNumber, finalNumber);
   for (const kind of ['notification', 'submission', 'alias_arrival', 'inbox']) assert.equal(f.count(kind), 0);
   assert.equal(f.state.messages.length, 0);
 });

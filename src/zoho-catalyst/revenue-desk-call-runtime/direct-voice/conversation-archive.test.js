@@ -6,6 +6,7 @@ const { randomBytes, createSecretKey } = require('node:crypto');
 const test = require('node:test');
 const { fixture, NOW, disputed } = require('./test-fixture');
 const { split } = require('./split-fixture');
+const { tabletForCall } = require('../sales-demo/direct-operator-fixture');
 const { directVisit, deliveryVisit } = require('./visit');
 const { createJournal } = require('./journal');
 const { createCapture } = require('./conversation-capture');
@@ -16,11 +17,11 @@ const input = 'session.input_transcript.delta';
 const output = 'session.output_transcript.delta';
 
 const ticking = new WeakSet();
-function setup() {
+function setup(handset = false) {
   const noticeVersion = directNoticeVersion({ noticeSha256: hex(), alternativeSha256: hex() });
   const conversation = { purpose: 'fictional_qa', noticeVersion, archiveRef: hex(), reviewerRef: hex(),
     deleteAt: NOW + 86400000 };
-  const f = fixture('a', undefined, { mode: 'qualification', conversation });
+  const f = fixture('a', undefined, { mode: 'qualification', conversation, handset });
   const { state, options } = f;
   Object.assign(state.grant, { conversation, transcriptionApproved: true, deletionVerified: true });
   const rows = new Map();
@@ -154,6 +155,117 @@ test('only screened, consented text reaches the independent archive after verifi
   assert.equal(state.messages.length, 0);
 });
 
+test('only the linked, screened host can signal the operator to begin the private check', async t => {
+  const s = setup(true);
+  const { open } = tabletForCall(s.f);
+  const begin = /Voice check passed\. Start your fictional request\./;
+  const waiting = /Wait for the voice check/;
+  await s.connect(t);
+  const first = await open('/request');
+  assert.match(first.html, waiting);
+  assert.match(first.html, />Check voice status<\/a>/);
+  assert.doesNotMatch(first.html, />Check for request<\/a>/);
+  assert.doesNotMatch(first.html, begin);
+  assert.ok(first.refresh && first.display && first.stop);
+  assert.equal(await s.read('speech_ready'), null);
+  // The next ordinary monitor request confirms that the socket host
+  // received the screening result before any conversation content.
+  t.mock.timers.tick(1000);
+  await turn();
+  const ready = await open(first.refresh);
+  assert.match(ready.html, begin);
+  assert.doesNotMatch(ready.html, waiting);
+  assert.match(ready.html, />Check for request<\/a>/);
+  assert.doesNotMatch(ready.html, /Check voice status/);
+  assert.doesNotMatch((await open(first.display)).html, /Voice check|Check voice status|fictional request|Do not redial/i);
+  t.mock.timers.tick(1000);
+  await turn();
+  assert.equal(s.actions.filter(row => row.payload.screenSeen).length, 1);
+  assert.equal(s.f.count('request'), 0);
+  s.state.at = NOW + 15000;
+  assert.equal(await s.f.tool(1, false, { callback_number: disputed, callback_confirmed: false }), 'received');
+  assert.doesNotMatch((await open(first.refresh)).html, begin);
+  s.state.grant.transcriptionApproved = false;
+  assert.match((await open(first.refresh)).html, /Request verification on hold/);
+  assert.equal(s.state.messages.length, 0);
+});
+
+test('a screen echo during a tablet refresh preserves Wait until the next explicit read', async t => {
+  const s = setup(true);
+  const { f, state } = s;
+  const { readResult } = require('./visit-context').createVisitDisplay(tabletForCall(f).target);
+  await s.connect(t);
+  const read = () => readResult(f.scope, f.link);
+  const wait = await read();
+  assert.equal(wait.phonePrompt, 'wait');
+  t.mock.timers.tick(1000);
+  await turn();
+  assert.equal((await read()).phonePrompt, 'ready');
+  const valid = original => readResult.recheck(AbortSignal.timeout(4000), original);
+  assert.equal(await valid(wait), true);
+  assert.equal(wait.phonePrompt, 'wait');
+  assert.equal(await valid({ ...wait, linkedUntil: wait.linkedUntil - 1 }), false);
+  assert.equal(await valid({ ...wait, revision: hex() }), false);
+  const ready = await read();
+  state.at = NOW + 15000;
+  assert.equal(await f.tool(1, false, { callback_number: disputed, callback_confirmed: false }), 'received');
+  assert.equal(await valid(ready), false);
+  assert.equal(await valid(wait), false);
+});
+
+test('a screened assistant greeting can precede the cue but a caller turn cannot', async t => {
+  for (const type of [output, input]) {
+    const s = setup(true);
+    await s.connect(t);
+    await s.phrase(type, 'Hello');
+    t.mock.timers.tick(1000);
+    await turn();
+    assert.equal(Boolean(await s.read('speech_ready')), type === output);
+    assert.equal(s.f.count('request'), 0);
+    assert.equal(s.state.messages.length, 0);
+  }
+});
+
+test('no operator signal after a premature caption or on an ordinary text review', async t => {
+  for (const handset of [true, false]) {
+    const s = setup(handset);
+    await s.connect(t, handset);
+    t.mock.timers.tick(1000);
+    await turn();
+    assert.equal(await s.read('speech_ready'), null);
+    assert.equal(s.actions.filter(row => row.payload.screenSeen).length, 0);
+  }
+});
+
+test('the phone witness and text review share a visit without sharing the answer or using captions as consent', async t => {
+  const s = setup(true);
+  const { f, state, connect, exchange, read, rows, reviews } = s;
+  await connect(t);
+  const model = state.requests[0].body.session;
+  assert.equal(model.store, false);
+  assert.equal(Object.hasOwn(model, 'handsetCheck'), false);
+  for (const ref of Object.values(f.options.carrier.handset)) assert.equal(JSON.stringify(model).includes(ref), false);
+  await exchange();
+  state.at = NOW + 15000;
+  assert.equal(await f.tool(1, false, { callback_number: disputed, callback_confirmed: false }), 'received');
+  state.at = NOW + 19000;
+  assert.equal(await f.tool(2, false, { callback_confirmed: false }), 'received');
+  assert.equal(await read('handset'), null);
+  state.at = NOW + 21000;
+  assert.equal(await f.send('transport.dtmf.received', { event: '2' }), 'acknowledged');
+  state.at = NOW + 22000;
+  assert.equal(await f.tool(3, true), 'received');
+  state.at = NOW + 32000;
+  assert.equal(await f.close(), 'closed');
+  await s.finishCarrier();
+  assert.equal(await s.authority().settle(), 'stored');
+  assert.equal(rows.size, 1);
+  assert.equal((await read('review')).status, 'review_required');
+  assert.equal(f.count('request'), 1);
+  assert.doesNotMatch(JSON.stringify(reviews()), /handset|callbackNumber|confirmedAt|admissionKey/);
+  assert.equal(state.messages.length, 0);
+});
+
 test('a single normal close does not imply a complete or safe exchange', async t => {
   for (const mode of ['no-caller', 'malformed', 'replay-conflict', 'reused-control', 'too-late', 'sensitive', 'refusal']) {
     const { state, f, connect, phrase, rows, read, reviews } = setup();
@@ -227,15 +339,6 @@ test('only an authorized owner and a second safe projection may spend a review k
   assert.equal(await read('review_owner'), null);
 });
 
-async function finishCarrier({ carrier, state }) {
-  state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '32' };
-  state.child = { ...state.completed, duration: '20' };
-  await carrier('closed', { CallStatus: 'completed', CallDuration: '32' });
-  await carrier('exit', { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
-    DialSipCallId: 'leg@example.invalid', DialBridged: 'true' });
-  await carrier('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
-}
-
 test('a lost archive write or ambiguous readback cannot lose a corrected request or send Mail', async t => {
   for (const mode of ['write', 'duplicate', 'drift', 'missing', 'revoked']) {
     const s = setup();
@@ -262,7 +365,7 @@ test('a lost archive write or ambiguous readback cannot lose a corrected request
     assert.equal(await run('review', reviews()[0].payload), 'held');
     assert.equal(state.attempts, 1);
     if (mode === 'revoked') continue;
-    await finishCarrier(s);
+    await s.finishCarrier();
     assert.equal(await authority().settle(), 'stored');
     assert.equal(await authority().settle(), 'reconciled');
     assert.equal(f.count('request'), 1);
@@ -342,7 +445,7 @@ test('a private review timeout cannot extend shutdown or revoke a verified close
   const worker = await connect(t);
   await exchange();
   state.at = NOW + 32000;
-  await finishCarrier(s);
+  await s.finishCarrier();
   const started = Promise.withResolvers();
   const release = Promise.withResolvers();
   state.beforeControl = action => {

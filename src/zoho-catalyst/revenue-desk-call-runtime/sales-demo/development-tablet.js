@@ -500,7 +500,7 @@ function emptyRequest(assignment, operations = false, pendingMs) {
   return `<section class="card empty"><h2>${operations ? 'No current request' : 'No verified request'}</h2><p>${detail}</p>${timing}</section>`;
 }
 
-function manualCheck(base, ref, receiptRef, assignment, request, delivery, refreshOnly) {
+function manualCheck(base, ref, receiptRef, assignment, request, delivery, refreshOnly, checkingVoice) {
   if (typeof ref !== 'string' || !/^[a-f0-9]{64}$/.test(ref)) return null;
   const waiting = !request && waitingStates.has(assignment);
   const pending = request && assignment === 'linked' && ['accepted', 'pending', 'uncertain'].includes(delivery?.status)
@@ -517,7 +517,9 @@ function manualCheck(base, ref, receiptRef, assignment, request, delivery, refre
     return { returnTo, control: `<a class="button" href="${returnTo}">Check for update</a>` };
   }
   if (pending && (typeof receiptRef !== 'string' || !/^[a-f0-9]{64}$/.test(receiptRef) || receiptRef === ref)) return null;
-  const control = waiting ? `<a class="button" href="${returnTo}">Check for request</a>`
+  const label = refreshOnly && checkingVoice === true && assignment === 'waiting'
+    ? 'Check voice status' : 'Check for request';
+  const control = waiting ? `<a class="button" href="${returnTo}">${label}</a>`
     : `<form method="post" action="${base}/check-inbox">${proofField(receiptRef)}<button type="submit">Check inbox receipt</button></form>`;
   return { returnTo, control };
 }
@@ -593,7 +595,7 @@ function tabletBase(basePath) {
 // host. Never fall back from an empty visit to a standalone synthetic record.
 function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, assignProof, displayRef, checkRef, receiptRef, visitPaths, refreshOnly,
   assignmentPath = visitPaths?.request, managePath = visitPaths?.prepare, hasReader, visit, closed, request,
-  serviceProof, serviceCheckedAt,
+  serviceProof, serviceCheckedAt, checkingVoice,
   delivery, notice, setupMs, hangupAt, pendingHangupAt, assignment, linkedUntil, visitRevision, previousRevision,
   leadReview, leadDefaults, leadProof, leadUntil, leadRef, reviewPath, pairing, serviceChoices, now = Date.now() }) {
   const review = page === 'lead-review';
@@ -627,7 +629,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
   const routing = !refreshOnly && (assignment === 'unassigned' || (!hasReader && !assignment && !request))
     ? ' Telephone routing is off.' : '';
   const recheck = active && page === 'request'
-    ? manualCheck(base, checkRef, receiptRef, assignment, request, delivery, refreshOnly === true) : null;
+    ? manualCheck(base, checkRef, receiptRef, assignment, request, delivery, refreshOnly === true, checkingVoice) : null;
   const assignmentUrl = active && page === 'request' && hasReader === true && assignment === 'unassigned' && !request
     && typeof assignmentPath === 'string' && /^\/request\/[a-f0-9]{64}$/.test(assignmentPath)
     ? base + assignmentPath : undefined;

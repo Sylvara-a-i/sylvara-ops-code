@@ -109,7 +109,13 @@ function createVisitDisplay(options = {}, dependencies) {
     // Never turn a changed request, refusal or hangup into a new waiting
     // state during a slow tablet read.
     const pending = await intake.waiting(signal);
-    return pending !== null && same(original, { revision: selection.revision, linkedUntil: plan.route.expiresAt, ...pending });
+    if (pending === null) return false;
+    const current = { revision: selection.revision, linkedUntil: plan.route.expiresAt, ...pending };
+    // One monitor acknowledgment can arrive during the same tablet read.
+    // Keep the conservative Wait page and its refresh action. A new read
+    // must verify Ready in full before the operator ever sees that cue.
+    if (original.phonePrompt === 'wait' && current.phonePrompt === 'ready') current.phonePrompt = 'wait';
+    return same(original, current);
   }, false, external);
   return Object.freeze({ readResult: Object.freeze(readResult) });
 }

@@ -15,6 +15,7 @@ const actions = new Set(['handoff', 'admission', 'accept', 'attach', 'ready', 't
 const statuses = new Set(['ok', 'held', 'pending', 'ended', 'active', 'done', 'stop']);
 const live = new Map(Array.from(actions, action => [action, statuses]));
 live.set('observe', new Set([...statuses, 'screened']));
+live.set('handset', new Set(['ok', 'held']));
 live.set('reviewReady', new Set(['ok', 'held']));
 live.set('review', new Set(['ok', 'held']));
 // The private operator uses a separate URL and credential. Even a correctly
