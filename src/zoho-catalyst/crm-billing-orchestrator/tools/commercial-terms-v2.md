@@ -163,9 +163,11 @@ Each transition requires a distinct event key and semantic fingerprint.
 explicit paid activation, historical company, location, configuration, terms,
 subscription and allowance period. Supply a dedicated local Node SQLite database
 and preserve it across reviews. Leave older ledgers missing location ownership,
-activation history, the cancellation register or invoice customer evidence
-intact for independent reconciliation. Never backfill them from a later
-snapshot. Keep databases and journals outside Git.
+activation history, the cancellation register, invoice customer evidence or
+the per-revision `usage_history.owner_binding` intact for independent
+reconciliation. Never infer earlier ownership from current reservations or
+backfill these records from a later snapshot. Keep databases and journals
+outside Git.
 
 - Supply the same scoped entry evidence used for prior acceptance in
   `snapshot.entry`. Match its kind and evidence key to `service.origin` and
@@ -196,6 +198,11 @@ snapshot. Keep databases and journals outside Git.
   month. Recheck the same match on replay, void and replacement. A fresh
   invoice identifier cannot establish ownership. Retain only the scoped
   digest. A lost response carries no confirmed customer or provider keys.
+- Before accepting any invoice observation, recheck the allowance and original
+  session against the ownership digest on every revision of that usage item.
+  SMS has no voice session. A shared void also requires all linked owners to
+  match. If an owner is missing or changed, preserve the prior invoice history
+  and leave any proposed provider and invoice keys unclaimed.
 - A verified cancellation survives incomplete usage and a restart. It binds
   the original subscription and activation. Keep partially covered periods
   and later allowances or invoice observations on hold. Review corrections
@@ -210,6 +217,18 @@ snapshot. Keep databases and journals outside Git.
   Pass the exact set of earlier voided documents. The
   [separate comparison](../../revenue-desk-release/README.md#offline-invoice-and-posting-comparison)
   owns the synthetic accounting checks. Keep Books out of this orchestrator.
+- For a recurring month with no usage, first record both complete post-close
+  reads with `reviewMonth`. Then call `reviewEmptyMonth(batch, invoiceKey)`
+  with the same evidence and a proposed invoice key. The recorded month must
+  start strictly after paid service began, have a monthly base and be fully
+  covered by that activation. Both final snapshots must be current and
+  unambiguous. Any voice or SMS record, session, correction or earlier
+  evidence of activity in that month holds the comparison, even at zero units.
+  The key must be absent from all usage invoice history for the organization,
+  including voids and replacements. This read-only check returns a base-only
+  illustration with `pending_invoice_review`. It neither reserves the key nor
+  confirms an invoice. Independent base, charge, invoice and posting evidence
+  remains necessary outside the ledger.
 
 Zoho documents [automatic initial invoicing for metered billing](https://www.zoho.com/us/billing/help/settings/preferences/metered-billing.html)
 and [usage billing triggered by subscription changes](https://www.zoho.com/us/billing/help/sales/subscriptions/usage-billing.html).
@@ -223,8 +242,10 @@ For a local smoke test from `functions/crm_billing_orchestrator`, run
 `node --test test/paid-eligibility.test.js test/monthly-usage-ledger.test.js`
 with Node 24. Check that demo and pilot records stay held, repeated snapshots
 add zero usage after reopening and a first invoice for a different customer
-leaves both histories unchanged. Confirm that lost-response and void scenarios
-retain their holds. Every case leaves payment and posting disabled.
+leaves both histories unchanged. Confirm that the empty-month comparison
+succeeds with SQLite writes disabled and holds after a late event. Confirm
+that lost-response and void scenarios retain their holds. Every case leaves
+payment and posting disabled.
 To roll back, stop using the offline tools and preserve the private history.
 
 Run the commercial-v2, usage-preview-v2 and existing usage-preview tests, then

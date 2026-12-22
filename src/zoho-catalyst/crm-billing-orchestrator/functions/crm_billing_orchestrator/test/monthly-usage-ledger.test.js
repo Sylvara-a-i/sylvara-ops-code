@@ -65,6 +65,131 @@ function correction() {
   return batch;
 }
 
+function emptyMonth(options) {
+  const scenario = input({ plan: "Launch", ...options });
+  scenario.records = [];
+  scenario.smsRecords = [];
+  return { ...month(scenario), observedAtMs: scenario.period.endMs + 1 };
+}
+
+test("a recorded empty recurring month yields only a read-only base illustration", t => {
+  const { db, reviewMonth, reviewInvoicedMonth, reviewEmptyMonth } = setup(t);
+  const batch = emptyMonth();
+  hold(reviewEmptyMonth(batch, "candidate"), "invoice_month_unverified");
+  const recorded = reviewMonth(batch);
+  db.exec("PRAGMA query_only=ON");
+  const result = reviewEmptyMonth(batch, "candidate");
+  noncharging(result);
+  assert.deepEqual(result, { ...recorded, currency: "USD" });
+  assert.equal(result.status, "pending_invoice_review");
+  assert.equal(result.uniqueItems, 0);
+  assert.equal(result.monthlyVoice.basePlusVoiceMinor, 10_000);
+  assert.equal(result.allowanceScenario.usageOverageMinor, 0);
+  assert.deepEqual(reviewEmptyMonth(batch, "another_candidate"), result);
+  hold(reviewInvoicedMonth(batch, "candidate", []), "invoice_month_unverified");
+  hold(reviewEmptyMonth(batch, null), "invoice_observation_invalid");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM invoice_history").get().n, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM usage_history").get().n, 0);
+});
+
+test("empty review requires the only current pair of complete post-close reads", t => {
+  const { db, reviewMonth, reviewEmptyMonth } = setup(t);
+  const batch = emptyMonth();
+  const early = { ...batch, observedAtMs: january.endMs - 1 };
+  assert.equal(reviewMonth(early).uniqueItems, 0);
+  hold(reviewEmptyMonth(early, "candidate"), "invoice_month_unverified");
+  hold(reviewEmptyMonth(batch, "candidate"), "snapshot_revision_conflict");
+  assert.equal(reviewMonth(batch).uniqueItems, 0);
+  for (const [field, reason] of [["snapshot", "source_incomplete"], ["smsSnapshot", "sms_source_incomplete"]]) {
+    const incomplete = structuredClone(batch);
+    incomplete.scenario[field].complete = false;
+    hold(reviewEmptyMonth(incomplete, "candidate"), reason);
+  }
+  const newer = structuredClone(batch);
+  newer.scenario.smsSnapshot.revision = "c".repeat(64);
+  hold(reviewEmptyMonth(newer, "candidate"), "snapshot_revision_conflict");
+  assert.equal(reviewMonth(newer).uniqueItems, 0);
+  hold(reviewEmptyMonth(batch, "candidate"), "snapshot_revision_conflict");
+  newer.observedAtMs++;
+  assert.equal(reviewMonth(newer).uniqueItems, 0);
+  hold(reviewEmptyMonth(batch, "candidate"), "incomplete_or_stale_month");
+  assert.equal(reviewEmptyMonth(newer, "candidate").uniqueItems, 0);
+  db.prepare("UPDATE usage_snapshots SET fingerprint = 'inconsistent' WHERE observed_ms < ?").run(newer.observedAtMs);
+  hold(reviewEmptyMonth(newer, "candidate"), "snapshot_revision_conflict");
+});
+
+test("empty review excludes activation, annual base, changed ownership and uncertain cancellation", t => {
+  const first = emptyMonth();
+  first.snapshot.service.startedAtMs = january.startMs;
+  for (const batch of [first, emptyMonth({ frequency: "annual" })]) {
+    const ledger = setup(t);
+    assert.equal(ledger.reviewMonth(batch).uniqueItems, 0);
+    hold(ledger.reviewEmptyMonth(batch, "candidate"), "invoice_month_unverified");
+  }
+  const { db, reviewMonth, reviewEmptyMonth } = setup(t);
+  const active = emptyMonth();
+  assert.equal(reviewMonth(active).uniqueItems, 0);
+  db.exec("PRAGMA query_only=ON");
+  const ended = canceled(emptyMonth());
+  hold(reviewEmptyMonth(ended, "candidate"), "invoice_month_unverified");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM activation_ends").get().n, 0);
+  db.exec("PRAGMA query_only=OFF");
+  assert.equal(reviewMonth(ended).uniqueItems, 0);
+  hold(reviewEmptyMonth(active, "candidate"), "cancellation_history_conflict");
+  assert.equal(reviewEmptyMonth(ended, "candidate").uniqueItems, 0);
+  db.exec("UPDATE usage_months SET start_ms = start_ms + 1");
+  hold(reviewEmptyMonth(ended, "candidate"), "month_binding_conflict");
+  db.exec("UPDATE usage_months SET start_ms = start_ms - 1");
+  db.exec("DELETE FROM allowance_owners");
+  hold(reviewEmptyMonth(ended, "candidate"), "allowance_owner_conflict");
+
+  const other = setup(t);
+  assert.equal(other.reviewMonth(active).uniqueItems, 0);
+  const partial = canceled(emptyMonth(), january.endMs - 1);
+  hold(other.reviewMonth(partial), "cancellation_or_subscription_unresolved");
+  hold(other.reviewEmptyMonth(partial, "candidate"), "cancellation_or_subscription_unresolved");
+});
+
+test("zero-unit rows, stray sessions, corrections and late usage defeat an empty review", t => {
+  const reopen = persistentLedger(t);
+  const ledger = reopen();
+  const batch = emptyMonth();
+  assert.equal(ledger.reviewMonth(batch).uniqueItems, 0);
+  for (const change of [
+    row => row.scenario.records.push(call("zero_voice", 0)),
+    row => row.scenario.smsRecords.push(message("zero_sms", 0)),
+    row => row.snapshot.voice.sessions.push(month().snapshot.voice.sessions[0]),
+    row => { row.corrections = correction().corrections; },
+  ]) {
+    const invalid = structuredClone(batch);
+    change(invalid);
+    hold(ledger.reviewEmptyMonth(invalid, "candidate"), "invoice_month_unverified");
+  }
+  const late = structuredClone(batch);
+  late.scenario.smsSnapshot.revision = "e".repeat(64);
+  late.scenario.smsRecords.push(message("late_message", 1));
+  assert.equal(ledger.reviewMonth(late).late, 1);
+  hold(reopen().reviewEmptyMonth(batch, "candidate"), "incomplete_or_stale_month");
+});
+
+test("an empty month cannot adopt another company's usage invoice or its retired predecessor", t => {
+  const { db, reviewMonth, reviewEmptyMonth } = setup(t);
+  const batch = emptyMonth();
+  assert.equal(reviewMonth(batch).uniqueItems, 0);
+  const other = { ...owner, clientId: "other_company", crmAccountId: "other_account", crmDealId: "10000003",
+    deploymentId: "other_deployment", locationKey: "other_location" };
+  const ledger = createMonthlyUsageLedger(db, other);
+  assert.equal(ledger.reviewMonth(otherSubscription(other, "other_reference", "other_customer")).uniqueItems, 2);
+  for (const [sequence, state, key] of [[1, "invoiced", "earlier"], [2, "void_pending", "earlier"],
+    [3, "corrected", "replacement"]]) {
+    assert.equal(ledger.observeInvoice({ ...invoice(sequence, state, key), scope: other,
+      billingCustomerId: "other_customer", sourceKey: "other_call", subscriptionKey: "other_subscription" }).state, state);
+    hold(reviewEmptyMonth(batch, key), "invoice_already_bound");
+  }
+  hold(reviewEmptyMonth(batch, "earlier"), "invoice_already_bound");
+  assert.equal(reviewEmptyMonth(batch, "unused").uniqueItems, 0);
+});
+
 for (const [label, minutes, segments, total] of [
   ["zero", 0, 0, 0], ["exact", 100, 140, 0], ["overage", 103, 145, 146],
 ]) {
@@ -192,6 +317,28 @@ test("a shared void holds every linked line through reopen until one replacement
   assert.equal(verified.invoiceItems.corrected, 2);
   assert.equal(verified.invoiceItems.void_pending, 0);
   assert.equal(verified.uniqueItems, 2);
+});
+
+test("an SMS correction cannot clear a shared void after the voice line loses its session", t => {
+  for (const replay of [false, true]) {
+    const { db, reviewMonth, observeInvoice } = setup(t);
+    assert.equal(reviewMonth(month()).added, 2);
+    for (const line of [smsInvoice, invoice]) {
+      assert.equal(observeInvoice(line(1, "invoiced", "first")).state, "invoiced");
+    }
+    for (const line of [smsInvoice, invoice]) {
+      assert.equal(observeInvoice(line(2, "void_pending", "first")).state, "void_pending");
+    }
+    assert.equal(observeInvoice(invoice(3, "corrected", "second")).state, "corrected");
+    const replacement = smsInvoice(3, "corrected", "second");
+    if (replay) assert.equal(observeInvoice(replacement).status, "pending_invoice_review");
+    db.exec("DELETE FROM session_owners");
+    const before = db.prepare("SELECT * FROM invoice_history").all();
+    const reopened = createMonthlyUsageLedger(db, owner);
+    hold(reopened.observeInvoice(smsInvoice(2, "void_pending", "first")), "session_owner_conflict");
+    hold(reopened.observeInvoice(replacement), "session_owner_conflict");
+    assert.deepEqual(db.prepare("SELECT * FROM invoice_history").all(), before);
+  }
 });
 
 test("retired invoices reject new links before and after replacement without holding unrelated usage", t => {
@@ -600,6 +747,65 @@ test("an earlier invoice customer conflict cannot be hidden by a later matching 
   hold(reopened.observeInvoice(linked), "invoice_customer_conflict");
   hold(reopened.observeInvoice(invoice(4, "void_pending", "original")), "invoice_customer_conflict");
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM invoice_history").get().n, 3);
+});
+
+test("invoice observation, replay and void cannot adopt missing or changed usage owners", t => {
+  for (const [sql, reason] of [
+    ["DELETE FROM session_owners", "session_owner_conflict"],
+    ["UPDATE session_owners SET session = lower(hex(zeroblob(32)))", "usage_owner_conflict"],
+    ["DELETE FROM allowance_owners", "allowance_owner_conflict"],
+    ["UPDATE allowance_owners SET deployment = 'other'", "allowance_owner_conflict"],
+    ["UPDATE allowance_owners SET reference = lower(hex(zeroblob(32)))", "usage_owner_conflict"]
+  ]) {
+    for (const linked of [false, true]) {
+      const { db, reviewMonth, observeInvoice } = setup(t);
+      assert.equal(reviewMonth(month()).added, 2);
+      const original = invoice(1, "invoiced", "original");
+      if (linked) assert.equal(observeInvoice(original).state, "invoiced");
+      db.exec(sql);
+      const reopened = createMonthlyUsageLedger(db, owner);
+      const before = db.prepare("SELECT total_changes() AS changes").get();
+      hold(reopened.observeInvoice(original), reason);
+      if (linked) hold(reopened.observeInvoice(invoice(2, "void_pending", "original")), reason);
+      else hold(reopened.observeInvoice(invoice(1, "lost_response")), reason);
+      if (sql.includes("allowance_owners")) {
+        hold(reopened.observeInvoice(smsInvoice(1, "invoiced", "other")), reason);
+      }
+      assert.deepEqual(db.prepare("SELECT total_changes() AS changes").get(), before);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM invoice_history").get().n, Number(linked));
+    }
+  }
+});
+
+test("a correction cannot conceal an older ownership conflict from invoice replay or void", t => {
+  const { db, reviewMonth, observeInvoice } = setup(t);
+  assert.equal(reviewMonth(month()).added, 2);
+  const original = invoice(1, "invoiced", "original");
+  assert.equal(observeInvoice(original).state, "invoiced");
+  const amended = correction();
+  amended.observedAtMs = original.observedAtMs + 1;
+  assert.equal(reviewMonth(amended).corrected, 1);
+  assert.equal(observeInvoice(original).duplicate, true);
+  db.exec(`UPDATE usage_history SET owner_binding = (SELECT owner_binding FROM usage_history WHERE kind = 'sms')
+    WHERE kind = 'voice' AND version = 1`);
+  const reopened = createMonthlyUsageLedger(db, owner);
+  hold(reopened.observeInvoice(original), "usage_owner_conflict");
+  hold(reopened.observeInvoice(invoice(2, "void_pending", "original")), "usage_owner_conflict");
+  hold(reopened.reviewMonth(amended), "usage_owner_conflict");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM invoice_history").get().n, 1);
+});
+
+test("an old ledger cannot infer missing usage ownership from the current reservations", t => {
+  const { db, reviewMonth, observeInvoice } = setup(t);
+  assert.equal(reviewMonth(month()).added, 2);
+  assert.equal(observeInvoice(invoice(1, "invoiced", "original")).state, "invoiced");
+  db.exec("ALTER TABLE usage_history DROP COLUMN owner_binding");
+  const schema = db.prepare("PRAGMA table_info(usage_history)").all();
+  const rows = db.prepare("SELECT * FROM usage_history").all();
+  assert.throws(() => createMonthlyUsageLedger(db, owner), /independent ownership reconciliation/);
+  assert.deepEqual(db.prepare("PRAGMA table_info(usage_history)").all(), schema);
+  assert.deepEqual(db.prepare("SELECT * FROM usage_history").all(), rows);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM invoice_history").get().n, 1);
 });
 
 test("a missing or conflicting allowance owner cannot be silently recreated on replay", t => {

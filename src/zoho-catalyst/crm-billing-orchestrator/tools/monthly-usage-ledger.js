@@ -172,14 +172,17 @@ function createMonthlyUsageLedger(db, owner) {
     throw new TypeError("Development TEST owner required");
   }
   // Never backfill an independently observed invoice customer from the
-  // expected owner or assume a missing end register means active service.
+  // expected owner, infer a historical usage owner from today's reservation
+  // or assume a missing end register means active service.
   // Preserve older files unchanged for independent reconciliation.
   const columns = db.prepare("PRAGMA table_info(allowance_owners)").all();
   const months = db.prepare("PRAGMA table_info(usage_months)").all();
   const ends = db.prepare("PRAGMA table_info(activation_ends)").all();
   const invoices = db.prepare("PRAGMA table_info(invoice_history)").all();
+  const history = db.prepare("PRAGMA table_info(usage_history)").all();
   const required = (fields, keys) => keys.every(key => fields.some(column => column.name === key && column.notnull));
-  if ((columns.length || months.length || ends.length || invoices.length) && (!required(columns, ["location"])
+  const existing = [columns, months, ends, invoices, history].some(fields => fields.length);
+  if (existing && (!required(columns, ["location"]) || !required(history, ["owner_binding"])
     || !required(months, ["activation", "provenance"])
     || !invoices.some(column => column.name === "customer" && column.type === "TEXT")
     || !required(ends, ["activation", "subscription", "provenance", "ended_ms"]))) {
@@ -224,7 +227,7 @@ function createMonthlyUsageLedger(db, owner) {
     CREATE TABLE IF NOT EXISTS usage_history (
       usage TEXT NOT NULL, version INTEGER NOT NULL, month TEXT NOT NULL REFERENCES usage_months(month),
       kind TEXT NOT NULL, occurred_ms INTEGER NOT NULL, quantity INTEGER NOT NULL,
-      fingerprint TEXT NOT NULL, observed_ms INTEGER NOT NULL, correction TEXT UNIQUE,
+      fingerprint TEXT NOT NULL, observed_ms INTEGER NOT NULL, correction TEXT UNIQUE, owner_binding TEXT NOT NULL,
       PRIMARY KEY (usage, version)
     ) STRICT;
     CREATE INDEX IF NOT EXISTS usage_by_month ON usage_history(month);
@@ -240,14 +243,18 @@ function createMonthlyUsageLedger(db, owner) {
 
   const latest = db.prepare("SELECT * FROM usage_history WHERE usage = ? ORDER BY version DESC LIMIT 1");
   const claimSession = db.prepare("INSERT INTO session_owners VALUES (?, ?) ON CONFLICT DO NOTHING");
-  const verifyOwner = db.prepare("SELECT 1 FROM session_owners WHERE usage = ? AND session = ?");
+  const sessionOwner = db.prepare("SELECT session FROM session_owners WHERE usage = ?");
+  const allowanceOwner = db.prepare(`SELECT reference FROM allowance_owners
+    WHERE month = ? AND deal = ? AND deployment = ? AND location = ?`);
+  const conflictingOwner = db.prepare(`SELECT 1 FROM usage_history
+    WHERE usage = ? AND (month <> ? OR kind <> ? OR owner_binding <> ?) LIMIT 1`);
   const invoiceHead = db.prepare("SELECT * FROM invoice_history WHERE usage = ? ORDER BY sequence DESC LIMIT 1");
   const customerConflict = db.prepare(`SELECT 1 FROM invoice_history i
     LEFT JOIN usage_history u ON u.usage = i.usage AND u.version = i.version
     LEFT JOIN usage_months m ON m.month = u.month
     WHERE i.usage = ? AND (m.customer IS NULL OR
       i.customer IS NOT CASE WHEN i.state = 'lost_response' THEN NULL ELSE m.customer END) LIMIT 1`);
-  const append = db.prepare("INSERT INTO usage_history VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  const append = db.prepare("INSERT INTO usage_history VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
   const retired = db.prepare("SELECT 1 FROM invoice_history WHERE invoice = ? AND state = 'void_pending'");
   const linkedRetirements = db.prepare(`SELECT h.invoice FROM invoice_history h
     WHERE h.usage = ? AND h.state IN ('invoiced','corrected') AND EXISTS
@@ -271,13 +278,17 @@ function createMonthlyUsageLedger(db, owner) {
   // for sibling lines. Recheck after all usage corrections in this transaction.
   function aligned(invoice) {
     let replacement;
+    let complete = true;
     for (const { usage } of members.iterate(invoice)) {
       const current = lastInvoice(usage);
-      if (current.state !== "corrected" || current.version !== latest.get(usage).version
-        || retired.get(current.invoice) || (replacement && replacement !== current.invoice)) return false;
+      const row = latest.get(usage);
+      // A pending sibling cannot hide lost ownership on another line.
+      verifyRetainedOwner(row);
+      if (current.state !== "corrected" || current.version !== row.version
+        || retired.get(current.invoice) || (replacement && replacement !== current.invoice)) complete = false;
       replacement = current.invoice;
     }
-    return Boolean(replacement);
+    return complete && Boolean(replacement);
   }
 
   function heldByVoid(usage, checked = new Map()) {
@@ -296,6 +307,29 @@ function createMonthlyUsageLedger(db, owner) {
     requireEvidence(rows.length === 1 && saved.subscription === subscription && saved.activation === activation
       && saved.provenance === provenance && time(saved.ended_ms), "activation_history_conflict");
     return saved.ended_ms;
+  }
+
+  function retainedReference(month) {
+    const row = allowanceOwner.get(month, deal, deployment, location);
+    requireEvidence(row, "allowance_owner_conflict");
+    return row.reference;
+  }
+
+  // Corrections can change quantities, never the allowance or original session.
+  // Invoice events carry neither owner. Compare the retained pair with every
+  // revision before reserving a provider key or acknowledging a replay.
+  function usageOwner(usage, kind, month, reference, session) {
+    const proof = digest("usage-owner-v1", binding, month, usage, kind, reference, session);
+    requireEvidence(!conflictingOwner.get(usage, month, kind, proof), "usage_owner_conflict");
+    return proof;
+  }
+
+  function verifyRetainedOwner(row) {
+    requireEvidence(row && ["voice", "sms"].includes(row.kind), "invoice_usage_unverified");
+    const reference = retainedReference(row.month);
+    const session = sessionOwner.get(row.usage);
+    requireEvidence(Boolean(session) === (row.kind === "voice"), "session_owner_conflict");
+    usageOwner(row.usage, row.kind, row.month, reference, session?.session ?? null);
   }
 
   function bindMonth(link, batch, retainEnd) {
@@ -318,7 +352,7 @@ function createMonthlyUsageLedger(db, owner) {
       AND (customer <> ? OR (start_ms < ? AND end_ms > ?)) LIMIT 1`).get(subscription, customer, endMs, startMs);
     if (prior) {
       requireEvidence(prior.customer === customer && prior.binding === binding && prior.month === month
-        && prior.end_ms === endMs && prior.terms === terms && prior.activation === activation,
+        && prior.start_ms === startMs && prior.end_ms === endMs && prior.terms === terms && prior.activation === activation,
       "month_binding_conflict");
     }
     // A replacement activation also needs independent review. Otherwise a
@@ -335,9 +369,7 @@ function createMonthlyUsageLedger(db, owner) {
       .get(subscription, endMs, startMs, deal, deployment, referenceKey, location), "subscription_replacement_unverified");
     if (prior) {
       // An orphaned or contradictory owner is not a fresh assignment.
-      requireEvidence(db.prepare(`SELECT 1 FROM allowance_owners
-        WHERE month = ? AND deal = ? AND deployment = ? AND reference = ? AND location = ?`)
-        .get(month, deal, deployment, referenceKey, location), "allowance_owner_conflict");
+      requireEvidence(retainedReference(month) === referenceKey, "allowance_owner_conflict");
     }
     const saved = verifiedEnd(subscription, activation, provenance);
     const { cancellationAtMs } = billing.subscription;
@@ -362,7 +394,7 @@ function createMonthlyUsageLedger(db, owner) {
         .run(month, subscription, company, customer, binding, terms, startMs, endMs, activation, provenance);
       db.prepare("INSERT INTO allowance_owners VALUES (?, ?, ?, ?, ?)").run(month, deal, deployment, referenceKey, location);
     }
-    return month;
+    return { month, referenceKey };
   }
 
   function bindSnapshot(month, kind, revision, rows, observedAtMs, existingOnly) {
@@ -396,6 +428,13 @@ function createMonthlyUsageLedger(db, owner) {
     return reviewPeriod(batch, { current: key(invoiceKey), voided: new Set(voidedKeys.map(key)) });
   }
 
+  // An idle month has no usage line on which to observe an invoice. The
+  // proposed key is only a conflict check and is never reserved or matched.
+  function reviewEmptyMonth(batch, invoiceKey) {
+    if (!id(invoiceKey)) return held("invoice_observation_invalid");
+    return reviewPeriod(batch, { proposed: digest(scope.billingOrganizationId, invoiceKey) });
+  }
+
   function reviewPeriod(batch, expectedInvoice) {
     const { scenario, mapping, snapshot, observedAtMs, corrections = [] } = batch ?? {};
     let preview;
@@ -405,11 +444,15 @@ function createMonthlyUsageLedger(db, owner) {
       return held("usage_snapshot_invalid");
     }
     const comparing = expectedInvoice !== null;
+    const empty = comparing && Object.hasOwn(expectedInvoice, "proposed");
     return reviewTransaction(db, retainEnd => {
       const link = verifyMonth(scope, scenario, mapping, snapshot, preview, observedAtMs);
       const { startMs, endMs } = scenario.period;
-      if (comparing) requireEvidence(observedAtMs >= endMs, "invoice_month_unverified");
-      const month = bindMonth(link, batch, retainEnd);
+      // Retain activation-month usage, but the first invoice needs separate
+      // review whether or not the customer used any minutes.
+      if (comparing) requireEvidence(snapshot.service.startedAtMs < startMs && observedAtMs >= endMs,
+        "invoice_month_unverified");
+      const { month, referenceKey } = bindMonth(link, batch, retainEnd);
       // Usage can be incomplete even when the subscription end is known.
       // Preserve exact intervals for aggregate rounding and hold all other gaps.
       const holds = preview.allowanceScenario.holds.filter(h => h !== "fractional_voice_rounding_unresolved");
@@ -421,6 +464,12 @@ function createMonthlyUsageLedger(db, owner) {
       requireEvidence((lastRead.observed ?? 0) <= observedAtMs, "incomplete_or_stale_month");
       const amendments = new Map();
       requireEvidence(Array.isArray(corrections) && corrections.length <= 20000, "invalid_correction");
+      if (empty) {
+        // Even zero-unit records and unattached sessions are activity.
+        requireEvidence(monthlyVoice.basePlusVoiceMinor !== null
+          && !scenario.records.length && !scenario.smsRecords.length && !sessions.size && !corrections.length,
+        "invoice_month_unverified");
+      }
       for (const change of corrections) {
         requireEvidence(["voice", "sms"].includes(change?.kind) && id(change.sourceKey)
           && id(change.correctionKey) && Number.isSafeInteger(change.previousVersion)
@@ -450,17 +499,17 @@ function createMonthlyUsageLedger(db, owner) {
         if (invoice) observations.set(usage, invoice);
         else invoiceItems.unobserved++;
         requireEvidence((invoice?.observed_ms ?? 0) <= observedAtMs, "incomplete_or_stale_month");
-        let sessionProof = null;
+        let sessionProof = null, sessionKey = null;
         if (kind === "voice") {
           const session = sessions.get(key);
           sessionProof = verifySession(session, row, observedAtMs, snapshot.service.startedAtMs);
           sessions.delete(key);
-          const sessionKey = digest("session-v1", session.sessionKey);
+          sessionKey = digest("session-v1", session.sessionKey);
           // Only new usage can acquire a session. A later snapshot cannot
           // reconstruct a missing owner or adopt an orphaned reservation.
           if (!previous) requireEvidence(claimSession.run(usage, sessionKey).changes === 1, "session_owner_conflict");
-          requireEvidence(verifyOwner.get(usage, sessionKey), "session_owner_conflict");
         }
+        requireEvidence((sessionOwner.get(usage)?.session ?? null) === sessionKey, "session_owner_conflict");
         const fingerprint = digest(occurred, ended, quantity, sessionProof);
         sourceRows[kind].push(digest(usage, row.version, fingerprint));
         const change = amendments.get(usage);
@@ -470,6 +519,7 @@ function createMonthlyUsageLedger(db, owner) {
           requireEvidence(previous.month === month && previous.occurred_ms === occurred,
             "original_usage_binding_conflict");
         }
+        const ownership = usageOwner(usage, kind, month, referenceKey, sessionKey);
         if (previous?.version === row.version) {
           requireEvidence(previous.fingerprint === fingerprint && (!change
             || (previous.correction === correction && change.previousVersion + 1 === row.version)),
@@ -485,7 +535,7 @@ function createMonthlyUsageLedger(db, owner) {
           }
           requireEvidence(!correction || !db.prepare("SELECT 1 FROM usage_history WHERE correction = ?")
             .get(correction), "correction_already_bound");
-          append.run(usage, row.version, month, kind, occurred, quantity, fingerprint, observedAtMs, correction);
+          append.run(usage, row.version, month, kind, occurred, quantity, fingerprint, observedAtMs, correction, ownership);
           if (observedAtMs >= endMs) late++;
         }
         if (invoice?.state === "lost_response") review.add("submission_unconfirmed");
@@ -517,7 +567,16 @@ function createMonthlyUsageLedger(db, owner) {
       if (totals.corrections) review.add("usage_correction_review");
       const unresolved = review.has("submission_unconfirmed") || review.has("voided_invoice_review")
         || review.has("invoice_revision_unresolved") || monthlyVoice.minutes === null;
-      if (comparing) {
+      if (empty) {
+        // Both exact revisions above must be the only current pair. Older
+        // snapshots must agree that the month has always had no usage.
+        const evidence = db.prepare(`SELECT COUNT(*) FILTER (WHERE observed_ms = ?) AS current_count,
+          COUNT(*) FILTER (WHERE fingerprint <> ?) AS nonempty FROM usage_snapshots WHERE month = ?`)
+          .get(observedAtMs, digest([]), month);
+        requireEvidence(evidence.current_count === 2 && evidence.nonempty === 0, "snapshot_revision_conflict");
+        requireEvidence(!db.prepare("SELECT 1 FROM invoice_history WHERE invoice = ? LIMIT 1")
+          .get(expectedInvoice.proposed), "invoice_already_bound");
+      } else if (comparing) {
         requireEvidence(!unresolved
           && seen.size > 0 && observations.size === seen.size && Array.from(observations.values()).every(item =>
             ["invoiced", "corrected"].includes(item.state) && item.invoice === expectedInvoice.current
@@ -543,11 +602,13 @@ function createMonthlyUsageLedger(db, owner) {
       && id(event.sourceKey) && id(event.subscriptionKey), "invoice_scope_conflict");
     const row = latest.get(usageKey(event.kind, event.sourceKey));
     const month = row && db.prepare("SELECT * FROM usage_months WHERE month = ?").get(row.month);
-    requireEvidence(month && month.binding === binding && month.subscription === subscriptionKey(event.subscriptionKey)
+    requireEvidence(month && row.kind === event.kind && month.binding === binding
+      && month.subscription === subscriptionKey(event.subscriptionKey)
       && event.period?.startMs === month.start_ms && event.period.endMs === month.end_ms,
     "invoice_usage_unverified");
     const end = verifiedEnd(month.subscription, month.activation, month.provenance);
     requireEvidence(end === null || month.end_ms <= end, "cancellation_or_subscription_unresolved");
+    verifyRetainedOwner(row);
     return { row, customer: month.customer };
   }
 
@@ -617,7 +678,7 @@ function createMonthlyUsageLedger(db, owner) {
     });
   }
 
-  return Object.freeze({ reviewMonth, observeInvoice, reviewInvoicedMonth });
+  return Object.freeze({ reviewMonth, observeInvoice, reviewInvoicedMonth, reviewEmptyMonth });
 }
 
 module.exports = { createMonthlyUsageLedger };

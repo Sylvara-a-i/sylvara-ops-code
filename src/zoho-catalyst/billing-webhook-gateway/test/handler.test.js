@@ -184,8 +184,7 @@ test("a completion readback failure is never acknowledged", async () => {
   assert.equal(result.body.code, "reconciliation_required");
 });
 
-test("signed conflicting replays cannot redeliver changed plan/status or rewrite completed evidence", async () => {
-  const config = loadCreatorConfig();
+function replayInbox(config) {
   // Model only the unique event-key and exact row-readback protocol. This is
   // not evidence of provider atomicity or distinct-event ordering semantics.
   let row = null;
@@ -214,15 +213,40 @@ test("signed conflicting replays cannot redeliver changed plan/status or rewrite
       return [{ [config.eventInboxTable]: { ...row } }];
     } }),
   };
-  const store = createCatalystIdempotencyStore(app, config);
   const delivered = [];
   const creator = { async deliver(envelope) { delivered.push(envelope); } };
+  function handle(event, active = config) {
+    const store = createCatalystIdempotencyStore(app, active);
+    return handleBillingWebhook(signedRequest(active, event), dependencies(active, store, creator));
+  }
+  return { handle, delivered, updates, get row() { return row; } };
+}
+
+test("a signed replay across delivery modes stays held without forwarding or rewriting the claim", async () => {
+  const registration = loadBaseConfig();
+  const creator = loadCreatorConfig();
+  // No optional fields means the same fingerprint in either mode.
+  const event = { ...payload(), data: {} };
+  for (const [first, other] of [[registration, creator], [creator, registration]]) {
+    const inbox = replayInbox(first);
+    assert.equal((await inbox.handle(event)).body.duplicate, false);
+    const completed = { ...inbox.row };
+    const result = await inbox.handle(event, other);
+    assert.equal(result.status, 503);
+    assert.equal(result.body.code, "reconciliation_required");
+    assert.equal((await inbox.handle(event)).body.duplicate, true);
+    assert.deepEqual(inbox.row, completed);
+    assert.equal(inbox.updates.length, 1);
+    assert.equal(inbox.delivered.length, first === creator ? 1 : 0);
+  }
+});
+
+test("signed conflicting replays cannot redeliver changed plan/status or rewrite completed evidence", async () => {
+  const inbox = replayInbox(loadCreatorConfig());
+  const { handle, delivered, updates } = inbox;
   const original = payload();
-  const handle = (event) => handleBillingWebhook(
-    signedRequest(config, event), dependencies(config, store, creator),
-  );
   assert.equal((await handle(original)).body.duplicate, false);
-  const completed = { ...row };
+  const completed = { ...inbox.row };
   assert.equal(completed.STATUS, "completed");
   assert.equal((await handle(structuredClone(original))).body.duplicate, true);
   for (const changed of [
@@ -234,7 +258,7 @@ test("signed conflicting replays cannot redeliver changed plan/status or rewrite
     const result = await handle(changed);
     assert.equal(result.status, 503);
     assert.equal(result.body.code, "reconciliation_required");
-    assert.deepEqual(row, completed);
+    assert.deepEqual(inbox.row, completed);
   }
   assert.equal(delivered.length, 1);
   assert.equal(updates.length, 1);

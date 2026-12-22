@@ -6,7 +6,7 @@ const { IdempotencyError, createCatalystIdempotencyStore } = require("../lib/ide
 
 const TABLE = "Billing_Webhook_Inbox";
 
-function fixture({ insert, queryResponses = [], update } = {}) {
+function fixture({ insert, queryResponses = [], update, deliveryMode = "register-only" } = {}) {
   const calls = { insert: [], query: [], update: [] };
   const table = {
     async insertRow(row) {
@@ -36,6 +36,7 @@ function fixture({ insert, queryResponses = [], update } = {}) {
   };
   const config = {
     eventInboxTable: TABLE,
+    deliveryMode,
     sourceRevision: "test-revision-001",
     deploymentEnvironment: "development",
     duplicateErrorCodes: Object.freeze(["DUPLICATE_SAMPLE"]),
@@ -83,6 +84,8 @@ test("classifies only an exact verified duplicate after durable readback", async
     queryResponses: [nestedRow({
       ROWID: "1000000000001",
       STATUS: "completed",
+      LAST_OUTCOME: "registered_only",
+      EVENT_KEY: "b".repeat(64),
       EVENT_FINGERPRINT: "f".repeat(64),
       EVENT_TYPE: "subscription_created",
       SOURCE_EVENT_ID: "event_sample_001",
@@ -92,12 +95,15 @@ test("classifies only an exact verified duplicate after durable readback", async
     await completed.store.claim(claimInput("b")),
     { outcome: "duplicate-completed", rowId: "1000000000001" },
   );
+  assert.match(completed.calls.query[0], /^SELECT .*\bLAST_OUTCOME\b.* FROM /);
 
   const unresolved = fixture({
     insert: duplicate,
     queryResponses: [nestedRow({
       ROWID: "1000000000002",
       STATUS: "processing",
+      LAST_OUTCOME: "registered_only",
+      EVENT_KEY: "c".repeat(64),
       EVENT_FINGERPRINT: "f".repeat(64),
       EVENT_TYPE: "subscription_created",
       SOURCE_EVENT_ID: "event_sample_001",
@@ -109,6 +115,56 @@ test("classifies only an exact verified duplicate after durable readback", async
   );
 });
 
+test("completed duplicates require the exact durable outcome for the active mode", async () => {
+  const duplicate = Object.assign(new Error("conflict"), { code: "DUPLICATE_SAMPLE" });
+  for (const [deliveryMode, expected] of [
+    ["register-only", "registered_only"],
+    ["creator", "creator_readback_confirmed"],
+  ]) {
+    for (const outcome of [undefined, "downstream_outcome_unknown", [expected], expected]) {
+      const { store, calls } = fixture({
+        deliveryMode,
+        insert: duplicate,
+        queryResponses: [nestedRow({
+          ROWID: "1000000000001",
+          STATUS: "completed",
+          EVENT_KEY: "a".repeat(64),
+          EVENT_FINGERPRINT: "f".repeat(64),
+          EVENT_TYPE: "subscription_created",
+          SOURCE_EVENT_ID: "event_sample_001",
+          ...(outcome === undefined ? {} : { LAST_OUTCOME: outcome }),
+        })],
+      });
+      assert.equal((await store.claim(claimInput())).outcome,
+        outcome === expected ? "duplicate-completed" : "duplicate-unresolved");
+      assert.equal(calls.query.length, 1);
+      assert.deepEqual(calls.update, []);
+    }
+  }
+});
+
+test("a valid outcome for a different or malformed event cannot confirm the duplicate", async () => {
+  const input = claimInput();
+  const completed = {
+    ROWID: "1000000000001", STATUS: "completed", LAST_OUTCOME: "registered_only",
+    EVENT_KEY: input.eventKey, EVENT_TYPE: input.eventType,
+    EVENT_FINGERPRINT: input.eventFingerprint, SOURCE_EVENT_ID: input.sourceEventId,
+  };
+  for (const changed of [
+    { EVENT_KEY: "b".repeat(64) }, { EVENT_KEY: undefined },
+    { EVENT_FINGERPRINT: [input.eventFingerprint] }, { SOURCE_EVENT_ID: [input.sourceEventId] },
+    { EVENT_TYPE: [input.eventType] },
+  ]) {
+    const { store, calls } = fixture({
+      insert: Object.assign(new Error("conflict"), { code: "DUPLICATE_SAMPLE" }),
+      queryResponses: [nestedRow({ ...completed, ...changed })],
+    });
+    assert.equal((await store.claim(input)).outcome, "duplicate-conflict");
+    assert.match(calls.query[0], /^SELECT .*\bEVENT_KEY\b.* FROM /);
+    assert.deepEqual(calls.update, []);
+  }
+});
+
 test("a reused event key with a conflicting semantic fingerprint fails closed", async () => {
   const duplicate = Object.assign(new Error("conflict"), { code: "DUPLICATE_SAMPLE" });
   const conflict = fixture({
@@ -116,6 +172,8 @@ test("a reused event key with a conflicting semantic fingerprint fails closed", 
     queryResponses: [nestedRow({
       ROWID: "1000000000003",
       STATUS: "completed",
+      LAST_OUTCOME: "registered_only",
+      EVENT_KEY: "d".repeat(64),
       EVENT_FINGERPRINT: "e".repeat(64),
       EVENT_TYPE: "subscription_created",
       SOURCE_EVENT_ID: "event_sample_001",
@@ -162,6 +220,22 @@ test("an ambiguous update succeeds only when exact readback matches", async () =
     mismatch.store.mark("1000000000005", "completed", "registered_only"),
     IdempotencyError,
   );
+});
+
+test("only the intended row with scalar completion evidence resolves an uncertain update", async () => {
+  const row = { ROWID: "1000000000001", STATUS: "completed", LAST_OUTCOME: "registered_only" };
+  for (const changed of [
+    { ROWID: "1000000000002" }, { ROWID: [row.ROWID] },
+    { STATUS: [row.STATUS] }, { LAST_OUTCOME: [row.LAST_OUTCOME] },
+  ]) {
+    const { store, calls } = fixture({
+      update: new Error("synthetic timeout"),
+      queryResponses: [nestedRow({ ...row, ...changed })],
+    });
+    await assert.rejects(store.mark(row.ROWID, row.STATUS, row.LAST_OUTCOME), IdempotencyError);
+    assert.equal(calls.update.length, 1);
+    assert.equal(calls.query.length, 1);
+  }
 });
 
 test("unsafe numeric row identifiers fail closed", async () => {

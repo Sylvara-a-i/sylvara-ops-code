@@ -28,12 +28,13 @@ function unwrapRow(row, tableName) {
 }
 
 function safeEqualHex(left, right) {
+  if (typeof left !== "string" || typeof right !== "string") return false;
   if (!/^[a-f0-9]{64}$/.test(left) || !/^[a-f0-9]{64}$/.test(right)) return false;
   return crypto.timingSafeEqual(Buffer.from(left, "hex"), Buffer.from(right, "hex"));
 }
 
 function validateRowId(rowId) {
-  if (typeof rowId === "number" && !Number.isSafeInteger(rowId)) {
+  if (typeof rowId !== "string" && !Number.isSafeInteger(rowId)) {
     throw new IdempotencyError("Durable row identifier is invalid");
   }
   const normalized = String(rowId ?? "");
@@ -67,14 +68,16 @@ function createCatalystIdempotencyStore(app, config) {
   }
 
   async function readExisting(eventKey) {
-    const query = `SELECT ROWID, STATUS, EVENT_FINGERPRINT, EVENT_TYPE, SOURCE_EVENT_ID FROM ${config.eventInboxTable} WHERE EVENT_KEY = '${eventKey}'`;
+    const query = `SELECT ROWID, STATUS, LAST_OUTCOME, EVENT_KEY, EVENT_FINGERPRINT, EVENT_TYPE, SOURCE_EVENT_ID FROM ${config.eventInboxTable} WHERE EVENT_KEY = '${eventKey}'`;
     const row = await queryOne(query, "Could not read the durable event claim");
     return {
       rowId: validateRowId(row.ROWID),
-      status: String(row.STATUS ?? ""),
-      eventFingerprint: String(row.EVENT_FINGERPRINT ?? ""),
-      eventType: String(row.EVENT_TYPE ?? ""),
-      sourceEventId: String(row.SOURCE_EVENT_ID ?? ""),
+      status: row.STATUS,
+      lastOutcome: row.LAST_OUTCOME,
+      eventKey: row.EVENT_KEY,
+      eventFingerprint: row.EVENT_FINGERPRINT,
+      eventType: row.EVENT_TYPE,
+      sourceEventId: row.SOURCE_EVENT_ID,
     };
   }
 
@@ -82,15 +85,20 @@ function createCatalystIdempotencyStore(app, config) {
     const validatedRowId = validateRowId(rowId);
     const query = `SELECT ROWID, STATUS, LAST_OUTCOME FROM ${config.eventInboxTable} WHERE ROWID = ${validatedRowId}`;
     const row = await queryOne(query, "Could not read the durable event state");
+    if (validateRowId(row.ROWID) !== validatedRowId) {
+      throw new IdempotencyError("Durable state readback belongs to another row");
+    }
     return {
-      rowId: validateRowId(row.ROWID),
-      status: String(row.STATUS ?? ""),
-      lastOutcome: String(row.LAST_OUTCOME ?? ""),
+      rowId: validatedRowId,
+      status: row.STATUS,
+      lastOutcome: row.LAST_OUTCOME,
     };
   }
 
   async function claim({ eventKey, eventFingerprint, eventType, sourceEventId }) {
     if (
+      typeof eventKey !== "string" || typeof eventFingerprint !== "string" ||
+      typeof eventType !== "string" || typeof sourceEventId !== "string" ||
       !/^[a-f0-9]{64}$/.test(eventKey) ||
       !/^[a-f0-9]{64}$/.test(eventFingerprint) ||
       !/^[A-Za-z0-9_-]{1,160}$/.test(sourceEventId)
@@ -121,13 +129,18 @@ function createCatalystIdempotencyStore(app, config) {
       }
       const existing = await readExisting(eventKey);
       if (
+        !safeEqualHex(existing.eventKey, eventKey) ||
         !safeEqualHex(existing.eventFingerprint, eventFingerprint) ||
         existing.eventType !== eventType ||
         existing.sourceEventId !== sourceEventId
       ) {
         return { outcome: "duplicate-conflict", rowId: existing.rowId };
       }
-      return existing.status === "completed"
+      // Registration and Creator can share an event key and fingerprint.
+      // A mode change cannot upgrade a prior receipt or authorize redelivery.
+      const confirmed = (config.deliveryMode === "register-only" && existing.lastOutcome === "registered_only")
+        || (config.deliveryMode === "creator" && existing.lastOutcome === "creator_readback_confirmed");
+      return existing.status === "completed" && confirmed
         ? { outcome: "duplicate-completed", rowId: existing.rowId }
         : { outcome: "duplicate-unresolved", rowId: existing.rowId };
     }

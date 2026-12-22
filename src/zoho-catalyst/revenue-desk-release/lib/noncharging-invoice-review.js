@@ -51,6 +51,26 @@ function priorInvoices(billing, books, invoice, recorded) {
   return keys;
 }
 
+// An idle month has no usage item that can own an invoice link. Require
+// an independent renewal-period lookup and the complete invoice line set.
+// The first cycle, credits and replacements need separate reconciliation.
+function exactRenewal(batch, renewal, invoice) {
+  const period = one(renewal.periods, invoice.customerKey);
+  const service = batch.snapshot.service;
+  if (!exact(period, ['kind', 'customerKey', 'subscriptionKey', 'invoiceKey', 'period',
+    'activationReference', 'termsVersion', 'policyReviewVersion'])
+    || period.kind !== 'renewal' || period.invoiceKey !== invoice.invoiceKey
+    || period.subscriptionKey !== invoice.subscriptionKey || !same(period.period, invoice.period)
+    || period.activationReference !== service.activationReference || period.termsVersion !== service.termsVersion
+    || period.policyReviewVersion !== service.policyReviewVersion
+    || !Array.isArray(invoice.lines) || invoice.lines.length !== 1 || !Object.hasOwn(invoice.lines, 0)) return false;
+  const [line] = invoice.lines;
+  return exact(line, ['lineKey', 'kind', 'subscriptionKey', 'period', 'currency', 'quantity', 'amountMinor'])
+    && evidenceKey(line.lineKey) && line.kind === 'recurring_base' && line.quantity === 1
+    && line.subscriptionKey === invoice.subscriptionKey && same(line.period, invoice.period)
+    && line.currency === invoice.currency && line.amountMinor === invoice.subtotalMinor;
+}
+
 /**
  * Compare normalized synthetic evidence for one fully paid monthly voice
  * invoice. Only the existing local usage ledger can persist review state.
@@ -68,13 +88,14 @@ function createInvoicePostingReview({ db, scope, mapping, now, maxAgeMs }) {
 
   function compare(batch, evidence) {
     const at = now();
+    const baseOnly = Object.hasOwn(evidence ?? {}, 'renewal');
     if (!timestamp(at) || batch?.scenario?.scenarioBasis !== 'synthetic'
       || !timestamp(batch.observedAtMs) || batch.observedAtMs > at || at - batch.observedAtMs > maxAgeMs
       || !same(batch.snapshot?.service?.scope, owner) || batch.mapping?.billingCustomerId !== target.billingCustomerId
-      || !exact(evidence, ['scope', 'period', 'billing', 'books', 'processor'])
+      || !exact(evidence, ['scope', 'period', 'billing', 'books', 'processor', ...(baseOnly ? ['renewal'] : [])])
       || !same(evidence.scope, owner) || !same(evidence.period, batch.scenario.period)) return held('scope_or_period');
 
-    const { billing, books, processor } = evidence;
+    const { billing, books, processor, renewal } = evidence;
     const fresh = (source, account, customer, rows) => exact(source,
       ['accountKey', 'customerKey', 'observedAtMs', 'complete', 'readback', ...rows])
       && source.accountKey === account && source.customerKey === customer
@@ -82,14 +103,16 @@ function createInvoicePostingReview({ db, scope, mapping, now, maxAgeMs }) {
       && timestamp(source.observedAtMs) && source.observedAtMs >= batch.observedAtMs && source.observedAtMs <= at;
     if (!fresh(billing, owner.billingOrganizationId, target.billingCustomerId, ['invoices', 'payments', 'voided'])
       || !fresh(books, target.booksOrganizationId, target.booksCustomerId, ['invoices', 'payments', 'postings', 'voided'])
-      || !fresh(processor, target.processorAccountKey, target.processorCustomerKey, ['charges'])) {
+      || !fresh(processor, target.processorAccountKey, target.processorCustomerKey, ['charges'])
+      || (baseOnly && !fresh(renewal, owner.billingOrganizationId, target.billingCustomerId, ['periods']))) {
       return held('independent_readback');
     }
 
     const invoice = one(billing.invoices, target.billingCustomerId);
     const recorded = one(books.invoices, target.booksCustomerId);
     const totals = ['currency', 'subtotalMinor', 'taxMinor', 'totalMinor', 'balanceMinor', 'status'];
-    if (!exact(invoice, ['invoiceKey', 'customerKey', 'subscriptionKey', 'period', ...totals]) || !evidenceKey(invoice.invoiceKey)
+    if (!exact(invoice, ['invoiceKey', 'customerKey', 'subscriptionKey', 'period', ...totals, ...(baseOnly ? ['lines'] : [])])
+      || !evidenceKey(invoice.invoiceKey)
       || invoice.subscriptionKey !== batch.mapping.billingSubscriptionId || !same(invoice.period, evidence.period)
       || invoice.status !== 'paid' || invoice.balanceMinor !== 0
       || !Number.isSafeInteger(invoice.subtotalMinor) || invoice.subtotalMinor <= 0
@@ -99,6 +122,8 @@ function createInvoicePostingReview({ db, scope, mapping, now, maxAgeMs }) {
       || recorded.billingInvoiceKey !== invoice.invoiceKey || !totals.every(k => recorded[k] === invoice[k])) {
       return held('invoice_mismatch');
     }
+    if (baseOnly && (batch.scenario.records?.length !== 0 || batch.scenario.smsRecords?.length !== 0
+      || !exactRenewal(batch, renewal, invoice))) return held('renewal_unresolved');
 
     // An invoice label or a second synchronized view does not prove a
     // charge. Compare the processor capture and the exact applications.
@@ -127,8 +152,9 @@ function createInvoicePostingReview({ db, scope, mapping, now, maxAgeMs }) {
     // allocate taxes, infer a partial period or round individual sessions.
     if (batch.scenario.smsRecords?.length !== 0) return held('usage_unresolved');
     const voided = priorInvoices(billing, books, invoice, recorded);
-    if (!voided) return held('prior_invoice_unresolved');
-    const month = ledger.reviewInvoicedMonth(batch, invoice.invoiceKey, voided);
+    if (!voided || (baseOnly && voided.length)) return held('prior_invoice_unresolved');
+    const month = baseOnly ? ledger.reviewEmptyMonth(batch, invoice.invoiceKey)
+      : ledger.reviewInvoicedMonth(batch, invoice.invoiceKey, voided);
     if (month.status !== 'pending_invoice_review' || month.currency !== invoice.currency
       || month.monthlyVoice.basePlusVoiceMinor !== invoice.subtotalMinor) return held('usage_unresolved');
     const finished = now();
@@ -136,6 +162,7 @@ function createInvoicePostingReview({ db, scope, mapping, now, maxAgeMs }) {
       return held('independent_readback');
     }
     return Object.freeze({ ...disabled, evidenceStatus: 'synthetic_match', invoiceReview: month.invoiceReview,
+      ...(baseOnly ? { basis: 'recurring_base' } : {}),
       usageItems: month.uniqueItems, invoiceCount: 1, chargeCount: 1, postingCount: 1 });
   }
 
