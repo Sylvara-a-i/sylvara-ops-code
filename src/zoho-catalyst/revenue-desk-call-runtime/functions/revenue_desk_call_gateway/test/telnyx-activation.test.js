@@ -320,6 +320,8 @@ test('disabled, misbound or stale private evidence cannot advance signed setup t
     r => { r.changes.tests = row => { delete row.receipts.failure; }; },
     r => { r.changes.tests = row => { row.receipts.noLoop = row.receipts.backup; }; },
     r => { r.changes.tests = () => { r.review.enabled = false; }; },
+    r => { r.changes.tests = () => { r.plan.original.staffRef = sha256('changed while reading'); }; },
+    r => { r.changes.tests = () => { r.review.readPermission = assert.fail; }; },
   ]) {
     const r = reviewedFixture();
     change(r);

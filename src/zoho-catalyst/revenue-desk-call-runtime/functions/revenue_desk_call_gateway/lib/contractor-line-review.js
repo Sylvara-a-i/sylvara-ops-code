@@ -126,6 +126,8 @@ function reviewedReader(review, phase, options, clientRef, now) {
       verifyTests(tests.facts, approval, plan, line, observedAt, restoring);
     }
     check(same(approval, await permission()) && review.enabled === true && now() < approval.validUntil
+      && review.readPermission === readPermission && review.readTests === readTests
+      && originalRouteReference(review.plan) === originalRoute
       && (restoring || plan.returnAt === null || now() < plan.returnAt));
     return line.proof;
   };
