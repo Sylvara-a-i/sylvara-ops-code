@@ -249,7 +249,7 @@ function reviewLead(base, proof, details, choices) {
     </form>`;
 }
 
-function prepare(base, proof, closed, leadDefaults, reviewPath) {
+function prepare(base, proof, closed, leadDefaults, reviewPath, direct) {
   const fromLead = leadDefaults !== undefined;
   if (reviewPath !== undefined && (fromLead || typeof reviewPath !== 'string'
     || !/^\/lead-review\/[a-f0-9]{64}$/.test(reviewPath))) throw new Error('Review unavailable.');
@@ -258,7 +258,13 @@ function prepare(base, proof, closed, leadDefaults, reviewPath) {
     services: first.required + ', ' + first.extra, serviceArea: '00010, 00011' };
   if (!['preset', 'companyName', 'hours', 'services', 'serviceArea'].every(key => typeof values?.[key] === 'string')
     || (values.preset && !Object.hasOwn(scenarios, values.preset))) throw new Error('Visit details unavailable.');
-  const presets = Object.entries(scenarios).map(([id, { label, company, trade, required, extra, optional }], i) =>
+  const choices = Object.entries(scenarios).filter(([, choice]) => !direct || choice.trade === 'plumbing');
+  if (fromLead && values.preset && !choices.some(([id]) => id === values.preset)) {
+    return introduction('Operator only', 'Choose a residential plumbing Lead',
+      'The saved services fall outside this demo. Select another Lead or practice with fictional details.')
+      + '<a class="button" href="' + base + '/prepare">Return to Prepare</a>';
+  }
+  const presets = choices.map(([id, { label, company, trade, required, extra, optional }], i) =>
     `<label><input name="preset" type="radio" value="${id}" data-company="${fromLead ? '' : escape(company)}"
       data-services="${escape([required, extra, optional].filter(Boolean).join(', '))}"${fromLead ? '' : ' data-trade="' + escape(trade) + '"'}
       ${values.preset === id ? ' checked' : ''}${fromLead && !i ? ' required' : ''}><span>${label}</span></label>`).join('');
@@ -275,7 +281,8 @@ function prepare(base, proof, closed, leadDefaults, reviewPath) {
       <p>${escape(values.crmOnlyServices)}</p><p>These stay on the Lead. This visit uses the services listed below.</p></aside>` : ''}
     <form method="post" action="${base}/start" autocomplete="off" data-setup class="card setup">
       ${proofField(proof)}
-      <fieldset><legend>Practice scenario</legend><div class="scenarios">${presets}</div></fieldset>
+      <fieldset><legend>${direct ? 'Residential plumbing scenario' : 'Practice scenario'}</legend>
+        <div class="scenarios">${presets}</div></fieldset>
       <div class="fields">
         <label>Company name<input required name="companyName" maxlength="96" value="${escape(values.companyName)}"${fromLead ? ' readonly' : ''}>
           <small>${fromLead ? 'Demo wording for the confirmed Lead. The original name stays in CRM.' : 'Use a fictional business. Commas and parentheses become spaces in the demo.'}</small></label>
@@ -290,7 +297,7 @@ function prepare(base, proof, closed, leadDefaults, reviewPath) {
       </div>
       <div data-exclusions role="status"></div>
       <div data-preview role="status"></div>
-      <div class="bar"><div><strong>Telephone routing is off</strong>
+      <div class="bar"><div><strong>${direct ? 'Visit setup only' : 'Telephone routing is off'}</strong>
         <p>Starting saves this setup for one visit. No calls or messages are sent.</p></div>
         <button type="submit">Start visit</button></div>
     </form>`;
@@ -391,14 +398,20 @@ function deliveryPanel(delivery, now, { base, proof, reviewProof, hangupAt, disp
     </section>`;
 }
 
+const waitingStates = new Set(['waiting', 'end_reported', 'outcome_review']);
+
 function emptyRequest(assignment, operations = false, pendingMs) {
-  const disconnected = assignment === 'waiting' && Number.isSafeInteger(pendingMs) && pendingMs >= 0;
+  const disconnected = ['waiting', 'outcome_review'].includes(assignment)
+    && Number.isSafeInteger(pendingMs) && pendingMs >= 0;
+  const ended = !disconnected ? '' : pendingMs <= 30000 ? 'Call ended. ' : 'Call ended over 30 seconds ago. ';
   const timing = disconnected && operations ? facts(elapsed('Hang-up to this check', pendingMs)) : '';
   const messages = {
     unassigned: 'No telephone assignment for this visit. Starting a visit saves the setup. Only a verified call can create a request.',
     waiting: !disconnected ? 'Waiting for a verified request.'
-      : pendingMs <= 30000 ? 'Call ended. Check for a verified request without calling again.'
-        : 'Call ended over 30 seconds ago. Review this visit. Do not redial or resend.',
+      : ended + (pendingMs <= 30000 ? 'Check for a verified request without calling again.'
+        : 'Review this visit. Do not redial or resend.'),
+    end_reported: 'An end signal arrived. Review this visit. Do not redial or resend.',
+    outcome_review: ended + 'Request on hold. Review this visit. Do not redial or resend.',
     held: 'Review the original records. Do not repeat the call or resend a notification.',
     declined: 'The caller chose the alternative. Stop this visit and do not redial.',
     no_consent: 'The keypad response did not confirm consent. Stop this visit and do not redial.',
@@ -410,7 +423,7 @@ function emptyRequest(assignment, operations = false, pendingMs) {
 
 function manualCheck(base, ref, receiptRef, assignment, request, delivery, refreshOnly) {
   if (typeof ref !== 'string' || !/^[a-f0-9]{64}$/.test(ref)) return null;
-  const waiting = !request && assignment === 'waiting';
+  const waiting = !request && waitingStates.has(assignment);
   const pending = request && assignment === 'linked' && ['accepted', 'pending', 'uncertain'].includes(delivery?.status)
     && delivery.receiptCheckClosed !== true && delivery.receivedAt === undefined && delivery.acknowledgedAt === undefined;
   const missing = assignment === 'linked' && request?.action === 'internal_review' && request.callbackConfirmed === true
@@ -505,7 +518,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
   }
   const end = visit?.expiresAt ?? visit?.activeUntil;
   const linked = ['request', 'display', 'operations'].includes(page)
-    && ['linked', 'waiting', 'declined', 'no_consent'].includes(assignment);
+    && (waitingStates.has(assignment) || ['linked', 'declined', 'no_consent'].includes(assignment));
   const visibleUntil = linked ? linkedUntil : end;
   const active = instant(end) && instant(visibleUntil) && visibleUntil <= end && visibleUntil > now
     && !review && !['proof', 'sample'].includes(page);
@@ -516,7 +529,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
   if (!validAliasProjection(delivery, request, hangupAt, now)
     || (delivery?.aliasOnly && (!active || !linked || assignment !== 'linked'))) delivery = { status: 'held' };
   // An assignment verifies a visit association, never the current carrier route.
-  const routing = assignment === 'unassigned' || (!hasReader && !assignment && !request)
+  const routing = !refreshOnly && (assignment === 'unassigned' || (!hasReader && !assignment && !request))
     ? ' Telephone routing is off.' : '';
   const recheck = active && page === 'request'
     ? manualCheck(base, checkRef, receiptRef, assignment, request, delivery, refreshOnly === true) : null;
@@ -551,7 +564,8 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
       + `<div class="actions"><a href="${pageUrl('proof')}">Storage proof</a>Historical test only</div>`;
   } else if (page === 'prepare') {
     body = active ? introduction('Active setup', visit.companyName, 'Stop this visit before changing its details.' + routing)
-      + configuration(visit, base, proof, end, pageUrl('request')) : prepare(base, proof, closed, leadDefaults, reviewPath);
+      + configuration(visit, base, proof, end, pageUrl('request'))
+      : prepare(base, proof, closed, leadDefaults, reviewPath, refreshOnly === true);
   } else if (active) {
     const link = typeof displayRef === 'string' && /^[0-9a-f]{64}$/.test(displayRef)
       ? `<a class="button" href="${base}/display/${displayRef}">Clean display</a>` : '';
@@ -567,7 +581,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
       : 'Keep the iPad with you. Clean display hides controls while you stay signed in.') + routing)
       + (practice ? `<section class="card empty"><h2>Practice setup only</h2>
           <p>This visit shows the business setup. A service request appears only after a verified call.</p></section>`
-        : requestPanel(request, delivery, now, 'Confirmed callback', display && assignment === 'held' ? undefined : assignment, display, pendingMs))
+        : requestPanel(request, delivery, now, 'Confirmed callback', display && assignment !== 'waiting' ? undefined : assignment, display, pendingMs))
       + (!display && !request && assignment === 'unassigned' ? practiceGuide(visit) : '')
       + (display ? '' : `<div class="actions">${assignmentUrl
         ? `<a class="button" href="${assignmentUrl}">Check assignment</a>` : ''}${assign}${recheck?.control ?? ''}${link}${continueLead}
@@ -594,17 +608,22 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
     ${interactive || clear ? '<script>' + script + '</script>' : ''}</body></html>`;
 }
 
-// A lost POST response may already have changed the visit. The old screen
-// must not offer a retry, link to a successor, or reveal either business.
+// Only a rejected setup is known to precede every write. A lost POST
+// response must not offer a retry or reveal either business.
 function renderVisitRecovery(status, display) {
-  const heading = status === 409 ? 'Visit changed' : 'State unconfirmed';
+  const invalid = !display && status === 400;
+  const heading = invalid ? 'Check the setup' : status === 409 ? 'Visit changed' : 'State unconfirmed';
   const guidance = display ? 'Please return the iPad to the operator.'
+    : invalid ? 'No visit started. Choose a residential plumbing scenario. '
+      + 'Include its required service and use five-digit ZIP codes. Keep phone numbers out of the name and hours. '
+      + 'Use 24/7 or a schedule like Mon-Fri 8 AM-5 PM CT. Review a saved name on the Lead.'
     : 'Do not repeat the action. Reopen your saved Sylvara bookmark and check Operations for the current visit.';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <title>${heading} · Sylvara</title><style>${css}</style></head>
     <body class="closed"><main class="wrap"><section class="card"><h1>${heading}</h1>
-    <p>${guidance}</p></section></main></body></html>`;
+    <p>${guidance}</p>
+    ${invalid ? '<a class="button" href="./prepare">Return to Prepare</a>' : ''}</section></main></body></html>`;
 }
 
 module.exports = { renderTablet, renderVisitRecovery, tabletHeaders, validAliasProjection };

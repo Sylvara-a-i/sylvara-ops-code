@@ -6,7 +6,7 @@ const { createHash } = require('node:crypto');
 const { readFileSync, readdirSync } = require('node:fs');
 const { join } = require('node:path');
 const { runInNewContext } = require('node:vm');
-const { renderTablet, tabletHeaders } = require('./development-tablet');
+const { renderTablet, renderVisitRecovery, tabletHeaders } = require('./development-tablet');
 const { intake } = require('./telnyx-intake');
 
 const now = Date.parse('2030-01-01T18:00:00Z');
@@ -19,6 +19,17 @@ const request = intake(visit, { caller_name: 'Alex Sample', customer_type: 'new'
   requested_action: 'callback', sensitive_data_detected: false });
 const render = (page, args = {}) => renderTablet({ now, page, basePath, visit, request, proof: 'private-proof',
   leadUntil: now + 60000, ...args });
+
+test('recovery offers navigation only for an operator setup rejected before any write', () => {
+  for (const display of [true, false]) {
+    for (const status of [400, 409, 503]) {
+      const html = renderVisitRecovery(status, display);
+      assert.doesNotMatch(html, /<form|<script|<input|private-proof/);
+      if (display || status !== 400) assert.doesNotMatch(html, /href=|Return to Prepare/);
+      else assert.ok(html.includes('href="./prepare">Return to Prepare</a>'));
+    }
+  }
+});
 
 const launchRoot = join(__dirname, 'development-client');
 const landing = readFileSync(join(launchRoot, 'index.html'), 'utf8').replaceAll('\r\n', '\n');
@@ -141,6 +152,22 @@ test('Development setup uses a scoped POST, editable fixture presets and an expi
     assert.doesNotMatch(active, /action="[^"]+\/start"|private-proof\?/);
   }
   assert.throws(() => render('prepare', { proof: undefined }));
+});
+
+test('direct preparation shows only plumbing presets and never substitutes a different saved trade', () => {
+  const saved = { companyName: 'Sample LLC', hours: 'Daily 7-4 CT', services: 'Water heaters',
+    serviceArea: '00012', preset: 'heater' };
+  const prepare = leadDefaults => render('prepare', { visit: null, request: null, refreshOnly: true, leadDefaults });
+  for (const page of [prepare(), prepare(saved), prepare({ ...saved, services: '', preset: '' })]) {
+    assert.match(page, /value="drain"/);
+    assert.match(page, /value="heater"/);
+    assert.doesNotMatch(page, /value="(?:garage|cooling)"|No cooling|Noisy garage door/);
+    assert.match(page, /residential plumbing/i);
+  }
+  assert.match(prepare(saved), /value="Sample LLC" readonly/);
+  const unsupported = prepare({ ...saved, preset: 'cooling', services: 'Cooling' });
+  assert.match(unsupported, /plumbing Lead/);
+  assert.doesNotMatch(unsupported, /name="proof"|value="Cooling"|Start visit/);
 });
 
 test('display only exposes projected request fields and expires without navigating to another visit', () => {

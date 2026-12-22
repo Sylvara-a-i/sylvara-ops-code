@@ -1354,6 +1354,33 @@ test('contradictory or mistimed alias projections stay off the linked display', 
   assert.deepEqual(s.calls, []);
 });
 
+test('only an unambiguous direct waiting record can indicate that a call arrived', async () => {
+  const s = await officeVisit();
+  const started = { ...s.waiting, callStarted: true };
+  const original = structuredClone(s.rows);
+  async function held(result, direct) {
+    s.readResult = () => result;
+    s.readResult.refreshOnly = direct;
+    s.readResult.requireCurrent = () => {};
+    const page = await s.visit('/request');
+    assert.match(page.body, /Request verification on hold/);
+    assert.doesNotMatch(page.body, /Call received|voice service|Slow drain|Check for request/);
+    assert.match(page.body, /Stop visit/);
+  }
+  await held(started, false);
+  for (const result of [
+    ...[undefined, null, false, 1, 'true'].map(callStarted => ({ ...s.waiting, callStarted })),
+    { ...s.result, callStarted: true }, { ...started, delivery: s.result.delivery },
+    { ...started, pendingHangupAt: s.time }, { ...started, hangupAt: s.time },
+    { ...started, pendingEnd: 'end_reported' }, { ...started, pendingEnd: 'outcome_review' },
+    { ...started, callDisposition: 'declined' },
+  ]) await held(result, true);
+  s.readResult = () => s.waiting;
+  assert.doesNotMatch((await s.visit('/request')).body, /Call received|voice service|redial/i);
+  assert.deepEqual(s.rows, original);
+  assert.deepEqual(s.calls, []);
+});
+
 test('a pending disconnect guides only the operator until the same visit has a verified request', async () => {
   const s = await officeVisit();
   const pendingHangupAt = s.time - 15000;

@@ -1,6 +1,6 @@
 'use strict';
 
-const { randomBytes } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { check } = require('../sales-demo/ledger');
 const { exact } = require('../sales-demo/evidence');
@@ -10,6 +10,8 @@ const { createOpenAISession, verifyIncoming } = require('./openai-session');
 const { createOpenAITransport } = require('./openai-transport');
 const { policyDigest, webhookKey } = require('./openai-protocol');
 const { watchSession } = require('./session-watch');
+
+const workers = new WeakMap();
 
 // One private Render worker for one preselected release. No Catalyst SDK,
 // data-store key, carrier token, mail destination or permission to settle.
@@ -26,9 +28,13 @@ function createLiveHost(options = {}, keys, dependencies) {
   exact(options.policy, ['enabled', 'instructions', 'voice', 'backendModel', 'backendInstructions']);
   const policy = Object.freeze({ ...options.policy });
   const approved = policyDigest({ policy, project, expiresAt, maxCallSeconds });
-  webhookKey(webhookSecret).fill(0);
+  const material = webhookKey(webhookSecret);
+  const verifier = createHash('sha256').update(material).digest('hex');
+  material.fill(0);
   exact(options.link, ['url', 'credential']);
-  exact(keys, ['apiKey']);
+  // Offline transports own their entire exchange. They must never be
+  // provisioned with a command credential, even in a test environment.
+  exact(keys, dependencies === undefined ? ['apiKey'] : []);
   check(options.link.credential !== keys.apiKey && options.link.credential !== webhookSecret);
   if (dependencies !== undefined) {
     exact(dependencies, ['offline', 'fetchImpl', 'transport']);
@@ -136,7 +142,42 @@ function createLiveHost(options = {}, keys, dependencies) {
     }
   }
 
-  return Object.freeze({ handle: createWebhooks({ base, incoming, stopped: () => stopped, timeoutMs }), stop });
+  const worker = Object.freeze({ handle: createWebhooks({ base, incoming, stopped: () => stopped, timeoutMs }), stop });
+  workers.set(worker, Object.freeze({ base, project, release, authority: options.link.url, verifier,
+    async ready(previous, signal) {
+      current();
+      check(!owner && await send('handoff', { previous, policyDigest: approved }, signal) === 'ok');
+      current();
+      check(!owner);
+    },
+  }));
+  return worker;
 }
 
-module.exports = { createLiveHost };
+// Only the private host receives advance. On the public URL a signed
+// webhook must still win admission for the exact dial and release. Never
+// clear the old worker's session owner or send its callbacks to a new one.
+function createLiveLine(options = {}) {
+  if (options.enabled !== true) return undefined;
+  exact(options, ['enabled', 'initial']);
+  let current = options.initial;
+  check(workers.has(current));
+  async function advance(expected, next, signal) {
+    try {
+      check(arguments.length === 3 && current === expected && signal instanceof AbortSignal);
+      signal.throwIfAborted();
+      const previous = workers.get(current);
+      const target = workers.get(next);
+      check(target && previous.release !== target.release
+        && previous.base === target.base && previous.project === target.project
+        && previous.authority === target.authority && previous.verifier === target.verifier);
+      await target.ready(previous.release, signal);
+      check(!signal.aborted && current === expected);
+      current = next;
+      return 'selected';
+    } catch { return 'held'; }
+  }
+  return Object.freeze({ advance, handle: request => current.handle(request) });
+}
+
+module.exports = { createLiveHost, createLiveLine };

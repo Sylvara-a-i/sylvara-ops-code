@@ -8,6 +8,7 @@ const { fields } = require('../sales-demo/telnyx-intake');
 const { parseTelnyxJson: parseUniqueJson } = require('../sales-demo/telnyx-wire');
 
 const verified = new WeakSet();
+const requiredMedia = 'srtp';
 const hints = new Set(['x-sylvara-link', 'call-id']);
 const argumentsList = [...fields, 'revision', 'terminal'];
 
@@ -50,9 +51,14 @@ function verifyIncoming({ rawBody, headers, webhookSecret, nowMs = Date.now() })
     const now = Math.floor(nowMs / 1000);
     const { bytes, webhookId, timestamp } = signed(rawBody, headers, webhookSecret, now);
     const { type, object, id, created_at: createdAt, data } = parseUniqueJson(bytes);
-    check(object === 'event' && type === 'live.transport.incoming' && data.type === 'sip'
+    // The carrier URI requests encryption. Only the signed SDP result on
+    // this session attests negotiation. Missing and future values hold.
+    check((object === undefined || object === 'event') && type === 'live.transport.incoming' && data.type === 'sip'
+      && Object.hasOwn(data, 'sip_media_security') && data.sip_media_security === requiredMedia
       && Number.isSafeInteger(createdAt) && createdAt <= Math.min(now, timestamp) && now - createdAt <= 300
       && Array.isArray(data.sip_headers) && data.sip_headers.length <= 128);
+    const sessionId = token(data.session_id);
+    check(sessionId.startsWith('live_') && sessionId.length > 5);
     const sipHeaders = [];
     for (const header of data.sip_headers) {
       const name = line(header.name, 96).toLowerCase();
@@ -60,7 +66,7 @@ function verifyIncoming({ rawBody, headers, webhookSecret, nowMs = Date.now() })
       check(!sipHeaders.some(entry => entry.name === name));
       sipHeaders.push(Object.freeze({ name, value: line(header.value, 512) }));
     }
-    const incoming = Object.freeze({ sessionId: token(data.session_id), webhookId,
+    const incoming = Object.freeze({ sessionId, webhookId, mediaSecurity: data.sip_media_security,
       eventId: token(id), createdAt, sipHeaders: Object.freeze(sipHeaders) });
     verified.add(incoming);
     return incoming;
@@ -97,8 +103,15 @@ function configuration(policy) {
 // Compare the two independently provisioned host settings before any
 // acceptance. No prompt or destination is returned by the control endpoint.
 function policyDigest({ policy, project, expiresAt, maxCallSeconds }) {
-  return createHash('sha256').update(JSON.stringify([project, expiresAt, maxCallSeconds, configuration(policy)]))
+  return createHash('sha256').update(JSON.stringify([requiredMedia, project, expiresAt, maxCallSeconds, configuration(policy)]))
     .digest('hex');
+}
+
+// Both snapshots can omit these documented false defaults. The original
+// accept must explicitly disable each one, and an explicit null is invalid.
+function matchesDisabled(actual, expected, name) {
+  return Object.hasOwn(expected, name) && expected[name] === false
+    && (!Object.hasOwn(actual, name) || actual[name] === false);
 }
 
 function matchesSession(actual, sessionId, expected) {
@@ -107,12 +120,12 @@ function matchesSession(actual, sessionId, expected) {
   // OpenAI supplies defaults and transport metadata. Compare every private
   // setting we supplied, including the complete tool allowlist at both ends.
   return actual?.id === sessionId && actual.status === 'active' && actual.model === expected.model
-    && actual.instructions === expected.instructions && actual.store === false
+    && actual.instructions === expected.instructions && matchesDisabled(actual, expected, 'store')
     && actual.audio?.output?.voice === expected.audio.output.voice
     && (!Object.hasOwn(actual, 'input') || isDeepStrictEqual(actual.input, []))
     && (!Object.hasOwn(actual, 'triggers') || isDeepStrictEqual(actual.triggers, []))
     && actual.delegation?.type === 'responses' && backend?.model === planned.model
-    && backend.instructions === planned.instructions && backend.include_input_audio === false
+    && backend.instructions === planned.instructions && matchesDisabled(backend, planned, 'include_input_audio')
     && backend.parallel_tool_calls === false && backend.tool_choice === 'auto'
     && isDeepStrictEqual(backend.tools, planned.tools);
 }
@@ -140,4 +153,4 @@ function toolArguments({ name, arguments: raw, status }) {
 }
 
 module.exports = { verifyIncoming, consumeIncoming, configuration, policyDigest, matchesSession, parseFrame,
-  toolArguments, token, webhookKey };
+  toolArguments, token, webhookKey, requiredMedia };
