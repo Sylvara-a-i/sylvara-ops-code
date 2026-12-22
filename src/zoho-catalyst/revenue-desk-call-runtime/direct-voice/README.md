@@ -97,7 +97,10 @@ If the platform cannot preserve these, leave the route disabled.
   [original sender](../sales-demo/direct-delivery.md) together. Authorize
   one immediate invocation with zero retries, no callback and only the
   existing `settle_visit` mode. Verify the durable settlement reservation
-  and running Job before permitting a call. Account for the bounded
+  and running Job before permitting a call. The [Development authority](development-authority.md)
+  independently checks both at the greeting, affirmative keypad decision,
+  acceptance and release of the screened call. Budget those reads separately
+  from the worker's own scheduler checks. Account for the bounded
   three-second reads of the original visit and call in the approved budget.
   Match both signed completions to two independent completed Call reads
   under the original approval. The Job checks the SIP destination against

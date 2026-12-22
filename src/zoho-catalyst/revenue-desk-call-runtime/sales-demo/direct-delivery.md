@@ -93,6 +93,10 @@ invocation with zero retries and no callback. Reserve the whole window
 for the original Job. Include polling, evidence checks, effect inserts,
 two Call GETs and five executing-Job reads in the approved budget.
 Verify the original settlement owner before authorizing the inbound test.
+The [call authority](../direct-voice/development-authority.md) also needs
+its own restricted scheduler reader and the identical approved Job binding.
+Count its four normal reservation and scheduler checks separately. Keep
+the line closed if the authority and worker cannot verify the same execution.
 
 The first owner spends the settlement slot before polling. The Job checks
 its running state again after terminal evidence arrives, at the request
