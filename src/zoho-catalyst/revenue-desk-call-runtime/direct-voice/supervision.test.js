@@ -30,6 +30,27 @@ test('a delayed carrier callback cannot revoke a completed call or cause an unne
   assert.equal(await f.dispatch(), 'accepted');
 });
 
+test('local monitoring holds a signed parent end with a different Live session', async () => {
+  const f = fixture();
+  await f.dial();
+  const worker = f.voice();
+  assert.equal(await worker.incoming(f.incoming()), 'attached');
+  await f.screen();
+  const { release, review } = directVisit(f.options);
+  const journal = createJournal({ effects: f.db.open(), keySecret: f.options.keySecret, release });
+  const callKey = 'call_' + journal.seal('carrier', review.account, parent);
+  const session = journal.seal('session', 'earlier');
+  f.state.at = NOW + 32000;
+  assert.ok(await journal.record('terminal', callKey, { session, event: journal.seal('terminal', session, 'prior'),
+    verified: true, reason: 'remote_hangup', supplierSeconds: 20, backendTokens: { inputTokens: 1, outputTokens: 1 } }));
+  await f.post('closed', { CallStatus: 'completed', CallDuration: '32' });
+  for (let i = 0; i < 100 && !await journal.read('control_stop', callKey); ++i) await pause(50);
+  assert.equal(await journal.read('control_stop', callKey), true);
+  assert.equal(await worker.settle(), 'held');
+  assert.equal(f.count('request'), 0);
+  assert.deepEqual(f.state.end, []);
+});
+
 test('a signed parent hangup and verified terminal wait for a delayed child even when REST is stale', async () => {
   const f = fixture();
   await f.dial();

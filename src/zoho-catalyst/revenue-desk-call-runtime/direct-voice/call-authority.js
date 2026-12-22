@@ -4,6 +4,7 @@ const { check } = require('../sales-demo/ledger');
 const { exact } = require('../sales-demo/evidence');
 const { HEX } = require('../sales-demo/visit-journal');
 const { createHostReceiver } = require('./host-link');
+const { observationStages } = require('./supervision');
 const { policyDigest, verifyIncoming, token, toolArguments } = require('./openai-protocol');
 
 function signedPacket(payload, webhookSecret, nowMs) {
@@ -81,7 +82,10 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
     const session = journal.seal('session', token(sessionId));
     const phase = action === 'attach' ? 'live_accept'
       : ['ready', 'reply', 'tool', 'terminal'].includes(action) ? 'live_attached' : null;
-    const { callKey, binding, owner, proof } = await carrier.liveOwner(phase);
+    // Read the monitor's closure evidence with the original worker. The
+    // approval and Stop checks below still follow this single observation.
+    const stages = action === 'observe' ? observationStages : phase ? [phase] : [];
+    const { callKey, binding, owner, receipts } = await carrier.liveOwner(stages);
     check(binding?.callKey === callKey && binding.session === session && binding.release === release
       && owner === journal.seal('live-worker', release, session, instance));
     const names = ['instance', 'sessionId'];
@@ -102,8 +106,9 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
     if (action === 'observe') {
       exact(payload, [...names, 'overdue']);
       check(typeof payload.overdue === 'boolean');
-      return control.observe(callKey, payload.overdue, signal);
+      return control.observe(binding, payload.overdue, signal, receipts);
     }
+    const [proof] = receipts;
     if (action === 'accept') {
       exact(payload, [...names, 'notAfter']);
       const { notAfter } = payload;

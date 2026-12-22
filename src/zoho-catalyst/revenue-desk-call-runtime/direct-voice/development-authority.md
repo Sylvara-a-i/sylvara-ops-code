@@ -45,6 +45,11 @@ This requires compatible [column and parser behavior](https://docs.catalyst.zoho
 Encrypted `CONTENT` stays out of the predicate. Other progress groups
 keep their existing reads.
 
+The Live monitor reads the original call, worker and closure records
+together. Both local and remote monitors must stop on a final record
+from another session. A continuing call still requires a fresh tablet
+approval and an independent check for withdrawal and Stop.
+
 Before enabling a line, use an authorized isolated fixture to read six,
 seven and fifteen operation keys with known present and absent events.
 Verify the exact matching keys, row identities, seals and missing results

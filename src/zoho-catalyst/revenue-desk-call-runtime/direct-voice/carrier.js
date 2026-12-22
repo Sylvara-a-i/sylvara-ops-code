@@ -61,13 +61,12 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
 
   // One bounded read of the immutable owners for this control request.
   // Resolve keys from the sealed visit, never from an incoming session ID.
-  async function liveOwner(phase) {
+  async function liveOwner(stages) {
     const { callKey } = await recordedCall(false);
-    const keys = [['parent', callKey], ['accept', callKey], ['live_worker', callKey]];
-    if (phase) keys.push([phase, callKey]);
-    const [parent, binding, priorOwner, proof] = await batch(keys);
+    const keys = ['parent', 'accept', 'live_worker', ...stages].map(kind => [kind, callKey]);
+    const [parent, binding, priorOwner, ...receipts] = await batch(keys);
     check(parent === permit);
-    return { callKey, binding, owner: workerOwner(binding, priorOwner), proof };
+    return { callKey, binding, owner: workerOwner(binding, priorOwner), receipts };
   }
 
   // A private tablet observation can corroborate a running Job only. It
