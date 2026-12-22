@@ -4325,6 +4325,23 @@ test('Catalyst callback holds wrong routes, roles, projects, environments and am
   assert.deepEqual(f.provider.rows, before);
 });
 
+// A random digest may contain the same six digits as the synthetic phone.
+// Keep checking every non-digest value, including partial numbers and JSON.
+function storedDemoEvidence(rows) {
+  return JSON.stringify(rows, (key, value) =>
+    typeof value === 'string' && /^(?:OPERATION_KEY|SEAL|BINDING|CONTENT)$/.test(key)
+      && /^[0-9a-f]{64}$/.test(value) && /[a-f]/.test(value) ? '[digest]' : value);
+}
+
+test('the demo privacy assertion distinguishes digests from leaked phone fragments', () => {
+  const digest = 'a'.repeat(57) + '5550105';
+  assert.doesNotMatch(storedDemoEvidence([{ BINDING: digest, SEAL: digest, CONTENT: digest }]), /555010/);
+  for (const CONTENT of ['555010', '+12025550101', '{"phone":"555010"}', digest + '5']) {
+    assert.match(storedDemoEvidence([{ CONTENT }]), /555010/);
+  }
+  assert.match(storedDemoEvidence([{ unexpected: digest }]), /555010/);
+});
+
 test('a cold worker verifies the acknowledged answer before playback and completes the original visit', async t => {
   const { f, device, link, init } = await beginHandoff(t);
   f.provider.state.lose = true; // insert replies lost, independent reads still available
@@ -4339,7 +4356,7 @@ test('a cold worker verifies the acknowledged answer before playback and complet
   assert.equal(peer.rows('DemoVisits')[0].prepared, f.rows('DemoVisits')[0].prepared);
   assert.equal(peer.rows('DemoVisits')[0].visitKey, device.visitKey);
   assert.deepEqual(f.commands.map(c => c.action), ['answer', 'playback_start']);
-  const rows = JSON.stringify([...f.provider.rows.values()]);
+  const rows = storedDemoEvidence([...f.provider.rows.values()]);
   assert.doesNotMatch(rows, /Harbor|approved-a|555010|synthetic-leg|session-a|leg-a|notice-1|Drains/);
   assert.equal(await peer.receive(f.packet('playback.started', 200, noticeStart)), 'observed');
   assert.equal(await peer.receive(f.packet('playback.ended', 5300, f.playback)), 'observed');
@@ -5027,7 +5044,7 @@ test('fresh workers reconstruct every event through the protected tablet with on
   for (const kind of ['request', 'notification', 'submission', 'inbox']) {
     assert.equal(rows.filter(r => r.KIND === kind).length, 1, kind);
   }
-  assert.doesNotMatch(JSON.stringify(rows.filter(r => r.KIND !== 'request')),
+  assert.doesNotMatch(storedDemoEvidence(rows.filter(r => r.KIND !== 'request')),
     /Alex Sample|Example Lane|555010|Harbor|synthetic-leg|session-a|leg-a|turn history|private fixture/);
   device.stop();
   await assert.rejects(view());

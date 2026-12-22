@@ -246,7 +246,7 @@ test('known undersized pair Analytics plan fails before consuming durable/render
  assert.equal(x.physicalStore.rows.size,0);assert.equal(x.renders,0);assert.equal(x.d.uploads.length,0);}
 });
 
-test('actual managed-SDK successor summary reader completes all eight ledger and six WorkDrive reads',async()=>{
+test('actual managed-SDK successor summary reader completes all eight ledger and seven WorkDrive reads',async()=>{
  const x=await fixture(1,true),result=await createDurableReportComposition(x.options)(x.f.identity);
  const sdk=require('./helpers/report-run-sdk-fixture').fixture();try{
  for(const [key,row] of x.physicalStore.rows)sdk.rows.set(key,structuredClone(row));
@@ -256,7 +256,7 @@ test('actual managed-SDK successor summary reader completes all eight ledger and
  sdk.requests.length=0;
  const snapshot={binding:{clientId:identity.clientId,deploymentId:identity.deploymentId,periodStart:identity.periodStart,periodEnd:identity.periodEnd},report:{generationKey:result.generationKey,manifestSha256:result.manifestSha256,summary:{role:'summary',...result.manifest.artifacts.summary}}};
  const bytes=await require('../lib/report-delivery-storage').createReportDeliveryStorageReader({reportRunStore:runs,workdrive,readDestinationBinding:x.d.readDestinationBinding,now:x.f.now})({snapshot});
- assert.equal(hash(bytes),result.manifest.artifacts.summary.documentSha256);assert.equal(sdk.requests.filter(r=>r.path.endsWith('/query')).length,8);assert.equal(workdriveReads,6);assert.equal(sdk.requests.filter(r=>r.path.endsWith('/row')).length,0);
+ assert.equal(hash(bytes),result.manifest.artifacts.summary.documentSha256);assert.equal(sdk.requests.filter(r=>r.path.endsWith('/query')).length,8);assert.equal(workdriveReads,7);assert.equal(sdk.requests.filter(r=>r.path.endsWith('/row')).length,0);
  }finally{sdk.restore();}
 });
 test('pair reserves its complete finite operation and elapsed plan before any claim',async()=>{
@@ -278,9 +278,15 @@ async function exhaustedFixture() {
 }
 test('exhausted inspection freshly verifies both bytes without resetting claims or repeating effects',async()=>{
  const x=await exhaustedFixture(),before=structuredClone([...x.d.rows]);
+ let reads=0;
+ for(const method of ['getMetadata','listVersions','downloadVersion']){
+  const read=x.d.workdrive[method].bind(x.d.workdrive);
+  x.d.workdrive[method]=async(...args)=>{reads++;return read(...args);};
+ }
  const reconcile=createDurableReportComposition(x.options);
  assert.equal((await reconcile(x.f.identity)).status,'awaiting_reconciled_evidence');
  const result=await reconcile.inspectExhausted(x.f.identity);
+ assert.equal(reads,14);
  assert.equal(result.status,'exhausted_report_evidence_inspected_not_adopted');
  assert.equal(result.persisted,false);assert.equal(result.deliveryAuthority,false);
  assert.deepEqual([...x.d.rows],before);assert.equal(x.writes,0);assert.equal(x.d.uploads.length,2);

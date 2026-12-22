@@ -161,13 +161,20 @@ function createTerminalReader(input, runtime) {
   const { EVENT_RECEIPT_TABLE: receipts, CANONICAL_CALL_TABLE: calls } = config.tables;
   const { admissionKey, terminalKey, readAdmission, readTerminal, admissionRef } = input;
   const { readAdmissionInventory, readTerminalInventory, readCompleteScope, readSettledSources } = input;
-  const phase = ['staging', 'approval', 'activation'].find(name => Object.hasOwn(input, name));
+  const phase = ['staging', 'approval', 'recipient', 'activation', 'reportOrigin'].find(name => Object.hasOwn(input, name));
   if (phase) {
     admissionFields(input, ['binding', 'admissionKey', 'terminalKey', phase]);
-    admissionFields(input[phase], ['operatorKey', 'observerKey', 'originalRoute', 'reader', 'readAuthorization', 'readRoute',
-      ...(phase === 'staging' ? ['numberLookupHash'] : ['operatorIdHash', 'operatorVerificationSecret', 'readIntent']),
-      ...(phase === 'activation' ? [] : ['idempotencyKey'])]);
+    const fields = {
+      staging: ['numberLookupHash', 'idempotencyKey'],
+      approval: ['operatorIdHash', 'operatorVerificationSecret', 'readIntent', 'idempotencyKey'],
+      recipient: ['operatorIdHash'],
+      reportOrigin: ['operatorIdHash'],
+      activation: ['operatorIdHash', 'operatorVerificationSecret', 'readIntent'],
+    };
+    admissionFields(input[phase], ['operatorKey', 'observerKey', 'originalRoute', 'reader',
+      ...(phase === 'reportOrigin' ? [] : ['readAuthorization', 'readRoute']), ...fields[phase]]);
     admissionFields(input[phase].reader, ['unique', 'queryBounded']);
+    if (phase === 'recipient' || phase === 'reportOrigin') admissionFields(store, ['unique']);
   }
   const stopOnly = Object.hasOwn(input, 'operatorKey');
   if (stopOnly) exact(input, ['binding', 'admissionKey', 'terminalKey', 'operatorKey',
@@ -2116,7 +2123,7 @@ function createTerminalReader(input, runtime) {
     const create = phase === 'staging' ? require('./telnyx-staging').createStagingRecorder
       : require('./telnyx-activation').createActivationRecorder;
     return create(input[phase], {
-      phase, config, store, now, pin, approvalBinding, observe, routeReadback, stopKey, boundedRead,
+      phase, config, store, now, pin, approvalBinding, observe, routeReadback, stopKey, boundedRead, requireAutomaticClosure,
     });
   }
   if (enqueue) return outboxHandoff();

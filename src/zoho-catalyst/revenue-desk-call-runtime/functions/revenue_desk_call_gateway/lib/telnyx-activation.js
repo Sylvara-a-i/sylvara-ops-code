@@ -9,6 +9,7 @@ const { evaluateApprovalTransition, evaluateActivationTransition, authorizationR
   configurationSnapshotFingerprint, routeFromRows, routeFingerprint } = require('./approval-control');
 const { verifyAuthorizationReceiptIntegrity } = require('./authorization-receipt');
 const { APPROVED_TABLES } = require('./config');
+const { CONTRACT } = require('./contracts');
 const { invariant } = require('./errors');
 const { keyedDigest } = require('./security');
 const { controlBinding, eventKey, validateCommand, validateCompletedApprovalReceipt, deploymentCasPredicates,
@@ -27,6 +28,15 @@ function identified(row) {
 function exactReceipt(row, expected) {
   check(identified(row) && Object.entries(expected).every(([key, value]) =>
     typeof value === 'number' ? value === row[key] || String(value) === row[key] : (row[key] ?? null) === value));
+}
+
+function originalClaimRef(claim) {
+  const { proposal, attempt } = JSON.parse(claim.EVENT_DATA_JSON);
+  return sha256(JSON.stringify([claim.ROWID, claim.PAYLOAD_FINGERPRINT, claim.RECEIVED_AT, proposal, attempt]));
+}
+
+function approvalReceiptRef(purpose, row, event) {
+  return sha256(JSON.stringify([purpose, 'approval-receipt/1', row.EVENT_KEY, event.EVENT_HASH, row.PAYLOAD_FINGERPRINT]));
 }
 
 // The independent approver pins the exact, previously reviewed Form 2
@@ -76,8 +86,9 @@ function predecessorReference(claim, inactive, successor, deployment) {
 // must never make either version usable by a second deployment. The original
 // stays unreferenced. Only the intended row can point to the successor, once
 // for staging and again through its approval field after approval succeeds.
-async function verifyVersionOwners(query, originalId, successorId, row) {
-  const approved = row?.TEST_STATUS === 'Scheduled' || row?.TEST_STATUS === 'Live';
+async function verifyVersionOwners(query, originalId, successorId, row, historical = false) {
+  const approved = row?.TEST_STATUS === 'Scheduled' || row?.TEST_STATUS === 'Live'
+    || (historical && row?.TEST_STATUS === 'Completed');
   check(originalId !== successorId && (row === null || (identified(row)
     && (approved || row.TEST_STATUS === 'Ready for Approval')
     && row.ACTIVE_CONFIGURATION_VERSION_ID === successorId
@@ -96,41 +107,125 @@ async function verifyVersionOwners(query, originalId, successorId, row) {
 }
 
 function createActivationRecorder(options, {
-  phase, config, store, now, pin, approvalBinding, observe, routeReadback, stopKey, boundedRead,
+  phase, config, store, now, pin, approvalBinding, observe, routeReadback, stopKey, boundedRead, requireAutomaticClosure,
 }) {
   const { reader, operatorIdHash, operatorVerificationSecret, operatorKey, observerKey, originalRoute,
     readAuthorization, readRoute, readIntent, idempotencyKey } = options;
   const approving = phase === 'approval';
-  const action = approving ? 'approve' : 'activate';
-  check(approving ? typeof idempotencyKey === 'string' : phase === 'activation');
+  const recipient = phase === 'recipient';
+  const historical = phase === 'reportOrigin';
+  const action = recipient ? 'read_recipient_setup' : approving ? 'approve' : 'activate';
+  check(approving ? typeof idempotencyKey === 'string' : recipient || historical || phase === 'activation');
   const { DEPLOYMENT_TABLE: deployments, EVENT_RECEIPT_TABLE: receipts, CONFIGURATION_VERSION_TABLE: versions } = config.tables;
   const { deploymentId, configurationVersionId, activationEventKey, journeyId } = pin;
   const control = Object.freeze({ environment: config.environment, sourceRevision: config.sourceRevision,
     eventChainSecret: config.authorizationEventSecret, operatorIdHash });
-  const readers = [readAuthorization, readRoute, readIntent];
+  const readers = historical ? [] : [readAuthorization, readRoute];
+  if (recipient || historical) {
+    // Neither recipient reader can sign an intent, reserve an event or advance the clock.
+    check(Object.isFrozen(store) && config.operatorIdHash === operatorIdHash
+      && configurationVersionId === 'telnyx_cfg_v1_' + sha256(deploymentId)
+      && readIntent === undefined && operatorVerificationSecret === undefined && idempotencyKey === undefined);
+  } else {
+    check(typeof operatorVerificationSecret === 'string' && operatorVerificationSecret.length >= 32
+      && !Object.values(config).includes(operatorVerificationSecret)
+      && typeof store.insertUnique === 'function' && typeof store.conditionalUpdate === 'function');
+    readers.push(readIntent);
+  }
   check(config.environment === 'development' && config.deploymentMode === 'active' && config.mailMode === 'dry_run'
     && Number.isSafeInteger(config.platformTimeoutMs) && config.platformTimeoutMs >= 250 && config.platformTimeoutMs <= 5000
     && Object.isFrozen(config) && Object.isFrozen(config.tables) && same(config.tables, APPROVED_TABLES)
     && /^[a-f0-9]{40}$/.test(config.sourceRevision) && /^telnyx_dev_v1_[a-f0-9]{64}$/.test(deploymentId)
-    && /^operator_[a-f0-9]{64}$/.test(operatorIdHash) && typeof operatorVerificationSecret === 'string'
-    && operatorVerificationSecret.length >= 32 && !Object.values(config).includes(operatorVerificationSecret)
+    && /^operator_[a-f0-9]{64}$/.test(operatorIdHash)
     && Number.isSafeInteger(config.maxSignatureAgeMs) && config.maxSignatureAgeMs > 0 && config.maxSignatureAgeMs <= 300000
     && readers.every(fn => typeof fn === 'function') && new Set(readers).size === readers.length
     && reader !== store && Object.isFrozen(reader) && typeof reader.unique === 'function'
     && typeof reader.queryBounded === 'function' && reader.unique !== store.unique
     && reader.queryBounded !== store.queryBounded && !reader.insertUnique && !reader.conditionalUpdate && !reader.mutate
-    && typeof store.unique === 'function' && typeof store.insertUnique === 'function'
-    && typeof store.conditionalUpdate === 'function');
+    && typeof store.unique === 'function');
+  if (historical) return Object.freeze({ readScheduledOrigin });
 
-  const read = (client, method) => (...args) => boundedRead(
-    async () => structuredClone(await client[method](...args)), config.platformTimeoutMs);
-  const source = { unique: read(reader, 'unique'), queryBounded: read(reader, 'queryBounded') };
-  const primary = read(store, 'unique');
-  const byKey = key => source.unique(receipts, 'EVENT_KEY', key);
+  // The Scheduled snapshot legitimately forbids calls and activation. After
+  // closure verify the same immutable predecessor and signed chain without
+  // replaying that transition or accepting any references from ReportRuns.
+  async function readScheduledOrigin(target, { signal, budget } = {}) {
+    check(Object.keys(target ?? {}).sort().join(',') === 'dealId,deploymentId'
+      && target.deploymentId === deploymentId && typeof target.dealId === 'string'
+      && /^[1-9][0-9]{9,29}$/.test(target.dealId) && (signal === undefined || signal instanceof AbortSignal));
+    const { dealId } = target;
+    const owner = [config.environment, dealId, journeyId];
+    check(deploymentId === 'telnyx_dev_v1_' + sha256(JSON.stringify(owner)));
+    const claimKey = 'cfgstage_' + keyedDigest(control.eventChainSecret, 'free-test-configuration-staging-v1', owner);
+    return boundedRead(async deadline => {
+      const active = () => {
+        check(!deadline.aborted && !signal?.aborted);
+        budget?.assertActive();
+      };
+      async function read(client, method, ...args) {
+        active();
+        budget?.consume('source_read');
+        const result = structuredClone(await client[method](...args));
+        active();
+        return result;
+      }
+      const query = (...args) => read(reader, 'queryBounded', ...args);
+      // loadDeployment authenticates the exact rows returned here, including
+      // the activation's link to its approval. Do not re-fetch by a new key.
+      const rows = new Map();
+      async function unique(table, column, key) {
+        const args = [table, column, key];
+        const [row, primary] = await Promise.all([read(reader, 'unique', ...args), read(store, 'unique', ...args)]);
+        check(same(row, primary));
+        rows.set(key, row);
+        return row;
+      }
+      const deployment = () => unique(deployments, 'DEPLOYMENT_ID', deploymentId);
+      const [row, claim, claims, history, versionsForLine] = await Promise.all([
+        deployment(), unique(receipts, 'EVENT_KEY', claimKey),
+        query(receipts, 'DEPLOYMENT_ID', deploymentId, 'RECEIVED_AT', 2, { RECEIPT_KIND: 'telnyx_inactive_claim' }),
+        query(receipts, 'DEPLOYMENT_ID', deploymentId, 'RECEIVED_AT', 3, { RECEIPT_KIND: 'authorization_event' }),
+        query(versions, 'DEPLOYMENT_ID', deploymentId, 'CREATED_AT', 3),
+      ]);
+      check(identified(row) && row.TEST_STATUS === 'Completed' && row.DEPLOYMENT_ID === deploymentId
+        && row.ACTIVE_CONFIGURATION_VERSION_ID === configurationVersionId && row.ACTIVATION_EVENT_KEY === activationEventKey
+        && row.DEPLOYMENT_KEY === 'cfgdeployment_' + keyedDigest(control.eventChainSecret,
+          'revenue-desk-configuration-deployment-v1', owner)
+        && claim?.EVENT_KEY === claimKey && same(claims, [claim]));
+      const [d, inactive] = await Promise.all([
+        loadDeployment({ unique, queryBounded: query }, row, config),
+        unique(versions, 'CONFIGURATION_VERSION_ID', claim.CONFIGURATION_VERSION_ID),
+      ]);
+      const version = rows.get(configurationVersionId);
+      const approval = rows.get(d.approvalEventKey);
+      const activation = rows.get(activationEventKey);
+      check(identified(version) && same(versionsForLine, [inactive, version]) && same(history, [approval, activation])
+        && d.crmDealId === dealId && d.clientId === pin.clientId && d.capabilityProfile === 'call_gap_monitor_v1'
+        && d.engagementType === 'free_test' && d.coverageMode === 'AfterHoursOnly' && d.approvalStatus === d.configuredGoLiveApprovalStatus
+        && d.approvalEvidenceValidated && d.activationEvidenceValidated && !d.rollbackClaimActive
+        && d.bindingId === approvalBinding(predecessorReference(claim, inactive, version, row))
+        && Date.parse(claim.RECEIVED_AT) <= Date.parse(version.CREATED_AT)
+        && Date.parse(version.CREATED_AT) <= Date.parse(d.goLiveApprovedAt));
+      const { event, command } = approvedCommand({ row, version, approval }, d,
+        { dealId, deploymentId, configurationVersionId, journeyId });
+      const data = activationEvidence(activation, command, routeReadback(d.approvedRouteFingerprint), d.actualStartAt);
+      const minimumCountVersion = data.expectedDeploymentVersion + 1 + d.handledCount;
+      check(data.expectedDeploymentVersion === event.EXPECTED_DEPLOYMENT_VERSION + 1 && minimumCountVersion <= d.countVersion);
+      requireAutomaticClosure({ ...d, minimumCountVersion });
+      await verifyVersionOwners(query, inactive.CONFIGURATION_VERSION_ID, configurationVersionId, row, true);
+      check(same(row, await deployment()) && await unique(receipts, 'EVENT_KEY', stopKey) === null);
+      active();
+      return Object.freeze({ dealId, deploymentId, clientId: d.clientId, intakeSubmissionId: journeyId,
+        configurationVersionId, configurationVersion: d.configurationVersion, configurationSourceDigest: sha256(version.CONFIGURATION_JSON),
+        operatorIdHash, deploymentRowId: row.ROWID, approvalEventKey: d.approvalEventKey, activationEventKey,
+        approvedAt: Date.parse(d.goLiveApprovedAt), actualStartAt: Date.parse(d.actualStartAt),
+        approvalReceiptRef: approvalReceiptRef(pin.purpose, approval, event), claimRef: originalClaimRef(claim) });
+    }, 10000);
+  }
 
   // Recheck both the global key and the deployment inventory. A different
   // command, a pending rollback or a previous Stop cannot be erased by replay.
-  async function snapshot() {
+  async function loadSnapshot(source, primary) {
+    const byKey = key => source.unique(receipts, 'EVENT_KEY', key);
     const [row, version, history, activation, stop, calls,
       primaryRow, primaryVersion, primaryActivation, versionsForLine] = await Promise.all([
       source.unique(deployments, 'DEPLOYMENT_ID', deploymentId),
@@ -221,13 +316,46 @@ function createActivationRecorder(options, {
     check(eventKey(control, 'approve', command.idempotencyKey) === d.approvalEventKey
       && eventKey(control, 'activate', command.idempotencyKey) === activationEventKey
       && data.capacityRemainingAtDecision === d.callLimit && data.previousEventHash === 'genesis'
-      && d.countVersion === data.expectedDeploymentVersion + (d.testStatus === 'Live' ? 2 : 1)
-      && row.UPDATED_AT === (d.actualStartAt ?? d.goLiveApprovedAt)
+      && (historical || (d.countVersion === data.expectedDeploymentVersion + (d.testStatus === 'Live' ? 2 : 1)
+        && row.UPDATED_AT === (d.actualStartAt ?? d.goLiveApprovedAt)))
       && Date.parse(d.goLiveApprovedAt) <= now());
     return { event, command };
   }
 
-  async function record() {
+  function activationEvidence(activation, command, fingerprint, actualStartAt) {
+    const { data, event } = verifyAuthorizationReceiptIntegrity(activation, control.eventChainSecret);
+    const binding = controlBinding('activate', command);
+    exactReceipt(activation, authorizationReceiptRow(event, { ...control, controlBinding: binding }));
+    check(same(data.controlBinding, binding) && data.operatorIdHash === operatorIdHash
+      && data.routeReadbackFingerprint === fingerprint && data.routeObservedAt === actualStartAt);
+    return data;
+  }
+
+  async function record({ signal, assertActive, readSelection } = {}) {
+    // The recipient controller owns a single deadline across both SQL
+    // snapshots, signed observations and CRM. Check inside each dispatch:
+    // cancellation can happen during a concurrent batch, not just between reads.
+    let readUntil = Infinity;
+    const active = () => {
+      if (!recipient) return;
+      check(!signal.aborted);
+      assertActive();
+      check(now() < readUntil);
+    };
+    const read = (client, method) => (...args) => boundedRead(async () => {
+      active();
+      const value = structuredClone(await client[method](...args));
+      active();
+      return value;
+    }, config.platformTimeoutMs);
+    const signed = read => !recipient ? read : (request, timeout) => {
+      active();
+      return read(request, AbortSignal.any([signal, timeout]));
+    };
+    const source = { unique: read(reader, 'unique'), queryBounded: read(reader, 'queryBounded') };
+    const primary = read(store, 'unique');
+    const snapshot = () => loadSnapshot(source, primary);
+    active();
     const started = now();
     const before = await snapshot();
     const { row, version, event, command } = before;
@@ -245,21 +373,20 @@ function createActivationRecorder(options, {
 
     async function confirm(current, status) {
       const d = await loadDeployment(source, current.row, config);
-      if (approving) {
+      if (approving || recipient) {
         const verified = approvedCommand(current, d, command);
         check(d.testStatus === 'Scheduled' && d.approvalEvidenceValidated && !d.activationEvidenceValidated
           && !d.rollbackClaimActive && d.approvalEventKey === approvalKey && d.actualStartAt === null
-          && same(verified.command, command) && same(current, await snapshot()));
+          && same(verified.command, command));
+        // The private recipient operation makes its closing snapshot after
+        // the CRM and assisted-origin reads, not before those reads begin.
+        if (!recipient) check(same(current, await snapshot()));
         fresh();
         return Object.freeze({ status, approvedAt: d.goLiveApprovedAt });
       }
-      const { data, event: activated } = verifyAuthorizationReceiptIntegrity(current.activation, control.eventChainSecret);
-      const binding = controlBinding('activate', command);
-      exactReceipt(current.activation, authorizationReceiptRow(activated, { ...control, controlBinding: binding }));
+      const data = activationEvidence(current.activation, command, fingerprint, d.actualStartAt);
       check(d.testStatus === 'Live' && d.activationEvidenceValidated && d.approvalEvidenceValidated
         && !d.rollbackClaimActive && d.activationEventKey === activationEventKey
-        && same(data.controlBinding, binding) && data.operatorIdHash === operatorIdHash
-        && data.routeReadbackFingerprint === fingerprint && data.routeObservedAt === d.actualStartAt
         && data.expectedDeploymentVersion + 1 === d.countVersion
         && same(current, await snapshot()));
       fresh();
@@ -269,29 +396,52 @@ function createActivationRecorder(options, {
 
     // Replays can only confirm the original result. Never resume an
     // interrupted Prepared owner or repeat its conditional updates.
+    if (recipient) check(row.TEST_STATUS === 'Scheduled' && before.activation === null
+      && !row.ACTIVATION_EVENT_KEY && !row.APPROVED_START_AT && !row.ACTUAL_START_AT && !row.EXPIRES_AT);
     if (approving && row.TEST_STATUS === 'Scheduled') return confirm(before, 'ApprovalAlreadyRecorded');
     if (row.TEST_STATUS === 'Live') return confirm(before, 'ActivationAlreadyRecorded');
-    check(before[phase] === null);
+    if (!recipient) check(before[phase] === null);
     async function observeRoute() {
-      const route = await observe(readRoute, observerKey, phase + '_route',
+      const route = await observe(signed(readRoute), observerKey, phase + '_route',
         ['originalRoute', 'forwarding', 'accountRef', 'assistantRef', 'noticeRef', 'numberRef',
-          ...(approving ? ['readiness'] : [])], reference);
-      check(route.originalRoute === originalRoute && route.forwarding === (approving ? 'inactive' : 'AfterHoursOnly')
-        && (!approving || route.readiness === 'ready')
+          ...(approving || recipient ? ['readiness'] : [])], reference);
+      check(route.originalRoute === originalRoute && (approving || recipient
+        ? route.forwarding === 'inactive' && route.readiness === 'ready' : route.forwarding === 'AfterHoursOnly')
         && route.accountRef === pin.accountRef && route.assistantRef === pin.assistantRef
         && route.noticeRef === pin.noticeRef && route.numberRef === sha256(row.NUMBER_LOOKUP_HASH));
       return route.observedAt;
     }
     let initialApprovalStatus;
     async function currentAuthority() {
-      const facts = await observe(readAuthorization, operatorKey, phase + '_authority',
+      const facts = await observe(signed(readAuthorization), operatorKey, phase + '_authority',
         ['action', 'authorizationRef', 'approvalRef', 'setupRef', 'crmBindingRef', 'crmStage', 'testStatus',
           'qa', 'testStartAt', 'testEndAt', 'approvalStatus', 'approvedAt', 'approvedDeploymentRef',
-          'approvedConfigurationRef', ...(approving ? [] : ['approvalReceiptRef', 'testPhoneRef'])], reference);
+          'approvedConfigurationRef', ...(approving ? [] : ['approvalReceiptRef', 'testPhoneRef']),
+          ...(recipient ? ['authorizationStatus', 'expiresAt', 'latestStartAt', 'reportWindowMs',
+            'recipientExpiresAt', 'originalConsentDigest'] : [])], reference);
       check(facts.action === action && facts.authorizationRef === pin.authorizationRef
         && facts.approvalRef === sha256(approvalKey) && facts.setupRef === before.predecessorRef
         && facts.crmBindingRef === before.crmBindingRef && facts.crmStage === 'Setup and QA'
         && facts.qa === 'passed' && facts.testStartAt === null && facts.testEndAt === null);
+      if (recipient) {
+        // The signer supplies both the latest permitted start and the time
+        // allowed to deliver the report. Neither is inferred from read time.
+        const { latestStartAt, reportWindowMs, recipientExpiresAt } = facts;
+        const reportBy = latestStartAt + CONTRACT.test_duration_days * 86_400_000 + reportWindowMs;
+        check(facts.authorizationStatus === 'active' && Number.isSafeInteger(facts.expiresAt)
+          && typeof facts.originalConsentDigest === 'string' && /^[a-f0-9]{64}$/.test(facts.originalConsentDigest)
+          && facts.expiresAt - facts.observedAt <= config.maxSignatureAgeMs
+          && [latestStartAt, reportWindowMs, reportBy, recipientExpiresAt].every(Number.isSafeInteger)
+          && latestStartAt >= now() && reportWindowMs > 0 && recipientExpiresAt > reportBy);
+        if (readUntil === Infinity) {
+          readUntil = facts.expiresAt;
+          const remaining = readUntil - now();
+          check(remaining > 0);
+          signal = AbortSignal.any([signal, AbortSignal.timeout(remaining)]);
+        }
+        check(readUntil === facts.expiresAt);
+        active();
+      }
       if (approving) {
         initialApprovalStatus ??= facts.approvalStatus;
         check(facts.testStatus === 'Setup Pending'
@@ -310,15 +460,40 @@ function createActivationRecorder(options, {
           && facts.approvedDeploymentRef === sha256(deploymentId)
           && facts.approvedConfigurationRef === sha256(version.CONFIGURATION_VERSION)
           && facts.testPhoneRef === sha256(row.NUMBER_LOOKUP_HASH)
-          && facts.approvalReceiptRef === sha256(JSON.stringify([pin.purpose, 'approval-receipt/1',
-            approvalKey, event.EVENT_HASH, before.approval.PAYLOAD_FINGERPRINT])));
+          && facts.approvalReceiptRef === approvalReceiptRef(pin.purpose, before.approval, event));
       }
+      return facts;
     }
-    await currentAuthority();
+    const authority = await currentAuthority();
     const observedAt = await observeRoute();
     fresh();
     check(observedAt >= started && observedAt >= Date.parse(approving ? row.UPDATED_AT : row.GO_LIVE_APPROVED_AT)
       && (!row.APPROVED_START_AT || observedAt >= Date.parse(row.APPROVED_START_AT)));
+    if (recipient) {
+      await confirm(before);
+      active();
+      // This exact original signature binds the assisted receipt and
+      // conversion scope. A later consistent CRM relationship is insufficient.
+      const claimRef = originalClaimRef(before.claim);
+      const approval = Object.freeze({ clientId: pin.clientId, dealId: command.dealId, journeyId, deploymentId,
+        configurationVersionId, configurationVersion: version.CONFIGURATION_VERSION,
+        configurationSourceDigest: sha256(version.CONFIGURATION_JSON),
+        approvalReceiptRef: authority.approvalReceiptRef, expiresAt: authority.expiresAt,
+        latestStartAt: authority.latestStartAt, reportWindowMs: authority.reportWindowMs,
+        recipientExpiresAt: authority.recipientExpiresAt, originalConsentDigest: authority.originalConsentDigest, claimRef });
+      const selection = await readSelection(approval, signal);
+      active();
+      // Both signed observations check the exact same sequence of approvals,
+      // setup, route and number. Only the fresh challenge and time may differ.
+      const finalAuthority = await currentAuthority();
+      check(same(finalAuthority, { ...authority, challenge: finalAuthority.challenge, observedAt: finalAuthority.observedAt })
+        && finalAuthority.observedAt >= authority.observedAt && await observeRoute() >= observedAt
+        && same(before, await snapshot()));
+      active();
+      fresh();
+      check(last <= authority.latestStartAt);
+      return selection;
+    }
     const at = new Date(observedAt).toISOString();
     const request = Object.freeze({ schema_version: 1, action, event_id: targetKey,
       deployment_id: deploymentId, configuration_version_id: configurationVersionId,
@@ -374,9 +549,12 @@ function createActivationRecorder(options, {
     return confirm(final, approving ? 'ApprovalRecorded' : 'ActivationRecorded');
   }
 
-  return Object.freeze({ async [action](...args) {
-    check(!args.length);
-    try { return await record(); }
+  return Object.freeze({ async [recipient ? 'readRecipientSetup' : action](...args) {
+    check(recipient ? args.length === 1 && args[0]?.signal instanceof AbortSignal
+      && typeof args[0].assertActive === 'function' && typeof args[0].readSelection === 'function'
+      && Object.keys(args[0]).sort().join(',') === 'assertActive,readSelection,signal'
+      : !args.length);
+    try { return await record(args[0]); }
     catch { check(false); }
   } });
 }
