@@ -25,6 +25,11 @@ function signed(kind, facts, key) {
     key.privateKey).toString('hex') }];
 }
 
+// Reproduce an already pinned plan independently of today's eligibility checks.
+function retainedLineDigest(plan) {
+  return sha256('contractor-after-hours/1\0' + canonicalJson({ ...plan, original: canonicalJson(plan.original) }));
+}
+
 // Isolated activation tests can start from an existing approval. The SQL
 // lifecycle must always earn that approval from the retained original setup.
 function fixture(timeout = '3000', scheduled = true, fromInactive = false, { prepareClaim, linePlan } = {}) {
@@ -33,7 +38,7 @@ function fixture(timeout = '3000', scheduled = true, fromInactive = false, { pre
     EVENT_RECEIPT_TABLE: receipts } = config.tables;
   const rows = table => store.rows.get(table);
   const deployment = rows(deployments)[0];
-  const originalRoute = linePlan ? originalRouteReference({ ...linePlan,
+  const originalRoute = linePlan ? retainedLineDigest({ ...linePlan,
     clientRef: sha256(deployment.CLIENT_ID), numberRef: sha256(deployment.NUMBER_LOOKUP_HASH) }) : restore.originalRoute;
   const version = rows(versions)[0];
   store.authorizationRows = [];
@@ -198,7 +203,7 @@ function fixture(timeout = '3000', scheduled = true, fromInactive = false, { pre
     receipts: rows(receipts), start, service, activate: () => service({ activation }).activate() };
 }
 
-function reviewedFixture(method = 'manual', scheduled = true) {
+function reviewedFixture(method = 'manual', scheduled = true, original = {}) {
   const plan = {
     method, returnAt: method === 'temporary' ? Date.parse('2026-08-20T13:00:00Z') : null,
     ownerRef: sha256('owner'), observerRef: keyRef(observer.publicKey), testerRef: sha256('tester'),
@@ -207,7 +212,7 @@ function reviewedFixture(method = 'manual', scheduled = true) {
     original: { timeZone: 'America/Chicago', ringSeconds: 24, scheduleRef: sha256('office hours'),
       exceptionsRef: sha256('holidays'), staffRef: sha256('staff'), closedRef: sha256('closed'),
       menuRef: sha256('menu'), voicemailRef: sha256('voicemail'), onCallRef: sha256('on call'),
-      recordingRef: sha256('off'), fallbackRef: sha256('fallback') },
+      recordingRef: sha256('off'), fallbackRef: sha256('fallback'), ...original },
   };
   const f = fixture('3000', scheduled, false, { linePlan: plan });
   plan.clientRef = sha256(f.deployment.CLIENT_ID);
@@ -286,6 +291,41 @@ test('reviewed closed hours retain the exact original and allow only an independ
     { original: { ...plan.original, forwardAlways: true } },
     { original: { ...plan.original, fallbackRef: plan.mainRef } },
   ]) assert.throws(() => originalRouteReference({ ...plan, ...patch }), /REVIEW_REQUIRED/);
+});
+
+test('original destinations cannot point back to a published line or the assigned number', () => {
+  const { plan } = reviewedFixture();
+  for (const name of ['staffRef', 'closedRef', 'onCallRef', 'fallbackRef']) {
+    for (const endpoint of [plan.mainRef, ...plan.advertisingRefs, plan.numberRef]) {
+      const original = { ...plan.original, [name]: endpoint };
+      assert.throws(() => originalRouteReference({ ...plan, original }), /REVIEW_REQUIRED/);
+    }
+  }
+  const original = { ...plan.original, menuRef: plan.mainRef, recordingRef: plan.numberRef };
+  const valid = { ...plan, original };
+  assert.equal(originalRouteReference(valid), retainedLineDigest(valid));
+});
+
+test('a previously approved loop leaves emergency Stop available and restoration unconfirmed', async () => {
+  const r = reviewedFixture('manual', true, { closedRef: sha256('main') });
+  await assert.rejects(r.activate(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.deepEqual(r.f.counters.writes, []);
+  // Simulate a pilot already activated under the retained approval.
+  assert.equal((await r.f.activate()).status, 'ActivationRecorded');
+  assert.equal((await r.stop().holdAdmissions()).status, 'AdmissionsHeld');
+  r.f.clock.value++;
+  assert.deepEqual(await r.stop().observeRestoration(), { status: 'Restoration pending',
+    alertOperator: true, keepAlternative: true, numberReleaseAllowed: false });
+  assert.equal((await r.stop().holdAdmissions()).status, 'AdmissionsHeld');
+});
+
+test('a call from an original handling destination cannot prove independent activation', async () => {
+  for (const name of ['staffRef', 'closedRef', 'onCallRef', 'fallbackRef']) {
+    const r = reviewedFixture();
+    r.changes.tests = row => { row.independentLineRef = r.plan.original[name]; };
+    await assert.rejects(r.activate(), { code: 'TELNYX_EVIDENCE_HELD' });
+    assert.deepEqual(r.f.counters.writes, []);
+  }
 });
 
 test('a cloud approval observes inactive handling, then activation proves a single closed-hours change', async () => {
@@ -409,6 +449,11 @@ for (const manual of [true, false]) {
     // Only the independent tests need to be later than that Stop.
     r.changes.carrier = row => { row.appliedAt = boundary - 2000; };
     const observe = () => manual ? r.stop().observeRestoration() : r.cutoff();
+    for (const name of ['staffRef', 'closedRef', 'onCallRef', 'fallbackRef']) {
+      r.changes.tests = row => { row.independentLineRef = r.plan.original[name]; };
+      assert.deepEqual(await observe(), { status: 'Restoration pending', alertOperator: true,
+        keepAlternative: true, numberReleaseAllowed: false });
+    }
     for (const name of ['originalHandling', 'noLoop']) {
       for (const testedAt of [boundary - 1, boundary]) {
         r.changes.tests = row => { row.receipts[name].testedAt = testedAt; };

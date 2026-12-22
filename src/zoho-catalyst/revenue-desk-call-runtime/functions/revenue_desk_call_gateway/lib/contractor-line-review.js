@@ -20,6 +20,12 @@ function exact(record, fields) {
     && same(Object.keys(record).sort(), [...fields].sort()));
 }
 
+// Only these retained settings are direct endpoints. Menu and recording
+// policy references are pinned separately and do not identify phone lines.
+function directDestinations({ staffRef, closedRef, onCallRef, fallbackRef }) {
+  return [staffRef, closedRef, onCallRef, fallbackRef];
+}
+
 /** Pin the retained private original, approved alternative and independent readers before approval. */
 function originalRouteReference(input) {
   const plan = structuredClone(input);
@@ -37,17 +43,18 @@ function originalRouteReference(input) {
   // These must all use the same endpoint identity scheme, including every
   // forwarding hop through the independently verified terminal destination.
   check(Array.isArray(advertisingRefs) && Array.isArray(alternative) && alternative.length > 0);
-  const endpoints = [mainRef, numberRef, ...advertisingRefs, ...alternative];
+  const incoming = [mainRef, numberRef, ...advertisingRefs];
+  const endpoints = [...incoming, ...alternative];
   check(endpoints.every(reference) && new Set(endpoints).size === endpoints.length
-    && ![mainRef, ...advertisingRefs].includes(original.fallbackRef)
-    && ![original.staffRef, original.closedRef, original.onCallRef, original.fallbackRef].includes(numberRef));
+    && directDestinations(original).every(destination => !incoming.includes(destination)));
   return sha256('contractor-after-hours/1\0' + canonicalJson({ ...plan, original: canonicalJson(original) }));
 }
 
 function verifyTests(report, approval, plan, line, observedAt, restoring, stoppedAt) {
   const { independentLineRef, receipts, testsApprovalRef, revisionRef } = report;
   check(testsApprovalRef === approval.testsApprovalRef && revisionRef === line.revisionRef && reference(independentLineRef)
-    && ![plan.mainRef, plan.numberRef, ...plan.advertisingRefs, ...plan.alternative].includes(independentLineRef));
+    && ![plan.mainRef, plan.numberRef, ...plan.advertisingRefs, ...plan.alternative,
+      ...directDestinations(plan.original)].includes(independentLineRef));
   const expected = restoring ? ['originalHandling', 'noLoop'] : activeTests;
   exact(receipts, expected);
   const unique = new Set();
