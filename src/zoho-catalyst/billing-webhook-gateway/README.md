@@ -47,10 +47,10 @@ The fingerprint deliberately ignores JSON whitespace and unrelated webhook-deliv
 
 The gateway inserts `processing`, validates the returned row identifier, and treats only Development-verified duplicate error codes as possible conflicts. It then reads exactly one row before classifying a duplicate.
 
-- An exact `completed` duplicate with matching source ID, event type, and semantic fingerprint receives a successful duplicate acknowledgment.
+- A `completed` duplicate requires the original event key, source ID, event type, semantic fingerprint and exact outcome for the current mode. Registration requires `registered_only`. Creator requires `creator_readback_confirmed`. A mode change cannot promote an old receipt or authorize redelivery. Reconcile mismatches against the original event and destination without replay.
 - A conflicting fingerprint or any `processing`, `failed`, or `reconciliation_required` duplicate fails closed for operator reconciliation.
 - A Data Store error that is not an explicitly verified duplicate code is never treated as a duplicate.
-- State updates are followed by an exact ZCQL readback. An update timeout is authoritative only when that readback matches.
+- State updates require an exact ZCQL readback of the original row ID, status and outcome. Matching text on another row or a list containing the expected value cannot resolve a timeout.
 - Success is returned only after the registration state or Creator acknowledgment is durably read back as `completed`.
 
 Keep inbox rows for at least 180 days under an approved private retention and access policy. Source event IDs and fingerprints are never logged. They are visible only to the least-privilege reconciliation role.
