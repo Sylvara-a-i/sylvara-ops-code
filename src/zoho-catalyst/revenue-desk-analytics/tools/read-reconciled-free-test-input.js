@@ -549,6 +549,17 @@ function createTelnyxFinalInspectionReader(options) {
   return telnyxReader(options, 'inspect');
 }
 
+// Reuse the restored, reconciled pilot cohort. The private review can
+// return aggregate outcomes only. It never issues a packet or a document.
+function createTelnyxOutcomeReader({ readOutcomes, reviewDigest, readFinancialPermission, ...options } = {}) {
+  requireCondition(exactKeys(options, ['runtimeStore', 'runtimeConfig', 'analyticsStore', 'inventory',
+    'crm', 'readCompleteScope', 'finalSourceDigest', 'finalReadbackDigest', 'now'])
+    && typeof reviewDigest === 'string' && /^[a-f0-9]{64}$/.test(reviewDigest)
+    && typeof readOutcomes === 'function'
+    && (readFinancialPermission === undefined || typeof readFinancialPermission === 'function'));
+  return telnyxReader(options, 'outcomes', null, { readOutcomes, reviewDigest, readFinancialPermission, now: options.now });
+}
+
 // Separate, private Development composition. A pair needs signed restoration
 // for either kind of closure, even when the older preview did not require it.
 function createTelnyxPrivatePacketReader(options) {
@@ -563,7 +574,7 @@ function createTelnyxPrivatePacketReader(options) {
 
 function telnyxReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, crm,
   readCompleteScope, finalSourceDigest, finalReadbackDigest, readOpportunityReview = null,
-  opportunityReviewDigest = null, now = Date.now } = {}, mode, pdfRenderer = null) {
+  opportunityReviewDigest = null, now = Date.now } = {}, mode, pdfRenderer = null, outcomes = null) {
   const manual = Object.hasOwn(inventory ?? {}, 'manualRestoration');
   const automatic = mode !== 'draft' && !manual;
   const digests = mode === 'inspect' ? [finalSourceDigest] : [finalSourceDigest, finalReadbackDigest];
@@ -594,10 +605,20 @@ function telnyxReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, 
       runtimeStore?.unique, runtimeStore?.queryBounded].includes(readOpportunityReview));
     readers.push(readOpportunityReview);
   }
+  if (outcomes) {
+    for (const source of [outcomes.readOutcomes, outcomes.readFinancialPermission]) {
+      if (!source) continue;
+      requireCondition(![analyticsStore.listReportRows, analyticsStore.getReportCheckpoint,
+        runtimeStore?.unique, runtimeStore?.queryBounded, runtimeStore?.queryTelnyxReportGroup,
+        runtimeStore?.queryTelnyxReportAuthorizationPair].includes(source));
+      readers.push(source);
+    }
+  }
   requireCondition(readers.every(reader => typeof reader === 'function') && new Set(readers).size === readers.length);
   const [admission, terminal, , readDeal, readReportGuard] = readers;
   const pinned = { binding: Object.freeze({ ...inventory.binding }), admissionKey: inventory.admissionKey,
     terminalKey: inventory.terminalKey };
+  if (outcomes) requireCondition(pinned.binding.requestKindRequired === true);
   const pair = mode !== 'draft' && manual && pinned.binding.requestKindRequired === true
     && typeof runtimeStore?.queryTelnyxReportAuthorizationPair === 'function'
     ? runtimeStore.queryTelnyxReportAuthorizationPair : null;
@@ -748,6 +769,12 @@ function telnyxReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, 
         return Object.freeze({ status, connectedCalls, inFlightOvershoot, finalSourceDigest, finalReadbackDigest });
       }
       const input = reportInput(scope, facts, checkpoints, readbacks, finishedAt);
+      if (outcomes) {
+        const { reviewCallOutcomes } = require('./opportunity-value');
+        const totals = await reviewCallOutcomes({ input, details, budget }, outcomes);
+        budget.assertActive();
+        return Object.freeze({ status: 'PrivateOutcomesHeld', totals });
+      }
       if (opportunityReview) {
         requireCondition(populated.every(row => row.LAST_SYNC_AT <= opportunityReview.review.reviewedAt));
         draftReviews.set(details, opportunityReview);
@@ -781,5 +808,6 @@ function telnyxReader({ runtimeStore, runtimeConfig, analyticsStore, inventory, 
 }
 
 module.exports = { createReconciledFreeTestInputReader, createTelnyxSettledSourceReader, createTelnyxPrivateDraftReader,
-  createTelnyxFinalInspectionReader, createTelnyxPrivatePacketReader, takeTelnyxPacketSources, telnyxPacketContext,
+  createTelnyxFinalInspectionReader, createTelnyxOutcomeReader, createTelnyxPrivatePacketReader,
+  takeTelnyxPacketSources, telnyxPacketContext,
   createTelnyxFinalSourceReader, createTelnyxCrmProjectionReader, createTelnyxOpportunityReviewReader, isTelnyxDraftReview };

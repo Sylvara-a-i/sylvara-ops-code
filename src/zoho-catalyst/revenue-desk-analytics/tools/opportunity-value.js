@@ -170,9 +170,11 @@ function settledCalls(input, details, now) {
   // checkpoint freshness and the in-process canonical ledger. Never reconstruct
   // private call facts from a caller-supplied list of favorable outcomes.
   const { buildFreeTestReport } = require('./build-free-test-report');
-  const { clientCallRequestKinds } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
+  const { clientCallRequestKinds, telnyxDraftRequestKinds } =
+    require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
   const report = buildFreeTestReport(input, now, details);
-  const requestKinds = clientCallRequestKinds(details);
+  const signed = telnyxDraftRequestKinds(details, input.deployment, input.finalResult);
+  const requestKinds = signed ?? clientCallRequestKinds(details);
   held(['completed', 'stopped'].includes(input.deployment.DEPLOYMENT_STATUS)
     && input.calls.length === details.rows.length && details.rows.length <= MAX_GROUPS);
   const { analytics_readback: readback, checkpoints } = input.evidence.scopes[0];
@@ -189,7 +191,7 @@ function settledCalls(input, details, now) {
       callback: report.callDetails[index].callbackRequested });
   }
   held(calls.size === input.finalResult.CALLS_CAPTURED);
-  return { calls, rowsets, settledAt };
+  return { calls, rowsets, settledAt, signedIntent: signed !== null };
 }
 
 function classify(review, cohort, reserve) {
@@ -203,7 +205,7 @@ function classify(review, cohort, reserve) {
     reserve(row.intentReference);
     held(row.sourceVersion === sourceVersion && fact.ENDED_AT <= review.reviewedAt
       && fact.SOURCE_MODIFIED_AT <= review.reviewedAt && (callback === undefined || callback === callbackRequested)
-      && (intent === 'unknown' || intent === requestKind)
+      && (intent === requestKind || (!cohort.signedIntent && intent === 'unknown'))
       && ['new_service_request', 'existing_job_follow_up', 'unknown'].includes(requestKind)
       && (!['unresolved', 'configuration_failure', 'sensitive_data_ended', 'caller_abandoned'].includes(fact.OUTCOME)
         || kind === 'unknown')

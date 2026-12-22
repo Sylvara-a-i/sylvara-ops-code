@@ -107,7 +107,7 @@ async function verifyVersionOwners(query, originalId, successorId, row, historic
 }
 
 function createActivationRecorder(options, {
-  phase, config, store, now, pin, approvalBinding, observe, routeReadback, stopKey, boundedRead, requireAutomaticClosure,
+  phase, config, store, now, pin, approvalBinding, observe, routeReadback, stopKey, boundedRead, verifyReportClosure,
 }) {
   const { reader, operatorIdHash, operatorVerificationSecret, operatorKey, observerKey, originalRoute,
     readAuthorization, readRoute, readIntent, idempotencyKey } = options;
@@ -210,7 +210,7 @@ function createActivationRecorder(options, {
       const data = activationEvidence(activation, command, routeReadback(d.approvedRouteFingerprint), d.actualStartAt);
       const minimumCountVersion = data.expectedDeploymentVersion + 1 + d.handledCount;
       check(data.expectedDeploymentVersion === event.EXPECTED_DEPLOYMENT_VERSION + 1 && minimumCountVersion <= d.countVersion);
-      requireAutomaticClosure({ ...d, minimumCountVersion });
+      await verifyReportClosure({ ...d, minimumCountVersion }, { unique, queryBounded: query });
       await verifyVersionOwners(query, inactive.CONFIGURATION_VERSION_ID, configurationVersionId, row, true);
       check(same(row, await deployment()) && await unique(receipts, 'EVENT_KEY', stopKey) === null);
       active();

@@ -249,6 +249,51 @@ cutoff and report the actual count even if it exceeds 25. A seal tied
 with the cutoff in the same millisecond cannot establish earlier ownership.
 Hold that settlement and report until independent evidence resolves it.
 
+### Record pilot connections before terminal settlement
+
+New pilot qualification requires both `requestKindRequired: true` and
+`connectionFenceRequired: true` in the original signed binding. Keep the
+same scope through configuration, approval, route readback, admission and
+report review. Existing terminal-only records retain their historical
+meaning. Never change these flags mid-test or infer a connection from an
+admission, voicemail, elapsed time or terminal receipt.
+
+The private Development harness exercises the shared
+[`pilot-connections`](functions/revenue_desk_call_gateway/lib/pilot-connections.js)
+ledger with the retained carrier adapter. It does not qualify a direct
+voice provider. No entry point, route or scheduler is enabled here.
+
+1. Bind the original admission reader and an independent signed
+   `readConnection` in place of `readTerminal`. Call `recordConnection()`
+   only for that admitted session, after the real connection is observed.
+   Verify the session, leg, original admission seal, conversation, observed
+   time and unique persisted receipt by independent readback.
+2. At 24 connections, race two already admitted calls, delay the first
+   insert and lose a reply. Check the earliest recorded threshold against
+   the 168-hour expiry. Hold admission on missing or contradictory evidence.
+   Run the separate cutoff check to reconcile conflicting close times.
+   It can only move a proven automatic cutoff earlier. It requires unchanged
+   connection evidence and no report output. Never reopen the test.
+3. Confirm the terminal worker reconciles each existing connection once
+   and cannot backfill a positive connection. Verify an unconnected
+   disconnect contributes zero. Report the actual overshoot separately.
+   Re-read the original carrier handling before clearing restoration.
+4. For the private archive, verify each cutoff against the complete
+   admission and connection rows from that inventory pass. Count early
+   disconnects when sizing the fixed query with inbox and acknowledgment
+   records. A full page, missing decision or changed physical row holds
+   the report. Keep the [original read limits](../revenue-desk-analytics/RUNBOOK.md).
+   The signed 25-call rehearsal included a further disconnected admission
+   and used 234 source reads for the archive. A reviewed operator Stop
+   used all 240. These are local observations, with no delivery permission.
+
+On uncertainty keep admission closed, retain every receipt and reconcile
+both the connection ledger and the route. To roll back, disconnect the
+private worker and leave its cohort on hold. Never downgrade it to the
+historical terminal-only rules.
+
+### Verify a manual stop
+
 Use the separate private After Hours Only stop reader for the following checks.
 
 1. Call `holdAdmissions()` on the private stop reader. Verify a single
@@ -337,6 +382,11 @@ selects this handler.
   Check and restore the original handling immediately without waiting for
   intake. The connected count and overshoot can still grow as earlier
   calls settle. A fresh check cannot prove the route is restored.
+  When a concurrent receipt shows a connection that began after the
+  durable limit, `connectionReviewRequired` replaces the connected and
+  overshoot totals. Preserve the receipts, restore the line immediately
+  and reconcile the contradiction before reporting. A connection already
+  established at the count cutoff can still finish later.
 
 For Development acceptance use a quiet test and a second untouched test.
 Check just before expiry, drop the expiry reply and confirm the same
