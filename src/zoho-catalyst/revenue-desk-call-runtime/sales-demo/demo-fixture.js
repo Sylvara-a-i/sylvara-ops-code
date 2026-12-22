@@ -217,7 +217,9 @@ function demoEffects(secret = keySecret) {
     state.reads++;
     if (state.unavailable) throw new Error('audit unavailable');
     const binding = /BINDING = '([0-9a-f]{64})'/.exec(q)?.[1];
-    const keys = [...q.matchAll(/OPERATION_KEY = '([0-9a-f]{64})'/g)].map(match => match[1]);
+    const list = q.startsWith('SELECT * FROM DemoVoiceEffectsV1 WHERE OPERATION_KEY IN (');
+    const keys = list ? [...q.matchAll(/'([0-9a-f]{64})'/g)].map(match => match[1])
+      : [...q.matchAll(/OPERATION_KEY = '([0-9a-f]{64})'/g)].map(match => match[1]);
     const checks = [...rows.values()].filter(row => binding && row.BINDING === binding);
     if (q.startsWith('SELECT * FROM DemoVoiceEffectsV1 WHERE BINDING = ')) {
       assert.match(q, /^SELECT \* FROM DemoVoiceEffectsV1 WHERE BINDING = '[0-9a-f]{64}'( OR OPERATION_KEY = '[0-9a-f]{64}'){2} LIMIT 13$/);
@@ -225,7 +227,7 @@ function demoEffects(secret = keySecret) {
       for (const key of keys) if (rows.has(key)) checks.push(rows.get(key));
       return (state.history || checks).slice(0, 13).reverse().map(DemoVoiceEffectsV1 => ({ DemoVoiceEffectsV1 }));
     }
-    assert.ok(keys.length > 0 && keys.length <= 5);
+    assert.ok(list ? keys.length > 5 && keys.length <= 15 : keys.length > 0 && keys.length <= 5);
     assert.equal(new Set(keys).size, keys.length);
     if (q.startsWith('SELECT OPERATION_KEY FROM DemoVoiceEffectsV1 WHERE ')) {
       state.onAbsenceRead?.();
@@ -236,7 +238,8 @@ function demoEffects(secret = keySecret) {
       if (checks.length) return [{ OPERATION_KEY: checks[0].OPERATION_KEY }];
       return keys.filter(k => rows.has(k)).map(OPERATION_KEY => ({ OPERATION_KEY })).slice(0, 1);
     }
-    const where = keys.map(key => "OPERATION_KEY = '" + key + "'").join(' OR ');
+    const where = list ? 'OPERATION_KEY IN (' + keys.map(key => "'" + key + "'").join(', ') + ')'
+      : keys.map(key => "OPERATION_KEY = '" + key + "'").join(' OR ');
     assert.equal(q, 'SELECT * FROM DemoVoiceEffectsV1 WHERE ' + where + ' LIMIT ' + (keys.length + 1));
     const result = keys.reverse().flatMap(key => {
       const row = rows.get(key);
