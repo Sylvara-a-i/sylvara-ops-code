@@ -201,6 +201,15 @@ snapshot. Keep databases and journals outside Git.
   and later allowances or invoice observations on hold. Review corrections
   for wholly covered months against the same history. An active snapshot
   cannot undo cancellation. Never recreate an empty register as a repair.
+- After closing a month, run `reviewMonth` on the complete final read before
+  using `reviewInvoicedMonth`. The latter only compares existing observations.
+  It cannot record cancellation, advance a watermark, accept a new revision
+  or assign a provider key. Both source snapshots must match the recorded
+  post-close observation time, even for an empty SMS source. Every current
+  usage revision must belong to the same independently observed invoice.
+  Pass the exact set of earlier voided documents. The
+  [separate comparison](../../revenue-desk-release/README.md#offline-invoice-and-posting-comparison)
+  owns the synthetic accounting checks. Keep Books out of this orchestrator.
 
 Zoho documents [automatic initial invoicing for metered billing](https://www.zoho.com/us/billing/help/settings/preferences/metered-billing.html)
 and [usage billing triggered by subscription changes](https://www.zoho.com/us/billing/help/sales/subscriptions/usage-billing.html).

@@ -20,9 +20,9 @@ function held(reason) {
   return freeze({ ...disabled, status: "reconciliation_required", holds: [reason] });
 }
 
-function reviewTransaction(db, operation) {
+function reviewTransaction(db, operation, { readOnly = false } = {}) {
   try {
-    db.exec("BEGIN IMMEDIATE");
+    db.exec(readOnly ? "BEGIN" : "BEGIN IMMEDIATE");
   } catch (error) {
     // Another process may own this file. Never treat a lock as a duplicate.
     if (error.code !== "ERR_SQLITE_ERROR" || ![5, 6].includes(error.errcode)) throw error;
@@ -30,7 +30,7 @@ function reviewTransaction(db, operation) {
   }
   let retainedEnd = false;
   try {
-    const result = operation(() => {
+    const result = operation(readOnly ? null : () => {
       // The independently verified cancellation must survive a usage hold.
       // At this point no allowance, usage or invoice record has been touched.
       db.exec("SAVEPOINT verified_end");
@@ -341,6 +341,10 @@ function createMonthlyUsageLedger(db, owner) {
     }
     const saved = verifiedEnd(subscription, activation, provenance);
     const { cancellationAtMs } = billing.subscription;
+    // Only ordinary usage review may register ownership or independently
+    // retain a cancellation. Comparing an invoice is strictly observational.
+    if (!retainEnd) requireEvidence(prior && (cancellationAtMs === null || saved !== null),
+      "invoice_month_unverified");
     if (saved !== null) {
       // A delayed active observation from before the end can describe a
       // covered month. No new observation can erase or move the verified end.
@@ -361,8 +365,16 @@ function createMonthlyUsageLedger(db, owner) {
     return month;
   }
 
-  function bindSnapshot(month, kind, revision, rows, observedAtMs) {
+  function bindSnapshot(month, kind, revision, rows, observedAtMs, existingOnly) {
     const fingerprint = digest([...new Set(rows)].sort());
+    if (existingOnly) {
+      // An invoice comparison must not advance the source watermark or
+      // register new usage under a snapshot that has not been reviewed.
+      requireEvidence(db.prepare(`SELECT 1 FROM usage_snapshots
+        WHERE month = ? AND kind = ? AND revision = ? AND fingerprint = ? AND observed_ms = ?`)
+        .get(month, kind, revision, fingerprint, observedAtMs), "snapshot_revision_conflict");
+      return;
+    }
     // Advance even on an identical read. The original usage timestamps stay
     // immutable, and both sources roll back if either fingerprint conflicts.
     const saved = db.prepare(`INSERT INTO usage_snapshots VALUES (?, ?, ?, ?, ?)
@@ -372,6 +384,19 @@ function createMonthlyUsageLedger(db, owner) {
   }
 
   function reviewMonth(batch) {
+    return reviewPeriod(batch, null);
+  }
+
+  // Compare only an already observed invoice. Every current usage revision
+  // must belong to that document, even when the monthly total is unchanged.
+  function reviewInvoicedMonth(batch, invoiceKey, voidedKeys) {
+    if (!id(invoiceKey) || !Array.isArray(voidedKeys) || !voidedKeys.every(id)
+      || new Set(voidedKeys).size !== voidedKeys.length) return held("invoice_observation_invalid");
+    const key = value => digest(scope.billingOrganizationId, value);
+    return reviewPeriod(batch, { current: key(invoiceKey), voided: new Set(voidedKeys.map(key)) });
+  }
+
+  function reviewPeriod(batch, expectedInvoice) {
     const { scenario, mapping, snapshot, observedAtMs, corrections = [] } = batch ?? {};
     let preview;
     try { preview = previewUsageAllowancePeriod(scenario); }
@@ -379,9 +404,11 @@ function createMonthlyUsageLedger(db, owner) {
       if (!(error instanceof TypeError)) throw error;
       return held("usage_snapshot_invalid");
     }
+    const comparing = expectedInvoice !== null;
     return reviewTransaction(db, retainEnd => {
       const link = verifyMonth(scope, scenario, mapping, snapshot, preview, observedAtMs);
       const { startMs, endMs } = scenario.period;
+      if (comparing) requireEvidence(observedAtMs >= endMs, "invoice_month_unverified");
       const month = bindMonth(link, batch, retainEnd);
       // Usage can be incomplete even when the subscription end is known.
       // Preserve exact intervals for aggregate rounding and hold all other gaps.
@@ -418,6 +445,7 @@ function createMonthlyUsageLedger(db, owner) {
         if (seen.has(usage)) return;
         seen.add(usage);
         const previous = latest.get(usage);
+        if (comparing) requireEvidence(previous?.version === row.version, "invoice_month_unverified");
         const invoice = lastInvoice(usage);
         if (invoice) observations.set(usage, invoice);
         else invoiceItems.unobserved++;
@@ -476,8 +504,8 @@ function createMonthlyUsageLedger(db, owner) {
         FROM usage_history WHERE month = ?`).get(endMs, month);
       requireEvidence(totals.items === seen.size && (totals.observed ?? 0) <= observedAtMs,
         "incomplete_or_stale_month");
-      bindSnapshot(month, "voice", scenario.snapshot.revision, sourceRows.voice, observedAtMs);
-      bindSnapshot(month, "sms", scenario.smsSnapshot.revision, sourceRows.sms, observedAtMs);
+      bindSnapshot(month, "voice", scenario.snapshot.revision, sourceRows.voice, observedAtMs, comparing);
+      bindSnapshot(month, "sms", scenario.smsSnapshot.revision, sourceRows.sms, observedAtMs, comparing);
       const checked = new Map();
       for (const [usage, invoice] of observations) {
         if (heldByVoid(usage, checked)) {
@@ -489,11 +517,25 @@ function createMonthlyUsageLedger(db, owner) {
       if (totals.corrections) review.add("usage_correction_review");
       const unresolved = review.has("submission_unconfirmed") || review.has("voided_invoice_review")
         || review.has("invoice_revision_unresolved") || monthlyVoice.minutes === null;
+      if (comparing) {
+        requireEvidence(!unresolved
+          && seen.size > 0 && observations.size === seen.size && Array.from(observations.values()).every(item =>
+            ["invoiced", "corrected"].includes(item.state) && item.invoice === expectedInvoice.current
+            && item.observed_ms >= endMs), "invoice_month_unverified");
+        // A replacement must account for the same original documents on
+        // every read. Never accept a different void with the same total.
+        const voided = new Set();
+        for (const usage of observations.keys()) {
+          for (const { invoice } of linkedRetirements.iterate(usage)) voided.add(invoice);
+        }
+        requireEvidence(isDeepStrictEqual(voided, expectedInvoice.voided), "invoice_replacement_conflict");
+      }
       return { status: unresolved ? "reconciliation_required" : "pending_invoice_review",
+        ...(comparing ? { currency: preview.currency } : {}),
         period: { startMs, endMs }, added, corrected, late, invoiceItems,
         uniqueItems: totals.items, revisionCount: totals.revisions, previewRevision: preview.previewRevision,
         monthlyVoice, allowanceScenario: preview.allowanceScenario, holds: [...preview.holds, ...review] };
-    });
+    }, { readOnly: comparing });
   }
 
   function boundUsage(event) {
@@ -575,7 +617,7 @@ function createMonthlyUsageLedger(db, owner) {
     });
   }
 
-  return Object.freeze({ reviewMonth, observeInvoice });
+  return Object.freeze({ reviewMonth, observeInvoice, reviewInvoicedMonth });
 }
 
 module.exports = { createMonthlyUsageLedger };
