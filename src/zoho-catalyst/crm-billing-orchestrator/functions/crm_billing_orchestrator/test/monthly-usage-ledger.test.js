@@ -409,6 +409,17 @@ test("foreign companies, missing history, duplicate exact links and reused invoi
     sourceKey: "other_call", providerUsageKey: "other_provider_usage" }), "invoice_already_bound");
 });
 
+test("a missing or conflicting allowance owner cannot be silently recreated on replay", t => {
+  for (const sql of ["DELETE FROM allowance_owners", "UPDATE allowance_owners SET location = 'other'"]) {
+    const { db, reviewMonth } = setup(t);
+    assert.equal(reviewMonth(month()).status, "pending_invoice_review");
+    db.exec(sql);
+    const before = db.prepare("SELECT * FROM allowance_owners").all();
+    hold(reviewMonth(month()), "allowance_owner_conflict");
+    assert.deepEqual(db.prepare("SELECT * FROM allowance_owners").all(), before);
+  }
+});
+
 test("a prior ledger missing location ownership is preserved for reconciliation", t => {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
@@ -501,6 +512,8 @@ test("require independent final usage, orderly clocks, original company and exac
     [{ subscriptionKey: "another" }, "session_scope_conflict"],
     [{ finalUsageVerified: false }, "session_usage_unverified"],
     [{ supplierSeconds: null }, "session_usage_unverified"],
+    [{ supplierSeconds: 1 }, "session_usage_conflict"],
+    [{ supplierSeconds: Number.MAX_SAFE_INTEGER }, "session_usage_conflict"],
     [{ closedAtMs: null }, "connection_time_unverified"],
     [{ noticeCompletedAtMs: null }, "connection_time_unverified"],
     [{ consentAtMs: january.startMs - 3000 }, "connection_time_unverified"],

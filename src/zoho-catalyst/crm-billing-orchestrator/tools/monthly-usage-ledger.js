@@ -126,6 +126,12 @@ function verifySession(session, row, observedAtMs) {
   const end = Math.min(closedAtMs, handoffAtMs ?? closedAtMs);
   requireEvidence(row.startMs === connectedAtMs && row.endMs === end
     && row.durationMs === end - connectedAtMs, "connection_time_conflict");
+  // Supplier session seconds can include setup and finalization. Allow
+  // whole-second precision but never accept a shorter conversation or
+  // more than the entire carrier interval as corroborating final usage.
+  requireEvidence(session.supplierSeconds >= Math.floor(row.durationMs / 1000)
+    && session.supplierSeconds <= Math.ceil((carrierEndedAtMs - carrierConnectedAtMs) / 1000),
+  "session_usage_conflict");
   return digest(session.sessionKey, carrierConnectedAtMs, carrierEndedAtMs, noticeCompletedAtMs, consentAtMs,
     connectedAtMs, closedAtMs, handoffAtMs, session.supplierSeconds);
 }
@@ -269,8 +275,14 @@ function createMonthlyUsageLedger(db, owner) {
       WHERE m.subscription <> ? AND m.start_ms < ? AND m.end_ms > ?
         AND (o.month IS NULL OR o.deal = ? OR o.deployment = ? OR o.reference = ? OR o.location = ?)`)
       .get(subscription, endMs, startMs, deal, deployment, referenceKey, location), "subscription_replacement_unverified");
-    db.prepare("INSERT INTO allowance_owners VALUES (?, ?, ?, ?, ?) ON CONFLICT(month) DO NOTHING")
-      .run(month, deal, deployment, referenceKey, location);
+    if (!prior) {
+      db.prepare("INSERT INTO allowance_owners VALUES (?, ?, ?, ?, ?)").run(month, deal, deployment, referenceKey, location);
+    } else {
+      // An orphaned or contradictory owner is not a fresh assignment.
+      requireEvidence(db.prepare(`SELECT 1 FROM allowance_owners
+        WHERE month = ? AND deal = ? AND deployment = ? AND reference = ? AND location = ?`)
+        .get(month, deal, deployment, referenceKey, location), "allowance_owner_conflict");
+    }
     return month;
   }
 

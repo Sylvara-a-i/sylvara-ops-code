@@ -166,6 +166,7 @@ intact for independent reconciliation. Keep databases and journals outside Git.
 
 - Bind one connected AI session to one logical call. Check notice and consent
   before connection, carrier bounds, confirmed closure and final supplier usage.
+  Hold implausible session seconds and missing or changed allowance ownership.
   The AI interval ends at the earlier of closure or the handoff boundary. It
   excludes ringing, notice, downstream transfer time and supplier rounding.
 - Sum distinct milliseconds once. `monthlyVoice.warning` identifies a reached or
