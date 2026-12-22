@@ -103,6 +103,7 @@ function operatorVisit() {
   const { lead, state } = f;
   const { env, binding, now } = lead;
   binding.origin = 'https://demo.development.catalystserverless.com';
+  binding.operatorSubjectDigest = hash(JSON.stringify(['catalyst-operator/1', binding.job.projectId, '99']));
   const host = { enabled: true, binding, env, now, resolveDirect: assert.fail,
     savedLead: Object.freeze({ hostSha256: hash('private'), receiptKeySha256: hash('receipt'),
       eventKeySha256: hash('event') }),

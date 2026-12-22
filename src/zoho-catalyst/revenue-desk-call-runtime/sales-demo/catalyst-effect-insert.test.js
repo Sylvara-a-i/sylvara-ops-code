@@ -116,13 +116,13 @@ function fixture({ env = {}, version, nodeVersion = '24.22.1', environment = 'De
   const { effect } = createEffectRows('a'.repeat(64));
   const row = effect('request', 'b'.repeat(64), 'c'.repeat(64), JSON.stringify({ issue: 'Synthetic café' }));
   const writer = Object.freeze({ app, projectId });
-  const { insertOperatorOnce } = load(transport);
+  const { insertOperatorOnce, insertDirectVisitOnce } = load(transport);
   let entered = false;
   cache.set('./development-operator', { handle() { entered = true; } });
   cache.set('./operator-binding.json', {});
   cache.set('zcatalyst-sdk-node', Namespace);
   return { requests, writer, row, insert: () => insertEffectOnce(writer, row), insertEffectOnce, insertOperatorOnce,
-    operator: load(entry), entered: () => entered };
+    insertDirectVisitOnce, operator: load(entry), entered: () => entered };
 }
 
 sdkTest('the operator checks SDK destination and diagnostics before authenticating a GET', async () => {
@@ -353,6 +353,19 @@ sdkTest('Start, Stop, assignments and manual review use one immutable strict adm
     assert.equal(wire.environment, 'Development');
     assert.equal(wire.length, String(Buffer.byteLength(wire.body)));
     assert.deepEqual(JSON.parse(wire.body), [expected]);
+  }
+});
+
+sdkTest('the direct writer owns a separate table for Start, Stop, assignment and review', async () => {
+  for (const row of operatorRows()) {
+    const f = fixture({ scope: 'admin' });
+    assert.equal(await f.insertDirectVisitOnce(f.writer, row), 'success');
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests[0].path, '/baas/v1/project/123/table/DemoDirectVisitsV1/row');
+    assert.deepEqual(JSON.parse(f.requests[0].body), [row]);
+    const denied = fixture({ scope: 'user' });
+    assert.equal(await denied.insertDirectVisitOnce(denied.writer, row), 'unknown');
+    assert.equal(denied.requests.length, 0);
   }
 });
 

@@ -39,7 +39,7 @@ test('a cancellation during independent link readback cannot finish or retry a p
   const read = options.reader.zcql;
   options.reader.zcql = () => ({ async executeZCQLQuery(sql) {
     const rows = await read().executeZCQLQuery(sql);
-    if (state.assigned && sql.startsWith('SELECT * FROM DemoOperatorEventsV1')) attempt.abort();
+    if (state.assigned && sql.startsWith('SELECT * FROM DemoDirectVisitsV1')) attempt.abort();
     return rows;
   } });
   assert.equal(await open().bind(attempt.signal), 'held');

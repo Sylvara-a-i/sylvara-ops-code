@@ -20,6 +20,14 @@ const request = intake(visit, { caller_name: 'Alex Sample', customer_type: 'new'
 const render = (page, args = {}) => renderTablet({ now, page, basePath, visit, request, proof: 'private-proof',
   leadUntil: now + 60000, ...args });
 
+test('direct mount tablet disallows the historical proof and keeps setup recovery on the fixed function', () => {
+  const basePath = '/server/demo_direct_operator';
+  assert.throws(() => render('proof', { basePath, refreshOnly: true }), /Tablet view unavailable/);
+  assert.doesNotMatch(render('operations', { basePath, refreshOnly: true, visit: null }), /Storage proof|\/proof/);
+  assert.ok(renderVisitRecovery(400, false, basePath).includes('href="' + basePath + '/prepare"'));
+  assert.throws(() => renderVisitRecovery(400, false, '//other.invalid'), /Tablet view unavailable/);
+});
+
 test('recovery offers navigation only for an operator setup rejected before any write', () => {
   for (const display of [true, false]) {
     for (const status of [400, 409, 503]) {
@@ -34,15 +42,14 @@ test('recovery offers navigation only for an operator setup rejected before any 
 const launchRoot = join(__dirname, 'development-client');
 const landing = readFileSync(join(launchRoot, 'index.html'), 'utf8').replaceAll('\r\n', '\n');
 const launchScript = landing.split('<script>')[1].split('</script>')[0];
-const prepare = '/server/demo_operator/prepare';
-const access = '/server/demo_operator/sample';
+const choices = { direct: '/server/demo_direct_operator', practice: '/server/demo_operator' };
 const origin = 'https://demo.development.catalystserverless.com';
 
 test('the private Hosted login and its two-file client use only fixed routes and CSP-pinned assets', () => {
   assert.deepEqual(readdirSync(launchRoot).sort(), ['client-package.json', 'index.html']);
   const config = JSON.parse(readFileSync(join(launchRoot, 'client-package.json'), 'utf8'));
-  assert.equal(config.homepage, '/__catalyst/auth/login');
-  assert.equal(config.login_redirect, 'index.html');
+  assert.deepEqual(config, { name: 'SylvaraOperator', version: '1.0.3',
+    homepage: '/__catalyst/auth/login', login_redirect: 'index.html' });
   const hash = text => createHash('sha256').update(text).digest('base64');
   const style = landing.split('<style>')[1].split('</style>')[0];
   assert.ok(landing.includes('http-equiv="Content-Security-Policy" content="default-src \'none\'; '
@@ -51,24 +58,31 @@ test('the private Hosted login and its two-file client use only fixed routes and
   assert.match(landing, /name="referrer" content="no-referrer"/);
   assert.match(landing, /role="status"/);
   assert.deepEqual(landing.match(/href="[^"]+"/g), ['href="/__catalyst/auth/login"']);
+  assert.match(landing, /<button id="direct" type="button"[^>]*>Direct visit<\/button>/);
+  assert.match(landing, /<button id="practice" type="button"[^>]*>Practice<\/button>/);
+  assert.match(landing, /:focus-visible/);
+  assert.doesNotMatch(landing, /maximum-scale|user-scalable|tabindex|autofocus/i);
   assert.doesNotMatch(landing, /refresh|<(?:base|form|iframe|input)\b|https?:|location\.(?:search|hash|href)|storage|cookie/i);
 });
 
 // Exercise the actual launch script with no browser session, URL input or real network.
 function launch() {
-  const calls = [], destinations = [], message = {};
-  const retry = { hidden: true, addEventListener(name, fn) { this[name] = fn; } };
-  const state = { calls, destinations, retry, message, cancelled: 0 };
-  state.done = runInNewContext(launchScript, {
-    document: { getElementById: id => ({ message, retry })[id] },
+  const events = () => ({ addEventListener(name, fn) { this[name] = fn; } });
+  const elements = { message: { textContent: 'Choose a visit.' }, login: events(),
+    direct: { ...events(), disabled: true }, practice: { ...events(), disabled: true } };
+  const calls = [], destinations = [], timers = new Set();
+  const window = events(), document = { ...events(), hidden: false, getElementById: id => elements[id] };
+  const state = { calls, destinations, window, document, timers, ...elements, cancelled: 0 };
+  runInNewContext(launchScript, {
+    document, window,
     location: { origin, replace: path => destinations.push(path) },
     AbortController,
-    setTimeout(fn, ms) { state.timeout = fn; state.delay = ms; return 1; },
-    clearTimeout() { state.timeout = null; },
+    setTimeout(fn, ms) { timers.add(fn); state.timeout = fn; state.delay = ms; return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
     fetch(path, options) {
       const pending = Promise.withResolvers();
       calls.push({ path, options, fail: pending.reject, finish(fields) {
-        pending.resolve({ status: 200, url: origin + access, redirected: false,
+        pending.resolve({ status: 200, url: origin + path, redirected: false,
           headers: new Headers({ 'content-type': tabletHeaders['Content-Type'] }),
           body: { async cancel() { state.cancelled++; } }, ...fields });
       } });
@@ -78,61 +92,104 @@ function launch() {
   return state;
 }
 
-test('one user-only check discards the sample and opens the private visit exactly once', async () => {
+test('the landing waits for a choice after login, Back or a restored page', () => {
   const f = launch();
-  const [call] = f.calls;
-  assert.equal(call.path, access);
-  const { signal, ...options } = call.options;
-  assert.deepEqual(options, { method: 'GET', mode: 'same-origin', credentials: 'same-origin',
-    cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer' });
-  assert.ok(signal instanceof AbortSignal && !signal.aborted);
-  assert.ok(f.retry.disabled);
-  await f.retry.click();
-  assert.equal(f.calls.length, 1);
-  call.finish();
-  await f.done;
-  assert.equal(f.cancelled, 1);
-  assert.deepEqual(f.destinations, [prepare]);
-  assert.equal(f.timeout, null);
+  f.window.pageshow({ persisted: false });
+  f.window.pagehide();
+  f.window.pageshow({ persisted: true });
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.destinations, []);
+  assert.ok(!f.direct.disabled && !f.practice.disabled && !f.timers.size);
 });
 
-test('signed-out, denied, unexpected and failed checks never loop or follow another destination', async () => {
-  for (const [fields, message] of [
-    [{ status: 401 }, /Sign in/], [{ status: 403 }, /denied/], [{ status: 503 }, /unavailable/],
-    [{ status: 204 }, /unavailable/], [{ redirected: true }, /unavailable/],
-    [{ url: origin + '/__catalyst/auth/login' }, /unavailable/],
-    [{ url: origin + prepare }, /unavailable/],
-    [{ url: 'https://elsewhere.invalid' + access }, /unavailable/],
-    [{ headers: new Headers({ 'content-type': 'application/json' }) }, /unavailable/],
-    [{ headers: new Headers() }, /unavailable/], [null, /connection/],
-  ]) {
+for (const [choice, base] of Object.entries(choices)) {
+  const other = choice === 'direct' ? 'practice' : 'direct';
+  test(choice + ' checks only its own sample and opens Prepare once despite repeated taps', async () => {
     const f = launch();
-    if (fields) f.calls[0].finish(fields);
-    else f.calls[0].fail(new Error('private network error'));
-    await f.done;
-    assert.match(f.message.textContent, message);
-    assert.doesNotMatch(f.message.textContent, /private network error/);
-    assert.deepEqual(f.destinations, []);
+    const done = f[choice].click();
+    const [call] = f.calls;
+    assert.equal(call.path, base + '/sample');
+    const { signal, ...options } = call.options;
+    assert.deepEqual(options, { method: 'GET', mode: 'same-origin', credentials: 'same-origin',
+      cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer' });
+    assert.ok(signal instanceof AbortSignal && !signal.aborted && f.direct.disabled && f.practice.disabled);
+    await f[choice].click();
+    await f[other].click();
+    call.finish();
+    await done;
+    await f[other].click();
     assert.equal(f.calls.length, 1);
-    assert.equal(f.cancelled, Number(Boolean(fields)));
-    assert.ok(!f.retry.hidden && !f.retry.disabled);
-  }
-});
+    assert.equal(f.cancelled, 1);
+    assert.deepEqual(f.destinations, [base + '/prepare']);
+    assert.equal(f.timers.size, 0);
+    f.window.pageshow({ persisted: true });
+    assert.ok(!f.direct.disabled && !f.practice.disabled);
+    assert.equal(f.calls.length, 1);
+  });
 
-test('a timeout rejects even a late success and only an explicit retry can reopen Prepare', async () => {
+  test(choice + ' never falls back on denial, a different sample, a redirect or an unusable response', async () => {
+    for (const [fields, message] of [
+      [{ status: 401 }, /Sign in/], [{ status: 403 }, /denied/], [{ status: 503 }, /unavailable/],
+      [{ status: 204 }, /unavailable/], [{ redirected: true }, /unavailable/],
+      [{ url: origin + '/__catalyst/auth/login' }, /unavailable/],
+      [{ url: origin + base + '/prepare' }, /unavailable/],
+      [{ url: origin + choices[other] + '/sample' }, /unavailable/],
+      [{ url: 'https://elsewhere.invalid' + base + '/sample' }, /unavailable/],
+      [{ headers: new Headers({ 'content-type': 'application/json' }) }, /unavailable/],
+      [{ headers: new Headers() }, /unavailable/], [null, /connection/],
+    ]) {
+      const f = launch();
+      const done = f[choice].click();
+      if (fields) f.calls[0].finish(fields);
+      else f.calls[0].fail(new Error('private network error'));
+      await done;
+      assert.match(f.message.textContent, message);
+      assert.doesNotMatch(f.message.textContent, /private network error/);
+      assert.deepEqual(f.destinations, []);
+      assert.equal(f.calls.length, 1);
+      assert.equal(f.cancelled, Number(Boolean(fields)));
+      assert.ok(!f.direct.disabled && !f.practice.disabled && !f.timers.size);
+    }
+  });
+}
+
+test('a hidden landing never starts a check and a timeout leaves the choice with the operator', async () => {
   const f = launch();
-  assert.ok(f.delay > 0 && f.delay <= 6000);
+  f.document.hidden = true;
+  await f.practice.click();
+  assert.deepEqual(f.calls, []);
+  f.document.hidden = false;
+  const done = f.direct.click();
   f.timeout();
-  assert.ok(f.calls[0].options.signal.aborted);
   f.calls[0].finish();
-  await f.done;
+  await done;
   assert.match(f.message.textContent, /timed out/);
   assert.deepEqual(f.destinations, []);
-  const retried = f.retry.click();
-  assert.equal(f.calls[1].path, access);
-  f.calls[1].finish({ body: null });
-  await retried;
-  assert.deepEqual(f.destinations, [prepare]);
+  assert.ok(!f.direct.disabled && !f.practice.disabled && !f.timers.size);
+});
+
+test('late landing responses cannot override an explicit choice after timeout, sign-in or cached Back', async () => {
+  for (const cancel of [f => f.timeout(), f => f.login.click(), f => f.window.pagehide(),
+    f => f.window.pageshow({ persisted: true }), f => {
+      f.document.hidden = true;
+      f.document.visibilitychange();
+      f.document.hidden = false;
+    }]) {
+    const f = launch();
+    const first = f.direct.click();
+    assert.ok(f.delay > 0 && f.delay <= 6000);
+    cancel(f);
+    assert.ok(f.calls[0].options.signal.aborted && !f.timers.size);
+    const next = f.practice.click();
+    assert.equal(f.calls[1].path, choices.practice + '/sample');
+    f.calls[0].finish();
+    await first;
+    assert.deepEqual(f.destinations, []);
+    assert.ok(f.direct.disabled && f.practice.disabled && f.timers.size === 1);
+    f.calls[1].finish({ body: null });
+    await next;
+    assert.deepEqual(f.destinations, [choices.practice + '/prepare']);
+  }
 });
 
 test('Development setup uses a scoped POST, editable fixture presets and an expiring frozen visit', () => {
@@ -521,6 +578,20 @@ test('practice prompts use the frozen scenario only on an unassigned operator re
     render('request', { ...args, assignment: 'held' }), render('request', { ...args, assignment: 'waiting' }),
     render('request', { ...args, visit: { ...visit, preset: 'cooling' } })]) {
     assert.doesNotMatch(html, /Practice script|555-0107|Casey Example|Fiction Lane/);
+  }
+});
+
+test('the same predecessor in practice and direct visits cannot clear the other tab', () => {
+  for (const refreshOnly of [true, false]) {
+    const { open, messages, deliver } = browser();
+    const revision = 'a'.repeat(64);
+    const current = open('display', { visitRevision: revision, refreshOnly });
+    const other = open('display', { visitRevision: revision, refreshOnly: !refreshOnly });
+    open('request', { previousRevision: revision, visitRevision: 'b'.repeat(64), refreshOnly });
+    assert.equal(messages.length, 1);
+    deliver(messages[0]);
+    assert.equal(current.body.className, 'closed');
+    assert.equal(other.body.children[0].textContent, 'Visible visit');
   }
 });
 

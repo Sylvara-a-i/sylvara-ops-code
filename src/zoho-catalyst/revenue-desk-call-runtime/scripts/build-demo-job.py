@@ -127,6 +127,33 @@ LINKED_SOURCES = REPLAY_SOURCES | {
     LINKED_READER, FORM1_NAVIGATION, PACKAGED_VALIDATOR,
     "sales-demo/lead-business.js", "sales-demo/lead-claims.js", "sales-demo/lead-saved-visit.js",
 }
+DIRECT_OPERATOR = "demo_direct_operator"
+DIRECT_ENTRY = "sales-demo/development-direct-operator-entry.js"
+DIRECT_DISPLAY = "sales-demo/private-visit-display.js"
+DIRECT_CONTROL = "sales-demo/private-visit-control.js"
+DIRECT_SOURCES = COMMON | VISIT_SOURCES | {
+    DIRECT_ENTRY, LINKED_READER, TABLET, STYLESHEET, RECEIPT_SCHEMA, JOB_IDENTITY,
+    "launch-phone-admission.js", f"{GATEWAY}/lib/analysis.js",
+    *(f"sales-demo/{name}.js" for name in (
+        "catalyst-effect-insert", "catalyst-effects", "development-operator", "direct-delivery",
+        "direct-failure-review", "direct-mail-roles", "direct-operator", "direct-readers", "evidence", "notifications",
+        "receipt-budget", "telnyx-intake", "telnyx-progress", "telnyx-watchdog", "telnyx-wire",
+    )),
+    *(f"direct-voice/{name}.js" for name in (
+        "business-policy", "carrier", "host-link", "http-body", "intake", "journal",
+        "openai-protocol", "operator-link", "twilio", "visit-context", "visit",
+    )),
+}
+# Only these lazy references may be absent. The pinned private modules
+# arrive after the public smoke test. Other roles never ship in this build.
+DIRECT_SEPARATE = {
+    DIRECT_ENTRY: ("./private-visit-display.js", "./private-visit-control.js"),
+    LINKED_READER: ("./development-receipt-reader", "./lead-saved-visit"),
+    "sales-demo/development-operator.js": ("./development-delivery-proof",),
+    "sales-demo/direct-operator.js": ("../direct-voice", "./lead-correction"),
+    "sales-demo/direct-mail-roles.js": (
+        "./development-mail-transport", "./alias-arrival", "./alias-challenge", "./zoho-mail"),
+}
 # No registration, Lead reader or deployable entry belongs in this library.
 ALIAS_HOST_SOURCES = REPLAY_SOURCES | {ALIAS_HOST, "sales-demo/alias-webhook.js"}
 PROGRESS_SOURCES = COMMON | VISIT_SOURCES | {
@@ -189,10 +216,13 @@ def unique(pairs):
 
 
 def package_target(operator, progress, enrollment=False, mail_connection=False, reader=False, linked_operator=False,
-                   worker=None):
+                   worker=None, direct_operator=False):
     """Keep each entry, private import and reviewed dependency set together."""
-    check(sum((operator, progress, enrollment, mail_connection, reader, linked_operator, worker is not None)) <= 1,
+    check(sum((operator, progress, enrollment, mail_connection, reader, linked_operator,
+               worker is not None, direct_operator)) <= 1,
           "Choose one Development target.")
+    if direct_operator:
+        return DIRECT_OPERATOR, DIRECT_ENTRY, "./direct-operator-binding.json", DIRECT_SOURCES
     if worker is not None:
         check(worker in WORKERS, "Unknown Development worker.")
         entry, library = WORKERS[worker]
@@ -257,8 +287,21 @@ def validate_enrollment(data):
 
 
 def validate_binding(data, operator=False, progress=False, enrollment=False, mail_connection=False, reader=False,
-                     linked_operator=False, worker=None):
-    package_target(operator, progress, enrollment, mail_connection, reader, linked_operator, worker)
+                     linked_operator=False, worker=None, direct_operator=False):
+    package_target(operator, progress, enrollment, mail_connection, reader, linked_operator, worker, direct_operator)
+    if direct_operator:
+        check(isinstance(data, dict) and set(data) == {"operator", "displaySha256", "controlSha256"},
+              "Expected a direct operator and two reviewed private hosts.")
+        target = data["operator"]
+        check(isinstance(target, dict) and set(target) == {
+            "target", "projectId", "origin", "operatorDigest", "operatorSubjectDigest"}
+            and all(isinstance(v, str) for v in target.values()) and target["target"] == DIRECT_OPERATOR
+            and DEVELOPMENT_ORIGIN.fullmatch(target["origin"]) and re.fullmatch(r"[1-9][0-9]{0,29}", target["projectId"]),
+            "Invalid direct operator binding.")
+        pins = [data["displaySha256"], data["controlSha256"], target["operatorDigest"], target["operatorSubjectDigest"]]
+        check(all(isinstance(pin, str) and re.fullmatch(r"[a-f0-9]{64}", pin) for pin in pins)
+              and len(set(pins)) == 4, "Require distinct direct operator and host pins.")
+        return
     if worker is not None:
         check(isinstance(data, dict) and set(data) == {"projectId", "target", "origin", "sourceRevision", "hostSha256"}
               and all(isinstance(v, str) for v in data.values()) and data["target"] == worker
@@ -334,14 +377,16 @@ def validate_binding(data, operator=False, progress=False, enrollment=False, mai
 
 
 def source_files(operator=False, progress=False, enrollment=False, mail_connection=False, reader=False,
-                 linked_operator=False, worker=None, *, saved_lead=False):
+                 linked_operator=False, worker=None, direct_operator=False, *, saved_lead=False):
     """Fail on dependency drift instead of automatically expanding the deployment."""
-    _, entry, binding, sources = package_target(operator, progress, enrollment, mail_connection, reader, linked_operator, worker)
+    _, entry, binding, sources = package_target(operator, progress, enrollment, mail_connection, reader,
+                                                linked_operator, worker, direct_operator)
     if saved_lead:
         check(linked_operator, "Saved Lead selection requires the linked operator.")
         sources = sources | {LEAD_SELECTION}
     return collect_sources(entry, binding, sources,
-                           operator or progress or enrollment or mail_connection or reader or linked_operator or bool(worker))
+                           operator or progress or enrollment or mail_connection or reader or linked_operator
+                           or bool(worker) or direct_operator)
 
 
 def private_display_host(digest):
@@ -472,6 +517,10 @@ def collect_sources(entry, binding, sources, allow_transport):
             check(len(imports) == len(re.findall(r"\brequire\s*\(", js)), "Dynamic import refused.")
             if name == entry and binding is not None:
                 check(imports.count(binding) == 1, "Missing or duplicate private binding.")
+            if entry == DIRECT_ENTRY:
+                for separate in DIRECT_SEPARATE.get(name, ()):
+                    check(imports.count(separate) == 1, "Unexpected direct operator dependency.")
+                    imports.remove(separate)
             if name == entry == LINKED_ENTRY:
                 for private in ("./private-display-host.js", "./private-lead-host.js", "./private-form1-host.js"):
                     check(imports.count(private) == 1, "Missing or duplicate private operator host.")
@@ -490,7 +539,7 @@ def collect_sources(entry, binding, sources, allow_transport):
                       and {dep for dep in imports if dep.startswith("zcatalyst-sdk-node/")} == TRANSPORT_SDK,
                       "Unreviewed SDK transport dependency.")
             if name == "sales-demo/ledger.js" and (entry in (
-                    LINKED_READER, LINKED_ENTRY, READER_ENTRY, ALIAS_HOST, ASSIGNMENT_HOST,
+                    LINKED_READER, LINKED_ENTRY, DIRECT_ENTRY, READER_ENTRY, ALIAS_HOST, ASSIGNMENT_HOST,
                     VOICE_HOST, TERMINAL_JOB, MONITOR_JOB) or PRIVATE_LOADER in sources):
                 check("join(__dirname, 'schema.sql')" in js, "Stale receipt schema dependency.")
                 pending.append(RECEIPT_SCHEMA)
@@ -512,9 +561,10 @@ def collect_sources(entry, binding, sources, allow_transport):
 
 
 def add_manifest(files, operator=False, progress=False, enrollment=False, mail_connection=False, reader=False,
-                 linked_operator=False, worker=None):
-    name, entry, _, _ = package_target(operator, progress, enrollment, mail_connection, reader, linked_operator, worker)
-    http = operator or enrollment or linked_operator or worker in MAIL_ENTRIES or worker == "demo_voice"
+                 linked_operator=False, worker=None, direct_operator=False):
+    name, entry, _, _ = package_target(operator, progress, enrollment, mail_connection, reader, linked_operator,
+                                       worker, direct_operator)
+    http = operator or enrollment or linked_operator or direct_operator or worker in MAIL_ENTRIES or worker == "demo_voice"
     kind = "advancedio" if http else "job"
     entry = entry.removesuffix("/index.js")
     raw = safe(LOCK).read_bytes().replace(b"\r\n", b"\n")
@@ -533,8 +583,9 @@ def add_manifest(files, operator=False, progress=False, enrollment=False, mail_c
 
 
 def package(files, stage, operator=False, progress=False, enrollment=False, mail_connection=False, reader=False,
-            linked_operator=False, worker=None):
-    lock = add_manifest(files, operator, progress, enrollment, mail_connection, reader, linked_operator, worker)
+            linked_operator=False, worker=None, direct_operator=False):
+    lock = add_manifest(files, operator, progress, enrollment, mail_connection, reader, linked_operator,
+                        worker, direct_operator)
     for name, content in files.items():
         path = stage / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -570,7 +621,7 @@ def package(files, stage, operator=False, progress=False, enrollment=False, mail
             path.unlink()  # Smoke-test the filtered temporary package, without binding.
     smoke = ("if (typeof require('./index') !== 'function' || "
              "typeof require('zcatalyst-sdk-node').initialize !== 'function') process.exit(1);")
-    if operator or progress or enrollment or mail_connection or reader or linked_operator or worker:
+    if operator or progress or enrollment or mail_connection or reader or linked_operator or worker or direct_operator:
         smoke += f"for (const path of {json.dumps(sorted(TRANSPORT_SDK))}) require(path);"
     if mail_connection or reader or worker in ("demo_assign_visit", "demo_call_watch", "demo_terminal_check"):
         # Both services are loaded lazily. Use the SDK's current job() method.
@@ -580,7 +631,7 @@ def package(files, stage, operator=False, progress=False, enrollment=False, mail
     if mail_connection or linked_operator or worker in VOICE_ENTRIES or worker in ("demo_assign_visit", "demo_mail_arrival"):
         smoke += ("if (typeof require('zcatalyst-sdk-node/lib/connections/connections').Connections"
                   ".prototype.getConnectionCredentials !== 'function') process.exit(1);")
-    if reader or linked_operator or worker:
+    if reader or linked_operator or worker or direct_operator:
         smoke += ("if (typeof require('zcatalyst-sdk-node/lib/zcql/zcql').ZCQL"
                   ".prototype.executeZCQLQuery !== 'function') process.exit(1);")
     run(node, "--no-global-search-paths", "--permission", "--allow-fs-read=*", "-e", smoke)
@@ -591,20 +642,21 @@ def main():
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--operator", action="store_true", help="Build demo_operator instead of the request Job.")
     target.add_argument("--linked-operator", action="store_true", help="Build demo_operator with a pinned private reader.")
+    target.add_argument("--direct-operator", action="store_true", help="Build the separate fictional visit operator.")
     target.add_argument("--worker", choices=sorted(WORKERS), help="Assemble one reviewed private Development function.")
     target.add_argument("--progress", action="store_true", help="Build the private demo_progress_check Job.")
     target.add_argument("--reader", action="store_true", help="Build a read-only check on demo_progress_check.")
     target.add_argument("--enrollment", action="store_true", help="Build the private demo_mail enrollment function.")
     target.add_argument("--mail-connection", action="store_true", help="Build only the private no-send Mail Job.")
-    parser.add_argument("--revision", action="append", help="Reviewed 40-character commit for --linked-operator only.")
+    parser.add_argument("--revision", action="append", help="Reviewed commit for the linked or direct operator.")
     parser.add_argument("--binding", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    if args.linked_operator:
+    if args.linked_operator or args.direct_operator:
         check(args.revision and len(args.revision) == 1 and re.fullmatch(r"[a-f0-9]{40}", args.revision[0]),
-              "Supply one reviewed --revision for --linked-operator.")
+              "Supply one reviewed --revision for the selected operator.")
     else:
-        check(args.revision is None, "--revision applies only to --linked-operator.")
+        check(args.revision is None, "--revision applies only to the linked or direct operator.")
     output = safe(args.output)
     check(output.is_relative_to(PRIVATE) and output.resolve().is_relative_to(PRIVATE.resolve())
           and output.parent.is_dir() and re.fullmatch(r"[\w.-]+\.zip", output.name)
@@ -615,12 +667,19 @@ def main():
     modes = (args.operator, args.progress, args.enrollment, args.mail_connection, args.reader, args.linked_operator)
     if args.worker:
         modes += (args.worker,)
+    if args.direct_operator:
+        modes += (None, True)
+        check(binding.is_relative_to(PRIVATE), "Keep the direct operator binding outside the source tree.")
     validate_binding(data, *modes)
     saved_lead = args.linked_operator and "savedLead" in data
     assisted = saved_lead and "form1HostSha256" in data["savedLead"]
     files = source_files(*modes, saved_lead=saved_lead)
-    if args.linked_operator:
+    if args.linked_operator or args.direct_operator:
         verify_worker_source(files, args.revision[0])
+    if args.direct_operator:
+        root = PRIVATE / "direct-operator"
+        display = private_source(root / "private-visit-display.js", data["displaySha256"], ("resolveDisplay",))
+        control = private_source(root / "private-visit-control.js", data["controlSha256"], ("resolveControl",))
     host = private_display_host(data["hostSha256"]) if args.linked_operator else None
     if saved_lead:
         check(binding.is_relative_to(PRIVATE), "Keep the saved Lead binding outside the source tree.")
@@ -643,6 +702,9 @@ def main():
         files[PRIVATE_HOST] = host
         binding_path = PRIVATE_SETTINGS
     else:
+        if args.direct_operator:
+            files[DIRECT_DISPLAY] = display
+            files[DIRECT_CONTROL] = control
         if host is not None:
             files[PRIVATE_DISPLAY] = host
         if saved_lead:

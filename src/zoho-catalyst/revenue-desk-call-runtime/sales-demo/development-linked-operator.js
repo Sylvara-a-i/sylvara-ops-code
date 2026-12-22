@@ -3,8 +3,6 @@
 const { isDeepStrictEqual } = require('node:util');
 const { developmentSdkReady } = require('./catalyst-insert');
 const { handle } = require('./development-operator');
-const { createDevelopmentReceiptReader } = require('./development-receipt-reader');
-const { createSavedLeadVisit } = require('./lead-saved-visit');
 const { exact } = require('./evidence');
 const { check } = require('./ledger');
 const { hash, HEX } = require('./visit-journal');
@@ -13,6 +11,16 @@ const sdk = Object.freeze({
   ready: developmentSdkReady,
   initialize: (input, options) => require('zcatalyst-sdk-node').initialize(input, options),
 });
+
+// A standalone fictional operator uses neither the legacy receipt client
+// nor saved selections. Keep both out of its startup dependency graph.
+function createDevelopmentReceiptReader(...args) {
+  return require('./development-receipt-reader').createDevelopmentReceiptReader(...args);
+}
+
+function createSavedLeadVisit(...args) {
+  return require('./lead-saved-visit').createSavedLeadVisit(...args);
+}
 
 // The reviewer computes this identifier before reserving the saved selection.
 // Replacing the private bridge must invalidate the original launch, even

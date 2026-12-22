@@ -1,0 +1,307 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { randomBytes } = require('node:crypto');
+const { readFileSync } = require('node:fs');
+const { compileFunction } = require('node:vm');
+const test = require('node:test');
+const { createCatalystEffects, TABLE } = require('../sales-demo/catalyst-effects');
+const { hash } = require('../sales-demo/visit-journal');
+const { operatorClient, post, relay } = require('./authority-fixture');
+const { fixture, pendingAssignment, sharedJournal, disputed, finalNumber } = require('./test-fixture');
+const { signingMaterial } = require('./wire-fixture');
+const { split } = require('./split-fixture');
+const { hangup } = require('./twilio');
+
+const signal = () => AbortSignal.timeout(4000);
+const unavailable = { message: 'Development call authority unavailable.' };
+
+// Keep the actual Link, carrier, authority and operator protocol. Substitute
+// only private host state, the SDK boundary, the clock and telephone I/O.
+function load(path, imports, env, now) {
+  const module = {};
+  const factory = compileFunction(readFileSync(require.resolve(path), 'utf8'),
+    ['module', 'require', 'process', 'Date']);
+  factory(module, name => Object.hasOwn(imports, name) ? imports[name] : require(name), { env }, { now });
+  return module.exports;
+}
+
+function setup(shared = { writers: new Map(), material: signingMaterial(), rows: [] }, previous) {
+  const { material, rows, writers } = shared;
+  const pending = pendingAssignment(fixture(previous ? 'b' : 'a', shared.db,
+    { material, prepared: false, ...(previous && { laterVisit: 40000, previous }) }));
+  const { f, state, offline, options } = pending;
+  const { db } = f;
+  rows.push(f.start);
+  shared.db = db;
+  shared.current = f;
+  writers.set(options.writer, offline);
+  options.reader.zcql = sharedJournal(rows);
+  state.afterWrite = () => rows.push({ ...state.assigned, ROWID: String(rows.length + 1) });
+  const mounted = {};
+  const live = split(f, mounted);
+  const { release, link, webhookSecret, timeoutMs } = live.settings;
+  const now = () => shared.current.state.at;
+  const { selector, writer, selected, source, keySecret, reader, readApproval } = options;
+  const { carrier, policy, suspendVisit, readConfirmation } = f.options;
+  const env = { X_ZOHO_CATALYST_ENVIRONMENT: 'Development', SYLVARA_DEMO_AUTHORITY: 'enabled' };
+  const sdk = { developmentSdkReady: () => !state.sdkUnavailable,
+    insertDirectVisitOnce: (target, ...args) => writers.get(target.app).insertAssignment(target, ...args) };
+  const assignment = load('./assignment', { '../sales-demo/catalyst-insert': sdk }, env, now);
+  const owner = load('./visit-owner', { './assignment': assignment }, env, now);
+  const index = load('./index', { './visit-owner': owner, './twilio-transport': {
+    createTwilioTransport({ accountSid }) {
+      assert.equal(accountSid, carrier.accountSid);
+      const { readCall, endCall } = f.voiceOptions();
+      return { readCall, endCall };
+    },
+  } }, env, now);
+  const { openDevelopmentAuthority } = load('./development-authority', { './index': index,
+    '../sales-demo/catalyst-insert': sdk,
+    '../sales-demo/catalyst-effects': {
+      TABLE, createCatalystEffects(settings, insert, checkHost) {
+        assert.equal(insert, undefined);
+        return createCatalystEffects(settings, async (target, row, beforeWrite) => {
+          state.beforeEffect?.();
+          assert.equal(beforeWrite(), true);
+          return db.insert(db.options.writer, row);
+        }, checkHost);
+      },
+    },
+  }, env, now);
+  writer.authenticateRequest = assert.fail;
+  const effectWriter = { ...db.options.writer.app, authenticateRequest: assert.fail,
+    datastore: assert.fail, credential: { ...writer.credential } };
+  const effectAuditor = { ...db.options.auditor, credential: { ...reader.credential } };
+  const operatorLink = { url: 'https://authority.example.invalid/operator', credential: randomBytes(32).toString('hex') };
+  const target = Object.freeze({ ...operatorLink, release, selector: Object.freeze({ ...selector }) });
+  const key = () => ({ keySid: 'SK' + randomBytes(16).toString('hex'), secret: randomBytes(24).toString('hex') });
+  const initial = { selector, release, source, selected, keySecret, carrier, policy, timeoutMs, link, operatorLink,
+    keys: { reader: key(), controller: key() }, assignmentWriter: writer, effectWriter, effectAuditor, reader,
+    webhookSecret, readApproval, readConfirmation, suspendVisit };
+  const config = { enabled: true, projectId: selector.projectId, previousRelease: null };
+  const open = (patch = {}, changes = {}, external = signal()) =>
+    openDevelopmentAuthority({ ...config, initial: Object.freeze({ ...initial, ...patch }), ...changes }, external);
+  function connect(host, operator = target) {
+    const { carrier, control } = host.endpoints;
+    mounted.line = { handle: relay(carrier), controlHandle: relay(control) };
+    const client = operatorClient(host.endpoints.operator, Object.freeze({ ...target, ...operator }), now, timeoutMs);
+    return { link: () => client.assign(target.selector, signal()), stop: () => client.stop(target.selector, signal()) };
+  }
+  function next() {
+    const close = { ROWID: String(rows.length + 1), EVENT_KIND: 'visit', OPERATION_KEY: f.start.REVISION_KEY,
+      CONTENT: JSON.stringify({ operator: f.scope.operator, at: state.at + 5, visit: null }) };
+    close.REVISION_KEY = hash(JSON.stringify(['visit', close.OPERATION_KEY, close.CONTENT]));
+    rows.push(close);
+    return setup(shared, close.REVISION_KEY);
+  }
+  return { pending, initial, live, state, db, env, open, connect, next };
+}
+
+test('the private authority is dark by default and refuses runtime, scope and release mismatches before a write', async () => {
+  const { open, env, state, db, initial } = setup();
+  assert.equal(await open({}, { enabled: false }), undefined);
+  for (const flag of [undefined, 'ENABLED', 'true']) {
+    env.SYLVARA_DEMO_AUTHORITY = flag;
+    assert.equal(await open(), undefined);
+  }
+  env.SYLVARA_DEMO_AUTHORITY = 'enabled';
+  for (const [name, value] of Object.entries({ X_ZOHO_CATALYST_ENVIRONMENT: 'Production',
+    ZC_LOG_LVL: 'DEBUG', X_ZOHO_CATALYST_IS_LOCAL: 'true', DEBUG: 'true' })) {
+    const original = env[name];
+    env[name] = value;
+    await assert.rejects(open(), unavailable);
+    env[name] = original;
+  }
+  state.sdkUnavailable = true;
+  await assert.rejects(open(), unavailable);
+  state.sdkUnavailable = false;
+  await assert.rejects(open({}, {}, AbortSignal.abort()), unavailable);
+  for (const params of [{ projectId: '102' }, { previousRelease: initial.release }, { previousRelease: undefined },
+    { previousRelease: '9'.repeat(64) }, { initial }, { extra: true }]) await assert.rejects(open({}, params), unavailable);
+  for (const patch of [{ release: '1'.repeat(64) }, { timeoutMs: 5001 }, { submit: assert.fail },
+    { readConfirmation: initial.readApproval }, { effectWriter: initial.assignmentWriter },
+    { effectWriter: { ...initial.effectWriter, credential: initial.assignmentWriter.credential } },
+    { assignmentWriter: { ...initial.assignmentWriter, config: Object.freeze({ projectId: '102', environment: 'Development' }) } },
+    { effectAuditor: { ...initial.effectAuditor, credential: initial.reader.credential } },
+    { reader: { ...initial.reader, credential: initial.assignmentWriter.credential } },
+    { keys: { ...initial.keys, extra: true } }, { operatorLink: { ...initial.operatorLink, credential: initial.link.credential } },
+    { operatorLink: { ...initial.operatorLink, url: initial.link.url + '/nested' } }]) {
+    await assert.rejects(open(patch), unavailable);
+  }
+  assert.equal(db.rows.size, 0);
+  assert.equal(state.assigned, null);
+});
+
+test('a cold host only reads the exact saved channels, even after closure when the original Stop still matters', async () => {
+  const { open, initial, state, connect, pending, db } = setup();
+  const host = await open();
+  assert.deepEqual(Object.keys(host).sort(), ['advance', 'endpoints']);
+  assert.equal(db.rows.size, 0);
+  assert.equal(await connect(host).link(), 'prepared');
+  const count = db.rows.size;
+  assert.equal(await connect(await open()).link(), 'verified');
+  assert.equal(pending.inserts.length, 1);
+  assert.equal(db.rows.size, count);
+  for (const name of ['link', 'operatorLink']) {
+    for (const change of [{ url: 'https://authority.example.invalid/other' },
+      { credential: randomBytes(32).toString('hex') }]) {
+      await assert.rejects(open({ [name]: { ...initial[name], ...change } }), unavailable);
+    }
+  }
+  await assert.rejects(open({}, { previousRelease: '3'.repeat(64) }), unavailable);
+  assert.equal(await host.advance(initial.release, Object.freeze(initial), signal()), 'held');
+  state.active = false;
+  state.approval = false;
+  const cold = connect(await open());
+  assert.equal(await cold.link(), 'held');
+  assert.equal(await cold.stop(), 'restoration_pending');
+  assert.equal(await pending.journal.read('revoked', pending.permit), true);
+  assert.equal(state.messages.length, 0);
+});
+
+test('the three mounted listeners serve the same signed release and a cold Stop contains it', async () => {
+  const { open, connect, live, state, pending } = setup();
+  const host = await open();
+  const { link } = connect(host);
+  const { f, dial, screen, incoming, render } = live;
+  assert.equal(await (await post(host.endpoints.carrier, f.twilio('inbound'))).text(), hangup);
+  assert.equal(await link(), 'prepared');
+  await dial();
+  assert.equal((await incoming(render())).status, 204);
+  await screen();
+  assert.equal(state.requests.length, 1);
+  const after = connect(await open());
+  assert.equal(await after.stop(), 'restoration_pending');
+  assert.equal(await pending.journal.read('revoked', pending.permit), true);
+  assert.equal(state.end.length, 1);
+  assert.equal(state.messages.length, 0);
+});
+
+for (const field of ['link', 'operatorLink']) {
+  for (const action of ['stop', 'take carrier traffic', 'admit']) {
+    test('a pre-Link replica with a different ' + field + ' cannot ' + action + ' for the selected visit', async () => {
+      const { open, connect, initial, state, pending, live } = setup();
+      const changed = { ...initial, [field]: { ...initial[field], credential: randomBytes(32).toString('hex') } };
+      const [a, b] = await Promise.all([open(), open(changed)]);
+      const owner = connect(a);
+      const loser = connect(b, changed.operatorLink);
+      assert.equal(await owner.link(), 'prepared');
+      assert.equal(await loser.link(), 'held');
+      if (action === 'stop') assert.equal(await loser.stop(), 'stop_unconfirmed');
+      if (action === 'take carrier traffic') {
+        assert.equal(await (await post(b.endpoints.carrier, live.f.twilio('inbound'))).text(), hangup);
+      }
+      if (action === 'admit') {
+        connect(a);
+        await live.dial();
+        connect(b, changed.operatorLink);
+        await live.incoming(live.render({ link: changed.link }));
+        assert.equal(state.requests.length, 0);
+      }
+      assert.equal(state.suspended, undefined);
+      assert.equal(await pending.journal.read('revoked', pending.permit), null);
+      assert.equal(pending.inserts.length, 1);
+      assert.equal(await owner.stop(), 'restoration_pending');
+    });
+  }
+}
+
+test('simultaneous channel claims and a lost write reply leave one Link and only its winner can resume', async () => {
+  const { open, connect, initial, pending, db } = setup();
+  const rival = { ...initial, operatorLink: { ...initial.operatorLink, credential: randomBytes(32).toString('hex') } };
+  const selections = [initial, rival];
+  const hosts = await Promise.all(selections.map(value => open(value)));
+  const clients = hosts.map((host, index) => connect(host, selections[index].operatorLink));
+  db.state.lose = true;
+  const outcomes = await Promise.all(clients.map(client => client.link()));
+  assert.deepEqual(outcomes.slice().sort(), ['held', 'prepared']);
+  const winner = outcomes.indexOf('prepared');
+  const loser = 1 - winner;
+  assert.equal(await clients[loser].stop(), 'stop_unconfirmed');
+  assert.equal(await pending.journal.read('revoked', pending.permit), null);
+  await assert.rejects(open(selections[loser]), unavailable);
+  const cold = connect(await open(selections[winner]), selections[winner].operatorLink);
+  const writes = db.state.attempts.length;
+  assert.equal(await cold.link(), 'verified');
+  assert.equal(db.state.attempts.length, writes);
+  assert.equal(pending.inserts.length, 1);
+  assert.equal(await cold.stop(), 'restoration_pending');
+});
+
+test('credential loss during an SDK login vetoes both an effect and a subsequent Link write', async () => {
+  for (const role of ['reader', 'effectAuditor', 'assignmentWriter', 'effectWriter']) {
+    for (const stage of ['beforeEffect', 'beforeWrite']) {
+      const { open, connect, initial, state, db, pending } = setup();
+      const client = connect(await open());
+      state[stage] = () => { initial[role].credential = { ...initial[role].credential }; };
+      assert.equal(await client.link(), 'held', role + ' ' + stage);
+      assert.equal(pending.inserts.length, 0);
+      assert.equal(db.rows.size, stage === 'beforeEffect' ? 0 : 2);
+      assert.equal(state.assigned, null);
+    }
+  }
+});
+
+test('one corrected request survives cold readback and the approved successor uses the original listeners', async () => {
+  const first = setup();
+  const { pending, initial, live, state } = first;
+  const host = await first.open();
+  const original = first.connect(host);
+  assert.equal(await original.link(), 'prepared');
+  await live.dial();
+  assert.equal((await live.incoming(live.render())).status, 204);
+  await live.screen();
+  state.at += 3000;
+  const { f } = live;
+  assert.equal(await f.tool(1, false, { callback_number: disputed, callback_confirmed: false }), 'received');
+  state.at += 7000;
+  assert.equal(await f.tool(2, true), 'received');
+  state.at += 10000;
+  state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '32' };
+  state.child = { ...state.completed, duration: '20' };
+  assert.equal(await f.close(), 'closed');
+  await live.carrier('closed', { CallStatus: 'completed', CallDuration: '32' });
+  await live.carrier('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
+  assert.equal(await live.authority().settle(), 'stored');
+  assert.equal(await f.dispatch(), 'accepted');
+  assert.equal(await f.dispatch(), 'replay');
+  await f.receive();
+  const { request, delivery } = await f.read();
+  assert.equal(request.callbackNumber, finalNumber);
+  assert.equal(delivery.sylvaraObservedAt, state.at);
+  assert.equal(state.messages.length, 1);
+  assert.equal(pending.inserts.length, 1);
+  assert.equal(await original.stop(), 'restoration_pending');
+  const second = first.next();
+  const successor = Object.freeze(second.initial);
+  await assert.rejects(second.open(), unavailable);
+  await assert.rejects(second.open({}, { previousRelease: initial.release }), unavailable);
+  assert.equal(await host.advance(successor.release, successor, signal()), 'held');
+  assert.equal(await host.advance(initial.release, successor, signal()), 'selected');
+  const claimed = await second.open({}, { previousRelease: initial.release });
+  assert.equal(await second.connect(claimed).link(), 'held');
+  assert.equal(second.pending.inserts.length, 0);
+  assert.equal(await second.connect(host).link(), 'prepared');
+  assert.equal(await original.stop(), 'stop_unconfirmed');
+  const cold = await second.open({}, { previousRelease: initial.release });
+  assert.equal(await second.connect(cold).link(), 'verified');
+  assert.equal(await second.connect(cold).stop(), 'restoration_pending');
+  assert.equal(second.pending.inserts.length, 1);
+  assert.equal(second.state.messages.length, 0);
+  assert.equal(f.count('request'), 1);
+  assert.equal(f.count('notification'), 1);
+});
+
+test('a broken private reader prevents new work but preserves independent suspension and readback', async () => {
+  const { open, connect, initial, state, db } = setup();
+  const client = connect(await open());
+  assert.equal(await client.link(), 'prepared');
+  initial.effectAuditor.credential.strictScope = false;
+  const count = db.rows.size;
+  assert.equal(await client.link(), 'held');
+  assert.equal(await client.stop(), 'restoration_pending');
+  assert.equal(state.suspended, true);
+  assert.equal(db.rows.size, count);
+  assert.equal(state.end.length + state.messages.length, 0);
+});

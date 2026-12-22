@@ -1,14 +1,9 @@
 'use strict';
 
-const { isDeepStrictEqual: same } = require('node:util');
 const { check } = require('../sales-demo/ledger');
-const { bounded } = require('../launch-catch-handoff');
-const { createDirectDelivery } = require('../sales-demo/direct-delivery');
-const { linkFor } = require('../sales-demo/tablet-binding');
-const { directVisit, deliveryVisit, createVisitGuard } = require('./visit');
-const { createJournal } = require('./journal');
-const { createCarrier } = require('./carrier');
-const { createIntake } = require('./intake');
+const { exact } = require('../sales-demo/evidence');
+const { directVisit } = require('./visit');
+const { context, deliveryContext, createVisitDisplay } = require('./visit-context');
 const { webhookKey } = require('./openai-protocol');
 const { createSupervision } = require('./supervision');
 const { verifyIncoming, createOpenAISession } = require('./openai-session');
@@ -21,33 +16,6 @@ const bindings = new WeakMap();
 function bind(role, release, operations, routing, settleAfterDisconnect, waitForEnd) {
   bindings.set(operations, { role, release, routing, settleAfterDisconnect, waitForEnd });
   return Object.freeze(operations);
-}
-
-function context(options, visit) {
-  const { effects, keySecret, timeoutMs, now } = options;
-  const journal = createJournal({ effects, keySecret, release: visit.release });
-  const guard = createVisitGuard({ ...options, visit, journal });
-  const carrier = createCarrier({ ...options, visit, journal, guard });
-  const intake = createIntake({ ...options, visit, journal, guard, carrier });
-
-  async function within(action, fallback, external) {
-    // Only a read-only wait can span the carrier's final action. Command,
-    // storage and delivery budgets, Job expiry and visit expiry stay fixed.
-    const budget = action === intake.awaitClosure ? timeoutMs + 5000 : timeoutMs;
-    const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(budget), ...(external ? [external] : [])]);
-    try {
-      return await bounded(async () => {
-        signal.throwIfAborted();
-        const result = await action(signal);
-        signal.throwIfAborted();
-        return result;
-      }, budget);
-    } catch {
-      return fallback;
-    } finally { controller.abort(); }
-  }
-  return Object.freeze({ visit, journal, guard, carrier, intake, within, timeoutMs, now });
 }
 
 /**
@@ -177,6 +145,17 @@ function isVisitOwner(owner) {
   return bindings.get(owner)?.role === 'owner';
 }
 
+// Only the split call authority can receive private operator actions. An
+// operator grant has a distinct URL and credential, even on a shared host.
+function createVisitControl(options = {}, dependencies) {
+  if (options.enabled !== true) return undefined;
+  exact(options, ['enabled', 'assignment', 'voice', 'link']);
+  const { assignment, voice, link } = options;
+  // A one-off receiver has no predecessor proof and cannot admit a successor.
+  const initial = { assignment, voice, operatorLink: link };
+  return createDemoLine({ enabled: true, initial }, dependencies).operatorHandle;
+}
+
 function createDemoLine(options, dependencies) {
   const line = require('./demo-line').createDemoLine(options, entry => {
     const snapshot = { ...entry };
@@ -187,7 +166,19 @@ function createDemoLine(options, dependencies) {
     return { ...target, owner, voice };
   });
   if (line) bindings.set(line.owner, { role: 'owner' });
+  if (line?.operatorHandle) {
+    // Pin the first worker's listener budgets and canonical addresses. A
+    // successful advance already requires the same three URLs on its successor.
+    const { voice, operatorLink } = options.initial;
+    const { scope, routing, channel } = bindings.get(voice).line;
+    bindings.set(line, { endpoints: Object.freeze({ carrier: routing.base, control: channel,
+      operator: operatorLink.url, timeoutMs: scope.timeoutMs, operatorTimeoutMs: operatorLink.timeoutMs }) });
+  }
   return line;
+}
+
+function createAuthorityEndpoints(options) {
+  return require('./authority-endpoints').createAuthorityEndpoints(options, line => bindings.get(line)?.endpoints);
 }
 
 /**
@@ -206,17 +197,11 @@ function createVisitAnalytics(options = {}, dependencies) {
 
 function deliveryRole(options, dependencies, analytics) {
   if (options.enabled !== true) return undefined;
-  for (const name of ['carrier', 'policy', 'transport', 'webhookSecret', 'readCall', 'endCall']) {
-    check(!Object.hasOwn(options, name));
-  }
-  const { effects, keySecret, mailFrom, qaMailbox, submit, authenticateArrival, readInbox, origin } = options;
+  const { submit, authenticateArrival, readInbox } = options;
   if (analytics) check(!submit && !authenticateArrival && !readInbox);
-  const { visit, intake, guard, carrier, within, timeoutMs, now } = context(options, deliveryVisit(options));
-  const { selection, plan, mode } = visit;
-  const settings = { enabled: true, effects, keySecret, mailFrom, qaMailbox, timeoutMs, now, mode,
-    confirmCurrent: intake.confirmCurrent, ...(submit && { submit }), ...(readInbox && { readInbox }),
-    ...(authenticateArrival && { authenticateArrival }), ...(origin !== undefined && { origin }) };
-  const worker = createDirectDelivery(settings, dependencies);
+  else if (!submit && !authenticateArrival && !readInbox) return createVisitDisplay(options, dependencies);
+  const { visit, intake, guard, within, worker } = deliveryContext(options, dependencies);
+  const { plan } = visit;
   if (analytics) {
     const { projectDirectDemo } = require('../sales-demo/analytics-projection');
     return Object.freeze({ readAnalytics: () => within(async signal => {
@@ -238,37 +223,6 @@ function deliveryRole(options, dependencies, analytics) {
     receive: (raw, headers, external) => within(signal => worker.receive(plan,
       async inner => (await intake.stored(inner)).row, raw, headers, signal), null, external),
   });
-  async function readResult(scope, link, external, checkInbox = false) {
-    function matches() {
-      check(['projectId', 'operator', 'revision'].every(k => scope[k] === selection[k])
-        && same(link, JSON.parse(linkFor(scope, plan, keySecret).CONTENT)));
-    }
-    return within(async signal => {
-      check(checkInbox === false);
-      matches();
-      const pending = await intake.waiting(signal);
-      if (pending) {
-        matches();
-        await guard.verify(signal);
-        return Object.freeze({ revision: selection.revision, linkedUntil: plan.route.expiresAt, ...pending });
-      }
-      const { row } = await intake.stored(signal);
-      const projection = await worker.read(plan, row, signal);
-      matches();
-      return Object.freeze({ ...projection, revision: selection.revision });
-    }, null, external);
-  }
-  readResult.requireCurrent = () => guard.current(AbortSignal.timeout(timeoutMs));
-  // The tablet's final link and operator journal lookups can outlive Stop.
-  readResult.recheck = (external, original) => within(async signal => {
-    check(original?.revision === selection.revision);
-    if (original.request) return worker.read.recheck(original.request, signal);
-    // Never turn a changed request, refusal or hangup into a new waiting
-    // state during a slow tablet read.
-    const pending = await intake.waiting(signal);
-    return pending !== null && same(original, { revision: selection.revision, linkedUntil: plan.route.expiresAt, ...pending });
-  }, false, external);
-  return Object.freeze({ readResult: Object.freeze(readResult) });
 }
 
 // One private invocation for either completion order or an explicit cold
@@ -302,5 +256,6 @@ function createDirectTerminalJob(options = {}, keys, offline) {
   return require('./terminal-job').terminalJob(options, keys, offline, context, bindings.get(options.notification));
 }
 
-module.exports = { createDirectVoice, createDirectHost, createDirectService, createDemoLine, createDirectTerminalJob, createVisitDelivery,
-  createVisitAnalytics, createVisitReconciler, createVisitOwner, isVisitOwner };
+module.exports = { createDirectVoice, createDirectHost, createDirectService, createDemoLine, createAuthorityEndpoints,
+  createDirectTerminalJob, createVisitDelivery,
+  createVisitAnalytics, createVisitReconciler, createVisitOwner, createVisitControl, isVisitOwner };

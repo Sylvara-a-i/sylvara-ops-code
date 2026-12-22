@@ -5,69 +5,104 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex,nofollow">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'self'; style-src 'sha256-+vjNAEWAagv7pc8NBCN+Th8Jf0bgon8JseCG6SrwQyQ='; script-src 'sha256-B2CZjiziaRIzlzlBEm29TvGNOLq8RwOczE9IsyUnnik='">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'self'; style-src 'sha256-X7c5l0wxoWQnmhkxFLmAWkS4IrrtpfzMWtxHhlAHMLU='; script-src 'sha256-3ePwsXTq8d9bQurlZuI5jXjFuZpy8N2xSExNy7AAOWE='">
   <title>Sylvara Revenue Desk</title>
   <style>
-    body { margin: 0; color: #122f44; background: #f2f6f6; font: 17px/1.5 -apple-system, system-ui, sans-serif }
-    main { max-width: 26rem; margin: 12vh auto; padding: 1.5rem }
-    strong { color: #08685e }
-    h1 { margin: .4rem 0; line-height: 1.2 }
-    p { color: #466073; min-height: 3em }
-    a, button { border: 0; border-radius: .7rem; padding: .8rem 1rem; font: inherit; font-weight: 600; cursor: pointer }
-    a { display: inline-block; color: white; background: #08685e; text-decoration: none }
-    button { color: #08685e; background: transparent }
-    button:disabled { color: #466073; cursor: wait }
+    * { box-sizing: border-box }
+    body { margin: 0; color: #122f44; background: #f2f6f6; font: 1.125rem/1.45 -apple-system, system-ui, sans-serif }
+    main { max-width: 37rem; margin: clamp(1rem, 8vh, 5rem) auto; padding: 0 1rem; overflow-wrap: anywhere }
+    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem }
+    strong, a { color: #08685e }
+    a { display: inline-block; padding: .8rem .5rem; font-weight: 600; text-underline-offset: .2em }
+    section { margin-top: .75rem; padding: clamp(1rem, 5vw, 2rem); border: 1px solid #d7e4e4; border-radius: 1.25rem; background: white }
+    h1 { margin: 0; font-size: clamp(1.75rem, 6vw, 2.25rem); line-height: 1.15; letter-spacing: -.025em }
+    p { color: #415e70; margin: .5rem 0 0 }
+    button { display: block; width: 100%; min-height: 3.25rem; margin-top: 1.5rem; padding: .75rem;
+      font: inherit; font-weight: 600; border: 2px solid #08685e; border-radius: .8rem;
+      color: white; background: #08685e; cursor: pointer; overflow-wrap: anywhere }
+    #practice { color: #08685e; background: white }
+    button:disabled, #practice:disabled { color: #415e70; background: #edf3f3; border-color: #c6d6d8; cursor: wait }
+    button + p { font-size: 1rem }
+    #message { margin: 1rem .25rem; font-weight: 500 }
     :focus-visible { outline: 3px solid #a74c07; outline-offset: 4px }
   </style>
 </head>
 <body>
   <main>
-    <strong>Sylvara · Development</strong>
-    <h1>Revenue Desk</h1>
-    <p id="message" role="status">Sign in to open your private operator page.</p>
-    <a href="/__catalyst/auth/login">Sign in</a>
-    <button id="retry" type="button" hidden>Try again</button>
+    <header>
+      <strong>Sylvara · Development</strong>
+      <a id="login" href="/__catalyst/auth/login">Sign in</a>
+    </header>
+    <section aria-labelledby="title">
+      <h1 id="title">Revenue Desk</h1>
+      <p>Returning to a visit? Choose the same option you used to start it.</p>
+      <button id="direct" type="button" aria-describedby="direct-note" disabled>Direct visit</button>
+      <p id="direct-note">For a visit with an approved test line.</p>
+      <button id="practice" type="button" aria-describedby="practice-note" disabled>Practice</button>
+      <p id="practice-note">Rehearse the setup and view the sample report.</p>
+    </section>
+    <p id="message" role="status">Use your invited account in this browser.</p>
+    <noscript>Enable JavaScript to choose a visit.</noscript>
   </main>
   <script>
     'use strict';
-    const prepare = '/server/demo_operator/prepare';
-    const access = '/server/demo_operator/sample';
     const message = document.getElementById('message');
-    const retry = document.getElementById('retry');
-    async function checkAccess() {
-      if (retry.disabled) return;
-      retry.disabled = true;
+    const direct = document.getElementById('direct');
+    const practice = document.getElementById('practice');
+    const initial = message.textContent;
+    let current;
+
+    function reset(text = initial) {
+      if (current) {
+        clearTimeout(current.timer);
+        current.controller.abort();
+        current = undefined;
+      }
+      direct.disabled = practice.disabled = false;
+      message.textContent = text;
+    }
+
+    async function checkAccess(choice) {
+      if (current || document.hidden || (choice !== direct && choice !== practice)) return;
+      const base = choice === direct ? '/server/demo_direct_operator' : '/server/demo_operator';
+      const access = base + '/sample';
+      const attempt = { controller: new AbortController() };
+      current = attempt;
+      direct.disabled = practice.disabled = true;
       message.textContent = 'Checking your access…';
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 6000);
+      attempt.timer = setTimeout(() => {
+        if (current === attempt) reset('The access check timed out. Choose your visit again.');
+      }, 6000);
       try {
-        // The sample authenticates the operator without opening a visit.
         const response = await fetch(access, { method: 'GET', mode: 'same-origin', credentials: 'same-origin',
-          cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer', signal: controller.signal });
+          cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer', signal: attempt.controller.signal });
         response.body?.cancel().catch(() => {});
-        controller.signal.throwIfAborted();
+        // A response can arrive after Back or a new, unrelated selection.
+        if (current !== attempt) return;
         if (response.status === 200 && response.url === location.origin + access && response.redirected === false
           && response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'text/html') {
+          clearTimeout(attempt.timer);
           message.textContent = 'Opening Revenue Desk…';
-          location.replace(prepare);
+          location.replace(base + '/prepare');
         } else if (response.status === 401) {
-          message.textContent = 'Sign in with your Sylvara account in this browser.';
+          reset('Sign in with your Sylvara account, then choose your visit again.');
         } else if (response.status === 403) {
-          message.textContent = 'Access was denied. Use your approved operator account.';
+          reset('Access was denied. Use your approved operator account.');
         } else {
-          message.textContent = 'Revenue Desk is unavailable. Try again shortly.';
+          reset('This option is unavailable. Check the setup before continuing.');
         }
       } catch {
-        message.textContent = controller.signal.aborted ? 'The access check timed out. Try again.'
-          : 'Couldn’t check access. Check your connection or sign in again.';
-      } finally {
-        clearTimeout(timer);
-        retry.disabled = false;
+        if (current === attempt) reset('Couldn’t check access. Check your connection or sign in again.');
       }
     }
-    retry.hidden = false;
-    retry.addEventListener('click', checkAccess);
-    checkAccess();
+
+    direct.addEventListener('click', () => checkAccess(direct));
+    practice.addEventListener('click', () => checkAccess(practice));
+    document.getElementById('login').addEventListener('click', () => reset());
+    document.addEventListener('visibilitychange', () => { if (document.hidden) reset(); });
+    window.addEventListener('pagehide', () => reset());
+    window.addEventListener('pageshow', event => { if (event.persisted) reset(); });
+    reset();
   </script>
 </body>
 </html>

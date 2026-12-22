@@ -99,7 +99,7 @@ async function boundedInsert({ bounded, insert, target, row, timeoutMs, requireC
 // Both private writers and the operator pin their table and exact row shape
 // at module load. No caller input can select the destination or columns.
 function tableInsert(name, columns, accepts) {
-  if (!['DemoOperatorEventsV1', 'DemoVoiceEffectsV1', 'DemoMailEnrollmentV1'].includes(name)) {
+  if (!['DemoOperatorEventsV1', 'DemoDirectVisitsV1', 'DemoVoiceEffectsV1', 'DemoMailEnrollmentV1'].includes(name)) {
     throw new Error('Invalid Development table.');
   }
   const fields = Object.freeze([...columns]);
@@ -163,7 +163,7 @@ async function send(requester, name, row, beforeWrite) {
 
 const digest = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 const journalColumns = ['OPERATION_KEY', 'REVISION_KEY', 'EVENT_KIND', 'CONTENT'];
-const insertOperatorOnce = tableInsert('DemoOperatorEventsV1', journalColumns, (row, app) => {
+function journalRow(row, app) {
   // Catalyst 3.4.0 ignores request-level scope switches for the strict
   // admin app. Never let a default, switchable or end-user app write here.
   if (app.credential?.strictScope !== true || app.credential.getCurrentUser() !== 'admin'
@@ -190,6 +190,9 @@ const insertOperatorOnce = tableInsert('DemoOperatorEventsV1', journalColumns, (
     && (source === undefined || (visit && ['isolated', 'selected'].includes(source)))
     && row.CONTENT === JSON.stringify({ operator, at, id, visit, setupMs, source })
     && row.REVISION_KEY === digest(['visit', row.OPERATION_KEY, row.CONTENT]);
-});
+}
 
-module.exports = { boundedInsert, developmentSdkReady, insertOperatorOnce, tableInsert };
+const insertOperatorOnce = tableInsert('DemoOperatorEventsV1', journalColumns, journalRow);
+const insertDirectVisitOnce = tableInsert('DemoDirectVisitsV1', journalColumns, journalRow);
+
+module.exports = { boundedInsert, developmentSdkReady, insertOperatorOnce, insertDirectVisitOnce, tableInsert };

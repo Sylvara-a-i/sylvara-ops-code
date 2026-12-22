@@ -1,0 +1,94 @@
+'use strict';
+
+const { isDeepStrictEqual: same } = require('node:util');
+const { check } = require('../sales-demo/ledger');
+const { bounded } = require('../launch-catch-handoff');
+const { createDirectDelivery } = require('../sales-demo/direct-delivery');
+const { linkFor } = require('../sales-demo/tablet-binding');
+const { deliveryVisit, createVisitGuard } = require('./visit');
+const { createJournal } = require('./journal');
+const { createCarrier } = require('./carrier');
+const { createIntake } = require('./intake');
+
+function context(options, visit) {
+  const { effects, keySecret, timeoutMs, now } = options;
+  const journal = createJournal({ effects, keySecret, release: visit.release });
+  const guard = createVisitGuard({ ...options, visit, journal });
+  const carrier = createCarrier({ ...options, visit, journal, guard });
+  const intake = createIntake({ ...options, visit, journal, guard, carrier });
+
+  async function within(action, fallback, external) {
+    // Only a read-only wait can span the carrier's final action. Command,
+    // storage and delivery budgets, Job expiry and visit expiry stay fixed.
+    const budget = action === intake.awaitClosure ? timeoutMs + 5000 : timeoutMs;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(budget), ...(external ? [external] : [])]);
+    try {
+      return await bounded(async () => {
+        signal.throwIfAborted();
+        const result = await action(signal);
+        signal.throwIfAborted();
+        return result;
+      }, budget);
+    } catch {
+      return fallback;
+    } finally { controller.abort(); }
+  }
+  return Object.freeze({ visit, journal, guard, carrier, intake, within, timeoutMs, now });
+}
+
+// One preparation path for the reader, notification and reconciliation
+// roles. The operator package never needs to import a voice transport.
+function deliveryContext(options, dependencies) {
+  for (const name of ['carrier', 'policy', 'transport', 'webhookSecret', 'readCall', 'endCall']) {
+    check(!Object.hasOwn(options, name));
+  }
+  const { effects, keySecret, mailFrom, qaMailbox, submit, authenticateArrival, readInbox, origin } = options;
+  const { visit, intake, guard, within, timeoutMs, now } = context(options, deliveryVisit(options));
+  const { mode } = visit;
+  const settings = { enabled: true, effects, keySecret, mailFrom, qaMailbox, timeoutMs, now, mode,
+    confirmCurrent: intake.confirmCurrent, ...(submit && { submit }), ...(readInbox && { readInbox }),
+    ...(authenticateArrival && { authenticateArrival }), ...(origin !== undefined && { origin }) };
+  const worker = createDirectDelivery(settings, dependencies);
+  return { visit, intake, guard, within, timeoutMs, keySecret, worker };
+}
+
+function createVisitDisplay(options = {}, dependencies) {
+  if (options.enabled !== true) return undefined;
+  check(!options.submit && !options.authenticateArrival && !options.readInbox);
+  const { visit, intake, guard, within, timeoutMs, keySecret, worker } = deliveryContext(options, dependencies);
+  const { selection, plan } = visit;
+  async function readResult(scope, link, external, checkInbox = false) {
+    function matches() {
+      check(['projectId', 'operator', 'revision'].every(k => scope[k] === selection[k])
+        && same(link, JSON.parse(linkFor(scope, plan, keySecret).CONTENT)));
+    }
+    return within(async signal => {
+      check(checkInbox === false);
+      matches();
+      const pending = await intake.waiting(signal);
+      if (pending) {
+        matches();
+        await guard.verify(signal);
+        return Object.freeze({ revision: selection.revision, linkedUntil: plan.route.expiresAt, ...pending });
+      }
+      const { row } = await intake.stored(signal);
+      const projection = await worker.read(plan, row, signal);
+      matches();
+      return Object.freeze({ ...projection, revision: selection.revision });
+    }, null, external);
+  }
+  readResult.requireCurrent = () => guard.current(AbortSignal.timeout(timeoutMs));
+  // The tablet's final link and operator journal lookups can outlive Stop.
+  readResult.recheck = (external, original) => within(async signal => {
+    check(original?.revision === selection.revision);
+    if (original.request) return worker.read.recheck(original.request, signal);
+    // Never turn a changed request, refusal or hangup into a new waiting
+    // state during a slow tablet read.
+    const pending = await intake.waiting(signal);
+    return pending !== null && same(original, { revision: selection.revision, linkedUntil: plan.route.expiresAt, ...pending });
+  }, false, external);
+  return Object.freeze({ readResult: Object.freeze(readResult) });
+}
+
+module.exports = { context, deliveryContext, createVisitDisplay };

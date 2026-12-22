@@ -581,8 +581,9 @@ class DevelopmentBuildTests(unittest.TestCase):
         """
         self.smoke_library(files, script)
 
-    def test_only_linked_builds_require_one_reviewed_revision(self):
-        for target, revisions in (("--operator", ["a" * 40]), ("--linked-operator", []),
+    def test_linked_and_direct_builds_require_one_reviewed_revision(self):
+        for target, revisions in (("--operator", ["a" * 40]), ("--linked-operator", []), ("--direct-operator", []),
+                                  ("--direct-operator", ["main"]), ("--direct-operator", ["a" * 40, "b" * 40]),
                                   ("--linked-operator", ["main"]), ("--linked-operator", ["a" * 39]),
                                   ("--linked-operator", ["a" * 40, "b" * 40])):
             args = ["builder", target, "--binding", "unused.json", "--output", "unused.zip"]
@@ -625,6 +626,78 @@ class DevelopmentBuildTests(unittest.TestCase):
             originals[navigation] = originals[navigation].replace(original, b"require('./other')")
             with self.assertRaisesRegex(SystemExit, "Stale Form 1"):
                 verify(files)
+
+    def test_direct_operator_is_a_separate_inert_build_without_a_voice_or_mail_transport(self):
+        operator = {"target": builder.DIRECT_OPERATOR, "origin": OPERATOR["origin"], "projectId": JOB["projectId"],
+                    "operatorDigest": OPERATOR["operatorDigest"], "operatorSubjectDigest": "b" * 64}
+        display = b"module.exports = Object.freeze({ resolveDisplay() { throw Error('unavailable'); } });"
+        control = b"module.exports = Object.freeze({ resolveControl() { throw Error('unavailable'); } });"
+        binding = {"operator": operator, "displaySha256": hashlib.sha256(display).hexdigest(),
+                   "controlSha256": hashlib.sha256(control).hexdigest()}
+        for changed in (OPERATOR, dict(operator, target=builder.OPERATOR), dict(operator, origin="https://example.invalid"),
+                        dict(operator, operatorSubjectDigest=operator["operatorDigest"]), dict(operator, job=JOB)):
+            with self.assertRaises(SystemExit):
+                builder.validate_binding(dict(binding, operator=changed), direct_operator=True)
+        for bad in (dict(binding, savedLead={}), dict(binding, controlSha256=binding["displaySha256"])):
+            with self.assertRaises(SystemExit):
+                builder.validate_binding(bad, direct_operator=True)
+        for mode in ({"operator": True}, {"linked_operator": True}, {"worker": "demo_voice"}):
+            with self.assertRaises(SystemExit):
+                builder.source_files(**mode, direct_operator=True)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            private = root / "direct-operator"
+            private.mkdir()
+            source, output = root / "binding.json", root / "test.zip"
+            source.write_bytes(builder.encode(binding))
+            args = ["builder", "--direct-operator", "--revision", "c" * 40, "--binding", str(source),
+                    "--output", str(output)]
+
+            def manifest(files, stage, *modes):
+                self.assertEqual(files.keys(), builder.DIRECT_SOURCES)
+                builder.add_manifest(files, *modes)
+
+            with patch.object(builder, "PRIVATE", root), patch.object(sys, "argv", args), \
+                    patch.object(builder, "package", manifest), patch.object(builder, "verify_worker_source") as pin:
+                (private / "private-visit-display.js").write_bytes(display)
+                with self.assertRaisesRegex(SystemExit, "Missing reviewed"):
+                    builder.main()
+                (private / "private-visit-control.js").write_bytes(display)
+                with self.assertRaisesRegex(SystemExit, "differs from"):
+                    builder.main()
+                self.assertFalse(output.exists())
+                (private / "private-visit-control.js").write_bytes(control)
+                pin.reset_mock()
+                builder.main()
+                pin.assert_called_once()
+                self.assertEqual(pin.call_args.args[1], "c" * 40)
+            with zipfile.ZipFile(output) as archive:
+                files = {name: archive.read(name) for name in archive.namelist()}
+            self.assertEqual(json.loads(files["catalyst-config.json"])["deployment"],
+                             {"name": "demo_direct_operator", "type": "advancedio", "stack": "node24"})
+            self.assertEqual(files.keys(), builder.DIRECT_SOURCES | {
+                builder.DIRECT_DISPLAY, builder.DIRECT_CONTROL, "index.js", "package.json", "package-lock.json",
+                "catalyst-config.json", "sales-demo/direct-operator-binding.json"})
+            self.assertEqual(files[builder.DIRECT_DISPLAY], display)
+            self.assertEqual(files[builder.DIRECT_CONTROL], control)
+            self.assertTrue(files.keys().isdisjoint({
+                builder.OPERATOR_ENTRY, builder.LINKED_ENTRY, builder.VOICE_COMMANDS, builder.TERMINAL_JOB,
+                "sales-demo/development-delivery-proof.js", "sales-demo/lead-correction.js", "sales-demo/zoho-mail.js",
+                "sales-demo/development-mail-transport.js", "direct-voice/index.js", "direct-voice/openai-transport.js",
+                "direct-voice/twilio-transport.js", "direct-voice/live-server.js", "direct-voice/terminal-job.js"}))
+            self.smoke_library(files, """
+                const assert = require('node:assert/strict');
+                delete process.env.SYLVARA_DIRECT_OPERATOR;
+                const handler = require('./index');
+                const res = { setHeader() {}, end(value) { this.body = value; } };
+                handler({ method: 'GET', url: '/prepare' }, res).then(() => {
+                    assert.equal(res.statusCode, 503);
+                    assert.equal(res.body, 'Operator unavailable.');
+                    for (const role of ['control', 'display']) {
+                        assert.ok(!require.cache[require.resolve('./sales-demo/private-visit-' + role + '.js')]);
+                    }
+                });
+            """)
 
     def test_linked_operator_requires_a_separate_pinned_host_and_keeps_the_practice_build(self):
         raw = b"module.exports = Object.freeze({ resolveReader() { throw Error('unavailable'); } });"

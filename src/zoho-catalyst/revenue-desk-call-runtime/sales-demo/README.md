@@ -4,21 +4,21 @@ The local composition has a disabled Telnyx candidate and separate historical Re
 
 ## Private Development tablet
 
-[The operator function](development-operator.js) serves the [tablet views](development-tablet.js) separately from the local rehearsal. Sign in through the project's private Catalyst Hosted Authentication page. Open `/server/demo_operator/prepare` in the same browser. Public signup must remain off. Only the confirmed, active, bound App User can load a screen. Require Catalyst authentication on GET and POST for this function and retain the independent application check. A console administrator session alone gives no operator access.
+[The operator handler](development-operator.js) serves the [tablet views](development-tablet.js) separately from the local rehearsal. Keep public signup off. Each function requires Catalyst authentication on GET and POST and its own check of the confirmed, active App User. A console administrator session alone gives no operator access.
 
 ### Rehearse an assisted visit
 
-1. **Before arrival** bookmark the [Development landing page](development-client/index.html) at `/app/index.html` in Safari after checking the installed version. Use the invited operator account in that browser. A bookmark or QR code never grants access. Direct Prepare can return a platform 401 before the operator code runs. Verify Operations shows no active visit and keep the iPad under operator control.
+1. **Before arrival** confirm the installed version and bookmark the [Development landing page](development-client/index.html) at `/app/index.html` in Safari. Opening Prepare directly can return a platform 401. Sign in with the invited operator account in the same browser. With the two-choice client, tap **Practice** for rehearsal or **Direct visit** for an independently approved test line. Always reopen a visit through the same choice. If that option fails, keep the line paused. Check Operations before starting a new visit and keep the iPad under operator control.
 2. **During setup** choose a fictional scenario, confirm the business name, hours, services and ZIP codes, then tap Start visit. This starts a 15-minute visit independently of the sign-in session. Telephone routing remains off. A saved setup gives no authority to handle calls or contact anyone.
 3. **To present** open Request and choose Clean display. It hides the controls while the operator stays signed in. Keep the device in your hands. The display link requires both the original browser cookie and the same active visit. A hidden display clears its details. Refresh it to recheck that visit. After stopping A and starting B, reopening A's old display must show a closed screen. A generic display bookmark cannot select a company.
-4. **To finish** return to Request. Check the business and visit end time and tap **Stop visit** once. Confirm Operations shows no active visit. If the form is stale or the outcome is uncertain, reopen the landing page from the bookmark. Check Operations and the stored revisions before doing anything else. Storage proof and the sample report are separate examples and never stand in for a current request.
+4. **To finish** return to Request. Check the business and visit end time and tap **Stop visit** once. Confirm Operations shows no active visit. If the form is stale or the outcome is uncertain, reopen the bookmark and choose the same mode. Check Operations and the stored revisions before doing anything else. Confirm phone restoration separately for a linked line. The sample report and the practice-only Storage proof are examples.
 
 **When switching companies** leave a copy of A's Request screen open in
 a separate tab. After stopping A and starting B, try A's Visit, Request,
-Operations, View request and Storage proof links. Include Back and tab
+Operations and View request links. Check Storage proof in Practice only. Include Back and tab
 restoration with tab notifications unavailable. The old links must refuse
 access without showing B's name, request or Stop control. Only the
-deliberately reopened landing bookmark should select the current visit.
+deliberately reopened landing bookmark and the same mode should select the current visit.
 Test the same links during A to verify they work before Stop. The sample
 report remains independent of either visit.
 
@@ -132,15 +132,20 @@ The sign-in endpoint can skip the form for an active session. Without a web
 client, the resulting default landing page can show “Site Not Found” even
 when the protected operator function works.
 
-Verify the isolated Development project, client history and existing private
-operator first. Stage only the two files in `development-client/` as the
-client source. Deploy only the client. Keep the registered client name
-stable. Version 1.0.2 checks the fixed sample path with a same-origin GET.
-The sample must require the same confirmed operator, use only the user
-client and read no visit or CRM data. A direct HTML success opens Prepare
-once. The landing page discards the body without showing the sample or
-accepting a return URL. A failed check leaves the hosted sign-in link
-in reach. Sign-in needs a tap to prevent redirect loops.
+**Version 1.0.3 is source only.** Verify the isolated Development project,
+client history, registered operator and each protected function before any
+separately authorized installation. Keep the registered name `SylvaraOperator`,
+the hosted endpoint `/__catalyst/auth/login` and the return page `index.html`.
+Stage only the two files in `development-client/` for a client-only release.
+
+Opening the bookmark or returning from sign-in waits for a choice.
+**Direct visit** checks `/server/demo_direct_operator/sample` and opens
+`/server/demo_direct_operator/prepare`. **Practice** checks
+`/server/demo_operator/sample` and opens `/server/demo_operator/prepare`.
+Each sample must authenticate the operator using only the user client
+without reading a visit or CRM record. Only a same-origin HTML success
+at the selected URL can open Prepare. The page discards the response
+body. It accepts no return URL and never switches modes on failure.
 
 Prepare checks the operator again, reads the journal and establishes the
 private visit cookie. A successful access check proves nothing about
@@ -148,15 +153,20 @@ storage. On a journal error use the recovery page and confirm Operations
 before taking action. Check an empty journal and a returning visit. The
 bookmark alone must never create or stop a visit.
 
-Check signed-out Sample and Prepare return 401 and the bookmarked page stays on
-screen with a sign-in option. Check that hosted login shows the form,
-and that an existing session reaches Prepare without a loop or a visit
-change. Repeat on the iPad after a fresh login. On a failure record only
-the final path and stage (before or after sign-in). Never capture query
-parameters, cookies or password fields. Check the confirmed operator,
-the project and the GET and POST rules before any change. Revert
-to the last verified client version if one exists, or deploy a reviewed
-link-only page with the next version. Never relax function authentication.
+On the iPad, check both functions return 401 for signed-out Sample and
+Prepare. Confirm Sign in stays available and returns to the two choices.
+Test both paths with a fresh login and an existing session. Try a double
+tap, Back, switching apps during a check and an expired session. A late
+reply must never navigate. Test both buttons by keyboard and in a narrow
+Safari window. Record only the final path and stage of any failure. Never
+capture query parameters, cookies or password fields.
+
+For an authorized rollback, restore both files from pull request #437 at
+version 1.0.2. Use the exact `development-client/client-package.json` and
+`development-client/index.html` together.
+Verify the previous practice-only behavior and signed-out denial. Keep
+direct calls paused. Restoring the client cannot stop a call or restore
+phone handling. Preserve the visit journal and function authentication.
 
 ### Prepare from an already corrected Lead
 

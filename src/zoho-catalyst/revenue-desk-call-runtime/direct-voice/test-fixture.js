@@ -28,17 +28,20 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
   const { route } = source;
   const base = NOW + laterVisit;
   const secondCall = secondLine || laterVisit > 0;
+  if (id === 'c') source.companyName = 'Orchard Plumbing';
   route.opensAt += laterVisit;
   route.expiresAt += laterVisit;
   if (secondLine) Object.assign(route, { receivingLine: '+12025550103', routeId: 'second-route',
     inboundWebhookUrl: 'https://demo.example.invalid/other' });
   const accountSid = 'AC' + (secondLine ? 'b' : 'a').repeat(32);
-  const parent = secondCall ? 'CA' + '3'.repeat(32) : originalParent;
-  const child = 'CA' + (secondCall ? '4' : '2').repeat(32);
-  const sip = secondCall ? 'other@example.invalid' : 'leg@example.invalid';
-  const sessionId = secondCall ? 'live_other' : 'live_test';
-  const webhookId = secondCall ? 'msg_other' : 'msg_test';
-  const eventId = secondCall ? 'evt_other' : 'evt_test';
+  const [parentCode, childCode, label] = id === 'c' ? ['5', '6', 'third']
+    : secondCall ? ['3', '4', 'other'] : ['1', '2', 'test'];
+  const parent = 'CA' + parentCode.repeat(32);
+  const child = 'CA' + childCode.repeat(32);
+  const sip = secondCall ? label + '@example.invalid' : 'leg@example.invalid';
+  const sessionId = 'live_' + label;
+  const webhookId = 'msg_' + label;
+  const eventId = 'evt_' + label;
   const project = secondLine ? 'proj_other' : 'proj_test';
   const { bytes: secret, twilio: authToken, openai: webhookSecret } = material;
   const mailKey = randomBytes(32);
@@ -84,13 +87,14 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
   const reader = { config: Object.freeze({ projectId: '101', environment: 'Development' }),
     credential: { strictScope: true, getCurrentUser: () => 'user', getCurrentUserType: () => 'user' },
     zcql: () => ({ executeZCQLQuery(sql) {
+      assert.match(sql, / FROM DemoDirectVisitsV1 WHERE /);
       if (sql.startsWith('SELECT REVISION_KEY, CREATEDTIME')) {
         return [{ REVISION_KEY: state.head ?? revision, CREATEDTIME: new Date(base - 5).toISOString().replace('T', ' ').slice(0, -1) }];
       }
       if (sql.startsWith('SELECT ROWID, OPERATION_KEY')) {
         return sql.includes(' OR OPERATION_KEY') && state.assigned ? [start, state.assigned] : [start];
       }
-      if (sql.startsWith('SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY')) {
+      if (sql.startsWith('SELECT * FROM DemoDirectVisitsV1 WHERE OPERATION_KEY')) {
         return state.assigned && sql.includes(state.assigned.OPERATION_KEY) ? [state.assigned] : [];
       }
       if (sql.startsWith('SELECT ROWID FROM')) return state.active ? [{ ROWID: '1' }] : [{ ROWID: '1' }, { ROWID: '3' }];
@@ -288,6 +292,7 @@ function pendingAssignment(f) {
 // reader. A worker cannot keep reading a private copy of its former head.
 function sharedJournal(rows) {
   return () => ({ executeZCQLQuery(sql) {
+    assert.match(sql, / FROM DemoDirectVisitsV1 WHERE /);
     if (sql.startsWith('SELECT REVISION_KEY, CREATEDTIME')) {
       return rows.filter(row => row.EVENT_KIND === 'visit').slice(-2).reverse().map(row => ({
         REVISION_KEY: row.REVISION_KEY,

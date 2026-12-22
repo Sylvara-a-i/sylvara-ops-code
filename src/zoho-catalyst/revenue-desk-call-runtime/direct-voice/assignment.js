@@ -3,9 +3,10 @@
 const { isDeepStrictEqual: same, types } = require('node:util');
 const { bounded } = require('../launch-catch-handoff');
 const { bindDeliveryAudit } = require('../sales-demo/catalyst-effects');
-const { developmentSdkReady, insertOperatorOnce } = require('../sales-demo/catalyst-insert');
+const { developmentSdkReady, insertDirectVisitOnce } = require('../sales-demo/catalyst-insert');
 const { check } = require('../sales-demo/ledger');
-const { findLink, linkFor, persistLink, selectedStart, selectedVisit } = require('../sales-demo/tablet-binding');
+const { linkFor, directVisits } = require('../sales-demo/tablet-binding');
+const { findLink, persistLink, selectedStart, selectedVisit } = directVisits;
 const { createJournal } = require('./journal');
 const { deliveryVisit, createVisitGuard } = require('./visit');
 
@@ -22,7 +23,8 @@ function fields(value, names) {
 function createDirectAssignment(options = {}, dependencies) {
   if (options.enabled !== true) return undefined;
   const names = ['enabled', 'source', 'selector', 'keySecret', 'review', 'now', 'timeoutMs',
-    'reader', 'readApproval', 'writer', 'effects', ...['selected', 'mode'].filter(k => Object.hasOwn(options, k))];
+    'reader', 'readApproval', 'writer', 'effects',
+    ...['selected', 'mode', 'requireWorker'].filter(k => Object.hasOwn(options, k))];
   fields(options, names);
   const pinned = Object.freeze({ ...options });
   const { reader, writer, effects, keySecret, now, timeoutMs } = pinned;
@@ -40,9 +42,12 @@ function createDirectAssignment(options = {}, dependencies) {
     fields(dependencies, ['offline', 'insertAssignment']);
     check(dependencies.offline === true && typeof dependencies.insertAssignment === 'function');
   }
-  const insert = offline ? dependencies.insertAssignment : insertOperatorOnce;
+  const insert = offline ? dependencies.insertAssignment : insertDirectVisitOnce;
 
   function targets() {
+    // Recheck the complete host before the SDK consumes the Link body.
+    // A reader or writer can lose its scope while authentication is pending.
+    if (Object.hasOwn(pinned, 'requireWorker')) check(pinned.requireWorker() === undefined);
     fields(options, names);
     check(names.every(k => options[k] === pinned[k]) && same(reviewed, snapshot) && reader !== writer
       && reader.credential !== credential && writer.credential === credential

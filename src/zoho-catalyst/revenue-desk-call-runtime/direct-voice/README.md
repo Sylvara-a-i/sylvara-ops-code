@@ -21,7 +21,11 @@ The existing practice operator and earlier carrier adapters remain independent.
    expiry. Fingerprint the exact approved account, session configuration,
    media and call duration. Keep the policy, secrets and destinations private.
    An operator click cannot create an authorization.
-3. Construct `createDirectHost(options, keys, link)` in Catalyst with
+3. For the signed direct operator, follow the [Development authority
+   procedure](development-authority.md). It assembles the following host
+   and assignment internally, pins the two readers and keeps the private
+   controls on separate listeners. Do not assemble a second owner.
+   For a separately composed worker use `createDirectHost(options, keys, link)` with
    distinct Twilio read and disconnect credentials. Keep the signing
    credentials separate. Register this same worker with `createVisitOwner`
    and the assignment writer. The operator's signed **Link approved test line**
@@ -123,9 +127,11 @@ approved visits. Keep concurrent lines separate. Mount only the public
 `handle` functions. The private provisioning host keeps both `advance`
 methods, the Catalyst control receiver and the original worker references.
 
-1. In Catalyst, build `createDemoLine({ enabled: true, initial: { assignment, voice } })`
-   with the split voice worker. Pass its stable `owner` to the operator and
-   mount its `controlHandle` only on the private host link. On Render mount
+1. In Catalyst, build `createDemoLine` with an initial assignment and split
+   voice worker. The [private operator](../sales-demo/direct-operator.md)
+   also requires `operatorLink` on every entry. Mount its `operatorHandle`
+   separately from `controlHandle` on the private host link. Keep the
+   in-process `owner` private. On a multi-visit Render worker mount
    `createLiveLine({ enabled: true, initial: live })` with the matching Live
    worker. Use the normal, independently approved Link for the first visit.
 2. Confirm the first call ended and reconcile its original outcome. Stop
@@ -136,7 +142,7 @@ methods, the Catalyst control receiver and the original worker references.
    of the operator's Stop. Preserve older ambiguous stop records for review.
    Never infer that one was an administrative close.
 3. For the new signed Start, privately prepare the new workers and a new
-   host-link credential. Keep the same operator, effects namespace, project,
+   credential for each private link. Keep the same operator, effects namespace, project,
    number, account and URLs. Call Catalyst `advance(previousVoice, entry, signal)`.
    It reserves a single successor without linking the line or making a call.
    An ambiguous result permits readback of that exact choice only.
@@ -173,12 +179,23 @@ test the source.
   port check. Never add an unauthenticated application health or Stop route.
 - Provision two [private files](https://render.com/docs/configure-environment-variables#secret-files).
   In `/etc/secrets/sylvara-demo-live.json` supply exactly `base`, `project`,
-  the already compiled `policy`, `release`, `expiresAt`, `maxCallSeconds`,
+   the already compiled `policy`, `release`, `previousRelease`, `expiresAt`, `maxCallSeconds`,
   `webhookSecret`, `link` and `timeoutMs` from the reviewed Live host settings.
   Use a separate authority origin and a dedicated release credential in
   `link`. Supply only the `apiKey` field of the project command role in
   `/etc/secrets/sylvara-demo-command.json`. Keep these files off the checkout,
   command line, build image and logs. The process supplies its own clock.
+- Use `null` for `previousRelease` on the first signed Start only. For a
+  successor, supply its immediate predecessor's release digest. The first
+  operator Link pins the two channels. Each subsequent private selection
+  reserves its own pair. No predecessor credential belongs on the new host.
+- Start the process **after** Link. The listener requires one read-only
+  confirmation of the exact release, policy, private channel, approved
+  assignment and unused visit. A missing, late or ambiguous response leaves
+  the port closed with `start_unconfirmed`. Hold calls, verify the decision
+  independently and contain the affected line. Never repeat Link. A cold
+  start cannot recover an in-progress call. Check the original owner and
+  both legs separately. Every incoming event still needs full admission.
 - A disabled or invalid configuration must exit without listening. In a
   separately approved isolated rehearsal, verify an exact signed event,
   a repeated event, a wrong path, an idle replica and termination during
