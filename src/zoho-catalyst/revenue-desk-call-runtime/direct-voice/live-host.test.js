@@ -285,6 +285,37 @@ test('lost admission response cannot retry acceptance or grant a different worke
   assert.equal(state.requests.length + state.end.length, 0);
 });
 
+for (const [action, phase] of [['accept', 'live_accept'], ['attach', 'live_accept'], ['attach', 'live_attached']]) {
+  test('the final ' + action + ' check requires the original ' + phase + ' receipt', async () => {
+    const { f, state, actions, dial, incoming, render } = split();
+    await dial();
+    let removed = false;
+    state.beforeControl = step => {
+      if (action !== step) return;
+      const { instance } = actions.at(-1).payload;
+      const { journal, callKey } = workerRecord(f, instance);
+      const { callOperation } = createEffectRows(f.options.keySecret);
+      const operation = callOperation(f.db.open().projectId, 'progress/direct_event',
+        'call_' + journal.seal('journal', phase, callKey));
+      const approval = f.options.readApproval;
+      f.options.readApproval = () => {
+        // Lose the receipt after the original command check, during
+        // the last visit read. No network command may rely on the past.
+        if (f.db.rows.has(operation)) {
+          f.options.readApproval = approval;
+          removed = f.db.rows.delete(operation);
+        }
+        return approval();
+      };
+    };
+    await incoming(render());
+    assert.ok(removed);
+    assert.ok(!state.socket);
+    assert.deepEqual(state.requests.map(row => row.path.split('/').at(-1)),
+      action === 'accept' ? [] : ['accept', 'hangup']);
+  });
+}
+
 test('a signed answer during the final authority read vetoes acceptance', async () => {
   const { f, state, dial, carrier, incoming, render, actions } = split();
   await dial();

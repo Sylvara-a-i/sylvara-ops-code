@@ -85,7 +85,8 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
     check(binding?.callKey === callKey && binding.session === session && binding.release === release
       && owner === journal.seal('live-worker', release, session, instance));
     const names = ['instance', 'sessionId'];
-    const handlers = intake.sessionHandlers(binding, control.stop);
+    const command = { binding, owner };
+    const handlers = intake.sessionHandlers(binding, control.stop, command);
     const allow = step => handlers.authorize({ action: step, sessionId, signal });
     if (action === 'stop' || action === 'retire') {
       exact(payload, names);
@@ -117,7 +118,7 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
       exact(payload, names);
       check(proof === owner
         && await allow('attach') && await journal.claim('live_attached', callKey, owner, signal));
-      await carrier.active(callKey, signal);
+      await carrier.active(callKey, signal, { ...command, attached: true });
       return 'ok';
     }
     check(phase === 'live_attached' && proof === owner);

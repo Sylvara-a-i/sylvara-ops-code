@@ -108,6 +108,31 @@ test('loss of either preparation receipt during the last inbound approval withho
   }
 });
 
+test('a delayed inbound or screening callback cannot spend another Call read', async () => {
+  const f = fixture();
+  await f.connect();
+  let reads = 0;
+  const voice = f.voice({ readCall() { reads++; return null; } });
+  const id = JSON.parse(f.incoming().rawBody).data.sip_headers.find(row => row.name === 'Call-ID').value;
+  for (const step of ['inbound', 'screen']) {
+    assert.equal(await f.post(step, step === 'screen' ? { SipCallId: id } : {}, voice), hangup);
+    assert.equal(reads, 0, step);
+  }
+});
+
+test('a withdrawn visit during an inbound Call lookup permits no retry', async () => {
+  const f = fixture();
+  let reads = 0;
+  const voice = f.voice({ readCall() {
+    reads++;
+    f.state.suspended = true;
+    return null;
+  } });
+  assert.equal(await f.post('inbound', {}, voice), hangup);
+  assert.equal(reads, 1);
+  assert.equal(f.count('admission'), 0);
+});
+
 test('disabled, stale and ambiguous configurations have no call effects', async () => {
   assert.equal(createDirectVoice(), undefined);
   assert.equal(createVisitDelivery({ enabled: 'true' }), undefined);

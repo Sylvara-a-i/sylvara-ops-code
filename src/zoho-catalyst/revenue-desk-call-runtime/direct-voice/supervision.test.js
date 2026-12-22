@@ -326,6 +326,35 @@ function traceReceipts(f, names) {
   return reads;
 }
 
+test('a terminal event before a Live offer spends no carrier lookup or session', async () => {
+  for (const leg of ['closed', 'leg']) {
+    const f = fixture();
+    await f.dial();
+    await f.post(leg, { CallStatus: 'completed', CallDuration: '1', ...(leg === 'leg' && { SequenceNumber: '2' }) });
+    let reads = 0;
+    const voice = f.voice({ readCall() { reads++; return null; } });
+    assert.equal(await voice.incoming(f.incoming()), 'held');
+    assert.equal(reads, 0, leg);
+    assert.equal(f.state.requests.length, 0);
+  }
+});
+
+test('a signed hangup during Call propagation prevents repeat lookups of both legs', async () => {
+  const f = fixture();
+  await f.dial();
+  let reads = 0;
+  let closing;
+  const voice = f.voice({ async readCall() {
+    reads++;
+    closing ??= f.post('closed', { CallStatus: 'completed', CallDuration: '11' });
+    await closing;
+    return null;
+  } });
+  assert.equal(await voice.incoming(f.incoming()), 'held');
+  assert.equal(reads, 2);
+  assert.equal(f.state.requests.length, 0);
+});
+
 test('Live admission reads the original parent with consent and the initiated child with its vetoes', async () => {
   const f = fixture();
   await f.dial();

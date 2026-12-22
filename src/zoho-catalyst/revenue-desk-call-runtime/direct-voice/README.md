@@ -275,6 +275,13 @@ Before accepting, confirm the original child is visible as ringing. The
 [Call read](https://www.twilio.com/docs/voice/api/call-resource#fetch-a-call-resource)
 is eventually consistent. A prior answer or missing timely proof holds the
 attempt. Never infer that the caller was isolated from this status alone.
+Exercise late inbound, offer and screening callbacks after the original
+attempt. Verify that an already recorded close or spent stage prevents
+new lookups. During Call propagation, withdraw the visit and check that
+the outstanding reads finish without another attempt. Test a lost command
+receipt during the final authorization for both acceptance and attachment.
+An unanswered connection must stay isolated. If acceptance already occurred,
+contain that exact session and reconcile both legs before proceeding.
 Record the tested revision, clock source, result and non-sensitive counts in
 private evidence. No full transcript, audio, credentials or caller data in logs.
 

@@ -51,7 +51,7 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       && (!requireScreen || screen?.session === session));
   }
 
-  function sessionHandlers(binding, contain) {
+  function sessionHandlers(binding, contain, command) {
     const { callKey, session } = binding;
     let acceptedHere = false;
     async function authorize({ action, sessionId, signal, notAfter }) {
@@ -65,6 +65,11 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
         return true;
       }
       const requireScreen = action === 'tool' || action === 'reply';
+      if (action === 'accept') {
+        await carrier.authorizeAccept(callKey, signal, notAfter, command, () => owner(binding));
+        acceptedHere = true;
+        return true;
+      }
       await owner(binding, requireScreen);
       if (action === 'terminal') return true;
       if (action === 'start') {
@@ -75,11 +80,8 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
         // its evidence can still be observed. Never reply to an ended call.
         const { ended } = await carrier.observation(callKey, signal);
         return ended && action === 'reply' ? 'ended' : true;
-      } else check(action === 'accept' || action === 'attach');
-      if (action === 'accept') {
-        await carrier.authorizeAccept(callKey, signal, notAfter);
-        acceptedHere = true;
-      } else await carrier.active(callKey, signal);
+      } else check(action === 'attach');
+      await carrier.active(callKey, signal, action === 'attach' ? command : undefined);
       return true;
     }
 

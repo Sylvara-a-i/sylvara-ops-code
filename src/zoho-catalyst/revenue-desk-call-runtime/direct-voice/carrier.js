@@ -1,6 +1,7 @@
 'use strict';
 
 const { randomBytes } = require('node:crypto');
+const { isDeepStrictEqual: same } = require('node:util');
 const { setTimeout: pause } = require('node:timers/promises');
 const { check } = require('../sales-demo/ledger');
 const { bounded } = require('../launch-catch-handoff');
@@ -82,31 +83,43 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
   }
 
   const terminalEvents = ['ended', 'hangup', 'bridged', 'terminal'];
-  async function status(callKey, signal, observe = []) {
+  async function status(callKey, signal, observe = [], command) {
     const keys = [['stop', callKey], ['control_stop', callKey]];
     keys.push(...observe.map(kind => [kind, callKey]));
+    // A slow permission or scheduler read can outlive a command receipt.
+    // Include the split worker in the final observation before each grant.
+    if (command) keys.push(['session', command.binding.session], ['accept', callKey],
+      ['live_worker', callKey], ['live_accept', callKey], ['live_attached', callKey]);
     const [stopped, controlStop, ...terminal] = await guard.observe(signal, keys);
     check(stopped === null && controlStop === null);
+    if (command) {
+      const [call, binding, prior, accepted, attached] = terminal.splice(observe.length);
+      check(call === callKey && same(binding, command.binding) && workerOwner(binding, prior) === command.owner
+        && accepted === command.owner && attached === (command.attached ? command.owner : null));
+    }
     return { at: guard.current(signal), ended: terminal.some(value => value !== null) };
   }
 
   const open = async (callKey, signal) => (await status(callKey, signal)).at;
-  const observation = (callKey, signal) => status(callKey, signal, terminalEvents);
+  const observation = (callKey, signal, command) => status(callKey, signal, terminalEvents, command);
 
   // Either side can close before screening. A stale active carrier read
   // cannot overrule a close already observed by the Live sideband.
-  async function active(callKey, signal) {
-    const { at, ended } = await observation(callKey, signal);
+  async function active(callKey, signal, command) {
+    const { at, ended } = await observation(callKey, signal, command);
     check(!ended);
     return at;
   }
 
   // The signed initial TwiML form has no event timestamp. Reconcile it to
   // the still-live inbound Call resource before spending this visit.
-  async function live(sid, parent, signal, dial) {
+  async function live(sid, parent, signal, beforeRetry, dial) {
     let data;
     for (const delay of [0, 100, 250]) {
-      if (delay) await pause(delay, undefined, { signal });
+      if (delay) {
+        await pause(delay, undefined, { signal });
+        await beforeRetry();
+      }
       signal.throwIfAborted();
       data = await bounded(() => readCall(sid, signal), timeoutMs);
       if (data !== null) break;
@@ -136,9 +149,13 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     check(!Object.hasOwn(input, 'Digits'));
     const parentSid = input.CallSid;
     const callKey = keyOf(parentSid);
-    await guard.verify(signal);
+    const unclaimed = async () => {
+      const [visit, parent] = await guard.observe(signal, [['visit', permit], ['parent', callKey]]);
+      check(visit === null && parent === null);
+    };
+    await unclaimed();
     await requireSettlement(signal);
-    check(await live(parentSid, null, signal));
+    check(await live(parentSid, null, signal, unclaimed));
     const offeredAt = await open(callKey, signal);
     check(await claim('parent', callKey, permit, signal));
     check(await claim('visit', permit, { parentSid, callKey, release, offeredAt }, signal));
@@ -186,7 +203,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
       await stop(callKey, signal);
       return won && disposition === 'declined' ? twilio.decline : hangup;
     }
-    check(await live(parentSid, null, signal));
+    check(await live(parentSid, null, signal, () => active(callKey, signal)));
     const carrierLegRef = seal('leg', accountSid, parentSid);
     const consentReceiptRef = seal('consent', callKey, decision);
     const admissionKey = seal('admission', release, callKey, carrierLegRef, consentReceiptRef);
@@ -207,7 +224,18 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     return twilio.dial(link, Math.min(maxCallSeconds, available));
   }
 
-  async function admitted(callKey, signal) {
+  async function offeredChild(callKey, signal) {
+    // An incoming webhook can trail a signed close. Check the offered
+    // child together with the vetoes before spending either carrier read.
+    const keys = ['stop', 'control_stop', 'accept', 'answered', 'child', 'live_worker', ...terminalEvents];
+    const [stopped, withdrawn, accepted, answered, child, prior, ...end] =
+      await guard.observe(signal, keys.map(kind => [kind, callKey]));
+    check(stopped === null && withdrawn === null && accepted === null && answered === null
+      && prior === null && end.every(value => value === null));
+    return child;
+  }
+
+  async function admitted(callKey, signal, offer = false) {
     const [parent, notice, keypad, decision, dial] = await batch(
       ['parent', 'notice', 'keypad', 'consent', 'dial'].map(kind => [kind, callKey]));
     check(parent === permit);
@@ -219,6 +247,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
       && decision.at >= decision.receivedAt && dial?.at >= decision.at
       && dial.admission.callKey === callKey && dial.admission.consentReceiptRef === seal('consent', callKey, decision));
     await effects.verify('admission', visitKey, dial.admission.admissionKey, null, dial.admission);
+    if (offer) return { dial, initiated: await offeredChild(callKey, signal) };
     await open(callKey, signal);
     return { dial, notice, keypad, decision };
   }
@@ -314,13 +343,13 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     }
   }
 
-  async function authorizeAccept(callKey, signal, notAfter) {
+  async function authorizeAccept(callKey, signal, notAfter, command, confirmSession) {
     const keys = [['dial', callKey]];
     if (readRunningSettlement !== undefined) keys.push(['settlement', permit]);
-    const [dial, attempt] = await batch(keys);
+    const [[dial, attempt]] = await Promise.all([batch(keys), confirmSession()]);
     if (readRunningSettlement !== undefined) await verifyReservation(attempt, signal);
     // Sample the answer in the final veto batch, after any slow approval.
-    const { at, ended } = await status(callKey, signal, [...terminalEvents, 'answered']);
+    const { at, ended } = await status(callKey, signal, [...terminalEvents, 'answered'], command);
     check(!ended && Number.isSafeInteger(dial?.at) && dial.at <= at);
     const limit = Math.min(dial.at + ringSeconds * 1000, expiresAt);
     check(at < limit);
@@ -333,17 +362,18 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     check(incoming.mediaSecurity === requiredMedia);
     // admitted checks the parent together with the four consent receipts.
     const { parentSid, callKey } = await recordedCall(false);
-    const { dial } = await admitted(callKey, signal);
+    const { dial, initiated } = await admitted(callKey, signal, true);
     const hints = Object.fromEntries(incoming.sipHeaders.map(({ name, value }) => [name, value]));
     const ringing = () => guard.current(signal) - dial.at < ringSeconds * 1000;
     check(hints['x-sylvara-link'] === dial.link && hints['call-id']
       && incoming.createdAt >= Math.floor(dial.at / 1000) && ringing());
-    const [accepted, answered, initiated, priorOwner] = await batch(
-      ['accept', 'answered', 'child', 'live_worker'].map(kind => [kind, callKey]));
-    check(accepted === null && answered === null && priorOwner === null);
     const child = initiated ?? await observe('child', callKey, signal);
-    const available = child && (await Promise.all([live(parentSid, null, signal),
-      live(child.sid, parentSid, signal, dial)])).every(Boolean);
+    const stillOffered = async () => {
+      check(same(child, await offeredChild(callKey, signal)) && ringing());
+    };
+    if (!initiated && child) await stillOffered();
+    const available = child && (await Promise.all([live(parentSid, null, signal, stillOffered),
+      live(child.sid, parentSid, signal, stillOffered, dial)])).every(Boolean);
     await active(callKey, signal);
     check(ringing());
     // Only a signed, matched, unspent attempt can report a dependency
@@ -374,8 +404,15 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
       && input.CallSid === binding.child && input.SipCallId
       && seal('sip', input.SipCallId) === binding.sip);
     const ready = await observe('ready', callKey, signal);
-    check(ready?.session === binding.session && await read('session', binding.session) === callKey);
-    check(await live(parentSid, null, signal));
+    check(ready?.session === binding.session);
+    const unscreened = async () => {
+      const keys = ['screen', 'stop', 'control_stop', ...terminalEvents];
+      const [sessionOwner, ...vetoes] = await guard.observe(signal,
+        [['session', binding.session], ...keys.map(kind => [kind, callKey])]);
+      check(sessionOwner === callKey && vetoes.every(value => value === null));
+    };
+    await unscreened();
+    check(await live(parentSid, null, signal, unscreened));
     await admitted(callKey, signal);
     await requireSettlement(signal);
     await active(callKey, signal);
