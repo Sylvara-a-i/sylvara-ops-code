@@ -77,7 +77,11 @@ If the platform cannot preserve these, leave the route disabled.
   configuration, project credential, incoming signature verifier and private
   link. Mount only its `handle` for the signed incoming event. Give it no
   Catalyst SDK, storage, carrier or Mail credentials. Both hosts verify the
-  incoming signature. A worker must win durable admission, recheck permission
+  incoming signature. They must use the same release of the private protocol
+  and a fresh independent random link key. The policy proof covers the
+  selected release, control URL and media settings. Mixed host revisions
+  stay on hold. Never roll back one host while the other is accepting calls.
+  A worker must win durable admission, recheck permission
   within the original ring window and prove the selected policy before
   screening can release the caller. Connection loss requires containment.
   A replacement process cannot take over an existing session.

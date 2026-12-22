@@ -1,9 +1,10 @@
 'use strict';
 
-const { createHmac, createHash, timingSafeEqual } = require('node:crypto');
+const { createHmac, timingSafeEqual } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { check } = require('../sales-demo/ledger');
 const { exact, line } = require('../sales-demo/evidence');
+const { HEX } = require('../sales-demo/visit-journal');
 const { fields } = require('../sales-demo/telnyx-intake');
 const { parseTelnyxJson: parseUniqueJson } = require('../sales-demo/telnyx-wire');
 
@@ -100,11 +101,18 @@ function configuration(policy) {
       tools: [tool('submit_intake', argumentsList), tool('withdraw_consent', [])] } } };
 }
 
-// Compare the two independently provisioned host settings before any
-// acceptance. No prompt or destination is returned by the control endpoint.
-function policyDigest({ policy, project, expiresAt, maxCallSeconds }) {
-  return createHash('sha256').update(JSON.stringify([requiredMedia, project, expiresAt, maxCallSeconds, configuration(policy)]))
-    .digest('hex');
+// Both hosts attest the same policy on this release's private channel.
+// The independently provisioned random link key stays off the wire payload.
+function policyDigest({ policy, project, expiresAt, maxCallSeconds, link, release }) {
+  exact(link, ['url', 'credential']);
+  check(typeof release === 'string' && HEX.test(release) && typeof link.url === 'string'
+    && typeof link.credential === 'string' && HEX.test(link.credential) && release !== link.credential);
+  const key = Buffer.from(link.credential, 'hex');
+  try {
+    return createHmac('sha256', key).update('direct-voice/live-policy/2\0')
+      .update(JSON.stringify([release, link.url, requiredMedia, project, expiresAt, maxCallSeconds, configuration(policy)]))
+      .digest('hex');
+  } finally { key.fill(0); }
 }
 
 // Both snapshots can omit these documented false defaults. The original

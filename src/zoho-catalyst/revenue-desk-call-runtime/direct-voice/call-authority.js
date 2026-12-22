@@ -34,7 +34,8 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
   const { release, policy, maxCallSeconds, plan: { route } } = visit;
   exact(link, ['url', 'credential']);
   check(![webhookSecret, keySecret, settings.authToken].includes(link.credential));
-  const configured = policyDigest({ policy, project: settings.project, expiresAt: route.expiresAt, maxCallSeconds });
+  const configured = policyDigest({ policy, project: settings.project, expiresAt: route.expiresAt,
+    maxCallSeconds, release, link });
   const channel = journal.seal('line-channel', link.credential);
 
   async function admit(payload, signal) {

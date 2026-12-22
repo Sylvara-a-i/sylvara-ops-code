@@ -146,6 +146,13 @@ test('the independent authority requires SRTP on the original event and the matc
     headers: Object.fromEntries(event.headers), body: event.rawBody.toString('base64'), policyDigest: digest });
   const before = f.db.rows.size;
   assert.equal(await submit(f.incoming(), legacy), 'held');
+  const unbound = createHash('sha256').update(JSON.stringify(
+    ['srtp', project, expiresAt, maxCallSeconds, configuration(policy)])).digest('hex');
+  assert.equal(await submit(f.incoming(), unbound), 'held');
+  for (const changed of [{ release: 'f'.repeat(64) }, { link: { ...settings.link, credential: '6'.repeat(64) } },
+    { link: { ...settings.link, url: 'https://authority.example.invalid/replacement' } }]) {
+    assert.equal(await submit(f.incoming(), policyDigest({ ...settings, ...changed })), 'held');
+  }
   assert.equal(await submit(f.incoming(state.hint, [], 'rtp'), policyDigest(settings)), 'held');
   assert.equal(f.db.rows.size, before);
   assert.equal(await submit(f.incoming(), policyDigest(settings)), 'ok');

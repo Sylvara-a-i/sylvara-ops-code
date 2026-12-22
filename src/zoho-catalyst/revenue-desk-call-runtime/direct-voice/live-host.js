@@ -1,6 +1,6 @@
 'use strict';
 
-const { createHash, randomBytes } = require('node:crypto');
+const { createHmac, randomBytes, timingSafeEqual } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { check } = require('../sales-demo/ledger');
 const { exact } = require('../sales-demo/evidence');
@@ -27,11 +27,13 @@ function createLiveHost(options = {}, keys, dependencies) {
     && maxCallSeconds > 0 && maxCallSeconds <= 900);
   exact(options.policy, ['enabled', 'instructions', 'voice', 'backendModel', 'backendInstructions']);
   const policy = Object.freeze({ ...options.policy });
-  const approved = policyDigest({ policy, project, expiresAt, maxCallSeconds });
+  const approved = policyDigest({ policy, project, expiresAt, maxCallSeconds, release, link: options.link });
   const material = webhookKey(webhookSecret);
-  const verifier = createHash('sha256').update(material).digest('hex');
-  material.fill(0);
-  exact(options.link, ['url', 'credential']);
+  // Keep only an in-process proof for comparing the provider verification
+  // keys across successive workers, separate from the per-release policy.
+  let verifier;
+  try { verifier = createHmac('sha256', material).update('direct-voice/live-verifier/1').digest(); }
+  finally { material.fill(0); }
   // Offline transports own their entire exchange. They must never be
   // provisioned with a command credential, even in a test environment.
   exact(keys, dependencies === undefined ? ['apiKey'] : []);
@@ -213,7 +215,7 @@ function createLiveLine(options = {}) {
       const target = workers.get(next);
       check(target && previous.release !== target.release
         && previous.base === target.base && previous.project === target.project
-        && previous.authority === target.authority && previous.verifier === target.verifier);
+        && previous.authority === target.authority && timingSafeEqual(previous.verifier, target.verifier));
       await target.ready(previous.release, signal);
       check(!closing && !signal.aborted && current === expected);
       current = next;
