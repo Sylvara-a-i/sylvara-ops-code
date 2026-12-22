@@ -37,6 +37,7 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
   const configured = policyDigest({ policy, project: settings.project, expiresAt: route.expiresAt,
     maxCallSeconds, release, link });
   const channel = journal.seal('line-channel', link.credential);
+  const liveChannel = journal.seal('line-live', link.url, channel);
 
   async function admit(payload, signal) {
     exact(payload, ['instance', 'policyDigest', 'body', 'headers']);
@@ -54,14 +55,23 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
   }
 
   async function dispatch(action, payload, signal) {
-    // Only attest a completed private replacement. The Live host cannot
-    // create the reservation, select a visit or issue an operator Link.
+    // Attest an existing Link only. A standalone listener must also prove
+    // its exact channel and that the visit has not started a carrier call.
     if (action === 'handoff') {
-      exact(payload, ['previous', 'policyDigest']);
-      check(typeof payload.previous === 'string' && HEX.test(payload.previous)
-        && payload.previous !== release && payload.policyDigest === configured && !control.stopped());
-      const successor = await journal.read('line_successor', payload.previous);
-      check(successor?.release === release && successor.credential === channel);
+      const startup = payload.startup === true;
+      exact(payload, startup ? ['previous', 'policyDigest', 'startup'] : ['previous', 'policyDigest']);
+      const { previous } = payload;
+      check(((startup && previous === null) || (typeof previous === 'string' && HEX.test(previous)
+        && previous !== release)) && payload.policyDigest === configured && !control.stopped());
+      const proof = previous === null ? await journal.read('line_initial', release)
+        : await journal.read('line_successor', previous);
+      check(proof?.release === release && proof.credential === channel);
+      if (startup || Object.hasOwn(proof, 'liveChannel') || Object.hasOwn(proof, 'operatorChannel')) {
+        exact(proof, ['release', 'credential', 'liveChannel', 'operatorChannel']);
+        check(proof.liveChannel === liveChannel
+          && typeof proof.operatorChannel === 'string' && HEX.test(proof.operatorChannel));
+      }
+      if (startup) check(await journal.read('visit', guard.permit) === null);
       await guard.verify(signal);
       check(!control.stopped());
       return 'ok';

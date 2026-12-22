@@ -4,6 +4,7 @@ const { createHmac, randomBytes, timingSafeEqual } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { check } = require('../sales-demo/ledger');
 const { exact } = require('../sales-demo/evidence');
+const { HEX } = require('../sales-demo/visit-journal');
 const { createHostClient } = require('./host-link');
 const { createWebhooks } = require('./webhooks');
 const { createOpenAISession, verifyIncoming } = require('./openai-session');
@@ -184,14 +185,27 @@ function createLiveHost(options = {}, keys, dependencies) {
   const handle = createWebhooks({ base, incoming, stopped: () => stopped, timeoutMs });
   const worker = Object.freeze({ handle, stop, shutdown });
   workers.set(worker, Object.freeze({ base, project, release, authority: options.link.url, verifier,
-    async ready(previous, signal) {
+    async ready(previous, signal, startup = false) {
+      signal.throwIfAborted();
+      check((startup && previous === null) || (typeof previous === 'string' && HEX.test(previous)
+        && previous !== release));
       current();
-      check(!owner && await send('handoff', { previous, policyDigest: approved }, signal) === 'ok');
+      const proof = { previous, policyDigest: approved };
+      if (startup) proof.startup = true;
+      check(!owner && await send('handoff', proof, signal) === 'ok');
+      signal.throwIfAborted();
       current();
       check(!owner);
     },
   }));
   return worker;
+}
+
+// A standalone cold start has no predecessor process to vouch for the
+// selected release. It must read the operator-bound channel before listening.
+async function verifyLiveStart(worker, previous, signal) {
+  check(workers.has(worker) && signal instanceof AbortSignal);
+  await workers.get(worker).ready(previous, signal, true);
 }
 
 // Only the private host receives advance. On the public URL a signed
@@ -225,4 +239,4 @@ function createLiveLine(options = {}) {
   return Object.freeze({ advance, shutdown, handle: request => current.handle(request) });
 }
 
-module.exports = { createLiveHost, createLiveLine };
+module.exports = { createLiveHost, createLiveLine, verifyLiveStart };

@@ -7,6 +7,8 @@ const { Readable } = require('node:stream');
 const test = require('node:test');
 const { setImmediate: tick } = require('node:timers/promises');
 const { loadLiveServer, serveLive } = require('./live-server');
+const { createJournal } = require('./journal');
+const { verifyLiveStart } = require('./live-host');
 const { split } = require('./split-fixture');
 const { disputed } = require('./test-fixture');
 
@@ -20,6 +22,7 @@ function command(apiKey) {
 function privateFiles() {
   const { enabled, now, ...config } = split().settings;
   config.expiresAt = Date.now() + 60000;
+  config.previousRelease = null;
   const buffers = [];
   function read(path) {
     let value;
@@ -53,21 +56,30 @@ test('no private configuration, listener or signal registration before explicit 
 test('one exact release is loaded privately, invalid or duplicate settings never reach a listener', async () => {
   const files = privateFiles();
   const options = loadLiveServer(env, '24.22.1', files.read);
-  assert.deepEqual(Object.keys(options).sort(), ['origin', 'port', 'timeoutMs', 'worker']);
+  assert.deepEqual(Object.keys(options).sort(), ['origin', 'port', 'previousRelease', 'timeoutMs', 'worker']);
+  assert.equal(options.previousRelease, null);
   assert.equal(options.port, 10000);
   assert.equal(options.origin, new URL(files.config.base).origin);
   assert.equal(await options.worker.shutdown(), 'no_local_session');
   assert.equal(files.buffers.length, 2);
   assert.ok(files.buffers.every(bytes => bytes.every(b => b === 0)));
-  for (const patch of [{ expiresAt: Date.now() }, { base: 'https://authority.example.invalid/demo' },
+  const later = privateFiles();
+  later.config.previousRelease = randomBytes(32).toString('hex');
+  assert.equal(loadLiveServer(env, version, later.read).previousRelease, later.config.previousRelease);
+  for (const patch of [{ previousRelease: undefined }, { previousRelease: 'invalid' }, { previousRelease: 0 },
+    { expiresAt: Date.now() }, { base: 'https://authority.example.invalid/demo' },
     { policy: {} }, { extra: true }, { release: null }, { timeoutMs: 5001 }]) {
     const f = privateFiles();
     Object.assign(f.config, patch);
     assert.throws(() => loadLiveServer(env, version, f.read), /configuration unavailable/);
     assert.ok(f.buffers.every(bytes => bytes.every(b => b === 0)));
   }
+  const same = privateFiles();
+  same.config.previousRelease = same.config.release;
+  assert.throws(() => loadLiveServer(env, version, same.read), /configuration unavailable/);
   const valid = JSON.stringify(files.config);
-  for (const text of ['unprintable-fixture', '{"project":"override",' + valid.slice(1), 'null']) {
+  for (const text of ['unprintable-fixture', '{"project":"override",' + valid.slice(1),
+    '{"previousRelease":null,' + valid.slice(1), 'null']) {
     assert.throws(() => loadLiveServer(env, version, path => path.endsWith('live.json') ? Buffer.from(text) : files.read(path)),
       { message: 'Live worker configuration unavailable.' });
   }
@@ -83,7 +95,7 @@ test('one exact release is loaded privately, invalid or duplicate settings never
   }
 });
 
-function mount(worker, overrides = {}) {
+function mount(worker, overrides = {}, selection = {}) {
   const signals = new EventEmitter();
   const server = Object.assign(new EventEmitter(), {
     closes: 0, forced: 0,
@@ -93,9 +105,9 @@ function mount(worker, overrides = {}) {
     ...overrides,
   });
   let deadline;
-  const result = serveLive({ port: 10000, origin: 'https://live.example.invalid', timeoutMs: 4000, worker },
+  const result = serveLive({ port: 10000, origin: 'https://live.example.invalid', timeoutMs: 4000, worker, ...selection },
     { signals, serverFactory(options, handle) {
-      assert.equal(options.headersTimeout, 4000);
+      assert.equal(options.headersTimeout, selection.timeoutMs ?? 4000);
       server.on('request', handle);
       return server;
     }, timer(callback, ms) {
@@ -118,6 +130,83 @@ function mount(worker, overrides = {}) {
   }
   return { post, signals, server, result, expire: () => deadline() };
 }
+
+// Model independently stored operator decisions. The process under test
+// is given only the Live role, which has no assignment or journal writer.
+async function linked(previousRelease, changes = {}) {
+  const fixture = split();
+  const { f, settings: { release, link } } = fixture;
+  const journal = createJournal({ effects: f.db.open(), keySecret: f.options.keySecret, release });
+  const credential = journal.seal('line-channel', link.credential);
+  const proof = { release, credential, liveChannel: journal.seal('line-live', link.url, credential),
+    operatorChannel: journal.seal('line-operator', 'fixture'), ...changes };
+  assert.equal(await journal.claim(previousRelease ? 'line_successor' : 'line_initial', previousRelease ?? release,
+    proof, AbortSignal.timeout(4000)), true);
+  return fixture;
+}
+
+for (const previousRelease of [null, 'b'.repeat(64)]) {
+  const position = previousRelease === null ? 'first' : 'successor';
+  test('a ' + position + ' standalone worker confirms its own Link before opening the port', async () => {
+    const { render, actions, state } = await linked(previousRelease);
+    const opened = Promise.withResolvers();
+    const { signals, result, server } = mount(render(), {
+      listen(options) { this.options = options; opened.resolve(); },
+    }, { previousRelease });
+    assert.equal(server.options, undefined);
+    await Promise.race([opened.promise, result.then(() => assert.fail('listener refused'))]);
+    assert.deepEqual(server.options, { port: 10000, host: '0.0.0.0' });
+    assert.deepEqual(actions.map(a => a.action), ['handoff']);
+    assert.deepEqual(actions.map(a => a.payload.previous), [previousRelease]);
+    assert.equal(actions[0].payload.startup, true);
+    signals.emit('SIGTERM');
+    assert.equal(await result, 'no_local_session');
+    assert.equal(state.requests.length + state.messages.length, 0);
+  });
+
+  test('an uncertain or spent ' + position + ' Link leaves no listener, send or automatic retry', async () => {
+    for (const fault of ['missing', 'release', 'credential', 'liveChannel', 'operatorChannel',
+      'predecessor', 'policy', 'lost', 'spent']) {
+      const patch = ['release', 'credential', 'liveChannel'].includes(fault) ? { [fault]: '1'.repeat(64) }
+        : fault === 'operatorChannel' ? { operatorChannel: null } : {};
+      const { render, state, dial, actions, settings } = fault === 'missing' ? split() : await linked(previousRelease, patch);
+      if (fault === 'lost') state.lostAction = 'handoff';
+      if (fault === 'spent') await dial();
+      const current = fault === 'predecessor' ? 'd'.repeat(64) : previousRelease;
+      const worker = render(fault === 'policy' ? { maxCallSeconds: settings.maxCallSeconds - 1 } : {});
+      const { result, server, signals } = mount(worker, {}, { previousRelease: current });
+      assert.equal(await result, 'start_unconfirmed', fault);
+      assert.equal(server.options, undefined, fault);
+      assert.equal(server.closes, 0);
+      assert.equal(signals.listenerCount('SIGINT') + signals.listenerCount('SIGTERM'), 0);
+      assert.deepEqual(actions.map(a => a.action), ['handoff']);
+      assert.equal(state.requests.length + state.messages.length, 0);
+    }
+  });
+}
+
+test('termination or timeout during a cold read prevents a late successful reply from listening', async () => {
+  for (const closed of [true, false]) {
+    const { render, actions, state } = await linked(null);
+    const seen = Promise.withResolvers(), returned = Promise.withResolvers();
+    state.afterControl = () => { seen.resolve(); return returned.promise; };
+    const { result, signals, server } = mount(render(), {}, { previousRelease: null, timeoutMs: closed ? 4000 : 150 });
+    await Promise.race([seen.promise, result.then(() => assert.fail('no read'))]);
+    if (closed) signals.emit('SIGINT');
+    else await new Promise(resolve => setTimeout(resolve, 175));
+    returned.resolve();
+    assert.equal(await result, closed ? 'no_local_session' : 'start_unconfirmed');
+    assert.equal(server.options, undefined);
+    assert.equal(server.closes, 0);
+    assert.deepEqual(actions.map(a => a.action), ['handoff']);
+  }
+  const { render, actions, settings } = split();
+  const signal = AbortSignal.timeout(2000);
+  await assert.rejects(verifyLiveStart({}, null, signal));
+  await assert.rejects(verifyLiveStart(render(), settings.release, signal));
+  await assert.rejects(verifyLiveStart(render(), null, AbortSignal.abort()));
+  assert.deepEqual(actions, []);
+});
 
 test('a pending admission on termination drains once and further keep-alive requests are refused', async () => {
   const { f, state, dial, render, actions } = split();
