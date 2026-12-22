@@ -240,6 +240,51 @@ test('a cold host only reads the exact saved channels, even after closure when t
   assert.equal(state.messages.length, 0);
 });
 
+test('a cold Link checks the unassigned Start once before the channel claim', async () => {
+  const { cold, connect, initial, db, pending } = setup(undefined, undefined, 'https://authority.example.invalid');
+  const original = initial.reader.zcql;
+  let unassigned = 0;
+  initial.reader.zcql = () => ({
+    executeZCQLQuery(sql) {
+      if (!db.state.attempts.length && sql.startsWith('SELECT REVISION_KEY, CREATEDTIME')) unassigned++;
+      return original().executeZCQLQuery(sql);
+    },
+  });
+  assert.equal(await connect(cold('mounted')).link(), 'prepared');
+  assert.equal(unassigned, 1);
+  const writes = db.state.attempts.length;
+  assert.equal(await connect(cold('public')).link(), 'verified');
+  assert.equal(pending.inserts.length, 1);
+  assert.equal(db.state.attempts.length, writes);
+});
+
+test('a linked cold mount reads the channel once and never reuses a previous observation', async () => {
+  const { open, connect, db } = setup();
+  assert.equal(await connect(await open()).link(), 'prepared');
+  const reads = db.state.reads;
+  await open();
+  assert.equal(db.state.reads - reads, 1);
+  db.state.unavailable = true;
+  await assert.rejects(open(), unavailable);
+});
+
+test('a different cold operator channel cannot inspect Start or claim the first Link', async () => {
+  const { cold, connect, initial, pending, db } = setup(undefined, undefined, 'https://authority.example.invalid');
+  assert.equal(await connect(cold('public')).link(), 'prepared');
+  const writes = db.state.attempts.length;
+  initial.operatorLink.credential = randomBytes(32).toString('hex');
+  let lookups = 0;
+  const read = initial.reader.zcql;
+  initial.reader.zcql = () => { lookups++; return read(); };
+  const rival = connect(cold('mounted'), initial.operatorLink);
+  assert.equal(await rival.link(), 'held');
+  assert.equal(await rival.inspect(), 'job_unconfirmed');
+  assert.equal(await rival.stop(), 'stop_unconfirmed');
+  assert.equal(lookups, 0);
+  assert.equal(pending.inserts.length, 1);
+  assert.equal(db.state.attempts.length, writes);
+});
+
 test('the restricted scheduler reader checks the private reservation before any lookup', async () => {
   const { initial, job, state, connect, open, live, pending, arm, cold } =
     setup(undefined, undefined, 'https://authority.example.invalid');

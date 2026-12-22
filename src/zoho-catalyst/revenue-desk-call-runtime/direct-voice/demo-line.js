@@ -36,19 +36,25 @@ async function confirmUnassigned(entry, signal) {
 async function reserve(entry, kind, id, signal) {
   const { journal } = entry.scope;
   const proof = channelProof(entry);
-  if (await journal.read(kind, id) === null) {
+  const existing = await journal.read(kind, id);
+  // Reject a competing channel before inspecting the private Start.
+  if (existing !== null) check(same(existing, proof));
+  if (kind === 'line_initial') await firstStart(entry, signal);
+  if (existing === null) {
     if (entry.operatorUrl) await confirmUnassigned(entry, signal);
     await journal.claim(kind, id, proof, signal);
+    check(same(await journal.read(kind, id), proof));
   }
-  check(same(await journal.read(kind, id), proof));
   if (entry.channels) entry.channels.confirmed = true;
 }
 
-async function checkChannel(entry) {
+async function checkChannel(entry, allowUnlinked = false) {
   const { journal, visit } = entry.scope;
   const prior = entry.previousRelease;
   const proof = prior ? await journal.read('line_successor', prior) : await journal.read('line_initial', visit.release);
+  if (allowUnlinked && !prior && proof === null) return false;
   check(same(proof, channelProof(entry)));
+  return true;
 }
 
 async function verifyChannel(entry) {
@@ -68,13 +74,15 @@ async function firstStart(entry, signal) {
 // Start or the exact recorded channels, including a closed visit for Stop.
 // Never reserve anything or renew an approval just to serve requests.
 async function confirmMount(entry, external) {
-  const { journal, visit, within } = entry.scope;
+  const { within } = entry.scope;
   check(external instanceof AbortSignal);
   return within(async signal => {
-    if (!entry.previousRelease && await journal.read('line_initial', visit.release) === null) {
+    if (await checkChannel(entry, true)) {
+      entry.channels.confirmed = true;
+    } else {
       await firstStart(entry, signal);
       await confirmUnassigned(entry, signal);
-    } else await verifyChannel(entry);
+    }
     return true;
   }, false, external);
 }
@@ -139,7 +147,6 @@ function bindEntry(entry, bind, initial, previousRelease) {
       return within(async signal => {
         check(!channels.canceled);
         if (initial && !previousRelease) {
-          await firstStart(configured, signal);
           await reserve(configured, 'line_initial', visit.release, signal);
         } else {
           await verifyChannel(configured);

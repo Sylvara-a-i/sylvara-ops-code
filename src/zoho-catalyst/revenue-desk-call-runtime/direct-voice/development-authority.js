@@ -198,7 +198,11 @@ async function mount(options, signal, invocation) {
     if (invocation?.predecessor) {
       return transitionReceiver(options, active, line, invocation)(invocation.request);
     }
-    check(await line.confirmMount(signal));
+    // Each first-visit operator command already proves its own channel.
+    // Only Link may reserve it. Repeating the unassigned Start here can
+    // consume the response window before the Link is acknowledged.
+    const firstOperator = invocation?.channel === 'operator' && previousRelease === null;
+    if (!firstOperator) check(await line.confirmMount(signal));
     signal.throwIfAborted();
     runtime();
 
