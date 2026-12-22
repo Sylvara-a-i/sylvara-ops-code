@@ -16,7 +16,7 @@ With review enabled, supply the retained plan and independently authenticated, r
 
 - `review.readPermission` reads the current owner decision before and after observation. Restoration requires current authority for verification, independently of any expired setup permission.
 - The phase's `readRoute` or `readRestoration` supplies actual settings, the complete approved backup path to a verified terminal destination, and the existing signed gateway proof in `proof`. The proof uses the unmodified gateway reference. The owner changes only the closed-hours destination in their own application. Manual carriers use the same checks.
-- `review.readTests` independently reads approved test receipts against the exact applied revision, including manual changes. Verify staffed pickup, closed-hours routing, loop safety, consent, callback, delivery, failure and backup. After Stop, verify original handling and loop safety against the specific stop. Tests must precede or coincide with the signed observation. Never synthesize results from the requested settings.
+- `review.readTests` independently reads approved test receipts against the exact applied revision, including manual changes. Verify staffed pickup, closed-hours routing, loop safety, consent, callback, delivery, failure and backup. Verify original handling and loop safety strictly after the stored operator hold or automatic cutoff. Both tests must precede or coincide with the signed observation. A later read can reuse matching post-Stop receipts. Never synthesize results from the requested settings.
 
 ## Smoke and containment
 

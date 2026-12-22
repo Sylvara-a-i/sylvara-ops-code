@@ -443,8 +443,11 @@ function createTerminalReader(input, runtime) {
     requireEvidence(typeof readRestoration === 'function'
       && ![readAdmissionInventory, readTerminalInventory, readCompleteScope, readSettledSources,
         readCrmProjection, authorize, reserveBatch].includes(readRestoration));
-    return async (stopRef, earliest) => {
-      const facts = await observe(readRestoration, observerKey, 'restoration', ['originalRoute', 'forwarding'], { stopRef });
+    return async (stopRef, earliest, stoppedAt) => {
+      // Keep the signed challenge unchanged. The reviewed adapter also needs
+      // the durable Stop instant, independent of when the operator checks it.
+      const read = (ref, signal) => readRestoration(ref, signal, stoppedAt);
+      const facts = await observe(read, observerKey, 'restoration', ['originalRoute', 'forwarding'], { stopRef });
       requireEvidence(facts.originalRoute === originalRoute && facts.forwarding === 'inactive'
         && facts.observedAt >= earliest);
       return facts.observedAt;
@@ -502,7 +505,8 @@ function createTerminalReader(input, runtime) {
         sha256(canonicalJson(activation)), owner.ROWID, owner.PAYLOAD_FINGERPRINT);
       const at = now();
       requireEvidence(at >= started && at - started <= config.maxSignatureAgeMs);
-      const observedAt = await restoredAt(stopRef, Math.max(at, timestamp(owner.RECEIVED_AT)));
+      const heldAt = timestamp(owner.RECEIVED_AT);
+      const observedAt = await restoredAt(stopRef, Math.max(at, heldAt), heldAt);
       // A late settlement invalidates this observation alone. The Stop remains permanent.
       const after = await heldSnapshot();
       const finished = now();
@@ -730,12 +734,14 @@ function createTerminalReader(input, runtime) {
     requireEvidence(current.coverageMode === 'AfterHoursOnly' && isDeepStrictEqual(before.activation, current.activation)
       && before.row.ROWID === current.row.ROWID && (await original(entry, current)).admissionSeal === proof.admissionSeal
       && (!hold || facts.connectedAt < timestamp(hold.RECEIVED_AT))
+      && (known.reachedAt === null || facts.connectedAt <= known.reachedAt)
       && (!current.stoppedAt || facts.connectedAt <= timestamp(current.stoppedAt)));
     const started = now();
     requireEvidence(started >= facts.observedAt && started - facts.observedAt <= config.maxSignatureAgeMs);
     await connections.record(entry, proof, facts, known.rows);
     if (hold || current.testStatus === 'Stopped') return Object.freeze({ status: 'AdmissionsHeld' });
     const result = await automaticCutoffResult(started, current, entry.admission, entry.callKey);
+    requireEvidence(!result.stoppedAt || facts.connectedAt <= timestamp(result.stoppedAt));
     return result.status === 'AutomaticCutoffNotDue' ? Object.freeze({ status: 'ConnectionRecorded' }) : result;
   }
 
@@ -1168,7 +1174,9 @@ function createTerminalReader(input, runtime) {
         await connections.record(entry, proof, terminal);
       } else {
         connections.matches(first.rows.find(row => row.CALL_KEY === callKey), entry, proof, terminal);
-        requireEvidence(first.reachedAt === null || deployment.testStatus !== 'Live');
+        requireEvidence((first.reachedAt === null || (deployment.testStatus !== 'Live' && terminal.connectedAt <= first.reachedAt))
+          && (!deployment.stoppedAt || terminal.connectedAt <= timestamp(deployment.stoppedAt))
+          && (!snapshot.hold || terminal.connectedAt < timestamp(snapshot.hold.RECEIVED_AT)));
       }
     }
     if (terminal.status === DISCONNECTED) {
@@ -1368,9 +1376,10 @@ function createTerminalReader(input, runtime) {
     const connectedCalls = final?.connected ?? after.handledCount;
     return Object.freeze({ status: 'AutomaticCutoffRestorationRequired',
       ...(manualRestoration ? { manualRestoration } : {}),
-      stoppedAt: after.stoppedAt, stopReason: after.stopReason, connectedCalls,
+      stoppedAt: after.stoppedAt, stopReason: after.stopReason,
       ...(fenced ? { settledCalls: after.handledCount } : {}),
-      inFlightOvershoot: Math.max(0, connectedCalls - after.callLimit) });
+      ...(final?.lateStart ? { connectionReviewRequired: true }
+        : { connectedCalls, inFlightOvershoot: Math.max(0, connectedCalls - after.callLimit) }) });
   }
 
   // The historical role has no primary scan or write capability. Use the
@@ -1428,7 +1437,8 @@ function createTerminalReader(input, runtime) {
       const before = await closedSnapshot();
       const { ROWID, STOP_REASON, STOPPED_AT } = before.row;
       const stopRef = seal('automatic-handling/1', scope, pin.activationEventKey, ROWID, STOP_REASON, STOPPED_AT);
-      const observedAt = await observeRoute(stopRef, Math.max(started, timestamp(STOPPED_AT)));
+      const stoppedAt = timestamp(STOPPED_AT);
+      const observedAt = await observeRoute(stopRef, Math.max(started, stoppedAt), stoppedAt);
       const after = await closedSnapshot();
       const finished = now();
       requireEvidence(isDeepStrictEqual(before, after) && finished >= observedAt
@@ -2094,7 +2104,7 @@ function createTerminalReader(input, runtime) {
         scope, d.activationEventKey, d.stopReason, d.stoppedAt, result.inventoryDigest);
       const at = now();
       requireEvidence(at >= observedAt && at - started <= config.maxSignatureAgeMs);
-      observedAt = await restoredAt(stopRef, at);
+      observedAt = await restoredAt(stopRef, at, timestamp(d.stoppedAt));
     }
     if (automaticOnly && reconcileFinal) {
       // Keep both signed challenges when folding automatic restoration

@@ -119,6 +119,7 @@ function createPilotConnections({ scope, store, table, kind, admissionKind, limi
     const connected = new Set();
     const conversations = new Set();
     const times = [];
+    let latestStart = 0;
     for (const row of rows) {
       const facts = decode(row);
       const { owner, admission } = owners.get(row.CALL_KEY) ?? {};
@@ -134,11 +135,15 @@ function createPilotConnections({ scope, store, table, kind, admissionKind, limi
       conversations.add(facts.conversationRef);
       connected.add(row.CALL_KEY);
       times.push(facts.recordedAt);
+      latestStart = Math.max(latestStart, facts.connectedAt);
     }
     check(deployment.countedCallKeys.every(id => connected.has(id)));
     rows.sort((a, b) => a.RECEIVED_AT.localeCompare(b.RECEIVED_AT) || a.EVENT_KEY.localeCompare(b.EVENT_KEY));
     times.sort((a, b) => a - b);
-    return { rows, connected: times.length, reachedAt: times[deployment.callLimit - 1] ?? null };
+    const reachedAt = times[deployment.callLimit - 1] ?? null;
+    // A concurrent insert can expose a start past the first durable limit.
+    // Preserve the threshold for immediate closure, but withhold the totals.
+    return { rows, connected: times.length, reachedAt, lateStart: reachedAt !== null && latestStart > reachedAt };
   }
 
   return Object.freeze({ record, read, matches, settled, witnessed });

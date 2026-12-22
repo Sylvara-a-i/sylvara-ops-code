@@ -361,6 +361,7 @@ test('manual Stop closes admissions despite missing permission, then checks actu
   assert.deepEqual(await r.stop().observeRestoration(), pending);
   assert.deepEqual(r.counts, reads);
   r.review.enabled = true;
+  r.f.clock.value++;
   for (const mutate of [
     row => { row.settings.closedRef = r.plan.numberRef; },
     row => { row.settings.ringSeconds++; },
@@ -385,11 +386,42 @@ test('automatic cutoff requires independent original-line evidence even after co
   r.f.clock.value = Date.parse(result.expiresAt);
   assert.equal((await r.f.service({ automaticCutoff: { ...restore, originalRoute: r.f.activation.originalRoute } })
     .checkAutomaticCutoff()).status, 'AutomaticCutoffRestorationRequired');
+  r.f.clock.value++;
   r.changes.carrier = row => { row.settings.fallbackRef = sha256('unapproved'); };
   assert.equal((await r.cutoff()).status, 'Restoration pending');
   delete r.changes.carrier;
   assert.deepEqual(await r.cutoff(), { status: 'OriginalHandlingObserved', numberReleaseAllowed: false });
 });
+
+for (const manual of [true, false]) {
+  test('a fresh observation cannot reuse tests from before or at ' + (manual ? 'Stop' : 'cutoff'), async () => {
+    const r = reviewedFixture();
+    const result = await r.activate();
+    if (manual) await r.stop().holdAdmissions();
+    else {
+      r.f.clock.value = Date.parse(result.expiresAt);
+      await r.f.service({ automaticCutoff: { ...restore, originalRoute: r.f.activation.originalRoute } })
+        .checkAutomaticCutoff();
+    }
+    const boundary = r.f.clock.value;
+    r.f.clock.value += 1000;
+    // The line can already have reverted before the gateway learns of Stop.
+    // Only the independent tests need to be later than that Stop.
+    r.changes.carrier = row => { row.appliedAt = boundary - 2000; };
+    const observe = () => manual ? r.stop().observeRestoration() : r.cutoff();
+    for (const name of ['originalHandling', 'noLoop']) {
+      for (const testedAt of [boundary - 1, boundary]) {
+        r.changes.tests = row => { row.receipts[name].testedAt = testedAt; };
+        assert.deepEqual(await observe(), { status: 'Restoration pending', alertOperator: true,
+          keepAlternative: true, numberReleaseAllowed: false });
+      }
+    }
+    r.changes.tests = row => {
+      for (const receipt of Object.values(row.receipts)) receipt.testedAt = boundary + 1;
+    };
+    assert.deepEqual(await observe(), { status: 'OriginalHandlingObserved', numberReleaseAllowed: false });
+  });
+}
 
 test('one signed activation anchors the existing cutoff and restoration to the observed line time', async () => {
   const f = fixture();

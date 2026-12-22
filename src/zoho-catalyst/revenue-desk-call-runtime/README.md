@@ -374,6 +374,11 @@ selects this handler.
   Check and restore the original handling immediately without waiting for
   intake. The connected count and overshoot can still grow as earlier
   calls settle. A fresh check cannot prove the route is restored.
+  When a concurrent receipt shows a connection that began after the
+  durable limit, `connectionReviewRequired` replaces the connected and
+  overshoot totals. Preserve the receipts, restore the line immediately
+  and reconcile the contradiction before reporting. A connection already
+  established at the count cutoff can still finish later.
 
 For Development acceptance use a quiet test and a second untouched test.
 Check just before expiry, drop the expiry reply and confirm the same

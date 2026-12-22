@@ -3413,12 +3413,22 @@ test('pilot connection cannot supersede a disconnected terminal, Stop or expiry'
   await f.admit(3);
   f.clock.value += 1000;
   await connect(2);
+  f.clock.value++;
   await control().holdAdmissions();
   await control().holdAdmissions();
-  await assert.rejects(connect(3), evidenceHeld);
+  await assert.rejects(connect(3, { connectedAt: f.clock.value }), evidenceHeld);
   await assert.rejects(f.admit(4), evidenceHeld);
   await f.run(2);
   assert.equal(f.deployment.HANDLED_COUNT, 1);
+  // Unlike an automatic count cutoff, a same-instant operator Stop
+  // cannot establish that a competing connection was authorized first.
+  const tied = pilotFixture();
+  await tied.f.admit(1);
+  tied.f.clock.value += 1000;
+  await tied.connect(1);
+  await tied.control().holdAdmissions();
+  await assert.rejects(tied.f.run(1), evidenceHeld);
+  assert.equal(tied.f.deployment.HANDLED_COUNT, 0);
   const late = pilotFixture();
   late.f.clock.value = Date.parse(late.f.deployment.EXPIRES_AT) - 1000;
   await late.f.admit(2);
@@ -3556,6 +3566,77 @@ test('pilot connection survives lost cutoff confirmation without readmitting at 
   assert.equal(result.connectedCalls, 25);
   assert.deepEqual(await cutoff().checkAutomaticCutoff(), result);
   assert.equal(f.deployment.COUNT_VERSION, 3);
+});
+
+test('pilot connection respects the durable threshold even when the deployment update is lost', async () => {
+  const { f, connect, cutoff } = pilotFixture();
+  for (let i = 1; i <= 26; i++) await f.admit(i);
+  f.clock.value += 1000;
+  for (let i = 1; i <= 24; i++) await connect(i);
+  const { store } = f.host;
+  const { mutate } = store;
+  store.mutate = async (...args) => {
+    assert.equal(args[4](structuredClone(f.deployment)).STOP_REASON, 'call_limit_reached');
+    throw new Error('write unavailable');
+  };
+  await assert.rejects(connect(25), evidenceHeld);
+  store.mutate = mutate;
+  const stoppedAt = new Date(f.clock.value).toISOString();
+  f.clock.value++;
+  const before = structuredClone(f.receipts);
+  await assert.rejects(connect(26, { connectedAt: f.clock.value }), evidenceHeld);
+  assert.deepEqual(f.receipts, before);
+  const result = await cutoff().checkAutomaticCutoff();
+  assert.equal(result.stoppedAt, stoppedAt);
+  assert.equal(result.connectedCalls, 25);
+  // A later receipt at the same connection instant remains legitimate.
+  assert.equal((await connect(26)).inFlightOvershoot, 1);
+  await f.run(26);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+});
+
+test('pilot connection holds a later start racing the threshold insert but still requires restoration', async () => {
+  const fixture = pilotFixture();
+  const { f, connect, cutoff } = fixture;
+  for (let i = 1; i <= 26; i++) await f.admit(i);
+  f.clock.value += 1000;
+  for (let i = 1; i <= 24; i++) await connect(i);
+  const { store } = f.host;
+  const { insertUnique } = store;
+  const paused = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let first = true;
+  store.insertUnique = async (...args) => {
+    if (args[2].RECEIPT_KIND === 'telnyx_connection') {
+      if (first) {
+        first = false;
+        paused.resolve();
+        await resume.promise;
+      } else {
+        store.insertUnique = insertUnique;
+        resume.resolve();
+      }
+    }
+    return insertUnique.call(store, ...args);
+  };
+  const stoppedAt = new Date(f.clock.value).toISOString();
+  const earlier = connect(25);
+  await paused.promise;
+  const connectedAt = ++f.clock.value;
+  const results = await Promise.allSettled([earlier, connect(26, { connectedAt })]);
+  assert.equal(results[1].status, 'rejected');
+  assert.equal(f.deployment.STOPPED_AT, stoppedAt);
+  const result = await cutoff().checkAutomaticCutoff();
+  assert.equal(result.status, 'AutomaticCutoffRestorationRequired');
+  assert.equal(result.connectionReviewRequired, true);
+  assert.equal(Object.hasOwn(result, 'connectedCalls'), false);
+  assert.equal(Object.hasOwn(result, 'inFlightOvershoot'), false);
+  assert.deepEqual(await cutoffHandling(fixture).observeCutoffHandling(), { status: 'OriginalHandlingObserved' });
+  await assert.rejects(f.run(26, { ended: { connectedAt } }), evidenceHeld);
+  assert.equal(f.calls.length, 0);
+  await f.run(25);
+  assert.equal(f.deployment.HANDLED_COUNT, 1);
+  await assert.rejects(f.admit(27));
 });
 
 test('pilot connection preserves an earlier connection through expiry and excludes pre-connection hangup', async () => {
