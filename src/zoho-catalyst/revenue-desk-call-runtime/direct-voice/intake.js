@@ -33,14 +33,17 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
   const operationKey = launchOperationKey(keySecret, route.binding, route.journeyId);
   check(typeof readConfirmation === 'function');
 
-  async function owner(binding) {
+  async function owner(binding, requireScreen = false) {
     const { session, callKey, webhook, event } = binding;
-    const [key, accepted, delivered, created] = await batch([
+    const keys = [
       ['session', session], ['accept', callKey], ['webhook', webhook], ['event', event],
-    ]);
+    ];
+    if (requireScreen) keys.push(['screen', callKey]);
+    const [key, accepted, delivered, created, screen] = await batch(keys);
     check(binding.release === release && binding.mediaSecurity === requiredMedia
       && key === callKey && same(accepted, binding)
-      && delivered === session && created === session);
+      && delivered === session && created === session
+      && (!requireScreen || screen?.session === session));
   }
 
   function sessionHandlers(binding, contain) {
@@ -56,13 +59,13 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
         void contain();
         return true;
       }
-      await owner(binding);
+      const requireScreen = action === 'tool' || action === 'reply';
+      await owner(binding, requireScreen);
       if (action === 'terminal') return true;
       if (action === 'start') {
         await carrier.active(callKey, signal);
         check(await claim('ready', callKey, { session, at: guard.current(signal) }, signal));
-      } else if (action === 'tool' || action === 'reply') {
-        check((await read('screen', callKey))?.session === session);
+      } else if (requireScreen) {
         // A normal hangup can overtake the final sideband frame. Only
         // its evidence can still be observed. Never reply to an ended call.
         const { ended } = await carrier.observation(callKey, signal);
@@ -81,11 +84,12 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
         return true;
       }
       const { revision, terminal } = args;
-      check(name === 'submit_intake' && revision <= 32 && !await read('final', callKey));
-      if (revision > 1) {
-        const previous = await read('revision/' + (revision - 1), callKey);
-        check(previous?.session === session && previous.terminal === false);
-      }
+      check(name === 'submit_intake' && revision <= 32);
+      const keys = [['final', callKey]];
+      if (revision > 1) keys.push(['revision/' + (revision - 1), callKey]);
+      const [final, previous] = await batch(keys);
+      check(final === null);
+      if (revision > 1) check(previous?.session === session && previous.terminal === false);
       // Never persist an unconfirmed or superseded callback in a draft.
       // The final tool must submit all fields again and is checked separately.
       const event = seal('tool', session, eventId, callId);

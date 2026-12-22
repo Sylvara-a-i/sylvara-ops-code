@@ -315,6 +315,47 @@ function independentReceipts(f, extra = []) {
   });
 }
 
+test('corrected intake groups its revision checks and rechecks the screen with each tool and reply owner', async () => {
+  const f = fixture();
+  await f.connect();
+  f.state.at = NOW + 15000;
+  assert.equal(await f.tool(1, false, { callback_number: disputed, callback_confirmed: false }), 'received');
+  const reads = { accept: [], screen: [], final: [], 'revision/1': [] };
+  const names = Object.keys(reads);
+  const keys = independentReceipts(f, names).slice(-names.length);
+  // The synthetic auditor advances reads once per query, even for missing rows.
+  f.db.state.onRead = key => {
+    const name = names[keys.indexOf(key)];
+    if (name) reads[name].push(f.db.state.reads);
+  };
+  f.state.at = NOW + 22000;
+  assert.equal(await f.tool(2, true), 'received');
+  delete f.db.state.onRead;
+  assert.equal(new Set(reads.accept).size, 3);
+  assert.deepEqual({ screen: reads.screen, previous: reads['revision/1'] },
+    { screen: reads.accept, previous: [reads.final[0]] });
+  f.state.at = NOW + 32000;
+  await f.hangup();
+  await f.close();
+  assert.equal(await f.voice().settle(), 'stored');
+  assert.equal(f.count('request'), 1);
+});
+
+test('a missing screen or draft blocks a correction before its final claim', async () => {
+  for (const missing of ['screen', 'revision/1']) {
+    const f = fixture();
+    await f.connect();
+    assert.equal(await f.tool(1, false), 'received');
+    const [key, final] = independentReceipts(f, [missing, 'final']).slice(-2);
+    assert.ok(f.db.rows.delete(key));
+    const sent = f.state.commands.length;
+    assert.equal(await f.tool(2, true), 'hold');
+    assert.equal(f.state.commands.length, sent);
+    assert.equal(f.db.rows.has(final), false);
+    assert.equal(f.count('request'), 0);
+  }
+});
+
 test('missing original consent, leg, delivery or session ownership blocks settlement and every later effect', async () => {
   const f = fixture();
   await f.corrected();
