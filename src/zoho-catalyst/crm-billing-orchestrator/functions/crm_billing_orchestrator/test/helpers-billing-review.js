@@ -34,9 +34,11 @@ function month(scenario = input(), scope = owner, customerId = "synthetic_custom
   const page = item => [{ page: 1, hasMorePage: false, items: [structuredClone(item)] }];
   const { policyReviewVersion, commercialTermsVersion } = previewUsageAllowancePeriod(scenario);
   const activationReference = activationFor(subscription.subscriptionId);
-  // Adjacent allowance periods belong to the original paid activation.
+  // Service is already active when the carrier answers before the first
+  // January AI interval. Adjacent months keep the same paid activation.
+  const startedAtMs = Date.UTC(2025, 11, 1);
   const entry = { scope: { ...scope }, kind: "direct_paid", evidenceKey: "synthetic_direct",
-    approvedAtMs: january.startMs - 3 };
+    approvedAtMs: startedAtMs - 3 };
   return { scenario, observedAtMs: endMs - 1,
     mapping: { ...scope, evidenceReference: "synthetic_history", activationReference, billingCustomerId: customer.customerId,
       billingSubscriptionId: subscription.subscriptionId, subscriptionReference: subscription.referenceId,
@@ -45,7 +47,7 @@ function month(scenario = input(), scope = owner, customerId = "synthetic_custom
     snapshot: { readStatus: "complete", entry,
       service: { scope: { ...scope }, engagementType: "paid_service", origin: "direct_paid",
         activationReference, termsVersion: commercialTermsVersion, policyReviewVersion,
-        entryEvidenceKey: entry.evidenceKey, acceptedAtMs: january.startMs - 1, startedAtMs: january.startMs,
+        entryEvidenceKey: entry.evidenceKey, acceptedAtMs: startedAtMs - 1, startedAtMs,
         subscriptionKey: subscription.subscriptionId },
       voice: { scope: { ...scope }, subscriptionKey: subscription.subscriptionId, activationReference,
         revision: scenario.snapshot.revision, complete: true, sessions: scenario.records.map(row => session(row, scope)) },

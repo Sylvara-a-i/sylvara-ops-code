@@ -113,13 +113,16 @@ function sessionIndex(voice, scope, scenario, service) {
 // The normalized session and carrier clocks corroborate one logical call.
 // Provider-rounded usage cannot substitute for either endpoint, extend a
 // call through human handoff or supply customer minutes.
-function verifySession(session, row, observedAtMs) {
+function verifySession(session, row, observedAtMs, activatedAtMs) {
   requireEvidence(session && session.version === row.version && session.finalUsageVerified === true
     && Number.isSafeInteger(session.supplierSeconds) && session.supplierSeconds > 0, "session_usage_unverified");
   const { carrierConnectedAtMs, carrierEndedAtMs, noticeCompletedAtMs, consentAtMs,
     connectedAtMs, closedAtMs, handoffAtMs } = session;
   requireEvidence([carrierConnectedAtMs, carrierEndedAtMs, noticeCompletedAtMs,
     consentAtMs, connectedAtMs, closedAtMs].every(time)
+    // A new paid activation cannot take over a call already in progress.
+    // An existing paid call may cross the allowance boundary before AI connects.
+    && activatedAtMs <= carrierConnectedAtMs
     && carrierConnectedAtMs < noticeCompletedAtMs && noticeCompletedAtMs <= consentAtMs
     && consentAtMs <= connectedAtMs && connectedAtMs < closedAtMs
     && closedAtMs <= carrierEndedAtMs && carrierEndedAtMs <= observedAtMs
@@ -362,10 +365,12 @@ function createMonthlyUsageLedger(db, owner) {
         let sessionProof = null;
         if (kind === "voice") {
           const session = sessions.get(key);
-          sessionProof = verifySession(session, row, observedAtMs);
+          sessionProof = verifySession(session, row, observedAtMs, snapshot.service.startedAtMs);
           sessions.delete(key);
           const sessionKey = digest("session-v1", session.sessionKey);
-          claimSession.run(usage, sessionKey);
+          // Only new usage can acquire a session. A later snapshot cannot
+          // reconstruct a missing owner or adopt an orphaned reservation.
+          if (!previous) requireEvidence(claimSession.run(usage, sessionKey).changes === 1, "session_owner_conflict");
           requireEvidence(verifyOwner.get(usage, sessionKey), "session_owner_conflict");
         }
         const fingerprint = digest(occurred, ended, quantity, sessionProof);

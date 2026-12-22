@@ -256,8 +256,9 @@ test("conflicting duplicates and omitted records roll back the entire snapshot",
 });
 
 function reviewedTest(snapshot) {
+  const { acceptedAtMs } = snapshot.service;
   snapshot.entry = { scope: { ...owner }, kind: "reviewed_free_test", evidenceKey: "synthetic_review",
-    completedAtMs: january.startMs - 4, reviewedAtMs: january.startMs - 3, testStatus: "completed" };
+    completedAtMs: acceptedAtMs - 3, reviewedAtMs: acceptedAtMs - 2, testStatus: "completed" };
   Object.assign(snapshot.service, { origin: snapshot.entry.kind, entryEvidenceKey: snapshot.entry.evidenceKey });
 }
 
@@ -561,6 +562,40 @@ test("demo, pilot, missing activation and changed historical mappings cannot cla
   hold(reviewMonth(batch), "month_binding_conflict");
 });
 
+test("a call already underway at activation cannot become paid when the AI connects", t => {
+  for (const reviewed of [false, true]) {
+    const { db, reviewMonth } = setup(t);
+    const batch = month();
+    const { service, entry } = batch.snapshot;
+    entry.approvedAtMs = january.startMs - 3;
+    service.acceptedAtMs = january.startMs - 1;
+    service.startedAtMs = january.startMs;
+    if (reviewed) reviewedTest(batch.snapshot);
+    hold(reviewMonth(batch), "connection_time_unverified");
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM usage_months").get().n, 0);
+
+    // A new allowance period during existing paid service is a different boundary.
+    const ongoing = month();
+    if (reviewed) reviewedTest(ongoing.snapshot);
+    assert.equal(reviewMonth(ongoing).added, 2);
+  }
+});
+
+test("carrier answer controls the activation boundary even when consent follows activation", t => {
+  const { reviewMonth } = setup(t);
+  const scenario = input();
+  const [call] = scenario.records;
+  call.startMs += 5000;
+  call.endMs += 5000;
+  const batch = month(scenario);
+  batch.snapshot.service.startedAtMs = january.startMs;
+  const [voice] = batch.snapshot.voice.sessions;
+  voice.carrierConnectedAtMs = january.startMs - 1;
+  hold(reviewMonth(batch), "connection_time_unverified");
+  voice.carrierConnectedAtMs = january.startMs;
+  assert.equal(reviewMonth(batch).added, 2);
+});
+
 test("require independent final usage, orderly clocks, original company and exact session evidence", t => {
   const { reviewMonth, db } = setup(t);
   for (const [patch, reason] of [
@@ -602,6 +637,29 @@ test("require independent final usage, orderly clocks, original company and exac
   conflict.snapshot.voice.sessions[1].callKey = "unmatched";
   hold(reviewMonth(conflict), "session_unmatched");
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM session_owners").get().n, 0);
+});
+
+test("a missing session owner cannot be recreated by replay or reassigned during correction", t => {
+  const { db, reviewMonth } = setup(t);
+  assert.equal(reviewMonth(month()).added, 2);
+  db.exec("DELETE FROM session_owners");
+  const reopened = createMonthlyUsageLedger(db, owner);
+  const reassigned = correction();
+  reassigned.snapshot.voice.sessions[0].sessionKey = "replacement_session";
+  for (const batch of [month(), correction(), reassigned]) {
+    hold(reopened.reviewMonth(batch), "session_owner_conflict");
+  }
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM session_owners").get().n, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM usage_history").get().n, 2);
+});
+
+test("a matching reservation without usage history cannot count as a fresh session", t => {
+  const { db, reviewMonth } = setup(t);
+  assert.equal(reviewMonth(month()).added, 2);
+  db.exec("DELETE FROM usage_history WHERE kind = 'voice'");
+  hold(reviewMonth(month()), "session_owner_conflict");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM usage_history").get().n, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM session_owners").get().n, 1);
 });
 
 test("one session cannot acquire a second call identity or change during a correction after restart", t => {
