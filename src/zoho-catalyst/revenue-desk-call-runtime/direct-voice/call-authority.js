@@ -5,6 +5,7 @@ const { exact } = require('../sales-demo/evidence');
 const { HEX } = require('../sales-demo/visit-journal');
 const { createHostReceiver } = require('./host-link');
 const { observationStages } = require('./supervision');
+const { requireArchive, authorizeReview, saveReview } = require('./conversation-archive');
 const { policyDigest, verifyIncoming, token, toolArguments } = require('./openai-protocol');
 
 function signedPacket(payload, webhookSecret, nowMs) {
@@ -30,9 +31,10 @@ function terminalEvidence(data) {
 // Stateless Catalyst side. Each request can reach a fresh process. A new
 // carrier/Live pairing must win the existing admission before any session
 // command. Later operations can only use that exact signed call and owner.
-function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier: settings }, link) {
+function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier: settings, archive }, link) {
   const { visit, now, timeoutMs, guard, carrier, intake, journal } = scope;
   const { release, policy, maxCallSeconds, plan: { route } } = visit;
+  const { conversation } = visit.review;
   exact(link, ['url', 'credential']);
   check(![webhookSecret, keySecret, settings.authToken].includes(link.credential));
   const configured = policyDigest({ policy, project: settings.project, expiresAt: route.expiresAt,
@@ -55,6 +57,10 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
   }
 
   async function dispatch(action, payload, signal) {
+    // Archive failure must block a new attempt, never containment or usage.
+    if (conversation && ['handoff', 'admission', 'accept', 'reviewReady', 'review'].includes(action)) {
+      requireArchive(archive, conversation);
+    }
     // Attest an existing Link only. A standalone listener must also prove
     // its exact channel and that the visit has not started a carrier call.
     if (action === 'handoff') {
@@ -81,10 +87,11 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
     if (action === 'admission') return admit(payload, signal);
     const session = journal.seal('session', token(sessionId));
     const phase = action === 'attach' ? 'live_accept'
-      : ['ready', 'reply', 'tool', 'terminal'].includes(action) ? 'live_attached' : null;
+      : ['ready', 'reply', 'tool', 'terminal', 'reviewReady', 'review'].includes(action) ? 'live_attached' : null;
     // Read the monitor's closure evidence with the original worker. The
     // approval and Stop checks below still follow this single observation.
-    const stages = action === 'observe' ? observationStages : phase ? [phase] : [];
+    const stages = action === 'observe'
+      ? (conversation ? [...observationStages, 'screen'] : observationStages) : phase ? [phase] : [];
     const { callKey, binding, owner, receipts } = await carrier.liveOwner(stages);
     check(binding?.callKey === callKey && binding.session === session && binding.release === release
       && owner === journal.seal('live-worker', release, session, instance));
@@ -106,7 +113,9 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
     if (action === 'observe') {
       exact(payload, [...names, 'overdue']);
       check(typeof payload.overdue === 'boolean');
-      return control.observe(binding, payload.overdue, signal, receipts);
+      const status = await control.observe(binding, payload.overdue, signal, receipts);
+      if (conversation && status === 'active' && receipts.at(-1)?.session === session) return 'screened';
+      return status;
     }
     const [proof] = receipts;
     if (action === 'accept') {
@@ -138,6 +147,15 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
       const args = toolArguments({ name, status: 'completed', arguments: JSON.stringify(payload.args) });
       check(await allow('tool') && await handlers.onTool({
         eventId: token(eventId), callId: token(callId), name, args, signal }));
+    } else if (action === 'reviewReady') {
+      exact(payload, [...names, 'eventId']);
+      check(conversation && !control.stopped());
+      await authorizeReview(scope, command, token(payload.eventId), signal);
+      check(!control.stopped());
+    } else if (action === 'review') {
+      exact(payload, [...names, 'eventId', 'review']);
+      check(conversation && !control.stopped());
+      await saveReview(scope, command, token(payload.eventId), payload.review, archive, signal);
     } else {
       check(action === 'terminal');
       exact(payload, [...names, 'eventId', 'reason', 'usageSeconds', 'verified', 'backendTokens']);

@@ -86,6 +86,73 @@ the caller disconnected.
   private evidence and verify restoration. Retain the prior operator build
   and disable this adapter before reverting its source.
 
+## Reviewed text for a fictional qualification
+
+Saved audio stays off. Use consented redacted text for quality review only
+when a separate privacy decision covers that purpose. The historical
+temporary-processing approval grants no storage. Keep the route off without
+approved notice, choice, withdrawal, alternative, access and deletion evidence.
+A qualification copy is never a company-facing transcript.
+
+1. In the private carrier settings, an optional `conversation` decision is
+   limited to `qualification`. It pins the `fictional_qa` purpose, reviewed
+   [notice and alternative](../scripts/review-direct-media.js) version, opaque
+   archive and reviewer references and absolute deletion deadline. A change
+   requires a new release. Match the exact decision in every fresh grant and
+   require transcription approval and tested deletion. Match the separately
+   compiled capture policy on the Live worker. Never send that policy or
+   storage material in the Live session configuration.
+2. Provision the private archive only on the control role. Use a dedicated
+   secret key, expiry enforced independently by storage, one insert per key
+   and a separate exact read. Withhold this capability from the operator,
+   carrier, session host, settlement Job and reporting. The package includes
+   no store provisioning, automatic activation or deletion privileges.
+   Keep payloads out of access logs, traces, exceptions, journals and backups
+   without equivalent protection. Verify provider and delegated retention
+   separately. Prove actual removal on expiry and withdrawal before use.
+3. After verified start, wait for the existing host monitor to see the
+   carrier screening receipt for this session. An early fragment, a conflicting
+   replay, missing speaker, malformed timing or overflow withholds the text.
+   Slow screening can therefore leave no usable transcript. Discard audio.
+   Append [caption fragments](https://developers.openai.com/api/docs/guides/live-conversations#transcript-deltas)
+   in arrival order. Keep repeated words but skip the same event ID.
+   Adjacent fragments from the same speaker form display groups with
+   approximate time ranges. They cannot prove exact turns, completeness or
+   [what a caller heard](https://developers.openai.com/api/docs/guides/voice-server-controls?voice-api=live#receive-reflected-audio).
+4. On verified closure, independently commit usage first. Before sending
+   any masked text, require fresh consent, owner, screen and terminal checks.
+   Check again at the archive. The [fictional test filter](conversation-text.js)
+   favors masking, can hide useful details and cannot guarantee anonymity or
+   detect every withdrawal. It never approves access or issues a call command.
+   Keep confirmed contact data in the restricted request. Stop, withdrawal,
+   uncertain approval or missing closure prevents a new review copy.
+5. Store only the encrypted, screened projection in the private archive.
+   Require independent readback before acknowledging the digest in the
+   journal. A withheld or incomplete result records only a disposition.
+   Reconcile spent keys and missing confirmations without retrying a write.
+   A failed review copy cannot reverse a verified call close. Revoke review
+   and quarantine any uncertain copy pending removal. Keep the archive
+   expiry process in force during rollback.
+6. The [separate reviewer](../scripts/review-direct-conversation.js) needs
+   authenticated, current permission for that exact receipt, reviewer and
+   key both before and after its read. Check the digest, authenticated
+   envelope, time limit and minimized text again. Return nothing on a
+   mismatch. A denied read alone cannot prove deletion. Verify the caller's
+   actual readback independently of captions and office acknowledgment.
+   Do not attach the review copy to the tablet, Mail, CRM, billing, reports
+   or customer portal.
+
+Run the [split-host tests](conversation-archive.test.js) plus
+`conversation-text.test.js`, `development-authority.test.js` and the
+ordinary Live suites. Exercise two reviewer identities, a changed deadline,
+a late opt-out, an interrupted archive write and an expired read in isolated
+Development before seeking native acceptance. On a real qualification,
+match the notice, keypad result, final spoken correction and saved request
+with an independent participant observation. Keep unconfirmed facts held.
+To revert, suspend the release, contain outstanding calls, revoke the
+archive grant and use a separately reviewed release without text capture.
+Never substitute old media under the new version.
+
 ## Provider references
 
 Checked 2026-12-22 against the [SIP guide](https://developers.openai.com/api/docs/guides/voice-sip),

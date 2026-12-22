@@ -31,6 +31,8 @@ function createDirectVoice(options = {}, link) {
   webhookKey(webhookSecret).fill(0);
   const scope = context(options, directVisit(options));
   const { visit, guard, carrier, intake, within, timeoutMs } = scope;
+  // Only the split host can obtain a separate post-close review grant.
+  if (visit.review.conversation) check(link !== undefined);
   check(visit.review.applyParentLimit ? typeof options.limitParent === 'function' : !Object.hasOwn(options, 'limitParent'));
   const control = createSupervision(scope, options);
   const { stopped, stop } = control;

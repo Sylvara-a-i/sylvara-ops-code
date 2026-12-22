@@ -109,7 +109,8 @@ function entry(binding, projectId, invocation) {
     'keys', 'link', 'operatorLink', 'timeoutMs', 'reader', 'effectAuditor', 'assignmentWriter', 'effectWriter',
     'readApproval', 'suspendVisit', 'readConfirmation', 'settlementJob',
     Object.hasOwn(binding, 'settlementAccess') ? 'settlementAccess' : 'readSettlement',
-    ...(binding?.mode === 'qualification' ? ['mode'] : [])]);
+    ...(binding?.mode === 'qualification' ? ['mode'] : []),
+    ...(Object.hasOwn(binding, 'archive') ? ['archive'] : [])]);
   const { release, timeoutMs, keySecret, webhookSecret, keys, assignmentWriter } = binding;
   check(Object.isFrozen(binding) && binding.selector.projectId === projectId && Number.isSafeInteger(timeoutMs)
     && timeoutMs > 0 && timeoutMs <= 5000);
@@ -135,7 +136,12 @@ function entry(binding, projectId, invocation) {
   const common = { ...settings, reader, effects, enabled: true, timeoutMs, now: Date.now };
   const assignment = Object.freeze({ ...common, review: visit.review, writer: assignmentWriter,
     readApproval: evidence.readApproval, requireWorker: current });
+  // A cold operator or carrier process must never receive the review key.
+  if (Object.hasOwn(binding, 'archive')) {
+    check(visit.review.conversation && (!invocation || invocation.channel === 'control'));
+  }
   const voice = createDirectHost({ ...common, ...evidence, policy, carrier, webhookSecret,
+    ...(binding.archive && { archive: binding.archive }),
     carrierReceivedAt: invocation?.receivedAt }, keys, link);
   current();
   return Object.freeze({ assignment, voice, operatorLink });

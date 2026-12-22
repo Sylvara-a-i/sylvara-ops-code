@@ -75,6 +75,23 @@ function fixture(options = {}) {
     tools, terminals, sent, socket: () => connection, closes: () => closed };
 }
 
+test('shutdown can observe verified closure while an optional QA write is still pending', async () => {
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const f = fixture({ policy: { ...policy, captureTranscript: true }, canCapture: () => true,
+    onConversation: () => { started.resolve(); return finish.promise; } });
+  await f.start();
+  const close = f.close();
+  await started.promise;
+  try {
+    const nextTick = new Promise(resolve => setImmediate(resolve, 'waiting'));
+    assert.equal(await Promise.race([f.pendingClose(), nextTick]), 'closed');
+    assert.equal(f.terminals.length, 1);
+    assert.equal(f.closes(), 1);
+  } finally { finish.resolve(false); }
+  assert.equal(await close, 'closed');
+});
+
 test('signed Live webhook retains only two immutable lookup hints and supports signature rotation', () => {
   const input = sign();
   const header = 'webhook-signature';

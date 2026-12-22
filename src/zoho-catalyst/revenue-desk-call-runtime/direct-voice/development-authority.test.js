@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { randomBytes } = require('node:crypto');
+const { createSecretKey, randomBytes } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { createRequire } = require('node:module');
 const { compileFunction } = require('node:vm');
@@ -10,7 +10,7 @@ const { createCatalystEffects, TABLE } = require('../sales-demo/catalyst-effects
 const { hash } = require('../sales-demo/visit-journal');
 const { terminalFixture } = require('../sales-demo/terminal-fixture');
 const { operatorClient, post, relay } = require('./authority-fixture');
-const { fixture, pendingAssignment, sharedJournal, disputed, finalNumber } = require('./test-fixture');
+const { fixture, pendingAssignment, sharedJournal, disputed, finalNumber, NOW } = require('./test-fixture');
 const { signingMaterial } = require('./wire-fixture');
 const { split } = require('./split-fixture');
 const { hangup } = require('./twilio');
@@ -33,7 +33,8 @@ function load(path, imports, env, now) {
 function setup(shared = { writers: new Map(), material: signingMaterial(), rows: [] }, previous, ingress) {
   const { material, rows, writers } = shared;
   const pending = pendingAssignment(fixture(previous ? 'b' : 'a', shared.db,
-    { material, prepared: false, ingress, mode: shared.mode, parentBudgetSeconds: shared.parentBudgetSeconds,
+    { material, prepared: false, ingress, mode: shared.mode, conversation: shared.conversation,
+      parentBudgetSeconds: shared.parentBudgetSeconds,
       applyParentLimit: shared.applyParentLimit, ...(previous && { laterVisit: 40000, previous }) }));
   const { f, state, offline, options } = pending;
   const { db } = f;
@@ -153,7 +154,9 @@ function setup(shared = { writers: new Map(), material: signingMaterial(), rows:
     const clients = new Set();
     function endpoint(target) {
       const settings = Object.freeze({ origin: ingress, sourceRevision, pathMode, previousRelease,
-        initial: Object.freeze(server), ...(predecessor && target === 'demo_direct_link' && { predecessor }) });
+        initial: Object.freeze(shared.archive && target === 'demo_direct_control'
+          ? { ...server, archive: shared.archive } : server),
+        ...(predecessor && target === 'demo_direct_link' && { predecessor }) });
       const binding = { origin: ingress, projectId: selector.projectId, target, sourceRevision };
       const host = { resolveAuthority: () => settings };
       const bind = load('../sales-demo/development-direct-authority-entry', {
@@ -933,6 +936,41 @@ test('a cold restart cannot reissue an uncertain parent limit or downgrade the a
   assert.equal(state.limitUpdates, 1);
   assert.equal(live.f.count('admission'), 0);
   assert.equal(live.f.count('request'), 0);
+});
+
+test('cold qualification keeps the encrypted archive on the private control role only', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { directNoticeVersion } = require('../scripts/review-direct-media');
+  const conversation = { purpose: 'fictional_qa', deleteAt: NOW + 86400000, archiveRef: 'a'.repeat(64),
+    reviewerRef: 'b'.repeat(64), noticeVersion: directNoticeVersion({
+      noticeSha256: 'c'.repeat(64), alternativeSha256: 'd'.repeat(64),
+    }) };
+  const records = [];
+  const archive = Object.freeze({ archiveRef: conversation.archiveRef, key: createSecretKey(randomBytes(32)),
+    insertOnce(row) { records.push(structuredClone(row)); return 'inserted'; },
+    inspect(key) { return records.filter(row => row.reviewKey === key); } });
+  const shared = { writers: new Map(), material: signingMaterial(), rows: [], mode: 'qualification',
+    conversation, archive };
+  const { cold, connect, state, live, arm } = setup(shared, undefined, 'https://authority.example.invalid');
+  Object.assign(state.grant, { conversation, transcriptionApproved: true, deletionVerified: true });
+  const client = connect(cold('public'));
+  assert.equal(await client.link(), 'prepared');
+  await arm();
+  await live.dial();
+  const worker = live.render();
+  t.after(() => worker.shutdown());
+  await live.incoming(worker);
+  await live.screen();
+  t.mock.timers.tick(1000);
+  await new Promise(resolve => setImmediate(resolve));
+  await live.f.send('session.input_transcript.delta', { delta: 'The sink is leaking.', start_ms: 1000, end_ms: 1300 });
+  await live.f.send('session.output_transcript.delta', { delta: 'Is the water off?', start_ms: 1400, end_ms: 1900 });
+  state.at = NOW + 32000;
+  assert.equal(await live.f.close(), 'closed');
+  assert.equal(records.length, 1);
+  assert.equal(records[0].deleteAt, conversation.deleteAt);
+  assert.equal(state.messages.length, 0);
+  assert.equal(await client.stop(), 'restoration_pending');
 });
 
 test('phone-only admission pins the purpose through a cold restart and a running Job check', async () => {
