@@ -376,7 +376,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     // Only the private host can supply a Lead binding after authenticated
     // exchange. A CRM identifier or a company name in a form is never a selector.
     let checkLead;
-    const selector = ownsVisit && state?.visit && Object.freeze({
+    const selector = refreshOnly && state?.visit && Object.freeze({
       projectId: binding.job.projectId, operator: binding.operatorDigest, revision: state.revision,
     });
     function checkActor() {
@@ -552,10 +552,21 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       checkActor();
       try {
         await save(app, binding, state, Object.freeze(row), now, insertVisit);
+        // Closing the tablet journal cannot confirm a phone Stop. Without
+        // the owner, only a verified absence of the original link identifies
+        // practice. A missing reader or ambiguous link leaves calls on hold.
+        if (!visit && selector && !ownsVisit) {
+          destination = 'phone-hold';
+          try {
+            const link = await findLink(app, selector, 3500);
+            checkActor();
+            if (!link) destination = 'prepare';
+          } catch { /* Keep the original line unconfirmed. */ }
+        }
       } finally {
         // A lost journal acknowledgement must not strand the original call.
         // The owner cannot look up a successor or reopen the closed visit.
-        if (!visit && selector) {
+        if (!visit && selector && ownsVisit) {
           destination = 'phone-hold';
           try {
             const status = await linkedIo(signal => readResult.stop(selector, signal), 4000);
@@ -695,7 +706,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       proof: state && challenge(nonce, user.user_id, state, renderedAt), request: show ? request : null, notice,
       setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt, pendingHangupAt,
       delivery, assignment, linkedUntil, officeProof, reviewProof, checkRef, receiptRef, leadProof, refreshOnly,
-      assignProof: selector && page === 'request' && assignment === 'unassigned'
+      assignProof: ownsVisit && selector && page === 'request' && assignment === 'unassigned'
         ? assignmentRef(nonce, subject, selector) : undefined,
       hasReader: typeof readResult === 'function' });
     res.statusCode = 200;

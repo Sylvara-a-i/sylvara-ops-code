@@ -59,6 +59,7 @@ function tablet(mode = 'alias', saved, manualReview = false, assignment) {
       assert.equal(scope, 'admin');
       return { config, zcql: () => ({ executeZCQLQuery(sql) {
         const byKey = /WHERE (OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})' LIMIT 2$/.exec(sql);
+        if (byKey && state.failedLookup === byKey[2]) throw new Error('Lookup unavailable');
         if (byKey) return rows.filter(row => row[byKey[1]] === byKey[2]);
         assert.match(sql, /EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1$/);
         state.onHead?.();
@@ -86,7 +87,7 @@ function tablet(mode = 'alias', saved, manualReview = false, assignment) {
   }
   const handler = createDirectOperator(host, transport, { manualReview, visitOwner });
   let cookie = '';
-  async function open(url, proof) {
+  async function open(url, proof, serve = handler) {
     const body = typeof proof === 'object' ? new URLSearchParams(proof).toString() : proof ? 'proof=' + proof : '';
     const req = Object.assign(Readable.from([Buffer.from(body)]), {
       url, method: proof ? 'POST' : 'GET', headers: { cookie, origin: binding.origin,
@@ -102,7 +103,7 @@ function tablet(mode = 'alias', saved, manualReview = false, assignment) {
         this.refresh = /href="([^"]+\/check-request\/[a-f0-9]{64})"/.exec(html)?.[1];
         this.display = /href="([^"]+\/display\/[a-f0-9]{64})"/.exec(html)?.[1];
       } };
-    await handler(req, response);
+    await serve(req, response);
     cookie = response.headers['Set-Cookie']?.split(';')[0] ?? cookie;
     return response;
   }
@@ -125,6 +126,7 @@ test('private direct selection requires sign-in and the original assignment, nev
   rows.pop();
   const practice = await open('/request');
   assert.match(practice.html, /No telephone assignment/);
+  assert.equal(practice.assign, undefined);
   assert.match((await open(practice.display)).html, /Practice setup only/);
   assert.deepEqual(lookups, []);
 });
@@ -270,11 +272,129 @@ test('an unavailable direct reader cannot expose a partial result or prevent Sto
   assert.doesNotMatch(held.html, /private reader failure|Practice setup only/);
   assert.doesNotMatch((await open(initial.display)).html, /Harbor Plumbing/);
   const reads = lookups.length;
-  assert.equal((await open('/stop', held.proof)).statusCode, 303);
+  const closed = await open('/stop', held.proof);
+  assert.equal(closed.statusCode, 303);
+  assert.match((await open(closed.headers.Location)).html, /Phone Stop unconfirmed/);
   assert.equal(JSON.parse(rows.at(-1).CONTENT).visit, null);
   assert.equal((await open(initial.refresh)).statusCode, 409);
   assert.equal(lookups.length, reads);
 });
+
+test('without a phone owner, only a verified unassigned visit gets ordinary practice closure', async () => {
+  for (const assignment of ['absent', 'linked', 'ambiguous', 'unknown']) {
+    const { rows, open, lookups, state } = tablet();
+    if (assignment === 'absent') rows.pop();
+    if (assignment === 'ambiguous') rows.push({ ...rows[1], ROWID: '3' });
+    if (assignment === 'unknown') state.failedLookup = rows[1].OPERATION_KEY;
+    const setup = await open('/prepare');
+    assert.equal(setup.assign, undefined);
+    const closed = await open('/stop', setup.stop);
+    assert.equal(closed.statusCode, 303);
+    const page = await open(closed.headers.Location);
+    assert.equal(page.statusCode, 200);
+    assert.match(page.html, /Visit stopped/);
+    assert.equal(page.html.includes('Phone Stop unconfirmed'), assignment !== 'absent');
+    assert.doesNotMatch(page.html, /Restoration pending|Check for request|Clean display/);
+    assert.deepEqual(lookups, []);
+  }
+});
+
+// Query the same operator event history from the restricted telephone
+// reader. A worker cannot keep reading a private copy of its former head.
+function sharedJournal(rows) {
+  return () => ({ executeZCQLQuery(sql) {
+    if (sql.startsWith('SELECT REVISION_KEY, CREATEDTIME')) {
+      return rows.filter(row => row.EVENT_KIND === 'visit').slice(-2).reverse().map(row => ({
+        REVISION_KEY: row.REVISION_KEY,
+        CREATEDTIME: new Date(JSON.parse(row.CONTENT).at).toISOString().slice(0, -1).replace('T', ' '),
+      }));
+    }
+    const matches = [...sql.matchAll(/(OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})'/g)];
+    assert.ok(matches.length);
+    const found = rows.filter(row => matches.some(([, field, key]) => row[field] === key));
+    return sql.startsWith('SELECT ROWID FROM') ? found.map(({ ROWID }) => ({ ROWID })) : found;
+  } });
+}
+
+for (const transition of ['stop', 'expiry']) {
+  test('a second business after ' + transition + ' owns the same tablet without inheriting the first call', async () => {
+    const { f, rows, state, open, lookups, host, transport, target } = tablet();
+    const { reader, now, timeoutMs } = f.delivery;
+    reader.zcql = sharedJournal(rows);
+    await f.corrected();
+    await f.hangup();
+    await f.close();
+    assert.equal(await f.voice().settle(), 'stored');
+    assert.equal(await f.dispatch(), 'accepted');
+    const prior = await open('/request');
+    assert.ok((await open(prior.display)).html.includes(finalNumber));
+    if (transition === 'stop') {
+      assert.equal((await open('/stop', prior.stop)).statusCode, 303);
+    } else state.at = f.scope.visit.expiresAt;
+    const previous = rows.findLast(row => row.EVENT_KIND === 'visit').REVISION_KEY;
+    const prepare = await open('/prepare');
+    state.at += 10;
+    const started = await open('/start', { proof: prepare.proof, companyName: 'Pine & Vale', hours: 'Daily 7-4 CT',
+      preset: 'heater', services: 'Water heaters', serviceArea: '00012' });
+    assert.equal(started.statusCode, 303);
+    const start = rows.at(-1);
+    assert.equal(start.OPERATION_KEY, previous);
+    const selector = { ...f.delivery.selector, revision: start.REVISION_KEY };
+
+    // Independently bind B to the newly signed Start, using the same
+    // operator, effects table, browser and restricted journal reader.
+    const b = fixture('b', f.db, { prepared: false, secondLine: true });
+    const { source, selected, review, keySecret } = b.delivery;
+    Object.assign(source.route, { opensAt: now(), expiresAt: now() + 120000, routeModifiedAt: now() - 1000 });
+    const { release } = deliveryVisit({ source, selected, selector, review, keySecret });
+    const readApproval = () => [{ ...b.delivery.readApproval()[0], release, observedAt: now(),
+      expiresAt: source.route.expiresAt }];
+    const voice = b.voice({ now, reader, selector, readApproval });
+    const assignment = { enabled: true, selector, source, selected, review, keySecret, now, timeoutMs,
+      readApproval, reader, writer: unassignedVisit().options.writer, effects: f.db.open() };
+    const visitOwner = createVisitOwner({ enabled: true, visits: [{ assignment, voice }] }, {
+      offline: true, insertAssignment(app, row, beforeWrite) {
+        assert.equal(beforeWrite(), true);
+        return transport.insertVisit(app, row);
+      },
+    });
+    Object.assign(target, { ...b.delivery, selector, reader, now, readApproval, readConfirmation: () => [] });
+    const serve = createDirectOperator(host, transport, { visitOwner });
+    const second = (path, proof) => open(path, proof, serve);
+    const setup = await second(started.headers.Location);
+    const linked = await second('/assign-call', setup.assign);
+    assert.equal(linked.statusCode, 303);
+    const waiting = await second(linked.headers.Location);
+    assert.match(waiting.html, /Check for request/);
+    const count = lookups.length;
+    const attempts = f.db.state.attempts.length;
+    assert.equal((await second(prior.refresh)).statusCode, 409);
+    assert.equal((await second('/stop', prior.stop)).statusCode, 409);
+    assert.doesNotMatch((await second(prior.display)).html, /Pine|Harbor|Slow drain/);
+    assert.equal(lookups.length, count);
+    assert.equal(await f.read(), null);
+    assert.match(await f.post('inbound'), /<Hangup\/>/);
+    assert.equal(await f.dispatch(), 'held');
+    assert.equal(await f.receive(), null);
+    assert.equal(f.db.state.attempts.length, attempts);
+    const display = await second(waiting.display);
+    assert.match(display.html, /Pine &amp; Vale/);
+    assert.doesNotMatch(display.html, /Harbor|Slow drain|Received by Sylvara|<form/);
+    assert.ok(!display.html.includes(finalNumber));
+
+    b.state.rest = { date_created: new Date(now()).toUTCString() };
+    assert.match(await b.post('inbound', {}, voice), /<Play>/);
+    state.at += 5000;
+    assert.match(await b.post('notice', {}, voice), /<Gather /);
+    state.at += 5000;
+    await b.post('choice', { Digits: '0' }, voice);
+    assert.match((await second(waiting.refresh)).html, /chose the alternative/);
+    assert.doesNotMatch((await second(waiting.display)).html, /Pine|Harbor|alternative/);
+    assert.equal(f.count('request'), 1);
+    assert.equal(f.count('notification'), 1);
+    assert.equal(state.messages.length + b.state.messages.length, 1);
+  });
+}
 
 test('a verified refusal is visible only to the original operator and never offers another call', async () => {
   for (const [digits, explanation] of [['0', /chose the alternative/], ['11', /did not confirm consent/]]) {
