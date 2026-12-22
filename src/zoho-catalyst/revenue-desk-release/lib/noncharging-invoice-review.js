@@ -53,22 +53,36 @@ function priorInvoices(billing, books, invoice, recorded) {
 
 // An idle month has no usage item that can own an invoice link. Require
 // an independent renewal-period lookup and the complete invoice line set.
-// The first cycle, credits and replacements need separate reconciliation.
-function exactRenewal(batch, renewal, invoice) {
-  const period = one(renewal.periods, invoice.customerKey);
+// An exact period and a single plan line must agree across independent
+// reads. A matching subtotal alone cannot identify the first invoice.
+function exactBase(batch, source, invoice, kind) {
+  const period = one(source.periods, invoice.customerKey);
   const service = batch.snapshot.service;
   if (!exact(period, ['kind', 'customerKey', 'subscriptionKey', 'invoiceKey', 'period',
     'activationReference', 'termsVersion', 'policyReviewVersion'])
-    || period.kind !== 'renewal' || period.invoiceKey !== invoice.invoiceKey
+    || period.kind !== kind || period.invoiceKey !== invoice.invoiceKey
     || period.subscriptionKey !== invoice.subscriptionKey || !same(period.period, invoice.period)
     || period.activationReference !== service.activationReference || period.termsVersion !== service.termsVersion
     || period.policyReviewVersion !== service.policyReviewVersion
     || !Array.isArray(invoice.lines) || invoice.lines.length !== 1 || !Object.hasOwn(invoice.lines, 0)) return false;
   const [line] = invoice.lines;
   return exact(line, ['lineKey', 'kind', 'subscriptionKey', 'period', 'currency', 'quantity', 'amountMinor'])
-    && evidenceKey(line.lineKey) && line.kind === 'recurring_base' && line.quantity === 1
+    && evidenceKey(line.lineKey) && line.kind === (kind === 'initial' ? 'initial_base' : 'recurring_base')
+    && line.quantity === 1
     && line.subscriptionKey === invoice.subscriptionKey && same(line.period, invoice.period)
     && line.currency === invoice.currency && line.amountMinor === invoice.subtotalMinor;
+}
+
+// Automatic dispatch and auto-collection are different effects. An
+// observed send is neither a mailbox receipt nor authority for a retry.
+function initialDispatch(source, invoice, recipientKey) {
+  const dispatch = one(source.dispatches, invoice.customerKey);
+  return source.autoCollect === false && evidenceKey(recipientKey)
+    && exact(dispatch, ['customerKey', 'invoiceKey', 'messageKey', 'recipientKey', 'status', 'sentAtMs'])
+    && dispatch.invoiceKey === invoice.invoiceKey && evidenceKey(dispatch.messageKey)
+    && dispatch.recipientKey === recipientKey && dispatch.status === 'sent'
+    && timestamp(dispatch.sentAtMs) && dispatch.sentAtMs >= invoice.period.startMs
+    && dispatch.sentAtMs < invoice.period.endMs && dispatch.sentAtMs <= source.observedAtMs;
 }
 
 /**
@@ -76,7 +90,7 @@ function exactRenewal(batch, renewal, invoice) {
  * invoice. Only the existing local usage ledger can persist review state.
  * No credentials, provider readers, financial actions or posting authority.
  */
-function createInvoicePostingReview({ db, scope, mapping, now, maxAgeMs }) {
+function createInvoicePostingReview({ db, scope, mapping, now, maxAgeMs, initialRecipientKey }) {
   const fields = ['crmAccountId', 'billingCustomerId', 'booksOrganizationId', 'booksCustomerId',
     'processorAccountKey', 'processorCustomerKey'];
   if (!validReviewOwner(scope) || !exact(mapping, fields) || mapping.crmAccountId !== scope.crmAccountId
@@ -88,11 +102,13 @@ function createInvoicePostingReview({ db, scope, mapping, now, maxAgeMs }) {
 
   function compare(batch, evidence) {
     const at = now();
-    const baseOnly = Object.hasOwn(evidence ?? {}, 'renewal');
+    const initial = Object.hasOwn(evidence ?? {}, 'initial');
+    const baseOnly = initial || Object.hasOwn(evidence ?? {}, 'renewal');
+    const baseFields = initial ? ['initial'] : baseOnly ? ['renewal'] : [];
     if (!timestamp(at) || batch?.scenario?.scenarioBasis !== 'synthetic'
       || !timestamp(batch.observedAtMs) || batch.observedAtMs > at || at - batch.observedAtMs > maxAgeMs
       || !same(batch.snapshot?.service?.scope, owner) || batch.mapping?.billingCustomerId !== target.billingCustomerId
-      || !exact(evidence, ['scope', 'period', 'billing', 'books', 'processor', ...(baseOnly ? ['renewal'] : [])])
+      || !exact(evidence, ['scope', 'period', 'billing', 'books', 'processor', ...baseFields])
       || !same(evidence.scope, owner) || !same(evidence.period, batch.scenario.period)) return held('scope_or_period');
 
     const { billing, books, processor, renewal } = evidence;
@@ -104,7 +120,8 @@ function createInvoicePostingReview({ db, scope, mapping, now, maxAgeMs }) {
     if (!fresh(billing, owner.billingOrganizationId, target.billingCustomerId, ['invoices', 'payments', 'voided'])
       || !fresh(books, target.booksOrganizationId, target.booksCustomerId, ['invoices', 'payments', 'postings', 'voided'])
       || !fresh(processor, target.processorAccountKey, target.processorCustomerKey, ['charges'])
-      || (baseOnly && !fresh(renewal, owner.billingOrganizationId, target.billingCustomerId, ['periods']))) {
+      || (baseOnly && !fresh(initial ? evidence.initial : renewal, owner.billingOrganizationId, target.billingCustomerId,
+        initial ? ['periods', 'autoCollect', 'dispatches'] : ['periods']))) {
       return held('independent_readback');
     }
 
@@ -122,8 +139,11 @@ function createInvoicePostingReview({ db, scope, mapping, now, maxAgeMs }) {
       || recorded.billingInvoiceKey !== invoice.invoiceKey || !totals.every(k => recorded[k] === invoice[k])) {
       return held('invoice_mismatch');
     }
-    if (baseOnly && (batch.scenario.records?.length !== 0 || batch.scenario.smsRecords?.length !== 0
-      || !exactRenewal(batch, renewal, invoice))) return held('renewal_unresolved');
+    if (initial) {
+      if (!exactBase(batch, evidence.initial, invoice, 'initial')
+        || !initialDispatch(evidence.initial, invoice, initialRecipientKey)) return held('initial_unresolved');
+    } else if (baseOnly && (batch.scenario.records?.length !== 0 || batch.scenario.smsRecords?.length !== 0
+      || !exactBase(batch, renewal, invoice, 'renewal'))) return held('renewal_unresolved');
 
     // An invoice label or a second synchronized view does not prove a
     // charge. Compare the processor capture and the exact applications.
@@ -153,17 +173,21 @@ function createInvoicePostingReview({ db, scope, mapping, now, maxAgeMs }) {
     if (batch.scenario.smsRecords?.length !== 0) return held('usage_unresolved');
     const voided = priorInvoices(billing, books, invoice, recorded);
     if (!voided || (baseOnly && voided.length)) return held('prior_invoice_unresolved');
-    const month = baseOnly ? ledger.reviewEmptyMonth(batch, invoice.invoiceKey)
-      : ledger.reviewInvoicedMonth(batch, invoice.invoiceKey, voided);
+    const month = initial ? ledger.reviewInitialBase(batch, invoice.invoiceKey)
+      : baseOnly ? ledger.reviewEmptyMonth(batch, invoice.invoiceKey)
+        : ledger.reviewInvoicedMonth(batch, invoice.invoiceKey, voided);
     if (month.status !== 'pending_invoice_review' || month.currency !== invoice.currency
-      || month.monthlyVoice.basePlusVoiceMinor !== invoice.subtotalMinor) return held('usage_unresolved');
+      || (initial ? month.baseMinor : month.monthlyVoice.basePlusVoiceMinor) !== invoice.subtotalMinor) {
+      return held('usage_unresolved');
+    }
     const finished = now();
     if (!timestamp(finished) || finished < at || finished - batch.observedAtMs > maxAgeMs) {
       return held('independent_readback');
     }
+    const basis = initial ? { basis: 'initial_base', dispatchCount: 1, usageReview: month.usageReview }
+      : { ...(baseOnly ? { basis: 'recurring_base' } : {}), usageItems: month.uniqueItems };
     return Object.freeze({ ...disabled, evidenceStatus: 'synthetic_match', invoiceReview: month.invoiceReview,
-      ...(baseOnly ? { basis: 'recurring_base' } : {}),
-      usageItems: month.uniqueItems, invoiceCount: 1, chargeCount: 1, postingCount: 1 });
+      ...basis, invoiceCount: 1, chargeCount: 1, postingCount: 1 });
   }
 
   return function review(batch, evidence) {
