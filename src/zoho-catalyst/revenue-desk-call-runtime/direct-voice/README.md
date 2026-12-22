@@ -111,6 +111,13 @@ If the platform cannot preserve these, leave the route disabled.
   acceptance and release of the screened call. Budget those reads separately
   from the worker's own scheduler checks. Account for the bounded
   three-second reads of the original visit and call in the approved budget.
+  Count the parent call from the first trusted inbound timestamp, including
+  admission reads. Start the minimum playback interval only after those reads.
+  Check elapsed time from answer through the final hangup, including the
+  notice, keypad, [ringing buffer](https://www.twilio.com/docs/voice/twiml/dial#timeout),
+  screening and fallback. A Dial time limit alone cannot establish an
+  end-to-end ceiling. Keep a run with a hard ceiling on hold until the
+  parent disconnect has been independently verified against that ceiling.
   Match both signed completions to two independent completed Call reads
   under the original approval. The Job checks the SIP destination against
   the fingerprints from the original Dial. It needs no signing settings.
@@ -268,6 +275,16 @@ request separately. Keep independent carrier controls for an abrupt loss
 of the host, a missed termination signal or an uncertain result.
 
 ## Qualification before activation
+
+For a phone-only qualification, an optional reviewed `carrier.parentBudgetSeconds`
+also binds the independent settlement worker. Choose a fresh release for
+every change. The gate counts from carrier creation, reserves setup and exit
+time, shortens the [Dial leg](https://www.twilio.com/docs/voice/twiml/dial#timelimit)
+and holds an uncertain end or an overrun. It does not stop the parent call.
+An alternative after a timely refusal stays available. Before any call
+with a hard limit, separately verify carrier disconnection through greeting,
+silence, refusal, failed media, screening, lost responses and worker loss.
+Check the parent and child independently before permitting another test.
 
 Use isolated internal participants and separately scoped permission for each
 provider action. Preserve the original route and its independent restore path.

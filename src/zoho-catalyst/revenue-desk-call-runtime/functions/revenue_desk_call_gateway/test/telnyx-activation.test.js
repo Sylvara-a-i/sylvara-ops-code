@@ -507,6 +507,55 @@ test('automatic cutoff requires independent original-line evidence even after co
 });
 
 for (const manual of [true, false]) {
+  test('reviewed restoration rechecks the same line after ' + (manual ? 'Stop' : 'cutoff'), async () => {
+    for (const drift of ['forwarding', 'revision', 'application time', 'withdrawal', 'counter version']) {
+      const r = reviewedFixture();
+      const result = await r.activate();
+      const stop = r.stop();
+      if (manual) await stop.holdAdmissions();
+      else {
+        r.f.clock.value = Date.parse(result.expiresAt);
+        await r.f.service({ automaticCutoff: { ...restore, originalRoute: r.f.activation.originalRoute } })
+          .checkAutomaticCutoff();
+      }
+      const observe = () => manual ? stop.observeRestoration() : r.cutoff();
+      const appliedAt = ++r.f.clock.value;
+      const writes = [...r.f.counters.writes];
+      const challenges = new Set();
+      let changed = false;
+      duringLineSnapshot(r, r.counts.carrier + 1, () => { changed = true; r.f.clock.value++; });
+      const revision = row => {
+        if (changed && drift === 'revision') row.revisionRef = sha256('reapplied route');
+      };
+      r.changes.tests = revision;
+      r.changes.carrier = row => {
+        challenges.add(row.challenge);
+        revision(row);
+        if (changed && drift === 'counter version') r.f.deployment.COUNT_VERSION++;
+        if (!changed || drift !== 'application time') row.appliedAt = appliedAt;
+        if (changed && drift === 'forwarding') {
+          row.settings.closedRef = r.plan.numberRef;
+          row.proof = signed('restoration', { ...row.proof[0].facts, forwarding: 'AfterHoursOnly' }, observer);
+        }
+      };
+      r.changes.permission = row => {
+        if (changed && drift === 'withdrawal') row.validUntil = r.f.clock.value;
+      };
+      assert.deepEqual(await observe(), { status: 'Restoration pending', alertOperator: true,
+        keepAlternative: true, numberReleaseAllowed: false }, drift);
+      assert.equal(changed, true);
+      if (manual) assert.equal((await stop.holdAdmissions()).status, 'AdmissionsHeld');
+      changed = false;
+      challenges.clear();
+      const { permission, tests } = r.counts;
+      assert.deepEqual(await observe(), { status: 'OriginalHandlingObserved', numberReleaseAllowed: false });
+      assert.equal(challenges.size, 2);
+      assert.equal(r.counts.permission - permission, 4);
+      assert.equal(r.counts.tests - tests, 2);
+      assert.deepEqual(r.f.counters.writes, writes);
+    }
+  });
+
   test('reviewed restoration holds on expiry during the final snapshot after ' + (manual ? 'Stop' : 'cutoff'), async () => {
     const r = reviewedFixture();
     const result = await r.activate();
@@ -520,7 +569,7 @@ for (const manual of [true, false]) {
     r.f.clock.value++;
     const deadline = r.f.clock.value + 1;
     r.changes.permission = row => { row.validUntil = deadline; };
-    duringLineSnapshot(r, r.counts.carrier + 1, () => { r.f.clock.value = deadline; });
+    duringLineSnapshot(r, r.counts.carrier + 2, () => { r.f.clock.value = deadline; });
     const observe = () => manual ? stop.observeRestoration() : r.cutoff();
     assert.deepEqual(await observe(), { status: 'Restoration pending', alertOperator: true,
       keepAlternative: true, numberReleaseAllowed: false });

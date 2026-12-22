@@ -295,6 +295,46 @@ test('phone: preserves the single send after an ambiguous provider outcome', asy
   assert.equal(f.sends.length, 1);
 });
 
+test('phone: a pause during office readback defers acknowledgment without repeating delivery', async t => {
+  const f = fixture(t);
+  const terminal = f.terminal(await f.authorize());
+  const entered = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  let active = true;
+  let reads = 0;
+  const phone = f.runtime(f.db, {
+    resolveEligibility: r => active ? { status: 'eligible_normal_intake', operationKey: r.operationKey,
+      binding: r.binding, payloadDigest: r.payloadDigest, ruleVersion: 'verified-correction',
+      confirmedCallbackNumber: intake.callbackNumber } : null,
+    readOfficeAcknowledgment(query) {
+      reads++;
+      if (reads === 1) throw new Error('synthetic office read unavailable');
+      const proof = { ...query, status: 'office_acknowledged' };
+      if (reads > 2) return proof;
+      entered.resolve(proof);
+      return reply.promise;
+    },
+  });
+  const sent = await phone.finish(terminal, intake);
+  assert.equal(sent.handoffStatus, 'sent');
+  const rows = f.db.rows();
+  const pending = phone.finish(terminal, intake);
+  const proof = await Promise.race([entered.promise, pending.then(() => null)]);
+  assert.ok(proof);
+  active = false;
+  reply.resolve(proof);
+  assert.deepEqual(await pending, sent);
+  assert.equal((await phone.finish(terminal, intake)).outcome, 'eligibility_hold');
+  assert.equal(reads, 2);
+  active = true;
+  const current = await phone.finish(terminal, intake);
+  assert.equal(current.handoffStatus, 'acknowledged');
+  assert.equal(current.humanResponseConfirmed, false);
+  assert.equal(reads, 3);
+  assert.deepEqual(f.db.rows(), rows);
+  assert.equal(f.sends.length, 1);
+});
+
 test('phone: keeps urgent unavailability and unconfirmed corrections out of the office queue', async t => {
   for (const status of ['urgent_destination_unavailable', 'eligible_normal_intake']) {
     const f = fixture(t);

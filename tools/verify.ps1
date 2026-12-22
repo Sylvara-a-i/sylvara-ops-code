@@ -741,6 +741,10 @@ try {
             -Arguments @("run", "ci", "--prefix", $RevenueDeskAnalyticsRoot)
         Invoke-Native -Label "Revenue Desk seven-function release checks" -Executable $npm `
             -Arguments @("run", "ci", "--prefix", $RevenueDeskReleaseRoot)
+        # The guarded Launch harness verifies its exact test inventory. Its
+        # detailed synthetic report remains available from the standalone run.
+        Invoke-Native -Label "Revenue Desk offline Launch acceptance" -Executable $node `
+            -Arguments @("src/zoho-catalyst/revenue-desk-call-runtime/paid-agent-acceptance/run.js") | Out-Null
 
         Write-Host "Verification passed ($Mode mode)."
     } finally {

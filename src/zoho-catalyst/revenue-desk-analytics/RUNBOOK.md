@@ -197,7 +197,10 @@ handling. Keep CRM operations and report delivery disabled.
    fingerprint and the final row's physical ID. On a fresh host omit
    `writer`. Require `verify_final` with the original archive fields and
    `archivedFinalRowId`. Invoke only `verifyPendingFinal()`. An absent
-   or unconfirmed archive requires reconciliation. The original pre-final
+   or unconfirmed archive requires reconciliation. After a lost reply or
+   restart, allow an additional read of original call handling within the
+   final permission window. If forwarding resumed, keep the existing row
+   on hold and reconcile it without repeating the write. The original pre-final
    reader still rejects a Pending final. The post-import reader still
    requires a successful import and independent CRM confirmation.
 

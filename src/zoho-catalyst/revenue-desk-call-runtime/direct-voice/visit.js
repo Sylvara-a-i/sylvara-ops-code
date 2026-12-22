@@ -11,18 +11,29 @@ const { configuration, requiredMedia } = require('./openai-protocol');
 const { prepareBusinessPolicy } = require('./business-policy');
 const { createTwilio } = require('./twilio');
 
+// Keep older approvals byte-for-byte unchanged. A separate parent budget
+// applies only to a fresh phone qualification, never to a delivery release.
+function parentBudget(input, mode) {
+  if (!Object.hasOwn(input, 'parentBudgetSeconds')) return {};
+  const { parentBudgetSeconds } = input;
+  check(mode === 'qualification' && Number.isSafeInteger(parentBudgetSeconds)
+    && parentBudgetSeconds > 0 && parentBudgetSeconds <= 900);
+  return { parentBudgetSeconds };
+}
+
 // A private reviewer binds the compiled, per-company policy and media to the
 // existing tablet assignment. This projection issues no grant or credential.
 function directVisit({ carrier: carrierInput, policy: policyInput, ...options }) {
   const carrier = Object.freeze({ ...carrierInput });
   const { policy, plan } = prepareBusinessPolicy({ ...options, policy: policyInput });
-  exact(carrier, ['accountSid', 'authToken', 'project', 'notice', 'alternative', 'maxCallSeconds']);
+  const budget = parentBudget(carrier, options.mode);
+  exact(carrier, ['accountSid', 'authToken', 'project', 'notice', 'alternative', 'maxCallSeconds', ...Object.keys(budget)]);
   const { accountSid, project, notice, alternative, maxCallSeconds } = carrier;
   const account = keyedDigest(options.keySecret, 'direct-demo-account/1', [accountSid]);
   const configurationRef = keyedDigest(options.keySecret, 'direct-demo-policy/1', [JSON.stringify({
     project, notice, alternative, requiredMedia, session: configuration(policy),
   })]);
-  const visit = reviewedVisit(plan, options, { account, configurationRef, maxCallSeconds });
+  const visit = reviewedVisit(plan, options, { account, configurationRef, maxCallSeconds, ...budget });
   const twilio = createTwilio({ ...carrier, route: visit.plan.route });
   return Object.freeze({ ...visit, accountSid, policy, twilio });
 }
@@ -39,7 +50,8 @@ function deliveryVisit(options) {
 // plan. Both derive the same immutable profile from the approved selection.
 function reviewedVisit(plan, { selector, keySecret, mode = 'alias' }, input) {
   const review = Object.freeze({ ...input });
-  exact(review, ['account', 'configurationRef', 'maxCallSeconds']);
+  const budget = parentBudget(review, mode);
+  exact(review, ['account', 'configurationRef', 'maxCallSeconds', ...Object.keys(budget)]);
   const { account, configurationRef, maxCallSeconds } = review;
   check([account, configurationRef].every(x => typeof x === 'string' && HEX.test(x))
     && Number.isSafeInteger(maxCallSeconds) && maxCallSeconds > 0 && maxCallSeconds <= 900);
@@ -54,7 +66,7 @@ function reviewedVisit(plan, { selector, keySecret, mode = 'alias' }, input) {
     && (plan.trade ?? 'plumbing') === 'plumbing' && route.keypadWindowMs >= 1000);
   const selection = Object.freeze({ projectId, operator, revision, visitKey: route.visitKey });
   const release = keyedDigest(keySecret, 'direct-demo-approval/1', [JSON.stringify({
-    selection, account, configurationRef, maxCallSeconds, mode,
+    selection, account, configurationRef, maxCallSeconds, mode, ...budget,
   })]);
   return Object.freeze({ plan, selection, release, review, maxCallSeconds, mode });
 }

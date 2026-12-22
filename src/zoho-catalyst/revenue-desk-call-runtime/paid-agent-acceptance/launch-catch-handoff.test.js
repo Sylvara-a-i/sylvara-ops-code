@@ -756,6 +756,42 @@ test('launch build: only an exact office acknowledgment advances a sent handoff 
   f.counts(1, 1);
 });
 
+test('launch build: a stale office receipt cannot confirm an appointment update', async (t) => {
+  const f = fixture(t);
+  const connection = f.connect();
+  const update = input({ intake: { ...intake, issue: 'Request to change an existing appointment' } });
+  let at = epoch;
+  let paused = false;
+  let delay = 5000;
+  let lookups = 0;
+  const worker = f.runtime(connection, {
+    now: () => at,
+    resolveEligibility: request => paused ? null : eligible(request),
+    readOfficeAcknowledgment(query) {
+      lookups++;
+      // An exact response may settle before the event loop runs its timer.
+      if (delay > 0) paused = true;
+      at += delay;
+      return { ...query, status: 'office_acknowledged' };
+    },
+  });
+  assertAccepted(await worker.process(update));
+  const sent = connection.rows();
+  assert.equal(sent[0].STATUS, 'Accepted');
+  assertHeld(await worker.read(update), 'eligibility_hold');
+  assert.equal(lookups, 1);
+  paused = false;
+  delay = -1;
+  assertAccepted(await worker.read(update));
+  delay = 0;
+  const current = await worker.read(update);
+  assert.equal(current.handoffStatus, 'acknowledged');
+  assert.equal(current.humanResponseConfirmed, false);
+  assert.equal(current.booking, null);
+  assert.deepEqual(connection.rows(), sent);
+  f.counts(1, 1);
+});
+
 test('launch build: unavailable urgent escalation ends unresolved without a second destination', async (t) => {
   const f = fixture(t);
   const connection = f.connect();

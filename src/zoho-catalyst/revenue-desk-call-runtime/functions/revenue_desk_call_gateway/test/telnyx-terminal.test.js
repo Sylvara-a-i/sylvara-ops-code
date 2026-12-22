@@ -4882,7 +4882,7 @@ function seedOperatorRollback(f) {
 }
 
 async function pendingHandoff(size = 1, { noIntake = false, holdStop = false, manualStop = false } = {}) {
-  const { f, automatic, control, restoration, cutoffInput } = stopFixture({ approvedZip: true });
+  const { f, automatic, control, restoration, readRestoration, cutoffInput } = stopFixture({ approvedZip: true });
   const { config, store } = f.host;
   const refs = Array.from({ length: size }, (_, i) => i + 1);
   for (const i of refs) {
@@ -4978,7 +4978,7 @@ async function pendingHandoff(size = 1, { noIntake = false, holdStop = false, ma
     authorize: async ref => valid(ref) && (!ref.batchOwner || ref.batchOwner === state.owner),
     ...(!readOnly ? { reserveBatch } : {}), ...changes,
   } });
-  return { f, rows, state, app, columns, journal, service, stop, restoration, inventoryDigest };
+  return { f, rows, state, app, columns, journal, service, stop, restoration, readRestoration, inventoryDigest };
 }
 
 test('manual restoration requires an independently completed rollback through settled Analytics sources', async () => {
@@ -6424,6 +6424,33 @@ test('a reviewed final detects mutations during the last authority read or eithe
       assert.equal(changed, true);
       assert.equal(rows.length, ['provider', 'cold'].includes(fault) ? 1 : 0);
     });
+  }
+});
+
+test('pending final checks require current original handling after the last authority read', async t => {
+  for (const manual of [true, false]) {
+    for (const cold of [false, true]) {
+      await t.test((manual ? 'Stop' : 'cutoff') + (cold ? ' on restart' : ' after lost reply'), async child => {
+        const { state, rows, receipt, sources, restoration, readRestoration, bind } = await finalHandoff(child, 1, manual);
+        let resumed = false;
+        restoration.readRestoration = ref => readRestoration(ref, resumed ? { forwarding: 'AfterHoursOnly' } : {});
+        state.lost = 1;
+        if (cold) {
+          assert.equal((await bind().stageFinal()).status, 'FinalResultPendingReportHeld');
+          sources.reads.reads.length = 0;
+        }
+        receipt.change = () => { if (rows.length && sources.reads.reads.length) resumed = true; };
+        await assert.rejects(cold ? bind(true).verifyPendingFinal() : bind().stageFinal(), evidenceHeld);
+        assert.equal(resumed, true);
+        assert.equal(rows.length, 1);
+
+        resumed = false;
+        delete receipt.change;
+        assert.equal((await bind(true).verifyPendingFinal()).status, 'FinalResultPendingReportHeld');
+        assert.equal(state.attempts, 1);
+        assert.equal(receipt.posts, 1);
+      });
+    }
   }
 });
 

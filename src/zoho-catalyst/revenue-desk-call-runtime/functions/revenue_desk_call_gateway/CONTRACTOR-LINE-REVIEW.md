@@ -24,6 +24,8 @@ For one operation, pin the owner's approval window, test authorization, original
 
 A deadline can pass after a write leaves the gateway. Retain any partial staging rows, Prepared claim, deployment change and completion receipt. Reconcile the original operation before any further action. An `ActivationAlreadyRecorded` result recovers historical evidence only. It cannot confirm today's carrier handling. An expired restoration check leaves **Restoration pending** even when the original Stop is confirmed.
 
+For immediate reviewed Stop or cutoff verification, budget two signed carrier observations with distinct challenges for the same Stop, two reads of the existing test receipts, four permission reads and three local deployment snapshots. Both passes must fit the original freshness window. A changed line revision, application time, approval or local snapshot leaves **Restoration pending**. These checks do not place another test call, write to the carrier or prove the final report is settled.
+
 ## Smoke and containment
 
 From this directory with the locked gateway dependencies installed, run `node --test --test-concurrency=2 test/telnyx-activation.test.js test/telnyx-terminal.test.js` with synthetic inputs. Check that a changed exception, stale test revision or unsigned observation holds activation. Verify that the same manual Stop remains held across a failed readback and later exact restoration.

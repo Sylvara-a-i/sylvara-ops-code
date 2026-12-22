@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { renderTablet } = require('../sales-demo/development-tablet');
 const { hangup } = require('./twilio');
+const { directVisit, deliveryVisit } = require('./visit');
 const { createDirectVoice, createVisitDelivery, createVisitAnalytics } = require('./index');
 const { fixture, disputed, NOW, parent, finalNumber, pendingAssignment } = require('./test-fixture');
 const { createEffectRows } = require('../sales-demo/catalyst-effect-records');
@@ -85,6 +86,82 @@ test('a surviving request without its original call cannot reopen a waiting disp
   assert.ok(await f.read() === null);
   assert.equal(f.count('request'), 1);
   assert.equal(f.count('notification'), 0);
+});
+
+function budgeted(parentBudgetSeconds) {
+  return fixture('a', undefined, { mode: 'qualification', parentBudgetSeconds });
+}
+
+test('a qualification parent budget is independently release-bound and cannot enable delivery', async () => {
+  const f = budgeted(68);
+  const visit = directVisit(f.options);
+  assert.equal(deliveryVisit(f.delivery).release, visit.release);
+  const changed = { ...f.delivery.review, parentBudgetSeconds: 69 };
+  assert.notEqual(deliveryVisit({ ...f.delivery, review: changed }).release, visit.release);
+  assert.throws(() => directVisit({ ...f.options, mode: 'alias' }));
+  assert.throws(() => deliveryVisit({ ...f.delivery, mode: 'dedicated' }));
+  for (const invalid of [null, 0, -1, 10.5, '68', 901]) assert.throws(() => budgeted(invalid));
+  assert.match(await budgeted().consent(), /timeLimit="60"/);
+  assert.match(await f.consent(), /timeLimit="32"/);
+});
+
+test('a qualification parent budget accounts for time before ingress and preserves a timely refusal', async () => {
+  const delayed = budgeted(68);
+  delayed.state.at += 3000;
+  assert.match(await delayed.consent(), /timeLimit="29"/);
+  const late = budgeted(68);
+  late.state.at += 30000;
+  assert.equal(await late.post('inbound'), hangup);
+  assert.equal(late.count('admission'), 0);
+  for (const Digits of ['0', '1']) {
+    const f = budgeted(68);
+    f.state.rest = { status: 'ringing' };
+    assert.match(await f.post('inbound', { CallStatus: 'ringing' }), /<Play>/);
+    f.state.rest = {};
+    f.state.at += 42000;
+    assert.match(await f.post('notice'), /<Gather /);
+    f.state.at += 5000;
+    const result = await f.post('choice', { Digits });
+    if (Digits === '0') assert.match(result, /<Play>.*<Hangup\/>/);
+    else assert.equal(result, hangup);
+    assert.equal(f.count('admission'), 0);
+  }
+});
+
+test('a qualification parent budget vetoes late keypad and screening responses', async () => {
+  const waiting = budgeted(68);
+  assert.match(await waiting.post('inbound'), /<Play>/);
+  waiting.state.at += 54000;
+  assert.equal(await waiting.post('notice'), hangup);
+  const f = budgeted(68);
+  await f.dial();
+  assert.equal(await f.voice().incoming(f.incoming()), 'attached');
+  f.state.at += 1000;
+  assert.equal(await f.send('session.started', { session: f.state.snapshot }), 'ready');
+  await f.post('leg', { SequenceNumber: '1' });
+  f.state.at = NOW + 64000;
+  const sip = JSON.parse(f.incoming().rawBody).data.sip_headers.find(h => h.name === 'Call-ID').value;
+  assert.equal(await f.post('screen', { SipCallId: sip }), hangup);
+  const { journal } = pendingAssignment(f);
+  const callKey = 'call_' + journal.seal('carrier', f.delivery.review.account, parent);
+  assert.equal(await journal.read('stop', callKey), true);
+});
+
+test('a qualification parent budget holds a late carrier close even with matching rounded durations', async () => {
+  for (const seconds of [32, 68, 69]) {
+    const f = budgeted(68);
+    await f.corrected();
+    f.state.at = NOW + seconds * 1000;
+    f.state.confirmed.closedAtMs = f.state.at - 500;
+    const child = String(seconds - 12);
+    assert.equal(await f.close({ usage: { seconds: Number(child) } }), 'closed');
+    f.state.completed = { status: 'completed', duration: String(seconds), end_time: new Date(f.state.at).toUTCString() };
+    f.state.child = { ...f.state.completed, duration: child };
+    await f.post('closed', { CallStatus: 'completed', CallDuration: String(seconds) });
+    await f.post('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: child });
+    assert.equal(await f.voice().settle(), seconds === 32 ? 'stored' : 'held');
+    assert.equal(f.count('request'), Number(seconds === 32));
+  }
 });
 
 test('loss of either preparation receipt during the last inbound approval withholds the greeting', async () => {

@@ -90,6 +90,7 @@ const launchGroup = {
     'reads the current greeting for each call and preserves disclosure when named',
     'requires complete final intake and independent callback confirmation before sending',
     'only an exact office acknowledgment advances a sent handoff without resending',
+    'a stale office receipt cannot confirm an appointment update',
     'unavailable urgent escalation ends unresolved without a second destination',
     'restricts the QA store to one Development handoff table',
     'prepares only the enrolled QA envelope under one durable handoff ID',
@@ -102,14 +103,20 @@ const launchGroup = {
     'unresolved or mismatched eligibility holds before capture',
     'unsupported actions and arbitrary intake instructions hold before capture',
     'lost acknowledgment after an effect stays ambiguous across restart',
-    'a late acceptance cannot settle a timed out invocation',
+    'a late final review response cannot resume a timed out claim',
+    'a late handoff response cannot resume a timed out claim',
     'malformed or mismatched receipts stay ambiguous',
     'an expired claim cannot start a handoff',
     'uncertain claim readback holds across restart without invocation',
     'lost insert acknowledgment with exact ownership permits one invocation',
     'lost settlement acknowledgment or readback holds until accepted state is reread',
     'malformed durable claim or acceptance evidence cannot authorize an effect or success',
-  ].map((name) => `launch build: ${name}`),
+  ].map((name) => `launch build: ${name}`).concat([
+    'Launch holds property entry details before storage, eligibility or delivery',
+    'only the winning claim can invoke after an unchanged office decision',
+    'an unavailable urgent destination discovered after capture stays unresolved',
+    'a delayed eligibility read cannot extend the claim or start a late handoff',
+  ]),
 };
 const phoneGroup = {
   id: 'launch-phone-admission', scope: 'synthetic-signed-input-no-media', file: 'launch-phone-admission.test.js',
@@ -124,6 +131,7 @@ const phoneGroup = {
     'requires the same active evidence and one answered transfer at completion',
     'holds on uncertain admission or terminal writes even across restart',
     'preserves the single send after an ambiguous provider outcome',
+    'a pause during office readback defers acknowledgment without repeating delivery',
     'keeps urgent unavailability and unconfirmed corrections out of the office queue',
     'rejects missing stale and default routes on both admission and completion',
     'bounds a stalled lookup and rejects an uncertain claim readback',
@@ -190,7 +198,8 @@ function main() {
     const result = spawnSync(process.execPath, [
       '--test', '--test-isolation=none', '--test-reporter=tap',
       '--require', path.join(__dirname, 'offline-guard.cjs'),
-      `--test-name-pattern=^(?:${group.names.map(escaped).join('|')})$`,
+      // Run both dedicated Launch files so omitted cases fail exactTests.
+      ...([launchGroup, phoneGroup].includes(group) ? [] : [`--test-name-pattern=^(?:${group.names.map(escaped).join('|')})$`]),
       path.resolve(__dirname, group.file),
     ], {
       cwd: root, encoding: 'utf8', timeout: 60_000, maxBuffer: 2 * 1024 * 1024,

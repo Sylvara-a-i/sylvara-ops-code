@@ -231,12 +231,26 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
         && row.PROVIDER_RESULT_REFERENCE === receipt.receiptRef) {
         let acknowledged = false;
         try {
+          const at = clock();
+          const started = performance.now();
           const office = await bounded(() => readOfficeAcknowledgment(Object.freeze({
             operationKey: request.operationKey, binding, payloadDigest: request.payloadDigest,
             receiptRef: receipt.receiptRef,
           })), timeoutMs);
-          acknowledged = validReceipt(office, request, 'office_acknowledged')
-            && office.receiptRef === receipt.receiptRef;
+          // A stalled reader can resolve before the queued timeout fires.
+          // Expired evidence leaves the send intact for a fresh read.
+          const end = clock();
+          const left = timeoutMs - Math.max(end - at, Math.floor(performance.now() - started));
+          if (end >= at && left > 0 && validReceipt(office, request, 'office_acknowledged')
+            && office.receiptRef === receipt.receiptRef) {
+            // A pause can race a positive receipt. Recheck only that case
+            // within the original read budget, preserving the durable send.
+            const latest = await officeDecision(request, left);
+            const finished = clock();
+            acknowledged = latest?.status === 'eligible_normal_intake'
+              && latest.ruleVersion === expected.QUALIFICATION_VERSION
+              && finished >= end && finished - at < timeoutMs && performance.now() - started < timeoutMs;
+          }
         } catch { /* Missing office evidence leaves the durable send intact. */ }
         return result('adapter_accepted', request.operationKey, true, acknowledged);
       }

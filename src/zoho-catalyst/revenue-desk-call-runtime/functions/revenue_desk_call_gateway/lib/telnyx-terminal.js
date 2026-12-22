@@ -449,12 +449,19 @@ function createTerminalReader(input, runtime) {
       // the durable Stop instant, independent of when the operator checks it.
       const { read: readLine, assertCurrent } = beginLineAttempt(readRestoration);
       const read = (ref, signal) => readLine(ref, signal, stoppedAt);
-      const facts = await observe(read, observerKey, 'restoration', ['originalRoute', 'forwarding'], { stopRef });
-      requireEvidence(facts.originalRoute === originalRoute && facts.forwarding === 'inactive'
-        && facts.observedAt >= earliest);
-      if (verifySnapshot) await verifySnapshot(facts.observedAt);
-      assertCurrent?.();
-      return facts.observedAt;
+      async function confirm(since) {
+        const facts = await observe(read, observerKey, 'restoration', ['originalRoute', 'forwarding'], { stopRef });
+        requireEvidence(facts.originalRoute === originalRoute && facts.forwarding === 'inactive'
+          && facts.observedAt >= since);
+        if (verifySnapshot) await verifySnapshot(facts.observedAt);
+        assertCurrent?.();
+        return facts.observedAt;
+      }
+      const observedAt = await confirm(earliest);
+      // Forwarding can change while the gateway checks the durable Stop or
+      // cutoff. Recheck the reviewed line under the same attempt and a fresh
+      // challenge. The inventory reader has its own observation budget.
+      return assertCurrent && verifySnapshot ? confirm(observedAt) : observedAt;
     };
   }
 
