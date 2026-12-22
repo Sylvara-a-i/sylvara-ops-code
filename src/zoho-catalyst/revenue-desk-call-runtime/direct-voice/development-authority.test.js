@@ -411,6 +411,99 @@ test('checking the linked processor reads only the reserved running Job and neve
   assert.equal(state.schedulerReads, 2);
 });
 
+test('the service check withholds a running Job when the link cannot fit the earliest Dial', async () => {
+  const { open, connect, state, initial, arm, db } = setup();
+  const client = connect(await open());
+  assert.equal(await client.link(), 'prepared');
+  await arm();
+  // Notice and keypad take 5 s each, setup reserves 18 s plus the 4 s
+  // response window. The carrier requires at least one whole second.
+  state.at = initial.source.route.expiresAt - 33000;
+  const before = [...db.rows];
+  assert.equal(await client.inspect(), 'job_observed');
+  state.at++;
+  assert.equal(await client.inspect(), 'job_unconfirmed');
+  assert.deepEqual([...db.rows], before);
+  assert.equal(await client.stop(), 'restoration_pending');
+});
+
+test('a late inbound call cannot spend the visit on a greeting that cannot lead to Dial', async () => {
+  const { open, connect, live, state, initial, arm, pending } = setup();
+  const client = connect(await open());
+  assert.equal(await client.link(), 'prepared');
+  await arm();
+  state.at = initial.source.route.expiresAt - 32999;
+  assert.equal(await live.carrier('inbound'), hangup);
+  assert.equal(await pending.journal.read('visit', pending.permit), null);
+  assert.equal(state.schedulerReads, 0);
+  assert.equal(await client.stop(), 'restoration_pending');
+});
+
+test('a late affirmative choice records no admission and a decline still reaches the alternative', async () => {
+  for (const digit of ['1', '0']) {
+    const { open, connect, live, state, initial, arm, pending } = setup();
+    const client = connect(await open());
+    assert.equal(await client.link(), 'prepared');
+    await arm();
+    assert.match(await live.carrier('inbound'), /<Play>/);
+    state.at = initial.source.route.expiresAt - 28000;
+    assert.match(await live.carrier('notice'), /<Gather /);
+    state.at += 5001;
+    const response = await live.carrier('choice', { Digits: digit });
+    if (digit === '1') assert.equal(response, hangup);
+    else assert.match(response, /<Play>/);
+    const { callKey } = await pending.journal.read('visit', pending.permit);
+    assert.equal(pending.f.count('admission'), 0);
+    assert.equal(await pending.journal.read('dial', callKey), null);
+    assert.equal(state.requests.length, 0);
+    assert.equal(await client.stop(), 'restoration_pending');
+  }
+});
+
+test('the exact minimum remaining link time keeps the original bounded Dial', async () => {
+  const { open, connect, live, state, initial, arm, pending } = setup();
+  const client = connect(await open());
+  assert.equal(await client.link(), 'prepared');
+  await arm();
+  state.at = initial.source.route.expiresAt - 33000;
+  assert.match(await live.carrier('inbound'), /<Play>/);
+  state.at += 5000;
+  assert.match(await live.carrier('notice'), /<Gather /);
+  state.at += 5000;
+  const xml = await live.carrier('choice', { Digits: '1' });
+  assert.match(xml, /<Dial .*timeLimit="1"/);
+  assert.equal(pending.f.count('admission'), 1);
+  assert.equal(await client.stop(), 'restoration_pending');
+});
+
+test('time spent confirming the Job can close admission at each step', async () => {
+  for (const step of ['inspection', 'inbound', 'choice']) {
+    const { open, connect, live, state, initial, arm, pending } = setup();
+    const client = connect(await open());
+    assert.equal(await client.link(), 'prepared');
+    await arm();
+    state.at = initial.source.route.expiresAt - 33000;
+    if (step === 'choice') {
+      assert.match(await live.carrier('inbound'), /<Play>/);
+      state.at += 5000;
+      assert.match(await live.carrier('notice'), /<Gather /);
+      state.at += 5000;
+    }
+    const before = state.schedulerReads;
+    state.schedulerResult = observation => {
+      state.at++;
+      return [observation];
+    };
+    if (step === 'inspection') assert.equal(await client.inspect(), 'job_unconfirmed');
+    else if (step === 'inbound') assert.equal(await live.carrier('inbound'), hangup);
+    else assert.equal(await live.carrier('choice', { Digits: '1' }), hangup);
+    assert.equal(state.schedulerReads, before + 1);
+    assert.equal(pending.f.count('admission'), 0);
+    if (step !== 'choice') assert.equal(await pending.journal.read('visit', pending.permit), null);
+    assert.equal(await client.stop(), 'restoration_pending');
+  }
+});
+
 test('a call or Stop during a processor check supersedes the scheduler response', async () => {
   for (const stop of [false, true]) {
     const { connect, open, state, arm, live } = setup();
