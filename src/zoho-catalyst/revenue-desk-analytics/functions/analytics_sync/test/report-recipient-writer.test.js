@@ -27,6 +27,48 @@ test('unique immutable selection accepts concurrent identical requests and holds
  const selected=[...f.rows.values()][0].state.recipient;assert.equal(selected.suppressed,null);assert.equal(selected.suppressionStatus,'provider_enforcement_pending');assert.equal(selected.consentEvidenceDigest,f.proof.suppression.consentEvidenceDigest);
  f.proof.recipientEmail='other@example.invalid';await assert.rejects(f.write({...f.command,recipientEmail:f.proof.recipientEmail},{actor}));assert.equal(f.rows.size,1);
 });
+test('scheduled consent and the full delivery window survive a change of carrier and independent readback',async()=>{
+ const {validate}=require('../lib/report-delivery-attestation');
+ const {CONTRACT}=require('../../../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/contracts');
+ const duration=CONTRACT.test_duration_days*86400000;
+ const scheduled=()=>{
+  const f=fixture(),{identity,suppression}=f.proof;
+  const latestStartAt=at+10000,reportWindowMs=60000,recipientExpiresAt=latestStartAt+duration+reportWindowMs+1;
+  Object.assign(identity,{latestStartAt,reportWindowMs,recipientExpiresAt,approvalReceiptRef:sha('approval'),
+   claimRef:sha('original'),originalConsentDigest:suppression.consentEvidenceDigest});
+  f.options.expiresAt=suppression.expiresAt=recipientExpiresAt;
+  return f;
+ };
+ const f=scheduled();
+ const write=createReportRecipientWriter(f.options);
+ await write(f.command,{actor});
+ const stored=[...f.rows.values()][0].state;
+ assert.equal(stored.expiresAt,stored.identity.recipientExpiresAt);
+ assert.equal(validate(stored,at+duration),stored);
+ const shared=scheduled();
+ shared.options.systemActor={kind:'terminal_worker',identity:actor.identity};
+ await assert.rejects(createReportRecipientWriter(shared.options)(shared.command,{actor}));
+ assert.equal(shared.counts().inserts,0);
+ for(const mutate of [
+  b=>{b.latestStartAt++;}, b=>{delete b.reportWindowMs;},b=>{b.reportWindowMs=0;},
+  b=>{b.reportWindowMs=Number.MAX_SAFE_INTEGER;},b=>{delete b.claimRef;},
+  b=>{b.originalConsentDigest=sha('new recipient');},b=>{b.approvalReceiptRef=null;},
+  b=>{b.recipientExpiresAt--;},
+ ]){
+  const changed=structuredClone(stored);mutate(changed.identity);
+  assert.throws(()=>validate(changed,at));
+  const x=scheduled();mutate(x.proof.identity);
+  await assert.rejects(createReportRecipientWriter(x.options)(x.command,{actor}));
+  assert.equal(x.counts().inserts,0);
+ }
+ const lookup=f.options.store.get;
+ f.options.store.get=async key=>{
+  f.proof.suppression.consentEvidenceDigest=sha('withdrawn during lookup');
+  return lookup(key);
+ };
+ await assert.rejects(write(f.command,{actor}));
+ assert.equal(f.counts().inserts,1);
+});
 test('missing confirmation, body actor, identity spoof, opt-out and unresolved suppression hold before insert',async()=>{
  for(const change of [f=>f.command.confirmed=false,f=>f.command.actor=actor,f=>f.proof.authorizedActor='foreign',
   f=>f.proof.crmEmailOptOut=true,f=>f.proof.crmEmailOptOut=null,f=>f.proof.crmEmailOptOut='false',

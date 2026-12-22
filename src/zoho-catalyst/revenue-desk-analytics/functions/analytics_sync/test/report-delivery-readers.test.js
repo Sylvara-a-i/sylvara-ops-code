@@ -51,6 +51,98 @@ test('actual canonical gate joins immutable pair, native lineage and per-test re
  const link=await readers.readPrivateView({dealId:x.b.dealId,summary:snapshot.report.summary,manifestSha256:snapshot.report.manifestSha256});
  assert.equal(link.access,'authenticated_private');assert.match(link.url,/\?version=1$/);assert.equal(x.d.uploads.length,before);
 });
+test('scheduled delivery requires an independent matching origin at every handoff and a valid activation window',async()=>{
+ const x=await fixture();
+ const proof=[...x.d.rows.values()].find(r=>r.state.kind==='report_delivery_attestation_v1').state;
+ const row=await x.f.runtime.store.unique(x.f.runtime.config.tables.DEPLOYMENT_TABLE,'DEPLOYMENT_ID',x.b.deploymentId);
+ const started=Date.parse(row.ACTUAL_START_AT);
+ assert.ok(Number.isSafeInteger(started));
+ proof.selectedAt=started-1;
+ proof.verifiedAt=proof.recipient.verifiedAt=Math.floor(proof.selectedAt/1000)*1000;
+ x.records.deal.Test_Report_Recipient_Verified_At=new Date(proof.verifiedAt).toISOString();
+ proof.expiresAt=proof.recipient.expiresAt=Math.max(started+8*86400000,x.f.now()+3600000);
+ Object.assign(proof.identity,{latestStartAt:started,reportWindowMs:3600000,recipientExpiresAt:proof.expiresAt,
+  originalConsentDigest:proof.recipient.consentEvidenceDigest,approvalReceiptRef:sha('approval'),claimRef:sha('claim')});
+ function signSelection(){
+  proof.recipient.verificationDigest=sha({identity:proof.identity,address:proof.recipient.address,
+   native:proof.nativeRelationshipEvidenceSha256,configuration:proof.configurationSourceDigest,
+   suppression:proof.recipient.preflightEvidenceDigest,actor:x.actor,systemActor:x.worker,
+   selectedAt:proof.selectedAt,authorityDigest:proof.authorityDigest});
+ }
+ signSelection();
+ const {dealId,deploymentId}=x.b,access={dealId,actor:x.actor,action:'view'};
+ const unbound=createReportDeliveryReaders(x.options);
+ await assert.rejects(unbound.readSnapshot({dealId}));
+ assert.equal(await unbound.authorize(access),false);
+ const origin={dealId,deploymentId,clientId:x.b.clientId,intakeSubmissionId:x.b.intakeSubmissionId,
+  configurationVersionId:x.b.configurationVersionId,configurationVersion:x.b.configurationVersion,
+  operatorIdHash:x.actor.identity,configurationSourceDigest:proof.configurationSourceDigest,
+  deploymentRowId:row.ROWID,approvalEventKey:row.APPROVAL_EVENT_KEY,activationEventKey:row.ACTIVATION_EVENT_KEY,
+  approvedAt:Date.parse(row.GO_LIVE_APPROVED_AT),actualStartAt:started,approvalReceiptRef:sha('approval'),claimRef:sha('claim')};
+ let current=origin;
+ const readers=createReportDeliveryReaders({...x.options,async readScheduledOrigin(target){
+  assert.deepEqual(target,{dealId,deploymentId});
+  return structuredClone(current);
+ }});
+ const read=()=>readers.readSnapshot({dealId});
+ const snapshot=await read(),view={dealId,summary:snapshot.report.summary,manifestSha256:snapshot.report.manifestSha256};
+ assert.equal(snapshot.recipient.address,proof.recipient.address);
+ assert.equal(await readers.authorize(access),true);
+ assert.equal((await readers.readPrivateView(view)).access,'authenticated_private');
+ await assert.rejects(unbound.readPrivateView(view));
+ await assert.rejects(unbound.readProjection({dealId}));
+ for(const key of ['approvalReceiptRef','claimRef']){
+  const original=proof.identity[key];
+  proof.identity[key]=sha('earlier '+key);
+  signSelection();
+  assert.equal(await readers.authorize(access),false);
+  await assert.rejects(read());
+  await assert.rejects(readers.readProjection({dealId}));
+  await assert.rejects(readers.readPrivateView(view));
+  proof.identity[key]=original;
+  signSelection();
+ }
+ for(const key of Object.keys(origin)){
+  current={...origin,[key]:typeof origin[key]==='number'?origin[key]+1:sha('foreign '+key)};
+  assert.equal(await readers.authorize(access),false,key);
+ }
+ current=null;
+ await assert.rejects(read());
+ current=origin;
+ const late=createReportDeliveryReaders({...x.options,async readScheduledOrigin(){return current;},
+  crm:{...x.options.crm,async getReportRequestEvidence(...args){
+   current={...origin,claimRef:sha('late drift')};
+   return x.options.crm.getReportRequestEvidence(...args);
+  }}});
+ await assert.rejects(late.readSnapshot({dealId}));
+ assert.notEqual(current,origin);
+ const changedDuringOrigin=createReportDeliveryReaders({...x.options,async readScheduledOrigin(){
+  proof.identity.claimRef=sha('superseded during lookup');
+  signSelection();
+  return origin;
+ }});
+ assert.equal(await changedDuringOrigin.authorize(access),false);
+ assert.notEqual(proof.identity.claimRef,origin.claimRef);
+ proof.identity.claimRef=origin.claimRef;
+ signSelection();
+ current=origin;
+ assert.equal((await read()).recipient.address,proof.recipient.address);
+ for(const key of ['claimRef','approvalReceiptRef','latestStartAt']){
+  const saved=proof.identity[key];
+  proof.identity[key]=key==='latestStartAt'?started+1000:sha('different');
+  await assert.rejects(read());
+  proof.identity[key]=saved;
+ }
+ proof.identity.latestStartAt--;
+ signSelection();
+ await assert.rejects(read());
+ proof.identity.latestStartAt=started+1000;
+ proof.selectedAt=started+1;
+ proof.verifiedAt=proof.recipient.verifiedAt=Math.floor(proof.selectedAt/1000)*1000;
+ x.records.deal.Test_Report_Recipient_Verified_At=new Date(proof.verifiedAt).toISOString();
+ signSelection();
+ await assert.rejects(read());
+});
 test('stale complete-partition proof, corrected source and native lineage mismatch hold before projection',async()=>{
  for(const change of [x=>{x.options.readCompleteScope=async(...args)=>({...await x.f.readCompleteScope(...args),complete:false});},
   x=>{x.proof.configurationSourceDigest=sha('wrong');for(const r of x.d.rows.values())if(r.state.kind==='report_delivery_attestation_v1')r.state.configurationSourceDigest=x.proof.configurationSourceDigest;},

@@ -27,7 +27,7 @@ function signed(kind, facts, key) {
 
 // Isolated activation tests can start from an existing approval. The SQL
 // lifecycle must always earn that approval from the retained original setup.
-function fixture(timeout = '3000', scheduled = true, fromInactive = false, linePlan = null) {
+function fixture(timeout = '3000', scheduled = true, fromInactive = false, { prepareClaim, linePlan } = {}) {
   const { config, store, clock } = runtimeFixture({ environment: { PLATFORM_OPERATION_TIMEOUT_MS: timeout } });
   const { DEPLOYMENT_TABLE: deployments, CONFIGURATION_VERSION_TABLE: versions,
     EVENT_RECEIPT_TABLE: receipts } = config.tables;
@@ -43,6 +43,14 @@ function fixture(timeout = '3000', scheduled = true, fromInactive = false, lineP
   const start = Date.parse('2026-08-20T12:02:00.000Z');
   const reviewedAt = new Date(start - 60_000).toISOString();
   clock.value = start;
+  if (fromInactive) {
+    // The native conversion reader requires full CRM identities. The Deal
+    // stores the Form 2 reference, never the successor's physical row ID.
+    const cfg = JSON.parse(version.CONFIGURATION_JSON);
+    cfg.crmDealId = '1900000010';
+    version.CONFIGURATION_VERSION = cfg.configurationVersion = 'form2cfgv1:1:' + 'b'.repeat(40);
+    version.CONFIGURATION_JSON = JSON.stringify(cfg);
+  }
   const command = {
     journeyId: 'journey_a',
     configurationVersionId: version.CONFIGURATION_VERSION_ID, dealId: JSON.parse(version.CONFIGURATION_JSON).crmDealId,
@@ -90,6 +98,7 @@ function fixture(timeout = '3000', scheduled = true, fromInactive = false, lineP
     PAYLOAD_FINGERPRINT: sha256('reviewed synthetic claim signature'), STATUS: 'Claimed', RECEIPT_VERSION: 0,
     ATTEMPT_COUNT: 1, DEPLOYMENT_ID: command.deploymentId, CONFIGURATION_VERSION_ID: inactive.CONFIGURATION_VERSION_ID,
     SOURCE_REVISION: inactive.SOURCE_REVISION, SOURCE_ENVIRONMENT: config.environment, RECEIVED_AT: inactive.CREATED_AT };
+  prepareClaim?.({ config, command, claim, clock });
   rows(versions).push(inactive);
   rows(receipts).push(claim);
   const binding = { purpose, projectId: config.projectId, sourceRevision: config.sourceRevision,
@@ -200,7 +209,7 @@ function reviewedFixture(method = 'manual', scheduled = true) {
       menuRef: sha256('menu'), voicemailRef: sha256('voicemail'), onCallRef: sha256('on call'),
       recordingRef: sha256('off'), fallbackRef: sha256('fallback') },
   };
-  const f = fixture('3000', scheduled, false, plan);
+  const f = fixture('3000', scheduled, false, { linePlan: plan });
   plan.clientRef = sha256(f.deployment.CLIENT_ID);
   plan.numberRef = sha256(f.deployment.NUMBER_LOOKUP_HASH);
   const { originalRoute } = f.activation;
@@ -414,8 +423,8 @@ test('one signed activation anchors the existing cutoff and restoration to the o
   assert.deepEqual([f.claim, f.inactive], predecessor);
 });
 
-function storedFixture(t, fromInactive = false) {
-  const f = fixture('3000', false, fromInactive);
+function storedFixture(t, fromInactive = false, prepareClaim) {
+  const f = fixture('3000', false, fromInactive, { prepareClaim });
   const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
@@ -481,8 +490,8 @@ function storedFixture(t, fromInactive = false) {
   return { f, client, approve, run, db, unique, effects, reader, writer, insert };
 }
 
-function stagingFixture(t) {
-  const fixture = storedFixture(t, true);
+function stagingFixture(t, prepareClaim) {
+  const fixture = storedFixture(t, true, prepareClaim);
   const { f, reader, writer } = fixture;
   const { binding, claim, inactive, pending, deployment, clock } = f;
   const review = { status: 'inactive_configuration_revalidated', configurationFingerprint: configurationSnapshotFingerprint(inactive),
@@ -503,6 +512,608 @@ function stagingFixture(t) {
   const stage = (...args) => f.service({ staging }, { unique: writer.unique, insertUnique: writer.insertUnique }).stage(...args);
   return { ...fixture, stage, staging, authority, route };
 }
+
+// The prior ticket signs the original Form 1 receipt and six-field native
+// relationship. Its write window has already closed by recipient preparation.
+function archivedOrigin({ config, command, claim, clock }) {
+  const { claimMessage } = require('../../../../revenue-leak-test-setup-form/tools/private-telnyx-claim');
+  const { telnyxClaimIdentity } = require('../../../../revenue-leak-test-setup-form/tools/private-telnyx-inactive');
+  const { fingerprintSnapshot } = require('../../../../revenue-leak-test-setup-form/functions/revenue_leak_test_setup_form/lib/snapshot');
+  const { deterministicIdempotencyKey } = require('../../revenue_desk_route_control/lib/journey-core-service');
+  const { assistedForm1Digest } = require('../../../../revenue-leak-test-setup-form/tools/private-voice-evidence');
+  const { createTelnyxReportOriginReader } = require('../../../../revenue-leak-test-setup-form/tools/private-telnyx-report-origin');
+  const { observedConversion } = require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers/report-recipient-fixture');
+  const now = () => clock.value;
+  const { dealId, journeyId } = command;
+  const native = { originalLeadId: '1900000040', journeyId, dealId, accountId: '1900000020', contactId: '1900000030',
+    convertedAt: '2026-01-01T00:00:00.000Z' };
+  const conversion = observedConversion(native, now);
+  const stamp = n => new Date(Date.parse(native.convertedAt) + n * 60000).toISOString();
+  const organizationHash = sha256('organization');
+  const row = { ROWID: '71', CRM_LEAD_ID: native.originalLeadId, INTAKE_SUBMISSION_ID: journeyId,
+    CRM_ORGANIZATION_HASH: organizationHash, CRM_MODULE: 'Leads', EXPECTED_STAGE: 'form1',
+    FORM_IDENTITY_HASH: sha256('form1'), SOURCE_ENVIRONMENT: 'development', SOURCE_REVISION: 'a'.repeat(40),
+    CONFIGURATION_REVISION: 'a'.repeat(40), STATUS: 'consumed', LAST_OUTCOME: 'submitted',
+    CREATED_AT: stamp(-6), ISSUED_AT: stamp(-6), EXPIRES_AT: stamp(4), LAST_PREFILLED_AT: stamp(-5),
+    PREFILL_HANDLE_CONSUMED_AT: stamp(-5), SUBMISSION_STARTED_AT: stamp(-3), CONSUMED_AT: stamp(-2),
+    UPDATED_AT: stamp(-2), REVOKED_AT: null, SUBMISSION_FINGERPRINT: sha256('submitted'),
+    SUBMISSION_CLAIM_ID: '10000000-0000-4000-8000-000000000002', CRM_RECORD_VERSION: stamp(-4),
+    PREFILL_COUNT: 1, MAX_PREFILLS: 1, SESSION_VERSION: 5 };
+  const configurationVersionId = claim.CONFIGURATION_VERSION_ID;
+  const setup = { environment: 'development', sourceRevision: claim.SOURCE_REVISION, crmOrganizationSha256: organizationHash,
+    eventChainSecret: config.authorizationEventSecret, form2WorkflowHmacMaterial: 'synthetic-form2-reader-'.repeat(2),
+    form1DestinationSha256: row.FORM_IDENTITY_HASH, platformTimeoutMs: config.platformTimeoutMs, tables: config.tables };
+  const original = { dealId, journeyId, configurationVersionId,
+    idempotencyKey: deterministicIdempotencyKey('approve', dealId, journeyId, configurationVersionId) };
+  const ids = telnyxClaimIdentity(setup, original);
+  assert.equal(ids.claimKey, claim.EVENT_KEY);
+  const pinned = { ...original, leadId: native.originalLeadId, accountId: native.accountId, contactId: native.contactId,
+    convertedAt: native.convertedAt, organizationHash, projectHash: sha256(config.projectId), environment: 'development',
+    sourceRevision: ids.evidenceRevision, form1ReceiptDigest: assistedForm1Digest(row, setup.form2WorkflowHmacMaterial),
+    reader: { principalHash: sha256('reader') }, writer: { principalHash: sha256('writer') },
+    reviewerPrincipalHash: sha256('reviewer'), auditorPrincipalHash: sha256('auditor'), verifierKeyHash: sha256('verifier') };
+  const owner = generateKeyPairSync('ed25519');
+  const storage = { readerHash: sha256('claim-reader'), writerHash: sha256('claim-writer'),
+    inventoryHash: sha256('claim-inventory'), keyHash: keyRef(owner.publicKey) };
+  const action = 'telnyx-inactive-claim-v1';
+  const scope = fingerprintSnapshot({ action, table: config.tables.EVENT_RECEIPT_TABLE, storage, ids, pinned,
+    sourceRevision: setup.sourceRevision }, setup.eventChainSecret);
+  const issuedAt = Date.parse(claim.RECEIVED_AT);
+  const ticket = { action, scope, ...JSON.parse(claim.EVENT_DATA_JSON), issuedAt, expiresAt: issuedAt + 30000 };
+  const signature = sign(null, claimMessage(ticket), owner.privateKey);
+  claim.PAYLOAD_FINGERPRINT = sha256(signature);
+  const archive = { ticket, signature: signature.toString('hex'), rowId: claim.ROWID };
+  const otherTicket = { ...ticket, attempt: '00000000-0000-4000-8000-000000000003' };
+  const otherArchive = { ticket: otherTicket, rowId: claim.ROWID,
+    signature: sign(null, claimMessage(otherTicket), owner.privateKey).toString('hex') };
+  const forbidden = () => assert.fail('No historical writer, new grant or inventory query');
+  const host = { checkRuntime: () => 15000, app: { config: Object.freeze({ projectId: config.projectId, environment: 'Development' }),
+    credential: { strictScope: true, getCurrentUser: () => 'user', getCurrentUserType: () => 'user' },
+    datastore: forbidden, zcql: forbidden } };
+  const access = { storage, ownerKey: owner.publicKey, readAccess: forbidden };
+  const options = { config: setup, command: original, pinned, now, conversionReader: conversion.reader,
+    queryAssistedForm1: async () => [structuredClone(row)] };
+  const create = (retained = archive) => createTelnyxReportOriginReader(options, host, access, retained);
+  return { native, conversion, row, create, options, archive, otherArchive, originReader: create() };
+}
+
+async function reportRecipient(t) {
+  const { createTelnyxReportSetupReader } = require('../../revenue_desk_route_control/lib/report-setup-reader');
+  const { qualifyReportRecipient } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-recipient-preflight');
+  const { requestEvidence } = require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers/report-recipient-fixture');
+  let origin;
+  const fixture = stagingFixture(t, data => { origin = archivedOrigin(data); });
+  const { f, reader, client, unique, stage, approve } = fixture;
+  const { binding, crm, pending, clock, config, inactive } = f;
+  const now = () => clock.value;
+  const expiresAt = now() + 8 * 86400000;
+  const actor = { kind: 'internal_controller', identity: pending.operatorIdHash };
+  const dealId = JSON.parse(inactive.CONFIGURATION_JSON).crmDealId;
+  const { native, conversion, row: lineage, originReader } = origin;
+  const records = { deal: { id: dealId, Account_Name: { id: native.accountId }, Contact_Name: { id: native.contactId },
+    Intake_Submission_ID: binding.journeyId, Deployment_Record_ID: binding.deploymentId,
+    Configuration_Version: inactive.CONFIGURATION_VERSION, Test_Status: 'Scheduled' },
+    contact: { id: native.contactId, Account_Name: { id: native.accountId }, Email: 'owner@example.invalid', Email_Opt_Out: false } };
+  const request = requestEvidence(native, records.contact.Email);
+  const originalConsentDigest = qualifyReportRecipient({ request, contact: records.contact, native, now: now() }).consentEvidenceDigest;
+  const authority = { authorizationStatus: 'active', authorizationRef: binding.authorizationRef,
+    originalConsentDigest,
+    expiresAt: now() + 60000, latestStartAt: now() + 3600000, reportWindowMs: 7200000, recipientExpiresAt: expiresAt,
+    approvalRef: sha256(eventKey({ eventChainSecret: config.authorizationEventSecret }, 'approve', pending.idempotencyKey)) };
+  const route = { originalRoute, forwarding: 'inactive', readiness: 'ready', accountRef: binding.accountRef,
+    assistantRef: binding.assistantRef, noticeRef: binding.noticeRef, numberRef: sha256(f.deployment.NUMBER_LOOKUP_HASH) };
+  const recipient = { ...restore, operatorIdHash: actor.identity, reader,
+    readAuthorization: async ref => signed('recipient_authority', { ...ref, observedAt: now(), action: 'read_recipient_setup',
+      approvalReceiptRef: null, testPhoneRef: null, ...crm, ...authority }, operator),
+    readRoute: async ref => signed('recipient_route', { ...ref, observedAt: now(), ...route }, observer) };
+  const access = { config: Object.freeze({ ...config, operatorIdHash: actor.identity }), now, expiresAt,
+    store: Object.freeze({ unique: client(false).unique }), crm: {
+      async getReportRecords(id) { assert.equal(id, dealId); return structuredClone(records); },
+      async getReportRequestEvidence(id) { assert.equal(id, native.originalLeadId); return structuredClone(request); },
+    },
+    originReader, qualifyRecipient: qualifyReportRecipient,
+    telnyxTerminal: { binding, admissionKey: admission.publicKey, terminalKey: terminal.publicKey, recipient } };
+  const build = (changes = {}) => createTelnyxReportSetupReader({ ...access, ...changes });
+  const read = (changes = {}) => build()({ dealId, actor, ...changes });
+  const schedule = async () => {
+    await stage();
+    Object.assign(crm, { crmStage: 'Setup and QA', testStatus: 'Setup Pending', qa: 'passed' });
+    await approve();
+    const scheduled = await unique(config.tables.DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', binding.deploymentId);
+    return unique(config.tables.EVENT_RECEIPT_TABLE, 'EVENT_KEY', scheduled.APPROVAL_EVENT_KEY);
+  };
+  return { ...fixture, actor, access, authority, request, records, conversion, lineage, origin, build, recipient,
+    read, schedule, dealId, native, expiresAt, route };
+}
+
+test('report recipient uses the exact Telnyx approval and current native consent without activating the route', async t => {
+  const { f, actor, read, schedule, dealId, native, records, expiresAt, effects, run, db, origin, authority } = await reportRecipient(t);
+  await assert.rejects(read());
+  const receipt = await schedule();
+  const before = [...effects];
+  await assert.rejects(read());
+  f.recordInternalApproval(receipt);
+  const selected = await read();
+  assert.deepEqual(selected.identity, { clientId: f.binding.clientId, deploymentId: f.binding.deploymentId, dealId,
+    accountId: native.accountId, contactId: native.contactId, configurationVersion: f.inactive.CONFIGURATION_VERSION,
+    configurationVersionId: f.binding.configurationVersionId, originalLeadId: native.originalLeadId,
+    intakeSubmissionId: native.journeyId, approvalReceiptRef: f.crm.approvalReceiptRef, claimRef: origin.originReader.claimRef,
+    latestStartAt: authority.latestStartAt, reportWindowMs: authority.reportWindowMs, recipientExpiresAt: expiresAt,
+    originalConsentDigest: authority.originalConsentDigest });
+  assert.equal(selected.authorizedActor, actor.identity);
+  assert.equal(selected.configurationSourceDigest, sha256(f.version.CONFIGURATION_JSON));
+  assert.equal(selected.recipientEmail, records.contact.Email);
+  assert.notEqual(selected.recipientEmail, JSON.parse(f.version.CONFIGURATION_JSON).notificationRecipient.email);
+  assert.equal(selected.crmEmailOptOut, false);
+  assert.equal(selected.suppression.status, 'provider_enforcement_pending');
+  assert.equal(selected.suppression.expiresAt, expiresAt);
+  assert.deepEqual(await read(), selected);
+  assert.deepEqual(effects, before);
+  assert.equal(f.counters.intents, 1);
+  assert.equal(f.counters.calls, 0);
+  assert.equal(db.prepare('SELECT TEST_STATUS FROM ' + f.config.tables.DEPLOYMENT_TABLE).get().TEST_STATUS, 'Scheduled');
+  f.clock.value += 60000;
+  await run();
+  const started = [...effects];
+  await assert.rejects(read());
+  assert.deepEqual(effects, started);
+});
+
+test('the existing recipient writer can match a private selection only under the same approval', async t => {
+  const { createReportRecipientWriter } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-recipient-writer');
+  const { f, actor, read, build, schedule, dealId, expiresAt, effects } = await reportRecipient(t);
+  f.recordInternalApproval(await schedule());
+  const before = [...effects];
+  const proof = await read();
+  const { identity, suppression, recipientEmail: address, nativeRelationshipEvidenceSha256: native,
+    configurationSourceDigest: configuration } = proof;
+  const authorityDigest = sha256('recipient authority');
+  const systemActor = { kind: 'terminal_worker', identity: 'operator_' + sha256('worker') };
+  const verificationDigest = sha256(canonicalJson({ identity, address, native, configuration,
+    suppression: suppression.evidenceDigest, actor, selectedAt: f.start, systemActor, authorityDigest }));
+  const state = { kind: 'report_delivery_attestation_v1', phase: 'approved', identity, authorityDigest,
+    configurationSourceDigest: configuration, nativeRelationshipEvidenceSha256: native, actors: [actor, systemActor],
+    selectedAt: f.start, verifiedAt: f.start, expiresAt, recipient: { contactId: identity.contactId, explicitlySelected: true, verified: true,
+      eligible: true, suppressed: null, suppressionStatus: suppression.status, consentEvidenceDigest: suppression.consentEvidenceDigest,
+      preflightEvidenceDigest: suppression.evidenceDigest, verificationDigest, nativeRelationshipEvidenceSha256: native,
+      address, verifiedAt: f.start, expiresAt } };
+  const verify = createReportRecipientWriter({ readSetup: build(), authorityDigest, systemActor, expiresAt,
+    now: () => f.clock.value, store: {
+      async get(key) {
+        assert.equal(key, sha256('report-delivery-attestation-v1\0' + dealId + '\0' + identity.deploymentId));
+        return { key, state: structuredClone(state) };
+      },
+      insert: () => assert.fail('No attestation insert in a readback'),
+    } });
+  const command = { profile: 'report_delivery_v1', action: 'attest_recipient', dealId, recipientEmail: address, confirmed: true };
+  assert.deepEqual(await verify(command, { actor }), { status: 'recipient_attested', replayed: true });
+  await assert.rejects(verify({ ...command, recipientEmail: 'other@example.invalid' }, { actor }));
+  for (const field of ['consentEvidenceDigest', 'preflightEvidenceDigest']) {
+    const current = state.recipient[field];
+    state.recipient[field] = sha256('earlier evidence');
+    await assert.rejects(verify(command, { actor }), { code: 'REPORT_RECIPIENT_ATTESTATION_HELD' });
+    state.recipient[field] = current;
+  }
+  state.recipient.expiresAt--;
+  await assert.rejects(verify(command, { actor }));
+  state.recipient.expiresAt++;
+  state.identity.approvalReceiptRef = sha256('superseded');
+  await assert.rejects(verify(command, { actor }));
+  assert.deepEqual(effects, before);
+});
+
+test('one signed SQL selection survives activation and cutoff as read-only origin evidence', async t => {
+  const { createReportDeliveryAttestationReader } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-delivery-attestation');
+  const { createReportDeliveryReaders } = require('../../../../revenue-desk-analytics/tools/create-report-delivery-readers');
+  const { createReportRecipientWriter } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-recipient-writer');
+  const { createReportSuccessorStore } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-successor-store');
+  const schema = require('../../../../revenue-desk-analytics/config/report-run-schema.json');
+  const { f, db, actor, build, schedule, dealId, expiresAt, effects, recipient, records, access, authority,
+    reader, run, client } = await reportRecipient(t);
+  f.recordInternalApproval(await schedule());
+  const before = [...effects];
+  const columns = [...schema.existing_required_columns, ...schema.existing_optional_columns];
+  db.exec('CREATE TABLE ReportRuns (ROWID INTEGER PRIMARY KEY, RD_REPORT_VERSION, ' +
+    columns.map(c => c.api_name + (c.unique ? ' UNIQUE' : '') + (c.mandatory ? ' NOT NULL' : '')).join(',') + ')');
+  const calls = { independent: 0, primary: 0, signed: 0, route: 0, inserts: 0 };
+  const count = (field, read) => (...args) => { calls[field]++; return read(...args); };
+  recipient.reader = Object.freeze({ unique: count('independent', recipient.reader.unique),
+    queryBounded: count('independent', recipient.reader.queryBounded) });
+  access.store = Object.freeze({ unique: count('primary', access.store.unique) });
+  recipient.readAuthorization = count('signed', recipient.readAuthorization);
+  recipient.readRoute = count('route', recipient.readRoute);
+  const store = createReportSuccessorStore({ app: {}, environment: 'development', transport: {
+    query: async sql => db.prepare(sql.replace(":*'", ":%'")).all(),
+    insert: async row => {
+      calls.inserts++;
+      db.prepare('INSERT INTO ReportRuns (' + Object.keys(row).join(',') + ') VALUES (' +
+        Object.keys(row).map(() => '?').join(',') + ')').run(...Object.values(row).map(v => typeof v === 'boolean' ? String(v) : v));
+    },
+  } });
+  const writer = cap => createReportRecipientWriter({ store, readSetup: build(), expiresAt: cap,
+    now: () => f.clock.value, authorityDigest: sha256('recipient authority'),
+    systemActor: { kind: 'terminal_worker', identity: 'operator_' + sha256('worker') } });
+  const command = { profile: 'report_delivery_v1', action: 'attest_recipient', dealId,
+    recipientEmail: records.contact.Email, confirmed: true };
+  await assert.rejects(writer(expiresAt - 1)(command, { actor }));
+  assert.equal(calls.inserts, 0);
+  for (const name of Object.keys(calls)) calls[name] = 0;
+  assert.deepEqual(await writer(expiresAt)(command, { actor }), { status: 'recipient_attested', replayed: false });
+  assert.deepEqual(calls, { independent: 66, primary: 24, signed: 4, route: 4, inserts: 1 });
+  const row = db.prepare('SELECT * FROM ReportRuns').get();
+  const { state } = JSON.parse(row.ReportPayloadJson);
+  assert.equal(state.expiresAt, expiresAt);
+  assert.equal(state.recipient.expiresAt, expiresAt);
+  assert.equal(state.identity.latestStartAt, authority.latestStartAt);
+  assert.equal(state.identity.reportWindowMs, authority.reportWindowMs);
+  assert.equal(row.DeliveryStatus, 'NotSent');
+  assert.deepEqual(await writer(expiresAt)(command, { actor }), { status: 'recipient_attested', replayed: true });
+  await assert.rejects(writer(expiresAt - 1)(command, { actor }));
+  assert.equal(calls.inserts, 1);
+  assert.deepEqual(effects, before);
+
+  const { binding, admissionKey, terminalKey } = access.telnyxTerminal;
+  const service = (changes = {}) => createRuntimeService({ config: access.config, store: access.store, now: access.now,
+    telnyxTerminal: { binding, admissionKey, terminalKey,
+      reportOrigin: { ...restore, reader, operatorIdHash: actor.identity, ...changes } } });
+  assert.throws(() => service({ readRoute: recipient.readRoute }));
+  assert.throws(() => service({ reader: access.store }));
+  assert.throws(() => service({ operatorIdHash: 'operator_' + sha256('other') }));
+  const target = { dealId, deploymentId: binding.deploymentId };
+  const { readScheduledOrigin } = service();
+  await assert.rejects(readScheduledOrigin(target));
+  f.clock.value += 60000;
+  const start = await run();
+  await assert.rejects(readScheduledOrigin(target));
+  f.clock.value = Date.parse(start.expiresAt);
+  const cutoff = await f.service({ automaticCutoff: restore }, client(true)).checkAutomaticCutoff();
+  assert.equal(cutoff.status, 'AutomaticCutoffRestorationRequired');
+  const closed = [...effects];
+  const origin = await readScheduledOrigin(target);
+  assert.equal(origin.approvalReceiptRef, state.identity.approvalReceiptRef);
+  assert.equal(origin.claimRef, state.identity.claimRef);
+  assert.equal(origin.actualStartAt, Date.parse(start.actualStartAt));
+  const verify = createReportDeliveryAttestationReader({ store, authorityDigest: state.authorityDigest,
+    readScheduledOrigin, now: access.now });
+  assert.deepEqual(await verify.read(dealId, target), state);
+  await assert.rejects(readScheduledOrigin({ ...target, dealId: '190000000019' }));
+  await assert.rejects(readScheduledOrigin({ ...target, claimRef: state.identity.claimRef }));
+  await assert.rejects(readScheduledOrigin(target, { signal: AbortSignal.abort() }));
+  // A complete signed history never makes the held reporting cohort sendable.
+  let historyChecks = 0;
+  const delivery = createReportDeliveryReaders({ runtimeStore: client(false), runtimeConfig: access.config,
+    crm: access.crm, reportRunStore: store, authorityDigest: state.authorityDigest, now: access.now,
+    async readScheduledOrigin(...args) {
+      const result = await readScheduledOrigin(...args);
+      historyChecks++;
+      return result;
+    }, readNativeConversion: assert.fail, readIntakeLineage: assert.fail });
+  assert.equal(await delivery.authorize({ dealId, actor, action: 'view' }), false);
+  assert.equal(historyChecks, 1);
+  const table = access.config.tables.EVENT_RECEIPT_TABLE;
+  for (const key of [origin.approvalEventKey, origin.activationEventKey, f.claim.EVENT_KEY]) {
+    db.exec('SAVEPOINT drift');
+    db.prepare('UPDATE ' + table + ' SET PAYLOAD_FINGERPRINT = ? WHERE EVENT_KEY = ?').run(sha256('changed'), key);
+    await assert.rejects(verify.read(dealId, target));
+    db.exec('ROLLBACK TO drift; RELEASE drift');
+  }
+  assert.deepEqual(await verify.read(dealId, target), state);
+  assert.deepEqual(effects, closed);
+  assert.equal(calls.inserts, 1);
+});
+
+test('recipient holds a saved selection when the last start passes during independent readback', async t => {
+  const { createReportRecipientWriter } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-recipient-writer');
+  const { f, actor, schedule, build, dealId, expiresAt, records, authority } = await reportRecipient(t);
+  f.recordInternalApproval(await schedule());
+  authority.latestStartAt = f.clock.value + 1000;
+  const command = { profile: 'report_delivery_v1', action: 'attest_recipient', dealId,
+    recipientEmail: records.contact.Email, confirmed: true };
+  const rows = [];
+  const write = createReportRecipientWriter({ readSetup: build(), expiresAt, now: () => f.clock.value,
+    authorityDigest: sha256('recipient authority'), systemActor: { kind: 'terminal_worker', identity: 'operator_' + sha256('worker') },
+    store: {
+      get: async () => rows[0] || null,
+      async insert(key, state) {
+        rows.push({ key, state: structuredClone(state) });
+        f.clock.value = authority.latestStartAt + 1;
+        return rows[0];
+      },
+    } });
+  await assert.rejects(write(command, { actor }), { code: 'REPORT_RECIPIENT_ATTESTATION_HELD' });
+  assert.equal(rows.length, 1);
+  await assert.rejects(write(command, { actor }));
+  assert.equal(rows.length, 1);
+});
+
+test('recipient writer never inserts if the signed selection changes while the immutable key is read', async t => {
+  const { createReportRecipientWriter } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-recipient-writer');
+  const { f, actor, schedule, build, dealId, expiresAt, records, request, route, lineage, authority } = await reportRecipient(t);
+  f.recordInternalApproval(await schedule());
+  const command = { profile: 'report_delivery_v1', action: 'attest_recipient', dealId,
+    recipientEmail: records.contact.Email, confirmed: true };
+  let inserts = 0;
+  for (const [target, field, value] of [[actor, 'identity', 'operator_' + sha256('other')],
+    [records.contact, 'Email', 'another@example.invalid'], [request, 'Free_Test_Contact_Consent', false],
+    [route, 'forwarding', 'AfterHoursOnly'], [lineage, 'ROWID', '73'],
+    [authority, 'latestStartAt', authority.latestStartAt + 1000],
+    [authority, 'reportWindowMs', authority.reportWindowMs + 1000]]) {
+    const original = target[field];
+    const write = createReportRecipientWriter({ readSetup: build(), expiresAt, now: () => f.clock.value,
+      authorityDigest: sha256('recipient authority'), systemActor: { kind: 'terminal_worker', identity: 'operator_' + sha256('worker') },
+      store: { async get() { target[field] = value; return null; }, async insert() { inserts++; } } });
+    await assert.rejects(write(command, { actor }));
+    assert.equal(target[field], value);
+    target[field] = original;
+  }
+  assert.equal(inserts, 0);
+});
+
+test('recipient refuses stable CRM replacements and requires the archived signed assisted receipt', async t => {
+  const { f, read, schedule, origin, effects, request, records, conversion, lineage, build, actor, dealId } = await reportRecipient(t);
+  f.recordInternalApproval(await schedule());
+  const before = [...effects];
+  const current = conversion.response.data[0];
+  const original = structuredClone([request, records, current, lineage]);
+  for (const change of [
+    () => { lineage.ROWID = '72'; },
+    () => { lineage.SUBMISSION_CLAIM_ID = '10000000-0000-4000-8000-000000000003'; },
+    () => { lineage.CRM_LEAD_ID = request.id = current.id = '1900000050'; },
+    () => { records.deal.Account_Name.id = records.contact.Account_Name.id =
+      current.Converted_Account.id = request.Converted_Account.id = '1900000050'; },
+    () => { records.deal.Contact_Name.id = records.contact.id =
+      current.Converted_Contact.id = request.Converted_Contact.id = '1900000050'; },
+    () => { current.Modified_Time = current.Converted_Date_Time = request.Converted_Date_Time = '2026-01-01T01:00:00.000Z'; },
+    () => { request.Submission_Channel = 'Website'; },
+    () => { request.Email = records.contact.Email = 'replacement@example.invalid'; },
+    () => { request.Free_Test_Contact_Consent_At = '2024-12-31T23:59:58.000Z'; },
+  ]) {
+    change();
+    await assert.rejects(read(), { code: 'REPORT_SETUP_SELECTION_HELD' });
+    [request, records, current, lineage].forEach((item, i) => Object.assign(item, structuredClone(original[i])));
+  }
+  // A different archived physical row, a replaced signed scope, or even
+  // a correctly formed new ticket cannot stand in for the SQL predecessor.
+  origin.archive.rowId = '91';
+  const substituted = build({ originReader: origin.create() });
+  await assert.rejects(substituted({ actor, dealId }), { code: 'REPORT_SETUP_SELECTION_HELD' });
+  origin.archive.rowId = f.claim.ROWID;
+  const replacement = build({ originReader: origin.create(origin.otherArchive) });
+  await assert.rejects(replacement({ actor, dealId }), { code: 'REPORT_SETUP_SELECTION_HELD' });
+  for (const name of ['leadId', 'contactId', 'accountId', 'convertedAt', 'form1ReceiptDigest']) {
+    const old = origin.options.pinned[name];
+    origin.options.pinned[name] = name === 'convertedAt' ? '2026-01-01T02:00:00.000Z'
+      : name === 'form1ReceiptDigest' ? sha256('changed receipt') : '1900000050';
+    assert.throws(origin.create, /Original report relationship unavailable/);
+    origin.options.pinned[name] = old;
+  }
+  assert.equal((await read()).identity.claimRef, origin.originReader.claimRef);
+  assert.deepEqual(effects, before);
+});
+
+test('recipient read ticket expires independently of the immutable selection covering the full test', async t => {
+  const { CONTRACT } = require('../lib/contracts');
+  const { f, schedule, read, authority, effects, expiresAt, access } = await reportRecipient(t);
+  f.recordInternalApproval(await schedule());
+  const before = [...effects];
+  const end = authority.latestStartAt + CONTRACT.test_duration_days * 86400000 + authority.reportWindowMs;
+  authority.expiresAt = f.start + 5000;
+  assert.equal((await read()).suppression.expiresAt, expiresAt);
+  for (const value of [undefined, authority.expiresAt, end - 1, end, expiresAt + 1]) {
+    authority.recipientExpiresAt = value;
+    await assert.rejects(read(), { code: 'REPORT_SETUP_SELECTION_HELD' });
+  }
+  authority.recipientExpiresAt = expiresAt;
+  for (const [field, value] of [['latestStartAt', undefined], ['latestStartAt', f.start - 1],
+    ['reportWindowMs', undefined], ['reportWindowMs', 0], ['reportWindowMs', Number.MAX_SAFE_INTEGER]]) {
+    const prior = authority[field];
+    authority[field] = value;
+    await assert.rejects(read());
+    authority[field] = prior;
+  }
+  authority.expiresAt = f.start + f.config.maxSignatureAgeMs + 1;
+  await assert.rejects(read());
+  authority.expiresAt = f.start + 5000;
+  const prior = access.crm.getReportRecords;
+  access.crm.getReportRecords = id => { f.clock.value = authority.expiresAt; return prior(id); };
+  await assert.rejects(read(), { code: 'REPORT_SETUP_SELECTION_HELD' });
+  assert.deepEqual(effects, before);
+});
+
+test('recipient cancels the first SQL batch and never starts a later reader after abort or expiry', async t => {
+  const { f, access, recipient, schedule, read, effects, authority } = await reportRecipient(t);
+  f.recordInternalApproval(await schedule());
+  const before = [...effects];
+  let authorizations = 0, routes = 0, queries = 0;
+  const { readAuthorization, readRoute, reader } = recipient;
+  recipient.readAuthorization = (...args) => { authorizations++; return readAuthorization(...args); };
+  recipient.readRoute = (...args) => { routes++; return readRoute(...args); };
+  const count = () => { queries++; };
+  for (const abort of [true, false]) {
+    const controller = new AbortController();
+    queries = 0;
+    const observe = fn => (...args) => {
+      count();
+      if (abort) controller.abort();
+      else f.clock.value += 15000;
+      return fn(...args);
+    };
+    recipient.reader = Object.freeze({ unique: observe(reader.unique), queryBounded: observe(reader.queryBounded) });
+    await assert.rejects(read({ signal: controller.signal }), { code: 'REPORT_SETUP_SELECTION_HELD' });
+    assert.deepEqual([queries, authorizations, routes], [1, 0, 0]);
+    f.clock.value = f.start;
+  }
+  recipient.reader = reader;
+  const controller = new AbortController();
+  let forwarded;
+  recipient.readAuthorization = (request, signal) => {
+    forwarded = signal;
+    controller.abort();
+    return readAuthorization(request, signal);
+  };
+  await assert.rejects(read({ signal: controller.signal }));
+  assert.equal(forwarded.aborted, true);
+  assert.equal(routes, 0);
+  let crm = 0;
+  access.crm.getReportRecords = () => { crm++; };
+  recipient.readAuthorization = readAuthorization;
+  authority.expiresAt = f.start + 1000;
+  recipient.readRoute = (...args) => {
+    ++routes;
+    queries = 0;
+    f.clock.value = authority.expiresAt;
+    return readRoute(...args);
+  };
+  recipient.reader = Object.freeze({ unique: (...args) => { count(); return reader.unique(...args); },
+    queryBounded: (...args) => { count(); return reader.queryBounded(...args); } });
+  await assert.rejects(read());
+  assert.deepEqual([routes, queries, crm], [1, 0, 0]);
+  assert.deepEqual(effects, before);
+});
+
+test('recipient expiry reaches the private origin reader and cancels the real CRM client before its nested Contact lookup', async t => {
+  const { CRM_API_BASE_URL, createCrmControlClient } = require('../../revenue_desk_route_control/lib/crm-client');
+  const { f, access, read, schedule, records, authority, origin, effects } = await reportRecipient(t);
+  f.recordInternalApproval(await schedule());
+  const before = [...effects];
+  authority.expiresAt = f.start + 350;
+  let originSignal, crmSignal, atDeadline = false;
+  const reads = [];
+  const client = createCrmControlClient({ crmApiBaseUrl: CRM_API_BASE_URL, crmOrganizationId: '606', platformTimeoutMs: 3000 }, {
+    readAuthorization: async () => 'Zoho-oauthtoken ' + sha256('synthetic reader'),
+    writeAuthorization: () => assert.fail('No CRM writer'),
+    async fetchImpl(url, { signal }) {
+      const path = new URL(url).pathname;
+      reads.push(path);
+      if (path.endsWith('/org')) return Response.json({ org: [{ type: 'sandbox', zgid: '606' }] });
+      // The response arrives after the signed read authority is gone. Its
+      // Contact lookup must be cancelled even though the client timer is longer.
+      await new Promise(resolve => {
+        const timer = setTimeout(resolve, 1500);
+        signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
+      atDeadline = signal.aborted && originSignal?.aborted && crmSignal?.aborted;
+      return Response.json({ data: [records.deal] });
+    },
+  });
+  access.crm.getReportRecords = (id, options) => {
+    crmSignal = options.signal;
+    return client.getReportRecords(id, options);
+  };
+  access.originReader = Object.freeze({ claimRef: origin.originReader.claimRef, read(guard) {
+    originSignal = guard.signal;
+    return origin.originReader.read(guard);
+  } });
+  await assert.rejects(read(), { code: 'REPORT_SETUP_SELECTION_HELD' });
+  assert.equal(atDeadline, true);
+  assert.equal(originSignal, crmSignal);
+  assert.deepEqual(reads, ['/crm/v8/org', '/crm/v8/Deals/' + records.deal.id]);
+  assert.deepEqual(effects, before);
+});
+
+test('a scheduled route adapter cannot bypass the CRM check or replace the original selection', async t => {
+  const { createScheduledReportSetupReader } = require('../../revenue_desk_route_control/lib/report-setup-reader');
+  const { f, schedule, access, actor, records, read } = await reportRecipient(t);
+  f.recordInternalApproval(await schedule());
+  const { store, telnyxTerminal, ...shared } = access;
+  const { readRecipientSetup } = createRuntimeService({ config: shared.config, store, telnyxTerminal, now: shared.now });
+  const original = await read();
+  const select = adapter => createScheduledReportSetupReader({ ...shared, readRecipientSetup: adapter })({
+    dealId: records.deal.id, actor,
+  });
+  await assert.rejects(select(() => original), { code: 'REPORT_SETUP_SELECTION_HELD' });
+  await assert.rejects(select(async options => {
+    const proof = await readRecipientSetup(options);
+    proof.recipientEmail = 'substituted@example.invalid';
+    return proof;
+  }), { code: 'REPORT_SETUP_SELECTION_HELD' });
+  assert.deepEqual(await select(readRecipientSetup), original);
+});
+
+test('recipient has no activation adapter, legacy claim, sender, public fallback or caller-selected address', async t => {
+  const { f, access, build, read, recipient, actor, writer, effects } = await reportRecipient(t);
+  const compose = changes => build({ telnyxTerminal: { ...access.telnyxTerminal, recipient: { ...recipient, ...changes } } });
+  for (const change of [{ readIntent: f.pending.readIntent }, { operatorVerificationSecret: f.pending.operatorVerificationSecret },
+    { idempotencyKey: f.pending.idempotencyKey }, { observerKey: recipient.operatorKey },
+    { readAuthorization: recipient.readRoute }, { reader: access.store }]) assert.throws(() => compose(change));
+  for (const change of [{ core: {} }, { staging: {} }, { store: Object.freeze(writer) }, { sender: {} },
+    { sourceReader: { findAssistedLineage: () => null } }, { telnyxTerminal: { ...access.telnyxTerminal,
+      activation: f.activation } }]) assert.throws(() => build(change));
+  const service = createRuntimeService({ config: access.config, store: access.store,
+    telnyxTerminal: access.telnyxTerminal, now: access.now });
+  assert.deepEqual(Object.keys(service), ['readRecipientSetup']);
+  await assert.rejects(service.readRecipientSetup({}));
+  for (const changes of [{ actor: { ...actor, kind: 'terminal_worker' } }, { actor: { ...actor, identity: 'operator_' + sha256('other') } },
+    { recipientEmail: 'other@example.invalid' }, { signal: AbortSignal.abort() }]) await assert.rejects(read(changes));
+  assert.deepEqual(effects, []);
+});
+
+test('recipient holds revoked or stale setup, wrong CRM ownership and missing assisted request consent', async t => {
+  const { f, schedule, read, effects, request, records, conversion, authority, route, lineage, recipient } = await reportRecipient(t);
+  f.recordInternalApproval(await schedule());
+  const before = [...effects];
+  await assert.rejects(read({ dealId: '1900000050' }));
+  const other = sha256('other');
+  for (const [target, changes] of [
+    [authority, { authorizationStatus: 'revoked', expiresAt: f.start, authorizationRef: other, approvalRef: other,
+      originalConsentDigest: other }],
+    [f.crm, { approvalReceiptRef: other, setupRef: other, crmBindingRef: other, approvedConfigurationRef: other,
+      crmStage: 'Test Live', qa: 'pending', testPhoneRef: other }],
+    [route, { forwarding: 'AfterHoursOnly', readiness: 'pending', originalRoute: other, assistantRef: other }],
+    [recipient, { readAuthorization: f.activation.readAuthorization, readRoute: f.pending.readRoute }],
+    [lineage, { CRM_LEAD_ID: '1900000050', INTAKE_SUBMISSION_ID: 'another', SUBMISSION_FINGERPRINT: other }],
+    [records.deal, { Intake_Submission_ID: 'another', Deployment_Record_ID: 'other', Configuration_Version: f.binding.configurationVersionId,
+      Test_Status: 'Live', Contact_Name: { id: '1900000050' } }],
+    [records.contact, { Email: 'other@example.invalid', Email_Opt_Out: true, Unsubscribed_Mode: 'Other' }],
+    [conversion.response.data[0], { Converted_Deal: { id: '1900000050' }, Converted__s: false }],
+    [request, { Email: 'other@example.invalid', Email_Opt_Out: null, Unsubscribed_Time: '2026-01-01T00:00:00Z',
+      Free_Test_Contact_Consent: false, Free_Test_Contact_Consent_Version: 'other' }],
+  ]) {
+    for (const [key, value] of Object.entries(changes)) {
+      const original = target[key];
+      target[key] = value;
+      await assert.rejects(read(), { code: 'REPORT_SETUP_SELECTION_HELD' }, key);
+      if (original === undefined) delete target[key];
+      else target[key] = original;
+    }
+  }
+  assert.equal((await read()).identity.approvalReceiptRef, f.crm.approvalReceiptRef);
+  assert.deepEqual(effects, before);
+});
+
+test('recipient rechecks approval, expiry, assisted lineage and route across CRM reads', async t => {
+  const { f, read, schedule, request, access, effects, authority, route, lineage, db, expiresAt, actor } = await reportRecipient(t);
+  f.recordInternalApproval(await schedule());
+  const before = [...effects];
+  const original = structuredClone([authority, route, lineage, request, actor]);
+  for (const change of [
+    () => { authority.authorizationStatus = 'revoked'; },
+    () => { authority.latestStartAt++; },
+    () => { authority.reportWindowMs++; },
+    () => { route.forwarding = 'AfterHoursOnly'; },
+    () => { f.clock.value = expiresAt; },
+    () => { f.clock.value += 15000; },
+    () => { actor.identity = 'operator_' + sha256('different'); },
+    controller => controller.abort(),
+    () => { lineage.CRM_LEAD_ID = '1900000050'; },
+    () => { request.Email_Opt_Out = true; },
+    () => { db.prepare('UPDATE ' + f.config.tables.EVENT_RECEIPT_TABLE +
+      " SET STATUS = 'Prepared' WHERE EVENT_TYPE = 'approve'").run(); },
+  ]) {
+    const abort = new AbortController();
+    let count = 0;
+    access.crm.getReportRequestEvidence = async () => {
+      const copy = structuredClone(request);
+      if (++count === 1) change(abort);
+      return copy;
+    };
+    await assert.rejects(read({ signal: abort.signal }), { code: 'REPORT_SETUP_SELECTION_HELD' });
+    assert.ok(count > 0);
+    [authority, route, lineage, request, actor].forEach((target, i) => Object.assign(target, original[i]));
+    f.clock.value = f.start;
+  }
+  assert.deepEqual(effects, before);
+});
 
 test('Catalyst query allowlists, physical receipt uniqueness and conditional writes work with separate reads', async t => {
   const { f, client, approve, run, db, unique, effects, stage } = stagingFixture(t);
