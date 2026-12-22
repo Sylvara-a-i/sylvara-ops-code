@@ -147,6 +147,26 @@ test('a changed project, approval, original visit or read role fails closed', as
   }
 });
 
+test('the original owner and veto must still agree after the last approval before Link', async () => {
+  for (const loss of ['owner', 'revoked']) {
+    const { f, open, options, state, journal, permit, inserts, receipts } = setup();
+    const read = options.readApproval;
+    let changed = false;
+    options.readApproval = async (...args) => {
+      if (!changed && f.db.rows.size === 1 && !state.assigned) {
+        changed = true;
+        if (loss === 'owner') f.db.rows.delete(f.db.rows.keys().next().value);
+        else await journal.claim('revoked', permit, true);
+      }
+      return read(...args);
+    };
+    assert.equal(await open().bind(), 'held');
+    assert.equal(changed, true);
+    assert.equal(inserts.length, 0);
+    assert.equal((await receipts())[1], null);
+  }
+});
+
 test('Stop, revocation and expiry between writes prevent publication', async () => {
   for (const stage of ['before-link', 'after-link', 'revoke', 'expired', 'credential']) {
     const { f, open, options, state, journal, permit, inserts, receipts } = setup();

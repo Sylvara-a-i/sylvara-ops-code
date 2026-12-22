@@ -19,16 +19,11 @@ function channelProof(entry) {
   return proof;
 }
 
-async function confirmUnassigned(entry, signal) {
+async function requireNoLink(entry, signal) {
   // Never backfill a missing channel decision from a prepared assignment.
-  const { reader, scope: { journal, guard, visit, timeoutMs } } = entry;
+  const { reader, scope: { guard, visit, timeoutMs } } = entry;
   const audit = { config: reader.config, zcql() { guard.current(signal); return reader.zcql(); } };
-  const [claims, link] = await Promise.all([
-    journal.batch([['prepare_owner', guard.permit], ['prepared', guard.permit]]),
-    findLink(audit, visit.selection, timeoutMs),
-  ]);
-  check(claims.every(value => value === null) && link === null);
-  await guard.authority(signal);
+  check(await findLink(audit, visit.selection, timeoutMs) === null);
 }
 
 // The predecessor key is shared across competing replacements. An identical
@@ -39,9 +34,12 @@ async function reserve(entry, kind, id, signal) {
   const existing = await journal.read(kind, id);
   // Reject a competing channel before inspecting the private Start.
   if (existing !== null) check(same(existing, proof));
-  if (kind === 'line_initial') await firstStart(entry, signal);
+  if (kind === 'line_initial') await firstStart(entry, signal, existing === null);
+  else if (existing === null && entry.operatorUrl) {
+    await requireNoLink(entry, signal);
+    await entry.scope.guard.authority(signal, 'unassigned');
+  }
   if (existing === null) {
-    if (entry.operatorUrl) await confirmUnassigned(entry, signal);
     await journal.claim(kind, id, proof, signal);
     check(same(await journal.read(kind, id), proof));
   }
@@ -62,12 +60,18 @@ async function verifyChannel(entry) {
   entry.channels.confirmed = true;
 }
 
-async function firstStart(entry, signal) {
+async function firstStart(entry, signal, unassigned) {
   const { reader, scope: { visit, guard, now, timeoutMs } } = entry;
   check(!entry.previousRelease);
   await guard.authority(signal);
-  const start = await selectedStart(reader, visit.selection, now, timeoutMs, () => guard.current(signal), true);
+  // Both reads use the approved revision. Recheck authority after both
+  // complete before permitting a new channel reservation.
+  const [start] = await Promise.all([
+    selectedStart(reader, visit.selection, now, timeoutMs, () => guard.current(signal), true),
+    unassigned && requireNoLink(entry, signal),
+  ]);
   linkFor(start, visit.plan, entry.keySecret);
+  if (unassigned) await guard.authority(signal, 'unassigned');
 }
 
 // A cold authority has no reliable local state. Permit an unlinked first
@@ -79,10 +83,7 @@ async function confirmMount(entry, external) {
   return within(async signal => {
     if (await checkChannel(entry, true)) {
       entry.channels.confirmed = true;
-    } else {
-      await firstStart(entry, signal);
-      await confirmUnassigned(entry, signal);
-    }
+    } else await firstStart(entry, signal, true);
     return true;
   }, false, external);
 }

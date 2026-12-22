@@ -71,24 +71,32 @@ function createDirectAssignment(options = {}, dependencies) {
     // A late SDK response can outlive this attempt. Recheck even when the
     // shared writer schedules an independent lookup after a lost response.
     const auditor = { config: reader.config, zcql() { current(); return reader.zcql(); } };
-    async function start() {
+    const readStart = () => selectedStart(reader, selection, now, timeoutMs, current);
+    async function checkStart(phase) {
       current();
-      await guard.authority(signal);
-      return selectedStart(reader, selection, now, timeoutMs, current);
+      await guard.authority(signal, phase);
+      check(same(scope, await readStart()));
+      current();
     }
-    const scope = await start();
-    const expected = JSON.parse(linkFor(scope, plan, keySecret).CONTENT);
-    const [existing, [owner, prepared]] = await Promise.all([
-      findLink(auditor, scope, timeoutMs), journal.batch([['prepare_owner', permit], ['prepared', permit]]),
+    current();
+    await guard.authority(signal);
+    current();
+    // The approved selector already fixes the Link key. Never share this
+    // preflight with the fresh Start check immediately before a write.
+    const [scope, existing, [owner, prepared]] = await Promise.all([
+      readStart(), findLink(auditor, selection, timeoutMs),
+      journal.batch([['prepare_owner', permit], ['prepared', permit]]),
     ]);
     current();
+    const expected = JSON.parse(linkFor(scope, plan, keySecret).CONTENT);
     if (existing) {
       check(same(existing, expected) && same(owner, proof) && same(prepared, proof));
       await guard.verify(signal);
       current();
       return 'verified';
     }
-    check(owner === null && prepared === null && same(scope, await start()));
+    check(owner === null && prepared === null);
+    await checkStart('unassigned');
     // Win the durable key first. An ambiguous insert can be reconciled by
     // this invocation only, after the transport actually offered the row.
     check(await journal.claim('prepare_owner', permit, proof, signal));
@@ -96,10 +104,7 @@ function createDirectAssignment(options = {}, dependencies) {
     let dispatched = false;
     const link = await persistLink({ scope, plan, secret: keySecret, writer, auditor, timeoutMs,
       requireCurrent: current,
-      async beforeInsert() {
-        current();
-        check(same(await journal.read('prepare_owner', permit), proof) && same(scope, await start()));
-      },
+      beforeInsert: () => checkStart('reserved'),
       insertAssignment: (target, row, beforeWrite) => insert(target, row, () => {
         check(!dispatched && beforeWrite() === true);
         dispatched = true;
@@ -108,7 +113,7 @@ function createDirectAssignment(options = {}, dependencies) {
     });
     check(dispatched && same(link, expected));
     current();
-    await guard.authority(signal);
+    await guard.authority(signal, 'reserved');
     const observed = await selectedVisit(reader, selection, now, timeoutMs, signal, current);
     check(same(observed.scope, scope) && same(observed.link, expected));
     current();
