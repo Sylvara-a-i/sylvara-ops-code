@@ -15,11 +15,53 @@ Use only the handoff's validated and digested request. Never use caller or
 model output as that review. Missing evidence keeps the operation on hold.
 
 Only a routine callback with a monitored queue may enter ordinary handoff.
-An unanswered transfer attempt requires reconciliation. A definitive
-unavailable result requires separate callback fallback permission. Escalation
-and transfer decisions from `review` are for operator handling only. They
-create no side effect and cannot establish office acknowledgment. Recheck
-the service before any later effect. For suspension or cancellation, stop
+A definitive unavailable result requires separate callback fallback permission.
+An unresolved transfer attempt blocks that fallback. Escalation and transfer
+decisions from `review` are for operator handling only. They create no side
+effect and cannot establish notification receipt, booking or follow-up.
+
+#### Human acceptance of a warm transfer
+
+The carrier's `connected` value now describes transport only. The former
+`connected` disposition is retired. A verified response yields
+`human_accepted` with null eligibility. A missing or ambiguous response
+requires reconciliation. Neither result releases a callback. Callback
+reviews also have to match the normalized decision fields. An apparent
+unattempted transfer accompanied by a disconnect or acceptance is a
+conflict, even when the office would otherwise accept callbacks.
+
+1. On the reviewed `warm_transfer` row require approval for the exact
+   office destination. For a connection, include a unique opaque
+   `transferAttemptId` and supplier-confirmed `connectedAt`. Preserve
+   conflicting history privately and report uncertainty. Never strip an
+   attempt or disconnect to qualify an unavailable fallback.
+2. Supply an independent, authenticated `readAcceptance(key, signal)`
+   with its own deadline and cancellation. The lookup adds only the attempt
+   ID to the existing binding, operation key, payload digest and rule version.
+   Return exactly one complete observation with those fields,
+   `transferDestinationId`, `connectedAt`, `acceptedAt`, `observedAt`,
+   `validUntil`, `answeredBy: 'human'`, `status: 'accepted'` and
+   `connection: 'active'`. Use Unix milliseconds. The approved person must
+   affirm this handoff strictly after connection. A carrier answer, machine
+   classification or keypad event alone cannot establish acceptance.
+3. Read current service permission and the same connected attempt again
+   after observing acceptance. Both reads must be fresh and the original
+   authority and acceptance must remain valid. The policy caps each lookup
+   using `timeoutMs` and checks elapsed time on return, including when a
+   timer has been delayed. The host owns the overall deadline and must reject
+   incomplete, stale, disconnected or revoked evidence at its source.
+
+Run `node --test test/launch-office-policy.test.js` from this directory.
+Before any separately authorized live use, independently compare the carrier
+connection and the office's affirmative response for the same attempt and
+destination. Check the second business cannot claim it. Test voicemail,
+disconnect, timeout and revocation offline. Keep all actual evidence private.
+On uncertainty, suspend transfer handling, preserve the original attempt
+and reconcile with the office before any further action. Do not retry the
+transfer or generate a second callback. Keep ordinary callback review
+separate. Recheck the service before any later effect.
+
+For suspension or cancellation, stop
 admission separately, verify the original carrier route, reconcile pending
 requests and usage, preserve restricted report access and revoke obsolete
 access. A Billing change alone proves none of these actions.
