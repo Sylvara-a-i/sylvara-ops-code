@@ -328,6 +328,39 @@ test('a missing independent review receipt never reports success or triggers ano
   assert.equal(state.messages.length, 1);
 });
 
+for (const change of ['missing', 'replaced', 'duplicated']) {
+  test('manual review is held when its receipt is ' + change + ' during the final visit check', async () => {
+    const { open, rows, state, lookups } = await submitted('failed');
+    const { review } = await open('/operations');
+    assert.equal((await open('/take-review', review)).statusCode, 303);
+    const original = rows.at(-1);
+    let replacement;
+    if (change === 'replaced') {
+      // Model a different, individually valid receipt at the same instant.
+      rows.pop();
+      assert.equal((await open('/take-review', review)).statusCode, 303);
+      replacement = rows.pop();
+      assert.equal(JSON.parse(original.CONTENT).at, JSON.parse(replacement.CONTENT).at);
+      assert.notEqual(JSON.parse(original.CONTENT).id, JSON.parse(replacement.CONTENT).id);
+      rows.push(original);
+    }
+    const seen = lookups.length;
+    state.onHead = () => {
+      if (lookups.length === seen) return;
+      state.onHead = null;
+      if (change === 'missing') state.hideReview = true;
+      else if (change === 'replaced') rows[rows.length - 1] = replacement;
+      else rows.push({ ...original, ROWID: '4' });
+    };
+    const held = await open('/operations');
+    assert.equal(state.onHead, null);
+    assert.match(held.html, /Request verification on hold/);
+    assert.doesNotMatch(held.html, /took this request for manual review|take-review/);
+    assert.ok(held.stop);
+    assert.equal(state.messages.length, 1);
+  });
+}
+
 test('an unavailable direct reader cannot expose a partial result or prevent Stop', async () => {
   const { open, state, rows, lookups } = tablet();
   const initial = await open('/request');

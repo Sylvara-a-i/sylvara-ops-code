@@ -64,12 +64,17 @@ function directReader(host, resolve, savedLead, verifyHost, manualReview, visitO
     const result = await confirm(signal);
     signal.throwIfAborted();
     requireCurrent();
-    recheck = inner => worker.readResult.recheck(inner, result);
+    let saved;
     if (manualReview && result?.delivery?.status === 'failed') {
       review = failureReview(options, scope, link, result, requireCurrent, confirm);
-      const saved = await review.read(signal);
-      if (saved) return Object.freeze({ ...result, delivery: Object.freeze({ ...result.delivery, manualReviewAt: saved.at }) });
+      saved = await review.read(signal);
     }
+    recheck = async inner => {
+      // The worker verifies the original delivery. Manual ownership lives in a separate journal.
+      if (saved) check(same(await review.read(inner), saved));
+      return worker.readResult.recheck(inner, result);
+    };
+    if (saved) return Object.freeze({ ...result, delivery: Object.freeze({ ...result.delivery, manualReviewAt: saved.at }) });
     return result;
   }
   readResult.refreshOnly = true;

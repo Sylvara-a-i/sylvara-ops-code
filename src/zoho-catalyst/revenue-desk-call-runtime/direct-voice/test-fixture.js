@@ -28,17 +28,20 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
   const { route } = source;
   const base = NOW + laterVisit;
   const secondCall = secondLine || laterVisit > 0;
+  if (id === 'c') source.companyName = 'Orchard Plumbing';
   route.opensAt += laterVisit;
   route.expiresAt += laterVisit;
   if (secondLine) Object.assign(route, { receivingLine: '+12025550103', routeId: 'second-route',
     inboundWebhookUrl: 'https://demo.example.invalid/other' });
   const accountSid = 'AC' + (secondLine ? 'b' : 'a').repeat(32);
-  const parent = secondCall ? 'CA' + '3'.repeat(32) : originalParent;
-  const child = 'CA' + (secondCall ? '4' : '2').repeat(32);
-  const sip = secondCall ? 'other@example.invalid' : 'leg@example.invalid';
-  const sessionId = secondCall ? 'live_other' : 'live_test';
-  const webhookId = secondCall ? 'msg_other' : 'msg_test';
-  const eventId = secondCall ? 'evt_other' : 'evt_test';
+  const [parentCode, childCode, label] = id === 'c' ? ['5', '6', 'third']
+    : secondCall ? ['3', '4', 'other'] : ['1', '2', 'test'];
+  const parent = 'CA' + parentCode.repeat(32);
+  const child = 'CA' + childCode.repeat(32);
+  const sip = secondCall ? label + '@example.invalid' : 'leg@example.invalid';
+  const sessionId = 'live_' + label;
+  const webhookId = 'msg_' + label;
+  const eventId = 'evt_' + label;
   const project = secondLine ? 'proj_other' : 'proj_test';
   const { bytes: secret, twilio: authToken, openai: webhookSecret } = material;
   const mailKey = randomBytes(32);

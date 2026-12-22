@@ -3,13 +3,54 @@
 const { isDeepStrictEqual: same } = require('node:util');
 const { check } = require('../sales-demo/ledger');
 const { exact } = require('../sales-demo/evidence');
-const { linkFor, directVisits: { selectedStart } } = require('../sales-demo/tablet-binding');
+const { linkFor, directVisits: { findLink, selectedStart } } = require('../sales-demo/tablet-binding');
+const { HEX } = require('../sales-demo/visit-journal');
 const { createOperatorReceiver } = require('./operator-link');
+
+function channelProof(entry) {
+  const { scope: { visit, journal }, channel, credential, operatorUrl, operatorCredential } = entry;
+  const proof = { release: visit.release, credential };
+  if (operatorUrl) {
+    proof.liveChannel = journal.seal('line-live', channel, credential);
+    proof.operatorChannel = journal.seal('line-operator', operatorUrl, operatorCredential);
+  }
+  return proof;
+}
+
+// The predecessor key is shared across competing replacements. An identical
+// private reload can read back a lost acknowledgment without replacing it.
+async function reserve(entry, kind, id, signal) {
+  const { journal, guard, visit, timeoutMs } = entry.scope;
+  const proof = channelProof(entry);
+  if (await journal.read(kind, id) === null) {
+    if (entry.operatorUrl) {
+      // Never backfill a missing channel decision from a prepared assignment.
+      const { reader } = entry;
+      const audit = { config: reader.config, zcql() { guard.current(signal); return reader.zcql(); } };
+      const [claims, link] = await Promise.all([
+        journal.batch([['prepare_owner', guard.permit], ['prepared', guard.permit]]),
+        findLink(audit, visit.selection, timeoutMs),
+      ]);
+      check(claims.every(value => value === null) && link === null);
+      await guard.authority(signal);
+    }
+    await journal.claim(kind, id, proof, signal);
+  }
+  check(same(await journal.read(kind, id), proof));
+}
+
+async function verifyChannel(entry) {
+  const { journal, visit } = entry.scope;
+  const prior = entry.previousRelease;
+  const proof = prior ? await journal.read('line_successor', prior) : await journal.read('line_initial', visit.release);
+  check(same(proof, channelProof(entry)));
+}
 
 // Stop can close the tablet before the phone. Only a completed, independently
 // reconciled call can be retired here. Keep interrupted visits on manual hold.
 async function closed(previous, opensAt, signal) {
   const { guard, journal, visit, intake } = previous.scope;
+  if (previous.operatorHandle) await verifyChannel(previous);
   check(await journal.read('revoked', guard.permit) === true || opensAt >= visit.plan.route.expiresAt);
   await intake.confirmClosed(opensAt, signal);
 }
@@ -28,7 +69,7 @@ function compatible(previous, next) {
   }
 }
 
-function bindEntry(entry, bind, initial) {
+function bindEntry(entry, bind, initial, previousRelease) {
   if (!Object.hasOwn(entry, 'operatorLink')) return bind(entry);
   const { operatorLink, ...assignment } = entry;
   exact(operatorLink, ['url', 'credential', 'timeoutMs']);
@@ -41,23 +82,29 @@ function bindEntry(entry, bind, initial) {
   check(url !== target.channel && typeof credential === 'string');
   const operatorCredential = journal.seal('line-channel', credential);
   check(operatorCredential !== target.credential);
+  const configured = { ...target, operatorUrl: url, operatorCredential, previousRelease };
 
   // A cold process cannot mount a successor as its first visit. Only a
   // verified advance supplies that grant. Stop remains independent of Start.
-  const bound = initial ? Object.freeze({
+  const bound = Object.freeze({
     assign(value, external, ...extra) {
       if (extra.length || !(external instanceof AbortSignal) || !same(value, selector)) return Promise.resolve('held');
       return within(async signal => {
-        await guard.authority(signal);
-        await selectedStart(reader, visit.selection, now, scope.timeoutMs, () => guard.current(signal), true);
+        if (initial) {
+          check(!previousRelease);
+          await guard.authority(signal);
+          const start = await selectedStart(reader, visit.selection, now, scope.timeoutMs, () => guard.current(signal), true);
+          linkFor(start, visit.plan, target.keySecret);
+          await reserve(configured, 'line_initial', visit.release, signal);
+        } else await verifyChannel(configured);
         return owner.assign(value, signal);
       }, 'held', external);
     },
     stop: owner.stop,
-  }) : owner;
+  });
   const operatorHandle = createOperatorReceiver({ url, credential, timeoutMs, now, release: visit.release },
     selector, bound);
-  return { ...target, owner: bound, operatorHandle, operatorUrl: url, operatorCredential };
+  return { ...configured, owner: bound, operatorHandle };
 }
 
 /**
@@ -68,8 +115,14 @@ function bindEntry(entry, bind, initial) {
  */
 function createDemoLine(options, bind) {
   if (options?.enabled !== true) return undefined;
-  exact(options, ['enabled', 'initial']);
-  let current = bindEntry(options.initial, bind, true);
+  const pinned = Object.hasOwn(options, 'previousRelease');
+  exact(options, pinned ? ['enabled', 'initial', 'previousRelease'] : ['enabled', 'initial']);
+  let current = bindEntry(options.initial, bind, true, options.previousRelease);
+  if (pinned) {
+    const { previousRelease } = options;
+    check(current.operatorHandle && typeof previousRelease === 'string' && HEX.test(previousRelease)
+      && previousRelease !== current.scope.visit.release);
+  }
   const owner = Object.freeze({
     assign: (...args) => current.owner.assign(...args),
     stop: (...args) => current.owner.stop(...args),
@@ -80,20 +133,18 @@ function createDemoLine(options, bind) {
     try {
       check(arguments.length === 3 && expected === previous.voice && external instanceof AbortSignal);
       external.throwIfAborted();
-      const next = bindEntry(entry, bind, false);
-      compatible(previous, next);
-      const { journal, guard, visit, within, now, timeoutMs } = next.scope;
-      const { release, selection, plan } = visit;
       const predecessor = previous.scope.visit.release;
-      const proof = { release, credential: next.credential };
-      if (next.operatorHandle) {
-        proof.operatorChannel = journal.seal('line-operator', next.operatorUrl, next.operatorCredential);
-      }
+      const next = bindEntry(entry, bind, false, predecessor);
+      compatible(previous, next);
+      const { guard, visit, within, now, timeoutMs } = next.scope;
+      const { selection, plan } = visit;
+      const prior = previous.operatorHandle ? { selection: previous.scope.visit.selection,
+        plan: previous.scope.visit.plan, keySecret: previous.keySecret } : undefined;
       const accepted = await within(async signal => {
         const fresh = async () => {
           await guard.authority(signal);
           const [start] = await Promise.all([
-            selectedStart(next.reader, selection, now, timeoutMs, () => guard.current(signal)),
+            selectedStart(next.reader, selection, now, timeoutMs, () => guard.current(signal), false, prior),
             closed(previous, plan.route.opensAt, signal),
           ]);
           linkFor(start, plan, next.keySecret);
@@ -101,14 +152,7 @@ function createDemoLine(options, bind) {
           check(current === previous);
         };
         await fresh();
-        // The predecessor key is shared across competing replacements. An
-        // identical private reload can read back a lost acknowledgment, but
-        // cannot grant itself a different successor or repeat a Link.
-        const key = 'line_successor';
-        if (await journal.read(key, predecessor) === null) {
-          await journal.claim(key, predecessor, proof, signal);
-        }
-        check(same(await journal.read(key, predecessor), proof));
+        await reserve(next, 'line_successor', predecessor, signal);
         await fresh();
         return true;
       }, false, external);

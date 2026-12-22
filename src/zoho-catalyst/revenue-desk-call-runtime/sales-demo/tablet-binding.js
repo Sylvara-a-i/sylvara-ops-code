@@ -6,7 +6,7 @@ const { bounded } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { check } = require('./ledger');
-const { hash, visitRecord, EVENTS, DIRECT_EVENTS } = require('./visit-journal');
+const { hash, visitRecord, visitTransition, EVENTS, DIRECT_EVENTS } = require('./visit-journal');
 const { boundedInsert, insertOperatorOnce, insertDirectVisitOnce } = require('./catalyst-insert');
 
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -135,7 +135,8 @@ function creationTime(value) {
 
 // An assignment or signed arrival can be delayed until the next business
 // starts. Never use that business as a fallback, even temporarily.
-async function selectedJournal(table, reader, selection, now, timeoutMs, requireAccess, linked, requireInitial = false) {
+async function selectedJournal(table, reader, selection, now, timeoutMs, requireAccess, linked, requireInitial = false,
+  previous) {
   const { operator, projectId, revision, visitKey } = selection;
   const key = selector(selection);
   const { config } = reader;
@@ -178,7 +179,26 @@ async function selectedJournal(table, reader, selection, now, timeoutMs, require
   check(start && typeof start.OPERATION_KEY === 'string' && start.OPERATION_KEY !== revision && start.OPERATION_KEY !== key
     && (head.length === 1 ? start.OPERATION_KEY === hash('visit-v1:' + operator)
       : start.OPERATION_KEY === head[1].REVISION_KEY && newest > creationTime(head[1].CREATEDTIME)));
-  const { visit } = visitRecord(start, operator, now);
+  const { visit, at } = visitRecord(start, operator, now);
+  if (previous !== undefined) {
+    // A current head alone cannot establish which completed call it replaced.
+    // Read the original Start and signed Link through the new restricted reader.
+    const { selection: prior, plan, keySecret } = previous;
+    check(table === DIRECT_EVENTS && !linked && !requireInitial && prior.projectId === projectId
+      && prior.operator === operator && prior.revision !== revision);
+    const audit = { config, zcql() { current(); return reader.zcql(); } };
+    const [{ original, next }, priorLink] = await Promise.all([
+      visitTransition(audit, operator, prior.revision, now, timeoutMs, DIRECT_EVENTS),
+      findLink(DIRECT_EVENTS, audit, prior, timeoutMs),
+    ]);
+    current();
+    check(JSON.stringify(priorLink) === linkFor({ ...prior, visit: original.visit }, plan, keySecret).CONTENT);
+    // visitTransition independently verifies expiry for a direct replacement.
+    // Otherwise this Start must follow the exact Stop of the original visit.
+    check(next && next.at <= at && (next.visit
+      ? next.revision === revision && start.OPERATION_KEY === prior.revision
+      : next.revision === start.OPERATION_KEY));
+  }
   const link = linked ? decodeLink(rows.filter(row => row !== start), key) : null;
   check(visit && visit.expiresAt > now() && (!linked || (link && link.visitKey === visitKey)));
   // A successor (including Stop) or a second claimant on the predecessor
@@ -192,8 +212,9 @@ async function selectedJournal(table, reader, selection, now, timeoutMs, require
 
 // Before assignment there is no link to follow. Its own preimage and
 // readback stay separate so a concurrent claimant cannot authorize a repair.
-async function selectedStart(table, reader, selection, now, timeoutMs, requireAccess, requireInitial = false) {
-  const { scope } = await selectedJournal(table, reader, selection, now, timeoutMs, requireAccess, false, requireInitial);
+async function selectedStart(table, reader, selection, now, timeoutMs, requireAccess, requireInitial = false, previous) {
+  const { scope } = await selectedJournal(table, reader, selection, now, timeoutMs, requireAccess, false, requireInitial,
+    previous);
   return scope;
 }
 

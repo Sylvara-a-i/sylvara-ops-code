@@ -8,8 +8,16 @@ const { createOperatorClient } = require('./operator-link');
 const { createLiveLine } = require('./live-host');
 const { fixture, pendingAssignment, sharedJournal, NOW, disputed, finalNumber } = require('./test-fixture');
 const { hash } = require('../sales-demo/visit-journal');
+const { createEffectRows } = require('../sales-demo/catalyst-effect-records');
 const { signingMaterial } = require('./wire-fixture');
 const { split } = require('./split-fixture');
+
+function stopRow(f, rowId, at) {
+  const row = { ROWID: String(rowId), EVENT_KIND: 'visit', OPERATION_KEY: f.start.REVISION_KEY,
+    CONTENT: JSON.stringify({ operator: f.scope.operator, at, visit: null }) };
+  row.REVISION_KEY = hash(JSON.stringify(['visit', row.OPERATION_KEY, row.CONTENT]));
+  return row;
+}
 
 function consecutive(withOperator = false) {
   const material = signingMaterial();
@@ -17,9 +25,7 @@ function consecutive(withOperator = false) {
   const entries = new Map();
   const a = fixture('a', undefined, { material, prepared: false });
   const rows = [a.start];
-  const close = { ROWID: '3', EVENT_KIND: 'visit', OPERATION_KEY: a.start.REVISION_KEY,
-    CONTENT: JSON.stringify({ operator: a.scope.operator, at: NOW + 32005, visit: null }) };
-  close.REVISION_KEY = hash(JSON.stringify(['visit', close.OPERATION_KEY, close.CONTENT]));
+  const close = stopRow(a, 3, NOW + 32005);
   function entry(f) {
     f.options.reader.zcql = sharedJournal(rows);
     f.state.afterWrite = () => {
@@ -40,7 +46,8 @@ function consecutive(withOperator = false) {
   const makeNext = (laterVisit = 40000, changes = {}) => entry(fixture('b', a.db,
     { material, prepared: false, laterVisit, previous: close.REVISION_KEY, ...changes }));
   const second = makeNext();
-  const open = (initial = first.entry) => createDemoLine({ enabled: true, initial },
+  const open = (initial = first.entry, previousRelease) => createDemoLine({ enabled: true, initial,
+    ...(previousRelease !== undefined && { previousRelease }) },
     { offline: true, insertAssignment: (target, ...args) => entries.get(target.app).insertAssignment(target, ...args) });
   const line = mounted.line = open();
   const live = createLiveLine({ enabled: true, initial: first.live });
@@ -60,8 +67,18 @@ function consecutive(withOperator = false) {
   const link = worker => owner(worker).assign(worker.entry.assignment.selector, signal());
   const stop = worker => {
     if (worker === first && !rows.includes(close)) rows.push(close, second.f.start);
+    else if (rows.findLast(row => row.EVENT_KIND === 'visit') === worker.f.start) {
+      rows.push(stopRow(worker.f, rows.length + 1, worker.state.at));
+    }
     return owner(worker).stop(worker.entry.assignment.selector, signal());
   };
+  function addThird() {
+    const previous = rows.findLast(row => row.EVENT_KIND === 'visit').REVISION_KEY;
+    const f = fixture('c', a.db, { material, prepared: false, laterVisit: 80000, previous });
+    f.start.ROWID = String(rows.length + 1);
+    rows.push(f.start);
+    return entry(f);
+  }
   const replace = (worker = second, host = line) => host.advance(first.entry.voice, worker.entry, signal());
   const update = (worker = second.live) => live.advance(first.live, worker, signal());
   // Both independently hosted processes reload from the same approved
@@ -77,10 +94,11 @@ function consecutive(withOperator = false) {
     assert.equal(await live.advance(oldLive, second.render(), signal()), 'selected');
     return live;
   }
-  return { first, second, signal, makeNext, open, line, live, link, stop, replace, update, reload, remote };
+  return { first, second, signal, makeNext, open, line, live, link, stop, replace, update, reload, remote,
+    addThird, rows, mounted };
 }
 
-async function demonstration(worker, live, late, callerFirst = false) {
+async function demonstration(worker, live, late, callerFirst = false, correction = disputed) {
   const { f, state, dial, carrier, incoming, screen, authority } = worker;
   await dial();
   if (late) {
@@ -98,8 +116,8 @@ async function demonstration(worker, live, late, callerFirst = false) {
   assert.equal(await f.tool(1, false, { callback_number: late ? finalNumber : disputed,
     callback_confirmed: false }), 'received');
   state.at += 7000;
-  if (late) state.confirmed.callbackNumber = disputed;
-  assert.equal(await f.tool(2, true, late ? { callback_number: disputed, service: 'Water heaters',
+  if (late) state.confirmed.callbackNumber = correction;
+  assert.equal(await f.tool(2, true, late ? { callback_number: correction, service: 'Water heaters',
     service_address: '22 Example Street 00012', zip: '00012', issue: 'No hot water' } : {}), 'received');
   state.at += 10000;
   state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '32' };
@@ -223,6 +241,120 @@ test('private operator handoff pins the receiver and reads back the same winner 
   assert.equal(await stop(first), 'stop_unconfirmed');
   assert.equal((await demonstration(second, restarted, first)).request.callbackNumber, disputed);
   assert.equal(await stop(second), 'restoration_pending');
+});
+
+test('three signed visits survive a cold restart without changing the prior channels or mixing receipts', async () => {
+  const { first, second, live, line, signal, link, stop, replace, update, open, addThird, mounted, rows } = consecutive(true);
+  const messages = new Set();
+  async function finish(worker, host, late, number) {
+    const view = await demonstration(worker, host, late, false, number);
+    assert.equal(view.request.callbackNumber, number);
+    assert.equal(view.delivery.sylvaraObservedAt, undefined);
+    await worker.f.receive();
+    assert.equal((await worker.f.read()).delivery.sylvaraObservedAt, worker.state.at);
+    messages.add(worker.state.messages[0].operationKey);
+    assert.equal(await stop(worker), 'restoration_pending');
+    assert.equal(await worker.pending.journal.read('revoked', worker.pending.permit), true);
+    assert.equal(await worker.f.read(), null);
+  }
+  const changed = entry => ({ ...entry, operatorLink: { ...entry.operatorLink,
+    credential: randomBytes(32).toString('hex') } });
+  const a = first.settings.release;
+  const b = second.settings.release;
+  assert.equal(await link(first), 'prepared');
+  assert.equal(await open(changed(first.entry)).owner.assign(first.pending.options.selector, signal()), 'held');
+  await finish(first, live, null, finalNumber);
+  assert.equal(await replace(second, open(changed(first.entry))), 'held');
+  assert.equal(await replace(), 'selected');
+  assert.equal(await link(second), 'prepared');
+  assert.equal(await update(), 'selected');
+  await finish(second, live, first, disputed);
+  const third = addThird();
+  const prior = { ...second.entry, voice: second.authority() };
+  const candidate = { ...third.entry, voice: third.authority() };
+  const advance = (initial, previousRelease) => open(initial, previousRelease)
+    .advance(initial.voice, candidate, signal());
+  assert.throws(() => open(prior, b));
+  assert.equal(await advance(prior), 'held');
+  assert.equal(await advance(prior, third.settings.release), 'held');
+  assert.equal(await advance(changed(prior), a), 'held');
+  assert.equal(await advance({ ...prior, voice: split(second.f).authority() }, a), 'held');
+  assert.equal(await link(third), 'held');
+  // Keep a valid current head and a completed phone call. Neither suffices
+  // without the exact historical Link and Stop in the independent journal.
+  const linkIndex = rows.findIndex(row => row.REVISION_KEY === second.pending.row.REVISION_KEY);
+  const [originalLink] = rows.splice(linkIndex, 1);
+  assert.equal(await advance(prior, a), 'held');
+  rows.splice(linkIndex, 0, originalLink);
+  const originalStop = rows.at(-2);
+  rows[rows.length - 2] = { ...originalStop, CONTENT: originalStop.CONTENT + ' ' };
+  assert.equal(await advance(prior, a), 'held');
+  rows[rows.length - 2] = originalStop;
+  assert.equal(await third.pending.journal.read('line_successor', b), null);
+  assert.equal(third.pending.inserts.length, 0);
+
+  // Start both processes from fresh workers. Only the pinned B→C transition
+  // may be read back by another replica, including the original warm line.
+  const cold = open(prior, a);
+  assert.equal(await cold.advance(prior.voice, candidate, signal()), 'selected');
+  assert.equal(await line.advance(second.entry.voice, changed(candidate), signal()), 'held');
+  assert.equal(await line.advance(second.entry.voice, third.entry, signal()), 'selected');
+  mounted.line = cold;
+  assert.equal(await stop(first), 'stop_unconfirmed');
+  assert.equal(await stop(second), 'stop_unconfirmed');
+  const oldLive = second.render();
+  const restarted = createLiveLine({ enabled: true, initial: oldLive });
+  assert.equal(await restarted.advance(oldLive, third.live, signal()), 'held');
+  assert.equal(await link(third), 'prepared');
+  assert.equal(await restarted.advance(oldLive, third.live, signal()), 'selected');
+  const replica = open(prior, a);
+  assert.equal(await replica.advance(prior.voice, third.entry, signal()), 'selected');
+  mounted.line = replica;
+  assert.equal(await link(third), 'verified');
+  await finish(third, restarted, second, '+12025550106');
+  assert.equal(messages.size, 3);
+  assert.equal(third.f.count('request'), 3);
+  assert.equal(third.f.count('notification'), 3);
+  for (const worker of [first, second, third]) assert.equal(worker.pending.inserts.length, 1);
+});
+
+test('a prepared Link cannot recreate a lost initial or successor channel decision', async () => {
+  const { first, second, link, stop, replace, open, live } = consecutive(true);
+  const id = first.settings.release;
+  async function without(worker, kind, verify) {
+    const { f, pending } = worker;
+    const { callOperation } = createEffectRows(f.options.keySecret);
+    const key = callOperation(f.scope.projectId, 'progress/direct_event', 'call_' + pending.journal.seal('journal', kind, id));
+    const saved = f.db.rows.get(key);
+    assert.ok(f.db.rows.delete(key));
+    assert.equal(await link(worker), 'held');
+    await verify();
+    assert.equal(f.db.rows.has(key), false);
+    f.db.rows.set(key, saved);
+  }
+  assert.equal(await link(first), 'prepared');
+  await without(first, 'line_initial', async () => assert.equal(first.pending.inserts.length, 1));
+  await demonstration(first, live);
+  assert.equal(await stop(first), 'restoration_pending');
+  assert.equal(await replace(), 'selected');
+  assert.equal(await link(second), 'prepared');
+  await without(second, 'line_successor', async () => {
+    assert.equal(await replace(second, open()), 'held');
+    assert.equal(await stop(second), 'restoration_pending');
+  });
+});
+
+test('a direct replacement without Stop waits for the original signed visit to expire', async () => {
+  const { first, link, live, makeNext, replace, rows } = consecutive(true);
+  assert.equal(await link(first), 'prepared');
+  await demonstration(first, live);
+  const previous = first.f.start.REVISION_KEY;
+  for (const [at, status] of [[200000, 'held'], [900000, 'selected']]) {
+    const replacement = makeNext(at, { previous });
+    rows.push(replacement.f.start);
+    assert.equal(await replace(replacement), status);
+    if (status === 'held') rows.pop();
+  }
 });
 
 test('only one replacement can own a closed demo line across workers and another process can read it back', async () => {

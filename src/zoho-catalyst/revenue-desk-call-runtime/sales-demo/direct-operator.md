@@ -77,6 +77,9 @@ Each exports a frozen object with only the indicated method.
    channels have distinct fixed URLs and independent credentials. Rotate
    both across releases. The standalone `createVisitControl` permits the
    first Start only. Never mount a successor independently to repair Link.
+   If that Start closes or expires before Link, keep the line on hold.
+   Do not delete its history, issue a second Start as the first, or use
+   the practice journal to resume. Reconcile the original before reuse.
 3. Verify a signed **Link approved test line** once, then independently
    confirm the selected release and both hosts before any authorized call.
    Test rejection of stale controls, ambiguous Link, interrupted display,
@@ -84,7 +87,9 @@ Each exports a frozen object with only the indicated method.
    visit for reconciliation. Never repeat a submission to recover a result.
 4. Compare the confirmed callback and verified [delivery](direct-delivery.md)
    with the original visit. A manual review records responsibility for a
-   verified failure. It never resends. Present the separate fictional sample.
+   verified failure. Verify the same review receipt survives refresh. A
+   missing, changed or duplicate receipt holds the display and preserves
+   Stop. Review never resends. Present the separate fictional sample.
 5. Stop the original visit even if its display is unavailable. Verify that
    old views clear. A closed journal, a transport response and carrier
    restoration are separate facts. If Stop is unconfirmed, suspend access
@@ -93,6 +98,15 @@ Each exports a frozen object with only the indicated method.
    binding and restore the last independently verified practice client.
    Retain the journal, original claims and provider evidence. Never change
    authentication rules to recover access.
+
+For consecutive visits, verify the first Link reserved both private channels.
+Keep the preceding release identity with each successor. To advance from
+the second visit to the third after a cold restart, reconstruct the second
+as `initial` with the first release in `previousRelease` on `createDemoLine`.
+Pass the second voice worker and the new third entry to `advance`. The
+previous identity alone gives no assignment permission. Verify the original
+channel decision, immediate signed predecessor, closed outcome and the new
+Link. Do not replay the first transition through a now-closed second visit.
 
 Local regression includes the standalone entry, both mounts, strict SDK
 paths, independent journal closure, successive line ownership, confirmation,
