@@ -1,11 +1,15 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const { unlinkSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const { installOfflineGuard } = require('./helpers/offline-guard');
 const guard = installOfflineGuard();
-const { createInvoicePostingReview } = require('../lib/noncharging-invoice-review');
+const { createCompanyInvoiceReview, createInvoicePostingReview } = require('../lib/noncharging-invoice-review');
 const { createMonthlyUsageLedger } = require('../../crm-billing-orchestrator/tools/monthly-usage-ledger');
 const { owner, month } = require('../../crm-billing-orchestrator/functions/crm_billing_orchestrator/test/helpers-billing-review');
 const { input, call, january } = require('../../crm-billing-orchestrator/functions/crm_billing_orchestrator/test/helpers-usage-allowance');
@@ -16,8 +20,8 @@ const mapping = { crmAccountId: owner.crmAccountId, billingCustomerId: 'syntheti
   booksOrganizationId: 'test_books', booksCustomerId: 'books_client',
   processorAccountKey: 'test_processor', processorCustomerKey: 'processor_client' };
 
-function setup(t, minutes = 51) {
-  const db = new DatabaseSync(':memory:');
+function setup(t, minutes = 51, file = ':memory:') {
+  const db = new DatabaseSync(file);
   t.after(() => db.close());
   const ledger = createMonthlyUsageLedger(db, owner);
   const scenario = input({ plan: 'Launch', voiceMinutes: minutes });
@@ -44,16 +48,16 @@ function setup(t, minutes = 51) {
 
 // Deliberately different provider keys. All prices belong to the fictional
 // commercial fixture. Tax is an observed comparison value only.
-function records(batch, invoiceKey = 'inv_a', subtotalMinor = 10037) {
+function records(batch, invoiceKey = 'inv_a', subtotalMinor = 10037, scope = owner, target = mapping) {
   const currency = 'USD', totalMinor = subtotalMinor + 3;
   const source = (accountKey, customerKey) => ({ accountKey, customerKey,
     observedAtMs: end + 500, complete: true, readback: 'independent' });
   const totals = { currency, subtotalMinor, taxMinor: 3, totalMinor, balanceMinor: 0, status: 'paid' };
   const charge = { chargeKey: 'payment_capture', currency, amountMinor: totalMinor };
   const payment = { ...charge, appliedMinor: totalMinor };
-  const billing = source(owner.billingOrganizationId, mapping.billingCustomerId);
-  const books = source(mapping.booksOrganizationId, mapping.booksCustomerId);
-  const processor = source(mapping.processorAccountKey, mapping.processorCustomerKey);
+  const billing = source(scope.billingOrganizationId, target.billingCustomerId);
+  const books = source(target.booksOrganizationId, target.booksCustomerId);
+  const processor = source(target.processorAccountKey, target.processorCustomerKey);
   billing.voided = [];
   books.voided = [];
   billing.invoices = [{ ...totals, invoiceKey, customerKey: billing.customerKey,
@@ -65,7 +69,7 @@ function records(batch, invoiceKey = 'inv_a', subtotalMinor = 10037) {
     customerKey: books.customerKey, billingPaymentKey: 'billing_payment' }];
   books.postings = [{ postingKey: 'books_entry', invoiceKey: 'books_a', customerKey: books.customerKey,
     status: 'posted', currency, debitMinor: totalMinor, creditMinor: totalMinor }];
-  return { scope: { ...owner }, period: { ...january }, billing, books, processor };
+  return { scope: { ...scope }, period: { ...january }, billing, books, processor };
 }
 
 function check(result, reason) {
@@ -99,6 +103,181 @@ function replaced(batch, subtotal) {
     billingInvoiceKey: 'inv_a', remainingReceivableMinor: 0, remainingSalesMinor: 0 });
   return next;
 }
+
+function pair(t, { replacement = false, file } = {}) {
+  const first = setup(t, 51, file);
+  const { db } = first;
+  first.seed();
+  assert.equal(first.observe('inv_a').state, 'invoiced');
+  if (replacement) {
+    assert.equal(first.observe('inv_a', 2, 'void_pending').state, 'void_pending');
+    assert.equal(first.observe('inv_b', 3, 'corrected').state, 'corrected');
+  }
+
+  const scope = { ...owner, clientId: 'second_shop', locationKey: 'second_location', crmDealId: '10000005',
+    crmAccountId: 'second_account', deploymentId: 'second_launch', configurationVersionId: 'second_version',
+    configurationVersion: 'second_revision' };
+  const target = { ...mapping, crmAccountId: scope.crmAccountId, billingCustomerId: 'other_customer',
+    booksCustomerId: 'other_books', processorCustomerKey: 'other_processor' };
+  const scenario = input({ plan: 'Launch', voiceMinutes: 51 });
+  scenario.smsRecords = [];
+  const subscriptionKey = 'another_subscription';
+  for (const row of [scenario, ...scenario.records]) {
+    row.scope = { accountKey: scope.crmAccountId, subscriptionKey, configurationVersion: scope.configurationVersion };
+  }
+  scenario.records[0].callKey = 'other_call';
+  const batch = month(scenario, scope, target.billingCustomerId);
+  const reference = 'independent_agreement';
+  batch.mapping.subscriptionReference = reference;
+  batch.snapshot.billing.subscription.referenceId = reference;
+  batch.snapshot.billing.subscriptionPages[0].items[0].referenceId = reference;
+  batch.snapshot.entry.evidenceKey = batch.snapshot.service.entryEvidenceKey = 'second_entry';
+  const ledger = createMonthlyUsageLedger(db, scope);
+  assert.equal(ledger.reviewMonth(batch).added, 1);
+  batch.observedAtMs = end + 400;
+  assert.equal(ledger.reviewMonth(batch).added, 0);
+  assert.equal(ledger.observeInvoice({ scope, period: { ...january }, kind: 'voice',
+    sourceKey: scenario.records[0].callKey, subscriptionKey, sequence: 1, state: 'invoiced', version: 1,
+    invoiceKey: 'inv_c', billingCustomerId: target.billingCustomerId, complete: true, exactMatches: 1,
+    observedAtMs: end + 100, readback: 'independent', providerUsageKey: 'other_item' }).state, 'invoiced');
+
+  const evidence = records(batch, 'inv_c', 10037, scope, target);
+  const { billing, books } = evidence;
+  books.invoices[0].invoiceKey = books.postings[0].invoiceKey = books.payments[0].invoiceKey = 'books_b';
+  billing.payments[0].paymentKey = books.payments[0].billingPaymentKey = 'second_application';
+  books.payments[0].paymentKey = 'second_books_payment';
+  books.postings[0].postingKey = 'second_journal';
+  setCapture(evidence, 'second_capture');
+  const companies = [{ scope: { ...owner }, mapping: { ...mapping } }, { scope, mapping: target }];
+  const options = { db, companies, now: first.options.now, maxAgeMs: 1000 };
+  const original = replacement ? replaced(first.batch) : records(first.batch);
+  const packets = [{ batch: first.batch, evidence: original }, { batch, evidence }];
+  db.exec('PRAGMA query_only = ON');
+  return { options, packets };
+}
+
+function setCapture({ billing, books, processor }, key) {
+  processor.charges[0].chargeKey = billing.payments[0].chargeKey = books.payments[0].chargeKey = key;
+}
+
+test('separate invoice matches cannot count a single processor capture for two companies', t => {
+  const { options, packets } = pair(t);
+  setCapture(packets[1].evidence, 'payment_capture');
+  // Each customer-scoped reader sees a consistent application in isolation.
+  for (const [index, { batch, evidence }] of packets.entries()) {
+    check(createInvoicePostingReview({ ...options, ...options.companies[index] })(batch, evidence));
+  }
+  check(createCompanyInvoiceReview(options)(packets), 'evidence_reused');
+});
+
+test('a fixed company review counts distinct evidence only once and leaves the ledger read-only', t => {
+  const { options, packets } = pair(t);
+  const review = createCompanyInvoiceReview(options);
+  const { db } = options;
+  const before = db.prepare('SELECT total_changes() AS n').get();
+  for (const group of [packets, packets.slice().reverse(), structuredClone(packets)]) {
+    const actual = review(group);
+    assert.deepEqual(actual, { evidenceStatus: 'synthetic_match', invoiceReview: 'pending', companyCount: 2,
+      invoiceCount: 2, postingCount: 2, chargeCount: 2, resubmit: false, chargeMinor: null, billingAuthority: false,
+      postingCapability: false, automaticBilling: false, synchronizationAttempted: false });
+    assert.ok(Object.isFrozen(actual));
+  }
+  assert.deepEqual(db.prepare('SELECT total_changes() AS n').get(), before);
+  for (const group of [[], [packets[0]], [packets[0], packets[0]], [...packets, packets[1]], new Array(2)]) {
+    check(review(group), 'company_set_incomplete');
+  }
+});
+
+test('the shared comparison rejects reused invoice, payment and posting references even at equal values', t => {
+  const { options, packets } = pair(t);
+  const review = createCompanyInvoiceReview(options);
+  for (const change of [
+    ({ books }) => { books.payments[0].paymentKey = 'books_payment'; },
+    ({ billing, books }) => { billing.payments[0].paymentKey = books.payments[0].billingPaymentKey = 'billing_payment'; },
+    ({ books }) => { books.postings[0].postingKey = 'books_entry'; },
+    ({ books }) => { books.invoices[0].invoiceKey = books.payments[0].invoiceKey = books.postings[0].invoiceKey = 'books_a'; },
+  ]) {
+    const other = structuredClone(packets);
+    change(other[1].evidence);
+    check(review(other), 'evidence_reused');
+    assert.equal(review(packets).companyCount, 2);
+  }
+  const partial = structuredClone(packets);
+  partial[1].evidence.books.complete = false;
+  check(review(partial), 'independent_readback');
+  const wrong = structuredClone(packets);
+  wrong[1].batch = wrong[0].batch;
+  check(review(wrong), 'scope_or_period');
+});
+
+test('the comparison pins both company targets and never combines results across a ledger change', t => {
+  const { options, packets } = pair(t);
+  assert.throws(() => createCompanyInvoiceReview({ ...options, companies: [options.companies[0]] }), TypeError);
+  assert.throws(() => createCompanyInvoiceReview({ ...options, companies: Array(2).fill(options.companies[0]) }), TypeError);
+  const review = createCompanyInvoiceReview(options);
+  options.companies[1].mapping.booksCustomerId = 'replacement';
+  assert.equal(review(packets).invoiceCount, 2);
+  const switched = structuredClone(packets);
+  switched[1].evidence.books.customerKey = 'replacement';
+  check(review(switched), 'independent_readback');
+
+  const { options: next, packets: fresh } = pair(t);
+  next.db.exec('PRAGMA query_only = OFF; CREATE TABLE marker (id INTEGER)');
+  assert.throws(() => createCompanyInvoiceReview(next), TypeError);
+  next.db.exec('PRAGMA query_only = ON');
+  let reads = 0;
+  const drift = createCompanyInvoiceReview({ ...next, now() {
+    if (++reads === 3) next.db.exec('PRAGMA query_only = OFF; INSERT INTO marker VALUES (1); PRAGMA query_only = ON');
+    return end + 1000;
+  } });
+  check(drift(fresh), 'ledger_changed');
+});
+
+test('a shared processor customer is held, while unrelated merchant accounts may reuse a key', t => {
+  const { options, packets } = pair(t);
+  const { processor } = packets[1].evidence;
+  const target = options.companies[1].mapping;
+  target.processorCustomerKey = processor.customerKey = processor.charges[0].customerKey = mapping.processorCustomerKey;
+  check(createCompanyInvoiceReview(options)(packets), 'evidence_reused');
+  target.processorAccountKey = processor.accountKey = 'other_merchant';
+  setCapture(packets[1].evidence, 'payment_capture');
+  assert.equal(createCompanyInvoiceReview(options)(packets).companyCount, 2);
+});
+
+test('a retired accounting document is never available for the next company', t => {
+  const { options, packets } = pair(t, { replacement: true });
+  const review = createCompanyInvoiceReview(options);
+  assert.equal(review(packets).invoiceCount, 2);
+  packets[0].evidence.books.voided[0].invoiceKey = 'books_b';
+  check(review(packets), 'evidence_reused');
+});
+
+test('an expired group or a changed source cannot certify earlier observations', t => {
+  const { options, packets } = pair(t);
+  let reads = 0;
+  const expires = createCompanyInvoiceReview({ ...options, now: () => end + (++reads === 6 ? 1401 : 1000) });
+  check(expires(packets), 'independent_readback');
+  const changed = createCompanyInvoiceReview({ ...options, now() {
+    packets[0].evidence.books.complete = false;
+    return end + 1000;
+  } });
+  check(changed(packets), 'independent_readback');
+});
+
+test('a commit from another ledger connection between comparisons invalidates the group', t => {
+  const file = join(tmpdir(), 'company-review-' + randomUUID() + '.sqlite');
+  const { options, packets } = pair(t, { file });
+  const writer = new DatabaseSync(file);
+  t.after(() => { writer.close(); unlinkSync(file); });
+  writer.exec('CREATE TABLE marker (id INTEGER)');
+  let reads = 0;
+  const review = createCompanyInvoiceReview({ ...options, now() {
+    if (++reads === 3) writer.exec('INSERT INTO marker VALUES (1)');
+    return end + 1000;
+  } });
+  check(review(packets), 'ledger_changed');
+  assert.equal(review(packets).companyCount, 2);
+});
 
 test('exact allowance and overage match one charge and one invoice posting without another effect', t => {
   for (const [minutes, subtotal] of [[50, 10000], [51, 10037]]) {

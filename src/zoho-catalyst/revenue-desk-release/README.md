@@ -112,6 +112,18 @@ can share records. Two synchronized invoice views alone cannot prove payment.
    original records for independent reconciliation. Never generate a second
    invoice to resolve a difference.
 
+For a simultaneous company check, use `createCompanyInvoiceReview` with
+the existing synthetic ledger set to `PRAGMA query_only = ON`. Pin a
+`companies` list with each scope, mapping and applicable first recipient
+before reading the evidence. Supply one `{ batch, evidence }` pair per
+company. Never sum individual matches. A processor capture, payment,
+invoice (including a void), dispatch or posting can have only one owner
+within its provider account and record type. Missing companies, changed
+inputs, expired observations or a concurrent ledger commit withhold the
+entire count. Reconcile from the original records and repeat the read-only
+comparison. The result covers only the supplied group and carries no
+authority across reviews.
+
 Run `node --test src/zoho-catalyst/revenue-desk-release/test/noncharging-invoice-review.test.js`
 from the repository root. The tests include an observation with SQLite writes
 disabled. The supplied readback markers are fixtures. A match proves neither
