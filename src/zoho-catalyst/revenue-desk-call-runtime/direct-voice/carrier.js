@@ -27,10 +27,10 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
 
   async function status(callKey, signal, includeEnd = false) {
     await guard.verify(signal);
-    const keys = [['revoked', permit], ['stop', callKey]];
+    const keys = [['revoked', permit], ['stop', callKey], ['control_stop', callKey]];
     if (includeEnd) keys.push(['ended', callKey], ['hangup', callKey], ['bridged', callKey], ['terminal', callKey]);
-    const [revoked, stopped, ...terminal] = await batch(keys);
-    check(revoked === null && stopped === null);
+    const [revoked, stopped, controlStop, ...terminal] = await batch(keys);
+    check(revoked === null && stopped === null && controlStop === null);
     return { at: guard.current(signal), ended: terminal.some(value => value !== null) };
   }
 

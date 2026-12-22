@@ -128,6 +128,9 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     check(row.evidenceKey === intent.evidenceKey);
     signal.throwIfAborted();
     await effects.verify('request', operationKey, row.payloadDigest, row.report);
+    // A signed contradiction may arrive while the request is being
+    // verified, even after administrative Stop. Older ambiguous stops hold.
+    check(await read('stop', callKey) === null);
   }
 
   async function evidence(signal, verify, expectedConfirmation) {
@@ -269,7 +272,7 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     if (stopped === true && ['declined', 'invalid'].includes(consent?.disposition)) {
       check(!request && consent.notice === route.noticeVersion && consent.at >= call.offeredAt
         && consent.at <= guard.current(signal));
-      const subsequent = await batch(['dial', 'accept', 'screen', 'final'].map(key => [key, call.callKey]));
+      const subsequent = await batch(['dial', 'accept', 'screen', 'final', 'control_stop'].map(key => [key, call.callKey]));
       check(subsequent.every(row => row === null));
       await guard.verify(signal);
       return { request: null, callDisposition: consent.disposition };

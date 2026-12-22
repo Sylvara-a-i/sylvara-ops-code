@@ -6,7 +6,7 @@ const { createHash } = require('node:crypto');
 const { readFileSync, readdirSync } = require('node:fs');
 const { join } = require('node:path');
 const { runInNewContext } = require('node:vm');
-const { renderTablet, tabletHeaders } = require('./development-tablet');
+const { renderTablet, renderVisitRecovery, tabletHeaders } = require('./development-tablet');
 const { intake } = require('./telnyx-intake');
 
 const now = Date.parse('2030-01-01T18:00:00Z');
@@ -19,6 +19,17 @@ const request = intake(visit, { caller_name: 'Alex Sample', customer_type: 'new'
   requested_action: 'callback', sensitive_data_detected: false });
 const render = (page, args = {}) => renderTablet({ now, page, basePath, visit, request, proof: 'private-proof',
   leadUntil: now + 60000, ...args });
+
+test('recovery offers navigation only for an operator setup rejected before any write', () => {
+  for (const display of [true, false]) {
+    for (const status of [400, 409, 503]) {
+      const html = renderVisitRecovery(status, display);
+      assert.doesNotMatch(html, /<form|<script|<input|private-proof/);
+      if (display || status !== 400) assert.doesNotMatch(html, /href=|Return to Prepare/);
+      else assert.ok(html.includes('href="./prepare">Return to Prepare</a>'));
+    }
+  }
+});
 
 const launchRoot = join(__dirname, 'development-client');
 const landing = readFileSync(join(launchRoot, 'index.html'), 'utf8').replaceAll('\r\n', '\n');

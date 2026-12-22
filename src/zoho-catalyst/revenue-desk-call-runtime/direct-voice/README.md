@@ -113,6 +113,9 @@ methods, the Catalyst control receiver and the original worker references.
    the visit or let its window expire. Check the prior handling and any
    pending delivery independently. Never use a tablet redirect as proof of
    disconnection. Missing closure evidence requires manual containment.
+   A signed contradiction or consent withdrawal holds reuse independently
+   of the operator's Stop. Preserve older ambiguous stop records for review.
+   Never infer that one was an administrative close.
 3. For the new signed Start, privately prepare the new workers and a new
    host-link credential. Keep the same operator, effects namespace, project,
    number, account and URLs. Call Catalyst `advance(previousVoice, entry, signal)`.

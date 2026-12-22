@@ -614,7 +614,7 @@ function renderVisitRecovery(status, display) {
   const invalid = !display && status === 400;
   const heading = invalid ? 'Check the setup' : status === 409 ? 'Visit changed' : 'State unconfirmed';
   const guidance = display ? 'Please return the iPad to the operator.'
-    : invalid ? 'No visit started. Return to Prepare and choose a residential plumbing scenario. '
+    : invalid ? 'No visit started. Choose a residential plumbing scenario. '
       + 'Include its required service and use five-digit ZIP codes. Keep phone numbers out of the name and hours. '
       + 'Use 24/7 or a schedule like Mon-Fri 8 AM-5 PM CT. Review a saved name on the Lead.'
     : 'Do not repeat the action. Reopen your saved Sylvara bookmark and check Operations for the current visit.';
@@ -622,7 +622,8 @@ function renderVisitRecovery(status, display) {
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <title>${heading} · Sylvara</title><style>${css}</style></head>
     <body class="closed"><main class="wrap"><section class="card"><h1>${heading}</h1>
-    <p>${guidance}</p></section></main></body></html>`;
+    <p>${guidance}</p>
+    ${invalid ? '<a class="button" href="./prepare">Return to Prepare</a>' : ''}</section></main></body></html>`;
 }
 
 module.exports = { renderTablet, renderVisitRecovery, tabletHeaders, validAliasProjection };

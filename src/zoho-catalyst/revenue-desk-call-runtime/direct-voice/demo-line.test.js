@@ -63,7 +63,7 @@ function consecutive() {
   return { first, second, signal, makeNext, open, line, live, link, stop, replace, update, reload };
 }
 
-async function demonstration(worker, live, late) {
+async function demonstration(worker, live, late, callerFirst = false) {
   const { f, state, dial, carrier, incoming, screen, authority } = worker;
   await dial();
   if (late) {
@@ -88,9 +88,8 @@ async function demonstration(worker, live, late) {
   state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '32' };
   assert.equal(await f.close(), 'closed');
   await carrier('closed', { CallStatus: 'completed', CallDuration: '32' });
-  const child = new URLSearchParams(f.twilio('leg').rawBody.toString()).get('CallSid');
-  const sip = JSON.parse(f.incoming().rawBody).data.sip_headers.find(h => h.name === 'Call-ID').value;
-  await carrier('exit', { DialCallStatus: 'completed', DialCallSid: child, DialSipCallId: sip, DialBridged: 'true' });
+  if (callerFirst) state.child = { ...state.completed, duration: '20' };
+  else await bridgeResult(worker, true);
   await carrier('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
   assert.equal(await authority().settle(), 'stored');
   assert.equal(await f.dispatch(), 'accepted');
@@ -98,6 +97,28 @@ async function demonstration(worker, live, late) {
   assert.equal(state.messages.length, 1);
   return f.read();
 }
+
+function bridgeResult({ f, carrier }, bridged) {
+  const child = new URLSearchParams(f.twilio('leg').rawBody.toString()).get('CallSid');
+  const sip = JSON.parse(f.incoming().rawBody).data.sip_headers.find(h => h.name === 'Call-ID').value;
+  return carrier('exit', { DialCallStatus: 'completed', DialCallSid: child, DialSipCallId: sip, DialBridged: String(bridged) });
+}
+
+test('a signed bridge denial vetoes reuse even after a completed caller-first request and operator Stop', async () => {
+  for (const denial of ['none', 'before', 'after']) {
+    const { first, second, live, link, stop, replace, open } = consecutive();
+    assert.equal(await link(first), 'prepared');
+    assert.equal((await demonstration(first, live, null, true)).request.callbackNumber, finalNumber);
+    if (denial === 'before') await bridgeResult(first, false);
+    assert.equal(await stop(first), 'restoration_pending');
+    if (denial === 'after') await bridgeResult(first, false);
+    const expected = denial === 'none' ? 'selected' : 'held';
+    assert.equal(await replace(), expected, denial);
+    assert.equal(await replace(second, open()), expected, denial + ' after restart');
+    assert.equal(first.state.messages.length, 1);
+    assert.equal(second.pending.inserts.length, 0);
+  }
+});
 
 test('one demo number and project serve two exact signed visits without inheriting a session, receipt or Stop', async () => {
   const { first, second, line, live, signal, link, replace, update, stop, reload } = consecutive();

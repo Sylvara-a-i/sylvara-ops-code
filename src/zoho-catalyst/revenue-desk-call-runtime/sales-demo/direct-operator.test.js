@@ -481,6 +481,8 @@ test('direct Start checks the plumbing policy before reserving a visit or lookin
       assert.equal(rejected.statusCode, 400);
       assert.match(rejected.html, /residential plumbing/);
       assert.match(rejected.html, /24\/7/);
+      assert.ok(rejected.html.includes('href="./prepare">Return to Prepare</a>'));
+      assert.doesNotMatch(rejected.html, /<form|<input|<script/);
       assert.doesNotMatch(rejected.html, /555-0101|Dispatch in 5 minutes/);
     }
   }
