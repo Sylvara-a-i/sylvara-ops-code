@@ -1,0 +1,564 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const { DatabaseSync } = require("node:sqlite");
+const { mkdtempSync, unlinkSync, rmdirSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+const { installOfflineGuard } = require("../../../../revenue-desk-release/test/helpers/offline-guard");
+const guard = installOfflineGuard();
+const { createMonthlyUsageLedger } = require("../../../tools/monthly-usage-ledger");
+const { input, call, message, january, scope } = require("./helpers-usage-allowance");
+const { owner, month, session } = require("./helpers-billing-review");
+test.after(() => { assert.deepEqual(guard.blocked, []); guard.restore(); });
+
+function setup(t) {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  return { db, ...createMonthlyUsageLedger(db, owner) };
+}
+
+function persistentLedger(t) {
+  const directory = mkdtempSync(join(tmpdir(), "billing-review-"));
+  const file = join(directory, "ledger.sqlite");
+  let db;
+  t.after(() => { if (db?.isOpen) db.close(); unlinkSync(file); rmdirSync(directory); });
+  return function reopen() {
+    if (db?.isOpen) db.close();
+    db = new DatabaseSync(file);
+    return createMonthlyUsageLedger(db, owner);
+  };
+}
+
+function noncharging(result) {
+  assert.equal(result.invoiceReview, "pending");
+  for (const key of ["postingCapability", "automaticBilling", "billingAuthority", "resubmit",
+    "paidExecutionEligible"]) assert.equal(result[key], false);
+  assert.equal(result.chargeMinor, null);
+  assert.equal(result.billableMinutes, null);
+}
+
+function hold(result, reason) {
+  noncharging(result);
+  assert.equal(result.status, "reconciliation_required");
+  assert.deepEqual(result.holds, [reason]);
+  assert.equal(result.allowanceScenario, undefined);
+}
+
+function invoice(sequence, state, invoiceKey = null, version = 1) {
+  return { scope: { ...owner }, period: { ...january }, kind: "voice", sourceKey: "synthetic_call",
+    subscriptionKey: scope.subscriptionKey, sequence, state, version, invoiceKey,
+    complete: state !== "lost_response", exactMatches: state === "lost_response" ? null : 1,
+    observedAtMs: january.endMs + sequence * 100, readback: state === "lost_response" ? null : "independent",
+    providerUsageKey: state === "lost_response" ? null : "synthetic_usage" };
+}
+
+function correction() {
+  const amended = input({ voiceMinutes: 102 });
+  amended.records[0].version = 2;
+  amended.snapshot.revision = "c".repeat(64);
+  const batch = month(amended);
+  batch.corrections = [{ kind: "voice", sourceKey: "synthetic_call", previousVersion: 1,
+    correctionKey: "synthetic_amendment" }];
+  return batch;
+}
+
+for (const [label, minutes, segments, total] of [
+  ["zero", 0, 0, 0], ["exact", 100, 140, 0], ["overage", 103, 145, 146],
+]) {
+  test("monthly reconciliation, " + label + " voice and SMS on an annual plan", t => {
+    const { reviewMonth } = setup(t);
+    const scenario = input({ frequency: "annual", voiceMinutes: minutes, smsSegments: segments });
+    if (!minutes) scenario.records = [];
+    if (!segments) scenario.smsRecords = [];
+    const batch = month(scenario);
+    const result = reviewMonth(batch);
+    noncharging(result);
+    assert.equal(result.status, "pending_invoice_review");
+    assert.equal(result.added, minutes ? 2 : 0);
+    assert.equal(result.invoiceItems.unobserved, result.added);
+    assert.equal(result.allowanceScenario.voice.observedUnits, minutes);
+    assert.equal(result.monthlyVoice.warning, minutes === 0 ? null
+      : minutes > 100 ? "allowance_exceeded" : "allowance_reached");
+    assert.equal(result.monthlyVoice.basePlusVoiceMinor, null);
+    assert.equal(result.allowanceScenario.sms.observedUnits, segments);
+    assert.equal(result.allowanceScenario.usageOverageMinor, total);
+    assert.equal(reviewMonth(batch).added, 0);
+  });
+}
+
+test("exact duplicates and lost responses survive close and reopen, with no resubmission", t => {
+  const reopen = persistentLedger(t);
+  const first = reopen();
+  const batch = month();
+  batch.scenario.records.push(structuredClone(batch.scenario.records[0]));
+  batch.scenario.smsRecords.push(structuredClone(batch.scenario.smsRecords[0]));
+  assert.equal(first.reviewMonth(batch).uniqueItems, 2);
+  const lost = invoice(1, "lost_response");
+  const unconfirmed = first.observeInvoice(lost);
+  noncharging(unconfirmed);
+  assert.equal(unconfirmed.status, "reconciliation_required");
+  const reopened = reopen();
+  assert.equal(reopened.observeInvoice(lost).duplicate, true);
+  batch.observedAtMs = january.endMs + 101;
+  const review = reopened.reviewMonth(batch);
+  assert.equal(review.added, 0);
+  assert.equal(review.status, "reconciliation_required");
+  assert.equal(review.invoiceItems.lost_response, 1);
+  assert.ok(review.holds.includes("submission_unconfirmed"));
+  const pending = invoice(2, "pending");
+  hold(reopened.observeInvoice({ ...pending, readback: "http_success" }), "invoice_readback_required");
+  hold(reopened.observeInvoice(invoice(2, "lost_response")), "invoice_transition_unverified");
+  assert.equal(reopened.observeInvoice(pending).state, "pending");
+  const confirmed = reopened.observeInvoice(invoice(3, "invoiced", "first"));
+  noncharging(confirmed);
+  assert.equal(confirmed.state, "invoiced");
+  assert.equal(reopened.observeInvoice(lost).state, "invoiced");
+});
+
+test("identical reads persist the latest verified time across reopen, additions and corrections", t => {
+  const reopen = persistentLedger(t);
+  const ledger = reopen();
+  const batch = month();
+  const at = batch.observedAtMs;
+  assert.equal(ledger.reviewMonth(batch).added, 2);
+  assert.equal(ledger.reviewMonth({ ...batch, observedAtMs: at + 2000 }).added, 0);
+  const next = reopen();
+  const older = month();
+  older.observedAtMs = at + 1000;
+  older.scenario.snapshot.revision = "d".repeat(64);
+  older.scenario.records.push(call("out_of_order", 60_000));
+  older.snapshot.voice.revision = older.scenario.snapshot.revision;
+  older.snapshot.voice.sessions = older.scenario.records.map(row => session(row));
+  hold(next.reviewMonth(older), "incomplete_or_stale_month");
+  const amended = correction();
+  hold(next.reviewMonth({ ...amended, observedAtMs: at + 1500 }), "incomplete_or_stale_month");
+  assert.equal(next.reviewMonth({ ...batch, observedAtMs: at + 2000 }).revisionCount, 2);
+  // A new timestamp on voice must roll back if SMS fails later in the transaction.
+  const failed = month();
+  failed.observedAtMs = at + 6000;
+  failed.scenario.smsRecords.push(message("conflicting_revision", 1));
+  hold(next.reviewMonth(failed), "snapshot_revision_conflict");
+  assert.equal(next.reviewMonth({ ...amended, observedAtMs: at + 3000 }).corrected, 1);
+  assert.equal(next.reviewMonth({ ...amended, observedAtMs: at + 5000 }).corrected, 0);
+  const final = reopen();
+  hold(final.reviewMonth({ ...amended, observedAtMs: at + 4000 }), "incomplete_or_stale_month");
+  const result = final.reviewMonth({ ...amended, observedAtMs: at + 5000 });
+  noncharging(result);
+  assert.equal(result.uniqueItems, 2);
+  assert.equal(result.revisionCount, 3);
+  assert.equal(result.late, 0);
+});
+
+function smsInvoice(sequence, state, invoiceKey) {
+  return { ...invoice(sequence, state, invoiceKey), kind: "sms", sourceKey: "synthetic_message",
+    providerUsageKey: "provider_sms" };
+}
+
+test("a shared void holds every linked line through reopen until one replacement is verified for all", t => {
+  const reopen = persistentLedger(t);
+  const ledger = reopen();
+  const batch = month();
+  ledger.reviewMonth(batch);
+  ledger.observeInvoice(invoice(1, "invoiced", "original"));
+  ledger.observeInvoice(smsInvoice(1, "invoiced", "original"));
+  ledger.observeInvoice(invoice(2, "void_pending", "original"));
+  const replacement = invoice(3, "corrected", "replacement");
+  ledger.observeInvoice(replacement);
+  const next = reopen();
+  batch.observedAtMs = replacement.observedAtMs;
+  const partial = next.reviewMonth(batch);
+  noncharging(partial);
+  assert.ok(partial.holds.includes("voided_invoice_review"));
+  assert.equal(partial.status, "reconciliation_required");
+  assert.equal(partial.invoiceItems.invoiced, 0);
+  assert.equal(partial.invoiceItems.corrected, 0);
+  assert.equal(partial.invoiceItems.void_pending, 2);
+  const duplicate = next.observeInvoice(replacement);
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(duplicate.status, "reconciliation_required");
+  assert.equal(next.observeInvoice(smsInvoice(2, "void_pending", "original")).state, "void_pending");
+  hold(next.observeInvoice(smsInvoice(3, "corrected", "different")), "invoice_replacement_conflict");
+  hold(next.observeInvoice({ ...smsInvoice(3, "corrected", "replacement"), complete: false }),
+    "invoice_readback_required");
+  assert.equal(next.reviewMonth(batch).invoiceItems.void_pending, 2);
+  assert.equal(next.observeInvoice(smsInvoice(3, "corrected", "replacement")).state, "corrected");
+  const verified = reopen().reviewMonth(batch);
+  noncharging(verified);
+  assert.equal(verified.status, "pending_invoice_review");
+  assert.equal(verified.holds.includes("voided_invoice_review"), false);
+  assert.equal(verified.invoiceItems.corrected, 2);
+  assert.equal(verified.invoiceItems.void_pending, 0);
+  assert.equal(verified.uniqueItems, 2);
+});
+
+test("retired invoices reject new links before and after replacement without holding unrelated usage", t => {
+  const { reviewMonth, observeInvoice } = setup(t);
+  const batch = month();
+  reviewMonth(batch);
+  observeInvoice(invoice(1, "invoiced", "retired"));
+  observeInvoice(invoice(2, "void_pending", "retired"));
+  const lateLink = smsInvoice(1, "invoiced", "retired");
+  lateLink.observedAtMs = january.endMs + 400;
+  hold(observeInvoice(lateLink), "replaced_invoice_reused");
+  observeInvoice(invoice(3, "corrected", "current"));
+  hold(observeInvoice(lateLink), "replaced_invoice_reused");
+  assert.equal(observeInvoice({ ...lateLink, invoiceKey: "unrelated" }).state, "invoiced");
+  observeInvoice(invoice(4, "void_pending", "current"));
+  batch.observedAtMs = lateLink.observedAtMs;
+  const partial = reviewMonth(batch);
+  assert.equal(partial.invoiceItems.void_pending, 1);
+  assert.equal(partial.invoiceItems.invoiced, 1);
+});
+
+test("a lost response can only be resolved against the attempted version, even after a correction", t => {
+  const { reviewMonth, observeInvoice } = setup(t);
+  reviewMonth(month());
+  observeInvoice(invoice(1, "lost_response"));
+  const amended = correction();
+  amended.observedAtMs = january.endMs + 101;
+  const result = reviewMonth(amended);
+  assert.equal(result.late, 1);
+  assert.equal(result.status, "reconciliation_required");
+  hold(observeInvoice(invoice(2, "pending", null, 2)), "invoice_link_conflict");
+  const pending = invoice(2, "pending");
+  for (const patch of [{ complete: false }, { exactMatches: 2 }]) {
+    hold(observeInvoice({ ...pending, ...patch }), "invoice_readback_required");
+  }
+  const recovered = observeInvoice(pending);
+  assert.equal(recovered.usageRevisionMatches, false);
+  noncharging(recovered);
+  amended.observedAtMs = january.endMs + 201;
+  assert.ok(reviewMonth(amended).holds.includes("invoice_revision_unresolved"));
+});
+
+test("conflicting duplicates and omitted records roll back the entire snapshot", t => {
+  const { reviewMonth, db } = setup(t);
+  const batch = month();
+  reviewMonth(batch);
+  const conflict = month(input({ smsSegments: 150 }));
+  conflict.scenario.records.push(call("new_call", 60_000));
+  conflict.snapshot.voice.sessions.push(session(conflict.scenario.records[1]));
+  hold(reviewMonth(conflict), "conflicting_duplicate");
+  const omitted = month();
+  omitted.scenario.smsRecords = [];
+  hold(reviewMonth(omitted), "incomplete_or_stale_month");
+  const sameRevision = month();
+  sameRevision.scenario.records.push(call("new_call", 60_000));
+  sameRevision.snapshot.voice.sessions.push(session(sameRevision.scenario.records[1]));
+  hold(reviewMonth(sameRevision), "snapshot_revision_conflict");
+  const contradictory = month();
+  contradictory.scenario.smsRecords.push(message("synthetic_message", 99));
+  hold(reviewMonth(contradictory), "conflicting_sms_evidence");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM usage_history").get().n, 2);
+  assert.equal(reviewMonth(batch).revisionCount, 2);
+});
+
+test("late records amend January, never consume a second allowance or change February", t => {
+  const { reviewMonth } = setup(t);
+  const januaryBatch = month();
+  reviewMonth(januaryBatch);
+  const period = { startMs: january.endMs, endMs: Date.UTC(2026, 2, 1) };
+  const february = month(input({ period, voiceMinutes: 5, smsSegments: 4 }));
+  hold(reviewMonth(february), "original_usage_binding_conflict");
+  february.scenario.records[0].callKey = "february_voice";
+  february.snapshot.voice.sessions = february.scenario.records.map(row => session(row));
+  february.scenario.smsRecords[0].messageKey = "february_sms";
+  assert.equal(reviewMonth(february).allowanceScenario.voice.remainingUnits, 95);
+  januaryBatch.observedAtMs = period.endMs;
+  januaryBatch.scenario.smsRecords.push(message("late_sms", 3, january.endMs - 1));
+  januaryBatch.scenario.smsSnapshot.revision = "d".repeat(64);
+  const result = reviewMonth(januaryBatch);
+  assert.equal(result.late, 1);
+  assert.equal(result.allowanceScenario.usageOverageMinor, 21);
+  assert.ok(result.holds.includes("late_usage_review"));
+  assert.equal(reviewMonth(januaryBatch).late, 0);
+  assert.equal(reviewMonth(february).allowanceScenario.sms.remainingUnits, 136);
+});
+
+test("mid-cycle quantity corrections require exact prior version and preserve invoice history", t => {
+  const { reviewMonth, observeInvoice, db } = setup(t);
+  reviewMonth(month());
+  const first = invoice(1, "invoiced", "first");
+  first.observedAtMs = january.endMs - 1;
+  assert.equal(observeInvoice(first).state, "invoiced");
+  const amended = correction();
+  hold(reviewMonth({ ...amended, corrections: [] }), "correction_proof_required");
+  const result = reviewMonth(amended);
+  assert.equal(result.corrected, 1);
+  assert.equal(result.late, 0);
+  assert.equal(result.allowanceScenario.usageOverageMinor, 74);
+  assert.equal(result.uniqueItems, 2);
+  assert.equal(result.revisionCount, 3);
+  assert.ok(result.holds.includes("invoice_revision_unresolved"));
+  assert.equal(result.status, "reconciliation_required");
+  assert.equal(reviewMonth(amended).corrected, 0);
+  hold(observeInvoice(invoice(2, "corrected", "replacement", 2)), "invoice_transition_unverified");
+  assert.equal(observeInvoice(invoice(2, "void_pending", "first")).state, "void_pending");
+  const replacement = invoice(3, "corrected", "replacement", 2);
+  const corrected = observeInvoice(replacement);
+  noncharging(corrected);
+  assert.equal(corrected.state, "corrected");
+  assert.equal(observeInvoice(replacement).duplicate, true);
+  amended.observedAtMs = replacement.observedAtMs;
+  const afterCorrection = reviewMonth(amended);
+  assert.equal(afterCorrection.invoiceItems.corrected, 1);
+  assert.equal(afterCorrection.invoiceItems.unobserved, 1);
+  assert.equal(afterCorrection.holds.includes("invoice_revision_unresolved"), false);
+  hold(observeInvoice({ ...replacement, invoiceKey: "other" }), "invoice_revision_conflict");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM invoice_history").get().n, 3);
+  assert.equal(observeInvoice(invoice(4, "void_pending", "replacement", 2)).state, "void_pending");
+  hold(observeInvoice(invoice(5, "corrected", "first", 2)), "replaced_invoice_reused");
+});
+
+test("cancellation preserves the completed month, active changes never imply proration", t => {
+  const { reviewMonth } = setup(t);
+  const batch = month();
+  const subscription = batch.snapshot.billing.subscription;
+  subscription.termChangeAtMs = january.startMs + 1;
+  hold(reviewMonth(batch), "mid_cycle_terms_review");
+  subscription.termChangeAtMs = null;
+  subscription.status = "canceled";
+  for (const at of [null, january.startMs, january.endMs - 1]) {
+    subscription.cancellationAtMs = at;
+    hold(reviewMonth(batch), "cancellation_or_subscription_unresolved");
+  }
+  subscription.cancellationAtMs = january.endMs;
+  hold(reviewMonth(batch), "cancellation_or_subscription_unresolved");
+  batch.observedAtMs = january.endMs + 1;
+  const listed = batch.snapshot.billing.subscriptionPages[0].items[0];
+  listed.status = "active";
+  hold(reviewMonth(batch), "subscription_read_conflict");
+  listed.status = "canceled";
+  assert.equal(reviewMonth(batch).uniqueItems, 2);
+  const remapped = month(input({ plan: "Scale" }));
+  hold(reviewMonth(remapped), "month_binding_conflict");
+});
+
+function otherSubscription(selectedOwner, reference, customerId = "synthetic_customer") {
+  const scenario = input();
+  for (const row of [scenario, ...scenario.records, ...scenario.smsRecords]) {
+    row.scope.subscriptionKey = "other_subscription";
+    row.scope.accountKey = selectedOwner.crmAccountId;
+    row.scope.configurationVersion = selectedOwner.configurationVersion;
+  }
+  scenario.records[0].callKey = "other_call";
+  scenario.smsRecords[0].messageKey = "other_sms";
+  const batch = month(scenario, selectedOwner, customerId);
+  batch.mapping.subscriptionReference = reference;
+  batch.snapshot.billing.subscription.referenceId = reference;
+  batch.snapshot.billing.subscriptionPages[0].items[0].referenceId = reference;
+  return batch;
+}
+
+test("overlapping service or reference cannot acquire a fresh allowance through another subscription ID", t => {
+  const { db, reviewMonth } = setup(t);
+  const original = month();
+  assert.equal(reviewMonth(original).uniqueItems, 2);
+  const sameReference = original.mapping.subscriptionReference;
+  const differentDeal = { ...owner, crmDealId: "10000002", deploymentId: "other_deployment" };
+  for (const [selected, reference] of [
+    [owner, sameReference],
+    [{ ...owner, configurationVersion: "updated", deploymentId: "changed" }, "different_reference"],
+    [{ ...owner, crmDealId: "10000002" }, "different_reference"],
+    [differentDeal, sameReference],
+    [differentDeal, "different_reference"],
+  ]) {
+    const ledger = createMonthlyUsageLedger(db, selected);
+    hold(ledger.reviewMonth(otherSubscription(selected, reference)), "subscription_replacement_unverified");
+  }
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM usage_months").get().n, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM usage_history").get().n, 2);
+  assert.equal(reviewMonth(original).added, 0);
+  const secondLocation = { ...differentDeal, locationKey: "second_location" };
+  const separate = createMonthlyUsageLedger(db, secondLocation);
+  assert.equal(separate.reviewMonth(otherSubscription(secondLocation, "separate_reference")).added, 2);
+});
+
+test("foreign companies, missing history, duplicate exact links and reused invoice keys are held", t => {
+  const { db, reviewMonth, observeInvoice } = setup(t);
+  const other = { ...owner, clientId: "other_company", crmDealId: "10000003", deploymentId: "other_deployment" };
+  assert.throws(() => createMonthlyUsageLedger(db, { ...owner, billingMode: "live" }), TypeError);
+  const missing = month();
+  missing.mapping.effectiveFrom = new Date(january.startMs + 1).toISOString();
+  hold(reviewMonth(missing), "historical_link_unresolved");
+  const duplicate = month();
+  const page = duplicate.snapshot.billing.subscriptionPages[0];
+  page.items.push({ ...page.items[0] });
+  hold(reviewMonth(duplicate), "reference_not_unique");
+  assert.equal(reviewMonth(month()).uniqueItems, 2);
+  const foreign = createMonthlyUsageLedger(db, other);
+  hold(foreign.reviewMonth(month(input(), other)), "customer_owner_conflict");
+  hold(foreign.reviewMonth(month(input(), other, "other_customer")), "month_binding_conflict");
+  const recorded = invoice(1, "invoiced", "first");
+  assert.equal(observeInvoice(recorded).state, "invoiced");
+  hold(observeInvoice({ ...recorded, scope: other }), "invoice_scope_conflict");
+  hold(foreign.observeInvoice({ ...recorded, scope: other }), "invoice_usage_unverified");
+  hold(observeInvoice({ ...recorded, kind: "sms", sourceKey: "synthetic_message" }), "provider_usage_already_bound");
+  const secondOwner = { ...other, crmAccountId: "other_account" };
+  const second = createMonthlyUsageLedger(db, secondOwner);
+  const batch = otherSubscription(secondOwner, "other_reference", "other_customer");
+  const originalSession = batch.snapshot.voice.sessions[0].sessionKey;
+  batch.snapshot.voice.sessions[0].sessionKey = month().snapshot.voice.sessions[0].sessionKey;
+  hold(second.reviewMonth(batch), "session_owner_conflict");
+  batch.snapshot.voice.sessions[0].sessionKey = originalSession;
+  assert.equal(second.reviewMonth(batch).added, 2);
+  assert.equal(reviewMonth({ ...month(), observedAtMs: recorded.observedAtMs }).added, 0);
+  hold(second.observeInvoice({ ...recorded, scope: secondOwner, subscriptionKey: "other_subscription",
+    sourceKey: "other_call", providerUsageKey: "other_provider_usage" }), "invoice_already_bound");
+});
+
+test("a prior ledger missing location ownership is preserved for reconciliation", t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec("CREATE TABLE allowance_owners (month TEXT PRIMARY KEY) STRICT");
+  db.exec("INSERT INTO allowance_owners VALUES ('legacy')");
+  assert.throws(() => createMonthlyUsageLedger(db, owner), /independent ownership reconciliation/);
+  assert.equal(db.prepare("SELECT month FROM allowance_owners").get().month, "legacy");
+  assert.deepEqual(db.prepare("PRAGMA table_info(usage_months)").all(), []);
+});
+
+test("invalid snapshots and contradictory lost acknowledgments cannot change local history", t => {
+  const { db, reviewMonth, observeInvoice } = setup(t);
+  const damaged = month();
+  damaged.scenario.scenarioBasis = "live";
+  hold(reviewMonth(damaged), "usage_snapshot_invalid");
+  hold(reviewMonth(null), "usage_snapshot_invalid");
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM usage_months").get().count, 0);
+  reviewMonth(month());
+  hold(observeInvoice(null), "invoice_observation_invalid");
+  for (const patch of [{ complete: true }, { providerUsageKey: "provider" },
+    { exactMatches: 1 }, { invoiceKey: "provider" }, { readback: "independent" }]) {
+    hold(observeInvoice({ ...invoice(1, "lost_response"), ...patch }), "invoice_readback_required");
+  }
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM invoice_history").get().count, 0);
+});
+
+test("monthly voice totals aggregate distinct AI intervals before any rounding, excluding the human handoff", t => {
+  const { reviewMonth } = setup(t);
+  const scenario = input({ plan: "Launch", voiceMinutes: 50, smsSegments: 0 });
+  scenario.smsRecords = [];
+  scenario.records.push(call("fraction_a", 23456), call("fraction_b", 36544, january.startMs + 90000));
+  const batch = month(scenario);
+  const a = batch.snapshot.voice.sessions[1];
+  a.handoffAtMs = a.closedAtMs;
+  a.closedAtMs += 1000;
+  a.supplierSeconds = 25;
+  a.carrierEndedAtMs = a.closedAtMs + 600_000;
+  batch.snapshot.voice.sessions.push(structuredClone(a));
+  batch.scenario.records.push(structuredClone(scenario.records[1]));
+  const result = reviewMonth(batch);
+  noncharging(result);
+  assert.equal(result.uniqueItems, 3);
+  assert.deepEqual(result.monthlyVoice, { durationMs: 51 * 60_000, minutes: 51,
+    excessMinutes: 1, basePlusVoiceMinor: 10_037, warning: "allowance_exceeded" });
+  assert.equal(result.allowanceScenario.voice.overageMinor, null);
+  assert.ok(result.holds.includes("fractional_voice_rounding_unresolved"));
+});
+
+test("a fractional month is retained for review without a monetary assumption", t => {
+  const { reviewMonth } = setup(t);
+  const scenario = input({ plan: "Launch" });
+  scenario.records.push(call("fraction", 1));
+  const batch = month(scenario);
+  const result = reviewMonth(batch);
+  noncharging(result);
+  assert.equal(result.status, "reconciliation_required");
+  assert.equal(result.monthlyVoice.durationMs, 100 * 60_000 + 1);
+  assert.equal(result.monthlyVoice.minutes, null);
+  assert.equal(result.monthlyVoice.warning, "allowance_exceeded");
+  assert.equal(result.monthlyVoice.basePlusVoiceMinor, null);
+  assert.equal(reviewMonth(batch).added, 0);
+});
+
+test("demo, pilot, missing activation and changed historical mappings cannot claim a paid session", t => {
+  const { db, reviewMonth } = setup(t);
+  for (const patch of [{ engagementType: "sales_demo" }, { engagementType: "free_test" },
+    { origin: "pilot" }, { activationReference: null }, { subscriptionKey: "another" },
+    { scope: { ...owner, locationKey: "second" } }, { termsVersion: "other" },
+    { policyReviewVersion: "other" }, { startedAtMs: january.startMs + 1 },
+    { acceptedAtMs: january.startMs + 1 }]) {
+    const batch = month();
+    Object.assign(batch.snapshot.service, patch);
+    hold(reviewMonth(batch), "paid_service_unverified");
+  }
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM usage_months").get().count, 0);
+  const batch = month();
+  batch.snapshot.service.origin = "reviewed_free_test";
+  assert.equal(reviewMonth(batch).added, 2);
+  batch.mapping.evidenceReference = "other_history";
+  hold(reviewMonth(batch), "month_binding_conflict");
+});
+
+test("require independent final usage, orderly clocks, original company and exact session evidence", t => {
+  const { reviewMonth, db } = setup(t);
+  for (const [patch, reason] of [
+    [{ engagementType: "free_test" }, "session_scope_conflict"],
+    [{ engagementType: "sales_demo" }, "session_scope_conflict"],
+    [{ activationReference: "unapproved" }, "session_scope_conflict"],
+    [{ scope: { ...owner, locationKey: "foreign" } }, "session_scope_conflict"],
+    [{ subscriptionKey: "another" }, "session_scope_conflict"],
+    [{ finalUsageVerified: false }, "session_usage_unverified"],
+    [{ supplierSeconds: null }, "session_usage_unverified"],
+    [{ closedAtMs: null }, "connection_time_unverified"],
+    [{ noticeCompletedAtMs: null }, "connection_time_unverified"],
+    [{ consentAtMs: january.startMs - 3000 }, "connection_time_unverified"],
+    [{ consentAtMs: january.startMs + 1 }, "connection_time_unverified"],
+    [{ carrierEndedAtMs: january.endMs }, "connection_time_unverified"],
+    [{ connectedAtMs: january.startMs - 10_000 }, "connection_time_unverified"],
+    [{ connectedAtMs: january.startMs + 1 }, "connection_time_conflict"],
+    [{ handoffAtMs: january.startMs + 100 }, "connection_time_conflict"],
+  ]) {
+    const batch = month();
+    Object.assign(batch.snapshot.voice.sessions[0], patch);
+    hold(reviewMonth(batch), reason);
+  }
+  for (const patch of [{ complete: false }, { scope: { ...owner, clientId: "other" } },
+    { revision: "f".repeat(64) }, { subscriptionKey: "foreign" }]) {
+    const batch = month();
+    Object.assign(batch.snapshot.voice, patch);
+    hold(reviewMonth(batch), "session_snapshot_unverified");
+  }
+  const missing = month();
+  missing.snapshot.voice.sessions = [];
+  hold(reviewMonth(missing), "session_usage_unverified");
+  const conflict = month();
+  const first = conflict.snapshot.voice.sessions[0];
+  conflict.snapshot.voice.sessions.push({ ...first, supplierSeconds: first.supplierSeconds + 1 });
+  hold(reviewMonth(conflict), "session_link_conflict");
+  conflict.snapshot.voice.sessions[1].callKey = "unmatched";
+  hold(reviewMonth(conflict), "session_unmatched");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM session_owners").get().n, 0);
+});
+
+test("one session cannot acquire a second call identity or change during a correction after restart", t => {
+  const reopen = persistentLedger(t);
+  const original = month();
+  assert.equal(reopen().reviewMonth(original).added, 2);
+  const extra = input();
+  extra.records.push(call("another_leg", 60_000));
+  extra.snapshot.revision = "e".repeat(64);
+  const changed = month(extra);
+  changed.snapshot.voice.sessions[1].sessionKey = changed.snapshot.voice.sessions[0].sessionKey;
+  hold(reopen().reviewMonth(changed), "session_owner_conflict");
+  const amendment = correction();
+  amendment.snapshot.voice.sessions[0].sessionKey = "another_session";
+  hold(reopen().reviewMonth(amendment), "session_owner_conflict");
+  assert.equal(reopen().reviewMonth(original).revisionCount, 2);
+});
+
+test("concurrent access cannot report a duplicate while ownership is uncommitted", t => {
+  const directory = mkdtempSync(join(tmpdir(), "billing-lock-"));
+  const file = join(directory, "ledger.sqlite");
+  const first = new DatabaseSync(file);
+  const second = new DatabaseSync(file);
+  t.after(() => { first.close(); second.close(); unlinkSync(file); rmdirSync(directory); });
+  const ledger = createMonthlyUsageLedger(first, owner);
+  const observer = createMonthlyUsageLedger(second, owner);
+  first.exec("BEGIN IMMEDIATE");
+  hold(observer.reviewMonth(month()), "ledger_busy");
+  first.exec("ROLLBACK");
+  assert.equal(ledger.reviewMonth(month()).added, 2);
+  assert.equal(observer.reviewMonth(month()).added, 0);
+});

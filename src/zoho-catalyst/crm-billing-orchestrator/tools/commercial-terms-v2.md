@@ -146,7 +146,52 @@ Before any future submission or correction executor is allowed:
 No endpoint, status mapping, settlement policy or paid authority is introduced by
 this qualification note. Existing native and commercial holds remain unchanged.
 
+## Offline paid review and monthly history
+
+[Paid eligibility](paid-eligibility.js) compares synthetic Development and TEST
+snapshots. Direct approval and completed free-test review have distinct evidence
+and attribution. Both require a separate paid acceptance. A changed proposal
+changes its fingerprint while preserving the Deal operation key. An ambiguous
+prior attempt, stale subscription search, pending delivery or unresolved receiver
+state keeps the review on hold. The sync-only case reuses the gateway's four
+[independent comparisons](../../billing-webhook-gateway/tools/reconcile-sync-only.js)
+in sequence, including the first insert and its physical row readback.
+`eligible_for_review` grants no conversion, activation or billing authority.
+
+[Monthly usage](monthly-usage-ledger.js) accepts only synthetic evidence with an
+explicit paid activation, historical company, location, configuration, terms,
+subscription and allowance period. Supply a dedicated local Node SQLite database
+and preserve it across reviews. Leave older ledgers missing location ownership
+intact for independent reconciliation. Keep databases and journals outside Git.
+
+- Bind one connected AI session to one logical call. Check notice and consent
+  before connection, carrier bounds, confirmed closure and final supplier usage.
+  The AI interval ends at the earlier of closure or the handoff boundary. It
+  excludes ringing, notice, downstream transfer time and supplier rounding.
+- Sum distinct milliseconds once. `monthlyVoice.warning` identifies a reached or
+  exceeded allowance locally. No message is queued. `basePlusVoiceMinor` is a
+  monthly, whole-aggregate illustration excluding tax, setup and SMS. Fractional
+  aggregate minutes retain raw duration and withhold that amount. The original
+  per-call preview and its unresolved policy holds remain unchanged.
+- Review late usage in its original period. Reconcile corrections against the
+  prior revision. An uncertain response requires independent evidence. A void
+  holds all linked lines until every replacement matches one invoice. A replay
+  never requests a submission. The ledger stores local observations only.
+
+Zoho documents [automatic initial invoicing for metered billing](https://www.zoho.com/us/billing/help/settings/preferences/metered-billing.html)
+and [usage billing triggered by subscription changes](https://www.zoho.com/us/billing/help/sales/subscriptions/usage-billing.html).
+Verify organization eligibility, receiver isolation, first-invoice delivery,
+renewal, correction, cancellation and Books effects independently before any
+separately authorized native exercise. Keep provider actions disabled.
+
 ## Verification and next integration gate
+
+For a local smoke test from `functions/crm_billing_orchestrator`, run
+`node --test test/paid-eligibility.test.js test/monthly-usage-ledger.test.js`
+with Node 24. Check that demo and pilot records stay held, repeated snapshots
+add zero usage after reopening, cross-company links fail, and lost-response and
+void scenarios retain their holds. Every case leaves payment and posting disabled.
+To roll back, stop using the offline tools and preserve the private history.
 
 Run the commercial-v2, usage-preview-v2 and existing usage-preview tests, then
 the function's `npm run ci` and repository canonical verifier. All fixtures use
