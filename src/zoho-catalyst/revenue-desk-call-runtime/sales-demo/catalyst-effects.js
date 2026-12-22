@@ -23,7 +23,7 @@ const VISIT_PROGRESS = ['prepared', 'assigned'];
 const WORKER_REPLIES = new Set(['terminal_answer', 'terminal_start', 'monitor_answer', 'monitor_start']);
 const WORKER_PROGRESS = new Set(['terminal_worker', 'terminal_pickup', 'monitor_worker', ...WORKER_REPLIES]);
 const MONITOR_FACTS = new Set(['monitor_leg', 'monitor_hangup']);
-const PROGRESS = new Set([...CALL_PROGRESS, ...MAIL_PROGRESS, ...VISIT_PROGRESS, 'blocked', 'disconnect', ...MONITOR_FACTS,
+const PROGRESS = new Set([...CALL_PROGRESS, ...MAIL_PROGRESS, ...VISIT_PROGRESS, 'direct_event', 'blocked', 'disconnect', ...MONITOR_FACTS,
   ...WORKER_PROGRESS]);
 const COMMAND_FIELDS = ['visitKey', 'legRef', 'binding', 'owner'];
 const ANSWER_KEYS = ['visit', 'identity', 'release', 'revision', 'eventId', 'eventDigest', 'binding'];
