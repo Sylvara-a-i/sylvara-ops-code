@@ -3,7 +3,7 @@
 const { isDeepStrictEqual: same } = require('node:util');
 const { check } = require('./ledger');
 const { exact, companyPattern, line } = require('./evidence');
-const { isAliasEffects } = require('./catalyst-effects');
+const { bindMailRole } = require('./direct-mail-roles');
 const { notification, notifyStored, submissionEvidence, inboxObservation,
   verifyMailResult, verifyMailInbox, projectAlias } = require('./notifications');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
@@ -41,25 +41,15 @@ function confirmedRequest(plan, row, keySecret) {
  * configuration, corrected callback and terminal evidence, including Stop.
  * No selector, grant or delivery mode comes from a webhook or display.
  */
-function createDirectDelivery(settings = {}) {
+function createDirectDelivery(settings = {}, dependencies) {
   if (settings.enabled !== true) return undefined;
-  const { effects, keySecret, mailFrom, qaMailbox, now, timeoutMs, confirmCurrent, submit,
-    authenticateArrival, readInbox, mode = 'alias' } = settings;
-  const roles = ['submit', 'authenticateArrival', 'readInbox'].filter(name => Object.hasOwn(settings, name));
-  check(Reflect.ownKeys(settings).length === Object.keys(settings).length);
-  exact(settings, ['enabled', 'effects', 'keySecret', 'mailFrom', 'qaMailbox', 'now', 'timeoutMs',
-    'confirmCurrent', ...roles, ...(Object.hasOwn(settings, 'mode') ? ['mode'] : [])]);
+  const { effects, keySecret, mailFrom, qaMailbox, now, timeoutMs, confirmCurrent, mode = 'alias' } = settings;
   const alias = mode === 'alias';
-  const pins = Object.entries(settings);
-  check((alias || mode === 'dedicated') && roles.length <= 1 && roles.every(name => typeof settings[name] === 'function')
-    && (!authenticateArrival || (alias && isAliasEffects(effects, true)))
-    && (!submit || typeof effects?.claimNotification === 'function')
-    && (!readInbox || (!alias && typeof effects?.reserveInboxCheck === 'function'))
-    && (roles.length || isAliasEffects(effects, false))
-    && typeof keySecret === 'string' && keySecret.length >= 32
+  check(typeof keySecret === 'string' && keySecret.length >= 32
     && typeof mailFrom === 'string' && typeof qaMailbox === 'string'
     && mailFrom.toLowerCase() !== qaMailbox.toLowerCase() && typeof confirmCurrent === 'function'
     && typeof now === 'function' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
+  const { submit, authenticateArrival, readInbox, requireNoSubmission, current } = bindMailRole(settings, dependencies);
   const config = Object.freeze({ effects, keySecret, mailFrom, qaMailbox, submit, readInbox, now, timeoutMs });
   const seal = (...values) => keyedDigest(keySecret, 'direct-demo-delivery/1', values);
   const inboxDigest = ({ winner, messageKey, inboxRef, receivedAt }) =>
@@ -85,10 +75,9 @@ function createDirectDelivery(settings = {}) {
     const original = JSON.stringify([plan, row]);
     let previous = hangupAt;
     function active() {
-      signal.throwIfAborted();
+      current(signal, route);
       const at = now();
-      check(pins.every(([name, value]) => settings[name] === value)
-        && Number.isSafeInteger(at) && at >= previous && at < expiresAt
+      check(Number.isSafeInteger(at) && at >= previous && at < expiresAt
         && JSON.stringify([plan, row]) === original);
       previous = at;
       return at;
@@ -137,12 +126,18 @@ function createDirectDelivery(settings = {}) {
     }
     // A definitive rejection can overtake a pending snapshot. Recheck it
     // before accepting a receipt or exposing it on an independent display.
-    async function confirmReceipt() {
-      active();
-      if (result === null) check(same(snapshot, await progress.loadMail(callKey)));
+    async function confirmReceipt(expectedInbox = inbox) {
       await confirm();
+      check(await effects.verifyNotification(claimed) === claim.winner);
+      active();
+      check(same({ ...snapshot, inbox: expectedInbox }, await progress.loadMail(callKey)));
+      active();
+      // A sealed submission can survive an interrupted result checkpoint.
+      // Its opaque digest cannot distinguish rejection from acceptance.
+      if (result === null) await requireNoSubmission(operationKey);
+      active();
     }
-    if (delivery.sylvaraObservedAt || delivery.receivedAt) await confirmReceipt();
+    if (claimed && (result === null || delivery.sylvaraObservedAt || delivery.receivedAt)) await confirmReceipt();
     else await confirm();
     return action({ plan, row, request, packet, delivery, claimed, progress, active, confirm, confirmReceipt, signal });
   }
@@ -193,13 +188,11 @@ function createDirectDelivery(settings = {}) {
       readInbox: (subject, context) => readInbox(subject, context, active) }, slot);
     const inbox = { winner, messageKey, ...observation };
     await confirmReceipt();
-    check(await effects.verifyNotification(claimed) === winner);
-    await confirm();
     await effects.commit('inbox', operationKey, inboxDigest(inbox), null, null, false, signal);
     await effects.verify('inbox', operationKey, inboxDigest(inbox));
-    await confirm();
+    await confirmReceipt();
     await progress.save(callKey, 'mail_inbox', inbox, undefined, signal);
-    await confirm();
+    await confirmReceipt(inbox);
     return inbox.receivedAt;
   }
 
@@ -208,23 +201,28 @@ function createDirectDelivery(settings = {}) {
     const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), controller.signal, ...(external ? [external] : [])]);
     try {
       return await bounded(async () => {
-        signal.throwIfAborted();
+        current(signal, plan.route);
         if (!arrival) return run(plan, row, signal, action);
         // Authenticate the raw, limited event before reading the request.
         const match = await authenticateArrival(arrival.raw, arrival.headers, signal);
-        return run(plan, row, signal, async ({ claimed, delivery, active, confirmReceipt }) => {
+        current(signal, plan.route);
+        check(typeof match === 'function');
+        const original = typeof row === 'function' ? await row(signal) : row;
+        current(signal, plan.route);
+        return run(plan, original, signal, async ({ claimed, delivery, active, confirmReceipt }) => {
           check(claimed && delivery.aliasOnly);
           const { observedAt } = match({ claimed: claimed.claimed, operationKey: claimed.operationKey,
             expiresAt: plan.route.expiresAt });
-          function current() {
+          function requireWindow() {
             const at = active();
             check(at >= observedAt && at - claimed.claimed <= 60000);
           }
-          current();
+          requireWindow();
           const saved = await effects.recordAliasArrival(claimed, claimed.winner, observedAt, signal,
-            async () => { await confirmReceipt(); current(); }, current);
+            async () => { await confirmReceipt(); requireWindow(); }, requireWindow);
           check(saved === observedAt && await effects.readAliasArrival(claimed, claimed.winner, signal) === observedAt);
           await confirmReceipt();
+          requireWindow();
           return observedAt;
         });
       }, timeoutMs);

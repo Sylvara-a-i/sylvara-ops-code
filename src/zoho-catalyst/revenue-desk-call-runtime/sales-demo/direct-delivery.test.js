@@ -3,15 +3,19 @@
 const assert = require('node:assert/strict');
 const { createHmac, randomBytes } = require('node:crypto');
 const test = require('node:test');
-const { demoEffects, mailboxSettings, company, NOW, keySecret, mailFrom, qaMailbox, finalNumber } = require('./demo-fixture');
+const { demoEffects, mailboxSettings, company, NOW, keySecret, mailFrom, qaMailbox, finalNumber,
+  qualifiedAlias, devOrigin } = require('./demo-fixture');
 const { createDirectDelivery } = require('./direct-delivery');
 const { takeAliasDispatch } = require('./notifications');
 const { createZohoMailAdapter } = require('./zoho-mail');
+const { createAliasEffects } = require('./catalyst-effects');
 const { authenticateAliasEvent } = require('./alias-event');
 const { renderTablet } = require('./development-tablet');
 const { preparePlan } = require('./evidence');
 const { intake } = require('./telnyx-intake');
 const { launchOperationKey, intakeDigest } = require('../launch-catch-handoff');
+
+const offline = Object.freeze({ offline: true });
 
 async function fixture(mode = 'alias', change = {}) {
   const db = demoEffects();
@@ -44,23 +48,26 @@ async function fixture(mode = 'alias', change = {}) {
       if (state.lost) throw new Error('Uncertain submission');
       return { operationKey, messageKey: packet.messageKey, status: state.rejected ? 'rejected' : 'accepted',
         receiptRef: 'synthetic-reply' };
-    }, ...changes });
+    }, ...changes }, offline);
   const receiver = () => createDirectDelivery({ ...config, effects: db.alias(true),
     authenticateArrival: (raw, rawHeaders) => authenticateAliasEvent({ raw, rawHeaders, secret: key,
-      from: mailFrom, to: qaMailbox, now: now() }) });
+      from: mailFrom, to: qaMailbox, now: now() }) }, offline);
   function receive(change = {}, valid = true) {
     const raw = Buffer.from(JSON.stringify({ fromAddress: mailFrom, toAddress: qaMailbox,
       receivedTime: now(), subject: 'Demo internal QA request ' + operationKey, ...change }));
     const signature = createHmac('sha256', valid ? key : randomBytes(32)).update(raw).digest('base64');
     return receiver().receive(plan, row, raw, ['x-hook-signature', signature]);
   }
-  function reconcile(readInbox) {
-    const audit = createZohoMailAdapter(mailboxSettings({ state, config }, true));
-    return createDirectDelivery({ ...config, effects: db.open(), readInbox: readInbox ?? audit.readInbox })
+  function dedicated(change = {}) {
+    const { projectId, orgId, inboxAccountId, inboxFolderId, audit } = mailboxSettings({ state, config }, true);
+    return { projectId, orgId, mailFrom, qaMailbox, inboxAccountId, inboxFolderId, audit, ...change };
+  }
+  function reconcile(changes = {}) {
+    return createDirectDelivery({ ...config, effects: db.open(), readInbox: dedicated(), ...changes })
       .observeInbox(plan, row);
   }
   const count = kind => [...db.rows.values()].filter(item => item.KIND === kind).length;
-  return { config, sender, read, receive, reconcile, db, row, plan, state, now, count };
+  return { config, sender, read, receive, reconcile, dedicated, db, row, plan, state, now, count };
 }
 
 test('the direct adapter is disabled by default and keeps its reader, sender and listener separate', async () => {
@@ -74,6 +81,85 @@ test('the direct adapter is disabled by default and keeps its reader, sender and
     { effects: db.open(), readInbox() {} }, { effects: db.alias(false), unknown: true }]) {
     assert.throws(() => createDirectDelivery({ ...config, ...invalid }));
   }
+});
+
+test('managed workers reject bare transport functions, even a valid unguarded Mail adapter', async () => {
+  const { db, config, state } = await fixture();
+  const { submit, readInbox } = createZohoMailAdapter(mailboxSettings({ state, config }, false));
+  for (const role of [{ submit }, { mode: 'dedicated', readInbox },
+    { authenticateArrival: () => () => ({ observedAt: NOW }), effects: db.alias(true) }]) {
+    assert.throws(() => createDirectDelivery({ ...config, effects: db.open(), ...role }));
+  }
+  assert.throws(() => createDirectDelivery({ ...config, effects: db.open(), submit,
+    mailFrom: 'sender@example.org' }, offline));
+  assert.throws(() => createDirectDelivery({ ...config, effects: createAliasEffects(db.options),
+    authenticateArrival() {} }, offline));
+  assert.equal(state.submitted.length, 0);
+  assert.equal(db.state.attempts.includes('notification'), false);
+});
+
+test('a mismatched dedicated reader cannot reserve a slot or start an inbox lookup', async () => {
+  const { plan, row, config, db, sender, dedicated, count } = await fixture('dedicated');
+  await sender().dispatch(plan, row);
+  let reads = 0;
+  const grant = dedicated();
+  grant.audit.fetch = () => { reads++; };
+  const build = readInbox => createDirectDelivery({ ...config, effects: db.open(), readInbox });
+  for (const patch of [{ projectId: '102' }, { mailFrom: 'other@example.invalid' },
+    { qaMailbox: 'other@example.invalid' }, { inboxFolderId: '501' }, { inboxAccountId: '201' }]) {
+    assert.throws(() => build({ ...grant, ...patch }));
+  }
+  const observer = build(grant);
+  grant.audit.address = 'other@example.invalid';
+  await assert.rejects(observer.observeInbox(plan, row));
+  assert.equal(reads, 0);
+  assert.equal(count('inbox_check'), 0);
+});
+
+test('only the current reviewed alias on this project can authenticate before loading the request', async () => {
+  const { plan, row, config, db, sender, count, state } = await fixture();
+  await sender().dispatch(plan, row);
+  let loaded = 0;
+  async function listener(recipient) {
+    const { qualification, query, read, candidate } = await qualifiedAlias(recipient);
+    const auditor = { config: db.options.auditor.config, zcql: () => ({ executeZCQLQuery(sql) {
+      assert.equal(sql, query);
+      return read();
+    } }) };
+    const authenticateArrival = { qualification, auditor, separateKeys: [randomBytes(32)] };
+    const settings = { ...config, origin: devOrigin, effects: db.alias(true), authenticateArrival };
+    const worker = createDirectDelivery(settings);
+    const raw = Buffer.from(JSON.stringify({ fromAddress: mailFrom, toAddress: recipient,
+      subject: 'Demo internal QA request ' + row.operationKey, receivedTime: state.at }));
+    const signature = createHmac('sha256', candidate.signingKey).update(raw).digest('base64');
+    const receive = (host = new URL(devOrigin).host, project = '101') => worker.receive(plan,
+      async signal => { signal.throwIfAborted(); loaded++; return row; }, raw,
+      ['host', host, 'x-zc-projectid', project, 'x-zc-environment', 'Development',
+        'content-type', 'application/json', 'x-hook-signature', signature]);
+    return { settings, qualification, receive };
+  }
+  const other = await listener('other@example.invalid');
+  await assert.rejects(other.receive());
+  const { settings, qualification, receive } = await listener(qaMailbox);
+  assert.throws(() => createDirectDelivery({ ...settings, origin: 'https://other.development.catalystserverless.com' }));
+  await assert.rejects(receive('other.development.catalystserverless.com'));
+  await assert.rejects(receive(undefined, '102'));
+  const { auditor } = settings.authenticateArrival;
+  const original = auditor.zcql;
+  auditor.zcql = () => original();
+  await assert.rejects(receive());
+  auditor.zcql = original;
+  assert.equal(loaded, 0);
+  let checks = 0;
+  db.state.onNotificationRead = () => {
+    if (++checks === 2) qualification.observedRuleDigest = 'a'.repeat(64);
+  };
+  await assert.rejects(receive());
+  assert.equal(count('alias_arrival'), 0);
+  assert.equal(loaded, 1);
+  qualification.observedRuleDigest = qualification.binding.ruleDigest;
+  assert.equal(await receive(), state.at);
+  assert.equal(count('alias_arrival'), 1);
 });
 
 test('two overlapping workers, lost insert replies, signed alias arrival and cold projection stay on the assigned visit', async () => {
@@ -160,6 +246,47 @@ test('an alias receipt cannot silently overtake a changing submission checkpoint
   db.state.onProgressBatch = () => db.rows.set(key, result);
   await assert.rejects(read()(plan, row));
   assert.equal((await read()(plan, row)).delivery.status, 'accepted');
+});
+
+test('a sealed submission without its classification cannot release an arrival or new attempt', async () => {
+  const { sender, read, plan, row, state, receive, db, count } = await fixture();
+  state.rejected = true;
+  await sender().dispatch(plan, row);
+  const [key] = [...db.rows].filter(([, value]) => value.KIND === 'call_progress').at(-1);
+  db.rows.delete(key);
+  assert.equal(count('submission'), 1);
+  await assert.rejects(receive());
+  await assert.rejects(read()(plan, row));
+  await assert.rejects(sender().dispatch(plan, row));
+  assert.equal(count('alias_arrival'), 0);
+  assert.equal(state.submitted.length, 1);
+});
+
+test('a definitive rejection during the final visit check prevents alias and dedicated receipt disclosure', async () => {
+  for (const mode of ['alias', 'dedicated']) {
+    const { sender, read, plan, row, state, receive, reconcile, db, count } = await fixture(mode);
+    state.rejected = true;
+    await sender().dispatch(plan, row);
+    // Hold the genuine winning submission and result until the last check.
+    const prior = [...db.rows].slice(-2);
+    for (const [key] of prior) db.rows.delete(key);
+    assert.equal(count('submission'), 0);
+    if (mode === 'alias') await receive();
+    else state.arrived = ++state.at;
+    let calls = 0, restored = false;
+    async function confirmCurrent() {
+      if (mode === 'alias' ? ++calls === 2 : count('call_progress') === 2) {
+        for (const [key, record] of prior) db.rows.set(key, record);
+        restored = true;
+      }
+      return true;
+    }
+    if (mode === 'alias') await assert.rejects(read({ confirmCurrent })(plan, row));
+    else await assert.rejects(reconcile({ confirmCurrent }));
+    assert.equal(restored, true);
+    await assert.rejects(read()(plan, row));
+    assert.equal(state.submitted.length, 1);
+  }
 });
 
 test('an interrupted result write leaves a recoverable pending claim without a new send right', async () => {

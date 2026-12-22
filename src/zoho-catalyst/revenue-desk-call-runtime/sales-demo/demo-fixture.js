@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createHash, randomBytes } = require('node:crypto');
+const { createHash, createHmac, randomBytes, randomUUID } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { createDemo } = require('./index');
 const { createCatalystEffects, createAliasEffects, createAssignmentEffects } = require('./catalyst-effects');
@@ -13,6 +13,7 @@ const { signature, NOW } = require('../functions/revenue_desk_call_gateway/test/
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 
 const origin = 'https://demo.example.invalid';
+const devOrigin = 'https://demo.development.catalystserverless.com';
 const keySecret = 'synthetic-demo-fixture-storage-only';
 const eventSecret = 'synthetic-demo-fixture-correlation-only';
 const verificationKey = 'synthetic-demo-fixture-webhook-only';
@@ -286,5 +287,49 @@ function mailboxSettings(f, readerOnly) {
     ...mailTarget, inboxAccountId: '200', inboxFolderId: '500', now: f.config.now };
 }
 
+// Run the actual signed challenge before the receipt callback. Only the
+// synthetic registration, key reader and provider storage are supplied here.
+async function qualifiedAlias(recipient = qaMailbox) {
+  const { createAliasChallenge, challengeReference, reviewDigest } = require('./alias-challenge');
+  const { Readable } = require('node:stream');
+  const digest = (...args) => createHash('sha256').update(JSON.stringify(args)).digest('hex');
+  const binding = { origin: devOrigin, projectId: '101', enrollmentId: digest('enrollment'),
+    challengeId: digest('challenge'), ruleDigest: digest('rule'), opensAt: NOW - 60000, expiresAt: NOW };
+  const source = { ROWID: '1', OWNER: randomUUID(), CONTENT: randomBytes(384).toString('base64url'),
+    OPERATION_KEY: digest('demo-mail-registration/1', '101', binding.enrollmentId) };
+  const operation = digest('demo-mail-challenge/1', '101', binding.enrollmentId);
+  const candidate = { signingKey: randomBytes(32), proofKey: randomBytes(32), mailFrom, qaMailbox: recipient };
+  binding.enrollmentDigest = reviewDigest(binding, source, candidate);
+  const rows = [source], keys = [];
+  const qualification = { binding, observedRuleDigest: binding.ruleDigest,
+    challengeReceivedTime: String(NOW - 500), async readCandidate(signal) {
+    signal.throwIfAborted();
+    const signingKey = Buffer.from(candidate.signingKey), proofKey = Buffer.from(candidate.proofKey);
+    keys.push(signingKey, proofKey);
+    return { ...candidate, signingKey, proofKey };
+  } };
+  const query = "SELECT * FROM DemoMailEnrollmentV1 WHERE OPERATION_KEY = '" + source.OPERATION_KEY
+    + "' OR OPERATION_KEY = '" + operation + "' LIMIT 3";
+  const read = () => rows.map(row => ({ DemoMailEnrollmentV1: { ...row } }));
+  const challenge = createAliasChallenge({ settings: { enabled: true, binding, timeoutMs: 4500,
+    env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' } }, version: '24.22.1', ready: () => true,
+    now: () => NOW - 1, readCandidate: qualification.readCandidate, initialize: () => ({
+      config: { projectId: '101', environment: 'Development' },
+      credential: { strictScope: true, getCurrentUser: () => 'admin' },
+      zcql: () => ({ executeZCQLQuery(sql) { assert.equal(sql, query); return read(); } }),
+    }), async insert(_, row) { rows.push({ ...row, ROWID: '2' }); return 'success'; } });
+  const raw = Buffer.from(JSON.stringify({ subject: 'Demo internal QA request ' + challengeReference(binding),
+    fromAddress: mailFrom, toAddress: recipient, receivedTime: NOW - 500 }));
+  const request = Object.assign(Readable.from([raw]), { method: 'POST', url: '/arrival', rawHeaders: [
+    'host', new URL(devOrigin).host, 'x-zc-projectid', '101', 'x-zc-environment', 'Development',
+    'content-type', 'application/json', 'x-hook-signature', createHmac('sha256', candidate.signingKey).update(raw).digest('base64'),
+  ] });
+  const response = { setHeader() {}, end() {} };
+  await challenge(request, response);
+  assert.equal(response.statusCode, 200);
+  return { qualification, rows, keys, candidate, query, read };
+}
+
 module.exports = { demoEffects, mailboxSettings, catalystSender, originalMail, mailTarget, fixture, complete, company, binding, empty, NOW,
+  qualifiedAlias, devOrigin,
   origin, rejected, headers, finalNumber, keySecret, qaMailbox, mailFrom };

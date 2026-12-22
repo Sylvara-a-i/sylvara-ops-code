@@ -73,6 +73,15 @@ function createCatalystEffects(options, insert = insertEffectOnce, requireWorker
 // receives a single insert capability. A narrowed copy of a command worker
 // must never stand in for either of these private roles.
 const aliasRoles = new WeakMap();
+const deliveryAudits = new WeakMap();
+
+// Keep the absence read on the exact independently bound store. A partial
+// copy of a worker cannot claim that a missing outcome was never written.
+function bindDeliveryAudit(store, keySecret, offline) {
+  const entry = deliveryAudits.get(store);
+  check(entry && entry.keySecret === keySecret && (!offline || entry.offline()));
+  return entry.requireNoSubmission;
+}
 
 function exactSettings(value, fields) {
   check(value && !types.isProxy(value) && Object.getPrototypeOf(value) === Object.prototype
@@ -723,13 +732,22 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
   const reads = { projectId, readAnsweredCall, readProgress, readProgressBatch, verifyNotification, requireUnclaimedRequest,
     readAliasArrival, verify: (kind, key, binding, report = null, evidence = null) =>
       commit(kind, key, binding, report, evidence, true) };
-  if (aliasOnly) return Object.freeze(reader ? reads : { ...reads, recordAliasArrival });
-  return Object.freeze({ ...reads, ...(typeof requireWorker === 'function' ? { readTerminalCommand } : {}),
-    commit, claimCommand, claimNotification, recordAliasArrival,
-    reserveInboxCheck: budget.reserveInboxCheck, readInboxClosed: budget.readInboxClosed,
-    recordAnswer, readAnswer, recordProgress, stopCall, stopReservedLeg, requireOpen, requireMonitor,
-    requirePendingCommand, requireStartReservation, requirePlaybackReservation, requireGatherReservation, requireAnswerReservation });
+  const store = aliasOnly ? Object.freeze(reader ? reads : { ...reads, recordAliasArrival })
+    : Object.freeze({ ...reads, ...(typeof requireWorker === 'function' ? { readTerminalCommand } : {}),
+      commit, claimCommand, claimNotification, recordAliasArrival,
+      reserveInboxCheck: budget.reserveInboxCheck, readInboxClosed: budget.readInboxClosed,
+      recordAnswer, readAnswer, recordProgress, stopCall, stopReservedLeg, requireOpen, requireMonitor,
+      requirePendingCommand, requireStartReservation, requirePlaybackReservation, requireGatherReservation, requireAnswerReservation });
+  deliveryAudits.set(store, { keySecret,
+    offline: () => (reader || insert !== insertEffectOnce)
+      && clients.every(client => !client.credential && !client.connections && !client.datastore),
+    async requireNoSubmission(operationKey) {
+      check(typeof operationKey === 'string' && /^demo_[a-f0-9]{64}$/.test(operationKey));
+      await requireAbsent([digest('operation', 'submission', operationKey)]);
+    },
+  });
+  return store;
 }
 
 module.exports = { createCatalystEffects, createAliasEffects, isAliasEffects, createAssignmentEffects, isAssignmentEffects,
-  createEffectReader, createEffectRows, EffectPending, TABLE };
+  createEffectReader, createEffectRows, bindDeliveryAudit, EffectPending, TABLE };

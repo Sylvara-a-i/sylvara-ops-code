@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createHash, createHmac, generateKeyPairSync, randomBytes, randomUUID, sign } = require('node:crypto');
+const { createHash, createHmac, generateKeyPairSync, randomBytes, sign } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { IncomingMessage } = require('node:http');
 const { PassThrough, Readable } = require('node:stream');
@@ -10,7 +10,7 @@ const { dirname, join } = require('node:path');
 const { readFileSync } = require('node:fs');
 const { compileFunction } = require('node:vm');
 const { demoEffects: cloud, mailboxSettings, catalystSender, mailTarget, fixture, company, keySecret, mailFrom, qaMailbox, NOW,
-  finalNumber, empty, origin } = require('./demo-fixture');
+  finalNumber, empty, origin, qualifiedAlias, devOrigin } = require('./demo-fixture');
 const { createZohoMailAdapter } = require('./zoho-mail');
 const { createDevelopmentMailSender } = require('./development-mail-transport');
 const { createDevelopmentReceiptReader, createDevelopmentAliasReceiver } = require('./development-receipt-reader');
@@ -18,7 +18,6 @@ const { createDevelopmentLinkedOperator, createDevelopmentResolvedOperator } = r
 const { createDevelopmentAliasHost } = require('./development-alias-host');
 const { hash } = require('./visit-journal');
 const { createAliasWebhook } = require('./alias-webhook');
-const { createAliasChallenge, challengeReference, reviewDigest } = require('./alias-challenge');
 const { createCatalystEffects, createAssignmentEffects, createEffectRows } = require('./catalyst-effects');
 const { createDevelopmentAssignment } = require('./development-assignment');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
@@ -42,7 +41,6 @@ function mailbox(f, readerOnly = false) {
   } };
 }
 
-const devOrigin = 'https://demo.development.catalystserverless.com';
 const voiceMount = '/server/demo_voice';
 
 async function setup(t, useMail = false, watchdog, catalyst) {
@@ -1655,47 +1653,6 @@ function aliasHost(fixture, receiver = false) {
   host.mail = { enabled: true, aliasOnly: true, readerOnly: true, environment: 'Development',
     dataCenter: 'US', mailFrom, qaMailbox, ...mailTarget };
   return host;
-}
-
-// Run the actual signed challenge before the receipt callback. Only the
-// synthetic registration, key reader and provider storage are supplied here.
-async function qualifiedAlias() {
-  const digest = (...args) => createHash('sha256').update(JSON.stringify(args)).digest('hex');
-  const binding = { origin: devOrigin, projectId: '101', enrollmentId: digest('enrollment'),
-    challengeId: digest('challenge'), ruleDigest: digest('rule'), opensAt: NOW - 60000, expiresAt: NOW };
-  const source = { ROWID: '1', OWNER: randomUUID(), CONTENT: randomBytes(384).toString('base64url'),
-    OPERATION_KEY: digest('demo-mail-registration/1', '101', binding.enrollmentId) };
-  const operation = digest('demo-mail-challenge/1', '101', binding.enrollmentId);
-  const candidate = { signingKey: randomBytes(32), proofKey: randomBytes(32), mailFrom, qaMailbox };
-  binding.enrollmentDigest = reviewDigest(binding, source, candidate);
-  const rows = [source], keys = [];
-  const qualification = { binding, observedRuleDigest: binding.ruleDigest,
-    challengeReceivedTime: String(NOW - 500), async readCandidate(signal) {
-    signal.throwIfAborted();
-    const signingKey = Buffer.from(candidate.signingKey), proofKey = Buffer.from(candidate.proofKey);
-    keys.push(signingKey, proofKey);
-    return { ...candidate, signingKey, proofKey };
-  } };
-  const query = "SELECT * FROM DemoMailEnrollmentV1 WHERE OPERATION_KEY = '" + source.OPERATION_KEY
-    + "' OR OPERATION_KEY = '" + operation + "' LIMIT 3";
-  const read = () => rows.map(row => ({ DemoMailEnrollmentV1: { ...row } }));
-  const challenge = createAliasChallenge({ settings: { enabled: true, binding, timeoutMs: 4500,
-    env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' } }, version: '24.22.1', ready: () => true,
-    now: () => NOW - 1, readCandidate: qualification.readCandidate, initialize: () => ({
-      config: { projectId: '101', environment: 'Development' },
-      credential: { strictScope: true, getCurrentUser: () => 'admin' },
-      zcql: () => ({ executeZCQLQuery(sql) { assert.equal(sql, query); return read(); } }),
-    }), async insert(_, row) { rows.push({ ...row, ROWID: '2' }); return 'success'; } });
-  const raw = Buffer.from(JSON.stringify({ subject: 'Demo internal QA request ' + challengeReference(binding),
-    fromAddress: mailFrom, toAddress: qaMailbox, receivedTime: NOW - 500 }));
-  const request = Object.assign(Readable.from([raw]), { method: 'POST', url: '/arrival', rawHeaders: [
-    'host', new URL(devOrigin).host, 'x-zc-projectid', '101', 'x-zc-environment', 'Development',
-    'content-type', 'application/json', 'x-hook-signature', createHmac('sha256', candidate.signingKey).update(raw).digest('base64'),
-  ] });
-  const response = { setHeader() {}, end() {} };
-  await challenge(request, response);
-  assert.equal(response.statusCode, 200);
-  return { qualification, rows, keys, candidate, query, read };
 }
 
 function aliasPost(fixture, reviewed = qualifiedAlias()) {
