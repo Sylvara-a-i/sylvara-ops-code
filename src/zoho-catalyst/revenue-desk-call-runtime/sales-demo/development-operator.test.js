@@ -1114,12 +1114,12 @@ function checkPath(page, label) {
   return match[1];
 }
 
-function requestControls(page) {
+function requestControls(page, linked) {
   assert.equal(page.statusCode, 200);
   const path = /data-manage="(\/server\/demo_operator\/manage\/[a-f0-9]{64})"/.exec(page.body)?.[1];
   const proof = /action="\/server\/demo_operator\/stop"><input type="hidden" name="proof" value="([a-f0-9]{64})"/.exec(page.body)?.[1];
   assert.ok(path && proof && page.body.includes('href="' + path + '">Manage visit</a>'));
-  assert.match(page.body, /Visit ends /);
+  assert.match(page.body, linked ? /Link expires / : /Visit ends /);
   return { path, proof };
 }
 
@@ -1127,9 +1127,9 @@ test('Request can confirm Stop but its old tab cannot manage, view or stop a rep
   for (const linked of [false, true]) {
     const s = linked ? await officeVisit() : setup();
     if (!linked) await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
-    const { path, proof } = requestControls(await s.visit('/request'));
+    const { path, proof } = requestControls(await s.visit('/request'), linked);
     const clean = await cleanLink(s);
-    assert.doesNotMatch((await s.visit(clean)).body, /data-manage|\/manage\/|Visit ends|Stop visit|<form/);
+    assert.doesNotMatch((await s.visit(clean)).body, /data-manage|\/manage\/|Visit ends|Link expires|Stop visit|<form/);
     assert.equal((await s.visit(path)).token, proof);
     assert.equal((await s.visit(path, { proof })).statusCode, 404);
     assert.equal((await s.visit(path.replace('/manage/', '/prepare/'))).statusCode, 409);
@@ -1157,7 +1157,7 @@ test('active navigation stays on the original visit even when a tab misses Stop 
     const s = linked ? await officeVisit() : setup();
     if (!linked) await s.visit('/start', { ...sample, proof: (await s.visit('/prepare')).token });
     const first = await s.visit('/request');
-    const { path, proof } = requestControls(first);
+    const { path, proof } = requestControls(first, linked);
     const controls = page => Object.fromEntries([...page.body.matchAll(/<a [^>]*href="([^"]+)"[^>]*>([^<]+)<\/a>/g)]
       .map(([, href, label]) => [label, href]));
     const menu = controls(first);
@@ -1207,7 +1207,7 @@ test('active navigation stays on the original visit even when a tab misses Stop 
 test('a waiting Request can reach Prepare after its telephone deadline without opening any result', async () => {
   const s = await officeVisit();
   s.readResult = () => s.waiting;
-  const { path, proof } = requestControls(await s.visit('/request'));
+  const { path, proof } = requestControls(await s.visit('/request'), true);
   let reads = 0;
   s.readResult = () => { reads++; };
   s.time = s.waiting.linkedUntil;
@@ -1320,7 +1320,7 @@ test('a linked alias update reopens stored evidence only and never confirms inde
     if (url === display) assert.doesNotMatch(page.body, /href=|<form|<button|<nav|data-return-to|Do not resend/);
     if (url === path) {
       const back = /data-return-to="([^"]+)"/.exec(page.body)[1];
-      assert.equal(back, requestControls(page).path);
+      assert.equal(back, requestControls(page, true).path);
       const prior = checks.length;
       const manage = await s.visit(back);
       assert.match(manage.body, /Stop visit/);
@@ -1491,7 +1491,7 @@ test('only a separate receipt POST can request an inbox lookup within the same l
   const received = await s.visit(path);
   assert.match(received.body, /Inbox receipt<\/dt><dd>Verified ·[\s\S]*Unconfirmed/);
   assert.doesNotMatch(received.body, /check-request|check-office|check-inbox/);
-  assert.ok(received.body.includes('data-return-to="' + requestControls(received).path + '"'));
+  assert.ok(received.body.includes('data-return-to="' + requestControls(received, true).path + '"'));
   assert.equal(reads.filter(Boolean).length, 1);
   const count = reads.length;
   for (const proof of [tag, receipt]) {

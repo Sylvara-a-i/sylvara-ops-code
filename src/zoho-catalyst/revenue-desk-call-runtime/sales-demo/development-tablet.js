@@ -377,10 +377,10 @@ function stopForm(base, proof) {
   return `<form method="post" action="${base}/stop">${proofField(proof)}<button class="stop" type="submit">Stop visit</button></form>`;
 }
 
-function configuration(visit, base, proof, end, requestUrl, setupMs) {
+function configuration(visit, base, proof, deadline, requestUrl, setupMs) {
   const excluded = excludedServices(visit.preset, visit.services);
   return `<section class="card"><div class="heading"><h2>Visit details</h2>
-    <span class="tag">Ends ${escape(time(end))}</span></div>
+    <span class="tag">${escape(deadline)}</span></div>
     ${facts([['Business', visit.companyName], ['Hours', visit.hours], ['Services', visit.services.join(', ')],
       ...(excluded ? [['Excluded services', excluded.join(', ') || 'None in this scenario']] : []),
       ['Service ZIP codes', visit.serviceArea.join(', ')], ...elapsed('Prepare to Start · server', setupMs)])}
@@ -589,6 +589,9 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
   const linked = ['request', 'display', 'operations'].includes(page)
     && (waitingStates.has(assignment) || ['linked', 'declined', 'no_consent'].includes(assignment));
   const visibleUntil = linked ? linkedUntil : end;
+  // The operator may still manage a visit after the phone link expires.
+  // On linked pages, show the same deadline used to clear the view.
+  const deadline = label => (visibleUntil < end ? 'Link expires' : label) + ' ' + time(visibleUntil);
   const active = instant(end) && instant(visibleUntil) && visibleUntil <= end && visibleUntil > now
     && !review && !['proof', 'sample'].includes(page);
   const business = review || (page === 'prepare' && !active && leadDefaults !== undefined);
@@ -628,13 +631,13 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
       + requestPanel(request, delivery, now, { example: true });
   } else if (page === 'operations') {
     body = introduction('Internal only', 'Operations', 'Only the current visit is shown.' + routing)
-      + (active ? `<div class="split">${configuration(visit, base, proof, end, pageUrl('request'), setupMs)}
+      + (active ? `<div class="split">${configuration(visit, base, proof, deadline('Ends'), pageUrl('request'), setupMs)}
           ${request ? deliveryPanel(delivery, now, { base, proof: officeProof, reviewProof, hangupAt }) : emptyRequest(assignment, true, pendingMs)}</div>`
         : `<section class="card"><h2>No active visit</h2><a href="${base}/prepare">Prepare a visit</a></section>`)
       + (refreshOnly ? '' : `<div class="actions"><a href="${pageUrl('proof')}">Storage proof</a>Historical test only</div>`);
   } else if (page === 'prepare') {
     body = active ? introduction('Active setup', visit.companyName, 'Stop this visit before changing its details.' + routing)
-      + configuration(visit, base, proof, end, pageUrl('request'))
+      + configuration(visit, base, proof, deadline('Ends'), pageUrl('request'))
       : prepare(base, proof, closed, leadDefaults, reviewPath, refreshOnly === true);
   } else if (active) {
     const link = typeof displayRef === 'string' && /^[0-9a-f]{64}$/.test(displayRef)
@@ -662,7 +665,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
     const controls = display ? '' : `<div class="actions">${assignmentUrl
         ? `<a class="button" href="${assignmentUrl}">Check assignment</a>` : ''}${assign}${service}${recheck?.control ?? ''}${link}${continueLead}
         <a href="${manage ?? base + '/prepare'}">Manage visit</a></div>
-        <div class="bar"><span class="tag">Visit ends ${escape(time(end))}</span>${stopForm(base, proof)}</div>`;
+        <div class="bar"><span class="tag">${escape(deadline('Visit ends'))}</span>${stopForm(base, proof)}</div>`;
     // A full result can push Stop and the receipt check below a tablet screen.
     // Move the original controls together without duplicating their proofs.
     body = introduction('Current visit', visit.companyName, (display ? 'Fictional details only.'

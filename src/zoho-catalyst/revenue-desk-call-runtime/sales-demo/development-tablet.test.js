@@ -830,6 +830,27 @@ test('missing or invalid elapsed time cannot reveal linked or unlinked private d
   }
 });
 
+test('operator shows the earlier test link deadline while the longer visit stays available to manage', () => {
+  const linkedUntil = now + 5000;
+  const early = /Link expires [^<]*12:00:05\s*PM\s*CST/;
+  const later = /12:01:12\s*PM\s*CST/;
+  for (const assignment of ['waiting', 'linked', 'end_reported', 'outcome_review', 'declined', 'no_consent']) {
+    const options = { linkedUntil, assignment, refreshOnly: true, request: assignment === 'linked' ? request : null };
+    for (const page of ['request', 'operations']) {
+      const html = render(page, options);
+      assert.ok(early.test(html), page + ' ' + assignment);
+      assert.ok(!later.test(html));
+      assert.ok(html.includes('Stop visit'));
+    }
+    assert.doesNotMatch(render('display', options), /Link expires|Visit ends|12:00:05|12:01:12/);
+  }
+  for (const html of [render('prepare'), render('request', { assignment: 'unassigned' }),
+    render('operations', { assignment: 'linked', linkedUntil: visit.expiresAt })]) {
+    assert.ok(later.test(html));
+    assert.doesNotMatch(html, /Link expires/);
+  }
+});
+
 test('linked views expire at the telephone deadline including page load time', () => {
   const linkedUntil = now + 5000;
   const { open } = browser();
@@ -868,7 +889,7 @@ test('Request expires to a manual visit check, discarding any pending assignment
     const options = { ...state, managePath };
     for (const hidden of [false, true]) {
       const tab = open('request', options);
-      assert.match(tab.html, /Visit ends [^<]*12:01:12/);
+      assert.match(tab.html, state.linkedUntil ? /Link expires [^<]*12:00:05/ : /Visit ends [^<]*12:01:12/);
       assert.match(tab.html, /action="\/server\/demo\/stop"><input type="hidden" name="proof" value="private-proof">/);
       assert.ok(tab.html.includes('href="' + basePath + managePath + '">Manage visit</a>'));
       if (hidden) {
@@ -885,7 +906,7 @@ test('Request expires to a manual visit check, discarding any pending assignment
       assert.equal(tab.body.children[1].href, basePath + managePath);
     }
     const clean = open('display', options);
-    assert.doesNotMatch(clean.html, /data-manage|\/manage\/|Visit ends|Stop visit|private-proof|<form|<a /);
+    assert.doesNotMatch(clean.html, /data-manage|\/manage\/|Visit ends|Link expires|Stop visit|private-proof|<form|<a /);
     clean.hide();
     clean.timers[0].fn();
     assert.equal(clean.body.children.length, 1);
@@ -1000,7 +1021,7 @@ test('a direct result keeps Stop and its read-only controls ahead of long reques
     const html = render('request', view);
     const panel = html.indexOf('<div class="eyebrow">Service request</div>');
     assert.ok(panel > 0);
-    for (const label of ['>Stop visit', '>Clean display', '>Manage visit', '>Visit ends']) {
+    for (const label of ['>Stop visit', '>Clean display', '>Manage visit', '>Link expires']) {
       assert.equal(html.split(label).length, 2, label);
       assert.ok(html.indexOf(label) < panel, label);
     }
