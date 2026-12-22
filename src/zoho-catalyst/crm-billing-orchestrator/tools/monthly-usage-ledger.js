@@ -1,0 +1,510 @@
+"use strict";
+
+const { createHash } = require("node:crypto");
+const { isDeepStrictEqual } = require("node:util");
+const { previewUsageAllowancePeriod } = require("./preview-usage-period");
+const { freeze } = require("./usage-allowance-scenario");
+const { validReviewOwner, validEntry, timestamp: time, evidenceKey: id } = require("./billing-review-scope");
+const { reconcileBillingLink } = require("../functions/crm_billing_orchestrator/lib/billing-link-reconciliation");
+
+const digest = (...parts) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+const disabled = { invoiceReview: "pending", postingCapability: false, paidExecutionEligible: false,
+  billingAuthority: false, automaticBilling: false, resubmit: false, billableMinutes: null, chargeMinor: null };
+
+class ReviewHold extends Error {}
+function requireEvidence(condition, reason) {
+  if (!condition) throw new ReviewHold(reason);
+}
+
+function held(reason) {
+  return freeze({ ...disabled, status: "reconciliation_required", holds: [reason] });
+}
+
+function reviewTransaction(db, operation) {
+  try {
+    db.exec("BEGIN IMMEDIATE");
+  } catch (error) {
+    // Another process may own this file. Never treat a lock as a duplicate.
+    if (error.code !== "ERR_SQLITE_ERROR" || ![5, 6].includes(error.errcode)) throw error;
+    return held("ledger_busy");
+  }
+  try {
+    const result = operation();
+    db.exec("COMMIT");
+    return freeze({ ...disabled, ...result });
+  } catch (error) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    if (!(error instanceof ReviewHold)) throw error;
+    return held(error.message);
+  }
+}
+
+function verifyMonth(scope, scenario, mapping, snapshot, preview, observedAtMs) {
+  const { startMs, endMs } = scenario.period;
+  requireEvidence(time(startMs) && time(endMs) && time(observedAtMs) && observedAtMs >= startMs
+    && isDeepStrictEqual(mapping?.allowancePeriod, scenario.period)
+    && mapping.policyReviewVersion === preview.policyReviewVersion, "original_period_or_terms_unverified");
+  const relationship = reconcileBillingLink({ scope, snapshot, attribution: { kind: "historical", mapping,
+    startedAt: new Date(startMs).toISOString(), endedAt: new Date(endMs).toISOString() } });
+  requireEvidence(relationship.status === "verified", relationship.holds[0]);
+  const link = relationship.link;
+  requireEvidence(isDeepStrictEqual(snapshot.crm.scope, scope)
+    && isDeepStrictEqual(snapshot.billing.scope, scope) && mapping.locationKey === scope.locationKey
+    && scenario.scope.accountKey === scope.crmAccountId
+    && scenario.scope.subscriptionKey === link.billingSubscriptionId
+    && scenario.scope.configurationVersion === scope.configurationVersion, "source_scope_conflict");
+  const service = snapshot.service;
+  requireEvidence(service?.engagementType === "paid_service" && isDeepStrictEqual(service.scope, scope)
+    && ["direct_paid", "reviewed_free_test"].includes(service.origin)
+    && service.subscriptionKey === link.billingSubscriptionId
+    && service.termsVersion === preview.commercialTermsVersion
+    && service.policyReviewVersion === mapping.policyReviewVersion
+    && id(service.activationReference) && service.activationReference === mapping.activationReference
+    && time(service.acceptedAtMs) && time(service.startedAtMs)
+    && service.acceptedAtMs <= service.startedAtMs && service.startedAtMs <= startMs,
+  "paid_service_unverified");
+  const { entry } = snapshot;
+  requireEvidence(validEntry(entry, scope, service.acceptedAtMs)
+    && entry.kind === service.origin && entry.evidenceKey === service.entryEvidenceKey,
+  "entry_evidence_invalid");
+  // A later cancellation does not erase a completed historical month. Never
+  // allocate a fresh allowance, split a call or guess a partial-period rate.
+  const { status, cancellationAtMs, termChangeAtMs } = snapshot.billing.subscription;
+  requireEvidence((status === "active" && cancellationAtMs === null)
+    || (status === "canceled" && time(cancellationAtMs) && cancellationAtMs >= endMs
+      && cancellationAtMs <= observedAtMs),
+  "cancellation_or_subscription_unresolved");
+  requireEvidence(termChangeAtMs === null || (time(termChangeAtMs)
+    && (termChangeAtMs <= startMs || termChangeAtMs >= endMs)), "mid_cycle_terms_review");
+  // Identity-only lists are sufficient. If a list includes lifecycle evidence
+  // it cannot contradict the independently read subscription detail.
+  for (const page of snapshot.billing.subscriptionPages) {
+    for (const item of page.items) {
+      if (item.referenceId !== mapping.subscriptionReference) continue;
+      requireEvidence(["status", "cancellationAtMs", "termChangeAtMs"].every(key =>
+        !Object.hasOwn(item, key) || item[key] === snapshot.billing.subscription[key]), "subscription_read_conflict");
+    }
+  }
+  // Preserve exact intervals even when the existing preview holds per-call
+  // fractions. No other missing or contradictory evidence can be set aside.
+  const holds = preview.allowanceScenario.holds.filter(h => h !== "fractional_voice_rounding_unresolved");
+  requireEvidence(!holds.length, holds[0]);
+  return link;
+}
+
+function sessionIndex(voice, scope, scenario, service) {
+  requireEvidence(voice?.complete === true && isDeepStrictEqual(voice.scope, scope)
+    && voice.activationReference === service.activationReference
+    && voice.subscriptionKey === service.subscriptionKey && voice.revision === scenario.snapshot.revision
+    && Array.isArray(voice.sessions) && voice.sessions.length <= 10000, "session_snapshot_unverified");
+  const sessions = new Map();
+  for (const session of voice.sessions) {
+    requireEvidence(id(session?.callKey) && id(session.sessionKey), "session_link_invalid");
+    requireEvidence(session.engagementType === "paid_service" && isDeepStrictEqual(session.scope, scope)
+      && session.activationReference === service.activationReference
+      && session.subscriptionKey === service.subscriptionKey, "session_scope_conflict");
+    const prior = sessions.get(session.callKey);
+    requireEvidence(!prior || isDeepStrictEqual(prior, session), "session_link_conflict");
+    sessions.set(session.callKey, session);
+  }
+  return sessions;
+}
+
+// The normalized session and carrier clocks corroborate one logical call.
+// Provider-rounded usage cannot substitute for either endpoint, extend a
+// call through human handoff or supply customer minutes.
+function verifySession(session, row, observedAtMs) {
+  requireEvidence(session && session.version === row.version && session.finalUsageVerified === true
+    && Number.isSafeInteger(session.supplierSeconds) && session.supplierSeconds > 0, "session_usage_unverified");
+  const { carrierConnectedAtMs, carrierEndedAtMs, noticeCompletedAtMs, consentAtMs,
+    connectedAtMs, closedAtMs, handoffAtMs } = session;
+  requireEvidence([carrierConnectedAtMs, carrierEndedAtMs, noticeCompletedAtMs,
+    consentAtMs, connectedAtMs, closedAtMs].every(time)
+    && carrierConnectedAtMs < noticeCompletedAtMs && noticeCompletedAtMs <= consentAtMs
+    && consentAtMs <= connectedAtMs && connectedAtMs < closedAtMs
+    && closedAtMs <= carrierEndedAtMs && carrierEndedAtMs <= observedAtMs
+    && (handoffAtMs === null || (time(handoffAtMs) && connectedAtMs < handoffAtMs
+      && handoffAtMs <= carrierEndedAtMs)), "connection_time_unverified");
+  const end = Math.min(closedAtMs, handoffAtMs ?? closedAtMs);
+  requireEvidence(row.startMs === connectedAtMs && row.endMs === end
+    && row.durationMs === end - connectedAtMs, "connection_time_conflict");
+  // Supplier session seconds can include setup and finalization. Allow
+  // whole-second precision but never accept a shorter conversation or
+  // more than the entire carrier interval as corroborating final usage.
+  requireEvidence(session.supplierSeconds >= Math.floor(row.durationMs / 1000)
+    && session.supplierSeconds <= Math.ceil((carrierEndedAtMs - carrierConnectedAtMs) / 1000),
+  "session_usage_conflict");
+  return digest(session.sessionKey, carrierConnectedAtMs, carrierEndedAtMs, noticeCompletedAtMs, consentAtMs,
+    connectedAtMs, closedAtMs, handoffAtMs, session.supplierSeconds);
+}
+
+function monthlyVoiceScenario(preview) {
+  const terms = preview.commercialTermsPreview;
+  const durationMs = preview.knownStartedCallDurationMsSubtotal;
+  const minutes = durationMs % 60_000 === 0 ? durationMs / 60_000 : null;
+  const excess = minutes === null ? null : Math.max(0, minutes - terms.includedVoiceMinutes);
+  const amount = excess === null || terms.basePeriodMonths !== 1 ? null
+    : BigInt(terms.baseChargeMinor) + BigInt(excess) * BigInt(terms.voiceOverageMinorPerMinute);
+  requireEvidence(amount === null || amount <= BigInt(Number.MAX_SAFE_INTEGER), "amount_exceeds_safe_integer");
+  // Limits are comparable in milliseconds without choosing any rounding rule.
+  const allowance = BigInt(terms.includedVoiceMinutes) * 60_000n;
+  const warning = BigInt(durationMs) > allowance ? "allowance_exceeded"
+    : BigInt(durationMs) === allowance ? "allowance_reached" : null;
+  return { durationMs, minutes, excessMinutes: excess, warning,
+    basePlusVoiceMinor: amount === null ? null : Number(amount) };
+}
+
+/** Caller owns one local SQLite database, including across process restarts.
+ * Only opaque identities, quantities and immutable review history are persisted.
+ * No submission, pricing approval, invoice mutation or payment interface exists.
+ */
+function createMonthlyUsageLedger(db, owner) {
+  if (!validReviewOwner(owner)) {
+    throw new TypeError("Development TEST owner required");
+  }
+  // Never backfill missing location or activation evidence from a later month.
+  // Preserve older files unchanged for independent reconciliation.
+  const columns = db.prepare("PRAGMA table_info(allowance_owners)").all();
+  const months = db.prepare("PRAGMA table_info(usage_months)").all();
+  if ((columns.length || months.length) && (!columns.some(column => column.name === "location" && column.notnull)
+    || !["activation", "provenance"].every(key => months.some(column => column.name === key && column.notnull)))) {
+    throw new TypeError("Prior ledger requires independent ownership reconciliation");
+  }
+  const scope = Object.freeze({ ...owner });
+  const company = digest(scope.billingOrganizationId, scope.clientId, scope.crmAccountId);
+  const location = digest(scope.billingOrganizationId, scope.clientId, scope.locationKey);
+  const binding = digest(company, location, scope.crmDealId, scope.deploymentId,
+    scope.configurationVersionId, scope.configurationVersion);
+  const deal = digest(scope.billingOrganizationId, scope.crmDealId);
+  const deployment = digest(scope.billingOrganizationId, scope.deploymentId);
+  const subscriptionKey = key => digest(scope.billingOrganizationId, key);
+  // Exclude invoice, observation, terms, version and period. Reassignment of an
+  // existing source event within this organization is a conflict, not new usage.
+  const usageKey = (kind, key) => digest("usage-v1", scope.billingOrganizationId, kind, key);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS usage_months (
+      month TEXT PRIMARY KEY, subscription TEXT NOT NULL, company TEXT NOT NULL,
+      customer TEXT NOT NULL, binding TEXT NOT NULL, terms TEXT NOT NULL,
+      start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+      activation TEXT NOT NULL, provenance TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS usage_windows ON usage_months(subscription, start_ms, end_ms);
+    CREATE INDEX IF NOT EXISTS activation_history ON usage_months(activation, provenance);
+    CREATE INDEX IF NOT EXISTS customer_owners ON usage_months(customer, company);
+    CREATE TABLE IF NOT EXISTS allowance_owners (
+      month TEXT PRIMARY KEY REFERENCES usage_months(month), deal TEXT NOT NULL,
+      deployment TEXT NOT NULL, reference TEXT NOT NULL, location TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS session_owners (
+      usage TEXT PRIMARY KEY, session TEXT UNIQUE NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS usage_snapshots (
+      month TEXT NOT NULL REFERENCES usage_months(month), kind TEXT NOT NULL, revision TEXT NOT NULL,
+      fingerprint TEXT NOT NULL, observed_ms INTEGER NOT NULL, PRIMARY KEY (month, kind, revision)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS usage_history (
+      usage TEXT NOT NULL, version INTEGER NOT NULL, month TEXT NOT NULL REFERENCES usage_months(month),
+      kind TEXT NOT NULL, occurred_ms INTEGER NOT NULL, quantity INTEGER NOT NULL,
+      fingerprint TEXT NOT NULL, observed_ms INTEGER NOT NULL, correction TEXT UNIQUE,
+      PRIMARY KEY (usage, version)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS usage_by_month ON usage_history(month);
+    CREATE TABLE IF NOT EXISTS invoice_history (
+      usage TEXT NOT NULL, sequence INTEGER NOT NULL, version INTEGER NOT NULL,
+      state TEXT NOT NULL, provider_usage TEXT, invoice TEXT, observed_ms INTEGER NOT NULL,
+      PRIMARY KEY (usage, sequence), FOREIGN KEY (usage, version) REFERENCES usage_history(usage, version)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS provider_usage ON invoice_history(provider_usage);
+    CREATE INDEX IF NOT EXISTS invoice_links ON invoice_history(invoice);
+  `);
+
+  const latest = db.prepare("SELECT * FROM usage_history WHERE usage = ? ORDER BY version DESC LIMIT 1");
+  const claimSession = db.prepare("INSERT INTO session_owners VALUES (?, ?) ON CONFLICT DO NOTHING");
+  const verifyOwner = db.prepare("SELECT 1 FROM session_owners WHERE usage = ? AND session = ?");
+  const lastInvoice = db.prepare("SELECT * FROM invoice_history WHERE usage = ? ORDER BY sequence DESC LIMIT 1");
+  const append = db.prepare("INSERT INTO usage_history VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  const retired = db.prepare("SELECT 1 FROM invoice_history WHERE invoice = ? AND state = 'void_pending'");
+  const linkedRetirements = db.prepare(`SELECT h.invoice FROM invoice_history h
+    WHERE h.usage = ? AND h.state IN ('invoiced','corrected') AND EXISTS
+      (SELECT 1 FROM invoice_history v WHERE v.invoice = h.invoice AND v.state = 'void_pending')`);
+  const members = db.prepare(`SELECT usage FROM invoice_history
+    WHERE invoice = ? AND state IN ('invoiced','corrected')`);
+  const conflictingReplacement = db.prepare(`SELECT 1 FROM invoice_history v JOIN invoice_history r
+    ON r.usage = v.usage AND r.sequence = v.sequence + 1
+    WHERE v.invoice = ? AND v.state = 'void_pending' AND r.state = 'corrected' AND r.invoice <> ?`);
+
+  // A verified void retires the invoice, not just the line on which it was
+  // observed. Derive the hold from durable history without inventing readbacks
+  // for sibling lines. Recheck after all usage corrections in this transaction.
+  function aligned(invoice) {
+    let replacement;
+    for (const { usage } of members.iterate(invoice)) {
+      const current = lastInvoice.get(usage);
+      if (current.state !== "corrected" || current.version !== latest.get(usage).version
+        || retired.get(current.invoice) || (replacement && replacement !== current.invoice)) return false;
+      replacement = current.invoice;
+    }
+    return Boolean(replacement);
+  }
+
+  function heldByVoid(usage, checked = new Map()) {
+    for (const { invoice } of linkedRetirements.iterate(usage)) {
+      if (!checked.has(invoice)) checked.set(invoice, aligned(invoice));
+      if (!checked.get(invoice)) return true;
+    }
+    return false;
+  }
+
+  function bindMonth(link, period, mapping, { service, entry }) {
+    const subscription = subscriptionKey(link.billingSubscriptionId);
+    const { startMs, endMs } = period;
+    const month = digest(subscription, startMs);
+    const reference = mapping.subscriptionReference;
+    const terms = digest(mapping.policyReviewVersion, reference, mapping.evidenceReference);
+    const customer = digest(scope.billingOrganizationId, link.billingCustomerId);
+    // Monthly terms and usage may change. A single activation always points
+    // to the original customer, location, entry decision and paid acceptance.
+    const activation = digest(scope.billingOrganizationId, service.activationReference);
+    const provenance = digest(subscription, reference, customer, company, location, deal,
+      entry.kind, entry.evidenceKey, entry.approvedAtMs ?? entry.reviewedAtMs, entry.completedAtMs ?? null,
+      service.acceptedAtMs, service.startedAtMs);
+    requireEvidence(!db.prepare("SELECT 1 FROM usage_months WHERE customer = ? AND company <> ?")
+      .get(customer, company), "customer_owner_conflict");
+    const prior = db.prepare(`SELECT * FROM usage_months WHERE subscription = ?
+      AND (customer <> ? OR (start_ms < ? AND end_ms > ?)) LIMIT 1`).get(subscription, customer, endMs, startMs);
+    if (prior) {
+      requireEvidence(prior.customer === customer && prior.binding === binding && prior.month === month
+        && prior.end_ms === endMs && prior.terms === terms && prior.activation === activation,
+      "month_binding_conflict");
+    }
+    // A replacement activation also needs independent review. Otherwise a
+    // changed reference could silently move a subscription to another site.
+    requireEvidence(!db.prepare(`SELECT 1 FROM usage_months
+      WHERE (activation = ? AND provenance <> ?) OR (subscription = ? AND activation <> ?)`)
+      .get(activation, provenance, subscription, activation), "activation_history_conflict");
+    // Mutable subscription IDs and configuration revisions cannot reset an
+    // overlapping allowance, even across a new Deal for the same location.
+    const referenceKey = digest(scope.billingOrganizationId, reference);
+    requireEvidence(!db.prepare(`SELECT 1 FROM usage_months m LEFT JOIN allowance_owners o USING (month)
+      WHERE m.subscription <> ? AND m.start_ms < ? AND m.end_ms > ?
+        AND (o.month IS NULL OR o.deal = ? OR o.deployment = ? OR o.reference = ? OR o.location = ?)`)
+      .get(subscription, endMs, startMs, deal, deployment, referenceKey, location), "subscription_replacement_unverified");
+    if (!prior) {
+      db.prepare("INSERT INTO usage_months VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(month, subscription, company, customer, binding, terms, startMs, endMs, activation, provenance);
+      db.prepare("INSERT INTO allowance_owners VALUES (?, ?, ?, ?, ?)").run(month, deal, deployment, referenceKey, location);
+    } else {
+      // An orphaned or contradictory owner is not a fresh assignment.
+      requireEvidence(db.prepare(`SELECT 1 FROM allowance_owners
+        WHERE month = ? AND deal = ? AND deployment = ? AND reference = ? AND location = ?`)
+        .get(month, deal, deployment, referenceKey, location), "allowance_owner_conflict");
+    }
+    return month;
+  }
+
+  function bindSnapshot(month, kind, revision, rows, observedAtMs) {
+    const fingerprint = digest([...new Set(rows)].sort());
+    // Advance even on an identical read. The original usage timestamps stay
+    // immutable, and both sources roll back if either fingerprint conflicts.
+    const saved = db.prepare(`INSERT INTO usage_snapshots VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(month, kind, revision) DO UPDATE SET observed_ms = MAX(observed_ms, excluded.observed_ms)
+      WHERE fingerprint = excluded.fingerprint`).run(month, kind, revision, fingerprint, observedAtMs);
+    requireEvidence(saved.changes === 1, "snapshot_revision_conflict");
+  }
+
+  function reviewMonth(batch) {
+    const { scenario, mapping, snapshot, observedAtMs, corrections = [] } = batch ?? {};
+    let preview;
+    try { preview = previewUsageAllowancePeriod(scenario); }
+    catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      return held("usage_snapshot_invalid");
+    }
+    return reviewTransaction(db, () => {
+      const link = verifyMonth(scope, scenario, mapping, snapshot, preview, observedAtMs);
+      const { startMs, endMs } = scenario.period;
+      const month = bindMonth(link, scenario.period, mapping, snapshot);
+      const sessions = sessionIndex(snapshot.voice, scope, scenario, snapshot.service);
+      const monthlyVoice = monthlyVoiceScenario(preview);
+      const lastRead = db.prepare("SELECT MAX(observed_ms) AS observed FROM usage_snapshots WHERE month=?")
+        .get(month);
+      requireEvidence((lastRead.observed ?? 0) <= observedAtMs, "incomplete_or_stale_month");
+      const amendments = new Map();
+      requireEvidence(Array.isArray(corrections) && corrections.length <= 20000, "invalid_correction");
+      for (const change of corrections) {
+        requireEvidence(["voice", "sms"].includes(change?.kind) && id(change.sourceKey)
+          && id(change.correctionKey) && Number.isSafeInteger(change.previousVersion)
+          && change.previousVersion > 0, "invalid_correction");
+        const key = usageKey(change.kind, change.sourceKey);
+        requireEvidence(!amendments.has(key), "duplicate_correction");
+        amendments.set(key, change);
+      }
+
+      let added = 0, corrected = 0, late = 0;
+      const seen = new Set();
+      const sourceRows = { voice: [], sms: [] };
+      const review = new Set();
+      const observations = new Map();
+      const invoiceItems = { unobserved: 0, lost_response: 0, pending: 0, invoiced: 0,
+        void_pending: 0, corrected: 0 };
+      function record(kind, key, row, occurred, ended, quantity) {
+        requireEvidence(occurred >= startMs && occurred < endMs && ended <= endMs
+          && ended <= observedAtMs, "usage_outside_original_period");
+        const usage = usageKey(kind, key);
+        // The v2 preview has already rejected contradictory duplicates in this snapshot.
+        if (seen.has(usage)) return;
+        seen.add(usage);
+        const previous = latest.get(usage);
+        const invoice = lastInvoice.get(usage);
+        if (invoice) observations.set(usage, invoice);
+        else invoiceItems.unobserved++;
+        requireEvidence((invoice?.observed_ms ?? 0) <= observedAtMs, "incomplete_or_stale_month");
+        let sessionProof = null;
+        if (kind === "voice") {
+          const session = sessions.get(key);
+          sessionProof = verifySession(session, row, observedAtMs);
+          sessions.delete(key);
+          const sessionKey = digest("session-v1", session.sessionKey);
+          claimSession.run(usage, sessionKey);
+          requireEvidence(verifyOwner.get(usage, sessionKey), "session_owner_conflict");
+        }
+        const fingerprint = digest(occurred, ended, quantity, sessionProof);
+        sourceRows[kind].push(digest(usage, row.version, fingerprint));
+        const change = amendments.get(usage);
+        amendments.delete(usage);
+        const correction = change ? digest(company, change.correctionKey) : null;
+        if (previous) {
+          requireEvidence(previous.month === month && previous.occurred_ms === occurred,
+            "original_usage_binding_conflict");
+        }
+        if (previous?.version === row.version) {
+          requireEvidence(previous.fingerprint === fingerprint && (!change
+            || (previous.correction === correction && change.previousVersion + 1 === row.version)),
+          "conflicting_duplicate");
+        } else {
+          if (previous) {
+            requireEvidence(previous.version === change?.previousVersion && row.version === previous.version + 1
+              && previous.observed_ms <= observedAtMs, "correction_proof_required");
+            corrected++;
+          } else {
+            requireEvidence(!change, "original_usage_missing");
+            added++;
+          }
+          requireEvidence(!correction || !db.prepare("SELECT 1 FROM usage_history WHERE correction = ?")
+            .get(correction), "correction_already_bound");
+          append.run(usage, row.version, month, kind, occurred, quantity, fingerprint, observedAtMs, correction);
+          if (observedAtMs >= endMs) late++;
+        }
+        if (invoice?.state === "lost_response") review.add("submission_unconfirmed");
+        if (invoice && invoice.version !== row.version) review.add("invoice_revision_unresolved");
+      }
+      for (const row of scenario.records) record("voice", row.callKey, row, row.startMs, row.endMs, row.durationMs);
+      requireEvidence(!sessions.size, "session_unmatched");
+      for (const row of scenario.smsRecords) {
+        record("sms", row.messageKey, row, row.occurredAtMs, row.occurredAtMs, row.segments);
+      }
+      requireEvidence(!amendments.size, "correction_target_missing");
+      // A full replacement snapshot may add late usage, but cannot erase earlier
+      // evidence or reset the allowance by omitting a previously observed item.
+      const totals = db.prepare(`SELECT COUNT(DISTINCT usage) AS items, COUNT(*) AS revisions,
+        SUM(observed_ms >= ?) AS late, COUNT(correction) AS corrections, MAX(observed_ms) AS observed
+        FROM usage_history WHERE month = ?`).get(endMs, month);
+      requireEvidence(totals.items === seen.size && (totals.observed ?? 0) <= observedAtMs,
+        "incomplete_or_stale_month");
+      bindSnapshot(month, "voice", scenario.snapshot.revision, sourceRows.voice, observedAtMs);
+      bindSnapshot(month, "sms", scenario.smsSnapshot.revision, sourceRows.sms, observedAtMs);
+      const checked = new Map();
+      for (const [usage, invoice] of observations) {
+        if (heldByVoid(usage, checked)) {
+          review.add("voided_invoice_review");
+          invoiceItems.void_pending++;
+        } else invoiceItems[invoice.state]++;
+      }
+      if (totals.late) review.add("late_usage_review");
+      if (totals.corrections) review.add("usage_correction_review");
+      const unresolved = review.has("submission_unconfirmed") || review.has("voided_invoice_review")
+        || review.has("invoice_revision_unresolved") || monthlyVoice.minutes === null;
+      return { status: unresolved ? "reconciliation_required" : "pending_invoice_review",
+        period: { startMs, endMs }, added, corrected, late, invoiceItems,
+        uniqueItems: totals.items, revisionCount: totals.revisions, previewRevision: preview.previewRevision,
+        monthlyVoice, allowanceScenario: preview.allowanceScenario, holds: [...preview.holds, ...review] };
+    });
+  }
+
+  function boundUsage(event) {
+    requireEvidence(isDeepStrictEqual(event.scope, scope) && ["voice", "sms"].includes(event.kind)
+      && id(event.sourceKey) && id(event.subscriptionKey), "invoice_scope_conflict");
+    const row = latest.get(usageKey(event.kind, event.sourceKey));
+    const month = row && db.prepare("SELECT * FROM usage_months WHERE month = ?").get(row.month);
+    requireEvidence(month && month.binding === binding && month.subscription === subscriptionKey(event.subscriptionKey)
+      && event.period?.startMs === month.start_ms && event.period.endMs === month.end_ms,
+    "invoice_usage_unverified");
+    return row;
+  }
+
+  function observeInvoice(event) {
+    return reviewTransaction(db, () => {
+      requireEvidence(event && typeof event === "object", "invoice_observation_invalid");
+      const row = boundUsage(event);
+      const prior = lastInvoice.get(row.usage);
+      const { sequence, state, version, providerUsageKey, invoiceKey, observedAtMs } = event;
+      requireEvidence(Number.isSafeInteger(sequence) && sequence > 0 && time(observedAtMs)
+        && Number.isSafeInteger(version) && version > 0, "invoice_observation_invalid");
+      const lost = state === "lost_response";
+      requireEvidence(lost ? providerUsageKey === null && invoiceKey === null
+          && event.complete === false && event.exactMatches === null && event.readback === null
+        : event.readback === "independent" && event.complete === true && event.exactMatches === 1
+          && id(providerUsageKey)
+          && (state === "pending" ? invoiceKey === null : id(invoiceKey)), "invoice_readback_required");
+      const provider = lost ? null : digest(scope.billingOrganizationId, providerUsageKey);
+      const invoice = invoiceKey === null ? null : digest(scope.billingOrganizationId, invoiceKey);
+      const existing = db.prepare("SELECT * FROM invoice_history WHERE usage = ? AND sequence = ?")
+        .get(row.usage, sequence);
+      if (existing) {
+        requireEvidence(existing.state === state && existing.version === version
+          && existing.provider_usage === provider && existing.invoice === invoice
+          && existing.observed_ms === observedAtMs, "invoice_revision_conflict");
+      } else {
+        // A lost response, pending line or void remains bound to the original
+        // revision. Only an evidenced replacement can adopt corrected usage.
+        const expectedVersion = !prior || state === "corrected" ? row.version : prior.version;
+        requireEvidence(version === expectedVersion && sequence === (prior?.sequence ?? 0) + 1
+          && observedAtMs >= Math.max(row.observed_ms, prior?.observed_ms ?? 0)
+          && (!prior?.provider_usage || prior.provider_usage === provider), "invoice_link_conflict");
+        const previous = prior?.state;
+        const allowed = (!previous && lost)
+          || ((!previous || previous === "lost_response") && ["pending", "invoiced"].includes(state))
+          || (previous === "pending" && state === "invoiced")
+          || (["invoiced", "corrected"].includes(previous) && state === "void_pending" && prior.invoice === invoice)
+          || (previous === "void_pending" && state === "corrected" && prior.invoice !== invoice);
+        requireEvidence(allowed, "invoice_transition_unverified");
+        requireEvidence(!db.prepare("SELECT 1 FROM invoice_history WHERE provider_usage = ? AND usage <> ?")
+          .get(provider, row.usage), "provider_usage_already_bound");
+        if (invoice) {
+          requireEvidence(!db.prepare(`SELECT 1 FROM invoice_history i JOIN usage_history u
+            ON i.usage = u.usage AND i.version = u.version WHERE i.invoice = ? AND u.month <> ?`)
+            .get(invoice, row.month), "invoice_already_bound");
+          // A sibling may still attest its own void against the retired invoice.
+          // No new original or replacement link to that invoice is admissible.
+          requireEvidence(state === "void_pending" || !retired.get(invoice), "replaced_invoice_reused");
+          requireEvidence(state !== "corrected" || !conflictingReplacement.get(prior.invoice, invoice),
+            "invoice_replacement_conflict");
+        }
+        db.prepare("INSERT INTO invoice_history VALUES (?, ?, ?, ?, ?, ?, ?)")
+          .run(row.usage, sequence, version, state, provider, invoice, observedAtMs);
+      }
+      const current = lastInvoice.get(row.usage);
+      const holds = [];
+      if (heldByVoid(row.usage)) holds.push("voided_invoice_review");
+      if (current.state === "lost_response") holds.push("submission_unconfirmed");
+      if (current.version !== row.version) holds.push("invoice_revision_unresolved");
+      return { status: holds.length ? "reconciliation_required" : "pending_invoice_review", holds,
+        state: current.state, sequence: current.sequence, version: current.version, duplicate: Boolean(existing),
+        usageRevisionMatches: current.version === row.version };
+    });
+  }
+
+  return Object.freeze({ reviewMonth, observeInvoice });
+}
+
+module.exports = { createMonthlyUsageLedger };
