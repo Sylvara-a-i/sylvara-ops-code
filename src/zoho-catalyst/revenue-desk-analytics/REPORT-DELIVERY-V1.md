@@ -453,3 +453,48 @@ Only a bounded HTTP 400/403 send_mail rejection with one documented allowlisted 
 ProviderAccepted never means inbox receipt, read or completed follow-up. No new access grant, installed-state claim, customer email or automatic-delivery activation follows from this source change. Current private bootstrap bindings must select the exact new source and existing read Connections before a separately scoped live qualification.
 
 Official contracts: https://www.zoho.com/crm/developer/docs/api/v8/send-mail.html and https://www.zoho.com/crm/developer/docs/api/v8/get-email-rel-list.html .
+
+## Independent review of the initial inbox receipt
+
+[reviewInitialReportReceipt](tools/review-report-receipt.js) is a private
+Development tool outside the deployed package. The delivery record continues
+to show provider acceptance. Only a separate, authorized recipient observation
+can verify arrival. Nothing here sends mail, searches a mailbox, changes CRM,
+opens a link, grants access or starts billing.
+
+Use the protected operator process with two independently pinned Ed25519
+public keys. Obtain permission for one specific delivery and a narrowly
+selected, independent recipient-side observation before any native read.
+Deployment and reader qualification remain outstanding.
+
+1. Pin the Development Deal, initial operation, digest of the canonical
+   validated snapshot, exact sender address digest, accepted provider
+   reference digest and receipt key fingerprint with an active time window.
+   Recheck the same signed selection on open and close. The fingerprint is
+   SHA-256 of the public key in SPKI DER format. Text digests use UTF-8.
+2. Supply the existing current snapshot, insert-only successor store and
+   immutable summary readers. Reconcile the accepted initial delivery and
+   original upload claim and receipt before and after inspection. Request
+   the original dispatch with `includeOrigin` and match its owner, recipient,
+   report and creation time. This read-only result uses the same two queries
+   and cannot be used to append a successor. Do not
+   substitute a later edition, a resend, a private packet or legacy rows.
+3. Answer each fresh challenge with the existing signed review envelope.
+   Use `report-receipt-access-v1` at `open` and `close`, and
+   `report-inbox-observation-v1` at `inbox`. The latter returns a signed
+   array for just this operation. Require a single matching receipt, one
+   recipient, the exact sender, the original subject reference, the hash
+   of the one received attachment, an independent receipt digest and the
+   observed arrival time. Check the stored PDF again. A recovered CRM
+   acknowledgment can legitimately arrive later.
+4. A signed empty result means unknown. Conflicting, missing, expired or
+   incomplete proof places review on hold. Keep human reading and follow-up
+   unknown in either case. No report transition is authorized.
+
+Exercise `test/report-delivery-readers.test.js` in the Analytics function.
+The synthetic transport loses the send acknowledgment, reconciles it once
+and compares the original summary without another send or CRM update.
+Check conflicting copies, stale access, changed rows and withdrawal before
+any native use. For containment, withdraw the read grant, cancel the private
+review, retain original evidence and verify that the next check stops
+before protected reads. Reverting the tool never reopens a send claim.

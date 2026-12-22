@@ -12,10 +12,11 @@ const {createReportRunStore}=require('../lib/report-run-store');
 const {canonicalJson}=require('../lib/facts');
 const {loadDeployment}=require('../../../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/runtime-service');
 const sha=x=>crypto.createHash('sha256').update(typeof x==='string'?x:canonicalJson(x)).digest('hex');
-async function fixture(){
+async function fixture(runs){
  const f=await createReconciledReportFixture(),prepared=await f.readInput(f.identity);
  const source=prepareFreeTestDocument(prepared.input,{now:f.now(),synthetic:true,callDetails:prepared.callDetails});
  const d=createWorkDriveDraftFixture(source,{now:f.now()});
+ if(runs)d.runs=runs;
  const pair=await createDurableReportComposition({...f.readerOptions,reportRunStore:d.runs,workdrive:d.workdrive,
   readDestinationBinding:d.readDestinationBinding,now:f.now,synthetic:true,reportBundle:true,
   pdfRenderer:{version:'synthetic-pair-v1',qualificationDigest:'d'.repeat(64),async render(){return Buffer.from('%PDF-1.7\n synthetic source proof\n%%EOF\n');}}})(f.identity);
@@ -230,8 +231,8 @@ test('CRM report selection stops before reading a record outside the pinned sand
 
 // Join production readers and orchestration; only provider transport and sending
 // are synthetic. Every WorkDrive read parses the actual JSON:API/binary envelope.
-async function deliveryIntegration({loseSendAt=0,loseProjectionAt=0,transportFactory=null}={}){
- const x=await fixture();let storageReads=0,sends=0,puts=0,acceptance=null;
+async function deliveryIntegration({loseSendAt=0,loseProjectionAt=0,transportFactory=null,runs}={}){
+ const x=await fixture(runs);let storageReads=0,sends=0,puts=0,acceptance=null;
  const nativeReader=x.options.readNativeConversion;
  x.options.readNativeConversion=async(...args)=>({...await nativeReader(...args),observedAt:x.f.now()});
  const transport=transportFactory===null?null:await transportFactory(x);
@@ -439,4 +440,172 @@ test('managed mail definitive rejection projects Failed and retains the single-s
  assert.equal(x.records.deal.Test_Report_Delivery_Status,'Failed');assert.equal(t.uploads,1);assert.equal(t.sends,1);
  assert.deepEqual(await x.handlers.afterPair(x.f.identity,x.pair),{status:'provider_rejected',crmProjectionStatus:'verified'});
  assert.equal(t.uploads,1);assert.equal(t.sends,1);assert.equal(t.details,0);assert.equal(x.puts,2);
+});
+
+const { reviewInitialReportReceipt: reviewReceipt } = require('../../../tools/review-report-receipt');
+const { initialDeliveryKey, validateSnapshot } = require('../lib/report-delivery-control');
+const receiptHeld = { code: 'REPORT_RECEIPT_HELD' };
+
+async function receiptFixture() {
+  const db = require('./helpers/report-successor-fixture').fixture();
+  const x = await deliveryIntegration({ runs: db.store,
+    transportFactory: source => createCrmReportDeliveryTransport(source, { outcome: 'unknown_send' }) });
+  const { now } = x.f;
+  const deliver = () => x.handlers.afterPair(x.f.identity, x.pair);
+  assert.equal((await deliver()).status, 'delivery_reconciliation_required');
+  const receivedAt = now();
+  x.f.runtime.clock.value += 1000;
+  assert.equal((await deliver()).status, 'provider_accepted');
+  const raw = await x.readers.readSnapshot({ dealId: x.b.dealId });
+  const snapshot = validateSnapshot(raw, now());
+  const operationKey = initialDeliveryKey(snapshot);
+  const accepted = (await db.store.get(operationKey)).state;
+  assert.ok(accepted.provider.acceptedAt > receivedAt);
+
+  const key = () => crypto.generateKeyPairSync('ed25519');
+  const access = key(), inbox = key(), stages = [];
+  const selection = { environment: 'development', dealId: x.b.dealId, operationKey,
+    snapshotDigest: sha(snapshot), senderDigest: sha('reports@example.invalid'),
+    messageReferenceDigest: accepted.provider.messageReferenceDigest,
+    receiptKeyDigest: crypto.createHash('sha256').update(inbox.publicKey.export({ format: 'der', type: 'spki' })).digest('hex'),
+    verifiedAt: now(), expiresAt: now() + 120000 };
+  const observation = { status: 'received', operationKey, senderDigest: selection.senderDigest,
+    recipientAddressDigest: sha(snapshot.recipient.address), documentSha256: snapshot.report.summary.documentSha256,
+    recipientCount: 1, attachmentCount: 1, receiptDigest: sha('independent receipt'), receivedAt };
+  function signed(purpose, signer, read) {
+    return async ({ stage, challenge }, signal) => {
+      stages.push(stage);
+      signal.throwIfAborted();
+      const facts = { stage, challenge, approval: read(stage), observedAt: now() };
+      const signature = crypto.sign(null, Buffer.from(purpose + '\0' + canonicalJson(facts)), signer.privateKey);
+      return { facts, signature: signature.toString('hex') };
+    };
+  }
+  const authorize = read => signed('report-receipt-access-v1', access, read);
+  const observe = list => signed('report-inbox-observation-v1', inbox, () => list);
+  const options = { store: db.make(), readAccess: authorize(() => selection), readReceipt: observe([observation]),
+    accessKey: access.publicKey, receiptKey: inbox.publicKey, selection, now,
+    readSummary: x.readSummary, readSnapshot: x.readers.readSnapshot };
+  return { x, db, raw, stages, selection, observation, authorize, observe, options };
+}
+
+test('independent arrival can precede a recovered CRM acknowledgment and never promotes delivery state', async () => {
+  const { x, db, stages, selection, observation, observe, options } = await receiptFixture();
+  const original = [db.writes.length, x.puts, x.transport.sends, x.transport.uploads], reads = x.storageReads;
+  const expected = { inboxReceipt: 'unknown', receivedAt: null, readReceipt: 'unknown', followUp: 'unknown',
+    crmTransitionAuthorized: false, subscriptionAuthorized: false };
+  assert.deepEqual(await reviewReceipt({ ...options, readReceipt: observe([]) }), expected);
+  assert.equal(x.storageReads, reads);
+  assert.deepEqual(await reviewReceipt(options), { ...expected, inboxReceipt: 'verified', receivedAt: observation.receivedAt });
+  assert.ok(x.storageReads > reads);
+  assert.deepEqual(stages, ['open', 'inbox', 'close', 'open', 'inbox', 'close']);
+  assert.equal((await db.store.get(selection.operationKey)).state.inboxReceipt, 'unknown');
+  assert.deepEqual([db.writes.length, x.puts, x.transport.sends, x.transport.uploads], original);
+  assert.equal(x.transport.sends, 1);
+});
+
+test('a private receipt requires one exact observation of the original report, address and operation', async () => {
+  const { x, raw, stages, observation, options, observe } = await receiptFixture();
+  const inputs = { ...options, readSnapshot: async () => raw };
+  const reads = x.storageReads;
+  for (const patch of [
+    { senderDigest: sha('other') }, { recipientAddressDigest: sha('other') }, { documentSha256: sha('revision') },
+    { operationKey: sha('resend') }, { recipientCount: 2 }, { attachmentCount: 2 }, { extra: 'unrequested' },
+    { receiptDigest: options.selection.messageReferenceDigest }, { receivedAt: raw.recipient.verifiedAt - 1 },
+    { receivedAt: options.now() + 100000 }, { status: 'accepted' },
+  ]) {
+    await assert.rejects(reviewReceipt({ ...inputs, readReceipt: observe([{ ...observation, ...patch }]) }),
+      receiptHeld, Object.keys(patch).join(','));
+  }
+  await assert.rejects(reviewReceipt({ ...inputs, readReceipt: observe([observation, observation]) }), receiptHeld);
+  const replay = await inputs.readReceipt({ stage: 'inbox', challenge: 'earlier' }, new AbortController().signal);
+  await assert.rejects(reviewReceipt({ ...inputs, readReceipt: async () => replay }), receiptHeld);
+  assert.equal(x.storageReads, reads);
+  assert.ok(!stages.includes('close'));
+});
+
+test('receipt access, the current report and all three original storage rows must remain unambiguous', async () => {
+  const { db, raw, stages, selection, authorize, options } = await receiptFixture();
+  const inputs = { ...options, readSnapshot: async () => raw };
+  const other = { ...selection, operationKey: sha('other') };
+  for (const patch of [
+    { readAccess: authorize(() => other) }, { selection: { ...selection, environment: 'production' } },
+    { accessKey: options.receiptKey }, { receiptKey: options.accessKey }, { readReceipt: options.readAccess },
+    { selection: { ...selection, expiresAt: options.now() } },
+  ]) await assert.rejects(reviewReceipt({ ...inputs, ...patch }), receiptHeld);
+  assert.ok(!stages.includes('inbox'));
+  const read = db.make().get;
+  const legacy = { async get(...args) { return { ...await read(...args), storageRevision: 'legacy' }; } };
+  await assert.rejects(reviewReceipt({ ...inputs, store: legacy }), receiptHeld, 'unchained history');
+  for (const [position, change] of [
+    [1, row => { row.state.phase = 'dispatch_started'; }],
+    [1, row => { row.state.provider.messageReferenceDigest = sha('other'); }],
+    [2, row => { row.state.claimToken = sha('competing owner'); }],
+    [3, row => { row.state.contactId = '190000088'; }],
+    [3, row => { row.state.acceptedAt = options.now() + 1; }],
+    [4, row => { row.rowId = '9900'; }],
+    [5, row => { row.version++; }],
+    [6, row => { row.state.fileId = 'replacement'; }],
+  ]) {
+    let seen = 0;
+    const store = { async get(...args) {
+      const row = structuredClone(await read(...args));
+      if (++seen === position) change(row);
+      return row;
+    } };
+    await assert.rejects(reviewReceipt({ ...inputs, store }), receiptHeld, 'row ' + position);
+    assert.equal(seen >= position, true);
+  }
+  await assert.rejects(reviewReceipt({ ...inputs, readSummary: async () => Buffer.from('changed PDF') }), receiptHeld);
+  let pass = 0;
+  await assert.rejects(reviewReceipt({ ...inputs, readSnapshot: async () => {
+    const snapshot = structuredClone(raw);
+    if (++pass === 2) snapshot.report.manifestSha256 = sha('changed');
+    return snapshot;
+  } }), receiptHeld);
+  assert.equal(pass, 2);
+  await assert.rejects(reviewReceipt({ ...inputs, readAccess: authorize(stage => stage === 'close' ? other : selection) }), receiptHeld);
+  assert.equal(stages.at(-1), 'close');
+});
+
+test('withdrawn or expired recipient eligibility stops protected reads and cancels a stalled review', async () => {
+  const { x, db, raw, stages, options, authorize, selection } = await receiptFixture();
+  let cancelled = false;
+  const controller = new AbortController();
+  const never = ({ signal }) => new Promise(() => {
+    signal.addEventListener('abort', () => { cancelled = true; }, { once: true });
+    controller.abort();
+  });
+  await assert.rejects(reviewReceipt({ ...options, readSnapshot: never, signal: controller.signal }), receiptHeld);
+  assert.equal(cancelled, true);
+  x.f.runtime.clock.value = raw.recipient.expiresAt - 100;
+  const approved = { ...selection, verifiedAt: x.f.now(), expiresAt: x.f.now() + 30000 };
+  // Simulate the original verified window ending while its delivery row is being read.
+  const read = db.make().get;
+  let reads = 0;
+  const store = { async get(...args) {
+    const row = await read(...args);
+    if (++reads === 1) x.f.runtime.clock.value = raw.recipient.expiresAt;
+    return row;
+  } };
+  await assert.rejects(reviewReceipt({ ...options, selection: approved, readAccess: authorize(() => approved),
+    readSnapshot: async () => raw, store }), receiptHeld);
+  assert.equal(reads, 1);
+  assert.ok(!stages.includes('inbox'));
+});
+
+test('a valid successor must retain the original initial dispatch claim', async () => {
+  const { db, raw, options, selection } = await receiptFixture();
+  const { operationKey } = selection;
+  const accepted = (await db.store.get(operationKey)).state;
+  const { provider, ...claim } = accepted;
+  assert.equal(provider.accepted, true);
+  const other = require('./helpers/report-successor-fixture').fixture();
+  const original = await other.store.insert(operationKey,
+    { ...claim, phase: 'dispatch_started', claimToken: sha('different original dispatch') });
+  await other.store.compareAndSwap(original, accepted);
+  const store = { get(key, settings) {
+    return (key === operationKey ? other.store : db.store).get(key, settings);
+  } };
+  await assert.rejects(reviewReceipt({ ...options, store, readSnapshot: async () => raw }), receiptHeld);
 });

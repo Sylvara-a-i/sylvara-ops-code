@@ -5,6 +5,7 @@ const {recipientVerificationCurrent}=require('./report-recipient-preflight');
 const HASH = /^[a-f0-9]{64}$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/;
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
+const initialDeliveryKey = snapshot => hash(`report-initial-delivery-v1\0${snapshot.binding.deploymentId}`);
 const json = value => JSON.stringify(value);
 function fail() { throw Object.assign(new Error('REPORT_DELIVERY_HELD'), { code: 'REPORT_DELIVERY_HELD' }); }
 const same = require('node:util').isDeepStrictEqual;
@@ -114,7 +115,6 @@ function createReportDeliveryControl({store,readSnapshot,authorize,readSummary,s
     try {return await Promise.race([work(controller.signal),deadline]);} catch {fail();}
     finally{clearTimeout(timer);parent?.removeEventListener('abort',abort);parent?.removeEventListener('abort',parentTimeout);controller.abort();}
   }
-  const initialKey=s=>hash(`report-initial-delivery-v1\0${s.binding.deploymentId}`);
   const result=row=>({status:row.state.phase==='provider_rejected'?'provider_rejected':row.state.phase==='provider_accepted'?'provider_accepted':'delivery_reconciliation_required',
     ...(row.state.phase==='provider_rejected'?{rejectionCode:row.state.provider.rejectionCode}:{}),
     operationKey:row.key,summary:row.state.snapshot.report.summary,
@@ -177,7 +177,7 @@ function createReportDeliveryControl({store,readSnapshot,authorize,readSummary,s
     if(!autoDeliveryEnabled)fail();const snapshot=await scope(dealId,actor,'initial',signal);
     if(expectedManifestSha256!==undefined && (!HASH.test(expectedManifestSha256)
       ||snapshot.report.manifestSha256!==expectedManifestSha256))fail();
-    const key=initialKey(snapshot);let row=await store.get(key,{signal});active(signal);
+    const key=initialDeliveryKey(snapshot);let row=await store.get(key,{signal});active(signal);
     if(row){await exact(row,snapshot);return recover(row,signal);}
     const at=now(), state={kind:'report_delivery_v1',mode:'initial',phase:'dispatch_started',
       claimToken:crypto.randomBytes(32).toString('hex'),snapshot,createdAt:at,confirmBy:at,
@@ -188,7 +188,7 @@ function createReportDeliveryControl({store,readSnapshot,authorize,readSummary,s
   },signal);}
   async function prepareResend({dealId,actor,signal}={}) {return bounded(async signal=>{
     const snapshot=await scope(dealId,actor,'resend',signal),at=now();
-    const initial=await store.get(initialKey(snapshot),{signal});active(signal);
+    const initial=await store.get(initialDeliveryKey(snapshot),{signal});active(signal);
     if(!initial||initial.state.mode!=='initial'||initial.state.phase!=='provider_accepted')fail();
     await exact(initial,snapshot);active(signal);
     if(!recipientVerificationCurrent(snapshot.recipient,now()))fail();
@@ -231,4 +231,4 @@ function createReportDeliveryControl({store,readSnapshot,authorize,readSummary,s
   },signal);}
   return Object.freeze({initial,prepareResend,confirmResend,view});
 }
-module.exports={createReportDeliveryControl,deliveryProjection,validateSnapshot,validState};
+module.exports={createReportDeliveryControl,deliveryProjection,validateSnapshot,validState,initialDeliveryKey};
