@@ -2,7 +2,7 @@
 const crypto=require('node:crypto');
 const {canonicalJson}=require('../functions/analytics_sync/lib/facts');
 const {createReportAttemptBudget,REPORT_ATTEMPT_MAXIMUMS}=require('../functions/analytics_sync/lib/report-attempt-budget');
-const {createReportDeliveryAttestationReader}=require('../functions/analytics_sync/lib/report-delivery-attestation');
+const {createReportDeliveryAttestationReader,scheduledRecipient}=require('../functions/analytics_sync/lib/report-delivery-attestation');
 const {createDealReportSnapshotReader}=require('../functions/analytics_sync/lib/report-delivery-snapshot');
 const {createReconciledFreeTestInputReader}=require('./read-reconciled-free-test-input');
 const {prepareFreeTestDocument}=require('./prepare-free-test-draft');
@@ -43,6 +43,12 @@ function createReportDeliveryReaders({runtimeStore,runtimeConfig,analyticsStore,
    const deployment=await loadDeployment(guarded,row,runtimeConfig);active();
    if(deployment.crmDealId!==dealId||deployment.configurationVersion!==b.configurationVersion
     ||deployment.configurationVersionId!==b.configurationVersionId)held();
+   // The original selection is immutable. A later activation needs its
+   // own review even when the old recipient address still matches CRM.
+   if(scheduledRecipient(b)){
+    const started=Date.parse(deployment.actualStartAt);
+    if(!Number.isSafeInteger(started)||started<proof.selectedAt||started>b.latestStartAt)held();
+   }
    const configRow=await guarded.unique(runtimeConfig.tables.CONFIGURATION_VERSION_TABLE,'CONFIGURATION_VERSION_ID',b.configurationVersionId);
    if(sha(configRow?.CONFIGURATION_JSON||'')!==proof.configurationSourceDigest)held();
    const lineage=await readIntakeLineage(b.intakeSubmissionId,options);active();

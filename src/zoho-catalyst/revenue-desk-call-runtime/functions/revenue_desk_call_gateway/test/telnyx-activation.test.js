@@ -399,7 +399,9 @@ async function reportRecipient(t) {
     Configuration_Version: inactive.CONFIGURATION_VERSION, Test_Status: 'Scheduled' },
     contact: { id: native.contactId, Account_Name: { id: native.accountId }, Email: 'owner@example.invalid', Email_Opt_Out: false } };
   const request = requestEvidence(native, records.contact.Email);
+  const originalConsentDigest = qualifyReportRecipient({ request, contact: records.contact, native, now: now() }).consentEvidenceDigest;
   const authority = { authorizationStatus: 'active', authorizationRef: binding.authorizationRef,
+    originalConsentDigest,
     expiresAt: now() + 60000, latestStartAt: now() + 3600000, reportWindowMs: 7200000, recipientExpiresAt: expiresAt,
     approvalRef: sha256(eventKey({ eventChainSecret: config.authorizationEventSecret }, 'approve', pending.idempotencyKey)) };
   const route = { originalRoute, forwarding: 'inactive', readiness: 'ready', accountRef: binding.accountRef,
@@ -440,7 +442,8 @@ test('report recipient uses the exact Telnyx approval and current native consent
     accountId: native.accountId, contactId: native.contactId, configurationVersion: f.inactive.CONFIGURATION_VERSION,
     configurationVersionId: f.binding.configurationVersionId, originalLeadId: native.originalLeadId,
     intakeSubmissionId: native.journeyId, approvalReceiptRef: f.crm.approvalReceiptRef, claimRef: origin.originReader.claimRef,
-    latestStartAt: authority.latestStartAt, reportWindowMs: authority.reportWindowMs, recipientExpiresAt: expiresAt });
+    latestStartAt: authority.latestStartAt, reportWindowMs: authority.reportWindowMs, recipientExpiresAt: expiresAt,
+    originalConsentDigest: authority.originalConsentDigest });
   assert.equal(selected.authorizedActor, actor.identity);
   assert.equal(selected.configurationSourceDigest, sha256(f.version.CONFIGURATION_JSON));
   assert.equal(selected.recipientEmail, records.contact.Email);
@@ -471,10 +474,10 @@ test('the existing recipient writer can match a private selection only under the
   const authorityDigest = sha256('recipient authority');
   const systemActor = { kind: 'terminal_worker', identity: 'operator_' + sha256('worker') };
   const verificationDigest = sha256(canonicalJson({ identity, address, native, configuration,
-    suppression: suppression.evidenceDigest, actor }));
+    suppression: suppression.evidenceDigest, actor, selectedAt: f.start, systemActor, authorityDigest }));
   const state = { kind: 'report_delivery_attestation_v1', phase: 'approved', identity, authorityDigest,
     configurationSourceDigest: configuration, nativeRelationshipEvidenceSha256: native, actors: [actor, systemActor],
-    verifiedAt: f.start, expiresAt, recipient: { contactId: identity.contactId, explicitlySelected: true, verified: true,
+    selectedAt: f.start, verifiedAt: f.start, expiresAt, recipient: { contactId: identity.contactId, explicitlySelected: true, verified: true,
       eligible: true, suppressed: null, suppressionStatus: suppression.status, consentEvidenceDigest: suppression.consentEvidenceDigest,
       preflightEvidenceDigest: suppression.evidenceDigest, verificationDigest, nativeRelationshipEvidenceSha256: native,
       address, verifiedAt: f.start, expiresAt } };
@@ -614,6 +617,8 @@ test('recipient refuses stable CRM replacements and requires the archived signed
       current.Converted_Contact.id = request.Converted_Contact.id = '1900000050'; },
     () => { current.Modified_Time = current.Converted_Date_Time = request.Converted_Date_Time = '2026-01-01T01:00:00.000Z'; },
     () => { request.Submission_Channel = 'Website'; },
+    () => { request.Email = records.contact.Email = 'replacement@example.invalid'; },
+    () => { request.Free_Test_Contact_Consent_At = '2024-12-31T23:59:58.000Z'; },
   ]) {
     change();
     await assert.rejects(read(), { code: 'REPORT_SETUP_SELECTION_HELD' });
@@ -758,6 +763,25 @@ test('recipient expiry reaches the private origin reader and cancels the real CR
   assert.deepEqual(effects, before);
 });
 
+test('a scheduled route adapter cannot bypass the CRM check or replace the original selection', async t => {
+  const { createScheduledReportSetupReader } = require('../../revenue_desk_route_control/lib/report-setup-reader');
+  const { f, schedule, access, actor, records, read } = await reportRecipient(t);
+  f.recordInternalApproval(await schedule());
+  const { store, telnyxTerminal, ...shared } = access;
+  const { readRecipientSetup } = createRuntimeService({ config: shared.config, store, telnyxTerminal, now: shared.now });
+  const original = await read();
+  const select = adapter => createScheduledReportSetupReader({ ...shared, readRecipientSetup: adapter })({
+    dealId: records.deal.id, actor,
+  });
+  await assert.rejects(select(() => original), { code: 'REPORT_SETUP_SELECTION_HELD' });
+  await assert.rejects(select(async options => {
+    const proof = await readRecipientSetup(options);
+    proof.recipientEmail = 'substituted@example.invalid';
+    return proof;
+  }), { code: 'REPORT_SETUP_SELECTION_HELD' });
+  assert.deepEqual(await select(readRecipientSetup), original);
+});
+
 test('recipient has no activation adapter, legacy claim, sender, public fallback or caller-selected address', async t => {
   const { f, access, build, read, recipient, actor, writer, effects } = await reportRecipient(t);
   const compose = changes => build({ telnyxTerminal: { ...access.telnyxTerminal, recipient: { ...recipient, ...changes } } });
@@ -783,7 +807,8 @@ test('recipient holds revoked or stale setup, wrong CRM ownership and missing as
   await assert.rejects(read({ dealId: '1900000050' }));
   const other = sha256('other');
   for (const [target, changes] of [
-    [authority, { authorizationStatus: 'revoked', expiresAt: f.start, authorizationRef: other, approvalRef: other }],
+    [authority, { authorizationStatus: 'revoked', expiresAt: f.start, authorizationRef: other, approvalRef: other,
+      originalConsentDigest: other }],
     [f.crm, { approvalReceiptRef: other, setupRef: other, crmBindingRef: other, approvedConfigurationRef: other,
       crmStage: 'Test Live', qa: 'pending', testPhoneRef: other }],
     [route, { forwarding: 'AfterHoursOnly', readiness: 'pending', originalRoute: other, assistantRef: other }],

@@ -1,7 +1,7 @@
 'use strict';
 const crypto=require('node:crypto');
 const {canonicalJson}=require('./facts');
-const {validate}=require('./report-delivery-attestation');
+const {validate,scheduledRecipient,selectionDigest}=require('./report-delivery-attestation');
 const sha=x=>crypto.createHash('sha256').update(typeof x==='string'?x:canonicalJson(x)).digest('hex');
 function held(){throw Object.assign(new Error('REPORT_RECIPIENT_ATTESTATION_HELD'),{code:'REPORT_RECIPIENT_ATTESTATION_HELD'});}
 /** Immutable unique insertion, not read-then-write CAS. A changed/expired
@@ -16,29 +16,28 @@ function createReportRecipientWriter({store,readSetup,authorityDigest,systemActo
   if(Object.keys(command||{}).sort().join(',')!=='action,confirmed,dealId,profile,recipientEmail'
    ||command.profile!=='report_delivery_v1'||command.action!=='attest_recipient'||command.confirmed!==true
    ||actor?.kind!=='internal_controller'||!/^operator_[a-f0-9]{64}$/.test(actor.identity||''))held();
-  const proof=await readSetup({dealId:command.dealId,actor,signal});active();
+  const proof=structuredClone(await readSetup({dealId:command.dealId,actor,signal}));active();
   if(proof?.authorizedActor!==actor.identity||proof.recipientEmail!==command.recipientEmail
    ||proof.crmEmailOptOut!==false||proof.suppression?.status!=='provider_enforcement_pending'
    ||!/^[a-f0-9]{64}$/.test(proof.suppression.consentEvidenceDigest||'')
    ||!/^[a-f0-9]{64}$/.test(proof.suppression.evidenceDigest||'')
    ||!Number.isSafeInteger(proof.suppression.expiresAt)||proof.suppression.expiresAt<=now())held();
-  const identity=proof.identity,key=sha(`report-delivery-attestation-v1\0${identity?.dealId}\0${identity?.deploymentId}`);
-  // A scheduled Telnyx recipient has one signed delivery period. Truncating
-  // it to a shorter writer grant would strand an immutable, non-renewable row.
-  const scheduled=typeof identity?.deploymentId==='string'&&identity.deploymentId.startsWith('telnyx_dev_v1_');
-  if(scheduled&&(!Number.isSafeInteger(identity.latestStartAt)||now()>identity.latestStartAt
-   ||!Number.isSafeInteger(identity.reportWindowMs)||identity.reportWindowMs<=0
-   ||identity.recipientExpiresAt!==proof.suppression.expiresAt||expiresAt<identity.recipientExpiresAt
-   ||!['approvalReceiptRef','claimRef'].every(k=>/^[a-f0-9]{64}$/.test(identity[k]||''))))held();
-  const selectionDigest=sha({identity,address:proof.recipientEmail,native:proof.nativeRelationshipEvidenceSha256,
-   configuration:proof.configurationSourceDigest,suppression:proof.suppression.evidenceDigest,actor});
+  const identity=proof.identity;
+  if(!identity||identity.dealId!==command.dealId)held();
+  const key=sha(`report-delivery-attestation-v1\0${identity.dealId}\0${identity.deploymentId}`);
+  // Never truncate the approved window to the writer's shorter lifetime.
+  const scheduled=scheduledRecipient(identity);
+  if(scheduled&&(now()>identity.latestStartAt||identity.recipientExpiresAt!==proof.suppression.expiresAt
+   ||expiresAt<identity.recipientExpiresAt))held();
+  const digestAt=selectedAt=>selectionDigest({identity,address:proof.recipientEmail,native:proof.nativeRelationshipEvidenceSha256,
+   configuration:proof.configurationSourceDigest,suppression:proof.suppression.evidenceDigest,actor,selectedAt,systemActor,authorityDigest});
   const prior=await store.get(key,{signal});active();
   const matches=row=>{
    try{const s=validate(row?.state,now());return s.authorityDigest===authorityDigest
     &&s.expiresAt<=Math.min(expiresAt,proof.suppression.expiresAt)
     &&s.recipient.expiresAt<=Math.min(expiresAt,proof.suppression.expiresAt)
     &&(!scheduled||(s.expiresAt===identity.recipientExpiresAt&&s.recipient.expiresAt===identity.recipientExpiresAt))
-    &&s.recipient.verificationDigest===selectionDigest
+    &&s.recipient.verificationDigest===digestAt(s.selectedAt)
     &&s.recipient.consentEvidenceDigest===proof.suppression.consentEvidenceDigest
     &&s.recipient.preflightEvidenceDigest===proof.suppression.evidenceDigest
     &&canonicalJson(s.identity)===canonicalJson(identity)&&s.recipient.address===proof.recipientEmail
@@ -52,15 +51,18 @@ function createReportRecipientWriter({store,readSetup,authorityDigest,systemActo
    if(!matches(row)||(scheduled&&now()>identity.latestStartAt))held();
    return {status:'recipient_attested',replayed};
   };
-  if(prior)return confirm(prior,true);
   const fresh=await readSetup({dealId:command.dealId,actor,signal});active();
   if(canonicalJson(fresh)!==canonicalJson(proof))held();
-  const verifiedAt=Math.floor(now()/1000)*1000,expiry=Math.min(expiresAt,proof.suppression.expiresAt);
+  if(prior)return confirm(prior,true);
+  // CRM projects seconds. Preserve the exact decision for comparing with
+  // the activation receipt, including two events in the same second.
+  const selectedAt=now(),verifiedAt=Math.floor(selectedAt/1000)*1000,expiry=Math.min(expiresAt,proof.suppression.expiresAt);
   const state={kind:'report_delivery_attestation_v1',phase:'approved',identity,authorityDigest,
+   ...(scheduled?{selectedAt}:{}),
    configurationSourceDigest:proof.configurationSourceDigest,nativeRelationshipEvidenceSha256:proof.nativeRelationshipEvidenceSha256,
    verifiedAt,expiresAt:expiry,actors:[actor,systemActor],recipient:{contactId:identity.contactId,address:proof.recipientEmail,
     explicitlySelected:true,verified:true,eligible:true,suppressed:null,suppressionStatus:'provider_enforcement_pending',
-    consentEvidenceDigest:proof.suppression.consentEvidenceDigest,preflightEvidenceDigest:proof.suppression.evidenceDigest,verificationDigest:selectionDigest,
+    consentEvidenceDigest:proof.suppression.consentEvidenceDigest,preflightEvidenceDigest:proof.suppression.evidenceDigest,verificationDigest:digestAt(selectedAt),
     nativeRelationshipEvidenceSha256:proof.nativeRelationshipEvidenceSha256,verifiedAt,expiresAt:expiry}};
   validate(state,now());active();
   if(scheduled&&now()>identity.latestStartAt)held();

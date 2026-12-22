@@ -51,6 +51,44 @@ test('actual canonical gate joins immutable pair, native lineage and per-test re
  const link=await readers.readPrivateView({dealId:x.b.dealId,summary:snapshot.report.summary,manifestSha256:snapshot.report.manifestSha256});
  assert.equal(link.access,'authenticated_private');assert.match(link.url,/\?version=1$/);assert.equal(x.d.uploads.length,before);
 });
+test('a completed cohort cannot use a selection made for a different activation window',async()=>{
+ const x=await fixture();
+ const proof=[...x.d.rows.values()].find(r=>r.state.kind==='report_delivery_attestation_v1').state;
+ const row=await x.f.runtime.store.unique(x.f.runtime.config.tables.DEPLOYMENT_TABLE,'DEPLOYMENT_ID',x.b.deploymentId);
+ const started=Date.parse(row.ACTUAL_START_AT);
+ assert.ok(Number.isSafeInteger(started));
+ proof.selectedAt=started-1;
+ proof.verifiedAt=proof.recipient.verifiedAt=Math.floor(proof.selectedAt/1000)*1000;
+ x.records.deal.Test_Report_Recipient_Verified_At=new Date(proof.verifiedAt).toISOString();
+ proof.expiresAt=proof.recipient.expiresAt=Math.max(started+8*86400000,x.f.now()+3600000);
+ Object.assign(proof.identity,{latestStartAt:started,reportWindowMs:3600000,recipientExpiresAt:proof.expiresAt,
+  originalConsentDigest:proof.recipient.consentEvidenceDigest,approvalReceiptRef:sha('approval'),claimRef:sha('claim')});
+ function signSelection(){
+  proof.recipient.verificationDigest=sha({identity:proof.identity,address:proof.recipient.address,
+   native:proof.nativeRelationshipEvidenceSha256,configuration:proof.configurationSourceDigest,
+   suppression:proof.recipient.preflightEvidenceDigest,actor:x.actor,systemActor:x.worker,
+   selectedAt:proof.selectedAt,authorityDigest:proof.authorityDigest});
+ }
+ signSelection();
+ const readers=createReportDeliveryReaders(x.options);
+ const read=()=>readers.readSnapshot({dealId:x.b.dealId});
+ assert.equal((await read()).recipient.address,proof.recipient.address);
+ for(const key of ['claimRef','approvalReceiptRef','latestStartAt']){
+  const saved=proof.identity[key];
+  proof.identity[key]=key==='latestStartAt'?started+1000:sha('different');
+  await assert.rejects(read());
+  proof.identity[key]=saved;
+ }
+ proof.identity.latestStartAt--;
+ signSelection();
+ await assert.rejects(read());
+ proof.identity.latestStartAt=started+1000;
+ proof.selectedAt=started+1;
+ proof.verifiedAt=proof.recipient.verifiedAt=Math.floor(proof.selectedAt/1000)*1000;
+ x.records.deal.Test_Report_Recipient_Verified_At=new Date(proof.verifiedAt).toISOString();
+ signSelection();
+ await assert.rejects(read());
+});
 test('stale complete-partition proof, corrected source and native lineage mismatch hold before projection',async()=>{
  for(const change of [x=>{x.options.readCompleteScope=async(...args)=>({...await x.f.readCompleteScope(...args),complete:false});},
   x=>{x.proof.configurationSourceDigest=sha('wrong');for(const r of x.d.rows.values())if(r.state.kind==='report_delivery_attestation_v1')r.state.configurationSourceDigest=x.proof.configurationSourceDigest;},

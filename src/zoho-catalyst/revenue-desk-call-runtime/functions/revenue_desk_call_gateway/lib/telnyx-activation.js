@@ -323,7 +323,8 @@ function createActivationRecorder(options, {
         ['action', 'authorizationRef', 'approvalRef', 'setupRef', 'crmBindingRef', 'crmStage', 'testStatus',
           'qa', 'testStartAt', 'testEndAt', 'approvalStatus', 'approvedAt', 'approvedDeploymentRef',
           'approvedConfigurationRef', ...(approving ? [] : ['approvalReceiptRef', 'testPhoneRef']),
-          ...(recipient ? ['authorizationStatus', 'expiresAt', 'latestStartAt', 'reportWindowMs', 'recipientExpiresAt'] : [])], reference);
+          ...(recipient ? ['authorizationStatus', 'expiresAt', 'latestStartAt', 'reportWindowMs',
+            'recipientExpiresAt', 'originalConsentDigest'] : [])], reference);
       check(facts.action === action && facts.authorizationRef === pin.authorizationRef
         && facts.approvalRef === sha256(approvalKey) && facts.setupRef === before.predecessorRef
         && facts.crmBindingRef === before.crmBindingRef && facts.crmStage === 'Setup and QA'
@@ -334,6 +335,7 @@ function createActivationRecorder(options, {
         const { latestStartAt, reportWindowMs, recipientExpiresAt } = facts;
         const reportBy = latestStartAt + CONTRACT.test_duration_days * 86_400_000 + reportWindowMs;
         check(facts.authorizationStatus === 'active' && Number.isSafeInteger(facts.expiresAt)
+          && typeof facts.originalConsentDigest === 'string' && /^[a-f0-9]{64}$/.test(facts.originalConsentDigest)
           && facts.expiresAt - facts.observedAt <= config.maxSignatureAgeMs
           && [latestStartAt, reportWindowMs, reportBy, recipientExpiresAt].every(Number.isSafeInteger)
           && latestStartAt >= now() && reportWindowMs > 0 && recipientExpiresAt > reportBy);
@@ -387,7 +389,7 @@ function createActivationRecorder(options, {
         configurationSourceDigest: sha256(version.CONFIGURATION_JSON),
         approvalReceiptRef: authority.approvalReceiptRef, expiresAt: authority.expiresAt,
         latestStartAt: authority.latestStartAt, reportWindowMs: authority.reportWindowMs,
-        recipientExpiresAt: authority.recipientExpiresAt, claimRef });
+        recipientExpiresAt: authority.recipientExpiresAt, originalConsentDigest: authority.originalConsentDigest, claimRef });
       const selection = await readSelection(approval, signal);
       active();
       // Both signed observations check the exact same sequence of approvals,
