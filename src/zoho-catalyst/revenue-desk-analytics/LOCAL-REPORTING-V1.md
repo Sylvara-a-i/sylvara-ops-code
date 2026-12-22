@@ -549,7 +549,7 @@ immutable successor store, including cold generation, accepted replay, corrected
 review and 25 calls. Observed cold source reads are 151 without review/201 with
 review, with 20 WorkDrive reads/two uploads and 26 ledger reads/14 inserts. The
 accepted-summary reader separately reserves eight physical ledger reads (four
-logical root/head lookups) and six WorkDrive reads, with zero writes. Both final
+logical root/head lookups) and seven WorkDrive reads, with zero writes. Both final
 ledger and destination/content fences remain required after download. WorkDrive
 bodies must contain non-empty chunks and no more than 128 chunks, in addition to
 the existing byte, deadline and cancellation bounds; provider fragmentation
@@ -576,9 +576,10 @@ attempt. The routine attempt, generation, draft and bundle claims remain unchang
 
 One separately admitted inspection has a 120-second whole-operation deadline,
 at most 240 canonical source reads, 24 Analytics reads, 40 physical ReportRuns
-reads and 12 WorkDrive reads. The two exact-version readers each have an additional
-10-second deadline, eight physical ReportRuns reads and six WorkDrive reads;
-these are included in the stated aggregate bounds. All write budgets are zero.
+reads and 14 WorkDrive reads. Each exact-version reader uses its own
+10-second deadline, eight physical ReportRuns reads and seven WorkDrive reads
+within those aggregate bounds. Both readers recheck the unique version after
+download. A prior allocation for fewer reads is insufficient. All write budgets are zero.
 There is no checkpoint re-attestation, import, CRM projection, render, upload or
 send. A late result cannot admit subsequent operations after cancellation.
 

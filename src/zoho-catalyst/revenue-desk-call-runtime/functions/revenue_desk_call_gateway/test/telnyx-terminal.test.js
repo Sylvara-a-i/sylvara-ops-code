@@ -5206,7 +5206,7 @@ test('a separate internal publication renders only the reviewed synthetic summar
   assert.deepEqual(stages.filter(stage => stage !== 'destination'),
     ['begin', 'render_summary', 'upload', 'accept_summary', 'return']);
   assert.deepEqual(archive.usage(), { source_read: 218, analytics_read: 18, checkpoint_write: 0,
-    report_run_read: runs.queries.length - queries, report_run_write: 7, workdrive_read: 16, workdrive_write: 1 });
+    report_run_read: runs.queries.length - queries, report_run_write: 7, workdrive_read: 17, workdrive_write: 1 });
   assert.equal(drive.uploads.length, 3);
   assert.equal(drive.uploads[2].parentId, release.destination.parentId);
   const version = await runs.make().get(sha256('workdrive-draft-v1\0' + result.generationKey));
