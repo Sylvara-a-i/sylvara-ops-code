@@ -26,6 +26,32 @@ function fixture(options={}){
  return {sdk,binding,config,environment,factory,make:()=>factory()(sdk.app,config),command,actor,advance:n=>at+=n};
 }
 const held={code:'REPORT_STORAGE_QUALIFICATION_HELD'};
+const nextTurn=()=>new Promise(resolve=>setImmediate(resolve));
+// Drive the real cancellation callback only after the intended SDK stage.
+// A short wall timeout can otherwise expire before authentication or insertion.
+async function expireAt(t,f,handler,entered){
+ t.mock.timers.enable({apis:['setTimeout']});
+ let failure;
+ const rejected=assert.rejects(handler.handle(f.command,{actor:f.actor}),error=>{
+  failure=error;return error.code===held.code;
+ });
+ try{
+  for(let turn=0;turn<10&&!entered();turn++)await nextTurn();
+  assert.ok(entered(),'expected the operation to stall at the selected stage');
+  assert.equal(failure,undefined);
+ }finally{
+  t.mock.timers.tick(f.binding.timeoutMs);
+  await rejected;
+  t.mock.timers.reset();
+ }
+ return failure;
+}
+async function expireDuringAuth(t,f){
+ let resume;
+ f.sdk.authDelay={then(resolve){resume=resolve;}};
+ const failure=await expireAt(t,f,f.make(),()=>typeof resume==='function');
+ return {failure,async release(){resume();await nextTurn();}};
+}
 for(const [name,override]of [
  ['missing stop',{stop:undefined}],['nonfunction stop',{stop:1}],
  ['missing drain',{stopAndDrain:undefined}],['nonfunction drain',{stopAndDrain:1}],
@@ -41,14 +67,14 @@ for(const [name,override]of [
   const calls=f.sdk.clientCalls;await assert.rejects(handler.handle(f.command,{actor:f.actor}),held);assert.equal(f.sdk.clientCalls,calls);
  }finally{f.sdk.restore();}
 });
-test('deadline stop exception cannot escape its timer or authorize late dispatch',async()=>{
+test('deadline stop exception cannot escape its timer or authorize late dispatch',async t=>{
  const f=fixture();try{
-  f.binding.timeoutMs=15;let stops=0,drains=0;
+  let stops=0,drains=0,started=false;
   const make=createProtectedStorageQualification({environment:f.environment(),now:()=>1800000000000,
    transportFactory:()=>({query:async()=>[],insert:async()=>[],readAdmission:async()=>[],
-    insertAdmission:()=>new Promise(()=>{}),stop(){stops++;throw Error('SYNTHETIC_PRIVATE_STOP');},
+    insertAdmission(){started=true;return new Promise(()=>{});},stop(){stops++;throw Error('SYNTHETIC_PRIVATE_STOP');},
     async stopAndDrain(){drains++;return {quiescent:true};}})});
-  const handler=make(f.sdk.app,f.config);await assert.rejects(handler.handle(f.command,{actor:f.actor}),held);
+  const handler=make(f.sdk.app,f.config);await expireAt(t,f,handler,()=>started);
   assert.equal(stops,1);assert.equal(drains,1);assert.equal(f.sdk.clientCalls,0);
   await assert.rejects(handler.handle(f.command,{actor:f.actor}),held);assert.equal(stops,1);
  }finally{f.sdk.restore();}
@@ -158,11 +184,11 @@ test('creator or stored envelope mismatch is held on readback without destructiv
   assert.equal(f.sdk.rows.size,2);assert.equal(f.sdk.requests.filter(x=>x.path.endsWith('/table/123456788/row')).length,4);
  }finally{f.sdk.restore();}
 });
-test('late authentication and deadline cannot dispatch after diagnostic admission expires',async()=>{
+test('late authentication and deadline cannot dispatch after diagnostic admission expires',async t=>{
  const f=fixture();try{
-  f.binding.timeoutMs=20;let release;f.sdk.authDelay=new Promise(resolve=>{release=resolve;});
-  await assert.rejects(f.make().handle(f.command,{actor:f.actor}),held);release();
-  await new Promise(resolve=>setTimeout(resolve,30));assert.equal(f.sdk.requests.length,0);assert.equal(f.sdk.rows.size,0);
+  const auth=await expireDuringAuth(t,f);
+  await auth.release();
+  assert.equal(f.sdk.requests.length,0);assert.equal(f.sdk.rows.size,0);
  }finally{f.sdk.restore();}
 });
 
@@ -188,13 +214,19 @@ for(const mode of ['admission_lost','admission_conflict'])test(mode+' never gran
  }finally{f.sdk.restore();}
 });
 
-test('admission response timeout permanently consumes claim and cannot dispatch after cancellation',async()=>{
+test('admission response timeout permanently consumes claim and cannot dispatch after cancellation',async t=>{
  const f=fixture();try{
-  f.binding.timeoutMs=25;f.sdk.mode='admission_stall';
-  await assert.rejects(f.make().handle(f.command,{actor:f.actor}),held);
-  await new Promise(resolve=>setTimeout(resolve,30));
+  f.sdk.mode='admission_stall';
+  const handler=f.make();
+  await expireAt(t,f,handler,()=>f.sdk.receipts.size===1);
+  await nextTurn();
   assert.equal(f.sdk.rows.size,0);assert.equal(f.sdk.receipts.size,1);
-  f.sdk.mode='normal';await assert.rejects(f.make().handle(f.command,{actor:f.actor}),held);
+  f.sdk.mode='normal';
+  const calls=f.sdk.clientCalls;
+  await assert.rejects(handler.handle(f.command,{actor:f.actor}),held);
+  assert.equal(f.sdk.clientCalls,calls);
+  await assert.rejects(f.make().handle(f.command,{actor:f.actor}),held);
+  assert.equal(f.sdk.receipts.size,1);
   assert.equal(f.sdk.rows.size,0);
  }finally{f.sdk.restore();}
 });
@@ -425,11 +457,13 @@ for(const [mode,expectedStage,attempted,dispatchStarted,responses]of [
   assert.equal(f.sdk.receipts.size,mode==='admission_lost'?1:0);
  }finally{f.sdk.restore();}
 });
-test('diagnostic auth timeout remains cancelled with immutable counters and no late dispatch',async()=>{
- const f=fixture();try{f.binding.timeoutMs=20;let release;f.sdk.authDelay=new Promise(resolve=>{release=resolve;});
-  let error;try{await f.make().handle(f.command,{actor:f.actor});}catch(e){error=e;}
-  const snapshot=storageFailureDiagnostic(error);assert.equal(snapshot.lastStage,'authenticate_enter');assert.equal(snapshot.attempted,1);assert.equal(snapshot.dispatchStarted,0);assert.equal(snapshot.responses,0);
-  release();await new Promise(resolve=>setTimeout(resolve,30));assert.equal(f.sdk.clientCalls,0);assert.equal(snapshot.lastStage,'authenticate_enter');
+test('diagnostic auth timeout remains cancelled with immutable counters and no late dispatch',async t=>{
+ const f=fixture();try{
+  const auth=await expireDuringAuth(t,f);
+  const snapshot=storageFailureDiagnostic(auth.failure);assert.equal(snapshot.lastStage,'authenticate_enter');assert.equal(snapshot.attempted,1);assert.equal(snapshot.dispatchStarted,0);assert.equal(snapshot.responses,0);
+  assert.equal(Object.isFrozen(snapshot),true);
+  await auth.release();
+  assert.equal(f.sdk.clientCalls,0);assert.equal(snapshot.lastStage,'authenticate_enter');
  }finally{f.sdk.restore();}
 });
 test('admission projection hold reports two attempted dispatched responses without report effects',async()=>{
