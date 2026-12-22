@@ -506,11 +506,14 @@ test('the existing recipient writer can match a private selection only under the
   assert.deepEqual(effects, before);
 });
 
-test('recipient writer uses two fresh selections and the exact signed lifetime for one SQL insert and replay', async t => {
+test('one signed SQL selection survives activation and cutoff as read-only origin evidence', async t => {
+  const { createReportDeliveryAttestationReader } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-delivery-attestation');
+  const { createReportDeliveryReaders } = require('../../../../revenue-desk-analytics/tools/create-report-delivery-readers');
   const { createReportRecipientWriter } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-recipient-writer');
   const { createReportSuccessorStore } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/report-successor-store');
   const schema = require('../../../../revenue-desk-analytics/config/report-run-schema.json');
-  const { f, db, actor, build, schedule, dealId, expiresAt, effects, recipient, records, access, authority } = await reportRecipient(t);
+  const { f, db, actor, build, schedule, dealId, expiresAt, effects, recipient, records, access, authority,
+    reader, run, client } = await reportRecipient(t);
   f.recordInternalApproval(await schedule());
   const before = [...effects];
   const columns = [...schema.existing_required_columns, ...schema.existing_optional_columns];
@@ -552,6 +555,55 @@ test('recipient writer uses two fresh selections and the exact signed lifetime f
   await assert.rejects(writer(expiresAt - 1)(command, { actor }));
   assert.equal(calls.inserts, 1);
   assert.deepEqual(effects, before);
+
+  const { binding, admissionKey, terminalKey } = access.telnyxTerminal;
+  const service = (changes = {}) => createRuntimeService({ config: access.config, store: access.store, now: access.now,
+    telnyxTerminal: { binding, admissionKey, terminalKey,
+      reportOrigin: { ...restore, reader, operatorIdHash: actor.identity, ...changes } } });
+  assert.throws(() => service({ readRoute: recipient.readRoute }));
+  assert.throws(() => service({ reader: access.store }));
+  assert.throws(() => service({ operatorIdHash: 'operator_' + sha256('other') }));
+  const target = { dealId, deploymentId: binding.deploymentId };
+  const { readScheduledOrigin } = service();
+  await assert.rejects(readScheduledOrigin(target));
+  f.clock.value += 60000;
+  const start = await run();
+  await assert.rejects(readScheduledOrigin(target));
+  f.clock.value = Date.parse(start.expiresAt);
+  const cutoff = await f.service({ automaticCutoff: restore }, client(true)).checkAutomaticCutoff();
+  assert.equal(cutoff.status, 'AutomaticCutoffRestorationRequired');
+  const closed = [...effects];
+  const origin = await readScheduledOrigin(target);
+  assert.equal(origin.approvalReceiptRef, state.identity.approvalReceiptRef);
+  assert.equal(origin.claimRef, state.identity.claimRef);
+  assert.equal(origin.actualStartAt, Date.parse(start.actualStartAt));
+  const verify = createReportDeliveryAttestationReader({ store, authorityDigest: state.authorityDigest,
+    readScheduledOrigin, now: access.now });
+  assert.deepEqual(await verify.read(dealId, target), state);
+  await assert.rejects(readScheduledOrigin({ ...target, dealId: '190000000019' }));
+  await assert.rejects(readScheduledOrigin({ ...target, claimRef: state.identity.claimRef }));
+  await assert.rejects(readScheduledOrigin(target, { signal: AbortSignal.abort() }));
+  // A complete signed history never makes the held reporting cohort sendable.
+  let historyChecks = 0;
+  const delivery = createReportDeliveryReaders({ runtimeStore: client(false), runtimeConfig: access.config,
+    crm: access.crm, reportRunStore: store, authorityDigest: state.authorityDigest, now: access.now,
+    async readScheduledOrigin(...args) {
+      const result = await readScheduledOrigin(...args);
+      historyChecks++;
+      return result;
+    }, readNativeConversion: assert.fail, readIntakeLineage: assert.fail });
+  assert.equal(await delivery.authorize({ dealId, actor, action: 'view' }), false);
+  assert.equal(historyChecks, 1);
+  const table = access.config.tables.EVENT_RECEIPT_TABLE;
+  for (const key of [origin.approvalEventKey, origin.activationEventKey, f.claim.EVENT_KEY]) {
+    db.exec('SAVEPOINT drift');
+    db.prepare('UPDATE ' + table + ' SET PAYLOAD_FINGERPRINT = ? WHERE EVENT_KEY = ?').run(sha256('changed'), key);
+    await assert.rejects(verify.read(dealId, target));
+    db.exec('ROLLBACK TO drift; RELEASE drift');
+  }
+  assert.deepEqual(await verify.read(dealId, target), state);
+  assert.deepEqual(effects, closed);
+  assert.equal(calls.inserts, 1);
 });
 
 test('recipient holds a saved selection when the last start passes during independent readback', async t => {

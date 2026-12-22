@@ -69,15 +69,36 @@ function projection(state){
  * inferred from a timestamp. Authoring this record is an owner-approved binding
  * operation, not a public handler option or automatic qualification.
  */
-function createReportDeliveryAttestationReader({store,authorityDigest,resolveDeployment,now=Date.now}={}){
+function createReportDeliveryAttestationReader({store,authorityDigest,resolveDeployment,readScheduledOrigin,now=Date.now}={}){
  if(typeof store?.get!=='function'||!HASH.test(authorityDigest||'')||typeof now!=='function')held();
- const read=async(dealId,{signal,deploymentId}={})=>{
+ const read=async(dealId,{signal,deploymentId,budget}={})=>{
   if(!ID.test(dealId||'')||signal?.aborted)held();
   if(deploymentId===undefined){if(typeof resolveDeployment!=='function')held();deploymentId=await resolveDeployment(dealId,{signal});}
   if(signal?.aborted||!ID.test(deploymentId||''))held();
-  const row=await store.get(sha(`report-delivery-attestation-v1\0${dealId}\0${deploymentId}`),{signal});
+  const key=sha(`report-delivery-attestation-v1\0${dealId}\0${deploymentId}`);
+  const row=await store.get(key,{signal});
   if(signal?.aborted||row?.state?.authorityDigest!==authorityDigest||row.state.identity?.dealId!==dealId||row.state.identity?.deploymentId!==deploymentId)held();
-  return structuredClone(validate(row.state,now()));
+  const proof=structuredClone(validate(row.state,now())),b=proof.identity;
+  if(scheduledRecipient(b)){
+   // The selection digest detects drift within ReportRuns. Only the runtime
+   // can supply the original signed approval and setup claim independently.
+   if(typeof readScheduledOrigin!=='function')held();
+   let origin;
+   try{origin=await readScheduledOrigin(Object.freeze({dealId,deploymentId}),{signal,budget});}catch{held();}
+   const at=now();
+   if(signal?.aborted||!origin||!['dealId','deploymentId','clientId','intakeSubmissionId','configurationVersionId',
+    'configurationVersion','claimRef','approvalReceiptRef'].every(k=>origin[k]===b[k])
+    ||origin.operatorIdHash!==proof.actors[0].identity||origin.configurationSourceDigest!==proof.configurationSourceDigest
+    ||![origin.approvedAt,origin.actualStartAt,at].every(Number.isSafeInteger)||origin.approvedAt<0
+    ||origin.approvedAt>proof.selectedAt||origin.actualStartAt<proof.selectedAt
+    ||origin.actualStartAt>b.latestStartAt||origin.actualStartAt>at)held();
+   // The signed history lookup may outlive the originally selected row.
+   // Never release an actor or a private view using a superseded decision.
+   const fresh=await store.get(key,{signal});
+   if(signal?.aborted||!fresh?.state||canonicalJson(fresh.state)!==canonicalJson(proof))held();
+   validate(proof,now());
+  }
+  return proof;
  };
  return Object.freeze({read,async authorize({dealId,actor,action,signal}={}){
   if(!['view','initial','resend','project'].includes(action)||!actor||signal?.aborted)return false;

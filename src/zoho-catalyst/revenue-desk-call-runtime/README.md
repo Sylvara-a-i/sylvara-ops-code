@@ -121,6 +121,17 @@ this review. Keep the existing non-Telnyx reporting path separate.
    No email, CRM transition, forwarding or test clock follows from this
    record. A native delivery still needs separate current checks.
 
+After an automatic cutoff, use the private Development `reportOrigin` phase
+to verify the historical selection. Supply the original binding and verifier
+keys, `originalRoute`, the approving `operatorIdHash` and the two independent
+read-only stores from the recipient step. Pass its `readScheduledOrigin`
+method to the protected report delivery factory. It reads the Deal and
+deployment scope only and derives the claim and approval references again
+from the retained predecessor and signed event chain. It cannot authorize
+forwarding, renew approval or publish a report. A missing or changed origin
+holds the scheduled handoff. The separate reconciliation and delivery gates
+still apply. Existing unscheduled selections do not use this reader.
+
 ### Record the start of an After Hours Only test
 
 The [private recorder](functions/revenue_desk_call_gateway/lib/telnyx-activation.js)

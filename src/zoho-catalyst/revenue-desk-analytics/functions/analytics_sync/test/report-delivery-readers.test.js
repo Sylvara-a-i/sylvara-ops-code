@@ -51,7 +51,7 @@ test('actual canonical gate joins immutable pair, native lineage and per-test re
  const link=await readers.readPrivateView({dealId:x.b.dealId,summary:snapshot.report.summary,manifestSha256:snapshot.report.manifestSha256});
  assert.equal(link.access,'authenticated_private');assert.match(link.url,/\?version=1$/);assert.equal(x.d.uploads.length,before);
 });
-test('a completed cohort cannot use a selection made for a different activation window',async()=>{
+test('scheduled delivery requires an independent matching origin at every handoff and a valid activation window',async()=>{
  const x=await fixture();
  const proof=[...x.d.rows.values()].find(r=>r.state.kind==='report_delivery_attestation_v1').state;
  const row=await x.f.runtime.store.unique(x.f.runtime.config.tables.DEPLOYMENT_TABLE,'DEPLOYMENT_ID',x.b.deploymentId);
@@ -70,8 +70,62 @@ test('a completed cohort cannot use a selection made for a different activation 
    selectedAt:proof.selectedAt,authorityDigest:proof.authorityDigest});
  }
  signSelection();
- const readers=createReportDeliveryReaders(x.options);
- const read=()=>readers.readSnapshot({dealId:x.b.dealId});
+ const {dealId,deploymentId}=x.b,access={dealId,actor:x.actor,action:'view'};
+ const unbound=createReportDeliveryReaders(x.options);
+ await assert.rejects(unbound.readSnapshot({dealId}));
+ assert.equal(await unbound.authorize(access),false);
+ const origin={dealId,deploymentId,clientId:x.b.clientId,intakeSubmissionId:x.b.intakeSubmissionId,
+  configurationVersionId:x.b.configurationVersionId,configurationVersion:x.b.configurationVersion,
+  operatorIdHash:x.actor.identity,configurationSourceDigest:proof.configurationSourceDigest,
+  deploymentRowId:row.ROWID,approvalEventKey:row.APPROVAL_EVENT_KEY,activationEventKey:row.ACTIVATION_EVENT_KEY,
+  approvedAt:Date.parse(row.GO_LIVE_APPROVED_AT),actualStartAt:started,approvalReceiptRef:sha('approval'),claimRef:sha('claim')};
+ let current=origin;
+ const readers=createReportDeliveryReaders({...x.options,async readScheduledOrigin(target){
+  assert.deepEqual(target,{dealId,deploymentId});
+  return structuredClone(current);
+ }});
+ const read=()=>readers.readSnapshot({dealId});
+ const snapshot=await read(),view={dealId,summary:snapshot.report.summary,manifestSha256:snapshot.report.manifestSha256};
+ assert.equal(snapshot.recipient.address,proof.recipient.address);
+ assert.equal(await readers.authorize(access),true);
+ assert.equal((await readers.readPrivateView(view)).access,'authenticated_private');
+ await assert.rejects(unbound.readPrivateView(view));
+ await assert.rejects(unbound.readProjection({dealId}));
+ for(const key of ['approvalReceiptRef','claimRef']){
+  const original=proof.identity[key];
+  proof.identity[key]=sha('earlier '+key);
+  signSelection();
+  assert.equal(await readers.authorize(access),false);
+  await assert.rejects(read());
+  await assert.rejects(readers.readProjection({dealId}));
+  await assert.rejects(readers.readPrivateView(view));
+  proof.identity[key]=original;
+  signSelection();
+ }
+ for(const key of Object.keys(origin)){
+  current={...origin,[key]:typeof origin[key]==='number'?origin[key]+1:sha('foreign '+key)};
+  assert.equal(await readers.authorize(access),false,key);
+ }
+ current=null;
+ await assert.rejects(read());
+ current=origin;
+ const late=createReportDeliveryReaders({...x.options,async readScheduledOrigin(){return current;},
+  crm:{...x.options.crm,async getReportRequestEvidence(...args){
+   current={...origin,claimRef:sha('late drift')};
+   return x.options.crm.getReportRequestEvidence(...args);
+  }}});
+ await assert.rejects(late.readSnapshot({dealId}));
+ assert.notEqual(current,origin);
+ const changedDuringOrigin=createReportDeliveryReaders({...x.options,async readScheduledOrigin(){
+  proof.identity.claimRef=sha('superseded during lookup');
+  signSelection();
+  return origin;
+ }});
+ assert.equal(await changedDuringOrigin.authorize(access),false);
+ assert.notEqual(proof.identity.claimRef,origin.claimRef);
+ proof.identity.claimRef=origin.claimRef;
+ signSelection();
+ current=origin;
  assert.equal((await read()).recipient.address,proof.recipient.address);
  for(const key of ['claimRef','approvalReceiptRef','latestStartAt']){
   const saved=proof.identity[key];

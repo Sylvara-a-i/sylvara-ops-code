@@ -17,11 +17,29 @@ function held(){throw Object.assign(new Error('REPORT_DELIVERY_SELECTION_HELD'),
  */
 function createReportDeliveryReaders({runtimeStore,runtimeConfig,analyticsStore,readCompleteScope,
  reportRunStore:runs,crm,readNativeConversion,readIntakeLineage,authorityDigest,privateView,
- readOpportunityReview=null,now=Date.now,synthetic=false}={}){
+ readOpportunityReview=null,readScheduledOrigin,now=Date.now,synthetic=false}={}){
  if(!runs||typeof runs.get!=='function'||typeof crm?.getReportRecords!=='function'
   ||![readNativeConversion,readIntakeLineage,now].every(f=>typeof f==='function')
   ||(readOpportunityReview!==null&&typeof readOpportunityReview!=='function'))held();
+ const scheduled=new WeakMap();
  const attestation=createReportDeliveryAttestationReader({store:runs,authorityDigest,now,
+  async readScheduledOrigin(target,{signal,budget}={}){
+   if(signal?.aborted||typeof readScheduledOrigin!=='function')held();
+   const origin=structuredClone(await readScheduledOrigin(target,{signal,budget}));
+   // An authentic history for another physical deployment cannot authorize
+   // this handoff. Publication still requires the existing reconciliation.
+   if(signal?.aborted||!origin||!['deploymentRowId','activationEventKey','approvalEventKey']
+    .every(k=>typeof origin[k]==='string'&&origin[k].length>0))held();
+   budget?.consume('source_read');
+   const row=await runtimeStore.unique(runtimeConfig.tables.DEPLOYMENT_TABLE,'DEPLOYMENT_ID',target.deploymentId);
+   if(signal?.aborted||row?.DEPLOYMENT_ID!==target.deploymentId||row.ROWID!==origin.deploymentRowId
+    ||row.CLIENT_ID!==origin.clientId||row.SOURCE_REVISION!==runtimeConfig.sourceRevision
+    ||row.ACTIVE_CONFIGURATION_VERSION_ID!==origin.configurationVersionId
+    ||row.APPROVAL_EVENT_KEY!==origin.approvalEventKey||row.ACTIVATION_EVENT_KEY!==origin.activationEventKey
+    ||Date.parse(row.ACTUAL_START_AT)!==origin.actualStartAt||Date.parse(row.GO_LIVE_APPROVED_AT)!==origin.approvedAt
+    ||row.TEST_STATUS!=='Completed'||row.REPORT_RECONCILIATION_STATUS!=='Completed')held();
+   return origin;
+  },
   async resolveDeployment(dealId,{signal}={}){
    if(signal?.aborted)held();const records=await crm.getReportRecords(dealId,{signal});
    const id=records?.deal?.Deployment_Record_ID;if(signal?.aborted||typeof id!=='string')held();
@@ -73,7 +91,9 @@ function createReportDeliveryReaders({runtimeStore,runtimeConfig,analyticsStore,
     ||state.identity.reviewSnapshotSha256!==reviewSha||m.reviewSnapshotSha256!==reviewSha
     ||sha(m)!==state.manifestSha256||m.initialDeliveryArtifact!=='summary'||m.supportingAvailability!=='private')held();
    const fresh=await attestation.read(dealId,options);active();if(canonicalJson(fresh)!==canonicalJson(proof))held();
-   return {binding:Object.fromEntries(['clientId','deploymentId','dealId','accountId','contactId','configurationVersion','periodStart','periodEnd'].map(k=>[k,k==='periodStart'?source.periodStart:k==='periodEnd'?source.periodEnd:b[k]])),
+   const binding=Object.fromEntries(['clientId','deploymentId','dealId','accountId','contactId','configurationVersion','periodStart','periodEnd'].map(k=>[k,k==='periodStart'?source.periodStart:k==='periodEnd'?source.periodEnd:b[k]]));
+   if(scheduledRecipient(b))scheduled.set(binding,sha(proof));
+   return {binding,
     originalLeadId:b.originalLeadId,report:{completed:true,fresh:true,validated:true,generationKey:bundle.key,
      manifestSha256:state.manifestSha256,sourceRevisionDigest:sha({sourceGenerationKey:source.generationKey,
       configurationSourceDigest:proof.configurationSourceDigest,reviewSnapshotSha256:reviewSha}),
@@ -82,12 +102,20 @@ function createReportDeliveryReaders({runtimeStore,runtimeConfig,analyticsStore,
  }
  const readRecipientAttestation=async({binding,nativeRelationshipEvidenceSha256,signal}={})=>{
   const proof=await attestation.read(binding.dealId,{signal,deploymentId:binding.deploymentId});
-  if(proof.nativeRelationshipEvidenceSha256!==nativeRelationshipEvidenceSha256
+  if((scheduled.has(binding)&&scheduled.get(binding)!==sha(proof))
+   ||proof.nativeRelationshipEvidenceSha256!==nativeRelationshipEvidenceSha256
    ||!Object.entries(binding).filter(([k])=>!['periodStart','periodEnd'].includes(k)).every(([k,v])=>proof.identity[k]===v))held();return proof.recipient;
  };
  const common={crm,readCanonicalSelection,readRecipientAttestation,readNativeConversion,now};
- const readSnapshot=createDealReportSnapshotReader(common);
- const readProjectionSnapshot=createDealReportSnapshotReader({...common,requireProjection:false});
+ // The final CRM reads may outlive the historical evidence. Recheck only
+ // scheduled handoffs and keep the private approval out of returned snapshots.
+ const checked=read=>async request=>{
+  const result=await read(request),expected=scheduled.get(result.binding);
+  if(expected&&expected!==sha(await attestation.read(result.binding.dealId,{signal:request.signal})))held();
+  return result;
+ };
+ const readSnapshot=checked(createDealReportSnapshotReader(common));
+ const readProjectionSnapshot=checked(createDealReportSnapshotReader({...common,requireProjection:false}));
  async function readPrivateView({dealId,summary,manifestSha256,signal}={}){
   if(signal?.aborted||!privateView||!HASH.test(privateView.qualificationDigest||'')
    ||!Number.isSafeInteger(privateView.expiresAt)||privateView.expiresAt<=now()
@@ -104,6 +132,7 @@ function createReportDeliveryReaders({runtimeStore,runtimeConfig,analyticsStore,
    if(!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(r[k]||''))held();url=url.replaceAll(`{${k}}`,encodeURIComponent(r[k]));
   }
   let parsed;try{parsed=new URL(url);}catch{held();}
+  if(scheduledRecipient(proof.identity)&&sha(await attestation.read(dealId,{signal}))!==sha(proof))held();
   if(parsed.origin!=='https://workdrive.zoho.com'||parsed.username||parsed.password||url.length>450
    ||/[{}\r\n\x00]/.test(url)||privateView.expiresAt<=now())held();
   return {url,access:'authenticated_private',qualificationDigest:privateView.qualificationDigest,
@@ -120,7 +149,7 @@ function createReportDeliveryReaders({runtimeStore,runtimeConfig,analyticsStore,
  * installation bindings; none are accepted from a Job or CRM command body.
  */
 function createManagedReportDeliveryReaders({app,runtimeConfig,runtimeStore,reportRunStore,binding,
- readDestinationBinding,readOpportunityReview=null,fetchImpl=globalThis.fetch,now=Date.now,synthetic=false}={}){
+ readDestinationBinding,readOpportunityReview=null,readScheduledOrigin,fetchImpl=globalThis.fetch,now=Date.now,synthetic=false}={}){
  const {createCrmControlClient,CRM_API_BASE_URL}=require('../../revenue-desk-call-runtime/functions/revenue_desk_route_control/lib/crm-client');
  const a=binding?.analytics,c=binding?.crm;
  if(!a||!c||a.environment!=='development'||a.catalystEnvironment!=='Development'
@@ -153,7 +182,7 @@ function createManagedReportDeliveryReaders({app,runtimeConfig,runtimeStore,repo
    if(signal?.aborted)held();const assisted=await source.findAssistedLineage(journeyId);if(signal?.aborted)held();
    if(assisted!==null)return assisted;const publicLead=await crm.getPublicOriginalLead(journeyId);
    if(signal?.aborted)held();return publicLead;
-  },authorityDigest:binding.authorityDigest,privateView:binding.privateView,readOpportunityReview,now,synthetic});
+  },authorityDigest:binding.authorityDigest,privateView:binding.privateView,readOpportunityReview,readScheduledOrigin,now,synthetic});
  return Object.freeze({...readers,readDestinationBinding,readRecords:crm.getReportRecords});
 }
 module.exports={createReportDeliveryReaders,createManagedReportDeliveryReaders};
