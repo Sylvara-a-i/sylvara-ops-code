@@ -280,11 +280,27 @@ For a phone-only qualification, an optional reviewed `carrier.parentBudgetSecond
 also binds the independent settlement worker. Choose a fresh release for
 every change. The gate counts from carrier creation, reserves setup and exit
 time, shortens the [Dial leg](https://www.twilio.com/docs/voice/twiml/dial#timelimit)
-and holds an uncertain end or an overrun. It does not stop the parent call.
-An alternative after a timely refusal stays available. Before any call
-with a hard limit, separately verify carrier disconnection through greeting,
-silence, refusal, failed media, screening, lost responses and worker loss.
-Check the parent and child independently before permitting another test.
+and holds an uncertain end or an overrun. This budget alone leaves the
+parent call unchanged.
+
+An isolated qualification can separately bind `carrier.applyParentLimit: true`
+to a reviewed budget of 60 through 900 seconds. Omit the flag by default.
+Obtain specific authorization for the [active Call update](https://www.twilio.com/docs/voice/api/call-resource#update-a-call-resource)
+and confirm that it cannot extend a tighter existing limit. Only the first
+affirmative decision after the complete greeting can request the fixed
+`TimeLimit` on the verified inbound parent. The command uses the existing
+controller. The independent reader has no update operation. Before admission,
+recheck the settlement Job, Stop and remaining time after the response.
+An absent or uncertain acknowledgment consumes the decision. Do not retry.
+
+An acknowledgment cannot prove the carrier disconnected. The command
+does not cover greeting, silence or refusal. A timely refusal still has its
+alternative. Before relying on a hard stop, independently test those paths
+and failed media, screening, lost responses and worker loss. Check both
+legs and reconcile the final duration against the original budget. On
+failure, stop new admissions, confirm disconnection and restore the original
+route. Reverting code or omitting the flag on a later release cannot undo
+an update already sent.
 
 Use isolated internal participants and separately scoped permission for each
 provider action. Preserve the original route and its independent restore path.

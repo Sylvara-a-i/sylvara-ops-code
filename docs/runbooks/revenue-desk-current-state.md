@@ -18,10 +18,12 @@ after Stop or cutoff and require a timely
 before confirming delivery. A delivery receipt proves neither a human response
 nor an appointment change. These checks still need independent provider evidence.
 
-The billing owner must [match carrier legs](../../src/zoho-catalyst/revenue-desk-release/carrier-statement-review.md#call-evidence-before-monthly-review)
-to each paid session before reviewing usage. Keep the carrier estimate
-separate from the customer's allowance and independently confirm any
-credits, payment and posting. No provider synchronization is enabled.
+In [#473 · 3098055](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/3098055157d46bb2613e014c6f8c88eb2ad52489),
+the billing owner repeated two offline monthly reviews with one simulated
+invoice, capture and posting apiece. [Match carrier legs](../../src/zoho-catalyst/revenue-desk-release/carrier-statement-review.md#call-evidence-before-monthly-review)
+to each paid session and hold missing prices for reconciliation. Keep the
+carrier estimate separate from the customer's allowance and independently
+confirm credits, payment and posting. No provider synchronization is enabled.
 
 Each row links
 to the reviewed commits on main. Local runs used fictional records,

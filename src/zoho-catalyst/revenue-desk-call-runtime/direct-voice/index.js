@@ -31,6 +31,7 @@ function createDirectVoice(options = {}, link) {
   webhookKey(webhookSecret).fill(0);
   const scope = context(options, directVisit(options));
   const { visit, guard, carrier, intake, within, timeoutMs } = scope;
+  check(visit.review.applyParentLimit ? typeof options.limitParent === 'function' : !Object.hasOwn(options, 'limitParent'));
   const control = createSupervision(scope, options);
   const { stopped, stop } = control;
 
@@ -116,20 +117,22 @@ function createDirectVoice(options = {}, link) {
  * Inject approved credentials at startup. No environment lookup or listener. */
 function createDirectHost(options = {}, keys, link) {
   if (options.enabled !== true) return undefined;
-  for (const field of ['readCall', 'endCall', 'transport', 'submit', 'readInbox', 'authenticateArrival']) {
+  for (const field of ['readCall', 'endCall', 'limitParent', 'transport', 'submit', 'readInbox', 'authenticateArrival']) {
     check(!Object.hasOwn(options, field));
   }
   const { apiKey, reader, controller } = keys;
-  const calls = createTwilioTransport({ accountSid: options.carrier.accountSid, reader, controller });
+  const carrier = Object.freeze({ ...options.carrier });
+  const calls = createTwilioTransport({ accountSid: carrier.accountSid, reader, controller,
+    ...(carrier.applyParentLimit === true && { parentLimitSeconds: carrier.parentBudgetSeconds }) });
   // A Catalyst-only worker receives no OpenAI command credential. Its
   // private control path is separate from public signed carrier callbacks.
   if (link !== undefined) {
     check(!Object.hasOwn(keys, 'apiKey'));
-    return createDirectVoice({ ...options, ...calls }, link);
+    return createDirectVoice({ ...options, carrier, ...calls }, link);
   }
   const { createOpenAITransport } = require('./openai-transport');
   const transport = createOpenAITransport({ apiKey });
-  const voice = createDirectVoice({ ...options, ...calls, transport });
+  const voice = createDirectVoice({ ...options, carrier, ...calls, transport });
   const { handle, stop, settle } = voice;
   const { release, routing, settleAfterDisconnect, waitForEnd } = bindings.get(voice);
   return bind('voice', release, { handle, stop, settle }, routing, settleAfterDisconnect, waitForEnd);

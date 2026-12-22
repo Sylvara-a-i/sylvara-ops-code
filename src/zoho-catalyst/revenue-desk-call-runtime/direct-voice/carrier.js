@@ -11,14 +11,14 @@ const { HEX } = require('../sales-demo/visit-journal');
 
 // This private application handles one reviewed assignment. Configuration
 // selection happens outside the call, never from a SIP header or caller ID.
-function createCarrier({ visit, guard, journal, effects, readCall, readRunningSettlement, timeoutMs }) {
+function createCarrier({ visit, guard, journal, effects, readCall, limitParent, readRunningSettlement, timeoutMs }) {
   const { plan: { route }, release } = visit;
   const { opensAt, expiresAt, receivingLine, testCaller, keypadWindowMs, noticeDurationMs, visitKey } = route;
   const { accountSid, maxCallSeconds, twilio } = visit;
   const { seal, read, batch, record, claim } = journal;
   const { permit } = guard;
   const keyOf = sid => 'call_' + seal('carrier', visit.review.account, sid);
-  const { parentBudgetSeconds } = visit.review;
+  const { parentBudgetSeconds, applyParentLimit } = visit.review;
   // With no finish key the Gather can wait again after the first digit.
   const collectMs = parentBudgetSeconds ? 2 * keypadWindowMs + timeoutMs : keypadWindowMs;
   const greetingMs = noticeDurationMs + collectMs;
@@ -162,7 +162,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
       && created >= Math.floor(dial.at / 1000) * 1000 && twilio.matchesTarget(data.to, dial.link));
     else check(data.direction === 'inbound' && data.parent_call_sid === null
       && data.to === receivingLine && data.from === testCaller);
-    return { created };
+    return { created, status: data.status };
   }
 
   async function stop(callKey, signal) {
@@ -240,13 +240,23 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     }
     // Refusal and the approved alternative never depend on time for AI.
     dialSeconds(guard.current(signal), 0, call);
-    check(await live(parentSid, null, signal, () => active(callKey, signal)));
+    const parent = await live(parentSid, null, signal, () => active(callKey, signal));
+    check(parent);
     const carrierLegRef = seal('leg', accountSid, parentSid);
     const consentReceiptRef = seal('consent', callKey, decision);
     const admissionKey = seal('admission', release, callKey, carrierLegRef, consentReceiptRef);
     const admission = { provider: 'twilio', callKey, carrierLegRef, consentReceiptRef, admissionKey };
     await requireSettlement(signal);
     dialSeconds(await active(callKey, signal), 0, call);
+    if (applyParentLimit) {
+      // Only the winner of the durable affirmative choice may update this
+      // active parent. A lost reply spends that choice. Never retry on replay.
+      check(parent.status === 'in-progress' && parent.created === call.createdAt);
+      check(await bounded(() => limitParent(parentSid, signal), timeoutMs) === 'acknowledged');
+      // A carrier reply cannot prove the independent settlement Job is still running.
+      await requireSettlement(signal);
+      dialSeconds(await active(callKey, signal), 0, call);
+    }
     check(await effects.commit('admission', visitKey, admissionKey, null, admission, false, signal));
     await effects.verify('admission', visitKey, admissionKey, null, admission);
     const link = randomBytes(32).toString('hex');
@@ -255,7 +265,8 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     const destinations = twilio.targets(link).map(to => seal('sip-target', to));
     const dialAt = await active(callKey, signal);
     dialSeconds(dialAt, 0, call);
-    check(await claim('dial', callKey, { admission, link, destinations, at: dialAt }, signal));
+    check(await claim('dial', callKey, { admission, link, destinations, at: dialAt,
+      ...(applyParentLimit && { acknowledgedLimit: parentBudgetSeconds }) }, signal));
     return twilio.dial(link, dialSeconds(await active(callKey, signal), 0, call));
   }
 
@@ -280,6 +291,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
       && decision.receivedAt >= keypad.at + keypadWindowMs
       && decision.receivedAt <= keypad.at + 2 * keypadWindowMs + timeoutMs
       && decision.at >= decision.receivedAt && dial?.at >= decision.at
+      && (applyParentLimit ? dial.acknowledgedLimit === parentBudgetSeconds : !Object.hasOwn(dial, 'acknowledgedLimit'))
       && dial.admission.callKey === callKey && dial.admission.consentReceiptRef === seal('consent', callKey, decision));
     await effects.verify('admission', visitKey, dial.admission.admissionKey, null, dial.admission);
     if (offer) return { dial, initiated: await offeredChild(callKey, signal) };

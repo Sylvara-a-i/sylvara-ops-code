@@ -18,6 +18,12 @@ function parentBudget(input, mode) {
   const { parentBudgetSeconds } = input;
   check(mode === 'qualification' && Number.isSafeInteger(parentBudgetSeconds)
     && parentBudgetSeconds > 0 && parentBudgetSeconds <= 900);
+  // A timing budget alone grants no authority to modify a live parent.
+  // Both the carrier and the read-only settlement Job must pin the option.
+  if (Object.hasOwn(input, 'applyParentLimit')) {
+    check(input.applyParentLimit === true && parentBudgetSeconds >= 60);
+    return { parentBudgetSeconds, applyParentLimit: true };
+  }
   return { parentBudgetSeconds };
 }
 

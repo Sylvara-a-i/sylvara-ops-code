@@ -33,7 +33,8 @@ function load(path, imports, env, now) {
 function setup(shared = { writers: new Map(), material: signingMaterial(), rows: [] }, previous, ingress) {
   const { material, rows, writers } = shared;
   const pending = pendingAssignment(fixture(previous ? 'b' : 'a', shared.db,
-    { material, prepared: false, ingress, mode: shared.mode, ...(previous && { laterVisit: 40000, previous }) }));
+    { material, prepared: false, ingress, mode: shared.mode, parentBudgetSeconds: shared.parentBudgetSeconds,
+      applyParentLimit: shared.applyParentLimit, ...(previous && { laterVisit: 40000, previous }) }));
   const { f, state, offline, options } = pending;
   const { db } = f;
   rows.push(f.start);
@@ -55,10 +56,30 @@ function setup(shared = { writers: new Map(), material: signingMaterial(), rows:
   const assignment = load('./assignment', { '../sales-demo/catalyst-insert': sdk }, env, now);
   const owner = load('./visit-owner', { './assignment': assignment }, env, now);
   const index = load('./index', { './visit-owner': owner, './twilio-transport': {
-    createTwilioTransport({ accountSid }) {
+    createTwilioTransport(options) {
+      const { accountSid, parentLimitSeconds } = options;
       assert.equal(accountSid, carrier.accountSid);
       const { readCall, endCall } = f.voiceOptions();
-      return { readCall, endCall };
+      if (!carrier.applyParentLimit) {
+        assert.equal(Object.hasOwn(options, 'parentLimitSeconds'), false);
+        return { readCall, endCall };
+      }
+      assert.equal(parentLimitSeconds, carrier.parentBudgetSeconds);
+      return require('./twilio-transport').createTwilioTransport({ ...options, async fetchImpl(url, init) {
+        const sid = url.match(/\/Calls\/(CA[a-f0-9]{32})\.json$/i)[1];
+        const resource = readCall(sid);
+        if (init.method === 'POST') {
+          assert.equal(resource.direction, 'inbound');
+          assert.equal(resource.status, 'in-progress');
+          assert.equal(init.body, 'TimeLimit=' + carrier.parentBudgetSeconds);
+          state.limitUpdates = (state.limitUpdates ?? 0) + 1;
+          state.onLimitUpdate?.();
+          if (state.loseLimit) throw new Error('lost response');
+        } else assert.equal(init.method, 'GET');
+        const reply = Response.json(resource);
+        Object.defineProperty(reply, 'url', { value: url });
+        return reply;
+      } });
     },
   } }, env, now);
   const authority = load('./development-authority', { './index': index,
@@ -862,6 +883,57 @@ for (const mode of ['public', 'mounted']) {
     assert.equal(state.messages.length, 0);
   });
 }
+
+test('a cold qualification issues exactly one signed-release parent limit before the screened call', async () => {
+  const shared = { writers: new Map(), material: signingMaterial(), rows: [], mode: 'qualification',
+    parentBudgetSeconds: 60, applyParentLimit: true };
+  const { f } = await completeVisit('https://authority.example.invalid', shared);
+  assert.equal(f.state.limitUpdates, 1);
+  assert.equal(f.count('notification'), 0);
+  assert.equal(f.count('request'), 1);
+});
+
+test('a lost settlement worker during the duration command blocks admission and replay', async () => {
+  const shared = { writers: new Map(), material: signingMaterial(), rows: [], mode: 'qualification',
+    parentBudgetSeconds: 60, applyParentLimit: true };
+  const { cold, connect, live, arm, state } = setup(shared, undefined, 'https://authority.example.invalid');
+  assert.equal(await connect(cold('public')).link(), 'prepared');
+  await arm();
+  assert.match(await live.carrier('inbound'), /<Play>/);
+  state.at += 5000;
+  assert.match(await live.carrier('notice'), /<Gather /);
+  state.at += 5000;
+  state.onLimitUpdate = () => { state.schedulerResult = () => []; };
+  assert.equal(await live.carrier('choice', { Digits: '1' }), hangup);
+  delete state.schedulerResult;
+  assert.equal(await live.carrier('choice', { Digits: '1' }), hangup);
+  assert.equal(state.limitUpdates, 1);
+  assert.equal(live.f.count('admission'), 0);
+  assert.equal(live.f.count('request'), 0);
+});
+
+test('a cold restart cannot reissue an uncertain parent limit or downgrade the approved command', async () => {
+  const shared = { writers: new Map(), material: signingMaterial(), rows: [], mode: 'qualification',
+    parentBudgetSeconds: 60, applyParentLimit: true };
+  const { open, cold, initial, connect, live, arm, state } = setup(shared, undefined, 'https://authority.example.invalid');
+  const { applyParentLimit, ...unlimited } = initial.carrier;
+  assert.equal(applyParentLimit, true);
+  await assert.rejects(open({ carrier: unlimited }), unavailable);
+  assert.equal(await connect(cold('public')).link(), 'prepared');
+  await arm();
+  assert.match(await live.carrier('inbound'), /<Play>/);
+  state.at += 5000;
+  assert.match(await live.carrier('notice'), /<Gather /);
+  state.at += 5000;
+  state.loseLimit = true;
+  assert.equal(await live.carrier('choice', { Digits: '1' }), hangup);
+  assert.equal(await connect(cold('public')).link(), 'verified');
+  state.loseLimit = false;
+  assert.equal(await live.carrier('choice', { Digits: '1' }), hangup);
+  assert.equal(state.limitUpdates, 1);
+  assert.equal(live.f.count('admission'), 0);
+  assert.equal(live.f.count('request'), 0);
+});
 
 test('phone-only admission pins the purpose through a cold restart and a running Job check', async () => {
   const shared = { writers: new Map(), material: signingMaterial(), rows: [], mode: 'qualification' };
