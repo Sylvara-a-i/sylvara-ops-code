@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { generateKeyPairSync, sign } = require('node:crypto');
 const { createRuntimeService, deploymentFromRow } = require('../lib/runtime-service');
 const { createReviewedLineService, originalRouteReference } = require('../lib/contractor-line-review');
+const { reviewedLineReader } = require('../lib/contractor-line-attempt');
 const { createCatalystStore } = require('../lib/catalyst-store');
 const { predecessorReference } = require('../lib/telnyx-activation');
 const { keyedDigest } = require('../lib/security');
@@ -264,12 +265,28 @@ function reviewedFixture(method = 'manual', scheduled = true, original = {}) {
     telnyxTerminal: { binding: f.binding, admissionKey: admission.publicKey, terminalKey: terminal.publicKey,
       ...options } }, review);
   const restoration = { ...restore, originalRoute, readRestoration: observe };
-  return { f, plan, review, counts, changes,
+  const activationService = () => compose({ activation: { ...f.activation, readRoute: observe } });
+  return { f, plan, review, counts, changes, activationService,
     approve: () => compose({ approval: { ...f.pending, readRoute: observe } }).approve(),
-    activate: () => compose({ activation: { ...f.activation, readRoute: observe } }).activate(),
+    activate: () => activationService().activate(),
     stop: () => compose({ ...restoration, readStop: async ref => signed('operator_stop',
       { ...ref, observedAt: now(), action: 'stop_admissions' }, operator) }),
     cutoff: () => compose({ cutoffHandling: restoration }).observeCutoffHandling() };
+}
+
+// A signed observation can be current when read but expire while the
+// gateway independently verifies the durable deployment and its receipts.
+function duringLineSnapshot(r, observation, change) {
+  const unique = r.f.store.unique.bind(r.f.store);
+  let changed = false;
+  r.f.store.unique = async (...args) => {
+    const row = await unique(...args);
+    if (!changed && r.counts.carrier === observation) {
+      changed = true;
+      change();
+    }
+    return row;
+  };
 }
 
 test('reviewed closed hours retain the exact original and allow only an independent, verified backup path', () => {
@@ -391,6 +408,62 @@ test('temporary flows require the approved return to default, a current window a
   assert.equal(expired.counts.carrier, 0);
 });
 
+test('reviewed activation checks the temporary return time before each write', async () => {
+  for (const observation of [2, 3, 4]) {
+    const r = reviewedFixture('temporary');
+    r.f.clock.value = r.plan.returnAt - 200 * observation - 1;
+    duringLineSnapshot(r, observation, () => { r.f.clock.value = r.plan.returnAt; });
+    await assert.rejects(r.activate(), { code: 'TELNYX_EVIDENCE_HELD' });
+    assert.equal(r.f.clock.value, r.plan.returnAt);
+    assert.deepEqual(r.f.counters.writes, ['reserve', 'live'].slice(0, observation - 2));
+  }
+});
+
+test('reviewed activation cannot complete after permission expiry, withdrawal or retained route drift', async () => {
+  for (const change of [
+    r => { r.f.clock.value++; },
+    r => { r.review.enabled = false; },
+    r => { r.plan.original.exceptionsRef = sha256('changed'); },
+  ]) {
+    const r = reviewedFixture();
+    r.changes.permission = row => { row.validUntil = r.f.start + 801; };
+    duringLineSnapshot(r, 4, () => change(r));
+    await assert.rejects(r.activate(), { code: 'TELNYX_EVIDENCE_HELD' });
+    assert.deepEqual(r.f.counters.writes, ['reserve', 'live']);
+  }
+});
+
+test('reviewed activation pins the first applied revision and time separately for every invocation', async () => {
+  for (const field of ['revisionRef', 'appliedAt']) {
+    const r = reviewedFixture();
+    const service = r.activationService();
+    const replaced = row => { if (r.counts.carrier > 1) row.revisionRef = sha256('reapplied'); };
+    if (field === 'revisionRef') r.changes.carrier = r.changes.tests = replaced;
+    else r.changes.carrier = row => { if (r.counts.carrier > 1) row.appliedAt = r.f.start + 1; };
+    await assert.rejects(service.activate(), { code: 'TELNYX_EVIDENCE_HELD' });
+    assert.deepEqual(r.f.counters.writes, []);
+    const result = await service.activate();
+    assert.equal(result.status, 'ActivationRecorded');
+    assert.ok(Date.parse(result.actualStartAt) > r.f.start);
+  }
+});
+
+test('reviewed activation checks final readback and preserves historical replay after completion', async () => {
+  const r = reviewedFixture();
+  const service = r.activationService();
+  const update = r.f.store.conditionalUpdate.bind(r.f.store);
+  r.f.store.conditionalUpdate = async (...args) => {
+    const row = await update(...args);
+    if (r.f.counters.writes.includes('complete')) r.review.enabled = false;
+    return row;
+  };
+  await assert.rejects(service.activate(), { code: 'TELNYX_EVIDENCE_HELD' });
+  const reads = r.counts.carrier;
+  assert.equal((await service.activate()).status, 'ActivationAlreadyRecorded');
+  assert.equal(r.counts.carrier, reads);
+  assert.deepEqual(r.f.counters.writes, ['reserve', 'live', 'complete']);
+});
+
 test('manual Stop closes admissions despite missing permission, then checks actual restoration without granting release', async () => {
   const r = reviewedFixture();
   assert.equal((await r.activate()).status, 'ActivationRecorded');
@@ -434,6 +507,29 @@ test('automatic cutoff requires independent original-line evidence even after co
 });
 
 for (const manual of [true, false]) {
+  test('reviewed restoration holds on expiry during the final snapshot after ' + (manual ? 'Stop' : 'cutoff'), async () => {
+    const r = reviewedFixture();
+    const result = await r.activate();
+    const stop = r.stop();
+    if (manual) await stop.holdAdmissions();
+    else {
+      r.f.clock.value = Date.parse(result.expiresAt);
+      await r.f.service({ automaticCutoff: { ...restore, originalRoute: r.f.activation.originalRoute } })
+        .checkAutomaticCutoff();
+    }
+    r.f.clock.value++;
+    const deadline = r.f.clock.value + 1;
+    r.changes.permission = row => { row.validUntil = deadline; };
+    duringLineSnapshot(r, r.counts.carrier + 1, () => { r.f.clock.value = deadline; });
+    const observe = () => manual ? stop.observeRestoration() : r.cutoff();
+    assert.deepEqual(await observe(), { status: 'Restoration pending', alertOperator: true,
+      keepAlternative: true, numberReleaseAllowed: false });
+    assert.equal(r.f.clock.value, deadline);
+    if (manual) assert.equal((await stop.holdAdmissions()).status, 'AdmissionsHeld');
+    delete r.changes.permission;
+    assert.deepEqual(await observe(), { status: 'OriginalHandlingObserved', numberReleaseAllowed: false });
+  });
+
   test('a fresh observation cannot reuse tests from before or at ' + (manual ? 'Stop' : 'cutoff'), async () => {
     const r = reviewedFixture();
     const result = await r.activate();
@@ -1406,6 +1502,63 @@ test('a withdrawn decision during independent readback or insufficient write tim
   await assert.rejects(stage());
   assert.equal(authority.authorizationStatus, 'revoked');
   assert.deepEqual(effects, []);
+});
+
+// Keep the existing signed route and model only the independent phone
+// review's pinned revision and deadline around the staging inventory.
+function reviewedStagingFixture(t) {
+  const fixture = stagingFixture(t);
+  const { staging, f } = fixture;
+  const { readRoute } = staging;
+  const line = { revision: 1, deadline: f.start + 1000, reads: 0 };
+  staging.readRoute = reviewedLineReader(async (ref, signal, stoppedAt, attempt) => {
+    const proof = await readRoute(ref, signal);
+    line.reads++;
+    attempt.revision ??= line.revision;
+    assert.equal(line.revision, attempt.revision);
+    attempt.assertCurrent = () => assert.ok(f.clock.value < line.deadline);
+    attempt.assertCurrent();
+    return proof;
+  });
+  return { ...fixture, line };
+}
+
+test('reviewed staging cannot adopt a replacement revision during independent inventory', async t => {
+  const { staging, reader, stage, effects, f, line } = reviewedStagingFixture(t);
+  staging.reader = Object.freeze({ unique: reader.unique, async queryBounded(...args) {
+    const rows = await reader.queryBounded(...args);
+    if (args[0] === f.config.tables.CANONICAL_CALL_TABLE) line.revision = 2;
+    return rows;
+  } });
+  await assert.rejects(stage(), { code: 'TELNYX_EVIDENCE_HELD' });
+  assert.equal(line.reads, 2);
+  assert.deepEqual(effects, []);
+  assert.equal((await stage()).status, 'ReadyForApproval');
+});
+
+test('reviewed staging holds both writes and readiness if the parallel authority outlasts line permission', async t => {
+  for (const [observation, replay] of [[2, false], [3, false], [4, false], [2, true]]) {
+    const { staging, stage, effects, f, line } = reviewedStagingFixture(t);
+    if (replay) assert.equal((await stage()).status, 'ReadyForApproval');
+    line.reads = 0;
+    const { readAuthorization } = staging;
+    let authorityReads = 0;
+    staging.readAuthorization = async (...args) => {
+      const proof = await readAuthorization(...args);
+      if (++authorityReads === observation) {
+        // Finish this peer after the signed line read, still within the
+        // separate staging authorization and gateway freshness deadlines.
+        await new Promise(resolve => setImmediate(resolve));
+        f.clock.value = line.deadline;
+      }
+      return proof;
+    };
+    await assert.rejects(stage(), { code: 'TELNYX_EVIDENCE_HELD' });
+    assert.equal(line.reads, observation);
+    assert.equal(f.clock.value, line.deadline);
+    const tables = [f.config.tables.CONFIGURATION_VERSION_TABLE, f.config.tables.DEPLOYMENT_TABLE];
+    assert.deepEqual(effects, replay ? tables : tables.slice(0, observation - 2));
+  }
 });
 
 test('staging rejects a conflicting number owner, another provider or a replaced original setup', async t => {

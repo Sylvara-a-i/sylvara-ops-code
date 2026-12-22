@@ -5,6 +5,7 @@
 // to create a deployment, even across source revisions and signing changes.
 const { isDeepStrictEqual: same } = require('node:util');
 const { canonicalJson, sha256, opaqueKeys } = require('./analytics-outbox');
+const { beginLineAttempt } = require('./contractor-line-attempt');
 const { configurationSnapshotFingerprint, routeFromRows, routeFingerprint } = require('./approval-control');
 const { APPROVED_TABLES } = require('./config');
 const { invariant } = require('./errors');
@@ -127,6 +128,7 @@ function createStagingRecorder(options, {
 
   async function record() {
     const start = now();
+    const line = beginLineAttempt(readRoute);
     const claim = await unique(events, 'DEPLOYMENT_ID', deploymentId);
     check(claim?.RECEIPT_KIND === 'telnyx_inactive_claim' && typeof claim.CONFIGURATION_VERSION_ID === 'string'
       && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$/.test(claim.CONFIGURATION_VERSION_ID));
@@ -154,7 +156,7 @@ function createStagingRecorder(options, {
         observe(readAuthorization, operatorKey, 'staging_authority', ['action', 'authorizationRef', 'setupRef',
           'approvalRef', 'reviewRef', 'reviewedAt', 'authorizedAt', 'expiresAt', 'manualTransition', 'authorizationStatus',
           'numberRef', 'crmStage'], reference),
-        observe(readRoute, observerKey, 'staging_route', ['originalRoute', 'readiness', 'accountRef', 'assistantRef',
+        observe(line.read, observerKey, 'staging_route', ['originalRoute', 'readiness', 'accountRef', 'assistantRef',
           'noticeRef', 'numberRef', 'forwarding', 'monitoring'], reference),
       ]);
       const { reviewedAt, authorizedAt, expiresAt } = authority;
@@ -171,6 +173,8 @@ function createStagingRecorder(options, {
       decision ??= { reviewedAt, authorizedAt, expiresAt };
       check(same(decision, { reviewedAt, authorizedAt, expiresAt }));
       fresh();
+      // The parallel authority may finish after the phone review expires.
+      line.assertCurrent?.();
     }
 
     async function verify(currentVersion, currentDeployment) {
@@ -213,6 +217,7 @@ function createStagingRecorder(options, {
       // The SDK may omit null columns. The explicit check below still
       // rejects any populated approval, start, expiration or stop field.
       const fields = Object.keys(row).filter(key => row[key] !== null);
+      line.assertCurrent?.();
       const result = await store.insertUnique(table, key, structuredClone(row), fields);
       // A readback after a rejected or uncertain insert can match perfectly.
       // Only the acknowledged creator may advance to the next write.
@@ -225,11 +230,15 @@ function createStagingRecorder(options, {
     version.CREATED_AT = new Date(decision.authorizedAt).toISOString();
     deployment.UPDATED_AT = version.CREATED_AT;
     await verify(existing, ready);
-    if (ready) return Object.freeze({ status: 'AlreadyReadyForApproval' });
+    if (ready) {
+      line.assertCurrent?.();
+      return Object.freeze({ status: 'AlreadyReadyForApproval' });
+    }
     const successor = await insert(versions, 'CONFIGURATION_VERSION_ID', version);
     await verify(successor, null);
     const row = await insert(deployments, 'DEPLOYMENT_KEY', deployment);
     await verify(successor, row);
+    line.assertCurrent?.();
     return Object.freeze({ status: 'ReadyForApproval' });
   }
 

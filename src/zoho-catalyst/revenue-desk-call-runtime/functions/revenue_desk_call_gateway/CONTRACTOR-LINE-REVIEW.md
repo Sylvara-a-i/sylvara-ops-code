@@ -18,6 +18,12 @@ With review enabled, supply the retained plan and independently authenticated, r
 - The phase's `readRoute` or `readRestoration` supplies actual settings, the complete approved backup path to a verified terminal destination, and the existing signed gateway proof in `proof`. The proof uses the unmodified gateway reference. The owner changes only the closed-hours destination in their own application. Manual carriers use the same checks.
 - `review.readTests` independently reads approved test receipts against the exact applied revision, including manual changes. Originate every test from a separate phone outside the published lines, assigned number, original direct destinations and all backup hops. Verify staffed pickup, closed-hours routing, loop safety, consent, callback, delivery, failure and backup. Verify original handling and loop safety strictly after the stored operator hold or automatic cutoff. Both tests must precede or coincide with the signed observation. A later read can reuse matching post-Stop receipts. Never synthesize results from the requested settings.
 
+## When the review changes
+
+For one operation, pin the owner's approval window, test authorization, original plan, applied time and exact line revision. Keep that selection through the final independent read. If evidence changes or a temporary route expires during setup, keep the line inactive until the operator reconciles its actual state. If the carrier already forwards calls, close admissions and verify restoration independently.
+
+A deadline can pass after a write leaves the gateway. Retain any partial staging rows, Prepared claim, deployment change and completion receipt. Reconcile the original operation before any further action. An `ActivationAlreadyRecorded` result recovers historical evidence only. It cannot confirm today's carrier handling. An expired restoration check leaves **Restoration pending** even when the original Stop is confirmed.
+
 ## Smoke and containment
 
 From this directory with the locked gateway dependencies installed, run `node --test --test-concurrency=2 test/telnyx-activation.test.js test/telnyx-terminal.test.js` with synthetic inputs. Check that a changed exception, stale test revision or unsigned observation holds activation. Verify that the same manual Stop remains held across a failed readback and later exact restoration.

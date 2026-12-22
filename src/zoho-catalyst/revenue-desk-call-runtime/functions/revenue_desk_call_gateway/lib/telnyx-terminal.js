@@ -17,6 +17,7 @@ const { assertStoppedReportEvidence } = require('./route-control-service');
 const { APPROVED_TABLES } = require('./config');
 const { TELNYX_REPORT_GROUPS } = require('./catalyst-store');
 const { createPilotConnections } = require('./pilot-connections');
+const { beginLineAttempt } = require('./contractor-line-attempt');
 const { assertExecutionTimingSupported, assertNotificationHandoffReady, isPlainObject } = require('./validation');
 
 const PURPOSE = 'telnyx_free_test_development_v1';
@@ -443,13 +444,16 @@ function createTerminalReader(input, runtime) {
     requireEvidence(typeof readRestoration === 'function'
       && ![readAdmissionInventory, readTerminalInventory, readCompleteScope, readSettledSources,
         readCrmProjection, authorize, reserveBatch].includes(readRestoration));
-    return async (stopRef, earliest, stoppedAt) => {
+    return async (stopRef, earliest, stoppedAt, verifySnapshot) => {
       // Keep the signed challenge unchanged. The reviewed adapter also needs
       // the durable Stop instant, independent of when the operator checks it.
-      const read = (ref, signal) => readRestoration(ref, signal, stoppedAt);
+      const { read: readLine, assertCurrent } = beginLineAttempt(readRestoration);
+      const read = (ref, signal) => readLine(ref, signal, stoppedAt);
       const facts = await observe(read, observerKey, 'restoration', ['originalRoute', 'forwarding'], { stopRef });
       requireEvidence(facts.originalRoute === originalRoute && facts.forwarding === 'inactive'
         && facts.observedAt >= earliest);
+      if (verifySnapshot) await verifySnapshot(facts.observedAt);
+      assertCurrent?.();
       return facts.observedAt;
     };
   }
@@ -506,12 +510,13 @@ function createTerminalReader(input, runtime) {
       const at = now();
       requireEvidence(at >= started && at - started <= config.maxSignatureAgeMs);
       const heldAt = timestamp(owner.RECEIVED_AT);
-      const observedAt = await restoredAt(stopRef, Math.max(at, heldAt), heldAt);
-      // A late settlement invalidates this observation alone. The Stop remains permanent.
-      const after = await heldSnapshot();
-      const finished = now();
-      requireEvidence(isDeepStrictEqual(before, after) && finished >= observedAt
-        && finished - started <= config.maxSignatureAgeMs);
+      await restoredAt(stopRef, Math.max(at, heldAt), heldAt, async observedAt => {
+        // A late settlement invalidates this observation alone. The Stop remains permanent.
+        const after = await heldSnapshot();
+        const finished = now();
+        requireEvidence(isDeepStrictEqual(before, after) && finished >= observedAt
+          && finished - started <= config.maxSignatureAgeMs);
+      });
       return Object.freeze({ status: 'OriginalHandlingObserved' });
     }
     return Object.freeze({ holdAdmissions, observeRestoration });
@@ -1438,11 +1443,12 @@ function createTerminalReader(input, runtime) {
       const { ROWID, STOP_REASON, STOPPED_AT } = before.row;
       const stopRef = seal('automatic-handling/1', scope, pin.activationEventKey, ROWID, STOP_REASON, STOPPED_AT);
       const stoppedAt = timestamp(STOPPED_AT);
-      const observedAt = await observeRoute(stopRef, Math.max(started, stoppedAt), stoppedAt);
-      const after = await closedSnapshot();
-      const finished = now();
-      requireEvidence(isDeepStrictEqual(before, after) && finished >= observedAt
-        && finished - started <= config.maxSignatureAgeMs);
+      await observeRoute(stopRef, Math.max(started, stoppedAt), stoppedAt, async observedAt => {
+        const after = await closedSnapshot();
+        const finished = now();
+        requireEvidence(isDeepStrictEqual(before, after) && finished >= observedAt
+          && finished - started <= config.maxSignatureAgeMs);
+      });
       return Object.freeze({ status: 'OriginalHandlingObserved' });
     }
     return Object.freeze({ observeCutoffHandling });

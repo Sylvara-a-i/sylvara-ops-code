@@ -5,6 +5,7 @@
 // Neither operation can change a provider route or write to CRM.
 const { isDeepStrictEqual: same } = require('node:util');
 const { sha256 } = require('./analytics-outbox');
+const { beginLineAttempt } = require('./contractor-line-attempt');
 const { evaluateApprovalTransition, evaluateActivationTransition, authorizationReceiptRow,
   configurationSnapshotFingerprint, routeFromRows, routeFingerprint } = require('./approval-control');
 const { verifyAuthorizationReceiptIntegrity } = require('./authorization-receipt');
@@ -365,6 +366,7 @@ function createActivationRecorder(options, {
     const fingerprint = routeReadback(approvedRoute);
     const reference = { readbackRef: sha256(fingerprint) };
     let last = started;
+    let line;
     function fresh() {
       const at = now();
       check(Number.isSafeInteger(at) && at >= last && at - started <= config.maxSignatureAgeMs);
@@ -382,6 +384,7 @@ function createActivationRecorder(options, {
         // the CRM and assisted-origin reads, not before those reads begin.
         if (!recipient) check(same(current, await snapshot()));
         fresh();
+        line?.assertCurrent?.();
         return Object.freeze({ status, approvedAt: d.goLiveApprovedAt });
       }
       const data = activationEvidence(current.activation, command, fingerprint, d.actualStartAt);
@@ -391,6 +394,7 @@ function createActivationRecorder(options, {
         && same(current, await snapshot()));
       fresh();
       check(Date.parse(d.actualStartAt) <= last && last < Date.parse(d.expiresAt));
+      line?.assertCurrent?.();
       return Object.freeze({ status, actualStartAt: d.actualStartAt, expiresAt: d.expiresAt });
     }
 
@@ -401,8 +405,9 @@ function createActivationRecorder(options, {
     if (approving && row.TEST_STATUS === 'Scheduled') return confirm(before, 'ApprovalAlreadyRecorded');
     if (row.TEST_STATUS === 'Live') return confirm(before, 'ActivationAlreadyRecorded');
     if (!recipient) check(before[phase] === null);
+    line = beginLineAttempt(readRoute);
     async function observeRoute() {
-      const route = await observe(signed(readRoute), observerKey, phase + '_route',
+      const route = await observe(signed(line.read), observerKey, phase + '_route',
         ['originalRoute', 'forwarding', 'accountRef', 'assistantRef', 'noticeRef', 'numberRef',
           ...(approving || recipient ? ['readiness'] : [])], reference);
       check(route.originalRoute === originalRoute && (approving || recipient
@@ -528,18 +533,23 @@ function createActivationRecorder(options, {
     await recheck(before);
     // Catalyst can omit null columns. exactReceipt checks their absence or
     // null value and every immutable field again before either transition.
+    // Recheck the owner and temporary-route windows after the awaited
+    // snapshot, immediately before dispatching each write.
+    line.assertCurrent?.();
     const claim = await store.insertUnique(receipts, 'EVENT_KEY', prepared,
       Object.keys(prepared).filter(name => prepared[name] !== null));
     check(claim.inserted === true);
     exactReceipt(claim.row, prepared);
     const pending = { ...before, [phase]: claim.row };
     await recheck(pending);
+    line.assertCurrent?.();
     const after = await store.conditionalUpdate(deployments, row.ROWID, patch, deploymentCasPredicates(row));
     // Catalyst can omit null timing and stop fields. Normalize only those
     // expected values so a populated field still signals a conflicting write.
     verifyDeploymentPoststate({ APPROVED_START_AT: null, ACTIVATION_EVENT_KEY: null, ACTUAL_START_AT: null,
       EXPIRES_AT: null, STOP_REASON: null, STOPPED_AT: null, ...row }, after, patch);
     await recheck({ ...pending, row: after });
+    line.assertCurrent?.();
     await store.conditionalUpdate(receipts, claim.row.ROWID, { STATUS: 'Completed', PROCESSED_AT: completed.PROCESSED_AT },
       { EVENT_KEY: targetKey, STATUS: 'Prepared', RECEIPT_VERSION: 1,
         PAYLOAD_FINGERPRINT: prepared.PAYLOAD_FINGERPRINT });

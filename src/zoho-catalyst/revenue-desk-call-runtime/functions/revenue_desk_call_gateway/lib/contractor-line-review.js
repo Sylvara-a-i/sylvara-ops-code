@@ -2,6 +2,7 @@
 
 const { isDeepStrictEqual: same } = require('node:util');
 const { canonicalJson, sha256 } = require('./analytics-outbox');
+const { reviewedLineReader } = require('./contractor-line-attempt');
 const { createRuntimeService } = require('./runtime-service');
 
 const reference = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -76,7 +77,8 @@ function reviewedReader(review, phase, options, clientRef, now) {
   const active = phase === 'activation';
   const { originalRoute, observerKey } = options;
   const observe = restoring ? options.readRestoration : options.readRoute;
-  return async (ref, signal, stoppedAt) => {
+  return reviewedLineReader(async (ref, signal, stoppedAt, attempt) => {
+    attempt.assertCurrent?.();
     const { enabled, plan: retained, readPermission, readTests } = review;
     check(enabled === true && !signal.aborted);
     const plan = structuredClone(retained);
@@ -133,12 +135,23 @@ function reviewedReader(review, phase, options, clientRef, now) {
       const tests = await read(readTests, plan.testerRef, ['independentLineRef', 'receipts', 'testsApprovalRef', 'revisionRef']);
       verifyTests(tests.facts, approval, plan, line, observedAt, restoring, stoppedAt);
     }
-    check(same(approval, await permission()) && review.enabled === true && now() < approval.validUntil
-      && review.readPermission === readPermission && review.readTests === readTests
-      && originalRouteReference(review.plan) === originalRoute
-      && (restoring || plan.returnAt === null || now() < plan.returnAt));
+    check(same(approval, await permission()));
+    // A fresh challenge may corroborate the first observation. A different
+    // application of the route cannot inherit its start time or approval.
+    const pin = { revisionRef: line.revisionRef, appliedAt: line.appliedAt, testsApprovalRef: approval.testsApprovalRef,
+      validFrom: approval.validFrom, validUntil: approval.validUntil };
+    attempt.pin ??= pin;
+    check(same(attempt.pin, pin));
+    attempt.assertCurrent ??= () => {
+      check(review.enabled === true && review.readPermission === readPermission && review.readTests === readTests
+        && originalRouteReference(review.plan) === originalRoute);
+      const at = now();
+      check(instant(at) && approval.validFrom <= at && at < approval.validUntil
+        && (restoring || plan.returnAt === null || at < plan.returnAt));
+    };
+    attempt.assertCurrent();
     return line.proof;
-  };
+  });
 }
 
 /** Private Development composition. Keep Stop independent of forward-change permission and carrier availability. */
