@@ -2,6 +2,40 @@
 
 [Release checklist, implementation owners and next proofs](#december-17-2026--engineering-roadmap-and-release-checklist)
 
+## December 21, 2026 — Bind the private report recipient to the original assisted request
+
+**Reporting owner.** The [Scheduled recipient review](../../src/zoho-catalyst/revenue-desk-call-runtime/README.md#select-the-report-recipient-before-forwarding)
+checks the original assisted request and conversion, signed setup and
+completed approval while forwarding is still inactive. Require current
+Contact consent and suppression evidence. Use a recipient window that
+covers the latest permitted start, all 168 hours and report preparation.
+A short-lived check may never shorten the stored recipient decision.
+
+**Observed.** In the Development Analytics workspace the five table
+schemas matched all 141 expected column names, types and positions.
+The four query definitions and output columns agreed. The twenty report
+views matched their expected titles, types and parent tables.
+The Lead module exposed all seventeen fields used for the original
+request check. Its offer matches one CRM [actual value](https://www.zoho.com/crm/developer/docs/api/v8/picklist-values.html).
+The display and reference values differ from the stored option.
+Keep the exact comparison and verify the raw record with the restricted
+reader before acceptance. The Catalyst check found unresolved work in the earlier
+queue and no verified replacement. Preserve every prior row and checkpoint.
+
+**Historical storage.** Read-only WorkDrive checks found an active QA
+folder and an existing synthetic PDF. The parent chain, file and library
+matched on recheck. Version history returned string identifiers, numeric
+versions and integer byte counts. The old file and its folders showed no
+direct user shares or custom or download links in these reads. The team
+policy allows sharing. Verify inherited access and the exact new version
+independently before any release. No file content was read.
+
+**Held.** These checks do not prove a settled set of calls, import
+freshness, a private WorkDrive version, authorized access or delivery.
+Verify the original signed setup, restricted readers and the independent
+approval before a native recipient decision. No import, upload, CRM
+update or distribution occurred.
+
 ## December 21, 2026 — Read only the assigned visit while intake settles
 
 **Demo delivery owner.** The [selected readers](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#linked-display-and-mail-readers)
@@ -1747,7 +1781,7 @@ business workflow on the approved deployment. Keep private receipts outside Git.
 | v0.4 · Delivery | [Catalyst Mail and Zoho Mail](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/README.md#mail-and-evidence) with separate demo alias and independent receipt paths | Verified Development domain and sender. One send-only Connection. Empty restricted enrollment table verified. The no-send Job resolved the existing connection. No connected mailbox reader or outgoing rule. The owner diagnostic is closed | Qualify sender eligibility, key enrollment and signed limited payload for the demo. Keep independent receipt, failure recovery and human acknowledgment as separate gates |
 | v0.5 · Assisted onboarding | [Live CRM Lead actions](../../src/zoho-crm/free-revenue-leak-test/README.md#verify-an-assisted-form-1-launch) use the existing assisted request path. [Request](../../src/zoho-catalyst/revenue-leak-test-request-form/README.md) and [Setup](../../src/zoho-catalyst/revenue-leak-test-setup-form/README.md) sandbox readers remain separate | Desktop launch, both prefill pages, one saved entry, session consumption and the original Lead update verified for a separate fictional trial | Preserve the earlier duplicate rejection. Verify the iPad handoff separately. Qualification, conversion and signed setup remain open |
 | v0.5 · Route control | [Assisted Route A](../../src/zoho-crm/free-revenue-leak-test/entry-routes.md) and After Hours Only first | Original Journey has no accepted authorization or active route | Verify signed evidence, inactive staging, separate approval, actual forwarding and immediate restoration |
-| v0.5 · Reports | [Reporting](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md) reconciles corrections and preserves every supporting call | Five saved Development queries matched the reviewed definitions and source references. Freshness and settled identities remain open | Reconcile the exact cohort, private versions, authenticated delivery, receipt and CRM results |
+| v0.5 · Reports | [Reporting](../../src/zoho-catalyst/revenue-desk-analytics/LOCAL-REPORTING-V1.md) retains settled calls, corrections and the selected recipient | Development Analytics schemas, four query definitions and twenty report view bindings agreed. The existing Catalyst queue has unresolved work | Reconcile original work separately. Prove the correct recipient, settled cohort, immutable WorkDrive versions, private access, receipt and CRM results |
 | Later · Commercial operations | [Billing reconciliation](../../src/zoho-catalyst/billing-webhook-gateway/README.md) checks account and subscription evidence offline | Test catalog visible. Legacy receiver isolation, metering and Books test access unverified | Contain the legacy sender before matching events. Verify no provisioning, invitations or duplicate accounting effects |
 
 ### Release decisions

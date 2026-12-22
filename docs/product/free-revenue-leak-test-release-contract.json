@@ -5,7 +5,7 @@
   "environments": ["development", "dark_production"],
   "customer_facing_name": "Free Revenue Leak Test",
   "release_acceptance": {
-    "revision": 1,
+    "revision": 2,
     "grants_execution_authority": false,
     "common": [
       "verified_source_and_offline_tests",
@@ -23,17 +23,27 @@
       "enabled_by_default": false,
       "requires_deal_or_subscription": false,
       "native_candidate": {
-        "carrier": "telnyx",
-        "agent": "telnyx_ai_assistant",
+        "carrier": "twilio_programmable_voice",
+        "agent": "gpt-live-1.2",
+        "control_host": "render",
+        "record_owner": "zoho_catalyst",
+        "media": "direct_sip_tls_srtp",
+        "pre_bridge_screening": "required_until_direct_isolation_proven",
+        "conference_by_default": false,
+        "fallback_candidate": "telnyx",
+        "preserved_disabled": ["telnyx", "retell"],
         "enabled": false,
         "auto_start_at_answer": false,
         "automatic_provider_fallback": false,
         "evidence": [
-          "authenticated_same_session_leg_control_and_conversation",
-          "verified_complete_notice_and_fresh_released_digit",
-          "pre_media_release_lock_and_resolved_assistant_version",
+          "signed_carrier_events_and_independent_active_leg_readback",
+          "complete_notice_then_separate_single_digit_or_tested_alternative",
+          "signed_sip_event_and_single_use_server_owned_call_match",
+          "pre_media_isolation_and_verified_company_policy_and_model",
+          "independent_carrier_and_session_closure_and_reconciled_usage",
           "independent_final_callback_and_normal_hangup",
-          "independently_verified_mailbox_receipt"
+          "independently_verified_mailbox_receipt",
+          "original_visit_only_with_stop_and_expiry"
         ]
       },
       "required": [
@@ -56,6 +66,8 @@
         "inactive_staging_and_separate_activation_approval",
         "originating_route_and_confirmed_private_capture",
         "admission_cutoff_and_late_settlement",
+        "independent_original_route_restoration_or_explicit_pending",
+        "signed_original_report_recipient_and_delivery_window",
         "exact_crm_analytics_cohort_and_private_pdf_pair",
         "approved_customer_configuration_and_recovery"
       ]
