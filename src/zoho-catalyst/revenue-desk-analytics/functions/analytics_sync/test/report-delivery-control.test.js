@@ -207,13 +207,36 @@ test('stored-content mismatch and source drift after claim cannot dispatch',asyn
   const result=await f.control().initial(f.req);assert.equal(result.status,'delivery_reconciliation_required');assert.equal(f.sends,0);
  }
 });
-test('deadline cancels local admission and late provider completion cannot dispatch a second request',async()=>{
- const f=fixture();let seenSignal,release;f.options.timeoutMs=10;
- f.sender.sendSummary=async x=>{seenSignal=x.signal;return new Promise(resolve=>{release=()=>resolve(null);});};
- await assert.rejects(f.control().initial(f.req),{code:'REPORT_DELIVERY_HELD'});assert.equal(seenSignal.aborted,true);release();
- // Reconciliation tests consumed-state behavior, not another short wall deadline.
- f.options.timeoutMs=1000;
+test('deadline cancels local admission and late provider completion cannot dispatch a second request',async t=>{
+ const f=fixture(),started=Promise.withResolvers(),reply=Promise.withResolvers();
+ const send=f.sender.sendSummary;
+ // Trigger the deadline only after dispatch. A short real timer can expire
+ // during snapshot validation and never exercise the ambiguous send.
+ f.options.timeoutMs=15000;
+ t.mock.timers.enable({apis:['setTimeout']});
+ f.sender.sendSummary=async input=>{
+  const proof=await send(input);
+  f.proofs.delete(input.operationKey);
+  started.resolve({signal:input.signal,proof});
+  await reply.promise;
+  return proof;
+ };
+ const attempt=f.control().initial(f.req);
+ const {signal,proof}=await Promise.race([started.promise,attempt]);
+ assert.equal(signal.aborted,false);
+ const held=assert.rejects(attempt,{code:'REPORT_DELIVERY_HELD'});
+ t.mock.timers.tick(f.options.timeoutMs);
+ await held;
+ assert.equal(signal.aborted,true);
+ reply.resolve();
+ await new Promise(resolve=>setImmediate(resolve));
+ t.mock.timers.reset();
+ assert.equal(f.rows.get(proof.operationKey).state.phase,'dispatch_started');
  assert.equal((await f.control().initial(f.req)).status,'delivery_reconciliation_required');
+ // Only the separate lookup may settle the original send.
+ f.proofs.set(proof.operationKey,proof);
+ assert.equal((await f.control().initial(f.req)).status,'provider_accepted');
+ assert.equal(f.sends,1);
 });
 test('lost claim CAS/acceptance response recovers by exact state readback without double send',async()=>{
  const f=fixture();const cas=f.options.store.compareAndSwap;f.options.store.compareAndSwap=async(...x)=>{await cas(...x);return null;};
