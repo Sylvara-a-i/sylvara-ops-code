@@ -1,6 +1,6 @@
 'use strict';
 
-const { exact } = require('./development-job/job-identity');
+const { development, exact } = require('./development-job/job-identity');
 const { check } = require('./ledger');
 const { ID } = require('./visit-journal');
 
@@ -11,7 +11,7 @@ function restricted(reader, projectId) {
   check(Object.isFrozen(config) && typeof zcql === 'function');
   return function current() {
     exact(reader, ['config', 'credential', 'zcql']);
-    check(reader.config === config && config.projectId === projectId && config.environment === 'Development'
+    check(reader.config === config && config.projectId === projectId && development(config.environment)
       && reader.credential === credential && reader.zcql === zcql
       && credential.strictScope === true && credential.getCurrentUser === getCurrentUser
       && credential.getCurrentUserType === getCurrentUserType

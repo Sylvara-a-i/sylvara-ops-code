@@ -6,10 +6,8 @@ const { directVisit } = require('./visit');
 const { context, deliveryContext, createVisitDisplay, createVisitSender, createVisitReceiver } = require('./visit-context');
 const { webhookKey } = require('./openai-protocol');
 const { createSupervision } = require('./supervision');
-const { verifyIncoming, createOpenAISession } = require('./openai-session');
 const { hangup } = require('./twilio');
 const { createWebhooks } = require('./webhooks');
-const { createOpenAITransport } = require('./openai-transport');
 const { createTwilioTransport } = require('./twilio-transport');
 
 const bindings = new WeakMap();
@@ -25,7 +23,7 @@ function bind(role, release, operations, routing, settleAfterDisconnect, waitFor
  */
 function createDirectVoice(options = {}, link) {
   if (options.enabled !== true) return undefined;
-  const { webhookSecret, transport, readCall, endCall, effects } = options;
+  const { webhookSecret, transport, readCall, endCall, effects, carrierReceivedAt } = options;
   if (link === undefined) check(typeof transport?.request === 'function' && typeof transport?.attach === 'function');
   else check(!Object.hasOwn(options, 'transport'));
   check([readCall, endCall, effects?.commit, effects?.recordProgress]
@@ -37,6 +35,7 @@ function createDirectVoice(options = {}, link) {
   const { stopped, stop } = control;
 
   async function incoming(request, ingress) {
+    const { verifyIncoming, createOpenAISession } = require('./openai-session');
     // A losing webhook worker must not reject, hang up or reattach to the
     // winner. Unmatched requests have no command permission on another call.
     let session;
@@ -67,7 +66,14 @@ function createDirectVoice(options = {}, link) {
     // Timestamp ingress before even the first asynchronous read. Slow
     // approval or storage must not turn early input into valid consent.
     let receivedAt;
-    try { receivedAt = guard.current(AbortSignal.timeout(timeoutMs)); } catch { return hangup; }
+    try {
+      const at = guard.current(AbortSignal.timeout(timeoutMs));
+      // A fresh Advanced I/O invocation may have spent part of this same
+      // deadline authenticating the body and opening the original line.
+      receivedAt = carrierReceivedAt === undefined ? at : carrierReceivedAt;
+      check(Number.isSafeInteger(receivedAt) && receivedAt >= visit.plan.route.opensAt
+        && receivedAt <= at && at - receivedAt < timeoutMs);
+    } catch { return hangup; }
     const xml = await within(async signal => {
       const packet = await request;
       guard.current(signal);
@@ -121,6 +127,7 @@ function createDirectHost(options = {}, keys, link) {
     check(!Object.hasOwn(keys, 'apiKey'));
     return createDirectVoice({ ...options, ...calls }, link);
   }
+  const { createOpenAITransport } = require('./openai-transport');
   const transport = createOpenAITransport({ apiKey });
   const voice = createDirectVoice({ ...options, ...calls, transport });
   const { handle, stop, settle } = voice;

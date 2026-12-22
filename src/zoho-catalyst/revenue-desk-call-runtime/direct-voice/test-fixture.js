@@ -22,10 +22,11 @@ const data = { caller_name: 'Alex Sample', customer_type: 'new', callback_number
   summary: 'Fictional visit', requested_action: 'callback', sensitive_data_detected: false };
 const originalParent = 'CA' + '1'.repeat(32);
 
-function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias', secondLine = false, started,
+function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias', secondLine = false, started, ingress,
   material = signingMaterial(), laterVisit = 0, previous } = {}) {
   const source = company(id);
   const { route } = source;
+  if (ingress) route.inboundWebhookUrl = ingress + '/server/demo_direct_carrier/admit';
   const base = NOW + laterVisit;
   const secondCall = secondLine || laterVisit > 0;
   if (id === 'c') source.companyName = 'Orchard Plumbing';

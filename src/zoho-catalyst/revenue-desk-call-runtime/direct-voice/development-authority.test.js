@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { randomBytes } = require('node:crypto');
 const { readFileSync } = require('node:fs');
+const { createRequire } = require('node:module');
 const { compileFunction } = require('node:vm');
 const test = require('node:test');
 const { createCatalystEffects, TABLE } = require('../sales-demo/catalyst-effects');
@@ -21,16 +22,18 @@ const unavailable = { message: 'Development call authority unavailable.' };
 // only private host state, the SDK boundary, the clock and telephone I/O.
 function load(path, imports, env, now) {
   const module = {};
+  const relative = createRequire(require.resolve(path));
   const factory = compileFunction(readFileSync(require.resolve(path), 'utf8'),
     ['module', 'require', 'process', 'Date']);
-  factory(module, name => Object.hasOwn(imports, name) ? imports[name] : require(name), { env }, { now });
+  factory(module, name => Object.hasOwn(imports, name) ? imports[name] : relative(name),
+    { env, versions: { node: '24.24.0' } }, { now });
   return module.exports;
 }
 
-function setup(shared = { writers: new Map(), material: signingMaterial(), rows: [] }, previous) {
+function setup(shared = { writers: new Map(), material: signingMaterial(), rows: [] }, previous, ingress) {
   const { material, rows, writers } = shared;
   const pending = pendingAssignment(fixture(previous ? 'b' : 'a', shared.db,
-    { material, prepared: false, ...(previous && { laterVisit: 40000, previous }) }));
+    { material, prepared: false, ingress, ...(previous && { laterVisit: 40000, previous }) }));
   const { f, state, offline, options } = pending;
   const { db } = f;
   rows.push(f.start);
@@ -42,6 +45,7 @@ function setup(shared = { writers: new Map(), material: signingMaterial(), rows:
   const mounted = {};
   const live = split(f, mounted);
   const { release, link, webhookSecret, timeoutMs } = live.settings;
+  if (ingress) link.url = ingress + '/server/demo_direct_control/call';
   const now = () => shared.current.state.at;
   const { selector, writer, selected, source, keySecret, reader, readApproval } = options;
   const { carrier, policy, suspendVisit, readConfirmation } = f.options;
@@ -57,7 +61,7 @@ function setup(shared = { writers: new Map(), material: signingMaterial(), rows:
       return { readCall, endCall };
     },
   } }, env, now);
-  const { openDevelopmentAuthority } = load('./development-authority', { './index': index,
+  const authority = load('./development-authority', { './index': index,
     '../sales-demo/catalyst-insert': sdk,
     '../sales-demo/catalyst-effects': {
       TABLE, createCatalystEffects(settings, insert, checkHost) {
@@ -75,6 +79,7 @@ function setup(shared = { writers: new Map(), material: signingMaterial(), rows:
     datastore: assert.fail, credential: { ...writer.credential } };
   const effectAuditor = { ...db.options.auditor, credential: { ...reader.credential } };
   const operatorLink = { url: 'https://authority.example.invalid/operator', credential: randomBytes(32).toString('hex') };
+  if (ingress) operatorLink.url = ingress + '/server/demo_direct_link/visit';
   const target = Object.freeze({ ...operatorLink, release, selector: Object.freeze({ ...selector }) });
   const job = terminalFixture(source.route.opensAt, selector.projectId);
   job.scheduler.target_details.target_name = 'demo_direct_settle';
@@ -98,7 +103,7 @@ function setup(shared = { writers: new Map(), material: signingMaterial(), rows:
     webhookSecret, readApproval, readConfirmation, suspendVisit, settlementJob, readSettlement };
   const config = { enabled: true, projectId: selector.projectId, previousRelease: null };
   const open = (patch = {}, changes = {}, external = signal()) =>
-    openDevelopmentAuthority({ ...config, initial: Object.freeze({ ...initial, ...patch }), ...changes }, external);
+    authority.openDevelopmentAuthority({ ...config, initial: Object.freeze({ ...initial, ...patch }), ...changes }, external);
   function connect(host, operator = target) {
     const { carrier, control } = host.endpoints;
     mounted.line = { handle: relay(carrier), controlHandle: relay(control) };
@@ -110,9 +115,58 @@ function setup(shared = { writers: new Map(), material: signingMaterial(), rows:
       CONTENT: JSON.stringify({ operator: f.scope.operator, at: state.at + 5, visit: null }) };
     close.REVISION_KEY = hash(JSON.stringify(['visit', close.OPERATION_KEY, close.CONTENT]));
     rows.push(close);
-    return setup(shared, close.REVISION_KEY);
+    return setup(shared, close.REVISION_KEY, ingress);
   }
-  return { pending, initial, live, state, db, env, open, connect, next, arm, job };
+  function privateRelease(previousRelease) {
+    const { assignmentWriter, effectWriter, ...server } = initial;
+    return Object.freeze({ previousRelease, initial: Object.freeze(server) });
+  }
+  function cold(pathMode, previousRelease = null, predecessor) {
+    const { assignmentWriter, effectWriter, ...server } = initial;
+    const sourceRevision = 'b'.repeat(40);
+    const clients = new Set();
+    function endpoint(target) {
+      const settings = Object.freeze({ origin: ingress, sourceRevision, pathMode, previousRelease,
+        initial: Object.freeze(server), ...(predecessor && target === 'demo_direct_link' && { predecessor }) });
+      const binding = { origin: ingress, projectId: selector.projectId, target, sourceRevision };
+      const host = { resolveAuthority: () => settings };
+      const bind = load('../sales-demo/development-direct-authority-entry', {
+        '../direct-voice/development-authority': authority,
+        './development-private-source': { loadPrivateSource(name) {
+          assert.equal(name, target);
+          return { binding, host };
+        } },
+        'zcatalyst-sdk-node': { initialize(request, scope) {
+          assert.deepEqual(scope, { scope: 'admin' });
+          assert.deepEqual(Object.keys(request.headers).sort(), ['x-zc-environment', 'x-zc-projectid']);
+          const app = clients.size % 2 === 0 ? assignmentWriter : effectWriter;
+          const copy = { ...app, config: { projectId: binding.projectId, projectKey: 'fixture', environment: 'development' },
+            credential: { ...app.credential } };
+          clients.add(copy);
+          // Fresh invocation clients write to the same simulated table.
+          if (app === assignmentWriter) writers.set(copy, {
+            insertAssignment(target, row, guard) {
+              assert.equal(target.app, copy);
+              return offline.insertAssignment({ ...target, app: assignmentWriter }, row, guard);
+            },
+          });
+          return copy;
+        } },
+      }, env, now)(target);
+      return (req, res) => {
+        if (pathMode === 'mounted') req.url = req.url.slice(('/server/' + target).length);
+        req.headers = { host: new URL(ingress).host, 'x-zc-environment': 'development', 'x-zc-projectid': binding.projectId };
+        req.headersDistinct = Object.fromEntries(Object.entries(req.headers).map(([key, value]) => [key, [value]]));
+        req.rawHeaders[req.rawHeaders.indexOf('Host') + 1] = req.headers.host;
+        req.rawHeaders.push('X-ZC-Environment', 'development', 'X-ZC-Projectid', binding.projectId);
+        return bind(req, res);
+      };
+    }
+    const endpoints = { carrier: endpoint('demo_direct_carrier'), control: endpoint('demo_direct_control'),
+      operator: endpoint('demo_direct_link') };
+    return { endpoints, clients };
+  }
+  return { pending, initial, live, state, db, env, open, connect, next, arm, job, cold, privateRelease };
 }
 
 test('the private authority is dark by default and refuses runtime, scope and release mismatches before a write', async () => {
@@ -352,10 +406,10 @@ test('credential loss during an SDK login vetoes both an effect and a subsequent
   }
 });
 
-test('one corrected request survives cold readback and the approved successor uses the original listeners', async () => {
-  const first = setup();
-  const { pending, initial, live, state } = first;
-  const host = await first.open();
+async function completeVisit(ingress) {
+  const first = setup(undefined, undefined, ingress);
+  const { pending, live, state } = first;
+  const host = ingress ? first.cold('mounted') : await first.open();
   const original = first.connect(host);
   assert.equal(await original.link(), 'prepared');
   await first.arm();
@@ -383,6 +437,12 @@ test('one corrected request survives cold readback and the approved successor us
   assert.equal(state.messages.length, 1);
   assert.equal(pending.inserts.length, 1);
   assert.equal(await original.stop(), 'restoration_pending');
+  return { first, host, original, f };
+}
+
+test('one corrected request survives cold readback and the approved successor uses the original listeners', async () => {
+  const { first, host, original, f } = await completeVisit();
+  const { initial } = first;
   const second = first.next();
   const successor = Object.freeze(second.initial);
   await assert.rejects(second.open(), unavailable);
@@ -403,6 +463,65 @@ test('one corrected request survives cold readback and the approved successor us
   assert.equal(f.count('notification'), 1);
 });
 
+test('a cold successor Link needs the original private pair through final predecessor checks', async () => {
+  const { first, f } = await completeVisit('https://authority.example.invalid');
+  const prior = first.privateRelease(null);
+  const release = first.initial.release;
+  const second = first.next();
+  const { pending, state, live, connect, cold } = second;
+  const client = (predecessor, operator) => connect(cold('mounted', release, predecessor), operator);
+  assert.equal(await client().link(), 'held');
+  assert.equal(await client(second.privateRelease(null)).link(), 'held');
+  assert.equal(await client(Object.freeze({ ...prior, previousRelease: '7'.repeat(64) })).link(), 'held');
+  assert.equal(await client(prior, { release }).link(), 'held');
+  assert.equal(await client(prior, { credential: first.initial.operatorLink.credential }).link(), 'held');
+  assert.equal(await client(prior, { selector: Object.freeze({ ...first.initial.selector }) }).link(), 'held');
+  const reserved = () => pending.journal.read('line_successor', release);
+  assert.equal(await reserved(), null);
+  // Interrupt after the channel claim and before the second approval
+  // check. A cold single-release process must not complete this Link.
+  state.beforeEffect = () => { state.approval = false; };
+  assert.equal(await client(prior).link(), 'held');
+  assert.ok(await reserved());
+  assert.equal(pending.inserts.length, 0);
+  delete state.beforeEffect;
+  state.approval = true;
+  assert.equal(await client().link(), 'held');
+  // A second verified pair can observe a claim. It cannot turn an
+  // interrupted first insert into permission to dispatch a second one.
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  state.beforeWrite = () => { started.resolve('writing'); return resume.promise; };
+  const winner = client(prior).link();
+  try {
+    assert.equal(await Promise.race([started.promise, winner]), 'writing');
+    assert.equal(await client(prior).link(), 'held');
+  } finally { resume.resolve(); }
+  assert.equal(await winner, 'prepared');
+  assert.equal(await client().link(), 'verified');
+  assert.equal(pending.inserts.length, 1);
+  await second.arm();
+  await live.dial();
+  assert.equal((await live.incoming(live.render())).status, 204);
+  await live.screen();
+  // Stop belongs to B. Loss of A's reader after the transition cannot
+  // remove this independent control or permit another notification.
+  prior.initial.reader.credential.strictScope = false;
+  assert.equal(await client(prior).stop(), 'restoration_pending');
+  assert.equal(await pending.journal.read('revoked', pending.permit), true);
+  assert.equal(state.messages.length, 0);
+  assert.equal(f.count('request'), 1);
+  assert.equal(f.count('notification'), 1);
+});
+
+test('an unconfirmed cold listener cannot claim an independent suspension without evidence of its channel', async () => {
+  const { cold, connect, initial, state } = setup(undefined, undefined, 'https://authority.example.invalid');
+  assert.equal(await connect(cold('public')).link(), 'prepared');
+  initial.effectAuditor.credential.strictScope = false;
+  assert.equal(await connect(cold('public')).stop(), 'stop_unconfirmed');
+  assert.ok(!state.suspended);
+});
+
 test('a broken private reader prevents new work but preserves independent suspension and readback', async () => {
   const { open, connect, initial, state, db } = setup();
   const client = connect(await open());
@@ -414,4 +533,47 @@ test('a broken private reader prevents new work but preserves independent suspen
   assert.equal(state.suspended, true);
   assert.equal(db.rows.size, count);
   assert.equal(state.end.length + state.messages.length, 0);
+});
+
+for (const mode of ['public', 'mounted']) {
+  test('three cold Advanced I/O handlers share only their original decision for ' + mode + ' paths', async () => {
+    const { live, connect, cold, state, pending, arm } = setup(undefined, undefined, 'https://authority.example.invalid');
+    const first = cold(mode);
+    const client = connect(first);
+    assert.equal(await client.link(), 'prepared');
+    assert.equal(first.clients.size, 2);
+    await arm();
+    const restarted = cold(mode);
+    const after = connect(restarted);
+    assert.equal(await after.link(), 'verified');
+    await live.dial();
+    assert.equal((await live.incoming(live.render())).status, 204);
+    await live.screen();
+    assert.equal(state.requests.length, 1);
+    assert.equal(state.schedulerReads, 4);
+    assert.equal(await after.stop(), 'restoration_pending');
+    assert.equal(await pending.journal.read('revoked', pending.permit), true);
+    assert.ok(restarted.clients.size >= 16);
+    assert.equal(pending.inserts.length, 1);
+    assert.equal(state.end.length, 1);
+    assert.equal(state.messages.length, 0);
+  });
+}
+
+test('a cold authorization read and delayed POST body cannot make an early digit timely', async () => {
+  const { live, connect, cold, state, arm } = setup(undefined, undefined, 'https://authority.example.invalid');
+  const host = cold('mounted');
+  const client = connect(host);
+  assert.equal(await client.link(), 'prepared');
+  await arm();
+  assert.match(await live.carrier('inbound'), /<Play>/);
+  state.at += 5000;
+  assert.match(await live.carrier('notice'), /<Gather /);
+  const { keypadWindowMs } = live.f.options.source.route;
+  state.at += keypadWindowMs - 1;
+  const result = await post(host.endpoints.carrier, live.f.twilio('choice', { Digits: '1' }), () => { state.at += 2; });
+  assert.equal(await result.text(), hangup);
+  assert.equal(state.schedulerReads, 1);
+  assert.equal(live.f.count('admission'), 0);
+  assert.equal(await client.stop(), 'restoration_pending');
 });

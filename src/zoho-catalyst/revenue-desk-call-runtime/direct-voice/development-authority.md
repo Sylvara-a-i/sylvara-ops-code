@@ -35,7 +35,85 @@ Keep the practice client and its journal independent.
    `release`, `observedAt` in Unix milliseconds and `record`, the independently
    fetched scheduler response. Keep scheduler data out of logs.
 
-## Start and switch
+## Separate Advanced I/O entries
+
+For a host that starts afresh on each request, build three independent
+functions from the same reviewed commit. The [entry](../sales-demo/development-direct-authority-entry.js)
+binds exactly one listener at build time. Do not run the long-lived owner
+below alongside these functions. Keep the existing practice application,
+Live worker, settlement Job and Mail listener separate.
+
+| Build target | Exact public POST path | Authentication |
+| --- | --- | --- |
+| `demo_direct_carrier` | `/server/demo_direct_carrier/admit` and its signed carrier steps | Twilio signature for the exact public URL and form |
+| `demo_direct_control` | `/server/demo_direct_control/call` | Live supervisor and original release |
+| `demo_direct_link` | `/server/demo_direct_link/visit` | Operator host and original visit |
+
+Use the [same private build procedure](../sales-demo/direct-delivery.md#private-development-packages)
+and the offline SDK cache. Keep the three bindings, private modules and
+unused outputs under the ignored `.codex-tmp`. From the call runtime run
+only the approved build for each target.
+
+```powershell
+python -B scripts/build-demo-job.py --worker demo_direct_carrier --binding $carrierBinding --output $carrierZip
+python -B scripts/build-demo-job.py --worker demo_direct_control --binding $controlBinding --output $controlZip
+python -B scripts/build-demo-job.py --worker demo_direct_link --binding $linkBinding --output $linkZip
+```
+
+Each private module exports only a synchronous `resolveAuthority()`. It
+returns a frozen selection with `origin`, `sourceRevision`, `pathMode`,
+`previousRelease` and `initial`. Match the project, Development origin,
+source, operator and visit across all three. Supply the same frozen
+`initial` described above, omitting both admin writers. Bind settings
+privately before traffic. Never resolve a release from the request.
+Use `previousRelease: null` only for the original Start.
+
+Pin `pathMode` to `public` if the platform passes the whole path, or
+`mounted` if it removes exactly the selected function prefix. Prove the
+choice with approved non-calling fixtures before opening any route.
+Withhold service if the platform rewrites headers or bodies, hides
+duplicates, accepts client-supplied platform credentials, changes paths
+or starts the observed clock too late. The keypad clock starts when the
+handler receives the request, before reading bytes or opening SDK clients.
+Verify actual greeting playback and input timing independently.
+
+After authentication, initialize two fresh strict admin clients from
+platform context only. They share the same project grant. Verify SDK
+initialization independently on each mount, including the platform user
+context required by the pinned SDK. Never synthesize missing credentials
+or forward operator cookies to a carrier callback. Each restricted reader
+exposes only its frozen original `config`, strict user `credential` and
+bound `zcql` function. Verify separate identities and SELECT-only grants.
+Check encrypted storage, application permissions and logging before use.
+Verify cold latency under the shared deadline of at most five seconds.
+Keep `SYLVARA_DEMO_AUTHORITY` off until each check and separate approval.
+
+### Link the next visit after a cold start
+
+1. Contain the line and verify the previous call, request, delivery and
+   Stop or expiry. Keep the old channel decision and journal intact.
+2. Pin the new selection to the previous release. Only the operator
+   selection may also include a frozen `predecessor` with that old
+   `initial` (without writers) and its own `previousRelease`. Keep the
+   same operator and rotate both channel credentials. Check the chain
+   against the signed Start and Link, including the original Stop.
+3. Use **Link approved test line** once. The authenticated action repeats
+   the original closure and approval checks on both sides of the channel
+   reservation. A partial reservation grants no Link. Reconcile a lost
+   response using the exact original pair before any further action.
+4. After independent Link readback, remove the optional predecessor from
+   the operator selection. Keep the immediate digest on every target.
+   Confirm all three cold entries and Live can verify the same decision.
+   Verify the dedicated running Job as described below before opening the
+   line. No command from the previous visit may affect its successor.
+
+Stop for the current visit does not require its predecessor's reader.
+An unconfirmed cold replica cannot prove it owns the active channel if
+the current effect reader fails. Treat that Stop as unconfirmed and use
+independent containment immediately. A warm instance's fallback does not
+prove the cold path works.
+
+## Long-lived host
 
 Only after separate approval, enable `SYLVARA_DEMO_AUTHORITY` with value
 `enabled` on the reviewed Development runtime. Await
@@ -63,6 +141,8 @@ Keep the same listener budgets and paths. A cold successor can confirm
 an existing Link. An incomplete selection needs independent reconciliation
 from the original pair. Never repair an ambiguous write with a second Link.
 
+## Check readiness after Link
+
 After Link and before opening the line, verify the running settlement Job,
 its remaining execution time and its independently readable reservation.
 The authority checks the same reservation, execution and scheduler policy
@@ -81,5 +161,5 @@ the original veto or independently observed suspension and check both legs.
 Never infer restored phone handling from an HTTP reply. For an unconfirmed
 host or missing channel decision, isolate ingress and contain the original
 line through the independent provider controls. Preserve the assignment,
-approval and effect records. Withdraw both private bindings, restore the
+approval and effect records. Withdraw the matched private bindings, restore the
 previous verified handling and verify it before reopening the line.

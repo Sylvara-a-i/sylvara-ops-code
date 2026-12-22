@@ -10,6 +10,7 @@ const { bindDirectReaders } = require('../sales-demo/direct-readers');
 const { pinAdmin } = require('../sales-demo/development-invocation');
 const { createDirectHost, createDemoLine, createAuthorityEndpoints } = require('./index');
 const { directVisit } = require('./visit');
+const { createOperatorReceiver } = require('./operator-link');
 
 function runtime() {
   const env = process.env;
@@ -18,15 +19,17 @@ function runtime() {
     && (!env.ZC_LOG_LVL || env.ZC_LOG_LVL === 'NONE') && !env.DEBUG && developmentSdkReady());
 }
 
-function storage(binding, projectId) {
+function storage(binding, projectId, invocation) {
   const { reader, effectAuditor, assignmentWriter, effectWriter, keySecret, timeoutMs } = binding;
   const clients = [reader, effectAuditor, assignmentWriter, effectWriter];
   check(new Set(clients).size === clients.length
     && new Set(clients.map(app => app.credential)).size === clients.length);
-  const assignment = pinAdmin(assignmentWriter, projectId, 'datastore');
-  const effects = pinAdmin(effectWriter, projectId, 'datastore');
+  const environment = assignmentWriter.config.environment;
+  const assignment = pinAdmin(assignmentWriter, projectId, 'datastore', environment);
+  const effects = pinAdmin(effectWriter, projectId, 'datastore', environment);
   const reads = bindDirectReaders({ projectId, reader, effectAuditor }, () => {
     runtime();
+    invocation?.requireCurrent();
     assignment();
     effects();
   });
@@ -88,7 +91,7 @@ function witnesses(binding, visit, current) {
   };
 }
 
-function entry(binding, projectId) {
+function entry(binding, projectId, invocation) {
   runtime();
   exact(binding, ['release', 'selector', 'source', 'selected', 'policy', 'carrier', 'keySecret', 'webhookSecret',
     'keys', 'link', 'operatorLink', 'timeoutMs', 'reader', 'effectAuditor', 'assignmentWriter', 'effectWriter',
@@ -113,12 +116,13 @@ function entry(binding, projectId) {
   const settings = { selector, source, selected, keySecret, mode: 'alias' };
   const visit = directVisit({ ...settings, policy, carrier });
   check(visit.release === release);
-  const { reader, effects, current } = storage(binding, projectId);
+  const { reader, effects, current } = storage(binding, projectId, invocation);
   const evidence = witnesses(binding, visit, current);
   const common = { ...settings, reader, effects, enabled: true, timeoutMs, now: Date.now };
   const assignment = Object.freeze({ ...common, review: visit.review, writer: assignmentWriter,
     readApproval: evidence.readApproval, requireWorker: current });
-  const voice = createDirectHost({ ...common, ...evidence, policy, carrier, webhookSecret }, keys, link);
+  const voice = createDirectHost({ ...common, ...evidence, policy, carrier, webhookSecret,
+    carrierReceivedAt: invocation?.receivedAt }, keys, link);
   current();
   return Object.freeze({ assignment, voice, operatorLink });
 }
@@ -128,7 +132,44 @@ function entry(binding, projectId) {
  * bound to one role. Keep advance off all listeners and never resolve a visit
  * from a request, a caller number or the most recent record.
  */
-async function openDevelopmentAuthority(options, signal) {
+function openDevelopmentAuthority(options, signal) {
+  return mount(options, signal);
+}
+
+// The hosted callback gets one response. It cannot export the line owner,
+// select a second role, switch releases or keep SDK clients across requests.
+function handleDevelopmentInvocation(options, invocation) {
+  return mount(options, invocation.request.signal, invocation);
+}
+
+// A cold replacement has no previous in-memory owner. Reconstruct that
+// exact pair only for an authenticated Link. Reuse advance's checks on both
+// sides of the reservation. A reservation alone never completes a Link.
+function transitionReceiver(options, active, line, invocation) {
+  const { initial, previousRelease, projectId } = options;
+  check(invocation.channel === 'operator' && previousRelease);
+  return createOperatorReceiver({ ...active.operatorLink, release: initial.release, now: Date.now }, initial.selector, {
+    stop: line.owner.stop,
+    async assign(selector, signal) {
+      invocation.requireCurrent();
+      const prior = invocation.predecessor;
+      exact(prior, ['initial', 'previousRelease']);
+      check(Object.isFrozen(prior) && Object.isFrozen(prior.initial)
+        && prior.initial.release === previousRelease && prior.initial.timeoutMs === initial.timeoutMs
+        && !Object.hasOwn(prior.initial, 'assignmentWriter') && !Object.hasOwn(prior.initial, 'effectWriter')
+        && (prior.previousRelease === null || (typeof prior.previousRelease === 'string' && HEX.test(prior.previousRelease))));
+      const previous = entry(Object.freeze({ ...prior.initial, assignmentWriter: initial.assignmentWriter,
+        effectWriter: initial.effectWriter }), projectId, invocation);
+      const pair = createDemoLine({ enabled: true, initial: previous,
+        ...(prior.previousRelease && { previousRelease: prior.previousRelease }) });
+      check(await pair.confirmMount(signal) && await pair.advance(previous.voice, active, signal) === 'selected');
+      invocation.requireCurrent();
+      return pair.owner.assign(selector, signal);
+    },
+  });
+}
+
+async function mount(options, signal, invocation) {
   if (options?.enabled !== true || process.env.SYLVARA_DEMO_AUTHORITY !== 'enabled') return undefined;
   try {
     exact(options, ['enabled', 'projectId', 'initial', 'previousRelease']);
@@ -136,13 +177,24 @@ async function openDevelopmentAuthority(options, signal) {
     check(typeof projectId === 'string' && ID.test(projectId) && signal instanceof AbortSignal
       && (previousRelease === null || (typeof previousRelease === 'string' && HEX.test(previousRelease))));
     signal.throwIfAborted();
-    let active = entry(initial, projectId);
+    let active = entry(initial, projectId, invocation);
     let release = initial.release;
     const line = createDemoLine({ enabled: true, initial: active, ...(previousRelease && { previousRelease }) });
-    const endpoints = createAuthorityEndpoints({ enabled: true, line });
+    if (invocation?.predecessor) {
+      return transitionReceiver(options, active, line, invocation)(invocation.request);
+    }
     check(await line.confirmMount(signal));
     signal.throwIfAborted();
     runtime();
+
+    if (invocation) {
+      invocation.requireCurrent();
+      const { channel, request } = invocation;
+      if (channel === 'carrier') return line.handle(request);
+      if (channel === 'control') return line.controlHandle(request);
+      check(channel === 'operator');
+      return line.operatorHandle(request);
+    }
 
     async function advance(expected, candidate, external) {
       try {
@@ -156,11 +208,11 @@ async function openDevelopmentAuthority(options, signal) {
         return 'selected';
       } catch { return 'held'; }
     }
-    return Object.freeze({ endpoints, advance });
+    return Object.freeze({ endpoints: createAuthorityEndpoints({ enabled: true, line }), advance });
   } catch {
     // Never reflect SDK errors, private release data or credential material.
     throw new Error('Development call authority unavailable.');
   }
 }
 
-module.exports = { openDevelopmentAuthority };
+module.exports = { openDevelopmentAuthority, handleDevelopmentInvocation };

@@ -22,7 +22,9 @@ The existing practice operator and earlier carrier adapters remain independent.
    media and call duration. Keep the policy, secrets and destinations private.
    An operator click cannot create an authorization.
 3. For the signed direct operator, follow the [Development authority
-   procedure](development-authority.md). It assembles the following host
+   procedure](development-authority.md). For a cold function host use
+   [one fixed Advanced I/O entry per listener](development-authority.md#separate-advanced-io-entries).
+   The authority assembles the following host
    and assignment internally, pins the two readers and keeps the private
    controls on separate listeners. Do not assemble a second owner.
    For a separately composed worker use `createDirectHost(options, keys, link)` with
