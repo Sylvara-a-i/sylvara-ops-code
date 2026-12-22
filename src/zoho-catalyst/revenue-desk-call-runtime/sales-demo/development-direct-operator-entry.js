@@ -27,7 +27,9 @@ async function displayFor(digest, selector, signal) {
   signal.throwIfAborted();
   const source = await privateRole('resolveDisplay', digest)(selector, signal);
   signal.throwIfAborted();
-  exact(source, ['source', 'selected', 'selector', 'keySecret', 'review', 'mailFrom', 'qaMailbox',
+  const qualification = source?.mode === 'qualification';
+  exact(source, ['source', 'selected', 'selector', 'keySecret', 'review',
+    ...(qualification ? ['mode'] : ['mailFrom', 'qaMailbox']),
     'reader', 'effectAuditor', 'timeoutMs', 'readApproval', 'readConfirmation']);
   check(Object.isFrozen(source));
   const { reader, effectAuditor, ...settings } = source;
@@ -37,7 +39,7 @@ async function displayFor(digest, selector, signal) {
   const effects = createAliasEffects({ environment: 'development', table: TABLE,
     auditor: bound.effectAuditor, keySecret: settings.keySecret, timeoutMs: settings.timeoutMs });
   return Object.freeze({ ...settings, reader: bound.reader, effects,
-    enabled: true, mode: 'alias', now: Date.now });
+    enabled: true, mode: qualification ? 'qualification' : 'alias', now: Date.now });
 }
 
 function assemble(config) {

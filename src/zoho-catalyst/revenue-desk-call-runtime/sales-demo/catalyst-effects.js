@@ -758,9 +758,14 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     },
     offline: () => (reader || insert !== insertEffectOnce)
       && clients.every(client => !client.credential && !client.connections && !client.datastore),
-    async requireNoSubmission(operationKey) {
+    async requireNoSubmission(operationKey, requireUnclaimed = false) {
       check(typeof operationKey === 'string' && /^demo_[a-f0-9]{64}$/.test(operationKey));
-      await requireAbsent([digest('operation', 'submission', operationKey)]);
+      // A qualification cannot even own a notification. A notification
+      // under reconciliation already has a claim and checks only dispatch.
+      if (requireUnclaimed) {
+        await requireAbsent([digest('operation', 'notification', operationKey)]);
+        check(!await hasOutcome(operationKey));
+      } else await requireAbsent([digest('operation', 'submission', operationKey)]);
     },
   });
   return store;

@@ -43,7 +43,9 @@ function reviewedVisit(plan, { selector, keySecret, mode = 'alias' }, input) {
   const { account, configurationRef, maxCallSeconds } = review;
   check([account, configurationRef].every(x => typeof x === 'string' && HEX.test(x))
     && Number.isSafeInteger(maxCallSeconds) && maxCallSeconds > 0 && maxCallSeconds <= 900);
-  check(mode === 'alias' || mode === 'dedicated');
+  // The release seal includes the purpose. A phone-only qualification
+  // cannot acquire a delivery grant by swapping the Job or mailbox.
+  check(mode === 'alias' || mode === 'dedicated' || mode === 'qualification');
   const { projectId, operator, revision } = selector;
   const { route } = plan;
   exact(selector, ['projectId', 'operator', 'revision']);

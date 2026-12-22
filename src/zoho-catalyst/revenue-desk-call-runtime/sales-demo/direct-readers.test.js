@@ -4,12 +4,12 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { bindDirectReaders } = require('./direct-readers');
 
-function fixture() {
+function fixture(environment = 'Development') {
   const projectId = '11';
   const state = { reads: [] };
   function client() {
     return {
-      config: Object.freeze({ projectId, environment: 'Development' }),
+      config: Object.freeze({ projectId, environment }),
       credential: { strictScope: true, getCurrentUser: () => 'user', getCurrentUserType: () => 'user' },
       zcql() {
         state.prepare?.();
@@ -39,6 +39,32 @@ test('both read-only wrappers require independent Development user credentials o
   options.effectAuditor.credential = options.reader.credential;
   assert.throws(() => bindDirectReaders(options));
   assert.throws(bound.current);
+});
+
+test('both SDK Development spellings preserve strict user scope and the original config', async () => {
+  for (const environment of ['Development', 'development']) {
+    const { options, state } = fixture(environment);
+    const bound = bindDirectReaders(options);
+    assert.equal(bound.reader.config, options.reader.config);
+    assert.deepEqual(await bound.reader.zcql().executeZCQLQuery('read'), ['observed']);
+    options.effectAuditor.credential.getCurrentUserType = () => 'admin';
+    assert.throws(() => bindDirectReaders(options));
+    await assert.rejects(bound.reader.zcql().executeZCQLQuery('blocked'));
+    assert.deepEqual(state.reads, ['read']);
+  }
+});
+
+test('unexpected SDK environments fail at binding and on drift before a query', async () => {
+  for (const environment of ['Production', 'production', 'DEVELOPMENT', 'DeVelopment', 'development ', null]) {
+    const { options, state } = fixture();
+    const bound = bindDirectReaders(options);
+    state.prepare = () => {
+      options.effectAuditor.config = Object.freeze({ projectId: options.projectId, environment });
+    };
+    await assert.rejects(bound.reader.zcql().executeZCQLQuery('blocked'));
+    assert.deepEqual(state.reads, []);
+    assert.throws(() => bindDirectReaders(options));
+  }
 });
 
 test('drift during query preparation blocks execution even when the other user changed', async () => {

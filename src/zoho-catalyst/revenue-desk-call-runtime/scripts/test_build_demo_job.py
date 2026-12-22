@@ -27,6 +27,7 @@ OPERATOR = {
     "requestOwner": "00000000-0000-4000-8000-000000000001",
 }
 PINS = {"operatorDigest": "a" * 64, "revision": "b" * 64, "stopRevision": "c" * 64}
+AUTHORITY_TARGETS = ("demo_direct_carrier", "demo_direct_control", "demo_direct_link")
 
 
 def current_job(minutes=30):
@@ -242,8 +243,10 @@ class DevelopmentBuildTests(unittest.TestCase):
 
     def test_worker_packages_have_one_role_and_check_the_host_before_use(self):
         entries = {entry for entry, _ in builder.WORKERS.values()}
-        methods = {"demo_assign_visit": "resolveAssignment() {}", "demo_mail_arrival": "resolveArrival() {}",
+        methods = {**dict.fromkeys(AUTHORITY_TARGETS, "resolveAuthority() {}"),
+                   "demo_assign_visit": "resolveAssignment() {}", "demo_mail_arrival": "resolveArrival() {}",
                    "demo_direct_settle": "resolveSettlement() {}",
+                   "demo_direct_probe": "resolveProbe() {}",
                    "demo_direct_arrival": "resolveDirectArrival() {}",
                    "demo_mail_challenge": "currentChallenge() {}, readCandidate() {}"}
         for worker, (entry, _) in builder.WORKERS.items():
@@ -274,16 +277,19 @@ class DevelopmentBuildTests(unittest.TestCase):
                 self.assertTrue(files.keys().isdisjoint({builder.PRIVATE_DISPLAY, builder.ENROLLMENT_ENTRY,
                                                         builder.MAIL_CONNECTION_ENTRY, builder.READER_ENTRY,
                                                         builder.LINKED_ENTRY, builder.OPERATOR_ENTRY}))
-                jobs = ("demo_assign_visit", "demo_call_watch", "demo_terminal_check", "demo_direct_settle")
+                jobs = ("demo_assign_visit", "demo_call_watch", "demo_terminal_check", "demo_direct_settle",
+                        "demo_direct_probe")
                 kind = "job" if worker in jobs else "advancedio"
                 name = "demo_mail" if worker in builder.MAIL_ENTRIES else worker
+                if worker == "demo_direct_probe":
+                    name = "demo_direct_settle"
                 self.assertEqual(builder.VISIT_PLAN in files, worker == "demo_assign_visit")
                 self.assertIn(builder.INVOCATION_CLIENTS, files)
                 if worker == "demo_mail_challenge":
                     self.assertTrue(files.keys().isdisjoint({builder.VOICE_MAIL, builder.ENROLLMENT_ENTRY,
                                                             builder.RECEIPT_SCHEMA, "sales-demo/ledger.js"}))
-                self.assertEqual(builder.VISIT_ATTEMPT in files,
-                                 worker in ("demo_assign_visit", "demo_direct_settle") or worker in builder.VOICE_ENTRIES)
+                visits = ("demo_assign_visit", "demo_direct_settle", "demo_direct_probe")
+                self.assertEqual(builder.VISIT_ATTEMPT in files, worker in visits or worker in builder.VOICE_ENTRIES)
                 if worker == "demo_assign_visit":
                     self.assertTrue(files.keys().isdisjoint({builder.VOICE_COMMANDS, builder.VOICE_HOST,
                         builder.VOICE_MAIL, builder.ALIAS_HOST, builder.TERMINAL_JOB, builder.MONITOR_JOB}))
@@ -307,10 +313,24 @@ class DevelopmentBuildTests(unittest.TestCase):
                     assert.ok(Object.isFrozen(binding));
                     const workerModule = require.cache[require.resolve('./sales-demo/private-worker.js')];
                     const host = workerModule.exports;
+                    const roles = ['demo_direct_carrier', 'demo_direct_control', 'demo_direct_link'];
+                    if (roles.includes(binding.target)) {
+                        assert.deepEqual(Reflect.ownKeys(host), ['resolveAuthority']);
+                        for (const role of roles) if (role !== binding.target) assert.throws(() => loadPrivateSource(role));
+                        workerModule.exports = Object.freeze({ ...host, resolveVoice() {} });
+                        assert.throws(() => loadPrivateSource(binding.target));
+                    }
                     if (binding.target === 'demo_direct_settle') {
                         assert.deepEqual(Reflect.ownKeys(host), ['resolveSettlement']);
+                        assert.throws(() => loadPrivateSource('demo_direct_probe'));
                         assert.throws(() => loadPrivateSource('demo_terminal_check'));
                         workerModule.exports = Object.freeze({ ...host, resolveVoice() {} });
+                        assert.throws(() => loadPrivateSource(binding.target));
+                    }
+                    if (binding.target === 'demo_direct_probe') {
+                        assert.deepEqual(Reflect.ownKeys(host), ['resolveProbe']);
+                        assert.throws(() => loadPrivateSource('demo_direct_settle'));
+                        workerModule.exports = Object.freeze({ ...host, resolveSettlement() {} });
                         assert.throws(() => loadPrivateSource(binding.target));
                     }
                     if (binding.target === 'demo_direct_arrival') {
@@ -327,12 +347,67 @@ class DevelopmentBuildTests(unittest.TestCase):
                     assert.throws(() => loadPrivateSource(binding.target));
                 """)
 
+    def test_direct_authority_pins_one_advanced_io_role_without_other_workers(self):
+        entry = "sales-demo/development-direct-authority-entry.js"
+        for target in AUTHORITY_TARGETS:
+            with self.subTest(worker=target):
+                files = builder.source_files(worker=target)
+                self.assertEqual({name for name in files if name.endswith("-entry.js")}, {entry})
+                self.assertEqual({name for name in files if name.startswith("sales-demo/development-job/")},
+                                 {builder.JOB_IDENTITY})
+                self.assertTrue({"direct-voice/development-authority.js", "direct-voice/authority-endpoints.js",
+                                 "direct-voice/node-handler.js", "direct-voice/assignment.js", "direct-voice/index.js",
+                                 "direct-voice/twilio-transport.js", builder.PRIVATE_LOADER, builder.TRANSPORT} <= files.keys())
+                self.assertTrue(files.keys().isdisjoint({
+                    builder.TABLET, builder.STYLESHEET, builder.VOICE_MAIL, builder.LINKED_READER, builder.ALIAS_HOST,
+                    "sales-demo/zoho-mail.js", "catalyst-mail.js", "sales-demo/alias-challenge.js",
+                    "sales-demo/alias-arrival.js", "sales-demo/direct-operator.js", "sales-demo/analytics-projection.js",
+                    "direct-voice/openai-session.js", "direct-voice/openai-transport.js", "direct-voice/live-host.js",
+                    "direct-voice/live-server.js", "direct-voice/terminal-job.js",
+                }))
+                builder.add_manifest(files, worker=target)
+                self.assertEqual(json.loads(files["catalyst-config.json"])["deployment"],
+                                 {"name": target, "stack": "node24", "type": "advancedio"})
+                self.assertEqual(files["index.js"],
+                                 f"'use strict';\nmodule.exports = require('./{entry}')('{target}');\n".encode())
+
+    def test_direct_authority_refuses_dependency_drift_and_checks_the_sdk(self):
+        target = "demo_direct_carrier"
+        index = "direct-voice/index.js"
+        source = builder.linked_source
+        for extra in ("./openai-session", "./terminal-job", "../sales-demo/zoho-mail"):
+            def changed(name):
+                return source(name) + (f"\nrequire('{extra}');\n".encode() if name == index else b"")
+
+            with patch.object(builder, "linked_source", changed), self.assertRaises(SystemExit):
+                builder.source_files(worker=target)
+        files = builder.source_files(worker=target)
+        different_head = subprocess.CompletedProcess([], 0, stdout=b"b" * 40)
+        with patch.object(subprocess, "run", return_value=different_head), self.assertRaisesRegex(SystemExit, "Checkout"):
+            builder.verify_worker_source(files, "a" * 40)
+        self.assert_worker_sdk(files, target, job=False, connections=False)
+
+    def assert_worker_sdk(self, files, target, *, job, connections):
+        # Inspect the actual restricted SDK smoke command without installing or invoking any SDK.
+        with tempfile.TemporaryDirectory() as folder, patch.object(builder, "build_node", return_value=("node", {})), \
+                patch.object(builder.shutil, "which", return_value="npm"), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=b"")) as run:
+            builder.package(dict(files), Path(folder), worker=target)
+            self.assertIn("--offline", run.call_args_list[0].args[0])
+            command = run.call_args.args[0]
+            self.assertIn("--permission", command)
+            for required in (*builder.TRANSPORT_SDK, "executeZCQLQuery"):
+                self.assertIn(required, command[-1])
+            self.assertEqual("getConnectionCredentials" in command[-1], connections)
+            self.assertEqual("getJob" in command[-1], job)
+
     def test_direct_settlement_keeps_only_the_reviewed_job_and_sender(self):
         target = "demo_direct_settle"
         entry = "sales-demo/development-job/direct-settle-entry.js"
         files = builder.source_files(worker=target)
         self.assertEqual({name for name in files if name.startswith("sales-demo/development-job/")},
-                         {entry, builder.TERMINAL_IDENTITY, builder.JOB_IDENTITY})
+                         {entry, "sales-demo/development-job/direct-settle-worker.js",
+                          builder.TERMINAL_IDENTITY, builder.JOB_IDENTITY})
         self.assertEqual({name for name in files if name.startswith("direct-voice/")}, {
             f"direct-voice/{module}.js" for module in (
                 "business-policy", "carrier", "http-body", "intake", "journal", "openai-protocol",
@@ -361,6 +436,39 @@ class DevelopmentBuildTests(unittest.TestCase):
             const mail = require('./sales-demo/development-mail-transport');
             assert.deepEqual(Reflect.ownKeys(mail), ['createDevelopmentMailSender']);
             assert.equal(typeof require('./sales-demo/development-job/direct-settle-entry'), 'function');
+        """)
+
+    def test_direct_probe_uses_the_settlement_job_without_mail_or_a_connection(self):
+        entry = "sales-demo/development-job/direct-probe-entry.js"
+        shared = "sales-demo/development-job/direct-settle-worker.js"
+        target = "demo_direct_probe"
+        files = builder.source_files(worker=target)
+        alias = builder.source_files(worker="demo_direct_settle")
+        self.assertEqual(files.keys() - alias.keys(), {entry})
+        self.assertEqual(alias.keys() - files.keys(), {
+            builder.DIRECT_SETTLE_ENTRY, builder.VOICE_MAIL, "sales-demo/original-notification.js",
+            "sales-demo/zoho-mail.js", "catalyst-mail.js", f"{builder.GATEWAY}/lib/catalyst-mail-wire.js",
+            f"{builder.GATEWAY}/lib/zoho-inbox.js",
+        })
+        self.assertEqual(files[shared], alias[shared])
+        self.assertIn(b"require('./direct-settle-worker')('demo_direct_probe')", files[entry])
+        self.assertIn(b"require('./direct-settle-worker')('demo_direct_settle')", alias[builder.DIRECT_SETTLE_ENTRY])
+        self.assertTrue(files.keys().isdisjoint({builder.DIRECT_ARRIVAL_ENTRY, "sales-demo/alias-arrival.js",
+                                                 "sales-demo/alias-challenge.js", "sales-demo/alias-challenge-send.js"}))
+        for sources in (files.keys() - {shared}, files.keys() | {builder.VOICE_MAIL}):
+            with self.assertRaises(SystemExit):
+                builder.collect_sources(entry, None, sources, True)
+        self.assert_worker_sdk(files, target, job=True, connections=False)
+        self.assert_worker_sdk(alias, "demo_direct_settle", job=True, connections=True)
+        builder.add_manifest(files, worker=target)
+        self.assertEqual(json.loads(files["catalyst-config.json"])["deployment"],
+                         {"name": "demo_direct_settle", "stack": "node24", "type": "job"})
+        self.assertEqual(json.loads(files["package.json"])["name"], "demo_direct_settle")
+        self.assertEqual(files["index.js"], f"'use strict';\nmodule.exports = require('./{entry}');\n".encode())
+        self.smoke_library(files, """
+            const assert = require('node:assert/strict');
+            assert.equal(typeof require('./index'), 'function');
+            assert.throws(() => require.resolve('./sales-demo/development-mail-transport'), {code: 'MODULE_NOT_FOUND'});
         """)
 
     def test_direct_arrival_shares_only_the_mail_mount_and_verification_libraries(self):
@@ -393,9 +501,13 @@ class DevelopmentBuildTests(unittest.TestCase):
         """)
 
     def test_direct_workers_reject_legacy_bindings_and_hosts_before_packaging(self):
-        for target, method in (("demo_direct_settle", "resolveVoice"), ("demo_direct_arrival", "resolveArrival")):
+        cases = {**dict.fromkeys(AUTHORITY_TARGETS, "resolveVoice"),
+                 "demo_direct_settle": "resolveVoice", "demo_direct_arrival": "resolveArrival",
+                 "demo_direct_probe": "resolveSettlement"}
+        for target, method in cases.items():
             with self.subTest(worker=target):
                 self.assert_wrong_worker(target, method)
+        self.assert_wrong_worker("demo_direct_settle", "resolveProbe")
 
     def assert_wrong_worker(self, target, method):
         raw = ("module.exports = Object.freeze({ " + method + "() {} });").encode()

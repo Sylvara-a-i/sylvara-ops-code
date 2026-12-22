@@ -22,10 +22,11 @@ const data = { caller_name: 'Alex Sample', customer_type: 'new', callback_number
   summary: 'Fictional visit', requested_action: 'callback', sensitive_data_detected: false };
 const originalParent = 'CA' + '1'.repeat(32);
 
-function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias', secondLine = false, started,
-  material = signingMaterial(), laterVisit = 0, previous } = {}) {
+function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias', secondLine = false, started, ingress,
+  material = signingMaterial(), laterVisit = 0, previous, deferAnswer = false } = {}) {
   const source = company(id);
   const { route } = source;
+  if (ingress) route.inboundWebhookUrl = ingress + '/server/demo_direct_carrier/admit';
   const base = NOW + laterVisit;
   const secondCall = secondLine || laterVisit > 0;
   if (id === 'c') source.companyName = 'Orchard Plumbing';
@@ -187,7 +188,8 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
   async function screen() {
     state.at = base + 12000;
     assert.equal(await send('session.started', { session: state.snapshot }), 'ready');
-    await post('leg', { SequenceNumber: '1' });
+    if (deferAnswer) state.answer = twilio('leg', { SequenceNumber: '1' });
+    else await post('leg', { SequenceNumber: '1' });
     assert.equal(await post('screen', { SipCallId: sip }), '<Response></Response>');
   }
   async function connect(worker = voice()) {

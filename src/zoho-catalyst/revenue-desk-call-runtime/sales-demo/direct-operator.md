@@ -99,6 +99,24 @@ Each exports a frozen object with only the indicated method.
    Retain the journal, original claims and provider evidence. Never change
    authentication rules to recover access.
 
+### Delayed iPad screens
+
+Within one browser storage partition, a confirmed Stop or replacement
+still broadcasts a clear for its exact predecessor. A direct screen also
+checks for a missed clear before revealing details. The local marker holds
+only the one-way channel label and a 15-minute expiry. Direct views prune
+expired markers on later checks. A temporary write test on that channel
+detects read-only storage. These markers can hide an old view and cannot
+open one, confirm a phone Stop or establish delivery.
+
+For an offline rehearsal, delay the first display response, stop A, open
+B, then release the delayed response. A must stay blank and B must remain
+visible. Block storage and confirm private details hide while **Stop visit**
+still works on the original operator screen. Check Back and app switching.
+Close any older screens in other browser partitions yourself. A pending
+demo mailbox time shows when the server checked. Use **Check for update**
+on the original Request for fresh evidence. Never resend to refresh it.
+
 For consecutive visits, verify the first Link reserved both private channels.
 Keep the preceding release identity with each successor. To advance from
 the second visit to the third after a cold restart, reconstruct the second

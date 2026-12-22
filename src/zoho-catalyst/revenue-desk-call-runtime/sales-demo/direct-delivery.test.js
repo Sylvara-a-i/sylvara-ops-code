@@ -8,7 +8,7 @@ const { demoEffects, mailboxSettings, company, NOW, keySecret, mailFrom, qaMailb
 const { createDirectDelivery } = require('./direct-delivery');
 const { takeAliasDispatch } = require('./notifications');
 const { createZohoMailAdapter } = require('./zoho-mail');
-const { createAliasEffects } = require('./catalyst-effects');
+const { createAliasEffects, createEffectRows } = require('./catalyst-effects');
 const { authenticateAliasEvent } = require('./alias-event');
 const { renderTablet } = require('./development-tablet');
 const { preparePlan } = require('./evidence');
@@ -69,6 +69,30 @@ async function fixture(mode = 'alias', change = {}) {
   const count = kind => [...db.rows.values()].filter(item => item.KIND === kind).length;
   return { config, sender, read, receive, reconcile, dedicated, db, row, plan, state, now, count };
 }
+
+test('a phone-only display rejects any Mail role and a partial notification history even on final readback', async () => {
+  const { config, row, plan, db, state } = await fixture();
+  const settings = { ...config, mode: 'qualification', mailFrom: undefined, qaMailbox: undefined, effects: db.alias(false) };
+  const make = extra => createDirectDelivery({ ...settings, ...extra }, offline);
+  for (const extra of [{ mailFrom }, { qaMailbox }, { submit: assert.fail, effects: db.open() },
+    { readInbox: assert.fail, effects: db.open() }, { authenticateArrival: assert.fail, effects: db.alias(true) }]) {
+    assert.throws(() => make(extra));
+  }
+  const { read } = make();
+  const { digest } = createEffectRows(keySecret);
+  for (const kind of ['notification', 'submission', 'inbox', 'office', 'alias_arrival']) {
+    const result = await read(plan, row);
+    assert.deepEqual(result.delivery, { status: 'not_sent' });
+    const key = digest('operation', kind, row.operationKey);
+    db.rows.set(key, { OPERATION_KEY: key });
+    await assert.rejects(read.recheck(result.request, AbortSignal.timeout(1500)), kind);
+    await assert.rejects(read(plan, row), kind);
+    db.rows.delete(key);
+  }
+  db.state.outcomesUnavailable = true;
+  await assert.rejects(read(plan, row));
+  assert.equal(state.submitted.length, 0);
+});
 
 test('the direct adapter is disabled by default and keeps its reader, sender and listener separate', async () => {
   const { db, config, sender } = await fixture();

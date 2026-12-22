@@ -45,9 +45,10 @@ function createDirectDelivery(settings = {}, dependencies) {
   if (settings.enabled !== true) return undefined;
   const { effects, keySecret, mailFrom, qaMailbox, now, timeoutMs, confirmCurrent, mode = 'alias' } = settings;
   const alias = mode === 'alias';
+  const qualification = mode === 'qualification';
   check(typeof keySecret === 'string' && keySecret.length >= 32
-    && typeof mailFrom === 'string' && typeof qaMailbox === 'string'
-    && mailFrom.toLowerCase() !== qaMailbox.toLowerCase() && typeof confirmCurrent === 'function'
+    && (qualification || (typeof mailFrom === 'string' && typeof qaMailbox === 'string'
+      && mailFrom.toLowerCase() !== qaMailbox.toLowerCase())) && typeof confirmCurrent === 'function'
     && typeof now === 'function' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
   const { submit, authenticateArrival, readInbox, requireNoSubmission, current } = bindMailRole(settings, dependencies);
   const config = Object.freeze({ effects, keySecret, mailFrom, qaMailbox, submit, readInbox, now, timeoutMs });
@@ -69,7 +70,7 @@ function createDirectDelivery(settings = {}, dependencies) {
       && operationKey === launchOperationKey(keySecret, binding, route.journeyId)
       && typeof report === 'string' && Buffer.byteLength(report) <= 8000);
     const request = confirmedRequest(plan, row, keySecret);
-    const packet = request.action === 'internal_review' ? notification(plan, row, config) : null;
+    const packet = !qualification && request.action === 'internal_review' ? notification(plan, row, config) : null;
     const release = seal(mode, JSON.stringify(binding), visitKey, opensAt, expiresAt, hangupAt,
       operationKey, row.evidenceKey, payloadDigest, packet?.messageKey);
     const progress = createProgress({ effects, seal, release });
@@ -94,6 +95,11 @@ function createDirectDelivery(settings = {}, dependencies) {
     active();
     const snapshot = await progress.loadMail(callKey);
     const { claim, result, inbox, office } = snapshot;
+    if (qualification) {
+      check(claim === null);
+      await requireNoSubmission(operationKey, true);
+      active();
+    }
     active();
     check(office === null && (!alias || inbox === null));
     let delivery, claimed;
@@ -129,7 +135,8 @@ function createDirectDelivery(settings = {}, dependencies) {
       const [latest] = await Promise.all([progress.loadMail(callKey),
         // A sealed submission can survive an interrupted result checkpoint.
         // Its opaque digest cannot distinguish rejection from acceptance.
-        claimed && result === null ? requireNoSubmission(operationKey) : undefined]);
+        qualification ? requireNoSubmission(operationKey, true)
+          : claimed && result === null ? requireNoSubmission(operationKey) : undefined]);
       check(same({ ...snapshot, inbox: expectedInbox }, latest));
     }
 

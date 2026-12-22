@@ -168,7 +168,7 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     check([ready, screen, final, terminal].every(row => row?.session === session)
       && initiated?.sid === child && initiated.sequence === 0 && initiated.at <= answered?.at
       && initiated.at >= Math.floor(dialAt / 1000) * 1000
-      && answered?.sid === child && ended?.sid === child && hangup?.sid === parentSid
+      && answered?.sid === child && answered.sequence === 1 && ended?.sid === child && hangup?.sid === parentSid
       && (bridged === null || (bridged.session === session && bridged.child === child))
       && terminal.verified === true && terminal.reason === 'remote_hangup'
       && dialAt <= ready.at && ready.at <= screen.at && screen.at <= final.at
@@ -240,15 +240,33 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
   // Both directions of each reservation matter. A surviving forward row
   // cannot authorize an effect after the original owner's evidence is lost.
   async function checkSource(row, signal) {
-    const { target, confirmation, keys, events, owners, admission } = inspections.get(row);
+    const inspection = inspections.get(row);
+    const { target, confirmation, keys, owners, admission } = inspection;
     const [observed, current, reservations] = await Promise.all([
       bounded(() => readConfirmation(target, signal), timeoutMs),
       batch(keys.map(kind => [kind, row.callKey])),
       batch(owners.map(([kind, key]) => [kind, key])),
       effects.verify('admission', route.visitKey, admission.admissionKey, null, admission),
     ]);
-    check(same(observed, [confirmation]) && same(current, events)
+    // The two independent end times have already passed the caller-first
+    // rule without a Dial action. A signed, matching success may arrive
+    // during those reads. Pin it for subsequent checks and require every
+    // other observation to remain identical. A denial still records Stop.
+    const { events } = inspection;
+    const index = keys.indexOf('bridged');
+    let expected = events;
+    if (events[index] === null && current[index] !== null) {
+      const { session, child } = events[keys.indexOf('accept')];
+      const bridge = current[index];
+      exact(bridge, ['session', 'child', 'receivedAt', 'replyBy']);
+      check(bridge.session === session && bridge.child === child
+        && Number.isSafeInteger(bridge.receivedAt) && Number.isSafeInteger(bridge.replyBy)
+        && bridge.replyBy > bridge.receivedAt);
+      expected = events.with(index, bridge);
+    }
+    check(same(observed, [confirmation]) && same(current, expected)
       && same(reservations, owners.map(([, , value]) => value)));
+    inspection.events = expected;
   }
 
   async function stored(signal, insert = false, expectedConfirmation, job) {
@@ -337,15 +355,16 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       const delay = waits[attempt] ?? 500;
       if (delay) await pause(delay, undefined, { signal });
       const at = await carrier.open(callKey, signal);
-      const [ended, parent, bridged, terminal, final] = await batch(
-        ['ended', 'hangup', 'bridged', 'terminal', 'final'].map(key => [key, callKey]));
+      const [ended, parent, bridged, terminal, final, answered] = await batch(
+        ['ended', 'hangup', 'bridged', 'terminal', 'final', 'answered'].map(key => [key, callKey]));
       check(ended || parent || bridged || terminal);
       if (terminal) check(terminal.session === binding.session && terminal.verified === true);
-      if (!ended || !parent || !terminal || !final) {
+      if (answered) check(answered.sid === binding.child && answered.sequence === 1);
+      if (!ended || !parent || !terminal || !final || !answered) {
         if (attempt + 1 < waits.length) continue;
         // A positive Dial action may still be completing its bounded
         // Hangup response. Only the original parent may remain outstanding.
-        if (parent || !ended || !terminal || !final || bridged?.session !== binding.session
+        if (parent || !ended || !terminal || !final || !answered || bridged?.session !== binding.session
           || bridged.child !== binding.child || ended.sid !== binding.child || !(at < bridged.replyBy)) break;
         continue;
       }

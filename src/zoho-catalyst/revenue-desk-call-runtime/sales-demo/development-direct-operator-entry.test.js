@@ -21,13 +21,14 @@ const load = compileFunction(readFileSync(require.resolve('./development-direct-
 // Reload the entry on every request, preserving just the cookie and rows.
 function mount(source, receive, grant) {
   const { job, ...binding } = source.host.binding;
-  const { enabled, mode, now, ...settings } = source.f.delivery;
+  const { enabled, mode, now, mailFrom, qaMailbox, ...visit } = source.f.delivery;
+  const settings = mode === 'qualification' ? { ...visit, mode } : { ...visit, mailFrom, qaMailbox };
   const auditor = { ...source.f.db.options.auditor, credential: { ...settings.reader.credential } };
   const config = { operator: { ...binding, ...job, target: 'demo_direct_operator' },
     displaySha256: hash('display'), controlSha256: hash('control') };
   const env = { ...source.host.env, SYLVARA_DIRECT_OPERATOR: 'enabled' };
   const versions = { node: '24.24.0' };
-  const state = { display: 'display', control: 'control', config, env, versions, auditor, actions: [], lookups: [] };
+  const state = { display: 'display', control: 'control', config, env, versions, auditor, settings, actions: [], lookups: [] };
   const dependencies = { offline: true, async fetchImpl(url, options) {
     assert.equal(url, grant.url);
     const { action, payload } = JSON.parse(options.body);
@@ -86,6 +87,33 @@ function host(started) {
   const grant = { url: link.url, credential: link.credential, release: group.settings.release };
   return Object.assign(mount(source, receive, grant), { f, grant, group, source, options, deps, inserts: target.inserts });
 }
+
+test('a phone-only operator shows one corrected request without any Mail approval or receipt', async () => {
+  const source = tablet('qualification');
+  const { f } = source;
+  const { open, settings } = mount(source);
+  const waiting = await open(base + '/request');
+  assert.match(waiting.html, /Check for request/);
+  const voice = await f.corrected();
+  await f.close();
+  await f.hangup();
+  assert.equal(await voice.settle(), 'stored');
+  assert.throws(() => f.sender());
+  for (const url of [waiting.refresh, waiting.display]) {
+    const view = await open(url);
+    assert.match(view.html, /Slow drain/);
+    assert.ok(view.html.includes(finalNumber) && !view.html.includes(disputed));
+    assert.match(view.html, /Mail submission[\s\S]*Not sent/);
+    assert.doesNotMatch(view.html, /Received by Sylvara|Awaiting receipt|Check for update|Check inbox|check-office/);
+  }
+  // Changing the display role cannot grant this old request a mailbox.
+  settings.qaMailbox = f.delivery.qaMailbox;
+  settings.mailFrom = f.delivery.mailFrom;
+  assert.doesNotMatch((await open(waiting.display)).html, /Slow drain/);
+  delete settings.mode;
+  assert.doesNotMatch((await open(waiting.display)).html, /Slow drain/);
+  assert.deepEqual([f.count('request'), f.count('notification'), f.state.messages.length], [1, 0, 0]);
+});
 
 test('entry needs explicit Development, the patched runtime and distinct pins before reading the operator', async () => {
   const source = tablet();

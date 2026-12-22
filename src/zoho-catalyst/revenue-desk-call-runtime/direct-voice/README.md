@@ -22,7 +22,9 @@ The existing practice operator and earlier carrier adapters remain independent.
    media and call duration. Keep the policy, secrets and destinations private.
    An operator click cannot create an authorization.
 3. For the signed direct operator, follow the [Development authority
-   procedure](development-authority.md). It assembles the following host
+   procedure](development-authority.md). For a cold function host use
+   [one fixed Advanced I/O entry per listener](development-authority.md#separate-advanced-io-entries).
+   The authority assembles the following host
    and assignment internally, pins the two readers and keeps the private
    controls on separate listeners. Do not assemble a second owner.
    For a separately composed worker use `createDirectHost(options, keys, link)` with
@@ -109,7 +111,11 @@ If the platform cannot preserve these, leave the route disabled.
   can trail the Call end. It cannot extend media or confirmation time.
   A [Dial action can be absent after caller hangup](https://help.twilio.com/articles/55048623661851).
   Only the independent end times can establish the required order in that
-  case. If the parent instead waits for a [Dial action response](https://www.twilio.com/docs/voice/twiml/dial#action),
+  case. Wait for the original signed child answer during the initial closure
+  checks, before either terminal Call read. A matching successful Dial action
+  arriving during those reads can corroborate an independently verified
+  caller-first close. It cannot reverse an unverified order or override Stop.
+  If the parent instead waits for a [Dial action response](https://www.twilio.com/docs/voice/twiml/dial#action),
   verify the original action and bound that wait separately. If only the
   parent is missing the Job may check again during that original window.
   Budget up to ten extra read-only checks. Neither a replay nor a new

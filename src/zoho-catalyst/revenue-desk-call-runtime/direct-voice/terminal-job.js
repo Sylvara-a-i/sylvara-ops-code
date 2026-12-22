@@ -4,6 +4,7 @@ const { setTimeout: pause } = require('node:timers/promises');
 const { check } = require('../sales-demo/ledger');
 const { exact } = require('../sales-demo/development-job/job-identity');
 const { createTerminalIdentity } = require('../sales-demo/development-job/terminal-identity');
+const { bindDeliveryAudit } = require('../sales-demo/catalyst-effects');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { deliveryVisit } = require('./visit');
 const { createTwilioReader } = require('./twilio-transport');
@@ -18,8 +19,10 @@ function prepareSettlement({ accountSid, assignment, binding, release }, reader,
     'now', 'timeoutMs', 'readApproval', 'readConfirmation', 'effects'];
   exact(assignment, fields);
   const visit = deliveryVisit(assignment);
-  check(sender.release === release && visit.release === release && typeof sender.dispatch === 'function'
-    && binding.projectId === visit.selection.projectId && Object.isFrozen(binding)
+  const qualification = visit.mode === 'qualification';
+  check(qualification ? sender === undefined : sender?.release === release && typeof sender.dispatch === 'function');
+  const noSubmission = qualification && bindDeliveryAudit(assignment.effects, keySecret, false);
+  check(visit.release === release && binding.projectId === visit.selection.projectId && Object.isFrozen(binding)
     && visit.review.account === keyedDigest(keySecret, 'direct-demo-account/1', [accountSid]));
   if (fetchImpl) check(!process.env.X_ZOHO_CATALYST_ENVIRONMENT
     && new URL(visit.plan.route.inboundWebhookUrl).hostname.endsWith('.invalid'));
@@ -77,6 +80,17 @@ function prepareSettlement({ accountSid, assignment, binding, release }, reader,
     const stored = await within(signal => intake.stored(signal, true, expected, worker), null,
       AbortSignal.timeout(worker.verify()));
     check(stored && await worker.running() > timeoutMs);
+    // A phone-only Job ends at the independently verified request. A
+    // missing sender on an ordinary visit never takes this branch.
+    if (qualification) {
+      const verified = await within(async signal => {
+        await noSubmission(stored.row.operationKey, true);
+        return guard.verify(signal);
+      }, null, AbortSignal.timeout(worker.verify()));
+      check(verified);
+      worker.verify();
+      return;
+    }
     const result = await sender.dispatch(AbortSignal.timeout(worker.verify()), worker);
     worker.verify();
     // A prior claim alone does not prove acceptance.
