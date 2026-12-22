@@ -990,6 +990,28 @@ test('a missing alias checkpoint permits only a same-visit read on a confirmed i
   }
 });
 
+test('a direct result keeps Stop and its read-only controls ahead of long request details', () => {
+  const linked = { refreshOnly: true, assignment: 'linked', linkedUntil: now + 5000,
+    displayRef: 'c'.repeat(64), checkRef: 'd'.repeat(64),
+    request: { ...request, confirmedAt: now - 2000, callbackConfirmed: true } };
+  for (const delivery of [{ status: 'not_sent' }, { status: 'uncertain', aliasOnly: true },
+    { status: 'accepted', aliasOnly: true, providerAcceptedAt: now - 500, sylvaraObservedAt: now }]) {
+    const view = { ...linked, delivery };
+    const html = render('request', view);
+    const panel = html.indexOf('<div class="eyebrow">Service request</div>');
+    assert.ok(panel > 0);
+    for (const label of ['>Stop visit', '>Clean display', '>Manage visit', '>Visit ends']) {
+      assert.equal(html.split(label).length, 2, label);
+      assert.ok(html.indexOf(label) < panel, label);
+    }
+    assert.equal(html.includes('Check for update'), delivery.status === 'uncertain');
+    if (delivery.status === 'uncertain') assert.ok(html.indexOf('Check for update') < panel);
+    assert.deepEqual(html.match(/<form[^>]*>/g), ['<form method="post" action="' + basePath + '/stop">']);
+    assert.doesNotMatch(render('display', view), /<form|Check for update|Stop visit|Manage visit|Clean display/);
+    assert.doesNotMatch(render('request', { ...view, linkedUntil: now }), /<form|Check for update|Stop visit|Clean display/);
+  }
+});
+
 test('only the current linked request can show a demo mailbox observation or request a stored update', () => {
   const checkRef = 'd'.repeat(64);
   const options = { assignment: 'linked', linkedUntil: now + 5000, checkRef, receiptRef: 'e'.repeat(64),

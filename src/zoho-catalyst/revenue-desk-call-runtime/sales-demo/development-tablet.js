@@ -654,17 +654,21 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
       && ![proof, officeProof, receiptRef, checkRef].includes(leadProof)
       ? `<form method="post" action="${base}/lead-continue">${proofField(leadProof)}
           <button type="submit">Continue to Free-Test Request</button></form>` : '';
-    body = introduction('Current visit', visit.companyName, (display ? 'Fictional details only.'
-      : 'Keep the iPad with you. Clean display hides controls while you stay signed in.') + routing)
-      + (practice ? `<section class="card empty"><h2>Practice setup only</h2>
+    const panel = (practice ? `<section class="card empty"><h2>Practice setup only</h2>
           <p>This visit shows the business setup. A service request appears only after a verified call.</p></section>`
         : requestPanel(request, delivery, now, { direct: refreshOnly, display, pendingMs,
           assignment: display && assignment !== 'waiting' ? undefined : assignment }))
-      + (!display && !request && assignment === 'unassigned' ? practiceGuide(visit) : '')
-      + (display ? '' : `<div class="actions">${assignmentUrl
+      + (!display && !request && assignment === 'unassigned' ? practiceGuide(visit) : '');
+    const controls = display ? '' : `<div class="actions">${assignmentUrl
         ? `<a class="button" href="${assignmentUrl}">Check assignment</a>` : ''}${assign}${service}${recheck?.control ?? ''}${link}${continueLead}
         <a href="${manage ?? base + '/prepare'}">Manage visit</a></div>
-        <div class="bar"><span class="tag">Visit ends ${escape(time(end))}</span>${stopForm(base, proof)}</div>`);
+        <div class="bar"><span class="tag">Visit ends ${escape(time(end))}</span>${stopForm(base, proof)}</div>`;
+    // A full result can push Stop and the receipt check below a tablet screen.
+    // Move the original controls together without duplicating their proofs.
+    body = introduction('Current visit', visit.companyName, (display ? 'Fictional details only.'
+      : 'Keep the iPad with you. Clean display hides controls while you stay signed in.') + routing)
+      + (refreshOnly && request && !display
+        ? `<div class="result-controls">${controls}</div>` + panel : panel + controls);
   } else {
     body = introduction('Visit closed', 'No active visit', 'There is no current request to display.');
   }
