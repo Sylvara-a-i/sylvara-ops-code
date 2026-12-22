@@ -3494,6 +3494,56 @@ test('pilot connection keeps the exact expiry when the first settling worker obs
   assert.equal((await automatic(inventoryInput(f, [2])).observeAutomaticRestoration()).connectedCalls, 1);
 });
 
+test('pilot connection keeps the earlier observation when two connection inserts finish out of order', async () => {
+  const fixture = pilotFixture();
+  const { f, connect, cutoff, automatic } = fixture;
+  const indexes = Array.from({ length: 26 }, (_, i) => i + 1);
+  for (const index of indexes) await f.admit(index);
+  f.clock.value += 1000;
+  for (const index of indexes.slice(0, 24)) await connect(index);
+  const { store } = f.host;
+  const { insertUnique } = store;
+  const paused = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  store.insertUnique = async (...args) => {
+    if (args[2].RECEIPT_KIND === 'telnyx_connection') {
+      store.insertUnique = insertUnique;
+      paused.resolve(args[2].RECEIVED_AT);
+      await resume.promise;
+    }
+    return insertUnique.call(store, ...args);
+  };
+  f.clock.value++;
+  const delayed = connect(25);
+  const earlier = await paused.promise;
+  f.clock.value += 2;
+  const later = await connect(26);
+  assert.equal(later.stopReason, 'call_limit_reached');
+  assert.equal(later.stoppedAt, new Date(f.clock.value).toISOString());
+  resume.resolve();
+  await assert.rejects(delayed, evidenceHeld);
+  const version = f.deployment.COUNT_VERSION;
+  const history = structuredClone(f.receipts);
+  await assert.rejects(cutoffHandling(fixture).observeCutoffHandling(), evidenceHeld);
+  await assert.rejects(f.admit(27));
+  // A later arbitrary timestamp is not evidence of a real competing winner.
+  f.deployment.STOPPED_AT = new Date(f.clock.value - 1).toISOString();
+  await assert.rejects(cutoff().checkAutomaticCutoff(), evidenceHeld);
+  assert.equal(f.deployment.COUNT_VERSION, version);
+  f.deployment.STOPPED_AT = later.stoppedAt;
+  const recovered = await cutoff().checkAutomaticCutoff();
+  assert.equal(recovered.stoppedAt, earlier);
+  assert.equal(recovered.stopReason, 'call_limit_reached');
+  assert.equal(recovered.inFlightOvershoot, 1);
+  assert.deepEqual(await cutoff().checkAutomaticCutoff(), recovered);
+  assert.equal(f.deployment.COUNT_VERSION, version + 1);
+  assert.deepEqual(f.receipts, history);
+  assert.deepEqual(await cutoffHandling(fixture).observeCutoffHandling(), { status: 'OriginalHandlingObserved' });
+  for (const index of indexes) await f.run(index);
+  assert.equal((await automatic(inventoryInput(f, indexes)).observeAutomaticRestoration()).connectedCalls, 26);
+  assert.equal(f.deployment.STOPPED_AT, earlier);
+});
+
 for (const worker of ['settlement', 'expiry']) {
   test('pilot connection recovers an earlier threshold after a stale ' + worker + ' worker closes at expiry', async () => {
     const fixture = pilotFixture();

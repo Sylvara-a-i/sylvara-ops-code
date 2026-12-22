@@ -1269,14 +1269,18 @@ function createTerminalReader(input, runtime) {
     const first = fenced ? await connections.read(before) : null;
     if (observedCall) requireEvidence(first.rows.some(row => row.CALL_KEY === observedCall));
     const reachedAt = first?.reachedAt ?? null;
-    // A settlement or quiet-line worker can read 24, then commit an expiry
-    // after the 25th receipt won its unique key but lost its deployment CAS.
-    // Only the explicit cutoff worker may move that exact expiry earlier.
-    const repair = cutoffOnly && !live && before.stopReason === 'seven_day_limit_reached'
-      && reachedAt !== null && reachedAt < timestamp(before.expiresAt);
+    // A stale worker can commit expiry after reading 24. Two inserts can
+    // also commit in reverse observation order. Only the explicit cutoff
+    // worker may shorten a closed window with independent proof of both times.
+    const repair = cutoffOnly && !live && reachedAt !== null && reachedAt < timestamp(before.stoppedAt);
     if (live) requireEvidence(!before.stoppedAt && !before.stopReason && before.handledCount < before.callLimit);
     else if (repair) {
       requireClosedState(before, first);
+      if (before.stopReason === 'call_limit_reached') {
+        requireEvidence(before.countVersion > before.minimumCountVersion && first.connected > before.callLimit
+          && await connections.witnessed(first, before.stoppedAt));
+      }
+      requireEvidence(await connections.witnessed(first, new Date(reachedAt).toISOString()));
       const { DEPLOYMENT_KEY } = opaqueKeys(config, before.clientId, before.deploymentId);
       requireEvidence(config.tables.ANALYTICS_OUTBOX_TABLE === APPROVED_TABLES.ANALYTICS_OUTBOX_TABLE
         && (await store.queryBounded(config.tables.ANALYTICS_OUTBOX_TABLE, 'DEPLOYMENT_KEY',

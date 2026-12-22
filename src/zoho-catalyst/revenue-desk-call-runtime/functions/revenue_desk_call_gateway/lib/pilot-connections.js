@@ -58,6 +58,13 @@ function createPilotConnections({ scope, store, table, kind, admissionKind, limi
     return structuredClone(row);
   }
 
+  // Correction needs a positive receipt at the exact instant, verified by
+  // its physical key as well as the deployment scan. A disconnect is no proof.
+  async function witnessed(ledger, at) {
+    const row = ledger.rows.find(item => item.RECEIVED_AT === at && decode(item).connectedAt !== null);
+    return !!row && isDeepStrictEqual(row, await find(row.EVENT_KEY));
+  }
+
   // A disconnected terminal and a real connection compete for the same
   // physical key. Replays compare the first observer's decision and time.
   async function record(entry, proof, source, known = []) {
@@ -134,7 +141,7 @@ function createPilotConnections({ scope, store, table, kind, admissionKind, limi
     return { rows, connected: times.length, reachedAt: times[deployment.callLimit - 1] ?? null };
   }
 
-  return Object.freeze({ record, read, matches, settled });
+  return Object.freeze({ record, read, matches, settled, witnessed });
 }
 
 module.exports = { createPilotConnections };
