@@ -75,6 +75,63 @@ and recovery. Repeat these checks under separate permission in the isolated
 environment before connecting a line. This module installs no endpoint,
 changes no CRM fields and cannot alter forwarding.
 
+### Select the report recipient before forwarding
+
+This private Development step falls between the CRM approval in step 5
+and the first forwarding change in [the start sequence](#record-the-start-of-an-after-hours-only-test).
+Leave the original route inactive. The public controller cannot invoke
+this review. Keep the existing non-Telnyx reporting path separate.
+
+1. Supply the original signed claim archive to
+   [createTelnyxReportOriginReader](../revenue-leak-test-setup-form/tools/private-telnyx-report-origin.js).
+   Use the restricted Form 1 receipt and conversion readers. Check that
+   exact receipt and the native conversion twice. A later CRM match
+   cannot substitute for the original claim. Preserve the signature,
+   first configuration and successor. Never repeat the empty-target
+   check or create a second conversion after staging.
+2. Compose [createTelnyxReportSetupReader](functions/revenue_desk_route_control/lib/report-setup-reader.js)
+   with a frozen, read-only runtime store exposing only `unique`. Supply
+   the `recipient` phase on its own with the original binding and key
+   pair. Require fresh `recipient_authority` and `recipient_route` proof
+   for the Scheduled deployment, the completed approval, unchanged
+   number and inactive forwarding. Omit intent, write and activation
+   credentials. Require the same internal operator, Deal, Contact,
+   Account, Journey, approved business version and runtime configuration.
+3. Retain the original request consent digest with the signed approval.
+   Supply that digest as `originalConsentDigest` in the signed recipient
+   authority. Compare it to the assisted request, current Contact and
+   independent consent and suppression checks. Hold if the original proof
+   is missing, even if the current Lead and Contact agree on an address.
+   Never substitute a Lead address or treat selection as permission to
+   deliver. Sign the latest permitted start and a positive reporting
+   window. Recipient eligibility must extend strictly beyond that start
+   plus 168 hours plus the reporting window. The short-lived review has
+   its own deadline. Keep the reader and writer policy limits at least
+   as long as the approved recipient window. Never extend a grant in code.
+   The shared Scheduled reader and attestation checks apply to every
+   carrier. Keep the Telnyx claim verifier specific to its original archive.
+   Reject a later start at report selection. Preserve the old decision
+   without attempting to replace the recipient.
+4. Pass the reader to the [existing recipient writer](../revenue-desk-analytics/functions/analytics_sync/lib/report-recipient-writer.js)
+   with a separate, authorized report store. Verify the single saved
+   record and both identities independently. Test a concurrent selection,
+   an uncertain insert, a changed address, a withdrawn decision and a
+   Stop during the read. Preserve the original operation on any hold.
+   Close the private entry and reconcile existing state before restarting.
+   No email, CRM transition, forwarding or test clock follows from this
+   record. A native delivery still needs separate current checks.
+
+After an automatic cutoff, use the private Development `reportOrigin` phase
+to verify the historical selection. Supply the original binding and verifier
+keys, `originalRoute`, the approving `operatorIdHash` and the two independent
+read-only stores from the recipient step. Pass its `readScheduledOrigin`
+method to the protected report delivery factory. It reads the Deal and
+deployment scope only and derives the claim and approval references again
+from the retained predecessor and signed event chain. It cannot authorize
+forwarding, renew approval or publish a report. A missing or changed origin
+holds the scheduled handoff. The separate reconciliation and delivery gates
+still apply. Existing unscheduled selections do not use this reader.
+
 ### Record the start of an After Hours Only test
 
 The [private recorder](functions/revenue_desk_call_gateway/lib/telnyx-activation.js)
@@ -123,7 +180,10 @@ Keep admissions closed until the full sequence and restoration are proven.
    the original millisecond decision time in the completed receipt.
    No test times may be populated. The runtime intent does not satisfy
    the CRM Blueprint evidence format. Never submit it as that evidence.
-6. Call `activate()` without arguments. Check fresh, independently signed
+6. Complete [recipient review](#select-the-report-recipient-before-forwarding)
+   before any forwarding change. Only after a separately approved,
+   independently verified route change call `activate()` without
+   arguments. Check fresh, independently signed
    `activation_authority` and `activation_route` observations against the same
    readback fingerprint. Verify the separate operator intent for that exact
    deployment and first route observation. Start the 168 hours at that
