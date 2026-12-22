@@ -1,0 +1,34 @@
+# Private call outcome review
+
+`reviewCallOutcomes` in [opportunity-value.js](./opportunity-value.js) is an
+optional Development calculation for a settled free test. It returns aggregates
+only. It leaves the report, renderer, estimates, CRM and delivery paths intact.
+
+Use the current reconciled report input, its original in-process private call
+details and an active report attempt budget. The existing report gate must
+accept the complete cohort before either source is queried. The review pins
+the deployment, call and final-result rowset digests, including calls excluded
+from opportunity counts. Supply a separately approved digest computed with
+`sha256(canonicalJson({ purpose: 'private-call-outcomes-v1', review }))`.
+Nested review field order is significant. Never create the expected digest
+from the response being verified.
+
+The host must authenticate the independent sources. Each receives only an
+abort signal. The outcome reader verifies the current complete review and
+history, including original caller intent, callback choice and source
+versions. Use one stable opaque record key per contractor record and a fresh
+evidence reference per version. Corrections must name the previous version.
+A reversal cancels that record, including any earlier corrections.
+
+Any invoice or payment history also requires a distinct permission reader
+and authorizer for the exact review digest and private financial purpose.
+The worker reads that history again after authorization and checks expiry.
+Report amounts in integer minor units by currency. Missing confirmations
+remain unknown. An estimate, alert or acknowledged message cannot establish
+a booking, completed job or collection. No result grants permission to share.
+
+Run `node --test test/reviewed-call-outcomes.test.js` from
+`functions/analytics_sync`. Before any separately approved integration,
+exercise revoked access, stale history, corrected records and reversals with
+synthetic data. On a hold, retain the original history and reconcile it
+privately. Omit this calculation to return to the existing estimate-only path.
