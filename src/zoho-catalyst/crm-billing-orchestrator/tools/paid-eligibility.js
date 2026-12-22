@@ -5,34 +5,16 @@ const { createHash } = require("node:crypto");
 const { deriveUsagePolicyReviewContractV2 } = require("./preview-usage-period");
 const { freeze } = require("./usage-allowance-scenario");
 const { deriveOperationIdentity } = require("../functions/crm_billing_orchestrator/lib/idempotency");
-const { validReviewOwner } = require("./billing-review-scope");
+const { validReviewOwner, validEntry, timestamp, evidenceKey } = require("./billing-review-scope");
 const { reconcileSyncOnly } = require("../../billing-webhook-gateway/tools/reconcile-sync-only");
 
-const timestamp = value => Number.isSafeInteger(value) && value > 0 && value <= 8_640_000_000_000_000;
 const dayMs = 86_400_000;
-const evidenceKey = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(value);
 const events = ["subscription_created", "subscription_activation", "subscription_unpaid", "subscription_cancelled"];
 const disabled = { paidExecutionEligible: false, billingAuthority: false, postingCapability: false,
   conversionConfirmed: false, automaticBilling: false, chargeMinor: null };
 
 function held(reason) {
   return freeze({ ...disabled, status: "held", holds: [reason], attribution: null });
-}
-
-function validEntry(entry, acceptedAtMs) {
-  if (!evidenceKey(entry.evidenceKey)) return false;
-  if (entry.kind === "direct_paid") {
-    // Direct sales have their own approval. Never infer one from an absent test.
-    return isDeepStrictEqual(Object.keys(entry).sort(),
-      ["approvedAtMs", "evidenceKey", "kind", "scope"])
-      && timestamp(entry.approvedAtMs) && entry.approvedAtMs <= acceptedAtMs;
-  }
-  return entry.kind === "reviewed_free_test"
-    && isDeepStrictEqual(Object.keys(entry).sort(),
-      ["completedAtMs", "evidenceKey", "kind", "reviewedAtMs", "scope", "testStatus"])
-    && entry.testStatus === "completed" && timestamp(entry.completedAtMs)
-    && timestamp(entry.reviewedAtMs) && entry.completedAtMs <= entry.reviewedAtMs
-    && entry.reviewedAtMs <= acceptedAtMs;
 }
 
 // Reuse the gateway's exact TEST sequence and receipt checks. In particular,
@@ -44,6 +26,7 @@ function verifiedSequence(sender, audit, binding) {
   const expected = createHash("sha256").update(JSON.stringify([binding.billingOrganizationId,
     binding.subscriptionReference, sender.routeRevision])).digest("hex");
   const keys = new Set();
+  const fingerprints = new Set();
   let pair, previous;
   for (const [index, step] of audit.steps.entries()) {
     if (step?.readbackBeforeAck !== true
@@ -51,12 +34,16 @@ function verifiedSequence(sender, audit, binding) {
     const { event, sourceAlias, scope } = step.approved;
     const { before, after } = step.observations;
     const current = { sourceAlias, accounts: before.accounts };
+    // Gateway fingerprints bind the event identity, type, time and fields.
+    // Distinct transitions cannot share one, even if both local copies agree.
     if (event.type !== events[index] || scope.binding !== expected || keys.has(event.key)
+      || fingerprints.has(event.fingerprint)
       || Date.parse(event.time) > audit.observedAtMs || (previous && (Date.parse(event.time) < previous.time
         || !isDeepStrictEqual(before.subscriptions, previous.subscriptions) || !isDeepStrictEqual(pair, current)))) {
       return false;
     }
     keys.add(event.key);
+    fingerprints.add(event.fingerprint);
     pair = current;
     previous = { subscriptions: after.subscriptions, time: Date.parse(event.time) };
   }
@@ -113,7 +100,7 @@ function reviewPaidEligibility(input, { scope, config, receiver, nowMs: time } =
     || Object.values(terms.commercialTermsPreview.policyVersions).includes(null)) {
     return held("acceptance_unverified");
   }
-  if (!validEntry(entry, acceptance.acceptedAtMs)) return held("entry_evidence_invalid");
+  if (!validEntry(entry, scope, acceptance.acceptedAtMs)) return held("entry_evidence_invalid");
 
   // Retain the same Deal/action reference across paths, corrections and retries.
   // The fingerprint changes on a different accepted proposal, never the key.

@@ -4,12 +4,10 @@ const { createHash } = require("node:crypto");
 const { isDeepStrictEqual } = require("node:util");
 const { previewUsageAllowancePeriod } = require("./preview-usage-period");
 const { freeze } = require("./usage-allowance-scenario");
-const { validReviewOwner } = require("./billing-review-scope");
+const { validReviewOwner, validEntry, timestamp: time, evidenceKey: id } = require("./billing-review-scope");
 const { reconcileBillingLink } = require("../functions/crm_billing_orchestrator/lib/billing-link-reconciliation");
 
 const digest = (...parts) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
-const id = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(value);
-const time = value => Number.isSafeInteger(value) && value > 0 && value <= 8_640_000_000_000_000;
 const disabled = { invoiceReview: "pending", postingCapability: false, paidExecutionEligible: false,
   billingAuthority: false, automaticBilling: false, resubmit: false, billableMinutes: null, chargeMinor: null };
 
@@ -65,6 +63,10 @@ function verifyMonth(scope, scenario, mapping, snapshot, preview, observedAtMs) 
     && time(service.acceptedAtMs) && time(service.startedAtMs)
     && service.acceptedAtMs <= service.startedAtMs && service.startedAtMs <= startMs,
   "paid_service_unverified");
+  const { entry } = snapshot;
+  requireEvidence(validEntry(entry, scope, service.acceptedAtMs)
+    && entry.kind === service.origin && entry.evidenceKey === service.entryEvidenceKey,
+  "entry_evidence_invalid");
   // A later cancellation does not erase a completed historical month. Never
   // allocate a fresh allowance, split a call or guess a partial-period rate.
   const { status, cancellationAtMs, termChangeAtMs } = snapshot.billing.subscription;
@@ -160,10 +162,12 @@ function createMonthlyUsageLedger(db, owner) {
   if (!validReviewOwner(owner)) {
     throw new TypeError("Development TEST owner required");
   }
-  // Earlier local experiments could not bind a location. Adding a column
-  // would silently invent ownership for those records, so leave them intact.
+  // Never backfill missing location or activation evidence from a later month.
+  // Preserve older files unchanged for independent reconciliation.
   const columns = db.prepare("PRAGMA table_info(allowance_owners)").all();
-  if (columns.length && !columns.some(column => column.name === "location" && column.notnull)) {
+  const months = db.prepare("PRAGMA table_info(usage_months)").all();
+  if ((columns.length || months.length) && (!columns.some(column => column.name === "location" && column.notnull)
+    || !["activation", "provenance"].every(key => months.some(column => column.name === key && column.notnull)))) {
     throw new TypeError("Prior ledger requires independent ownership reconciliation");
   }
   const scope = Object.freeze({ ...owner });
@@ -181,9 +185,11 @@ function createMonthlyUsageLedger(db, owner) {
     CREATE TABLE IF NOT EXISTS usage_months (
       month TEXT PRIMARY KEY, subscription TEXT NOT NULL, company TEXT NOT NULL,
       customer TEXT NOT NULL, binding TEXT NOT NULL, terms TEXT NOT NULL,
-      start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL
+      start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+      activation TEXT NOT NULL, provenance TEXT NOT NULL
     ) STRICT;
     CREATE INDEX IF NOT EXISTS usage_windows ON usage_months(subscription, start_ms, end_ms);
+    CREATE INDEX IF NOT EXISTS activation_history ON usage_months(activation, provenance);
     CREATE INDEX IF NOT EXISTS customer_owners ON usage_months(customer, company);
     CREATE TABLE IF NOT EXISTS allowance_owners (
       month TEXT PRIMARY KEY REFERENCES usage_months(month), deal TEXT NOT NULL,
@@ -249,25 +255,30 @@ function createMonthlyUsageLedger(db, owner) {
     return false;
   }
 
-  function bindMonth(link, period, mapping, service) {
+  function bindMonth(link, period, mapping, { service, entry }) {
     const subscription = subscriptionKey(link.billingSubscriptionId);
     const { startMs, endMs } = period;
     const month = digest(subscription, startMs);
     const reference = mapping.subscriptionReference;
-    const terms = digest(mapping.policyReviewVersion, reference, mapping.evidenceReference,
-      service.activationReference, service.origin, service.acceptedAtMs, service.startedAtMs);
+    const terms = digest(mapping.policyReviewVersion, reference, mapping.evidenceReference);
     const customer = digest(scope.billingOrganizationId, link.billingCustomerId);
+    // Monthly terms and usage may change. A single activation always points
+    // to the original customer, location, entry decision and paid acceptance.
+    const activation = digest(scope.billingOrganizationId, service.activationReference);
+    const provenance = digest(subscription, reference, customer, company, location, deal,
+      entry.kind, entry.evidenceKey, entry.approvedAtMs ?? entry.reviewedAtMs, entry.completedAtMs ?? null,
+      service.acceptedAtMs, service.startedAtMs);
     requireEvidence(!db.prepare("SELECT 1 FROM usage_months WHERE customer = ? AND company <> ?")
       .get(customer, company), "customer_owner_conflict");
     const prior = db.prepare(`SELECT * FROM usage_months WHERE subscription = ?
       AND (customer <> ? OR (start_ms < ? AND end_ms > ?)) LIMIT 1`).get(subscription, customer, endMs, startMs);
-    if (!prior) {
-      db.prepare("INSERT INTO usage_months VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(month, subscription, company, customer, binding, terms, startMs, endMs);
-    } else {
+    if (prior) {
       requireEvidence(prior.customer === customer && prior.binding === binding && prior.month === month
-        && prior.end_ms === endMs && prior.terms === terms, "month_binding_conflict");
+        && prior.end_ms === endMs && prior.terms === terms && prior.activation === activation,
+      "month_binding_conflict");
     }
+    requireEvidence(!db.prepare("SELECT 1 FROM usage_months WHERE activation = ? AND provenance <> ?")
+      .get(activation, provenance), "activation_history_conflict");
     // Mutable subscription IDs and configuration revisions cannot reset an
     // overlapping allowance, even across a new Deal for the same location.
     const referenceKey = digest(scope.billingOrganizationId, reference);
@@ -276,6 +287,8 @@ function createMonthlyUsageLedger(db, owner) {
         AND (o.month IS NULL OR o.deal = ? OR o.deployment = ? OR o.reference = ? OR o.location = ?)`)
       .get(subscription, endMs, startMs, deal, deployment, referenceKey, location), "subscription_replacement_unverified");
     if (!prior) {
+      db.prepare("INSERT INTO usage_months VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(month, subscription, company, customer, binding, terms, startMs, endMs, activation, provenance);
       db.prepare("INSERT INTO allowance_owners VALUES (?, ?, ?, ?, ?)").run(month, deal, deployment, referenceKey, location);
     } else {
       // An orphaned or contradictory owner is not a fresh assignment.
@@ -307,7 +320,7 @@ function createMonthlyUsageLedger(db, owner) {
     return reviewTransaction(db, () => {
       const link = verifyMonth(scope, scenario, mapping, snapshot, preview, observedAtMs);
       const { startMs, endMs } = scenario.period;
-      const month = bindMonth(link, scenario.period, mapping, snapshot.service);
+      const month = bindMonth(link, scenario.period, mapping, snapshot);
       const sessions = sessionIndex(snapshot.voice, scope, scenario, snapshot.service);
       const monthlyVoice = monthlyVoiceScenario(preview);
       const lastRead = db.prepare("SELECT MAX(observed_ms) AS observed FROM usage_snapshots WHERE month=?")

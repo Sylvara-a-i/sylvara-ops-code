@@ -255,6 +255,35 @@ test("conflicting duplicates and omitted records roll back the entire snapshot",
   assert.equal(reviewMonth(batch).revisionCount, 2);
 });
 
+function reviewedTest(snapshot) {
+  snapshot.entry = { scope: { ...owner }, kind: "reviewed_free_test", evidenceKey: "synthetic_review",
+    completedAtMs: january.startMs - 4, reviewedAtMs: january.startMs - 3, testStatus: "completed" };
+  Object.assign(snapshot.service, { origin: snapshot.entry.kind, entryEvidenceKey: snapshot.entry.evidenceKey });
+}
+
+test("an activation retains the same acceptance, start and entry evidence across months and reopen", t => {
+  const reopen = persistentLedger(t);
+  assert.equal(reopen().reviewMonth(month()).added, 2);
+  const period = { startMs: january.endMs, endMs: Date.UTC(2026, 2, 1) };
+  const february = month(input({ period }));
+  february.scenario.records[0].callKey = "next_call";
+  february.snapshot.voice.sessions = february.scenario.records.map(row => session(row));
+  february.scenario.smsRecords[0].messageKey = "next_message";
+  const next = reopen();
+  for (const edit of [
+    reviewedTest,
+    s => { s.service.acceptedAtMs--; }, s => { s.service.startedAtMs++; },
+    s => { s.entry.approvedAtMs--; },
+    s => { s.entry.evidenceKey = s.service.entryEvidenceKey = "changed_approval"; },
+  ]) {
+    const changed = structuredClone(february);
+    edit(changed.snapshot);
+    hold(next.reviewMonth(changed), "activation_history_conflict");
+  }
+  assert.equal(next.reviewMonth(february).added, 2);
+  assert.equal(reopen().reviewMonth(month()).added, 0);
+});
+
 test("late records amend January, never consume a second allowance or change February", t => {
   const { reviewMonth } = setup(t);
   const januaryBatch = month();
@@ -430,6 +459,19 @@ test("a prior ledger missing location ownership is preserved for reconciliation"
   assert.deepEqual(db.prepare("PRAGMA table_info(usage_months)").all(), []);
 });
 
+test("a prior location ledger lacking activation evidence stays untouched", t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec("CREATE TABLE allowance_owners (month TEXT PRIMARY KEY, location TEXT NOT NULL) STRICT");
+  db.exec("INSERT INTO allowance_owners VALUES ('legacy','original')");
+  db.exec("CREATE TABLE usage_months (month TEXT PRIMARY KEY, terms TEXT NOT NULL) STRICT");
+  db.exec("INSERT INTO usage_months VALUES ('legacy','initial')");
+  assert.throws(() => createMonthlyUsageLedger(db, owner), /independent ownership reconciliation/);
+  assert.equal(db.prepare("SELECT location FROM allowance_owners").get().location, "original");
+  assert.equal(db.prepare("SELECT terms FROM usage_months").get().terms, "initial");
+  assert.deepEqual(db.prepare("PRAGMA table_info(usage_history)").all(), []);
+});
+
 test("invalid snapshots and contradictory lost acknowledgments cannot change local history", t => {
   const { db, reviewMonth, observeInvoice } = setup(t);
   const damaged = month();
@@ -497,6 +539,18 @@ test("demo, pilot, missing activation and changed historical mappings cannot cla
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM usage_months").get().count, 0);
   const batch = month();
   batch.snapshot.service.origin = "reviewed_free_test";
+  hold(reviewMonth(batch), "entry_evidence_invalid");
+  reviewedTest(batch.snapshot);
+  for (const edit of [
+    s => { delete s.entry; }, s => { s.entry.scope.locationKey = "foreign"; },
+    s => { s.entry.evidenceKey = "other"; }, s => { s.entry.testStatus = "in_progress"; },
+    s => { s.entry.completedAtMs = s.entry.reviewedAtMs + 1; },
+    s => { s.entry.reviewedAtMs = s.service.acceptedAtMs + 1; },
+  ]) {
+    const changed = structuredClone(batch);
+    edit(changed.snapshot);
+    hold(reviewMonth(changed), "entry_evidence_invalid");
+  }
   assert.equal(reviewMonth(batch).added, 2);
   batch.mapping.evidenceReference = "other_history";
   hold(reviewMonth(batch), "month_binding_conflict");

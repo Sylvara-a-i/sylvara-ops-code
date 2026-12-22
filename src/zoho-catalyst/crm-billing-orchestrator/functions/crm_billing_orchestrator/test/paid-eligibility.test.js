@@ -218,6 +218,11 @@ test("sync-only proof requires four linked exact readbacks, no repeat writes and
   assert.equal(ok.receiver, "sync_only");
   for (const edit of [
     a => { a.steps.pop(); }, a => { a.steps.reverse(); },
+    a => {
+      const fingerprint = a.steps[0].approved.event.fingerprint;
+      a.steps[1].approved.event.fingerprint = fingerprint;
+      a.steps[1].observations.journal.records[0].event.fingerprint = fingerprint;
+    },
     a => { a.steps[0].approved.subscriptionId = "302"; },
     a => { a.steps[1].observations.before.subscriptions[0].Account.ID = "999"; },
     a => { a.steps[2].observations.journal.records[0].state = "pending"; },

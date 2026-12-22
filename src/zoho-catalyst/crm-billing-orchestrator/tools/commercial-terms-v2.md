@@ -156,14 +156,23 @@ prior attempt, stale subscription search, pending delivery or unresolved receive
 state keeps the review on hold. The sync-only case reuses the gateway's four
 [independent comparisons](../../billing-webhook-gateway/tools/reconcile-sync-only.js)
 in sequence, including the first insert and its physical row readback.
+Each transition requires a distinct event key and semantic fingerprint.
 `eligible_for_review` grants no conversion, activation or billing authority.
 
 [Monthly usage](monthly-usage-ledger.js) accepts only synthetic evidence with an
 explicit paid activation, historical company, location, configuration, terms,
 subscription and allowance period. Supply a dedicated local Node SQLite database
 and preserve it across reviews. Leave older ledgers missing location ownership
-intact for independent reconciliation. Keep databases and journals outside Git.
+or activation history intact for independent reconciliation. Never backfill
+them from a later snapshot. Keep databases and journals outside Git.
 
+- Supply the same scoped entry evidence used for prior acceptance in
+  `snapshot.entry`. Match its kind and evidence key to `service.origin` and
+  `service.entryEvidenceKey`. Direct sales need their own dated approval.
+  Free-test attribution requires evidence of completion and review before
+  acceptance. Preserve the original customer, location, decision, acceptance
+  and activation dates across months. This comparison verifies historical
+  consistency only. It never enables execution or confirms a conversion.
 - Bind one connected AI session to one logical call. Check notice and consent
   before connection, carrier bounds, confirmed closure and final supplier usage.
   Hold implausible session seconds and missing or changed allowance ownership.
