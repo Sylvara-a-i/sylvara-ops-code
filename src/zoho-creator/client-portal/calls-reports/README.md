@@ -72,7 +72,40 @@ endedAt, outcome }`. Call keys are opaque 64-character lowercase hex values.
 Start/end timestamps are canonical UTC; a missing end remains null. Outcomes use
 the existing free-test metric-contract taxonomy without reclassification.
 Output contains only callKey, startedAt, endedAt and outcome. A call key is not
-permission to retrieve details; no detail/recording action is implemented.
+permission to retrieve details. No native detail or recording action is installed.
+
+### One reviewed conversation (offline, server only)
+
+For a selected `{ Account, callKey }`, `prepareReviewedConversationRead`
+reuses the complete company call checks above. The protected adapter must
+derive the source partition, independently certify a complete snapshot and
+verify the caller before access. The gateway's
+[`queryClientPortalConversationCandidate`](../../../zoho-catalyst/revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting.js)
+adds the selected `detail` from the same read only for a completed current
+schema record. This proves neither the snapshot nor the caller. A handled
+call can appear on the list while sensitivity analysis is pending. Return
+null detail while it is pending. Require explicit completion on both reads.
+An unhandled, unfinished or withheld call cannot qualify.
+
+The trusted `conversationView` receipt must bind the exact principal, company,
+partition, call and source version to an active `calls.conversation.view`
+decision. Require consent covering retention and company access, a complete
+reviewed conversation released for that audience, the approved content digest
+and unexpired access and retention. Refusal, withdrawal, a correction or a
+changed release requires a new decision. Return the descriptor only to the
+protected reader. Never put its fields or the conversation in logs or reports.
+
+After obtaining the reviewed copy, the reader must collect fresh evidence.
+`verifyReviewedConversationReadBytes` consumes the original in-process plan
+on success or failure. It verifies the new receipts and hashes a detached
+copy of the supplied bytes, bounded to 2 MiB like a private report. Only the
+verified copy may leave this check. Discard the original and never accept
+the expected digest as proof of a successful read.
+
+The protected adapter remains responsible for authenticating the receipts,
+the ordering of native reads and safe presentation. This offline check does
+not collect, store or display transcripts, grant access, or allow audio.
+Tests use fictional companies and synthetic bytes. No provider is contacted.
 
 ### Read-only call filters (offline opt-in)
 

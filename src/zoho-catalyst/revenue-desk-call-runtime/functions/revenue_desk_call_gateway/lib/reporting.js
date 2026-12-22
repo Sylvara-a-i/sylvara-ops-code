@@ -260,7 +260,7 @@ function structuredReportFields(call) {
 }
 
 async function queryClientReportSnapshot(store, config, clientId, deploymentId, asOfMs,
-  includePrivateCallDetails = false, includePortalCallCandidates = false) {
+  includePrivateCallDetails = false, includePortalCallCandidates = false, conversationKey = null) {
   invariant(Number.isSafeInteger(asOfMs) && asOfMs >= 0,
     'REPORT_DATA_INVALID', 'Report as-of timestamp is invalid.');
   const deploymentRow = await store.unique(config.tables.DEPLOYMENT_TABLE, 'DEPLOYMENT_ID', deploymentId);
@@ -331,6 +331,7 @@ async function queryClientReportSnapshot(store, config, clientId, deploymentId, 
   const detailRows = [];
   const requestKinds = Object.create(null);
   const portalRows = [];
+  let detail = null;
   const calls = callRows.map((row) => {
     invariant(!callsByKey.has(row.CALL_KEY), 'REPORT_RECONCILIATION_REQUIRED',
       'Report contains duplicate call ownership.');
@@ -372,8 +373,18 @@ async function queryClientReportSnapshot(store, config, clientId, deploymentId, 
         && /^[a-f0-9]{40}$/.test(config.sourceRevision)
         && row.SOURCE_REVISION === config.sourceRevision,
       'REPORT_OWNERSHIP_CONFLICT', 'Portal call candidates cross the reviewed source revision.');
-      validateSourceVersions([versionEntry(row)]);
+      const [[, sourceVersion]] = validateSourceVersions([versionEntry(row)]);
       const fact = callFact(config, row, call);
+      // A handled call can end before sensitivity analysis arrives. Preserve
+      // that attempt in the list but withhold its conversation until completion.
+      if (fact.CALL_KEY === conversationKey && call.schemaVersion === 2 && row.PROCESSING_STATE === 'Completed') {
+        detail = Object.freeze({
+          callKey: fact.CALL_KEY, clientId: deployment.clientId, deploymentId: deployment.deploymentId,
+          configurationVersion: deployment.configurationVersionId, sourceRevision: config.sourceRevision,
+          sourceVersion, handled: row.HANDLED_RECORDED === true, analysisComplete: true,
+          contentWithheld: call.sensitiveDataMinimized,
+        });
+      }
       portalRows.push(Object.freeze({
         callKey: fact.CALL_KEY,
         clientId: deployment.clientId,
@@ -618,7 +629,7 @@ async function queryClientReportSnapshot(store, config, clientId, deploymentId, 
           : left.callKey < right.callKey ? -1 : left.callKey > right.callKey ? 1 : 0)),
     });
   }
-  return Object.freeze({ report, callDetails, portalCallCandidates });
+  return Object.freeze({ report, callDetails, portalCallCandidates, detail });
 }
 
 async function queryClientReport(store, config, clientId, deploymentId, asOfMs = Date.now()) {
@@ -644,6 +655,17 @@ async function queryClientPortalCallCandidates(store, config, clientId, deployme
   return (await queryClientReportSnapshot(
     store, config, clientId, deploymentId, asOfMs, false, true,
   )).portalCallCandidates;
+}
+
+/** Server-only candidate for a single reviewed conversation. It carries no
+ * text or authority. A protected adapter must still establish completeness. */
+async function queryClientPortalConversationCandidate(store, config, clientId, deploymentId, asOfMs, callKey) {
+  invariant(typeof callKey === 'string' && /^[a-f0-9]{64}$/.test(callKey),
+    'REPORT_DATA_INVALID', 'A canonical call selector is required.');
+  const { portalCallCandidates, detail } = await queryClientReportSnapshot(
+    store, config, clientId, deploymentId, asOfMs, false, true, callKey,
+  );
+  return Object.freeze({ ...portalCallCandidates, detail });
 }
 
 function isClientCallDetails(snapshot) {
@@ -738,6 +760,7 @@ function reportToCsv(report) {
 }
 
 module.exports = { queryClientPortalCallCandidates, queryClientReport, queryClientCallDetails, isClientCallDetails,
+  queryClientPortalConversationCandidate,
   clientCallRequestKinds, telnyxDraftRequestKinds,
   telnyxCheckpointProjection, telnyxDraftSnapshot, isTelnyxDraftDetails, telnyxDraftCallbackRequests,
   telnyxDraftOfficeReceipts, reportToCsv, csvCell };
