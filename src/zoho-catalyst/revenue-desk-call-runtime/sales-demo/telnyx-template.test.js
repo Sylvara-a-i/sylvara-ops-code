@@ -114,6 +114,17 @@ test('a spoken service must match one configured label and the confirmed ZIP mus
   assert.equal(other.fit, 'out_of_area');
 });
 
+test('a property entry instruction stays out of intake without blocking ordinary plumbing details', () => {
+  for (const change of [{ issue: 'Use the entry code on arrival' }, { summary: 'Alarm disarm code provided' },
+    { service_address: '12 Example Road, keypad PIN supplied 00010' }, { caller_name: 'Door Code Provided' }]) {
+    assert.throws(() => intake(plan, { ...facts, ...change }));
+  }
+  for (const issue of ['Heater error code on display', 'Leak beside garage door', 'Water alarm sounding',
+    'Leaking gate valve', 'Needs cleanout access', 'Building code inspection']) {
+    assert.equal(intake(plan, { ...facts, issue }).issue, issue);
+  }
+});
+
 test('a labelled unit survives a matching ZIP without restoring a superseded callback', () => {
   for (const unit of ['Apt 12', 'Apartment 104', 'UNIT 201', 'Suite 1234']) {
     const service_address = '12 Example Road ' + unit + ' 00010';

@@ -294,6 +294,19 @@ test('launch build: companies and distinct logical requests have independent ope
   f.counts(3, 3);
 });
 
+test('Launch holds property entry details before storage, eligibility or delivery', async (t) => {
+  const f = fixture(t);
+  const connection = f.connect();
+  let resolutions = 0;
+  const worker = f.runtime(connection, { resolveEligibility(request) { resolutions++; return eligible(request); } });
+  for (const change of [{ issue: 'Alarm code supplied' }, { serviceAddress: 'Example Road. Lockbox PIN supplied' }]) {
+    assertHeld(await worker.process(input({ intake: { ...intake, ...change } })), 'input_hold');
+  }
+  assert.equal(resolutions, 0);
+  assert.deepEqual(connection.rows(), []);
+  f.counts(0, 0);
+});
+
 test('launch build: missing or wrong bindings and caller overrides hold before capture', async (t) => {
   const f = fixture(t);
   const connection = f.connect();

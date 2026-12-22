@@ -2,7 +2,7 @@
 
 const { randomBytes } = require('node:crypto');
 const { keyedDigest } = require('./functions/revenue_desk_call_gateway/lib/security');
-const { e164, string } = require('./functions/revenue_desk_call_gateway/lib/validation');
+const { e164, string, hasPropertyAccessDetails } = require('./functions/revenue_desk_call_gateway/lib/validation');
 const { invariant } = require('./functions/revenue_desk_call_gateway/lib/errors');
 
 // Dormant build component: no route, provider adapter, deployment schema or paid
@@ -58,9 +58,11 @@ function singleLine(value, field, maximum) {
 
 function normalizedIntake(value) {
   exactObject(value, ['issue', 'serviceAddress', 'callbackNumber']);
-  return Object.freeze({ issue: singleLine(value.issue, 'issue', 240),
-    serviceAddress: singleLine(value.serviceAddress, 'serviceAddress', 200),
-    callbackNumber: e164(value.callbackNumber, 'callbackNumber') });
+  const issue = singleLine(value.issue, 'issue', 240);
+  const serviceAddress = singleLine(value.serviceAddress, 'serviceAddress', 200);
+  invariant(!hasPropertyAccessDetails(issue) && !hasPropertyAccessDetails(serviceAddress),
+    'LAUNCH_INPUT_INVALID', 'Property access requires separate human handling.');
+  return Object.freeze({ issue, serviceAddress, callbackNumber: e164(value.callbackNumber, 'callbackNumber') });
 }
 
 // The mail formatter and durable claim must use the same evidence domain.

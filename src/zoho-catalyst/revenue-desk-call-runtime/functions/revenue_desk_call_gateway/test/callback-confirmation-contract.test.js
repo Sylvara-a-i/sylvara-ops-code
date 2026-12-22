@@ -98,6 +98,29 @@ function assertAcceptanceCallback(row) {
   assert.ok(!messageContent(payload).includes('+12025550999'), row.case_id);
 }
 
+test('property access details are withheld from callback and office notes even when unmarked', () => {
+  for (const phrase of ['front door code is the sample', 'alarm PIN supplied', 'gate-code given',
+    'lock box combination supplied', 'code for the side door is the example', 'keypad 1234',
+    'access pass code', 'ＤＯＯＲ ＣＯＤＥ supplied', 'garage entry PIN']) {
+    const item = event(true);
+    item.call_analysis.custom_analysis_data.issue_summary = 'Slow drain. ' + phrase;
+    const result = extractAnalysis(item);
+    assert.equal(result.sensitiveDataMinimized, true);
+    assert.equal(result.callbackNumber, null);
+    assert.equal(result.issueSummary, null);
+    assert.equal(result.outcome, 'sensitive_data_ended');
+    const content = messageContent(handoff(result));
+    assert.ok(!content.includes(phrase));
+  }
+  const urgent = event(true);
+  Object.assign(urgent.call_analysis.custom_analysis_data, { outcome: 'unresolved', urgency: 'immediate_danger',
+    workflow_failure_text: 'gate access code supplied' });
+  const result = extractAnalysis(urgent);
+  assert.equal(result.sensitiveDataMinimized, true);
+  assert.equal(result.urgency, 'immediate_danger');
+  assert.equal(result.workflowFailureText, null);
+});
+
 test('conversation requires explicit confirmation of every final callback number', () => {
   assert.equal(conversation.conversation_style.explicitly_confirm_final_callback_number, true);
   assert.equal(conversation.minimum_intake.find((field) => field.key === 'callback_number').collection,

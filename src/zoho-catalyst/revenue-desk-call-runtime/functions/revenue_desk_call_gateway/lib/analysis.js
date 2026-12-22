@@ -6,7 +6,7 @@ const {
   RETELL_REQUIRED_RUNTIME_ANALYSIS_FIELDS, CUSTOMER_TYPES, URGENCIES,
 } = require('./contracts');
 const { invariant } = require('./errors');
-const { optionalString, integer, boolean, e164, validateOutcome } = require('./validation');
+const { optionalString, integer, boolean, e164, validateOutcome, hasPropertyAccessDetails } = require('./validation');
 
 const REQUEST_KINDS = new Set(['new_service_request', 'existing_job_follow_up', 'unknown']);
 const BOOKABLE_OUTCOMES = new Set(['potential_job', 'urgent_potential_job']);
@@ -20,7 +20,8 @@ function text(value, name, maximum) {
 
 function containsObviousSensitiveData(values) {
   const joined = values.filter((value) => typeof value === 'string').join(' ');
-  return /\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b/.test(joined)
+  return hasPropertyAccessDetails(joined)
+    || /\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b/.test(joined)
     || /\b(?:[0-9][ -]?){13,19}\b/.test(joined)
     || /\b(?:ssn|social security(?: number)?|bank routing|routing number|bank account|account number)\b\s*(?:is|:)?\s*(?:[0-9][ -]?){4,}/i.test(joined)
     || /\b(?:password|passcode|authentication code|verification code|one[- ]time code|otp|government id|driver'?s license|passport number|state id)\b\s*(?:is|:)?\s*[A-Za-z0-9-]{4,}/i.test(joined)
