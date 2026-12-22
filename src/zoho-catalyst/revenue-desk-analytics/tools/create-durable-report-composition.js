@@ -9,7 +9,7 @@ const { prepareFreeTestDocument, prepareFreeTestPdfDocument, pdfDocumentIdentity
   preparePdfFromSource, preparePublishedSummary } = require('./prepare-free-test-draft');
 const { createWorkDriveDraftWriter, requireDraftDestination } = require('./prepare-workdrive-draft');
 const { createReportDeliveryStorageReader, createArchiveOwnerSummaryReader, readSignedReview,
-  ARCHIVE, PICKUP, PUBLICATION, publicationDigest } = require('../functions/analytics_sync/lib/report-delivery-storage');
+  ARCHIVE, PICKUP, PUBLICATION, publicationDigest, VERSION_READS } = require('../functions/analytics_sync/lib/report-delivery-storage');
 const { REPORT_SUCCESSOR_REVISION } = require('../functions/analytics_sync/lib/report-successor-store');
 const LIMITS = REPORT_ATTEMPT_MAXIMUMS;
 const WAITING = Object.freeze({ status: 'awaiting_reconciled_evidence' });
@@ -36,7 +36,7 @@ async function reviewedSummary({ publication, projectId, pdfRenderer, now, revie
   const original = await reportRunStore.get(attemptKey, context);
   if (original?.state.phase !== 'verified' || original.state.lastGenerationKey !== bundleKey) fail();
   budget.consume('source_read', 3);
-  budget.consume('workdrive_read', 6);
+  budget.consume('workdrive_read', VERSION_READS);
   budget.consume('report_run_read', 12);
   let approval;
   const read = createArchiveOwnerSummaryReader({ reportRunStore, workdrive, policy, ownerKey, now,
@@ -437,7 +437,8 @@ function compose({ runtimeStore, runtimeConfig, analyticsStore,
         || !id(scope.clientId) || !id(scope.deploymentId)
         || Object.keys(options).some(key => key !== 'signal')) fail();
       budget = createReportAttemptBudget({ signal: options.signal, timeoutMs: 120000, now,
-        limits: { ...REPORT_PAIR_ATTEMPT_MAXIMUMS, checkpoint_write: 0, workdrive_write: 0, report_run_write: 0 } });
+        limits: { ...REPORT_PAIR_ATTEMPT_MAXIMUMS, checkpoint_write: 0, workdrive_read: 2 * VERSION_READS,
+          workdrive_write: 0, report_run_write: 0 } });
       const context = { signal: budget.signal, budget };
       const active = () => budget.assertActive();
       const digest = value => crypto.createHash('sha256').update(canonicalJson(value)).digest('hex');
@@ -511,6 +512,8 @@ function compose({ runtimeStore, runtimeConfig, analyticsStore,
         return key === bundleKey ? structuredClone(acceptedView) : actual;
       } };
       for (const role of ['summary','supporting']) {
+        // The nested reader has its own short deadline and budget.
+        budget.consume('workdrive_read', VERSION_READS);
         const reader = createReportDeliveryStorageReader({ reportRunStore: readonlyRuns, workdrive,
           readDestinationBinding, now, artifactRole: role, timeoutMs: 10000 });
         await reader({ signal: budget.signal, snapshot: { binding: identity,
