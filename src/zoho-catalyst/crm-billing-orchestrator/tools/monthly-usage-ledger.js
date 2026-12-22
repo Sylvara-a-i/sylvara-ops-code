@@ -277,8 +277,11 @@ function createMonthlyUsageLedger(db, owner) {
         && prior.end_ms === endMs && prior.terms === terms && prior.activation === activation,
       "month_binding_conflict");
     }
-    requireEvidence(!db.prepare("SELECT 1 FROM usage_months WHERE activation = ? AND provenance <> ?")
-      .get(activation, provenance), "activation_history_conflict");
+    // A replacement activation also needs independent review. Otherwise a
+    // changed reference could silently move a subscription to another site.
+    requireEvidence(!db.prepare(`SELECT 1 FROM usage_months
+      WHERE (activation = ? AND provenance <> ?) OR (subscription = ? AND activation <> ?)`)
+      .get(activation, provenance, subscription, activation), "activation_history_conflict");
     // Mutable subscription IDs and configuration revisions cannot reset an
     // overlapping allowance, even across a new Deal for the same location.
     const referenceKey = digest(scope.billingOrganizationId, reference);

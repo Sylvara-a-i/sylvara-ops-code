@@ -280,6 +280,11 @@ test("an activation retains the same acceptance, start and entry evidence across
     edit(changed.snapshot);
     hold(next.reviewMonth(changed), "activation_history_conflict");
   }
+  const replaced = structuredClone(february);
+  const { service, voice } = replaced.snapshot;
+  service.activationReference = replaced.mapping.activationReference = voice.activationReference = "replacement";
+  for (const session of voice.sessions) session.activationReference = "replacement";
+  hold(next.reviewMonth(replaced), "activation_history_conflict");
   assert.equal(next.reviewMonth(february).added, 2);
   assert.equal(reopen().reviewMonth(month()).added, 0);
 });

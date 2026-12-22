@@ -171,7 +171,8 @@ them from a later snapshot. Keep databases and journals outside Git.
   `service.entryEvidenceKey`. Direct sales need their own dated approval.
   Free-test attribution requires evidence of completion and review before
   acceptance. Preserve the original customer, location, decision, acceptance
-  and activation dates across months. This comparison verifies historical
+  and activation dates across months. A changed activation reference on the
+  same subscription also requires independent review. This comparison verifies historical
   consistency only. It never enables execution or confirms a conversion.
 - Bind one connected AI session to one logical call. Check notice and consent
   before connection, carrier bounds, confirmed closure and final supplier usage.
