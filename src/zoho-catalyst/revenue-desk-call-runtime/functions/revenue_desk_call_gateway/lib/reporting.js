@@ -16,7 +16,9 @@ const { callFact, opaqueKeys, normalizeFactTimestamps, sha256 } = require('./ana
 // Request descriptions belong only to an in-process private draft projection.
 // Serialized input cannot acquire this brand and must never be treated as a
 // trusted canonical read merely because it supplies matching Analytics keys.
-const clientCallDetailSnapshots = new WeakSet();
+// Keep known request intent with the original branded snapshot. Checkpoint
+// hashes and rendered ledgers must retain the historical serialized shape.
+const clientCallDetailSnapshots = new WeakMap();
 const telnyxDraftSnapshots = new WeakMap();
 
 // Inspection and the independently approved draft must attest the same
@@ -319,6 +321,7 @@ async function queryClientReportSnapshot(store, config, clientId, deploymentId, 
   let structuredAnalysisEvidenceComplete = true;
   let workflowFailureEvidenceComplete = true;
   const detailRows = [];
+  const requestKinds = Object.create(null);
   const portalRows = [];
   const calls = callRows.map((row) => {
     invariant(!callsByKey.has(row.CALL_KEY), 'REPORT_RECONCILIATION_REQUIRED',
@@ -380,10 +383,12 @@ async function queryClientReportSnapshot(store, config, clientId, deploymentId, 
         && row.SOURCE_REVISION === config.sourceRevision,
       'REPORT_OWNERSHIP_CONFLICT', 'Private call details cross the reviewed source revision.');
       const sourceVersion = validateSourceVersions([versionEntry(row)])[0][1];
+      const fact = normalizeFactTimestamps('call', callFact(config, row, call));
+      requestKinds[fact.CALL_KEY] = call.requestKind ?? 'unknown';
       detailRows.push(Object.freeze({
         // Reuse the exact minimized producer projection for downstream rowset
         // reconciliation. The descriptions are deliberately outside this fact.
-        fact: normalizeFactTimestamps('call', callFact(config, row, call)),
+        fact,
         sourceVersion,
         callerIntent: call.callerIntent,
         issueSummary: call.issueSummary,
@@ -583,7 +588,7 @@ async function queryClientReportSnapshot(store, config, clientId, deploymentId, 
     });
     // Brand only after every ownership, count, notification and period check
     // has completed against the same copied canonical row snapshot.
-    clientCallDetailSnapshots.add(callDetails);
+    clientCallDetailSnapshots.set(callDetails, Object.freeze(requestKinds));
   }
   let portalCallCandidates = null;
   if (includePortalCallCandidates) {
@@ -635,6 +640,10 @@ async function queryClientPortalCallCandidates(store, config, clientId, deployme
 
 function isClientCallDetails(snapshot) {
   return clientCallDetailSnapshots.has(snapshot);
+}
+
+function clientCallRequestKinds(snapshot) {
+  return clientCallDetailSnapshots.get(snapshot) ?? null;
 }
 
 function csvCell(value) {
@@ -721,5 +730,6 @@ function reportToCsv(report) {
 }
 
 module.exports = { queryClientPortalCallCandidates, queryClientReport, queryClientCallDetails, isClientCallDetails,
+  clientCallRequestKinds,
   telnyxCheckpointProjection, telnyxDraftSnapshot, isTelnyxDraftDetails, telnyxDraftCallbackRequests,
   telnyxDraftOfficeReceipts, reportToCsv, csvCell };
