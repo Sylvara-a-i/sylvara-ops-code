@@ -145,11 +145,12 @@ test('a single partial match cannot substitute for the approved version',async()
  }
 });
 test('unrelated history preserves the exact decimal selector and large version ID',async()=>{
- const f=fixture({versionId:'9007199254740993',versionNumber:'3.0'});
+ const boundary=BigInt(Number.MAX_SAFE_INTEGER);
+ const f=fixture({versionId:String(boundary+2n),versionNumber:'3.0'});
  const download=f.options.workdrive.downloadVersion;
  f.options.workdrive.downloadVersion=async(...args)=>{
   const bytes=await download(...args);
-  f.versions.unshift({...f.versions[0],versionId:'9007199254740992',versionNumber:'4.0',sizeBytes:1});
+  f.versions.unshift({...f.versions[0],versionId:String(boundary+1n),versionNumber:'4.0',sizeBytes:1});
   return bytes;
  };
  assert.deepEqual(await f.read(),f.bytes);
