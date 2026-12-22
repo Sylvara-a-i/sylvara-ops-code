@@ -75,6 +75,8 @@ test('terminal adapter returns only safe states, without private report/recipien
 test('corrected pair or recipient never inherits previous PDF acceptance or repeats initial send',async()=>{
  for(const change of [f=>{f.snapshot.report.generationKey=sha('corrected pair');f.snapshot.report.manifestSha256=sha('corrected manifest');
     f.snapshot.report.summary.generationKey=sha('corrected summary');f.pair.generationKey=f.snapshot.report.generationKey;f.pair.manifestSha256=f.snapshot.report.manifestSha256;},
+  f=>{f.pair.generationKey=f.snapshot.report.generationKey=sha('same PDFs');
+    f.pair.manifestSha256=f.snapshot.report.manifestSha256=sha('corrected private evidence');},
   f=>{f.snapshot.recipient.verificationDigest=sha('corrected recipient');}]){
   const f=fixture();assert.equal((await f.handlers.afterPair(f.scope,f.pair)).status,'provider_accepted');change(f);
   assert.equal((await f.handlers.afterPair(f.scope,f.pair)).status,'held');assert.equal(f.sends,1);

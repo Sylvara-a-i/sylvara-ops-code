@@ -34,6 +34,41 @@ test('corrected report revision never causes another initial send; manual resend
  const p=await c.prepareResend(f.req);assert.equal(p.manifestSha256,f.snapshot.report.manifestSha256);
  await c.confirmResend({...f.req,confirmationId:p.confirmationId,confirmed:true});assert.equal(f.sends,2);
 });
+test('a private evidence correction cannot reuse an older acceptance, even when the first read missed the winner',async()=>{
+ for(const missed of [false,true]){
+  const f=fixture(),control=f.control(),{report}=f.snapshot;
+  const submit=()=>control.initial({...f.req,expectedManifestSha256:report.manifestSha256});
+  const first=await submit();
+  assert.equal(first.status,'provider_accepted');assert.deepEqual(await submit(),first);
+  const original=structuredClone(f.rows);
+  report.generationKey=hash('corrected pair');report.manifestSha256=hash('corrected private evidence');
+  if(missed)f.options.store.get=async()=>null; // insert returns the original winner
+  await assert.rejects(submit(),{code:'REPORT_DELIVERY_HELD'});
+  assert.deepEqual(f.rows,original);assert.equal(f.sends,1);assert.equal(f.lookups,0);
+ }
+});
+test('a corrected manifest can reconcile only the original ambiguous operation without inheriting its outcome',async()=>{
+ const f=fixture(),{report}=f.snapshot,originalManifest=report.manifestSha256;
+ const send=f.sender.sendSummary,lookup=f.sender.lookupAcceptance,observed=[];
+ f.sender.sendSummary=async request=>{await send(request);throw Error('lost response');};
+ f.sender.lookupAcceptance=async request=>{
+  observed.push([request.operationKey,request.snapshot.report.manifestSha256]);
+  return lookup(request);
+ };
+ const control=f.control(),submit=()=>control.initial({...f.req,expectedManifestSha256:report.manifestSha256});
+ const first=await submit();assert.equal(first.status,'delivery_reconciliation_required');
+ const original=structuredClone(f.rows),proof=f.proofs.get(first.operationKey);
+ f.proofs.clear();
+ report.generationKey=hash('corrected pair');report.manifestSha256=hash('corrected private evidence');
+ await assert.rejects(submit(),{code:'REPORT_DELIVERY_HELD'});
+ assert.deepEqual(f.rows,original);
+ f.proofs.set(first.operationKey,proof);
+ await assert.rejects(submit(),{code:'REPORT_DELIVERY_HELD'});
+ const row=f.rows.get(first.operationKey);
+ assert.equal(row.state.phase,'provider_accepted');assert.deepEqual(row.state.snapshot,original.get(first.operationKey).state.snapshot);
+ assert.deepEqual(observed,[[first.operationKey,originalManifest],[first.operationKey,originalManifest]]);
+ assert.equal(f.rows.size,1);assert.equal(f.sends,1);
+});
 test('incomplete, stale, unvalidated, unverified, suppressed and ambiguous recipients fail without effects',async()=>{
  for(const change of [x=>x.report.completed=false,x=>x.report.fresh=false,x=>x.report.validated=false,x=>x.recipient.verified=false,x=>x.recipient.explicitlySelected=false,x=>x.recipient.eligible=false,x=>x.recipient.suppressed=true,x=>x.recipient.contactId='foreign_contact',x=>x.recipient.address='a@example.com,b@example.com',x=>x.nativeRelationshipEvidenceSha256='unknown']){
   const f=fixture();change(f.snapshot);await assert.rejects(f.control().initial(f.req),{code:'REPORT_DELIVERY_HELD'});assert.equal(f.sends,0);assert.equal(f.rows.size,0);

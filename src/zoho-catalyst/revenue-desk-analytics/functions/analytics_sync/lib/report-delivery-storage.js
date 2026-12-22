@@ -15,6 +15,16 @@ const VERSION_READS = 7;
 const exact = (value, keys) => value && Object.getPrototypeOf(value) === Object.prototype
   && Object.keys(value).sort().join(',') === keys;
 
+// Separate role keys and WorkDrive files can still contain the same PDF.
+// Recheck older manifests before selecting either document for private use.
+function distinctReportDocuments(artifacts) {
+  if (!exact(artifacts, 'summary,supporting')) return false;
+  const summary = artifacts.summary?.documentSha256;
+  const supporting = artifacts.supporting?.documentSha256;
+  return typeof summary === 'string' && HASH.test(summary)
+    && typeof supporting === 'string' && HASH.test(supporting) && summary !== supporting;
+}
+
 // Bind the issuing identities and original archive grant as well as the
 // selected hashes. A new signer cannot adopt a previously issued edition.
 function publicationDigest(selection, output, policy, signer, archiveDestination) {
@@ -207,7 +217,7 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
     ||state.identity.deploymentId!==b.deploymentId||state.identity.periodStart!==b.periodStart||state.identity.periodEnd!==b.periodEnd
     ||state.manifestSha256!==report.manifestSha256
     ||digest(m)!==report.manifestSha256||m.initialDeliveryArtifact!=='summary'||m.supportingAvailability!=='private'
-    ||Object.keys(m.artifacts||{}).sort().join(',')!=='summary,supporting')held();
+    ||!distinctReportDocuments(m.artifacts))held();
    let ref=m.artifacts[artifactRole],publicationAttempt;
    if(archive){
     if(bundle.key!==report.generationKey)held();
@@ -306,5 +316,5 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
   }catch{held();}finally{budget.close();}
  };
 }
-module.exports={createReportDeliveryStorageReader,createArchiveOwnerSummaryReader,readSignedReview,publicationDigest,
+module.exports={createReportDeliveryStorageReader,createArchiveOwnerSummaryReader,readSignedReview,publicationDigest,distinctReportDocuments,
  ARCHIVE,PICKUP,PUBLICATION,VERSION_READS};

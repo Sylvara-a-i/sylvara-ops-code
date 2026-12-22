@@ -4,6 +4,7 @@ const {canonicalJson}=require('../functions/analytics_sync/lib/facts');
 const {createReportAttemptBudget,REPORT_ATTEMPT_MAXIMUMS}=require('../functions/analytics_sync/lib/report-attempt-budget');
 const {createReportDeliveryAttestationReader,scheduledRecipient}=require('../functions/analytics_sync/lib/report-delivery-attestation');
 const {createDealReportSnapshotReader}=require('../functions/analytics_sync/lib/report-delivery-snapshot');
+const {distinctReportDocuments}=require('../functions/analytics_sync/lib/report-delivery-storage');
 const {createReconciledFreeTestInputReader}=require('./read-reconciled-free-test-input');
 const {prepareFreeTestDocument}=require('./prepare-free-test-draft');
 const {loadDeployment}=require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/runtime-service');
@@ -89,7 +90,8 @@ function createReportDeliveryReaders({runtimeStore,runtimeConfig,analyticsStore,
     ||state.identity.periodStart!==source.periodStart||state.identity.periodEnd!==source.periodEnd
     ||state.identity.sourceGenerationKey!==source.generationKey||m.sourceGenerationKey!==source.generationKey
     ||state.identity.reviewSnapshotSha256!==reviewSha||m.reviewSnapshotSha256!==reviewSha
-    ||sha(m)!==state.manifestSha256||m.initialDeliveryArtifact!=='summary'||m.supportingAvailability!=='private')held();
+    ||sha(m)!==state.manifestSha256||m.initialDeliveryArtifact!=='summary'||m.supportingAvailability!=='private'
+    ||!distinctReportDocuments(m.artifacts))held();
    const fresh=await attestation.read(dealId,options);active();if(canonicalJson(fresh)!==canonicalJson(proof))held();
    const binding=Object.fromEntries(['clientId','deploymentId','dealId','accountId','contactId','configurationVersion','periodStart','periodEnd'].map(k=>[k,k==='periodStart'?source.periodStart:k==='periodEnd'?source.periodEnd:b[k]]));
    if(scheduledRecipient(b))scheduled.set(binding,sha(proof));

@@ -13,6 +13,8 @@ const sha = data => createHash('sha256').update(data).digest('hex');
 const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const ACCESS = 'report-receipt-access-v1';
 const ARRIVAL = 'report-inbox-observation-v1';
+const RESEND_ACCESS = 'report-resend-receipt-access-v1';
+const RESEND_ARRIVAL = 'report-resend-inbox-observation-v1';
 
 function hold() {
   throw Object.assign(new Error('Report receipt review held.'), { code: 'REPORT_RECEIPT_HELD' });
@@ -36,22 +38,44 @@ function validateSelection(selection, accessKey, receiptKey) {
     && verifiedAt > 0 && verifiedAt < expiresAt);
 }
 
-// Require the same single upload claim, file receipt and accepted initial
-// operation. A later edition or a resend has its own evidence and cannot
-// recover the original by matching an address or a subject alone.
+function checkInitial(delivery) {
+  const { provider, ...dispatch } = validState(delivery.state);
+  requireProof(dispatch.phase === 'provider_accepted' && dispatch.mode === 'initial'
+    && dispatch.createdAt === dispatch.confirmBy && dispatch.createdAt <= provider.acceptedAt
+    && same(delivery.origin.state, { ...dispatch, phase: 'dispatch_started' }));
+}
+
+// The controller rotates the claim token at confirmation and retains
+// that exact dispatch identity on acceptance.
+function checkResend(delivery, initial) {
+  checkInitial(initial);
+  const prior = initial.state, confirmation = validState(delivery.origin.state);
+  const { provider, ...dispatch } = delivery.state;
+  const { snapshot, createdAt, confirmBy } = dispatch;
+  requireProof(dispatch.mode === 'resend' && same(prior.snapshot.binding, snapshot.binding)
+    && prior.snapshot.nativeRelationshipEvidenceSha256 === snapshot.nativeRelationshipEvidenceSha256
+    && prior.provider.acceptedAt <= createdAt
+    && prior.provider.messageReferenceDigest !== provider.messageReferenceDigest
+    && createdAt < confirmBy && confirmBy === Math.min(createdAt + 900000, snapshot.recipient.expiresAt)
+    && new Set([prior.claimToken, confirmation.claimToken, dispatch.claimToken]).size === 3
+    && same(confirmation, { ...dispatch, phase: 'confirmation', claimToken: confirmation.claimToken })
+    && same(delivery.previous.state, { ...dispatch, phase: 'dispatch_started' }));
+}
+
+// Only the selected operation's one upload and receipt can establish the attachment.
 function checkDelivery(rows, snapshot, selected, now) {
-  const [delivery, claim, uploaded] = rows;
+  const [delivery, claim, uploaded, initial] = rows;
   const state = validState(delivery.state);
-  const { provider, ...dispatch } = state;
+  const { provider } = state;
   const { binding, recipient, report } = snapshot;
   const { operationKey, senderDigest, messageReferenceDigest } = selected;
   const start = claim.state;
   const { acceptedAt, fileId, ...rest } = uploaded.state;
   projection(start);
   projection(uploaded.state);
-  requireProof(state.phase === 'provider_accepted' && state.mode === 'initial'
-    && state.createdAt === state.confirmBy && same(state.snapshot, snapshot)
-    && same(delivery.origin.state, { ...dispatch, phase: 'dispatch_started' })
+  if (initial) checkResend(delivery, initial);
+  else checkInitial(delivery);
+  requireProof(state.phase === 'provider_accepted' && same(state.snapshot, snapshot)
     && provider.messageReferenceDigest === messageReferenceDigest && provider.acceptedAt <= now
     && state.createdAt <= start.createdAt && acceptedAt <= provider.acceptedAt
     && start.phase === 'upload_started' && uploaded.state.phase === 'uploaded' && typeof fileId === 'string'
@@ -63,25 +87,33 @@ function checkDelivery(rows, snapshot, selected, now) {
       .map(name => [name, binding[name]]))));
 }
 
-function matchArrival(facts, snapshot, selected, uploadedAt) {
+function matchArrival(facts, snapshot, selected, uploadedAt, resend) {
   const observations = facts.approval;
   requireProof(Array.isArray(observations) && observations.length <= 1);
   if (!observations.length) return null;
   const [{ receivedAt, receiptDigest }] = observations;
   // A recovered send acknowledgment may post after inbox arrival. The
   // independently stored upload receipt necessarily precedes the send.
+  const expected = { status: 'received', operationKey: selected.operationKey,
+    senderDigest: selected.senderDigest, recipientAddressDigest: sha(snapshot.recipient.address),
+    documentSha256: snapshot.report.summary.documentSha256, recipientCount: 1, attachmentCount: 1, receivedAt };
+  if (resend) {
+    // The recipient reader hashes its own message and the canonical observation
+    // without receiptDigest. Identical attachments can belong to separate sends.
+    const { inboxMessageDigest } = observations[0];
+    requireProof(hash(inboxMessageDigest) && inboxMessageDigest !== selected.messageReferenceDigest);
+    Object.assign(expected, { inboxMessageDigest, messageReferenceDigest: selected.messageReferenceDigest });
+    requireProof(receiptDigest === sha(canonicalJson(expected)));
+  }
   requireProof(Number.isSafeInteger(receivedAt) && receivedAt >= uploadedAt && receivedAt <= facts.observedAt
     && hash(receiptDigest) && receiptDigest !== selected.messageReferenceDigest
-    && same(observations[0], { status: 'received', operationKey: selected.operationKey,
-      senderDigest: selected.senderDigest, recipientAddressDigest: sha(snapshot.recipient.address),
-      documentSha256: snapshot.report.summary.documentSha256, recipientCount: 1, attachmentCount: 1,
-      receiptDigest, receivedAt }));
+    && same(observations[0], { ...expected, receiptDigest }));
   return receivedAt;
 }
 
 /** Private, read-only Development comparison. No inbox search, sender,
  * recovery command, CRM transition or customer-facing endpoint. */
-async function reviewInitialReportReceipt(options) {
+async function reviewReportReceipt(options, resend) {
   let budget, recipientTimer;
   try {
     const { accessKey, receiptKey, readAccess, readReceipt, readSummary, readSnapshot, store,
@@ -103,7 +135,9 @@ async function reviewInitialReportReceipt(options) {
     }
     const duration = Math.min(timeoutMs, expiresAt - clock());
     budget = createReportAttemptBudget({ signal, now: clock, timeoutMs: duration, limits: {
-      source_read: 5, report_run_read: 12, analytics_read: 0, workdrive_read: 0,
+      // Two passes, two queries per key. A resend adds the initial operation
+      // and a second signed inbox check. Snapshot and storage retain their own budgets.
+      source_read: resend ? 6 : 5, report_run_read: resend ? 16 : 12, analytics_read: 0, workdrive_read: 0,
       checkpoint_write: 0, workdrive_write: 0, report_run_write: 0,
     } });
     const attempt = budget.signal;
@@ -112,7 +146,7 @@ async function reviewInitialReportReceipt(options) {
       return last;
     }
     async function access(stage) {
-      const facts = await readSignedReview(ACCESS, stage, readAccess, accessKey, budget, active);
+      const facts = await readSignedReview(resend ? RESEND_ACCESS : ACCESS, stage, readAccess, accessKey, budget, active);
       requireProof(same(facts.approval, selected));
       active();
     }
@@ -121,7 +155,9 @@ async function reviewInitialReportReceipt(options) {
       budget.consume('source_read');
       const raw = await readSnapshot({ dealId: selected.dealId, signal: attempt });
       const snapshot = validateSnapshot(raw, active());
-      requireProof(snapshot.binding.dealId === selected.dealId && initialDeliveryKey(snapshot) === selected.operationKey
+      const initialKey = initialDeliveryKey(snapshot);
+      requireProof(snapshot.binding.dealId === selected.dealId
+        && (resend ? initialKey !== selected.operationKey : initialKey === selected.operationKey)
         && sha(canonicalJson(snapshot)) === selected.snapshotDigest);
       if (snapshot.recipient.expiresAt < expiresAt) {
         expiresAt = snapshot.recipient.expiresAt;
@@ -129,18 +165,21 @@ async function reviewInitialReportReceipt(options) {
         recipientTimer = setTimeout(budget.close, Math.min(duration, expiresAt - active()));
       }
       const { claim, receipt } = attachmentKeys(selected);
-      const rows = [];
-      for (const key of [selected.operationKey, claim, receipt]) {
+      const targets = [[selected.operationKey, resend ? 3 : 2], [claim, 1], [receipt, 1]];
+      if (resend) targets.push([initialKey, 2]);
+      const rows = [], ids = [];
+      for (const [key, version] of targets) {
         active();
-        const row = structuredClone(await get(key, { signal: attempt, budget, includeOrigin: rows.length === 0 }));
+        const row = structuredClone(await get(key, { signal: attempt, budget, includeOrigin: version > 1 }));
         requireProof(row?.key === key && row.storageRevision === REPORT_SUCCESSOR_REVISION
-          && row.version === (rows.length ? 1 : 2)
-          && typeof row.rowId === 'string' && /^[1-9][0-9]{0,29}$/.test(row.rowId));
+          && row.version === version);
+        ids.push(row.rowId);
+        if (version > 1) ids.push(row.origin?.rowId);
+        if (version === 3) ids.push(row.previous?.rowId);
         rows.push(row);
       }
-      const original = rows[0].origin?.rowId;
-      requireProof(typeof original === 'string' && /^[1-9][0-9]{0,29}$/.test(original)
-        && new Set([original, ...rows.map(row => row.rowId)]).size === 4);
+      requireProof(ids.every(id => typeof id === 'string' && /^[1-9][0-9]{0,29}$/.test(id))
+        && new Set(ids).size === ids.length);
       checkDelivery(rows, snapshot, selected, active());
       return { snapshot, rows };
     }
@@ -150,8 +189,8 @@ async function reviewInitialReportReceipt(options) {
       const before = await inspect();
       const { snapshot, rows } = before;
       active();
-      const arrival = await readSignedReview(ARRIVAL, 'inbox', readReceipt, receiptKey, budget, active);
-      const receivedAt = matchArrival(arrival, snapshot, selected, rows[2].state.acceptedAt);
+      const arrival = await readSignedReview(resend ? RESEND_ARRIVAL : ARRIVAL, 'inbox', readReceipt, receiptKey, budget, active);
+      const receivedAt = matchArrival(arrival, snapshot, selected, rows[2].state.acceptedAt, resend);
       if (receivedAt !== null) {
         // The existing immutable-version reader owns its own WorkDrive read
         // budget. Never send it the private supporting packet or a new URL.
@@ -162,6 +201,10 @@ async function reviewInitialReportReceipt(options) {
       }
       active();
       requireProof(same(before, await inspect()));
+      if (resend) {
+        const fresh = await readSignedReview(RESEND_ARRIVAL, 'inbox-recheck', readReceipt, receiptKey, budget, active);
+        requireProof(same(fresh.approval, arrival.approval));
+      }
       await access('close');
       active();
       return Object.freeze({ inboxReceipt: receivedAt === null ? 'unknown' : 'verified', receivedAt,
@@ -177,4 +220,7 @@ async function reviewInitialReportReceipt(options) {
   }
 }
 
-module.exports = { reviewInitialReportReceipt };
+// The entry point fixes the permitted operation and signature purposes.
+const reviewInitialReportReceipt = options => reviewReportReceipt(options, false);
+const reviewConfirmedResendReceipt = options => reviewReportReceipt(options, true);
+module.exports = { reviewInitialReportReceipt, reviewConfirmedResendReceipt };

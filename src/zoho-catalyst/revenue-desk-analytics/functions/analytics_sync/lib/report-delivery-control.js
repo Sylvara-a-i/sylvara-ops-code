@@ -177,13 +177,23 @@ function createReportDeliveryControl({store,readSnapshot,authorize,readSummary,s
     if(!autoDeliveryEnabled)fail();const snapshot=await scope(dealId,actor,'initial',signal);
     if(expectedManifestSha256!==undefined && (!HASH.test(expectedManifestSha256)
       ||snapshot.report.manifestSha256!==expectedManifestSha256))fail();
+    async function recoverInitial(existing) {
+      await exact(existing,snapshot);
+      // A private correction can reuse both PDFs. Reconcile only the original
+      // claim, then withhold its status from a different terminal manifest.
+      const originalManifest=existing.state.snapshot.report.manifestSha256;
+      const outcome=await recover(existing,signal);
+      if(expectedManifestSha256!==undefined&&originalManifest!==expectedManifestSha256)fail();
+      return outcome;
+    }
     const key=initialDeliveryKey(snapshot);let row=await store.get(key,{signal});active(signal);
-    if(row){await exact(row,snapshot);return recover(row,signal);}
+    if(row)return recoverInitial(row);
     const at=now(), state={kind:'report_delivery_v1',mode:'initial',phase:'dispatch_started',
       claimToken:crypto.randomBytes(32).toString('hex'),snapshot,createdAt:at,confirmBy:at,
       inboxReceipt:'unknown',readReceipt:'unknown',followUp:'unknown'};
     active(signal);row=await store.insert(key,state,{signal});active(signal);
-    if(!row||!same(row.state,state)) {if(row){await exact(row,snapshot);return recover(row,signal);}fail();}
+    if(!row)fail();
+    if(!same(row.state,state))return recoverInitial(row);
     return dispatch(row,snapshot,signal,actor,'initial');
   },signal);}
   async function prepareResend({dealId,actor,signal}={}) {return bounded(async signal=>{

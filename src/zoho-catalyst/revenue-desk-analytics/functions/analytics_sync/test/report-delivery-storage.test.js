@@ -13,7 +13,8 @@ function fixture({versionId='version_a',versionNumber='1',bytes=Buffer.from('%PD
   accessApprovalDigest:sha('access'),retentionApprovalDigest:sha('retention'),contractQualificationDigest:sha('contract'),verifiedAt:at-1000,expiresAt:at+60000};
  const receipt={resourceId:'file_a',versionId,versionNumber,documentSha256:sha(bytes),parentId:'reports_a',status:'draft_generated_owner_review_required_delivery_not_authorized'};
  const ref={generationKey:generation,documentSha256:sha(bytes),privateReceiptKey:sha(`workdrive-draft-v1\0${generation}`),receiptSha256:sha(receipt)};
- const manifest={schemaVersion:1,initialDeliveryArtifact:'summary',supportingAvailability:'private',artifacts:{summary:ref,supporting:{generationKey:sha('supporting')}}};
+ const manifest={schemaVersion:1,initialDeliveryArtifact:'summary',supportingAvailability:'private',artifacts:{summary:ref,
+  supporting:{generationKey:sha('supporting'),documentSha256:sha('private packet')}}};
  const bundle={key:bundleKey,version:1,state:{kind:'report_bundle_v1',phase:'accepted',identity:{...b,configurationVersionId:'config_a'},manifest,manifestSha256:sha(manifest)}};
  const draft={key:ref.privateReceiptKey,version:1,state:{kind:'workdrive_draft_v1',phase:'verified',identity:{...binding,format:'pdf',generationKey:generation,documentSha256:sha(bytes),byteLength:bytes.length,filename:`free-test-${generation}.pdf`},receipt}};
  const rows=new Map([[bundleKey,bundle],[ref.privateReceiptKey,draft]]);
@@ -27,6 +28,16 @@ function fixture({versionId='version_a',versionNumber='1',bytes=Buffer.from('%PD
 }
 const held=promise=>assert.rejects(promise,error=>error.code==='REPORT_DELIVERY_STORAGE_HELD');
 test('reads only the accepted exact immutable summary and rechecks ledger',async()=>{const f=fixture();assert.deepEqual(await f.read(),f.bytes);assert.equal(f.downloads,1);assert.equal(f.reads,4);assert.equal('upload'in f.options.workdrive,false);});
+test('a stored pair must prove distinct document hashes before any WorkDrive download',async()=>{
+ for(const invalid of ['duplicate','missing','malformed']){
+  const f=fixture(),{manifest}=f.bundle.state;
+  const {summary,supporting}=manifest.artifacts;
+  if(invalid==='missing')delete supporting.documentSha256;
+  else supporting.documentSha256=invalid==='duplicate'?summary.documentSha256:'invalid';
+  f.snapshot.report.manifestSha256=f.bundle.state.manifestSha256=sha(manifest);
+  await held(f.read());assert.equal(f.reads,1);assert.equal(f.downloads,0);
+ }
+});
 test('raw WorkDrive version numbers retain the decimal through receipt selection and exact PDF download',async t=>{
  const {createWorkDriveClient}=require('../lib/workdrive-client');
  const apiOrigin='https://www.zohoapis.com',downloadOrigin='https://download.zoho.com';

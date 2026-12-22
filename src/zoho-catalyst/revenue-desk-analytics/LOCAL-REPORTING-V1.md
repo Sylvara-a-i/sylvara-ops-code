@@ -126,6 +126,16 @@ configuration, environment, engagement, source revision and attested call-rowset
 digest. The review cannot predate corrected call facts. Scope and reference hashes
 are private input and are not printed in the client document.
 
+The report checks the private request kind for each canonical call.
+An update about an existing job stays in the call history and the rowset
+digest, even if the broad classification is a potential job. Exclude that
+update from new-work counts and estimates. A review that still assigns it
+to a valued group must stop for reconciliation. The private summary and
+supporting packet count it once under existing work, omit it from new-job
+examples and preserve any urgency flag. The operator's original six totals
+still reconcile against Analytics. An existing customer can request new
+work. Never infer the request kind from customer type.
+
 The reviewer explicitly groups related qualifying calls. Matching phone numbers
 do not group calls; the module does not receive phone numbers. Every underlying
 call stays in the ledger, and a call cannot belong to two valued groups. Calls not
@@ -348,6 +358,20 @@ unique ReportRuns intent and conditional version fence to authorize one upload
 for an immutable generation key. It verifies the exact resource version and
 bytes before recording a receipt. An ambiguous upload is reconciled without
 blindly dispatching another upload, overwriting, deleting or sharing a document.
+
+For a two-file report, compare the customer summary and private supporting
+PDF by content before accepting the pair. Different file names and versions
+alone cannot establish that the documents differ. On identical bytes, keep
+the first file private and preserve both render claims for reconciliation.
+Reject a stored pair with missing, invalid or identical document hashes
+before returning a delivery snapshot or downloading either file.
+
+A correction to private evidence can change the manifest while both PDFs
+remain unchanged. Reconcile any uncertain send against its original claim.
+Keep the corrected edition on hold. Only a separate confirmed send can
+establish acceptance for that edition. Never transfer a prior inbox receipt
+or repeat the initial send.
+
 `create-durable-report-composition.js` shares the attempt budget, cancellation,
 source verification and durable retry state with that writer. Synthetic fixtures
 exercise repeated/concurrent attempts, exact-byte recovery and failure holds;
