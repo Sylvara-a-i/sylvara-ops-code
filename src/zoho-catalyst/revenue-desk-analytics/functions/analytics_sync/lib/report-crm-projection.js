@@ -1,7 +1,7 @@
 'use strict';
 const crypto=require('node:crypto');
 const {canonicalJson}=require('./facts');
-const {validateSnapshot,validState}=require('./report-delivery-control');
+const {validateSnapshot,validState,initialDeliveryKey}=require('./report-delivery-control');
 const {recipientVerificationCurrent}=require('./report-recipient-preflight');
 const HASH=/^[a-f0-9]{64}$/;
 const FIELDS=Object.freeze(['Test_Report_PDF_URL','Test_Report_Revision','Test_Report_Recipient_Email',
@@ -87,7 +87,7 @@ function createReportCrmProjectionWriter({store,readRecords,readProjection,autho
     ||url.username||url.password||link.manifestSha256!==snapshot.report.manifestSha256
     ||link.documentSha256!==snapshot.report.summary.documentSha256||!HASH.test(link.qualificationDigest||'')
     ||!Number.isSafeInteger(link.expiresAt)||link.expiresAt<=now())throw held();
-   const initialKey=sha(`report-initial-delivery-v1\0${snapshot.binding.deploymentId}`);
+   const initialKey=initialDeliveryKey(snapshot);
    const deliveryKey=deliveryOperationKey??initialKey;
    const delivery=await bounded(()=>store.get(deliveryKey,options));active();
    const status=deliveryStatus(delivery,snapshot,initialKey,deliveryOperationKey);

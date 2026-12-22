@@ -6,6 +6,10 @@ const ADDRESS=/^[^\s@<>;,]+@[^\s@<>;,]+\.[^\s@<>;,]+$/;
 const reference=value=>typeof value==='string'&&REF.test(value);
 const noRecipients=value=>value==null||(Array.isArray(value)&&value.length===0);
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex');
+const attachmentKeys = ({ operationKey }) => ({
+ claim: sha('report-crm-upload-v1\0' + operationKey),
+ receipt: sha('report-crm-upload-receipt-v1\0' + operationKey),
+});
 const NAME='7-Day Revenue Leak Test.pdf',MAX_PDF=2*1024*1024;
 const SEND_REJECTIONS=new Set(['NOT_ALLOWED','NO_PERMISSION','INVALID_DATA','MANDATORY_NOT_FOUND','FILE_SIZE_EXCEEDS','LIMIT_EXCEEDED','RECORD_LOCKED']);
 const {unsubscribed,recipientVerificationCurrent}=require('./report-recipient-preflight');
@@ -88,7 +92,6 @@ function createReportCrmSender({binding,store,authorizationProvider,fetchImpl=gl
   try{return await Promise.race([run(),deadline]);}catch{throw held(dispatched);}finally{clearTimeout(timer);controller.abort();
    x.signal.removeEventListener('abort',cancel);try{Promise.resolve(reader?.cancel()).catch(()=>{});}catch{}}
  }
- const keys=x=>({claim:sha('report-crm-upload-v1\0'+x.operationKey),receipt:sha('report-crm-upload-receipt-v1\0'+x.operationKey)});
  function matches(s,x){return s?.operationKey===x.operationKey&&s.documentSha256===x.snapshot.report.summary.documentSha256
   &&s.recipientVerificationDigest===x.snapshot.recipient.verificationDigest&&s.contactId===x.snapshot.binding.contactId
   &&s.senderDigest===sha(b.fromAddress)&&same(s.identity,Object.fromEntries(['clientId','deploymentId','periodStart','periodEnd'].map(k=>[k,x.snapshot.binding[k]])));}
@@ -116,7 +119,7 @@ function createReportCrmSender({binding,store,authorizationProvider,fetchImpl=gl
     if(email.to.some(t=>t.email===x.snapshot.recipient.address)
       &&email.status.some(s=>['bounced','blocked','unsubscribed'].includes(s.type.toLowerCase())))throw held();
    }
-   const k=keys(x),accepted=await store.get(k.receipt,{signal});active();
+   const k=attachmentKeys(x),accepted=await store.get(k.receipt,{signal});active();
    // An existing receipt/claim means this operation already entered transport;
    // recovery is read-only through lookupAcceptance, never another send.
    if(accepted||await store.get(k.claim,{signal})){active();throw held(true);}active();
@@ -152,7 +155,7 @@ function createReportCrmSender({binding,store,authorizationProvider,fetchImpl=gl
    &&noRecipients(email.cc)&&noRecipients(email.bcc);
  }
  async function lookupAcceptance(x){return attempt(x,'reconcile',async({active,request,signal})=>{
-  const k=keys(x),receipt=await store.get(k.receipt,{signal});active();if(!receipt)return null;
+  const k=attachmentKeys(x),receipt=await store.get(k.receipt,{signal});active();if(!receipt)return null;
   projection(receipt.state);if(receipt.state.phase!=='uploaded'||!matches(receipt.state,x))throw held();
   const indexes=new Set(),messages=new Set();let index,candidate,complete=false;
   for(let page=0;page<b.maxReconciliationPages;page++){
@@ -203,4 +206,4 @@ function createManagedReportCrmSender({app,binding,store,fetchImpl,now}={}){
  const {createConnectionAuthorizationProvider}=require('./connection-boundary');
  return createReportCrmSender({binding,store,fetchImpl,now,authorizationProvider:createConnectionAuthorizationProvider(app,binding.connectionReference,binding.timeoutMs)});
 }
-module.exports={createReportCrmSender,createManagedReportCrmSender,projection};
+module.exports={createReportCrmSender,createManagedReportCrmSender,projection,attachmentKeys};

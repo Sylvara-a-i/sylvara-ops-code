@@ -34,6 +34,20 @@ test('initial claim uses existing unique root; successors are insert-only and ex
  assert.equal((await f.make().get(key)).state.phase,'waiting');
  assert.ok(f.queries.every(q=>!q.includes('UPDATE')));
 });
+test('origin evidence is read-only, uses the same two queries and stays out of default reads', async () => {
+  const f = fixture(), original = await f.store.insert(key, state);
+  const successor = await f.store.compareAndSwap(original, { ...state, phase: 'waiting' });
+  const before = f.queries.length;
+  const evidence = await f.store.get(key, { includeOrigin: true });
+  assert.equal(f.queries.length - before, 2);
+  assert.deepEqual(evidence.origin, { rowId: original.rowId, state: original.state });
+  assert.equal(evidence.rowId, successor.rowId);
+  assert.ok(Object.isFrozen(evidence.origin.state));
+  await assert.rejects(f.store.compareAndSwap(evidence, { ...state, phase: 'verified' }), held);
+  assert.equal(f.writes.length, 2);
+  assert.ok(!Object.hasOwn(await f.store.get(key), 'origin'));
+});
+
 test('Catalyst star head query reads the successor without matching another operation',async()=>{
  const f=fixture(),root=await f.store.insert(key,state);
  const successor=await f.store.compareAndSwap(root,{...state,phase:'waiting'});

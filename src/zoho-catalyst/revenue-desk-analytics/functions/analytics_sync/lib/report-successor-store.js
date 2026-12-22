@@ -99,7 +99,11 @@ function createReportSuccessorStore({ app, environment, table = 'ReportRuns', ti
       || head.envelope.predecessor.digest !== previous.digest
       || (previous.version > 1 && previous.envelope.rootDigest !== root.digest)
       || (head.version === 2 && ordered.length !== 1)) fail();
-    return expose(head, root.digest);
+    const current = expose(head, root.digest);
+    // An evidence comparison can inspect the original state already read
+    // above. This separate read-only result cannot authorize a successor.
+    return options.includeOrigin === true
+      ? freeze({ ...current, origin: { rowId: root.rowId, state: root.state } }) : current;
   }
   async function append(key, version, state, predecessor, rootDigest, options) {
     const envelope = { storageRevision: REVISION, key, version, owner: crypto.randomBytes(16).toString('hex'),
