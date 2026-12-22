@@ -62,6 +62,8 @@ function fixture(retryOverride) {
     // The shared store imports the separate report writer's stream API.
     // This fixture measures JSON retries only. Reject any stream use.
     ['node:stream', { Readable: { from: forbidden } }],
+    // The store compares pilot receipts. Expose only its pure comparator.
+    ['node:util', Object.freeze({ isDeepStrictEqual: require('node:util').isDeepStrictEqual })],
     ['url', require('node:url')], ['util', require('node:util')],
     ['querystring', require('node:querystring')],
     [path.join(sdk, 'lib/apminsight.js'), { startTracker: forbidden }],
