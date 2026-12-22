@@ -6,6 +6,7 @@ const { check } = require('../sales-demo/ledger');
 const { bounded } = require('../launch-catch-handoff');
 const { hangup, progressTime, ringSeconds } = require('./twilio');
 const { requiredMedia } = require('./openai-protocol');
+const { HEX } = require('../sales-demo/visit-journal');
 
 // This private application handles one reviewed assignment. Configuration
 // selection happens outside the call, never from a SIP header or caller ID.
@@ -47,15 +48,25 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     return call;
   }
 
+  function workerOwner(binding, priorOwner) {
+    // Older assignments stored the worker separately. Never combine two
+    // formats. A co-located session has neither kind of split worker.
+    const embedded = binding && Object.hasOwn(binding, 'worker');
+    check(!embedded || priorOwner === null);
+    const owner = embedded ? binding.worker : priorOwner;
+    check((!embedded && owner === null) || (typeof owner === 'string' && HEX.test(owner)));
+    return owner;
+  }
+
   // One bounded read of the immutable owners for this control request.
   // Resolve keys from the sealed visit, never from an incoming session ID.
   async function liveOwner(phase) {
     const { callKey } = await recordedCall(false);
     const keys = [['parent', callKey], ['accept', callKey], ['live_worker', callKey]];
     if (phase) keys.push([phase, callKey]);
-    const [parent, binding, owner, proof] = await batch(keys);
+    const [parent, binding, priorOwner, proof] = await batch(keys);
     check(parent === permit);
-    return { callKey, binding, owner, proof };
+    return { callKey, binding, owner: workerOwner(binding, priorOwner), proof };
   }
 
   // A private tablet observation can corroborate a running Job only. It
@@ -319,7 +330,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     if (notAfter !== undefined) check(Number.isSafeInteger(notAfter) && at < notAfter && notAfter <= limit);
   }
 
-  async function match(incoming, signal) {
+  async function match(incoming, signal, instance) {
     check(incoming.mediaSecurity === requiredMedia);
     // admitted checks the parent together with the four consent receipts.
     const { parentSid, callKey } = await recordedCall(false);
@@ -328,9 +339,9 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     const ringing = () => guard.current(signal) - dial.at < ringSeconds * 1000;
     check(hints['x-sylvara-link'] === dial.link && hints['call-id']
       && incoming.createdAt >= Math.floor(dial.at / 1000) && ringing());
-    const [accepted, answered, initiated] = await batch(
-      ['accept', 'answered', 'child'].map(kind => [kind, callKey]));
-    check(accepted === null && answered === null);
+    const [accepted, answered, initiated, priorOwner] = await batch(
+      ['accept', 'answered', 'child', 'live_worker'].map(kind => [kind, callKey]));
+    check(accepted === null && answered === null && priorOwner === null);
     const child = initiated ?? await observe('child', callKey, signal);
     const available = child && (await Promise.all([live(parentSid, null, signal),
       live(child.sid, parentSid, signal, dial)])).every(Boolean);
@@ -348,6 +359,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     const event = seal('event', incoming.eventId);
     const binding = { callKey, session, sip, child: child.sid, release, webhook, event,
       mediaSecurity: incoming.mediaSecurity };
+    if (instance !== undefined) binding.worker = seal('live-worker', release, session, instance);
     // The reverse reservation prevents one project session or event from
     // authorizing another visit even after the worker process disappears.
     await journal.claimOffer(binding, signal);
@@ -408,8 +420,8 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     return hangup;
   }
 
-  return Object.freeze({ handle, original, liveOwner, inspectSettlement, admitted, match, authorizeAccept, open, active, observation, stop,
-    parentEnd, childEnd, parentClosed });
+  return Object.freeze({ handle, original, liveOwner, workerOwner, inspectSettlement, admitted, match, authorizeAccept,
+    open, active, observation, stop, parentEnd, childEnd, parentClosed });
 }
 
 module.exports = { createCarrier };

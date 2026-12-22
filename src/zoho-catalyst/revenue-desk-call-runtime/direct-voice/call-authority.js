@@ -44,13 +44,12 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
     check(payload.policyDigest === configured && !control.stopped());
     const incoming = signedPacket(payload, webhookSecret, guard.current(signal));
     check(incoming);
-    const binding = await carrier.match(incoming, signal);
+    // Bind the authenticated worker in the winning call receipt itself.
+    // match rechecks the live veto after independent insert readback.
+    const binding = await carrier.match(incoming, signal, payload.instance);
     if (!binding) return 'pending';
-    const { session, callKey } = binding;
-    const owner = journal.seal('live-worker', release, session, payload.instance);
-    check(await journal.claim('live_worker', callKey, owner, signal));
-    await carrier.active(callKey, signal);
-    check(!control.stopped());
+    check(binding.worker === journal.seal('live-worker', release, binding.session, payload.instance)
+      && !control.stopped());
     return 'ok';
   }
 

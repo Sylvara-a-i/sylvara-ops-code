@@ -9,6 +9,8 @@ const { createLiveHost } = require('./live-host');
 const { terminalFixture } = require('../sales-demo/terminal-fixture');
 const { takeAliasDispatch } = require('../sales-demo/notifications');
 const { directVisit } = require('./visit');
+const { createJournal } = require('./journal');
+const { createEffectRows } = require('../sales-demo/catalyst-effect-records');
 const { configuration, policyDigest } = require('./openai-protocol');
 const { fixture, NOW, parent, disputed, finalNumber } = require('./test-fixture');
 const { hostKeys, signingMaterial } = require('./wire-fixture');
@@ -196,6 +198,63 @@ test('the independent authority requires SRTP on the original event and the matc
   assert.equal(f.db.rows.size, before);
   assert.equal(await submit(f.incoming(), policyDigest(settings)), 'ok');
   assert.equal(state.requests.length, 0);
+});
+
+function workerRecord(f, instance) {
+  const { release, review } = directVisit(f.options);
+  const journal = createJournal({ effects: f.db.open(), keySecret: f.options.keySecret, release });
+  const callKey = 'call_' + journal.seal('carrier', review.account, parent);
+  const session = journal.seal('session', 'live_test');
+  const owner = journal.seal('live-worker', release, session, instance);
+  return { journal, callKey, owner };
+}
+
+test('the original offer and worker win one publication even if its acknowledgment is lost', async () => {
+  const { f, dial, run, settings, state } = split();
+  await dial();
+  const identity = { instance: 'a'.repeat(64), sessionId: 'live_test' };
+  const { journal, callKey, owner } = workerRecord(f, identity.instance);
+  const event = f.incoming();
+  const offer = { instance: identity.instance, policyDigest: policyDigest(settings),
+    headers: Object.fromEntries(event.headers), body: event.rawBody.toString('base64') };
+  const before = f.db.state.attempts.length;
+  f.db.state.lose = true;
+  assert.equal(await run('admission', offer), 'ok');
+  assert.equal(f.db.state.attempts.length - before, 4);
+  assert.ok((await journal.read('accept', callKey)).worker === owner);
+  assert.equal(await journal.read('live_worker', callKey), null);
+  assert.equal(await run('admission', { ...offer, instance: 'b'.repeat(64) }), 'held');
+  const observe = { ...identity, overdue: false };
+  assert.equal(await run('observe', observe), 'active');
+  assert.equal(await run('observe', { ...observe, instance: 'b'.repeat(64) }), 'held');
+  // Never arbitrate two different storage formats, even for the same worker.
+  assert.ok(await journal.claim('live_worker', callKey, owner));
+  assert.equal(await run('observe', observe), 'held');
+  assert.equal(state.requests.length, 0);
+});
+
+test('old separate ownership requires its original receipt and never permits a new admission', async () => {
+  const { f, dial, run, settings } = split();
+  await dial();
+  const identity = { instance: 'c'.repeat(64), sessionId: 'live_test', overdue: false };
+  const { journal, callKey, owner } = workerRecord(f, identity.instance);
+  assert.ok(await journal.claim('live_worker', callKey, owner));
+  const event = f.incoming();
+  const before = f.db.rows.size;
+  assert.equal(await run('admission', { instance: identity.instance, policyDigest: policyDigest(settings),
+    headers: Object.fromEntries(event.headers), body: event.rawBody.toString('base64') }), 'held');
+  assert.equal(f.db.rows.size, before);
+  assert.equal(await run('observe', identity), 'held');
+
+  const original = split();
+  await original.dial();
+  // The co-located fixture uses the original binding with no worker field.
+  assert.equal(await original.f.voice().incoming(original.f.incoming()), 'attached');
+  const prior = workerRecord(original.f, identity.instance);
+  assert.equal(await original.run('observe', identity), 'held');
+  assert.ok(await prior.journal.claim('live_worker', prior.callKey, prior.owner));
+  assert.equal(await original.run('observe', identity), 'active');
+  assert.equal(await original.run('observe', { ...identity, instance: 'd'.repeat(64) }), 'held');
 });
 
 test('an already answered child cannot authorize a new Live acceptance even with a stale ringing read', async () => {
@@ -416,14 +475,7 @@ test('a signed carrier hangup and closed readback cannot excuse missing final Li
   assert.equal(state.messages.length, 0);
 });
 
-test('a single pre-armed private Job settles the split visit without polling the tablet or granting a command key', async () => {
-  const { f, state, render, incoming, dial, screen } = split();
-  const { invoke, reads, worker } = privateJob(f);
-  const pending = invoke();
-  await pause(100);
-  assert.equal(await invoke(), 'held');
-  assert.deepEqual(worker.state.reads, ['77']);
-  assert.equal(state.messages.length, 0);
+async function finishSplit({ f, state, render, incoming, dial, screen }) {
   await dial();
   await incoming(render());
   await screen();
@@ -434,6 +486,49 @@ test('a single pre-armed private Job settles the split visit without polling the
   state.at = NOW + 32000;
   await f.hangup();
   assert.equal(await f.close(), 'closed');
+}
+
+test('conflicting ownership arriving after the last command holds both the request and any later send', async () => {
+  for (const stored of [false, true]) {
+    const visit = split();
+    await finishSplit(visit);
+    const { f, actions } = visit;
+    const { instance } = actions.find(row => row.action === 'attach').payload;
+    const { journal, callKey, owner } = workerRecord(f, instance);
+    if (stored) assert.equal(await f.voice().settle(), 'stored');
+    assert.ok(await journal.claim('live_worker', callKey, owner));
+    assert.equal(await f.voice().settle(), 'held');
+    assert.equal(await f.dispatch(), 'held');
+    assert.equal(f.count('request'), stored ? 1 : 0);
+    assert.equal(f.count('notification'), 0);
+    assert.equal(f.state.messages.length, 0);
+  }
+});
+
+test('neither missing split command can be replaced by the session or carrier result', async () => {
+  for (const phase of ['live_accept', 'live_attached']) {
+    const visit = split();
+    await finishSplit(visit);
+    const { f, actions } = visit;
+    const { journal, callKey } = workerRecord(f, actions.find(row => row.action === 'attach').payload.instance);
+    const { callOperation } = createEffectRows(f.options.keySecret);
+    const key = 'call_' + journal.seal('journal', phase, callKey);
+    assert.ok(f.db.rows.delete(callOperation(f.db.open().projectId, 'progress/direct_event', key)));
+    assert.equal(await f.voice().settle(), 'held');
+    assert.equal(f.count('request') + f.count('notification'), 0);
+  }
+});
+
+test('a single pre-armed private Job settles the split visit without polling the tablet or granting a command key', async () => {
+  const visit = split();
+  const { f, state } = visit;
+  const { invoke, reads, worker } = privateJob(f);
+  const pending = invoke();
+  await pause(100);
+  assert.equal(await invoke(), 'held');
+  assert.deepEqual(worker.state.reads, ['77']);
+  assert.equal(state.messages.length, 0);
+  await finishSplit(visit);
   assert.equal(await pending, 'accepted');
   assert.deepEqual(reads, ['GET', 'GET']);
   assert.deepEqual(worker.state.reads, Array(5).fill('77'));

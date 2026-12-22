@@ -91,6 +91,13 @@ If the platform cannot preserve these, leave the route disabled.
   within the original ring window and prove the selected policy before
   screening can release the caller. Connection loss requires containment.
   A replacement process cannot take over an existing session.
+  The final offer reservation now contains the worker identity. Its
+  independent readback precedes the last Stop check. A separate owner is
+  valid only for an earlier binding without an embedded owner. Hold a
+  partial or mixed pair. Settlement and delivery also require the original
+  accept and attach receipts for that same worker. Drain and reconcile the
+  original visit before changing versions. Never add a missing owner to
+  recover a call.
 - Use the [dedicated direct Job](../sales-demo/direct-delivery.md#private-development-packages)
   for a separately approved Development test. It shares the
   [settlement logic](terminal-job.js) with the existing library adapter.

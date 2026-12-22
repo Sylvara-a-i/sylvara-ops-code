@@ -186,9 +186,15 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     check(answered.at < sipEnd && Math.abs(sipEnd - answered.at - ended.seconds * 1000) <= 2000
       && sipEnd - hangup.at <= 2000 && (bridged !== null || hangup.at <= sipEnd));
     await carrier.open(callKey, signal);
-    const [revision, tool] = await batch([['revision/' + final.revision, callKey], ['tool', final.event]]);
+    // Both remote commands must still belong to the exact worker. For a
+    // co-located call, all three split-only records must remain absent.
+    const [revision, tool, priorOwner, acceptedBy, attachedBy] = await batch([
+      ['revision/' + final.revision, callKey], ['tool', final.event],
+      ['live_worker', callKey], ['live_accept', callKey], ['live_attached', callKey],
+    ]);
+    const worker = carrier.workerOwner(binding, priorOwner);
     check(revision?.terminal === true && revision.session === session && revision.event === final.event
-      && tool === callKey);
+      && tool === callKey && acceptedBy === worker && attachedBy === worker);
 
     // A model's boolean cannot certify the final spoken digits. The private
     // reader must independently bind the corrected callback and observed
@@ -235,6 +241,8 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       ['event', binding.event, session], ['revision/' + final.revision, callKey, revision],
       ['tool', final.event, callKey], ['parent_end', callKey, hangup],
       ['child_end', callKey, childEnd],
+      ['live_worker', callKey, priorOwner], ['live_accept', callKey, acceptedBy],
+      ['live_attached', callKey, attachedBy],
       ['request', operationKey, intent],
     ];
     inspections.set(row, { target, admission, confirmation: structuredClone(observed), keys, events, owners });
