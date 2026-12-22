@@ -505,7 +505,8 @@ in that host's review request.
    After the last signed reply, reread the verified attempt. A new
    archive run or a changed or expired decision withholds all bytes.
 3. Call the returned function with no arguments. Budget 15 seconds,
-   three signed decisions, 12 successor queries and six WorkDrive reads.
+   three signed decisions, 12 successor queries and seven WorkDrive reads.
+   Match the unique version ID and version number again after the download.
    It returns only the verified PDF bytes. Keep them in the authenticated
    review session. Never log, cache or forward them. A failed read
    leaves the archive intact. Check the same manifest after a cold start,
@@ -582,7 +583,8 @@ bounded attempt have been independently approved.
    version download and distinct PDF digest. Confirm the supporting file
    stays in the original archive. The 25-call offline case used 218 source
    reads, 18 Analytics reads, 16 WorkDrive reads, one upload and seven
-   successor writes. Preserve the 40-query and 120-second ceilings.
+   successor writes. The current reader needs one additional version lookup.
+   Preserve the 40-query and 120-second ceilings.
 4. Repeat offline with revoked approval, a superseded archive, a moved
    folder and a lost upload reply. On uncertainty disconnect the caller,
    preserve both folders and claims, then reconcile the exact version
@@ -618,7 +620,7 @@ qualified. The browser has no document selector.
   `summary`, the same owner's `recipientSha256`, exact `output` and the
   independently approved publication `destination`. Recheck original
   owner access on each stage. The 15-second reader window allows six
-  signed decisions, 16 successor queries and six WorkDrive reads.
+  signed decisions, 16 successor queries and seven WorkDrive reads.
 - After a cold restart, compare the PDF digest with the published output.
   Confirm that only its immutable version was downloaded. Verify an empty
   403 for a withdrawn decision, moved folder, superseded attempt or

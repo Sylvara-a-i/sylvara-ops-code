@@ -10,6 +10,8 @@ const ARCHIVE = 'telnyx-development-review-archive-v1';
 const PICKUP = 'telnyx-development-owner-summary-v1';
 const PUBLICATION = 'telnyx-development-publish-summary-v1';
 const PUBLISHED_PICKUP = 'telnyx-development-published-summary-pickup-v1';
+// Two parent, file and version reads around the single immutable download.
+const VERSION_READS = 7;
 const exact = (value, keys) => value && Object.getPrototypeOf(value) === Object.prototype
   && Object.keys(value).sort().join(',') === keys;
 
@@ -182,7 +184,7 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
   // attempt reads and both approvals, with no extra WorkDrive requests.
   const published=archive?.published;
   const budget=createReportAttemptBudget({signal,timeoutMs,now:accessClock,limits:{...REPORT_ATTEMPT_MAXIMUMS,
-   analytics_read:0,source_read:published?6:archive?3:0,checkpoint_write:0,workdrive_read:6,workdrive_write:0,
+   analytics_read:0,source_read:published?6:archive?3:0,checkpoint_write:0,workdrive_read:VERSION_READS,workdrive_write:0,
    report_run_read:published?16:archive?12:8,report_run_write:0}});
   const options={signal:budget.signal,budget};
   const active=()=>budget.assertActive();
@@ -255,10 +257,17 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
    if(meta?.id!==r.resourceId||meta.isFolder!==false||meta.parentId!==binding.parentId
     ||meta.organizationId!==binding.organizationId||meta.teamFolderId!==binding.teamFolderId
     ||meta.sizeBytes!==i.byteLength||meta.name!==i.filename)held();
-   const versions=await workdrive.listVersions(r.resourceId,options);active();
-   const selected=Array.isArray(versions)?versions.filter(v=>v.resourceId===r.resourceId&&v.versionId===r.versionId
-    &&v.versionNumber===r.versionNumber&&v.sizeBytes===i.byteLength):[];
-   if(selected.length!==1)held();
+   async function verifyVersion(){
+    const versions=await workdrive.listVersions(r.resourceId,options);active();
+    // A conflicting row can claim either selector. Compare text for collisions
+    // without rounding large IDs or removing decimal zeros from version numbers.
+    const candidates=Array.isArray(versions)?versions.filter(v=>String(v.versionId)===String(r.versionId)
+     ||String(v.versionNumber)===String(r.versionNumber)):[];
+    const [selected]=candidates;
+    if(candidates.length!==1||selected.resourceId!==r.resourceId||selected.versionId!==r.versionId
+     ||selected.versionNumber!==r.versionNumber||selected.sizeBytes!==i.byteLength)held();
+   }
+   await verifyVersion();active();
    if(archive&&canonicalJson(await archive.approval('download',budget))!==canonicalJson(binding))held();
    active();
    const downloaded=await workdrive.downloadVersion(r.resourceId,{versionId:r.versionId,versionNumber:r.versionNumber},options);active();
@@ -267,10 +276,14 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
    const bytes=Buffer.from(downloaded);
    if(bytes.subarray(0,5).toString()!=='%PDF-'||digest(bytes)!==ref.documentSha256)held();
    const after=await workdrive.getMetadata(r.resourceId,options);active();
+   if(canonicalJson(meta)!==canonicalJson(after))held();
    const finalParent=await workdrive.getMetadata(binding.parentId,options);active();
    if(canonicalJson(parent)!==canonicalJson(finalParent))held();
+   // WorkDrive downloads by number. Identical bytes cannot establish that
+   // the number still names the approved immutable version.
+   await verifyVersion();active();
    const freshBinding=archive?binding:await readDestinationBinding(i.scope,options);active();
-   if(canonicalJson(meta)!==canonicalJson(after)||!validBinding(freshBinding)||canonicalJson(binding)!==canonicalJson(freshBinding))held();
+   if(!validBinding(freshBinding)||canonicalJson(binding)!==canonicalJson(freshBinding))held();
    const finalDraft=await runs.get(ref.privateReceiptKey,options);active();
    const finalBundle=await runs.get(report.generationKey,options);active();
    if(canonicalJson(finalDraft)!==canonicalJson(draft)||canonicalJson(finalBundle)!==canonicalJson(bundle))held();
@@ -294,4 +307,4 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
  };
 }
 module.exports={createReportDeliveryStorageReader,createArchiveOwnerSummaryReader,readSignedReview,publicationDigest,
- ARCHIVE,PICKUP,PUBLICATION};
+ ARCHIVE,PICKUP,PUBLICATION,VERSION_READS};
