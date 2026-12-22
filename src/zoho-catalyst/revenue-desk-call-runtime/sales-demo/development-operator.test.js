@@ -1379,7 +1379,7 @@ test('only an unambiguous direct waiting record can indicate that a call arrived
     s.readResult.requireCurrent = () => {};
     const page = await s.visit('/request');
     assert.match(page.body, /Request verification on hold/);
-    assert.doesNotMatch(page.body, /Call received|voice service|Slow drain|Check for request/);
+    assert.doesNotMatch(page.body, /Call received|voice service|Slow drain|Check for request|Voice check passed/);
     assert.match(page.body, /Stop visit/);
   }
   await held(started, false);
@@ -1388,7 +1388,8 @@ test('only an unambiguous direct waiting record can indicate that a call arrived
     { ...s.result, callStarted: true }, { ...started, delivery: s.result.delivery },
     { ...started, pendingHangupAt: s.time }, { ...started, hangupAt: s.time },
     { ...started, pendingEnd: 'end_reported' }, { ...started, pendingEnd: 'outcome_review' },
-    { ...started, callDisposition: 'declined' },
+    { ...started, callDisposition: 'declined' }, { ...started, phonePrompt: 'ready' },
+    { ...started, phonePrompt: 'wait' },
   ]) await held(result, true);
   s.readResult = () => s.waiting;
   assert.doesNotMatch((await s.visit('/request')).body, /Call received|voice service|redial/i);

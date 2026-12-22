@@ -153,6 +153,62 @@ To revert, suspend the release, contain outstanding calls, revoke the
 archive grant and use a separately reviewed release without text capture.
 Never substitute old media under the new version.
 
+## Optional handset check for one fictional call
+
+Use the split host in `qualification` only. Keep ordinary calls and the
+opening consent choice unchanged. The second key supplies independent
+evidence of an action on the phone. Neither a key nor a completed AI
+response proves that words reached the speaker.
+
+1. Before linking, privately prepare two reserved fictional callbacks with
+   one of the last two digits different. Use [prepareHandsetCheck](handset.js) with the
+   protected key, selection revision and both numbers in order. The fifth
+   argument defaults to `independent`. Choose `hold` only for a separately
+   approved phone check with unmeasured, nonbillable usage. Bind the two
+   commitments and timing decision as `carrier.handset` and the matching review.
+   Require the same `handset` and `handsetApproved: true` on the current
+   grant. Pin the two host policies together. Keep both answers out of the
+   model instructions, operational receipts and logs.
+2. Confirm the approved notice, affirmative choice, signed carrier screen,
+   Live start and current owner. Review both instruction sets for a complete
+   unconfirmed intake at revision one and an unconfirmed correction at
+   revision two. After the corrected draft is accepted, read the corrected
+   callback, service address and action back to the participant.
+3. Only after hearing the full correct readback, the participant presses
+   **2** once and then **says** they agree. The
+   [inbound SIP event](https://developers.openai.com/api/reference/resources/live/sideband-websocket.md#transport.dtmf.received)
+   goes only to the sideband. It does not prompt the model to continue.
+   Require the spoken answer before the terminal third revision. Keep the
+   entire corrected intake identical except for the confirmation flag.
+   End on withdrawal, ambiguity or a mismatch. No office action follows.
+4. Supply the same reviewed `readConfirmation(target, signal)` in the
+   private authority, probe and operator display. Return no rows for
+   missing evidence and at most one row with the original target fields,
+   the independently chosen `callbackNumber` and the following evidence.
+   For independent timing the target names the call, session and admission.
+   Require `status` of `media_observed` and independently observed
+   `connectedAtMs` and `closedAtMs`. For a timing hold the target contains
+   only `release` and the selection `revision`. Return `status` of
+   `callback_preselected` from a private record fixed before linking.
+   Never fill in future call keys or times. The worker verifies the
+   original call, session and admission separately. Never switch modes
+   on a missed read. Both require the draft chain, acknowledgment, unchanged final,
+   verified Live close and both original carrier records.
+   A hold requires the final before either carrier end second. The request
+   can be checked privately. Usage stays held and nonbillable, with no AI
+   duration. Keep rounded supplier totals for cost reconciliation only.
+5. Record the participant's observation before showing the tablet. Compare
+   the corrected request and independently confirm the outcome of any text
+   review. A premature caption can suppress the whole review. A stored
+   request cannot clear a missing, incomplete or disputed observation.
+
+Run `node --test handset.test.js conversation-archive.test.js direct-settle-entry.test.js`.
+Before use, verify [SIP keypad transport](https://www.twilio.com/docs/voice/api/sip-interface),
+the approved timing mode, scripts, available time and containment on the
+actual route within separate authority. On failure, stop admissions, verify
+both disconnects and reconcile the original visit. Revert both hosts to the
+previous reviewed release. Never carry an acknowledgment into another call.
+
 ## Provider references
 
 Checked 2026-12-22 against the [SIP guide](https://developers.openai.com/api/docs/guides/voice-sip),

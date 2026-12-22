@@ -111,7 +111,8 @@ function policyDigest({ policy, project, expiresAt, maxCallSeconds, link, releas
   try {
     return createHmac('sha256', key).update('direct-voice/live-policy/2\0')
       .update(JSON.stringify([release, link.url, requiredMedia, project, expiresAt, maxCallSeconds, configuration(policy),
-        ...(policy.captureTranscript === true ? ['fictional_qa'] : [])]))
+        ...(policy.captureTranscript === true ? ['fictional_qa'] : []),
+        ...(policy.handsetCheck === true ? ['handset_qa'] : [])]))
       .digest('hex');
   } finally { key.fill(0); }
 }

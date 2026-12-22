@@ -13,6 +13,10 @@ const { fixture } = require('../direct-voice/test-fixture');
 // the operator's browser session and legacy journal SDK are simulated here.
 function tablet(mode = 'alias', saved, manualReview = false, assignment) {
   const f = assignment?.f ?? fixture('a', undefined, { mode });
+  return tabletForCall(f, { saved, manualReview, assignment });
+}
+
+function tabletForCall(f, { saved, manualReview = false, assignment } = {}) {
   const { scope, delivery, db, state } = f;
   const { projectId, operator } = scope;
   const { plan } = deliveryVisit(delivery);
@@ -21,6 +25,10 @@ function tablet(mode = 'alias', saved, manualReview = false, assignment) {
     { ROWID: '2', ...linkFor(scope, plan, delivery.keySecret) },
   ];
   const target = { ...delivery, effects: db.alias(false) };
+  if (delivery.mode === 'qualification') {
+    delete target.mailFrom;
+    delete target.qaMailbox;
+  }
   if (manualReview) {
     const select = target.reader.zcql;
     target.reader.zcql = () => ({ executeZCQLQuery(sql) {
@@ -109,4 +117,4 @@ function tablet(mode = 'alias', saved, manualReview = false, assignment) {
   return { f, state, target, user, rows, lookups, host, transport, open, scopes, visitOwner };
 }
 
-module.exports = { tablet };
+module.exports = { tablet, tabletForCall };

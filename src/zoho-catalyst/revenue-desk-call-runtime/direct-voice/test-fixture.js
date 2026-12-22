@@ -24,7 +24,7 @@ const originalParent = 'CA' + '1'.repeat(32);
 
 function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias', secondLine = false, started, ingress,
   material = signingMaterial(), laterVisit = 0, previous, deferAnswer = false, parentBudgetSeconds, applyParentLimit,
-  keypadCue, conversation } = {}) {
+  keypadCue, conversation, handset = false, timing } = {}) {
   const source = company(id);
   const { route } = source;
   if (conversation) route.noticeVersion = conversation.noticeVersion;
@@ -69,6 +69,7 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
   const { revision, visit: recorded } = visitRecord(start, operator, now);
   assert.deepEqual(recorded, visit);
   const selector = { operator, revision, projectId: '101' };
+  if (handset) carrier.handset = require('./handset').prepareHandsetCheck(keySecret, revision, disputed, finalNumber, timing);
   const scope = { ...selector, visit };
   const settings = { source, selected, selector, keySecret, carrier, policy, mode };
   const { plan, release, review } = directVisit(settings);
@@ -116,6 +117,14 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
       recordingDisabled: true, internalOnly: true, ...state.grant }] : [],
     readConfirmation: target => [{ ...target, status: 'final_confirmed', revision: 2, callbackNumber: finalNumber,
       connectedAtMs: base + 12500, closedAtMs: base + 31500, confirmedAt: base + 21000, ...state.confirmed }] };
+  if (handset) {
+    Object.assign(state.grant, { handset: carrier.handset, handsetApproved: true });
+    const observation = timing === 'hold' ? { status: 'callback_preselected' }
+      : { status: 'media_observed', connectedAtMs: base + 12500, closedAtMs: base + 31500 };
+    options.readConfirmation = target => state.missing ? [] : [
+      { ...target, ...observation, callbackNumber: finalNumber, ...state.confirmed },
+    ];
+  }
   const privateOptions = () => ({ ...options, effects: db.open(), webhookSecret });
   function voiceOptions(change = {}) {
     return { ...privateOptions(),

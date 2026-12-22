@@ -62,7 +62,15 @@ function split(f = fixture(), mounted) {
     const sip = JSON.parse(f.incoming().rawBody).data.sip_headers.find(h => h.name === 'Call-ID').value;
     assert.equal(await carrier('screen', { SipCallId: sip }), '<Response></Response>');
   }
-  return { f, state, actions, settings, run, render, authority, incoming, carrier, dial, screen };
+  async function finishCarrier() {
+    state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '32' };
+    state.child = { ...state.completed, duration: '20' };
+    await carrier('closed', { CallStatus: 'completed', CallDuration: '32' });
+    await carrier('exit', { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
+      DialSipCallId: 'leg@example.invalid', DialBridged: 'true' });
+    await carrier('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
+  }
+  return { f, state, actions, settings, run, render, authority, incoming, carrier, dial, screen, finishCarrier };
 }
 
 module.exports = { split };

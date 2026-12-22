@@ -87,7 +87,7 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
     if (action === 'admission') return admit(payload, signal);
     const session = journal.seal('session', token(sessionId));
     const phase = action === 'attach' ? 'live_accept'
-      : ['ready', 'reply', 'tool', 'terminal', 'reviewReady', 'review'].includes(action) ? 'live_attached' : null;
+      : ['ready', 'reply', 'tool', 'handset', 'terminal', 'reviewReady', 'review'].includes(action) ? 'live_attached' : null;
     // Read the monitor's closure evidence with the original worker. The
     // approval and Stop checks below still follow this single observation.
     const stages = action === 'observe'
@@ -111,10 +111,19 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
       return await control.stop() === 'restoration_pending' ? 'stop' : 'held';
     }
     if (action === 'observe') {
-      exact(payload, [...names, 'overdue']);
+      const echo = payload.screenSeen === true;
+      exact(payload, [...names, 'overdue', ...(echo ? ['screenSeen'] : [])]);
+      if (echo) check(conversation && visit.review.handset && !payload.overdue);
       check(typeof payload.overdue === 'boolean');
       const status = await control.observe(binding, payload.overdue, signal, receipts);
-      if (conversation && status === 'active' && receipts.at(-1)?.session === session) return 'screened';
+      const screened = conversation && receipts.at(-1)?.session === session;
+      if (echo && status === 'active') {
+        check(screened && !control.stopped());
+        const at = await carrier.active(callKey, signal, { ...command, attached: true });
+        check(at >= receipts.at(-1).at);
+        check(await journal.claim('speech_ready', callKey, { session, owner, at }, signal));
+      }
+      if (screened && status === 'active') return 'screened';
       return status;
     }
     const [proof] = receipts;
@@ -147,6 +156,11 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
       const args = toolArguments({ name, status: 'completed', arguments: JSON.stringify(payload.args) });
       check(await allow('tool') && await handlers.onTool({
         eventId: token(eventId), callId: token(callId), name, args, signal }));
+    } else if (action === 'handset') {
+      exact(payload, [...names, 'eventId']);
+      check(visit.review.handset && !control.stopped() && await allow('tool')
+        && await handlers.onHandset({ eventId: token(payload.eventId), signal }));
+      check(!control.stopped());
     } else if (action === 'reviewReady') {
       exact(payload, [...names, 'eventId']);
       check(conversation && !control.stopped());

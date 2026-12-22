@@ -151,7 +151,7 @@ DIRECT_COMMON = COMMON | VISIT_SOURCES | {
         "receipt-budget", "telnyx-intake", "telnyx-progress", "telnyx-watchdog", "telnyx-wire",
     )),
     *(f"direct-voice/{name}.js" for name in (
-        "business-policy", "carrier", "intake", "journal",
+        "business-policy", "carrier", "handset", "intake", "journal",
         "openai-protocol", "twilio", "visit-context", "visit",
     )),
 }

@@ -165,6 +165,17 @@ operator build only after reconciling pending actions.
    the practice journal to resume. Reconcile the original before reuse.
 3. Verify a signed **Link approved test line** once. Read the private
    purpose on Request. A phone-only visit cannot send a notification.
+   For the optional [private handset check](../direct-voice/openai-session.md#optional-handset-check-for-one-fictional-call)
+   with text review, wait for the voice check on the original private
+   Request screen. After the opening choice, use **Check voice status**
+   if it appears. This rereads the same protected result. The cue to start
+   requires the screened session's own host to acknowledge that it saw
+   the carrier screen before any caller captions. A screened greeting
+   can precede this cue. It cannot verify playback.
+   If the cue never appears, end the check. Never redial on this visit.
+   Verify that Clean display never shows these instructions. After the
+   test, independently check the expected correction and the review copy.
+   Usage on an unmeasured qualification stays held and nonbillable.
    A delivery test can attempt the original authorized notification.
    Both use the same scheduler target. Confirm the approved
    [Job build](direct-delivery.md#private-development-packages), the single

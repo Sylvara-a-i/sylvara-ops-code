@@ -7,6 +7,7 @@ const { check } = require('../sales-demo/ledger');
 const { exact } = require('../sales-demo/evidence');
 const { intake } = require('../sales-demo/telnyx-intake');
 const { requiredMedia } = require('./openai-protocol');
+const { createHandsetWitness } = require('./handset');
 
 // A single in-process Job can hand the *expected* observations to its
 // private sender. Neither the scheduler ID nor a serialized row can do so.
@@ -15,9 +16,14 @@ const jobRequests = new WeakMap();
 
 // Admit only the reviewed observation before taking even an in-memory
 // copy. Neither provider diagnostics nor a transcript belong to this Job.
-function confirmation(row, final) {
-  const fields = ['callKey', 'sessionKey', 'admissionKey', 'status', 'revision', 'callbackNumber',
-    'connectedAtMs', 'closedAtMs', 'confirmedAt'];
+function confirmation(row, final, holdUsage) {
+  const fields = ['callKey', 'sessionKey', 'admissionKey', 'status', 'revision', 'callbackNumber', 'confirmedAt'];
+  if (holdUsage) {
+    exact(row, fields);
+    check(row.status === 'handset_acknowledged');
+    return row;
+  }
+  fields.push('connectedAtMs', 'closedAtMs');
   if (Object.hasOwn(row, 'finalIntake')) {
     check(same(row.finalIntake, final.facts));
     fields.push('finalIntake');
@@ -30,13 +36,17 @@ function confirmation(row, final) {
 // Carrier delivery, Live closure and independent callback confirmation can
 // arrive in any order. Reconstruct from the original append-only observations
 // so another worker never needs a transcript or an in-memory "latest call".
-function createIntake({ visit, journal, guard, carrier, effects, keySecret, readConfirmation, timeoutMs }) {
+function createIntake({ visit, journal, guard, carrier, effects, keySecret, readConfirmation: reader, timeoutMs }) {
   const { plan, release, maxCallSeconds } = visit;
   const { read, batch, record, claim, seal } = journal;
   const inspections = new WeakMap();
   const { route } = plan;
   const operationKey = launchOperationKey(keySecret, route.binding, route.journeyId);
-  check(typeof readConfirmation === 'function');
+  check(typeof reader === 'function');
+  const handset = visit.review.handset
+    ? createHandsetWitness({ visit, journal, keySecret, carrier, readObservation: reader }) : null;
+  const readConfirmation = handset ? handset.read : reader;
+  const holdUsage = handset?.holdUsage === true;
 
   async function owner(binding, requireScreen = false) {
     const { session, callKey, webhook, event } = binding;
@@ -94,7 +104,8 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       check(name === 'submit_intake' && revision <= 32);
       const keys = [['final', callKey]];
       if (revision > 1) keys.push(['revision/' + (revision - 1), callKey]);
-      const [final, previous] = await batch(keys);
+      if (handset && terminal) keys.push(['handset', callKey]);
+      const [final, previous, mark] = await batch(keys);
       check(final === null);
       if (revision > 1) check(previous?.session === session && previous.terminal === false);
       // Never persist an unconfirmed or superseded callback in a draft.
@@ -103,8 +114,15 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       const facts = terminal ? intake(plan, args) : null;
       const { at, ended } = await carrier.observation(callKey, signal);
       check(terminal || !ended);
+      // A private handset run cannot release an unacknowledged draft or
+      // treat a late tool as evidence of what the participant confirmed.
+      const confirmation = handset ? handset.submission(args, previous, session) : {};
+      if (handset && terminal) {
+        confirmation.handset = handset.marked(mark, session, previous);
+        check(!ended && mark.confirmedAt < at);
+      }
       check(await claim('tool', event, callKey, signal));
-      check(await claim('revision/' + revision, callKey, { session, terminal, event }, signal));
+      check(await claim('revision/' + revision, callKey, { session, terminal, event, ...confirmation }, signal));
       if (terminal) {
         check(await claim('final', callKey, { session, revision, event, at, ended, facts }, signal));
       }
@@ -117,7 +135,14 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
         reason, supplierSeconds: usageSeconds, verified, backendTokens }, signal);
       return true;
     }
-    return Object.freeze({ authorize, onTool, onTerminal });
+
+    async function onHandset({ eventId, signal }) {
+      check(handset && command);
+      await handset.acknowledge(command, eventId, signal);
+      return true;
+    }
+
+    return Object.freeze({ authorize, onTool, onTerminal, ...(handset && { onHandset }) });
   }
 
   function requestRecord(target, final, terminal, ended, hangup, usage, confirmedAt) {
@@ -127,7 +152,7 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     const { issue, serviceAddress, callbackNumber } = final.facts;
     const payloadDigest = intakeDigest(keySecret, { issue, serviceAddress, callbackNumber }, evidenceKey);
     return Object.freeze({ operationKey, callKey: target.callKey, evidenceKey, payloadDigest, report,
-      hangupAt: Math.max(hangup.at, usage.closedAtMs) });
+      hangupAt: holdUsage ? hangup.at : Math.max(hangup.at, usage.closedAtMs) });
   }
 
   // Private retirement only. Reconstruct the original sealed request from
@@ -147,7 +172,10 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       && terminal?.session === session && terminal.verified === true && terminal.reason === 'remote_hangup'
       && final?.session === session && dial?.admission.callKey === callKey && Number.isSafeInteger(intent?.confirmedAt));
     const childEnd = await carrier.childEnd(call, end, dial, signal, false);
-    check(Math.max(hangup.at, childEnd.at, intent.usage.closedAtMs) + 1000 <= opensAt);
+    if (holdUsage) check(intent.usage.status === 'held' && intent.usage.billable === false);
+    const retiredAt = holdUsage ? Math.max(hangup.at, childEnd.at)
+      : Math.max(hangup.at, childEnd.at, intent.usage.closedAtMs);
+    check(retiredAt + 1000 <= opensAt);
     if (bridged === null) check(hangup.at <= childEnd.at);
     else check(bridged.session === session && bridged.child === child);
     const target = { callKey, sessionKey: session, admissionKey: dial.admission.admissionKey };
@@ -204,43 +232,52 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       && tool === callKey && acceptedBy === worker && attachedBy === worker);
 
     // A model's boolean cannot certify the final spoken digits. The private
-    // reader must independently bind the corrected callback and observed
-    // media interval. Never infer customer minutes from rounded leg totals.
+    // reader must independently bind the correction. Only the preapproved
+    // fictional handset check can hold usage apart from the test request.
     const target = Object.freeze({ callKey, sessionKey: session, admissionKey: admission.admissionKey });
     const confirmations = await bounded(() => readConfirmation(target, signal), timeoutMs);
     const now = await carrier.open(callKey, signal);
     check(Array.isArray(confirmations) && confirmations.length === 1);
-    const observed = confirmation(confirmations[0], final);
+    const observed = confirmation(confirmations[0], final, holdUsage);
     if (expectedConfirmation !== undefined) check(same(observed, expectedConfirmation));
     const { connectedAtMs, closedAtMs, confirmedAt, callbackNumber } = observed;
-    // Either carrier leg can end first. Its whole-second timestamp allows
-    // confirmation within that second, never in the next one.
-    const disconnectedBy = Math.min(closedAtMs, sipEnd + 1000, hangup.at + 1000);
     check(observed.callKey === callKey
       && observed.sessionKey === session && observed.admissionKey === target.admissionKey
       && observed.revision === final.revision && callbackNumber === final.facts.callbackNumber
-      && [connectedAtMs, closedAtMs, confirmedAt].every(Number.isSafeInteger)
-      && connectedAtMs >= screen.at && connectedAtMs <= confirmedAt && confirmedAt <= final.at
-      && confirmedAt < disconnectedBy && closedAtMs <= now
-      && final.at <= disconnectedBy + timeoutMs && closedAtMs - connectedAtMs <= maxCallSeconds * 1000
-      && Math.abs(sipEnd - closedAtMs) < 2000 && closedAtMs - hangup.at < 2000
-      && closedAtMs - connectedAtMs <= terminal.supplierSeconds * 1000 + 1000);
+      && Number.isSafeInteger(confirmedAt) && confirmedAt <= final.at);
+    let timing;
+    if (holdUsage) {
+      // Keep the whole ambiguous carrier end second out of the acceptance
+      // window. Without a media witness a late final can never be released.
+      const earliestEnd = Math.min(sipEnd, hangup.at);
+      check(!final.ended && screen.at < confirmedAt && confirmedAt < final.at && final.at < earliestEnd
+        && Math.max(sipEnd, hangup.at) <= now && earliestEnd + 1000 - screen.at <= maxCallSeconds * 1000);
+      timing = { status: 'held', billable: false };
+    } else {
+      // Either carrier leg can end first. Its whole-second timestamp allows
+      // confirmation within that second, never in the next one.
+      const disconnectedBy = Math.min(closedAtMs, sipEnd + 1000, hangup.at + 1000);
+      check([connectedAtMs, closedAtMs].every(Number.isSafeInteger)
+        && connectedAtMs >= screen.at && connectedAtMs <= confirmedAt
+        && confirmedAt < disconnectedBy && closedAtMs <= now
+        && final.at <= disconnectedBy + timeoutMs && closedAtMs - connectedAtMs <= maxCallSeconds * 1000
+        && Math.abs(sipEnd - closedAtMs) < 2000 && closedAtMs - hangup.at < 2000
+        && closedAtMs - connectedAtMs <= terminal.supplierSeconds * 1000 + 1000);
+      // A late tool needs an independently timed witness of every final fact.
+      if (final.ended || final.at >= disconnectedBy) check(Object.hasOwn(observed, 'finalIntake'));
+      timing = { connectedAtMs, closedAtMs, durationMs: closedAtMs - connectedAtMs };
+    }
     // After a successful Dial the parent can wait for our Hangup response.
     // Account for that bounded tail only with a timely, signed action. It
     // can extend neither the spoken confirmation window nor media usage.
     // A later worker's request timeout has no bearing on that first action.
-    if (hangup.at - sipEnd > 2000 || hangup.at - closedAtMs >= 2000) {
+    if (hangup.at - sipEnd > 2000 || (!holdUsage && hangup.at - closedAtMs >= 2000)) {
       check(Number.isSafeInteger(bridged?.receivedAt) && Number.isSafeInteger(bridged.replyBy)
         && bridged.receivedAt >= sipEnd && bridged.receivedAt - sipEnd < 2000
         && hangup.at <= bridged.replyBy);
     }
-    // When the media stopped before the tool reached this worker, the
-    // independently timed witness must cover every final fact, including
-    // address and requested action. A callback alone cannot admit new work.
-    if (final.ended || final.at >= disconnectedBy) check(Object.hasOwn(observed, 'finalIntake'));
-    const usage = Object.freeze({ connectedAtMs, closedAtMs, durationMs: closedAtMs - connectedAtMs,
-      supplierSeconds: terminal.supplierSeconds, carrierSeconds: hangup.seconds,
-      sipSeconds: ended.seconds, backendTokens: terminal.backendTokens });
+    const usage = Object.freeze({ ...timing, supplierSeconds: terminal.supplierSeconds,
+      carrierSeconds: hangup.seconds, sipSeconds: ended.seconds, backendTokens: terminal.backendTokens });
     const row = requestRecord(target, final, terminal, childEnd, hangup, usage, confirmedAt);
     const intent = { evidenceKey: row.evidenceKey, usage, confirmedAt };
     const owners = [
@@ -371,7 +408,20 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
     const signals = [hangup, ended || bridged, terminal].filter(Boolean).length;
     // A signed parent has reached this visit. It proves neither an active
     // conversation nor a verified route. Suppress any suggestion to redial.
-    if (!signals && !end) return { request: null, callStarted: true };
+    if (!signals && !end) {
+      const started = { request: null, callStarted: true };
+      if (!handset || !visit.review.conversation) return started;
+      // The signed screen alone can precede the host's observation. Only
+      // this original worker may invite the test participant to speak.
+      const [echo, screen, attached, first] = await batch(
+        ['speech_ready', 'screen', 'live_attached', 'revision/1'].map(kind => [kind, call.callKey]));
+      if (first) return started;
+      if (!echo) return { ...started, phonePrompt: 'wait' };
+      check(binding && binding.worker && attached === binding.worker && echo.owner === attached
+        && screen?.session === binding.session && echo.session === binding.session
+        && Number.isSafeInteger(echo.at) && echo.at >= screen.at && echo.at <= guard.current(signal));
+      return { ...started, phonePrompt: 'ready' };
+    }
     let pendingEnd;
     if (signals > 1 || (terminal && !terminal.verified)) pendingEnd = 'outcome_review';
     else if (signals && !end) pendingEnd = 'end_reported';
@@ -407,7 +457,7 @@ function createIntake({ visit, journal, guard, carrier, effects, keySecret, read
       const rows = await bounded(() => readConfirmation(target, signal), timeoutMs);
       check(Array.isArray(rows) && rows.length <= 1);
       if (rows.length === 1) {
-        const expected = structuredClone(confirmation(rows[0], final));
+        const expected = structuredClone(confirmation(rows[0], final, holdUsage));
         await carrier.open(callKey, signal);
         return expected;
       }

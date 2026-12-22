@@ -154,10 +154,14 @@ async function linkedRequest(app, binding, state, readResult, findLink, now, che
   if (Object.hasOwn(result, 'callStarted')) {
     // A parent arrival is only a waiting state. Never combine it with a
     // disposition, end marker, completed request or delivery projection.
+    const prompt = Object.hasOwn(result, 'phonePrompt');
     requireState(readResult.refreshOnly === true && !checkInbox && result.callStarted === true
-      && result.request === null && Reflect.ownKeys(result).length === 4
+      && result.request === null && Reflect.ownKeys(result).length === (prompt ? 5 : 4)
       && ['revision', 'linkedUntil', 'request'].every(name => Object.hasOwn(result, name)), 409);
-    return { assignment: 'waiting', scope, link, linkedUntil, callStarted: true };
+    if (prompt) requireState(readResult.visitPurpose?.() === 'qualification'
+      && ['wait', 'ready'].includes(result.phonePrompt), 409);
+    return { assignment: 'waiting', scope, link, linkedUntil, callStarted: true,
+      ...(prompt && { phonePrompt: result.phonePrompt }) };
   }
   if (pendingEnd !== undefined) {
     requireState(readResult.refreshOnly === true && !checkInbox && result.request === null
@@ -588,6 +592,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     }
     if (refresh || checking) requireState(key && state.visit && typeof readResult === 'function', 409);
     let serviceProof, serviceCheckedAt;
+    let checkingVoice = false;
     const query = checking ? { key, subject, ref: (await io(() => form(req, 'check-service'), 3500)).proof, service: true }
       : refresh && { key, subject, ref: refresh[1] };
     let request, notice, assignment, officeProof, hangupAt, pendingHangupAt, checkRef, receiptRef, linkedUntil;
@@ -632,6 +637,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     }
     function holdResult() {
       serviceProof = serviceCheckedAt = undefined;
+      checkingVoice = false;
       request = delivery = hangupAt = pendingHangupAt = linkedUntil = undefined;
       reviewProof = officeProof = checkRef = receiptRef = leadProof = undefined;
       if (page === 'display') show = false;
@@ -666,7 +672,12 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         }
         assignment = linked.assignment;
         if (refreshOnly && page !== 'display' && assignment === 'waiting' && linked.pendingHangupAt === undefined) {
-          if (linked.callStarted) notice = 'Call received. Do not redial. Check for the request after hangup.';
+          if (linked.phonePrompt === 'ready') notice = 'Voice check passed. Start your fictional request. Do not redial.';
+          else if (linked.phonePrompt === 'wait') {
+            checkingVoice = page === 'request';
+            notice = checkingVoice ? 'Call received. Wait for the voice check before speaking. Do not redial.'
+              : 'Call received. Wait for the voice check on Request. Do not redial.';
+          } else if (linked.callStarted) notice = 'Call received. Do not redial. Check for the request after hangup.';
           else {
             if (canInspect && page === 'request') {
               serviceProof = requestRef(nonce, subject, linked.scope, linked.link, 'service-post-v1');
@@ -754,7 +765,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       proof: state && challenge(nonce, user.user_id, state, renderedAt), request: show ? request : null, notice,
       setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt, pendingHangupAt,
       delivery, assignment, linkedUntil, officeProof, reviewProof, checkRef, receiptRef, leadProof, refreshOnly,
-      serviceProof, serviceCheckedAt,
+      serviceProof, serviceCheckedAt, checkingVoice,
       assignProof: ownsVisit && selector && page === 'request' && assignment === 'unassigned'
         ? assignmentRef(nonce, subject, selector) : undefined,
       hasReader: typeof readResult === 'function' });

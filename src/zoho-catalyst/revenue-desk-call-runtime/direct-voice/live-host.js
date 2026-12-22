@@ -27,7 +27,8 @@ function createLiveHost(options = {}, keys, dependencies) {
     && Number.isSafeInteger(expiresAt) && Number.isSafeInteger(maxCallSeconds)
     && maxCallSeconds > 0 && maxCallSeconds <= 900);
   exact(options.policy, ['enabled', 'instructions', 'voice', 'backendModel', 'backendInstructions',
-    ...(options.policy?.captureTranscript === true ? ['captureTranscript'] : [])]);
+    ...(options.policy?.captureTranscript === true ? ['captureTranscript'] : []),
+    ...(options.policy?.handsetCheck === true ? ['handsetCheck'] : [])]);
   const policy = Object.freeze({ ...options.policy });
   const approved = policyDigest({ policy, project, expiresAt, maxCallSeconds, release, link: options.link });
   const material = webhookKey(webhookSecret);
@@ -53,6 +54,7 @@ function createLiveHost(options = {}, keys, dependencies) {
   let owner, connection, stopping, cancelWatch, shutdownResult;
   let completed = false;
   let screened = false;
+  let acknowledgedScreen = false;
   let stopped = false;
   let last = 0;
 
@@ -78,7 +80,12 @@ function createLiveHost(options = {}, keys, dependencies) {
   }
 
   async function observe(overdue) {
-    const status = await send('observe', { ...owner, overdue }, AbortSignal.timeout(timeoutMs));
+    // Echo the first successful screen check on the next scheduled read.
+    // No extra poll, retries or approval of the caller's words.
+    const echo = screened && !acknowledgedScreen && !overdue && connection.awaitingSpeech();
+    if (echo) acknowledgedScreen = true;
+    const status = await send('observe', { ...owner, overdue, ...(echo && { screenSeen: true }) },
+      AbortSignal.timeout(timeoutMs));
     // Use the existing monitor read. A verified Live start can precede the
     // signed carrier screening callback, and cannot stand in for that proof.
     screened = status === 'screened' && policy.captureTranscript === true;
@@ -144,7 +151,7 @@ function createLiveHost(options = {}, keys, dependencies) {
     }
     async function commit(action, { sessionId, signal, ...event }) {
       check(identity === owner && sessionId === identity.sessionId);
-      if (action === 'tool') current();
+      if (action === 'tool' || action === 'handset') current();
       return await send(action, { ...identity, ...event }, signal) === 'ok';
     }
     async function onConversation(event) {
@@ -157,6 +164,7 @@ function createLiveHost(options = {}, keys, dependencies) {
       return commit('review', event);
     }
     return { authorize, onTool: event => commit('tool', event),
+      onHandset: event => commit('handset', event),
       onTerminal: event => commit('terminal', event), onConversation,
       canCapture: () => screened && !stopped && identity === owner };
   }
