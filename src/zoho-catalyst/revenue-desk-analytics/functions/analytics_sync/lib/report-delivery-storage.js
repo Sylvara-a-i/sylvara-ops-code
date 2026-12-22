@@ -10,6 +10,8 @@ const ARCHIVE = 'telnyx-development-review-archive-v1';
 const PICKUP = 'telnyx-development-owner-summary-v1';
 const PUBLICATION = 'telnyx-development-publish-summary-v1';
 const PUBLISHED_PICKUP = 'telnyx-development-published-summary-pickup-v1';
+// Two parent, file and version reads around the single immutable download.
+const VERSION_READS = 7;
 const exact = (value, keys) => value && Object.getPrototypeOf(value) === Object.prototype
   && Object.keys(value).sort().join(',') === keys;
 
@@ -182,7 +184,7 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
   // attempt reads and both approvals, with no extra WorkDrive requests.
   const published=archive?.published;
   const budget=createReportAttemptBudget({signal,timeoutMs,now:accessClock,limits:{...REPORT_ATTEMPT_MAXIMUMS,
-   analytics_read:0,source_read:published?6:archive?3:0,checkpoint_write:0,workdrive_read:7,workdrive_write:0,
+   analytics_read:0,source_read:published?6:archive?3:0,checkpoint_write:0,workdrive_read:VERSION_READS,workdrive_write:0,
    report_run_read:published?16:archive?12:8,report_run_write:0}});
   const options={signal:budget.signal,budget};
   const active=()=>budget.assertActive();
@@ -305,4 +307,4 @@ function storedReader({reportRunStore:runs,workdrive,readDestinationBinding,
  };
 }
 module.exports={createReportDeliveryStorageReader,createArchiveOwnerSummaryReader,readSignedReview,publicationDigest,
- ARCHIVE,PICKUP,PUBLICATION};
+ ARCHIVE,PICKUP,PUBLICATION,VERSION_READS};

@@ -278,9 +278,15 @@ async function exhaustedFixture() {
 }
 test('exhausted inspection freshly verifies both bytes without resetting claims or repeating effects',async()=>{
  const x=await exhaustedFixture(),before=structuredClone([...x.d.rows]);
+ let reads=0;
+ for(const method of ['getMetadata','listVersions','downloadVersion']){
+  const read=x.d.workdrive[method].bind(x.d.workdrive);
+  x.d.workdrive[method]=async(...args)=>{reads++;return read(...args);};
+ }
  const reconcile=createDurableReportComposition(x.options);
  assert.equal((await reconcile(x.f.identity)).status,'awaiting_reconciled_evidence');
  const result=await reconcile.inspectExhausted(x.f.identity);
+ assert.equal(reads,14);
  assert.equal(result.status,'exhausted_report_evidence_inspected_not_adopted');
  assert.equal(result.persisted,false);assert.equal(result.deliveryAuthority,false);
  assert.deepEqual([...x.d.rows],before);assert.equal(x.writes,0);assert.equal(x.d.uploads.length,2);
