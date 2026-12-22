@@ -35,6 +35,7 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
   exact(link, ['url', 'credential']);
   check(![webhookSecret, keySecret, settings.authToken].includes(link.credential));
   const configured = policyDigest({ policy, project: settings.project, expiresAt: route.expiresAt, maxCallSeconds });
+  const channel = journal.seal('line-channel', link.credential);
 
   async function admit(payload, signal) {
     exact(payload, ['instance', 'policyDigest', 'body', 'headers']);
@@ -52,6 +53,18 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
   }
 
   async function dispatch(action, payload, signal) {
+    // Only attest a completed private replacement. The Live host cannot
+    // create the reservation, select a visit or issue an operator Link.
+    if (action === 'handoff') {
+      exact(payload, ['previous', 'policyDigest']);
+      check(typeof payload.previous === 'string' && HEX.test(payload.previous)
+        && payload.previous !== release && payload.policyDigest === configured && !control.stopped());
+      const successor = await journal.read('line_successor', payload.previous);
+      check(successor?.release === release && successor.credential === channel);
+      await guard.verify(signal);
+      check(!control.stopped());
+      return 'ok';
+    }
     const { instance, sessionId } = payload;
     check(typeof instance === 'string' && HEX.test(instance));
     if (action === 'admission') return admit(payload, signal);

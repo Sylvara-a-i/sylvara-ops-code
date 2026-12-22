@@ -14,6 +14,13 @@ node --test openai-session.test.js openai-transport.test.js
   the selected Responses backend, authenticated call controls and sideband.
   Include the backend and any mirrored data in the cost and privacy review.
   Require TLS signaling and SRTP media. Keep other incoming handlers off.
+- Both hosts require the [signed Live incoming event](https://developers.openai.com/api/reference/resources/webhooks)
+  to report `data.sip_media_security` as `srtp` on the original SIP session.
+  A carrier request for encryption or a SIP header cannot replace this
+  observation. Unknown, absent or clear media blocks acceptance. This proves
+  negotiation on that leg only. Verify signaling and actual audio timing
+  separately. Drain previous workers and review a fresh visit fingerprint
+  on both hosts before enabling. Never backfill old acceptance records.
 - Deliver the complete approved notice and collect fresh permission at the
   carrier. Independently match the provider leg and original, active visit.
   The two SIP headers only locate candidate evidence. Even a signed webhook
@@ -25,7 +32,11 @@ node --test openai-session.test.js openai-transport.test.js
 - Use one immutable, server-selected policy for the original visit. Bind its
   exact version, instructions, voice, backend model, backend instructions
   and the two allowed tools to that authorization. Review the live response
-  shape before enabling. `store: false` does not establish zero retention.
+  shape before enabling. Always send `store: false` and
+  `delegation.responses.include_input_audio: false`. The [sideband schema](https://developers.openai.com/api/reference/resources/live/sideband-websocket.md)
+  permits both false defaults to be omitted in start and close snapshots.
+  An explicit conflicting or null value blocks verification. Neither the
+  settings nor their omission establishes zero retention.
   The sideband receives reflected media and text even when the application
   discards them. Disable payload logging and tracing throughout the host.
 

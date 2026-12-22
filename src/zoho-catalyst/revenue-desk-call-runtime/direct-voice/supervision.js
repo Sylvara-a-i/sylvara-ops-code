@@ -69,7 +69,9 @@ function createSupervision({ carrier, within, guard, journal, timeoutMs, visit, 
       const call = await carrier.original(true);
       if (!call) return true;
       const { parentSid, callKey } = call;
-      await carrier.stop(callKey, signal);
+      // Closing a completed visit must never occupy the same immutable
+      // key as a carrier contradiction or a caller's withdrawal.
+      await journal.record('control_stop', callKey, true, signal);
       if (await journal.read('hangup', callKey)) return true;
       if (await journal.claim('disconnect', callKey, true, signal)) {
         signal.throwIfAborted();

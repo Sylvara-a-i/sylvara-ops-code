@@ -60,9 +60,9 @@ function terminalJob(options, keys, offline, context, sender) {
             return 'waiting';
           }
         }
-        keys.push(...['stop', 'terminal', 'hangup', 'ended', 'bridged'].map(name => [name, callKey]));
-        const [revoked, stopped, ...rows] = await journal.batch(keys);
-        check(revoked === null && stopped === null);
+        keys.push(...['stop', 'control_stop', 'terminal', 'hangup', 'ended', 'bridged'].map(name => [name, callKey]));
+        const [revoked, stopped, controlStop, ...rows] = await journal.batch(keys);
+        check(revoked === null && stopped === null && controlStop === null);
         return rows.some(Boolean) ? 'closing' : 'waiting';
       }, 'held', deadline);
       if (status === 'closing') return;

@@ -137,6 +137,7 @@ test('one HTTP application routes simultaneous corrected calls and never dispatc
       service_address: '22 Example Street 00012', zip: '00012', issue: 'No hot water' }), 'received');
     f.state.at = NOW + 32000;
     f.state.completed = { status: 'completed', end_time: new Date(f.state.at).toUTCString(), duration: '32' };
+    f.state.child = { ...f.state.completed, duration: '20' };
     assert.equal(await f.close(), 'closed');
     await carrier(f, 'closed', { CallStatus: 'completed', CallDuration: '32' });
     await carrier(f, 'exit', { DialCallStatus: 'completed', DialCallSid: child, DialSipCallId: sip, DialBridged: 'true' });
