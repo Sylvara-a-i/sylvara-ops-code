@@ -90,7 +90,8 @@ class ProductDirectionTests(unittest.TestCase):
             "Coverage volume is not the primary feature gate",
             "Launch — Managed AI Receptionist",
             "Growth — Managed Revenue Desk",
-            "Growth is the recommended plan",
+            "Prioritize the single-location assisted test and Launch",
+            "The historical baseline recommended Growth",
             "Scale — Managed Revenue Operations",
             "Revenue Recovery Ledger",
             "No-Surprise Calibration Month",
@@ -139,6 +140,9 @@ class ProductDirectionTests(unittest.TestCase):
         self.assertNotIn("public commercial source of truth", self.product_text)
         self.assertNotIn("bundled minutes into the plans", self.product_text)
         agent_policy = (REPOSITORY_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        for entry_point in (self.product_text, root_readme, agent_policy):
+            self.assertNotIn("Growth is the recommended", entry_point)
+            self.assertIn("Launch", entry_point)
         self.assertIn(
             "historical or private terms are not authority",
             agent_policy,
