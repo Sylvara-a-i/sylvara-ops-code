@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { generateKeyPairSync, sign } = require('node:crypto');
 const { createRuntimeService, deploymentFromRow } = require('../lib/runtime-service');
+const { createReviewedLineService, originalRouteReference } = require('../lib/contractor-line-review');
 const { createCatalystStore } = require('../lib/catalyst-store');
 const { predecessorReference } = require('../lib/telnyx-activation');
 const { keyedDigest } = require('../lib/security');
@@ -26,12 +27,14 @@ function signed(kind, facts, key) {
 
 // Isolated activation tests can start from an existing approval. The SQL
 // lifecycle must always earn that approval from the retained original setup.
-function fixture(timeout = '3000', scheduled = true, fromInactive = false, prepareClaim) {
+function fixture(timeout = '3000', scheduled = true, fromInactive = false, { prepareClaim, linePlan } = {}) {
   const { config, store, clock } = runtimeFixture({ environment: { PLATFORM_OPERATION_TIMEOUT_MS: timeout } });
   const { DEPLOYMENT_TABLE: deployments, CONFIGURATION_VERSION_TABLE: versions,
     EVENT_RECEIPT_TABLE: receipts } = config.tables;
   const rows = table => store.rows.get(table);
   const deployment = rows(deployments)[0];
+  const originalRoute = linePlan ? originalRouteReference({ ...linePlan,
+    clientRef: sha256(deployment.CLIENT_ID), numberRef: sha256(deployment.NUMBER_LOOKUP_HASH) }) : restore.originalRoute;
   const version = rows(versions)[0];
   store.authorizationRows = [];
   const operatorIdHash = 'operator_' + 'e'.repeat(64);
@@ -150,7 +153,7 @@ function fixture(timeout = '3000', scheduled = true, fromInactive = false, prepa
       approvalReceiptRef: sha256(JSON.stringify([purpose, 'approval-receipt/1', approvalKey, eventHash, row.PAYLOAD_FINGERPRINT])) });
   }
   if (scheduled) recordInternalApproval(receipt);
-  const activation = { ...restore, reader, operatorIdHash, operatorVerificationSecret,
+  const activation = { ...restore, originalRoute, reader, operatorIdHash, operatorVerificationSecret,
     readAuthorization: async ref => signed('activation_authority', { ...ref, observedAt: clock.value, action: 'activate',
       authorizationRef: binding.authorizationRef, approvalRef: sha256(approvalKey),
       approvalReceiptRef: null, testPhoneRef: null, ...crm }, operator),
@@ -195,6 +198,199 @@ function fixture(timeout = '3000', scheduled = true, fromInactive = false, prepa
     receipts: rows(receipts), start, service, activate: () => service({ activation }).activate() };
 }
 
+function reviewedFixture(method = 'manual', scheduled = true) {
+  const plan = {
+    method, returnAt: method === 'temporary' ? Date.parse('2026-08-20T13:00:00Z') : null,
+    ownerRef: sha256('owner'), observerRef: keyRef(observer.publicKey), testerRef: sha256('tester'),
+    applicationRef: sha256('confirmed application'), mainRef: sha256('main'), advertisingRefs: [sha256('advertising')],
+    alternative: [sha256('backup branch'), sha256('direct pickup')],
+    original: { timeZone: 'America/Chicago', ringSeconds: 24, scheduleRef: sha256('office hours'),
+      exceptionsRef: sha256('holidays'), staffRef: sha256('staff'), closedRef: sha256('closed'),
+      menuRef: sha256('menu'), voicemailRef: sha256('voicemail'), onCallRef: sha256('on call'),
+      recordingRef: sha256('off'), fallbackRef: sha256('fallback') },
+  };
+  const f = fixture('3000', scheduled, false, { linePlan: plan });
+  plan.clientRef = sha256(f.deployment.CLIENT_ID);
+  plan.numberRef = sha256(f.deployment.NUMBER_LOOKUP_HASH);
+  const { originalRoute } = f.activation;
+  const testsApprovalRef = sha256('approved tests');
+  const now = () => f.clock.value;
+  let testedAt;
+  const changes = {};
+  const counts = { permission: 0, carrier: 0, tests: 0 };
+  const review = { enabled: true, plan,
+    readPermission: async request => {
+      const row = { ...request, originalRoute, actorRef: plan.ownerRef, observedAt: now(), testsApprovalRef,
+        validFrom: now() - now() % 86400000, validUntil: now() - now() % 86400000 + 86400000,
+        ...(request.phase === 'restoration' ? {} : { confirmedApplication: true, ownerDevice: true,
+          chargesApproved: true, capability: 'scheduledExternalAfterHoursOnly', immediateRestore: true, backupApproved: true }) };
+      counts.permission++;
+      changes.permission?.(row, counts.permission);
+      return [row];
+    },
+    readTests: async request => {
+      const names = request.phase === 'restoration' ? ['originalHandling', 'noLoop']
+        : ['staffPickup', 'closedHours', 'noLoop', 'consent', 'callback', 'delivery', 'failure', 'backup'];
+      const row = { ...request, originalRoute, actorRef: plan.testerRef, observedAt: now(), testsApprovalRef,
+        revisionRef: sha256('observed ' + request.phase),
+        independentLineRef: sha256('external test phone'), receipts: Object.fromEntries(names.map(name =>
+          [name, { testedAt, receiptRef: sha256(name), passed: true }])) };
+      counts.tests++;
+      changes.tests?.(row);
+      return [row];
+    } };
+  async function observe({ phase, ...ref }) {
+    const active = phase === 'activation';
+    testedAt = now();
+    const proof = phase === 'restoration'
+      ? signed('restoration', { ...ref, observedAt: now(), originalRoute, forwarding: 'inactive' }, observer)
+      : await (active ? f.activation : f.pending).readRoute(ref);
+    const observedAt = proof[0].facts.observedAt;
+    const row = structuredClone({ ...ref, phase, originalRoute, actorRef: plan.observerRef, observedAt,
+      applicationRef: plan.applicationRef, mainRef: plan.mainRef, advertisingRefs: plan.advertisingRefs,
+      settings: active ? { ...plan.original, closedRef: plan.numberRef } : plan.original,
+      alternative: plan.alternative, terminal: true, returnAt: active ? plan.returnAt : null,
+      appliedAt: active ? f.start - 1000 : observedAt, revisionRef: sha256('observed ' + phase), proof });
+    counts.carrier++;
+    changes.carrier?.(row);
+    return [row];
+  }
+  const compose = options => createReviewedLineService({ config: f.config, store: f.store, now,
+    telnyxTerminal: { binding: f.binding, admissionKey: admission.publicKey, terminalKey: terminal.publicKey,
+      ...options } }, review);
+  const restoration = { ...restore, originalRoute, readRestoration: observe };
+  return { f, plan, review, counts, changes,
+    approve: () => compose({ approval: { ...f.pending, readRoute: observe } }).approve(),
+    activate: () => compose({ activation: { ...f.activation, readRoute: observe } }).activate(),
+    stop: () => compose({ ...restoration, readStop: async ref => signed('operator_stop',
+      { ...ref, observedAt: now(), action: 'stop_admissions' }, operator) }),
+    cutoff: () => compose({ cutoffHandling: restoration }).observeCutoffHandling() };
+}
+
+test('reviewed closed hours retain the exact original and allow only an independent, verified backup path', () => {
+  const { plan, f } = reviewedFixture();
+  const digest = f.activation.originalRoute;
+  assert.equal(originalRouteReference(plan), digest);
+  const reversed = object => Object.fromEntries(Object.entries(object).reverse());
+  assert.equal(originalRouteReference({ ...reversed(plan), original: reversed(plan.original) }), digest);
+  for (const field of Object.keys(plan.original)) {
+    const original = { ...plan.original, [field]: field === 'ringSeconds' ? 30
+      : field === 'timeZone' ? 'America/Denver' : sha256('changed') };
+    assert.notEqual(originalRouteReference({ ...plan, original }), digest);
+  }
+  for (const patch of [
+    { alternative: [] }, { alternative: [plan.mainRef] }, { alternative: [sha256('hop'), plan.advertisingRefs[0]] },
+    { alternative: [plan.numberRef] }, { alternative: [sha256('hop'), sha256('hop')] },
+    { numberRef: plan.original.closedRef }, { testerRef: plan.ownerRef }, { method: 'mobileAllHours' },
+    { method: 'temporary' }, { original: { ...plan.original, timeZone: 'invalid' } },
+    { original: { ...plan.original, forwardAlways: true } },
+    { original: { ...plan.original, fallbackRef: plan.mainRef } },
+  ]) assert.throws(() => originalRouteReference({ ...plan, ...patch }), /REVIEW_REQUIRED/);
+});
+
+test('a cloud approval observes inactive handling, then activation proves a single closed-hours change', async () => {
+  const r = reviewedFixture('cloud', false);
+  const approval = await r.approve();
+  assert.equal(approval.status, 'ApprovalRecorded');
+  assert.equal(r.counts.tests, 0);
+  r.f.recordInternalApproval(r.f.receipts.find(row => row.EVENT_KEY === r.f.deployment.APPROVAL_EVENT_KEY));
+  assert.equal((await r.activate()).status, 'ActivationRecorded');
+  assert.ok(r.counts.tests >= 2);
+});
+
+test('disabled, misbound or stale private evidence cannot advance signed setup to active', async () => {
+  for (const change of [
+    r => { delete r.review.enabled; },
+    r => { r.plan.original.menuRef = sha256('drift'); },
+    r => { r.review.readTests = r.review.readPermission; },
+    r => { r.changes.permission = row => { row.confirmedApplication = false; }; },
+    r => { r.changes.permission = row => { row.ownerDevice = false; }; },
+    r => { r.changes.permission = row => { row.capability = 'busyOrUnansweredAllHours'; }; },
+    r => { r.changes.permission = row => { row.immediateRestore = false; }; },
+    r => { r.changes.permission = row => { row.backupApproved = false; }; },
+    r => { r.changes.permission = (row, count) => { if (count === 2) row.chargesApproved = false; }; },
+    r => { r.changes.permission = row => { row.validUntil = row.observedAt; }; },
+    r => { r.changes.carrier = row => { row.applicationRef = sha256('lookup only'); }; },
+    r => { r.changes.carrier = row => { row.scope = sha256('different'); }; },
+    r => { r.changes.carrier = row => { row.terminal = false; }; },
+    r => { r.changes.carrier = row => { row.alternative.push(r.plan.mainRef); }; },
+    r => { r.changes.carrier = row => { row.settings.staffRef = r.plan.numberRef; }; },
+    r => { r.changes.carrier = row => { row.settings.exceptionsRef = sha256('changed'); }; },
+    r => { r.changes.carrier = row => { row.settings.voicemailRef = null; }; },
+    r => { r.changes.carrier = row => { row.proof[0].signature = 'a'.repeat(128); }; },
+    r => { r.changes.tests = row => { row.independentLineRef = r.plan.advertisingRefs[0]; }; },
+    r => { r.changes.tests = row => { row.actorRef = r.plan.ownerRef; }; },
+    r => { r.changes.tests = row => { row.testsApprovalRef = sha256('other'); }; },
+    r => { r.changes.tests = row => { row.revisionRef = sha256('earlier revision'); }; },
+    r => { r.changes.tests = row => { row.observedAt--; }; },
+    r => { r.changes.tests = row => { row.receipts.delivery.testedAt = r.f.start - 2000; }; },
+    r => { r.changes.tests = row => { row.receipts.delivery.testedAt = row.observedAt; }; },
+    r => { r.changes.tests = row => { row.receipts.consent.passed = false; }; },
+    r => { r.changes.tests = row => { delete row.receipts.failure; }; },
+    r => { r.changes.tests = row => { row.receipts.noLoop = row.receipts.backup; }; },
+    r => { r.changes.tests = () => { r.review.enabled = false; }; },
+    r => { r.changes.tests = () => { r.plan.original.staffRef = sha256('changed while reading'); }; },
+    r => { r.changes.tests = () => { r.review.readPermission = assert.fail; }; },
+  ]) {
+    const r = reviewedFixture();
+    change(r);
+    await assert.rejects(r.activate(), { code: 'TELNYX_EVIDENCE_HELD' }, String(change));
+    assert.deepEqual(r.f.counters.writes, []);
+  }
+});
+
+test('temporary flows require the approved return to default, a current window and an immediate restore path', async () => {
+  const r = reviewedFixture('temporary');
+  r.changes.carrier = row => { row.returnAt = null; };
+  await assert.rejects(r.activate());
+  delete r.changes.carrier;
+  assert.equal((await r.activate()).status, 'ActivationRecorded');
+  const expired = reviewedFixture('temporary');
+  expired.f.clock.value = expired.plan.returnAt;
+  await assert.rejects(expired.activate());
+  assert.equal(expired.counts.carrier, 0);
+});
+
+test('manual Stop closes admissions despite missing permission, then checks actual restoration without granting release', async () => {
+  const r = reviewedFixture();
+  assert.equal((await r.activate()).status, 'ActivationRecorded');
+  const reads = structuredClone(r.counts);
+  delete r.review.enabled;
+  const pending = { status: 'Restoration pending', alertOperator: true, keepAlternative: true, numberReleaseAllowed: false };
+  assert.deepEqual(await r.stop().holdAdmissions(), { status: 'AdmissionsHeld' });
+  assert.deepEqual(await r.stop().observeRestoration(), pending);
+  assert.deepEqual(r.counts, reads);
+  r.review.enabled = true;
+  for (const mutate of [
+    row => { row.settings.closedRef = r.plan.numberRef; },
+    row => { row.settings.ringSeconds++; },
+    row => { row.stopRef = sha256('different stop'); },
+    row => { row.proof[0].signature = 'a'.repeat(128); },
+    () => { throw new Error('manual carrier unavailable'); },
+  ]) {
+    r.changes.carrier = mutate;
+    assert.deepEqual(await r.stop().observeRestoration(), pending);
+  }
+  delete r.changes.carrier;
+  r.changes.tests = row => { row.receipts.originalHandling.passed = false; };
+  assert.deepEqual(await r.stop().observeRestoration(), pending);
+  delete r.changes.tests;
+  assert.deepEqual(await r.stop().observeRestoration(), { status: 'OriginalHandlingObserved', numberReleaseAllowed: false });
+  assert.deepEqual(await r.stop().holdAdmissions(), { status: 'AdmissionsHeld' });
+});
+
+test('automatic cutoff requires independent original-line evidence even after connection permission expires', async () => {
+  const r = reviewedFixture('cloud');
+  const result = await r.activate();
+  r.f.clock.value = Date.parse(result.expiresAt);
+  assert.equal((await r.f.service({ automaticCutoff: { ...restore, originalRoute: r.f.activation.originalRoute } })
+    .checkAutomaticCutoff()).status, 'AutomaticCutoffRestorationRequired');
+  r.changes.carrier = row => { row.settings.fallbackRef = sha256('unapproved'); };
+  assert.equal((await r.cutoff()).status, 'Restoration pending');
+  delete r.changes.carrier;
+  assert.deepEqual(await r.cutoff(), { status: 'OriginalHandlingObserved', numberReleaseAllowed: false });
+});
+
 test('one signed activation anchors the existing cutoff and restoration to the observed line time', async () => {
   const f = fixture();
   delete f.deployment.STOP_REASON;
@@ -228,7 +424,7 @@ test('one signed activation anchors the existing cutoff and restoration to the o
 });
 
 function storedFixture(t, fromInactive = false, prepareClaim) {
-  const f = fixture('3000', false, fromInactive, prepareClaim);
+  const f = fixture('3000', false, fromInactive, { prepareClaim });
   const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
