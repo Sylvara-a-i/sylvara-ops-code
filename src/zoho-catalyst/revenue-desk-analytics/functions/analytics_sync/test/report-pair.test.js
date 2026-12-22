@@ -101,6 +101,36 @@ test('pair accepts both actual byte hashes and repeats with no rendering or uplo
  x.advance();const second=await reconcile(x.f.identity);assert.deepEqual(second.manifest,first.manifest);
  assert.equal(x.renders,2);assert.equal(x.d.uploads.length,2);
 });
+test('identical PDF outputs hold before a second upload and never release the render claim',async()=>{
+ const x=await fixture();let renders=0;
+ const pdfRenderer={...x.renderer,async render(){renders++;return Buffer.from('%PDF-1.7\n same output\n%%EOF\n');}};
+ const reconcile=createDurableReportComposition({...x.options,pdfRenderer});
+ const claims=()=>[...x.d.rows.values()].filter(row=>row.state.kind==='pdf_generation_v1');
+ await assert.rejects(reconcile(x.f.identity),rejection);
+ const before=structuredClone(claims());
+ assert.deepEqual(before.map(row=>row.state.phase),['accepted','render_started']);
+ x.advance();await assert.rejects(reconcile(x.f.identity),rejection);
+ assert.deepEqual(claims(),before);assert.equal(renders,2);assert.equal(x.d.uploads.length,1);
+ assert.equal([...x.d.rows.values()].find(row=>row.state.kind==='report_bundle_v1').state.phase,'working');
+});
+test('recovering a legacy supporting upload cannot complete a pair with identical PDFs',async()=>{
+ const x=await fixture(),reconcile=createDurableReportComposition(x.options);
+ const pair=await reconcile(x.f.identity),{summary,supporting}=pair.manifest.artifacts;
+ const bundle=x.d.rows.get(pair.generationKey).state;
+ bundle.phase='working';bundle.manifest=null;delete bundle.manifestSha256;
+ const pending=x.d.rows.get(supporting.privateReceiptKey).state;
+ const [first,second]=[...x.d.resources.values()];
+ second.bytes=Buffer.from(first.bytes);
+ pending.identity.documentSha256=summary.documentSha256;pending.phase='upload_started';pending.receipt=null;
+ const render=[...x.d.rows.values()].find(row=>row.state.kind==='pdf_generation_v1'
+  &&row.state.identity.generationKey===supporting.generationKey);
+ render.state.phase='render_started';render.state.accepted=null;
+ const before=structuredClone(render);
+ x.advance();await assert.rejects(reconcile(x.f.identity),rejection);
+ assert.deepEqual(x.d.rows.get(render.key),before);
+ assert.equal(x.d.rows.get(pair.generationKey).state.phase,'working');
+ assert.equal(x.renders,2);assert.equal(x.d.uploads.length,2);
+});
 test('concurrent pair requests have only two total conversions and uploads',async()=>{
  const x=await fixture();const results=await Promise.all([createDurableReportComposition(x.options)(x.f.identity),createDurableReportComposition(x.options)(x.f.identity)]);
  assert.equal(results.filter(r=>r.status==='report_pair_verified_not_for_delivery').length,1);

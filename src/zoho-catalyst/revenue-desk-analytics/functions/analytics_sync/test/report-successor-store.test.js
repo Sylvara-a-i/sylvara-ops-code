@@ -48,6 +48,37 @@ test('origin evidence is read-only, uses the same two queries and stays out of d
   assert.ok(!Object.hasOwn(await f.store.get(key), 'origin'));
 });
 
+test('version-three evidence includes the linked intermediate row without extra reads or append authority', async () => {
+  const f = fixture(), first = await f.store.insert(key, state);
+  const second = await f.store.compareAndSwap(first, { ...state, phase: 'waiting' });
+  const third = await f.store.compareAndSwap(second, { ...state, phase: 'verified' });
+  const before = f.queries.length;
+  const evidence = await f.store.get(key, { includeOrigin: true });
+  assert.equal(f.queries.length - before, 2);
+  assert.deepEqual(evidence.origin, { rowId: first.rowId, state: first.state });
+  assert.deepEqual(evidence.previous, { rowId: second.rowId, state: second.state });
+  assert.equal(evidence.rowId, third.rowId);
+  assert.ok(Object.isFrozen(evidence.previous.state));
+  assert.ok(!Object.hasOwn(await f.store.get(key), 'previous'));
+  await assert.rejects(f.store.compareAndSwap(evidence, state), held);
+  assert.equal(f.writes.length, 3);
+});
+test('evidence holds when the third row names the second but the second does not name the root', async () => {
+  for (const field of ['rowId', 'digest']) {
+    const f = fixture(), first = await f.store.insert(key, state);
+    const second = await f.store.compareAndSwap(first, { ...state, phase: 'waiting' });
+    await f.store.compareAndSwap(second, { ...state, phase: 'verified' });
+    const [, middle, latest] = [...f.rows.values()];
+    const dispatch = JSON.parse(middle.ReportPayloadJson), accepted = JSON.parse(latest.ReportPayloadJson);
+    dispatch.predecessor[field] = field === 'rowId' ? '999' : other;
+    middle.ReportPayloadJson = canonicalJson(dispatch);
+    accepted.predecessor.digest = require('node:crypto').createHash('sha256')
+      .update(middle.ROWID + '\0' + middle.ReportPayloadJson).digest('hex');
+    latest.ReportPayloadJson = canonicalJson(accepted);
+    await assert.rejects(f.make().get(key, { includeOrigin: true }), held);
+    assert.equal(f.writes.length, 3);
+  }
+});
 test('Catalyst star head query reads the successor without matching another operation',async()=>{
  const f=fixture(),root=await f.store.insert(key,state);
  const successor=await f.store.compareAndSwap(root,{...state,phase:'waiting'});

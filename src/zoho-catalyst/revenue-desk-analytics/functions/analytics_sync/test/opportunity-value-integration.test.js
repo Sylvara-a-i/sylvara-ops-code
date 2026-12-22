@@ -12,6 +12,7 @@ const { createTelnyxOpportunityReviewReader, createTelnyxPrivateDraftReader,
   isTelnyxDraftReview } = require('../../../tools/read-reconciled-free-test-input');
 const { createReportAttemptBudget, REPORT_ATTEMPT_MAXIMUMS } = require('../lib/report-attempt-budget');
 const { privateCallLedgerFixture } = require('./helpers/private-call-ledger-fixture');
+const { createReconciledReportFixture } = require('./helpers/reconciled-report-fixture');
 
 test.after(() => { guard.restore(); assert.deepEqual(guard.blocked, []); });
 const key = (value) => crypto.createHash('sha256').update(`synthetic-value-integration-${value}`).digest('hex');
@@ -144,6 +145,90 @@ test('private client report joins opportunity groups using document-local call r
     assert.equal(html.includes(privateValue), false);
     assert.equal(JSON.stringify(result.opportunityValue).includes(privateValue), false);
   }
+});
+
+test('an existing job update cannot inherit a new-work estimate when private intent changes', async () => {
+  const sample = request_kind => privateCallLedgerFixture({ request_kind, bookable_opportunity: false });
+  const initial = await sample('new_service_request');
+  const review = reviewFor(initial.input, initial.now);
+  assert.equal(buildFreeTestReport(initial.input, initial.now, initial.snapshot, review)
+    .opportunityValue.valuedGroupCount, 1);
+  const { input, snapshot, now } = await sample('existing_job_follow_up');
+  // The minimized Analytics facts omit request kind. The same digest alone
+  // cannot prove that the original call still represents new work.
+  assert.equal(input.calls[0].OUTCOME, 'potential_job');
+  assert.equal(factRowsetDigest('call', input.calls), review.callRowsetDigest);
+  assert.throws(() => renderFreeTestReport(input, { now, audience: 'client',
+    callDetails: snapshot, opportunityReview: review }), { code: 'OPPORTUNITY_MEMBER_INELIGIBLE' });
+  const result = buildFreeTestReport(input, now, snapshot);
+  assert.equal(result.duringTest.callsCaptured, 1);
+  assert.equal(result.callDetails.length, 1);
+  assert.equal(result.opportunityValue.qualifiedCallCount, 0);
+  assert.equal(result.opportunityValue.ungroupedQualifiedCallCount, 0);
+  assert.deepEqual(result.opportunityValue.subtotals, []);
+  assert.equal(result.duringTest.callMix[0].calls, 0);
+  assert.equal(result.duringTest.callMix[1].calls, 1);
+  assert.equal(result.duringTest.callMix.length, 6);
+  assert.equal(buildFreeTestReport(input, now).duringTest.callMix[0].calls, 1);
+  assert.equal(input.finalResult.QUALIFIED_OPPORTUNITIES, 1);
+  assert.equal(factRowsetDigest('call', input.calls), review.callRowsetDigest);
+});
+
+test('the estimate keeps a repeat request and an existing job update distinct even at the same time', async () => {
+  const { input, snapshot, now } = await privateCallLedgerFixture([
+    { customer_type: 'existing', request_kind: 'new_service_request', issue_summary: 'Synthetic new request' },
+    { customer_type: 'existing', request_kind: 'existing_job_follow_up', bookable_opportunity: false,
+      issue_summary: 'Synthetic update' },
+    { request_kind: 'new_service_request', issue_summary: 'Synthetic repeat' },
+  ]);
+  const review = reviewFor(input, now);
+  const group = review.groups[0];
+  const update = snapshot.rows.find(row => row.issueSummary === 'Synthetic update');
+  group.callKeys = snapshot.rows.filter(row => row !== update).map(row => row.fact.CALL_KEY);
+  assert.equal(group.callKeys.length, 2);
+  input.calls.reverse();
+  const result = buildFreeTestReport(input, now, snapshot, review);
+  assert.equal(result.duringTest.callsCaptured, 3);
+  assert.equal(result.opportunityValue.qualifiedCallCount, 2);
+  assert.equal(result.opportunityValue.reviewedGroupCount, 1);
+  assert.equal(result.opportunityValue.ungroupedQualifiedCallCount, 0);
+  assert.equal(result.opportunityValue.status, 'complete');
+  const html = renderFreeTestReport(input, { now, audience: 'client', callDetails: snapshot, opportunityReview: review });
+  assert.match(html, /Synthetic update/);
+  assert.match(html, /<dt>Potential New-Job Calls<\/dt><dd>2<\/dd>/);
+  assert.match(html, /<td>Existing Job Update<\/td>/);
+  assert.doesNotMatch(html, /existing_job_follow_up|new_service_request/);
+  const summary = renderFreeTestReport(input, { now, audience: 'client', packetRole: 'summary',
+    callDetails: snapshot, opportunityReview: review });
+  assert.match(summary, /Potential new-job inquiries: <strong>2<\/strong>/);
+  assert.match(summary, /Synthetic (?:new request|repeat)/);
+  assert.doesNotMatch(summary, /Synthetic update/);
+  group.callKeys.push(update.fact.CALL_KEY);
+  assert.throws(() => buildFreeTestReport(input, now, snapshot, review), { code: 'OPPORTUNITY_MEMBER_INELIGIBLE' });
+});
+
+test('the full call chart keeps urgent and existing updates separate from new demand', async () => {
+  const update = { request_kind: 'existing_job_follow_up', bookable_opportunity: false };
+  const fixture = await createReconciledReportFixture({ analyses: [
+    { ...update, outcome: 'urgent_potential_job', urgency: 'urgent', issue_summary: 'Synthetic urgent update' },
+    { ...update, outcome: 'existing_customer' },
+    { ...update, outcome: 'unresolved' },
+    { outcome: 'spam', bookable_opportunity: false },
+    ...Array.from({ length: 21 }, () => ({ customer_type: 'existing', request_kind: 'new_service_request' })),
+  ] });
+  const { input, callDetails } = await fixture.readInput(fixture.identity);
+  const report = buildFreeTestReport(input, fixture.now(), callDetails);
+  assert.equal(report.duringTest.callsCaptured, 25);
+  assert.deepEqual(report.duringTest.callMix.map(group => group.calls), [21, 2, 0, 1, 0, 1]);
+  assert.equal(report.duringTest.urgentRequests, 1);
+  assert.equal(report.opportunityValue.qualifiedCallCount, 21);
+  assert.equal(report.callDetails.filter(row => row.outcome === 'existing_job_update').length, 2);
+  const summary = renderFreeTestReport(input, { now: fixture.now(), audience: 'client',
+    packetRole: 'summary', callDetails, synthetic: true });
+  assert.match(summary, /class="call-chart"/);
+  assert.match(summary, /Potential new-job inquiries<\/span><strong>21<\/strong>/);
+  assert.match(summary, /2 job updates/);
+  assert.doesNotMatch(summary, /Synthetic urgent update/);
 });
 
 test('trusted details without review explicitly show unknown while default report stays unchanged', async () => {

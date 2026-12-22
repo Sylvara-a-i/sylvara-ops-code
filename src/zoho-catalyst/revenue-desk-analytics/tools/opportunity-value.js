@@ -65,7 +65,7 @@ function validateBasis(basis, reviewedAt, referenceRegistry, kind, groupKey) {
  * it is not authentication, a workflow approval, or proof of a booked/lost job.
  * This pure function never changes canonical facts or contacts a provider.
  */
-function buildOpportunityValue({ calls, scope, callRowsetDigest, evidence = null, now = Date.now() }) {
+function buildOpportunityValue({ calls, scope, callRowsetDigest, evidence = null, now = Date.now(), requestKinds = null }) {
   validateScope(scope);
   requireCondition(Array.isArray(calls) && calls.length <= MAX_GROUPS
     && typeof callRowsetDigest === 'string' && HASH.test(callRowsetDigest)
@@ -80,8 +80,11 @@ function buildOpportunityValue({ calls, scope, callRowsetDigest, evidence = null
     'OPPORTUNITY_CALL_INVALID');
     facts.set(call.CALL_KEY, call);
   }
+  // Historical potential-job labels can include an existing job update.
+  // Keep that call in the reconciled rowset but never value it as new work.
   const qualifying = new Set(calls.filter((call) => call.HANDLED_RECORDED
-    && QUALIFYING_OUTCOMES.has(call.OUTCOME)).map((call) => call.CALL_KEY));
+    && QUALIFYING_OUTCOMES.has(call.OUTCOME)
+    && requestKinds?.[call.CALL_KEY] !== 'existing_job_follow_up').map((call) => call.CALL_KEY));
   const groups = [];
   const memberKeys = new Set();
   const groupKeys = new Set();

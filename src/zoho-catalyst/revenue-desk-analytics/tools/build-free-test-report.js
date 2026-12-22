@@ -7,7 +7,8 @@ const { deduplicateCalls } = require('../functions/analytics_sync/lib/daily-roll
 const { buildCrmReportBaseline } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/crm-report-baseline');
 const { evaluateFreeTestReportGate } = require('./evaluate-dashboard-pre-render-gate');
 const { buildPrivateCallLedger } = require('./build-private-call-ledger');
-const { isTelnyxDraftDetails } = require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
+const { isTelnyxDraftDetails, clientCallRequestKinds, telnyxDraftRequestKinds } =
+  require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
 const { buildOpportunityValue, SCOPE_FIELDS } = require('./opportunity-value');
 
 function requireCondition(condition, code) {
@@ -58,6 +59,29 @@ function readbackRowsetDigest(recordType, rows) {
   requireCondition(new Set(projected.map((row) => row.RECORD_KEY)).size === projected.length,
     'REPORT_READBACK_DUPLICATE');
   return sha256(`analytics-report-rowset-v1\0${recordType}\0${projected.map(canonicalJson).join('\n')}`);
+}
+
+// Reconcile the original six Analytics groups first. Only the private draft
+// can distinguish an update from a new job for the same customer. Keep the
+// original outcome detail and digest for review, including urgent calls.
+function showExistingJobUpdates(details, orderedCalls, requestKinds, callMix) {
+  const [jobs, existing] = contract.outcome_groups;
+  let moved = 0;
+  let updates = 0;
+  const displayed = details.map((detail, index) => {
+    if (!detail.connected || requestKinds?.[orderedCalls[index].CALL_KEY] !== 'existing_job_follow_up') {
+      return detail;
+    }
+    if (jobs.outcomes.includes(detail.outcome)) moved += 1;
+    else if (!existing.outcomes.includes(detail.outcome)) return detail;
+    updates += 1;
+    return Object.freeze({ ...detail, outcome: 'existing_job_update' });
+  });
+  if (!updates) return details;
+  callMix[0].calls -= moved;
+  callMix[1].calls += moved;
+  callMix[1].label = `Existing customers and work (${updates} job update${updates === 1 ? '' : 's'})`;
+  return Object.freeze(displayed);
 }
 
 /** Build a minimized operator-review report, never a send or an Analytics import.
@@ -219,7 +243,7 @@ function buildFreeTestReport(input, now = Date.now(), privateCallDetails = null,
   requireCondition(!telnyxDraft || opportunityReview === null
     || require('./read-reconciled-free-test-input').isTelnyxDraftReview(privateCallDetails, opportunityReview),
   'REPORT_RECONCILIATION_REQUIRED');
-  const callDetails = privateCallDetails === null ? null
+  let callDetails = privateCallDetails === null ? null
     : buildPrivateCallLedger(privateCallDetails, calls, deployment, now, final);
   // Proofs are private and bound to the same connected calls. Preserve
   // absence as unknown even when all inbox arrivals have been verified.
@@ -243,7 +267,9 @@ function buildFreeTestReport(input, now = Date.now(), privateCallDetails = null,
   };
   let opportunityValue = null;
   if (callDetails !== null) {
-    const derived = buildOpportunityValue({ calls,
+    const requestKinds = telnyxDraftRequestKinds(privateCallDetails, deployment, final)
+      ?? clientCallRequestKinds(privateCallDetails);
+    const derived = buildOpportunityValue({ calls, requestKinds,
       scope: Object.fromEntries(SCOPE_FIELDS.map((field) => [field, deployment[field]])),
       callRowsetDigest: scope.analytics_readback.record_types.call.rowset_digest,
       evidence: opportunityReview, now });
@@ -251,6 +277,7 @@ function buildFreeTestReport(input, now = Date.now(), privateCallDetails = null,
     // references leave this join; opaque source/group keys never enter HTML.
     const orderedCalls = calls.slice().sort((left, right) =>
       left.STARTED_AT.localeCompare(right.STARTED_AT) || left.CALL_KEY.localeCompare(right.CALL_KEY));
+    callDetails = showExistingJobUpdates(callDetails, orderedCalls, requestKinds, callMix);
     const references = new Map(orderedCalls.map((call, index) => [call.CALL_KEY, callDetails[index].callReference]));
     opportunityValue = Object.freeze({ ...derived,
       groups: Object.freeze(derived.groups.map(({ groupKey, callKeys, ...group }, index) => Object.freeze({

@@ -8,7 +8,7 @@ const { createReconciledFreeTestInputReader, createTelnyxPrivatePacketReader,
 const { prepareFreeTestDocument, prepareFreeTestPdfDocument, pdfDocumentIdentity,
   preparePdfFromSource, preparePublishedSummary } = require('./prepare-free-test-draft');
 const { createWorkDriveDraftWriter, requireDraftDestination } = require('./prepare-workdrive-draft');
-const { createReportDeliveryStorageReader, createArchiveOwnerSummaryReader, readSignedReview,
+const { createReportDeliveryStorageReader, createArchiveOwnerSummaryReader, readSignedReview, distinctReportDocuments,
   ARCHIVE, PICKUP, PUBLICATION, publicationDigest, VERSION_READS } = require('../functions/analytics_sync/lib/report-delivery-storage');
 const { REPORT_SUCCESSOR_REVISION } = require('../functions/analytics_sync/lib/report-successor-store');
 const LIMITS = REPORT_ATTEMPT_MAXIMUMS;
@@ -334,6 +334,8 @@ function compose({ runtimeStore, runtimeConfig, analyticsStore,
           else fail();
           budget.assertActive();
           if (document.generationKey !== pdfIdentity.generationKey || access?.priorDocuments?.includes(document.documentSha256)) fail();
+          // Both new and recovered PDFs must pass before a second upload or pair acceptance.
+          if (role === 'supporting' && !distinctReportDocuments({ summary: artifacts.summary, supporting: document })) fail();
           if (generationRow.state.phase === 'accepted'
             && (!cached || generationRow.state.accepted?.generationKey !== document.generationKey
               || generationRow.state.accepted?.documentSha256 !== document.documentSha256
@@ -349,8 +351,7 @@ function compose({ runtimeStore, runtimeConfig, analyticsStore,
             || (reportBundle && !archive && digest({ review: freshReview ?? null }) !== reviewSnapshotSha256)) fail();
           // A Telnyx packet pins its independent review digest in both
           // source identities, even when the visible numbers did not change.
-          if (archive && (fresh.generationKey !== prepared.generationKey
-            || artifacts.summary?.documentSha256 === document.documentSha256)) fail();
+          if (archive && fresh.generationKey !== prepared.generationKey) fail();
           const currentSource = publishing ? preparePublishedSummary(fresh.summary, access)
             : archive ? fresh[role] : prepareFreeTestDocument(fresh.input, {
             callDetails: fresh.callDetails, opportunityReview: freshReview, now: now(), synthetic, ...(role ? { packetRole: role } : {}) });

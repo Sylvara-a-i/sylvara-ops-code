@@ -124,7 +124,8 @@ function ownerResponseFixture(t, published = false) {
       summary: summary.sourceGenerationKey, supporting: supporting.sourceGenerationKey }) };
   const manifest = { schemaVersion: 1, initialDeliveryArtifact: 'summary', supportingAvailability: 'private',
     reviewSnapshotSha256: bundle.reviewSnapshotSha256, sourceGenerationKey: bundle.sourceGenerationKey,
-    artifacts: { supporting, summary: { generationKey: summary.generationKey, documentSha256: receipt.documentSha256,
+    artifacts: { supporting: { generationKey: supporting.generationKey, documentSha256: sha256('private packet') },
+      summary: { generationKey: summary.generationKey, documentSha256: receipt.documentSha256,
       privateReceiptKey, receiptSha256: hash(receipt) } } };
   const manifestSha256 = hash(manifest);
   const prefix = 'telnyx-development-review-archive-v1\0';

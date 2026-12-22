@@ -102,8 +102,17 @@ function createReportSuccessorStore({ app, environment, table = 'ReportRuns', ti
     const current = expose(head, root.digest);
     // An evidence comparison can inspect the original state already read
     // above. This separate read-only result cannot authorize a successor.
-    return options.includeOrigin === true
-      ? freeze({ ...current, origin: { rowId: root.rowId, state: root.state } }) : current;
+    if (options.includeOrigin !== true) return current;
+    const evidence = { ...current, origin: { rowId: root.rowId, state: root.state } };
+    // Only a three-row history has its entire middle step in the two reads.
+    // Bind that step to the root before exposing confirmation evidence.
+    if (head.version === 3) {
+      if (previous.envelope.predecessor.rowId !== root.rowId
+        || previous.envelope.predecessor.digest !== root.digest
+        || new Set([root.rowId, previous.rowId, head.rowId]).size !== 3) fail();
+      evidence.previous = { rowId: previous.rowId, state: previous.state };
+    }
+    return freeze(evidence);
   }
   async function append(key, version, state, predecessor, rootDigest, options) {
     const envelope = { storageRevision: REVISION, key, version, owner: crypto.randomBytes(16).toString('hex'),

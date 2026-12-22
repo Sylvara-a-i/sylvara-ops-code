@@ -19,7 +19,9 @@ async function fixture(runs){
  if(runs)d.runs=runs;
  const pair=await createDurableReportComposition({...f.readerOptions,reportRunStore:d.runs,workdrive:d.workdrive,
   readDestinationBinding:d.readDestinationBinding,now:f.now,synthetic:true,reportBundle:true,
-  pdfRenderer:{version:'synthetic-pair-v1',qualificationDigest:'d'.repeat(64),async render(){return Buffer.from('%PDF-1.7\n synthetic source proof\n%%EOF\n');}}})(f.identity);
+  pdfRenderer:{version:'synthetic-pair-v1',qualificationDigest:'d'.repeat(64),async render({html}){
+   return Buffer.from('%PDF-1.7\n synthetic source '+sha(html.toString())+'\n%%EOF\n');
+  }}})(f.identity);
  const row=await f.runtime.store.unique(f.runtime.config.tables.DEPLOYMENT_TABLE,'DEPLOYMENT_ID',f.identity.deploymentId);
  const deployment=await loadDeployment(f.runtime.store,row,f.runtime.config);
  const config=await f.runtime.store.unique(f.runtime.config.tables.CONFIGURATION_VERSION_TABLE,'CONFIGURATION_VERSION_ID',deployment.configurationVersionId);
@@ -153,6 +155,8 @@ test('stale complete-partition proof, corrected source and native lineage mismat
 });
 test('actual SDK ledger factory composes protected readers and private view with delivery switches off',async()=>{
  const x=await fixture(),sdk=require('./helpers/report-run-sdk-fixture').fixture();let credentials=0,network=0;
+ const readSummary=async()=>Buffer.from([...x.d.resources.values()].find(file=>
+  file.metadata.name.includes(x.pair.manifest.artifacts.summary.generationKey)).bytes);
  const app=sdk.app;app.connections=()=>{credentials++;assert.fail('No credential read allowed');};try{
  const runs=require('../lib/report-successor-store').createReportSuccessorStore({app,environment:'development'});
  for(const r of x.d.rows.values())await runs.insert(r.key,r.state);
@@ -163,7 +167,7 @@ test('actual SDK ledger factory composes protected readers and private view with
    fromAddress:'sender@example.invalid',
    contractQualificationDigest:sha('crm email'),verifiedAt:now-1000,expiresAt:now+3600000,timeoutMs:1000,connectionReference:'synthetic_crm_email'}};
  const handler=createReportDeliveryFactory({binding,now:x.f.now,fetchImpl:async()=>{network++;assert.fail('No provider dispatch');},
-  createReaders(app,config,store,{reportRunStore}){return {...createReportDeliveryReaders({...x.options,reportRunStore}),readSummary:async()=>Buffer.from('%PDF-1.7\n synthetic source proof\n%%EOF\n')};}})(app,x.f.runtime.config,x.f.runtime.store);
+  createReaders(app,config,store,{reportRunStore}){return {...createReportDeliveryReaders({...x.options,reportRunStore}),readSummary};}})(app,x.f.runtime.config,x.f.runtime.store);
  const result=await handler.handle({profile:'report_delivery_v1',action:'view',dealId:x.b.dealId},{actor:x.actor});
  assert.equal(result.manifestSha256,x.pair.manifestSha256);assert.match(result.url,/version=1$/);
  assert.equal((await handler.afterPair(x.f.identity,x.pair)).status,'held');assert.equal(credentials,0);assert.equal(network,0);
@@ -189,7 +193,7 @@ test('actual SDK ledger factory composes protected readers and private view with
    const patch=JSON.parse(request.body).data[0];for(const [k,v] of Object.entries(patch))if(k!=='skip_feature_execution')x.records.deal[k]=v;
    return new Response(JSON.stringify({data:[{status:'success',code:'SUCCESS',details:{id:x.b.dealId}}]}),{headers:{'content-type':'application/json'}});},
   createReaders(app,config,store,{reportRunStore}){return {...createReportDeliveryReaders({...x.options,reportRunStore}),
-   readRecords:x.options.crm.getReportRecords,readSummary:async()=>Buffer.from('%PDF-1.7\n synthetic source proof\n%%EOF\n')};}})(app,x.f.runtime.config,x.f.runtime.store);
+   readRecords:x.options.crm.getReportRecords,readSummary};}})(app,x.f.runtime.config,x.f.runtime.store);
  assert.equal((await projecting.afterPair(x.f.identity,x.pair)).status,'held');
  assert.equal(network,1);assert.equal(credentials,1);assert.equal(x.records.deal.Test_Report_Revision,x.pair.manifestSha256);
  assert.equal(x.records.deal.Test_Report_Delivery_Status,'Held');
@@ -290,6 +294,19 @@ async function deliveryIntegration({loseSendAt=0,loseProjectionAt=0,transportFac
  return {...x,handlers,readers,readSummary,transport,get sends(){return sends;},get puts(){return puts;},get storageReads(){return storageReads;}};
 }
 
+test('an older accepted pair with identical PDFs cannot enter projection, initial delivery or resend',async()=>{
+ const x=await deliveryIntegration(),bundle=x.d.rows.get(x.pair.generationKey).state;
+ const {summary,supporting}=bundle.manifest.artifacts;
+ supporting.documentSha256=summary.documentSha256;
+ bundle.manifestSha256=x.records.deal.Test_Report_Revision=sha(bundle.manifest);
+ const pair={...x.pair,manifest:bundle.manifest,manifestSha256:bundle.manifestSha256};
+ const dealId=x.b.dealId;
+ await assert.rejects(x.readers.readSnapshot({dealId}),{code:'REPORT_DELIVERY_SELECTION_HELD'});
+ await assert.rejects(x.readers.readProjection({dealId}),{code:'REPORT_DELIVERY_SELECTION_HELD'});
+ assert.equal((await x.handlers.afterPair(x.f.identity,pair)).status,'held');
+ await assert.rejects(x.handlers.handle({profile:'report_delivery_v1',action:'prepare_resend',dealId},{actor:x.actor}));
+ assert.deepEqual([x.storageReads,x.puts,x.sends],[0,0,0]);
+});
 test('integrated pair receipts, advancing WorkDrive reads and CRM projection deliver once across resume',async()=>{
  for(const unknownSend of [false,true]){
   const x=await deliveryIntegration({loseSendAt:unknownSend?1:0}),first=await x.handlers.afterPair(x.f.identity,x.pair);
@@ -442,14 +459,13 @@ test('managed mail definitive rejection projects Failed and retains the single-s
  assert.equal(t.uploads,1);assert.equal(t.sends,1);assert.equal(t.details,0);assert.equal(x.puts,2);
 });
 
-const { reviewInitialReportReceipt: reviewReceipt } = require('../../../tools/review-report-receipt');
+const { reviewInitialReportReceipt: reviewReceipt, reviewConfirmedResendReceipt: reviewResend } = require('../../../tools/review-report-receipt');
 const { initialDeliveryKey, validateSnapshot } = require('../lib/report-delivery-control');
 const receiptHeld = { code: 'REPORT_RECEIPT_HELD' };
 
-async function receiptFixture() {
+async function receiptFixture(transportFactory = source => createCrmReportDeliveryTransport(source, { outcome: 'unknown_send' })) {
   const db = require('./helpers/report-successor-fixture').fixture();
-  const x = await deliveryIntegration({ runs: db.store,
-    transportFactory: source => createCrmReportDeliveryTransport(source, { outcome: 'unknown_send' }) });
+  const x = await deliveryIntegration({ runs: db.store, transportFactory });
   const { now } = x.f;
   const deliver = () => x.handlers.afterPair(x.f.identity, x.pair);
   assert.equal((await deliver()).status, 'delivery_reconciliation_required');
@@ -486,8 +502,183 @@ async function receiptFixture() {
   const options = { store: db.make(), readAccess: authorize(() => selection), readReceipt: observe([observation]),
     accessKey: access.publicKey, receiptKey: inbox.publicKey, selection, now,
     readSummary: x.readSummary, readSnapshot: x.readers.readSnapshot };
-  return { x, db, raw, stages, selection, observation, authorize, observe, options };
+  const grant = read => signed('report-resend-receipt-access-v1', access, read);
+  const witness = read => signed('report-resend-inbox-observation-v1', inbox, read);
+  return { x, db, raw, stages, selection, observation, authorize, observe, options, grant, witness };
 }
+
+// The single-send fixture reuses one synthetic CRM message ID. Supply separate
+// IDs in the paginated transport and keep the actual sender and recovery logic.
+async function resendTransport(x) {
+  const transport = await createCrmReportDeliveryTransport(x, { outcome: 'unknown_send' });
+  transport.sender = require('../lib/report-mail-sender').createReportCrmSender({
+    store: x.d.runs, now: x.f.now, authorizationProvider: async () => transport.tokens.synthetic_report_mail,
+    binding: { environment: 'development', provider: 'crm_native', apiOrigin: 'https://sandbox.zohoapis.com',
+      crmOrganizationSha256: sha('606'), fromAddress: 'reports@example.invalid', fromName: 'Sylvara',
+      contractQualificationDigest: sha('contract'), senderQualificationDigest: sha('sender'),
+      verifiedAt: x.f.now() - 1, expiresAt: x.f.now() + 3600000, timeoutMs: 1000, maxReconciliationPages: 3 },
+    async fetchImpl(url, request) {
+      const message = 'synthetic_message_' + transport.sends;
+      const response = await transport.fetchImpl(url.replace('/Emails/' + message, '/Emails/synthetic_message'), request);
+      if (!url.includes('/Emails?')) return response;
+      const body = await response.json();
+      for (const email of body.Emails) email.message_id = message;
+      return Response.json(body);
+    },
+  });
+  return transport;
+}
+
+async function confirmedFixture(corrected = true) {
+  const f = await receiptFixture(resendTransport);
+  const { x, db, grant, witness } = f, { now } = x.f;
+  let pair = x.pair;
+  if (corrected) {
+    x.f.runtime.clock.value += 900001;
+    pair = await createDurableReportComposition({ ...x.f.readerOptions, reportRunStore: x.d.runs, workdrive: x.d.workdrive,
+      readDestinationBinding: x.d.readDestinationBinding, now, synthetic: true, reportBundle: true,
+      pdfRenderer: { version: 'synthetic-pair-v2', qualificationDigest: sha('correction'),
+        async render({ html }) { return Buffer.from('%PDF-1.7\n correction ' + sha(html.toString()) + '\n%%EOF\n'); } } })(x.f.identity);
+    assert.equal((await x.handlers.afterPair(x.f.identity, pair)).status, 'held');
+    assert.equal(x.transport.sends, 1);
+  }
+  async function confirm() {
+    const command = { profile: 'report_delivery_v1', dealId: x.b.dealId }, actor = { actor: x.actor };
+    const prepared = await x.handlers.handle({ ...command, action: 'prepare_resend' }, actor);
+    assert.equal(prepared.manifestSha256, pair.manifestSha256);
+    const operationKey = prepared.confirmationId;
+    const send = () => x.handlers.handle({ ...command, action: 'confirm_resend', confirmationId: operationKey, confirmed: true }, actor);
+    assert.equal((await send()).status, 'delivery_reconciliation_required');
+    const receivedAt = now();
+    x.f.runtime.clock.value += 1000;
+    assert.equal((await send()).status, 'provider_accepted');
+    const { state, version } = await db.store.get(operationKey);
+    assert.equal(version, 3);
+    const raw = await x.readers.readSnapshot({ dealId: x.b.dealId });
+    const selection = { ...f.selection, operationKey, messageReferenceDigest: state.provider.messageReferenceDigest,
+      snapshotDigest: sha(validateSnapshot(raw, now())), verifiedAt: now(), expiresAt: now() + 120000 };
+    const observation = { ...f.observation, operationKey, receivedAt,
+      documentSha256: crypto.createHash('sha256').update(x.transport.file).digest('hex'),
+      inboxMessageDigest: sha('inbox ' + x.transport.sends), messageReferenceDigest: selection.messageReferenceDigest };
+    delete observation.receiptDigest;
+    observation.receiptDigest = sha(observation);
+    const options = { ...f.options, selection, readAccess: grant(() => selection), readReceipt: witness(() => [observation]) };
+    return { raw, selection, observation, options };
+  }
+  return { ...f, confirm };
+}
+
+test('confirmed resend requires two matching inbox observations of the corrected summary without promoting delivery', async t => {
+  const f = await confirmedFixture(), { x, db, stages } = f;
+  const { options, observation } = await f.confirm();
+  assert.notEqual(observation.documentSha256, f.observation.documentSha256);
+  const effects = () => [db.writes.length, x.puts, x.transport.sends, x.transport.uploads, x.d.uploads.length];
+  const original = effects(), reads = x.storageReads, queries = db.queries.length;
+  let direct = 0;
+  const store = { async get(...args) {
+    const before = db.queries.length;
+    const result = await options.store.get(...args);
+    direct += db.queries.length - before;
+    return result;
+  } };
+  const expected = { inboxReceipt: 'verified', receivedAt: observation.receivedAt, readReceipt: 'unknown', followUp: 'unknown',
+    crmTransitionAuthorized: false, subscriptionAuthorized: false };
+  assert.deepEqual(await reviewResend({ ...options, store }), expected);
+  assert.deepEqual(stages, ['open', 'inbox', 'inbox-recheck', 'close']);
+  assert.equal(direct, 16);
+  assert.equal(db.queries.length - queries, 44); // 16 direct, 20 for two current snapshots, eight for one PDF
+  assert.equal(x.storageReads - reads, 7);
+  t.diagnostic(direct + ' receipt queries and ' + (db.queries.length - queries) + ' queries across all readers');
+  assert.deepEqual(await reviewResend({ ...options, readReceipt: f.witness(() => []) }),
+    { ...expected, receivedAt: null, inboxReceipt: 'unknown' });
+  assert.equal(x.storageReads - reads, 7);
+  assert.deepEqual(effects(), original);
+  assert.equal(x.transport.sends, 2);
+  assert.equal(x.records.deal.Test_Report_Delivery_Status, 'Provider Accepted');
+  assert.equal((await db.store.get(options.selection.operationKey)).state.inboxReceipt, 'unknown');
+});
+
+test('confirmed resend rejects an initial or earlier receipt even for the same address and PDF', async () => {
+  const f = await confirmedFixture(false), previous = await f.confirm(), current = await f.confirm();
+  const { options, selection, raw, observation } = current;
+  assert.equal(observation.documentSha256, f.observation.documentSha256);
+  assert.equal(observation.documentSha256, previous.observation.documentSha256);
+  assert.equal((await reviewResend(options)).inboxReceipt, 'verified');
+  const inputs = { ...options, readSnapshot: async () => raw };
+  const reads = f.x.storageReads;
+  await assert.rejects(reviewReceipt({ ...inputs, readAccess: f.authorize(() => selection) }), receiptHeld);
+  await assert.rejects(reviewResend({ ...inputs, readAccess: f.authorize(() => selection) }), receiptHeld);
+  await assert.rejects(reviewResend({ ...inputs, readReceipt: f.observe([observation]) }), receiptHeld);
+  for (const prior of [f.observation, previous.observation]) {
+    for (const candidate of [prior, { ...prior, operationKey: selection.operationKey },
+      { ...observation, receiptDigest: prior.receiptDigest }]) {
+      await assert.rejects(reviewResend({ ...inputs, readReceipt: f.witness(() => [candidate]) }), receiptHeld);
+    }
+  }
+  await assert.rejects(reviewResend({ ...inputs, readReceipt: f.witness(() => [observation, observation]) }), receiptHeld);
+  assert.equal(f.x.storageReads, reads);
+  assert.equal(f.x.transport.sends, 3);
+});
+
+test('confirmed resend holds on a missing confirmation, conflicting original send or changed history', async () => {
+  const f = await confirmedFixture(), { options, raw, selection } = await f.confirm();
+  const { db, x } = f, writes = db.writes.length;
+  const inputs = { ...options, readSnapshot: async () => raw, readSummary: async () => Buffer.from(x.transport.file) };
+  const selected = await db.store.get(selection.operationKey);
+  for (const [position, change] of [
+    [1, row => { row.version = 2; }],
+    [1, row => { row.state.phase = 'dispatch_started'; }],
+    [1, row => { row.origin.state.claimToken = row.state.claimToken; }],
+    [1, row => { row.origin.state.snapshot.report.manifestSha256 = sha('older'); }],
+    [1, row => { row.previous.state.claimToken = sha('different dispatch'); }],
+    [1, row => { row.previous.rowId = row.origin.rowId; }],
+    [1, row => { for (const item of [row, row.origin, row.previous]) item.state.confirmBy = row.state.createdAt; }],
+    [2, row => { row.state.operationKey = f.selection.operationKey; }],
+    [3, row => { row.state.claimToken = sha('other upload'); }],
+    [4, row => { row.origin.rowId = selected.rowId; }],
+    [4, row => { row.state.provider.messageReferenceDigest = selection.messageReferenceDigest; }],
+    [4, row => { row.state.provider.acceptedAt = row.state.createdAt - 1; }],
+    [4, row => { row.state.provider.acceptedAt = selected.state.createdAt + 1; }],
+    [4, row => { row.state.phase = 'dispatch_started'; }],
+    [4, row => { row.origin.state.claimToken = sha('other initial'); }],
+    [4, row => { for (const item of [row, row.origin]) item.state.snapshot.binding.dealId = 'another'; }],
+    [5, row => { row.previous.rowId = '99991'; }],
+    [6, row => { row.rowId = '99992'; }],
+    [7, row => { row.state.fileId = 'other_file'; }],
+    [8, row => { row.origin.rowId = '99993'; }],
+  ]) {
+    let reads = 0;
+    const store = { async get(...args) {
+      const row = structuredClone(await options.store.get(...args));
+      if (++reads === position || reads === position + 4) change(row);
+      return row;
+    } };
+    await assert.rejects(reviewResend({ ...inputs, store }), receiptHeld, 'ledger read ' + position);
+    assert.ok(reads >= position);
+  }
+  assert.equal(db.writes.length, writes);
+  assert.equal(x.transport.sends, 2);
+});
+
+test('confirmed resend rechecks the current edition, access and inbox observation through return', async () => {
+  const f = await confirmedFixture(), { options, raw, selection, observation } = await f.confirm();
+  const inputs = { ...options, readSnapshot: async () => raw };
+  const inbox = f.witness(stage => stage === 'inbox' ? [observation] : []);
+  await assert.rejects(reviewResend({ ...inputs, readReceipt: inbox }), receiptHeld);
+  const changed = f.grant(stage => stage === 'open' ? selection : f.selection);
+  await assert.rejects(reviewResend({ ...inputs, readAccess: changed }), receiptHeld);
+  const prior = [...f.x.d.resources.values()][0].bytes;
+  await assert.rejects(reviewResend({ ...inputs, readSummary: async () => prior }), receiptHeld);
+  let count = 0;
+  await assert.rejects(reviewResend({ ...inputs, readSnapshot: async () => ++count === 1 ? raw : f.raw }), receiptHeld);
+  assert.equal(count, 2);
+  const expired = f.witness(stage => {
+    if (stage === 'inbox-recheck') f.x.f.runtime.clock.value = selection.expiresAt;
+    return [observation];
+  });
+  await assert.rejects(reviewResend({ ...inputs, readReceipt: expired }), receiptHeld);
+  assert.equal(f.stages.at(-1), 'inbox-recheck');
+});
 
 test('independent arrival can precede a recovered CRM acknowledgment and never promotes delivery state', async () => {
   const { x, db, stages, selection, observation, observe, options } = await receiptFixture();

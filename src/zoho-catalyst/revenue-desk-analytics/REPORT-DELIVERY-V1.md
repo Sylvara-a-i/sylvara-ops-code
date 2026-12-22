@@ -498,3 +498,33 @@ Check conflicting copies, stale access, changed rows and withdrawal before
 any native use. For containment, withdraw the read grant, cancel the private
 review, retain original evidence and verify that the next check stops
 before protected reads. Reverting the tool never reopens a send claim.
+
+## Independent review after a confirmed resend
+
+Use [reviewConfirmedResendReceipt](tools/review-report-receipt.js) for a
+separately approved resend, including a corrected report. A corrected
+edition cannot inherit the original delivery status. Never send again to
+resolve an unknown receipt.
+
+1. Apply the same Development restrictions as for the initial review. Pin
+   the new operation, current validated snapshot and new provider reference.
+   Use `report-resend-receipt-access-v1` at `open` and `close`.
+2. Verify the accepted initial delivery for the same binding, then the
+   linked confirmation, dispatch and acceptance for this resend. Match its
+   own upload and exact summary bytes. Compare the four records before and
+   after inspection. This costs 16 direct ledger queries. The snapshot and
+   immutable file readers have separate limits.
+3. Use `report-resend-inbox-observation-v1` at `inbox` and `inbox-recheck`.
+   Both signed answers must agree. The observation adds `inboxMessageDigest`
+   for the independently identified recipient message and
+   `messageReferenceDigest` for the accepted resend. Compute `receiptDigest`
+   as SHA-256 of the UTF-8 canonical observation without that field. The
+   recipient reader must establish that the exact message belongs to the
+   selected send. Matching the PDF, subject or address alone is insufficient.
+   Keep native use on hold until that correlation is qualified.
+
+The delivery reader and successor store tests cover unchanged attachments,
+corrected reports, lost acknowledgments, conflicting histories and a
+withdrawn review. An empty result leaves arrival unknown. Neither result
+authorizes a CRM change or a subscription. To stop review, revoke its
+read grant and keep both delivery histories intact.
