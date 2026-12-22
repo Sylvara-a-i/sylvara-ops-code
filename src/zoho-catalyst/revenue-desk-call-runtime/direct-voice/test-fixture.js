@@ -128,7 +128,8 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
           }, close() {} };
         },
       },
-      readCall: sid => ({ account_sid: accountSid, sid, status: 'in-progress', parent_call_sid: sid === parent ? null : parent,
+      readCall: sid => ({ account_sid: accountSid, sid,
+        status: sid === parent || state.snapshot ? 'in-progress' : 'ringing', parent_call_sid: sid === parent ? null : parent,
         to: sid === parent ? route.receivingLine : 'sip:' + project + '@sip.api.openai.com',
         from: route.testCaller, date_created: new Date(base + (sid === parent ? 0 : 10000)).toUTCString(),
         direction: sid === parent ? 'inbound' : 'outbound-dial', ...state.rest,
@@ -215,6 +216,7 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
     session: state.snapshot, reason: 'remote_hangup', usage: { seconds: 20 }, ...overrides });
   async function hangup(changes = {}) {
     state.completed = { status: 'completed', end_time: new Date(now()).toUTCString(), duration: '32' };
+    state.child = { ...state.completed, duration: '20' };
     await post('closed', { CallStatus: 'completed', CallDuration: '32' });
     await post('exit', { DialCallStatus: 'completed', DialCallSid: child, DialSipCallId: sip, DialBridged: 'true', ...changes });
     await post('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });

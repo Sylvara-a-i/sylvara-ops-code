@@ -26,17 +26,18 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
     return call;
   }
 
-  async function status(callKey, signal, includeEnd = false) {
+  const terminalEvents = ['ended', 'hangup', 'bridged', 'terminal'];
+  async function status(callKey, signal, observe = []) {
     await guard.verify(signal);
     const keys = [['revoked', permit], ['stop', callKey], ['control_stop', callKey]];
-    if (includeEnd) keys.push(['ended', callKey], ['hangup', callKey], ['bridged', callKey], ['terminal', callKey]);
+    keys.push(...observe.map(kind => [kind, callKey]));
     const [revoked, stopped, controlStop, ...terminal] = await batch(keys);
     check(revoked === null && stopped === null && controlStop === null);
     return { at: guard.current(signal), ended: terminal.some(value => value !== null) };
   }
 
   const open = async (callKey, signal) => (await status(callKey, signal)).at;
-  const observation = (callKey, signal) => status(callKey, signal, true);
+  const observation = (callKey, signal) => status(callKey, signal, terminalEvents);
 
   // Either side can close before screening. A stale active carrier read
   // cannot overrule a close already observed by the Live sideband.
@@ -64,7 +65,9 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
     check(data?.account_sid === accountSid && data.sid === sid
       && ['ringing', 'in-progress'].includes(data.status)
       && Number.isSafeInteger(created) && created <= at && created >= opensAt);
-    if (parent) check(data.direction === 'outbound-dial' && data.parent_call_sid === parent
+    // Only a still unanswered SIP leg can be offered for Live acceptance.
+    // A stale Call read never overrides a signed answer already observed.
+    if (parent) check(data.status === 'ringing' && data.direction === 'outbound-dial' && data.parent_call_sid === parent
       && created >= Math.floor(dial.at / 1000) * 1000 && twilio.matchesTarget(data.to, dial.link));
     else check(data.direction === 'inbound' && data.parent_call_sid === null
       && data.to === receivingLine && data.from === testCaller);
@@ -137,7 +140,10 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
     check(await effects.commit('admission', visitKey, admissionKey, null, admission, false, signal));
     await effects.verify('admission', visitKey, admissionKey, null, admission);
     const link = randomBytes(32).toString('hex');
-    check(await claim('dial', callKey, { admission, link, at: await active(callKey, signal) }, signal));
+    // The read-only terminal Job receives no project or signing settings.
+    // Bind all approved carrier representations to this one dial in advance.
+    const destinations = twilio.targets(link).map(to => seal('sip-target', to));
+    check(await claim('dial', callKey, { admission, link, destinations, at: await active(callKey, signal) }, signal));
     await active(callKey, signal);
     // Reserve the ten-second ring timeout, the carrier's five-second
     // buffer, our response budget and the sideband screening deadline.
@@ -205,21 +211,23 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
     return end;
   }
 
-  // The Dial action may never run if the original caller disconnects first.
-  // Match the signed completion to a second Call read, using the exact SIP
-  // leg previously admitted and screened. This is not a bridge event.
-  async function childEnd(call, ended, signal, verify) {
+  // Progress Timestamp describes when an event fired. Keep it separate from
+  // end_time on the matched SIP Call even when the Dial action was received.
+  async function childEnd(call, ended, dial, signal, verify) {
     const { callKey, parentSid } = call;
-    const { sid, seconds, at } = ended;
+    const { sid, seconds, at: reportedAt } = ended;
     if (verify) {
       const data = await bounded(() => readCall(sid, signal), timeoutMs);
+      const at = progressTime(data?.end_time);
       check(data?.status === 'completed' && data.direction === 'outbound-dial'
         && data.sid === sid && data.account_sid === accountSid && data.parent_call_sid === parentSid
-        && data.duration === String(seconds) && progressTime(data.end_time) === at && at <= guard.current(signal));
-      await record('child_end', callKey, { sid, parentSid, seconds, at }, signal);
+        && typeof data.to === 'string' && dial.destinations.includes(seal('sip-target', data.to))
+        && data.duration === String(seconds)
+        && at <= reportedAt && reportedAt - at <= 2000 && reportedAt <= guard.current(signal));
+      await record('child_end', callKey, { sid, parentSid, seconds, at, reportedAt }, signal);
     }
     const end = await read('child_end', callKey);
-    check(end?.sid === sid && end.parentSid === parentSid && end.seconds === seconds && end.at === at);
+    check(end?.sid === sid && end.parentSid === parentSid && end.seconds === seconds && end.reportedAt === reportedAt);
     return end;
   }
 
@@ -251,8 +259,9 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
 
   async function authorizeAccept(callKey, signal, notAfter) {
     const dial = await read('dial', callKey);
-    const at = await active(callKey, signal);
-    check(Number.isSafeInteger(dial?.at) && dial.at <= at);
+    // Sample the answer in the final veto batch, after any slow approval.
+    const { at, ended } = await status(callKey, signal, [...terminalEvents, 'answered']);
+    check(!ended && Number.isSafeInteger(dial?.at) && dial.at <= at);
     const limit = Math.min(dial.at + ringSeconds * 1000, expiresAt);
     check(at < limit);
     // A remote worker must consume the answer within the remaining ring
@@ -268,7 +277,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
     const ringing = () => guard.current(signal) - dial.at < ringSeconds * 1000;
     check(hints['x-sylvara-link'] === dial.link && hints['call-id']
       && incoming.createdAt >= Math.floor(dial.at / 1000) && ringing());
-    check(await read('accept', callKey) === null);
+    check((await batch([['accept', callKey], ['answered', callKey]])).every(row => row === null));
     const child = await observe('child', callKey, signal);
     const available = child && (await Promise.all([live(parentSid, null, signal),
       live(child.sid, parentSid, signal, dial)])).every(Boolean);
@@ -333,7 +342,17 @@ function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) 
       if (input.DialCallStatus !== 'completed' || input.DialBridged !== 'true'
         || !input.DialSipCallId || seal('sip', input.DialSipCallId) !== binding?.sip
         || input.DialCallSid !== binding.child) await stop(callKey, signal);
-      else await record('bridged', callKey, { session: binding.session, child: binding.child }, signal);
+      else {
+        // Use only the original action ingress to bound any remaining
+        // parent leg. A repeated action cannot move that deadline.
+        const { session, child } = binding;
+        const replyBy = receivedAt + timeoutMs;
+        if (!await claim('bridged', callKey, { session, child, receivedAt, replyBy }, signal)) {
+          const saved = await read('bridged', callKey);
+          if (saved?.session !== session || saved.child !== child || saved.receivedAt > receivedAt
+            || (saved.receivedAt === receivedAt && saved.replyBy > replyBy)) await stop(callKey, signal);
+        }
+      }
     }
     return hangup;
   }

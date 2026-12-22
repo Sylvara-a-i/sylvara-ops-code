@@ -31,15 +31,18 @@ function context(options, visit) {
   const intake = createIntake({ ...options, visit, journal, guard, carrier });
 
   async function within(action, fallback, external) {
+    // Only a read-only wait can span the carrier's final action. Command,
+    // storage and delivery budgets, Job expiry and visit expiry stay fixed.
+    const budget = action === intake.awaitClosure ? timeoutMs + 5000 : timeoutMs;
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs), ...(external ? [external] : [])]);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(budget), ...(external ? [external] : [])]);
     try {
       return await bounded(async () => {
         signal.throwIfAborted();
         const result = await action(signal);
         signal.throwIfAborted();
         return result;
-      }, timeoutMs);
+      }, budget);
     } catch {
       return fallback;
     } finally { controller.abort(); }

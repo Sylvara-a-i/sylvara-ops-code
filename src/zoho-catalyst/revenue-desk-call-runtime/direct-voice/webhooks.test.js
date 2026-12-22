@@ -63,6 +63,7 @@ test('one signed HTTP call with a correction, cold reconciliation and a delayed 
   const reconcile = () => createVisitReconciler(f.voice(), f.sender())();
   assert.deepEqual(await reconcile(), { request: 'held', delivery: 'held' });
   state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '32' };
+  state.child = { ...state.completed, duration: '20' };
   await carrier('closed', { CallStatus: 'completed', CallDuration: '32' });
   await carrier('exit', { DialCallStatus: 'completed', DialCallSid: child, DialSipCallId: sip, DialBridged: 'true' });
   await carrier('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });

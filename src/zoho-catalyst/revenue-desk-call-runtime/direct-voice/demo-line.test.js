@@ -88,8 +88,8 @@ async function demonstration(worker, live, late, callerFirst = false) {
   state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '32' };
   assert.equal(await f.close(), 'closed');
   await carrier('closed', { CallStatus: 'completed', CallDuration: '32' });
-  if (callerFirst) state.child = { ...state.completed, duration: '20' };
-  else await bridgeResult(worker, true);
+  state.child = { ...state.completed, duration: '20' };
+  if (!callerFirst) await bridgeResult(worker, true);
   await carrier('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
   assert.equal(await authority().settle(), 'stored');
   assert.equal(await f.dispatch(), 'accepted');

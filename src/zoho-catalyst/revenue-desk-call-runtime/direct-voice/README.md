@@ -41,6 +41,13 @@ The existing practice operator and earlier carrier adapters remain independent.
    confirmation and media timing before persistence. It checks the stored
    request again before attempting the original notification claim.
    Observe the result privately. Never block the HTTP response on this task.
+   The trusted `readConfirmation` must return one independently observed
+   row for the exact `callKey`, `sessionKey` and `admissionKey`. Require
+   `status` of `final_confirmed`, the original `revision`, `callbackNumber`,
+   `confirmedAt`, `connectedAtMs` and `closedAtMs`. All three times are Unix
+   milliseconds. A late final tool result also requires the matching
+   `finalIntake` projection. Never return raw provider data. Missing or
+   additional evidence fields hold the operation.
 6. On worker loss or a delayed event, inspect the original records. With
    separate authority, `createVisitReconciler(voice, sender)` can run once
    on a cold host. Its `afterDisconnect()`
@@ -82,12 +89,20 @@ If the platform cannot preserve these, leave the route disabled.
   existing `settle_visit` mode. Monitor its own running identity before
   waiting, before storage and before submission. Account for the bounded
   three-second reads of the original visit and call in the approved budget.
-  The [Dial action can be absent after caller hangup](https://help.twilio.com/articles/55048623661851).
-  When the signed parent and child completions allow that order, the Job
-  must also match the original SIP leg to an independent completed Call
-  read. Both paths still require screening, final session evidence and a
-  separately witnessed media interval and confirmation. A reported bridge
-  failure blocks new effects even if both Calls show completed.
+  Match both signed completions to two independent completed Call reads
+  under the original approval. The Job checks the SIP destination against
+  the fingerprints from the original Dial. It needs no signing settings.
+  [Callback time](https://www.twilio.com/docs/voice/twiml/sip#statuscallback)
+  can trail the Call end. It cannot extend media or confirmation time.
+  A [Dial action can be absent after caller hangup](https://help.twilio.com/articles/55048623661851).
+  Only the independent end times can establish the required order in that
+  case. If the parent instead waits for a [Dial action response](https://www.twilio.com/docs/voice/twiml/dial#action),
+  verify the original action and bound that wait separately. If only the
+  parent is missing the Job may check again during that original window.
+  Budget up to ten extra read-only checks. Neither a replay nor a new
+  worker's timeout can lengthen the first response window. Both paths
+  require screening, final session evidence and a separately witnessed media
+  interval and confirmation. A bridge denial vetoes new effects.
   A previous claim, failed read, missing receipt or unknown response requires
   private review. The Job cannot start a call, change routing or hang up.
 
@@ -138,6 +153,10 @@ the recorded selection. Never reset a consumed worker or reissue its effects.
 
 Use isolated internal participants and separately scoped permission for each
 provider action. Preserve the original route and its independent restore path.
+Before accepting, confirm the original child is visible as ringing. The
+[Call read](https://www.twilio.com/docs/voice/api/call-resource#fetch-a-call-resource)
+is eventually consistent. A prior answer or missing timely proof holds the
+attempt. Never infer that the caller was isolated from this status alone.
 Record the tested revision, clock source, result and non-sensitive counts in
 private evidence. No full transcript, audio, credentials or caller data in logs.
 

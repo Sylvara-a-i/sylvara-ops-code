@@ -70,6 +70,7 @@ test('one Live owner survives a cold Catalyst process on every event and cannot 
   assert.equal(await f.close(), 'closed');
   assert.equal(await run('observe', { ...identity, overdue: false }), 'ended');
   state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '32' };
+  state.child = { ...state.completed, duration: '20' };
   await carrier('closed', { CallStatus: 'completed', CallDuration: '32' });
   await carrier('exit', { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
     DialSipCallId: 'leg@example.invalid', DialBridged: 'true' });
@@ -145,6 +146,21 @@ test('the independent authority requires SRTP on the original event and the matc
   assert.equal(state.requests.length, 0);
 });
 
+test('an already answered child cannot authorize a new Live acceptance even with a stale ringing read', async () => {
+  for (const scenario of ['rest', 'callback']) {
+    const { f, state, dial, carrier, render, incoming } = split();
+    await dial();
+    if (scenario === 'rest') state.child = { status: 'in-progress' };
+    else {
+      state.child = { status: 'ringing' };
+      await carrier('leg', { SequenceNumber: '1' });
+    }
+    assert.equal((await incoming(render())).status, 204);
+    assert.equal(state.requests.length, 0, scenario);
+    assert.equal(f.count('request'), 0);
+  }
+});
+
 test('lost admission response cannot retry acceptance or grant a different worker a command', async () => {
   const { state, incoming, render, dial, actions } = split();
   await dial();
@@ -156,6 +172,25 @@ test('lost admission response cannot retry acceptance or grant a different worke
   assert.deepEqual(actions.map(row => row.action), ['admission', 'admission']);
   assert.equal(await other.stop(), 'stop_unconfirmed');
   assert.equal(state.requests.length + state.end.length, 0);
+});
+
+test('a signed answer during the final authority read vetoes acceptance', async () => {
+  const { f, state, dial, carrier, incoming, render, actions } = split();
+  await dial();
+  let answered = false;
+  state.beforeControl = action => {
+    if (action !== 'accept') return;
+    const read = f.options.readApproval;
+    f.options.readApproval = async () => {
+      f.options.readApproval = read;
+      await carrier('leg', { SequenceNumber: '1' });
+      answered = true;
+      return read();
+    };
+  };
+  await incoming(render());
+  assert.ok(answered && actions.some(row => row.action === 'accept'));
+  assert.equal(state.requests.length, 0);
 });
 
 test('a cold operator Stop contains the original carrier and the separate Live worker stops on observation', async () => {
@@ -262,7 +297,7 @@ test('a single pre-armed private Job settles the split visit without polling the
   await f.hangup();
   assert.equal(await f.close(), 'closed');
   assert.equal(await pending, 'accepted');
-  assert.deepEqual(reads, ['GET']);
+  assert.deepEqual(reads, ['GET', 'GET']);
   assert.deepEqual(worker.state.reads, ['77', '77', '77']);
   assert.equal(f.count('request'), 1);
   assert.equal(f.count('notification'), 1);
@@ -299,6 +334,107 @@ test('a caller-first close without a Dial action uses both independent Call read
   assert.equal((await f.read()).delivery.sylvaraObservedAt, f.state.at);
 });
 
+test('a delayed progress timestamp cannot determine which Call ended first', async () => {
+  for (const [second, expected] of [[32, 'stored'], [31, 'held'], [34, 'held']]) {
+    const f = await callerFirst({ end_time: new Date(NOW + second * 1000).toUTCString() });
+    f.state.at += 2000;
+    assert.equal(await f.voice().settle(), expected, String(second));
+    if (expected === 'stored') {
+      assert.equal(await f.dispatch(), 'accepted');
+      assert.equal((await f.read()).request.callbackNumber, finalNumber);
+    } else assert.equal(f.count('request'), 0);
+  }
+});
+
+function otherProjectTarget() {
+  const other = fixture('b', undefined, { secondLine: true });
+  const sid = new URLSearchParams(other.twilio('leg').rawBody.toString()).get('CallSid');
+  return other.voiceOptions().readCall(sid).to;
+}
+
+test('signed Dial action can briefly retain the parent without extending caller media or confirmation', async () => {
+  for (const scenario of ['within', 'late', 'wrong_project', 'long_tail', 'stale_child', 'late_exit', 'short_budget']) {
+    const f = fixture();
+    await f.corrected();
+    await f.close();
+    const { state } = f;
+    const end = new Date(state.at).toUTCString();
+    state.child = { status: 'completed', end_time: end, duration: '20' };
+    if (scenario === 'wrong_project') state.child.to = otherProjectTarget();
+    if (scenario === 'stale_child') state.child.status = 'in-progress';
+    if (scenario === 'late') state.confirmed.closedAtMs = NOW + 34500;
+    await f.post('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
+    if (scenario === 'late_exit') state.at += 3000;
+    const dial = { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
+      DialSipCallId: 'leg@example.invalid', DialBridged: 'true' };
+    await f.post('exit', dial, scenario === 'short_budget' ? f.voice({ timeoutMs: 1000 }) : f.voice());
+    const seconds = scenario === 'long_tail' ? 39 : 35;
+    state.at = NOW + seconds * 1000;
+    state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: String(seconds) };
+    await f.post('closed', { CallStatus: 'completed', CallDuration: String(seconds) });
+    await f.post('exit', dial);
+    const expected = scenario === 'within' ? 'stored' : 'held';
+    assert.equal(await f.voice().settle(), expected, scenario);
+    assert.equal(f.count('request'), Number(scenario === 'within'));
+    if (expected === 'stored') assert.equal((await f.read()).hangupAt, state.at);
+  }
+});
+
+test('the private Job cannot substitute a different project on a completed child Call', async () => {
+  const f = await callerFirst({ to: otherProjectTarget() });
+  const { invoke, reads } = privateJob(f);
+  assert.equal(await invoke(), 'held');
+  assert.deepEqual(reads, ['GET', 'GET']);
+  assert.equal(f.count('request'), 0);
+  assert.equal(f.count('notification'), 0);
+});
+
+test('overlapping Dial actions cannot replace the first ingress with a longer wait', async () => {
+  for (const lag of [0, 200]) {
+    const f = fixture();
+    await f.corrected();
+    await f.close();
+    const { state } = f;
+    state.child = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '20' };
+    await f.post('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
+    const dial = { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
+      DialSipCallId: 'leg@example.invalid', DialBridged: 'true' };
+    const { promise, resolve } = Promise.withResolvers();
+    const first = f.voice({ timeoutMs: 1000 }).twilio('exit', promise);
+    state.at += lag;
+    await f.post('exit', dial);
+    resolve(f.twilio('exit', dial));
+    await first;
+    state.at = NOW + 35000;
+    state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '35' };
+    await f.post('closed', { CallStatus: 'completed', CallDuration: '35' });
+    assert.equal(await f.voice().settle(), 'held');
+    assert.equal(f.count('request'), 0);
+  }
+});
+
+test('one private Job can await a delayed parent within the signed Dial response window', async () => {
+  const f = fixture();
+  await f.corrected();
+  await f.close();
+  const { state } = f;
+  state.child = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '20' };
+  await f.post('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
+  await f.post('exit', { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
+    DialSipCallId: 'leg@example.invalid', DialBridged: 'true' });
+  const { invoke, reads } = privateJob(f);
+  const pending = invoke();
+  await pause(3150);
+  assert.equal(f.count('request') + state.messages.length, 0);
+  state.at += 3000;
+  state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '35' };
+  await f.post('closed', { CallStatus: 'completed', CallDuration: '35' });
+  assert.equal(await pending, 'accepted');
+  assert.deepEqual(reads, ['GET', 'GET']);
+  assert.equal(f.count('request'), 1);
+  assert.equal(state.messages.length, 1);
+});
+
 test('a bridge denial during caller-first verification blocks storage and a later denial blocks a cold send', async () => {
   const deny = f => f.post('exit', { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
     DialSipCallId: 'leg@example.invalid', DialBridged: 'false' });
@@ -324,7 +460,7 @@ test('a missing Dial action cannot mask a different leg, missing media, an earli
   const child = state.child;
   for (const change of [{ status: 'in-progress' }, { direction: 'inbound' }, { duration: '20' },
     { sid: parent }, { account_sid: 'AC' + 'b'.repeat(32) }, { parent_call_sid: null },
-    { end_time: state.completed.end_time }]) {
+    { end_time: new Date(state.at - 3000).toUTCString() }]) {
     state.child = { ...child, ...change };
     assert.equal(await f.voice().settle(), 'held');
   }

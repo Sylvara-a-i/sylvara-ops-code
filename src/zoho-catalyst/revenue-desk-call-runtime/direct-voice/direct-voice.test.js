@@ -53,6 +53,21 @@ for (const first of ['carrier', 'session']) {
   });
 }
 
+test('only the original admitted parent can mark a visit as having received its call', async () => {
+  const f = fixture();
+  assert.equal((await f.read()).callStarted, undefined);
+  assert.equal(await f.post('inbound', { To: finalNumber }), hangup);
+  assert.equal((await f.read()).callStarted, undefined);
+  await f.dial();
+  assert.deepEqual(await f.read(), { revision: f.scope.revision, linkedUntil: NOW + 120000,
+    request: null, callStarted: true });
+  await f.post('closed', { CallStatus: 'completed', CallDuration: '11' });
+  const closing = await f.read();
+  assert.equal(closing.callStarted, undefined);
+  assert.equal(closing.pendingEnd, 'end_reported');
+  assert.equal(f.count('request') + f.count('notification'), 0);
+});
+
 test('disabled, stale and ambiguous configurations have no call effects', async () => {
   assert.equal(createDirectVoice(), undefined);
   assert.equal(createVisitDelivery({ enabled: 'true' }), undefined);
