@@ -4,8 +4,7 @@ const { isDeepStrictEqual: same } = require('node:util');
 const { check } = require('./ledger');
 const { officeReference } = require('./catalyst-effect-records');
 const { exact } = require('./evidence');
-const { notification, submissionEvidence, officeObservation } = require('./notifications');
-const { identifier } = require('../functions/revenue_desk_call_gateway/lib/validation');
+const { notification, verifyMailResult, verifyMailInbox, officeObservation } = require('./notifications');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 
 // The progress store authenticates and encrypts each small projection.
@@ -27,32 +26,6 @@ function createMailProgress({ config, ledger, progress, step, put }) {
       && claimed < plan.route.expiresAt && claimed <= now()
       && (row.status === null || (row.messageKey === messageKey && row.claimed === claimed)));
     check(await effects.verifyNotification({ ...row, messageKey }) === winner);
-  }
-
-  async function verifyResult(plan, row, claim, result) {
-    exact(result, ['winner', 'messageKey', 'status', 'providerRef', 'rejectionRef', 'acceptedAt']);
-    const { winner, messageKey, status, providerRef, rejectionRef, acceptedAt } = result;
-    check(winner === claim.winner && messageKey === claim.messageKey
-      && ['accepted', 'failed', 'uncertain'].includes(status));
-    if (status === 'accepted') {
-      identifier(providerRef, 'submission reference');
-      check(Number.isSafeInteger(acceptedAt) && acceptedAt >= claim.claimed && acceptedAt <= now()
-        && acceptedAt < plan.route.expiresAt && acceptedAt < claim.claimed + config.timeoutMs);
-    } else check(providerRef === null && acceptedAt === null);
-    if (status === 'failed') identifier(rejectionRef, 'rejection reference');
-    else check(rejectionRef === null);
-    await submissionEvidence({ operationKey: row.operationKey, messageKey, providerRef, rejectionRef },
-      config, winner, true);
-  }
-
-  async function verifyInbox(row, claim, inbox, status) {
-    exact(inbox, ['winner', 'messageKey', 'inboxRef', 'receivedAt']);
-    const { winner, messageKey, inboxRef, receivedAt } = inbox;
-    identifier(inboxRef, 'inbox reference');
-    check(status !== 'failed' && winner === claim.winner && messageKey === claim.messageKey
-      && Number.isSafeInteger(receivedAt) && receivedAt >= claim.claimed && receivedAt <= now());
-    await effects.verify('inbox', row.operationKey,
-      keyedDigest(keySecret, 'demo-inbox/2', [winner, messageKey, inboxRef, receivedAt]));
   }
 
   function officeDigest(claim, inbox, providerRef, office) {
@@ -92,7 +65,7 @@ function createMailProgress({ config, ledger, progress, step, put }) {
     const claim = await load(row.callKey, 'mail_claim');
     await verifyClaim(plan, row, claim);
     const result = resultOf(row, winner);
-    await verifyResult(plan, row, claim, result);
+    await verifyMailResult(config, plan, row, claim, result);
     current(plan, row);
     await save(row.callKey, 'mail_result', result);
   }
@@ -107,10 +80,10 @@ function createMailProgress({ config, ledger, progress, step, put }) {
     if (result === null) check(row.status === 'pending');
     else {
       check(same(result, resultOf(row, claim.winner)));
-      await verifyResult(plan, row, claim, result);
+      await verifyMailResult(config, plan, row, claim, result);
     }
     const inbox = { winner: claim.winner, messageKey, inboxRef, receivedAt };
-    await verifyInbox(row, claim, inbox, row.status);
+    await verifyMailInbox(config, row, claim, inbox, row.status);
     current(plan, row);
     await save(callKey, 'mail_inbox', inbox, undefined, signal);
   }
@@ -128,9 +101,9 @@ function createMailProgress({ config, ledger, progress, step, put }) {
       return row;
     }
     await verifyClaim(plan, row, claim);
-    if (result !== null) await verifyResult(plan, row, claim, result);
+    if (result !== null) await verifyMailResult(config, plan, row, claim, result);
     const status = result?.status ?? 'pending';
-    if (inbox !== null) await verifyInbox(row, claim, inbox, status);
+    if (inbox !== null) await verifyMailInbox(config, row, claim, inbox, status);
     if (office !== null) {
       check(inbox !== null);
       await effects.verify('office', row.operationKey, officeDigest(claim, inbox, result?.providerRef, office),

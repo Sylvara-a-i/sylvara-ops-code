@@ -7,6 +7,7 @@ const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/secu
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { check } = require('./ledger');
 const { hash, visitRecord } = require('./visit-journal');
+const { boundedInsert, insertOperatorOnce } = require('./catalyst-insert');
 
 const TABLE = 'DemoOperatorEventsV1';
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -46,6 +47,32 @@ function linkFor(scope, plan, secret) {
     plan.owner, route.authorizationId, route.journeyId, route.visitKey, route.expiresAt, JSON.stringify(visit)]);
   return Object.freeze({ OPERATION_KEY: key, REVISION_KEY: reverse, EVENT_KIND: 'telephone_visit',
     CONTENT: JSON.stringify({ visitKey: route.visitKey, seal }) });
+}
+
+// This is a private preparation step. Successful readback conveys no right
+// to issue a provider command. On ambiguity inspect both keys, never reclaim.
+async function persistLink({ scope, plan, secret, writer, auditor, timeoutMs, insertAssignment = insertOperatorOnce,
+  beforeInsert, requireCurrent }) {
+  check(writer && auditor && writer !== auditor && typeof writer.datastore === 'function'
+    && Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
+  const row = linkFor(scope, plan, secret);
+  const prior = await findLink(auditor, scope, timeoutMs);
+  // An earlier empty read cannot authorize repairing another host's
+  // partial reservation. Reopen with fresh evidence of both records.
+  if (beforeInsert) check(!prior);
+  if (!prior) {
+    // A lookup can outlive the permit. A failed guard is not a lost insert.
+    if (beforeInsert) await beforeInsert();
+    check(writer.config?.projectId === scope.projectId && writer.config.environment?.toLowerCase() === 'development');
+    const target = Object.freeze({ app: writer, projectId: scope.projectId });
+    const outcome = await boundedInsert({ bounded, insert: insertAssignment, target, row, timeoutMs, requireCurrent });
+    // A definitive loser may see the winner's identical link before its
+    // preparation time is stored. Only the winner may finish that pair.
+    if (beforeInsert) check(outcome !== 'duplicate');
+  }
+  const observed = prior || await findLink(auditor, scope, timeoutMs);
+  check(observed && JSON.stringify(observed) === row.CONTENT);
+  return observed;
 }
 
 async function findLink(reader, scope, timeoutMs) {
@@ -175,4 +202,4 @@ function selectedVisit(reader, selection, now, timeoutMs, signal, requireAccess)
   }, true);
 }
 
-module.exports = { findLink, linkAndSuccessor, linkFor, selectedStart, selectedVisit };
+module.exports = { findLink, linkAndSuccessor, linkFor, persistLink, selectedStart, selectedVisit };

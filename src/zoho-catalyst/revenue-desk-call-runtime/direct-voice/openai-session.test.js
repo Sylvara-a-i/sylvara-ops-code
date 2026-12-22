@@ -1,0 +1,349 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { createHmac, randomBytes } = require('node:crypto');
+const test = require('node:test');
+const { verifyIncoming, createOpenAISession } = require('./openai-session');
+const { signingMaterial } = require('./wire-fixture');
+
+const nowMs = Date.parse('2026-01-01T12:00:00Z');
+const seconds = nowMs / 1000;
+const sessionId = 'live_synthetic';
+const { bytes: key, openai: webhookSecret } = signingMaterial();
+const policy = { enabled: true, instructions: 'synthetic-control', voice: 'marin',
+  backendModel: 'fixture-model', backendInstructions: 'synthetic-workflow' };
+const args = { caller_name: 'Example', customer_type: 'new', callback_number: '+12025550123',
+  callback_confirmed: true, service_address: 'Example Street 00001', zip: '00001', service: 'Drain',
+  issue: 'Fixture', urgency: 'routine', summary: 'Fixture', requested_action: 'callback',
+  sensitive_data_detected: false, revision: 1, terminal: true };
+
+function envelope() {
+  return { object: 'event', id: 'evt_test', type: 'live.transport.incoming', created_at: seconds,
+    data: { type: 'sip', session_id: sessionId, sip_headers: [
+      { name: 'X-Sylvara-Link', value: 'opaque' }, { name: 'Call-ID', value: 'leg@example.invalid' },
+      { name: 'From', value: 'discard' }, { name: 'X-Company', value: 'discard' },
+    ] } };
+}
+
+function sign(body = envelope(), time = seconds) {
+  const rawBody = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body, null, 2));
+  const value = createHmac('sha256', key).update('msg_test.' + time + '.').update(rawBody).digest('base64');
+  return { rawBody, webhookSecret, nowMs,
+    headers: new Headers({ 'content-type': 'application/json', 'webhook-id': 'msg_test',
+      'webhook-timestamp': String(time), 'webhook-signature': 'v1,' + value }) };
+}
+
+function fixture(options = {}) {
+  const requests = [];
+  const sent = [];
+  const tools = [];
+  const terminals = [];
+  const actions = [];
+  let seq = 0;
+  let connection;
+  let closed = 0;
+  const session = createOpenAISession({
+    incoming: verifyIncoming(sign()), policy,
+    authorize: ({ action }) => { actions.push(action); return true; },
+    transport: {
+      request(input) { requests.push(input); return { status: 200 }; },
+      attach(input) {
+        connection = input;
+        return { send: raw => sent.push(JSON.parse(raw)), close: () => closed++ };
+      },
+    },
+    onTool(input) { tools.push(input); return true; },
+    onTerminal(input) { terminals.push(input); return true; },
+    ...options,
+  });
+  const snapshot = () => ({ ...structuredClone(requests[0].body.session), id: sessionId, status: 'active' });
+  const send = (type, data) => session.receive(JSON.stringify({ type, event_id: 'evt_' + ++seq, ...data }));
+  const response = (type, data) => send('response.event', { delegation_id: 'task', event: { type, ...data } });
+  const begin = () => response('response.created', { response: { id: 'resp_' + seq } });
+  const call = (data = args, name = 'submit_intake', id = 'tool_1') => response('response.output_item.done',
+    { item: { type: 'function_call', name, arguments: typeof data === 'string' ? data : JSON.stringify(data),
+      status: 'completed', call_id: id } });
+  const close = (data = {}) => send('session.closed', {
+    session: snapshot(), reason: 'remote_hangup', usage: { seconds: 60 }, ...data,
+  });
+  async function start() {
+    assert.equal(await session.accept(), 'attached');
+    assert.equal(await send('session.started', { session: snapshot() }), 'ready');
+  }
+  return { ...session, snapshot, start, send, response, begin, call, close, requests, actions,
+    tools, terminals, sent, socket: () => connection, closes: () => closed };
+}
+
+test('signed Live webhook retains only two immutable lookup hints and supports signature rotation', () => {
+  const input = sign();
+  const header = 'webhook-signature';
+  input.headers.set(header, 'v1,' + randomBytes(32).toString('base64') + ' ' + input.headers.get(header));
+  const incoming = verifyIncoming(input);
+  assert.deepEqual(incoming, { sessionId, webhookId: 'msg_test', eventId: 'evt_test', createdAt: seconds,
+    sipHeaders: [{ name: 'x-sylvara-link', value: 'opaque' }, { name: 'call-id', value: 'leg@example.invalid' }] });
+  assert.throws(() => { incoming.sipHeaders[0].value = 'new'; }, TypeError);
+  assert.throws(() => incoming.sipHeaders.push({}), TypeError);
+  assert.throws(() => fixture({ incoming: { ...incoming } }));
+  fixture({ incoming });
+  assert.throws(() => fixture({ incoming }));
+});
+
+test('exact bytes, secret, signed identifiers, timestamp, event, transport and unambiguous headers are mandatory', () => {
+  const reject = value => assert.equal(verifyIncoming(value), null);
+  const altered = sign();
+  altered.rawBody = Buffer.from(JSON.stringify(envelope()));
+  reject(altered);
+  const { openai: webhookSecret } = signingMaterial();
+  reject({ ...sign(), webhookSecret });
+  reject(sign(envelope(), seconds + 301));
+  reject(sign({ ...envelope(), created_at: seconds - 301 }));
+  reject(sign({ ...envelope(), created_at: seconds + 1 }));
+  reject(sign({ ...envelope(), type: 'live.call.incoming' }));
+  reject(sign(Buffer.alloc(65537)));
+  reject(sign(Buffer.from('{"d\\u0061ta":{},' + JSON.stringify(envelope()).slice(1))));
+  const duplicate = envelope();
+  duplicate.data.sip_headers.push({ name: 'x-sylvara-LINK', value: 'other' });
+  reject(sign(duplicate));
+  for (const [key, value] of [['type', 'webrtc'], ['session_id', 'live_bad/value'], ['sip_headers', null]]) {
+    reject(sign({ ...envelope(), data: { ...envelope().data, [key]: value } }));
+  }
+  for (const field of ['webhook-id', 'webhook-timestamp', 'webhook-signature', 'content-type']) {
+    const input = sign();
+    input.headers.append(field, input.headers.get(field));
+    reject(input);
+  }
+});
+
+test('one server decision only, no acceptance by metadata alone or when disabled', async () => {
+  for (const options of [{ policy: {} }, { policy: { ...policy, enabled: false } }, { authorize: () => false }]) {
+    const f = fixture(options);
+    assert.equal(await f.accept(), 'hold');
+    assert.equal(f.requests.length, 0);
+  }
+  const input = envelope();
+  input.data.sip_headers.pop();
+  input.data.sip_headers.shift();
+  const f = fixture({ incoming: verifyIncoming(sign(input)) });
+  assert.equal(await f.accept(), 'hold');
+  assert.equal(f.requests.length, 0);
+  const other = fixture();
+  assert.deepEqual(await Promise.all([other.reject(), other.accept()]), ['rejected', 'hold']);
+  assert.deepEqual(other.requests.map(({ path, body }) => [path, body]),
+    [['/v1/live/sessions/' + sessionId + '/reject', { status_code: 486 }]]);
+});
+
+test('accept, attach, verify, process one authorized tool and read final cumulative usage once', async () => {
+  const f = fixture();
+  await f.start();
+  assert.equal(f.requests[0].path, '/v1/live/sessions/' + sessionId + '/accept');
+  assert.equal(f.socket().path, '/v1/live/sessions/' + sessionId + '/attach');
+  const snapshot = f.snapshot();
+  assert.equal(snapshot.model, 'gpt-live-1.2');
+  assert.equal(snapshot.store, false);
+  assert.equal(snapshot.audio.format, undefined);
+  assert.deepEqual(snapshot.delegation.responses.tools.map(t => t.name), ['submit_intake', 'withdraw_consent']);
+  assert.deepEqual(f.actions, ['accept', 'attach', 'start']);
+  for (const type of ['session.input_audio.append', 'session.output_audio.delta', 'session.input_transcript.delta']) {
+    assert.equal(await f.socket().receive(Buffer.from(JSON.stringify({ type, delta: 'discard' }))), 'ignored');
+  }
+  await f.send('session.usage.updated', { usage: { seconds: 12 } });
+  await f.response('response.created', { response: { id: 'resp_synthetic' } });
+  await f.response('response.function_call_arguments.done', { arguments: 'discard' });
+  assert.equal(f.tools.length, 0);
+  const item = JSON.stringify({ type: 'response.event', event_id: 'tool_a', delegation_id: 'task',
+    event: { type: 'response.output_item.done', item: { type: 'function_call', name: 'submit_intake',
+      arguments: JSON.stringify(args), status: 'completed', call_id: 'first' } } });
+  assert.deepEqual(await Promise.all([f.receive(item), f.receive(item)]), ['received', 'replay']);
+  assert.equal(f.tools.length, 1);
+  assert.deepEqual(f.tools[0].args, args);
+  assert.deepEqual(f.sent, [{ type: 'response.item.create', item: {
+    type: 'function_call_output', call_id: 'first', output: '{"status":"received"}' } }, { type: 'response.create' }]);
+  await f.response('response.completed', { response: { id: 'resp_synthetic', status: 'completed',
+    usage: { input_tokens: 100, output_tokens: 17, total_tokens: 117 } } });
+  const final = f.close();
+  assert.deepEqual(await Promise.all([final, f.disconnect()]), ['closed', 'closed']);
+  assert.equal(f.terminals.length, 1);
+  assert.equal(f.terminals[0].verified, true);
+  assert.equal(f.terminals[0].usageSeconds, 60);
+  assert.deepEqual(f.terminals[0].backendTokens, { inputTokens: 100, outputTokens: 17 });
+  assert.equal(JSON.stringify(f.terminals).includes('discard'), false);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.closes(), 1);
+});
+
+test('missing or changed setup, unsupported update, malformed frame or asynchronous model failure stops tools', async () => {
+  for (const mutate of [
+    s => { s.id = 'live_other'; }, s => { s.model = 'other'; }, s => { s.instructions += '_other'; },
+    s => { s.audio.output.voice = 'other'; }, s => { s.delegation.responses.tools.pop(); },
+    s => { s.delegation.responses.instructions = 'other'; }, s => { s.store = true; },
+    s => { s.delegation.responses.include_input_audio = true; }, s => { s.delegation.responses.parallel_tool_calls = true; },
+  ]) {
+    const f = fixture();
+    await f.accept();
+    const session = f.snapshot();
+    mutate(session);
+    assert.equal(await f.send('session.started', { session }), 'hold');
+    assert.equal(f.requests[1].path.endsWith('/hangup'), true);
+    assert.equal(await f.call(), 'hold');
+    assert.equal(f.tools.length, 0);
+  }
+  for (const fail of [f => f.send('session.updated', { session: f.snapshot() }), f => f.receive('invalid'),
+    f => f.send('error', { error: { code: 'responses_validation_failed' } })]) {
+    const f = fixture();
+    await f.start();
+    assert.equal(await fail(f), 'hold');
+    await f.stop();
+    assert.equal(f.requests.length, 2);
+    assert.equal(f.closes(), 1);
+  }
+  const early = fixture();
+  await early.accept();
+  assert.equal(await early.begin(), 'hold');
+  assert.equal(early.tools.length, 0);
+});
+
+test('model arguments cannot select a target, bypass field validation, inject duplicate keys or request other actions', async () => {
+  for (const [data, name] of [
+    [{ ...args, companyId: 'other' }], [{ ...args, revision: 0 }], [{ ...args, terminal: 'true' }],
+    [{ ...args, sensitive_data_detected: true }], [{ ...args, callback_confirmed: null }],
+    ['{"revision":2,' + JSON.stringify(args).slice(1)], [{}, 'transfer'], [{}, 'charge'],
+    [{ destination: 'other' }, 'withdraw_consent'],
+  ]) {
+    const f = fixture();
+    await f.start();
+    await f.begin();
+    assert.equal(await f.call(data, name), 'hold');
+    assert.equal(f.tools.length + f.sent.length, 0);
+  }
+});
+
+test('withdrawal stops the session without returning business data or confirming the request', async () => {
+  const f = fixture();
+  await f.start();
+  await f.begin();
+  assert.equal(await f.call({}, 'withdraw_consent'), 'hold');
+  assert.equal(f.tools[0].name, 'withdraw_consent');
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.requests.length, 2);
+  assert.equal(await f.call(), 'hold');
+  assert.equal(f.tools.length, 1);
+});
+
+test('changed, incomplete or non-normal terminal evidence never confirms delivery', async () => {
+  for (const data of [{ usage: null }, { usage: { seconds: 2 } }, { usage: { seconds: 60.5 } },
+    { usage: { seconds: 50, paused_seconds: 10 } }, { reason: 'content' }, { reason: 'connection_lost' }]) {
+    const f = fixture();
+    await f.start();
+    await f.send('session.usage.updated', { usage: { seconds: 5 } });
+    assert.equal(await f.close(data), 'hold');
+    assert.equal(f.terminals.length, 1);
+    assert.equal(f.terminals[0].verified, false);
+  }
+  const f = fixture();
+  await f.start();
+  assert.equal(await f.disconnect(), 'hold');
+  assert.equal(f.terminals.length, 0);
+  assert.equal(f.requests[1].path.endsWith('/hangup'), true);
+});
+
+test('a lost accept or tool acknowledgment cannot replay or allow a second effect', async () => {
+  const paths = [];
+  const f = fixture({ transport: { request({ path }) { paths.push(path); throw new Error('private'); }, attach() {} } });
+  assert.equal(await f.accept(), 'hold');
+  assert.equal(await f.accept(), 'hold');
+  assert.equal(await f.reject(), 'hold');
+  assert.deepEqual(paths.map(path => path.split('/').at(-1)), ['accept', 'hangup']);
+  let calls = 0;
+  const g = fixture({ onTool() { calls++; throw new Error('private'); } });
+  await g.start();
+  await g.begin();
+  assert.equal(await g.call(), 'hold');
+  assert.equal(await g.call(), 'hold');
+  assert.equal(calls, 1);
+  assert.deepEqual(g.sent, []);
+});
+
+test('Stop wins during an asynchronous authorization check, and prevents both late effects and replies', async () => {
+  const waiting = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const f = fixture({ authorize({ action }) {
+    if (action !== 'tool') return true;
+    waiting.resolve();
+    return release.promise;
+  } });
+  await f.start();
+  await f.begin();
+  const tool = f.call();
+  await waiting.promise;
+  await f.stop();
+  release.resolve(true);
+  assert.equal(await tool, 'hold');
+  assert.equal(f.tools.length + f.sent.length, 0);
+  assert.equal(f.requests.length, 2);
+});
+
+test('withdrawal on the same sideband interrupts pending permission and leaves only a final usage readback', async () => {
+  const waiting = Promise.withResolvers();
+  const permit = Promise.withResolvers();
+  let first = true;
+  const f = fixture({ authorize({ action }) {
+    if (action !== 'tool' || !first) return true;
+    first = false;
+    waiting.resolve();
+    return permit.promise;
+  } });
+  await f.start();
+  await f.begin();
+  const pending = f.call();
+  await waiting.promise;
+  const created = f.send('response.event', { delegation_id: 'stop',
+    event: { type: 'response.created', response: { id: 'resp_stop' } } });
+  const withdrawal = f.send('response.event', { delegation_id: 'stop',
+    event: { type: 'response.output_item.done', item: { type: 'function_call', name: 'withdraw_consent',
+      call_id: 'withdraw', arguments: '{}', status: 'completed' } } });
+  permit.resolve(true);
+  assert.deepEqual(await Promise.all([pending, created, withdrawal]), ['hold', 'pending', 'hold']);
+  assert.deepEqual(f.tools.map(input => input.name), ['withdraw_consent']);
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.closes(), 0);
+  assert.equal(await f.close({ reason: 'close_requested' }), 'hold');
+  assert.equal(f.closes(), 1);
+  assert.equal(f.terminals[0].verified, false);
+  assert.equal(f.terminals[0].usageSeconds, 60);
+});
+
+test('terminal and tool effects require fresh authorization even after a valid setup', async () => {
+  for (const action of ['tool', 'terminal']) {
+    const f = fixture({ authorize: input => input.action !== action });
+    await f.start();
+    if (action === 'tool') {
+      await f.begin();
+      assert.equal(await f.call(), 'hold');
+    } else assert.equal(await f.close(), 'hold');
+    assert.equal(f.tools.length + f.terminals.length, 0);
+  }
+  const f = fixture();
+  await f.start();
+  assert.equal(await f.close({ session: { ...f.snapshot(), model: 'other' } }), 'hold');
+  assert.equal(f.terminals[0].verified, false);
+});
+
+test('late or conflicting decisions, repeated tool IDs and altered replay evidence are held', async () => {
+  const mutable = { ...policy, enabled: false };
+  const f = fixture({ policy: mutable });
+  mutable.enabled = true;
+  assert.equal(await f.accept(), 'hold');
+  assert.equal(f.requests.length, 0);
+  const g = fixture();
+  await g.start();
+  await g.begin();
+  await g.call();
+  assert.equal(await g.call({ ...args, revision: 2 }), 'hold');
+  assert.equal(g.tools.length, 1);
+  const h = fixture();
+  await h.start();
+  const first = { type: 'session.usage.updated', event_id: 'usage', usage: { seconds: 3 } };
+  assert.equal(await h.receive(JSON.stringify(first)), 'usage');
+  first.usage.seconds = 5;
+  assert.equal(await h.receive(JSON.stringify(first)), 'hold');
+});

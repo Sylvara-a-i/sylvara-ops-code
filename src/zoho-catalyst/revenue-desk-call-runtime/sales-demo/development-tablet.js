@@ -3,7 +3,7 @@
 const { createHash } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
-const { scenarios, validateScenario, demoCompany, demoHours, demoArea } = require('./visit-scenarios');
+const { scenarios, validateScenario, excludedServices, demoCompany, demoHours, demoArea } = require('./visit-scenarios');
 
 const css = readFileSync(join(__dirname, 'development-tablet.css'), 'utf8').replaceAll('\r\n', '\n');
 // Enhance the existing single-field POST without adding any browser storage
@@ -23,6 +23,14 @@ if (review) {
 if (form) {
   const { companyName: company, services, serviceArea, hours } = form.elements;
   const picker = form.querySelector('[data-picker]');
+  function showExclusions() {
+    const option = form.querySelector('input[name=preset]:checked');
+    const choices = option?.dataset.services.split(', ') ?? [];
+    const included = services.value.split(',').map(name => name.trim());
+    const excluded = choices.filter(name => !included.includes(name)).sort();
+    form.querySelector('[data-exclusions]').textContent = !choices.length ? 'Select a scenario to review exclusions.'
+      : 'Excluded services · ' + (excluded.join(', ') || 'None in this scenario');
+  }
   let edited;
   function selectScenario(option) {
     // A practice scenario can suggest services. It never supplies or
@@ -56,6 +64,7 @@ if (form) {
         else if (box.checked) edited.services.add(value);
         else edited.services.delete(value);
         services.value = current.join(', ');
+        showExclusions();
       });
       label.append(box, value + (index === 0 ? ' (required)' : ''));
       return label;
@@ -67,8 +76,12 @@ if (form) {
     picker.hidden = false;
   }
   selectScenario(form.querySelector('input[name=preset]:checked'));
+  showExclusions();
   form.addEventListener('change', event => {
-    if (event.target.name === 'preset') selectScenario(event.target);
+    if (event.target.name === 'preset') {
+      selectScenario(event.target);
+      showExclusions();
+    }
   });
   function preview() {
     const name = demoCompany(company.value);
@@ -80,6 +93,7 @@ if (form) {
   }
   form.addEventListener('input', event => {
     event.target.setCustomValidity('');
+    showExclusions();
     preview();
   });
   form.addEventListener('submit', event => {
@@ -274,6 +288,7 @@ function prepare(base, proof, closed, leadDefaults, reviewPath) {
         <label>Service ZIP codes<input required name="serviceArea" value="${escape(values.serviceArea)}">
           <small>Separate up to 32 ZIP codes with spaces or commas.</small></label>
       </div>
+      <div data-exclusions role="status"></div>
       <div data-preview role="status"></div>
       <div class="bar"><div><strong>Telephone routing is off</strong>
         <p>Starting saves this setup for one visit. No calls or messages are sent.</p></div>
@@ -301,9 +316,11 @@ function stopForm(base, proof) {
 }
 
 function configuration(visit, base, proof, end, requestUrl, setupMs) {
+  const excluded = excludedServices(visit.preset, visit.services);
   return `<section class="card"><div class="heading"><h2>Visit details</h2>
     <span class="tag">Ends ${escape(time(end))}</span></div>
     ${facts([['Business', visit.companyName], ['Hours', visit.hours], ['Services', visit.services.join(', ')],
+      ...(excluded ? [['Excluded services', excluded.join(', ') || 'None in this scenario']] : []),
       ['Service ZIP codes', visit.serviceArea.join(', ')], ...elapsed('Prepare to Start · server', setupMs)])}
     <div class="actions"><a class="button" href="${requestUrl}">View request</a>
       ${stopForm(base, proof)}
@@ -332,7 +349,7 @@ function validAliasProjection(delivery, request, hangupAt, now) {
       && sylvaraObservedAt >= (hangupAt ?? confirmed) && sylvaraObservedAt <= now));
 }
 
-function deliveryPanel(delivery, now, { base, proof, hangupAt, display = false } = {}) {
+function deliveryPanel(delivery, now, { base, proof, reviewProof, hangupAt, display = false } = {}) {
   const { status, providerAcceptedAt, receivedAt, acknowledgedAt } = delivery || {};
   const observed = t => instant(t) && t <= now;
   const sent = choice({ unclaimed: 'No claim found', not_sent: 'Not sent', held: 'On hold', pending: 'Pending reconciliation',
@@ -363,7 +380,12 @@ function deliveryPanel(delivery, now, { base, proof, hangupAt, display = false }
     ${closed ? `<p class="warning">Inbox check window closed.${display ? '' : ' Review the original message. Do not resend.'}</p>` : ''}
     ${!display && aliasClosed ? '<p class="warning">Demo mailbox window closed. Review the original message. Do not resend.</p>' : ''}
     ${!display && needsReview ? '<p class="warning">Check the original message before any further action. Do not resend.</p>' : ''}
-    ${!display && status === 'failed' ? '<p class="warning">Review the delivery failure before attempting recovery.</p>' : ''}
+    ${!display && status === 'failed' ? observed(delivery.manualReviewAt)
+      ? `<p>Operator took this request for manual review at ${time(delivery.manualReviewAt)}. No message was resent.</p>`
+      : reviewProof ? `<form class="actions" method="post" action="${base}/take-review">
+          <p>Delivery failed. Take responsibility for this request without resending the message.</p>
+          ${proofField(reviewProof)}<button type="submit">Take for manual review</button></form>`
+        : '<p class="warning">Review the delivery failure before attempting recovery.</p>' : ''}
     ${checkOffice ? `<form class="actions" method="post" action="${base}/check-office">
       ${proofField(proof)}<button type="submit">Check office acknowledgment</button></form>` : ''}
     </section>`;
@@ -378,22 +400,27 @@ function emptyRequest(assignment, operations = false, pendingMs) {
       : pendingMs <= 30000 ? 'Call ended. Check for a verified request without calling again.'
         : 'Call ended over 30 seconds ago. Review this visit. Do not redial or resend.',
     held: 'Review the original records. Do not repeat the call or resend a notification.',
+    declined: 'The caller chose the alternative. Stop this visit and do not redial.',
+    no_consent: 'The keypad response did not confirm consent. Stop this visit and do not redial.',
   };
   const detail = Object.hasOwn(messages, assignment) ? messages[assignment]
     : operations ? 'No notification to reconcile.' : 'There is no service request to show here.';
   return `<section class="card empty"><h2>${operations ? 'No current request' : 'No verified request'}</h2><p>${detail}</p>${timing}</section>`;
 }
 
-function manualCheck(base, ref, receiptRef, assignment, request, delivery) {
+function manualCheck(base, ref, receiptRef, assignment, request, delivery, refreshOnly) {
   if (typeof ref !== 'string' || !/^[a-f0-9]{64}$/.test(ref)) return null;
   const waiting = !request && assignment === 'waiting';
   const pending = request && assignment === 'linked' && ['accepted', 'pending', 'uncertain'].includes(delivery?.status)
     && delivery.receiptCheckClosed !== true && delivery.receivedAt === undefined && delivery.acknowledgedAt === undefined;
   const missing = assignment === 'linked' && request?.action === 'internal_review' && request.callbackConfirmed === true
-    && delivery?.status === 'held' && delivery.aliasCheckpointMissing === true && Reflect.ownKeys(delivery).length === 2;
+    && delivery?.status === 'held' && (refreshOnly
+      || (delivery.aliasCheckpointMissing === true && Reflect.ownKeys(delivery).length === 2));
   if (!waiting && !pending && !missing) return null;
   const returnTo = base + '/check-request/' + ref;
-  if (missing || (pending && delivery.aliasOnly === true)) {
+  // Direct inbox observation runs separately. Refresh only the stored
+  // result, even when the assigned mailbox is dedicated to this visit.
+  if (missing || (pending && (refreshOnly || delivery.aliasOnly === true))) {
     if (delivery.sylvaraObservedAt !== undefined || delivery.aliasWindowClosed) return null;
     return { returnTo, control: `<a class="button" href="${returnTo}">Check for update</a>` };
   }
@@ -460,7 +487,7 @@ function channelAttribute(name, revision) {
 
 // Authentication, record ownership and receipt verification belong to the
 // host. Never fall back from an empty visit to a standalone synthetic record.
-function renderTablet({ page, basePath = '', proof, officeProof, displayRef, checkRef, receiptRef, visitPaths,
+function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, assignProof, displayRef, checkRef, receiptRef, visitPaths, refreshOnly,
   assignmentPath = visitPaths?.request, managePath = visitPaths?.prepare, hasReader, visit, closed, request,
   delivery, notice, setupMs, hangupAt, pendingHangupAt, assignment, linkedUntil, visitRevision, previousRevision,
   leadReview, leadDefaults, leadProof, leadUntil, leadRef, reviewPath, serviceChoices, now = Date.now() }) {
@@ -478,7 +505,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   }
   const end = visit?.expiresAt ?? visit?.activeUntil;
   const linked = ['request', 'display', 'operations'].includes(page)
-    && (assignment === 'linked' || assignment === 'waiting');
+    && ['linked', 'waiting', 'declined', 'no_consent'].includes(assignment);
   const visibleUntil = linked ? linkedUntil : end;
   const active = instant(end) && instant(visibleUntil) && visibleUntil <= end && visibleUntil > now
     && !review && !['proof', 'sample'].includes(page);
@@ -491,7 +518,8 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   // An assignment verifies a visit association, never the current carrier route.
   const routing = assignment === 'unassigned' || (!hasReader && !assignment && !request)
     ? ' Telephone routing is off.' : '';
-  const recheck = active && page === 'request' ? manualCheck(base, checkRef, receiptRef, assignment, request, delivery) : null;
+  const recheck = active && page === 'request'
+    ? manualCheck(base, checkRef, receiptRef, assignment, request, delivery, refreshOnly === true) : null;
   const assignmentUrl = active && page === 'request' && hasReader === true && assignment === 'unassigned' && !request
     && typeof assignmentPath === 'string' && /^\/request\/[a-f0-9]{64}$/.test(assignmentPath)
     ? base + assignmentPath : undefined;
@@ -518,7 +546,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
   } else if (page === 'operations') {
     body = introduction('Internal only', 'Operations', 'Only the current visit is shown.' + routing)
       + (active ? `<div class="split">${configuration(visit, base, proof, end, pageUrl('request'), setupMs)}
-          ${request ? deliveryPanel(delivery, now, { base, proof: officeProof, hangupAt }) : emptyRequest(assignment, true, pendingMs)}</div>`
+          ${request ? deliveryPanel(delivery, now, { base, proof: officeProof, reviewProof, hangupAt }) : emptyRequest(assignment, true, pendingMs)}</div>`
         : `<section class="card"><h2>No active visit</h2><a href="${base}/prepare">Prepare a visit</a></section>`)
       + `<div class="actions"><a href="${pageUrl('proof')}">Storage proof</a>Historical test only</div>`;
   } else if (page === 'prepare') {
@@ -528,6 +556,9 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
     const link = typeof displayRef === 'string' && /^[0-9a-f]{64}$/.test(displayRef)
       ? `<a class="button" href="${base}/display/${displayRef}">Clean display</a>` : '';
     const practice = display && !request && assignment === 'unassigned';
+    const assign = page === 'request' && assignmentUrl && refreshOnly && /^[a-f0-9]{64}$/.test(assignProof)
+      ? `<form method="post" action="${base}/assign-call">${proofField(assignProof)}
+          <button type="submit">Link approved test line</button></form>` : '';
     const continueLead = page === 'request' && typeof leadProof === 'string' && leadProof.trim()
       && ![proof, officeProof, receiptRef, checkRef].includes(leadProof)
       ? `<form method="post" action="${base}/lead-continue">${proofField(leadProof)}
@@ -539,7 +570,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, displayRef, che
         : requestPanel(request, delivery, now, 'Confirmed callback', display && assignment === 'held' ? undefined : assignment, display, pendingMs))
       + (!display && !request && assignment === 'unassigned' ? practiceGuide(visit) : '')
       + (display ? '' : `<div class="actions">${assignmentUrl
-        ? `<a class="button" href="${assignmentUrl}">Check assignment</a>` : ''}${recheck?.control ?? ''}${link}${continueLead}
+        ? `<a class="button" href="${assignmentUrl}">Check assignment</a>` : ''}${assign}${recheck?.control ?? ''}${link}${continueLead}
         <a href="${manage ?? base + '/prepare'}">Manage visit</a></div>
         <div class="bar"><span class="tag">Visit ends ${escape(time(end))}</span>${stopForm(base, proof)}</div>`);
   } else {

@@ -176,12 +176,19 @@ const insertOperatorOnce = tableInsert('DemoOperatorEventsV1', journalColumns, (
       && row.CONTENT === JSON.stringify({ visitKey, seal })
       && row.REVISION_KEY === digest(['telephone-visit-v1', visitKey]);
   }
-  const { operator, at, id, visit, setupMs } = data;
+  if (row.EVENT_KIND === 'failure_review') {
+    const { id, at, seal } = data;
+    return typeof id === 'string' && OWNER.test(id) && Number.isSafeInteger(at) && at > 0
+      && typeof seal === 'string' && HEX.test(seal) && row.CONTENT === JSON.stringify({ id, at, seal })
+      && row.REVISION_KEY === digest(['failure-review-v1', row.OPERATION_KEY, row.CONTENT]);
+  }
+  const { operator, at, id, visit, setupMs, source } = data;
   return row.EVENT_KIND === 'visit' && typeof operator === 'string' && HEX.test(operator)
     && Number.isSafeInteger(at) && at > 0 && typeof id === 'string' && OWNER.test(id)
     && (visit === null ? setupMs === undefined
       : visit && visit.expiresAt === at + 900000 && Number.isSafeInteger(setupMs) && setupMs >= 0 && setupMs < at)
-    && row.CONTENT === JSON.stringify({ operator, at, id, visit, setupMs })
+    && (source === undefined || (visit && ['isolated', 'selected'].includes(source)))
+    && row.CONTENT === JSON.stringify({ operator, at, id, visit, setupMs, source })
     && row.REVISION_KEY === digest(['visit', row.OPERATION_KEY, row.CONTENT]);
 });
 

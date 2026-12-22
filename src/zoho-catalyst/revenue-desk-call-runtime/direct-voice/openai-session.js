@@ -1,0 +1,283 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { bounded } = require('../launch-catch-handoff');
+const { check } = require('../sales-demo/ledger');
+const { verifyIncoming, consumeIncoming, configuration, matchesSession,
+  parseFrame, toolArguments, token } = require('./openai-protocol');
+
+const mirrored = new Set(['session.input_audio.append', 'session.output_audio.delta',
+  'session.input_transcript.delta', 'session.output_transcript.delta']);
+const closeReasons = new Set(['remote_hangup', 'close_requested', 'expired', 'content', 'connection_lost']);
+
+function usageSeconds(usage, previous) {
+  const seconds = usage?.seconds;
+  if (!Number.isSafeInteger(seconds) || seconds < previous || seconds < 0
+    || (Object.hasOwn(usage, 'active_seconds') && usage.active_seconds !== seconds)
+    || (Object.hasOwn(usage, 'paused_seconds') && usage.paused_seconds !== 0)) return null;
+  return seconds;
+}
+
+/**
+ * One authenticated inbound SIP session. Before accepting, the host must
+ * independently match, uniquely claim and read back the original consented
+ * call and its private policy. It owns all durable deduplication across workers.
+ * No listener, account, credentials, retries or default transport.
+ */
+function createOpenAISession({ incoming, policy, authorize, transport, onTool, onTerminal, timeoutMs = 2500 }) {
+  check([authorize, transport?.request, transport?.attach, onTool, onTerminal].every(fn => typeof fn === 'function')
+    && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
+  const sessionId = consumeIncoming(incoming);
+  const approved = Object.freeze({ ...policy });
+  const path = '/v1/live/sessions/' + sessionId + '/';
+  const lifetime = new AbortController();
+  const intake = new AbortController();
+  const events = new Map();
+  const calls = new Set();
+  const responses = new Map();
+  const seenResponses = new Set();
+  const backend = { inputTokens: 0, outputTokens: 0 };
+  let session;
+  let phase = 'new';
+  let socket;
+  let timer;
+  let accepting = false;
+  let ended = false;
+  let finalQueued = false;
+  let seconds = 0;
+  let chain = Promise.resolve();
+
+  // Stop invalidates outstanding permission reads as well as in-flight tools.
+  // The original binding can still permit a single containment action.
+  async function guarded(action, operation, extra = []) {
+    const containment = action === 'hangup' || (phase === 'hold' && action === 'terminal');
+    const signal = containment ? AbortSignal.timeout(timeoutMs)
+      : AbortSignal.any([lifetime.signal, AbortSignal.timeout(timeoutMs), ...extra]);
+    const deadline = performance.now() + timeoutMs;
+    return bounded(async () => {
+      signal.throwIfAborted();
+      const permission = await authorize({ sessionId, action, signal });
+      check(!signal.aborted && performance.now() < deadline);
+      if (action === 'reply' && (permission === 'ended' || (permission === true && finalQueued))) return 'ended';
+      check(permission === true);
+      const result = await operation(signal);
+      check(!signal.aborted && performance.now() < deadline);
+      return result;
+    }, timeoutMs);
+  }
+
+  function post(action, body, extra) {
+    return guarded(action, async signal => {
+      if (action === 'accept') accepting = true;
+      const result = await transport.request({ method: 'POST', path: path + action, body, signal });
+      check(result?.status === 200 && (result.body == null || result.body === ''));
+    }, extra);
+  }
+
+  function closeSocket() {
+    clearTimeout(timer);
+    const previous = socket;
+    socket = undefined;
+    try { previous?.close(); } catch { /* Closing WSS alone never proves SIP hangup. */ }
+  }
+
+  async function halt(drain) {
+    if (phase === 'closed' || phase === 'rejected') return phase;
+    if (phase === 'hold') {
+      if (ended) closeSocket();
+      return 'hold';
+    }
+    const waitForUsage = drain && phase === 'ready' && !ended;
+    phase = 'hold';
+    lifetime.abort();
+    if (waitForUsage) {
+      // Allow only a final readback after Stop, with fresh authorization.
+      timer = setTimeout(closeSocket, timeoutMs);
+      timer.unref();
+    } else closeSocket();
+    if (accepting && !ended) {
+      try { await post('hangup'); } catch { /* Reconcile both legs without a second command. */ }
+    }
+    return 'hold';
+  }
+
+  function stop() { return halt(true); }
+
+  // The socket can close immediately after the terminal event, before its
+  // asynchronous owner read finishes. Preserve receive order in that case.
+  function disconnect() {
+    if (finalQueued) return chain;
+    if (phase === 'hold') closeSocket();
+    return halt(false);
+  }
+
+  function enqueue(operation) {
+    chain = chain.then(operation).catch(() => halt(false));
+    return chain;
+  }
+
+  function decide(action, ingress) {
+    if (phase !== 'new') return Promise.resolve('hold');
+    phase = 'deciding';
+    return enqueue(async () => {
+      if (action === 'reject') {
+        await post('reject', { status_code: 486 });
+        phase = 'rejected';
+        return phase;
+      }
+      check(incoming.sipHeaders.length === 2);
+      session = configuration(approved);
+      // Request cancellation only governs startup. A successful HTTP
+      // response ends the request while the accepted socket stays live.
+      const startup = ingress ? [ingress] : [];
+      await post('accept', { session: structuredClone(session) }, startup);
+      // The replay window is finite. A late sideband cannot infer setup
+      // from a tool event, a successful HTTP status or the final snapshot.
+      phase = 'attaching';
+      timer = setTimeout(stop, 3000);
+      timer.unref();
+      await guarded('attach', async signal => {
+        const connection = await transport.attach({ path: path + 'attach', receive, disconnect, signal });
+        if (signal.aborted) connection?.close();
+        check(!signal.aborted && typeof connection?.send === 'function' && typeof connection.close === 'function');
+        socket = connection;
+      }, startup);
+      phase = 'attached';
+      return phase;
+    });
+  }
+
+  function reply(frame) {
+    return guarded('reply', async () => check(await socket.send(JSON.stringify(frame)) !== false), [intake.signal]);
+  }
+
+  async function respond(frame) {
+    const { event, event_id: eventId } = frame;
+    const delegation = token(frame.delegation_id);
+    const pending = responses.get(delegation);
+    if (event.type === 'response.created') {
+      const id = token(event.response.id);
+      check(!pending && !seenResponses.has(id) && responses.size < 16);
+      seenResponses.add(id);
+      responses.set(delegation, { id, called: false });
+      return 'pending';
+    }
+    check(pending);
+    if (event.type === 'response.completed') {
+      const { id, status, usage } = event.response;
+      check(id === pending.id && status === 'completed'
+        && Number.isSafeInteger(usage.input_tokens) && usage.input_tokens >= 0
+        && Number.isSafeInteger(usage.output_tokens) && usage.output_tokens >= 0
+        && usage.total_tokens === usage.input_tokens + usage.output_tokens);
+      backend.inputTokens += usage.input_tokens;
+      backend.outputTokens += usage.output_tokens;
+      check(Number.isSafeInteger(backend.inputTokens + backend.outputTokens));
+      responses.delete(delegation);
+      return 'completed';
+    }
+    check(!['error', 'response.incomplete', 'response.failed', 'response.cancelled'].includes(event.type));
+    if (event.type !== 'response.output_item.done') return 'ignored';
+    const { item } = event;
+    if (['message', 'reasoning'].includes(item.type)) return 'ignored';
+    check(item.type === 'function_call' && !pending.called);
+    const callId = token(item.call_id);
+    const args = toolArguments(item);
+    check(!calls.has(callId));
+    calls.add(callId);
+    pending.called = true;
+    const withdraw = item.name === 'withdraw_consent';
+    try {
+      check(await guarded('tool', signal => onTool({
+        sessionId, eventId, callId, name: item.name, args, signal,
+      }), withdraw ? [] : [intake.signal]) === true);
+      if (withdraw) return stop();
+      // Acknowledgment concerns only the input. It cannot promise delivery.
+      const delivery = await reply({ type: 'response.item.create', item: {
+        type: 'function_call_output', call_id: callId, output: '{"status":"received"}',
+      } });
+      if (delivery !== 'ended') await reply({ type: 'response.create' });
+      return 'received';
+    } catch {
+      // Keep the queued withdrawal observable even when it canceled intake.
+      if (!withdraw && intake.signal.aborted) return 'hold';
+      return halt(false);
+    }
+  }
+
+  async function terminal(frame) {
+    check(frame.session?.id === sessionId);
+    ended = true;
+    const reason = closeReasons.has(frame.reason) ? frame.reason : 'unknown';
+    const final = usageSeconds(frame.usage, seconds);
+    // Whole supplier seconds are not customer conversation duration or a
+    // substitute for the independently observed carrier end.
+    const verified = phase === 'ready' && reason === 'remote_hangup' && final > 0
+      && matchesSession(frame.session, sessionId, session) && !responses.size;
+    const saved = await guarded('terminal', signal => onTerminal({
+      sessionId, eventId: frame.event_id, reason, usageSeconds: final, verified,
+      backendTokens: Object.freeze({ ...backend }), signal,
+    }));
+    check(saved === true && verified);
+    phase = 'closed';
+    closeSocket();
+    return phase;
+  }
+
+  async function apply(frame) {
+    if (frame.type === 'session.closed') return terminal(frame);
+    check(phase === 'attached' || phase === 'ready');
+    if (frame.type === 'session.started') {
+      check(phase === 'attached' && matchesSession(frame.session, sessionId, session));
+      await guarded('start', () => {});
+      phase = 'ready';
+      clearTimeout(timer);
+      return phase;
+    }
+    check(phase === 'ready');
+    switch (frame.type) {
+      case 'session.usage.updated':
+        seconds = usageSeconds(frame.usage, seconds);
+        check(seconds !== null);
+        return 'usage';
+      case 'response.event':
+        return respond(frame);
+      case 'session.delegation.created':
+        check(frame.delegation?.target === 'responses');
+        return 'pending';
+      default:
+        // Includes asynchronous Responses validation errors, unrequested
+        // changes, safety failures and unsupported event versions.
+        return stop();
+    }
+  }
+
+  function receive(raw) {
+    try {
+      const draining = phase === 'hold' && socket;
+      check(draining || ['attaching', 'attached', 'ready'].includes(phase));
+      const frame = parseFrame(raw);
+      check(frame.session_id === undefined || frame.session_id === sessionId);
+      if (draining && frame.type !== 'session.closed') return Promise.resolve('hold');
+      if (['error', 'transport.failed', 'session.updated'].includes(frame.type)) return halt(false);
+      // Discard reflected media and text immediately, outside the work queue.
+      if (mirrored.has(frame.type)) return Promise.resolve('ignored');
+      const id = token(frame.event_id);
+      const digest = createHash('sha256').update(raw).digest('hex');
+      if (events.has(id)) {
+        check(events.get(id) === digest);
+        return Promise.resolve('replay');
+      }
+      check(!finalQueued && events.size < 4096);
+      events.set(id, digest);
+      if (frame.type === 'response.event' && frame.event?.type === 'response.output_item.done'
+        && frame.event.item?.name === 'withdraw_consent') intake.abort();
+      if (frame.type === 'session.closed') finalQueued = true;
+      return enqueue(() => apply(frame));
+    } catch { return halt(false); }
+  }
+
+  return Object.freeze({ accept: ingress => decide('accept', ingress), reject: () => decide('reject'),
+    receive, disconnect, stop });
+}
+
+module.exports = { createOpenAISession, verifyIncoming };

@@ -54,7 +54,7 @@ function createEffectRows(keySecret) {
     let call;
     if (kind === 'admission') {
       const admission = evidence;
-      check(admission?.admissionKey === binding && admission.provider === 'telnyx'
+      check(admission?.admissionKey === binding && ['telnyx', 'twilio'].includes(admission.provider)
         && typeof admission.callKey === 'string' && /^call_[a-f0-9]{64}$/.test(admission.callKey)
         && [admission.carrierLegRef, admission.consentReceiptRef].every(v => typeof v === 'string' && KEY.test(v)));
       call = admission.callKey.slice(5);

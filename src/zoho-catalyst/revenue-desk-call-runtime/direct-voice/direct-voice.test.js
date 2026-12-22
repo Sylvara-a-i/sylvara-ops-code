@@ -1,0 +1,438 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { renderTablet } = require('../sales-demo/development-tablet');
+const { hangup } = require('./twilio');
+const { createDirectVoice, createVisitDelivery, createVisitAnalytics } = require('./index');
+const { fixture, disputed, NOW, parent, finalNumber } = require('./test-fixture');
+
+for (const first of ['carrier', 'session']) {
+  test(first + ' closes first, one corrected request survives restart and appears on the original tablet', async () => {
+    const f = fixture();
+    const { state, scope, db, count } = f;
+    assert.deepEqual(await f.read(), { revision: scope.revision, linkedUntil: NOW + 120000, request: null });
+    db.state.lose = true;
+    await f.corrected();
+    if (first === 'carrier') await f.hangup();
+    else assert.equal(await f.close(), 'closed');
+    assert.equal(await f.voice().settle(), 'held');
+    assert.equal(count('request'), 0);
+    assert.equal((await f.read()).request, null);
+    if (first === 'carrier') assert.equal(await f.close(), 'closed');
+    else await f.hangup();
+    await f.hangup();
+    const results = await Promise.all([f.voice().settle(), f.voice().settle()]);
+    assert.equal(results.filter(result => result === 'stored').length, 1);
+    assert.equal(await f.voice().settle(), 'reconciled');
+    assert.equal(db.state.attempts.filter(kind => kind === 'request').length, 1);
+    assert.equal((await f.read()).request.callbackNumber, finalNumber);
+    assert.deepEqual((await Promise.all([f.dispatch(), f.dispatch()])).sort(), ['accepted', 'replay']);
+    assert.equal(state.messages.length, 1);
+    const before = await f.read();
+    assert.equal(before.delivery.status, 'accepted');
+    assert.equal(before.delivery.sylvaraObservedAt, undefined);
+    state.at += 10000;
+    assert.equal(await f.receive(), state.at);
+    assert.equal(await f.receive(), state.at);
+    assert.equal(await f.dispatch(), 'replay');
+    assert.deepEqual(['admission', 'request', 'notification', 'submission', 'alias_arrival'].map(count), [1, 1, 1, 1, 1]);
+    assert.ok(!JSON.stringify([...db.rows.values()]).includes(disputed));
+    const result = await f.read();
+    assert.equal(result.revision, scope.revision);
+    assert.equal(result.delivery.sylvaraObservedAt, state.at);
+    const html = renderTablet({ ...result, visitRevision: result.revision, page: 'display', assignment: 'linked',
+      now: state.at, visit: scope.visit });
+    for (const value of [finalNumber, '15 Fiction Lane 00010', 'Slow drain', 'Received by Sylvara',
+      'Demo mailbox only', 'Unconfirmed', 'Unverified']) assert.ok(html.includes(value), value);
+    for (const value of [disputed, parent, state.hint, 'live_test', 'synthetic-workflow']) assert.ok(!html.includes(value));
+    assert.equal(await f.read({ ...scope, operator: 'b'.repeat(64) }), null);
+    state.active = false;
+    assert.equal(await f.read(), null);
+    assert.equal(await f.dispatch(), 'held');
+  });
+}
+
+test('disabled, stale and ambiguous configurations have no call effects', async () => {
+  assert.equal(createDirectVoice(), undefined);
+  assert.equal(createVisitDelivery({ enabled: 'true' }), undefined);
+  const f = fixture();
+  const { carrier, policy } = f.options;
+  assert.throws(() => createVisitDelivery({ ...f.delivery, effects: f.db.alias(false), carrier }, { offline: true }));
+  assert.throws(() => createVisitDelivery({ ...f.delivery, effects: f.db.alias(false), policy }, { offline: true }));
+  assert.throws(() => f.voice({ carrier: { ...carrier, route: {} } }));
+  for (const change of [{ carrier: { ...carrier, project: 'proj_other' } },
+    { carrier: { ...carrier, notice: 'https://media.example.invalid/other' } },
+    { policy: { ...policy, instructions: 'other' } },
+    { selected: undefined }, { readApproval: () => [] }]) {
+    assert.equal(await f.post('inbound', {}, f.voice(change)), hangup);
+  }
+  for (const field of ['noticeVerified', 'recordingDisabled', 'internalOnly', 'preMediaIsolation', 'alternativeVerified']) {
+    f.state.grant = { [field]: false };
+    assert.equal(await f.post('inbound'), hangup);
+  }
+  assert.equal(f.db.rows.size, 2);
+});
+
+test('signature covers the exact URL and all fields, wrong account, line, caller or recording fails closed', async () => {
+  const f = fixture();
+  for (const input of [{ To: finalNumber }, { From: finalNumber }, { RecordingUrl: 'ignored' },
+    { AccountSid: 'AC' + '9'.repeat(32) }, { ParentCallSid: parent }, { Digits: '1' }]) {
+    assert.equal(await f.post('inbound', input), hangup);
+  }
+  for (const suffix of ['&Caller=invalid', '&callsid=' + parent, '&Malformed=%ff', '&Extra=%00']) {
+    const input = f.twilio('inbound');
+    input.rawBody = Buffer.concat([input.rawBody, Buffer.from(suffix)]);
+    assert.equal(await f.voice().twilio('inbound', input), hangup);
+  }
+  assert.equal(await f.voice().twilio('inbound', f.twilio('notice')), hangup);
+  assert.equal(f.db.rows.size, 2);
+});
+
+test('refusal, ambiguous digits, early input and replay cannot spend another admission', async () => {
+  for (const digits of ['0', '', '11', '2', '#', '01']) {
+    const f = fixture();
+    const body = await f.consent(digits);
+    if (digits === '0') assert.match(body, /fallback<\/Play><Hangup/);
+    else assert.equal(body, hangup);
+    assert.equal(await f.post('choice', { Digits: '1' }), hangup);
+    assert.equal(f.count('admission'), 0);
+    assert.equal(f.state.requests.length, 0);
+  }
+  const f = fixture();
+  await f.post('inbound');
+  f.state.at += 4999;
+  assert.equal(await f.post('notice'), hangup);
+  f.state.at++;
+  assert.equal(await f.post('notice'), hangup);
+  const early = fixture();
+  await early.post('inbound');
+  early.state.at += 5000;
+  await early.post('notice');
+  early.state.at += 4999;
+  assert.equal(await early.post('choice', { Digits: '1' }), hangup);
+  assert.equal(early.count('admission'), 0);
+});
+
+test('late signed keypad conflicts veto new effects after either close, exact replays do not', async () => {
+  for (const stage of ['carrier', 'session', 'stored']) {
+    const f = fixture();
+    await f.corrected();
+    if (stage !== 'session') await f.hangup();
+    if (stage !== 'carrier') await f.close();
+    if (stage === 'stored') {
+      assert.equal(await f.post('choice', { Digits: '1' }), hangup);
+      assert.equal(await f.voice().settle(), 'stored');
+    }
+    assert.equal(await f.post('choice', { Digits: '0' }), hangup);
+    if (stage === 'carrier') await f.close();
+    if (stage === 'session') await f.hangup();
+    assert.equal(await f.voice().settle(), 'held', stage);
+    assert.equal(await f.read(), null);
+    assert.equal(await f.dispatch(), 'held');
+    assert.equal(f.count('admission'), 1);
+    assert.equal(f.count('request'), Number(stage === 'stored'));
+    assert.equal(f.count('notification'), 0);
+  }
+});
+
+test('a signed hangup during the greeting or before accept overrules stale active carrier reads', async () => {
+  const f = fixture();
+  await f.post('inbound');
+  f.state.at += 1000;
+  await f.post('closed', { CallStatus: 'completed', CallDuration: '1' });
+  f.state.at += 4000;
+  assert.equal(await f.post('notice'), hangup);
+  const g = fixture();
+  await g.dial();
+  await g.post('closed', { CallStatus: 'completed', CallDuration: '11' });
+  assert.equal(await g.voice().incoming(g.incoming()), 'held');
+  assert.equal(g.state.requests.length, 0);
+});
+
+test('a visit veto before inbound survives restart and blocks the first media instruction', async () => {
+  const f = fixture();
+  assert.equal(await f.voice().stop(), 'restoration_pending');
+  assert.equal(await f.post('inbound'), hangup);
+  assert.equal(await f.read(), null);
+  assert.equal(f.count('admission'), 0);
+  assert.deepEqual(f.state.end, []);
+});
+
+test('a slow approval read cannot make an early notice callback or digit valid', async () => {
+  for (const step of ['notice', 'choice']) {
+    const f = fixture();
+    await f.post('inbound');
+    if (step === 'choice') {
+      f.state.at += 5000;
+      await f.post('notice');
+    }
+    f.state.at += 4999;
+    const worker = f.voice({ readApproval() { f.state.at += 2; return f.options.readApproval(); } });
+    assert.equal(await f.post(step, step === 'notice' ? {} : { Digits: '1' }, worker), hangup);
+    assert.equal(f.count('admission'), 0);
+  }
+});
+
+test('a contradictory terminal callback or reused progress sequence vetoes mail even after storage', async () => {
+  for (const conflict of [{ CallDuration: '90' }, { SequenceNumber: '1' }]) {
+    const f = fixture();
+    await f.corrected();
+    await f.hangup();
+    await f.close();
+    assert.equal(await f.voice().settle(), 'stored');
+    await f.post('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20', ...conflict });
+    assert.equal(await f.voice().settle(), 'held');
+    assert.equal(await f.read(), null);
+    assert.equal(await f.dispatch(), 'held');
+    assert.equal(f.count('notification'), 0);
+  }
+});
+
+test('two owners racing on a verified SIP webhook get one accept and no second command', async () => {
+  const f = fixture();
+  await f.dial();
+  const tampered = f.incoming();
+  tampered.rawBody[0] ^= 1;
+  assert.equal(await f.voice().incoming(tampered), 'held');
+  assert.equal(await f.voice().incoming(f.incoming('wrong')), 'held');
+  f.state.rest = { parent_call_sid: 'CA' + '4'.repeat(32) };
+  assert.equal(await f.voice().incoming(f.incoming()), 'held');
+  f.state.rest = {};
+  const otherProject = 'proj_other';
+  for (const change of [{ to: 'sip:' + otherProject + '@sip.api.openai.com' }, { date_created: new Date(NOW).toUTCString() }]) {
+    f.state.child = change;
+    assert.equal(await f.voice().incoming(f.incoming()), 'held');
+  }
+  f.state.child = {};
+  const call = f.incoming(f.state.hint, [{ name: 'X-Company', value: 'ignored' }]);
+  assert.deepEqual((await Promise.all([f.voice().incoming(call), f.voice().incoming(call)])).sort(), ['attached', 'held']);
+  assert.equal(await f.voice().incoming(call), 'held');
+  assert.equal(f.state.requests.length, 1);
+  const [prefix, data] = f.state.snapshot.instructions.split('\n\n');
+  assert.equal(prefix, 'synthetic-a');
+  const { residentialPlumbingDemoV1: business } = JSON.parse(data);
+  assert.equal(business.companyName, f.scope.visit.companyName);
+  assert.deepEqual(business.services, f.scope.visit.services);
+  assert.deepEqual(business.serviceArea, f.scope.visit.serviceArea);
+  assert.ok(f.state.snapshot.delegation.responses.instructions.endsWith('\n\n' + data));
+  await f.screen();
+  assert.equal(await f.post('screen', { SipCallId: 'wrong' }), hangup);
+  await f.state.socket.disconnect();
+  assert.equal(await f.voice().settle(), 'held');
+});
+
+test('no tools before screening, and a wrong leg cannot join the caller', async () => {
+  const f = fixture();
+  await f.dial();
+  assert.equal(await f.voice().incoming(f.incoming()), 'attached');
+  assert.equal(await f.send('session.started', { session: f.state.snapshot }), 'ready');
+  assert.equal(await f.post('screen', { SipCallId: 'unrelated' }), hangup);
+  assert.equal(await f.tool(1, true), 'hold');
+  assert.equal(f.state.commands.length, 0);
+  assert.equal(f.count('request'), 0);
+});
+
+test('an unapproved session trigger prevents a screened connection', async () => {
+  const f = fixture();
+  await f.dial();
+  assert.equal(await f.voice().incoming(f.incoming()), 'attached');
+  f.state.snapshot.triggers.push({ type: 'unapproved' });
+  assert.equal(await f.send('session.started', { session: f.state.snapshot }), 'hold');
+  assert.equal(f.count('request'), 0);
+});
+
+test('a minimal parent callback blocks the leg but only completed REST evidence permits settlement', async () => {
+  const f = fixture();
+  await f.corrected();
+  await f.hangup();
+  await f.close();
+  for (const change of [{ status: 'in-progress' }, { duration: '19' }, { end_time: null }, { from: finalNumber }]) {
+    const actual = f.state.completed;
+    f.state.completed = { ...actual, ...change };
+    assert.equal(await f.voice().settle(), 'held');
+    assert.equal(f.count('request'), 0);
+    f.state.completed = actual;
+  }
+  f.state.at += 20000;
+  assert.equal(await f.voice().settle(), 'stored');
+  assert.equal((await f.read()).hangupAt, NOW + 32000);
+});
+
+test('a stale tool revision, a post-final correction or explicit withdrawal closes intake', async () => {
+  for (const choice of ['stale', 'replacement', 'withdraw']) {
+    const f = fixture();
+    await f.connect();
+    f.state.at += 2000;
+    assert.equal(await f.tool(1, choice !== 'stale'), 'received');
+    const result = choice === 'withdraw' ? await f.tool(2, true, {}, 'withdraw_consent')
+      : await f.tool(choice === 'stale' ? 1 : 2, true);
+    assert.equal(result, 'hold');
+    assert.equal(f.state.requests.filter(command => command.path.endsWith('/hangup')).length, 1);
+    assert.equal(await f.voice().settle(), 'held');
+    assert.equal(f.count('request'), 0);
+  }
+});
+
+test('missing or conflicting final evidence, wrong leg, expired visit and correction drift stay on hold', async () => {
+  for (const failure of ['usage', 'duration', 'callback', 'session', 'revision', 'end', 'bridge', 'expiry', 'readback']) {
+    const f = fixture();
+    await f.corrected();
+    await f.hangup(failure === 'bridge' ? { DialBridged: 'false' } : {});
+    await f.close(failure === 'usage' ? { usage: undefined } : failure === 'duration' ? { usage: { seconds: 30 } } : {});
+    if (failure === 'callback') f.state.confirmed.callbackNumber = disputed;
+    if (failure === 'session') f.state.confirmed.sessionKey = 'other';
+    if (failure === 'revision') f.state.confirmed.revision = 1;
+    if (failure === 'end') f.state.confirmed.closedAtMs = NOW + 26000;
+    if (failure === 'expiry') f.state.at = NOW + 120000;
+    if (failure === 'readback') f.db.state.unavailable = true;
+    assert.equal(await f.voice().settle(), 'held', failure);
+    assert.equal(f.count('request'), 0, failure);
+    assert.equal(f.count('notification'), 0, failure);
+  }
+});
+
+test('controlled rejection and lost acknowledgement keep their one claim across restart', async () => {
+  for (const failure of ['rejected', 'lost']) {
+    const f = fixture();
+    await f.corrected();
+    await f.close();
+    await f.hangup();
+    assert.equal(await f.voice().settle(), 'stored');
+    f.state[failure] = true;
+    assert.equal(await f.dispatch(), failure === 'lost' ? 'uncertain' : 'failed');
+    assert.equal(await f.dispatch(), 'replay');
+    assert.equal(f.state.messages.length, 1);
+    assert.equal((await f.read()).delivery.sylvaraObservedAt, undefined);
+    if (failure === 'rejected') assert.equal(await f.receive(), null);
+    else {
+      assert.equal(await f.receive(), f.state.at);
+      assert.equal((await f.read()).delivery.status, 'uncertain');
+    }
+  }
+});
+
+test('a late arrival from the prior visit never appears on a second business or issues a second send', async () => {
+  const f = fixture();
+  await f.corrected();
+  await f.hangup();
+  await f.close();
+  await f.voice().settle();
+  await f.dispatch();
+  const other = fixture('b', f.db);
+  f.state.head = other.scope.revision;
+  assert.equal(await f.receive(), null);
+  assert.equal(await f.read(), null);
+  assert.equal((await other.read()).request, null);
+  assert.equal(await other.read(f.scope, f.link), null);
+  assert.equal(await other.voice().incoming(other.incoming(f.state.hint)), 'held');
+  assert.equal(f.count('notification'), 1);
+});
+
+test('simultaneous companies keep conflicting callbacks, approvals and receipts separate on one store', async () => {
+  const a = fixture();
+  const b = fixture('b', a.db, { secondLine: true });
+  const visits = [a, b];
+  // The same inbound caller and same controlled mailbox are intentional.
+  assert.equal(await b.voice().twilio('inbound', a.twilio('inbound')), hangup);
+  await Promise.all(visits.map(f => f.dial()));
+  for (const [f, other] of [[a, b], [b, a]]) {
+    assert.equal(await f.voice().incoming(other.incoming()), 'held');
+    assert.equal(await f.voice().incoming(f.incoming(other.state.hint)), 'held');
+    assert.equal(f.state.requests.length, 0);
+  }
+  await Promise.all(visits.map(async f => {
+    assert.equal(await f.voice().incoming(f.incoming()), 'attached');
+    await f.screen();
+    f.state.at = NOW + 15000;
+    assert.equal(await f.tool(1, false, { callback_number: f === a ? disputed : finalNumber,
+      callback_confirmed: false }), 'received');
+    f.state.at = NOW + 22000;
+    if (f === b) f.state.confirmed.callbackNumber = disputed;
+    assert.equal(await f.tool(2, true, f === a ? {} : { callback_number: disputed, service: 'Water heaters',
+      service_address: '22 Example Street 00012', zip: '00012', issue: 'No hot water' }), 'received');
+    f.state.at = NOW + 32000;
+    await f.hangup();
+    assert.equal(await f.close(), 'closed');
+    assert.equal(await f.voice().settle(), 'stored');
+    assert.equal(await f.dispatch(), 'accepted');
+  }));
+  assert.equal(a.count('admission'), 2);
+  assert.equal(a.count('request'), 2);
+  assert.equal(a.count('notification'), 2);
+  for (const [f, other, number] of [[a, b, finalNumber], [b, a, disputed]]) {
+    assert.equal(await f.read(other.scope, other.link), null);
+    assert.equal(await f.receive(other.state.messages[0]), null);
+    const view = await f.read();
+    assert.equal(view.request.callbackNumber, number);
+    assert.equal(view.delivery.sylvaraObservedAt, undefined);
+  }
+  a.state.approval = false;
+  assert.equal(await a.receive(), null);
+  assert.equal(await a.read(), null);
+  assert.equal(await b.receive(), b.state.at);
+  assert.equal((await b.read()).delivery.sylvaraObservedAt, b.state.at);
+  assert.equal(a.count('alias_arrival'), 1);
+});
+
+test('private QA replaces one current snapshot, separates both clocks and never treats alias receipt as office proof', async () => {
+  const f = fixture();
+  const options = { ...f.delivery, effects: f.db.alias(false) };
+  const offline = { offline: true };
+  assert.equal(createVisitAnalytics(), undefined);
+  for (const key of ['submit', 'readInbox', 'authenticateArrival', 'carrier', 'policy']) {
+    assert.throws(() => createVisitAnalytics({ ...options, [key]: assert.fail }, offline));
+  }
+  const { readAnalytics } = createVisitAnalytics(options, offline);
+  assert.equal(await readAnalytics(), null);
+  await f.corrected();
+  await f.close();
+  await f.hangup();
+  assert.equal(await readAnalytics(), null);
+  assert.equal(await f.voice().settle(), 'stored');
+  assert.equal(await f.dispatch(), 'accepted');
+  const initial = await readAnalytics();
+  const expected = { scope: 'offline_synthetic_v04', visitCount: 1, billable: false, customerSyncAllowed: false,
+    followUpStatus: 'unverified', callStatus: 'completed', connectedCalls: 1, aiDurationMs: 19000,
+    supplierSeconds: 20, carrierSeconds: 32, sipSeconds: 20, serviceRequests: 1, urgentRequests: 0,
+    wrongFitCalls: 0, existingCustomerCalls: 0, callbackRequests: 1, notificationStatus: 'accepted',
+    officeAcknowledged: false, inboxVerified: false, hangupToInboxMs: null,
+    demoMailboxVerified: false, hangupToDemoMailboxMs: null };
+  assert.deepEqual(initial, expected);
+  f.state.at += 7000;
+  await f.receive();
+  const before = f.db.state.attempts.length;
+  const fresh = await createVisitAnalytics(options, offline).readAnalytics();
+  assert.deepEqual(fresh, { ...expected, demoMailboxVerified: true, hangupToDemoMailboxMs: 7000 });
+  assert.ok(Object.isFrozen(initial) && Object.isFrozen(fresh));
+  f.state.confirmed.callbackNumber = disputed;
+  assert.equal(await readAnalytics(), null);
+  f.state.confirmed = {};
+  f.state.active = false;
+  assert.equal(await readAnalytics(), null);
+  assert.equal(f.db.state.attempts.length, before);
+});
+
+test('repeated Stop blocks a warm session and cold continuation without claiming restoration', async () => {
+  const f = fixture();
+  const live = await f.connect();
+  assert.equal(await live.stop(), 'restoration_pending');
+  assert.equal(await f.voice().stop(), 'restoration_pending');
+  assert.deepEqual(f.state.end, [parent]);
+  assert.equal(f.state.requests.filter(x => x.path.endsWith('/hangup')).length, 1);
+  assert.equal(await f.voice().settle(), 'held');
+  assert.equal(await f.read(), null);
+  assert.equal(f.count('request'), 0);
+});
+
+test('a lost AI session without carrier termination contains the parent exactly once', async () => {
+  const f = fixture();
+  const worker = await f.connect();
+  assert.equal(await f.close({ reason: 'connection_lost' }), 'hold');
+  const { setTimeout: pause } = require('node:timers/promises');
+  for (let i = 0; i < 50 && f.state.end.length === 0; ++i) await pause(50);
+  assert.deepEqual(f.state.end, [parent]);
+  await worker.stop();
+  assert.deepEqual(f.state.end, [parent]);
+  assert.equal(await f.read(), null);
+});
