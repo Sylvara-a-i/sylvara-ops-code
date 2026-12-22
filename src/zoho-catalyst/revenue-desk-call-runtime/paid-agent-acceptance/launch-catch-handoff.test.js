@@ -395,23 +395,41 @@ test('launch build: lost acknowledgment after an effect stays ambiguous across r
   f.counts(1, 1);
 });
 
-test('launch build: a late acceptance cannot settle a timed out invocation', async (t) => {
-  const f = fixture(t);
-  const writer = f.connect();
-  const reply = Promise.withResolvers();
-  const worker = f.runtime(writer, { acknowledge: () => reply.promise, timeoutMs: 25 });
-  const timedOut = await worker.process(input());
-  assertHeld(timedOut, 'handoff_uncertain');
-  f.counts(1, 1);
-  const before = writer.rows();
-  assert.equal(before[0].STATUS, 'Ambiguous');
-  reply.resolve(receipt(f.entries('invocation')[0].request));
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(writer.rows(), before);
-  f.close(writer);
-  assert.deepEqual(await f.runtime(f.connect()).process(input()), timedOut);
-  f.counts(1, 1);
-});
+for (const phase of ['final review', 'handoff']) {
+  test('launch build: a late ' + phase + ' response cannot resume a timed out claim', async (t) => {
+    const f = fixture(t);
+    const writer = f.connect();
+    const reviewing = phase === 'final review';
+    const entered = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    function wait(request) {
+      entered.resolve(request);
+      return reply.promise;
+    }
+    // Advance only after entering the intended stage. A short wall clock
+    // could otherwise expire during the original storage readback.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const worker = f.runtime(writer, {
+      resolveEligibility: r => reviewing && writer.rows().length ? wait(r) : eligible(r),
+      acknowledge: reviewing ? receipt : wait,
+    });
+    const pending = worker.process(input());
+    const original = await Promise.race([entered.promise, pending.then(() => null)]);
+    assert.ok(original, phase);
+    t.mock.timers.tick(5000);
+    const timedOut = await pending;
+    assertHeld(timedOut, 'handoff_uncertain');
+    const before = writer.rows();
+    assert.equal(before[0].STATUS, 'Ambiguous');
+    reply.resolve(reviewing ? eligible(original) : receipt(original));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writer.rows(), before);
+    f.close(writer);
+    assert.deepEqual(await f.runtime(f.connect()).process(input()), timedOut);
+    const attempts = reviewing ? 0 : 1;
+    f.counts(attempts, attempts);
+  });
+}
 
 test('launch build: malformed or mismatched receipts stay ambiguous', async (t) => {
   const f = fixture(t);
@@ -437,6 +455,62 @@ test('launch build: malformed or mismatched receipts stay ambiguous', async (t) 
     assert.deepEqual(await worker.process(request), held);
     f.counts(index + 1, index + 1);
   }
+});
+
+test('only the winning claim can invoke after an unchanged office decision', async (t) => {
+  for (const drift of [
+    () => null,
+    decision => ({ ...decision, binding: bindingB }),
+    decision => ({ ...decision, confirmedCallbackNumber: '+12025550108' }),
+    decision => ({ ...decision, payloadDigest: 'a'.repeat(64) }),
+    decision => ({ ...decision, ruleVersion: 'replacement-rule' }),
+    () => { throw new Error('Review unavailable'); },
+  ]) {
+    const f = fixture(t);
+    const writer = f.connect();
+    const observer = f.connect();
+    const decisions = [];
+    const result = await f.runtime(writer, { resolveEligibility(request) {
+      const decision = eligible(request);
+      const [saved] = observer.rows();
+      decisions.push(saved?.STATUS ?? 'before');
+      return saved ? drift(decision) : decision;
+    } }).process(input());
+    assertHeld(result, 'handoff_uncertain');
+    assert.deepEqual(decisions, ['before', 'Sending']);
+    assert.equal(result.intakeCaptureConfirmed, true);
+    assert.equal(observer.rows()[0].STATUS, 'Ambiguous');
+    f.close(writer);
+    assert.deepEqual(await f.runtime(f.connect()).process(input()), result);
+    f.counts(0, 0);
+  }
+});
+
+test('an unavailable urgent destination discovered after capture stays unresolved', async (t) => {
+  const f = fixture(t);
+  const writer = f.connect();
+  const result = await f.runtime(writer, { resolveEligibility(request) {
+    if (!writer.rows().length) return eligible(request);
+    return { ...eligible(request), status: 'urgent_destination_unavailable' };
+  } }).process(input());
+  assertHeld(result, 'urgent_unresolved');
+  assert.equal(result.intakeCaptureConfirmed, true);
+  assert.equal(writer.rows()[0].STATUS, 'Ambiguous');
+  assertHeld(await f.runtime(f.connect()).process(input()), 'handoff_uncertain');
+  f.counts(0, 0);
+});
+
+test('a delayed eligibility read cannot extend the claim or start a late handoff', async (t) => {
+  const f = fixture(t);
+  const writer = f.connect();
+  let instant = epoch;
+  const result = await f.runtime(writer, { now: () => instant, resolveEligibility(request) {
+    if (writer.rows().length) instant += 5000;
+    return eligible(request);
+  } }).process(input());
+  assertHeld(result, 'handoff_uncertain');
+  assert.equal(writer.rows()[0].STATUS, 'Ambiguous');
+  f.counts(0, 0);
 });
 
 test('launch build: an expired claim cannot start a handoff', async (t) => {

@@ -1,7 +1,13 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { randomBytes } = require('node:crypto');
+const { mkdtempSync, rmSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
 const test = require('node:test');
+const { createLaunchCatchHandoff, intakeDigest, launchOperationKey } = require('../../revenue-desk-call-runtime/launch-catch-handoff');
+const { openLaunchStore } = require('../../revenue-desk-call-runtime/paid-agent-acceptance/helpers/launch-store.cjs');
 const { createLaunchOfficePolicy } = require('../lib/launch-office-policy');
 
 const ruleVersion = 'synthetic-1';
@@ -44,6 +50,56 @@ test('two companies share one reader without sharing a callback, destination or 
   assert.deepEqual(await right.resolveEligibility(b.request), second);
   b.request.intake.callbackNumber = '+12025550144';
   assert.equal(await right.resolveEligibility(b.request), null);
+});
+
+test('withdrawal after claim readback spends only that company’s handoff and recovery never sends it', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'launch-policy-'));
+  const file = join(dir, 'claims.sqlite');
+  const left = openLaunchStore(file), right = openLaunchStore(file);
+  t.after(() => { left.close(); right.close(); rmSync(dir, { recursive: true, force: true }); });
+  const keySecret = randomBytes(32).toString('hex');
+  const logicalRequestId = 'same-request';
+  const sent = [];
+  function worker({ store, table }, { request: { binding, intake }, row }) {
+    row.operationKey = launchOperationKey(keySecret, binding, logicalRequestId);
+    row.payloadDigest = intakeDigest(keySecret, intake);
+    const policy = createLaunchOfficePolicy({ binding, ruleVersion, now, readReview: async () => ({ ...row }) });
+    const runtime = createLaunchCatchHandoff({ binding, store, table, keySecret, now,
+      resolveEligibility: policy.resolveEligibility,
+      handoff({ operationKey, binding, payloadDigest }) {
+        sent.push(binding.destinationId);
+        return { operationKey, binding, payloadDigest, status: 'accepted', receiptRef: 'synthetic-receipt' };
+      } });
+    const input = { binding, intake, logicalRequestId, action: 'capture_and_handoff' };
+    return { process: () => runtime.process(input), read: () => runtime.read(input) };
+  }
+  const a = example(), b = example('B');
+  const first = worker(left, a), second = worker(right, b);
+  let withdrawnAt;
+  left.faults.afterInsert = () => {
+    left.faults.afterRead = () => {
+      delete left.faults.afterRead;
+      withdrawnAt = right.rows().find(row => row.OPERATION_KEY === a.row.operationKey)?.STATUS;
+      a.row.permission = 'revoked';
+    };
+  };
+  const [blocked, delivered] = await Promise.all([first.process(), second.process()]);
+  assert.equal(withdrawnAt, 'Sending');
+  assert.equal(delivered.outcome, 'adapter_accepted');
+  assert.deepEqual(sent, ['office-B']);
+  assert.equal(blocked.outcome, 'handoff_uncertain');
+  const rows = right.rows();
+  assert.equal(rows.length, 2);
+  const spent = rows.find(row => row.OPERATION_KEY === a.row.operationKey);
+  assert.equal(spent.STATUS, 'Ambiguous');
+  assert.equal(spent.SEND_TOKEN, null);
+  assert.equal(spent.ACCEPTANCE_JSON, null);
+  a.row.permission = 'current';
+  const recovery = worker(right, a);
+  assert.deepEqual(await recovery.read(), blocked);
+  assert.deepEqual(await recovery.process(), blocked);
+  assert.deepEqual(right.rows(), rows);
+  assert.deepEqual(sent, ['office-B']);
 });
 
 test('unsupported and unverified evidence cannot authorize an ordinary office action', async () => {
