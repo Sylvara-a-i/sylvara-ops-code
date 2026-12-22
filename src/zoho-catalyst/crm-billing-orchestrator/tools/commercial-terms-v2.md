@@ -162,8 +162,8 @@ Each transition requires a distinct event key and semantic fingerprint.
 [Monthly usage](monthly-usage-ledger.js) accepts only synthetic evidence with an
 explicit paid activation, historical company, location, configuration, terms,
 subscription and allowance period. Supply a dedicated local Node SQLite database
-and preserve it across reviews. Leave older ledgers missing location ownership
-or activation history intact for independent reconciliation. Never backfill
+and preserve it across reviews. Leave older ledgers missing location ownership,
+activation history or the cancellation register intact for independent reconciliation. Never backfill
 them from a later snapshot. Keep databases and journals outside Git.
 
 - Supply the same scoped entry evidence used for prior acceptance in
@@ -176,6 +176,8 @@ them from a later snapshot. Keep databases and journals outside Git.
   consistency only. It never enables execution or confirms a conversion.
 - Bind one connected AI session to one logical call. Check notice and consent
   before connection, carrier bounds, confirmed closure and final supplier usage.
+  A call answered before paid activation stays excluded even if the AI joins
+  later. Replays and corrections must retain the original session owner.
   Hold implausible session seconds and missing or changed allowance ownership.
   The AI interval ends at the earlier of closure or the handoff boundary. It
   excludes ringing, notice, downstream transfer time and supplier rounding.
@@ -188,6 +190,11 @@ them from a later snapshot. Keep databases and journals outside Git.
   prior revision. An uncertain response requires independent evidence. A void
   holds all linked lines until every replacement matches one invoice. A replay
   never requests a submission. The ledger stores local observations only.
+- A verified cancellation survives incomplete usage and a restart. It binds
+  the original subscription and activation. Keep partially covered periods
+  and later allowances or invoice observations on hold. Review corrections
+  for wholly covered months against the same history. An active snapshot
+  cannot undo cancellation. Never recreate an empty register as a repair.
 
 Zoho documents [automatic initial invoicing for metered billing](https://www.zoho.com/us/billing/help/settings/preferences/metered-billing.html)
 and [usage billing triggered by subscription changes](https://www.zoho.com/us/billing/help/sales/subscriptions/usage-billing.html).
