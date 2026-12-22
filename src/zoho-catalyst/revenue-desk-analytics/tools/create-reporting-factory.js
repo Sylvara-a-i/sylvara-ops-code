@@ -29,7 +29,11 @@ const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value
  * references; this module neither invents references nor provisions credentials.
  * Only the Analytics reader is reachable: its import authorization always fails.
  */
-function createReportingFactory(options) { return prepareReporting(options); }
+function createReportingFactory(options) {
+  // The outcome pin must come from the accepted binding, never an adapter option.
+  if (options && Object.hasOwn(options, 'outcomeReviewDigest')) fail();
+  return prepareReporting(options);
+}
 
 /** Separate private owner session. No upload connection is resolved, and
  * no renderer, delivery handler or record writer reaches the returned reader.
@@ -363,6 +367,7 @@ function prepareAnalyticsReads(analyticsConfig, acceptance, now, fetchImpl) {
 
 function prepareReporting({ analyticsConfig, workdriveBinding, acceptance,
   readDestinationBinding, readOpportunityReview = null, now = Date.now,
+  readOutcomes = null, readFinancialPermission = null,
   fetchImpl = globalThis.fetch, synthetic = false, pdfRenderer, pdfBinding, deliveryFactory = null } = {}, archive = null) {
   if (deliveryFactory !== null && typeof deliveryFactory !== 'function') fail();
   if ((pdfRenderer && pdfBinding) || (!pdfRenderer && !pdfBinding)) fail();
@@ -374,6 +379,13 @@ function prepareReporting({ analyticsConfig, workdriveBinding, acceptance,
     || !digest(rendererMetadata.qualificationDigest)
     || (readOpportunityReview !== null && typeof readOpportunityReview !== 'function')) fail();
   const { assertAccepted, approved, config, bind } = prepareAnalyticsReads(analyticsConfig, acceptance, now, fetchImpl);
+  const { outcomeReviewDigest = null } = approved;
+  if (readOutcomes !== null || readFinancialPermission !== null || outcomeReviewDigest !== null) {
+    const readers = [readOutcomes, readOpportunityReview, readDestinationBinding];
+    if (readFinancialPermission !== null) readers.push(readFinancialPermission);
+    if (archive || deliveryFactory !== null || !digest(outcomeReviewDigest)
+      || readers.some(reader => typeof reader !== 'function') || new Set(readers).size !== readers.length) fail();
+  }
   const storage = structuredClone(workdriveBinding);
   const renderer = nativeBinding || Object.freeze({ render: pdfRenderer.render, version: pdfRenderer.version,
     qualificationDigest: pdfRenderer.qualificationDigest });
@@ -422,6 +434,7 @@ function prepareReporting({ analyticsConfig, workdriveBinding, acceptance,
     const reattestCheckpoints = createReportCheckpointReattestor({ analyticsStore, now: assertAccepted, freshnessMs: config.staleAfterMs });
     const reconcile = createDurableReportComposition({ runtimeStore, runtimeConfig, analyticsStore,
       readCompleteScope, readOpportunityReview, reportRunStore, workdrive,
+      readOutcomes, readFinancialPermission, outcomeReviewDigest,
       async readDestinationBinding(...args) {
         assertAccepted();
         const destination = await readDestinationBinding(...args);

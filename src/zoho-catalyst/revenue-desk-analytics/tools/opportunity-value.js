@@ -168,14 +168,14 @@ const held = condition => requireCondition(condition, 'OUTCOME_REVIEW_REQUIRED')
 const reference = value => typeof value === 'string' && HASH.test(value);
 const financial = kind => kind === 'invoiced' || kind === 'collected';
 
-function settledCalls(input, details, now) {
+function settledCalls(input, details, now, opportunityReview) {
   // The existing report gate checks the three Analytics rowsets, final totals,
   // checkpoint freshness and the in-process canonical ledger. Never reconstruct
   // private call facts from a caller-supplied list of favorable outcomes.
   const { buildFreeTestReport } = require('./build-free-test-report');
   const { clientCallRequestKinds, telnyxDraftRequestKinds } =
     require('../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
-  const report = buildFreeTestReport(input, now, details);
+  const report = buildFreeTestReport(input, now, details, opportunityReview);
   const signed = telnyxDraftRequestKinds(details, input.deployment, input.finalResult);
   const requestKinds = signed ?? clientCallRequestKinds(details);
   held(['completed', 'stopped'].includes(input.deployment.DEPLOYMENT_STATUS)
@@ -240,6 +240,29 @@ function classify(review, cohort, reserve) {
     held(groups.has(row.groupKey) && cohort.calls.get(row.callKey).fact.STARTED_AT >= groups.get(row.groupKey));
   }
   return rows;
+}
+
+// Equal totals or group IDs do not establish which job a repeat belongs to.
+// Compare every member before the report replaces keys with local references.
+function matchEstimateGroups(estimate, cohort, rows) {
+  const members = new Map();
+  for (const { callKey, groupKey, kind } of rows.values()) {
+    const { fact, intent } = cohort.calls.get(callKey);
+    held(kind !== 'unknown');
+    if (groupKey !== null) members.set(callKey, groupKey);
+    else if (QUALIFYING_OUTCOMES.has(fact.OUTCOME)) {
+      // The ordinary renderer can exclude this historical potential-job label
+      // only when the original canonical snapshot owns the update classification.
+      held(kind === 'existing_update' && intent === 'existing_job_follow_up');
+    }
+  }
+  held(Array.isArray(estimate?.groups) && estimate.groups.length <= members.size);
+  for (const group of estimate.groups) {
+    held(group.reviewStatus === 'qualified' && Array.isArray(group.callKeys)
+      && group.callKeys.length > 0 && group.callKeys.length <= members.size);
+    for (const key of group.callKeys) held(members.get(key) === group.groupKey && members.delete(key));
+  }
+  held(members.size === 0);
 }
 
 function latestConfirmations(review, cohort, rows, reserve) {
@@ -315,7 +338,7 @@ function summarize(rows, records) {
  * and supplies independent, read-only sources. Neither source receives any
  * expected identities or figures to echo. This never renders or delivers.
  */
-async function reviewCallOutcomes({ input, details, budget }, {
+async function reviewCallOutcomes({ input, details, budget, opportunityReview }, {
   readOutcomes, reviewDigest, readFinancialPermission, now = Date.now,
 }) {
   let last = 0;
@@ -375,6 +398,7 @@ async function reviewCallOutcomes({ input, details, budget }, {
     function reserve(key) { held(reference(key) && !seen.has(key)); seen.add(key); }
     reserve(review.reviewerReference);
     const rows = classify(review, cohort, reserve);
+    if (opportunityReview !== undefined) matchEstimateGroups(opportunityReview, cohort, rows);
     const records = latestConfirmations(review, cohort, rows, reserve);
     let expiry = Infinity;
     if (review.confirmations.some(item => financial(item.kind))) {
@@ -389,7 +413,7 @@ async function reviewCallOutcomes({ input, details, budget }, {
       const final = await permission();
       held(final.authorizerReference === grant.authorizerReference && final.expiresAt === expiry);
     }
-    const current = settledCalls(input, details, clock());
+    const current = settledCalls(input, details, clock(), opportunityReview);
     held(canonicalJson(current.rowsets) === canonicalJson(cohort.rowsets) && current.settledAt === cohort.settledAt);
     const result = summarize(rows, records);
     budget.assertActive();

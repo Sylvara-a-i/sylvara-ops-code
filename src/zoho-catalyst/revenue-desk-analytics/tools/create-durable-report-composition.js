@@ -8,6 +8,7 @@ const { createReconciledFreeTestInputReader, createTelnyxPrivatePacketReader,
 const { prepareFreeTestDocument, prepareFreeTestPdfDocument, pdfDocumentIdentity,
   preparePdfFromSource, preparePublishedSummary } = require('./prepare-free-test-draft');
 const { createWorkDriveDraftWriter, requireDraftDestination } = require('./prepare-workdrive-draft');
+const { reviewCallOutcomes } = require('./opportunity-value');
 const { createReportDeliveryStorageReader, createArchiveOwnerSummaryReader, readSignedReview, distinctReportDocuments,
   ARCHIVE, PICKUP, PUBLICATION, publicationDigest, VERSION_READS } = require('../functions/analytics_sync/lib/report-delivery-storage');
 const { REPORT_SUCCESSOR_REVISION } = require('../functions/analytics_sync/lib/report-successor-store');
@@ -160,6 +161,7 @@ function createDurableReportComposition(options) { return compose(options); }
 
 function compose({ runtimeStore, runtimeConfig, analyticsStore,
   readCompleteScope, readOpportunityReview = null, reportRunStore: runs, workdrive,
+  readOutcomes = null, outcomeReviewDigest = null, readFinancialPermission = null,
   readDestinationBinding, reattestCheckpoints = null, now = Date.now,
   budgetOptions = {}, synthetic = false, pdfRenderer = null, reportBundle = false } = {}, archive = null) {
   if (!runs || !runtimeConfig || runtimeConfig.environment !== 'development'
@@ -167,6 +169,22 @@ function compose({ runtimeStore, runtimeConfig, analyticsStore,
     || typeof now !== 'function' || typeof synthetic !== 'boolean'
     || typeof reportBundle !== 'boolean' || (reportBundle && !pdfRenderer)
     || (readOpportunityReview !== null && typeof readOpportunityReview !== 'function')) fail();
+  const reviewed = readOutcomes !== null || outcomeReviewDigest !== null || readFinancialPermission !== null;
+  if (reviewed) {
+    const readers = [readOutcomes, readOpportunityReview, readCompleteScope, readDestinationBinding];
+    if (readFinancialPermission !== null) readers.push(readFinancialPermission);
+    if (archive || !reportBundle || typeof outcomeReviewDigest !== 'string' || !/^(?!0{64}$)[a-f0-9]{64}$/.test(outcomeReviewDigest)
+      || readers.some(reader => typeof reader !== 'function') || new Set(readers).size !== readers.length) fail();
+  }
+  async function reviewSnapshot(prepared, review, budget) {
+    if (!reviewed) return digest({ review: review ?? null });
+    if (!review) fail();
+    // This pin covers the full history, including reversals. No private total
+    // or raw confirmation enters a document, durable row or delivery reader.
+    await reviewCallOutcomes({ input: prepared.input, details: prepared.callDetails, budget, opportunityReview: review },
+      { readOutcomes, reviewDigest: outcomeReviewDigest, readFinancialPermission, now });
+    return digest({ purpose: 'private-outcome-pair-v1', review, outcomeReviewDigest });
+  }
   const timeoutMs = budgetOptions.timeoutMs ?? (reportBundle ? 120000 : 60000);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 120000
     || Object.keys(budgetOptions).some(key => !['timeoutMs', 'limits'].includes(key))) fail();
@@ -266,7 +284,7 @@ function compose({ runtimeStore, runtimeConfig, analyticsStore,
         }
       }
       const documentOptions = { callDetails: prepared.callDetails, opportunityReview, now: now(), synthetic };
-      const reviewSnapshotSha256 = archive?.reviewDigest ?? digest({ review: opportunityReview ?? null });
+      const reviewSnapshotSha256 = archive?.reviewDigest ?? await reviewSnapshot(prepared, opportunityReview, budget);
       const source = archive ? prepared : prepareFreeTestDocument(prepared.input, documentOptions);
       const write = createWorkDriveDraftWriter({ reportRunStore: runs, workdrive, now, archive: access,
         async readDestinationBinding(...args) {
@@ -348,7 +366,7 @@ function compose({ runtimeStore, runtimeConfig, analyticsStore,
           const fresh = await read(scope, context);
           budget.assertActive();
           if (!fresh || (readOpportunityReview && freshReview === undefined)
-            || (reportBundle && !archive && digest({ review: freshReview ?? null }) !== reviewSnapshotSha256)) fail();
+            || (reportBundle && !archive && await reviewSnapshot(fresh, freshReview, budget) !== reviewSnapshotSha256)) fail();
           // A Telnyx packet pins its independent review digest in both
           // source identities, even when the visible numbers did not change.
           if (archive && fresh.generationKey !== prepared.generationKey) fail();
@@ -382,6 +400,12 @@ function compose({ runtimeStore, runtimeConfig, analyticsStore,
         result = artifacts.summary;
       } else if (reportBundle) {
         if (archive) await access.check('accept_pair');
+        if (reviewed) {
+          // A correction or revocation during the final upload leaves the
+          // files private and the pair unverified, even on cached replay.
+          const current = structuredClone(await readOpportunityReview(scope, context));
+          if (await reviewSnapshot(prepared, current, budget) !== reviewSnapshotSha256) fail();
+        }
         const manifest = { schemaVersion: 1, sourceGenerationKey: source.generationKey,
           initialDeliveryArtifact: 'summary', supportingAvailability: 'private', reviewSnapshotSha256,
           artifacts: Object.fromEntries(['summary','supporting'].map(role => [role, {
@@ -468,12 +492,13 @@ function compose({ runtimeStore, runtimeConfig, analyticsStore,
       if (!prepared) fail();
       const review = readOpportunityReview ? structuredClone(await readOpportunityReview(scope, context)) : null;
       active(); if (review === undefined) fail();
+      const reviewSnapshotSha256 = await reviewSnapshot(prepared, review, budget);
       const documentOptions = { callDetails: prepared.callDetails, opportunityReview: review, now: now(), synthetic };
       const source = prepareFreeTestDocument(prepared.input, documentOptions);
       const artifacts = Object.fromEntries(['summary','supporting'].map(role => [role, pdfDocumentIdentity(
         prepareFreeTestDocument(prepared.input, { ...documentOptions, packetRole: role }), pdfRenderer)]));
       const bundleIdentity = { ...identity, sourceGenerationKey: source.generationKey,
-        rendererVersion: 'free-test-pair-v1', reviewSnapshotSha256: digest({ review: review ?? null }), artifacts };
+        rendererVersion: 'free-test-pair-v1', reviewSnapshotSha256, artifacts };
       const bundleKey = crypto.createHash('sha256').update(`report-pdf-pair-v1\0${canonicalJson(bundleIdentity)}`).digest('hex');
       const bundle = await runs.get(bundleKey, context); active();
       if (bundle?.state?.kind !== 'report_bundle_v1' || canonicalJson(bundle.state.identity) !== canonicalJson(bundleIdentity)
@@ -522,7 +547,7 @@ function compose({ runtimeStore, runtimeConfig, analyticsStore,
       }
       const finalReview = readOpportunityReview ? structuredClone(await readOpportunityReview(scope, context)) : null;
       const final = await inspectSource(scope, context); active();
-      if (!final || finalReview === undefined || digest({ review: finalReview ?? null }) !== bundleIdentity.reviewSnapshotSha256
+      if (!final || finalReview === undefined || await reviewSnapshot(final, finalReview, budget) !== bundleIdentity.reviewSnapshotSha256
         || prepareFreeTestDocument(final.input, { callDetails: final.callDetails, opportunityReview: finalReview,
           now: now(), synthetic }).generationKey !== source.generationKey) fail();
       for (const [key, prior] of evidenceRows) {
