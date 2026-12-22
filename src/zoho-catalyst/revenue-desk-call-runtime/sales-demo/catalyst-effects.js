@@ -89,6 +89,12 @@ function bindDirectEventReader(store, keySecret) {
   return entry.readEvents;
 }
 
+function reserveDirectOffer(store, keySecret, claims, signal) {
+  const entry = deliveryAudits.get(store);
+  check(entry && entry.keySecret === keySecret && entry.reserveOffer);
+  return entry.reserveOffer(claims, signal);
+}
+
 function exactSettings(value, fields) {
   check(value && !types.isProxy(value) && Object.getPrototypeOf(value) === Object.prototype
     && Reflect.ownKeys(value).length === fields.length && fields.every(name =>
@@ -644,6 +650,30 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     return restoreProgress(callKey, stage, operation, row);
   }
 
+  // Check all four keys before spending any of them. Absence is never
+  // ownership. Each unique insert must independently read back our exact
+  // encrypted value and owner before the next reservation can start.
+  async function reserveOffer(claims, signal) {
+    signal.throwIfAborted();
+    const stage = 'direct_event';
+    check(Array.isArray(claims) && claims.length === 4);
+    const candidates = claims.map(({ callKey, content }) => {
+      check(isCall(callKey));
+      const operation = callOperation('progress/' + stage, callKey);
+      const value = checkedProgress(stage, content, null);
+      return progressRow(operation, value, randomUUID());
+    });
+    const keys = candidates.map(row => row.OPERATION_KEY);
+    check(new Set(keys).size === 4);
+    await requireAbsent(keys);
+    for (const candidate of candidates) {
+      signal.throwIfAborted();
+      const row = await storeOrRead(candidate, false, signal);
+      check(row.OWNER === candidate.OWNER && row.SEAL === candidate.SEAL);
+    }
+    signal.throwIfAborted();
+  }
+
   function stopRow(operation, owner) {
     const binding = digest('stop/1', operation);
     return seal({ operation, kind: 'call_stop', owner, binding,
@@ -751,7 +781,7 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
       reserveInboxCheck: budget.reserveInboxCheck, readInboxClosed: budget.readInboxClosed,
       recordAnswer, readAnswer, recordProgress, stopCall, stopReservedLeg, requireOpen, requireMonitor,
       requirePendingCommand, requireStartReservation, requirePlaybackReservation, requireGatherReservation, requireAnswerReservation });
-  deliveryAudits.set(store, { keySecret,
+  deliveryAudits.set(store, { keySecret, reserveOffer: aliasOnly ? undefined : reserveOffer,
     readEvents(callKeys) {
       check(Array.isArray(callKeys) && callKeys.length > 0 && callKeys.length <= 15 && callKeys.every(isCall));
       return readProgressSet(callKeys.map(callKey => ({ stage: 'direct_event', callKey })));
@@ -772,4 +802,4 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
 }
 
 module.exports = { createCatalystEffects, createAliasEffects, isAliasEffects, createAssignmentEffects, isAssignmentEffects,
-  createEffectReader, createEffectRows, bindDeliveryAudit, bindDirectEventReader, EffectPending, TABLE };
+  createEffectReader, createEffectRows, bindDeliveryAudit, bindDirectEventReader, reserveDirectOffer, EffectPending, TABLE };

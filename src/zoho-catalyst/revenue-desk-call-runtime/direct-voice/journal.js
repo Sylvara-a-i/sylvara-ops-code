@@ -3,7 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const { isDeepStrictEqual: same } = require('node:util');
 const { check } = require('../sales-demo/ledger');
-const { bindDirectEventReader } = require('../sales-demo/catalyst-effects');
+const { bindDirectEventReader, reserveDirectOffer } = require('../sales-demo/catalyst-effects');
 const { progressCodec } = require('../sales-demo/telnyx-progress');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 
@@ -57,7 +57,18 @@ function createJournal({ effects, keySecret, release }) {
     return (await write(kind, id, value, signal)).won;
   }
 
-  return Object.freeze({ seal, read, batch, record, claim });
+  function claimOffer(binding, signal) {
+    const { session, webhook, event, callKey } = binding;
+    // Publish the call binding last. A partial reservation remains spent.
+    const claims = [['session', session, callKey], ['webhook', webhook, session],
+      ['event', event, session], ['accept', callKey, binding]].map(([kind, id, value]) => {
+      const key = address(kind, id);
+      return { callKey: key, content: codec.encode(key, stage, { owner: randomUUID(), value }) };
+    });
+    return reserveDirectOffer(effects, keySecret, claims, signal);
+  }
+
+  return Object.freeze({ seal, read, batch, record, claim, claimOffer });
 }
 
 module.exports = { createJournal };

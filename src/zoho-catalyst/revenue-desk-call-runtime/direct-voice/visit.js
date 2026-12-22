@@ -96,9 +96,19 @@ function createVisitGuard({ visit, reader, readApproval, effects, keySecret, now
       && grant.recordingDisabled === true && grant.internalOnly === true);
   }
 
-  async function authority(signal) {
+  const expected = { release, visitKey: route.visitKey };
+  const preparation = () => journal.batch([['prepare_owner', permit], ['prepared', permit], ['revoked', permit]]);
+
+  async function authority(signal, phase) {
     await approval(signal);
-    check(await journal.read('revoked', permit) === null);
+    if (phase === undefined) check(await journal.read('revoked', permit) === null);
+    else {
+      // Earlier lookups can predate a competing reservation or a lost owner.
+      // Read the expected preparation state and veto together after approval.
+      check(phase === 'unassigned' || phase === 'reserved');
+      const [owner, ready, revoked] = await preparation();
+      check(revoked === null && ready === null && same(owner, phase === 'reserved' ? expected : null));
+    }
     return current(signal);
   }
 
@@ -108,9 +118,8 @@ function createVisitGuard({ visit, reader, readApproval, effects, keySecret, now
     const [, { scope, link }, [owner, ready, revoked]] = await Promise.all([
       approval(signal),
       selectedVisit(reader, selection, now, timeoutMs, signal, () => current(signal)),
-      journal.batch([['prepare_owner', permit], ['prepared', permit], ['revoked', permit]]),
+      preparation(),
     ]);
-    const expected = { release, visitKey: route.visitKey };
     check(revoked === null && same(owner, expected) && same(ready, expected)
       && same(link, JSON.parse(linkFor(scope, plan, keySecret).CONTENT)));
     return current(signal);

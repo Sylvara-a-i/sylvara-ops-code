@@ -23,7 +23,10 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
   // prevent refusal, withdrawal, Stop or terminal readback.
   async function requireSettlement(signal) {
     if (readRunningSettlement === undefined) return;
-    const attempt = await read('settlement', permit);
+    await verifyReservation(await read('settlement', permit), signal);
+  }
+
+  async function verifyReservation(attempt, signal) {
     check(attempt !== null);
     const reserved = id => attempt === seal('settlement', release, id);
     const id = await readRunningSettlement(signal, reserved);
@@ -31,12 +34,28 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     check(reserved(id));
   }
 
-  async function original(optional = false) {
+  async function recordedCall(optional) {
     const call = await read('visit', permit);
     if (optional && call === null) return null;
-    check(call && call.callKey === keyOf(call.parentSid) && call.release === release
-      && await read('parent', call.callKey) === permit);
+    check(call && call.callKey === keyOf(call.parentSid) && call.release === release);
     return call;
+  }
+
+  async function original(optional = false) {
+    const call = await recordedCall(optional);
+    if (call) check(await read('parent', call.callKey) === permit);
+    return call;
+  }
+
+  // One bounded read of the immutable owners for this control request.
+  // Resolve keys from the sealed visit, never from an incoming session ID.
+  async function liveOwner(phase) {
+    const { callKey } = await recordedCall(false);
+    const keys = [['parent', callKey], ['accept', callKey], ['live_worker', callKey]];
+    if (phase) keys.push([phase, callKey]);
+    const [parent, binding, owner, proof] = await batch(keys);
+    check(parent === permit);
+    return { callKey, binding, owner, proof };
   }
 
   // A private tablet observation can corroborate a running Job only. It
@@ -179,8 +198,9 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
   }
 
   async function admitted(callKey, signal) {
-    const [notice, keypad, decision, dial] = await batch(
-      ['notice', 'keypad', 'consent', 'dial'].map(kind => [kind, callKey]));
+    const [parent, notice, keypad, decision, dial] = await batch(
+      ['parent', 'notice', 'keypad', 'consent', 'dial'].map(kind => [kind, callKey]));
+    check(parent === permit);
     check(notice?.revision === route.noticeVersion && notice.at >= opensAt
       && keypad?.at >= notice.at + noticeDurationMs
       && decision?.disposition === 'accepted' && decision.notice === notice.revision
@@ -285,8 +305,10 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
   }
 
   async function authorizeAccept(callKey, signal, notAfter) {
-    const dial = await read('dial', callKey);
-    await requireSettlement(signal);
+    const keys = [['dial', callKey]];
+    if (readRunningSettlement !== undefined) keys.push(['settlement', permit]);
+    const [dial, attempt] = await batch(keys);
+    if (readRunningSettlement !== undefined) await verifyReservation(attempt, signal);
     // Sample the answer in the final veto batch, after any slow approval.
     const { at, ended } = await status(callKey, signal, [...terminalEvents, 'answered']);
     check(!ended && Number.isSafeInteger(dial?.at) && dial.at <= at);
@@ -299,14 +321,17 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
 
   async function match(incoming, signal) {
     check(incoming.mediaSecurity === requiredMedia);
-    const { parentSid, callKey } = await original();
+    // admitted checks the parent together with the four consent receipts.
+    const { parentSid, callKey } = await recordedCall(false);
     const { dial } = await admitted(callKey, signal);
     const hints = Object.fromEntries(incoming.sipHeaders.map(({ name, value }) => [name, value]));
     const ringing = () => guard.current(signal) - dial.at < ringSeconds * 1000;
     check(hints['x-sylvara-link'] === dial.link && hints['call-id']
       && incoming.createdAt >= Math.floor(dial.at / 1000) && ringing());
-    check((await batch([['accept', callKey], ['answered', callKey]])).every(row => row === null));
-    const child = await observe('child', callKey, signal);
+    const [accepted, answered, initiated] = await batch(
+      ['accept', 'answered', 'child'].map(kind => [kind, callKey]));
+    check(accepted === null && answered === null);
+    const child = initiated ?? await observe('child', callKey, signal);
     const available = child && (await Promise.all([live(parentSid, null, signal),
       live(child.sid, parentSid, signal, dial)])).every(Boolean);
     await active(callKey, signal);
@@ -325,10 +350,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
       mediaSecurity: incoming.mediaSecurity };
     // The reverse reservation prevents one project session or event from
     // authorizing another visit even after the worker process disappears.
-    check(await claim('session', session, callKey, signal));
-    check(await claim('webhook', webhook, session, signal));
-    check(await claim('event', event, session, signal));
-    check(await claim('accept', callKey, binding, signal));
+    await journal.claimOffer(binding, signal);
     await active(callKey, signal);
     check(ringing());
     return binding;
@@ -386,7 +408,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     return hangup;
   }
 
-  return Object.freeze({ handle, original, inspectSettlement, admitted, match, authorizeAccept, open, active, observation, stop,
+  return Object.freeze({ handle, original, liveOwner, inspectSettlement, admitted, match, authorizeAccept, open, active, observation, stop,
     parentEnd, childEnd, parentClosed });
 }
 

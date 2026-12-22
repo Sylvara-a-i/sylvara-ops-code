@@ -315,6 +315,122 @@ function independentReceipts(f, extra = []) {
   });
 }
 
+function traceReceipts(f, names) {
+  const reads = Object.fromEntries(names.map(name => [name, []]));
+  const keys = independentReceipts(f, names).slice(-names.length);
+  // The synthetic auditor advances reads once per query, even for missing rows.
+  f.db.state.onRead = key => {
+    const name = names[keys.indexOf(key)];
+    if (name) reads[name].push(f.db.state.reads);
+  };
+  return reads;
+}
+
+test('Live admission reads the original parent with consent and the initiated child with its vetoes', async () => {
+  const f = fixture();
+  await f.dial();
+  const reads = traceReceipts(f, ['parent', 'notice', 'consent', 'dial', 'child', 'accept', 'answered']);
+  assert.equal(await f.voice().incoming(f.incoming()), 'attached');
+  delete f.db.state.onRead;
+  assert.ok(reads.parent[0] > 0 && reads.child[0] > reads.parent[0]);
+  assert.equal(reads.parent[0], reads.notice[0]);
+  assert.equal(reads.parent[0], reads.consent[0]);
+  assert.equal(reads.parent[0], reads.dial[0]);
+  assert.equal(reads.child[0], reads.accept[0]);
+  assert.equal(reads.child[0], reads.answered[0]);
+});
+
+test('a previously reserved webhook or event holds the offer before it spends a fresh session', async () => {
+  for (const [kind, id] of [['webhook', 'msg_test'], ['event', 'evt_test']]) {
+    const f = fixture();
+    await f.dial();
+    const { keySecret } = f.options;
+    const { release } = directVisit(f.options);
+    const journal = createJournal({ effects: f.db.open(), keySecret, release });
+    assert.ok(await journal.claim(kind, journal.seal(kind, id), journal.seal('session', 'live_prior')));
+    const before = f.db.state.attempts.length;
+    assert.equal(await f.voice().incoming(f.incoming()), 'held');
+    assert.equal(f.db.state.attempts.length, before);
+    assert.equal(await journal.read('session', journal.seal('session', 'live_test')), null);
+    assert.equal(f.state.requests.length, 0);
+  }
+});
+
+test('losing the second reservation readback cannot publish the binding or spend it again on restart', async () => {
+  const f = fixture();
+  await f.dial();
+  const keys = independentReceipts(f, ['session', 'webhook', 'event', 'accept']).slice(-4);
+  const before = f.db.state.attempts.length;
+  f.db.state.onRead = key => {
+    if (key === keys[0] && f.db.rows.has(key)) f.db.state.unavailable = true;
+  };
+  assert.equal(await f.voice().incoming(f.incoming()), 'held');
+  delete f.db.state.onRead;
+  f.db.state.unavailable = false;
+  assert.deepEqual(keys.map(key => f.db.rows.has(key)), [true, true, false, false]);
+  assert.equal(await f.voice().incoming(f.incoming()), 'held');
+  assert.equal(f.db.state.attempts.length, before + 2);
+  assert.equal(f.state.requests.length, 0);
+});
+
+test('one offer preflight still reads back every winning reservation in order', async () => {
+  const f = fixture();
+  await f.dial();
+  const keys = independentReceipts(f, ['session', 'webhook', 'event', 'accept']).slice(-4);
+  const before = f.db.state.attempts.length;
+  const reads = [];
+  let preflight;
+  f.db.state.onRead = key => {
+    const index = keys.indexOf(key);
+    if (index >= 0 && f.db.rows.has(key) && reads[index] === undefined) {
+      reads[index] = f.db.state.attempts.length - before;
+    }
+  };
+  f.db.state.onAbsenceRead = () => { preflight = f.db.state.attempts.length; };
+  f.db.state.lose = true;
+  assert.equal(await f.voice().incoming(f.incoming()), 'attached');
+  delete f.db.state.onRead;
+  delete f.db.state.onAbsenceRead;
+  assert.equal(preflight, before);
+  assert.deepEqual(reads, [1, 2, 3, 4]);
+  assert.equal(f.db.state.attempts.length, before + 4);
+  assert.equal(f.state.requests.length, 1);
+});
+
+test('corrected intake groups its revision checks and rechecks the screen with each tool and reply owner', async () => {
+  const f = fixture();
+  await f.connect();
+  f.state.at = NOW + 15000;
+  assert.equal(await f.tool(1, false, { callback_number: disputed, callback_confirmed: false }), 'received');
+  const reads = traceReceipts(f, ['accept', 'screen', 'final', 'revision/1']);
+  f.state.at = NOW + 22000;
+  assert.equal(await f.tool(2, true), 'received');
+  delete f.db.state.onRead;
+  assert.equal(new Set(reads.accept).size, 3);
+  assert.deepEqual({ screen: reads.screen, previous: reads['revision/1'] },
+    { screen: reads.accept, previous: [reads.final[0]] });
+  f.state.at = NOW + 32000;
+  await f.hangup();
+  await f.close();
+  assert.equal(await f.voice().settle(), 'stored');
+  assert.equal(f.count('request'), 1);
+});
+
+test('a missing screen or draft blocks a correction before its final claim', async () => {
+  for (const missing of ['screen', 'revision/1']) {
+    const f = fixture();
+    await f.connect();
+    assert.equal(await f.tool(1, false), 'received');
+    const [key, final] = independentReceipts(f, [missing, 'final']).slice(-2);
+    assert.ok(f.db.rows.delete(key));
+    const sent = f.state.commands.length;
+    assert.equal(await f.tool(2, true), 'hold');
+    assert.equal(f.state.commands.length, sent);
+    assert.equal(f.db.rows.has(final), false);
+    assert.equal(f.count('request'), 0);
+  }
+});
+
 test('missing original consent, leg, delivery or session ownership blocks settlement and every later effect', async () => {
   const f = fixture();
   await f.corrected();
