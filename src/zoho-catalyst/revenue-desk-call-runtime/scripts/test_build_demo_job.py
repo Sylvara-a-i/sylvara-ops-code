@@ -357,7 +357,8 @@ class DevelopmentBuildTests(unittest.TestCase):
                                  {builder.JOB_IDENTITY})
                 self.assertTrue({"direct-voice/development-authority.js", "direct-voice/authority-endpoints.js",
                                  "direct-voice/node-handler.js", "direct-voice/assignment.js", "direct-voice/index.js",
-                                 "direct-voice/twilio-transport.js", builder.PRIVATE_LOADER, builder.TRANSPORT} <= files.keys())
+                                  "direct-voice/settlement-reader.js", "direct-voice/twilio-transport.js",
+                                  builder.PRIVATE_LOADER, builder.TRANSPORT} <= files.keys())
                 self.assertTrue(files.keys().isdisjoint({
                     builder.TABLET, builder.STYLESHEET, builder.VOICE_MAIL, builder.LINKED_READER, builder.ALIAS_HOST,
                     "sales-demo/zoho-mail.js", "catalyst-mail.js", "sales-demo/alias-challenge.js",

@@ -25,9 +25,10 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     if (readRunningSettlement === undefined) return;
     const attempt = await read('settlement', permit);
     check(attempt !== null);
-    const id = await readRunningSettlement(signal);
+    const reserved = id => attempt === seal('settlement', release, id);
+    const id = await readRunningSettlement(signal, reserved);
     guard.current(signal);
-    check(attempt === seal('settlement', release, id));
+    check(reserved(id));
   }
 
   async function original(optional = false) {

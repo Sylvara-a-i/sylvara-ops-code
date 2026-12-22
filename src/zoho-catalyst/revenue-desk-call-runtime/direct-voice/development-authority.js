@@ -11,6 +11,7 @@ const { pinAdmin } = require('../sales-demo/development-invocation');
 const { createDirectHost, createDemoLine, createAuthorityEndpoints } = require('./index');
 const { directVisit } = require('./visit');
 const { createOperatorReceiver } = require('./operator-link');
+const { readReservedJob } = require('./settlement-reader');
 
 function runtime() {
   const env = process.env;
@@ -42,7 +43,14 @@ function storage(binding, projectId, invocation) {
 // suspend this release and the supervisor requires a separate fresh read.
 function witnesses(binding, visit, current) {
   const { readApproval, readConfirmation, suspendVisit, settlementJob, readSettlement } = binding;
-  const roles = [readApproval, readConfirmation, suspendVisit, readSettlement];
+  const restricted = Object.hasOwn(binding, 'settlementAccess');
+  const access = restricted ? binding.settlementAccess : null;
+  if (restricted) {
+    exact(access, ['organizationId', 'resolveExecution', 'getAccessToken']);
+    check(Object.isFrozen(access) && typeof access.organizationId === 'string' && ID.test(access.organizationId));
+  }
+  const roles = [readApproval, readConfirmation, suspendVisit,
+    ...(access ? [access.resolveExecution, access.getAccessToken] : [readSettlement])];
   check(roles.every(fn => typeof fn === 'function' && fn !== globalThis.fetch) && new Set(roles).size === roles.length);
   const { selection, release } = visit;
   exact(settlementJob, ['projectId', 'poolId', 'functionId', 'jobName', 'opensAt', 'expiresAt']);
@@ -55,9 +63,13 @@ function witnesses(binding, visit, current) {
     check(same(target, selection));
   }
   return {
-    async readRunningSettlement(signal) {
+    async readRunningSettlement(signal, reserved) {
       current();
       signal.throwIfAborted();
+      if (access) {
+        return readReservedJob({ access, selection, release, job: settlementJob, current, reserved,
+          external: signal, now: Date.now });
+      }
       const since = Date.now();
       const rows = await readSettlement(selection, signal);
       current();
@@ -95,7 +107,8 @@ function entry(binding, projectId, invocation) {
   runtime();
   exact(binding, ['release', 'selector', 'source', 'selected', 'policy', 'carrier', 'keySecret', 'webhookSecret',
     'keys', 'link', 'operatorLink', 'timeoutMs', 'reader', 'effectAuditor', 'assignmentWriter', 'effectWriter',
-    'readApproval', 'suspendVisit', 'readConfirmation', 'settlementJob', 'readSettlement',
+    'readApproval', 'suspendVisit', 'readConfirmation', 'settlementJob',
+    Object.hasOwn(binding, 'settlementAccess') ? 'settlementAccess' : 'readSettlement',
     ...(binding?.mode === 'qualification' ? ['mode'] : [])]);
   const { release, timeoutMs, keySecret, webhookSecret, keys, assignmentWriter } = binding;
   check(Object.isFrozen(binding) && binding.selector.projectId === projectId && Number.isSafeInteger(timeoutMs)
