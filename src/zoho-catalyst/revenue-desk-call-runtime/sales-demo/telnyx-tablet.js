@@ -2,7 +2,7 @@
 
 const { isDeepStrictEqual } = require('node:util');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
-const { notification, submissionEvidence } = require('./notifications');
+const { notification, submissionEvidence, projectAlias } = require('./notifications');
 const { findLink, linkFor, selectedStart, selectedVisit } = require('./tablet-binding');
 const { boundedInsert, insertOperatorOnce } = require('./catalyst-insert');
 const { bounded } = require('../launch-catch-handoff');
@@ -60,26 +60,7 @@ async function delivery(plan, row, config, accepted, signal, checkInbox) {
   }
   if (config.mailAliasOnly) {
     check(!checkInbox && !inboxRef && !officeRef && !receivedAt && !acknowledgedAt);
-    // A lookup started inside the receiver's window cannot prove that the
-    // window closed empty, even if the response arrives after the deadline.
-    const lookupAt = now();
-    check(Number.isSafeInteger(lookupAt) && lookupAt >= claimed);
-    const at = await effects.readAliasArrival(row, winner, signal);
-    const readAt = now();
-    check(Number.isSafeInteger(readAt) && readAt >= lookupAt);
-    if (row.status === 'failed') {
-      check(at === null);
-      return result;
-    }
-    result.aliasOnly = true;
-    if (at !== null) {
-      check(Number.isSafeInteger(at) && at >= claimed && at <= readAt && at - claimed <= 60_000);
-      result.sylvaraObservedAt = at;
-    } else if (lookupAt - claimed > 60_000) {
-      // Display only. A later read can still recover a timely stored arrival.
-      result.aliasWindowClosed = true;
-    }
-    return result;
+    return projectAlias(effects, row, winner, result, now, signal);
   }
   if (inboxRef) {
     check(row.status !== 'failed' && Number.isSafeInteger(receivedAt) && receivedAt >= claimed && receivedAt <= now());
