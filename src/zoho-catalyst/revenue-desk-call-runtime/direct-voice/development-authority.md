@@ -29,11 +29,42 @@ Keep the practice client and its journal independent.
    [direct Job](../sales-demo/direct-delivery.md#one-settlement). Match its
    project, Function, pool, unique Job name and visit window. Provide a
    separate read-only `readSettlement(selection, signal)` for that one
-   release. Resolve only the privately recorded execution ID. Do not accept
+   release or the [restricted scheduler reader](#restricted-scheduler-reader).
+   Resolve only the privately recorded execution ID. Do not accept
    an ID from a callback, search for the latest Job or submit a Job on a
    missing read. Return an array with exactly one fresh observation carrying
    `release`, `observedAt` in Unix milliseconds and `record`, the independently
    fetched scheduler response. Keep scheduler data out of logs.
+
+### Restricted scheduler reader
+
+For a US Development project, use `settlementAccess` in place of
+`readSettlement` on the private authority binding. Supply a frozen object
+with just the pinned `organizationId`, `resolveExecution(selection, signal)`
+and a separate `getAccessToken(signal)`. Link and Stop do not resolve a credential.
+For a reserved visit the resolver must return exactly one row containing
+`organizationId`, `projectId`, `release`, `jobId` and `expiresAt` (receipt
+expiry in Unix milliseconds). Resolve the execution from
+its original private scheduler receipt. Use strings for IDs. Hold any
+uncertain submission and never look up the most recent execution.
+
+Independently confirm a separate credential limited to
+[`ZohoCatalyst.job.READ`](https://docs.catalyst.zoho.com/en/api/code-reference/job-scheduling/job/get-job/)
+and the intended organization and project. A response cannot prove the
+credential's permissions. Keep it in protected configuration. Never put it
+in a build, Job parameter, callback, operator response or log. The
+[reader](settlement-reader.js) compares the execution with the stored
+reservation before asking for a current access token and making one
+Development GET. Only the verified ID returns to
+the call service. It cannot create, list or retry Jobs or refresh credentials.
+
+With separate authorization, compare the original scheduler receipt, one
+operator observation and the running worker's identity. Check the account,
+environment, project, pool, target, request settings and zero retries. Test
+a mismatch offline before opening the line. If the lookup fails, keep calls
+paused, retain the original receipt and verify Stop and restoration. Roll
+back the matched authority bindings together after containment. Do not
+switch to an admin credential or repeat a submission.
 
 ## Separate Advanced I/O entries
 
@@ -151,6 +182,14 @@ independently of scheduler status.
 
 After Link and before opening the line, verify the running settlement Job,
 its remaining execution time and its independently readable reservation.
+The operator can use **Check request service** for the running observation.
+Budget one additional scheduler read per explicit check of a reserved Job.
+The operator channel checks its existing Link, reservation, original release
+and absence of a caller. It returns only the result. The timestamp marks
+the operator server's response observation. A passed check cannot establish
+the installed build, time left, voice service, actual route or permission to
+call. The display and normal request refresh never start this lookup.
+
 The authority checks the same reservation, execution and scheduler policy
 before playing the greeting, admitting an affirmative keypad choice,
 authorizing Live acceptance and releasing the screened call. Include these

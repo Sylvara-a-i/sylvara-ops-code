@@ -146,11 +146,9 @@ function officeChallenge(key, subject, { scope, link, request, delivery }, now) 
   return officeRef(key, subject, scope, link, receipt);
 }
 
-// A stored-result link and an inbox form bind the same browser, operator
-// and sealed assignment. A GET reference cannot authorize a POST.
-function requestRef(key, subject, scope, link, inbox = false) {
-  // A saved waiting link must never become a mailbox check when a call ends.
-  const purpose = inbox ? 'receipt-post-v1' : 'request-check-v1';
+// Each action binds the browser, operator and sealed assignment separately.
+// A waiting link cannot become a service or inbox lookup when the call ends.
+function requestRef(key, subject, scope, link, purpose = 'request-check-v1') {
   return createHmac('sha256', key).update(JSON.stringify([purpose, subject, scope.projectId,
     scope.operator, scope.revision, link.visitKey, link.seal])).digest('hex');
 }
@@ -185,7 +183,8 @@ async function linkedRequest(app, binding, state, readResult, findLink, now, che
     const { key, subject, ref } = check;
     const expected = check.review ? reviewRef(key, subject, scope, link, ref.slice(0, 32))
       : check.office ? officeRef(key, subject, scope, link, ref.slice(0, 32))
-      : requestRef(key, subject, scope, link, checkInbox);
+      : check.service ? requestRef(key, subject, scope, link, 'service-post-v1')
+      : requestRef(key, subject, scope, link, checkInbox ? 'receipt-post-v1' : undefined);
     requireState(ref === expected, 409);
   }
   // Installing the tablet does not enable the telephone host.
@@ -342,13 +341,15 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const manage = returning?.[1] === 'manage';
     const containment = returning?.[1]?.startsWith('phone-');
     const corrected = returning?.[1] === 'lead-saved';
-    const page = manage || containment || corrected ? 'prepare' : returning ? returning[1] : resume ? 'lead-prepare' : refresh ? 'request'
+    const checking = req.method === 'POST' && path === '/check-service';
+    const page = checking ? 'request' : manage || containment || corrected ? 'prepare' : returning ? returning[1] : resume ? 'lead-prepare' : refresh ? 'request'
       : display ? 'display' : path === '/' ? 'prepare' : path.slice(1);
     const post = req.method === 'POST';
     const openSaved = returning?.[1] === 'lead-review';
     if (openSaved) requireState(typeof resolveLead === 'function' && !post, 404);
     if (refreshOnly) requireState(page !== 'proof', 404);
     const ownsVisit = refreshOnly && typeof readResult.assign === 'function' && typeof readResult.stop === 'function';
+    const canInspect = direct && ownsVisit && typeof readResult.inspect === 'function';
     if (containment) requireState(!post && refreshOnly, 404);
     if (corrected) requireState(!post && correction && refreshOnly, 404);
     const canReview = refreshOnly && typeof readResult.takeForReview === 'function';
@@ -356,6 +357,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     requireState(path.startsWith('/') && (post ? ['start', 'stop'].includes(page) || (page === 'check-office' && canCheckOffice)
       || (page === 'take-review' && canReview)
       || (page === 'assign-call' && ownsVisit)
+      || (checking && canInspect)
       || (page === 'check-inbox' && !refreshOnly && typeof readResult === 'function')
       || ((leadVisit || (correction && refreshOnly && resolveLead)) && page === 'lead-review')
       || (hasLead && page === 'lead-continue')
@@ -489,7 +491,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       res.statusCode = 200;
       return res.end(html);
     }
-    if (post) {
+    if (post && !checking) {
       const values = await bounded(() => form(req, page), 3500);
       if (page === 'assign-call') {
         requireState(selector && key && values.proof === assignmentRef(key, subject, selector)
@@ -616,7 +618,10 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       res.setHeader('Location', base + returnPath(destination, key, user.user_id, row.REVISION_KEY));
       return res.end();
     }
-    if (refresh) requireState(key && state.visit && typeof readResult === 'function', 409);
+    if (refresh || checking) requireState(key && state.visit && typeof readResult === 'function', 409);
+    let serviceProof, serviceCheckedAt;
+    const query = checking ? { key, subject, ref: (await io(() => form(req, 'check-service'), 3500)).proof, service: true }
+      : refresh && { key, subject, ref: refresh[1] };
     let request, notice, assignment, officeProof, hangupAt, pendingHangupAt, checkRef, receiptRef, linkedUntil;
     let reviewProof;
     if (corrected) notice = 'Corrections saved. Wait for verification, then review the saved Lead. Do not submit the changes again.';
@@ -658,6 +663,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       } catch { /* Keep the result available without Continue. */ }
     }
     function holdResult() {
+      serviceProof = serviceCheckedAt = undefined;
       request = delivery = hangupAt = pendingHangupAt = linkedUntil = undefined;
       reviewProof = officeProof = checkRef = receiptRef = leadProof = undefined;
       if (page === 'display') show = false;
@@ -676,14 +682,13 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     if (show && state?.visit && ['request', 'operations', 'display'].includes(page)) {
       let selected = false;
       try {
-        const linked = await linkedRequest(app, binding, state, readResult, findLink, now,
-          refresh && { key, subject: user.user_id, ref: refresh[1] },
-          actor && page === 'request' && (!refreshOnly || state.source === 'selected') ? prepareOffer : undefined,
+        const linked = await linkedRequest(app, binding, state, readResult, findLink, now, query,
+          actor && page === 'request' && !checking && (!refreshOnly || state.source === 'selected') ? prepareOffer : undefined,
           refreshOnly ? () => { checkActor(); selected = true; } : undefined);
         if (page === 'request' && linked.link) {
           checkRef = requestRef(nonce, user.user_id, linked.scope, linked.link);
           if (!refreshOnly && linked.request && !linked.delivery.aliasOnly) {
-            receiptRef = requestRef(nonce, user.user_id, linked.scope, linked.link, true);
+            receiptRef = requestRef(nonce, user.user_id, linked.scope, linked.link, 'receipt-post-v1');
           }
         }
         if (page === 'operations') {
@@ -693,10 +698,26 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         }
         assignment = linked.assignment;
         if (refreshOnly && page !== 'display' && assignment === 'waiting' && linked.pendingHangupAt === undefined) {
-          notice = linked.callStarted === true
-            ? 'Call received. Do not redial. Check for the request after hangup.'
-            : 'The link confirms the visit assignment only. Verify the line and voice service before the first call. '
-              + 'If you already called, do not redial.';
+          if (linked.callStarted) notice = 'Call received. Do not redial. Check for the request after hangup.';
+          else {
+            if (canInspect && page === 'request') {
+              serviceProof = requestRef(nonce, subject, linked.scope, linked.link, 'service-post-v1');
+              if (checking) {
+                // Only an explicit, separate POST can spend a scheduler read.
+                // The ordinary result recheck below still vetoes a changed call.
+                await confirmView();
+                const status = await linkedIo(signal => readResult.inspect(selector, signal), linked.linkedUntil - now());
+                if (status === 'job_observed') serviceCheckedAt = now();
+              }
+            }
+            const purpose = readResult.visitPurpose?.();
+            const cue = purpose === 'qualification' ? 'Phone-only visit. No notification will be sent. '
+              : purpose === 'delivery' ? 'Delivery test. Check the notification status after hangup. ' : '';
+            notice = (checking ? (serviceCheckedAt ? '' : 'Request service unconfirmed. Keep calls paused. ')
+              : 'Link confirmed for this visit only. Confirm the request service. ')
+              + cue + 'Verify the line and voice service before the first call. Check the approved version and time remaining. '
+              + 'A call can end before the greeting without appearing here. If you called, do not redial or restart the service.';
+          }
         }
         if (['declined', 'no_consent', 'end_reported', 'outcome_review'].includes(assignment)) {
           leadProof = undefined;
@@ -709,7 +730,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       } catch (error) {
         // A rejected refresh must never fall through to another visit's
         // operator screen, even when the new visit has no assignment.
-        if (refresh && !selected) throw error;
+        if (query && !selected) throw error;
         // Preserve the operator's Stop action even if a linked record is
         // unreadable. A clean display never shows a partial result.
         holdResult();
@@ -763,6 +784,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       proof: state && challenge(nonce, user.user_id, state, renderedAt), request: show ? request : null, notice,
       setupMs: page === 'operations' && show ? state.setupMs : undefined, hangupAt, pendingHangupAt,
       delivery, assignment, linkedUntil, officeProof, reviewProof, checkRef, receiptRef, leadProof, refreshOnly,
+      serviceProof, serviceCheckedAt,
       assignProof: ownsVisit && selector && page === 'request' && assignment === 'unassigned'
         ? assignmentRef(nonce, subject, selector) : undefined,
       hasReader: typeof readResult === 'function' });

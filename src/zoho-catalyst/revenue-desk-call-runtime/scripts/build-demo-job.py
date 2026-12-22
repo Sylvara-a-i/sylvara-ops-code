@@ -161,7 +161,7 @@ AUTHORITY_SOURCES = DIRECT_COMMON | {
     *(f"direct-voice/{name}.js" for name in (
         "assignment", "authority-endpoints", "call-authority", "demo-line", "development-authority",
         "host-link", "http-body", "index", "node-handler", "operator-link", "service", "session-watch",
-        "supervision", "twilio-transport", "visit-owner", "webhooks",
+        "settlement-reader", "supervision", "twilio-transport", "visit-owner", "webhooks",
     )),
 }
 # Only these lazy references may be absent. The pinned private modules

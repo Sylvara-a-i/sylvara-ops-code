@@ -114,6 +114,32 @@ test('a spoken service must match one configured label and the confirmed ZIP mus
   assert.equal(other.fit, 'out_of_area');
 });
 
+test('a labelled unit survives a matching ZIP without restoring a superseded callback', () => {
+  for (const unit of ['Apt 12', 'Apartment 104', 'UNIT 201', 'Suite 1234']) {
+    const service_address = '12 Example Road ' + unit + ' 00010';
+    const request = intake(plan, { ...facts, service_address });
+    assert.equal(request.serviceAddress, '12 Example Road ' + unit + ', 00010');
+    assert.equal(request.callbackNumber, facts.callback_number);
+    assert.equal(request.fit, 'in_area');
+    assert.deepEqual(intake(plan, { ...facts, service_address: request.serviceAddress }), request);
+  }
+  const request = intake(plan, { ...facts, service_address: '12 Example Road (202) 555-0107 Apt 12 00010',
+    issue: 'Reported Apt 12 00010' });
+  assert.match(request.serviceAddress, /\[number removed\] Apt 12, 00010$/);
+  assert.doesNotMatch(JSON.stringify(request), /0107/);
+  assert.equal(request.issue, 'Reported Apt [number removed]');
+});
+
+test('a ZIP cannot rescue a phone number, an ambiguous digit sequence or conflicting address', () => {
+  for (const [suffix, zip] of [
+    ['Apt 12 00011', '00010'], ['Unit 12 0010', '00010'], ['12 00010', '00010'],
+    ['20255 50107', '50107'], ['Apt 20255 50107', '50107'], ['Unit (202) 55 50107', '50107'],
+    ['Suite 555-0107 00010', '00010'], ['Apt 12 00010', '0010'],
+  ]) {
+    assert.throws(() => intake(plan, { ...facts, service_address: '12 Example Road ' + suffix, zip }));
+  }
+});
+
 test('only an unambiguous negative tool call can stop with incomplete details', () => {
   const secret = randomBytes(32).toString('hex');
   const visit_ref = randomBytes(32).toString('hex');

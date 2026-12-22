@@ -62,6 +62,9 @@ function setup(shared = { writers: new Map(), material: signingMaterial(), rows:
     },
   } }, env, now);
   const authority = load('./development-authority', { './index': index,
+    './settlement-reader': {
+      readReservedJob: options => require('./settlement-reader').readReservedJob(options, state.schedulerFetch),
+    },
     '../sales-demo/catalyst-insert': sdk,
     '../sales-demo/catalyst-effects': {
       TABLE, createCatalystEffects(settings, insert, checkHost) {
@@ -109,7 +112,8 @@ function setup(shared = { writers: new Map(), material: signingMaterial(), rows:
     const { carrier, control } = host.endpoints;
     mounted.line = { handle: relay(carrier), controlHandle: relay(control) };
     const client = operatorClient(host.endpoints.operator, Object.freeze({ ...target, ...operator }), now, timeoutMs);
-    return { link: () => client.assign(target.selector, signal()), stop: () => client.stop(target.selector, signal()) };
+    return { link: () => client.assign(target.selector, signal()), stop: () => client.stop(target.selector, signal()),
+      inspect: () => client.inspect(target.selector, signal()) };
   }
   function next() {
     const close = { ROWID: String(rows.length + 1), EVENT_KIND: 'visit', OPERATION_KEY: f.start.REVISION_KEY,
@@ -234,6 +238,114 @@ test('a cold host only reads the exact saved channels, even after closure when t
   assert.equal(await cold.stop(), 'restoration_pending');
   assert.equal(await pending.journal.read('revoked', pending.permit), true);
   assert.equal(state.messages.length, 0);
+});
+
+test('the restricted scheduler reader checks the private reservation before any lookup', async () => {
+  const { initial, job, state, connect, open, live, pending, arm, cold } =
+    setup(undefined, undefined, 'https://authority.example.invalid');
+  let credentialReads = 0;
+  const ingress = Object.freeze({ organizationId: '91', async getAccessToken() {
+    credentialReads++;
+    return randomBytes(32).toString('hex');
+  }, async resolveExecution(selection, external) {
+    assert.deepEqual(selection, { ...initial.selector, visitKey: pending.value.visitKey });
+    external.throwIfAborted();
+    return state.executions;
+  } });
+  await assert.rejects(open({ settlementAccess: ingress }), unavailable);
+  delete initial.readSettlement;
+  await assert.rejects(open({ settlementAccess: { ...ingress } }), unavailable);
+  await assert.rejects(open({ settlementAccess: Object.freeze({ ...ingress, resolveExecution: initial.readApproval }) }), unavailable);
+  initial.settlementAccess = ingress;
+  const proof = { organizationId: '91', projectId: initial.selector.projectId, release: initial.release,
+    jobId: job.record.job_id, expiresAt: initial.settlementJob.expiresAt };
+  state.schedulerFetch = async (url, options) => {
+    state.schedulerReads++;
+    assert.equal(options.method, 'GET');
+    const response = new Response(JSON.stringify({ status: 'success', data: job.record }), {
+      headers: { 'Content-Type': 'application/json;charset=UTF-8' },
+    });
+    return { url, status: 200, redirected: false, headers: response.headers, body: response.body };
+  };
+  const client = connect(cold('public'));
+  assert.equal(await client.link(), 'prepared');
+  assert.equal(await client.inspect(), 'job_unconfirmed');
+  await arm();
+  for (const missing of [[], [proof, proof], [{ ...proof, jobId: '78' }],
+    [{ ...proof, release: 'b'.repeat(64) }], [{ ...proof, organizationId: '92' }],
+    [{ ...proof, projectId: '333' }], [{ ...proof, expiresAt: state.at }],
+    [{ ...proof, extra: true }]]) {
+    state.executions = missing;
+    assert.equal(await client.inspect(), 'job_unconfirmed');
+  }
+  assert.equal(state.schedulerReads, 0);
+  assert.equal(credentialReads, 0);
+  state.executions = [proof];
+  assert.equal(await connect(cold('mounted')).inspect(), 'job_observed');
+  assert.equal(state.schedulerReads, 1);
+  job.record.job_meta_details.job_config.number_of_retries = 1;
+  assert.equal(await live.carrier('inbound'), hangup);
+  assert.equal(state.schedulerReads, 2);
+  assert.equal(await pending.journal.read('visit', pending.permit), null);
+  job.record.job_meta_details.job_config.number_of_retries = 0;
+  assert.match(await live.carrier('inbound'), /<Play>/);
+  assert.equal(state.schedulerReads, 3);
+  state.executions = [];
+  assert.equal(await client.stop(), 'restoration_pending');
+  assert.equal(state.schedulerReads, 3);
+  assert.equal(credentialReads, 3);
+  assert.equal(state.requests.length + state.messages.length, 0);
+});
+
+test('checking the linked processor reads only the reserved running Job and never assigns or starts it', async () => {
+  const { connect, cold, state, db, arm, pending, job } = setup(undefined, undefined, 'https://authority.example.invalid');
+  const first = connect(cold('mounted'));
+  assert.equal(await first.inspect(), 'job_unconfirmed');
+  assert.equal(db.rows.size + pending.inserts.length, 0);
+  assert.equal(await first.link(), 'prepared');
+  assert.equal(await first.inspect(), 'job_unconfirmed');
+  assert.equal(state.schedulerReads, 0);
+  await arm();
+  const before = [...db.rows];
+  assert.equal(await connect(cold('public')).inspect(), 'job_observed');
+  assert.equal(state.schedulerReads, 1);
+  job.record.job_status = 'CANCELLED';
+  assert.equal(await first.inspect(), 'job_unconfirmed');
+  assert.equal(state.schedulerReads, 2);
+  assert.deepEqual([...db.rows], before);
+  assert.equal(pending.inserts.length, 1);
+  assert.equal(state.requests.length + state.messages.length + state.end.length, 0);
+  assert.equal(await first.stop(), 'restoration_pending');
+  assert.equal(await first.inspect(), 'job_unconfirmed');
+  assert.equal(state.schedulerReads, 2);
+});
+
+test('a call or Stop during a processor check supersedes the scheduler response', async () => {
+  for (const stop of [false, true]) {
+    const { connect, open, state, arm, live } = setup();
+    const first = connect(await open());
+    assert.equal(await first.link(), 'prepared');
+    await arm();
+    const cold = connect(await open());
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    state.schedulerResult = async row => {
+      delete state.schedulerResult;
+      started.resolve('reading');
+      await finish.promise;
+      return [row];
+    };
+    const pending = first.inspect();
+    try {
+      assert.equal(await Promise.race([started.promise, pending]), 'reading');
+      if (stop) assert.equal(await cold.stop(), 'restoration_pending');
+      else assert.match(await live.carrier('inbound'), /<Play>/);
+    } finally { finish.resolve(); }
+    assert.equal(await pending, 'job_unconfirmed');
+    assert.equal(await cold.inspect(), 'job_unconfirmed');
+    assert.equal(state.schedulerReads, stop ? 1 : 2);
+    assert.equal(state.requests.length + state.messages.length, 0);
+  }
 });
 
 test('Link alone cannot admit a call when the dedicated Job has no reservation', async () => {
@@ -505,6 +617,9 @@ test('a cold successor Link needs the original private pair through final predec
   assert.equal(await client().link(), 'verified');
   assert.equal(pending.inserts.length, 1);
   await second.arm();
+  assert.equal(await client(prior).inspect(), 'job_observed');
+  assert.equal(await client().inspect(), 'job_observed');
+  assert.equal(pending.inserts.length, 1);
   await live.dial();
   assert.equal((await live.incoming(live.render())).status, 204);
   await live.screen();

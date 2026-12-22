@@ -2,6 +2,7 @@
 
 const { isDeepStrictEqual: same } = require('node:util');
 const { canonicalJson, sha256 } = require('./analytics-outbox');
+const { reviewedLineReader } = require('./contractor-line-attempt');
 const { createRuntimeService } = require('./runtime-service');
 
 const reference = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -18,6 +19,12 @@ function check(ok) {
 function exact(record, fields) {
   check(record && Object.getPrototypeOf(record) === Object.prototype
     && same(Object.keys(record).sort(), [...fields].sort()));
+}
+
+// Only these retained settings are direct endpoints. Menu and recording
+// policy references are pinned separately and do not identify phone lines.
+function directDestinations({ staffRef, closedRef, onCallRef, fallbackRef }) {
+  return [staffRef, closedRef, onCallRef, fallbackRef];
 }
 
 /** Pin the retained private original, approved alternative and independent readers before approval. */
@@ -37,17 +44,18 @@ function originalRouteReference(input) {
   // These must all use the same endpoint identity scheme, including every
   // forwarding hop through the independently verified terminal destination.
   check(Array.isArray(advertisingRefs) && Array.isArray(alternative) && alternative.length > 0);
-  const endpoints = [mainRef, numberRef, ...advertisingRefs, ...alternative];
+  const incoming = [mainRef, numberRef, ...advertisingRefs];
+  const endpoints = [...incoming, ...alternative];
   check(endpoints.every(reference) && new Set(endpoints).size === endpoints.length
-    && ![mainRef, ...advertisingRefs].includes(original.fallbackRef)
-    && ![original.staffRef, original.closedRef, original.onCallRef, original.fallbackRef].includes(numberRef));
+    && directDestinations(original).every(destination => !incoming.includes(destination)));
   return sha256('contractor-after-hours/1\0' + canonicalJson({ ...plan, original: canonicalJson(original) }));
 }
 
 function verifyTests(report, approval, plan, line, observedAt, restoring, stoppedAt) {
   const { independentLineRef, receipts, testsApprovalRef, revisionRef } = report;
   check(testsApprovalRef === approval.testsApprovalRef && revisionRef === line.revisionRef && reference(independentLineRef)
-    && ![plan.mainRef, plan.numberRef, ...plan.advertisingRefs, ...plan.alternative].includes(independentLineRef));
+    && ![plan.mainRef, plan.numberRef, ...plan.advertisingRefs, ...plan.alternative,
+      ...directDestinations(plan.original)].includes(independentLineRef));
   const expected = restoring ? ['originalHandling', 'noLoop'] : activeTests;
   exact(receipts, expected);
   const unique = new Set();
@@ -69,7 +77,8 @@ function reviewedReader(review, phase, options, clientRef, now) {
   const active = phase === 'activation';
   const { originalRoute, observerKey } = options;
   const observe = restoring ? options.readRestoration : options.readRoute;
-  return async (ref, signal, stoppedAt) => {
+  return reviewedLineReader(async (ref, signal, stoppedAt, attempt) => {
+    attempt.assertCurrent?.();
     const { enabled, plan: retained, readPermission, readTests } = review;
     check(enabled === true && !signal.aborted);
     const plan = structuredClone(retained);
@@ -126,12 +135,23 @@ function reviewedReader(review, phase, options, clientRef, now) {
       const tests = await read(readTests, plan.testerRef, ['independentLineRef', 'receipts', 'testsApprovalRef', 'revisionRef']);
       verifyTests(tests.facts, approval, plan, line, observedAt, restoring, stoppedAt);
     }
-    check(same(approval, await permission()) && review.enabled === true && now() < approval.validUntil
-      && review.readPermission === readPermission && review.readTests === readTests
-      && originalRouteReference(review.plan) === originalRoute
-      && (restoring || plan.returnAt === null || now() < plan.returnAt));
+    check(same(approval, await permission()));
+    // A fresh challenge may corroborate the first observation. A different
+    // application of the route cannot inherit its start time or approval.
+    const pin = { revisionRef: line.revisionRef, appliedAt: line.appliedAt, testsApprovalRef: approval.testsApprovalRef,
+      validFrom: approval.validFrom, validUntil: approval.validUntil };
+    attempt.pin ??= pin;
+    check(same(attempt.pin, pin));
+    attempt.assertCurrent ??= () => {
+      check(review.enabled === true && review.readPermission === readPermission && review.readTests === readTests
+        && originalRouteReference(review.plan) === originalRoute);
+      const at = now();
+      check(instant(at) && approval.validFrom <= at && at < approval.validUntil
+        && (restoring || plan.returnAt === null || at < plan.returnAt));
+    };
+    attempt.assertCurrent();
     return line.proof;
-  };
+  });
 }
 
 /** Private Development composition. Keep Stop independent of forward-change permission and carrier availability. */
