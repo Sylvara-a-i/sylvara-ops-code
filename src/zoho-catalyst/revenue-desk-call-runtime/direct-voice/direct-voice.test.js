@@ -5,7 +5,7 @@ const test = require('node:test');
 const { renderTablet } = require('../sales-demo/development-tablet');
 const { hangup } = require('./twilio');
 const { directVisit, deliveryVisit } = require('./visit');
-const { createDirectVoice, createVisitDelivery, createVisitAnalytics } = require('./index');
+const { createDirectHost, createDirectVoice, createVisitDelivery, createVisitAnalytics } = require('./index');
 const { fixture, disputed, NOW, parent, finalNumber, pendingAssignment } = require('./test-fixture');
 const { createEffectRows } = require('../sales-demo/catalyst-effect-records');
 
@@ -103,6 +103,104 @@ test('a qualification parent budget is independently release-bound and cannot en
   for (const invalid of [null, 0, -1, 10.5, '68', 901]) assert.throws(() => budgeted(invalid));
   assert.match(await budgeted().consent(), /timeLimit="60"/);
   assert.match(await f.consent(), /timeLimit="32"/);
+});
+
+function capped(seconds = 60) {
+  return fixture('a', undefined, { mode: 'qualification', parentBudgetSeconds: seconds, applyParentLimit: true });
+}
+
+test('a carrier duration command needs its own reviewed qualification and cannot be injected into a worker', () => {
+  const f = capped();
+  const { applyParentLimit, ...prior } = f.delivery.review;
+  assert.equal(applyParentLimit, true);
+  const visit = directVisit(f.options);
+  assert.equal(deliveryVisit(f.delivery).release, visit.release);
+  assert.notEqual(deliveryVisit({ ...f.delivery, review: prior }).release, visit.release);
+  for (const applyParentLimit of [false, 1, 'true', null]) {
+    assert.throws(() => directVisit({ ...f.options, carrier: { ...f.options.carrier, applyParentLimit } }));
+  }
+  assert.throws(() => capped(59));
+  assert.throws(() => directVisit({ ...f.options, mode: 'alias' }));
+  assert.throws(() => f.voice({ limitParent: undefined }));
+  assert.throws(() => budgeted(60).voice({ limitParent: assert.fail }));
+  assert.throws(() => createDirectHost({ ...f.privateOptions(), limitParent: assert.fail }, {}));
+  assert.throws(() => createVisitDelivery({ ...f.delivery, limitParent: assert.fail }, { offline: true }));
+});
+
+test('the winning affirmative choice applies one parent limit before any admission or Dial', async () => {
+  const f = capped();
+  assert.match(await f.post('inbound'), /<Play>/);
+  f.state.at += 5000;
+  assert.match(await f.post('notice'), /<Gather /);
+  assert.equal(f.state.limits, undefined);
+  f.state.at += 5000;
+  f.state.onLimit = () => {
+    assert.equal(f.count('admission'), 0);
+    f.state.at += 1000;
+    return 'acknowledged';
+  };
+  const responses = await Promise.all([f.post('choice', { Digits: '1' }), f.post('choice', { Digits: '1' })]);
+  assert.equal(responses.filter(xml => /<Dial .*timeLimit="23"/.test(xml)).length, 1);
+  assert.equal(responses.filter(xml => xml === hangup).length, 1);
+  assert.equal(await f.post('choice', { Digits: '1' }), hangup);
+  assert.equal(f.state.limits, 1);
+  assert.equal(f.count('admission'), 1);
+  assert.deepEqual(f.state.end, []);
+});
+
+test('a lost or late limit response spends the original choice without a new admission', async () => {
+  for (const change of [
+    () => { throw new Error('uncertain'); },
+    () => 'completed',
+    f => { f.state.at += 25000; return 'acknowledged'; },
+    f => { f.state.approval = false; return 'acknowledged'; },
+    async f => { await f.post('closed', { CallStatus: 'completed', CallDuration: '11' }); return 'acknowledged'; },
+  ]) {
+    const f = capped();
+    f.state.onLimit = () => change(f);
+    assert.equal(await f.consent(), hangup);
+    f.state.approval = true;
+    assert.equal(await f.post('choice', { Digits: '1' }), hangup);
+    assert.equal(f.state.limits, 1);
+    assert.equal(f.count('admission'), 0);
+    assert.equal(f.count('request'), 0);
+  }
+});
+
+test('no duration command is issued for a refusal, premature input or an unconfirmed active parent', async () => {
+  for (const Digits of ['0', '', '11', '2']) {
+    const f = capped();
+    const response = await f.consent(Digits);
+    if (Digits === '0') assert.match(response, /<Play>.*<Hangup\/>/);
+    else assert.equal(response, hangup);
+    assert.equal(f.state.limits, undefined);
+  }
+  for (const rest of [null, { status: 'ringing' }, { date_created: new Date(NOW + 1000).toUTCString() }]) {
+    const f = capped();
+    await f.post('inbound');
+    f.state.at += 5000;
+    await f.post('notice');
+    if (rest) f.state.at += 5000;
+    f.state.rest = rest;
+    assert.equal(await f.post('choice', { Digits: '1' }), hangup);
+    assert.equal(f.state.limits, undefined);
+    assert.equal(f.count('admission'), 0);
+  }
+});
+
+test('a parent limit acknowledgment cannot replace either terminal read or permit a later overrun', async () => {
+  for (const elapsed of [32, 61]) {
+    const f = capped();
+    await f.corrected();
+    assert.equal(f.state.limits, 1);
+    assert.equal(await f.close(), 'closed');
+    assert.equal(await f.voice().settle(), 'held');
+    f.state.at = NOW + elapsed * 1000;
+    await f.hangup();
+    assert.equal(await f.voice().settle(), elapsed === 32 ? 'stored' : 'held');
+    assert.equal(f.count('request'), Number(elapsed === 32));
+    assert.equal(f.state.limits, 1);
+  }
 });
 
 test('a qualification parent budget accounts for time before ingress and preserves a timely refusal', async () => {

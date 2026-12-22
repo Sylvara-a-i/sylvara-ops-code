@@ -23,7 +23,7 @@ const data = { caller_name: 'Alex Sample', customer_type: 'new', callback_number
 const originalParent = 'CA' + '1'.repeat(32);
 
 function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias', secondLine = false, started, ingress,
-  material = signingMaterial(), laterVisit = 0, previous, deferAnswer = false, parentBudgetSeconds } = {}) {
+  material = signingMaterial(), laterVisit = 0, previous, deferAnswer = false, parentBudgetSeconds, applyParentLimit } = {}) {
   const source = company(id);
   const { route } = source;
   if (ingress) route.inboundWebhookUrl = ingress + '/server/demo_direct_carrier/admit';
@@ -48,7 +48,8 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
   const mailKey = randomBytes(32);
   const carrier = { accountSid, authToken, project,
     notice: 'https://media.example.invalid/disclose', alternative: 'https://media.example.invalid/fallback',
-    maxCallSeconds: 60, ...(parentBudgetSeconds !== undefined && { parentBudgetSeconds }) };
+    maxCallSeconds: 60, ...(parentBudgetSeconds !== undefined && { parentBudgetSeconds }),
+    ...(applyParentLimit !== undefined && { applyParentLimit }) };
   const policy = { enabled: true, instructions: 'synthetic-' + id, voice: 'marin',
     backendModel: 'fixture-model', backendInstructions: 'synthetic-workflow' };
   const state = { at: base, requests: [], messages: [], commands: [], end: [], sequence: 0,
@@ -139,7 +140,13 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
         from: route.testCaller, date_created: new Date(base + (sid === parent ? 0 : 10000)).toUTCString(),
         direction: sid === parent ? 'inbound' : 'outbound-dial', ...state.rest,
         ...(sid === parent ? state.completed : state.child) }),
-      endCall: sid => state.end.push(sid), ...change };
+      endCall: sid => state.end.push(sid),
+      ...(applyParentLimit && { limitParent(sid, signal) {
+        assert.equal(sid, parent);
+        signal.throwIfAborted();
+        state.limits = (state.limits ?? 0) + 1;
+        return state.onLimit ? state.onLimit() : 'acknowledged';
+      } }), ...change };
   }
   const voice = change => createDirectVoice(voiceOptions(change));
   function twilio(step, fields = {}) {

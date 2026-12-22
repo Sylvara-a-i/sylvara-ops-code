@@ -40,7 +40,7 @@ function context(options, visit) {
 // One preparation path for the reader, notification and reconciliation
 // roles. The operator package never needs to import a voice transport.
 function deliveryContext(options, dependencies) {
-  for (const name of ['carrier', 'policy', 'transport', 'webhookSecret', 'readCall', 'endCall']) {
+  for (const name of ['carrier', 'policy', 'transport', 'webhookSecret', 'readCall', 'endCall', 'limitParent']) {
     check(!Object.hasOwn(options, name));
   }
   const { effects, keySecret, mailFrom, qaMailbox, submit, authenticateArrival, readInbox, origin } = options;
