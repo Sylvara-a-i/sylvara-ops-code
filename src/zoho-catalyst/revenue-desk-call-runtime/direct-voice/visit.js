@@ -38,21 +38,38 @@ function cueAsset(carrier) {
   return { keypadCue: Object.freeze({ url, durationMs, sha256 }) };
 }
 
+// Only the private, fictional phone test can request retained text. Bind the
+// notice, archive and reviewer to this release separately from Live storage.
+function conversationReview(input, mode, route) {
+  if (!Object.hasOwn(input, 'conversation')) return {};
+  const approved = input.conversation;
+  exactFields(approved, ['purpose', 'noticeVersion', 'archiveRef', 'reviewerRef', 'deleteAt']);
+  const { purpose, noticeVersion, archiveRef, reviewerRef, deleteAt } = approved;
+  check(mode === 'qualification' && purpose === 'fictional_qa' && noticeVersion === route.noticeVersion
+    && /^direct-wav-v1-[a-f0-9]{64}$/.test(noticeVersion)
+    && [archiveRef, reviewerRef].every(v => typeof v === 'string' && HEX.test(v))
+    && archiveRef !== reviewerRef && Number.isSafeInteger(deleteAt)
+    && deleteAt > route.expiresAt && deleteAt <= route.opensAt + 7 * 86400000);
+  return { conversation: Object.freeze({ purpose, noticeVersion, archiveRef, reviewerRef, deleteAt }) };
+}
+
 // A private reviewer binds the compiled, per-company policy and media to the
 // existing tablet assignment. This projection issues no grant or credential.
 function directVisit({ carrier: carrierInput, policy: policyInput, ...options }) {
   const carrier = Object.freeze({ ...carrierInput });
-  const { policy, plan } = prepareBusinessPolicy({ ...options, policy: policyInput });
+  const { policy: compiled, plan } = prepareBusinessPolicy({ ...options, policy: policyInput });
+  const privacy = conversationReview(carrier, options.mode, plan.route);
+  const policy = privacy.conversation ? Object.freeze({ ...compiled, captureTranscript: true }) : compiled;
   const budget = parentBudget(carrier, options.mode);
   const cue = cueAsset(carrier);
   exact(carrier, ['accountSid', 'authToken', 'project', 'notice', 'alternative', 'maxCallSeconds',
-    ...Object.keys(budget), ...Object.keys(cue)]);
+    ...Object.keys(budget), ...Object.keys(cue), ...Object.keys(privacy)]);
   const { accountSid, project, notice, alternative, maxCallSeconds } = carrier;
   const account = keyedDigest(options.keySecret, 'direct-demo-account/1', [accountSid]);
   const configurationRef = keyedDigest(options.keySecret, 'direct-demo-policy/1', [JSON.stringify({
     project, notice, alternative, ...cue, requiredMedia, session: configuration(policy),
   })]);
-  const visit = reviewedVisit(plan, options, { account, configurationRef, maxCallSeconds, ...budget,
+  const visit = reviewedVisit(plan, options, { account, configurationRef, maxCallSeconds, ...budget, ...privacy,
     ...(cue.keypadCue && { keypadCueMs: cue.keypadCue.durationMs }) });
   const twilio = createTwilio({ ...carrier, ...cue, route: visit.plan.route });
   return Object.freeze({ ...visit, accountSid, policy, twilio });
@@ -69,13 +86,14 @@ function deliveryVisit(options) {
 // Neither the voice host nor a read-only worker accepts a caller-supplied
 // plan. Both derive the same immutable profile from the approved selection.
 function reviewedVisit(plan, { selector, keySecret, mode = 'alias' }, input) {
-  const review = Object.freeze({ ...input });
+  const review = Object.freeze({ ...input, ...conversationReview(input, mode, plan.route) });
   const budget = parentBudget(review, mode);
   if (Object.hasOwn(review, 'keypadCueMs')) {
     const { keypadCueMs } = review;
     check(Number.isSafeInteger(keypadCueMs) && keypadCueMs > 0 && keypadCueMs <= 3000);
     budget.keypadCueMs = keypadCueMs;
   }
+  if (review.conversation) budget.conversation = review.conversation;
   exact(review, ['account', 'configurationRef', 'maxCallSeconds', ...Object.keys(budget)]);
   const { account, configurationRef, maxCallSeconds } = review;
   check([account, configurationRef].every(x => typeof x === 'string' && HEX.test(x))
@@ -131,6 +149,10 @@ function createVisitGuard({ visit, reader, readApproval, effects, keySecret, now
       && grant.expiresAt === route.expiresAt && grant.preMediaIsolation === true
       && grant.noticeVerified === true && grant.alternativeVerified === true
       && grant.recordingDisabled === true && grant.internalOnly === true);
+    if (visit.review.conversation) {
+      check(same(grant.conversation, visit.review.conversation)
+        && grant.transcriptionApproved === true && grant.deletionVerified === true);
+    }
   }
 
   const expected = { release, visitKey: route.visitKey };

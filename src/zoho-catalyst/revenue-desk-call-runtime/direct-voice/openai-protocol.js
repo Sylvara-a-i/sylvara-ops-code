@@ -110,7 +110,8 @@ function policyDigest({ policy, project, expiresAt, maxCallSeconds, link, releas
   const key = Buffer.from(link.credential, 'hex');
   try {
     return createHmac('sha256', key).update('direct-voice/live-policy/2\0')
-      .update(JSON.stringify([release, link.url, requiredMedia, project, expiresAt, maxCallSeconds, configuration(policy)]))
+      .update(JSON.stringify([release, link.url, requiredMedia, project, expiresAt, maxCallSeconds, configuration(policy),
+        ...(policy.captureTranscript === true ? ['fictional_qa'] : [])]))
       .digest('hex');
   } finally { key.fill(0); }
 }

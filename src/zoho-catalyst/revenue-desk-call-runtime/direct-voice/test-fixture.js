@@ -24,9 +24,10 @@ const originalParent = 'CA' + '1'.repeat(32);
 
 function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias', secondLine = false, started, ingress,
   material = signingMaterial(), laterVisit = 0, previous, deferAnswer = false, parentBudgetSeconds, applyParentLimit,
-  keypadCue } = {}) {
+  keypadCue, conversation } = {}) {
   const source = company(id);
   const { route } = source;
+  if (conversation) route.noticeVersion = conversation.noticeVersion;
   if (ingress) route.inboundWebhookUrl = ingress + '/server/demo_direct_carrier/admit';
   const base = NOW + laterVisit;
   const secondCall = secondLine || laterVisit > 0;
@@ -50,7 +51,8 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
   const carrier = { accountSid, authToken, project,
     notice: 'https://media.example.invalid/disclose', alternative: 'https://media.example.invalid/fallback',
     maxCallSeconds: 60, ...(parentBudgetSeconds !== undefined && { parentBudgetSeconds }),
-    ...(applyParentLimit !== undefined && { applyParentLimit }), ...(keypadCue !== undefined && { keypadCue }) };
+    ...(applyParentLimit !== undefined && { applyParentLimit }), ...(keypadCue !== undefined && { keypadCue }),
+    ...(conversation !== undefined && { conversation }) };
   const policy = { enabled: true, instructions: 'synthetic-' + id, voice: 'marin',
     backendModel: 'fixture-model', backendInstructions: 'synthetic-workflow' };
   const state = { at: base, requests: [], messages: [], commands: [], end: [], sequence: 0,

@@ -162,7 +162,8 @@ DIRECT_SOURCES = DIRECT_COMMON | {
 }
 AUTHORITY_SOURCES = DIRECT_COMMON | {
     *(f"direct-voice/{name}.js" for name in (
-        "assignment", "authority-endpoints", "call-authority", "demo-line", "development-authority",
+        "assignment", "authority-endpoints", "call-authority", "conversation-archive", "conversation-text",
+        "demo-line", "development-authority",
         "host-link", "http-body", "index", "node-handler", "operator-link", "service", "session-watch",
         "settlement-reader", "supervision", "twilio-transport", "visit-owner", "webhooks",
     )),

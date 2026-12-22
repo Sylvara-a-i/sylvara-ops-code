@@ -26,7 +26,8 @@ function createLiveHost(options = {}, keys, dependencies) {
     && typeof project === 'string' && /^proj_[A-Za-z0-9_-]{1,96}$/.test(project)
     && Number.isSafeInteger(expiresAt) && Number.isSafeInteger(maxCallSeconds)
     && maxCallSeconds > 0 && maxCallSeconds <= 900);
-  exact(options.policy, ['enabled', 'instructions', 'voice', 'backendModel', 'backendInstructions']);
+  exact(options.policy, ['enabled', 'instructions', 'voice', 'backendModel', 'backendInstructions',
+    ...(options.policy?.captureTranscript === true ? ['captureTranscript'] : [])]);
   const policy = Object.freeze({ ...options.policy });
   const approved = policyDigest({ policy, project, expiresAt, maxCallSeconds, release, link: options.link });
   const material = webhookKey(webhookSecret);
@@ -51,6 +52,7 @@ function createLiveHost(options = {}, keys, dependencies) {
   const admissions = new Set();
   let owner, connection, stopping, cancelWatch, shutdownResult;
   let completed = false;
+  let screened = false;
   let stopped = false;
   let last = 0;
 
@@ -75,8 +77,12 @@ function createLiveHost(options = {}, keys, dependencies) {
     return stopping;
   }
 
-  function observe(overdue) {
-    return send('observe', { ...owner, overdue }, AbortSignal.timeout(timeoutMs));
+  async function observe(overdue) {
+    const status = await send('observe', { ...owner, overdue }, AbortSignal.timeout(timeoutMs));
+    // Use the existing monitor read. A verified Live start can precede the
+    // signed carrier screening callback, and cannot stand in for that proof.
+    screened = status === 'screened' && policy.captureTranscript === true;
+    return screened ? 'active' : status;
   }
 
   // A process exit has no authority to withdraw a fully closed visit. Wait
@@ -141,7 +147,18 @@ function createLiveHost(options = {}, keys, dependencies) {
       if (action === 'tool') current();
       return await send(action, { ...identity, ...event }, signal) === 'ok';
     }
-    return { authorize, onTool: event => commit('tool', event), onTerminal: event => commit('terminal', event) };
+    async function onConversation(event) {
+      current();
+      // Seek fresh authorization without exposing text or making usage
+      // acceptance wait on the availability of the optional archive.
+      const { eventId, signal, sessionId } = event;
+      check(policy.captureTranscript === true && await commit('reviewReady', { eventId, signal, sessionId }));
+      current();
+      return commit('review', event);
+    }
+    return { authorize, onTool: event => commit('tool', event),
+      onTerminal: event => commit('terminal', event), onConversation,
+      canCapture: () => screened && !stopped && identity === owner };
   }
 
   async function incoming(request, ingress) {

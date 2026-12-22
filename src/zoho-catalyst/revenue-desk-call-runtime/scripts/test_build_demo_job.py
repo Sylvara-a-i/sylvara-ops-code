@@ -379,6 +379,17 @@ class DevelopmentBuildTests(unittest.TestCase):
                 self.assertEqual(files["index.js"],
                                  f"'use strict';\nmodule.exports = require('./{entry}')('{target}');\n".encode())
 
+    def test_private_text_does_not_ship_to_the_operator_settlement_or_mail(self):
+        authority = {"direct-voice/conversation-archive.js", "direct-voice/conversation-text.js"}
+        for role in (*AUTHORITY_TARGETS, "demo_direct_operator", "demo_direct_probe",
+                     "demo_direct_settle", "demo_direct_arrival"):
+            with self.subTest(worker=role):
+                files = (builder.source_files(direct_operator=True) if role == "demo_direct_operator"
+                         else builder.source_files(worker=role))
+                self.assertEqual(authority.intersection(files), authority if role in AUTHORITY_TARGETS else set())
+                self.assertNotIn("direct-voice/conversation-capture.js", files)
+                self.assertNotIn("scripts/review-direct-conversation.js", files)
+
     def test_direct_authority_refuses_dependency_drift_and_checks_the_sdk(self):
         target = "demo_direct_carrier"
         index = "direct-voice/index.js"

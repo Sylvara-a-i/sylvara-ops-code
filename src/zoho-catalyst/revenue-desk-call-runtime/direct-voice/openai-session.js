@@ -6,8 +6,10 @@ const { check } = require('../sales-demo/ledger');
 const { verifyIncoming, consumeIncoming, configuration, matchesSession,
   parseFrame, toolArguments, token } = require('./openai-protocol');
 
-const mirrored = new Set(['session.input_audio.append', 'session.output_audio.delta',
-  'session.input_transcript.delta', 'session.output_transcript.delta']);
+const { createCapture } = require('./conversation-capture');
+
+const audio = new Set(['session.input_audio.append', 'session.output_audio.delta']);
+const captions = new Set(['session.input_transcript.delta', 'session.output_transcript.delta']);
 const closeReasons = new Set(['remote_hangup', 'close_requested', 'expired', 'content', 'connection_lost']);
 
 function usageSeconds(usage, previous) {
@@ -24,11 +26,15 @@ function usageSeconds(usage, previous) {
  * call and its private policy. It owns all durable deduplication across workers.
  * No listener, account, credentials, retries or default transport.
  */
-function createOpenAISession({ incoming, policy, authorize, transport, onTool, onTerminal, timeoutMs = 2500 }) {
+function createOpenAISession({ incoming, policy, authorize, transport, onTool, onTerminal,
+  onConversation, canCapture, timeoutMs = 2500 }) {
   check([authorize, transport?.request, transport?.attach, onTool, onTerminal].every(fn => typeof fn === 'function')
     && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
   const sessionId = consumeIncoming(incoming);
   const approved = Object.freeze({ ...policy });
+  const capture = approved.captureTranscript === true ? createCapture() : null;
+  if (capture) check(typeof onConversation === 'function' && typeof canCapture === 'function');
+  const committed = capture ? Promise.withResolvers() : null;
   const path = '/v1/live/sessions/' + sessionId + '/';
   const lifetime = new AbortController();
   const intake = new AbortController();
@@ -82,6 +88,7 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
   }
 
   async function halt(drain) {
+    capture?.discard();
     if (phase === 'closed' || phase === 'rejected') return phase;
     if (phase === 'hold') {
       if (ended) closeSocket();
@@ -101,7 +108,10 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     return 'hold';
   }
 
-  function stop() { return halt(true); }
+  function stop() {
+    if (capture) intake.abort();
+    return halt(true);
+  }
 
   // The socket can close immediately after the terminal event, before its
   // asynchronous owner read finishes. Preserve receive order in that case.
@@ -213,6 +223,10 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     // substitute for the independently observed carrier end.
     const verified = phase === 'ready' && reason === 'remote_hangup' && final > 0
       && matchesSession(frame.session, sessionId, session) && !responses.size;
+    // Unverified closes, Stop and withdrawal never release text. Drop raw
+    // fragments before the first remote write, even on a lost acknowledgment.
+    const review = verified && capture && !intake.signal.aborted ? capture.finish(final) : null;
+    capture?.discard();
     const saved = await guarded('terminal', signal => onTerminal({
       sessionId, eventId: frame.event_id, reason, usageSeconds: final, verified,
       backendTokens: Object.freeze({ ...backend }), signal,
@@ -220,6 +234,15 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     check(saved === true && verified);
     phase = 'closed';
     closeSocket();
+    committed?.resolve(phase);
+    // Keep the optional QA copy separate from terminal and usage evidence.
+    // Missing or ambiguous archival evidence requires review, never a retry.
+    if (review && !intake.signal.aborted) {
+      const signal = AbortSignal.any([intake.signal, AbortSignal.timeout(timeoutMs)]);
+      try {
+        await bounded(() => onConversation({ sessionId, eventId: frame.event_id, review, signal }), timeoutMs);
+      } catch { /* A confirmed call close stands even if the private archive is unavailable. */ }
+    }
     return phase;
   }
 
@@ -259,9 +282,19 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
       check(frame.session_id === undefined || frame.session_id === sessionId);
       if (draining && frame.type !== 'session.closed') return Promise.resolve('hold');
       if (['error', 'transport.failed', 'session.updated'].includes(frame.type)) return halt(false);
-      // Discard reflected media and text immediately, outside the work queue.
-      if (mirrored.has(frame.type)) return Promise.resolve('ignored');
+      // Audio never enters the queue. Enable bounded text only for the
+      // expressly approved test after start, never during attachment replay.
+      if (audio.has(frame.type)) return Promise.resolve('ignored');
+      if (captions.has(frame.type)) {
+        if (capture) {
+          if (phase === 'ready' && !finalQueued && !intake.signal.aborted && canCapture() === true) {
+            capture.append(frame, events);
+          } else capture.discard();
+        }
+        return Promise.resolve('ignored');
+      }
       const id = token(frame.event_id);
+      if (capture?.has(id)) capture.discard();
       const digest = createHash('sha256').update(raw).digest('hex');
       if (events.has(id)) {
         check(events.get(id) === digest);
@@ -270,15 +303,22 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
       check(!finalQueued && events.size < 4096);
       events.set(id, digest);
       if (frame.type === 'response.event' && frame.event?.type === 'response.output_item.done'
-        && frame.event.item?.name === 'withdraw_consent') intake.abort();
+        && frame.event.item?.name === 'withdraw_consent') {
+        capture?.discard();
+        intake.abort();
+      }
       if (frame.type === 'session.closed') finalQueued = true;
       return enqueue(() => apply(frame));
     } catch { return halt(false); }
   }
 
   // A final frame can be queued before its asynchronous write even starts.
-  // Shutdown may drain this exact queue, never wait for a future close.
-  const pendingClose = () => finalQueued ? chain : undefined;
+  // Shutdown drains through the verified terminal commit. A stalled review
+  // must never turn an already closed session into an operator Stop.
+  function pendingClose() {
+    if (!finalQueued) return undefined;
+    return committed ? Promise.race([committed.promise, chain]) : chain;
+  }
   return Object.freeze({ accept: ingress => decide('accept', ingress), reject: () => decide('reject'),
     receive, disconnect, pendingClose, stop });
 }
