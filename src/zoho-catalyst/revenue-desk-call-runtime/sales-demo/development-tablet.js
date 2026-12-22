@@ -416,22 +416,23 @@ function deliveryPanel(delivery, now, { base, proof, reviewProof, hangupAt, disp
   const observed = t => instant(t) && t <= now;
   const sent = choice({ unclaimed: 'No claim found', not_sent: 'Not sent', held: 'On hold', pending: 'Pending reconciliation',
     uncertain: 'Uncertain', failed: 'Failed', accepted: 'Accepted', sent: 'Accepted' }, status);
-  const alias = delivery?.aliasOnly === true && observed(delivery.sylvaraObservedAt);
+  const demo = delivery?.aliasOnly === true;
+  const alias = demo && observed(delivery.sylvaraObservedAt);
   const received = !delivery?.aliasOnly && observed(receivedAt);
   const acknowledged = !delivery?.aliasOnly && observed(acknowledgedAt);
   const accepted = ['accepted', 'sent'].includes(status) && observed(providerAcceptedAt);
   const closed = delivery?.receiptCheckClosed === true && !received;
-  const aliasClosed = delivery?.aliasOnly === true && delivery.aliasWindowClosed === true;
+  const aliasClosed = demo && delivery.aliasWindowClosed === true;
   const needsReview = ['uncertain', 'pending', 'held'].includes(status) && !received && !closed && !aliasClosed;
   const checkOffice = !display && proof && received && acknowledgedAt === undefined
     && ['accepted', 'pending', 'uncertain'].includes(status);
-  // Keep a signed demo observation separate from an independent office
-  // receipt. Only the operator needs troubleshooting and recovery steps.
-  const demo = display && delivery?.aliasOnly === true;
+  // The operator and Clean display must name the same two destinations.
+  // A closed window already has a recovery warning on the operator pages.
+  const showDemoStatus = demo && !alias && (display || !aliasClosed);
   return `<section class="card delivery"><h2>Notification</h2>
     ${facts([['Mail submission', accepted ? 'Accepted · ' + time(providerAcceptedAt) : sent],
       ...(alias ? [['Received by Sylvara', time(delivery.sylvaraObservedAt) + ' · Demo mailbox only']] : []),
-      ...(demo && !alias ? [['Demo mailbox', aliasClosed ? 'Receipt window closed' : 'Awaiting receipt as of ' + time(now)]] : []),
+      ...(showDemoStatus ? [['Demo mailbox', aliasClosed ? 'Receipt window closed' : 'Awaiting receipt as of ' + time(now)]] : []),
       [demo ? 'Office inbox receipt' : 'Inbox receipt', received ? 'Verified · ' + time(receivedAt) : 'Unverified'],
       ['Office acknowledgment', acknowledged ? 'Acknowledged · ' + time(acknowledgedAt) : 'Unconfirmed'],
       ['Human follow-up', 'Unverified'],

@@ -1313,7 +1313,8 @@ test('a linked alias update reopens stored evidence only and never confirms inde
     const page = await s.visit(url);
     assert.equal(page.statusCode, 200);
     assert.match(page.body, /Received by Sylvara<\/dt><dd>[^<]+ · Demo mailbox only/);
-    assert.match(page.body, url === display ? /Office inbox receipt<\/dt><dd>Unverified/ : /Inbox receipt<\/dt><dd>Unverified/);
+    assert.match(page.body, /Office inbox receipt<\/dt><dd>Unverified/);
+    assert.doesNotMatch(page.body, /<dt>Inbox receipt|Awaiting receipt/);
     assert.match(page.body, /Office acknowledgment<\/dt><dd>Unconfirmed/);
     assert.doesNotMatch(page.body, /Verified ·|Acknowledged ·|Hang-up to inbox|check-inbox|check-office|check-request/);
     if (url === display) assert.doesNotMatch(page.body, /href=|<form|<button|<nav|data-return-to|Do not resend/);

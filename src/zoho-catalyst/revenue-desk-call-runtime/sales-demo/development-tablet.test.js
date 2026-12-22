@@ -960,7 +960,7 @@ test('only Operations measures hang-up to demo mailbox independently of send con
     const label = 'Hang-up to demo mailbox</dt><dd>' + (ms / 1000).toFixed(3) + ' s';
     const html = render('operations', linked);
     assert.ok(html.includes(label));
-    assert.match(html, /Inbox receipt<\/dt><dd>Unverified/);
+    assert.match(html, /Office inbox receipt<\/dt><dd>Unverified/);
     assert.match(html, /Office acknowledgment<\/dt><dd>Unconfirmed/);
     assert.doesNotMatch(html, /Hang-up to inbox/);
     for (const page of ['request', 'display', 'prepare', 'sample', 'proof']) {
@@ -1002,7 +1002,11 @@ test('only the current linked request can show a demo mailbox observation or req
     assert.doesNotMatch(page, /Received by Sylvara|check-inbox|check-office|fetch\(|setInterval\(/);
     assert.deepEqual(page.match(/<form[^>]*>/g), ['<form method="post" action="' + basePath + '/stop">']);
     const waiting = render('display', pending);
-    assert.match(waiting, /Demo mailbox<\/dt><dd>Awaiting receipt as of [^<]*12:00:00/);
+    for (const view of [page, waiting, render('operations', pending)]) {
+      assert.match(view, /Demo mailbox<\/dt><dd>Awaiting receipt as of [^<]*12:00:00/);
+      assert.match(view, /Office inbox receipt<\/dt><dd>Unverified/);
+      assert.doesNotMatch(view, /<dt>Inbox receipt|Received by Sylvara/);
+    }
     assert.doesNotMatch(waiting, /Received by Sylvara|Do not resend|original message|Check for update/);
     assert.doesNotMatch(render('request', { ...pending, checkRef: undefined }), /Check for update|check-inbox/);
     const closed = { ...pending, request: { ...pending.request, confirmedAt: now - 65_000 },
@@ -1013,7 +1017,8 @@ test('only the current linked request can show a demo mailbox observation or req
       const html = render(view, closed);
       assert.match(html, /Demo mailbox window closed\. Review the original message\. Do not resend\./);
       assert.equal(html.match(/Do not resend/g).length, 1);
-      assert.match(html, /Inbox receipt<\/dt><dd>Unverified/);
+      assert.match(html, /Office inbox receipt<\/dt><dd>Unverified/);
+      assert.doesNotMatch(html, /Awaiting receipt|<dt>Inbox receipt/);
       assert.match(html, /Office acknowledgment<\/dt><dd>Unconfirmed/);
       assert.doesNotMatch(html, /Check for update|Received by Sylvara|Inbox check window closed|check-request|check-inbox|check-office/);
     }
@@ -1025,8 +1030,9 @@ test('only the current linked request can show a demo mailbox observation or req
       const html = render(view, observed);
       assert.match(html, /Received by Sylvara<\/dt><dd>[^<]*11:59:59[^<]* · Demo mailbox only/);
       assert.doesNotMatch(html, /check-inbox|check-office|check-request|Verified ·|Acknowledged ·|Hang-up to inbox/);
+      assert.match(html, /Office inbox receipt<\/dt><dd>Unverified/);
+      assert.doesNotMatch(html, /Awaiting receipt|<dt>Inbox receipt/);
       if (view === 'display') {
-        assert.match(html, /Office inbox receipt<\/dt><dd>Unverified/);
         assert.match(html, /Office acknowledgment<\/dt><dd>Unconfirmed/);
         assert.match(html, /Human follow-up<\/dt><dd>Unverified/);
         assert.doesNotMatch(html, /Do not resend|original message|Awaiting receipt|<nav|<form|href=/);

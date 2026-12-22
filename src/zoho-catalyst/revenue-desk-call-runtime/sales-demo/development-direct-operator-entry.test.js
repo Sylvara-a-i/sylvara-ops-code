@@ -359,8 +359,13 @@ test('a cold signed Start reaches one split call, corrected display, verified ar
   assert.match(request.html, /Existing customer/);
   assert.doesNotMatch(request.html, /New customer|Phone-only visit|Delivery test/);
   assert.doesNotMatch(request.html, /Received by Sylvara/);
+  assert.match(request.html, /Demo mailbox<\/dt><dd>Awaiting receipt as of/);
+  assert.match(request.html, /Office inbox receipt<\/dt><dd>Unverified/);
   f.state.at += 11000;
   assert.equal(await f.receive(), f.state.at);
+  const refreshed = await open(waiting.refresh);
+  assert.match(refreshed.html, /Received by Sylvara[\s\S]*Office inbox receipt<\/dt><dd>Unverified/);
+  assert.doesNotMatch(refreshed.html, /Awaiting receipt|Check for update|<dt>Inbox receipt/);
   const display = await open(waiting.display);
   assert.match(display.html, /Received by Sylvara/);
   assert.match(display.html, /Existing customer/);
