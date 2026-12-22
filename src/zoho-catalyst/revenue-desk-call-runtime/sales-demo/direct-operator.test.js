@@ -294,8 +294,34 @@ test('without a phone owner, only a verified unassigned visit gets ordinary prac
     assert.equal(page.statusCode, 200);
     assert.match(page.html, /Visit stopped/);
     assert.equal(page.html.includes('Phone Stop unconfirmed'), assignment !== 'absent');
-    assert.doesNotMatch(page.html, /Restoration pending|Check for request|Clean display/);
+    assert.doesNotMatch(page.html, /Telephone routing is off|Phone handling unverified|Restoration pending|Check for request|Clean display/);
     assert.deepEqual(lookups, []);
+  }
+});
+
+test('a closed direct visit keeps phone guidance on a cold bookmark after lost Stop or expiry', async () => {
+  for (const closure of ['stop', 'expiry']) {
+    const { f, host, transport, open, rows, state, lookups } = tablet();
+    const prior = await open('/request');
+    if (closure === 'stop') {
+      // Discard the redirect. Its signed destination cannot be the only warning.
+      assert.equal((await open('/stop', prior.stop)).statusCode, 303);
+    } else state.at = f.scope.visit.expiresAt;
+    const saved = structuredClone(rows);
+    const reads = lookups.length;
+    const cold = createDirectOperator(host, transport);
+    for (const path of ['/prepare', '/operations', '/request']) {
+      const page = await open(path, null, cold);
+      assert.equal(page.statusCode, 200);
+      assert.match(page.html, /Phone handling unverified/);
+      assert.match(page.html, /keep calls paused/i);
+      assert.doesNotMatch(page.html, /Telephone routing is off|Confirmed callback|Clean display|Stop visit/);
+      if (path !== '/prepare') assert.ok(!page.html.includes(f.scope.visit.companyName));
+    }
+    const clean = await open(prior.display, null, cold);
+    assert.doesNotMatch(clean.html, /Phone handling|calls paused|Harbor Plumbing|<form|<nav/);
+    assert.equal(lookups.length, reads);
+    assert.deepEqual(rows, saved);
   }
 });
 
@@ -383,6 +409,31 @@ for (const transition of ['stop', 'expiry']) {
   });
 }
 
+test('private direct checks distinguish a link from the original incoming call across a restart', async () => {
+  const { f, open, host, transport, state } = tablet();
+  const waiting = await open('/request');
+  const cold = createDirectOperator(host, transport);
+  for (const page of [waiting, await open(waiting.refresh, null, cold), await open('/operations')]) {
+    assert.match(page.html, /Verify the line and voice service before the first call/);
+    assert.match(page.html, /do not redial/i);
+    assert.doesNotMatch(page.html, /Call received|Call ended/);
+  }
+  const privateDetails = /Call received|voice service|redial|after hangup|Check for request|<form|<nav/i;
+  assert.doesNotMatch((await open(waiting.display)).html, privateDetails);
+  assert.match(await f.post('inbound'), /<Play>/);
+  const before = f.db.state.attempts.slice();
+  const received = await open(waiting.refresh, null, cold);
+  assert.equal(received.refresh, waiting.refresh);
+  for (const page of [received, await open('/request'), await open('/operations', null, cold)]) {
+    assert.match(page.html, /Call received\. Do not redial\. Check for the request after hangup\./);
+    assert.doesNotMatch(page.html, /voice service|Call ended|Received by Sylvara|Confirmed callback/);
+    assert.ok(page.stop);
+  }
+  assert.doesNotMatch((await open(waiting.display, null, cold)).html, privateDetails);
+  assert.deepEqual(f.db.state.attempts, before);
+  assert.equal(state.messages.length, 0);
+});
+
 test('each authenticated end signal prompts private review without inventing a hang-up time', async () => {
   for (const ending of ['parent', 'child', 'bridge', 'terminal']) {
     const { f, open, target, state } = tablet();
@@ -402,7 +453,7 @@ test('each authenticated end signal prompts private review without inventing a h
     assert.ok(result.stop);
     for (const page of [result, await open('/operations')]) {
       assert.match(page.html, /An end signal arrived\. Review this visit/);
-      assert.doesNotMatch(page.html, /Waiting for|Call ended|Hang-up to|Slow drain|Received by Sylvara|lead-continue/);
+      assert.doesNotMatch(page.html, /Waiting for|Call received|voice service|Call ended|Hang-up to|Slow drain|Received by Sylvara|lead-continue/);
     }
     const clean = await open(waiting.display);
     assert.doesNotMatch(clean.html, /end signal|Review this visit|Slow drain|Harbor Plumbing|<form|check-request/);
@@ -606,7 +657,11 @@ test('only a signed operator POST links the approved assignment and Stop contain
   assert.equal(closed.statusCode, 303);
   assert.equal(JSON.parse(rows.at(-1).CONTENT).visit, null);
   assert.deepEqual(state.end, [parent]);
-  assert.match((await open(closed.headers.Location)).html, /Restoration pending/);
+  const pending = await open(closed.headers.Location);
+  assert.match(pending.html, /Restoration pending/);
+  assert.doesNotMatch(pending.html, /Telephone routing is off|Phone handling unverified/);
+  assert.match((await open('/prepare')).html, /Phone handling unverified/);
+  assert.deepEqual(state.end, [parent]);
   assert.equal((await open('/assign-call', page.assign)).statusCode, 409);
   assert.equal(await f.voice().settle(), 'held');
   assert.equal(state.messages.length, 0);

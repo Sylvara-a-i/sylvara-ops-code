@@ -249,7 +249,7 @@ function reviewLead(base, proof, details, choices) {
     </form>`;
 }
 
-function prepare(base, proof, closed, leadDefaults, reviewPath, plumbingOnly) {
+function prepare(base, proof, closed, leadDefaults, reviewPath, direct) {
   const fromLead = leadDefaults !== undefined;
   if (reviewPath !== undefined && (fromLead || typeof reviewPath !== 'string'
     || !/^\/lead-review\/[a-f0-9]{64}$/.test(reviewPath))) throw new Error('Review unavailable.');
@@ -258,7 +258,7 @@ function prepare(base, proof, closed, leadDefaults, reviewPath, plumbingOnly) {
     services: first.required + ', ' + first.extra, serviceArea: '00010, 00011' };
   if (!['preset', 'companyName', 'hours', 'services', 'serviceArea'].every(key => typeof values?.[key] === 'string')
     || (values.preset && !Object.hasOwn(scenarios, values.preset))) throw new Error('Visit details unavailable.');
-  const choices = Object.entries(scenarios).filter(([, choice]) => !plumbingOnly || choice.trade === 'plumbing');
+  const choices = Object.entries(scenarios).filter(([, choice]) => !direct || choice.trade === 'plumbing');
   if (fromLead && values.preset && !choices.some(([id]) => id === values.preset)) {
     return introduction('Operator only', 'Choose a residential plumbing Lead',
       'The saved services fall outside this demo. Select another Lead or practice with fictional details.')
@@ -281,7 +281,7 @@ function prepare(base, proof, closed, leadDefaults, reviewPath, plumbingOnly) {
       <p>${escape(values.crmOnlyServices)}</p><p>These stay on the Lead. This visit uses the services listed below.</p></aside>` : ''}
     <form method="post" action="${base}/start" autocomplete="off" data-setup class="card setup">
       ${proofField(proof)}
-      <fieldset><legend>${plumbingOnly ? 'Residential plumbing scenario' : 'Practice scenario'}</legend>
+      <fieldset><legend>${direct ? 'Residential plumbing scenario' : 'Practice scenario'}</legend>
         <div class="scenarios">${presets}</div></fieldset>
       <div class="fields">
         <label>Company name<input required name="companyName" maxlength="96" value="${escape(values.companyName)}"${fromLead ? ' readonly' : ''}>
@@ -297,7 +297,7 @@ function prepare(base, proof, closed, leadDefaults, reviewPath, plumbingOnly) {
       </div>
       <div data-exclusions role="status"></div>
       <div data-preview role="status"></div>
-      <div class="bar"><div><strong>Telephone routing is off</strong>
+      <div class="bar"><div><strong>${direct ? 'Visit setup only' : 'Telephone routing is off'}</strong>
         <p>Starting saves this setup for one visit. No calls or messages are sent.</p></div>
         <button type="submit">Start visit</button></div>
     </form>`;
@@ -529,7 +529,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
   if (!validAliasProjection(delivery, request, hangupAt, now)
     || (delivery?.aliasOnly && (!active || !linked || assignment !== 'linked'))) delivery = { status: 'held' };
   // An assignment verifies a visit association, never the current carrier route.
-  const routing = assignment === 'unassigned' || (!hasReader && !assignment && !request)
+  const routing = !refreshOnly && (assignment === 'unassigned' || (!hasReader && !assignment && !request))
     ? ' Telephone routing is off.' : '';
   const recheck = active && page === 'request'
     ? manualCheck(base, checkRef, receiptRef, assignment, request, delivery, refreshOnly === true) : null;
