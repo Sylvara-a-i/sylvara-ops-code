@@ -2,7 +2,7 @@
 
 const { isDeepStrictEqual: same, types } = require('node:util');
 const { check } = require('./ledger');
-const { hash } = require('./visit-journal');
+const { hash, HEX, ID, requireState } = require('./visit-journal');
 const { isAliasEffects } = require('./catalyst-effects');
 const { failureReview } = require('./direct-failure-review');
 const { createDevelopmentLinkedOperator } = require('./development-linked-operator');
@@ -50,8 +50,8 @@ function directReader(host, resolve, savedLead, verifyHost, manualReview, visitO
     const original = structuredClone(identity(options));
     // Load the private worker only after authenticating the selected link.
     // Neither a failed lookup nor a missing voice package may disable Stop.
-    const { createVisitDelivery } = require('../direct-voice');
-    const worker = createVisitDelivery(options);
+    const { createVisitDisplay } = require('../direct-voice/visit-context');
+    const worker = createVisitDisplay(options);
     requireCurrent = () => {
       active();
       fields(target, names);
@@ -73,6 +73,15 @@ function directReader(host, resolve, savedLead, verifyHost, manualReview, visitO
     return result;
   }
   readResult.refreshOnly = true;
+  readResult.directJournal = true;
+  // A replacement App User can have the same email address. Bind the
+  // authenticated subject to this project without recording it in visits.
+  readResult.matchesOperator = subject => {
+    verifyHost();
+    const { operatorSubjectDigest, job: { projectId } } = host.binding;
+    return typeof subject === 'string'
+      && hash(JSON.stringify(['catalyst-operator/1', projectId, subject])) === operatorSubjectDigest;
+  };
   // Old visits and Stop must still work if the voice package is unavailable.
   readResult.supportsSetup = visit => require('../direct-voice/business-policy').supportsSetup(visit);
   readResult.requireCurrent = () => requireCurrent();
@@ -127,13 +136,23 @@ function correctionResolver(resolve) {
 function createDirectOperator(host, transport, { manualReview = false, visitOwner, resolveCorrection } = {}) {
   if (host?.enabled !== true) return undefined;
   check(typeof manualReview === 'boolean');
-  if (visitOwner !== undefined) check(require('../direct-voice').isVisitOwner(visitOwner));
+  if (visitOwner !== undefined && !require('../direct-voice/operator-link').isOperatorClient(visitOwner)) {
+    // Only the local composition can load a voice owner. The separate
+    // operator package has no voice entry, provider commands or local owner.
+    check(require('../direct-voice').isVisitOwner(visitOwner));
+  }
   if (resolveCorrection !== undefined) check(resolveCorrection !== host.resolve && resolveCorrection !== host.resolveDirect);
   const { binding, env, now } = host;
-  const { origin, operatorDigest, job: { projectId } } = binding;
+  const { origin, target, operatorDigest, operatorSubjectDigest, job: { projectId } } = binding;
+  check(typeof projectId === 'string' && ID.test(projectId) && operatorSubjectDigest !== operatorDigest
+    && ['operatorDigest', 'operatorSubjectDigest'].every(name => {
+      const pin = Object.getOwnPropertyDescriptor(binding, name)?.value;
+      return typeof pin === 'string' && HEX.test(pin);
+    }));
   function verifyHost() {
-    check(host.env === env && host.now === now && host.binding === binding && binding.origin === origin
-      && binding.operatorDigest === operatorDigest && binding.job.projectId === projectId);
+    requireState(host.enabled === true && host.env === env && host.now === now && host.binding === binding
+      && binding.origin === origin && binding.target === target && binding.operatorDigest === operatorDigest
+      && binding.operatorSubjectDigest === operatorSubjectDigest && binding.job.projectId === projectId, 403);
   }
   return createDevelopmentLinkedOperator(host, transport,
     (source, resolve, savedLead) => directReader(source, resolve, savedLead, verifyHost, manualReview, visitOwner),

@@ -3,18 +3,16 @@
 const { createHmac, randomBytes, randomUUID } = require('node:crypto');
 const { bounded } = require('../launch-catch-handoff');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
-const { readDevelopmentProof } = require('./development-delivery-proof');
 const { renderTablet, renderVisitRecovery, tabletHeaders, validAliasProjection } = require('./development-tablet');
-const { findLink, linkAndSuccessor } = require('./tablet-binding');
-const { boundedInsert, insertOperatorOnce } = require('./catalyst-insert');
+const { findLink: practiceLink, directVisits, linkAndSuccessor } = require('./tablet-binding');
+const { boundedInsert, insertOperatorOnce, insertDirectVisitOnce } = require('./catalyst-insert');
 const { companyPattern, hoursPattern } = require('./evidence');
 const { validateScenario, demoCompany, demoHours, demoArea } = require('./visit-scenarios');
 
-const BASE = '/server/demo_operator';
-const { EVENTS, TTL, HEX, ID, hash, Refusal, requireState, configuration, visitRecord, visitTransition } =
+const practiceMount = Object.freeze({ base: '/server/demo_operator', cookieName: '__Host-sylvara-visit' });
+const directMount = Object.freeze({ base: '/server/demo_direct_operator', cookieName: '__Host-sylvara-direct-visit' });
+const { EVENTS, DIRECT_EVENTS, TTL, HEX, ID, hash, Refusal, requireState, configuration, visitRecord, visitTransition } =
   require('./visit-journal');
-const HEAD = "SELECT * FROM DemoOperatorEventsV1 WHERE EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1";
-const COOKIE = '__Host-sylvara-visit';
 const io = (operation, remaining = 4500) => bounded(operation, Math.min(4500, remaining));
 
 // A timed-out promise can still resume. Cancel this lookup before the
@@ -65,8 +63,8 @@ function decodeVisit(row, operator, now) {
     closed: active ? undefined : visit === null ? 'stopped' : 'expired' };
 }
 
-async function current(app, operator, now) {
-  return (await readJournal(app, operator, now)).state;
+async function current(app, operator, now, direct = false) {
+  return (await readJournal(app, operator, now, undefined, direct)).state;
 }
 
 // A telephone worker needs both facts at the beginning of its check. It
@@ -77,16 +75,18 @@ async function currentWithLink(app, operator, projectId, now, timeoutMs, revisio
   return { scope: { operator, projectId, ...state }, link };
 }
 
-async function readJournal(app, operator, now, phone) {
+async function readJournal(app, operator, now, phone, direct = false) {
+  const table = direct ? DIRECT_EVENTS : EVENTS;
+  requireState(!direct || !phone);
   async function one(sql) {
-    const rows = unwrapRows(await io(() => app.zcql().executeZCQLQuery(sql)), EVENTS);
+    const rows = unwrapRows(await io(() => app.zcql().executeZCQLQuery(sql)), table);
     requireState(rows.length <= 1);
     return rows[0];
   }
   // Real Catalyst ROWIDs can decrease between inserts. Creation time gives
   // a starting point only. The unique predecessor decides the actual order,
   // including ties and an insert racing the first query.
-  const row = await one(HEAD);
+  const row = await one("SELECT * FROM " + table + " WHERE EVENT_KIND = 'visit' ORDER BY CREATEDTIME DESC LIMIT 1");
   let state = row ? decodeVisit(row, operator, now) : { revision: hash('visit-v1:' + operator), visit: null };
   for (let step = 0; step < 4; step++) {
     requireState(HEX.test(state.revision));
@@ -96,11 +96,11 @@ async function readJournal(app, operator, now, phone) {
     const { successor, link } = includeLink
       ? await linkAndSuccessor(app, { operator, projectId: phone.projectId, revision: state.revision },
         Math.min(4500, phone.timeoutMs))
-      : { successor: await one("SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '" + state.revision + "' LIMIT 2") };
+      : { successor: await one("SELECT * FROM " + table + " WHERE OPERATION_KEY = '" + state.revision + "' LIMIT 2") };
     if (!successor) {
       if (state.closed === 'stopped') {
         // A lone Stop row cannot certify which visit was closed.
-        const { next } = await visitTransition(app, operator, state.previousRevision, now, 4500);
+        const { next } = await visitTransition(app, operator, state.previousRevision, now, 4500, table);
         requireState(next?.revision === state.revision && next.visit === null);
       }
       return { state, link };
@@ -112,9 +112,9 @@ async function readJournal(app, operator, now, phone) {
   throw new Refusal('503');
 }
 
-function cookie(req) {
-  const matches = (req.headers.cookie || '').split(/;\s*/).filter(x => x.startsWith(COOKIE + '='));
-  const value = matches[0]?.slice(COOKIE.length + 1);
+function cookie(req, name) {
+  const matches = (req.headers.cookie || '').split(/;\s*/).filter(x => x.startsWith(name + '='));
+  const value = matches[0]?.slice(name.length + 1);
   return matches.length === 1 && HEX.test(value) ? value : null;
 }
 
@@ -167,7 +167,7 @@ function reviewChallenge(key, subject, { request, scope, link, delivery, hangupA
   return reviewRef(key, subject, scope, link, receipt);
 }
 
-async function linkedRequest(app, binding, state, readResult, now, check, prepareOffer, beforeRead) {
+async function linkedRequest(app, binding, state, readResult, findLink, now, check, prepareOffer, beforeRead) {
   const scope = Object.freeze({ projectId: binding.job.projectId, operator: binding.operatorDigest, revision: state.revision,
     visit: Object.freeze({ ...state.visit, services: Object.freeze([...state.visit.services]),
       serviceArea: Object.freeze([...state.visit.serviceArea]) }) });
@@ -268,15 +268,16 @@ function returnPath(page, key, subject, revision) {
   return '/' + page + '/' + ref;
 }
 
-async function save(app, binding, state, row, now, insertVisit) {
-  const { operatorDigest: operator, job: { projectId } } = binding;
+async function save(app, binding, state, row, readCurrent, insertVisit, checkActor) {
+  const { projectId } = binding.job;
   // Each attempt has a unique event ID, even when two tabs submit identical
   // details. Pin its revision before handing the row to the SDK.
   const expected = row.REVISION_KEY;
   const target = Object.freeze({ app, projectId });
   const outcome = await boundedInsert({ bounded, insert: insertVisit, target, row, timeoutMs: 4500,
-    requireCurrent() { checkProject(app, binding); } });
-  const head = await current(app, operator, now);
+    requireCurrent: checkActor ?? (() => checkProject(app, binding)) });
+  checkActor?.();
+  const head = await readCurrent();
   requireState((outcome === 'success' || outcome === 'unknown')
     && head.revision === expected && head.previousRevision === state.revision);
 }
@@ -309,10 +310,24 @@ async function transportNotice(app, operationKey, operator, now) {
 }
 
 async function handle(req, res, { initialize, binding, env, now = Date.now, readResult, reconcileOffice,
-  insertVisit = insertOperatorOnce, leadVisit, resolveLead, correction = false }) {
+  insertVisit: injectedInsert, leadVisit, resolveLead, correction = false }) {
   for (const [key, value] of Object.entries(tabletHeaders)) res.setHeader(key, value);
   const hasLead = leadVisit || typeof resolveLead === 'function';
+  let path = '';
   try {
+    // Catalyst may strip the function prefix. Only the private binding
+    // selects the mount and cookie, even when the incoming path is bare.
+    const refreshOnly = readResult?.refreshOnly === true;
+    const mounted = Object.hasOwn(binding, 'target');
+    const direct = readResult?.directJournal === true;
+    requireState(!mounted || (direct && refreshOnly && binding.target === 'demo_direct_operator'), 404);
+    // Select all reads and writes together. The original practice bookmark
+    // can be open in a different tab without adopting a direct visit.
+    const findLink = direct ? directVisits.findLink : practiceLink;
+    const insertVisit = injectedInsert ?? (direct ? insertDirectVisitOnce : insertOperatorOnce);
+    const { base, cookieName } = mounted ? directMount : practiceMount;
+    path = req.url === base || req.url.startsWith(base + '/') ? req.url.slice(base.length) || '/' : req.url;
+    requireState(!path.startsWith('/server/'), 404);
     requireState(!(leadVisit && resolveLead));
     const startedAt = now();
     requireState(env.ZC_SECURE?.toLowerCase() !== 'override' && ID.test(binding.job.projectId)
@@ -320,7 +335,6 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       && HEX.test(binding.operatorDigest)
       // The SDK defaults a missing environment to Development.
       && env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development');
-    const path = req.url.replace(/^\/server\/demo_operator(?=\/|$)/, '') || '/';
     const display = /^\/display\/([a-f0-9]{64})$/.exec(path);
     const refresh = /^\/check-request\/([a-f0-9]{64})$/.exec(path);
     const resume = /^\/lead-prepare\/([a-f0-9]{64})$/.exec(path);
@@ -333,7 +347,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     const post = req.method === 'POST';
     const openSaved = returning?.[1] === 'lead-review';
     if (openSaved) requireState(typeof resolveLead === 'function' && !post, 404);
-    const refreshOnly = readResult?.refreshOnly === true;
+    if (refreshOnly) requireState(page !== 'proof', 404);
     const ownsVisit = refreshOnly && typeof readResult.assign === 'function' && typeof readResult.stop === 'function';
     if (containment) requireState(!post && refreshOnly, 404);
     if (corrected) requireState(!post && correction && refreshOnly, 404);
@@ -359,14 +373,15 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     } catch { throw new Refusal('403'); }
     const authenticated = () => user?.status === 'ACTIVE' && user.is_confirmed === true
       && user.role_details?.role_name === 'App User' && typeof user.email_id === 'string'
-      && hash(user.email_id.toLowerCase()) === binding.operatorDigest && ID.test(user.user_id);
+      && hash(user.email_id.toLowerCase()) === binding.operatorDigest && ID.test(user.user_id)
+      && (!refreshOnly || readResult.matchesOperator?.(user.user_id) === true);
     requireState(authenticated(), 403);
     // A sample needs the invited operator, never a journal, CRM selection,
     // office permission, visit cookie or administrative Catalyst client.
     if (page === 'sample') {
       requireState(env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development'
         && env.ZC_SECURE?.toLowerCase() !== 'override', 403);
-      const html = renderTablet({ page, now: now() });
+      const html = renderTablet({ page, basePath: base, now: now(), refreshOnly });
       res.statusCode = 200;
       return res.end(html);
     }
@@ -377,8 +392,10 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     Object.freeze(app.config);
     // A standalone proof needs no visit. From Operations, its return
     // links must stay with the same visit as the rest of that tab.
-    const state = page === 'proof' && !returning ? null : await current(app, binding.operatorDigest, now);
-    const key = cookie(req);
+    const readCurrent = () => current(app, binding.operatorDigest, now, direct);
+    const state = page === 'proof' && !returning ? null : await readCurrent();
+    const key = cookie(req, cookieName);
+    if (refreshOnly) checkActor();
     if (returning) {
       // A phone deadline can precede visit expiry. Allow the same Start
       // revision to reach Prepare without reading a result or selecting a successor.
@@ -394,11 +411,11 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     });
     function checkActor() {
       checkProject(app, binding);
-      requireState(authenticated() && user.user_id === subject && cookie(req) === key
+      requireState(authenticated() && user.user_id === subject && cookie(req, cookieName) === key
         && env.X_ZOHO_CATALYST_ENVIRONMENT === 'Development' && env.ZC_SECURE?.toLowerCase() !== 'override', 403);
     }
     async function sameVisit() {
-      const latest = await current(app, binding.operatorDigest, now);
+      const latest = await readCurrent();
       if (resolveLead) checkActor();
       return latest.revision === state.revision && Boolean(latest.visit) === Boolean(state.visit);
     }
@@ -450,7 +467,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         // The old version is spent. A GET can reopen the same selection
         // only after independent approval of the corrected version.
         res.statusCode = 303;
-        res.setHeader('Location', BASE + returnPath('lead-saved', key, subject, state.revision));
+        res.setHeader('Location', base + returnPath('lead-saved', key, subject, state.revision));
         return res.end();
       }
       // The URL is a comparison value only. A second tab can replace the
@@ -461,14 +478,14 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         const leadRef = hash('lead-prepare:' + saved.proof);
         if (!resume) {
           res.statusCode = 303;
-          res.setHeader('Location', BASE + '/lead-prepare/' + leadRef);
+          res.setHeader('Location', base + '/lead-prepare/' + leadRef);
           return res.end();
         }
         requireState(resume[1] === leadRef, 409);
         result = { page: 'prepare', leadDefaults: saved.leadDefaults, leadUntil: saved.leadUntil,
           leadRef, proof: challenge(key, user.user_id, state, now()) + saved.proof };
       }
-      const html = renderTablet({ ...result, basePath: BASE, now: now(), visitRevision: state.revision, refreshOnly });
+      const html = renderTablet({ ...result, basePath: base, now: now(), visitRevision: state.revision, refreshOnly });
       res.statusCode = 200;
       return res.end(html);
     }
@@ -483,7 +500,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
           && await sameVisit() && state.visit.expiresAt > now(), 409);
         checkActor();
         res.statusCode = 303;
-        res.setHeader('Location', BASE + returnPath('request', key, subject, state.revision));
+        res.setHeader('Location', base + returnPath('request', key, subject, state.revision));
         return res.end();
       }
       if (page === 'lead-continue') {
@@ -507,13 +524,13 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         requireState(key && state.visit && HEX.test(values.proof), 409);
         const office = page === 'check-office';
         const review = page === 'take-review';
-        const linked = await linkedRequest(app, binding, state, readResult, now,
+        const linked = await linkedRequest(app, binding, state, readResult, findLink, now,
           { key, subject: user.user_id, ref: values.proof, office, review, inbox: !office && !review });
         requireState(linked.request, 409);
         if (review) requireState(values.proof === reviewChallenge(key, subject, linked), 409);
         if (office) requireState(values.proof === officeChallenge(key, user.user_id, linked, now), 409);
         const { scope, link } = linked;
-        const after = await current(app, binding.operatorDigest, now);
+        const after = await readCurrent();
         const at = now();
         requireState(after.revision === scope.revision && after.visit?.expiresAt > at && linked.linkedUntil > at, 409);
         if (review) {
@@ -530,7 +547,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         }
         // Reloading the result after a missing receipt cannot spend another check.
         res.statusCode = 303;
-        res.setHeader('Location', BASE + (office || review ? returnPath('operations', key, user.user_id, scope.revision)
+        res.setHeader('Location', base + (office || review ? returnPath('operations', key, user.user_id, scope.revision)
           : '/check-request/' + requestRef(key, user.user_id, scope, link)));
         return res.end();
       }
@@ -556,7 +573,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         } catch (error) {
           if (!refreshOnly || !(error instanceof Refusal) || error.message !== '400') throw error;
           res.statusCode = 400;
-          return res.end(renderVisitRecovery(400, false));
+          return res.end(renderVisitRecovery(400, false, mounted ? base : undefined));
         }
       }
       // An unreviewed Start cannot consult a saved Lead, even if one becomes
@@ -571,7 +588,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       let destination = visit ? 'request' : 'prepare';
       checkActor();
       try {
-        await save(app, binding, state, Object.freeze(row), now, insertVisit);
+        await save(app, binding, state, Object.freeze(row), readCurrent, insertVisit, refreshOnly ? checkActor : undefined);
         // Closing the tablet journal cannot confirm a phone Stop. Without
         // the owner, only a verified absence of the original link identifies
         // practice. A missing reader or ambiguous link leaves calls on hold.
@@ -594,8 +611,9 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
           } catch { /* Surface the unconfirmed phone state independently. */ }
         }
       }
+      if (refreshOnly) checkActor();
       res.statusCode = 303;
-      res.setHeader('Location', BASE + returnPath(destination, key, user.user_id, row.REVISION_KEY));
+      res.setHeader('Location', base + returnPath(destination, key, user.user_id, row.REVISION_KEY));
       return res.end();
     }
     if (refresh) requireState(key && state.visit && typeof readResult === 'function', 409);
@@ -614,13 +632,13 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     }
     let delivery = { status: 'held' };
     if (page === 'proof') {
+      const { readDevelopmentProof } = require('./development-delivery-proof');
       const proof = await readDevelopmentProof(app, binding, now);
       request = proof.request;
       delivery = proof.delivery;
       notice = await transportNotice(app, proof.operationKey, binding.operatorDigest, now);
     }
     const nonce = key || randomBytes(32).toString('hex');
-    if (!key && state) res.setHeader('Set-Cookie', COOKIE + '=' + nonce + '; Path=/; Secure; HttpOnly; SameSite=Strict');
     const ref = state?.visit && displayRef(nonce, user.user_id, state.revision);
     // A legacy bare URL, missing cookie or changed visit always returns a
     // neutral view. A stale screen may never select the latest business.
@@ -651,7 +669,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     if (show && state?.visit && ['request', 'operations', 'display'].includes(page)) {
       let selected = false;
       try {
-        const linked = await linkedRequest(app, binding, state, readResult, now,
+        const linked = await linkedRequest(app, binding, state, readResult, findLink, now,
           refresh && { key, subject: user.user_id, ref: refresh[1] },
           actor && page === 'request' && (!refreshOnly || state.source === 'selected') ? prepareOffer : undefined,
           refreshOnly ? () => { checkActor(); selected = true; } : undefined);
@@ -730,9 +748,9 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       prepare: returnPath('manage', nonce, user.user_id, state.revision),
       request: returnPath('request', nonce, user.user_id, state.revision),
       operations: returnPath('operations', nonce, user.user_id, state.revision),
-      proof: returnPath('proof', nonce, user.user_id, state.revision),
+      ...(!refreshOnly && { proof: returnPath('proof', nonce, user.user_id, state.revision) }),
     } : undefined;
-    const html = renderTablet({ page, basePath: BASE, now: renderedAt, visit: show ? state?.visit : null, reviewPath,
+    const html = renderTablet({ page, basePath: base, now: renderedAt, visit: show ? state?.visit : null, reviewPath,
       visitRevision: show ? state?.revision : undefined, previousRevision: show ? state?.previousRevision : undefined,
       closed: show ? state?.closed : undefined,
       displayRef: page === 'request' ? ref : undefined, visitPaths,
@@ -742,16 +760,18 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
       assignProof: ownsVisit && selector && page === 'request' && assignment === 'unassigned'
         ? assignmentRef(nonce, subject, selector) : undefined,
       hasReader: typeof readResult === 'function' });
+    if (refreshOnly) checkActor();
+    if (!key && state) res.setHeader('Set-Cookie', cookieName + '=' + nonce + '; Path=/; Secure; HttpOnly; SameSite=Strict');
     res.statusCode = 200;
     return res.end(html);
   } catch (error) {
     res.statusCode = error instanceof Refusal ? Number(error.message) : 503;
     if (res.statusCode === 422) return res.end('This company name needs a separate display name. No Lead was changed.');
-    if (hasLead && /^\/(?:server\/demo_operator\/)?lead-(?:review(?:\/[a-f0-9]{64})?|continue|prepare\/[a-f0-9]{64})$/.test(req.url)) {
+    if (hasLead && /^\/lead-(?:review(?:\/[a-f0-9]{64})?|continue|prepare\/[a-f0-9]{64})$/.test(path)) {
       return res.end('Lead not confirmed. Check the original Lead and any prior request before continuing.');
     }
     if (res.statusCode === 409 || res.statusCode === 503) {
-      const display = /^\/(?:server\/demo_operator\/)?display(?:\/|$)/.test(req.url);
+      const display = /^\/display(?:\/|$)/.test(path);
       return res.end(renderVisitRecovery(res.statusCode, display));
     }
     return res.end(({ 403: 'Private sign-in required.', 404: 'Unavailable.', 400: 'Check the visit details.',

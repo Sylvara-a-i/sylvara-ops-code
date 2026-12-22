@@ -69,6 +69,19 @@ function setup() {
   return state;
 }
 
+test('practice mount cannot become a direct operator through a supplied path or target', async () => {
+  const s = setup();
+  assert.equal((await s.visit('/server/demo_direct_operator/prepare')).statusCode, 404);
+  for (const target of ['demo_direct_operator', 'other']) {
+    s.binding.target = target;
+    for (const path of ['/prepare', '/server/demo_direct_operator/request', '/server/demo_operator/sample']) {
+      assert.equal((await s.visit(path)).statusCode, 404);
+    }
+  }
+  assert.deepEqual(s.scopes, []);
+  assert.deepEqual(s.queries, []);
+});
+
 test('private Development only, no administrator data access for invalid identities', async () => {
   for (const patch of [null, { is_confirmed: false }, { status: 'PENDING' }, { user_id: undefined },
     { email_id: 'other@example.invalid' }, { role_details: { role_name: 'App Administrator' } }]) {
@@ -1361,6 +1374,7 @@ test('only an unambiguous direct waiting record can indicate that a call arrived
   async function held(result, direct) {
     s.readResult = () => result;
     s.readResult.refreshOnly = direct;
+    s.readResult.matchesOperator = subject => subject === '10';
     s.readResult.requireCurrent = () => {};
     const page = await s.visit('/request');
     assert.match(page.body, /Request verification on hold/);

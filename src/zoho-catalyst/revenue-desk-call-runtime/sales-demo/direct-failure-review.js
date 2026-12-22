@@ -7,7 +7,7 @@ const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/secu
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 const { boundedInsert } = require('./catalyst-insert');
 const { check } = require('./ledger');
-const { EVENTS, hash, ID } = require('./visit-journal');
+const { DIRECT_EVENTS, hash, ID } = require('./visit-journal');
 
 // One operator may take ownership of the original failed QA handoff. This is
 // a separate journal observation, never a Mail permission or an office receipt.
@@ -40,8 +40,8 @@ function failureReview({ reader, keySecret, now, timeoutMs }, scope, link, origi
 
   async function read(signal) {
     current(signal);
-    const sql = "SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY = '" + operation + "' LIMIT 2";
-    const rows = unwrapRows(await bounded(() => reader.zcql().executeZCQLQuery(sql), timeoutMs), EVENTS);
+    const sql = "SELECT * FROM " + DIRECT_EVENTS + " WHERE OPERATION_KEY = '" + operation + "' LIMIT 2";
+    const rows = unwrapRows(await bounded(() => reader.zcql().executeZCQLQuery(sql), timeoutMs), DIRECT_EVENTS);
     const observed = current(signal);
     if (!rows.length) return null;
     const [stored] = rows;

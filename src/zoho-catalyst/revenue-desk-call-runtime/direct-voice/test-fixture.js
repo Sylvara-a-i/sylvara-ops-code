@@ -84,13 +84,14 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
   const reader = { config: Object.freeze({ projectId: '101', environment: 'Development' }),
     credential: { strictScope: true, getCurrentUser: () => 'user', getCurrentUserType: () => 'user' },
     zcql: () => ({ executeZCQLQuery(sql) {
+      assert.match(sql, / FROM DemoDirectVisitsV1 WHERE /);
       if (sql.startsWith('SELECT REVISION_KEY, CREATEDTIME')) {
         return [{ REVISION_KEY: state.head ?? revision, CREATEDTIME: new Date(base - 5).toISOString().replace('T', ' ').slice(0, -1) }];
       }
       if (sql.startsWith('SELECT ROWID, OPERATION_KEY')) {
         return sql.includes(' OR OPERATION_KEY') && state.assigned ? [start, state.assigned] : [start];
       }
-      if (sql.startsWith('SELECT * FROM DemoOperatorEventsV1 WHERE OPERATION_KEY')) {
+      if (sql.startsWith('SELECT * FROM DemoDirectVisitsV1 WHERE OPERATION_KEY')) {
         return state.assigned && sql.includes(state.assigned.OPERATION_KEY) ? [state.assigned] : [];
       }
       if (sql.startsWith('SELECT ROWID FROM')) return state.active ? [{ ROWID: '1' }] : [{ ROWID: '1' }, { ROWID: '3' }];
@@ -288,6 +289,7 @@ function pendingAssignment(f) {
 // reader. A worker cannot keep reading a private copy of its former head.
 function sharedJournal(rows) {
   return () => ({ executeZCQLQuery(sql) {
+    assert.match(sql, / FROM DemoDirectVisitsV1 WHERE /);
     if (sql.startsWith('SELECT REVISION_KEY, CREATEDTIME')) {
       return rows.filter(row => row.EVENT_KIND === 'visit').slice(-2).reverse().map(row => ({
         REVISION_KEY: row.REVISION_KEY,

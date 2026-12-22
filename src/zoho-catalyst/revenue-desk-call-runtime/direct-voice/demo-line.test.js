@@ -1,15 +1,17 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { randomBytes } = require('node:crypto');
 const test = require('node:test');
-const { createDemoLine, isVisitOwner } = require('./index');
+const { createDemoLine, createVisitControl, isVisitOwner } = require('./index');
+const { createOperatorClient } = require('./operator-link');
 const { createLiveLine } = require('./live-host');
 const { fixture, pendingAssignment, sharedJournal, NOW, disputed, finalNumber } = require('./test-fixture');
 const { hash } = require('../sales-demo/visit-journal');
 const { signingMaterial } = require('./wire-fixture');
 const { split } = require('./split-fixture');
 
-function consecutive() {
+function consecutive(withOperator = false) {
   const material = signingMaterial();
   const mounted = {};
   const entries = new Map();
@@ -29,7 +31,10 @@ function consecutive() {
     const pending = pendingAssignment(f);
     entries.set(pending.options.writer, pending.offline);
     const voice = worker.authority();
-    return { ...worker, pending, entry: { assignment: pending.options, voice }, live: worker.render() };
+    const entry = { assignment: pending.options, voice };
+    if (withOperator) entry.operatorLink = { url: 'https://authority.example.invalid/operator',
+      credential: randomBytes(32).toString('hex'), timeoutMs: 4000 };
+    return { ...worker, pending, entry, live: worker.render() };
   }
   const first = entry(a);
   const makeNext = (laterVisit = 40000, changes = {}) => entry(fixture('b', a.db,
@@ -40,10 +45,22 @@ function consecutive() {
   const line = mounted.line = open();
   const live = createLiveLine({ enabled: true, initial: first.live });
   const signal = () => AbortSignal.timeout(4000);
-  const link = worker => line.owner.assign(worker.entry.assignment.selector, signal());
+  function remote(worker, handle = request => mounted.line.operatorHandle(request)) {
+    const { url, credential, timeoutMs } = worker.entry.operatorLink;
+    const { release, now } = worker.settings;
+    const selector = Object.freeze({ ...worker.entry.assignment.selector });
+    const target = Object.freeze({ selector, url, release, credential });
+    return createOperatorClient({ enabled: true, now, timeoutMs, resolve: () => target },
+      { offline: true, async fetchImpl(address, init) {
+        const response = await handle(new Request(address, init));
+        return Object.defineProperty(response, 'url', { value: address });
+      } });
+  }
+  const owner = worker => withOperator ? remote(worker) : line.owner;
+  const link = worker => owner(worker).assign(worker.entry.assignment.selector, signal());
   const stop = worker => {
     if (worker === first && !rows.includes(close)) rows.push(close, second.f.start);
-    return line.owner.stop(worker.entry.assignment.selector, signal());
+    return owner(worker).stop(worker.entry.assignment.selector, signal());
   };
   const replace = (worker = second, host = line) => host.advance(first.entry.voice, worker.entry, signal());
   const update = (worker = second.live) => live.advance(first.live, worker, signal());
@@ -60,7 +77,7 @@ function consecutive() {
     assert.equal(await live.advance(oldLive, second.render(), signal()), 'selected');
     return live;
   }
-  return { first, second, signal, makeNext, open, line, live, link, stop, replace, update, reload };
+  return { first, second, signal, makeNext, open, line, live, link, stop, replace, update, reload, remote };
 }
 
 async function demonstration(worker, live, late, callerFirst = false) {
@@ -125,6 +142,7 @@ test('one demo number and project serve two exact signed visits without inheriti
   assert.equal(createDemoLine(), undefined);
   assert.equal(createLiveLine(), undefined);
   assert.equal(isVisitOwner(line.owner), true);
+  assert.equal(Object.hasOwn(line, 'operatorHandle'), false);
   assert.equal(await link(first), 'prepared');
   assert.equal(await replace(), 'held');
   assert.equal(await update(), 'held');
@@ -155,6 +173,55 @@ test('one demo number and project serve two exact signed visits without inheriti
   assert.equal((await second.f.read()).delivery.sylvaraObservedAt, second.state.at);
   assert.equal(second.f.count('request'), 2);
   assert.equal(second.f.count('notification'), 2);
+  assert.equal(await stop(second), 'restoration_pending');
+});
+
+test('a standalone operator can Link only the first Start, including when a successor cannot take the line', async () => {
+  const { first, second, remote, signal, open, link, stop, replace } = consecutive(true);
+  function standalone(worker) {
+    const { assignment, voice, operatorLink } = worker.entry;
+    const handle = createVisitControl({ enabled: true, assignment, voice, link: operatorLink }, worker.pending.offline);
+    return remote(worker, handle).assign(assignment.selector, signal());
+  }
+  assert.equal(await standalone(first), 'prepared');
+  assert.equal(await link(first), 'verified');
+  await first.dial();
+  assert.equal(await stop(first), 'restoration_pending');
+  assert.equal(await replace(), 'held');
+  assert.equal(await link(second), 'held');
+  assert.equal(await standalone(second), 'held');
+  assert.equal(await open(second.entry).owner.assign(second.pending.options.selector, signal()), 'held');
+  assert.equal(second.pending.inserts.length, 0);
+  assert.deepEqual(await second.pending.receipts(), [null, null]);
+});
+
+test('private operator handoff pins the receiver and reads back the same winner on a cold line', async () => {
+  const { first, second, line, live, signal, open, link, stop, replace, update, reload } = consecutive(true);
+  const { assignment, voice, operatorLink } = second.entry;
+  const change = overrides => ({ assignment, voice, operatorLink: { ...operatorLink, ...overrides } });
+  assert.equal(await link(first), 'prepared');
+  await demonstration(first, live);
+  assert.equal(await stop(first), 'restoration_pending');
+  assert.equal(await link(second), 'held');
+  for (const entry of [{ assignment, voice }, change({ url: operatorLink.url + '/other' }),
+    change({ credential: first.entry.operatorLink.credential }), change({ credential: first.settings.link.credential }),
+    change({ credential: second.settings.link.credential }), change({ url: second.settings.link.url })]) {
+    assert.equal(await line.advance(first.entry.voice, entry, signal()), 'held');
+  }
+  assert.equal(await replace(), 'selected');
+  const replica = open();
+  assert.equal(await replica.advance(first.entry.voice, change({ credential: randomBytes(32).toString('hex') }),
+    signal()), 'held');
+  assert.equal(await replace(second, replica), 'selected');
+  assert.equal(await stop(first), 'stop_unconfirmed');
+  assert.equal(await update(), 'held');
+  assert.equal(await link(second), 'prepared');
+  assert.equal(await update(), 'selected');
+  const restarted = await reload();
+  assert.equal(await link(second), 'verified');
+  assert.equal(second.pending.inserts.length, 1);
+  assert.equal(await stop(first), 'stop_unconfirmed');
+  assert.equal((await demonstration(second, restarted, first)).request.callbackNumber, disputed);
   assert.equal(await stop(second), 'restoration_pending');
 });
 

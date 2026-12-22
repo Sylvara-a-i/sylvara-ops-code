@@ -3,9 +3,10 @@
 const { isDeepStrictEqual: same, types } = require('node:util');
 const { bounded } = require('../launch-catch-handoff');
 const { bindDeliveryAudit } = require('../sales-demo/catalyst-effects');
-const { developmentSdkReady, insertOperatorOnce } = require('../sales-demo/catalyst-insert');
+const { developmentSdkReady, insertDirectVisitOnce } = require('../sales-demo/catalyst-insert');
 const { check } = require('../sales-demo/ledger');
-const { findLink, linkFor, persistLink, selectedStart, selectedVisit } = require('../sales-demo/tablet-binding');
+const { linkFor, directVisits } = require('../sales-demo/tablet-binding');
+const { findLink, persistLink, selectedStart, selectedVisit } = directVisits;
 const { createJournal } = require('./journal');
 const { deliveryVisit, createVisitGuard } = require('./visit');
 
@@ -40,7 +41,7 @@ function createDirectAssignment(options = {}, dependencies) {
     fields(dependencies, ['offline', 'insertAssignment']);
     check(dependencies.offline === true && typeof dependencies.insertAssignment === 'function');
   }
-  const insert = offline ? dependencies.insertAssignment : insertOperatorOnce;
+  const insert = offline ? dependencies.insertAssignment : insertDirectVisitOnce;
 
   function targets() {
     fields(options, names);

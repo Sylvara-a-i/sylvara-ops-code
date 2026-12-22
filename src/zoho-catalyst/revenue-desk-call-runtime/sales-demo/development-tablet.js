@@ -492,10 +492,18 @@ function sample() {
 
 // A separate one-way label prevents a journal key, action proof or display
 // link from becoming browser messaging data. Labels only select tabs to blank.
-function channelAttribute(name, revision) {
+function channelAttribute(name, revision, direct) {
   if (typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision)) return '';
-  const label = createHash('sha256').update('tablet-clear-only-v1:' + revision).digest('hex');
+  // The empty direct and practice journals share the operator's initial
+  // revision. Keep practice tabs on their original clear-only channel.
+  const prefix = direct ? 'tablet-direct-clear-only-v1:' : 'tablet-clear-only-v1:';
+  const label = createHash('sha256').update(prefix + revision).digest('hex');
   return ' data-' + name + '="' + label + '"';
+}
+
+function tabletBase(basePath) {
+  if (typeof basePath !== 'string' || !/^(?:\/[A-Za-z0-9_-]+)*\/?$/.test(basePath)) throw new Error('Tablet view unavailable.');
+  return basePath.replace(/\/$/, '');
 }
 
 // Authentication, record ownership and receipt verification belong to the
@@ -505,9 +513,9 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
   delivery, notice, setupMs, hangupAt, pendingHangupAt, assignment, linkedUntil, visitRevision, previousRevision,
   leadReview, leadDefaults, leadProof, leadUntil, leadRef, reviewPath, serviceChoices, now = Date.now() }) {
   const review = page === 'lead-review';
-  if (typeof basePath !== 'string' || !/^(?:\/[A-Za-z0-9_-]+)*\/?$/.test(basePath)
-    || (!Object.hasOwn(pages, page) && page !== 'display' && !review) || !instant(now)) throw new Error('Tablet view unavailable.');
-  const base = basePath.replace(/\/$/, '');
+  if ((refreshOnly && page === 'proof') || (!Object.hasOwn(pages, page) && page !== 'display' && !review)
+    || !instant(now)) throw new Error('Tablet view unavailable.');
+  const base = tabletBase(basePath);
   const display = page === 'display';
   function pageUrl(name) {
     if (visitPaths === undefined || name === 'sample') return base + '/' + name;
@@ -545,9 +553,9 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
     ? base + '/lead-prepare/' + leadRef : undefined) : recheck?.returnTo ?? assignmentUrl ?? manage ?? base + '/prepare';
   const interactive = active || page === 'prepare' || review;
   const stopped = !visit && closed === 'stopped' && ['prepare', 'operations', 'request'].includes(page);
-  const watch = (interactive || stopped) && !review ? channelAttribute('watch', visitRevision) : '';
+  const watch = (interactive || stopped) && !review ? channelAttribute('watch', visitRevision, refreshOnly) : '';
   const clear = watch && !display && (active || stopped) && previousRevision !== visitRevision
-    ? channelAttribute('clear', previousRevision) : '';
+    ? channelAttribute('clear', previousRevision, refreshOnly) : '';
   let body;
   if (review) {
     body = reviewLead(base, proof, leadReview, serviceChoices);
@@ -561,7 +569,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
       + (active ? `<div class="split">${configuration(visit, base, proof, end, pageUrl('request'), setupMs)}
           ${request ? deliveryPanel(delivery, now, { base, proof: officeProof, reviewProof, hangupAt }) : emptyRequest(assignment, true, pendingMs)}</div>`
         : `<section class="card"><h2>No active visit</h2><a href="${base}/prepare">Prepare a visit</a></section>`)
-      + `<div class="actions"><a href="${pageUrl('proof')}">Storage proof</a>Historical test only</div>`;
+      + (refreshOnly ? '' : `<div class="actions"><a href="${pageUrl('proof')}">Storage proof</a>Historical test only</div>`);
   } else if (page === 'prepare') {
     body = active ? introduction('Active setup', visit.companyName, 'Stop this visit before changing its details.' + routing)
       + configuration(visit, base, proof, end, pageUrl('request'))
@@ -610,8 +618,9 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
 
 // Only a rejected setup is known to precede every write. A lost POST
 // response must not offer a retry or reveal either business.
-function renderVisitRecovery(status, display) {
+function renderVisitRecovery(status, display, basePath) {
   const invalid = !display && status === 400;
+  const base = basePath === undefined ? '.' : tabletBase(basePath);
   const heading = invalid ? 'Check the setup' : status === 409 ? 'Visit changed' : 'State unconfirmed';
   const guidance = display ? 'Please return the iPad to the operator.'
     : invalid ? 'No visit started. Choose a residential plumbing scenario. '
@@ -623,7 +632,7 @@ function renderVisitRecovery(status, display) {
     <title>${heading} · Sylvara</title><style>${css}</style></head>
     <body class="closed"><main class="wrap"><section class="card"><h1>${heading}</h1>
     <p>${guidance}</p>
-    ${invalid ? '<a class="button" href="./prepare">Return to Prepare</a>' : ''}</section></main></body></html>`;
+    ${invalid ? '<a class="button" href="' + base + '/prepare">Return to Prepare</a>' : ''}</section></main></body></html>`;
 }
 
 module.exports = { renderTablet, renderVisitRecovery, tabletHeaders, validAliasProjection };

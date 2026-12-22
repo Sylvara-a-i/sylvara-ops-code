@@ -1,6 +1,6 @@
 {
   "name": "SylvaraOperator",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "homepage": "/__catalyst/auth/login",
   "login_redirect": "index.html"
 }

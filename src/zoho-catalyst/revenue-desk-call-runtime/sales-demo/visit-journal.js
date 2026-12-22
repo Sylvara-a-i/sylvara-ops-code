@@ -5,6 +5,9 @@ const { bounded } = require('../launch-catch-handoff');
 const { unwrapRows } = require('../functions/revenue_desk_call_gateway/lib/catalyst-store');
 
 const EVENTS = 'DemoOperatorEventsV1';
+// Practice and direct sessions can be open in the same browser. Each needs
+// its own head and unique predecessor keys, including the first Start.
+const DIRECT_EVENTS = 'DemoDirectVisitsV1';
 const TTL = 15 * 60 * 1000;
 const HEX = /^[a-f0-9]{64}$/;
 const ID = /^[1-9]\d{0,29}$/;
@@ -46,11 +49,12 @@ function visitRecord(row, operator, now) {
 
 // The two unique columns identify both sides of one transition. Reading
 // them directly also works after the line has moved to another business.
-async function visitTransition(app, operator, revision, now, timeoutMs) {
+async function visitTransition(app, operator, revision, now, timeoutMs, table = EVENTS) {
+  requireState(table === EVENTS || table === DIRECT_EVENTS);
   requireState(HEX.test(revision) && app.config.environment?.toLowerCase() === 'development');
   async function lookup(column) {
-    const sql = "SELECT * FROM DemoOperatorEventsV1 WHERE " + column + " = '" + revision + "' LIMIT 2";
-    const rows = unwrapRows(await bounded(() => app.zcql().executeZCQLQuery(sql), timeoutMs), EVENTS);
+    const sql = "SELECT * FROM " + table + " WHERE " + column + " = '" + revision + "' LIMIT 2";
+    const rows = unwrapRows(await bounded(() => app.zcql().executeZCQLQuery(sql), timeoutMs), table);
     if (!rows.length) return null;
     requireState(rows.length === 1 && rows[0][column] === revision);
     return visitRecord(rows[0], operator, now);
@@ -62,4 +66,4 @@ async function visitTransition(app, operator, revision, now, timeoutMs) {
   return { original, next };
 }
 
-module.exports = { EVENTS, TTL, HEX, ID, hash, Refusal, requireState, configuration, visitRecord, visitTransition };
+module.exports = { EVENTS, DIRECT_EVENTS, TTL, HEX, ID, hash, Refusal, requireState, configuration, visitRecord, visitTransition };

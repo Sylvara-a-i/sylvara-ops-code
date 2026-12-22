@@ -1,5 +1,8 @@
 # Direct demo delivery
 
+Use the [private direct visit operator](direct-operator.md) for the separate
+fictional visit journal, signed Link, manual review and Stop procedure.
+
 [`createDirectDelivery`](./direct-delivery.js) is a disabled-by-default private
 Development adapter. A trusted host supplies the selected company plan and
 the terminal call's original stored request. A webhook or tablet cannot select

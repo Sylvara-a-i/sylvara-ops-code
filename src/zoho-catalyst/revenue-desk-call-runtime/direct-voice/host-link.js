@@ -13,6 +13,13 @@ const maximum = 112 * 1024;
 const actions = new Set(['handoff', 'admission', 'accept', 'attach', 'ready', 'tool', 'reply', 'terminal', 'observe',
   'retire', 'stop']);
 const statuses = new Set(['ok', 'held', 'pending', 'ended', 'active', 'done', 'stop']);
+const live = new Map(Array.from(actions, action => [action, statuses]));
+// The private operator uses a separate URL and credential. Even a correctly
+// authenticated packet must belong to the listener's fixed role.
+const visits = new Map([
+  ['assignVisit', new Set(['prepared', 'verified', 'assignment_held'])],
+  ['stopVisit', new Set(['restoration_pending', 'stop_unconfirmed'])],
+]);
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const json = message => /^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(message.headers.get('content-type'));
 const object = value => value && Object.getPrototypeOf(value) === Object.prototype;
@@ -58,12 +65,12 @@ function link(options) {
 }
 
 /** A timeout or lost reply never permits another command. */
-function createHostClient(options, fetchImpl = globalThis.fetch) {
+function client(protocol, options, fetchImpl = globalThis.fetch) {
   const { url, release, authorization, clock, within } = link(options);
   check(typeof fetchImpl === 'function');
   return async function send(action, payload, external) {
     try {
-      check(arguments.length === 3 && actions.has(action) && object(payload));
+      check(arguments.length === 3 && protocol.has(action) && object(payload));
       return await within(external, async (signal, current) => {
         const requestId = randomUUID();
         const body = JSON.stringify({ version: 1, target: release, time: clock(), requestId, action, payload });
@@ -78,7 +85,7 @@ function createHostClient(options, fetchImpl = globalThis.fetch) {
           check(response.status === 200 && response.url === url && !response.redirected && json(response));
           const reply = parseUniqueJson(await readBody(response, 256, signal));
           exact(reply, ['version', 'requestId', 'status']);
-          check(reply.version === 1 && reply.requestId === requestId && statuses.has(reply.status));
+          check(reply.version === 1 && reply.requestId === requestId && protocol.get(action).has(reply.status));
           return reply.status;
         } finally {
           if (response.body && !response.body.locked) await response.body.cancel();
@@ -90,7 +97,7 @@ function createHostClient(options, fetchImpl = globalThis.fetch) {
 
 /** Authentication is transport-only. The release-bound dispatcher checks the
  * typed event, original session and durable ownership of each effect. */
-function createHostReceiver(options, dispatch) {
+function receiver(protocol, options, dispatch) {
   const { url, release, authorization, clock, timeoutMs, within } = link(options);
   check(typeof dispatch === 'function');
   const expected = Buffer.from(authorization);
@@ -105,15 +112,20 @@ function createHostReceiver(options, dispatch) {
         exact(packet, ['version', 'target', 'time', 'requestId', 'action', 'payload']);
         const { version, target, time, requestId, action, payload } = packet;
         check(version === 1 && target === release && typeof requestId === 'string' && uuid.test(requestId)
-          && actions.has(action) && object(payload) && Number.isSafeInteger(time) && time > 0
+          && protocol.has(action) && object(payload) && Number.isSafeInteger(time) && time > 0
           && Math.abs(clock() - time) <= timeoutMs);
         current();
         const status = await dispatch(action, payload, signal);
-        check(statuses.has(status));
+        check(protocol.get(action).has(status));
         return Response.json({ version, requestId, status }, { headers });
       });
     } catch { return new Response(null, { status: 403, headers }); }
   };
 }
 
-module.exports = { createHostClient, createHostReceiver };
+module.exports = {
+  createHostClient: (options, fetchImpl) => client(live, options, fetchImpl),
+  createHostReceiver: (options, dispatch) => receiver(live, options, dispatch),
+  createVisitSender: (options, fetchImpl) => client(visits, options, fetchImpl),
+  createVisitReceiver: (options, dispatch) => receiver(visits, options, dispatch),
+};
