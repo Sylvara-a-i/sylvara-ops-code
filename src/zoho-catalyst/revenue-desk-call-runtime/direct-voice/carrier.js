@@ -18,7 +18,16 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
   const { seal, read, batch, record, claim } = journal;
   const { permit } = guard;
   const keyOf = sid => 'call_' + seal('carrier', visit.review.account, sid);
-  const remaining = signal => expiresAt - guard.current(signal);
+  const greetingMs = noticeDurationMs + keypadWindowMs;
+  // Preserve the carrier ring buffer, screening deadline and response
+  // allowance. Do not spend a greeting or admission if even the earliest
+  // Dial would have no whole second left. Slow reads can change this result.
+  const setupMs = ringSeconds * 1000 + 5000 + 3000 + timeoutMs;
+  function dialSeconds(at, leadMs = 0) {
+    const seconds = Math.floor((expiresAt - at - leadMs - setupMs) / 1000);
+    check(seconds > 0);
+    return Math.min(maxCallSeconds, seconds);
+  }
 
   // Only the private Development authority requires a dedicated Job. Link
   // must remain possible before it starts, and a failed Job must never
@@ -73,12 +82,13 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
   // must neither create a reservation nor grant a subsequent admission.
   async function inspectSettlement(signal) {
     check(typeof readRunningSettlement === 'function');
+    dialSeconds(guard.current(signal), greetingMs);
     await guard.verify(signal);
     check(await original(true) === null);
     await requireSettlement(signal);
     await guard.verify(signal);
     check(await original(true) === null);
-    guard.current(signal);
+    dialSeconds(guard.current(signal), greetingMs);
   }
 
   const terminalEvents = ['ended', 'hangup', 'bridged', 'terminal'];
@@ -146,6 +156,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
 
   async function inbound(input, signal) {
     check(!Object.hasOwn(input, 'Digits'));
+    dialSeconds(guard.current(signal), greetingMs);
     const parentSid = input.CallSid;
     const callKey = keyOf(parentSid);
     const unclaimed = async () => {
@@ -156,14 +167,14 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     await requireSettlement(signal);
     check(await live(parentSid, null, signal, unclaimed));
     const offeredAt = await open(callKey, signal);
+    dialSeconds(offeredAt, greetingMs);
     check(await claim('parent', callKey, permit, signal));
     check(await claim('visit', permit, { parentSid, callKey, release, offeredAt }, signal));
-    await active(callKey, signal);
     // Anchor the minimum playback interval after the admission reads.
-    const at = guard.current(signal);
-    check(at + noticeDurationMs + keypadWindowMs < expiresAt);
+    const at = await active(callKey, signal);
+    dialSeconds(at, greetingMs);
     await record('notice', callKey, { at, revision: route.noticeVersion }, signal);
-    await active(callKey, signal);
+    dialSeconds(await active(callKey, signal), greetingMs);
     return twilio.play;
   }
 
@@ -202,25 +213,25 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
       await stop(callKey, signal);
       return won && disposition === 'declined' ? twilio.decline : hangup;
     }
+    // Refusal and the approved alternative never depend on time for AI.
+    dialSeconds(guard.current(signal));
     check(await live(parentSid, null, signal, () => active(callKey, signal)));
     const carrierLegRef = seal('leg', accountSid, parentSid);
     const consentReceiptRef = seal('consent', callKey, decision);
     const admissionKey = seal('admission', release, callKey, carrierLegRef, consentReceiptRef);
     const admission = { provider: 'twilio', callKey, carrierLegRef, consentReceiptRef, admissionKey };
     await requireSettlement(signal);
-    await active(callKey, signal);
+    dialSeconds(await active(callKey, signal));
     check(await effects.commit('admission', visitKey, admissionKey, null, admission, false, signal));
     await effects.verify('admission', visitKey, admissionKey, null, admission);
     const link = randomBytes(32).toString('hex');
     // The read-only terminal Job receives no project or signing settings.
     // Bind all approved carrier representations to this one dial in advance.
     const destinations = twilio.targets(link).map(to => seal('sip-target', to));
-    check(await claim('dial', callKey, { admission, link, destinations, at: await active(callKey, signal) }, signal));
-    await active(callKey, signal);
-    // Reserve the ten-second ring timeout, the carrier's five-second
-    // buffer, our response budget and the sideband screening deadline.
-    const available = Math.floor((remaining(signal) - 18000 - timeoutMs) / 1000);
-    return twilio.dial(link, Math.min(maxCallSeconds, available));
+    const dialAt = await active(callKey, signal);
+    dialSeconds(dialAt);
+    check(await claim('dial', callKey, { admission, link, destinations, at: dialAt }, signal));
+    return twilio.dial(link, dialSeconds(await active(callKey, signal)));
   }
 
   async function offeredChild(callKey, signal) {

@@ -208,10 +208,20 @@ its remaining execution time and its independently readable reservation.
 The operator can use **Check request service** for the running observation.
 Budget one additional scheduler read per explicit check of a reserved Job.
 The operator channel checks its existing Link, reservation, original release
-and absence of a caller. It returns only the result. The timestamp marks
-the operator server's response observation. A passed check cannot establish
-the installed build, time left, voice service, actual route or permission to
-call. The display and normal request refresh never start this lookup.
+and absence of a caller. It also withholds confirmation when the link cannot
+fit the notice, keypad step, Dial setup and even one whole second of audio.
+The timestamp marks the operator server's response observation. A passed
+check cannot establish the installed build, remaining Job time, voice
+service, actual route or permission to call. The display and normal request
+refresh never start this lookup.
+
+Keep enough time for the planned conversation, settlement and any receipt.
+The minimum link check only rules out an impossible Dial. Rehearse a
+short link and a scheduler read that crosses the cutoff. Expect an
+unconfirmed check, no new greeting if already too late and no admission
+when the affirmative choice is too late. Verify the alternative after a
+decline and confirm Stop separately. If an earlier write already occurred,
+preserve its claim and reconcile the original visit without redialing.
 
 The authority checks the same reservation, execution and scheduler policy
 before playing the greeting, admitting an affirmative keypad choice,
