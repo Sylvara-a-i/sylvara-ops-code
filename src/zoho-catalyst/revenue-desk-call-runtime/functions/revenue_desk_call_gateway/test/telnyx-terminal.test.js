@@ -10,7 +10,7 @@ const { officeReferences } = require('../lib/telnyx-office');
 const { takeOfficeDraft, dispatchOfficeDraft } = require('../lib/telnyx-terminal');
 const { createSafeConsoleLogger } = require('../lib/logging');
 const { queryClientReport, isClientCallDetails, isTelnyxDraftDetails, telnyxDraftSnapshot,
-  telnyxDraftCallbackRequests, telnyxDraftOfficeReceipts } = require('../lib/reporting');
+  telnyxDraftCallbackRequests, telnyxDraftOfficeReceipts, telnyxDraftRequestKinds } = require('../lib/reporting');
 const { projectRawUsageEvidence } = require('../lib/raw-usage-evidence');
 const { createCatalystStore, createTelnyxFinalStore } = require('../lib/catalyst-store');
 const { keyedDigest } = require('../lib/security');
@@ -28,7 +28,7 @@ const { parseOutboxRow, targetRow, readbackColumns } = require('../../../../reve
 const { createAnalyticsSyncService } = require('../../../../revenue-desk-analytics/functions/analytics_sync/lib/service');
 const { MemoryStore, serviceConfig, viewColumns } = require('../../../../revenue-desk-analytics/functions/analytics_sync/test/helpers');
 const { createTelnyxSettledSourceReader, createTelnyxFinalSourceReader, createTelnyxCrmProjectionReader,
-  createTelnyxPrivateDraftReader, createTelnyxPrivatePacketReader, takeTelnyxPacketSources } =
+  createTelnyxPrivateDraftReader, createTelnyxOutcomeReader, createTelnyxPrivatePacketReader, takeTelnyxPacketSources } =
   require('../../../../revenue-desk-analytics/tools/read-reconciled-free-test-input');
 const { isPreparedFreeTestDocument, pdfDocumentIdentity, preparePdfFromSource, prepareTelnyxPacketPdfs } =
   require('../../../../revenue-desk-analytics/tools/prepare-free-test-draft');
@@ -1837,6 +1837,7 @@ test('Telnyx private draft details require a fresh original result, never a copy
   assert.equal(isTelnyxDraftDetails(details, cohort.deployment, { ...cohort.finalResult, CALLS_CAPTURED: 2 }), false);
   const [row] = details.rows;
   const callbacks = telnyxDraftCallbackRequests(details, cohort.deployment, cohort.finalResult);
+  assert.equal(telnyxDraftRequestKinds(details, cohort.deployment, cohort.finalResult), null);
   assert.ok(Object.isFrozen(callbacks));
   assert.equal(callbacks[row.fact.CALL_KEY], true);
   assert.equal(telnyxDraftCallbackRequests(structuredClone(details), cohort.deployment, cohort.finalResult), null);
@@ -2696,6 +2697,104 @@ test('signed request kind separates new work from follow-up in Analytics, CRM an
   assert.equal(result.status, 'PrivateDraftHeld');
   assert.match(result.html, /Potential new-job calls not yet grouped: 3/);
   assert.equal(f.rows('NOTIFICATION_TABLE').length, 0);
+});
+
+test('restored pilot outcomes keep signed request kinds private and separate callback proof from recovered work', async () => {
+  const { f, connect, restoration, cutoff } = pilotFixture();
+  for (const i of [1, 2, 3]) {
+    await f.admit(i);
+    f.clock.value += 1000;
+    await connect(i);
+    await f.run(i);
+    if (i === 3) {
+      const spam = dispositionInput(f, i, { shared: { outcome: 'spam', officeFollowUp: 'none' } });
+      await intakeService(f, spam).recordDisposition();
+    } else {
+      const kind = i === 1 ? 'new_service_request' : 'existing_job_follow_up';
+      await intakeService(f, intentInput(f, i, kind, { customerType: 'existing' })).recordIntake();
+    }
+  }
+  f.clock.value = Date.parse(f.deployment.EXPIRES_AT);
+  await cutoff().checkAutomaticCutoff();
+  const sources = await closedSources(f, [3, 1, 2]);
+  const { draft, review, reads, batch } = await importFinal(f, sources, await sources.service.prepareFinalSources());
+  const inventory = { ...sources.input, automaticRestoration: restoration };
+  const verified = await review({ automaticRestoration: restoration }).reconcileFinalSources();
+  const { finalReadbackDigest } = verified;
+  const { cohort, details } = telnyxDraftSnapshot(verified, finalReadbackDigest, draft.now());
+  const { deployment, finalResult } = cohort;
+  const kinds = telnyxDraftRequestKinds(details, deployment, finalResult);
+  const lookup = outcome => cohort.calls.find(fact => fact.OUTCOME === outcome).CALL_KEY;
+  const demand = lookup('potential_job'), existing = lookup('existing_customer'), spam = lookup('spam');
+  assert.ok(Object.isFrozen(kinds));
+  assert.deepEqual({ ...kinds }, { [demand]: 'new_service_request', [existing]: 'existing_job_follow_up', [spam]: 'unknown' });
+  assert.equal(telnyxDraftRequestKinds(structuredClone(details), deployment, finalResult), null);
+  assert.equal(telnyxDraftRequestKinds(details, { ...deployment, CLIENT_KEY: id('other') }, finalResult), null);
+  assert.equal(telnyxDraftRequestKinds(details, deployment, { ...finalResult, CALLS_CAPTURED: 2 }), null);
+  assert.doesNotMatch(JSON.stringify([verified, cohort, details, reads.data]),
+    /requestKindsByKey|requestKind|new_service_request|existing_job_follow_up/);
+  const reviewedAt = new Date(draft.now()).toISOString();
+  const calls = [existing, spam, demand].map(callKey => ({ callKey, sourceVersion: 3,
+    kind: callKey === demand ? 'new_request' : callKey === existing ? 'existing_update' : 'spam',
+    intentReference: id('intent-' + callKey), requestKind: kinds[callKey], callbackRequested: callKey !== spam,
+    groupKey: callKey === demand ? id('new-work') : null }));
+  const evidence = { status: 'reviewed', reviewedAt, reviewerReference: id('outcome-reviewer'), calls, confirmations: [],
+    rowsets: Object.fromEntries(Object.entries(reads.data).map(([type, rows]) => [type, readbackRowsetDigest(type, rows)])) };
+  const unchanged = () => structuredClone([f.host.store.rows, batch.store.rows, batch.store.checkpoints, batch.submissions]);
+  const before = unchanged();
+  let readsMade = 0;
+  const reviewDigest = () => sha256(canonicalJson({ purpose: 'private-call-outcomes-v1', review: evidence }));
+  const compose = (changes = {}) => createTelnyxOutcomeReader({ ...draft, inventory, finalReadbackDigest,
+    reviewDigest: reviewDigest(),
+    readOutcomes: async options => {
+      assert.deepEqual(Object.keys(options), ['signal']);
+      readsMade++;
+      return { bindingVerified: true, historyComplete: true, observedAt: draft.now(), review: evidence };
+    }, ...changes });
+  async function run(changes) {
+    const budget = packetBudget();
+    try { return await compose(changes)({ budget }); }
+    finally { budget.close(); }
+  }
+  assert.throws(() => compose({ inventory: sources.input }), draftHeld);
+  const { requestKindRequired, ...legacy } = inventory.binding;
+  assert.throws(() => compose({ inventory: { ...inventory, binding: legacy } }), draftHeld);
+  assert.throws(() => compose({ pdfRenderer: null }), draftHeld);
+  assert.throws(() => compose({ readOutcomes: draft.crm.readDeal }), draftHeld);
+  await assert.rejects(run({ finalReadbackDigest: id('foreign') }), draftHeld);
+  await assert.rejects(run({ inventory: { ...inventory, automaticRestoration: {
+    ...restoration, readRestoration: () => [] } } }), draftHeld);
+  assert.equal(readsMade, 0);
+  const result = await run();
+  assert.deepEqual(result, { status: 'PrivateOutcomesHeld', totals: { capturedCalls: 3, spamCalls: 1,
+    staffTestCalls: 0, unsuitableCalls: 0, existingUpdates: 1, repeatCalls: 0, unclassifiedCalls: 0,
+    qualifiedOpportunities: 1, callbackRequests: 2, completedCallbacks: null, completedFollowUps: null,
+    confirmedBookings: null, recoveredJobs: null, invoiced: null, collected: null } });
+  assert.throws(() => takeTelnyxPacketSources(result), draftHeld);
+  for (const [index, change] of [[2, { requestKind: 'existing_job_follow_up', kind: 'existing_update', groupKey: null }],
+    [1, { requestKind: 'new_service_request' }], [0, { callbackRequested: false }]]) {
+    const prior = calls[index];
+    calls[index] = { ...prior, ...change };
+    await assert.rejects(run(), draftHeld);
+    calls[index] = prior;
+  }
+  const completion = { recordKey: id('record'), evidenceReference: id('confirmation'), callKey: existing,
+    kind: 'callback_completed', status: 'confirmed', source: 'customer_crm', revision: 1, previous: null, observedAt: reviewedAt };
+  evidence.confirmations.push(completion);
+  const confirmed = await run();
+  assert.deepEqual(confirmed.totals, { ...result.totals, completedCallbacks: 1, completedFollowUps: 1 });
+  completion.kind = 'attributed_job_completed';
+  await assert.rejects(run(), draftHeld);
+  Object.assign(completion, { kind: 'collected', callKey: demand, source: 'customer_ledger',
+    amountMinorUnits: 1200, currency: 'USD' });
+  await assert.rejects(run(), draftHeld);
+  let grants = 0;
+  const readFinancialPermission = async () => ({ approved: ++grants === 1, bindingVerified: true,
+    authorizerReference: id('finance'), purpose: 'private_financial_outcomes', reviewDigest: reviewDigest(),
+    observedAt: draft.now(), expiresAt: draft.now() + 1000 });
+  await assert.rejects(run({ readFinancialPermission }), draftHeld);
+  assert.equal(grants, 2);
+  assert.deepEqual(unchanged(), before);
 });
 
 test('signed request kind is fixed by the original activation and cannot upgrade a legacy receipt', async () => {

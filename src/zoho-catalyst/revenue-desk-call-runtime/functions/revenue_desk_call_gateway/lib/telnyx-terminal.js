@@ -1856,6 +1856,7 @@ function createTerminalReader(input, runtime) {
     // Capture the signed choice before facts are sorted for export. The call
     // key joins it to the private draft without adding a column to Analytics.
     const callbackRequestsByKey = Object.create(null);
+    const requestKindsByKey = requestKindRequired ? Object.create(null) : null;
     const officeByKey = Object.create(null);
     const facts = before.rows.map(row => {
       const canonical = stored(row.CANONICAL_CALL_JSON);
@@ -1863,6 +1864,9 @@ function createTerminalReader(input, runtime) {
       requireEvidence(!Object.hasOwn(callbackRequestsByKey, fact.CALL_KEY)
         && (canonical.callbackRequested !== true || fact.OFFICE_FOLLOW_UP_REQUIRED === true));
       callbackRequestsByKey[fact.CALL_KEY] = canonical.callbackRequested;
+      // A signed no-request disposition has no intake kind. Preserve that
+      // uncertainty without manufacturing intent for historical activations.
+      if (requestKindsByKey) requestKindsByKey[fact.CALL_KEY] = canonical.noRequest ? 'unknown' : canonical.requestKind;
       // The journal uses a physical call key. Join before sorting the
       // exported facts, keeping the evidence out of the Analytics rows.
       if (verifiedOffice.has(row.CALL_KEY)) {
@@ -1941,6 +1945,7 @@ function createTerminalReader(input, runtime) {
         finalReadbackDigest: seal('final-source-readback', expectedFinal, history.fullHistoryDigest, crmDigest) });
       privateCohorts.set(verified, Object.freeze({ partition, started, finished, finalResult,
         fullHistoryDigest: history.fullHistoryDigest, deployment: Object.freeze(deployment),
+        requestKindsByKey: requestKindsByKey && Object.freeze(requestKindsByKey),
         callbackRequestsByKey: Object.freeze(callbackRequestsByKey), officeByKey: Object.freeze(officeByKey),
         calls: Object.freeze(facts.map(fact => Object.freeze(fact))) }));
       return verified;
