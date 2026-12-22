@@ -196,4 +196,80 @@ function createInvoicePostingReview({ db, scope, mapping, now, maxAgeMs, initial
   };
 }
 
-module.exports = { createInvoicePostingReview };
+// A source identifier belongs to a provider account and a record type.
+// References to the same payment on the other side of a sync are expected.
+function reserveEvidence(used, { billing, books, processor, initial }) {
+  function claim(provider, source, kind, key) {
+    const identity = JSON.stringify([provider, source.accountKey, kind, key]);
+    if (used.has(identity)) return false;
+    used.add(identity);
+    return true;
+  }
+  for (const [provider, source] of [['billing', billing], ['books', books]]) {
+    if (!claim(provider, source, 'customer', source.customerKey)
+      || !claim(provider, source, 'payment', source.payments[0].paymentKey)
+      || !claim(provider, source, 'invoice', source.invoices[0].invoiceKey)
+      || !source.voided.every(row => claim(provider, source, 'invoice', row.invoiceKey))) return false;
+  }
+  return claim('billing', billing, 'subscription', billing.invoices[0].subscriptionKey)
+    && (!initial || claim('billing', billing, 'dispatch', initial.dispatches[0].messageKey))
+    && claim('books', books, 'posting', books.postings[0].postingKey)
+    && claim('processor', processor, 'customer', processor.customerKey)
+    && claim('processor', processor, 'capture', processor.charges[0].chargeKey);
+}
+
+/**
+ * Review one existing monthly invoice per fixed Development company together.
+ * A partial match has no count. This comparison creates no durable claims.
+ */
+function createCompanyInvoiceReview({ db, companies, now, maxAgeMs }) {
+  // Each underlying ledger comparison has its own read transaction. Compare
+  // both local writes and commits from other connections on the same handle.
+  const version = db.prepare('SELECT total_changes() AS localWrites, data_version AS externalWrites, '
+    + 'query_only AS readOnly FROM pragma_data_version, pragma_query_only');
+  if (version.get().readOnly !== 1 || !Array.isArray(companies) || companies.length < 2) {
+    throw new TypeError('Read-only ledger and fixed companies required');
+  }
+  const reviewers = new Map();
+  const accounts = new Set();
+  for (const { scope, mapping, initialRecipientKey } of companies) {
+    const review = createInvoicePostingReview({ db, scope, mapping, initialRecipientKey, now, maxAgeMs });
+    if (reviewers.has(scope.clientId) || accounts.has(scope.crmAccountId)) {
+      throw new TypeError('Distinct Development companies required');
+    }
+    reviewers.set(scope.clientId, review);
+    accounts.add(scope.crmAccountId);
+  }
+  const count = reviewers.size;
+
+  return function reviewCompanies(packets) {
+    try {
+      if (!Array.isArray(packets) || packets.length !== count) return held('company_set_incomplete');
+      const before = version.get();
+      if (!before.readOnly || db.isTransaction) return held('ledger_changed');
+      const snapshot = structuredClone(packets);
+      const pending = new Map(reviewers);
+      const used = new Set();
+      const started = now();
+      let oldest = started;
+      for (const packet of snapshot) {
+        const client = packet?.evidence?.scope?.clientId;
+        const review = pending.get(client);
+        if (!review || !exact(packet, ['batch', 'evidence'])) return held('company_set_incomplete');
+        pending.delete(client);
+        const result = review(packet.batch, packet.evidence);
+        if (result.evidenceStatus !== 'synthetic_match') return result;
+        if (!reserveEvidence(used, packet.evidence)) return held('evidence_reused');
+        oldest = Math.min(oldest, packet.batch.observedAtMs);
+      }
+      const finished = now();
+      if (!timestamp(started) || !timestamp(finished) || finished < started || finished - oldest > maxAgeMs
+        || !same(snapshot, packets)) return held('independent_readback');
+      if (db.isTransaction || !same(before, version.get())) return held('ledger_changed');
+      return Object.freeze({ ...disabled, evidenceStatus: 'synthetic_match', invoiceReview: 'pending',
+        companyCount: count, invoiceCount: count, chargeCount: count, postingCount: count });
+    } catch { return held('review_unavailable'); }
+  };
+}
+
+module.exports = { createInvoicePostingReview, createCompanyInvoiceReview };
