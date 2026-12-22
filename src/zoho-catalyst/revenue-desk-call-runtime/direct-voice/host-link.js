@@ -10,7 +10,8 @@ const { HEX } = require('../sales-demo/visit-journal');
 const { readBody } = require('./http-body');
 
 const maximum = 112 * 1024;
-const actions = new Set(['handoff', 'admission', 'accept', 'attach', 'ready', 'tool', 'reply', 'terminal', 'observe', 'stop']);
+const actions = new Set(['handoff', 'admission', 'accept', 'attach', 'ready', 'tool', 'reply', 'terminal', 'observe',
+  'retire', 'stop']);
 const statuses = new Set(['ok', 'held', 'pending', 'ended', 'active', 'done', 'stop']);
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const json = message => /^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(message.headers.get('content-type'));

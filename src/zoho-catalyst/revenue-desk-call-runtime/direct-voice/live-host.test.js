@@ -54,6 +54,7 @@ test('one Live owner survives a cold Catalyst process on every event and cannot 
   assert.equal(await run('ready', identity), 'held');
   assert.equal(await run('attach', identity), 'held');
   assert.equal(await run('stop', { ...identity, instance: actions[3].payload.instance }), 'held');
+  assert.equal(await run('retire', { ...identity, instance: actions[3].payload.instance }), 'held');
   assert.equal(await run('reply', { ...identity, sessionId: 'live_other' }), 'held');
   assert.equal(await run('stop', { ...identity, destination: 'other' }), 'held');
   assert.equal(await run('dispatch', identity), 'held');
@@ -77,6 +78,11 @@ test('one Live owner survives a cold Catalyst process on every event and cannot 
   await carrier('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
   assert.equal(await run('observe', { ...identity, overdue: false }), 'done');
   assert.equal(state.messages.length + f.count('request'), 0);
+  // A deployment can stop the socket process between bilateral closure
+  // and settlement. It cannot revoke an independently closed request.
+  const beforeShutdown = actions.length;
+  assert.equal(await live.shutdown(), 'reconciliation_pending');
+  assert.equal(actions.slice(beforeShutdown).some(row => row.action === 'stop'), false);
   const reconcile = createVisitReconciler(authority(), f.sender());
   assert.equal(reconcile.arm, undefined);
   assert.deepEqual(await reconcile.afterDisconnect(), { request: 'stored', delivery: 'accepted' });
@@ -210,6 +216,92 @@ test('a cold operator Stop contains the original carrier and the separate Live w
   assert.equal(await authority().settle(), 'held');
   assert.equal(await f.read(), null);
   assert.equal(state.messages.length, 0);
+});
+
+test('shutdown of an idle replica cannot end another worker or reopen its own ingress', async () => {
+  const { state, render, dial, incoming, screen, actions } = split();
+  const active = render();
+  const idle = render();
+  await dial();
+  await incoming(active);
+  assert.equal(await idle.shutdown(), 'no_local_session');
+  const before = actions.length;
+  assert.equal((await incoming(idle)).status, 204);
+  assert.equal(actions.length, before);
+  await screen();
+  assert.deepEqual(state.end, []);
+  assert.equal(await active.shutdown(), 'restoration_pending');
+});
+
+test('shutdown waits for the admission winner and halts the exact startup or active call only once', async () => {
+  for (const step of ['admission', 'accept', 'attach', 'active', 'lost_stop']) {
+    const { state, render, incoming, dial, screen, actions, authority } = split();
+    const live = render();
+    await dial();
+    let shutdown;
+    state.afterControl = action => {
+      if (action === step) shutdown = live.shutdown();
+    };
+    if (step === 'lost_stop') state.lostAction = 'stop';
+    await incoming(live);
+    if (step === 'active' || step === 'lost_stop') {
+      await screen();
+      shutdown = live.shutdown();
+    }
+    assert.ok(shutdown, step);
+    assert.equal(live.shutdown(), shutdown);
+    assert.equal(await shutdown, step === 'lost_stop' ? 'stop_unconfirmed' : 'restoration_pending');
+    assert.equal(actions.filter(row => row.action === 'stop').length, 1);
+    assert.deepEqual(state.end, [parent]);
+    const commands = state.requests.map(row => row.path.split('/').at(-1));
+    assert.deepEqual(commands, ['admission', 'accept'].includes(step) ? [] : ['accept', 'hangup'], step);
+    assert.equal(await authority().settle(), 'held');
+    assert.equal(state.messages.length, 0);
+  }
+});
+
+test('shutdown preserves an already queued close and a closed visit with a lost control reply', async () => {
+  for (const loss of ['none', 'terminal', 'retire']) {
+    const { f, state, render, incoming, dial, screen, actions, authority } = split();
+    const live = render();
+    await dial();
+    await incoming(live);
+    await screen();
+    state.at += 3000;
+    assert.equal(await f.tool(1, false, { callback_number: disputed, callback_confirmed: false }), 'received');
+    state.at += 7000;
+    assert.equal(await f.tool(2, true), 'received');
+    state.at += 10000;
+    await f.hangup();
+    state.lostAction = loss;
+    const queued = f.close();
+    const shutdown = live.shutdown();
+    assert.equal(await queued, loss === 'terminal' ? 'hold' : 'closed');
+    assert.equal(await shutdown, loss === 'retire' ? 'stop_unconfirmed' : 'reconciliation_pending');
+    assert.deepEqual(actions.filter(row => ['stop', 'retire'].includes(row.action))
+      .map(row => row.action), ['retire']);
+    assert.equal(state.requests.length, 1);
+    assert.deepEqual(state.end, []);
+    assert.equal(await authority().settle(), 'stored');
+    assert.equal(await f.dispatch(), 'accepted');
+    assert.equal(await f.dispatch(), 'replay');
+    assert.equal(state.messages.length, 1);
+  }
+});
+
+test('shutdown cannot infer carrier closure from a final Live event alone', async () => {
+  const { f, state, render, incoming, dial, screen, actions, authority } = split();
+  const live = render();
+  await dial();
+  await incoming(live);
+  await screen();
+  state.at += 20000;
+  assert.equal(await f.close(), 'closed');
+  assert.equal(await live.shutdown(), 'restoration_pending');
+  assert.deepEqual(state.end, [parent]);
+  assert.equal(state.requests.length, 1);
+  assert.equal(actions.filter(row => row.action === 'retire').length, 1);
+  assert.equal(await authority().settle(), 'held');
 });
 
 test('a cancelled or stale startup never spends a late accept and a cold Stop wins over admission', async () => {

@@ -149,6 +149,24 @@ methods, the Catalyst control receiver and the original worker references.
 If a step fails, withhold the call, isolate the affected release and reconcile
 the recorded selection. Never reset a consumed worker or reissue its effects.
 
+## Live worker shutdown
+
+Wire the private server's [termination handler](https://render.com/docs/websocket#handling-instance-shutdown)
+to close HTTP ingress and await `line.shutdown()` on each serving Live line.
+For a standalone Live worker use its own `shutdown()`. Keep these methods off
+every route. Do not force an early process exit. Allow the bounded ownership,
+control and disconnect operations to finish inside the host shutdown window.
+Verify shutdown on the exact host before approving a call.
+
+Shutdown closes local admission and replacement immediately. A worker that
+owns an unfinished call attempts containment once. An idle replica reports
+`no_local_session` and cannot speak for the owner. When the authority has
+already confirmed both ends, `reconciliation_pending` leaves the original
+request available to its approved Job. The operator's intentional Stop
+still vetoes new effects. Verify both legs, restoration and any pending
+request separately. Keep independent carrier controls for an abrupt loss
+of the host, a missed termination signal or an uncertain result.
+
 ## Qualification before activation
 
 Use isolated internal participants and separately scoped permission for each

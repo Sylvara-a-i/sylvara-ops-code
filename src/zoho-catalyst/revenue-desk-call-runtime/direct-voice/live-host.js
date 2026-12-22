@@ -45,7 +45,9 @@ function createLiveHost(options = {}, keys, dependencies) {
   }
   const transport = dependencies ? dependencies.transport : createOpenAITransport(keys);
   const send = createHostClient({ ...options.link, release, now, timeoutMs }, dependencies?.fetchImpl);
-  let owner, connection, stopping, cancelWatch;
+  const admissions = new Set();
+  let owner, connection, stopping, cancelWatch, shutdownResult;
+  let completed = false;
   let stopped = false;
   let last = 0;
 
@@ -68,6 +70,39 @@ function createLiveHost(options = {}, keys, dependencies) {
       return state === 'stop' ? 'restoration_pending' : 'stop_unconfirmed';
     });
     return stopping;
+  }
+
+  function observe(overdue) {
+    return send('observe', { ...owner, overdue }, AbortSignal.timeout(timeoutMs));
+  }
+
+  // A process exit has no authority to withdraw a fully closed visit. Wait
+  // for an outstanding ownership decision before containing the winning
+  // session, even when the HTTP request has already disconnected.
+  async function retire() {
+    cancelWatch?.();
+    const close = connection?.pendingClose();
+    if (close && !completed && !stopping) {
+      // This worker already owns its sole session. Finish only the events
+      // received before its final frame, subject to the usual permissions.
+      try { await bounded(() => close, timeoutMs); } catch { return stop(); }
+    }
+    stopped = true;
+    if (!owner) await Promise.all(admissions);
+    if (!owner) return 'no_local_session';
+    if (stopping) return stopping;
+    if (completed) return 'reconciliation_pending';
+    if (!close) return stop();
+    // Losing this response must never turn closure into operator withdrawal.
+    const result = await send('retire', owner, AbortSignal.timeout(timeoutMs));
+    if (stopping) return stopping;
+    if (result === 'done') return 'reconciliation_pending';
+    return result === 'stop' ? 'restoration_pending' : 'stop_unconfirmed';
+  }
+
+  function shutdown() {
+    shutdownResult ??= retire();
+    return shutdownResult;
   }
 
   function callbacks(identity, notAfter) {
@@ -120,8 +155,11 @@ function createLiveHost(options = {}, keys, dependencies) {
       check(verified && !deadline.aborted && !owner);
       const signed = Object.fromEntries(['content-type', 'webhook-id', 'webhook-signature', 'webhook-timestamp']
         .map(name => [name, headers.get(name)]));
-      const result = await send('admission', { instance, headers: signed, body: rawBody.toString('base64'),
+      const admission = send('admission', { instance, headers: signed, body: rawBody.toString('base64'),
         policyDigest: approved }, deadline);
+      admissions.add(admission);
+      const result = await admission;
+      admissions.delete(admission);
       if (result === 'pending' && !owner && !stopped) return 'pending';
       if (result !== 'ok' || owner) return 'held';
       owner = Object.freeze({ instance, sessionId: verified.sessionId });
@@ -131,8 +169,7 @@ function createLiveHost(options = {}, keys, dependencies) {
       check(await bounded(() => connection.accept(deadline), remaining) === 'attached');
       check(current() < notAfter && !deadline.aborted);
       cancelWatch = watchSession({ began, started, now, timeoutMs, maxCallSeconds, expiresAt, stop,
-        inspect: overdue => send('observe', { ...owner, overdue }, AbortSignal.timeout(timeoutMs)),
-        done: () => { cancelWatch = undefined; } });
+        inspect: observe, done: () => { completed = true; cancelWatch = undefined; } });
       return 'attached';
     } catch {
       // A duplicate, failed verification or unknown match cannot stop the
@@ -142,7 +179,8 @@ function createLiveHost(options = {}, keys, dependencies) {
     }
   }
 
-  const worker = Object.freeze({ handle: createWebhooks({ base, incoming, stopped: () => stopped, timeoutMs }), stop });
+  const handle = createWebhooks({ base, incoming, stopped: () => stopped, timeoutMs });
+  const worker = Object.freeze({ handle, stop, shutdown });
   workers.set(worker, Object.freeze({ base, project, release, authority: options.link.url, verifier,
     async ready(previous, signal) {
       current();
@@ -162,9 +200,14 @@ function createLiveLine(options = {}) {
   exact(options, ['enabled', 'initial']);
   let current = options.initial;
   check(workers.has(current));
+  let closing;
+  function shutdown() {
+    closing ??= current.shutdown();
+    return closing;
+  }
   async function advance(expected, next, signal) {
     try {
-      check(arguments.length === 3 && current === expected && signal instanceof AbortSignal);
+      check(!closing && arguments.length === 3 && current === expected && signal instanceof AbortSignal);
       signal.throwIfAborted();
       const previous = workers.get(current);
       const target = workers.get(next);
@@ -172,12 +215,12 @@ function createLiveLine(options = {}) {
         && previous.base === target.base && previous.project === target.project
         && previous.authority === target.authority && previous.verifier === target.verifier);
       await target.ready(previous.release, signal);
-      check(!signal.aborted && current === expected);
+      check(!closing && !signal.aborted && current === expected);
       current = next;
       return 'selected';
     } catch { return 'held'; }
   }
-  return Object.freeze({ advance, handle: request => current.handle(request) });
+  return Object.freeze({ advance, shutdown, handle: request => current.handle(request) });
 }
 
 module.exports = { createLiveHost, createLiveLine };
