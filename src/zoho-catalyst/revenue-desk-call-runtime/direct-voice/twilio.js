@@ -1,0 +1,122 @@
+'use strict';
+
+const { createHmac, timingSafeEqual } = require('node:crypto');
+const { check } = require('../sales-demo/ledger');
+const { line } = require('../sales-demo/evidence');
+
+const account = /^AC[a-fA-F0-9]{32}$/;
+const call = /^CA[a-fA-F0-9]{32}$/;
+const routes = ['inbound', 'notice', 'choice', 'leg', 'screen', 'exit', 'closed'];
+const xml = value => '<Response>' + value + '</Response>';
+const hangup = xml('<Hangup/>');
+
+// Twilio signs the public URL and *all* decoded POST fields, even ones that
+// we do not consume. Never reconstruct the URL from forwarding headers.
+function verifyPost(request, url, authToken) {
+  const { method, headers, rawBody } = request;
+  check(method === 'POST' && request.url === url && headers instanceof Headers
+    && /^application\/x-www-form-urlencoded(?:\s*;\s*charset=utf-8)?$/i.test(headers.get('content-type'))
+    && Buffer.isBuffer(rawBody) && rawBody.length > 0 && rawBody.length <= 16384);
+  const signature = headers.get('x-twilio-signature');
+  check(typeof signature === 'string' && /^[A-Za-z0-9+/]{27}=$/.test(signature));
+  const fields = Object.create(null);
+  const names = new Set();
+  const data = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(rawBody);
+  const decode = x => decodeURIComponent(x.replace(/\+/g, ' '));
+  for (const pair of data.split('&')) {
+    const split = pair.indexOf('=');
+    check(split > 0 && names.size < 128);
+    const key = decode(pair.slice(0, split));
+    const value = decode(pair.slice(split + 1));
+    check(/^[A-Za-z][A-Za-z0-9_.-]{0,95}$/.test(key) && !names.has(key.toLowerCase())
+      && !/[\p{Cc}\p{Cf}]/u.test(value));
+    names.add(key.toLowerCase());
+    fields[key] = value;
+  }
+  const mac = createHmac('sha1', authToken).update(url);
+  for (const key of Object.keys(fields).sort()) mac.update(key).update(fields[key]);
+  check(timingSafeEqual(Buffer.from(signature), Buffer.from(mac.digest('base64'))));
+  return fields;
+}
+
+function mediaUrl(value) {
+  const url = new URL(line(value, 512));
+  check(url.protocol === 'https:' && url.href === value && !url.username && !url.password
+    && !url.hash && !url.search && !/[<>"'&]/.test(value));
+  return value;
+}
+
+function progressTime(value) {
+  // Voice status callbacks use RFC 2822 UTC. Do not accept Date.parse
+  // normalization of a nonexistent day, a local timestamp or another zone.
+  const utc = line(value, 40).replace(/ \+0000$/, ' GMT');
+  const ms = Date.parse(utc);
+  check(Number.isSafeInteger(ms) && new Date(ms).toUTCString() === utc);
+  return ms;
+}
+
+/** Fixed subaccount and approved notice for a single private visit. */
+function createTwilio({ route, accountSid, authToken, project, notice, alternative, maxCallSeconds }) {
+  check(typeof accountSid === 'string' && account.test(accountSid)
+    && typeof authToken === 'string' && /^[A-Za-z0-9_-]{32,128}$/.test(authToken)
+    && typeof project === 'string' && /^proj_[A-Za-z0-9_-]{1,96}$/.test(project)
+    && Number.isSafeInteger(maxCallSeconds) && maxCallSeconds > 0 && maxCallSeconds <= 900
+    && route.keypadWindowMs % 1000 === 0 && route.keypadWindowMs <= 30000);
+  const base = mediaUrl(route.inboundWebhookUrl);
+  check(!base.endsWith('/') && mediaUrl(notice) !== mediaUrl(alternative));
+  const url = step => step === 'inbound' ? base : base + '/' + step;
+
+  function read(step, request) {
+    try {
+      check(routes.includes(step));
+      const input = verifyPost(request, url(step), authToken);
+      check(input.AccountSid === accountSid && call.test(input.CallSid)
+        && !Object.keys(input).some(key => /^recording/i.test(key)));
+      if (step === 'leg' || step === 'screen') {
+        check(call.test(input.ParentCallSid) && input.CallSid !== input.ParentCallSid
+          && input.Direction === 'outbound-dial');
+      } else {
+        check(!input.ParentCallSid && input.Direction === 'inbound'
+          && input.To === route.receivingLine && input.From === route.testCaller
+          && (!input.Called || input.Called === input.To) && (!input.Caller || input.Caller === input.From));
+      }
+      if (step === 'leg') {
+        check(input.CallbackSource === 'call-progress-events'
+          && /^(0|[1-9]\d{0,3})$/.test(input.SequenceNumber));
+        input.at = progressTime(input.Timestamp);
+      } else if (step !== 'closed') {
+        check(input.CallStatus === 'in-progress' || (step === 'inbound' && input.CallStatus === 'ringing')
+          || (step === 'exit' && input.CallStatus === 'completed'));
+      }
+      return input;
+    } catch {
+      return null; // Auth, format and route failures disclose nothing.
+    }
+  }
+
+  // No nested Play in Gather. The next signed POST is reached only after
+  // playback, and the digit step deliberately waits for a possible second key.
+  const play = xml('<Play>' + notice + '</Play><Redirect method="POST">' + url('notice') + '</Redirect>');
+  const collect = xml('<Gather input="dtmf" finishOnKey="" numDigits="2" timeout="' + route.keypadWindowMs / 1000
+    + '" actionOnEmptyResult="true" method="POST" action="' + url('choice') + '"/><Hangup/>');
+  const decline = xml('<Play>' + alternative + '</Play><Hangup/>');
+
+  const target = 'sip:' + project + '@sip.api.openai.com';
+  const destination = link => target + ';transport=tls;secure=true?X-Sylvara-Link=' + link;
+  // The REST projection may omit the SIP parameters. Reject every other
+  // authority, project, transport, link or appended parameter.
+  const matchesTarget = (to, link) => to === target || to === destination(link);
+  function dial(link, seconds) {
+    check(typeof link === 'string' && /^[a-f0-9]{64}$/.test(link)
+      && Number.isSafeInteger(seconds) && seconds > 0 && seconds <= maxCallSeconds);
+    // The called leg must execute screening TwiML before the caller joins.
+    // A SIP X-header is only a lookup hint, never a company or permission.
+    return xml('<Dial callerId="Sylvara" timeout="10" answerOnBridge="true" record="do-not-record" timeLimit="' + seconds
+      + '" method="POST" action="' + url('exit') + '"><Sip url="' + url('screen') + '" method="POST"'
+      + ' statusCallback="' + url('leg') + '" statusCallbackMethod="POST"'
+      + ' statusCallbackEvent="initiated answered completed">' + destination(link) + '</Sip></Dial><Hangup/>');
+  }
+  return Object.freeze({ read, play, collect, decline, dial, matchesTarget, bridge: xml('') });
+}
+
+module.exports = { createTwilio, hangup, progressTime, routes: Object.freeze(routes) };

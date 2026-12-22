@@ -83,6 +83,12 @@ function bindDeliveryAudit(store, keySecret, offline) {
   return entry.requireNoSubmission;
 }
 
+function bindDirectEventReader(store, keySecret) {
+  const entry = deliveryAudits.get(store);
+  check(entry && entry.keySecret === keySecret);
+  return entry.readEvents;
+}
+
 function exactSettings(value, fields) {
   check(value && !types.isProxy(value) && Object.getPrototypeOf(value) === Object.prototype
     && Reflect.ownKeys(value).length === fields.length && fields.every(name =>
@@ -568,7 +574,13 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
       check(group === 'terminal' && !aliasOnly);
       stages = TERMINAL_PROGRESS;
     }
-    const operations = stages.map(stage => callOperation('progress/' + stage, callKey));
+    const results = await readProgressSet(stages.map(stage => ({ stage, callKey })));
+    return Object.freeze(Object.fromEntries(stages.map((stage, i) => [stage, results[i]])));
+  }
+
+  async function readProgressSet(entries) {
+    const operations = entries.map(({ stage, callKey }) => callOperation('progress/' + stage, callKey));
+    check(new Set(operations).size === operations.length);
     // ZCQL allows five WHERE conditions. Require every bounded read to
     // succeed and match its own keys before restoring any command.
     const chunks = [];
@@ -591,13 +603,13 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
     }
     // Catalyst may reorder rows. Verify every present stage using the
     // original seal and command pair before returning even a partial set.
-    const entries = await Promise.all(stages.map(async (stage, i) => {
+    const results = await Promise.all(entries.map(async ({ stage, callKey }, i) => {
       const operation = operations[i];
       const row = found.get(operation);
-      return [stage, row ? await restoreProgress(callKey, stage, operation, row) : null];
+      return row ? restoreProgress(callKey, stage, operation, row) : null;
     }));
     requireTarget();
-    return Object.freeze(Object.fromEntries(entries));
+    return results;
   }
 
   async function recordProgress({ callKey, stage, content, command = null }, signal, checkBeforeInsert, requireAssignment) {
@@ -739,6 +751,10 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
       recordAnswer, readAnswer, recordProgress, stopCall, stopReservedLeg, requireOpen, requireMonitor,
       requirePendingCommand, requireStartReservation, requirePlaybackReservation, requireGatherReservation, requireAnswerReservation });
   deliveryAudits.set(store, { keySecret,
+    readEvents(callKeys) {
+      check(Array.isArray(callKeys) && callKeys.length > 0 && callKeys.length <= 15 && callKeys.every(isCall));
+      return readProgressSet(callKeys.map(callKey => ({ stage: 'direct_event', callKey })));
+    },
     offline: () => (reader || insert !== insertEffectOnce)
       && clients.every(client => !client.credential && !client.connections && !client.datastore),
     async requireNoSubmission(operationKey) {
@@ -750,4 +766,4 @@ function createEffects({ environment, table, writer, auditor, keySecret, timeout
 }
 
 module.exports = { createCatalystEffects, createAliasEffects, isAliasEffects, createAssignmentEffects, isAssignmentEffects,
-  createEffectReader, createEffectRows, bindDeliveryAudit, EffectPending, TABLE };
+  createEffectReader, createEffectRows, bindDeliveryAudit, bindDirectEventReader, EffectPending, TABLE };

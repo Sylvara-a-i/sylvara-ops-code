@@ -56,8 +56,10 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
     const deadline = performance.now() + timeoutMs;
     return bounded(async () => {
       signal.throwIfAborted();
-      check(await authorize({ sessionId, action, signal }) === true);
+      const permission = await authorize({ sessionId, action, signal });
       check(!signal.aborted && performance.now() < deadline);
+      if (action === 'reply' && (permission === 'ended' || (permission === true && finalQueued))) return 'ended';
+      check(permission === true);
       const result = await operation(signal);
       check(!signal.aborted && performance.now() < deadline);
       return result;
@@ -187,10 +189,10 @@ function createOpenAISession({ incoming, policy, authorize, transport, onTool, o
       }), withdraw ? [] : [intake.signal]) === true);
       if (withdraw) return stop();
       // Acknowledgment concerns only the input. It cannot promise delivery.
-      await reply({ type: 'response.item.create', item: {
+      const delivery = await reply({ type: 'response.item.create', item: {
         type: 'function_call_output', call_id: callId, output: '{"status":"received"}',
       } });
-      await reply({ type: 'response.create' });
+      if (delivery !== 'ended') await reply({ type: 'response.create' });
       return 'received';
     } catch {
       // Keep the queued withdrawal observable even when it canceled intake.

@@ -51,6 +51,7 @@ function createDirectDelivery(settings = {}, dependencies) {
     && typeof now === 'function' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
   const { submit, authenticateArrival, readInbox, requireNoSubmission, current } = bindMailRole(settings, dependencies);
   const config = Object.freeze({ effects, keySecret, mailFrom, qaMailbox, submit, readInbox, now, timeoutMs });
+  const displayChecks = new WeakMap();
   const seal = (...values) => keyedDigest(keySecret, 'direct-demo-delivery/1', values);
   const inboxDigest = ({ winner, messageKey, inboxRef, receivedAt }) =>
     keyedDigest(keySecret, 'demo-inbox/2', [winner, messageKey, inboxRef, receivedAt]);
@@ -74,8 +75,8 @@ function createDirectDelivery(settings = {}, dependencies) {
     const progress = createProgress({ effects, seal, release });
     const original = JSON.stringify([plan, row]);
     let previous = hangupAt;
-    function active() {
-      current(signal, route);
+    function active(inner = signal) {
+      current(inner, route);
       const at = now();
       check(Number.isSafeInteger(at) && at >= previous && at < expiresAt
         && JSON.stringify([plan, row]) === original);
@@ -124,21 +125,50 @@ function createDirectDelivery(settings = {}, dependencies) {
         delivery.receivedAt = inbox.receivedAt;
       } else if (active() - claim.claimed > 60000) delivery.receiptCheckClosed = true;
     }
-    // A definitive rejection can overtake a pending snapshot. Recheck it
-    // before accepting a receipt or exposing it on an independent display.
+    async function sameMail(expectedInbox = inbox) {
+      const [latest] = await Promise.all([progress.loadMail(callKey),
+        // A sealed submission can survive an interrupted result checkpoint.
+        // Its opaque digest cannot distinguish rejection from acceptance.
+        claimed && result === null ? requireNoSubmission(operationKey) : undefined]);
+      check(same({ ...snapshot, inbox: expectedInbox }, latest));
+    }
+
+    // A delayed rejection can overtake either the independent mail lookup
+    // or the last asynchronous visit check. Reconcile both boundaries.
     async function confirmReceipt(expectedInbox = inbox) {
       await confirm();
       check(await effects.verifyNotification(claimed) === claim.winner);
       active();
-      check(same({ ...snapshot, inbox: expectedInbox }, await progress.loadMail(callKey)));
+      await sameMail(expectedInbox);
       active();
-      // A sealed submission can survive an interrupted result checkpoint.
-      // Its opaque digest cannot distinguish rejection from acceptance.
-      if (result === null) await requireNoSubmission(operationKey);
-      active();
+      await confirm();
+      if (result === null) {
+        await sameMail(expectedInbox);
+        active();
+      }
     }
     if (claimed && (result === null || delivery.sylvaraObservedAt || delivery.receivedAt)) await confirmReceipt();
     else await confirm();
+    if (action === read) {
+      // The tablet verifies its own journal after this read. Retain the
+      // exact witness privately, never in the browser projection. A fresh
+      // deadline can verify it without another mailbox query or send.
+      displayChecks.set(request, async inner => {
+        active(inner);
+        check(await confirmCurrent(plan, row, inner) === true);
+        active(inner);
+        const [winner, arrival] = await Promise.all([
+          claimed ? effects.verifyNotification(claimed) : effects.verify('request', operationKey, payloadDigest, report),
+          claimed && alias ? effects.readAliasArrival(claimed, claim.winner, inner) : undefined,
+          sameMail(),
+          result && verifyMailResult(config, plan, row, claim, result),
+          inbox && verifyMailInbox(config, row, claim, inbox, delivery.status),
+        ]);
+        check((!claimed || winner === claim.winner) && (arrival ?? undefined) === delivery.sylvaraObservedAt);
+        active(inner);
+        return true;
+      });
+    }
     return action({ plan, row, request, packet, delivery, claimed, progress, active, confirm, confirmReceipt, signal });
   }
 
@@ -234,9 +264,16 @@ function createDirectDelivery(settings = {}, dependencies) {
   if (readInbox) return Object.freeze({ observeInbox: (plan, row, signal) => perform(plan, row, observeInbox, signal) });
   if (authenticateArrival) return Object.freeze({ receive: (plan, row, raw, headers, signal) =>
     perform(plan, row, null, signal, { raw, headers }) });
-  return Object.freeze({ read: (plan, row, signal) => perform(plan, row, ({ request, delivery }) =>
-    Object.freeze({ request, delivery: Object.freeze(delivery), hangupAt: row.hangupAt,
-      linkedUntil: plan.route.expiresAt, ...(plan.revision ? { revision: plan.revision } : {}) }), signal) });
+  function read({ plan, row, request, delivery }) {
+    return Object.freeze({ request, delivery: Object.freeze(delivery), hangupAt: row.hangupAt,
+      linkedUntil: plan.route.expiresAt, ...(plan.revision ? { revision: plan.revision } : {}) });
+  }
+  const project = (plan, row, signal) => perform(plan, row, read, signal);
+  project.recheck = (request, signal) => {
+    check(displayChecks.has(request) && signal instanceof AbortSignal);
+    return displayChecks.get(request)(signal);
+  };
+  return Object.freeze({ read: Object.freeze(project) });
 }
 
 module.exports = { createDirectDelivery };

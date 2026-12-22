@@ -1,0 +1,120 @@
+'use strict';
+
+const { isDeepStrictEqual: same } = require('node:util');
+const { bounded } = require('../launch-catch-handoff');
+const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
+const { check } = require('../sales-demo/ledger');
+const { exact, preparePlan } = require('../sales-demo/evidence');
+const { selectedVisit, linkFor } = require('../sales-demo/tablet-binding');
+const { HEX, ID } = require('../sales-demo/visit-journal');
+const { configuration } = require('./openai-protocol');
+const { prepareBusinessPolicy } = require('./business-policy');
+const { createTwilio } = require('./twilio');
+
+// A private reviewer binds the compiled, per-company policy and media to the
+// existing tablet assignment. This projection issues no grant or credential.
+function directVisit({ carrier: carrierInput, policy: policyInput, ...options }) {
+  const carrier = Object.freeze({ ...carrierInput });
+  const { policy, plan } = prepareBusinessPolicy({ ...options, policy: policyInput });
+  exact(carrier, ['accountSid', 'authToken', 'project', 'notice', 'alternative', 'maxCallSeconds']);
+  const { accountSid, project, notice, alternative, maxCallSeconds } = carrier;
+  const account = keyedDigest(options.keySecret, 'direct-demo-account/1', [accountSid]);
+  const configurationRef = keyedDigest(options.keySecret, 'direct-demo-policy/1', [JSON.stringify({
+    project, notice, alternative, session: configuration(policy),
+  })]);
+  const visit = reviewedVisit(plan, options, { account, configurationRef, maxCallSeconds });
+  const twilio = createTwilio({ ...carrier, route: visit.plan.route });
+  return Object.freeze({ ...visit, accountSid, policy, twilio });
+}
+
+// The restricted reader and Mail workers receive only the approved
+// fingerprint. Neither the voice credentials nor the prompts belong there.
+function deliveryVisit(options) {
+  const { source, selected, keySecret, review } = options;
+  if (selected) exact(selected, ['companyName', 'hours', 'services', 'serviceArea']);
+  return reviewedVisit(preparePlan(source, keySecret, selected), options, review);
+}
+
+// Neither the voice host nor a read-only worker accepts a caller-supplied
+// plan. Both derive the same immutable profile from the approved selection.
+function reviewedVisit(plan, { selector, keySecret, mode = 'alias' }, input) {
+  const review = Object.freeze({ ...input });
+  exact(review, ['account', 'configurationRef', 'maxCallSeconds']);
+  const { account, configurationRef, maxCallSeconds } = review;
+  check([account, configurationRef].every(x => typeof x === 'string' && HEX.test(x))
+    && Number.isSafeInteger(maxCallSeconds) && maxCallSeconds > 0 && maxCallSeconds <= 900);
+  check(mode === 'alias' || mode === 'dedicated');
+  const { projectId, operator, revision } = selector;
+  const { route } = plan;
+  exact(selector, ['projectId', 'operator', 'revision']);
+  check(typeof projectId === 'string' && ID.test(projectId)
+    && [operator, revision].every(v => typeof v === 'string' && HEX.test(v))
+    && (plan.trade ?? 'plumbing') === 'plumbing' && route.keypadWindowMs >= 1000);
+  const selection = Object.freeze({ projectId, operator, revision, visitKey: route.visitKey });
+  const release = keyedDigest(keySecret, 'direct-demo-approval/1', [JSON.stringify({
+    selection, account, configurationRef, maxCallSeconds, mode,
+  })]);
+  return Object.freeze({ plan, selection, release, review, maxCallSeconds, mode });
+}
+
+function createVisitGuard({ visit, reader, readApproval, effects, keySecret, now, timeoutMs, journal }) {
+  const { plan, selection, release } = visit;
+  const { config, credential, zcql } = reader;
+  const { projectId } = selection;
+  const permit = journal.seal('permit', projectId, selection.operator, selection.revision);
+  const { route } = plan;
+  check(effects.projectId === projectId && config?.projectId === projectId && Object.isFrozen(config)
+    && typeof readApproval === 'function' && typeof zcql === 'function'
+    && typeof now === 'function' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
+  let last = route.opensAt;
+
+  function current(signal) {
+    signal.throwIfAborted();
+    const at = now();
+    check(Number.isSafeInteger(at) && at >= last && at < route.expiresAt
+      && reader.config === config && reader.credential === credential && reader.zcql === zcql
+      && credential.strictScope === true && credential.getCurrentUser() === 'user'
+      && credential.getCurrentUserType() === 'user');
+    last = at;
+    return at;
+  }
+
+  // The assignment worker needs the same authority before a link exists.
+  // No call or delivery surface may rely on this narrower check alone.
+  async function approval(signal) {
+    const since = current(signal);
+    const grants = await bounded(() => readApproval(selection, signal), timeoutMs);
+    const at = current(signal);
+    check(Array.isArray(grants) && grants.length === 1);
+    const [grant] = grants;
+    check(grant?.release === release && grant.status === 'verified_active'
+      && Number.isSafeInteger(grant.observedAt) && grant.observedAt >= since && grant.observedAt <= at
+      && grant.expiresAt === route.expiresAt && grant.preMediaIsolation === true
+      && grant.noticeVerified === true && grant.alternativeVerified === true
+      && grant.recordingDisabled === true && grant.internalOnly === true);
+  }
+
+  async function authority(signal) {
+    await approval(signal);
+    check(await journal.read('revoked', permit) === null);
+    return current(signal);
+  }
+
+  // A link can outlive a lost acknowledgment during preparation. Require the
+  // original owner and independent completion evidence for this exact release.
+  async function verify(signal) {
+    const [, { scope, link }, [owner, ready, revoked]] = await Promise.all([
+      approval(signal),
+      selectedVisit(reader, selection, now, timeoutMs, signal, () => current(signal)),
+      journal.batch([['prepare_owner', permit], ['prepared', permit], ['revoked', permit]]),
+    ]);
+    const expected = { release, visitKey: route.visitKey };
+    check(revoked === null && same(owner, expected) && same(ready, expected)
+      && same(link, JSON.parse(linkFor(scope, plan, keySecret).CONTENT)));
+    return current(signal);
+  }
+
+  return Object.freeze({ current, authority, verify, permit });
+}
+
+module.exports = { directVisit, deliveryVisit, createVisitGuard };

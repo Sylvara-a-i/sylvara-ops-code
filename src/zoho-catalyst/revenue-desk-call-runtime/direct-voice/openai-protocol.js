@@ -16,15 +16,20 @@ function token(value) {
   return value;
 }
 
+function webhookKey(secret) {
+  check(typeof secret === 'string' && secret.startsWith('whsec_') && secret.length <= 96);
+  const key = Buffer.from(secret.slice(6), 'base64');
+  check(key.length >= 24 && key.length <= 64 && key.toString('base64') === secret.slice(6));
+  return key;
+}
+
 function signed(raw, headers, secret, now) {
   check(Buffer.isBuffer(raw) && raw.length > 0 && raw.length <= 65536 && headers instanceof Headers);
   check(/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(headers.get('content-type')));
   const webhookId = token(headers.get('webhook-id'));
   const timestamp = headers.get('webhook-timestamp');
   check(/^\d{10}$/.test(timestamp) && Math.abs(now - Number(timestamp)) <= 300);
-  check(typeof secret === 'string' && secret.startsWith('whsec_') && secret.length <= 96);
-  const key = Buffer.from(secret.slice(6), 'base64');
-  check(key.length >= 24 && key.length <= 64 && key.toString('base64') === secret.slice(6));
+  const key = webhookKey(secret);
   const bytes = Buffer.from(raw);
   const expected = createHmac('sha256', key).update(webhookId + '.' + timestamp + '.').update(bytes).digest();
   // Standard Webhooks v1 signs the exact bytes. During rotation multiple
@@ -98,6 +103,7 @@ function matchesSession(actual, sessionId, expected) {
     && actual.instructions === expected.instructions && actual.store === false
     && actual.audio?.output?.voice === expected.audio.output.voice
     && (!Object.hasOwn(actual, 'input') || isDeepStrictEqual(actual.input, []))
+    && (!Object.hasOwn(actual, 'triggers') || isDeepStrictEqual(actual.triggers, []))
     && actual.delegation?.type === 'responses' && backend?.model === planned.model
     && backend.instructions === planned.instructions && backend.include_input_audio === false
     && backend.parallel_tool_calls === false && backend.tool_choice === 'auto'
@@ -126,4 +132,4 @@ function toolArguments({ name, arguments: raw, status }) {
   return Object.freeze(args);
 }
 
-module.exports = { verifyIncoming, consumeIncoming, configuration, matchesSession, parseFrame, toolArguments, token };
+module.exports = { verifyIncoming, consumeIncoming, configuration, matchesSession, parseFrame, toolArguments, token, webhookKey };

@@ -727,7 +727,8 @@ try {
         # SQLite files need write access. No provider network access is needed.
         Invoke-Native -Label "Revenue Desk offline sales demo" -Executable $node `
             -Arguments @("--permission", "--allow-fs-read=*", "--allow-fs-write=$demoTemp",
-                "--test", "--test-isolation=none", "src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/*.test.js")
+                "--test", "--test-isolation=none", "src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/*.test.js",
+                "src/zoho-catalyst/revenue-desk-call-runtime/direct-voice/*.test.js")
         Invoke-Native -Label "Revenue Desk call-gateway checks and tests" -Executable $npm `
             -Arguments @("run", "ci", "--prefix", $RevenueDeskCallGatewayRoot)
         Invoke-Native -Label "Revenue Desk route-control checks and tests" -Executable $npm `

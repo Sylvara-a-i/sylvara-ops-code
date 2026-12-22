@@ -263,7 +263,7 @@ test('a sealed submission without its classification cannot release an arrival o
 });
 
 test('a definitive rejection during the final visit check prevents alias and dedicated receipt disclosure', async () => {
-  for (const mode of ['alias', 'dedicated']) {
+  for (const mode of ['alias', 'dedicated']) for (const late of [false, true]) {
     const { sender, read, plan, row, state, receive, reconcile, db, count } = await fixture(mode);
     state.rejected = true;
     await sender().dispatch(plan, row);
@@ -275,7 +275,10 @@ test('a definitive rejection during the final visit check prevents alias and ded
     else state.arrived = ++state.at;
     let calls = 0, restored = false;
     async function confirmCurrent() {
-      if (mode === 'alias' ? ++calls === 2 : count('call_progress') === 2) {
+      // The last authority read follows the independent mail checkpoint.
+      // Either side can reveal a delayed classification.
+      const ready = mode === 'alias' || count('call_progress') === 2;
+      if (ready && ++calls === (mode === 'alias' ? 2 : 1) + Number(late)) {
         for (const [key, record] of prior) db.rows.set(key, record);
         restored = true;
       }
