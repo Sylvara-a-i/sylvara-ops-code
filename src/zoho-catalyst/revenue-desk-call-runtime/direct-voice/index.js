@@ -56,7 +56,7 @@ function createDirectVoice(options = {}) {
   if (options.enabled !== true) return undefined;
   const { webhookSecret, transport, readCall, endCall, effects } = options;
   check([transport?.request, transport?.attach, readCall, endCall, effects?.commit, effects?.recordProgress]
-    .every(fn => typeof fn === 'function') && typeof webhookSecret === 'string');
+    .every(fn => typeof fn === 'function'));
   webhookKey(webhookSecret).fill(0);
   const scope = context(options, directVisit(options));
   const { visit, guard, carrier, intake, within, timeoutMs } = scope;

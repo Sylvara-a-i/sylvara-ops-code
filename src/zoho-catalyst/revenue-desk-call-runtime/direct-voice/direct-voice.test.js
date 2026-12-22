@@ -199,7 +199,8 @@ test('two owners racing on a verified SIP webhook get one accept and no second c
   f.state.rest = { parent_call_sid: 'CA' + '4'.repeat(32) };
   assert.equal(await f.voice().incoming(f.incoming()), 'held');
   f.state.rest = {};
-  for (const change of [{ to: 'sip:proj_other@sip.api.openai.com' }, { date_created: new Date(NOW).toUTCString() }]) {
+  const otherProject = 'proj_other';
+  for (const change of [{ to: 'sip:' + otherProject + '@sip.api.openai.com' }, { date_created: new Date(NOW).toUTCString() }]) {
     f.state.child = change;
     assert.equal(await f.voice().incoming(f.incoming()), 'held');
   }

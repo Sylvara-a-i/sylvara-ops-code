@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { createHmac, randomBytes, randomUUID } = require('node:crypto');
 const { createJournal } = require('./journal');
+const { signingMaterial } = require('./wire-fixture');
 const { progressCodec } = require('../sales-demo/telnyx-progress');
 const { intake } = require('../sales-demo/telnyx-intake');
 const { createEffectRows } = require('../sales-demo/catalyst-effect-records');
@@ -34,9 +35,9 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
   const webhookId = secondLine ? 'msg_other' : 'msg_test';
   const eventId = secondLine ? 'evt_other' : 'evt_test';
   const project = secondLine ? 'proj_other' : 'proj_test';
-  const secret = randomBytes(32);
+  const { bytes: secret, twilio: authToken, openai: webhookSecret } = signingMaterial();
   const mailKey = randomBytes(32);
-  const carrier = { accountSid, authToken: randomBytes(16).toString('hex'), project,
+  const carrier = { accountSid, authToken, project,
     notice: 'https://media.example.invalid/disclose', alternative: 'https://media.example.invalid/fallback',
     maxCallSeconds: 60 };
   const policy = { enabled: true, instructions: 'synthetic-' + id, voice: 'marin',
@@ -101,7 +102,7 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
       recordingDisabled: true, internalOnly: true, ...state.grant }] : [],
     readConfirmation: target => [{ ...target, status: 'final_confirmed', revision: 2, callbackNumber: finalNumber,
       connectedAtMs: NOW + 12500, closedAtMs: NOW + 31500, confirmedAt: NOW + 21000, ...state.confirmed }] };
-  const privateOptions = () => ({ ...options, effects: db.open(), webhookSecret: 'whsec_' + secret.toString('base64') });
+  const privateOptions = () => ({ ...options, effects: db.open(), webhookSecret });
   function voice(change = {}) {
     return createDirectVoice({ ...privateOptions(),
       transport: {

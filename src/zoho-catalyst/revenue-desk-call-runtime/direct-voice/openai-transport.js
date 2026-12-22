@@ -5,6 +5,11 @@ const { check } = require('../sales-demo/ledger');
 const endpoint = /^\/v1\/live\/sessions\/[A-Za-z0-9_-]{1,192}\/(accept|reject|hangup|attach)$/;
 const unavailable = () => new Error('Live transport unavailable.');
 
+function bearer(value) {
+  check(typeof value === 'string' && /^[A-Za-z0-9._-]{16,1024}$/.test(value));
+  return 'Bearer ' + value;
+}
+
 function operation(path, signal) {
   check(signal instanceof AbortSignal && !signal.aborted && process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0');
   const match = typeof path === 'string' && endpoint.exec(path);
@@ -32,9 +37,8 @@ function encode(action, body) {
  * Node 24's bundled Undici accepts WSS headers and rejects upgrade redirects.
  */
 function createOpenAITransport({ apiKey, fetchImpl = globalThis.fetch, WebSocketImpl = globalThis.WebSocket }) {
-  check(typeof apiKey === 'string' && /^[A-Za-z0-9._-]{16,1024}$/.test(apiKey)
-    && typeof fetchImpl === 'function' && typeof WebSocketImpl === 'function');
-  const authorization = 'Bearer ' + apiKey;
+  check(typeof fetchImpl === 'function' && typeof WebSocketImpl === 'function');
+  const authorization = bearer(apiKey);
 
   async function request({ method, path, body, signal }) {
     try {

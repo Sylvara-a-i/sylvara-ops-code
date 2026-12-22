@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { randomBytes } = require('node:crypto');
+const { hostKeys } = require('./wire-fixture');
 const test = require('node:test');
 const { createCatalystEffects, TABLE } = require('../sales-demo/catalyst-effects');
 const { demoEffects } = require('../sales-demo/demo-fixture');
@@ -18,6 +19,7 @@ test('startup rejects overlapping assignment scopes before reading or writing a 
   const a = fixture();
   const b = fixture('b', a.db, { secondLine: true });
   const worker = a.voice();
+  const { webhookSecret } = a.privateOptions();
   const { source, carrier } = b.options;
   const reroute = change => b.voice({ source: { ...source, route: { ...source.route, ...change } } });
   const projectId = '102';
@@ -39,7 +41,7 @@ test('startup rejects overlapping assignment scopes before reading or writing a 
     reroute({ receivingLine: a.options.source.route.receivingLine }),
     b.voice({ carrier: { ...carrier, accountSid: a.options.carrier.accountSid.toUpperCase() } }),
     b.voice({ carrier: { ...carrier, project: a.options.carrier.project } }),
-    b.voice({ webhookSecret: a.privateOptions().webhookSecret }),
+    b.voice({ webhookSecret }),
     otherProject, b.voice({ keySecret, effects: demoEffects(keySecret).open() }),
     ...['', '/live', '/screen', '/leg', '/nested/path'].map(s => reroute({ inboundWebhookUrl: base(a) + s })),
   ]) {
@@ -52,10 +54,7 @@ test('startup rejects overlapping assignment scopes before reading or writing a 
 
 test('the private host exposes only the fixed HTTP entry and never selects by headers, query or fallback', async () => {
   const a = fixture();
-  const credentials = () => ({ keySid: 'SK' + randomBytes(16).toString('hex'), secret: randomBytes(24).toString('hex') });
-  const host = createDirectHost(a.privateOptions(), {
-    apiKey: randomBytes(32).toString('hex'), reader: credentials(), controller: credentials(),
-  });
+  const host = createDirectHost(a.privateOptions(), hostKeys('synthetic-secret-value'));
   assert.throws(() => application(host, a.voice()));
   const workers = [host];
   const service = createDirectService({ enabled: true, workers });

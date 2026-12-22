@@ -1,7 +1,6 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { randomBytes } = require('node:crypto');
 const test = require('node:test');
 const { installOfflineGuard } = require('../../revenue-desk-release/test/helpers/offline-guard');
 const { createOpenAITransport } = require('./openai-transport');
@@ -9,7 +8,7 @@ const { createOpenAITransport } = require('./openai-transport');
 const guard = installOfflineGuard();
 test.after(() => { guard.restore(); assert.deepEqual(guard.blocked, []); });
 const base = '/v1/live/sessions/live_synthetic/';
-const apiKey = randomBytes(32).toString('base64url');
+const apiKey = 'synthetic-secret-value';
 const unavailable = { message: 'Live transport unavailable.' };
 const success = (url, body = '', status = 200) => Object.defineProperty(
   new Response(body, { status }), 'url', { value: url });
@@ -73,7 +72,9 @@ test('invalid session targets, unexpected operations, bad credentials and cancel
   await assert.rejects(f.request('accept', { session: { type: 'live', model: 'other', store: false } }));
   await assert.rejects(f.request('reject', { status_code: 200 }));
   await assert.rejects(f.request('hangup', {}));
-  assert.throws(() => createOpenAITransport({ apiKey: apiKey + '\r\n' }));
+  for (const apiKey of ['invalid\r\nheader-value', null, Buffer.alloc(32)]) {
+    assert.throws(() => createOpenAITransport({ apiKey }));
+  }
   f.controller.abort();
   await assert.rejects(f.request('hangup'));
   await assert.rejects(f.attach());

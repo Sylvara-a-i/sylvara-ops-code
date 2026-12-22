@@ -166,10 +166,13 @@ test('loss of both Stop acknowledgements is explicit and only the local veto can
 
 test('no call can start without a valid webhook key, separate Stop or unambiguous carrier verification', () => {
   const f = fixture();
-  assert.throws(() => f.voice({ webhookSecret: '' }));
-  assert.throws(() => f.voice({ webhookSecret: 'whsec_bad' }));
+  for (const webhookSecret of ['', 'whsec_bad', undefined, Buffer.alloc(32)]) {
+    assert.throws(() => f.voice({ webhookSecret }));
+  }
   assert.throws(() => f.voice({ suspendVisit: undefined }));
-  assert.throws(() => f.voice({ carrier: { ...f.options.carrier, authToken: ' '.repeat(32) } }));
+  for (const authToken of [' '.repeat(32), null, Buffer.alloc(32)]) {
+    assert.throws(() => f.voice({ carrier: { ...f.options.carrier, authToken } }));
+  }
 });
 
 test('an exact signed choice replay has no command rights while a conflicting keypad result vetoes delivery', async () => {

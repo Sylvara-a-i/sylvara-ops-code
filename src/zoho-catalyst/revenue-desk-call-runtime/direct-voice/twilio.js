@@ -57,9 +57,9 @@ function progressTime(value) {
 
 /** Fixed subaccount and approved notice for a single private visit. */
 function createTwilio({ route, accountSid, authToken, project, notice, alternative, maxCallSeconds }) {
-  check(typeof accountSid === 'string' && account.test(accountSid)
-    && typeof authToken === 'string' && /^[A-Za-z0-9_-]{32,128}$/.test(authToken)
-    && typeof project === 'string' && /^proj_[A-Za-z0-9_-]{1,96}$/.test(project)
+  check([accountSid, authToken, project].every(value => typeof value === 'string')
+    && account.test(accountSid) && /^[A-Za-z0-9_-]{32,128}$/.test(authToken)
+    && /^proj_[A-Za-z0-9_-]{1,96}$/.test(project)
     && Number.isSafeInteger(maxCallSeconds) && maxCallSeconds > 0 && maxCallSeconds <= 900
     && route.keypadWindowMs % 1000 === 0 && route.keypadWindowMs <= 30000);
   const base = mediaUrl(route.inboundWebhookUrl);

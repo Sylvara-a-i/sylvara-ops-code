@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { randomBytes } = require('node:crypto');
+const { hostKeys } = require('./wire-fixture');
 const { bounded } = require('../launch-catch-handoff');
 const { createDirectHost, createVisitReconciler } = require('./index');
 const { fixture, unassignedVisit, disputed, finalNumber, NOW } = require('./test-fixture');
@@ -270,8 +270,7 @@ test('a delayed body cannot turn early digits into timely consent', async () => 
 test('the private deployment entry is opt-in and pins transports instead of accepting a callable from settings', async () => {
   const f = fixture();
   assert.equal(createDirectHost(), undefined);
-  const credentials = () => ({ keySid: 'SK' + randomBytes(16).toString('hex'), secret: randomBytes(24).toString('hex') });
-  const keys = { apiKey: randomBytes(32).toString('hex'), reader: credentials(), controller: credentials() };
+  const keys = hostKeys('synthetic-secret-value');
   for (const field of ['readCall', 'endCall', 'transport', 'submit', 'readInbox', 'authenticateArrival']) {
     assert.throws(() => createDirectHost({ ...f.privateOptions(), [field]: () => {} }, keys));
   }

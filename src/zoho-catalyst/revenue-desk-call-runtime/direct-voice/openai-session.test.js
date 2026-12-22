@@ -4,11 +4,12 @@ const assert = require('node:assert/strict');
 const { createHmac, randomBytes } = require('node:crypto');
 const test = require('node:test');
 const { verifyIncoming, createOpenAISession } = require('./openai-session');
+const { signingMaterial } = require('./wire-fixture');
 
 const nowMs = Date.parse('2026-01-01T12:00:00Z');
 const seconds = nowMs / 1000;
 const sessionId = 'live_synthetic';
-const key = randomBytes(32);
+const { bytes: key, openai: webhookSecret } = signingMaterial();
 const policy = { enabled: true, instructions: 'synthetic-control', voice: 'marin',
   backendModel: 'fixture-model', backendInstructions: 'synthetic-workflow' };
 const args = { caller_name: 'Example', customer_type: 'new', callback_number: '+12025550123',
@@ -27,7 +28,7 @@ function envelope() {
 function sign(body = envelope(), time = seconds) {
   const rawBody = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body, null, 2));
   const value = createHmac('sha256', key).update('msg_test.' + time + '.').update(rawBody).digest('base64');
-  return { rawBody, webhookSecret: 'whsec_' + key.toString('base64'), nowMs,
+  return { rawBody, webhookSecret, nowMs,
     headers: new Headers({ 'content-type': 'application/json', 'webhook-id': 'msg_test',
       'webhook-timestamp': String(time), 'webhook-signature': 'v1,' + value }) };
 }
@@ -92,7 +93,8 @@ test('exact bytes, secret, signed identifiers, timestamp, event, transport and u
   const altered = sign();
   altered.rawBody = Buffer.from(JSON.stringify(envelope()));
   reject(altered);
-  reject({ ...sign(), webhookSecret: 'whsec_' + randomBytes(32).toString('base64') });
+  const { openai: webhookSecret } = signingMaterial();
+  reject({ ...sign(), webhookSecret });
   reject(sign(envelope(), seconds + 301));
   reject(sign({ ...envelope(), created_at: seconds - 301 }));
   reject(sign({ ...envelope(), created_at: seconds + 1 }));
