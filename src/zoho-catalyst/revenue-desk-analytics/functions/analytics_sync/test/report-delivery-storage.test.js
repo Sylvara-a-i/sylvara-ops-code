@@ -146,9 +146,31 @@ test('a single partial match cannot substitute for the approved version',async()
 });
 test('unrelated history preserves the exact decimal selector and large version ID',async()=>{
  const f=fixture({versionId:'9007199254740993',versionNumber:'3.0'});
- f.versions.push({...f.versions[0],versionId:'9007199254740992',versionNumber:'4.0',sizeBytes:1});
+ const download=f.options.workdrive.downloadVersion;
+ f.options.workdrive.downloadVersion=async(...args)=>{
+  const bytes=await download(...args);
+  f.versions.unshift({...f.versions[0],versionId:'9007199254740992',versionNumber:'4.0',sizeBytes:1});
+  return bytes;
+ };
  assert.deepEqual(await f.read(),f.bytes);
  assert.equal(f.downloads,1);
+});
+test('unchanged PDF bytes cannot hide a version switch or ambiguity during download',async()=>{
+ for(const change of [
+  rows=>{rows[0].versionId='replacement';},rows=>{rows[0].versionNumber='3';},
+  rows=>{rows[0].resourceId='other_file';},rows=>{rows[0].sizeBytes++;},rows=>rows.pop(),
+  rows=>rows.push({...rows[0],versionId:'replacement'}),rows=>rows.push({...rows[0],versionNumber:'4.0'}),
+ ]){
+  const f=fixture({versionNumber:'3.0'});
+  const download=f.options.workdrive.downloadVersion;
+  f.options.workdrive.downloadVersion=async(...args)=>{
+   const bytes=await download(...args);
+   change(f.versions);
+   return bytes;
+  };
+  await held(f.read());
+  assert.equal(f.downloads,1);
+ }
 });
 test('actual stored byte mismatch is never accepted',async()=>{const f=fixture();f.options.workdrive.downloadVersion=async()=>Buffer.from('%PDF-1.7\nwrong\n%%EOF');await held(f.read());});
 test('concurrent receipt or bundle correction is detected after content read',async()=>{for(const row of ['draft','bundle']){const f=fixture();f.options.workdrive.downloadVersion=async()=>{f[row].version++;return f.bytes;};await held(f.read());}});
