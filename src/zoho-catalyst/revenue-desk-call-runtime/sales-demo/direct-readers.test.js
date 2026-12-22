@@ -1,0 +1,69 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { bindDirectReaders } = require('./direct-readers');
+
+function fixture() {
+  const projectId = '11';
+  const state = { reads: [] };
+  function client() {
+    return {
+      config: Object.freeze({ projectId, environment: 'Development' }),
+      credential: { strictScope: true, getCurrentUser: () => 'user', getCurrentUserType: () => 'user' },
+      zcql() {
+        state.prepare?.();
+        return { async executeZCQLQuery(sql) {
+          state.reads.push(sql);
+          await state.pending;
+          return ['observed'];
+        } };
+      },
+    };
+  }
+  return { options: { reader: client(), effectAuditor: client(), projectId }, state };
+}
+
+test('both read-only wrappers require independent Development user credentials on the selected project', async () => {
+  const { options, state } = fixture();
+  const bound = bindDirectReaders(options);
+  assert.ok(Object.isFrozen(bound));
+  for (const role of ['reader', 'effectAuditor']) {
+    const client = bound[role];
+    assert.ok(Object.isFrozen(client));
+    assert.deepEqual(Object.keys(client), ['config', 'credential', 'zcql']);
+    assert.deepEqual(await client.zcql().executeZCQLQuery(role), ['observed']);
+  }
+  assert.deepEqual(state.reads, ['reader', 'effectAuditor']);
+  assert.throws(() => bindDirectReaders({ ...options, projectId: '22' }));
+  options.effectAuditor.credential = options.reader.credential;
+  assert.throws(() => bindDirectReaders(options));
+  assert.throws(bound.current);
+});
+
+test('drift during query preparation blocks execution even when the other user changed', async () => {
+  const { options, state } = fixture();
+  const bound = bindDirectReaders(options);
+  state.prepare = () => { options.reader.credential.strictScope = false; };
+  await assert.rejects(bound.effectAuditor.zcql().executeZCQLQuery('audit'));
+  assert.deepEqual(state.reads, []);
+});
+
+test('host revocation or reader replacement during an awaited lookup withholds its result', async () => {
+  for (const revoke of ['host', 'auditor']) {
+    const { options, state } = fixture();
+    let active = true;
+    const bound = bindDirectReaders(options, () => assert.ok(active));
+    const pending = Promise.withResolvers();
+    state.pending = pending.promise;
+    const result = bound.reader.zcql().executeZCQLQuery('read');
+    assert.deepEqual(state.reads, ['read']);
+    if (revoke === 'host') active = false;
+    else options.effectAuditor.credential = { ...options.effectAuditor.credential };
+    pending.resolve();
+    await assert.rejects(result);
+    assert.throws(bound.current);
+    await assert.rejects(bound.effectAuditor.zcql().executeZCQLQuery('audit'));
+    assert.deepEqual(state.reads, ['read']);
+  }
+});

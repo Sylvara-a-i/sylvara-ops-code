@@ -23,7 +23,8 @@ function fields(value, names) {
 function createDirectAssignment(options = {}, dependencies) {
   if (options.enabled !== true) return undefined;
   const names = ['enabled', 'source', 'selector', 'keySecret', 'review', 'now', 'timeoutMs',
-    'reader', 'readApproval', 'writer', 'effects', ...['selected', 'mode'].filter(k => Object.hasOwn(options, k))];
+    'reader', 'readApproval', 'writer', 'effects',
+    ...['selected', 'mode', 'requireWorker'].filter(k => Object.hasOwn(options, k))];
   fields(options, names);
   const pinned = Object.freeze({ ...options });
   const { reader, writer, effects, keySecret, now, timeoutMs } = pinned;
@@ -44,6 +45,9 @@ function createDirectAssignment(options = {}, dependencies) {
   const insert = offline ? dependencies.insertAssignment : insertDirectVisitOnce;
 
   function targets() {
+    // Recheck the complete host before the SDK consumes the Link body.
+    // A reader or writer can lose its scope while authentication is pending.
+    if (Object.hasOwn(pinned, 'requireWorker')) check(pinned.requireWorker() === undefined);
     fields(options, names);
     check(names.every(k => options[k] === pinned[k]) && same(reviewed, snapshot) && reader !== writer
       && reader.credential !== credential && writer.credential === credential

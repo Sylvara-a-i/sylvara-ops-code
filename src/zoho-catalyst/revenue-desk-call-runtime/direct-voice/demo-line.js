@@ -6,6 +6,8 @@ const { exact } = require('../sales-demo/evidence');
 const { linkFor, directVisits: { findLink, selectedStart } } = require('../sales-demo/tablet-binding');
 const { HEX } = require('../sales-demo/visit-journal');
 const { createOperatorReceiver } = require('./operator-link');
+const { createWebhooks } = require('./webhooks');
+const { hangup } = require('./twilio');
 
 function channelProof(entry) {
   const { scope: { visit, journal }, channel, credential, operatorUrl, operatorCredential } = entry;
@@ -17,26 +19,29 @@ function channelProof(entry) {
   return proof;
 }
 
+async function confirmUnassigned(entry, signal) {
+  // Never backfill a missing channel decision from a prepared assignment.
+  const { reader, scope: { journal, guard, visit, timeoutMs } } = entry;
+  const audit = { config: reader.config, zcql() { guard.current(signal); return reader.zcql(); } };
+  const [claims, link] = await Promise.all([
+    journal.batch([['prepare_owner', guard.permit], ['prepared', guard.permit]]),
+    findLink(audit, visit.selection, timeoutMs),
+  ]);
+  check(claims.every(value => value === null) && link === null);
+  await guard.authority(signal);
+}
+
 // The predecessor key is shared across competing replacements. An identical
 // private reload can read back a lost acknowledgment without replacing it.
 async function reserve(entry, kind, id, signal) {
-  const { journal, guard, visit, timeoutMs } = entry.scope;
+  const { journal } = entry.scope;
   const proof = channelProof(entry);
   if (await journal.read(kind, id) === null) {
-    if (entry.operatorUrl) {
-      // Never backfill a missing channel decision from a prepared assignment.
-      const { reader } = entry;
-      const audit = { config: reader.config, zcql() { guard.current(signal); return reader.zcql(); } };
-      const [claims, link] = await Promise.all([
-        journal.batch([['prepare_owner', guard.permit], ['prepared', guard.permit]]),
-        findLink(audit, visit.selection, timeoutMs),
-      ]);
-      check(claims.every(value => value === null) && link === null);
-      await guard.authority(signal);
-    }
+    if (entry.operatorUrl) await confirmUnassigned(entry, signal);
     await journal.claim(kind, id, proof, signal);
   }
   check(same(await journal.read(kind, id), proof));
+  if (entry.channels) entry.channels.confirmed = true;
 }
 
 async function verifyChannel(entry) {
@@ -44,6 +49,30 @@ async function verifyChannel(entry) {
   const prior = entry.previousRelease;
   const proof = prior ? await journal.read('line_successor', prior) : await journal.read('line_initial', visit.release);
   check(same(proof, channelProof(entry)));
+  entry.channels.confirmed = true;
+}
+
+async function firstStart(entry, signal) {
+  const { reader, scope: { visit, guard, now, timeoutMs } } = entry;
+  check(!entry.previousRelease);
+  await guard.authority(signal);
+  const start = await selectedStart(reader, visit.selection, now, timeoutMs, () => guard.current(signal), true);
+  linkFor(start, visit.plan, entry.keySecret);
+}
+
+// A cold authority has no reliable local state. Permit an unlinked first
+// Start or the exact recorded channels, including a closed visit for Stop.
+// Never reserve anything or renew an approval just to serve requests.
+async function confirmMount(entry, external) {
+  const { journal, visit, within } = entry.scope;
+  check(external instanceof AbortSignal);
+  return within(async signal => {
+    if (!entry.previousRelease && await journal.read('line_initial', visit.release) === null) {
+      await firstStart(entry, signal);
+      await confirmUnassigned(entry, signal);
+    } else await verifyChannel(entry);
+    return true;
+  }, false, external);
 }
 
 // Stop can close the tablet before the phone. Only a completed, independently
@@ -75,14 +104,17 @@ function bindEntry(entry, bind, initial, previousRelease) {
   exact(operatorLink, ['url', 'credential', 'timeoutMs']);
   const { url, credential, timeoutMs } = operatorLink;
   const target = bind(assignment);
-  const { scope, reader, owner } = target;
-  const { visit, journal, now, guard, within } = scope;
+  const { scope, owner } = target;
+  const { visit, journal, now, within, guard } = scope;
   const { projectId, operator, revision } = visit.selection;
   const selector = Object.freeze({ projectId, operator, revision });
   check(url !== target.channel && typeof credential === 'string');
   const operatorCredential = journal.seal('line-channel', credential);
   check(operatorCredential !== target.credential);
-  const configured = { ...target, operatorUrl: url, operatorCredential, previousRelease };
+  // Two cold hosts can see the same unclaimed Start. Only the independently
+  // observed channel winner may handle traffic or revoke this release.
+  const channels = { confirmed: false, canceled: false };
+  const configured = { ...target, operatorUrl: url, operatorCredential, previousRelease, channels };
 
   // A cold process cannot mount a successor as its first visit. Only a
   // verified advance supplies that grant. Stop remains independent of Start.
@@ -90,21 +122,43 @@ function bindEntry(entry, bind, initial, previousRelease) {
     assign(value, external, ...extra) {
       if (extra.length || !(external instanceof AbortSignal) || !same(value, selector)) return Promise.resolve('held');
       return within(async signal => {
-        if (initial) {
-          check(!previousRelease);
-          await guard.authority(signal);
-          const start = await selectedStart(reader, visit.selection, now, scope.timeoutMs, () => guard.current(signal), true);
-          linkFor(start, visit.plan, target.keySecret);
+        check(!channels.canceled);
+        if (initial && !previousRelease) {
+          await firstStart(configured, signal);
           await reserve(configured, 'line_initial', visit.release, signal);
-        } else await verifyChannel(configured);
+        } else {
+          await verifyChannel(configured);
+          if (initial) {
+            // A successor reservation can predate final predecessor checks.
+            // A cold single-entry mount may only read a completed assignment.
+            await guard.verify(signal);
+            check(!channels.canceled);
+            return 'verified';
+          }
+        }
+        check(!channels.canceled);
         return owner.assign(value, signal);
       }, 'held', external);
     },
-    stop: owner.stop,
+    async stop(value, external, ...extra) {
+      if (extra.length || !(external instanceof AbortSignal) || external.aborted || !same(value, selector)) {
+        return 'stop_unconfirmed';
+      }
+      channels.canceled = true;
+      // Once confirmed, keep Stop independent of reader availability. An
+      // unconfirmed replica cannot suspend the winner through the fallback.
+      if (!channels.confirmed && !await within(async () => {
+        await verifyChannel(configured);
+        return true;
+      }, false, external)) return 'stop_unconfirmed';
+      return owner.stop(value, external);
+    },
   });
   const operatorHandle = createOperatorReceiver({ url, credential, timeoutMs, now, release: visit.release },
     selector, bound);
-  return { ...configured, owner: bound, operatorHandle };
+  const closedCarrier = createWebhooks({ base: target.routing.base, stopped: () => true,
+    timeoutMs: scope.timeoutMs, twilio: async (_, packet) => { await packet; return hangup; } });
+  return { ...configured, owner: bound, operatorHandle, closedCarrier };
 }
 
 /**
@@ -161,9 +215,14 @@ function createDemoLine(options, bind) {
       return 'selected';
     } catch { return 'held'; }
   }
-  return Object.freeze({ owner, advance, handle: request => current.voice.handle(request),
-    controlHandle: request => current.voice.controlHandle(request),
-    ...(current.operatorHandle && { operatorHandle: request => current.operatorHandle(request) }) });
+  // Select synchronously. An early keypad event must never acquire a later
+  // timestamp by waiting for a channel check or a concurrent Link.
+  const pending = () => current.channels && !current.channels.confirmed;
+  return Object.freeze({ owner, advance,
+    handle: request => pending() ? current.closedCarrier(request) : current.voice.handle(request),
+    controlHandle: request => pending() ? new Response(null, { status: 403 }) : current.voice.controlHandle(request),
+    ...(current.operatorHandle && { operatorHandle: request => current.operatorHandle(request),
+      confirmMount: signal => confirmMount(current, signal) }) });
 }
 
 module.exports = { createDemoLine };

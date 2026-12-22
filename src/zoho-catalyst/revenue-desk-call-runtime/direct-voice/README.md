@@ -21,7 +21,11 @@ The existing practice operator and earlier carrier adapters remain independent.
    expiry. Fingerprint the exact approved account, session configuration,
    media and call duration. Keep the policy, secrets and destinations private.
    An operator click cannot create an authorization.
-3. Construct `createDirectHost(options, keys, link)` in Catalyst with
+3. For the signed direct operator, follow the [Development authority
+   procedure](development-authority.md). It assembles the following host
+   and assignment internally, pins the two readers and keeps the private
+   controls on separate listeners. Do not assemble a second owner.
+   For a separately composed worker use `createDirectHost(options, keys, link)` with
    distinct Twilio read and disconnect credentials. Keep the signing
    credentials separate. Register this same worker with `createVisitOwner`
    and the assignment writer. The operator's signed **Link approved test line**

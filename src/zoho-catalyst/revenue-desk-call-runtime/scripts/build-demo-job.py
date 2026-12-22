@@ -136,7 +136,7 @@ DIRECT_SOURCES = COMMON | VISIT_SOURCES | {
     "launch-phone-admission.js", f"{GATEWAY}/lib/analysis.js",
     *(f"sales-demo/{name}.js" for name in (
         "catalyst-effect-insert", "catalyst-effects", "development-operator", "direct-delivery",
-        "direct-failure-review", "direct-mail-roles", "direct-operator", "evidence", "notifications",
+        "direct-failure-review", "direct-mail-roles", "direct-operator", "direct-readers", "evidence", "notifications",
         "receipt-budget", "telnyx-intake", "telnyx-progress", "telnyx-watchdog", "telnyx-wire",
     )),
     *(f"direct-voice/{name}.js" for name in (

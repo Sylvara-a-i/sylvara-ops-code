@@ -166,7 +166,19 @@ function createDemoLine(options, dependencies) {
     return { ...target, owner, voice };
   });
   if (line) bindings.set(line.owner, { role: 'owner' });
+  if (line?.operatorHandle) {
+    // Pin the first worker's listener budgets and canonical addresses. A
+    // successful advance already requires the same three URLs on its successor.
+    const { voice, operatorLink } = options.initial;
+    const { scope, routing, channel } = bindings.get(voice).line;
+    bindings.set(line, { endpoints: Object.freeze({ carrier: routing.base, control: channel,
+      operator: operatorLink.url, timeoutMs: scope.timeoutMs, operatorTimeoutMs: operatorLink.timeoutMs }) });
+  }
   return line;
+}
+
+function createAuthorityEndpoints(options) {
+  return require('./authority-endpoints').createAuthorityEndpoints(options, line => bindings.get(line)?.endpoints);
 }
 
 /**
@@ -244,5 +256,6 @@ function createDirectTerminalJob(options = {}, keys, offline) {
   return require('./terminal-job').terminalJob(options, keys, offline, context, bindings.get(options.notification));
 }
 
-module.exports = { createDirectVoice, createDirectHost, createDirectService, createDemoLine, createDirectTerminalJob, createVisitDelivery,
+module.exports = { createDirectVoice, createDirectHost, createDirectService, createDemoLine, createAuthorityEndpoints,
+  createDirectTerminalJob, createVisitDelivery,
   createVisitAnalytics, createVisitReconciler, createVisitOwner, createVisitControl, isVisitOwner };

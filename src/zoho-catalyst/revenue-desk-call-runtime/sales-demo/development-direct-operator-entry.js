@@ -3,6 +3,7 @@
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { createDirectOperator } = require('./direct-operator');
+const { bindDirectReaders } = require('./direct-readers');
 const { createOperatorClient } = require('../direct-voice/operator-link');
 const { createAliasEffects } = require('./catalyst-effects');
 const { TABLE } = require('./catalyst-effect-records');
@@ -22,58 +23,20 @@ function privateRole(role, digest) {
   return host[role];
 }
 
-function restricted(reader, projectId) {
-  exact(reader, ['config', 'credential', 'zcql']);
-  const { config, credential, zcql } = reader;
-  const { getCurrentUser, getCurrentUserType } = credential;
-  check(Object.isFrozen(config) && config.projectId === projectId && config.environment === 'Development'
-    && typeof zcql === 'function');
-  return function current() {
-    exact(reader, ['config', 'credential', 'zcql']);
-    check(reader.config === config && reader.credential === credential && reader.zcql === zcql
-      && credential.strictScope === true && credential.getCurrentUser === getCurrentUser
-      && credential.getCurrentUserType === getCurrentUserType
-      && credential.getCurrentUser() === 'user' && credential.getCurrentUserType() === 'user');
-  };
-}
-
-// Catalyst clients can change scope between awaits. Neither user reader
-// may continue a lookup or return its result after either identity changes.
-function readOnly(client, current) {
-  const { config, credential } = client;
-  return Object.freeze({ config, credential, zcql: () => ({
-    async executeZCQLQuery(sql) {
-      current();
-      const query = client.zcql();
-      current();
-      const result = await query.executeZCQLQuery(sql);
-      current();
-      return result;
-    },
-  }) });
-}
-
 async function displayFor(digest, selector, signal) {
   signal.throwIfAborted();
   const source = await privateRole('resolveDisplay', digest)(selector, signal);
   signal.throwIfAborted();
   exact(source, ['source', 'selected', 'selector', 'keySecret', 'review', 'mailFrom', 'qaMailbox',
     'reader', 'effectAuditor', 'timeoutMs', 'readApproval', 'readConfirmation']);
-  const { effectAuditor, ...settings } = source;
-  const { reader, keySecret, timeoutMs } = settings;
-  const checkAuditor = restricted(effectAuditor, selector.projectId);
-  const checkReader = restricted(reader, selector.projectId);
+  check(Object.isFrozen(source));
+  const { reader, effectAuditor, ...settings } = source;
   // Refresh and final recheck have independent lifetimes. Keep only the
   // identity pins across them, never the completed resolver's signal.
-  function current() {
-    checkReader();
-    checkAuditor();
-  }
-  current();
-  check(Object.isFrozen(source) && reader.credential !== effectAuditor.credential);
+  const bound = bindDirectReaders({ reader, effectAuditor, projectId: selector.projectId });
   const effects = createAliasEffects({ environment: 'development', table: TABLE,
-    auditor: readOnly(effectAuditor, current), keySecret, timeoutMs });
-  return Object.freeze({ ...settings, reader: readOnly(reader, current), effects,
+    auditor: bound.effectAuditor, keySecret: settings.keySecret, timeoutMs: settings.timeoutMs });
+  return Object.freeze({ ...settings, reader: bound.reader, effects,
     enabled: true, mode: 'alias', now: Date.now });
 }
 
