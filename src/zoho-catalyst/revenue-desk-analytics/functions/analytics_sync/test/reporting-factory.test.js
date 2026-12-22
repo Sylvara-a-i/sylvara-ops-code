@@ -45,6 +45,23 @@ function fixture() {
 const none = { source: 0, datastore: 0, query: 0, credentials: 0, fetch: 0, destination: 0 };
 const REQUIRED = { code: 'REPORTING_BINDING_REQUIRED' };
 
+test('private outcome pairing requires a protected pin and cannot install delivery', () => {
+  const f = fixture();
+  const readers = { ...f.options, readOpportunityReview: async () => null, readOutcomes: async () => null };
+  const pin = 'a'.repeat(64);
+  assert.throws(() => createReportingFactory(readers), REQUIRED);
+  assert.throws(() => createReportingFactory({ ...readers, outcomeReviewDigest: pin }), REQUIRED);
+  f.acceptance.outcomeReviewDigest = pin;
+  assert.throws(() => createReportingFactory(f.options), REQUIRED);
+  assert.throws(() => createReportingFactory({ ...readers, deliveryFactory: () => null }), REQUIRED);
+  assert.throws(() => createReportingFactory({ ...readers, readFinancialPermission: readers.readOutcomes }), REQUIRED);
+  const factory = createReportingFactory(readers);
+  f.acceptance.outcomeReviewDigest = null;
+  const hook = factory(f.app, f.runtimeConfig, f.runtimeStore);
+  assert.equal(typeof hook.inspectExhausted, 'function');
+  assert.deepEqual(f.effects, none);
+});
+
 test('protected private bindings compose a frozen hook without credentials, source reads or network at construction', () => {
   const f = fixture();
   const factory = createReportingFactory(f.options);

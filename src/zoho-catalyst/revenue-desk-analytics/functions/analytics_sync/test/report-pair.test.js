@@ -10,10 +10,12 @@ const {categoryChart}=require('../../../tools/report-packet-layout');
 const {preparePdfPayload}=require('../lib/native-pdf-renderer');
 const {METHOD_ID,METHOD_VERSION,SCOPE_FIELDS}=require('../../../tools/opportunity-value');
 const {factRowsetDigest}=require('../../../tools/build-free-test-report');
+const { canonicalJson } = require('../lib/facts');
+const { clientCallRequestKinds } = require('../../../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/reporting');
 const hash=v=>crypto.createHash('sha256').update(v).digest('hex');
 const rejection={code:'DRAFT_RECONCILIATION_REQUIRED'};
-async function fixture(count=1, physical=false){
- const f=await createReconciledReportFixture({analyses:Array.from({length:count},(_,n)=>({issue_summary:`Synthetic request ${n+1}`}))});
+async function fixture(count=1, physical=false, analyses){
+ const f=await createReconciledReportFixture({analyses:analyses??Array.from({length:count},(_,n)=>({issue_summary:`Synthetic request ${n+1}`}))});
  const data=await f.readInput(f.identity);
  const source=prepareFreeTestDocument(data.input,{now:f.now(),synthetic:true,callDetails:data.callDetails});
  const d=createWorkDriveDraftFixture(source,{now:f.now()});let renders=0;
@@ -294,6 +296,150 @@ test('pair reserves its complete finite operation and elapsed plan before any cl
  for(const kind of Object.keys(ceilings).filter(kind=>kind!=='analytics_read'))assert.throws(()=>createDurableReportComposition({...x.options,budgetOptions:{limits:{[kind]:ceilings[kind]-1}}}),rejection);
  assert.throws(()=>createDurableReportComposition({...x.options,budgetOptions:{timeoutMs:119999}}),rejection);
  assert.equal(x.physicalStore.rows.size,0);assert.equal(x.renders,0);assert.equal(x.d.uploads.length,0);
+});
+
+const outcomePin = review => hash(canonicalJson({ purpose: 'private-call-outcomes-v1', review }));
+
+async function reviewedPair(count = 4, physical = false) {
+  const x = await fixture(count, physical, Array.from({ length: count }, (_, i) => i === count - 1
+    ? { request_kind: 'existing_job_follow_up', bookable_opportunity: false, issue_summary: 'Synthetic existing update' }
+    : { request_kind: 'new_service_request', issue_summary: 'Synthetic repair ' + i }));
+  const { input, callDetails } = x.data;
+  const kinds = clientCallRequestKinds(callDetails);
+  const estimate = documentedReview(x);
+  const groups = estimate.groups;
+  groups[0].callKeys = [];
+  groups.push({ ...groups[0], groupKey: hash('second opportunity'), callKeys: [], knownJobValue: null });
+  let next = 0;
+  const calls = callDetails.rows.map(({ fact: { CALL_KEY: callKey }, sourceVersion }, index) => {
+    const requestKind = kinds[callKey];
+    const group = requestKind === 'existing_job_follow_up' ? null : groups[next++ < 2 ? 0 : 1];
+    const kind = !group ? 'existing_update' : group.callKeys.length ? 'repeat' : 'new_request';
+    group?.callKeys.push(callKey);
+    return { callKey, sourceVersion, requestKind, kind, groupKey: group?.groupKey ?? null,
+      intentReference: hash('synthetic intent ' + index), callbackRequested: kind === 'repeat' };
+  });
+  const types = input.evidence.scopes[0].analytics_readback.record_types;
+  const review = { status: 'reviewed', reviewedAt: estimate.review.reviewedAt, reviewerReference: hash('outcomes'),
+    rowsets: Object.fromEntries(Object.entries(types).map(([kind, value]) => [kind, value.rowset_digest])),
+    calls, confirmations: ['callback_completed', 'booked', 'collected'].map(kind => ({
+      kind, callKey: groups[0].callKeys[1], status: 'confirmed', revision: 1, previous: null,
+      recordKey: hash('record ' + kind), evidenceReference: hash('confirmation ' + kind),
+      observedAt: new Date(x.f.now() - 1000).toISOString(),
+      source: kind === 'collected' ? 'customer_ledger' : 'customer_crm',
+      ...(kind === 'collected' ? { currency: 'USD', amountMinorUnits: 76543 } : {}),
+    })) };
+  const grants = [], html = [];
+  const options = { ...x.options, outcomeReviewDigest: outcomePin(review),
+    async readOpportunityReview() { return estimate; },
+    async readOutcomes(args) {
+      assert.deepEqual(Object.keys(args), ['signal']);
+      return { review, bindingVerified: true, historyComplete: true, observedAt: x.f.now() };
+    },
+    async readFinancialPermission(args) {
+      assert.deepEqual(Object.keys(args), ['signal']);
+      grants.push(options.outcomeReviewDigest);
+      return { purpose: 'private_financial_outcomes', reviewDigest: options.outcomeReviewDigest, approved: true,
+        authorizerReference: hash('private approver'), bindingVerified: true, observedAt: x.f.now(), expiresAt: x.f.now() + 1000 };
+    },
+    pdfRenderer: { ...x.renderer, async render(input) { html.push(input.html.toString()); return x.renderer.render(input); } } };
+  return { x, options, estimate, review, grants, html };
+}
+
+test('canonical outcome review holds swapped membership, split repeats and disguised updates before rendering', async () => {
+  for (const change of ['move', 'omit', 'split', 'update']) {
+    const { x, options, estimate, review } = await reviewedPair();
+    const [first, second] = estimate.groups;
+    if (change === 'move') second.callKeys.push(first.callKeys.pop());
+    if (change === 'omit') first.callKeys.pop();
+    if (change === 'split') estimate.groups.push({ ...second, callKeys: [first.callKeys.pop()], groupKey: hash('third') });
+    if (change === 'update') {
+      const update = review.calls.find(row => row.kind === 'existing_update');
+      Object.assign(update, { requestKind: 'new_service_request', groupKey: first.groupKey, kind: 'repeat' });
+      options.outcomeReviewDigest = outcomePin(review);
+    }
+    await assert.rejects(createDurableReportComposition(options)(x.f.identity), rejection);
+    assert.equal(x.renders, 0); assert.equal(x.d.uploads.length, 0);
+  }
+});
+
+test('canonical outcome review cannot downgrade to an estimate on missing inputs or revoked financial access', async () => {
+  const { x, options } = await reviewedPair();
+  for (const key of ['readOpportunityReview', 'outcomeReviewDigest', 'readOutcomes']) {
+    assert.throws(() => createDurableReportComposition({ ...options, [key]: undefined }), rejection);
+  }
+  assert.throws(() => createDurableReportComposition({ ...options, readFinancialPermission: options.readOutcomes }), rejection);
+  const compose = createDurableReportComposition({ ...options, readFinancialPermission: async () => null });
+  await assert.rejects(compose(x.f.identity), rejection);
+  assert.equal(x.renders, 0); assert.equal(x.d.uploads.length, 0);
+});
+
+test('canonical outcome corrections change the private pair only and keep financial records out of both PDFs', async () => {
+  const { x, options, estimate, review, grants, html } = await reviewedPair(25, true);
+  const http = realAnalyticsAccounting({ ...x, options });
+  const compose = createDurableReportComposition(options);
+  const one = await compose(x.f.identity);
+  assert.equal(one.status, 'report_pair_verified_not_for_delivery');
+  assert.equal(http(), 24);
+  assert.notEqual(one.manifest.reviewSnapshotSha256, hash(canonicalJson({ review: estimate })));
+  assert.equal(grants.length, 8);
+  assert.match(html[0], /Bookings and revenue remain unverified/);
+  assert.match(html[0], /Existing customers and work \(1 job update\)/);
+  assert.equal((html[0].match(/class="example"/g) || []).length, 2);
+  for (const value of [options.outcomeReviewDigest, review.confirmations[2].recordKey, 'amountMinorUnits', '765.43']) {
+    assert.ok(!JSON.stringify(one.manifest).includes(value) && !html.join('').includes(value));
+  }
+  x.advance();
+  review.reviewedAt = new Date(x.f.now()).toISOString();
+  for (const event of review.confirmations.slice()) review.confirmations.push({ ...event, status: 'reversed',
+    revision: 2, previous: event.evidenceReference, evidenceReference: hash('reversed ' + event.kind), observedAt: review.reviewedAt });
+  options.outcomeReviewDigest = outcomePin(review);
+  await assert.rejects(compose(x.f.identity), rejection);
+  x.advance();
+  const two = await createDurableReportComposition(options)(x.f.identity);
+  assert.notEqual(two.generationKey, one.generationKey);
+  assert.notEqual(two.manifestSha256, one.manifestSha256);
+  assert.deepEqual(two.manifest.artifacts, one.manifest.artifacts);
+  x.advance();
+  assert.deepEqual((await createDurableReportComposition(options)(x.f.identity)).manifest, two.manifest);
+  assert.equal(x.renders, 2); assert.equal(x.d.uploads.length, 2);
+});
+
+test('canonical outcome review changes during rendering or the final upload hold the pair', async () => {
+  for (const late of [false, true]) {
+    const { x, options, review } = await reviewedPair();
+    const target = late ? x.d.workdrive : options.pdfRenderer;
+    const method = late ? 'upload' : 'render';
+    const original = target[method].bind(target);
+    target[method] = async (...args) => {
+      const result = await original(...args);
+      if (!late || x.d.uploads.length === 2) review.reviewerReference = hash('new reviewer');
+      return result;
+    };
+    await assert.rejects(createDurableReportComposition(options)(x.f.identity), rejection);
+    assert.equal(x.d.uploads.length, late ? 2 : 0);
+    assert.equal([...x.d.rows.values()].find(r => r.state.kind === 'report_bundle_v1').state.phase, 'working');
+  }
+});
+
+test('canonical outcome inspection verifies the exact current private history without adopting it', async () => {
+  const { x, options, review } = await reviewedPair();
+  review.confirmations = review.confirmations.filter(row => row.kind !== 'collected');
+  options.outcomeReviewDigest = outcomePin(review);
+  delete options.readFinancialPermission;
+  const compose = createDurableReportComposition(options);
+  const pair = await compose(x.f.identity);
+  const attempt = [...x.d.rows.values()].find(row => row.state.kind === 'report_attempt_v1');
+  Object.assign(attempt.state, { failures: 6, phase: 'waiting' });
+  const before = structuredClone([...x.d.rows]);
+  const inspection = await compose.inspectExhausted(x.f.identity);
+  assert.equal(inspection.generationKey, pair.generationKey);
+  assert.equal(inspection.deliveryAuthority, false);
+  const estimateOnly = createDurableReportComposition({ ...x.options, readOpportunityReview: options.readOpportunityReview });
+  await assert.rejects(estimateOnly.inspectExhausted(x.f.identity), rejection);
+  review.reviewerReference = hash('replaced reviewer');
+  await assert.rejects(compose.inspectExhausted(x.f.identity), rejection);
+  assert.deepEqual([...x.d.rows], before);
 });
 
 async function exhaustedFixture() {
