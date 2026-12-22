@@ -1,6 +1,41 @@
 # Revenue Desk Current Delivery State
 
-[Release checklist, implementation owners and next proofs](#december-17-2026--engineering-roadmap-and-release-checklist)
+[Release checklist, owners and next proofs](#december-22-2026--release-checklist)
+
+## December 22, 2026 — release checklist
+
+**All three releases remain on hold.** The [release contract](../product/free-revenue-leak-test-release-contract.md)
+and [operator runbook](../../src/zoho-catalyst/revenue-desk-release/free-test-operator-runbook.md)
+govern the next tests. Keep new routes disabled. No customer contact, rollout
+or billing is authorized.
+
+The integration owner checked the combined source at [`6e631770a5f32f382f135c4df2049aad52d9966e`](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/6e631770a5f32f382f135c4df2049aad52d9966e). Each row links
+to the reviewed commits on main. Local runs used fictional records,
+loopback connections and simulated provider responses. The new builds
+have no verified installation or live acceptance. Actual provider costs
+remain unknown. After a timeout during cleanup, [#470 · 6e63177](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/6e631770a5f32f382f135c4df2049aad52d9966e) extended the
+[Linux regression job](../../.github/workflows/repo-checks.yml) without
+changing its checks.
+
+| Release and owner | Observed behavior | Next proof |
+| --- | --- | --- |
+| **v0.4 · Operator** [#441 · bbe16cc](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/bbe16cc99f51d0c4e221458420d2c47b30638372), [#452 · 89ec7df](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/89ec7df3fcd883067026932edb6a960d9fd363ac), [#457 · 5a52b63](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/5a52b63275c271f2f23ffcd6ac4e45c8575c699a), [#464 · 5047271](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/5047271717e00538f4234c74d04352b7bed081af) | The last recorded [Development installation](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/437) was bookmark v1.0.2. Desktop Chrome reached Prepare and blocked signed-out private pages. The v1.0.3 candidate keeps Practice. A local browser showed the corrected request, earlier link deadline, visible Stop, Clean display and separate fictional sample. Demo arrival stayed distinct from office receipt. | Verify hosted access and bookmark recovery. Rehearse three timed visits in physical iPad Safari, including expiry, restored sessions and clearing earlier results. |
+| **v0.4 · Voice** [#446 · 79a516f](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/79a516f6752799d674cf651c585fead4daba7880), [#448 · 52a75ee](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/52a75ee4c817abd940cdfa009c96bd450fe2419e), [#450 · a2cdd9a](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/a2cdd9a2849ab5267be93151e8e3e90e1ce75118), [#454 · 400989b](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/400989b802868e913016b3f55f01a3deb8207a87), [#459 · 9952c99](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/9952c997f64fff66b454d1dcf36c3ebcec934b80), [#462 · 2c287ed](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/2c287ed201147815198bb25815cf111298ed7d00), [#463 · f27ef08](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/f27ef08da360fd8118937cce93287072ba3b6505), [#468 · 0ceaf36](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/0ceaf36c3ee60053c67055249457cde6ba12819f), [#469 · 1cd7c5f](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/1cd7c5f00109ad6a9f9694e231476c105f8785ec) | The packages handled three consecutive visits on one simulated line and bookmark across restarts. Tests covered competing workers, both disconnect orders, corrections and sensitive property instructions. Both monitors stopped on a conflicting final session. The service check withheld confirmation on a link too short to connect. Simulated delays could exhaust setup time. | Qualify [Twilio and Live](../../src/zoho-catalyst/revenue-desk-call-runtime/direct-voice/README.md) on one restricted line. Verify eligibility, cost, notice, alternative, encrypted media isolation, worker identity and disconnection. Measure setup, settlement and grouped reads with the intended reader. |
+| **v0.4 · Delivery** [#453 · 9216760](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/92167600704eed96c696a91701d03f805f876d73), [#454 · 400989b](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/400989b802868e913016b3f55f01a3deb8207a87), [#457 · 5a52b63](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/5a52b63275c271f2f23ffcd6ac4e45c8575c699a), [#462 · 2c287ed](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/2c287ed201147815198bb25815cf111298ed7d00) | The [phone-only Job](../../src/zoho-catalyst/revenue-desk-call-runtime/sales-demo/direct-delivery.md#private-development-packages) has no sender. With the delivery build, competing Jobs and receipt handlers preserved one request and one recorded arrival after a lost submission response. | Verify one installed build, running Job, restricted readers, last spoken correction and connected interval. Separately qualify one send, narrow receipt and recovery. Require independent office acknowledgment and follow-up. |
+| **v0.5 · Assisted onboarding** [#440 · dbaa69c](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/dbaa69c449ab313468223f8ebbff8c1b0f0b6947) | Restricted access to the consumed request and converted CRM journey remains unverified. The separate saved entry and conflict were preserved. | Stop until the designated reader matches the original request, converted Lead, linked records and inactive Deal. Do not repeat submission or conversion, issue a replacement session or advance signed setup. |
+| **v0.5 · Phone connection** [#445 · 0efdb09](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/0efdb096c394f8bb8f6c33b896509645523f054b), [#457 · 5a52b63](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/5a52b63275c271f2f23ffcd6ac4e45c8575c699a) | Local checks covered signed after-hours settings, forwarding loops and fallback. Stop can leave restoration pending. | Obtain a fresh activation decision. Test the line independently and verify the original handling is restored. Keep overflow separate. Retain every number still receiving forwarded calls. |
+| **v0.5 · Reporting** [#442 · 2d2c188](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/2d2c18889d2c6e4ca65a0a2202ade584fd760f41), [#443 · d76ff2e](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/d76ff2ee6f077ca731a78e62d819dad147917331), [#455 · 64fcf39](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/64fcf39565047ffec677e4b539f85c24afdf2271), [#458 · a2b5dd2](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/a2b5dd2d1189e8673d9d43e20ac47315651cd492), [#461 · dd0b209](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/dd0b209932eb5259e12622a03c5ef186bad8aaf4) | The cohort closed at the first limit and retained admitted work. Two fictional companies produced distinct drafts in simulated folders. Mixed records, changed folders and mismatched recipients halted the affected operation. A lost reply was reconciled without a second simulated send. | Match the settled calls, corrections and contractor outcomes across systems. Verify both immutable files, approved audience, receipt and final CRM state for the same journey. |
+| **v1 · Paid operations** [#444 · 98b1991](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/98b1991dc1fa81b4dc76c2a7f06bb02f42d022ff), [#447 · da3389d](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/da3389d2b2749204a31361fcca3e41a769b30cf5), [#449 · 68befb4](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/68befb4b31126220d8e09edcfcce6ecfa7b7635d), [#451 · f1826fe](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/f1826fef30f07384e0602b69f0d5937009c362c4), [#456 · e520a23](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/e520a231bf5c9b8ff549e08328fe0a92012008dd), [#460 · 6829628](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/6829628648fad1687f618410233c6e5949137f6e), [#465 · 686cce5](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/686cce531387642843718ecba74c66b461b1090b), [#466 · d798623](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/d79862392a8d6137c27f53f9d3acc7b83edcce0a), [#467 · 0f02664](https://github.com/Sylvara-a-i/sylvara-ops-code/commit/0f02664ebc8f2a4bdc7e4211c8b0ac970d9d5617) | Tests separated entry paths, first invoice, usage corrections, cancellation, postings and carrier costs. Overlapping company histories reconciled separately. A shared payment blocked both totals. Voicemail could not establish human acceptance. Withdrawal during storage blocked only the affected handoff. | Verify Billing entitlement, isolated receiver, initial dispatch and Books posting. Prove simultaneous companies, withdrawal, human acceptance, support and restoration on the approved deployment before paid activation. |
+
+**Containment.** Preserve the installed practice client and its v1.0.1 rollback.
+Keep the earlier voice, verification, reporting and subscription paths for
+reconciliation. Change carriers only for a documented qualification gap.
+Before changing a tested release, stop admissions, confirm both legs ended,
+reconcile outstanding effects and verify original handling. Never retry
+an uncertain action.
+
+The entries below are dated evidence. Earlier counts, test allowances and
+permissions do not carry forward.
 
 ## December 21, 2026 — Bind the private report recipient to the original assisted request
 
@@ -1767,7 +1802,7 @@ version is independently observable on the call.
 
 ## December 17, 2026 — engineering roadmap and release checklist
 
-**Neither release is accepted.** Use this register for handoff. The integration
+**Historical release register.** Neither release was accepted. The integration
 owner coordinates changes, reviews the combined diff and reconciles GitHub.
 Each row has one implementation owner. Only that owner changes its targets.
 A merge establishes source history. Installation requires target readback,
@@ -2664,7 +2699,7 @@ The [release contract](../product/free-revenue-leak-test-release-contract.md) de
 
 ## December 10, 2026 UTC: Current Release Checkpoint
 
-**Historical evidence counts at this checkpoint were v0.5 6/10 and v1.0 3/7.** They do not estimate remaining work. Use the [release checklist](#december-17-2026--engineering-roadmap-and-release-checklist) and later observations for current decisions.
+**Historical evidence counts at this checkpoint were v0.5 6/10 and v1.0 3/7.** They do not estimate remaining work. Use the [release checklist](#december-22-2026--release-checklist) and later observations for current decisions.
 
 | Workstream | Verified evidence to reuse | Remaining acceptance and next action |
 | --- | --- | --- |
