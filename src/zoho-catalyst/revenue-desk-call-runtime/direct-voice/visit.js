@@ -5,6 +5,7 @@ const { bounded } = require('../launch-catch-handoff');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 const { check } = require('../sales-demo/ledger');
 const { exact, preparePlan } = require('../sales-demo/evidence');
+const { exact: exactFields } = require('../sales-demo/development-job/job-identity');
 const { directVisits: { selectedVisit }, linkFor } = require('../sales-demo/tablet-binding');
 const { HEX, ID } = require('../sales-demo/visit-journal');
 const { configuration, requiredMedia } = require('./openai-protocol');
@@ -27,20 +28,33 @@ function parentBudget(input, mode) {
   return { parentBudgetSeconds };
 }
 
+// Snapshot the exact reviewed asset once for both the release and TwiML.
+// As with the notice, the private reviewer checks bytes before activation.
+function cueAsset(carrier) {
+  if (!Object.hasOwn(carrier, 'keypadCue')) return {};
+  exactFields(carrier.keypadCue, ['url', 'durationMs', 'sha256']);
+  const { url, durationMs, sha256 } = carrier.keypadCue;
+  check(typeof sha256 === 'string' && HEX.test(sha256));
+  return { keypadCue: Object.freeze({ url, durationMs, sha256 }) };
+}
+
 // A private reviewer binds the compiled, per-company policy and media to the
 // existing tablet assignment. This projection issues no grant or credential.
 function directVisit({ carrier: carrierInput, policy: policyInput, ...options }) {
   const carrier = Object.freeze({ ...carrierInput });
   const { policy, plan } = prepareBusinessPolicy({ ...options, policy: policyInput });
   const budget = parentBudget(carrier, options.mode);
-  exact(carrier, ['accountSid', 'authToken', 'project', 'notice', 'alternative', 'maxCallSeconds', ...Object.keys(budget)]);
+  const cue = cueAsset(carrier);
+  exact(carrier, ['accountSid', 'authToken', 'project', 'notice', 'alternative', 'maxCallSeconds',
+    ...Object.keys(budget), ...Object.keys(cue)]);
   const { accountSid, project, notice, alternative, maxCallSeconds } = carrier;
   const account = keyedDigest(options.keySecret, 'direct-demo-account/1', [accountSid]);
   const configurationRef = keyedDigest(options.keySecret, 'direct-demo-policy/1', [JSON.stringify({
-    project, notice, alternative, requiredMedia, session: configuration(policy),
+    project, notice, alternative, ...cue, requiredMedia, session: configuration(policy),
   })]);
-  const visit = reviewedVisit(plan, options, { account, configurationRef, maxCallSeconds, ...budget });
-  const twilio = createTwilio({ ...carrier, route: visit.plan.route });
+  const visit = reviewedVisit(plan, options, { account, configurationRef, maxCallSeconds, ...budget,
+    ...(cue.keypadCue && { keypadCueMs: cue.keypadCue.durationMs }) });
+  const twilio = createTwilio({ ...carrier, ...cue, route: visit.plan.route });
   return Object.freeze({ ...visit, accountSid, policy, twilio });
 }
 
@@ -57,6 +71,11 @@ function deliveryVisit(options) {
 function reviewedVisit(plan, { selector, keySecret, mode = 'alias' }, input) {
   const review = Object.freeze({ ...input });
   const budget = parentBudget(review, mode);
+  if (Object.hasOwn(review, 'keypadCueMs')) {
+    const { keypadCueMs } = review;
+    check(Number.isSafeInteger(keypadCueMs) && keypadCueMs > 0 && keypadCueMs <= 3000);
+    budget.keypadCueMs = keypadCueMs;
+  }
   exact(review, ['account', 'configurationRef', 'maxCallSeconds', ...Object.keys(budget)]);
   const { account, configurationRef, maxCallSeconds } = review;
   check([account, configurationRef].every(x => typeof x === 'string' && HEX.test(x))

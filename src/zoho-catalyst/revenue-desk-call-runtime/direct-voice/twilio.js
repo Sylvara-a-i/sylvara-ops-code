@@ -58,7 +58,7 @@ function progressTime(value) {
 }
 
 /** Fixed subaccount and approved notice for a single private visit. */
-function createTwilio({ route, accountSid, authToken, project, notice, alternative, maxCallSeconds }) {
+function createTwilio({ route, accountSid, authToken, project, notice, alternative, keypadCue, maxCallSeconds }) {
   check([accountSid, authToken, project].every(value => typeof value === 'string')
     && account.test(accountSid) && /^[A-Za-z0-9_-]{32,128}$/.test(authToken)
     && /^proj_[A-Za-z0-9_-]{1,96}$/.test(project)
@@ -66,6 +66,7 @@ function createTwilio({ route, accountSid, authToken, project, notice, alternati
     && route.keypadWindowMs % 1000 === 0 && route.keypadWindowMs <= 30000);
   const base = mediaUrl(route.inboundWebhookUrl);
   check(!base.endsWith('/') && mediaUrl(notice) !== mediaUrl(alternative));
+  if (keypadCue) check(![notice, alternative].includes(mediaUrl(keypadCue.url)));
   const url = step => step === 'inbound' ? base : base + '/' + step;
 
   function read(step, request) {
@@ -96,11 +97,12 @@ function createTwilio({ route, accountSid, authToken, project, notice, alternati
     }
   }
 
-  // No nested Play in Gather. The next signed POST is reached only after
-  // playback, and the digit step deliberately waits for a possible second key.
+  // The entire notice precedes the signed POST. Only the optional cue
+  // may be interrupted by a key after the fresh Gather starts.
   const play = xml('<Play>' + notice + '</Play><Redirect method="POST">' + url('notice') + '</Redirect>');
   const collect = xml('<Gather input="dtmf" finishOnKey="" numDigits="2" timeout="' + route.keypadWindowMs / 1000
-    + '" actionOnEmptyResult="true" method="POST" action="' + url('choice') + '"/><Hangup/>');
+    + '" actionOnEmptyResult="true" method="POST" action="' + url('choice') + '"'
+    + (keypadCue ? '><Play>' + keypadCue.url + '</Play></Gather>' : '/>') + '<Hangup/>');
   const decline = xml('<Play>' + alternative + '</Play><Hangup/>');
 
   const address = project + '@sip.api.openai.com';

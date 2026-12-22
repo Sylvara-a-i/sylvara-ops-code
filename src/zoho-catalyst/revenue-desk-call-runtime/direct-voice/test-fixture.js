@@ -23,7 +23,8 @@ const data = { caller_name: 'Alex Sample', customer_type: 'new', callback_number
 const originalParent = 'CA' + '1'.repeat(32);
 
 function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias', secondLine = false, started, ingress,
-  material = signingMaterial(), laterVisit = 0, previous, deferAnswer = false, parentBudgetSeconds, applyParentLimit } = {}) {
+  material = signingMaterial(), laterVisit = 0, previous, deferAnswer = false, parentBudgetSeconds, applyParentLimit,
+  keypadCue } = {}) {
   const source = company(id);
   const { route } = source;
   if (ingress) route.inboundWebhookUrl = ingress + '/server/demo_direct_carrier/admit';
@@ -49,7 +50,7 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
   const carrier = { accountSid, authToken, project,
     notice: 'https://media.example.invalid/disclose', alternative: 'https://media.example.invalid/fallback',
     maxCallSeconds: 60, ...(parentBudgetSeconds !== undefined && { parentBudgetSeconds }),
-    ...(applyParentLimit !== undefined && { applyParentLimit }) };
+    ...(applyParentLimit !== undefined && { applyParentLimit }), ...(keypadCue !== undefined && { keypadCue }) };
   const policy = { enabled: true, instructions: 'synthetic-' + id, voice: 'marin',
     backendModel: 'fixture-model', backendInstructions: 'synthetic-workflow' };
   const state = { at: base, requests: [], messages: [], commands: [], end: [], sequence: 0,
