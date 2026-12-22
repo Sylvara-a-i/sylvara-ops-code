@@ -2217,6 +2217,14 @@ function createRuntimeService({
     const deployment = await loadDeployment(store, row, config);
     if (deployment.testStatus !== CONTRACT.active_test_status
       || Date.parse(deployment.expiresAt) > now()) return row;
+    // Only the scoped pilot worker can authenticate the earliest connection
+    // threshold. A report rebuild or generic scheduler must not overwrite it.
+    if (isTelnyxDeployment(id)) {
+      const connections = await store.queryBounded(receiptTable, 'DEPLOYMENT_ID', id, 'RECEIVED_AT', 1,
+        { RECEIPT_KIND: 'telnyx_connection' });
+      invariant(Array.isArray(connections) && connections.length === 0,
+        'REPORT_RECONCILIATION_REQUIRED', 'Pilot cutoff requires the scoped connection evidence.');
+    }
     return store.mutate(deploymentTable, 'DEPLOYMENT_ID', id, 'COUNT_VERSION',
       current => expiryPatch(current, deployment));
   }

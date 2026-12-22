@@ -52,6 +52,12 @@ function createPilotConnections({ scope, store, table, kind, admissionKind, limi
     return recordedAt;
   }
 
+  async function settled(entry, proof, terminal, terminalReceipt) {
+    const row = await find(key(entry.callKey));
+    check(matches(row, entry, proof, terminal) <= Date.parse(terminalReceipt?.RECEIVED_AT));
+    return structuredClone(row);
+  }
+
   // A disconnected terminal and a real connection compete for the same
   // physical key. Replays compare the first observer's decision and time.
   async function record(entry, proof, source, known = []) {
@@ -72,43 +78,63 @@ function createPilotConnections({ scope, store, table, kind, admissionKind, limi
 
   // Read the complete, bounded partition. A stale seal, missing owner,
   // duplicate conversation or ambiguous page cannot justify a fresh admission.
-  async function read(deployment, proofs) {
+  async function read(deployment, proofs, proposedCutoff = Infinity) {
     const page = type => store.queryBounded(table, 'DEPLOYMENT_ID', deployment.deploymentId, 'RECEIVED_AT',
       limit, { RECEIPT_KIND: type });
-    const rows = await page(kind);
+    const observed = await page(kind);
     const admissions = proofs ?? await page(admissionKind);
-    check(Array.isArray(rows) && rows.length < limit && Array.isArray(admissions) && admissions.length < limit);
+    check(Array.isArray(observed) && observed.length < limit && Array.isArray(admissions) && admissions.length < limit);
+    const rows = [...observed];
+    const owners = new Map();
+    for (const owner of admissions) {
+      const admission = payload(owner);
+      check(/^call_[a-f0-9]{64}$/.test(owner.CALL_KEY) && !owners.has(owner.CALL_KEY)
+        && owner.RECEIPT_KIND === admissionKind && owner.STATUS === 'Completed' && /^[1-9][0-9]*$/.test(String(owner.ROWID))
+        && owner.DEPLOYMENT_ID === deployment.deploymentId && owner.PAYLOAD_FINGERPRINT === seal('evidence', owner.EVENT_DATA_JSON)
+        && admission.scope === scope && admission.committedAt === owner.PROCESSED_AT && owner.RECEIVED_AT === owner.PROCESSED_AT
+        && Date.parse(admission.committedAt) < proposedCutoff);
+      owners.set(owner.CALL_KEY, { owner, admission });
+    }
+    // An unsettled connection is absent from COUNTED_CALL_KEYS_JSON. A
+    // filtered page can lag its unique insert, even across a fresh process.
+    // Resolve each unrepresented admission by its own physical key.
+    const missing = admissions.filter(owner => !rows.some(row => row.CALL_KEY === owner.CALL_KEY));
+    for (let i = 0; i < missing.length; i += 4) {
+      const found = await Promise.all(missing.slice(i, i + 4).map(async owner => {
+        const row = await find(key(owner.CALL_KEY));
+        check(row === null || row?.CALL_KEY === owner.CALL_KEY);
+        return row;
+      }));
+      rows.push(...found.filter(Boolean));
+    }
+    check(rows.length < limit);
     const calls = new Set();
     const connected = new Set();
     const conversations = new Set();
     const times = [];
     for (const row of rows) {
       const facts = decode(row);
-      const owners = admissions.filter(owner => owner.CALL_KEY === row.CALL_KEY);
-      const [owner] = owners;
-      check(owners.length === 1 && owner.RECEIPT_KIND === admissionKind && owner.STATUS === 'Completed'
-        && owner.CORRELATION_ID === row.CORRELATION_ID && /^[1-9][0-9]*$/.test(String(owner.ROWID))
-        && owner.DEPLOYMENT_ID === deployment.deploymentId && owner.PAYLOAD_FINGERPRINT === seal('evidence', owner.EVENT_DATA_JSON)
+      const { owner, admission } = owners.get(row.CALL_KEY) ?? {};
+      check(owner && owner.CORRELATION_ID === row.CORRELATION_ID
         && facts.admissionSeal === seal('committed', owner.ROWID, owner.PAYLOAD_FINGERPRINT)
-        && !calls.has(row.CALL_KEY));
-      const admission = payload(owner);
-      check(admission.scope === scope && admission.admissionDigest === facts.admissionDigest
-        && admission.committedAt === owner.PROCESSED_AT && owner.RECEIVED_AT === owner.PROCESSED_AT
+        && !calls.has(row.CALL_KEY) && admission.admissionDigest === facts.admissionDigest
         && Date.parse(admission.committedAt) <= facts.recordedAt);
       calls.add(row.CALL_KEY);
       if (facts.connectedAt === null) continue;
       check(facts.connectedAt >= Date.parse(owner.PROCESSED_AT) && facts.connectedAt >= Date.parse(deployment.actualStartAt)
-        && facts.connectedAt < Date.parse(deployment.expiresAt) && !conversations.has(facts.conversationRef));
+        && facts.connectedAt < Date.parse(deployment.expiresAt) && facts.connectedAt <= proposedCutoff
+        && !conversations.has(facts.conversationRef));
       conversations.add(facts.conversationRef);
       connected.add(row.CALL_KEY);
       times.push(facts.recordedAt);
     }
     check(deployment.countedCallKeys.every(id => connected.has(id)));
+    rows.sort((a, b) => a.RECEIVED_AT.localeCompare(b.RECEIVED_AT) || a.EVENT_KEY.localeCompare(b.EVENT_KEY));
     times.sort((a, b) => a - b);
     return { rows, connected: times.length, reachedAt: times[deployment.callLimit - 1] ?? null };
   }
 
-  return Object.freeze({ record, read, matches });
+  return Object.freeze({ record, read, matches, settled });
 }
 
 module.exports = { createPilotConnections };

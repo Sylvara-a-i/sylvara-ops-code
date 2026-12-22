@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { generateKeyPairSync, sign } = require('node:crypto');
-const { canonicalJson, sha256, deploymentFact, callFact, createOutboxRow } = require('../lib/analytics-outbox');
+const { canonicalJson, sha256, deploymentFact, callFact, createOutboxRow, opaqueKeys } = require('../lib/analytics-outbox');
 const { createRuntimeService, loadDeployment, resolverMetadata } = require('../lib/runtime-service');
 const { createAutomaticCutoffJobHandler } = require('../lib/job-handler');
 const { officeReferences } = require('../lib/telnyx-office');
@@ -103,6 +103,14 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
           .filter(row => row.EVENT_KEY === pair[1] || row.EVENT_KEY === pair[2])
           .sort((a, b) => a.EVENT_KEY.localeCompare(b.EVENT_KEY))
           .slice(0, 3).map(row => ({ RevenueDeskEventReceipts: structuredClone(row) }));
+      }
+      if (statement.includes("RECEIPT_KIND = 'telnyx_connection'")) {
+        const selector = /^SELECT \* FROM RevenueDeskEventReceipts WHERE EVENT_KEY = '(tel_[a-f0-9]{64})' OR EVENT_KEY = '(tel_[a-f0-9]{64})' OR \(DEPLOYMENT_ID = '(telnyx_dev_v1_\w+)' AND RECEIPT_KIND = 'telnyx_connection'(?: AND CALL_KEY = '(call_[a-f0-9]{64})')?\) LIMIT 100$/.exec(statement);
+        assert.ok(selector);
+        return rows('EVENT_RECEIPT_TABLE').filter(row => row.EVENT_KEY === selector[1] || row.EVENT_KEY === selector[2]
+          || (row.DEPLOYMENT_ID === selector[3] && row.RECEIPT_KIND === 'telnyx_connection'
+            && (!selector[4] || row.CALL_KEY === selector[4])))
+          .toReversed().slice(0, 100).map(row => ({ RevenueDeskEventReceipts: structuredClone(row) }));
       }
       if (statement.includes('RECEIPT_KIND =')) {
         const selected = /^SELECT \* FROM RevenueDeskEventReceipts WHERE DEPLOYMENT_ID = '(telnyx_dev_v1_\w+)' AND \((RECEIPT_KIND = '\w+'(?: OR RECEIPT_KIND = '\w+'){1,3})\) ORDER BY RECEIVED_AT ASC, ROWID ASC LIMIT 100$/.exec(statement);
@@ -3403,16 +3411,18 @@ test('pilot connection survives lost cutoff confirmation without readmitting at 
   await assert.rejects(f.admit(1), evidenceHeld);
   await assert.rejects(connect(25, { conversationRef: id('conversation1') }), { code: 'PILOT_CONNECTION_HELD' });
   const { store } = f.host;
-  const { mutate, hasTelnyxAdmissionBlocker } = store;
+  const { mutate, hasTelnyxAdmissionBlocker, queryBounded } = store;
   let writes = 0;
   store.mutate = async (...args) => {
     assert.equal(args[4](structuredClone(f.deployment)).STOP_REASON, 'call_limit_reached');
     writes++;
     throw new Error('conditional update outcome unavailable');
   };
+  let reads = 0;
   store.hasTelnyxAdmissionBlocker = async (...args) => {
     // The 26th caller reached the last independent blocker read at 24.
     // Lose the deployment write after the 25th fact becomes durable.
+    if (++reads === 1) return hasTelnyxAdmissionBlocker(...args);
     store.hasTelnyxAdmissionBlocker = hasTelnyxAdmissionBlocker;
     await assert.rejects(connect(25), evidenceHeld);
     return hasTelnyxAdmissionBlocker(...args);
@@ -3421,13 +3431,26 @@ test('pilot connection survives lost cutoff confirmation without readmitting at 
   assert.equal(writes, 1);
   assert.equal(f.deployment.TEST_STATUS, 'Live');
   assert.equal(f.deployment.HANDLED_COUNT, 0);
+  assert.equal(reads, 2);
+  // The filtered page is stale across a restart. The exact owner remains
+  // present under its physical EVENT_KEY, including before any settlement.
+  const last = f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_connection').at(-1);
+  store.queryBounded = async (...args) => {
+    const page = await queryBounded.call(store, ...args);
+    return args[5]?.RECEIPT_KIND === 'telnyx_connection'
+      ? page.filter(row => row.EVENT_KEY !== last.EVENT_KEY) : page;
+  };
   await assert.rejects(f.admit(27), evidenceHeld);
+  await assert.rejects(cutoff().checkAutomaticCutoff(), evidenceHeld);
   assert.equal(f.receipts.filter(row => row.RECEIPT_KIND === 'telnyx_connection').length, 25);
   const stoppedAt = new Date(f.clock.value).toISOString();
   store.mutate = mutate;
   // A cold cutoff worker may run after the quiet-line expiry. The earlier
   // connection threshold must still win without another connection insert.
   f.clock.value = Date.parse(f.deployment.EXPIRES_AT) + 1;
+  await assert.rejects(createRuntimeService(f.host).rebuildReport(f.deployment.DEPLOYMENT_ID),
+    { code: 'REPORT_RECONCILIATION_REQUIRED' });
+  assert.equal(f.deployment.TEST_STATUS, 'Live');
   const result = await cutoff().checkAutomaticCutoff();
   assert.equal(result.stoppedAt, stoppedAt);
   assert.equal(result.stopReason, 'call_limit_reached');
@@ -3471,9 +3494,123 @@ test('pilot connection keeps the exact expiry when the first settling worker obs
   assert.equal((await automatic(inventoryInput(f, [2])).observeAutomaticRestoration()).connectedCalls, 1);
 });
 
+for (const worker of ['settlement', 'expiry']) {
+  test('pilot connection recovers an earlier threshold after a stale ' + worker + ' worker closes at expiry', async () => {
+    const fixture = pilotFixture();
+    const { f, connect, cutoff, automatic } = fixture;
+    const expiry = Date.parse(f.deployment.EXPIRES_AT);
+    f.clock.value = expiry - 6000;
+    const indexes = Array.from({ length: 25 }, (_, i) => i + 2);
+    for (const index of indexes) await f.admit(index);
+    f.clock.value += 5000;
+    for (const index of indexes.slice(0, 24)) await connect(index);
+    const reachedAt = new Date(f.clock.value).toISOString();
+    const { store, config } = f.host;
+    const { mutate, queryBounded } = store;
+    const paused = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    let waiting = true;
+    async function pause() {
+      waiting = false;
+      paused.resolve();
+      await resume.promise;
+    }
+    store.queryBounded = async (...args) => {
+      const rows = await queryBounded.call(store, ...args);
+      if (waiting && worker === 'expiry' && args[5]?.RECEIPT_KIND === 'telnyx_operator_stop') await pause();
+      return rows;
+    };
+    store.mutate = async (...args) => {
+      if (args[0] === config.tables.DEPLOYMENT_TABLE) {
+        if (waiting && worker === 'settlement') await pause();
+        else if (f.clock.value < expiry) {
+          assert.equal(args[4](structuredClone(f.deployment)).STOP_REASON, 'call_limit_reached');
+          throw new Error('cutoff unavailable');
+        }
+      }
+      return mutate.call(store, ...args);
+    };
+    const stale = worker === 'settlement' ? f.run(2) : cutoff().checkAutomaticCutoff();
+    await paused.promise;
+    await assert.rejects(connect(26), evidenceHeld);
+    assert.equal(f.deployment.TEST_STATUS, 'Live');
+    f.clock.value = expiry + 1;
+    resume.resolve();
+    if (worker === 'expiry') await assert.rejects(stale, evidenceHeld);
+    else await stale;
+    store.mutate = mutate;
+    store.queryBounded = queryBounded;
+    assert.equal(f.deployment.STOPPED_AT, f.deployment.EXPIRES_AT);
+    const version = f.deployment.COUNT_VERSION;
+    await assert.rejects(cutoffHandling(fixture).observeCutoffHandling(), evidenceHeld);
+    await assert.rejects(f.admit(27));
+    const proof = f.receipts.find(row => row.RECEIPT_KIND === 'telnyx_connection');
+    const original = proof.PAYLOAD_FINGERPRINT;
+    proof.PAYLOAD_FINGERPRINT = id('changed');
+    await assert.rejects(cutoff().checkAutomaticCutoff());
+    assert.equal(f.deployment.COUNT_VERSION, version);
+    proof.PAYLOAD_FINGERPRINT = original;
+    // An exported partition must be reconciled independently. Never
+    // change an already published cutoff to fit a later reader.
+    const outbox = f.rows('ANALYTICS_OUTBOX_TABLE');
+    outbox.push(opaqueKeys(config, f.deployment.CLIENT_ID, f.deployment.DEPLOYMENT_ID));
+    await assert.rejects(cutoff().checkAutomaticCutoff(), evidenceHeld);
+    assert.equal(f.deployment.COUNT_VERSION, version);
+    outbox.pop();
+    store.mutate = async (...args) => {
+      store.mutate = mutate;
+      await mutate.call(store, ...args);
+      throw new Error('correction acknowledgement lost');
+    };
+    const repaired = await cutoff().checkAutomaticCutoff();
+    assert.equal(repaired.stopReason, 'call_limit_reached');
+    assert.equal(repaired.stoppedAt, reachedAt);
+    assert.equal(repaired.connectedCalls, 25);
+    assert.equal(repaired.settledCalls, worker === 'expiry' ? 0 : 1);
+    assert.deepEqual(await cutoff().checkAutomaticCutoff(), repaired);
+    assert.equal(f.deployment.COUNT_VERSION, version + 1);
+    assert.deepEqual(await cutoffHandling(fixture).observeCutoffHandling(), { status: 'OriginalHandlingObserved' });
+    await assert.rejects(automatic(inventoryInput(f, indexes)).observeAutomaticRestoration());
+    for (const index of indexes) await f.run(index);
+    const restored = await automatic(inventoryInput(f, indexes)).observeAutomaticRestoration();
+    assert.equal(restored.connectedCalls, 25);
+    assert.equal(f.deployment.STOPPED_AT, reachedAt);
+  });
+}
+
+test('pilot connection holds intake and office release when the connection owner disappears', async () => {
+  const { f, prepare, inputs } = await officeFixture({}, { journey: pilotFixture(), record: false });
+  const i = f.receipts.findIndex(row => row.RECEIPT_KIND === 'telnyx_connection');
+  const [connection] = f.receipts.splice(i, 1);
+  await assert.rejects(intakeService(f, inputs).recordIntake());
+  assert.equal(f.receipts.some(row => row.RECEIPT_KIND === 'telnyx_intake'), false);
+  f.receipts.splice(i, 0, connection);
+  await intakeService(f, inputs).recordIntake();
+  const pending = await prepare();
+  f.receipts.splice(i, 1);
+  await assert.rejects(prepare());
+  await assert.rejects(takeOfficeDraft(pending));
+});
+
+test('pilot connection holds an already reviewed draft if evidence changes at dispatch', async t => {
+  const state = privateMail(t);
+  const { f, first, send } = await mailFixture(state, {}, { journey: pilotFixture() });
+  state.onLookup = () => {
+    f.receipts.find(row => row.RECEIPT_KIND === 'telnyx_connection').EVENT_DATA_JSON = '{}';
+  };
+  assert.equal((await send(first)).status, 'OfficeMailReconciliationRequired');
+  assert.equal(state.lookups, 1);
+  assert.equal(state.messages.length, 0);
+});
+
 async function officeFixture(intake = {}, { record = true, journey, index = 1 } = {}) {
   const { f, control } = journey ?? stopFixture({ approvedZip: true, requestKindRequired: true });
-  await f.connected(index);
+  if (journey?.connect) {
+    await f.admit(index);
+    f.clock.value += 1000;
+    await journey.connect(index);
+    await f.run(index);
+  } else await f.connected(index);
   f.clock.value += 1000;
   const candidate = f.candidate(index);
   const [{ facts: connection }] = await candidate.readTerminal();
