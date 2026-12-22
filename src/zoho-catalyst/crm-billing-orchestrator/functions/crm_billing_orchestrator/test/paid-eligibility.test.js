@@ -1,53 +1,16 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { createHash, randomBytes } = require("node:crypto");
+const { createHash } = require("node:crypto");
 const test = require("node:test");
 const { installOfflineGuard } = require("../../../../revenue-desk-release/test/helpers/offline-guard");
 const guard = installOfflineGuard();
 const { reviewPaidEligibility } = require("../../../tools/paid-eligibility");
-const { deriveUsagePolicyReviewContractV2 } = require("../../../tools/preview-usage-period");
-const { deriveOperationIdentity } = require("../lib/idempotency");
-const { fixture } = require("./helpers-commercial-v2");
-const { input, january } = require("./helpers-usage-allowance");
-const { owner } = require("./helpers-billing-review");
+const { january } = require("./helpers-usage-allowance");
+const { paidProposal: proposal, paidReviewTime: time } = require("./helpers-billing-review");
 test.after(() => { assert.deepEqual(guard.blocked, []); guard.restore(); });
 
-const time = january.endMs - 10_000;
-const pepper = randomBytes(32);
 const sha = value => createHash("sha256").update(value).digest("hex");
-
-function proposal(kind = "reviewed_free_test", planName = "Launch") {
-  const core = fixture();
-  const version = "policy-v1:" + "d".repeat(64);
-  for (const name of Object.keys(core.policyVersions)) core.policyVersions[name] = version;
-  for (const plan of Object.values(core.plans)) plan.scopeVersion = version;
-  const { scenarioBasis, commercialTermsJson, plan, frequency, policy } = input({ core, plan: planName });
-  for (const name of Object.keys(policy)) policy[name] = "synthetic_" + name;
-  const terms = deriveUsagePolicyReviewContractV2(commercialTermsJson, plan, frequency, policy);
-  const config = { darkMode: false, deploymentEnvironment: owner.environment,
-    billingOrganizationId: owner.billingOrganizationId, billingMode: "test", idempotencyPepper: pepper };
-  const { billingReference } = deriveOperationIdentity(config, "prepare_paid_subscription",
-    owner.crmDealId, { accountId: owner.crmAccountId });
-  const entry = { scope: { ...owner }, kind, evidenceKey: "synthetic_" + kind,
-    ...(kind === "reviewed_free_test" ? { completedAtMs: time - 40, reviewedAtMs: time - 30, testStatus: "completed" }
-      : { approvedAtMs: time - 30 }) };
-  const acceptance = { scope: { ...owner }, engagementType: "paid_service", status: "accepted", acceptedAtMs: time - 20,
-    entryKind: kind, entryEvidenceKey: entry.evidenceKey, startMs: january.endMs,
-    plan, frequency, termsVersion: terms.commercialTermsVersion, policyReviewVersion: terms.reviewVersion };
-  const subscription = { scope: { ...owner }, reference: billingReference, complete: true,
-    state: "absent", exactMatches: 0, priorAttempt: "none", observedAtMs: time - 10 };
-  const binding = { environment: owner.environment, billingMode: owner.billingMode,
-    billingOrganizationId: owner.billingOrganizationId, subscriptionReference: billingReference };
-  const evidence = { routeRevision: "d".repeat(64), complete: true, observedAtMs: time, binding };
-  const receiver = { maxAgeMs: 60_000,
-    sender: { ...structuredClone(evidence), readerId: "synthetic_sender", enabled: false, pendingDeliveries: 0 },
-    audit: { ...evidence, readerId: "synthetic_audit", mode: "contained", forwarding: false, unresolved: 0,
-      accessChanges: 0, serviceChanges: 0, invitations: 0, externalSends: 0 } };
-  return { data: { scenarioBasis, engagementType: "paid_service", entry, acceptance,
-    subscription, plan, frequency, commercialTermsJson, policy },
-    ports: { config, scope: owner, receiver, nowMs: time } };
-}
 
 function synced() {
   const candidate = proposal("direct_paid");
