@@ -85,6 +85,9 @@ const TELNYX_REPORT_GROUPS = Object.freeze({
   // At 25 calls four rows per call would fill a page and lose the
   // completeness proof. Read destination observations separately.
   delivery: Object.freeze(['telnyx_office_inbox', 'telnyx_office_ack']),
+  // A closed pilot has one signed connection decision per admission.
+  // The report reader sizes this group from all admissions, including drops.
+  pilotDelivery: Object.freeze(['telnyx_office_inbox', 'telnyx_office_ack', 'telnyx_connection']),
   automatic: Object.freeze(['telnyx_intake', 'telnyx_request', 'telnyx_dispute']),
   manual: Object.freeze(['telnyx_intake', 'telnyx_request', 'telnyx_dispute', 'control_claim']),
 });

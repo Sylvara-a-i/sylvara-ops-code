@@ -1464,7 +1464,10 @@ function createTerminalReader(input, runtime) {
       return proven;
     }
     requireEvidence(!manual);
-    requireAutomaticClosure(d, fenced ? await connections.read(d) : null);
+    // A fenced report proves the cutoff against each complete inventory
+    // below. A separate scan could describe a different set of admissions.
+    if (fenced) requireEvidence(d.testStatus === 'Completed' && !d.rollbackClaimActive);
+    else requireAutomaticClosure(d);
     return d;
   }
 
@@ -1657,17 +1660,20 @@ function createTerminalReader(input, runtime) {
         page = sets.flat();
       }
       requireEvidence(page.every(row => kinds.includes(row.RECEIPT_KIND) && row.DEPLOYMENT_ID === pin.deploymentId
-        && intakes.some(item => item.CALL_KEY === row.CALL_KEY)));
+        && (row.RECEIPT_KIND === 'telnyx_connection' ? proofs : intakes).some(item => item.CALL_KEY === row.CALL_KEY)));
       return page;
     }
-    const office = requestKindRequired
-      ? (await Promise.all(['office', 'delivery'].map(officeGroup))).flat() : [];
+    const combined = fenced && grouped !== null && proofs.length * TELNYX_REPORT_GROUPS.pilotDelivery.length < JOURNAL_LIMIT;
+    const page = requestKindRequired
+      ? (await Promise.all(['office', combined ? 'pilotDelivery' : 'delivery'].map(officeGroup))).flat() : [];
+    const office = combined ? page.filter(row => row.RECEIPT_KIND !== 'telnyx_connection') : page;
     snapshot.office = office;
     const receiptRows = [events, conversations, proofs, ...owners, intakes, requests, office].flat();
     if (fenced) {
-      const ledger = await connections.read(d, proofs);
+      const reportRows = combined ? page.filter(row => row.RECEIPT_KIND === 'telnyx_connection') : undefined;
+      const ledger = await connections.read(d, proofs, timestamp(d.stoppedAt), reportRows);
       requireEvidence(ledger.rows.length === proofs.length && ledger.connected === d.handledCount);
-      snapshot.connections = ledger.rows;
+      snapshot.connections = ledger;
       receiptRows.push(...ledger.rows);
     }
     if (manual) receiptRows.push(snapshot.hold, snapshot.claim);
@@ -1687,6 +1693,7 @@ function createTerminalReader(input, runtime) {
   async function recheckClosedInventory(d, deploymentRow, before, started, observedAt) {
     const after = await inventoryRows(d, before.proofs.length);
     const fresh = await closedDeployment();
+    if (fenced && fresh.testStatus === 'Completed') requireAutomaticClosure(fresh, after.connections);
     // A manual stop begun before expiry can commit during either final
     // inventory pass without changing the deployment or the call journals.
     // Check its separate owner last, including after Analytics and CRM reads.
@@ -1993,6 +2000,7 @@ function createTerminalReader(input, runtime) {
       requireEvidence(Array.isArray(admissionsPage) && admissionsPage.length < JOURNAL_LIMIT);
     }
     const before = structuredClone(await inventoryRows(d, admissionsPage?.length));
+    if (fenced && d.testStatus === 'Completed') requireAutomaticClosure(d, before.connections);
     if (admissionsPage) requireEvidence(isDeepStrictEqual(admissionsPage, before.proofs));
     const started = now();
     async function readJournals(since) {
@@ -2038,7 +2046,7 @@ function createTerminalReader(input, runtime) {
       if (manual) requireEvidence(proof.committedAt < heldAt);
       const pair = terminalFacts(entry, d, proof, terminal);
       if (fenced) {
-        const connection = before.connections.find(row => row.CALL_KEY === entry.callKey);
+        const connection = before.connections.rows.find(row => row.CALL_KEY === entry.callKey);
         const recordedAt = connections.matches(connection, entry, proof, terminal);
         requireEvidence(recordedAt <= timestamp(events.find(row => row.CALL_KEY === entry.callKey)?.RECEIVED_AT));
       }
@@ -2091,7 +2099,7 @@ function createTerminalReader(input, runtime) {
     // stop or rollback claim. Preserve existing automatic inventory digests.
     const closure = manual ? [seal('manual-closure/1', before.hold.ROWID, before.hold.PAYLOAD_FINGERPRINT,
       before.claim.ROWID, before.claim.PAYLOAD_FINGERPRINT, before.claim.RECEIVED_AT, before.claim.PROCESSED_AT)] : [];
-    if (fenced) closure.push(seal('pilot-connections/1', JSON.stringify(before.connections.map(row =>
+    if (fenced) closure.push(seal('pilot-connections/1', JSON.stringify(before.connections.rows.map(row =>
       [row.EVENT_KEY, row.ROWID, row.PAYLOAD_FINGERPRINT]))));
     const result = Object.freeze({ status: 'InventoryVerifiedReportHeld', connectedCalls: windows.size,
       inFlightOvershoot: Math.max(0, windows.size - d.callLimit),

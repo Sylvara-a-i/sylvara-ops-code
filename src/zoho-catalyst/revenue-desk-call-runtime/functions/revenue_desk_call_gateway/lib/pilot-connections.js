@@ -85,10 +85,10 @@ function createPilotConnections({ scope, store, table, kind, admissionKind, limi
 
   // Read the complete, bounded partition. A stale seal, missing owner,
   // duplicate conversation or ambiguous page cannot justify a fresh admission.
-  async function read(deployment, proofs, proposedCutoff = Infinity) {
+  async function read(deployment, proofs, proposedCutoff = Infinity, reportRows) {
     const page = type => store.queryBounded(table, 'DEPLOYMENT_ID', deployment.deploymentId, 'RECEIVED_AT',
       limit, { RECEIPT_KIND: type });
-    const observed = await page(kind);
+    const observed = reportRows === undefined ? await page(kind) : reportRows;
     const admissions = proofs ?? await page(admissionKind);
     check(Array.isArray(observed) && observed.length < limit && Array.isArray(admissions) && admissions.length < limit);
     const rows = [...observed];
@@ -106,6 +106,9 @@ function createPilotConnections({ scope, store, table, kind, admissionKind, limi
     // filtered page can lag its unique insert, even across a fresh process.
     // Resolve each unrepresented admission by its own physical key.
     const missing = admissions.filter(owner => !rows.some(row => row.CALL_KEY === owner.CALL_KEY));
+    // A grouped report page must already cover every sealed admission.
+    // Never fill holes in that snapshot from a different read.
+    if (reportRows !== undefined) check(!missing.length);
     for (let i = 0; i < missing.length; i += 4) {
       const found = await Promise.all(missing.slice(i, i + 4).map(async owner => {
         const row = await find(key(owner.CALL_KEY));

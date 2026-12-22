@@ -104,7 +104,7 @@ function setup({ historical = false, legacyId = false, approvedZip = false, rout
           .sort((a, b) => a.EVENT_KEY.localeCompare(b.EVENT_KEY))
           .slice(0, 3).map(row => ({ RevenueDeskEventReceipts: structuredClone(row) }));
       }
-      if (statement.includes("RECEIPT_KIND = 'telnyx_connection'")) {
+      if (statement.includes("RECEIPT_KIND = 'telnyx_connection'") && statement.includes('WHERE EVENT_KEY =')) {
         const selector = /^SELECT \* FROM RevenueDeskEventReceipts WHERE EVENT_KEY = '(tel_[a-f0-9]{64})' OR EVENT_KEY = '(tel_[a-f0-9]{64})' OR \(DEPLOYMENT_ID = '(telnyx_dev_v1_\w+)' AND RECEIPT_KIND = 'telnyx_connection'(?: AND CALL_KEY = '(call_[a-f0-9]{64})')?\) LIMIT 100$/.exec(statement);
         assert.ok(selector);
         return rows('EVENT_RECEIPT_TABLE').filter(row => row.EVENT_KEY === selector[1] || row.EVENT_KEY === selector[2]
@@ -4297,15 +4297,58 @@ function checkOfficeTotals(html, received, acknowledged, accepted) {
   assert.doesNotMatch(html, /Terry Example|Water heater leaking|12025550109|a@example\.invalid|telnyx_dev_v1_|tel_[a-f0-9]{64}|telnyx_office_/);
 }
 
-test('office inbox keeps all 25 deliveries and acknowledgments across the normal call cutoff', async t => {
+function testOfficeArchive(name, run) {
+  test(name, t => run(t, stopFixture({ approvedZip: true, requestKindRequired: true })));
+  test('signed pilot connections: ' + name, t => run(t, pilotFixture()));
+}
+
+async function checkPilotPacketPages(options) {
+  const { runtimeStore: store } = options;
+  const read = store.queryTelnyxReportGroup;
+  const pdfRenderer = packetRenderer(options.runtimeConfig.projectId, []);
+  // A full first page, an omitted owner (even if its key still resolves),
+  // or a replaced physical receipt at the final read must hold the packet.
+  for (const [pass, alter] of [
+    [0, null],
+    [1, rows => rows.concat(rows.slice(0, 100 - rows.length))],
+    [2, (rows, i) => rows.toSpliced(i, 1)],
+    [3, (rows, i) => rows.with(i, { ...rows[i], ROWID: '990001' })],
+  ]) {
+    const pages = [];
+    const budget = packetBudget();
+    try {
+      store.queryTelnyxReportGroup = async (...args) => {
+        const rows = await read(...args);
+        if (args[1] !== 'pilotDelivery') return rows;
+        pages.push(rows.length);
+        return pages.length === pass ? alter(rows, rows.findIndex(row => row.RECEIPT_KIND === 'telnyx_connection')) : rows;
+      };
+      const packet = createTelnyxPrivatePacketReader({ ...options, pdfRenderer })({ budget });
+      if (pass) await assert.rejects(packet, draftHeld);
+      else {
+        await packet;
+        assert.equal(budget.snapshot().source_read, 73);
+      }
+      assert.deepEqual(pages, Array(pass || 3).fill(76));
+    } finally {
+      store.queryTelnyxReportGroup = read;
+      budget.close();
+    }
+  }
+}
+
+testOfficeArchive('office inbox keeps all 25 deliveries and acknowledgments across the normal call cutoff', async (t, journey) => {
   const state = privateMail(t);
-  const journey = stopFixture({ approvedZip: true, requestKindRequired: true });
   const { f } = journey;
   const calls = Array.from({ length: 25 }, (_, i) => i + 1);
   for (const index of calls) {
+    // A pre-cutoff admission can settle after the last counted call
+    // without ever connecting or producing intake or office mail.
+    if (journey.connect && index === 25) await f.admit(26);
     const box = await officeMailbox(t, { state, index, journey });
     await box.check({ ack: true });
   }
+  if (journey.connect) await f.run(26, { ended: disconnected });
   assert.equal(state.messages.length, 25);
   const pages = [];
   const read = f.host.store.queryTelnyxReportGroup;
@@ -4314,7 +4357,7 @@ test('office inbox keeps all 25 deliveries and acknowledgments across the normal
     pages.push([args[1], rows.length]);
     return rows;
   };
-  const input = inventoryInput(f, calls);
+  const input = journey.connect ? disconnectJournal(f, [26, ...calls], [26]) : inventoryInput(f, calls);
   const result = await inventory(f, input);
   assert.equal(result.connectedCalls, 25);
   assert.deepEqual(result.office, { pendingReview: 0, uncertain: 0, providerAccepted: 25, received: 25, acknowledged: 25 });
@@ -4324,6 +4367,7 @@ test('office inbox keeps all 25 deliveries and acknowledgments across the normal
   f.host.store.queryTelnyxReportGroup = read;
   const { draft } = await officeReport(f, calls, input);
   const options = { ...draft, inventory: { ...input, automaticRestoration: journey.restoration } };
+  if (journey.connect) await checkPilotPacketPages(options);
   const reviewed = await approveArchive(f, options);
   const { sends, usage } = reviewed.archive;
   assert.equal(usage().source_read, 234);
@@ -4348,9 +4392,8 @@ test('office inbox keeps all 25 deliveries and acknowledgments across the normal
   assert.equal(state.messages.length, 25);
 });
 
-test('manual Stop archives all 24 office receipts within the original budget and rejects a broken pair', async t => {
+testOfficeArchive('manual Stop archives all 24 office receipts within the original budget and rejects a broken pair', async (t, journey) => {
   const state = privateMail(t);
-  const journey = stopFixture({ approvedZip: true, requestKindRequired: true });
   const { f, control, restoration } = journey;
   const { store } = f.host;
   store.authorizationRows = store.authorizationRows.map((row, i) => Object.freeze({ ...row, ROWID: String(9001 + i) }));

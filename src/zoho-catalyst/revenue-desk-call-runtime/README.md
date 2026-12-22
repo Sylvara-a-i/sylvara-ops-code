@@ -278,6 +278,14 @@ voice provider. No entry point, route or scheduler is enabled here.
    and cannot backfill a positive connection. Verify an unconnected
    disconnect contributes zero. Report the actual overshoot separately.
    Re-read the original carrier handling before clearing restoration.
+4. For the private archive, verify each cutoff against the complete
+   admission and connection rows from that inventory pass. Count early
+   disconnects when sizing the fixed query with inbox and acknowledgment
+   records. A full page, missing decision or changed physical row holds
+   the report. Keep the [original read limits](../revenue-desk-analytics/RUNBOOK.md).
+   The signed 25-call rehearsal included a further disconnected admission
+   and used 234 source reads for the archive. A reviewed operator Stop
+   used all 240. These are local observations, with no delivery permission.
 
 On uncertainty keep admission closed, retain every receipt and reconcile
 both the connection ledger and the route. To roll back, disconnect the
