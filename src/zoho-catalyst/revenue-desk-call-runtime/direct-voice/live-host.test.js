@@ -111,6 +111,30 @@ test('one Live owner survives a cold Catalyst process on every event and cannot 
   assert.equal(f.count('notification'), 1);
 });
 
+test('each cold Live check reads the original parent and worker together before current vetoes', async () => {
+  const { f, state, actions, render, incoming, dial, screen, run } = split();
+  await dial();
+  const live = render();
+  try {
+    assert.equal((await incoming(live)).status, 204);
+    await screen();
+    const identity = actions.find(row => row.action === 'attach').payload;
+    const { state: audit } = f.db;
+    const before = audit.reads, begin = audit.batches.length;
+    assert.equal(await run('observe', { ...identity, overdue: false }), 'active');
+    assert.ok(audit.reads - before <= 5);
+    assert.equal(audit.batches[begin], 3);
+    const next = audit.batches.length;
+    assert.equal(await run('reply', identity), 'ok');
+    assert.equal(audit.batches[next], 4);
+    const writes = audit.attempts.length;
+    state.approval = false;
+    assert.equal(await run('reply', identity), 'held');
+    assert.equal(await run('observe', { ...identity, overdue: false }), 'held');
+    assert.equal(audit.attempts.length, writes);
+  } finally { await live.shutdown(); }
+});
+
 test('split hosts reject mismatched policy, project, secret, expiry, release and channel before acceptance', async () => {
   const { f, state, render, incoming, dial, settings, authority } = split();
   assert.equal(createLiveHost(), undefined);

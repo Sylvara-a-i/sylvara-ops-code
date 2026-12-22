@@ -80,8 +80,9 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
     check(typeof instance === 'string' && HEX.test(instance));
     if (action === 'admission') return admit(payload, signal);
     const session = journal.seal('session', token(sessionId));
-    const { callKey } = await carrier.original();
-    const [binding, owner] = await journal.batch([['accept', callKey], ['live_worker', callKey]]);
+    const phase = action === 'attach' ? 'live_accept'
+      : ['ready', 'reply', 'tool', 'terminal'].includes(action) ? 'live_attached' : null;
+    const { callKey, binding, owner, proof } = await carrier.liveOwner(phase);
     check(binding?.callKey === callKey && binding.session === session && binding.release === release
       && owner === journal.seal('live-worker', release, session, instance));
     const names = ['instance', 'sessionId'];
@@ -115,12 +116,12 @@ function createCallAuthority(scope, control, { webhookSecret, keySecret, carrier
     }
     if (action === 'attach') {
       exact(payload, names);
-      check(await journal.read('live_accept', callKey) === owner
+      check(proof === owner
         && await allow('attach') && await journal.claim('live_attached', callKey, owner, signal));
       await carrier.active(callKey, signal);
       return 'ok';
     }
-    check(await journal.read('live_attached', callKey) === owner);
+    check(phase === 'live_attached' && proof === owner);
     if (action === 'ready' || action === 'reply') {
       exact(payload, names);
       const status = await allow(action === 'ready' ? 'start' : 'reply');

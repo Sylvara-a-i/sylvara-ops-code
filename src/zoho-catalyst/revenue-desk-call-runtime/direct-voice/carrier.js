@@ -31,12 +31,28 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     check(reserved(id));
   }
 
-  async function original(optional = false) {
+  async function recordedCall(optional) {
     const call = await read('visit', permit);
     if (optional && call === null) return null;
-    check(call && call.callKey === keyOf(call.parentSid) && call.release === release
-      && await read('parent', call.callKey) === permit);
+    check(call && call.callKey === keyOf(call.parentSid) && call.release === release);
     return call;
+  }
+
+  async function original(optional = false) {
+    const call = await recordedCall(optional);
+    if (call) check(await read('parent', call.callKey) === permit);
+    return call;
+  }
+
+  // One bounded read of the immutable owners for this control request.
+  // Resolve keys from the sealed visit, never from an incoming session ID.
+  async function liveOwner(phase) {
+    const { callKey } = await recordedCall(false);
+    const keys = [['parent', callKey], ['accept', callKey], ['live_worker', callKey]];
+    if (phase) keys.push([phase, callKey]);
+    const [parent, binding, owner, proof] = await batch(keys);
+    check(parent === permit);
+    return { callKey, binding, owner, proof };
   }
 
   // A private tablet observation can corroborate a running Job only. It
@@ -386,7 +402,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
     return hangup;
   }
 
-  return Object.freeze({ handle, original, inspectSettlement, admitted, match, authorizeAccept, open, active, observation, stop,
+  return Object.freeze({ handle, original, liveOwner, inspectSettlement, admitted, match, authorizeAccept, open, active, observation, stop,
     parentEnd, childEnd, parentClosed });
 }
 
