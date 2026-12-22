@@ -3,7 +3,7 @@
 const { isDeepStrictEqual } = require('node:util');
 const { exact, preparePlan, screenText, withoutNumbers } = require('../sales-demo/evidence');
 const { check } = require('../sales-demo/ledger');
-const { scenarios, excludedServices, demoCompany, demoHours } = require('../sales-demo/visit-scenarios');
+const { scenarios, validateScenario, excludedServices, demoCompany, demoHours } = require('../sales-demo/visit-scenarios');
 const { configuration } = require('./openai-protocol');
 
 // The plan deliberately has no practice script. When two plumbing presets
@@ -15,10 +15,7 @@ function exclusions(services) {
   return matches[0];
 }
 
-function businessData(plan) {
-  const { companyName, hours, services, serviceArea, route } = plan;
-  check((plan.trade ?? 'plumbing') === 'plumbing' && route.purpose === 'synthetic_demo_qa'
-    && route.binding.environment === 'development' && route.binding.profile === 'sales_demo_v04');
+function checkBusinessText({ companyName, hours }) {
   check(demoCompany(companyName) === companyName && demoHours(hours) === hours);
   for (const text of [companyName, hours]) {
     screenText(text);
@@ -28,6 +25,24 @@ function businessData(plan) {
   const schedule = /^(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|daily|weekdays?|weekends?|to|closed|am|pm|[ecmp][sd]?t)$/i;
   check(hours === demoHours('24/7') || (/\d/.test(hours)
     && hours.split(/[0-9 .,:–-]+/).every(word => !word || schedule.test(word))));
+}
+
+// Preflight only the submitted demo wording and service selection. A valid
+// setup still needs an independent assignment and approved business plan.
+function supportsSetup(visit) {
+  if (!validateScenario(visit) || scenarios[visit.preset].trade !== 'plumbing') return false;
+  try {
+    checkBusinessText(visit);
+    exclusions(visit.services);
+    return true;
+  } catch { return false; }
+}
+
+function businessData(plan) {
+  const { companyName, hours, services, serviceArea, route } = plan;
+  check((plan.trade ?? 'plumbing') === 'plumbing' && route.purpose === 'synthetic_demo_qa'
+    && route.binding.environment === 'development' && route.binding.profile === 'sales_demo_v04');
+  checkBusinessText(plan);
 
   // Mirror prepareIntake().qualify's outcomes. The server still decides fit,
   // urgency and next action, and the session has no authority to perform them.
@@ -60,4 +75,4 @@ function prepareBusinessPolicy({ source, selected, keySecret, policy: template }
   return Object.freeze({ plan, policy });
 }
 
-module.exports = { prepareBusinessPolicy };
+module.exports = { prepareBusinessPolicy, supportsSetup };

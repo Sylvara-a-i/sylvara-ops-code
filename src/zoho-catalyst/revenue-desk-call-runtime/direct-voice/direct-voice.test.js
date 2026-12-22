@@ -53,6 +53,21 @@ for (const first of ['carrier', 'session']) {
   });
 }
 
+test('only the original admitted parent can mark a visit as having received its call', async () => {
+  const f = fixture();
+  assert.equal((await f.read()).callStarted, undefined);
+  assert.equal(await f.post('inbound', { To: finalNumber }), hangup);
+  assert.equal((await f.read()).callStarted, undefined);
+  await f.dial();
+  assert.deepEqual(await f.read(), { revision: f.scope.revision, linkedUntil: NOW + 120000,
+    request: null, callStarted: true });
+  await f.post('closed', { CallStatus: 'completed', CallDuration: '11' });
+  const closing = await f.read();
+  assert.equal(closing.callStarted, undefined);
+  assert.equal(closing.pendingEnd, 'end_reported');
+  assert.equal(f.count('request') + f.count('notification'), 0);
+});
+
 test('disabled, stale and ambiguous configurations have no call effects', async () => {
   assert.equal(createDirectVoice(), undefined);
   assert.equal(createVisitDelivery({ enabled: 'true' }), undefined);
@@ -187,6 +202,24 @@ test('a contradictory terminal callback or reused progress sequence vetoes mail 
     assert.equal(await f.dispatch(), 'held');
     assert.equal(f.count('notification'), 0);
   }
+});
+
+test('the REST child may omit the SIP scheme only for the exact approved project and host', async () => {
+  const f = fixture();
+  await f.dial();
+  const worker = f.voice();
+  const address = f.options.carrier.project + '@sip.api.openai.com';
+  for (const to of [address.replace('proj_', 'proj_other_'), address + '.invalid', address.toUpperCase(),
+    'sips:' + address, address + ':5061', address + ';transport=tls', address + '?x=1', address + ' ']) {
+    f.state.child = { to };
+    assert.equal(await worker.incoming(f.incoming()), 'held');
+  }
+  assert.equal(f.state.requests.length, 0);
+  f.state.child = { to: address };
+  assert.equal(await worker.incoming(f.incoming()), 'attached');
+  await f.screen();
+  assert.equal(f.state.requests.length, 1);
+  await worker.stop();
 });
 
 test('two owners racing on a verified SIP webhook get one accept and no second command', async () => {

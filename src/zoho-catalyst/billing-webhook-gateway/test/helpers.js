@@ -1,5 +1,6 @@
 "use strict";
 
+const crypto = require("node:crypto");
 const { destinationDigest } = require("../lib/destinations");
 
 const TEST_NOW_MS = Date.parse("2026-08-04T12:00:00Z");
@@ -53,6 +54,25 @@ function creatorEnvironment(overrides = {}) {
   });
 }
 
+function signedRequest(config, payload, overrides = {}) {
+  const rawBody = Buffer.from(JSON.stringify(payload), "utf8");
+  const signature = crypto
+    .createHmac("sha256", config.webhookSecrets[0])
+    .update(rawBody)
+    .digest(config.signatureEncoding);
+  return {
+    method: "POST",
+    url: config.allowedPath,
+    rawBody,
+    headers: {
+      "content-type": config.contentType,
+      "content-length": String(rawBody.length),
+      "x-zoho-webhook-signature": signature,
+    },
+    ...overrides,
+  };
+}
+
 module.exports = {
   CREATOR_DESTINATION_SHA256,
   CREATOR_FORWARD_URL,
@@ -61,4 +81,5 @@ module.exports = {
   TEST_SOURCE_REVISION,
   baseEnvironment,
   creatorEnvironment,
+  signedRequest,
 };

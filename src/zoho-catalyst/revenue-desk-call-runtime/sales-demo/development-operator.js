@@ -208,7 +208,20 @@ async function linkedRequest(app, binding, state, readResult, now, check, prepar
   });
   requireState(result?.revision === scope.revision && Number.isSafeInteger(result.linkedUntil)
     && result.linkedUntil > now() && result.linkedUntil <= state.visit.expiresAt, 409);
-  const { linkedUntil, pendingHangupAt, callDisposition } = result;
+  const { linkedUntil, pendingHangupAt, callDisposition, pendingEnd } = result;
+  if (Object.hasOwn(result, 'callStarted')) {
+    // A parent arrival is only a waiting state. Never combine it with a
+    // disposition, end marker, completed request or delivery projection.
+    requireState(readResult.refreshOnly === true && !checkInbox && result.callStarted === true
+      && result.request === null && Reflect.ownKeys(result).length === 4
+      && ['revision', 'linkedUntil', 'request'].every(name => Object.hasOwn(result, name)), 409);
+    return { assignment: 'waiting', scope, link, linkedUntil, callStarted: true };
+  }
+  if (pendingEnd !== undefined) {
+    requireState(readResult.refreshOnly === true && !checkInbox && result.request === null
+      && callDisposition === undefined && (pendingEnd === 'outcome_review'
+        || (pendingEnd === 'end_reported' && pendingHangupAt === undefined)), 409);
+  }
   if (callDisposition !== undefined) {
     requireState(readResult.refreshOnly === true && !checkInbox && result.request === null
       && result.delivery === undefined && result.hangupAt === undefined && pendingHangupAt === undefined
@@ -221,7 +234,7 @@ async function linkedRequest(app, binding, state, readResult, now, check, prepar
       requireState(!checkInbox && Number.isSafeInteger(pendingHangupAt)
         && pendingHangupAt >= state.visit.expiresAt - TTL && pendingHangupAt <= now(), 409);
     }
-    return { assignment: 'waiting', scope, link, linkedUntil, pendingHangupAt };
+    return { assignment: pendingEnd ?? 'waiting', scope, link, linkedUntil, pendingHangupAt };
   }
   requireState(pendingHangupAt === undefined && result.request?.callbackConfirmed === true
     && result.delivery && Number.isSafeInteger(result.request.confirmedAt)
@@ -455,7 +468,7 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         result = { page: 'prepare', leadDefaults: saved.leadDefaults, leadUntil: saved.leadUntil,
           leadRef, proof: challenge(key, user.user_id, state, now()) + saved.proof };
       }
-      const html = renderTablet({ ...result, basePath: BASE, now: now(), visitRevision: state.revision });
+      const html = renderTablet({ ...result, basePath: BASE, now: now(), visitRevision: state.revision, refreshOnly });
       res.statusCode = 200;
       return res.end(html);
     }
@@ -531,14 +544,21 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
         && visitProof === challenge(key, user.user_id, state, issuedAt), 409);
       // Keep old revisions readable and stoppable. New visits must also
       // pass the exact telephone projection before taking the slot.
+      let visit = null;
       if (page === 'start') {
-        values.companyName = demoCompany(values.companyName);
-        values.hours = demoHours(values.hours);
-        values.serviceArea = demoArea(values.serviceArea);
-        requireState(companyPattern.test(values.companyName) && hoursPattern.test(values.hours), 400);
+        try {
+          values.companyName = demoCompany(values.companyName);
+          values.hours = demoHours(values.hours);
+          values.serviceArea = demoArea(values.serviceArea);
+          requireState(companyPattern.test(values.companyName) && hoursPattern.test(values.hours), 400);
+          visit = { ...configuration(values), expiresAt: at + TTL };
+          requireState(refreshOnly ? readResult.supportsSetup(visit) : validateScenario(visit), 400);
+        } catch (error) {
+          if (!refreshOnly || !(error instanceof Refusal) || error.message !== '400') throw error;
+          res.statusCode = 400;
+          return res.end(renderVisitRecovery(400, false));
+        }
       }
-      const visit = page === 'start' ? { ...configuration(values), expiresAt: at + TTL } : null;
-      if (visit) requireState(validateScenario(visit), 400);
       // An unreviewed Start cannot consult a saved Lead, even if one becomes
       // available after a restart. No browser input selects this marker.
       const source = visit && refreshOnly ? (reviewed ? 'selected' : 'isolated') : undefined;
@@ -585,6 +605,13 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
     if (containment) notice = returning[1] === 'phone-pending'
       ? 'Restoration pending. Confirm the original phone handling before another call.'
       : 'Phone Stop unconfirmed. Keep calls paused and check the original line now.';
+    // The journal closes the tablet only. A bookmark or a lost redirect
+    // cannot recover a phone outcome. Keep the signed practice return clear.
+    else if (refreshOnly && state?.closed && returning?.[1] !== 'prepare'
+      && ['prepare', 'operations', 'request'].includes(page)) {
+      notice = (notice ? notice + ' ' : '') + 'Phone handling unverified. If you linked a test line, '
+        + 'keep calls paused until you confirm its original handling.';
+    }
     let delivery = { status: 'held' };
     if (page === 'proof') {
       const proof = await readDevelopmentProof(app, binding, now);
@@ -640,7 +667,13 @@ async function handle(req, res, { initialize, binding, env, now = Date.now, read
           if (canCheckOffice && !linked.delivery?.aliasOnly) officeProof = officeChallenge(nonce, user.user_id, linked, now);
         }
         assignment = linked.assignment;
-        if (assignment === 'declined' || assignment === 'no_consent') {
+        if (refreshOnly && page !== 'display' && assignment === 'waiting' && linked.pendingHangupAt === undefined) {
+          notice = linked.callStarted === true
+            ? 'Call received. Do not redial. Check for the request after hangup.'
+            : 'The link confirms the visit assignment only. Verify the line and voice service before the first call. '
+              + 'If you already called, do not redial.';
+        }
+        if (['declined', 'no_consent', 'end_reported', 'outcome_review'].includes(assignment)) {
           leadProof = undefined;
           if (page === 'display') show = false;
         }

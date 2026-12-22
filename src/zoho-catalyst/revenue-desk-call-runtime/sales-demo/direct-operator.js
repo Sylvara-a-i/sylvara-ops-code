@@ -73,6 +73,8 @@ function directReader(host, resolve, savedLead, verifyHost, manualReview, visitO
     return result;
   }
   readResult.refreshOnly = true;
+  // Old visits and Stop must still work if the voice package is unavailable.
+  readResult.supportsSetup = visit => require('../direct-voice/business-policy').supportsSetup(visit);
   readResult.requireCurrent = () => requireCurrent();
   readResult.recheck = async signal => {
     requireCurrent();

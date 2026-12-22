@@ -1,73 +1,17 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { randomBytes } = require('node:crypto');
 const { setTimeout: pause } = require('node:timers/promises');
+const { createHash } = require('node:crypto');
 const test = require('node:test');
-const { createDirectVoice, createDirectHost, createVisitReconciler, createDirectTerminalJob } = require('./index');
+const { createDirectHost, createVisitReconciler, createDirectTerminalJob } = require('./index');
 const { createLiveHost } = require('./live-host');
 const { terminalFixture } = require('../sales-demo/terminal-fixture');
-const { createHostClient } = require('./host-link');
 const { directVisit } = require('./visit');
+const { configuration, policyDigest } = require('./openai-protocol');
 const { fixture, NOW, parent, disputed, finalNumber } = require('./test-fixture');
 const { hostKeys, signingMaterial } = require('./wire-fixture');
-
-function split() {
-  const f = fixture();
-  const { state } = f;
-  const { policy, release, maxCallSeconds, plan } = directVisit(f.options);
-  const { transport, webhookSecret, now, timeoutMs } = f.voiceOptions();
-  const link = { url: 'https://authority.example.invalid/call', credential: randomBytes(32).toString('hex') };
-  const base = 'https://live.example.invalid/admit';
-  const settings = { enabled: true, base, project: f.options.carrier.project, policy, release,
-    expiresAt: plan.route.expiresAt, maxCallSeconds, webhookSecret, link, now, timeoutMs };
-  const actions = [];
-  function authority(overrides) {
-    const { transport, ...options } = f.voiceOptions();
-    return createDirectVoice({ ...options, ...overrides }, link);
-  }
-  async function fetchImpl(url, options) {
-    const { action, payload } = JSON.parse(options.body);
-    actions.push({ action, payload });
-    await state.beforeControl?.(action);
-    // New server per request. Only the independently read effect rows
-    // and the reviewed visit grant survive the previous process.
-    const result = await authority().controlHandle(new Request(url, options));
-    await state.afterControl?.(action);
-    if (state.lostAction === action) throw new Error('lost reply');
-    Object.defineProperty(result, 'url', { value: url });
-    return result;
-  }
-  const client = (changes = {}) => createHostClient({ ...link, release, now, timeoutMs, ...changes }, fetchImpl);
-  const run = (action, payload, changes) => client(changes)(action, payload, AbortSignal.timeout(timeoutMs));
-  const render = changes => createLiveHost({ ...settings, ...changes }, { apiKey: 'synthetic-secret-value' },
-    { offline: true, fetchImpl, transport });
-  const incoming = (live, event = f.incoming(), signal) => live.handle(new Request(base + '/live', {
-    method: 'POST', headers: event.headers, body: event.rawBody, signal }));
-  async function carrier(step, changes) {
-    const { url, headers, rawBody } = f.twilio(step, changes);
-    const result = await authority().handle(new Request(url, { method: 'POST', headers, body: rawBody }));
-    assert.equal(result.status, ['leg', 'closed'].includes(step) ? 204 : 200);
-    return result.text();
-  }
-  async function dial() {
-    assert.match(await carrier('inbound'), /<Play>/);
-    state.at += 5000;
-    assert.match(await carrier('notice'), /<Gather /);
-    state.at += 5000;
-    const xml = await carrier('choice', { Digits: '1' });
-    state.hint = xml.match(/X-Sylvara-Link=([a-f0-9]{64})/)[1];
-    await carrier('leg', { CallStatus: 'initiated' });
-    state.at += 1000;
-  }
-  async function screen() {
-    state.at = NOW + 12000;
-    assert.equal(await f.send('session.started', { session: state.snapshot }), 'ready');
-    await carrier('leg', { SequenceNumber: '1' });
-    assert.equal(await carrier('screen', { SipCallId: 'leg@example.invalid' }), '<Response></Response>');
-  }
-  return { f, state, actions, settings, run, render, authority, incoming, carrier, dial, screen };
-}
+const { split } = require('./split-fixture');
 
 function privateJob(f) {
   const worker = terminalFixture(NOW, f.delivery.selector.projectId);
@@ -75,18 +19,20 @@ function privateJob(f) {
   context.closeWithFailure = () => 'held';
   context.closeWithSuccess = () => 'accepted';
   const { reader } = hostKeys();
-  const { plan, release, accountSid } = directVisit(f.options);
+  const { release, accountSid } = directVisit(f.options);
   const { mailFrom, qaMailbox, enabled, ...assignment } = f.delivery;
   const settings = { enabled, accountSid, release, assignment: { ...assignment, effects: f.db.open() },
     binding, notification: f.sender() };
   const reads = [];
   const fetchImpl = (url, init) => {
     reads.push(init.method);
-    assert.ok(url.endsWith('/Calls/' + parent + '.json'));
     assert.equal(init.method, 'GET');
-    return Object.defineProperty(Response.json({ account_sid: accountSid, sid: parent,
-      direction: 'inbound', parent_call_sid: null, to: plan.route.receivingLine, from: plan.route.testCaller,
-      ...f.state.completed }), 'url', { value: url });
+    const child = 'CA' + '2'.repeat(32);
+    const sid = url.endsWith('/Calls/' + child + '.json') ? child : parent;
+    assert.ok(url.endsWith('/Calls/' + sid + '.json'));
+    const call = f.voiceOptions().readCall(sid);
+    assert.equal(call.account_sid, accountSid);
+    return Object.defineProperty(Response.json(call), 'url', { value: url });
   };
   const build = (change = {}, credentials = {}) => createDirectTerminalJob({ ...settings, ...change },
     { initialize, reader, ...credentials }, { offline: true, env, ready, version, fetchImpl });
@@ -124,6 +70,7 @@ test('one Live owner survives a cold Catalyst process on every event and cannot 
   assert.equal(await f.close(), 'closed');
   assert.equal(await run('observe', { ...identity, overdue: false }), 'ended');
   state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '32' };
+  state.child = { ...state.completed, duration: '20' };
   await carrier('closed', { CallStatus: 'completed', CallDuration: '32' });
   await carrier('exit', { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
     DialSipCallId: 'leg@example.invalid', DialBridged: 'true' });
@@ -146,6 +93,9 @@ test('one Live owner survives a cold Catalyst process on every event and cannot 
 test('split hosts reject mismatched policy, project, secret, expiry, release and channel before acceptance', async () => {
   const { f, state, render, incoming, dial, settings, authority } = split();
   assert.equal(createLiveHost(), undefined);
+  assert.throws(() => createLiveHost(settings, {}));
+  assert.throws(() => createLiveHost(settings, { apiKey: null }, { offline: true,
+    fetchImpl: assert.fail, transport: f.voiceOptions().transport }));
   await dial();
   const { openai: webhookSecret } = signingMaterial();
   for (const changes of [{ webhookSecret }, { project: 'proj_other' }, { release: 'e'.repeat(64) },
@@ -169,6 +119,48 @@ test('split hosts reject mismatched policy, project, secret, expiry, release and
   assert.equal(state.requests.length, 1);
 });
 
+test('a signed unencrypted offer reaches neither worker admission nor a Live command', async () => {
+  const { f, state, dial, actions, render, incoming } = split();
+  await dial();
+  const event = f.incoming(state.hint, [], 'rtp');
+  assert.equal((await incoming(render(), event)).status, 204);
+  assert.equal(actions.length, 0);
+  assert.equal(state.requests.length, 0);
+  assert.equal(f.count('request'), 0);
+  assert.equal(f.count('notification'), 0);
+});
+
+test('the independent authority requires SRTP on the original event and the matching worker policy', async () => {
+  const { f, state, run, dial, settings } = split();
+  await dial();
+  const { policy, project, expiresAt, maxCallSeconds } = settings;
+  const legacy = createHash('sha256').update(JSON.stringify(
+    [project, expiresAt, maxCallSeconds, configuration(policy)])).digest('hex');
+  const submit = (event, digest) => run('admission', { instance: 'a'.repeat(64),
+    headers: Object.fromEntries(event.headers), body: event.rawBody.toString('base64'), policyDigest: digest });
+  const before = f.db.rows.size;
+  assert.equal(await submit(f.incoming(), legacy), 'held');
+  assert.equal(await submit(f.incoming(state.hint, [], 'rtp'), policyDigest(settings)), 'held');
+  assert.equal(f.db.rows.size, before);
+  assert.equal(await submit(f.incoming(), policyDigest(settings)), 'ok');
+  assert.equal(state.requests.length, 0);
+});
+
+test('an already answered child cannot authorize a new Live acceptance even with a stale ringing read', async () => {
+  for (const scenario of ['rest', 'callback']) {
+    const { f, state, dial, carrier, render, incoming } = split();
+    await dial();
+    if (scenario === 'rest') state.child = { status: 'in-progress' };
+    else {
+      state.child = { status: 'ringing' };
+      await carrier('leg', { SequenceNumber: '1' });
+    }
+    assert.equal((await incoming(render())).status, 204);
+    assert.equal(state.requests.length, 0, scenario);
+    assert.equal(f.count('request'), 0);
+  }
+});
+
 test('lost admission response cannot retry acceptance or grant a different worker a command', async () => {
   const { state, incoming, render, dial, actions } = split();
   await dial();
@@ -180,6 +172,25 @@ test('lost admission response cannot retry acceptance or grant a different worke
   assert.deepEqual(actions.map(row => row.action), ['admission', 'admission']);
   assert.equal(await other.stop(), 'stop_unconfirmed');
   assert.equal(state.requests.length + state.end.length, 0);
+});
+
+test('a signed answer during the final authority read vetoes acceptance', async () => {
+  const { f, state, dial, carrier, incoming, render, actions } = split();
+  await dial();
+  let answered = false;
+  state.beforeControl = action => {
+    if (action !== 'accept') return;
+    const read = f.options.readApproval;
+    f.options.readApproval = async () => {
+      f.options.readApproval = read;
+      await carrier('leg', { SequenceNumber: '1' });
+      answered = true;
+      return read();
+    };
+  };
+  await incoming(render());
+  assert.ok(answered && actions.some(row => row.action === 'accept'));
+  assert.equal(state.requests.length, 0);
 });
 
 test('a cold operator Stop contains the original carrier and the separate Live worker stops on observation', async () => {
@@ -286,7 +297,7 @@ test('a single pre-armed private Job settles the split visit without polling the
   await f.hangup();
   assert.equal(await f.close(), 'closed');
   assert.equal(await pending, 'accepted');
-  assert.deepEqual(reads, ['GET']);
+  assert.deepEqual(reads, ['GET', 'GET']);
   assert.deepEqual(worker.state.reads, ['77', '77', '77']);
   assert.equal(f.count('request'), 1);
   assert.equal(f.count('notification'), 1);
@@ -295,6 +306,181 @@ test('a single pre-armed private Job settles the split visit without polling the
   const result = await f.read();
   assert.equal(result.request.callbackNumber, finalNumber);
   assert.equal(result.delivery.sylvaraObservedAt, state.at);
+});
+
+async function callerFirst(change = {}) {
+  const f = fixture();
+  await f.corrected();
+  const final = new Date(f.state.at).toUTCString();
+  f.state.completed = { status: 'completed', end_time: final, duration: '32' };
+  await f.post('closed', { CallStatus: 'completed', CallDuration: '32' });
+  await f.close();
+  f.state.at += 1000;
+  f.state.child = { status: 'completed', end_time: new Date(f.state.at).toUTCString(), duration: '21', ...change };
+  await f.post('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '21' });
+  return f;
+}
+
+test('a caller-first close without a Dial action uses both independent Call reads and one delivery claim', async () => {
+  const f = await callerFirst();
+  const { invoke, reads } = privateJob(f);
+  assert.equal(await invoke(), 'accepted');
+  assert.deepEqual(reads, ['GET', 'GET']);
+  assert.equal(f.count('request'), 1);
+  assert.equal(f.count('notification'), 1);
+  assert.equal(await f.dispatch(), 'replay');
+  assert.equal(f.state.messages.length, 1);
+  await f.receive();
+  assert.equal((await f.read()).delivery.sylvaraObservedAt, f.state.at);
+});
+
+test('a delayed progress timestamp cannot determine which Call ended first', async () => {
+  for (const [second, expected] of [[32, 'stored'], [31, 'held'], [34, 'held']]) {
+    const f = await callerFirst({ end_time: new Date(NOW + second * 1000).toUTCString() });
+    f.state.at += 2000;
+    assert.equal(await f.voice().settle(), expected, String(second));
+    if (expected === 'stored') {
+      assert.equal(await f.dispatch(), 'accepted');
+      assert.equal((await f.read()).request.callbackNumber, finalNumber);
+    } else assert.equal(f.count('request'), 0);
+  }
+});
+
+function otherProjectTarget() {
+  const other = fixture('b', undefined, { secondLine: true });
+  const sid = new URLSearchParams(other.twilio('leg').rawBody.toString()).get('CallSid');
+  return other.voiceOptions().readCall(sid).to;
+}
+
+test('signed Dial action can briefly retain the parent without extending caller media or confirmation', async () => {
+  for (const scenario of ['within', 'late', 'wrong_project', 'long_tail', 'stale_child', 'late_exit', 'short_budget']) {
+    const f = fixture();
+    await f.corrected();
+    await f.close();
+    const { state } = f;
+    const end = new Date(state.at).toUTCString();
+    state.child = { status: 'completed', end_time: end, duration: '20' };
+    if (scenario === 'wrong_project') state.child.to = otherProjectTarget();
+    if (scenario === 'stale_child') state.child.status = 'in-progress';
+    if (scenario === 'late') state.confirmed.closedAtMs = NOW + 34500;
+    await f.post('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
+    if (scenario === 'late_exit') state.at += 3000;
+    const dial = { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
+      DialSipCallId: 'leg@example.invalid', DialBridged: 'true' };
+    await f.post('exit', dial, scenario === 'short_budget' ? f.voice({ timeoutMs: 1000 }) : f.voice());
+    const seconds = scenario === 'long_tail' ? 39 : 35;
+    state.at = NOW + seconds * 1000;
+    state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: String(seconds) };
+    await f.post('closed', { CallStatus: 'completed', CallDuration: String(seconds) });
+    await f.post('exit', dial);
+    const expected = scenario === 'within' ? 'stored' : 'held';
+    assert.equal(await f.voice().settle(), expected, scenario);
+    assert.equal(f.count('request'), Number(scenario === 'within'));
+    if (expected === 'stored') assert.equal((await f.read()).hangupAt, state.at);
+  }
+});
+
+test('the private Job cannot substitute a different project on a completed child Call', async () => {
+  const f = await callerFirst({ to: otherProjectTarget() });
+  const { invoke, reads } = privateJob(f);
+  assert.equal(await invoke(), 'held');
+  assert.deepEqual(reads, ['GET', 'GET']);
+  assert.equal(f.count('request'), 0);
+  assert.equal(f.count('notification'), 0);
+});
+
+test('overlapping Dial actions cannot replace the first ingress with a longer wait', async () => {
+  for (const lag of [0, 200]) {
+    const f = fixture();
+    await f.corrected();
+    await f.close();
+    const { state } = f;
+    state.child = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '20' };
+    await f.post('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
+    const dial = { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
+      DialSipCallId: 'leg@example.invalid', DialBridged: 'true' };
+    const { promise, resolve } = Promise.withResolvers();
+    const first = f.voice({ timeoutMs: 1000 }).twilio('exit', promise);
+    state.at += lag;
+    await f.post('exit', dial);
+    resolve(f.twilio('exit', dial));
+    await first;
+    state.at = NOW + 35000;
+    state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '35' };
+    await f.post('closed', { CallStatus: 'completed', CallDuration: '35' });
+    assert.equal(await f.voice().settle(), 'held');
+    assert.equal(f.count('request'), 0);
+  }
+});
+
+test('one private Job can await a delayed parent within the signed Dial response window', async () => {
+  const f = fixture();
+  await f.corrected();
+  await f.close();
+  const { state } = f;
+  state.child = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '20' };
+  await f.post('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
+  await f.post('exit', { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
+    DialSipCallId: 'leg@example.invalid', DialBridged: 'true' });
+  const { invoke, reads } = privateJob(f);
+  const pending = invoke();
+  await pause(3150);
+  assert.equal(f.count('request') + state.messages.length, 0);
+  state.at += 3000;
+  state.completed = { status: 'completed', end_time: new Date(state.at).toUTCString(), duration: '35' };
+  await f.post('closed', { CallStatus: 'completed', CallDuration: '35' });
+  assert.equal(await pending, 'accepted');
+  assert.deepEqual(reads, ['GET', 'GET']);
+  assert.equal(f.count('request'), 1);
+  assert.equal(state.messages.length, 1);
+});
+
+test('a bridge denial during caller-first verification blocks storage and a later denial blocks a cold send', async () => {
+  const deny = f => f.post('exit', { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
+    DialSipCallId: 'leg@example.invalid', DialBridged: 'false' });
+  const f = await callerFirst();
+  const read = f.voiceOptions().readCall;
+  const result = await f.voice({ async readCall(sid) {
+    if (sid !== parent) await deny(f);
+    return read(sid);
+  } }).settle();
+  assert.equal(result, 'held');
+  assert.equal(f.count('request'), 0);
+  const g = await callerFirst();
+  assert.equal(await g.voice().settle(), 'stored');
+  await deny(g);
+  assert.equal(await g.dispatch(), 'held');
+  assert.equal(g.count('notification'), 0);
+  assert.equal(await g.read(), null);
+});
+
+test('a missing Dial action cannot mask a different leg, missing media, an earlier child end or a bridge denial', async () => {
+  const f = await callerFirst();
+  const { state } = f;
+  const child = state.child;
+  for (const change of [{ status: 'in-progress' }, { direction: 'inbound' }, { duration: '20' },
+    { sid: parent }, { account_sid: 'AC' + 'b'.repeat(32) }, { parent_call_sid: null },
+    { end_time: new Date(state.at - 3000).toUTCString() }]) {
+    state.child = { ...child, ...change };
+    assert.equal(await f.voice().settle(), 'held');
+  }
+  state.child = child;
+  assert.equal(await f.voice({ readConfirmation: () => [] }).settle(), 'held');
+  state.confirmed.connectedAtMs = NOW + 9000;
+  assert.equal(await f.voice().settle(), 'held');
+  state.confirmed = {};
+  await f.post('exit', { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
+    DialSipCallId: 'leg@example.invalid', DialBridged: 'false' });
+  assert.equal(await f.voice().settle(), 'held');
+  assert.equal(f.count('request'), 0);
+  assert.equal(state.messages.length, 0);
+
+  const early = await callerFirst();
+  early.state.at += 1000;
+  early.state.completed.end_time = new Date(early.state.at).toUTCString();
+  early.state.confirmed.closedAtMs = NOW + 32500;
+  assert.equal(await early.voice().settle(), 'held');
+  assert.equal(early.count('request'), 0);
 });
 
 test('the Job cannot select a different account, project, destination, caller or unbound sender', () => {

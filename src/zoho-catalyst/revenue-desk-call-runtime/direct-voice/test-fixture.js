@@ -22,36 +22,41 @@ const data = { caller_name: 'Alex Sample', customer_type: 'new', callback_number
   summary: 'Fictional visit', requested_action: 'callback', sensitive_data_detected: false };
 const originalParent = 'CA' + '1'.repeat(32);
 
-function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias', secondLine = false, started } = {}) {
+function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias', secondLine = false, started,
+  material = signingMaterial(), laterVisit = 0, previous } = {}) {
   const source = company(id);
   const { route } = source;
+  const base = NOW + laterVisit;
+  const secondCall = secondLine || laterVisit > 0;
+  route.opensAt += laterVisit;
+  route.expiresAt += laterVisit;
   if (secondLine) Object.assign(route, { receivingLine: '+12025550103', routeId: 'second-route',
     inboundWebhookUrl: 'https://demo.example.invalid/other' });
   const accountSid = 'AC' + (secondLine ? 'b' : 'a').repeat(32);
-  const parent = secondLine ? 'CA' + '3'.repeat(32) : originalParent;
-  const child = 'CA' + (secondLine ? '4' : '2').repeat(32);
-  const sip = secondLine ? 'other@example.invalid' : 'leg@example.invalid';
-  const sessionId = secondLine ? 'live_other' : 'live_test';
-  const webhookId = secondLine ? 'msg_other' : 'msg_test';
-  const eventId = secondLine ? 'evt_other' : 'evt_test';
+  const parent = secondCall ? 'CA' + '3'.repeat(32) : originalParent;
+  const child = 'CA' + (secondCall ? '4' : '2').repeat(32);
+  const sip = secondCall ? 'other@example.invalid' : 'leg@example.invalid';
+  const sessionId = secondCall ? 'live_other' : 'live_test';
+  const webhookId = secondCall ? 'msg_other' : 'msg_test';
+  const eventId = secondCall ? 'evt_other' : 'evt_test';
   const project = secondLine ? 'proj_other' : 'proj_test';
-  const { bytes: secret, twilio: authToken, openai: webhookSecret } = signingMaterial();
+  const { bytes: secret, twilio: authToken, openai: webhookSecret } = material;
   const mailKey = randomBytes(32);
   const carrier = { accountSid, authToken, project,
     notice: 'https://media.example.invalid/disclose', alternative: 'https://media.example.invalid/fallback',
     maxCallSeconds: 60 };
   const policy = { enabled: true, instructions: 'synthetic-' + id, voice: 'marin',
     backendModel: 'fixture-model', backendInstructions: 'synthetic-workflow' };
-  const state = { at: NOW, requests: [], messages: [], commands: [], end: [], sequence: 0,
+  const state = { at: base, requests: [], messages: [], commands: [], end: [], sequence: 0,
     grant: {}, confirmed: {}, approval: true, active: true };
   const now = () => state.at;
   const selected = { companyName: source.companyName, hours: source.hours, services: [source.services[0]],
     serviceArea: [source.serviceArea[0]] };
   const visit = { companyName: selected.companyName, hours: selected.hours, preset: id === 'a' ? 'drain' : 'heater',
-    services: selected.services, serviceArea: selected.serviceArea, expiresAt: NOW - 5 + 900000 };
-  const operator = hash('operator-' + id);
-  const start = started ?? { ROWID: '1', EVENT_KIND: 'visit', OPERATION_KEY: hash('visit-v1:' + operator),
-    CONTENT: JSON.stringify({ operator, at: NOW - 5, visit }) };
+    services: selected.services, serviceArea: selected.serviceArea, expiresAt: base - 5 + 900000 };
+  const operator = hash('operator-' + (laterVisit ? 'a' : id));
+  const start = started ?? { ROWID: previous ? '4' : '1', EVENT_KIND: 'visit', OPERATION_KEY: previous ?? hash('visit-v1:' + operator),
+    CONTENT: JSON.stringify({ operator, at: base - 5, visit }) };
   if (!started) start.REVISION_KEY = hash(JSON.stringify(['visit', start.OPERATION_KEY, start.CONTENT]));
   const { revision, visit: recorded } = visitRecord(start, operator, now);
   assert.deepEqual(recorded, visit);
@@ -80,7 +85,7 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
     credential: { strictScope: true, getCurrentUser: () => 'user', getCurrentUserType: () => 'user' },
     zcql: () => ({ executeZCQLQuery(sql) {
       if (sql.startsWith('SELECT REVISION_KEY, CREATEDTIME')) {
-        return [{ REVISION_KEY: state.head ?? revision, CREATEDTIME: '2026-08-22 11:59:59.995' }];
+        return [{ REVISION_KEY: state.head ?? revision, CREATEDTIME: new Date(base - 5).toISOString().replace('T', ' ').slice(0, -1) }];
       }
       if (sql.startsWith('SELECT ROWID, OPERATION_KEY')) {
         return sql.includes(' OR OPERATION_KEY') && state.assigned ? [start, state.assigned] : [start];
@@ -101,7 +106,7 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
       expiresAt: route.expiresAt, preMediaIsolation: true, noticeVerified: true, alternativeVerified: true,
       recordingDisabled: true, internalOnly: true, ...state.grant }] : [],
     readConfirmation: target => [{ ...target, status: 'final_confirmed', revision: 2, callbackNumber: finalNumber,
-      connectedAtMs: NOW + 12500, closedAtMs: NOW + 31500, confirmedAt: NOW + 21000, ...state.confirmed }] };
+      connectedAtMs: base + 12500, closedAtMs: base + 31500, confirmedAt: base + 21000, ...state.confirmed }] };
   const privateOptions = () => ({ ...options, effects: db.open(), webhookSecret });
   function voiceOptions(change = {}) {
     return { ...privateOptions(),
@@ -123,9 +128,10 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
           }, close() {} };
         },
       },
-      readCall: sid => ({ account_sid: accountSid, sid, status: 'in-progress', parent_call_sid: sid === parent ? null : parent,
+      readCall: sid => ({ account_sid: accountSid, sid,
+        status: sid === parent || state.snapshot ? 'in-progress' : 'ringing', parent_call_sid: sid === parent ? null : parent,
         to: sid === parent ? route.receivingLine : 'sip:' + project + '@sip.api.openai.com',
-        from: route.testCaller, date_created: new Date(NOW + (sid === parent ? 0 : 10000)).toUTCString(),
+        from: route.testCaller, date_created: new Date(base + (sid === parent ? 0 : 10000)).toUTCString(),
         direction: sid === parent ? 'inbound' : 'outbound-dial', ...state.rest,
         ...(sid === parent ? state.completed : state.child) }),
       endCall: sid => state.end.push(sid), ...change };
@@ -146,10 +152,10 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
       headers: new Headers({ 'content-type': 'application/x-www-form-urlencoded', 'x-twilio-signature': hmac.digest('base64') }) };
   }
   const post = (step, fields, worker = voice()) => worker.twilio(step, twilio(step, fields));
-  function incoming(hint = state.hint, headers = []) {
+  function incoming(hint = state.hint, headers = [], mediaSecurity = 'srtp') {
     const seconds = Math.floor(now() / 1000);
     const rawBody = Buffer.from(JSON.stringify({ object: 'event', type: 'live.transport.incoming', id: eventId,
-      created_at: seconds, data: { type: 'sip', session_id: sessionId, sip_headers: [
+      created_at: seconds, data: { type: 'sip', session_id: sessionId, sip_media_security: mediaSecurity, sip_headers: [
         { name: 'X-Sylvara-Link', value: hint }, { name: 'Call-ID', value: sip }, ...headers,
       ] } }));
     const signature = createHmac('sha256', secret).update(webhookId + '.' + seconds + '.').update(rawBody).digest('base64');
@@ -175,7 +181,7 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
     state.at += 1000;
   }
   async function screen() {
-    state.at = NOW + 12000;
+    state.at = base + 12000;
     assert.equal(await send('session.started', { session: state.snapshot }), 'ready');
     await post('leg', { SequenceNumber: '1' });
     assert.equal(await post('screen', { SipCallId: sip }), '<Response></Response>');
@@ -199,17 +205,18 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
   }
   async function corrected(host) {
     const worker = await connect(host);
-    state.at = NOW + 15000;
+    state.at = base + 15000;
     assert.equal(await tool(1, false, { callback_number: disputed, callback_confirmed: false }), 'received');
-    state.at = NOW + 22000;
+    state.at = base + 22000;
     assert.equal(await tool(2, true), 'received');
-    state.at = NOW + 32000;
+    state.at = base + 32000;
     return worker;
   }
   const close = (overrides = {}) => send('session.closed', {
     session: state.snapshot, reason: 'remote_hangup', usage: { seconds: 20 }, ...overrides });
   async function hangup(changes = {}) {
     state.completed = { status: 'completed', end_time: new Date(now()).toUTCString(), duration: '32' };
+    state.child = { ...state.completed, duration: '20' };
     await post('closed', { CallStatus: 'completed', CallDuration: '32' });
     await post('exit', { DialCallStatus: 'completed', DialCallSid: child, DialSipCallId: sip, DialBridged: 'true', ...changes });
     await post('leg', { CallStatus: 'completed', SequenceNumber: '2', CallDuration: '20' });
@@ -242,9 +249,12 @@ function fixture(id = 'a', db = demoEffects(), { prepared = true, mode = 'alias'
 }
 
 function unassignedVisit(mode = 'alias', started) {
-  const f = fixture('a', undefined, { prepared: false, mode, started });
+  return pendingAssignment(fixture('a', undefined, { prepared: false, mode, started }));
+}
+
+function pendingAssignment(f) {
   const { state, db, scope } = f;
-  const { selected, selector, source, keySecret, review, now, timeoutMs, reader, readApproval } = f.delivery;
+  const { selected, selector, source, keySecret, review, now, timeoutMs, reader, readApproval, mode } = f.delivery;
   const writer = { config: Object.freeze({ environment: 'Development', projectId: selector.projectId }),
     credential: { strictScope: true, getCurrentUser: () => 'admin', getCurrentUserType: () => 'admin' },
     datastore() { assert.fail('No live SDK'); } };
@@ -274,4 +284,21 @@ function unassignedVisit(mode = 'alias', started) {
   return { f, state, options, open, offline, journal, permit, value, row, receipts, inserts };
 }
 
-module.exports = { fixture, unassignedVisit, disputed, NOW, parent: originalParent, finalNumber };
+// Query the same operator event history from the restricted telephone
+// reader. A worker cannot keep reading a private copy of its former head.
+function sharedJournal(rows) {
+  return () => ({ executeZCQLQuery(sql) {
+    if (sql.startsWith('SELECT REVISION_KEY, CREATEDTIME')) {
+      return rows.filter(row => row.EVENT_KIND === 'visit').slice(-2).reverse().map(row => ({
+        REVISION_KEY: row.REVISION_KEY,
+        CREATEDTIME: new Date(JSON.parse(row.CONTENT).at).toISOString().slice(0, -1).replace('T', ' '),
+      }));
+    }
+    const matches = [...sql.matchAll(/(OPERATION_KEY|REVISION_KEY) = '([a-f0-9]{64})'/g)];
+    assert.ok(matches.length);
+    const found = rows.filter(row => matches.some(([, field, key]) => row[field] === key));
+    return sql.startsWith('SELECT ROWID FROM') ? found.map(({ ROWID }) => ({ ROWID })) : found;
+  } });
+}
+
+module.exports = { fixture, unassignedVisit, pendingAssignment, sharedJournal, disputed, NOW, parent: originalParent, finalNumber };

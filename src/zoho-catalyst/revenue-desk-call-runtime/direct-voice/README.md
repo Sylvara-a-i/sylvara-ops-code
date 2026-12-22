@@ -41,6 +41,13 @@ The existing practice operator and earlier carrier adapters remain independent.
    confirmation and media timing before persistence. It checks the stored
    request again before attempting the original notification claim.
    Observe the result privately. Never block the HTTP response on this task.
+   The trusted `readConfirmation` must return one independently observed
+   row for the exact `callKey`, `sessionKey` and `admissionKey`. Require
+   `status` of `final_confirmed`, the original `revision`, `callbackNumber`,
+   `confirmedAt`, `connectedAtMs` and `closedAtMs`. All three times are Unix
+   milliseconds. A late final tool result also requires the matching
+   `finalIntake` projection. Never return raw provider data. Missing or
+   additional evidence fields hold the operation.
 6. On worker loss or a delayed event, inspect the original records. With
    separate authority, `createVisitReconciler(voice, sender)` can run once
    on a cold host. Its `afterDisconnect()`
@@ -82,6 +89,20 @@ If the platform cannot preserve these, leave the route disabled.
   existing `settle_visit` mode. Monitor its own running identity before
   waiting, before storage and before submission. Account for the bounded
   three-second reads of the original visit and call in the approved budget.
+  Match both signed completions to two independent completed Call reads
+  under the original approval. The Job checks the SIP destination against
+  the fingerprints from the original Dial. It needs no signing settings.
+  [Callback time](https://www.twilio.com/docs/voice/twiml/sip#statuscallback)
+  can trail the Call end. It cannot extend media or confirmation time.
+  A [Dial action can be absent after caller hangup](https://help.twilio.com/articles/55048623661851).
+  Only the independent end times can establish the required order in that
+  case. If the parent instead waits for a [Dial action response](https://www.twilio.com/docs/voice/twiml/dial#action),
+  verify the original action and bound that wait separately. If only the
+  parent is missing the Job may check again during that original window.
+  Budget up to ten extra read-only checks. Neither a replay nor a new
+  worker's timeout can lengthen the first response window. Both paths
+  require screening, final session evidence and a separately witnessed media
+  interval and confirmation. A bridge denial vetoes new effects.
   A previous claim, failed read, missing receipt or unknown response requires
   private review. The Job cannot start a call, change routing or hang up.
 
@@ -91,10 +112,51 @@ in-memory closure signal. Never run two settlement triggers for one visit.
 Approval of this source does not install a Job, change a scheduler, issue a
 credential or authorize a send.
 
+## Reusing the internal test line
+
+One demo number and one Live project can serve consecutive, separately
+approved visits. Keep concurrent lines separate. Mount only the public
+`handle` functions. The private provisioning host keeps both `advance`
+methods, the Catalyst control receiver and the original worker references.
+
+1. In Catalyst, build `createDemoLine({ enabled: true, initial: { assignment, voice } })`
+   with the split voice worker. Pass its stable `owner` to the operator and
+   mount its `controlHandle` only on the private host link. On Render mount
+   `createLiveLine({ enabled: true, initial: live })` with the matching Live
+   worker. Use the normal, independently approved Link for the first visit.
+2. Confirm the first call ended and reconcile its original outcome. Stop
+   the visit or let its window expire. Check the prior handling and any
+   pending delivery independently. Never use a tablet redirect as proof of
+   disconnection. Missing closure evidence requires manual containment.
+   A signed contradiction or consent withdrawal holds reuse independently
+   of the operator's Stop. Preserve older ambiguous stop records for review.
+   Never infer that one was an administrative close.
+3. For the new signed Start, privately prepare the new workers and a new
+   host-link credential. Keep the same operator, effects namespace, project,
+   number, account and URLs. Call Catalyst `advance(previousVoice, entry, signal)`.
+   It reserves a single successor without linking the line or making a call.
+   An ambiguous result permits readback of that exact choice only.
+4. After **Link approved test line**, call Render `advance(previousLive, nextLive, signal)`.
+   The private link checks the new policy and stored assignment. Require both
+   selections and verify both hosts and the independent stop path before a
+   call. Keep readers, terminal Jobs and delivery workers bound to their
+   own release. The listener selection is local to each process. Drain
+   every older replica and verify the same selection on every serving
+   instance, including the private receiver. After a restart reload the
+   approved pair and confirm the recorded successor before serving traffic.
+   Do not derive it from a webhook, the newest visit or an earlier Job.
+
+If a step fails, withhold the call, isolate the affected release and reconcile
+the recorded selection. Never reset a consumed worker or reissue its effects.
+
 ## Qualification before activation
 
 Use isolated internal participants and separately scoped permission for each
 provider action. Preserve the original route and its independent restore path.
+Before accepting, confirm the original child is visible as ringing. The
+[Call read](https://www.twilio.com/docs/voice/api/call-resource#fetch-a-call-resource)
+is eventually consistent. A prior answer or missing timely proof holds the
+attempt. Never infer that the caller was isolated from this status alone.
 Record the tested revision, clock source, result and non-sensitive counts in
 private evidence. No full transcript, audio, credentials or caller data in logs.
 

@@ -7,7 +7,7 @@ const { check } = require('../sales-demo/ledger');
 const { exact, preparePlan } = require('../sales-demo/evidence');
 const { selectedVisit, linkFor } = require('../sales-demo/tablet-binding');
 const { HEX, ID } = require('../sales-demo/visit-journal');
-const { configuration } = require('./openai-protocol');
+const { configuration, requiredMedia } = require('./openai-protocol');
 const { prepareBusinessPolicy } = require('./business-policy');
 const { createTwilio } = require('./twilio');
 
@@ -20,7 +20,7 @@ function directVisit({ carrier: carrierInput, policy: policyInput, ...options })
   const { accountSid, project, notice, alternative, maxCallSeconds } = carrier;
   const account = keyedDigest(options.keySecret, 'direct-demo-account/1', [accountSid]);
   const configurationRef = keyedDigest(options.keySecret, 'direct-demo-policy/1', [JSON.stringify({
-    project, notice, alternative, session: configuration(policy),
+    project, notice, alternative, requiredMedia, session: configuration(policy),
   })]);
   const visit = reviewedVisit(plan, options, { account, configurationRef, maxCallSeconds });
   const twilio = createTwilio({ ...carrier, route: visit.plan.route });

@@ -230,6 +230,22 @@ test('a late final tool needs the independently witnessed pre-close intake and c
   }
 });
 
+test('a confirmation reader cannot add unapproved fields to the private observation', async () => {
+  const f = fixture();
+  await f.corrected();
+  await f.close();
+  await f.hangup();
+  f.state.confirmed = { providerDetail: 'unexpected' };
+  assert.equal(await f.voice().settle(), 'held');
+  assert.equal(f.count('request'), 0);
+  f.state.confirmed = {};
+  assert.equal(await f.voice().settle(), 'stored');
+  f.state.confirmed = { fullText: 'unexpected' };
+  assert.equal(await f.read(), null);
+  assert.equal(await f.dispatch(), 'held');
+  assert.equal(f.count('notification'), 0);
+});
+
 test('a confirmed callback in the final fractional second stays bounded by exact media closure', async () => {
   const f = fixture();
   await f.connect();
@@ -268,6 +284,8 @@ test('the first completed carrier leg bounds spoken confirmation and late final 
       const childEnd = first === 'child' ? 31 : 32;
       f.state.completed = { status: 'completed', end_time: new Date(NOW + parentEnd * 1000).toUTCString(),
         duration: String(parentEnd) };
+      f.state.child = { status: 'completed', end_time: new Date(NOW + childEnd * 1000).toUTCString(),
+        duration: String(childEnd - 12) };
       await f.post('closed', { CallStatus: 'completed', CallDuration: String(parentEnd) });
       await f.post('exit', { DialCallStatus: 'completed', DialCallSid: 'CA' + '2'.repeat(32),
         DialSipCallId: 'leg@example.invalid', DialBridged: 'true' });
@@ -282,14 +300,14 @@ test('the first completed carrier leg bounds spoken confirmation and late final 
 
 // Remove a single synthetic receipt without granting the production reader
 // an enumeration or deletion capability.
-function independentReceipts(f) {
+function independentReceipts(f, extra = []) {
   const { keySecret } = f.options;
   const { release, review } = directVisit(f.options);
   const effects = f.db.open();
   const { seal } = createJournal({ effects, keySecret, release });
   const { callOperation } = createEffectRows(keySecret);
   const callKey = 'call_' + seal('carrier', review.account, parent);
-  return ['notice', 'keypad', 'consent', 'child', 'event', 'webhook', 'session', 'revision/2'].map(kind => {
+  return ['notice', 'keypad', 'consent', 'child', 'event', 'webhook', 'session', 'revision/2', ...extra].map(kind => {
     const id = kind === 'event' ? seal(kind, 'evt_test') : kind === 'webhook' ? seal(kind, 'msg_test')
       : kind === 'session' ? seal(kind, 'live_test') : callKey;
     const key = 'call_' + seal('journal', kind, id);
@@ -302,8 +320,7 @@ test('missing original consent, leg, delivery or session ownership blocks settle
   await f.corrected();
   await f.close();
   await f.hangup();
-  const keys = independentReceipts(f);
-  for (const key of keys) {
+  for (const key of independentReceipts(f)) {
     const saved = f.db.rows.get(key);
     assert.ok(f.db.rows.delete(key));
     assert.equal(await f.voice().settle(), 'held');
@@ -311,7 +328,7 @@ test('missing original consent, leg, delivery or session ownership blocks settle
     f.db.rows.set(key, saved);
   }
   assert.equal(await f.voice().settle(), 'stored');
-  for (const key of keys) {
+  for (const key of independentReceipts(f, ['parent_end', 'child_end'])) {
     const saved = f.db.rows.get(key);
     assert.ok(f.db.rows.delete(key));
     assert.equal(await f.read(), null);
