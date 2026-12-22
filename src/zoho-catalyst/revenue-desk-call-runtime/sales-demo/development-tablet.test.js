@@ -252,11 +252,19 @@ test('request offers only a host-bound clean display and reminds the operator to
   }
 });
 
-// Run the exact CSP-pinned script. No network, location, cookie or storage
-// capability is provided. Delivery is queued so old tabs can arrive late.
+// Run the exact CSP-pinned script without network, location or cookie APIs.
+// Simulate one partition. Delivery is queued so old tabs can arrive late.
 function browser() {
   const channels = new Set();
   const messages = [];
+  const records = new Map();
+  const storage = {
+    get length() { return records.size; },
+    key(index) { return [...records.keys()][index] ?? null; },
+    getItem(key) { return records.get(key) ?? null; },
+    setItem(key, value) { records.set(key, String(value)); },
+    removeItem(key) { records.delete(key); },
+  };
   class Channel {
     constructor(name) { this.name = name; channels.add(this); }
     close() { channels.delete(this); }
@@ -274,6 +282,7 @@ function browser() {
       hasAttribute: name => attributes.includes(' ' + name),
       replaceChildren(...items) { this.children = items; }, append(item) { this.children.push(item); } };
     const window = new EventTarget();
+    window.localStorage = storage;
     window.performance = { now: typeof elapsed === 'function' ? elapsed : () => elapsed };
     const createElement = tag => Object.assign(new EventTarget(), { tag, append(...items) { this.children = items; },
       replaceChildren(...items) { this.children = items; }, setCustomValidity(message) { this.error = message; } });
@@ -292,8 +301,10 @@ function browser() {
       : selector === '[data-preview]' ? preview : selector === '[data-exclusions]' ? exclusions : selected;
     picker.querySelector = () => picker;
     form.reportValidity = () => Object.values(fields).every(field => !field.error);
+    const stop = html.includes('class="stop"') ? createElement('form') : null;
     const document = Object.assign(new EventTarget(), { hidden: false, body, createElement,
-      querySelector: selector => selector === '[data-business-services]' && html.includes(' data-business-services')
+      querySelector: selector => selector === 'form[action$="/stop"]' ? stop
+        : selector === '[data-business-services]' && html.includes(' data-business-services')
         ? picker : html.includes(' data-setup ') ? form : null });
     const timers = [];
     let clock = now;
@@ -301,7 +312,9 @@ function browser() {
       document, window, BroadcastChannel: api,
       setTimeout: (fn, delay) => timers.push({ fn, delay }), Date: { now: () => clock },
     }, { timeout: 1000 });
-    return { html, body, timers, fields, picker, hint, preview, exclusions,
+    return { html, body, timers, fields, picker, hint, preview, exclusions, stop,
+      notify(key) { window.dispatchEvent(Object.assign(new Event('storage'), { key, storageArea: storage,
+        newValue: records.get(key) ?? null })); },
       submit: () => form.dispatchEvent(new Event('submit', { cancelable: true })),
       advance(ms) { clock += ms; },
       edit(name, value) {
@@ -328,7 +341,7 @@ function browser() {
     }, leave: () => window.dispatchEvent(new Event('pagehide')),
     restore: () => window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true })) };
   }
-  return { open, messages, deliver, channels };
+  return { open, messages, deliver, channels, storage, records };
 }
 
 test('Lead review exposes only the four approved fields and clears them when hidden or restored', () => {
@@ -592,6 +605,85 @@ test('the same predecessor in practice and direct visits cannot clear the other 
     deliver(messages[0]);
     assert.equal(current.body.className, 'closed');
     assert.equal(other.body.children[0].textContent, 'Visible visit');
+  }
+});
+
+test('a delayed direct response cannot reveal A after its Stop broadcast or clear B', () => {
+  const { open, messages, deliver, records } = browser();
+  const a = 'a'.repeat(64), stop = 'b'.repeat(64), b = 'c'.repeat(64);
+  const args = { refreshOnly: true, visitRevision: a };
+  open('prepare', { ...args, visit: null, closed: 'stopped', visitRevision: stop, previousRevision: a });
+  deliver(messages[0]); // The server finished A before Stop, but its browser script has not started.
+  const next = open('request', { ...args, visitRevision: b, previousRevision: stop });
+  for (const page of ['display', 'request', 'operations', 'prepare']) {
+    const late = open(page, args, null, 1000);
+    assert.equal(late.body.className, 'closed');
+    assert.match(late.body.children[0].textContent, /^Visit changed/);
+    if (page === 'display') assert.equal(late.body.children.length, 1);
+  }
+  assert.equal(next.body.children[0].textContent, 'Visible visit');
+  assert.equal(open('display', { visitRevision: a }).body.children[0].textContent, 'Visible visit');
+  assert.equal(records.size, 2);
+  for (const [key, value] of records) {
+    assert.ok(messages.some(message => key === message.name.replace('sylvara-visit-', 'sylvara-direct-clear:')));
+    assert.ok(![a, b, stop, 'Pine', 'private-proof', basePath].some(text => key.includes(text)));
+    assert.equal(value, String(now + 15 * 60000));
+  }
+});
+
+test('direct storage events clear only their visit and prune only expired direct markers', () => {
+  const { open, records } = browser();
+  const a = 'a'.repeat(64), b = 'b'.repeat(64);
+  const old = open('display', { refreshOnly: true, visitRevision: a }, null);
+  const other = open('display', { refreshOnly: true, visitRevision: b }, null);
+  open('request', { refreshOnly: true, previousRevision: a, visitRevision: b }, null);
+  const [key] = records.keys();
+  old.notify(key);
+  other.notify(key);
+  assert.equal(old.body.className, 'closed');
+  assert.equal(other.body.children[0].textContent, 'Visible visit');
+  records.set(key, String(now - 1));
+  records.set('unrelated', '1');
+  open('display', { refreshOnly: true, visitRevision: b }, null);
+  assert.deepEqual([...records], [['unrelated', '1']]);
+});
+
+test('a repeated direct check keeps the original marker deadline and malformed state cannot disable Stop', () => {
+  const { open, records } = browser();
+  const a = 'a'.repeat(64);
+  const next = { refreshOnly: true, previousRevision: a, visitRevision: 'b'.repeat(64) };
+  open('request', next);
+  const [key] = records.keys();
+  records.set(key, String(now + 1500));
+  open('operations', next);
+  assert.equal(records.get(key), String(now + 1500));
+  records.set(key, 'unknown');
+  const held = open('request', { refreshOnly: true, visitRevision: a });
+  assert.equal(held.body.className, 'closed');
+  assert.ok(held.stop && held.body.children.includes(held.stop));
+});
+
+test('unknown direct storage freshness hides details and preserves only safe operator recovery and Stop', () => {
+  for (const method of ['getItem', 'setItem', 'removeItem']) {
+    const { open, storage, messages, deliver } = browser();
+    storage[method] = () => { throw new Error('unavailable'); };
+    const args = { refreshOnly: true, visitRevision: 'a'.repeat(64) };
+    for (const page of ['display', 'request', 'operations', 'prepare']) {
+      const tab = open(page, args);
+      assert.equal(tab.body.className, 'closed');
+      assert.ok(!tab.body.children.some(child => child.textContent === 'Visible visit'));
+      if (page === 'display') assert.equal(tab.body.children.length, 1);
+      else assert.ok(tab.stop && tab.body.children.includes(tab.stop));
+      tab.hide();
+      assert.ok(!tab.body.children.includes(tab.stop));
+    }
+    const current = open('request', args);
+    open('prepare', { ...args, visit: null, closed: 'stopped', previousRevision: args.visitRevision,
+      visitRevision: 'b'.repeat(64) });
+    deliver(messages[0]);
+    assert.match(current.body.children[0].textContent, /^Visit changed/);
+    assert.ok(!current.body.children.includes(current.stop));
+    assert.equal(open('display', { visitRevision: args.visitRevision }).body.children[0].textContent, 'Visible visit');
   }
 });
 
@@ -893,7 +985,7 @@ test('only the current linked request can show a demo mailbox observation or req
     assert.doesNotMatch(page, /Received by Sylvara|check-inbox|check-office|fetch\(|setInterval\(/);
     assert.deepEqual(page.match(/<form[^>]*>/g), ['<form method="post" action="' + basePath + '/stop">']);
     const waiting = render('display', pending);
-    assert.match(waiting, /Demo mailbox<\/dt><dd>Awaiting receipt/);
+    assert.match(waiting, /Demo mailbox<\/dt><dd>Awaiting receipt as of [^<]*12:00:00/);
     assert.doesNotMatch(waiting, /Received by Sylvara|Do not resend|original message|Check for update/);
     assert.doesNotMatch(render('request', { ...pending, checkRef: undefined }), /Check for update|check-inbox/);
     const closed = { ...pending, request: { ...pending.request, confirmedAt: now - 65_000 },

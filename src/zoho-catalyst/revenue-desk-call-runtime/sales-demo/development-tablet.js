@@ -4,10 +4,11 @@ const { createHash } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { scenarios, validateScenario, excludedServices, demoCompany, demoHours, demoArea } = require('./visit-scenarios');
+const { TTL } = require('./visit-journal');
 
 const css = readFileSync(join(__dirname, 'development-tablet.css'), 'utf8').replaceAll('\r\n', '\n');
-// Enhance the existing single-field POST without adding any browser storage
-// or network access. The host validates the entire selection independently.
+// Keep the setup form in memory. The host validates the entire selection
+// independently. Only opaque direct-visit invalidations can outlive a page.
 const script = `'use strict';
 ${[demoCompany, demoHours, demoArea].map(fn => fn.toString().replaceAll('\r\n', '\n')).join('\n')}
 let form = document.querySelector('form[data-setup]');
@@ -113,6 +114,35 @@ if (form) {
 const lifetime = Number(document.body.dataset.lifetime);
 const display = document.body.hasAttribute('data-display');
 const { watch, clear, returnTo, manage } = document.body.dataset;
+const direct = document.body.hasAttribute('data-direct');
+const marker = 'sylvara-direct-clear:';
+const markerTime = value => /^[1-9][0-9]{12}$/.test(value);
+// A response already in transit can miss a Stop broadcast. Store only the
+// one-way channel and an expiry. A marker can hide a view, never select one.
+function remember(label, probe = false) {
+  const store = window.localStorage;
+  const now = Date.now();
+  if (!Number.isSafeInteger(now) || now <= 0) throw new Error();
+  for (let i = store.length - 1; i >= 0; i--) {
+    const key = store.key(i);
+    if (!key?.startsWith(marker) || !/^[a-f0-9]{64}(:probe)?$/.test(key.slice(marker.length))) continue;
+    const value = store.getItem(key);
+    if (markerTime(value) && Number(value) <= now) store.removeItem(key);
+  }
+  const key = marker + label + (probe ? ':probe' : '');
+  const prior = probe ? null : store.getItem(key);
+  const until = String(Math.min(now + ${TTL}, markerTime(prior) ? Number(prior) : Infinity));
+  try {
+    store.setItem(key, until);
+    if (store.getItem(key) !== until) throw new Error();
+  } finally {
+    if (probe) store.removeItem(key);
+  }
+}
+let unavailable = false;
+if (direct && !display && clear) {
+  try { remember(clear); } catch { unavailable = true; }
+}
 if (lifetime > 0 || form || review) {
   // Every timed screen starts hidden. Deduct the full navigation time
   // before revealing even an unassigned visit. An unknown age expires it.
@@ -127,16 +157,18 @@ if (lifetime > 0 || form || review) {
   const end = lifetime > 0 ? Date.now() + remaining : Infinity;
   let listener;
   let cleared = false;
-  const clearVisit = (message, expired = false) => {
+  const clearVisit = (message, expired = false, keepStop = false) => {
     if (cleared && !((linked || fromLead || manage) && expired)) return;
-    cleared = true;
+    const stop = keepStop && !display && document.querySelector('form[action$="/stop"]');
+    cleared = !stop;
     const heading = document.createElement('h1');
     heading.textContent = review || (display ? message + ' Use Back to return.' : message);
     document.body.replaceChildren(heading);
     document.body.className = 'closed';
+    if (stop) document.body.append(stop);
     form = null;
     // Once a check expires, discard it even if this page was already hidden.
-    const target = expired && manage ? manage : returnTo;
+    const target = (expired || stop) && manage ? manage : returnTo;
     const prepare = target && (target === manage || target.endsWith('/prepare'));
     if (!display && target && !(fromLead && expired) && (!linked || !expired || prepare)) {
       const link = document.createElement('a');
@@ -145,8 +177,19 @@ if (lifetime > 0 || form || review) {
       link.textContent = fromLead ? 'Resume setup' : prepare ? 'Open Prepare' : 'Check current visit';
       document.body.append(link);
     }
-    listener?.close();
+    if (cleared) {
+      listener?.close();
+      window.removeEventListener('storage', stored);
+    }
   };
+  function checkMarker(value) {
+    if (value === null) return;
+    if (markerTime(value) && Number(value) <= Date.now() + ${TTL}) clearVisit('Visit changed.');
+    else clearVisit('Visit details hidden. Unable to verify this view.', false, true);
+  }
+  function stored(event) {
+    if (event.key === marker + watch) checkMarker(event.newValue);
+  }
   const expire = () => clearVisit(linked && manage ? 'Request view expired. Check whether the visit still needs to be stopped.'
     : linked ? 'Request view expired.' : 'Visit expired.', true);
   const checkVisibility = () => {
@@ -170,6 +213,18 @@ if (lifetime > 0 || form || review) {
         if (event.data === 'clear') clearVisit('Visit changed.');
       };
     } catch { /* Visibility and expiry still clear this screen. */ }
+  }
+  if (direct && lifetime > 0) {
+    window.addEventListener('storage', stored);
+    try {
+      if (unavailable || !watch) throw new Error();
+      // Read-only storage can look empty even when recording Stop failed.
+      // Probe only this channel, without ever overwriting its clear marker.
+      if (!clear) remember(watch, true);
+      checkMarker(window.localStorage.getItem(marker + watch));
+    } catch {
+      checkMarker(undefined);
+    }
   }
   checkVisibility();
   if (lifetime > 0) document.body.hidden = false;
@@ -376,7 +431,7 @@ function deliveryPanel(delivery, now, { base, proof, reviewProof, hangupAt, disp
   return `<section class="card delivery"><h2>Notification</h2>
     ${facts([['Mail submission', accepted ? 'Accepted · ' + time(providerAcceptedAt) : sent],
       ...(alias ? [['Received by Sylvara', time(delivery.sylvaraObservedAt) + ' · Demo mailbox only']] : []),
-      ...(demo && !alias ? [['Demo mailbox', aliasClosed ? 'Receipt window closed' : 'Awaiting receipt']] : []),
+      ...(demo && !alias ? [['Demo mailbox', aliasClosed ? 'Receipt window closed' : 'Awaiting receipt as of ' + time(now)]] : []),
       [demo ? 'Office inbox receipt' : 'Inbox receipt', received ? 'Verified · ' + time(receivedAt) : 'Unverified'],
       ['Office acknowledgment', acknowledged ? 'Acknowledged · ' + time(acknowledgedAt) : 'Unconfirmed'],
       ['Human follow-up', 'Unverified'],
@@ -556,6 +611,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
   const watch = (interactive || stopped) && !review ? channelAttribute('watch', visitRevision, refreshOnly) : '';
   const clear = watch && !display && (active || stopped) && previousRevision !== visitRevision
     ? channelAttribute('clear', previousRevision, refreshOnly) : '';
+  const direct = refreshOnly && (active || clear) ? ' data-direct' : '';
   let body;
   if (review) {
     body = reviewLead(base, proof, leadReview, serviceChoices);
@@ -609,7 +665,7 @@ function renderTablet({ page, basePath = '', proof, officeProof, reviewProof, as
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="format-detection" content="telephone=no,address=no,email=no">
     <title>${review ? 'Review business details' : display ? 'Current visit' : pages[page]} · Sylvara Revenue Desk</title>
-    <style>${css}</style></head><body${display ? ' data-display' : ''}${expiry}${watch}${clear}${manage ? ' data-manage="' + manage + '"' : ''}${interactive && !display && returnTo ? ' data-return-to="' + returnTo + '"' : ''}>
+    <style>${css}</style></head><body${display ? ' data-display' : ''}${expiry}${direct}${watch}${clear}${manage ? ' data-manage="' + manage + '"' : ''}${interactive && !display && returnTo ? ' data-return-to="' + returnTo + '"' : ''}>
     <header><div class="wrap"><div class="brand">Sylvara<span>Revenue Desk</span></div>
       <span class="tag">Development</span>${nav}</div></header>
     <main class="wrap">${status}${body}</main>
