@@ -1,0 +1,320 @@
+'use strict';
+
+const { randomBytes } = require('node:crypto');
+const { setTimeout: pause } = require('node:timers/promises');
+const { check } = require('../sales-demo/ledger');
+const { bounded } = require('../launch-catch-handoff');
+const { hangup, progressTime, ringSeconds } = require('./twilio');
+
+// This private application handles one reviewed assignment. Configuration
+// selection happens outside the call, never from a SIP header or caller ID.
+function createCarrier({ visit, guard, journal, effects, readCall, timeoutMs }) {
+  const { plan: { route }, release } = visit;
+  const { opensAt, expiresAt, receivingLine, testCaller, keypadWindowMs, noticeDurationMs, visitKey } = route;
+  const { accountSid, maxCallSeconds, twilio } = visit;
+  const { seal, read, batch, record, claim } = journal;
+  const { permit } = guard;
+  const keyOf = sid => 'call_' + seal('carrier', visit.review.account, sid);
+  const remaining = signal => expiresAt - guard.current(signal);
+
+  async function original(optional = false) {
+    const call = await read('visit', permit);
+    if (optional && call === null) return null;
+    check(call && call.callKey === keyOf(call.parentSid) && call.release === release
+      && await read('parent', call.callKey) === permit);
+    return call;
+  }
+
+  async function status(callKey, signal, includeEnd = false) {
+    await guard.verify(signal);
+    const keys = [['revoked', permit], ['stop', callKey]];
+    if (includeEnd) keys.push(['ended', callKey], ['hangup', callKey], ['bridged', callKey], ['terminal', callKey]);
+    const [revoked, stopped, ...terminal] = await batch(keys);
+    check(revoked === null && stopped === null);
+    return { at: guard.current(signal), ended: terminal.some(value => value !== null) };
+  }
+
+  const open = async (callKey, signal) => (await status(callKey, signal)).at;
+  const observation = (callKey, signal) => status(callKey, signal, true);
+
+  // Either side can close before screening. A stale active carrier read
+  // cannot overrule a close already observed by the Live sideband.
+  async function active(callKey, signal) {
+    const { at, ended } = await observation(callKey, signal);
+    check(!ended);
+    return at;
+  }
+
+  // The signed initial TwiML form has no event timestamp. Reconcile it to
+  // the still-live inbound Call resource before spending this visit.
+  async function live(sid, parent, signal, dial) {
+    let data;
+    for (const delay of [0, 100, 250]) {
+      if (delay) await pause(delay, undefined, { signal });
+      signal.throwIfAborted();
+      data = await bounded(() => readCall(sid, signal), timeoutMs);
+      if (data !== null) break;
+    }
+    if (data === null) return false;
+    const at = guard.current(signal);
+    const created = progressTime(data?.date_created);
+    check(data?.account_sid === accountSid && data.sid === sid
+      && ['ringing', 'in-progress'].includes(data.status)
+      && Number.isSafeInteger(created) && created <= at && created >= Math.floor(opensAt / 1000) * 1000);
+    if (parent) check(data.direction === 'outbound-dial' && data.parent_call_sid === parent
+      && created >= Math.floor(dial.at / 1000) * 1000 && twilio.matchesTarget(data.to, dial.link));
+    else check(data.direction === 'inbound' && data.parent_call_sid === null
+      && data.to === receivingLine && data.from === testCaller);
+    return true;
+  }
+
+  async function stop(callKey, signal) {
+    await record('stop', callKey, true, signal);
+  }
+
+  async function inbound(input, signal) {
+    check(!Object.hasOwn(input, 'Digits'));
+    const parentSid = input.CallSid;
+    const callKey = keyOf(parentSid);
+    await guard.verify(signal);
+    check(await live(parentSid, null, signal));
+    const offeredAt = await open(callKey, signal);
+    check(await claim('parent', callKey, permit, signal));
+    check(await claim('visit', permit, { parentSid, callKey, release, offeredAt }, signal));
+    await active(callKey, signal);
+    // Anchor the minimum playback interval after the admission reads.
+    const at = guard.current(signal);
+    check(at + noticeDurationMs + keypadWindowMs < expiresAt);
+    await record('notice', callKey, { at, revision: route.noticeVersion }, signal);
+    await active(callKey, signal);
+    return twilio.play;
+  }
+
+  async function noticeComplete(callKey, input, signal, receivedAt) {
+    const notice = await read('notice', callKey);
+    const at = await active(callKey, signal);
+    if (Object.hasOwn(input, 'Digits') || !notice || receivedAt < notice.at + noticeDurationMs
+      || at + keypadWindowMs >= expiresAt || !await claim('keypad', callKey, { at }, signal)) {
+      await stop(callKey, signal);
+      return hangup;
+    }
+    await active(callKey, signal);
+    return twilio.collect;
+  }
+
+  async function choice(call, input, signal, receivedAt) {
+    const { callKey, parentSid } = call;
+    const keypad = await read('keypad', callKey);
+    const { at, ended } = await observation(callKey, signal);
+    const elapsed = receivedAt - keypad?.at;
+    // With finishOnKey disabled and a two-digit ceiling, a single digit
+    // cannot terminate the Gather early. Fail closed on truncated callbacks.
+    const eligible = elapsed >= keypadWindowMs && elapsed <= 2 * keypadWindowMs + timeoutMs
+      && !Object.hasOwn(input, 'SpeechResult') && !Object.hasOwn(input, 'UnstableSpeechResult');
+    const disposition = eligible && input.Digits === '1' ? 'accepted'
+      : eligible && input.Digits === '0' ? 'declined' : 'invalid';
+    const received = seal('choice', Object.entries(input).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+    const decision = { at, receivedAt, disposition, notice: route.noticeVersion, received };
+    // A close prevents new consent, but a conflicting signed choice can
+    // still withdraw permission before settlement or delivery.
+    const won = !ended && await claim('consent', callKey, decision, signal);
+    // A carrier redelivery is not a new keypad action. It owns neither a
+    // second Dial nor a veto of a previously accepted identical form.
+    if (!won && (await read('consent', callKey))?.received === received) return hangup;
+    if (!won || disposition !== 'accepted') {
+      await stop(callKey, signal);
+      return won && disposition === 'declined' ? twilio.decline : hangup;
+    }
+    check(await live(parentSid, null, signal));
+    const carrierLegRef = seal('leg', accountSid, parentSid);
+    const consentReceiptRef = seal('consent', callKey, decision);
+    const admissionKey = seal('admission', release, callKey, carrierLegRef, consentReceiptRef);
+    const admission = { provider: 'twilio', callKey, carrierLegRef, consentReceiptRef, admissionKey };
+    await active(callKey, signal);
+    check(await effects.commit('admission', visitKey, admissionKey, null, admission, false, signal));
+    await effects.verify('admission', visitKey, admissionKey, null, admission);
+    const link = randomBytes(32).toString('hex');
+    check(await claim('dial', callKey, { admission, link, at: await active(callKey, signal) }, signal));
+    await active(callKey, signal);
+    // Reserve the ten-second ring timeout, the carrier's five-second
+    // buffer, our response budget and the sideband screening deadline.
+    const available = Math.floor((remaining(signal) - 18000 - timeoutMs) / 1000);
+    return twilio.dial(link, Math.min(maxCallSeconds, available));
+  }
+
+  async function admitted(callKey, signal) {
+    const [notice, keypad, decision, dial] = await batch(
+      ['notice', 'keypad', 'consent', 'dial'].map(kind => [kind, callKey]));
+    check(notice?.revision === route.noticeVersion && notice.at >= opensAt
+      && keypad?.at >= notice.at + noticeDurationMs
+      && decision?.disposition === 'accepted' && decision.notice === notice.revision
+      && decision.receivedAt >= keypad.at + keypadWindowMs
+      && decision.receivedAt <= keypad.at + 2 * keypadWindowMs + timeoutMs
+      && decision.at >= decision.receivedAt && dial?.at >= decision.at
+      && dial.admission.callKey === callKey && dial.admission.consentReceiptRef === seal('consent', callKey, decision));
+    await effects.verify('admission', visitKey, dial.admission.admissionKey, null, dial.admission);
+    await open(callKey, signal);
+    return { dial, notice, keypad, decision };
+  }
+
+  async function progress(call, input, signal) {
+    const { callKey } = call;
+    const at = input.at;
+    const status = input.CallStatus;
+    const child = !!input.ParentCallSid;
+    // Number-level completion does not promise child progress metadata.
+    // Its authenticated terminal disposition is an immediate veto, even
+    // before admission. Delivery time cannot substitute for hangup time.
+    if (!child) {
+      if (status !== 'completed' || !/^[1-9]\d{0,4}$/.test(input.CallDuration)) return stop(callKey, signal);
+      return record('hangup', callKey, { sid: input.CallSid, seconds: Number(input.CallDuration) }, signal);
+    }
+    const start = (await read('dial', callKey)).at;
+    check(at >= Math.floor(start / 1000) * 1000 && at <= guard.current(signal));
+    if (status === 'initiated') {
+      check(input.SequenceNumber === '0');
+      await record('child', callKey, { sid: input.CallSid, at, sequence: 0 }, signal);
+    } else if (status === 'in-progress') {
+      check(input.SequenceNumber === '1');
+      await record('answered', callKey, { sid: input.CallSid, at, sequence: 1 }, signal);
+    } else if (status === 'completed') {
+      check(input.SequenceNumber === '2');
+      if (!/^[1-9]\d{0,4}$/.test(input.CallDuration)) return stop(callKey, signal);
+      await record('ended', callKey,
+        { sid: input.CallSid, at, sequence: Number(input.SequenceNumber), seconds: Number(input.CallDuration) }, signal);
+    } else await stop(callKey, signal);
+  }
+
+  async function parentEnd(call, receipt, signal, verify) {
+    const { callKey, parentSid, offeredAt } = call;
+    check(receipt?.sid === parentSid);
+    if (verify) {
+      const data = await bounded(() => readCall(parentSid, signal), timeoutMs);
+      const at = progressTime(data?.end_time);
+      check(data.status === 'completed' && data.direction === 'inbound' && data.sid === parentSid
+        && data.account_sid === accountSid && data.parent_call_sid === null
+        && data.to === receivingLine && data.from === testCaller && data.duration === String(receipt.seconds)
+        && at >= offeredAt && at <= guard.current(signal));
+      await record('parent_end', callKey, { ...receipt, at }, signal);
+    }
+    const end = await read('parent_end', callKey);
+    check(end?.sid === parentSid && end.seconds === receipt.seconds);
+    return end;
+  }
+
+  async function parentClosed(signal) {
+    const { parentSid, offeredAt } = await original();
+    const data = await bounded(() => readCall(parentSid, signal), timeoutMs);
+    check(data?.account_sid === accountSid && data.sid === parentSid && data.direction === 'inbound'
+      && data.parent_call_sid === null && data.to === receivingLine && data.from === testCaller);
+    if (data.status !== 'completed') return false;
+    const at = progressTime(data.end_time);
+    return at >= offeredAt && at <= guard.current(signal);
+  }
+
+  // Status callbacks may arrive after the SIP webhook. Wait only for
+  // independent stored evidence, never re-dial or create a second session.
+  async function observe(kind, key, signal) {
+    const until = performance.now() + Math.min(timeoutMs * 0.65, 2600);
+    let delay = 50;
+    for (;;) {
+      signal.throwIfAborted();
+      const value = await read(kind, key);
+      if (value) return value;
+      const remaining = until - performance.now();
+      if (remaining <= 0) return null;
+      await pause(Math.min(remaining, delay), undefined, { signal });
+      delay = Math.min(delay * 2, 400);
+    }
+  }
+
+  async function authorizeAccept(callKey, signal, notAfter) {
+    const dial = await read('dial', callKey);
+    const at = await active(callKey, signal);
+    check(Number.isSafeInteger(dial?.at) && dial.at <= at);
+    const limit = Math.min(dial.at + ringSeconds * 1000, expiresAt);
+    check(at < limit);
+    // A remote worker must consume the answer within the remaining ring
+    // window, even when delivery of the private approval is delayed.
+    if (notAfter !== undefined) check(Number.isSafeInteger(notAfter) && at < notAfter && notAfter <= limit);
+  }
+
+  async function match(incoming, signal) {
+    const { parentSid, callKey } = await original();
+    const { dial } = await admitted(callKey, signal);
+    const hints = Object.fromEntries(incoming.sipHeaders.map(({ name, value }) => [name, value]));
+    const ringing = () => guard.current(signal) - dial.at < ringSeconds * 1000;
+    check(hints['x-sylvara-link'] === dial.link && hints['call-id']
+      && incoming.createdAt >= Math.floor(dial.at / 1000) && ringing());
+    check(await read('accept', callKey) === null);
+    const child = await observe('child', callKey, signal);
+    const available = child && (await Promise.all([live(parentSid, null, signal),
+      live(child.sid, parentSid, signal, dial)])).every(Boolean);
+    await active(callKey, signal);
+    check(ringing());
+    // Only a signed, matched, unspent attempt can report a dependency
+    // delay. No response after the first reservation invites another try.
+    if (!available) {
+      check(await read('accept', callKey) === null);
+      return null;
+    }
+    const session = seal('session', incoming.sessionId);
+    const sip = seal('sip', hints['call-id']);
+    const webhook = seal('webhook', incoming.webhookId);
+    const event = seal('event', incoming.eventId);
+    const binding = { callKey, session, sip, child: child.sid, release, webhook, event };
+    // The reverse reservation prevents one project session or event from
+    // authorizing another visit even after the worker process disappears.
+    check(await claim('session', session, callKey, signal));
+    check(await claim('webhook', webhook, session, signal));
+    check(await claim('event', event, session, signal));
+    check(await claim('accept', callKey, binding, signal));
+    await active(callKey, signal);
+    check(ringing());
+    return binding;
+  }
+
+  async function screen(call, input, signal) {
+    const { callKey, parentSid } = call;
+    const binding = await read('accept', callKey);
+    check(binding && input.CallSid === binding.child && input.SipCallId
+      && seal('sip', input.SipCallId) === binding.sip);
+    const ready = await observe('ready', callKey, signal);
+    check(ready?.session === binding.session && await read('session', binding.session) === callKey);
+    check(await live(parentSid, null, signal));
+    await admitted(callKey, signal);
+    await active(callKey, signal);
+    check(await claim('screen', callKey, { session: binding.session, at: guard.current(signal) }, signal));
+    await active(callKey, signal);
+    return twilio.bridge;
+  }
+
+  async function handle(step, request, signal, receivedAt) {
+    const input = twilio.read(step, request);
+    if (!input) return hangup;
+    if (step === 'inbound') return inbound(input, signal);
+    const call = await original();
+    const { callKey, parentSid } = call;
+    check((input.ParentCallSid || input.CallSid) === parentSid);
+    if (step === 'notice') return noticeComplete(callKey, input, signal, receivedAt);
+    if (step === 'choice') return choice(call, input, signal, receivedAt);
+    if (step === 'leg' || step === 'closed') {
+      // An exact replay is harmless. A conflicting scoped and signed
+      // observation cannot silently leave the first result releasable.
+      try { await progress(call, input, signal); }
+      catch { await stop(callKey, signal); }
+    } else if (step === 'screen') return screen(call, input, signal);
+    else {
+      const binding = await read('accept', callKey);
+      if (input.DialCallStatus !== 'completed' || input.DialBridged !== 'true'
+        || !input.DialSipCallId || seal('sip', input.DialSipCallId) !== binding?.sip
+        || input.DialCallSid !== binding.child) await stop(callKey, signal);
+      else await record('bridged', callKey, { session: binding.session, child: binding.child }, signal);
+    }
+    return hangup;
+  }
+
+  return Object.freeze({ handle, original, admitted, match, authorizeAccept, open, active, observation, stop, parentEnd, parentClosed });
+}
+
+module.exports = { createCarrier };

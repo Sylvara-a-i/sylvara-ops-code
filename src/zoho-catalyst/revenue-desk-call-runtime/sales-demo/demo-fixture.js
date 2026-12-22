@@ -4,14 +4,16 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createHash, randomBytes } = require('node:crypto');
+const { createHash, createHmac, randomBytes, randomUUID } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { createDemo } = require('./index');
+const { createCatalystEffects, createAliasEffects, createAssignmentEffects } = require('./catalyst-effects');
 const { preparePlan } = require('./evidence');
 const { signature, NOW } = require('../functions/revenue_desk_call_gateway/test/runtime-fixture');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
 
 const origin = 'https://demo.example.invalid';
+const devOrigin = 'https://demo.development.catalystserverless.com';
 const keySecret = 'synthetic-demo-fixture-storage-only';
 const eventSecret = 'synthetic-demo-fixture-correlation-only';
 const verificationKey = 'synthetic-demo-fixture-webhook-only';
@@ -192,5 +194,142 @@ function originalMail(message) {
   ].join('\r\n');
 }
 
-module.exports = { catalystSender, originalMail, mailTarget, fixture, complete, company, binding, empty, NOW,
+// Cold workers use independent clients over one synthetic table and its
+// two unique columns. No fixture stands in for hosted contention evidence.
+function demoEffects(secret = keySecret) {
+  const rows = new Map();
+  const state = { lose: false, mismatch: false, hide: false, reads: 0, batches: [], attempts: [] };
+  const config = Object.freeze({ projectId: '101', environment: 'Development' });
+  const writer = { app: { config }, projectId: config.projectId };
+  async function insert(target, row) {
+    assert.equal(target.app, writer.app);
+    state.attempts.push(row.KIND);
+    if (row.KIND === state.rejectKind) throw new Error('rejected');
+    if ([...rows.values()].some(prior => ['OPERATION_KEY', 'CALL_KEY']
+      .some(name => prior[name] === row[name]))) return 'duplicate';
+    rows.set(row.OPERATION_KEY, { ...row, ROWID: String(rows.size + 1) });
+    if (state.lose) throw new Error('reply lost');
+    if (row.KIND === 'admission') await state.pauseAdmission?.();
+    if (row.KIND === state.pauseAction) await state.pauseCommand();
+    return state.outcome ?? 'success';
+  }
+  const auditor = { config, zcql: () => ({ executeZCQLQuery(q) {
+    state.reads++;
+    if (state.unavailable) throw new Error('audit unavailable');
+    const binding = /BINDING = '([0-9a-f]{64})'/.exec(q)?.[1];
+    const keys = [...q.matchAll(/OPERATION_KEY = '([0-9a-f]{64})'/g)].map(match => match[1]);
+    const checks = [...rows.values()].filter(row => binding && row.BINDING === binding);
+    if (q.startsWith('SELECT * FROM DemoVoiceEffectsV1 WHERE BINDING = ')) {
+      assert.match(q, /^SELECT \* FROM DemoVoiceEffectsV1 WHERE BINDING = '[0-9a-f]{64}'( OR OPERATION_KEY = '[0-9a-f]{64}'){2} LIMIT 13$/);
+      if (state.historyUnavailable) throw new Error('history unavailable');
+      for (const key of keys) if (rows.has(key)) checks.push(rows.get(key));
+      return (state.history || checks).slice(0, 13).reverse().map(DemoVoiceEffectsV1 => ({ DemoVoiceEffectsV1 }));
+    }
+    assert.ok(keys.length > 0 && keys.length <= 5);
+    assert.equal(new Set(keys).size, keys.length);
+    if (q.startsWith('SELECT OPERATION_KEY FROM DemoVoiceEffectsV1 WHERE ')) {
+      state.onAbsenceRead?.();
+      if (binding) assert.equal(keys.length, 4);
+      else assert.equal(q, 'SELECT OPERATION_KEY FROM DemoVoiceEffectsV1 WHERE '
+        + keys.map(key => "OPERATION_KEY = '" + key + "'").join(' OR ') + ' LIMIT 1');
+      if (state.outcomesUnavailable) throw new Error('audit unavailable');
+      if (checks.length) return [{ OPERATION_KEY: checks[0].OPERATION_KEY }];
+      return keys.filter(k => rows.has(k)).map(OPERATION_KEY => ({ OPERATION_KEY })).slice(0, 1);
+    }
+    const where = keys.map(key => "OPERATION_KEY = '" + key + "'").join(' OR ');
+    assert.equal(q, 'SELECT * FROM DemoVoiceEffectsV1 WHERE ' + where + ' LIMIT ' + (keys.length + 1));
+    const result = keys.reverse().flatMap(key => {
+      const row = rows.get(key);
+      state.onRead?.(key);
+      if (row?.KIND === 'notification') state.onNotificationRead?.();
+      return !row || state.hide || state.hideKind === row.KIND ? []
+        : [{ DemoVoiceEffectsV1: state.mismatch ? { ...row, CONTENT: 'changed' } : row }];
+    });
+    if (keys.length === 2) {
+      state.pairs = (state.pairs || 0) + 1;
+    } else if (keys.length > 2) {
+      state.batches.push(keys.length);
+      state.onProgressBatch?.();
+    }
+    return result;
+  } }) };
+  const options = { environment: 'development', writer, auditor, table: 'DemoVoiceEffectsV1', keySecret: secret, timeoutMs: 300 };
+  const open = () => createCatalystEffects(options, insert);
+  const { writer: excluded, ...auditOnly } = options;
+  const alias = receiver => receiver ? createAliasEffects(options, insert) : createAliasEffects(auditOnly);
+  const assignment = callKey => createAssignmentEffects({ ...options, callKey }, insert);
+  return { options, open, alias, assignment, store: open(), state, rows, insert };
+}
+
+function mailboxSettings(f, readerOnly) {
+  const shared = { environment: 'Development', dataCenter: 'US', expiresAt: NOW + 150000 };
+  const ok = data => Response.json({ status: { code: 200, description: 'success' }, data });
+  const outbound = readerOnly ? undefined : catalystSender(shared, data => {
+    f.state.submitted.push(data);
+    f.state.at += f.state.acceptanceDelay ?? 0;
+    if (f.state.lost) throw new Error('no acknowledgment');
+    return Response.json({ status: 'success', data });
+  });
+  const audit = { ...shared, retries: 0, connectionId: 'auditor', accountId: '200', address: qaMailbox,
+    scope: 'ZohoMail.messages.READ', inboxFolderId: '500', forwardingDisabled: true, dedicated: true,
+    fetch(url, init) {
+      assert.equal(init.method, 'GET');
+      const message = f.state.submitted[0];
+      if (url.endsWith('/accounts/200/messages/400/originalmessage')) {
+        return ok({ messageId: '400', content: originalMail(message) });
+      }
+      return ok(f.state.arrived ? [{ fromAddress: message.from_email, toAddress: message.to_email[0],
+        subject: message.subject, messageId: '400', folderId: '500', hasAttachment: '0',
+        hasInline: 'false', ccAddress: '', receivedTime: String(f.state.arrived) }] : []);
+    } };
+  return { enabled: true, ...shared, keySecret, mailFrom, qaMailbox, outbound, audit,
+    ...(readerOnly ? { readerOnly } : {}),
+    ...mailTarget, inboxAccountId: '200', inboxFolderId: '500', now: f.config.now };
+}
+
+// Run the actual signed challenge before the receipt callback. Only the
+// synthetic registration, key reader and provider storage are supplied here.
+async function qualifiedAlias(recipient = qaMailbox) {
+  const { createAliasChallenge, challengeReference, reviewDigest } = require('./alias-challenge');
+  const { Readable } = require('node:stream');
+  const digest = (...args) => createHash('sha256').update(JSON.stringify(args)).digest('hex');
+  const binding = { origin: devOrigin, projectId: '101', enrollmentId: digest('enrollment'),
+    challengeId: digest('challenge'), ruleDigest: digest('rule'), opensAt: NOW - 60000, expiresAt: NOW };
+  const source = { ROWID: '1', OWNER: randomUUID(), CONTENT: randomBytes(384).toString('base64url'),
+    OPERATION_KEY: digest('demo-mail-registration/1', '101', binding.enrollmentId) };
+  const operation = digest('demo-mail-challenge/1', '101', binding.enrollmentId);
+  const candidate = { signingKey: randomBytes(32), proofKey: randomBytes(32), mailFrom, qaMailbox: recipient };
+  binding.enrollmentDigest = reviewDigest(binding, source, candidate);
+  const rows = [source], keys = [];
+  const qualification = { binding, observedRuleDigest: binding.ruleDigest,
+    challengeReceivedTime: String(NOW - 500), async readCandidate(signal) {
+    signal.throwIfAborted();
+    const signingKey = Buffer.from(candidate.signingKey), proofKey = Buffer.from(candidate.proofKey);
+    keys.push(signingKey, proofKey);
+    return { ...candidate, signingKey, proofKey };
+  } };
+  const query = "SELECT * FROM DemoMailEnrollmentV1 WHERE OPERATION_KEY = '" + source.OPERATION_KEY
+    + "' OR OPERATION_KEY = '" + operation + "' LIMIT 3";
+  const read = () => rows.map(row => ({ DemoMailEnrollmentV1: { ...row } }));
+  const challenge = createAliasChallenge({ settings: { enabled: true, binding, timeoutMs: 4500,
+    env: { X_ZOHO_CATALYST_ENVIRONMENT: 'Development' } }, version: '24.22.1', ready: () => true,
+    now: () => NOW - 1, readCandidate: qualification.readCandidate, initialize: () => ({
+      config: { projectId: '101', environment: 'Development' },
+      credential: { strictScope: true, getCurrentUser: () => 'admin' },
+      zcql: () => ({ executeZCQLQuery(sql) { assert.equal(sql, query); return read(); } }),
+    }), async insert(_, row) { rows.push({ ...row, ROWID: '2' }); return 'success'; } });
+  const raw = Buffer.from(JSON.stringify({ subject: 'Demo internal QA request ' + challengeReference(binding),
+    fromAddress: mailFrom, toAddress: recipient, receivedTime: NOW - 500 }));
+  const request = Object.assign(Readable.from([raw]), { method: 'POST', url: '/arrival', rawHeaders: [
+    'host', new URL(devOrigin).host, 'x-zc-projectid', '101', 'x-zc-environment', 'Development',
+    'content-type', 'application/json', 'x-hook-signature', createHmac('sha256', candidate.signingKey).update(raw).digest('base64'),
+  ] });
+  const response = { setHeader() {}, end() {} };
+  await challenge(request, response);
+  assert.equal(response.statusCode, 200);
+  return { qualification, rows, keys, candidate, query, read };
+}
+
+module.exports = { demoEffects, mailboxSettings, catalystSender, originalMail, mailTarget, fixture, complete, company, binding, empty, NOW,
+  qualifiedAlias, devOrigin,
   origin, rejected, headers, finalNumber, keySecret, qaMailbox, mailFrom };

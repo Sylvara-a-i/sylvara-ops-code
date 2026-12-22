@@ -8,6 +8,38 @@ const { leadReview, businessPatch, leadDefaults } = require('./lead-business');
 const { createLeadClaims } = require('./lead-claims');
 const { form1Navigation } = require('./lead-form1-navigation');
 
+function reviewedPatch(target, before, values, choices) {
+  const patch = businessPatch(before.fields, values);
+  const expected = Object.freeze({ ...before.fields, ...patch });
+  requireState((expected.Services_Handled ?? []).every(name => choices.includes(name)), 409);
+  // An unsupported display name must never turn into a blank, read-only
+  // field or a reason to guess a different company's identity.
+  requireState(leadDefaults(expected).companyName, 422);
+  // The writer receives only the allowlisted patch, never a caller's object.
+  const changed = Object.keys(patch).length > 0;
+  const apply = (write, audit) => {
+    requireState(changed, 409);
+    return applyReviewedPatch(target, before, { patch, expected }, write, audit);
+  };
+  return Object.freeze({ changed, expected, apply });
+}
+
+// Call only after reserving the review and checking the original version.
+// The restricted connection must not request workflows or start a cadence.
+async function applyReviewedPatch(target, before, { patch, expected }, write, audit) {
+  const operation = { target, headers: { 'If-Unmodified-Since': before.modifiedTime },
+    body: { data: [{ id: target.leadId, ...patch }], trigger: [], skip_feature_execution: [{ name: 'cadences' }] } };
+  let result;
+  try {
+    const { status, target: observed, modifiedTime } = await write(operation);
+    result = { status, target: structuredClone(observed), modifiedTime };
+  } catch { /* Read the exact record once. An unknown write remains held. */ }
+  const after = await audit();
+  requireState(result?.status === 'updated' && same(result.target, target) && same(after.fields, expected)
+    && result.modifiedTime === after.modifiedTime && Date.parse(after.modifiedTime) > Date.parse(before.modifiedTime), 409);
+  return after;
+}
+
 // The private broker has already exchanged a CRM launch and pinned the operator
 // browser. The tablet never selects a record, a connection or an access URL.
 // This composition is intentionally absent from the standalone operator build.
@@ -136,30 +168,14 @@ function createLeadVisit(settings, claimTransport) {
     check(actor.revision === predecessor);
     const before = await snapshot(actor, read);
     check(proof === reviewProof(before.version));
-    const patch = businessPatch(before.fields, values);
-    const changed = Object.keys(patch).length > 0;
-    const expected = { ...before.fields, ...patch };
-    check((expected.Services_Handled ?? []).every(name => choices.includes(name)));
-    // An unsupported display name must never turn into a blank, read-only
-    // field or a reason to guess a different company's identity.
-    requireState(leadDefaults(expected).companyName, 422);
+    const change = reviewedPatch(target, before, values, choices);
     check(await history() === null);
-    const attempt = await claim(actor, 'review', seal(before.version, leadReview(expected)));
+    const attempt = await claim(actor, 'review', seal(before.version, leadReview(change.expected)));
     let verified = await snapshot(actor, audit);
     check(verified.version === before.version);
-    if (changed) {
+    if (change.changed) {
       await approved(actor);
-      // The broker owns a separate, restricted sandbox connection. Never use
-      // the assisted submission writer here, which requests a workflow.
-      const operation = { target, headers: { 'If-Unmodified-Since': before.modifiedTime },
-        body: { data: [{ id: leadId, ...patch }], trigger: [], skip_feature_execution: [{ name: 'cadences' }] } };
-      let result;
-      try { result = await io(() => update(operation)); }
-      catch { /* Read the exact record once. An unknown write remains held. */ }
-      const after = await snapshot(actor, audit);
-      check(result?.status === 'updated' && same(result.target, target) && same(after.fields, expected)
-        && result.modifiedTime === after.modifiedTime && Date.parse(after.modifiedTime) > Date.parse(before.modifiedTime));
-      verified = after;
+      verified = await change.apply(operation => io(() => update(operation)), () => snapshot(actor, audit));
     }
     check(same(await io(() => receipt(attempt.key)), attempt));
     const owner = randomUUID();
@@ -208,4 +224,4 @@ function createLeadVisit(settings, claimTransport) {
   return Object.freeze({ review, confirm, resume, attach, continuation });
 }
 
-module.exports = { createLeadVisit };
+module.exports = { createLeadVisit, reviewedPatch };

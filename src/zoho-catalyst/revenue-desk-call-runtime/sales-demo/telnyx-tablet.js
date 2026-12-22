@@ -2,9 +2,8 @@
 
 const { isDeepStrictEqual } = require('node:util');
 const { keyedDigest } = require('../functions/revenue_desk_call_gateway/lib/security');
-const { notification, submissionEvidence } = require('./notifications');
-const { findLink, linkFor, selectedStart, selectedVisit } = require('./tablet-binding');
-const { boundedInsert, insertOperatorOnce } = require('./catalyst-insert');
+const { notification, submissionEvidence, projectAlias } = require('./notifications');
+const { findLink, linkFor, persistLink, selectedStart, selectedVisit } = require('./tablet-binding');
 const { bounded } = require('../launch-catch-handoff');
 const { identifier } = require('../functions/revenue_desk_call_gateway/lib/validation');
 const { receptionistTemplate } = require('./telnyx-template');
@@ -12,32 +11,6 @@ const { current, currentWithLink, visitTransition } = require('./development-ope
 const { check } = require('./ledger');
 const { exact, selectLinkedPlan } = require('./evidence');
 const { receiptWindowClosed } = require('./receipt-budget');
-
-// This is a private preparation step. Successful readback conveys no right
-// to issue a provider command. On ambiguity inspect both keys, never reclaim.
-async function persistLink({ scope, plan, secret, writer, auditor, timeoutMs, insertAssignment = insertOperatorOnce,
-  beforeInsert, requireCurrent }) {
-  check(writer && auditor && writer !== auditor && typeof writer.datastore === 'function'
-    && Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 5000);
-  const row = linkFor(scope, plan, secret);
-  const prior = await findLink(auditor, scope, timeoutMs);
-  // An earlier empty read cannot authorize repairing another host's
-  // partial reservation. Reopen with fresh evidence of both records.
-  if (beforeInsert) check(!prior);
-  if (!prior) {
-    // A lookup can outlive the permit. A failed guard is not a lost insert.
-    if (beforeInsert) await beforeInsert();
-    check(writer.config?.projectId === scope.projectId && writer.config.environment?.toLowerCase() === 'development');
-    const target = Object.freeze({ app: writer, projectId: scope.projectId });
-    const outcome = await boundedInsert({ bounded, insert: insertAssignment, target, row, timeoutMs, requireCurrent });
-    // A definitive loser may see the winner's identical link before its
-    // preparation time is stored. Only the winner may finish that pair.
-    if (beforeInsert) check(outcome !== 'duplicate');
-  }
-  const observed = prior || await findLink(auditor, scope, timeoutMs);
-  check(observed && JSON.stringify(observed) === row.CONTENT);
-  return observed;
-}
 
 // Recheck the original envelope and each independently stored observation.
 // An HTTP success, a claim, and an unreadable response are different states.
@@ -60,26 +33,7 @@ async function delivery(plan, row, config, accepted, signal, checkInbox) {
   }
   if (config.mailAliasOnly) {
     check(!checkInbox && !inboxRef && !officeRef && !receivedAt && !acknowledgedAt);
-    // A lookup started inside the receiver's window cannot prove that the
-    // window closed empty, even if the response arrives after the deadline.
-    const lookupAt = now();
-    check(Number.isSafeInteger(lookupAt) && lookupAt >= claimed);
-    const at = await effects.readAliasArrival(row, winner, signal);
-    const readAt = now();
-    check(Number.isSafeInteger(readAt) && readAt >= lookupAt);
-    if (row.status === 'failed') {
-      check(at === null);
-      return result;
-    }
-    result.aliasOnly = true;
-    if (at !== null) {
-      check(Number.isSafeInteger(at) && at >= claimed && at <= readAt && at - claimed <= 60_000);
-      result.sylvaraObservedAt = at;
-    } else if (lookupAt - claimed > 60_000) {
-      // Display only. A later read can still recover a timely stored arrival.
-      result.aliasWindowClosed = true;
-    }
-    return result;
+    return projectAlias(effects, row, winner, result, now, signal);
   }
   if (inboxRef) {
     check(row.status !== 'failed' && Number.isSafeInteger(receivedAt) && receivedAt >= claimed && receivedAt <= now());

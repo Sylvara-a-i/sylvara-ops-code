@@ -329,11 +329,14 @@ function operatorRows() {
   const visitKey = '6'.repeat(64);
   const link = { OPERATION_KEY: key, REVISION_KEY: hash(['telephone-visit-v1', visitKey]),
     EVENT_KIND: 'telephone_visit', CONTENT: JSON.stringify({ visitKey, seal: '7'.repeat(64) }) };
+  const content = JSON.stringify({ id: '11111111-2222-4333-8444-000000000000', at, seal: '8'.repeat(64) });
+  const review = { OPERATION_KEY: key, REVISION_KEY: hash(['failure-review-v1', key, content]),
+    EVENT_KIND: 'failure_review', CONTENT: content };
   return [event({ companyName: 'Café Plumbing', hours: 'Mon-Fri 8 AM-5 PM CT', preset: 'drain',
-    services: ['Drains'], serviceArea: ['00010'], expiresAt: at + 900000 }), event(null), link];
+    services: ['Drains'], serviceArea: ['00010'], expiresAt: at + 900000 }), event(null), link, review];
 }
 
-sdkTest('Start, Stop and sealed assignments use the strict admin app and one immutable operator insert', async () => {
+sdkTest('Start, Stop, assignments and manual review use one immutable strict admin insert', async () => {
   for (const row of operatorRows()) {
     const expected = { ...row };
     const f = fixture({ scope: 'admin' });
@@ -354,7 +357,7 @@ sdkTest('Start, Stop and sealed assignments use the strict admin app and one imm
 });
 
 sdkTest('operator insert cannot switch scope, table, kind, content, revision or project', async () => {
-  const [start, stop, link] = operatorRows();
+  const [start, stop, link, review] = operatorRows();
   for (const options of [{ scope: undefined }, { scope: 'user' }, { freeze: false }, { environment: 'Production' }]) {
     const f = fixture({ scope: 'admin', ...options });
     assert.equal(await f.insertOperatorOnce(f.writer, start), 'unknown');
@@ -363,6 +366,9 @@ sdkTest('operator insert cannot switch scope, table, kind, content, revision or 
   const f = fixture({ scope: 'admin' });
   for (const row of [f.row, { ...start, CONTENT: stop.CONTENT }, { ...stop, EVENT_KIND: 'mail_self_check' },
     { ...start, OPERATION_KEY: 'a'.repeat(64) }, { ...start, ROWID: '1' },
+    { ...review, OPERATION_KEY: '9'.repeat(64) }, { ...review, CONTENT: link.CONTENT },
+    { ...review, CONTENT: JSON.stringify({ ...JSON.parse(review.CONTENT), seal: '' }) },
+    { ...review, REVISION_KEY: stop.REVISION_KEY },
     { ...link, CONTENT: link.CONTENT + ' ' }, { ...link, REVISION_KEY: start.REVISION_KEY },
     { ...link, CONTENT: JSON.stringify({ ...JSON.parse(link.CONTENT), seal: '' }) }]) {
     assert.equal(await f.insertOperatorOnce(f.writer, row), 'unknown');

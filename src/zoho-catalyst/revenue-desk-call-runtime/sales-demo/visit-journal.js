@@ -33,14 +33,15 @@ function configuration({ companyName, hours, preset, services, serviceArea }) {
 function visitRecord(row, operator, now) {
   requireState(ID.test(row.ROWID) && row.EVENT_KIND === 'visit'
     && HEX.test(row.OPERATION_KEY) && row.REVISION_KEY === hash(JSON.stringify(['visit', row.OPERATION_KEY, row.CONTENT])));
-  const { operator: owner, at, visit, setupMs } = JSON.parse(row.CONTENT);
+  const { operator: owner, at, visit, setupMs, source } = JSON.parse(row.CONTENT);
   requireState(operator === owner && Number.isSafeInteger(at) && at > 0 && at <= now());
   requireState(setupMs === undefined || (visit && Number.isSafeInteger(setupMs) && setupMs >= 0 && setupMs < at));
+  requireState(source === undefined || (visit && ['isolated', 'selected'].includes(source)));
   if (visit !== null) {
     const checked = configuration({ ...visit, services: visit.services.join(','), serviceArea: visit.serviceArea.join(',') });
     requireState(JSON.stringify({ ...checked, expiresAt: at + TTL }) === JSON.stringify(visit));
   }
-  return { revision: row.REVISION_KEY, at, visit, setupMs };
+  return { revision: row.REVISION_KEY, at, visit, setupMs, ...(source && { source }) };
 }
 
 // The two unique columns identify both sides of one transition. Reading
