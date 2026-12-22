@@ -19,7 +19,7 @@ function held(){throw Object.assign(new Error('REPORT_DELIVERY_BINDING_REQUIRED'
  * Default auto admission is false. This factory provisions no access grant.
  */
 function createReportDeliveryFactory({binding,createReaders,fetchImpl=globalThis.fetch,now=Date.now,
-  autoDeliveryEnabled=false,deliveryEnabled=false,projectionEnabled=false,readDestinationBinding,readOpportunityReview=null,synthetic=false}={}) {
+  autoDeliveryEnabled=false,deliveryEnabled=false,projectionEnabled=false,readDestinationBinding,readOpportunityReview=null,readScheduledOrigin,synthetic=false}={}) {
   const b=structuredClone(binding);
   // Organization READ belongs to the reader. Each narrower Connection needs
   // its own independently qualified sandbox pin in the protected binding.
@@ -46,7 +46,7 @@ function createReportDeliveryFactory({binding,createReaders,fetchImpl=globalThis
     const runs=createReportSuccessorStore({app,environment:'development',timeoutMs:3000});
     const readers=createReaders ? createReaders(app,config,store,{reportRunStore:runs})
       :createManagedReportDeliveryReaders({app,runtimeConfig:config,runtimeStore:store,reportRunStore:runs,
-        binding:b.readers,readDestinationBinding,readOpportunityReview,fetchImpl,now:active,synthetic});
+        binding:b.readers,readDestinationBinding,readOpportunityReview,readScheduledOrigin,fetchImpl,now:active,synthetic});
     if(!readers||!['readSnapshot','authorize'].every(k=>typeof readers[k]==='function'))held();
     const wrap=method=>async(...args)=>{active();const result=await readers[method](...args);active();return result;};
     const readSnapshot=wrap('readSnapshot');

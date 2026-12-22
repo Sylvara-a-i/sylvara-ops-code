@@ -5,7 +5,7 @@
 - Classification: **Operating strategy with a historical public commercial baseline**
 - Baseline decision: **2026-08-24T13:39:38-05:00 (America/Chicago)**
 - Decision record: [ADR 0007](../adr/0007-revenue-desk-commercial-strategy.md)
-- Commercial status reviewed: **2026-11-10**
+- Commercial status reviewed: **2026-12-21**
 - Current commercial publication state: **Replacement specification not published here**
 - Technical deployment state: **Separate evidence required**
 
@@ -14,6 +14,11 @@ Current delivery decisions, merged source milestones, native qualification holds
 This document retains the plumbing-first product direction and the public commercial baseline adopted on 2026-08-24. Later owner decisions supersede parts of that commercial baseline. The historical prices, pricing rules, paid-plan scope tables, and calibration example below are **not current offer authority** and are not a complete current offer specification.
 
 ### Commercial Reconciliation Boundary
+
+Use the [first release criteria](free-revenue-leak-test-release-contract.md#first-release-acceptance)
+for implementation. Prioritize the single-location assisted test and Launch.
+Treat the previous Growth recommendation and package comparisons below as
+historical. Retain the original record without using it to quote a prospect.
 
 Replacement commercial terms are not published here. Do not use this historical snapshot for a customer quote or publish it as the current offer. A reconciled specification requires explicit owner approval for public terms, cost and terms validation, and the applicable technical and customer-delivery gates. Private candidate terms and synthetic examples do not supply that authority.
 
@@ -167,7 +172,7 @@ Launch is a complete managed inbound receptionist for one primary location and o
 
 **Positioning:** Don't just answer demand. Recover and convert it.
 
-Growth is the recommended plan. It is where Revenue Desk becomes more than an AI receptionist.
+The historical baseline recommended Growth for broader managed operations.
 
 Everything in Launch, plus:
 
@@ -323,7 +328,7 @@ Verified customer behavior, signed commercial scope, payment, usage, renewal, ch
 - The approved Billing and contract systems own subscription terms, usage definitions, invoices, and signed commitments.
 - The customer's approved calendar, CRM, or FSM remains authoritative for availability, customers, appointments, jobs, work orders, and completed revenue states.
 - Catalyst or approved middleware may own secure workflow state, idempotency, call/outcome evidence, and reconciliation logic.
-- Retell or another approved provider owns voice runtime only; it does not define Sylvara's commercial or customer-system truth.
+- Voice providers handle the approved call. Sylvara retains responsibility for company selection, permission, outcomes and reconciliation.
 - Recording, messaging, transfer, booking, outbound follow-up, payment, and regulated workflows require their specific legal, security, consent, platform, and acceptance gates.
 - Follow the [AI Receptionist Legal And Compliance Control Archive](../legal-compliance/README.md). Provide clear automation/recording behavior and a tested no-record fallback where the actual call path requires it.
 - Do not request or collect payment-card numbers in the generative call path. Redirect to an approved segregated payment workflow.
@@ -335,4 +340,4 @@ No repository merge by itself authorizes a live call route, customer communicati
 
 [ADR 0007](../adr/0007-revenue-desk-commercial-strategy.md) preserves the dated 2026-08-24 decision and its historical commercial rationale. [ADR 0002](../adr/0002-managed-home-service-receptionist-product-boundary.md) remains historical rationale for the plumbing-first, managed, workflow-completion boundary. Read both with the commercial reconciliation boundary above; neither overrides later owner decisions.
 
-A replacement public commercial specification must state its owner approval, effective date, exact scope, and which historical terms it supersedes. Until that specification is approved for publication, keep candidate commercial details private and do not infer current prices or commitments from this snapshot, runtime defaults, or test fixtures. Changes to the primary ICP, Growth as the recommended plan, or the free Revenue Leak Test still require an explicit owner-approved strategy decision.
+A replacement public commercial specification must state its owner approval, effective date, exact scope, and which historical terms it supersedes. Until that specification is approved for publication, keep commercial details private and do not infer current prices or commitments from this snapshot, runtime defaults, or test fixtures. Changes to the primary ICP, paid recommendation or free Revenue Leak Test still require an explicit owner-approved strategy decision.
