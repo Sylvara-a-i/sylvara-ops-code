@@ -1,7 +1,6 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const crypto = require("node:crypto");
 const test = require("node:test");
 const { loadConfig } = require("../lib/config");
 const { handleBillingWebhook } = require("../lib/handler");
@@ -13,6 +12,7 @@ const {
   TEST_SOURCE_REVISION,
   baseEnvironment,
   creatorEnvironment,
+  signedRequest,
 } = require("./helpers");
 
 function loadCreatorConfig() {
@@ -28,25 +28,6 @@ function loadBaseConfig() {
     nowMs: TEST_NOW_MS,
     artifactSourceRevision: TEST_SOURCE_REVISION,
   });
-}
-
-function signedRequest(config, payload, overrides = {}) {
-  const rawBody = Buffer.from(JSON.stringify(payload), "utf8");
-  const signature = crypto
-    .createHmac("sha256", config.webhookSecrets[0])
-    .update(rawBody)
-    .digest(config.signatureEncoding);
-  return {
-    method: "POST",
-    url: config.allowedPath,
-    rawBody,
-    headers: {
-      "content-type": config.contentType,
-      "content-length": String(rawBody.length),
-      "x-zoho-webhook-signature": signature,
-    },
-    ...overrides,
-  };
 }
 
 function payload() {
