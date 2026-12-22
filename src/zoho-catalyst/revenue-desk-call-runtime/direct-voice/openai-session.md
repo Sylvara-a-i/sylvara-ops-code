@@ -25,7 +25,11 @@ node --test openai-session.test.js openai-transport.test.js
 - Use one immutable, server-selected policy for the original visit. Bind its
   exact version, instructions, voice, backend model, backend instructions
   and the two allowed tools to that authorization. Review the live response
-  shape before enabling. `store: false` does not establish zero retention.
+  shape before enabling. Always send `store: false` and
+  `delegation.responses.include_input_audio: false`. The [sideband schema](https://developers.openai.com/api/reference/resources/live/sideband-websocket.md)
+  permits both false defaults to be omitted in start and close snapshots.
+  An explicit conflicting or null value blocks verification. Neither the
+  settings nor their omission establishes zero retention.
   The sideband receives reflected media and text even when the application
   discards them. Disable payload logging and tracing throughout the host.
 

@@ -189,6 +189,24 @@ test('a contradictory terminal callback or reused progress sequence vetoes mail 
   }
 });
 
+test('the REST child may omit the SIP scheme only for the exact approved project and host', async () => {
+  const f = fixture();
+  await f.dial();
+  const worker = f.voice();
+  const address = f.options.carrier.project + '@sip.api.openai.com';
+  for (const to of [address.replace('proj_', 'proj_other_'), address + '.invalid', address.toUpperCase(),
+    'sips:' + address, address + ':5061', address + ';transport=tls', address + '?x=1', address + ' ']) {
+    f.state.child = { to };
+    assert.equal(await worker.incoming(f.incoming()), 'held');
+  }
+  assert.equal(f.state.requests.length, 0);
+  f.state.child = { to: address };
+  assert.equal(await worker.incoming(f.incoming()), 'attached');
+  await f.screen();
+  assert.equal(f.state.requests.length, 1);
+  await worker.stop();
+});
+
 test('two owners racing on a verified SIP webhook get one accept and no second command', async () => {
   const f = fixture();
   await f.dial();

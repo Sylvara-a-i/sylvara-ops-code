@@ -101,18 +101,25 @@ function policyDigest({ policy, project, expiresAt, maxCallSeconds }) {
     .digest('hex');
 }
 
+// Both snapshots can omit these documented false defaults. The original
+// accept must explicitly disable each one, and an explicit null is invalid.
+function matchesDisabled(actual, expected, name) {
+  return Object.hasOwn(expected, name) && expected[name] === false
+    && (!Object.hasOwn(actual, name) || actual[name] === false);
+}
+
 function matchesSession(actual, sessionId, expected) {
   const backend = actual?.delegation?.responses;
   const planned = expected.delegation.responses;
   // OpenAI supplies defaults and transport metadata. Compare every private
   // setting we supplied, including the complete tool allowlist at both ends.
   return actual?.id === sessionId && actual.status === 'active' && actual.model === expected.model
-    && actual.instructions === expected.instructions && actual.store === false
+    && actual.instructions === expected.instructions && matchesDisabled(actual, expected, 'store')
     && actual.audio?.output?.voice === expected.audio.output.voice
     && (!Object.hasOwn(actual, 'input') || isDeepStrictEqual(actual.input, []))
     && (!Object.hasOwn(actual, 'triggers') || isDeepStrictEqual(actual.triggers, []))
     && actual.delegation?.type === 'responses' && backend?.model === planned.model
-    && backend.instructions === planned.instructions && backend.include_input_audio === false
+    && backend.instructions === planned.instructions && matchesDisabled(backend, planned, 'include_input_audio')
     && backend.parallel_tool_calls === false && backend.tool_choice === 'auto'
     && isDeepStrictEqual(backend.tools, planned.tools);
 }

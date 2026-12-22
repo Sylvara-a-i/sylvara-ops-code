@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { createHmac, randomBytes } = require('node:crypto');
 const test = require('node:test');
 const { verifyIncoming, createOpenAISession } = require('./openai-session');
+const { configuration, matchesSession } = require('./openai-protocol');
 const { signingMaterial } = require('./wire-fixture');
 
 const nowMs = Date.parse('2026-01-01T12:00:00Z');
@@ -169,6 +170,59 @@ test('accept, attach, verify, process one authorized tool and read final cumulat
   assert.equal(JSON.stringify(f.terminals).includes('discard'), false);
   assert.equal(f.requests.length, 1);
   assert.equal(f.closes(), 1);
+});
+
+test('Live may omit either disabled setting on both snapshots only when accept explicitly disabled it', async () => {
+  for (const omission of ['store', 'audio', 'both']) {
+    const f = fixture();
+    assert.equal(await f.accept(), 'attached');
+    const snapshot = f.snapshot();
+    assert.equal(snapshot.store, false);
+    assert.equal(snapshot.delegation.responses.include_input_audio, false);
+    if (omission !== 'audio') delete snapshot.store;
+    if (omission !== 'store') delete snapshot.delegation.responses.include_input_audio;
+    assert.equal(await f.send('session.started', { session: snapshot }), 'ready');
+    assert.equal(await f.close({ session: snapshot }), 'closed');
+    assert.equal(f.terminals[0].verified, true);
+    for (const field of ['store', 'include_input_audio']) {
+      const expected = configuration(policy);
+      const target = field === 'store' ? expected : expected.delegation.responses;
+      delete target[field];
+      assert.equal(matchesSession(snapshot, sessionId, expected), false);
+      target[field] = true;
+      assert.equal(matchesSession(snapshot, sessionId, expected), false);
+    }
+  }
+});
+
+test('invalid Live flags and missing delegation identity hold at both start and close', async () => {
+  for (const opening of [true, false]) {
+    for (const change of [
+      ...[true, null, 'false', 0].flatMap(value => [
+        snapshot => { snapshot.store = value; },
+        snapshot => { snapshot.delegation.responses.include_input_audio = value; },
+      ]),
+      snapshot => { snapshot.delegation = null; },
+      snapshot => { snapshot.delegation.responses = null; },
+      snapshot => { delete snapshot.delegation.responses.model; },
+      snapshot => { snapshot.delegation.responses.model = 'other'; },
+    ]) {
+      const f = fixture();
+      if (opening) await f.accept();
+      else await f.start();
+      const snapshot = f.snapshot();
+      delete snapshot.store;
+      delete snapshot.delegation.responses.include_input_audio;
+      change(snapshot);
+      if (opening) {
+        assert.equal(await f.send('session.started', { session: snapshot }), 'hold');
+        assert.ok(!f.actions.includes('start'));
+      } else {
+        assert.equal(await f.close({ session: snapshot }), 'hold');
+        assert.equal(f.terminals[0].verified, false);
+      }
+    }
+  }
 });
 
 test('missing or changed setup, unsupported update, malformed frame or asynchronous model failure stops tools', async () => {

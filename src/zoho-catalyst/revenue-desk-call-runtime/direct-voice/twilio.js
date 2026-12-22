@@ -103,11 +103,12 @@ function createTwilio({ route, accountSid, authToken, project, notice, alternati
     + '" actionOnEmptyResult="true" method="POST" action="' + url('choice') + '"/><Hangup/>');
   const decline = xml('<Play>' + alternative + '</Play><Hangup/>');
 
-  const target = 'sip:' + project + '@sip.api.openai.com';
+  const address = project + '@sip.api.openai.com';
+  const target = 'sip:' + address;
   const destination = link => target + ';transport=tls;secure=true?X-Sylvara-Link=' + link;
-  // The REST projection may omit the SIP parameters. Reject every other
-  // authority, project, transport, link or appended parameter.
-  const matchesTarget = (to, link) => to === target || to === destination(link);
+  // A Twilio Call resource can show just the SIP address. Only readback
+  // accepts the bare form. Dial always sends the full secure URI below.
+  const matchesTarget = (to, link) => to === address || to === target || to === destination(link);
   function dial(link, seconds) {
     check(typeof link === 'string' && /^[a-f0-9]{64}$/.test(link)
       && Number.isSafeInteger(seconds) && seconds > 0 && seconds <= maxCallSeconds);
