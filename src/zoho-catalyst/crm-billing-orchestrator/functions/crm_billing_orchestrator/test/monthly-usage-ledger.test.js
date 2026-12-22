@@ -49,6 +49,7 @@ function hold(result, reason) {
 function invoice(sequence, state, invoiceKey = null, version = 1) {
   return { scope: { ...owner }, period: { ...january }, kind: "voice", sourceKey: "synthetic_call",
     subscriptionKey: scope.subscriptionKey, sequence, state, version, invoiceKey,
+    billingCustomerId: state === "lost_response" ? null : "synthetic_customer",
     complete: state !== "lost_response", exactMatches: state === "lost_response" ? null : 1,
     observedAtMs: january.endMs + sequence * 100, readback: state === "lost_response" ? null : "independent",
     providerUsageKey: state === "lost_response" ? null : "synthetic_usage" };
@@ -516,7 +517,89 @@ test("foreign companies, missing history, duplicate exact links and reused invoi
   assert.equal(second.reviewMonth(batch).added, 2);
   assert.equal(reviewMonth({ ...month(), observedAtMs: recorded.observedAtMs }).added, 0);
   hold(second.observeInvoice({ ...recorded, scope: secondOwner, subscriptionKey: "other_subscription",
-    sourceKey: "other_call", providerUsageKey: "other_provider_usage" }), "invoice_already_bound");
+    sourceKey: "other_call", providerUsageKey: "other_provider_usage",
+    billingCustomerId: "other_customer" }), "invoice_already_bound");
+});
+
+test("a first-seen invoice cannot be reserved against another company's usage", t => {
+  const first = setup(t);
+  const other = { ...owner, clientId: "other_company", crmAccountId: "other_account",
+    crmDealId: "10000003", deploymentId: "other_deployment" };
+  const second = createMonthlyUsageLedger(first.db, other);
+  assert.equal(first.reviewMonth(month()).added, 2);
+  assert.equal(second.reviewMonth(otherSubscription(other, "other_reference", "other_customer")).added, 2);
+
+  const observed = { ...invoice(1, "invoiced", "second_invoice"), billingCustomerId: "other_customer",
+    providerUsageKey: "second_usage" };
+  hold(first.observeInvoice(observed), "invoice_customer_conflict");
+  assert.equal(first.db.prepare("SELECT COUNT(*) AS n FROM invoice_history").get().n, 0);
+  const correct = { ...observed, scope: other, subscriptionKey: "other_subscription", sourceKey: "other_call" };
+  assert.equal(second.observeInvoice(correct).state, "invoiced");
+  assert.equal(second.observeInvoice(correct).duplicate, true);
+});
+
+test("invoice customer evidence is required on every transition and replay across restart", t => {
+  const reopen = persistentLedger(t);
+  assert.equal(reopen().reviewMonth(month()).added, 2);
+  for (const event of [
+    invoice(1, "pending"), invoice(2, "invoiced", "original"),
+    invoice(3, "void_pending", "original"), invoice(4, "corrected", "replacement", 2),
+  ]) {
+    const ledger = reopen();
+    if (event.state === "void_pending") {
+      const changed = correction();
+      changed.observedAtMs = january.endMs + 201;
+      assert.equal(ledger.reviewMonth(changed).corrected, 1);
+    }
+    const foreign = { ...event, billingCustomerId: "other_customer" };
+    const missing = { ...event };
+    delete missing.billingCustomerId;
+    hold(ledger.observeInvoice(foreign), "invoice_customer_conflict");
+    hold(ledger.observeInvoice(missing), "invoice_readback_required");
+    const accepted = ledger.observeInvoice(event);
+    assert.equal(accepted.duplicate, false);
+    assert.equal(accepted.state, event.state);
+    noncharging(accepted);
+    const next = reopen();
+    hold(next.observeInvoice(foreign), "invoice_customer_conflict");
+    hold(next.observeInvoice(missing), "invoice_readback_required");
+    assert.equal(next.observeInvoice(event).duplicate, true);
+  }
+});
+
+test("a legacy invoice cannot gain customer evidence when the ledger reopens", t => {
+  const { db, reviewMonth, observeInvoice } = setup(t);
+  reviewMonth(month());
+  const event = invoice(1, "invoiced", "original");
+  assert.equal(observeInvoice(event).state, "invoiced");
+  db.exec("ALTER TABLE invoice_history DROP COLUMN customer");
+  const before = db.prepare("SELECT * FROM invoice_history").all();
+  assert.throws(() => createMonthlyUsageLedger(db, owner), /independent ownership reconciliation/);
+  assert.deepEqual(db.prepare("SELECT * FROM invoice_history").all(), before);
+});
+
+test("an earlier invoice customer conflict cannot be hidden by a later matching revision", t => {
+  const { db, reviewMonth, observeInvoice } = setup(t);
+  const batch = month();
+  reviewMonth(batch);
+  const lost = invoice(1, "lost_response");
+  delete lost.billingCustomerId;
+  assert.equal(observeInvoice(lost).status, "reconciliation_required");
+  assert.equal(db.prepare("SELECT customer FROM invoice_history").get().customer, null);
+  assert.equal(observeInvoice(invoice(2, "pending")).state, "pending");
+  const linked = invoice(3, "invoiced", "original");
+  assert.equal(observeInvoice(linked).state, "invoiced");
+  const stored = db.prepare("SELECT customer FROM invoice_history WHERE sequence = 3").get();
+  assert.equal(stored.customer, db.prepare("SELECT customer FROM usage_months").get().customer);
+  assert.notEqual(stored.customer, linked.billingCustomerId);
+
+  db.exec("UPDATE invoice_history SET customer = 'other_owner' WHERE sequence = 2");
+  const reopened = createMonthlyUsageLedger(db, owner);
+  batch.observedAtMs = linked.observedAtMs;
+  hold(reopened.reviewMonth(batch), "invoice_customer_conflict");
+  hold(reopened.observeInvoice(linked), "invoice_customer_conflict");
+  hold(reopened.observeInvoice(invoice(4, "void_pending", "original")), "invoice_customer_conflict");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM invoice_history").get().n, 3);
 });
 
 test("a missing or conflicting allowance owner cannot be silently recreated on replay", t => {
@@ -571,7 +654,7 @@ test("invalid snapshots and contradictory lost acknowledgments cannot change loc
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM usage_months").get().count, 0);
   reviewMonth(month());
   hold(observeInvoice(null), "invoice_observation_invalid");
-  for (const patch of [{ complete: true }, { providerUsageKey: "provider" },
+  for (const patch of [{ complete: true }, { providerUsageKey: "provider" }, { billingCustomerId: "synthetic_customer" },
     { exactMatches: 1 }, { invoiceKey: "provider" }, { readback: "independent" }]) {
     hold(observeInvoice({ ...invoice(1, "lost_response"), ...patch }), "invoice_readback_required");
   }

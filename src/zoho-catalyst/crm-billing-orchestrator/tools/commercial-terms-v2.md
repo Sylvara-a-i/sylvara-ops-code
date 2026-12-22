@@ -163,8 +163,9 @@ Each transition requires a distinct event key and semantic fingerprint.
 explicit paid activation, historical company, location, configuration, terms,
 subscription and allowance period. Supply a dedicated local Node SQLite database
 and preserve it across reviews. Leave older ledgers missing location ownership,
-activation history or the cancellation register intact for independent reconciliation. Never backfill
-them from a later snapshot. Keep databases and journals outside Git.
+activation history, the cancellation register or invoice customer evidence
+intact for independent reconciliation. Never backfill them from a later
+snapshot. Keep databases and journals outside Git.
 
 - Supply the same scoped entry evidence used for prior acceptance in
   `snapshot.entry`. Match its kind and evidence key to `service.origin` and
@@ -190,6 +191,11 @@ them from a later snapshot. Keep databases and journals outside Git.
   prior revision. An uncertain response requires independent evidence. A void
   holds all linked lines until every replacement matches one invoice. A replay
   never requests a submission. The ledger stores local observations only.
+- For each confirmed invoice or pending usage observation, compare the
+  independently read `billingCustomerId` to the customer for the original
+  month. Recheck the same match on replay, void and replacement. A fresh
+  invoice identifier cannot establish ownership. Retain only the scoped
+  digest. A lost response carries no confirmed customer or provider keys.
 - A verified cancellation survives incomplete usage and a restart. It binds
   the original subscription and activation. Keep partially covered periods
   and later allowances or invoice observations on hold. Review corrections
@@ -207,8 +213,9 @@ separately authorized native exercise. Keep provider actions disabled.
 For a local smoke test from `functions/crm_billing_orchestrator`, run
 `node --test test/paid-eligibility.test.js test/monthly-usage-ledger.test.js`
 with Node 24. Check that demo and pilot records stay held, repeated snapshots
-add zero usage after reopening, cross-company links fail, and lost-response and
-void scenarios retain their holds. Every case leaves payment and posting disabled.
+add zero usage after reopening and a first invoice for a different customer
+leaves both histories unchanged. Confirm that lost-response and void scenarios
+retain their holds. Every case leaves payment and posting disabled.
 To roll back, stop using the offline tools and preserve the private history.
 
 Run the commercial-v2, usage-preview-v2 and existing usage-preview tests, then
