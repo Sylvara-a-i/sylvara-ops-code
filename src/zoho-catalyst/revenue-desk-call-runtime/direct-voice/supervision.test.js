@@ -340,6 +340,63 @@ test('Live admission reads the original parent with consent and the initiated ch
   assert.equal(reads.child[0], reads.answered[0]);
 });
 
+test('a previously reserved webhook or event holds the offer before it spends a fresh session', async () => {
+  for (const [kind, id] of [['webhook', 'msg_test'], ['event', 'evt_test']]) {
+    const f = fixture();
+    await f.dial();
+    const { keySecret } = f.options;
+    const { release } = directVisit(f.options);
+    const journal = createJournal({ effects: f.db.open(), keySecret, release });
+    assert.ok(await journal.claim(kind, journal.seal(kind, id), journal.seal('session', 'live_prior')));
+    const before = f.db.state.attempts.length;
+    assert.equal(await f.voice().incoming(f.incoming()), 'held');
+    assert.equal(f.db.state.attempts.length, before);
+    assert.equal(await journal.read('session', journal.seal('session', 'live_test')), null);
+    assert.equal(f.state.requests.length, 0);
+  }
+});
+
+test('losing the second reservation readback cannot publish the binding or spend it again on restart', async () => {
+  const f = fixture();
+  await f.dial();
+  const keys = independentReceipts(f, ['session', 'webhook', 'event', 'accept']).slice(-4);
+  const before = f.db.state.attempts.length;
+  f.db.state.onRead = key => {
+    if (key === keys[0] && f.db.rows.has(key)) f.db.state.unavailable = true;
+  };
+  assert.equal(await f.voice().incoming(f.incoming()), 'held');
+  delete f.db.state.onRead;
+  f.db.state.unavailable = false;
+  assert.deepEqual(keys.map(key => f.db.rows.has(key)), [true, true, false, false]);
+  assert.equal(await f.voice().incoming(f.incoming()), 'held');
+  assert.equal(f.db.state.attempts.length, before + 2);
+  assert.equal(f.state.requests.length, 0);
+});
+
+test('one offer preflight still reads back every winning reservation in order', async () => {
+  const f = fixture();
+  await f.dial();
+  const keys = independentReceipts(f, ['session', 'webhook', 'event', 'accept']).slice(-4);
+  const before = f.db.state.attempts.length;
+  const reads = [];
+  let preflight;
+  f.db.state.onRead = key => {
+    const index = keys.indexOf(key);
+    if (index >= 0 && f.db.rows.has(key) && reads[index] === undefined) {
+      reads[index] = f.db.state.attempts.length - before;
+    }
+  };
+  f.db.state.onAbsenceRead = () => { preflight = f.db.state.attempts.length; };
+  f.db.state.lose = true;
+  assert.equal(await f.voice().incoming(f.incoming()), 'attached');
+  delete f.db.state.onRead;
+  delete f.db.state.onAbsenceRead;
+  assert.equal(preflight, before);
+  assert.deepEqual(reads, [1, 2, 3, 4]);
+  assert.equal(f.db.state.attempts.length, before + 4);
+  assert.equal(f.state.requests.length, 1);
+});
+
 test('corrected intake groups its revision checks and rechecks the screen with each tool and reply owner', async () => {
   const f = fixture();
   await f.connect();

@@ -350,10 +350,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, readRunningSe
       mediaSecurity: incoming.mediaSecurity };
     // The reverse reservation prevents one project session or event from
     // authorizing another visit even after the worker process disappears.
-    check(await claim('session', session, callKey, signal));
-    check(await claim('webhook', webhook, session, signal));
-    check(await claim('event', event, session, signal));
-    check(await claim('accept', callKey, binding, signal));
+    await journal.claimOffer(binding, signal);
     await active(callKey, signal);
     check(ringing());
     return binding;
