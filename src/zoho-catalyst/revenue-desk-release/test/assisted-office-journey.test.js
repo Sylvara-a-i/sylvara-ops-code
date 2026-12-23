@@ -6,11 +6,50 @@ const { installOfflineGuard } = require('./helpers/offline-guard');
 const guard = installOfflineGuard();
 const { assistedOfficeJourney } = require('./helpers/assisted-office-journey');
 const { reviewPilotResults, summarizeOffice } = require('../lib/pilot-results-review');
+const { projectRawUsageEvidence } = require(
+  '../../revenue-desk-call-runtime/functions/revenue_desk_call_gateway/lib/raw-usage-evidence');
 const { reviewCallOutcomes } = require('../../revenue-desk-analytics/tools/opportunity-value');
 const { createReportAttemptBudget, REPORT_ATTEMPT_MAXIMUMS } = require(
   '../../revenue-desk-analytics/functions/analytics_sync/lib/report-attempt-budget');
 
 test.after(() => { guard.restore(); assert.deepEqual(guard.blocked, []); });
+
+function checkUsage({ activation, fixture, input }, office, summary) {
+  // The complete memory table is independent of the Analytics projection
+  // used by the office. Pin its scope to the verified deployment, not a row.
+  const { environment, clientId, deploymentId, configurationVersionId, configurationVersion } = activation;
+  const { store, config } = fixture.runtime;
+  const usage = projectRawUsageEvidence({
+    scope: { environment, clientId, deploymentId, configurationVersionId, configurationVersion },
+    rows: store.rows.get(config.tables.CANONICAL_CALL_TABLE), complete: true,
+  });
+  assert.deepEqual(usage.holds, []);
+  assert.deepEqual(usage.completeness, { scopedReadComplete: true,
+    population: 'internal_accepted_calls', providerCompleteness: 'unproven' });
+  for (const item of [usage, ...usage.calls]) {
+    assert.equal(item.billingAuthority, false);
+    assert.equal(item.billableMinutes, null);
+    assert.equal(item.chargeMinor, null);
+  }
+  const facts = new Map(input.calls.map(row => ['call_' + row.CALL_KEY, row]));
+  const records = new Map(office.calls.map(row => ['call_' + row.callId, row]));
+  assert.deepEqual(new Set(usage.calls.map(row => row.callKey)), new Set(activation.countedCallKeys));
+  assert.equal(usage.calls.length, summary.connectedCalls);
+  for (const call of usage.calls) {
+    const fact = facts.get(call.callKey);
+    const record = records.get(call.callKey);
+    assert.equal(call.rawEvidenceComplete, true);
+    assert.equal(call.engagementType, 'free_test');
+    assert.equal(call.startedAt, fact.STARTED_AT);
+    assert.equal(call.endedAt, fact.ENDED_AT);
+    assert.equal(Date.parse(call.startedAt), record.connectedAt);
+    assert.equal(call.durationMs, 60000); // Original eventPayload duration, including repeats and spam.
+    assert.equal(call.durationMs, fact.DURATION_MILLISECONDS);
+    assert.equal(call.durationMs, record.connectedMs);
+  }
+  assert.equal(usage.calls.reduce((ms, call) => ms + call.durationMs, 0), summary.connectedMs);
+  return usage;
+}
 
 for (const mode of ['elapsed', 'count']) {
   test('the assisted office uses the settled gateway cohort after stopping by ' + mode, async () => {
@@ -44,6 +83,7 @@ for (const mode of ['elapsed', 'count']) {
     assert.equal(summary.flaggedCalls, expected - 3);
     assert.equal(summary.repeatCalls, 1);
     assert.equal(summary.eligibleRequests, 1);
+    const usage = checkUsage(journey, office, summary);
 
     // A replay goes through the worker again. It must not create another
     // notification, report operation, Analytics fact or call in either company.
@@ -57,6 +97,7 @@ for (const mode of ['elapsed', 'count']) {
     assert.equal(duplicate.duplicate, true);
     assert.ok(require('node:util').isDeepStrictEqual(beforeReplay, store.rows));
     assert.equal((await h.inbound('A')).body.call_inbound.reject, true);
+    assert.deepEqual(checkUsage(journey, office, summary), usage);
     assert.deepEqual(other, beforeReplay.get(config.tables.DEPLOYMENT_TABLE).find(row => row.ROWID === other.ROWID));
     assert.equal(runtime.mailAccesses, 0);
     assert.ok(fixture.analyticsStore.rows.every(row => row.SYNC_STATUS === 'Succeeded'));

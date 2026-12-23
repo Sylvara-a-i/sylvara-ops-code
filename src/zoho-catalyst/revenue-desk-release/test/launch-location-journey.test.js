@@ -5,6 +5,7 @@ const test = require('node:test');
 const { createLaunchAppointment, createPairingExercise } = require('../lib/launch-appointment');
 const { createOfficeFollowThrough } = require('../lib/office-follow-through');
 const { summarizeOffice } = require('../lib/pilot-results-review');
+const { reviewOfficeShift } = require('../lib/managed-office-review');
 const { appointmentFixture, appointmentDatabase } = require('./helpers/launch-appointment');
 const { locationFixture } = require('./helpers/launch-setup');
 const { officeFixture, THURSDAY } = require('./helpers/office-follow-through');
@@ -33,7 +34,12 @@ async function location(t, companyId, origin, intent, open = appointmentFixture,
     const [call] = office.source.calls;
     Object.assign(call, { connectedAt, connectedMs: at - connectedAt });
     Object.assign(call.details, { intent, issueRef: pair.review.issueRef, reason: pair.review.serviceCode,
-      bookingOperationKey: result.operationKey, saveStatus: 'pending_readback' });
+      bookingOperationKey: result.operationKey, saveStatus: 'pending_readback',
+      dueAt: connectedAt + setup.dueMinutes * 60000, backupAt: connectedAt + setup.backupMinutes * 60000 });
+    const job = pair.job().data;
+    if (job.booking) office.adjust({ action: 'appointment_link', source: 'customer_crm',
+      appointmentRef: job.booking.appointmentId, callId: job.booking.callId,
+      operationKey: job.lastChange.operationKey, sourceRevision: job.booking.sourceRevision });
   }
   return { site, setup, pair, make, flow, view, office, link, readBookings,
     advance(ms) { at += ms; pair.clock.now = at; } };
@@ -227,6 +233,80 @@ test('a released office-only preset withdraws an open offer while callbacks and 
   assert.deepEqual(pair.calls, { insertClaim: 0, reserve: 0, saveJob: 0 });
 });
 
+test('the paid drain reaches the closed owner period and keeps its original link across office-only and restore', async t => {
+  const shop = await location(t, 'first-company', 'direct_paid', 'service');
+  const { site, pair, flow, office } = shop;
+  const result = await flow.select(pair.selection(await flow.offer(pair.request)));
+  assert.equal(result.outcome, 'booked');
+  shop.link(result);
+  const [drain] = office.source.calls;
+  assert.equal(drain.details.reason, 'drain');
+  const end = drain.connectedAt + drain.connectedMs;
+  Object.assign(office.source, { startAt: end - 28 * 86400000, endAt: end });
+  const visit = pair.visit();
+  const job = pair.job();
+  assert.equal(visit.data.appointmentId, job.data.booking.appointmentId);
+  const original = await shop.view.snapshot();
+  const shift = await reviewOfficeShift(shop.setup, original);
+  assert.equal(shift.summary.endAt, original.asOf);
+  assert.equal(shift.summary.connectedCalls, 1);
+  assert.equal(shift.summary.eligibleRequests, 1);
+  assert.equal(shift.summary.verifiedAiBookings, 1);
+  assert.equal(shift.summary.priorVisitsToRecheck, 0);
+  assert.equal(shift.summary.paidJobs, null);
+  assert.equal(shift.summary.collections, null);
+  assert.equal(shift.deliveryAuthorized, false);
+  assert.equal(JSON.stringify(shift.summary).includes(result.appointmentId), false);
+
+  for (const option of [2, 0]) {
+    shop.advance(100);
+    await site.choose(option);
+    site.accept();
+    const plan = await site.verify();
+    office.source.scheduleRef = plan.coverage.routeRef;
+    // Rebuild the reader as on a restart. No old workflow or in-memory
+    // cache is needed to find the original job when fresh proof is absent.
+    const view = await createOfficeFollowThrough(office.config).snapshot();
+    const [item] = view.unresolved;
+    assert.equal(item.nextStep, 'review');
+    assert.equal(item.priorAppointmentRef, result.appointmentId);
+    assert.equal(item.appointmentRef, undefined);
+    assert.equal(item.bookingStatus, 'prior_link');
+    const check = await reviewOfficeShift(plan, view);
+    assert.equal(check.summary.verifiedAiBookings, 0);
+    assert.equal(check.summary.priorVisitsToRecheck, 1);
+    assert.equal(check.summary.unknownOutcomes, 1);
+    assert.equal(check.summary.unverifiedSaves, 1);
+    assert.equal(check.summary.openCallbacks, 0);
+    assert.equal(check.attention[0].reviewer, plan.ownerId);
+    assert.equal(JSON.stringify(check.summary).includes(result.appointmentId), false);
+    assert.equal((await shop.view.snapshot()).version, view.version);
+    assert.equal(await shop.view.isCurrent(original), false);
+    assert.deepEqual(pair.job(), job);
+    assert.deepEqual(pair.visit(), visit);
+    assert.deepEqual(pair.calls, { insertClaim: 1, reserve: 1, saveJob: 1 });
+  }
+});
+
+test('historical visit references need the original CRM save and cannot override a conflicting read', async t => {
+  const shop = await location(t, 'first-company', 'direct_paid', 'service');
+  const { pair, flow, office } = shop;
+  shop.link(await flow.select(pair.selection(await flow.offer(pair.request))));
+  const [history] = office.changes;
+  for (const patch of [{ source: 'office' }, { callId: 'second' }, { operationKey: 'other' },
+    { appointmentRef: 'another-visit' }, { sourceRevision: 'other' }]) {
+    office.changes[0] = { ...history, ...patch };
+    await assert.rejects(shop.view.snapshot(), /Office evidence/);
+  }
+  office.changes[0] = history;
+  const restored = await shop.view.snapshot();
+  assert.equal(summarizeOffice(restored).verifiedAiBookings, 1);
+  office.adjust({ action: 'appointment_link', source: history.source, callId: history.callId,
+    operationKey: history.operationKey, sourceRevision: history.sourceRevision, appointmentRef: history.appointmentRef });
+  await assert.rejects(shop.view.snapshot(), /Office evidence/);
+  assert.deepEqual(pair.calls, { insertClaim: 1, reserve: 1, saveJob: 1 });
+});
+
 test('an unverified CRM save reaches the office once, without a promised time or second create', async t => {
   const shop = await location(t, 'first-company', 'direct_paid', 'service');
   const { pair } = shop;
@@ -239,6 +319,8 @@ test('an unverified CRM save reaches the office once, without a promised time or
   const view = await shop.view.snapshot();
   assert.equal(view.unresolved[0].nextStep, 'review');
   assert.equal(view.unresolved[0].ownerId, shop.setup.ownerId);
+  assert.equal(view.unresolved[0].priorAppointmentRef, undefined);
+  assert.equal(summarizeOffice(view).priorVisitsToRecheck, 0);
   assert.equal(summarizeOffice(view).unverifiedSaves, 1);
   assert.equal(summarizeOffice(view).verifiedAiBookings, 0);
   assert.equal(pair.calls.reserve, 1);

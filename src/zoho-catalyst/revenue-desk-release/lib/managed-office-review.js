@@ -31,11 +31,16 @@ async function reviewOfficeShift(plan, office) {
     groups.get(issue.requestId).add(issue.kind);
   }
   for (const r of office.requests) {
-    const { requestId, ownerId, backupOwnerId, claimedBy } = r;
+    const { requestId, ownerId, backupOwnerId, claimedBy, backupAt } = r;
     const start = Math.min(...r.callIds.map(id => calls.get(id)));
+    check(Number.isSafeInteger(backupAt) && backupAt >= 0);
     const dueAt = Math.min(r.dueAt, start + plan.dueMinutes * minute);
-    const alertAt = Math.min(dueAt, start + plan.backupMinutes * minute);
-    deadlines.set(requestId, { start, dueAt, alertAt });
+    // The first call fixes the backup deadline. A preset is prospective:
+    // applying a temporary faster rule to older work would let its reversal
+    // silently remove an alert. A shorter due time still wins.
+    let alertAt = Math.min(backupAt, dueAt);
+    if (start >= plan.effectiveAt) alertAt = Math.min(alertAt, start + plan.backupMinutes * minute);
+    deadlines.set(requestId, { start, dueAt, backupAt, alertAt });
     const flags = groups.get(requestId) ?? new Set();
     const active = r.nextStep !== 'none';
     if (active && dueAt <= office.asOf) flags.add('overdue');
@@ -61,13 +66,18 @@ function followThrough(start, end, id, late) {
   const request = before.office.requests.find(r => r.requestId === id);
   const updated = after.office.requests.find(r => r.requestId === id);
   const item = start.attention.find(row => row.requestId === id);
+  const deadline = before.deadlines.get(id);
+  // The conservative display cap alone cannot prove that the tested rule
+  // was installed on this request or that its deadline survived the claim.
   check(request && updated && item && item.flags.includes('unclaimed') && item.flags.includes('overdue') === late
     && request.ownerId === before.plan.ownerId && item.reviewer === before.plan.backupOwnerId
     && before.office.periodId === after.office.periodId && before.office.asOf < after.office.asOf
     && before.plan.revision.ruleVersion === after.plan.revision.ruleVersion
     && before.plan.activationReference === after.plan.activationReference
+    && before.plan.effectiveAt === after.plan.effectiveAt && before.plan.effectiveAt <= deadline.start
+    && deadline.backupAt === Math.min(deadline.dueAt, deadline.start + before.plan.backupMinutes * minute)
     && same(request.callIds, updated.callIds) && request.issueRef === updated.issueRef
-    && same(before.deadlines.get(id), after.deadlines.get(id))
+    && same(deadline, after.deadlines.get(id))
     && same(request.history, updated.history.slice(0, request.history.length)));
   // A resolution or assignment alone cannot prove that the backup saw it.
   const [claim, closed, ...other] = updated.history.slice(request.history.length);
@@ -94,9 +104,13 @@ async function reviewBackupChange({ missed, resolved, requestId, retest, acknowl
   const previous = first.plan, revised = trial.plan;
   const original = followThrough(missed, resolved, requestId, true);
   const exercise = followThrough(retest, acknowledged, trialRequestId, false);
+  const timing = trial.deadlines.get(trialRequestId);
+  // An acknowledgment at the old threshold would have happened under
+  // either rule and cannot demonstrate the earlier handoff.
   check(original.requestId !== exercise.requestId && original.issueRef !== exercise.issueRef
     && revised.revision.previous === previous.revision.ruleVersion && revised.backupMinutes < previous.backupMinutes
-    && revised.revision.at >= recovery.office.asOf && revised.effectiveAt <= trial.deadlines.get(trialRequestId).start
+    && revised.revision.at >= recovery.office.asOf
+    && exercise.history.at(-1).at < timing.start + previous.backupMinutes * minute
     && revised.revision.ruleVersion === later.plan.revision.ruleVersion && later.office.asOf > receipt.office.asOf
     && trial.office.requests.length === 1 && new Set([first, trial, later].map(step => step.office.periodId)).size === 3);
   // Include flagged calls without a request. A rehearsal can never be

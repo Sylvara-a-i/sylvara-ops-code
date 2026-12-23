@@ -104,6 +104,27 @@ test('the backup resolves overdue work once and the prior evidence no longer qua
   assert.equal((await f.snapshot()).callbacks.length, 1);
 });
 
+test('the original paid backup and callback deadlines survive a repeat and reassignment', async () => {
+  const f = officeFixture({ scope: paid });
+  const [first] = f.source.calls;
+  const { backupAt, dueAt, backupOwnerId } = first.details;
+  f.source.calls.push(f.call('repeat', 'service_request', { dueAt: dueAt + 60000, backupAt: backupAt + 60000 }));
+  f.adjust({ action: 'assign', ownerId: 'next-shift', backupOwnerId, dueAt: dueAt + 120000 });
+  const [task] = (await f.snapshot()).callbacks;
+  assert.equal(task.ownerId, 'next-shift');
+  assert.equal(task.dueAt, dueAt);
+  assert.equal(task.backupAt, backupAt);
+  for (const invalid of [null, first.connectedAt - 1, dueAt + 1, String(backupAt)]) {
+    first.details.backupAt = invalid;
+    await assert.rejects(f.snapshot(), held);
+  }
+  delete first.details.backupAt;
+  await assert.rejects(f.snapshot(), held);
+  const free = officeFixture();
+  free.source.calls[0].details.backupAt = backupAt;
+  await assert.rejects(free.snapshot(), held);
+});
+
 test('only the current owner or backup can explicitly claim a handoff once, with a fresh claim after reassignment', async () => {
   const f = officeFixture();
   const initial = await f.snapshot();
@@ -149,6 +170,16 @@ test('a missed transfer, an uncertain write and missing ownership never authoriz
   const closed = await f.snapshot();
   assert.equal(closed.unresolved.length, 1);
   assert.ok(closed.issues.some(issue => issue.kind === 'unverified_save'));
+});
+
+test('a pending appointment operation cannot be assigned to two requests before readback', async () => {
+  const f = officeFixture({ scope: paid });
+  const pending = { bookingOperationKey: 'pending-appointment', saveStatus: 'pending_readback' };
+  Object.assign(f.source.calls[0].details, pending);
+  f.source.calls.push(f.call('repeat', 'service_request', pending));
+  assert.equal((await f.snapshot()).unresolved.length, 1);
+  f.source.calls.push(f.call('other', 'service_request', { ...pending, requestId: 'other', issueRef: 'other' }));
+  await assert.rejects(f.snapshot(), held);
 });
 
 test('a carrier answer or a caller-supplied success cannot substitute for the exact bridge readback', async () => {

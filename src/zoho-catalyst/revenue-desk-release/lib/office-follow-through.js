@@ -72,12 +72,14 @@ function intake(category, details, profile) {
   if (flagged.has(category)) return check(details === null);
   fields(details, ['requestId', 'issueRef', 'sourceRevision', 'jobRef', 'reason', 'intent', 'serviceArea', 'preferredTime', 'contactRef',
     'contactStatus', 'eligibility', 'ownerId', 'backupOwnerId', 'dueAt', 'transferResult', 'saveStatus',
-    'bookingOperationKey', ...(Object.hasOwn(details, 'transferAttemptId') ? ['transferAttemptId'] : [])]);
+    'bookingOperationKey', ...(profile === 'launch_v1' ? ['backupAt'] : []),
+    ...(Object.hasOwn(details, 'transferAttemptId') ? ['transferAttemptId'] : [])]);
   const { requestId, issueRef, jobRef, reason, serviceArea, preferredTime, contactRef, contactStatus,
     eligibility, ownerId, backupOwnerId, dueAt, transferResult, saveStatus, bookingOperationKey } = details;
   check([requestId, issueRef, details.sourceRevision, reason, serviceArea, preferredTime, backupOwnerId].every(id)
     && (category === 'service_request' ? ['service', 'estimate'].includes(details.intent) : details.intent === null)
     && (ownerId === null || id(ownerId)) && ownerId !== backupOwnerId && time(dueAt)
+    && (profile !== 'launch_v1' || (time(details.backupAt) && details.backupAt <= dueAt))
     && (category === 'existing_job' ? id(jobRef) : jobRef === null)
     && ['confirmed', 'unknown', 'declined'].includes(contactStatus)
     && (contactStatus === 'confirmed' ? id(contactRef) : contactRef === null)
@@ -137,11 +139,21 @@ function corrections(source, calls, entries) {
     check(typeof row.action === 'string');
     if (row.action !== 'reclassify') {
       const extras = { correct_contact: ['contactRef'], assign: ['ownerId', 'backupOwnerId', 'dueAt'],
+        appointment_link: ['callId', 'operationKey', 'appointmentRef', 'sourceRevision'],
         office_booking: ['appointmentRef'], cancelled: ['appointmentRef'], missed: ['appointmentRef'],
         claim: [], close: [], unknown: [], reopen: [] };
       check(Object.hasOwn(extras, row.action));
       fields(row, [...common, 'requestId', ...extras[row.action]]);
       check(id(row.requestId));
+      if (row.action === 'appointment_link') {
+        // A historical CRM link is a locator for the original save, never
+        // proof that the visit is still scheduled or permission to replace it.
+        const call = byCall.get(row.callId);
+        check(scope.profile === 'launch_v1' && row.source === 'customer_crm' && id(row.appointmentRef)
+          && call?.details?.requestId === row.requestId && call.category === 'service_request'
+          && id(row.operationKey) && row.operationKey === call.details.bookingOperationKey
+          && row.sourceRevision === call.details.sourceRevision && row.at >= call.connectedAt);
+      }
       office.push({ change: row, at: row.at, order: evidence.size });
       continue;
     }
@@ -183,6 +195,9 @@ function groupCalls(calls, office) {
       // A repeat may arrive after the original deadline. Preserve that
       // overdue work instead of granting a fresh callback window.
       check(d.dueAt >= call.connectedAt);
+      if (call.scope.profile === 'launch_v1') {
+        check(d.backupAt >= call.connectedAt && d.backupAt - call.connectedAt <= 86400000);
+      }
       requests.set(requestId, { ...d, transferResult: 'none', saveStatus: 'none', category: call.category, scope: call.scope,
         callIds: [], history: [], claimedBy: null, bookingStatus: 'unconfirmed', state: 'open', arrivalTime: null });
     }
@@ -216,6 +231,10 @@ function groupCalls(calls, office) {
     request.callIds.push(call.callId);
     request.history.push(...call.history);
     request.dueAt = Math.min(request.dueAt, d.dueAt);
+    // Keep the original escalation visible after a repeat or a new preset.
+    if (call.scope.profile === 'launch_v1') {
+      request.backupAt = Math.min(request.backupAt, d.backupAt, request.dueAt);
+    }
   }
   return requests;
 }
@@ -236,7 +255,14 @@ function applyChange(r, row) {
     r.claimedBy = row.actorId;
   } else if (row.action === 'assign') {
     check(id(row.ownerId) && id(row.backupOwnerId) && row.ownerId !== row.backupOwnerId && time(row.dueAt));
-    Object.assign(r, { ownerId: row.ownerId, backupOwnerId: row.backupOwnerId, dueAt: row.dueAt, claimedBy: null });
+    Object.assign(r, { ownerId: row.ownerId, backupOwnerId: row.backupOwnerId,
+      dueAt: Math.min(r.dueAt, row.dueAt), claimedBy: null });
+    if (r.scope.profile === 'launch_v1') r.backupAt = Math.min(r.backupAt, r.dueAt);
+  } else if (row.action === 'appointment_link') {
+    check(r.bookingStatus === 'unconfirmed' && r.saveStatus !== 'none'
+      && r.bookingOperationKey === row.operationKey && r.callIds.includes(row.callId));
+    Object.assign(r, { bookingStatus: 'prior_link', priorAppointmentRef: row.appointmentRef,
+      priorAppointmentCallId: row.callId });
   } else if (row.action === 'office_booking') {
     check(row.source !== 'office' && r.category === 'service_request' && id(row.appointmentRef)
       && r.saveStatus === 'none' && r.bookingStatus === 'unconfirmed');
@@ -258,13 +284,21 @@ function applyChange(r, row) {
 
 function project(requests, at) {
   const callbacks = [], existingJobs = [], unresolved = [], issues = [], appointments = new Set();
+  const operations = new Set();
   for (const r of requests.values()) {
     const { requestId, ownerId, backupOwnerId, dueAt } = r;
     const { evidenceId, source, at: updatedAt } = r.history.at(-1);
     Object.assign(r, { evidenceId, evidenceSource: source, updatedAt });
-    if (r.appointmentRef) {
-      check(!appointments.has(r.appointmentRef));
-      appointments.add(r.appointmentRef);
+    // An incomplete save still belongs to a single logical request, even
+    // while neither provider can supply a current appointment reference.
+    if (r.bookingOperationKey !== null) {
+      check(!operations.has(r.bookingOperationKey));
+      operations.add(r.bookingOperationKey);
+    }
+    const visit = r.appointmentRef ?? r.priorAppointmentRef;
+    if (visit) {
+      check(!appointments.has(visit));
+      appointments.add(visit);
     }
     const issue = kind => issues.push({ kind, requestId, ownerId, backupOwnerId, dueAt, evidenceId });
     const failed = !['none', 'accepted'].includes(r.transferResult);
@@ -309,6 +343,8 @@ function attachBookings(requests, calls, scope, rows, since, observedAt, source)
       && r.sourceRevision === row.sourceRevision
       && r.contactStatus === 'confirmed' && r.contactRef === row.contactRef
       && r.backupOwnerId === row.backupOwnerId && id(row.appointmentId) && !seen.has(row.operationKey)
+      && (!r.priorAppointmentRef || (r.priorAppointmentRef === row.appointmentId
+        && r.priorAppointmentCallId === row.callId))
       && row.crmVerified && row.appointmentVerified && r.state === 'open'
       && time(row.observedAt) && time(row.validUntil) && since <= row.observedAt && row.observedAt <= observedAt);
     expires = Math.min(expires, row.validUntil);

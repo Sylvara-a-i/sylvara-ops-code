@@ -20,6 +20,7 @@ function scenario(companyId = 'first-company') {
     call.evidenceId = 'evidence-' + id;
     call.details.issueRef = 'issue-' + id;
     call.details.dueAt = call.connectedAt + plan.dueMinutes * minute;
+    call.details.backupAt = Math.min(call.details.dueAt, call.connectedAt + plan.backupMinutes * minute);
     const inspect = async () => reviewOfficeShift(await site.verify(), await office.snapshot());
     const backup = () => office.adjust({ action: 'claim', actorId: plan.backupOwnerId });
     return { plan, office, inspect, call, backup };
@@ -27,7 +28,7 @@ function scenario(companyId = 'first-company') {
   return { site, queue, now, advance(minutes) { at += minutes * minute; } };
 }
 
-async function managedCase({ flaggedRehearsal = false } = {}) {
+async function managedCase({ flaggedRehearsal = false, trialMinutes, receiptMinutes, claimDelay = 1 } = {}) {
   const f = scenario();
   const friday = await f.queue('drain');
   f.advance(65);
@@ -43,10 +44,12 @@ async function managedCase({ flaggedRehearsal = false } = {}) {
   f.advance(6);
   const trial = await f.queue('rehearsal');
   if (flaggedRehearsal) trial.office.source.calls.push(trial.office.call('practice-only', 'likely_spam'));
+  if (trialMinutes) trial.call.details.backupAt = trial.call.connectedAt + trialMinutes * minute;
   f.advance(5);
   const retest = await trial.inspect();
-  f.advance(1);
+  f.advance(claimDelay);
   trial.backup();
+  if (receiptMinutes) trial.call.details.backupAt = trial.call.connectedAt + receiptMinutes * minute;
   const acknowledged = await trial.inspect();
   f.advance(3 * 24 * 60);
   const monday = await f.queue('monday');
@@ -191,6 +194,61 @@ test('an unclaimed item appears at the backup threshold once and a repeat cannot
   assert.equal(result.summary.eligibleRequests, 1);
   assert.deepEqual(result.attention[0].flags, ['unclaimed']);
   assert.equal(result.attention[0].reviewer, 'supervisor');
+});
+
+async function changePreset(f, option, ...queues) {
+  assert.equal((await f.site.choose(option)).view.message, 'saved');
+  f.site.accept();
+  const approved = await f.site.verify();
+  for (const queue of queues) queue.office.source.scheduleRef = approved.coverage.routeRef;
+}
+
+test('an office-only change and restore cannot clear an original ten-minute alert', async () => {
+  const f = scenario();
+  await changePreset(f, 1);
+  f.advance(6);
+  const pending = await f.queue('pending');
+  f.advance(10);
+  const before = await pending.inspect();
+  assert.deepEqual(before.attention[0].flags, ['unclaimed']);
+  assert.equal(before.attention[0].reviewer, pending.plan.backupOwnerId);
+  for (const option of [2, 1]) {
+    await changePreset(f, option, pending);
+    const after = await pending.inspect();
+    assert.deepEqual(after.attention, before.attention);
+    assert.equal(after.summary.openCallbacks, 1);
+    f.advance(1);
+  }
+  pending.backup();
+  assert.deepEqual((await pending.inspect()).attention, []);
+});
+
+test('a temporary tighter preset applies prospectively and preserves each captured backup deadline', async () => {
+  const f = scenario();
+  const original = await f.queue('original');
+  f.advance(10);
+  await changePreset(f, 1, original);
+  assert.deepEqual((await original.inspect()).attention, []);
+  f.advance(6);
+  const later = await f.queue('later');
+  f.advance(5);
+  assert.deepEqual((await later.inspect()).attention[0].flags, ['unclaimed']);
+  await changePreset(f, 0, original, later);
+  assert.deepEqual((await later.inspect()).attention[0].flags, ['unclaimed']);
+  f.advance(18);
+  assert.deepEqual((await original.inspect()).attention, []);
+  f.advance(1);
+  assert.deepEqual((await original.inspect()).attention[0].flags, ['unclaimed']);
+});
+
+test('the current cap still flags a late deadline, but a mismatch or late receipt cannot prove earlier handoff', async () => {
+  for (const options of [{ trialMinutes: 45 }, { trialMinutes: 5 }, { receiptMinutes: 45 }, { claimDelay: 35 }]) {
+    const { evidence, monday } = await managedCase(options);
+    assert.deepEqual(evidence.retest.attention[0].flags, ['unclaimed']);
+    assert.equal(evidence.retest.attention[0].reviewer, 'supervisor');
+    await assert.rejects(reviewBackupChange({ ...evidence, next: await monday.inspect() }),
+      /Managed office evidence requires review/);
+  }
 });
 
 test('unrelated, stale, expired or mismatched handoffs cannot prove a managed improvement', async () => {

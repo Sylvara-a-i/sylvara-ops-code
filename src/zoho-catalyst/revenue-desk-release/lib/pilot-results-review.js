@@ -58,6 +58,7 @@ function summarizeOffice(snapshot) {
     failedTransfers: requests.filter(r => ['failed', 'blocked'].includes(r.transferResult)).length,
     unverifiedTransfers: requests.filter(r => ['uncertain', 'pending_readback'].includes(r.transferResult)).length,
     unverifiedSaves: issues.filter(issue => issue.kind === 'unverified_save').length,
+    priorVisitsToRecheck: eligible.filter(r => r.bookingStatus === 'prior_link').length,
     paidJobs: null, collections: null,
   });
 }

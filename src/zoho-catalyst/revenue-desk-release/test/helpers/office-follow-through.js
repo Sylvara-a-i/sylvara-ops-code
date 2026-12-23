@@ -16,13 +16,16 @@ function officeFixture({ scope = development, now = () => THURSDAY, ownerId = 'd
     lineRef: 'primary-line', scheduleRef: 'closed-hours', calls: [], changeIds: [] };
   const changes = [];
   function call(callId, category = 'service_request', details = {}, sample = {}) {
+    const connectedAt = sample.connectedAt ?? initial - 300000 + source.calls.length * 1000;
+    const dueAt = details.dueAt ?? initial + 3600000;
     return { scope, periodId, callId, evidenceId: 'evidence-' + callId,
-      connectedAt: initial - 300000 + source.calls.length * 1000, connectedMs: 45000,
+      connectedAt, connectedMs: 45000,
       category, details: ['likely_spam', 'wrong_number', 'sales_pitch'].includes(category) ? null
         : { requestId, issueRef: 'drain-issue', sourceRevision: 'revision-one',
           intent: category === 'service_request' ? 'service' : null, jobRef: null, reason: 'drain', serviceArea: 'north',
           preferredTime: 'friday_morning', contactRef: 'contact-one', contactStatus: 'confirmed',
-          eligibility: 'eligible', ownerId, backupOwnerId, dueAt: initial + 3600000,
+          eligibility: 'eligible', ownerId, backupOwnerId, dueAt,
+          ...(scope.profile === 'launch_v1' ? { backupAt: Math.min(dueAt, connectedAt + 45 * 60000) } : {}),
           transferResult: 'none', saveStatus: 'none', bookingOperationKey: null, ...details }, ...sample };
   }
   source.calls.push(call('first'));

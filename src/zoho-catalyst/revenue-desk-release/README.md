@@ -94,6 +94,11 @@ approved before routing anything.
    estimate is still an estimate. After a timeout or partial save keep all
    original references. Use read-only reconciliation against that claim.
    Do not replay a create, overwrite staff edits or cancel an uncertain save.
+   Preserve the CRM's `appointment_link` in the independent change history
+   with its original call, source revision, operation key and visit reference.
+   After a policy change, retain the link for staff to recheck. Exclude the
+   visit from confirmed totals until both systems independently agree again.
+   A prior link cannot authorize another attempt or confirm a booking.
 4. Check [human acceptance and carrier bridge](lib/launch-transfer.js)
    against the exact call, destination and schedule. An accepted transfer
    does not establish a booking. Keep contradictory results open for one
@@ -103,15 +108,24 @@ approved before routing anything.
    ordinary call. The assigned office handles callbacks. Review the cause,
    approved change, retest and recurrence with the owner. No automated
    escalation, collection or revenue attribution follows from these views.
+   Record `backupAt` on paid intake from the approved rule in effect at
+   connection. The deadline is an absolute timestamp in milliseconds.
+   Repeats, assignment and a new preset cannot extend existing deadlines.
+   Keep carrying the original deadline when restoring the previous preset.
 
 **Development smoke test.** Use fictional records only and keep external
 actions disabled. Rehearse the [assisted journey](test/assisted-office-journey.test.js)
 by both limits. Check one corrected request across two calls, an existing
-visit and a spam flag. Confirm duplicates add no usage and missing original
-line evidence holds the review. Exercise [both paid origins](test/launch-location-journey.test.js)
+visit and a spam flag. Compare each scoped call key and duration with the
+raw usage projection before and after replay. Confirm no billable minutes
+or charges, and hold the review on missing original line evidence.
+Exercise [both paid origins](test/launch-location-journey.test.js)
 at once with equal local job and slot IDs on different lines. Verify one
 visit and one linked job per company, no confirmation after a conflicting
 save and no change to the second company when the first loses permission.
+Check the drain request in a closed period. Switch to office-only scheduling
+and restore the old preset. Confirm the history still points to the same
+visit, no second save is attempted and earlier backup alerts stay visible.
 Rehearse a missed callback and [backup review](test/managed-office-review.test.js).
 Before any real use repeat the applicable checks with separately authorized,
 independently observed provider evidence.
