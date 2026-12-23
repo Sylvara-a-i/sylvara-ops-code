@@ -259,6 +259,14 @@ async function currentReport(plan, office, beforeMs) {
   return deadline;
 }
 
+// The shift clock can change without an edit to the underlying record.
+// Require the actual view reviewed by this operator, including its cutoff.
+async function currentShiftExpiry(shift, office) {
+  const saved = shifts.get(shift);
+  check(saved && saved.office === office && office.scope.profile === 'launch_v1');
+  return currentReport(saved.plan, office, saved.beforeMs);
+}
+
 /** A read-only owner view. The trusted host pins the agreed period and
  * destination independently. Neither a claim nor this report proves delivery.
  */
@@ -344,5 +352,5 @@ async function compareMonthlyCalls(report, closed) {
     connectedCalls: sessions.size, connectedAiMs, until: Math.min(until, office.validUntil) };
 }
 
-module.exports = { reviewOfficeShift, reviewBackupChange, reviewMonthlyPerformance, isCurrentMonthlyPerformance,
-  compareMonthlyCalls };
+module.exports = { reviewOfficeShift, currentShiftExpiry, reviewBackupChange, reviewMonthlyPerformance,
+  isCurrentMonthlyPerformance, compareMonthlyCalls };

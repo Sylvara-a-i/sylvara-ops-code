@@ -4,6 +4,7 @@ const { createHash, randomBytes } = require('node:crypto');
 const { isDeepStrictEqual: same } = require('node:util');
 const { bounded } = require('../../revenue-desk-call-runtime/launch-catch-handoff');
 const { exact, reference } = require('./carrier-evidence');
+const { currentShiftExpiry } = require('./managed-office-review');
 
 const response = status => Object.freeze({ status });
 const time = value => Number.isSafeInteger(value) && value >= 0;
@@ -42,7 +43,7 @@ function bindOfficeActions({ scope, inspect, validate, intake, ownsView, now, ti
     && (restoring ? typeof readRestoration === 'function' : readRestoration === undefined));
   const target = Object.freeze({ scope, periodId, kind, id: selected });
 
-  async function handle(input, displayed) {
+  async function handle(input, displayed, shift) {
     let attempted = false;
     const controller = new AbortController();
     try {
@@ -133,8 +134,23 @@ function bindOfficeActions({ scope, inspect, validate, intake, ownsView, now, ti
         : { action: input.action, requestId: selected }) });
       if (restoring) validate(before.source, before.changes, change(clock()));
       if (!input) {
+        // A notice is a private prompt, never an extra permission or proof
+        // of receipt. Resolve the actor from the same grant as the claim.
+        let notice;
+        if (shift !== undefined) {
+          check(displayed && !restoring && scope.profile === 'launch_v1');
+          const until = await run(() => currentShiftExpiry(shift, displayed));
+          deadline = Math.min(deadline, until);
+          const item = shift.attention.find(row => row.requestId === selected);
+          if (actions.includes('claim') && actorId === record.backupOwnerId && item?.reviewer === actorId) {
+            if (item.flags.includes('overdue')) notice = 'overdue';
+            else if (item.flags.includes('unclaimed')) notice = 'unclaimed';
+            else if (item.flags.includes('unassigned')) notice = 'unassigned';
+          }
+        }
         await permission(session);
-        return Object.freeze({ status: 'ready', actions: Object.freeze(actions), formToken, version });
+        return Object.freeze({ status: 'ready', actions: Object.freeze(actions), formToken, version,
+          ...(notice ? { notice } : {}) });
       }
 
       if (restoring) check(same(correction, await restoration()));
@@ -163,7 +179,7 @@ function bindOfficeActions({ scope, inspect, validate, intake, ownsView, now, ti
     finally { controller.abort(); }
   }
 
-  return Object.freeze({ open: displayed => handle(null, displayed),
+  return Object.freeze({ open: (displayed, shift) => handle(null, displayed, shift),
     save: async input => input ? handle(input) : response('denied') });
 }
 

@@ -17,6 +17,11 @@ const messages = Object.freeze({
   unconfirmed: 'Save unconfirmed. Check the record history before trying again.',
 });
 const reply = status => Object.freeze({ status, message: messages[status] });
+const reminders = Object.freeze({
+  unassigned: 'This request has no primary owner.',
+  unclaimed: 'No one has claimed this request yet.',
+  overdue: 'The assignment deadline has passed.',
+});
 
 /** Embed only on the authenticated host's selected record. The existing
  * record supplies the context. No call details or record keys go in the form.
@@ -27,19 +32,27 @@ function createOfficeControl({ origin, actions }) {
     throw new Error('Private office host required.');
   }
 
-  async function render(displayed) {
+  async function render(displayed, shift) {
     try {
       if (!displayed) return '';
-      const form = await actions.open(displayed);
+      const form = await actions.open(displayed, shift);
       if (form.status !== 'ready' || !reference(form.version) || !reference(form.formToken)
           || !Array.isArray(form.actions) || !form.actions.length
           || !form.actions.every(key => typeof key === 'string' && Object.hasOwn(labels, key))) return '';
+      let notice = '';
+      if (form.notice !== undefined) {
+        if (!shift || !form.actions.includes('claim') || typeof form.notice !== 'string'
+            || !Object.hasOwn(reminders, form.notice)) return '';
+        notice = '<p role="status"><strong>You are the backup.</strong> ' + reminders[form.notice]
+          + ' Take responsibility, then check the next step in the record.</p>';
+      }
       const buttons = form.actions.map(key =>
         '<button type="submit" name="action" value="' + key + '">' + labels[key] + '</button>');
       const help = form.actions.includes('restore')
         ? 'Use the approved correction. The original flag stays in the history.'
         : 'The office makes callbacks. Record appointments in your scheduling system.';
       return '<form method="POST" autocomplete="off"><fieldset><legend>Office follow-up</legend>'
+        + notice
         + '<p>' + help + '</p><input type="hidden" name="formToken" value="' + form.formToken + '">'
         + '<input type="hidden" name="version" value="' + form.version + '">'
         + buttons.join(' ') + '</fieldset></form>';
