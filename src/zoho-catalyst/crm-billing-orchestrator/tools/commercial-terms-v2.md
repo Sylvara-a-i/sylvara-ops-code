@@ -202,6 +202,11 @@ outside Git.
   monthly, whole-aggregate illustration excluding tax, setup and SMS. Fractional
   aggregate minutes retain raw duration and withhold that amount. The original
   per-call preview and its unresolved policy holds remain unchanged.
+- Try two separate half-minute conversations in a fictional renewal period.
+  Keep both intervals. Even if the whole-minute illustration agrees with the
+  invoice, hold the recurring usage comparison until the rounding policy is
+  approved. Preserve the observed invoice and reconcile the original usage.
+  Compare the initial plan separately from usage in the activation month.
 - Review late usage in its original period. Reconcile corrections against the
   prior revision. An uncertain response requires independent evidence. A void
   holds all linked lines until every replacement matches one invoice. A replay
