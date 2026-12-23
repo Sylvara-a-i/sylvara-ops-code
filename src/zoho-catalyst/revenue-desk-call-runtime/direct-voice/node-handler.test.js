@@ -156,6 +156,26 @@ test('only expected status and bounded success bodies escape, never private erro
   }
 });
 
+test('only the pinned initial POST returns Reject after a failed or timed out carrier worker', async () => {
+  const options = { inboundPath: '/admit' };
+  const failed = async () => { throw new Error('private'); };
+  for (const inboundPath of [null, '', '/admit/', '/admit?alias', '//admit']) {
+    assert.throws(() => createNodeHandler({ enabled: true, origin, handle: failed, inboundPath }));
+  }
+  for (const fields of [{ url: '/admit/live' }, { url: '/admit/notice' }, { url: '/admit?' },
+    { originalUrl: '/admit/other' }, { method: 'GET' }]) {
+    const res = await send(failed, incoming([], fields), options);
+    assert.equal(res.statusCode, fields.method ? 405 : 400);
+    assert.equal(res.body, undefined);
+  }
+  for (const res of [await send(failed, incoming(), options),
+    await send(() => new Promise(() => {}), incoming(null), { ...options, timeoutMs: 10 })]) {
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.headers['content-type'], 'application/xml; charset=utf-8');
+    assert.equal(res.body.toString(), '<Response><Reject/></Response>');
+  }
+});
+
 test('timeout aborts the worker without retry or late writes', async () => {
   let calls = 0, active, finish;
   const res = await send(request => {

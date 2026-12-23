@@ -6,7 +6,7 @@ const { directVisit } = require('./visit');
 const { context, deliveryContext, createVisitDisplay, createVisitSender, createVisitReceiver } = require('./visit-context');
 const { webhookKey } = require('./openai-protocol');
 const { createSupervision } = require('./supervision');
-const { hangup } = require('./twilio');
+const { refusal } = require('./twilio');
 const { createWebhooks } = require('./webhooks');
 const { createTwilioTransport } = require('./twilio-transport');
 
@@ -66,6 +66,7 @@ function createDirectVoice(options = {}, link) {
   }
 
   async function twilio(step, request, ingress) {
+    const denied = refusal(step);
     // Timestamp ingress before even the first asynchronous read. Slow
     // approval or storage must not turn early input into valid consent.
     let receivedAt;
@@ -76,15 +77,15 @@ function createDirectVoice(options = {}, link) {
       receivedAt = carrierReceivedAt === undefined ? at : carrierReceivedAt;
       check(Number.isSafeInteger(receivedAt) && receivedAt >= visit.plan.route.opensAt
         && receivedAt <= at && at - receivedAt < timeoutMs);
-    } catch { return hangup; }
+    } catch { return denied; }
     const xml = await within(async signal => {
       const packet = await request;
       guard.current(signal);
       check(!stopped() || ['leg', 'exit', 'closed'].includes(step));
       return carrier.handle(step, packet, signal, receivedAt);
-    }, hangup, ingress);
+    }, denied, ingress);
     // Stop is synchronous here even while its durable veto is in flight.
-    return stopped() ? hangup : xml;
+    return stopped() ? denied : xml;
   }
 
   function settleRequest(expected) {

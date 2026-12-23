@@ -22,7 +22,8 @@ function createAuthorityEndpoints(options, lookup) {
     check(url.length <= 512 && url === origin + pathname && /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(pathname));
     check(!reserved.some(other => url === other || url.startsWith(other + '/') || other.startsWith(url + '/')));
     reserved.push(url);
-    return createNodeHandler({ enabled: true, origin, handle, timeoutMs: budget });
+    return createNodeHandler({ enabled: true, origin, handle, timeoutMs: budget,
+      ...(url === carrier && { inboundPath: pathname }) });
   }
   // Node's request limit also applies to the full signed callback URL.
   check(routes.every(step => step === 'inbound' || (carrier + '/' + step).length <= 512));

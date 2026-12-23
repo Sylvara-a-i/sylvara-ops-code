@@ -6,7 +6,8 @@ const { hostKeys } = require('./wire-fixture');
 const { bounded } = require('../launch-catch-handoff');
 const { createDirectHost, createVisitReconciler } = require('./index');
 const { fixture, unassignedVisit, disputed, finalNumber, NOW } = require('./test-fixture');
-const { hangup } = require('./twilio');
+const { hangup, reject } = require('./twilio');
+const { createWebhooks } = require('./webhooks');
 
 function request({ url, headers, rawBody }, overrides = {}) {
   return new Request(url, { method: 'POST', headers, body: rawBody, ...overrides });
@@ -15,7 +16,7 @@ function request({ url, headers, rawBody }, overrides = {}) {
 test('one signed HTTP call with a correction, cold reconciliation and a delayed arrival stays on the original visit', async () => {
   const { f, open, state, inserts } = unassignedVisit();
   assert.equal(await f.read(), null);
-  assert.equal(await f.post('inbound'), hangup);
+  assert.equal(await f.post('inbound'), reject);
   state.lost = true;
   assert.equal(await open().bind(), 'prepared');
   state.lost = false;
@@ -229,6 +230,30 @@ test('an isolated Dial completion starts the deadline for missing end evidence',
   assert.equal(f.state.messages.length + f.count('request'), 0);
 });
 
+test('a stop or failed worker rejects only the first webhook and never starts disclosure', async () => {
+  const f = fixture();
+  const base = f.options.source.route.inboundWebhookUrl;
+  for (const stop of [false, true]) {
+    const handle = createWebhooks({ base, stopped: () => stop, timeoutMs: 1000, twilio: async (_, packet) => {
+      await packet;
+      if (!stop) throw new Error();
+      return '<Response><Play/></Response>';
+    } });
+    const response = await handle(request(f.twilio('inbound', { CallStatus: 'ringing' })));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'application/xml; charset=utf-8');
+    assert.equal(await response.text(), '<Response><Reject/></Response>');
+    for (const step of ['notice', 'choice', 'screen', 'exit']) {
+      assert.equal(await (await handle(request(f.twilio(step)))).text(), '<Response><Hangup/></Response>');
+    }
+    if (stop) for (const step of ['leg', 'closed']) {
+      assert.equal((await handle(request(f.twilio(step)))).status, 204);
+    }
+  }
+  assert.equal(f.count('admission'), 0);
+  assert.equal(f.state.requests.length, 0);
+});
+
 test('unknown controls, query selectors, altered bytes, oversized and partial forms never admit a call', async () => {
   const f = fixture();
   const { handle } = f.voice();
@@ -240,10 +265,10 @@ test('unknown controls, query selectors, altered bytes, oversized and partial fo
   for (const headers of [{ 'content-length': '1' }, { 'content-encoding': 'gzip' }, { 'x-twilio-signature': 'invalid' }]) {
     const modified = new Headers(signed.headers);
     for (const [key, value] of Object.entries(headers)) modified.set(key, value);
-    assert.equal(await (await handle(request(signed, { headers: modified }))).text(), hangup);
+    assert.equal(await (await handle(request(signed, { headers: modified }))).text(), reject);
   }
   for (const body of [Buffer.alloc(0), Buffer.alloc(16385), Buffer.concat([signed.rawBody, Buffer.from('&More=1')])]) {
-    assert.equal(await (await handle(request(signed, { body }))).text(), hangup);
+    assert.equal(await (await handle(request(signed, { body }))).text(), reject);
   }
   assert.equal(f.db.rows.size, 2);
   assert.equal(f.state.requests.length, 0);
@@ -279,6 +304,6 @@ test('the private deployment entry is opt-in and pins transports instead of acce
   assert.deepEqual(Object.keys(host).sort(), ['handle', 'settle', 'stop']);
   const bad = f.twilio('inbound');
   bad.headers.delete('x-twilio-signature');
-  assert.equal(await (await host.handle(request(bad))).text(), hangup);
+  assert.equal(await (await host.handle(request(bad))).text(), reject);
   assert.equal(f.db.rows.size, 2);
 });

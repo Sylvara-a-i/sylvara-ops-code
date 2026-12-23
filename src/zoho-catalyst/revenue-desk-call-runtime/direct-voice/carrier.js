@@ -5,7 +5,7 @@ const { isDeepStrictEqual: same } = require('node:util');
 const { setTimeout: pause } = require('node:timers/promises');
 const { check } = require('../sales-demo/ledger');
 const { bounded } = require('../launch-catch-handoff');
-const { hangup, progressTime, ringSeconds } = require('./twilio');
+const { hangup, refusal, progressTime, ringSeconds } = require('./twilio');
 const { requiredMedia } = require('./openai-protocol');
 const { HEX } = require('../sales-demo/visit-journal');
 
@@ -483,7 +483,7 @@ function createCarrier({ visit, guard, journal, effects, readCall, limitParent, 
 
   async function handle(step, request, signal, receivedAt) {
     const input = twilio.read(step, request);
-    if (!input) return hangup;
+    if (!input) return refusal(step);
     if (step === 'inbound') return inbound(input, signal, receivedAt);
     const call = await original();
     const { callKey, parentSid } = call;
