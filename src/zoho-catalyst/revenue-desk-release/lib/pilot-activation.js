@@ -3,7 +3,7 @@
 const { isDeepStrictEqual: same } = require('node:util');
 const { exact, reference } = require('./carrier-evidence');
 const { isPilotSchedule } = require('./pilot-plan');
-const { verifyPilotIntake } = require('./pilot-intake');
+const { verifyPilotIntake, maxEvidenceAgeMs } = require('./pilot-intake');
 const { verifiedStagingChecks } = require('./coverage-verification');
 const { verifiedPilotFollowUp } = require('./pilot-follow-up');
 const { pilotCallbackDue } = require('./pilot-callback-clock');
@@ -16,7 +16,6 @@ const reviews = new WeakMap();
 const time = t => Number.isSafeInteger(t) && t > 0 && t <= 8.64e15;
 const iso = t => new Date(t).toISOString();
 const digest = (...parts) => sha256(JSON.stringify(parts));
-const maxDelay = 300000;
 
 function check(ok) {
   if (!ok) throw new Error('Assisted activation requires review.');
@@ -80,10 +79,10 @@ function verifiedIntent(envelope, context, activate) {
   check(exact(envelope, ['intent', 'signature', 'recordedAt']) && time(envelope.recordedAt));
   const verify = activate ? verifySignedActivationIntent : verifySignedApprovalIntent;
   const decision = verify({ intent: envelope.intent, signature: envelope.signature,
-    secret: context.verificationKey, nowMs: envelope.recordedAt, maxAgeMs: maxDelay });
+    secret: context.verificationKey, nowMs: envelope.recordedAt, maxAgeMs: maxEvidenceAgeMs });
   const request = Date.parse(decision.requested_at);
   const observed = Date.parse(decision.evidence_observed_at);
-  check(observed <= request && request <= envelope.recordedAt && envelope.recordedAt - observed <= maxDelay
+  check(observed <= request && request <= envelope.recordedAt && envelope.recordedAt - observed <= maxEvidenceAgeMs
     && decision.action === (activate ? 'activate' : 'approve')
     && decision.operator_id_hash === 'operator_' + context.operatorRef
     && decision.evidence_revision === context.revision);
@@ -134,7 +133,10 @@ function reviewPilotActivation(plan, record, context) {
       && second.route_readback_fingerprint === activeFingerprint(route, line));
     const activationRef = second.event_id.slice('activation_'.length);
     const { startedAt, rowId } = commit;
-    check(time(startedAt) && startedAt >= activation.recordedAt && startedAt - observedAt <= maxDelay
+    // A signer can lose permission between inactive review and activation.
+    // Read again after approval, within the same bound as the carrier check.
+    check(time(startedAt) && startedAt >= activation.recordedAt && startedAt - observedAt <= maxEvidenceAgeMs
+      && approval.recordedAt < intake.permission.observedAt && startedAt - intake.permission.observedAt <= maxEvidenceAgeMs
       && typeof rowId === 'string' && /^[1-9][0-9]{0,20}$/.test(rowId)
       && same(commit, { source: 'independent_readback', status: 'active', deploymentId, rowId,
         version: staged.version + 2, approvalRef: first.event_id, activationRef, routeRef, readbackRef, startedAt }));

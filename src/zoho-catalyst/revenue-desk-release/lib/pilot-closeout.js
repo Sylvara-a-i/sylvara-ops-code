@@ -45,6 +45,10 @@ async function matchTerminal(options, ledger, activation, history, row, known, p
     && admission.noticeRef === activation.noticeRef && reference(admission.permissionRef)
     && assistedAdmissionDigest(binding, admission) === admissionDigest
     && time(endedAt) && endedAt >= (connectedAt ?? committedAt) && endedAt <= at && at <= history.settledAt);
+  // A dropped leg still owns its reservation. Its identifiers and grants
+  // cannot prove a new call reached the office after restoration.
+  check(![admissionRef, admissionDigest, admissionSeal, admission.sessionRef, admission.legRef,
+    admission.consentRef, admission.permissionRef, admission.observedRef].includes(history.returnCheck.callRef));
   const first = assistedReservation({ admission, admissionDigest }, iso(committedAt), pickupBefore);
   immutable(owner, receipt(identity, 'admission', admissionRef, first, first.committedAt));
   const key = options.keyFor('terminal', admissionRef);
@@ -259,7 +263,7 @@ function reviewPilotCloseout(office, { plan, activation, options, readClosure, r
     check(exact(closure, ['source', 'deployment', 'history', 'restoration', 'manualStop', 'admissionRefs', 'handoffs'])
       && closure.restoration === 'verified');
     const { history } = closure;
-    check(history.observedAt <= observedAt);
+    check(history.observedAt <= observedAt && history.returnCheck.callRef !== approved.permissionRef);
     limit(history.validUntil);
     const before = await matchedLedger(options, ledger, activation, closure, clock);
     const result = await reviewPilotTraffic(office, plan, history, clock);

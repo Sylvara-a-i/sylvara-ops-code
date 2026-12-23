@@ -92,8 +92,10 @@ separate from any later manual transition and activation.
    any overrun. Preserve the original limit and explain any difference.
 2. Verify restoration independently. For the first separately authorized
    return check after restoration, record who actually received the call and
-   whether a person or voicemail answered. Reject a forwarded leg, a staging
-   rehearsal or the result of a different call. If evidence is missing,
+   whether a person or voicemail answered. Use a new carrier call reference.
+   Reject a prior reservation, disconnected leg, permission reference,
+   forwarding loop, staging rehearsal or result of a different call.
+   If evidence is missing,
    keep restoration pending and use the approved safe destination.
 3. Show two views of the same calls. First group them by coverage window,
    then distinguish first answers, busy lines and unanswered rings. Never
