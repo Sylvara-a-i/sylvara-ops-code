@@ -186,6 +186,14 @@ the recorded selection. Never reset a consumed worker or reissue its effects.
 
 ### Phone-only request access
 
+Run `node --test direct-voice/handset.test.js` from the runtime root.
+Interrupt the fictional final answer during each reservation. Recheck the
+original visit, worker ownership, permission and Stop before saving final
+facts. A veto leaves the reservations spent and the contact details unsaved.
+Also check the original conditions at the storage boundary. A separate read
+cannot prevent a Stop during the insert. If the outcome is uncertain, hold
+the call for restricted reconciliation and do not replay the write.
+
 The qualification has two sensitive copies in the effect store. Include
 the final intake event, the confirmed request, and all linked operational
 events in the approved disposal process. Keep the separate
