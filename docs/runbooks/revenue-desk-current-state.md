@@ -3,6 +3,31 @@
 [Current acceptance criteria](../product/free-revenue-leak-test-release-contract.md#first-release-acceptance)
 · [Earlier release checklist](#december-22-2026--release-checklist)
 
+## December 23, 2026 — acceptance revision 4
+
+**All releases remain on hold.** The assisted callback test now requires
+[separate verification for each schedule](../product/free-revenue-leak-test-release-contract.md#assisted-test-schedules).
+Use the original after-hours case for the first line check. Never widen
+its approval or reinterpret a historical receipt. For another shop,
+choose the schedule that matches its gap. Confirm the office owner and
+a tested fallback before activation. Distinguish first answers from
+verified overflow and keep existing jobs, repeats and suspected spam
+separate from new work. Preserve the private demo and paid appointment
+requirements. This change grants no provider access or traffic.
+
+Test and paid service share [nine answering combinations](../product/free-revenue-leak-test-release-contract.md#assisted-test-schedules).
+Keep the original three-mode contracts and the signed internal Journey on
+their own revisions. Never use a recommendation, prior form, legacy timing
+gate or old report as evidence for a different priority. Require independent
+proof through intake, inactive staging, activation, stop, next-call routing
+and reporting. Preserve the original recipient and reporting window.
+
+Only Launch belongs to the first paid release. [#489](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/489)
+through [#493](https://github.com/Sylvara-a-i/sylvara-ops-code/pull/493)
+extend source verification. The [monthly checks](../product/free-revenue-leak-test-release-contract.md#monthly-review)
+keep service acceptance and the initial invoice separate from usage. Preserve
+all historical terms. No price change, subscription action or installation is authorized.
+
 ## December 23, 2026 — acceptance revision 3
 
 **All three releases remain on hold.** The source milestones below extend the

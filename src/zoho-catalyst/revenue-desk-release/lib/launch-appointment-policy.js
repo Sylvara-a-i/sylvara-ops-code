@@ -6,9 +6,7 @@ const { validEntry, validReviewOwner, timestamp } = require('../../crm-billing-o
 const { exact, records, reference } = require('./carrier-evidence');
 
 const minute = 60_000;
-// Intl also accepts offsets and legacy aliases. Only the canonical regional
-// names listed by the runtime can identify an approved business time zone.
-const zones = new Set(Intl.supportedValuesOf('timeZone').filter(name => name.includes('/') && !name.startsWith('Etc/')));
+const { isRegionalZone } = require('./coverage-rules');
 const id = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(value);
 const time = value => Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15;
 const between = (n, min, max) => Number.isSafeInteger(n) && n >= min && n <= max;
@@ -43,7 +41,7 @@ function schedule(input) {
   const p = snapshot(input);
   check(exact(p, ['timeZone', 'weekdays', 'holidays', 'openMinute', 'closeMinute', 'postalCodes',
     'services', 'resourceId', 'capacity', 'travelMinutes', 'beforeMinutes', 'afterMinutes'])
-    && zones.has(p.timeZone) && id(p.resourceId)
+    && isRegionalZone(p.timeZone) && id(p.resourceId)
     && distinct(p.weekdays, day => between(day, 0, 6), 1, 7)
     && distinct(p.holidays, validDate, 0, 128) && distinct(p.postalCodes, postal, 1, 128)
     && between(p.openMinute, 0, 1439) && between(p.closeMinute, p.openMinute + 1, 1440)

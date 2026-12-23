@@ -41,6 +41,56 @@ Use the [current acceptance criteria](../../../docs/product/free-revenue-leak-te
 before evaluating either workflow. An isolated pairing exercise cannot
 establish an installed service.
 
+**Test schedule.** Use [the proposed schedule](lib/pilot-plan.js) for a
+new `assisted_callback_test_v3` review only. Resolve destination aliases
+and the two office roles in the authenticated host. Preserve the original
+signed after-hours case, paid settings and historical receipts. Neither
+a tablet selection nor a legacy Form 2 receipt grants this scope.
+
+Use the [shared priority rules](lib/coverage-rules.js) for both profiles.
+Preserve older paid references with their original grammar. Bind the new
+route to office and on-call conditions, actual voicemail timing, verified
+safe and urgent paths, restoration and the exact local calendar. An
+after-hours engineering check grants no authority for another line.
+An exception on a future date needs an independently verified staged
+clock for that exact line and probe, including verified reset before
+restoration. If the provider cannot demonstrate this, keep the affected
+window off and agree on a supported alternative. A locally changed
+timestamp, a sample label or a simulated provider cannot qualify a route.
+
+1. Obtain independent evidence for the exact signed revision, original
+   line, tested schedule, restored prestate and separate activation.
+   Verify office delivery and each direct exit during staging. Recheck
+   access, stop, capacity and schedule against the actual offered call
+   with [decidePilotCoverage](lib/pilot-coverage.js). An eligible offer
+   still requires a durable admission claim. Compare the carrier count
+   with a fresh independent read of the original test identity, activation
+   and complete connection history, including earlier shifts. Never
+   substitute the latest route start or a per-window counter. Recheck
+   the same owner before admission and at connection. Preserve the
+   original clock through pauses. A mismatch or unavailable reader
+   blocks entry.
+2. [Review the handoff](lib/pilot-follow-up.js) against that admission.
+   Use the corrected request readback before confirming a save. Keep
+   one office task and an optional private alert after the confirmed
+   save. A linked repeat gets no second alert. Require an independently
+   verified staffing horizon for the signed business hours. At the
+   [first verified save](lib/pilot-callback-clock.js), next opening means
+   now if staffed. A staffed-minute deadline pauses outside those hours.
+   Check at most a week from the save, including past the test cutoff.
+   Without sufficient coverage keep the work for manual review. An
+   overdue repeat must retain the first deadline. The deadline is for
+   office review and does not promise a callback time to the caller.
+3. For an alternative, read the complete attempt history for this event.
+   Offer the direct human line or direct mailbox once. With both selected,
+   only a verified unanswered human attempt can lead to a voicemail offer.
+   Never retry an uncertain outcome or return to a forwarding number.
+   The host must obtain permission, claim each effect once and reconcile
+   before acting. These checks cannot dial, deliver or authorize a call.
+
+Keep new schedules off until their signed intake, carrier, admission and
+reporting adapters are installed and verified independently.
+
 **Assisted test.** Build the [office list](lib/office-follow-through.js)
 from the complete authenticated call and change histories. Keep contact
 details in their approved source. Group calls by confirmed issue and

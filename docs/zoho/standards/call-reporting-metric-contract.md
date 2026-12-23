@@ -36,6 +36,14 @@ Do not implement a metric that lacks a stable source key or reproducible definit
 
 ## Canonical Dimensions
 
+The table below preserves the original three-mode projection. For a
+[new schedule](../../product/free-revenue-leak-test-release-contract.md#assisted-test-schedules),
+require a separate revision that binds the approved window and priority to
+the actual call. Distinguish first answer, verified busy, verified no answer
+and unknown. A schedule name alone cannot prove a miss. Require a matching
+reader, baseline and report before releasing any new projection. Preserve
+historical values and original report permissions.
+
 Every call fact must use these dimensions where applicable:
 
 | Dimension | Contract |

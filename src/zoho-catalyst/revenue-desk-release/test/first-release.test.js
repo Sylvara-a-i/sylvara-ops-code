@@ -38,7 +38,7 @@ test('demo and paid criteria cannot enable traffic or promote a visit to a subsc
   assert.equal(gates['v0.4'].isolated_profile, 'sales_demo_v04');
   assert.equal(gates['v0.4'].requires_deal_or_subscription, false);
   const candidate = gates['v0.4'].native_candidate;
-  assert.equal(gates.revision, 3);
+  assert.equal(gates.revision, 4);
   for (const profile of [require('../release-contract.json'), require('../setup-journey-release-contract.json'),
     require('../free-test-journey-core-v1-release-contract.json')]) {
     // Each generated manifest must bind the authoritative product revision.
@@ -74,10 +74,44 @@ test('demo and paid criteria cannot enable traffic or promote a visit to a subsc
   assert.equal(gates.exclusive_effect.claims_storage_engine_overlap, false);
 });
 
+test('each assisted or paid choice pins one priority without expanding older approval', () => {
+  const policy = gates.coverage_policy;
+  assert.equal(policy.revision, 'assisted_and_launch_v2');
+  assert.equal(gates['v0.5'].initial_coverage_scope, 'engineering_check_only');
+  for (const release of ['v0.5', 'v1.0']) assert.equal(gates[release].coverage_policy, policy.revision);
+  assert.deepEqual(Object.keys(policy.choices), gates['v0.5'].authorized_coverage);
+  for (const [mode, priorities] of Object.entries(policy.choices)) {
+    assert.deepEqual(priorities, mode === 'NoAnswerOverflowOnly' ? ['unanswered'] : ['first', 'unanswered']);
+  }
+  assert.equal(policy.combined_office_priority, 'unanswered');
+  assert.deepEqual(policy.overflow_conditions, ['no_answer', 'busy', 'either']);
+  assert.equal(policy.schedule_change_resets_limits, false);
+  assert.equal(policy.priority_change_resets_limits, false);
+  assert.equal(policy.automatic_fallback_to_unverified_choice, false);
+  assert.ok(policy.line_specific_proof.includes('restoration_and_next_call_outcome'));
+});
+
+test('only accepted monthly Launch terms can progress to manual paid review', () => {
+  const { capabilities, capability_names: names, commercial_review: review } = gates['v1.0'];
+  assert.deepEqual(Object.keys(names), capabilities);
+  assert.deepEqual(Object.values(names), [
+    'Flexible Coverage', 'Spam Filtering', 'Calendar Booking', 'CRM Integration',
+    'Job Screening', 'Call Transfers', 'Callback Reviews',
+  ]);
+  assert.deepEqual(review, {
+    eligible_plan: 'Launch', basis: 'per_location', frequency: 'monthly', meter: 'connected_ai_conversation',
+    aggregate_before_pricing: true, requires: ['distinct_accepted_terms', 'verified_paid_start',
+      'original_location_activation_and_policy', 'separate_setup_agreement', 'independent_period_readback',
+      'manual_invoice_and_usage_review'],
+    renewal: 'retain_accepted_base_allowance_and_rate', coverage_changes_price: false,
+    setup_changes_recurring_price: false, automatic_upgrade: false, automatic_posting: false,
+  });
+});
+
 test('only paid Launch requires one independently verified calendar and CRM pairing', () => {
   const launch = gates['v1.0'];
   assert.deepEqual(gates.receipts, {
-    previous_revision: 2, previous_scope: 'historical_only', allow_automatic_promotion: false,
+    previous_revision: 3, previous_scope: 'historical_only', allow_automatic_promotion: false,
   });
   assert.deepEqual(launch.capabilities, [
     'coverage', 'spam_review', 'calendar_booking', 'crm_integration',
@@ -130,7 +164,17 @@ test('callback trials and private demonstrations have no appointment authority',
   const pilot = gates['v0.5'];
   assert.equal(gates['v0.4'].booking_allowed, false);
   assert.equal(pilot.booking_allowed, false);
-  assert.deepEqual(pilot.authorized_coverage, ['AfterHoursOnly']);
+  assert.deepEqual(pilot.authorized_coverage, [
+    'AfterHoursOnly', 'NoAnswerOverflowOnly', 'AfterHoursAndOverflow', 'AlwaysOn', 'CustomHours',
+  ]);
+  assert.deepEqual(pilot.schedule_selection, {
+    plans_per_test: 1, selection_activates_route: false, earlier_approvals_authorize_new_modes: false,
+    combined_requires_both_paths: true, unanswered_requires_staff_ring_proof: true,
+    first_answer_proves_missed_call: false,
+  });
+  for (const required of ['signed_schedule_and_independent_line_specific_checks',
+    'separate_office_owner_and_verified_nonreturning_fallback',
+    'separate_observed_route_and_unique_request_attribution']) assert.ok(pilot.required.includes(required));
   assert.equal(pilot.initial_coverage, pilot.authorized_coverage[0]);
   assert.equal(pilot.additional_coverage_requires_provider_timing_and_restoration, true);
   assert.ok(pilot.required.includes('distinct_connected_calls_including_repeats_and_spam'));

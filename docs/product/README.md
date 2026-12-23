@@ -5,7 +5,7 @@
 - Classification: **Operating strategy with a historical public commercial baseline**
 - Baseline decision: **2026-08-24T13:39:38-05:00 (America/Chicago)**
 - Decision record: [ADR 0007](../adr/0007-revenue-desk-commercial-strategy.md)
-- Commercial status reviewed: **2026-12-21**
+- Commercial status reviewed: **2026-12-23**
 - Current commercial publication state: **Replacement specification not published here**
 - Technical deployment state: **Separate evidence required**
 
@@ -17,8 +17,19 @@ This document retains the plumbing-first product direction and the public commer
 
 Use the [first release criteria](free-revenue-leak-test-release-contract.md#first-release-acceptance)
 for implementation. Prioritize the single-location assisted test and Launch.
-The assisted test remains callback-only.
-Paid Launch requires the [verified appointment and office workflow](free-revenue-leak-test-release-contract.md#paid-workflow).
+The assisted test remains callback-only. Choose the schedule that covers
+the shop's actual gap. Qualify after hours first for engineering. Verify
+the exact schedule and answering priority on each line. Keep the office
+in charge of follow-up. A handled call alone cannot establish a missed job.
+Only Launch is in scope for paid v1. It requires the
+[verified appointment and office workflow](free-revenue-leak-test-release-contract.md#paid-workflow).
+Bind the accepted base, allowance, per-minute rate, policy revision,
+effective period, location and separate setup agreement. Keep the same
+recurring terms each month. Changing the schedule, priority, setup
+eligibility or volume cannot reprice or upgrade a location. Additional
+verified use can change that month's total. Keep the original agreement
+through renewals. Review the [commercial checks](free-revenue-leak-test-release-contract.md#monthly-review)
+before any paid operation.
 The implementation requirement alone grants no access and supplies no evidence
 of availability for an individual company.
 Treat the previous Growth recommendation and package comparisons below as
@@ -40,7 +51,7 @@ The strategic center is:
 
 > Capture existing demand → qualify it → take the approved action → recover what falls through → show the contractor what became revenue → continuously improve the process.
 
-The initial acquisition product remains narrow: a **7-Day / 25-Call Revenue Leak Test** on an approved after-hours and/or no-answer/overflow route. The paid product is not narrow in the same way. Every paid plan may handle the customer's entire eligible inbound call stream, including optional 24/7 AI-first coverage. The plan tier determines how much of the revenue process Sylvara manages, not how much call volume the customer is permitted to route.
+Use the **7-Day / 25-Call Revenue Leak Test** to compare the current process with one verified schedule on one line. The choices are after hours, daytime overflow, both, all hours or custom hours. Count connected calls separately from new requests and office-confirmed outcomes. The plan tier determines how much of the revenue process Sylvara manages.
 
 ## Product Operating Principles
 
@@ -98,11 +109,14 @@ Do not claim that Sylvara is globally unique as a feature category. The defensib
 
 ## Free Revenue Leak Test
 
-### Customer-Facing Offer
+### Assisted selection
 
-> **Choose your current call gap: after-hours, no-answer/overflow, or both. Up to seven days or 25 connected calls.**
-
-The test uses one business number and one approved call-gap route. Its job is to find and work one real leak in inbound revenue with the contractor's own calls, not to imitate the complete paid Revenue Desk.
+Use [the same coverage choices](free-revenue-leak-test-release-contract.md#assisted-test-schedules)
+for the callback test and paid Launch. Approve each separately. Each
+test serves one business number at one primary location. Stop accepting
+new calls after 168 elapsed hours from verified activation or on the 25th
+distinct connected call, whichever comes first. Include connected repeats
+and suspected spam. Exclude retries and calls staff answer before connection.
 
 The technical target is governed by the [consolidated release contract](free-revenue-leak-test-release-contract.md), whose linked JSON defines the required repository architecture. [ADR 0006](../adr/0006-shared-seven-day-monitor-with-client-number-isolation.md) remains historical number-isolation and provider-failure evidence. The bounded free-test profile captures and classifies approved calls and produces evidence; it is not automatically promoted into paid service and does not inherit paid booking, dispatch, transfer, messaging, or integration authority. Target architecture is not proof of deployment or live acceptance.
 
@@ -110,19 +124,16 @@ The technical target is governed by the [consolidated release contract](free-rev
 
 ### Required Test Output
 
-The results review should show:
+Compare outcomes with the existing process during comparable staffed and
+closed periods. Show observed coverage, unique eligible requests, repeat
+contacts, owner, overdue work, verified office bookings and unknowns.
+Recommend a change, keeping the existing process or collecting more evidence.
+A quiet test cannot support a revenue forecast.
 
-- calls captured;
-- actual average connected call duration;
-- qualified opportunities;
-- existing-customer calls;
-- out-of-area or wrong-fit calls;
-- urgent requests;
-- bookable opportunities;
-- calls that would otherwise have required office follow-up;
-- observed workflow failures;
-- recommended paid coverage; and
-- expected monthly connected-minute range.
+Report call counts and average connected time. Separate existing customers,
+out-of-area calls, urgent requests and eligible new work. Identify office
+follow-up and observed failures. Discuss coverage tradeoffs and a usage
+range only when comparable observations support one.
 
 Use the contractor's own average ticket or known job values when discussing potential recovered value. Do not present a generic revenue guarantee or imply that an answered call became collected revenue.
 

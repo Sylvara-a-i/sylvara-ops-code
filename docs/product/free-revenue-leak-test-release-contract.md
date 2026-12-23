@@ -10,7 +10,7 @@ Approval alone never activates the route or starts the clock. The clock begins o
 
 ## First release acceptance
 
-Use revision 3 of `release_acceptance` in the JSON contract for the three
+Use revision 4 of `release_acceptance` in the JSON contract for the three
 product checkpoints. Earlier receipts stay attached to their original
 revision. A previous callback or handoff cannot establish a paid booking.
 The unchanged `out_of_scope` list limits the existing installation. Paid
@@ -43,8 +43,9 @@ using it. Prior installation receipts describe only the old scope.
   and keep public sharing closed. Reuse the original conversion for the
   internal Journey. Require the native signed submission, independent V3
   verification, inactive staging, configuration approval and fresh activation
-  readback in order. This test is callback-only and after hours only. The
-  broader legacy runtime options do not extend this release. Count each
+  readback in order. Keep the test callback-only. Use after hours for the first
+  engineering check. Verify the [selected schedule](#assisted-test-schedules) on
+  the actual line. Preserve the original after-hours request. Count each
   accepted connection once, including repeat and suspected spam calls. Link
   a verified repeat to the original open request. Name the callback owner
   and backup. Review staff outcomes against a comparable baseline and
@@ -60,6 +61,65 @@ using it. Prior installation receipts describe only the old scope.
   effects before any subscription action. Require the [paid workflow](#paid-workflow)
   below for both origins. Public scheduling, general calendar synchronization,
   a client portal, automated outreach and automatic usage posting stay deferred.
+
+### Assisted test schedules
+
+Choose one schedule on one business line. The operator may demonstrate
+the choices before the owner signs. Only a new, matching signed scope,
+independent verification and separate activation may change coverage.
+Keep old approval, setup, carrier and reporting contracts at their original
+limits. A preference, active paid route or previous test cannot supply proof.
+
+| Requested coverage | What to verify independently |
+| --- | --- |
+| After hours | Keep open hours unchanged. When closed, answer first or follow a missed call to the approved on-call team. |
+| Daytime overflow | Staff answer first during office hours. Cover the approved busy or no-answer condition. Keep closed hours unchanged. |
+| After hours plus overflow | Use daytime overflow and one of the two closed-hours choices. Check both and count each call once. |
+| All hours | Answer first around the clock or handle unanswered calls around the clock. First answer can displace staff bookings and exhaust the limit quickly. Prefer overflow when staff already book well. |
+| Custom hours | Choose first answer or overflow inside approved windows. Verify both edges, overnight periods, holidays and exceptions in the shop's time zone. Leave other times alone. |
+
+These nine combinations share one location policy for the assisted test and
+paid Launch. Each needs independent line ownership, signed scope, timing,
+voicemail precedence, capacity, fallback and restoration checks. A busy
+signal needs positive evidence. No answer needs a measured interval.
+Verify both if either may trigger the route. The daytime office and a
+closed-hours team may have different rules. Never substitute a forwarded
+call for proof of a miss. Offer an explicit alternative for an unsupported
+choice and obtain fresh approval before using it.
+
+Keep the callback owner, backup and due time separate from the caller's
+alternative on refusal, failed capture or a request for a person. Check
+the direct human destination, direct mailbox or ordered pair for loops.
+A confirmed request needs one office task. Optional inbox notification
+requires a verified destination and a successful save. Give staffed overflow
+prompt attention. Agree on the next staffed checkpoint and safe on-call
+procedure for evenings and continuous coverage. No test approval permits
+routine transfers, booking, payment or outbound sales.
+
+Keep one test clock and one count across all windows, changes, interruptions
+and retries. Allow the last admitted call to settle. Report excess connections
+and verify the next recipient and outcome after restoring the original route.
+Separate observed busy, unanswered and first-answer calls. Count a repeat
+against the call limit but link the same issue to its original request.
+Compare similar hours. Recommend a change, the current setup or more evidence.
+Preserve unknowns. Do not extrapolate revenue from a quiet test.
+
+### Monthly review
+
+The private accepted agreement controls the monthly base, included minutes,
+additional minute rate and setup decision for one paid location. Verify the
+start, terms, revision and period independently. Retain the same base and
+allowance at renewal. Never use a schedule, company count, setup decision
+or volume change as a pricing trigger. A free test cannot create a paid period.
+
+Accumulate verified conversation durations before pricing. Include connected
+spam and repeats. Exclude the greeting, staff-only calls and human time after
+handoff. Compare carrier expenses separately. Hold unresolved time, fractional
+policy decisions, corrections, missing acknowledgments and discrepancies for
+manual review. Check initial service, one-time setup and closed-period usage
+separately without duplicating a base fee. Reconcile any pending invoice and
+the existing webhook effects before a retry. Keep usage posting, notices and
+plan changes disabled.
 
 ### Paid workflow
 
@@ -178,7 +238,7 @@ The 2026-08-24 sanitized metadata summary proves only its historical 17-field co
 
 `revenue_desk_call_gateway` and `revenue_desk_call_worker` are the only call-runtime functions for both `free_test` and `paid_service` engagements. Routing is selected through immutable, versioned deployment configuration containing the required engagement, profile, plan, version, status, approval, limit, billing, number-ownership, environment, and source-revision fields.
 
-The free-test capability profile is published and enabled only for the bounded seven-day/25-connected-call workflow. It allows narrow after-hours and/or overflow intake and prohibits booking, dispatch, SMS, payment, and paid-product actions.
+The existing free-test capability profile limits intake to its original after-hours and overflow modes for seven days or 25 connected calls. Revision 4 requires a separately verified path for any wider schedule. The existing profile still prohibits booking, dispatch, SMS, payment and paid-product actions.
 
 The paid-service profiles are `launch_v1`, `growth_v1`, and `scale_v1`. Each exists only as Disabled and Draft and cannot route calls or activate Launch, Growth, or Scale behavior in this release. Unknown, unpublished, disabled, or engagement-mismatched profiles fail closed.
 
