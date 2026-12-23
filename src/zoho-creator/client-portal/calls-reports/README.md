@@ -107,6 +107,42 @@ the ordering of native reads and safe presentation. This offline check does
 not collect, store or display transcripts, grant access, or allow audio.
 Tests use fictional companies and synthetic bytes. No provider is contacted.
 
+### Development phone history
+
+For synthetic Launch calls, obtain `history` from the private
+[admission reader](../../../zoho-catalyst/revenue-desk-call-runtime/launch-phone-admission.js)
+on each side of the read. Use the original authenticated event and matching
+restricted intake. It must already have one terminal owner and an accepted
+handoff. Never settle from a history view. A sent request and a separately
+observed office acknowledgment are distinct. Check the same receipt and
+current office eligibility before and after the carrier lookup. Only an
+explicit `null` from the office reader means no acknowledgment. Unavailable
+or inconsistent evidence withholds the view and leaves delivery untouched.
+These separate observations cannot guarantee an atomic provider snapshot.
+Neither status establishes what the caller heard or grants access to text.
+
+Use `prepareLaunchConversationRead` with the same independent company
+controls described above. The protected adapter must bind this history to
+the exact deployment, company and source snapshot. Require verified
+redaction and the same call revision on the company release. Supply
+`verifyLaunchConversationRead` with a fresh observation of every authority
+and the exact, privately reviewed copy. A late office acknowledgment
+invalidates the pending read. A new read can show the changed status with
+the same approved copy. A corrected call requires a new release.
+
+The version-one copy is compact UTF-8 JSON with `schemaVersion`,
+`callRevision`, `sourceVersion`, `revision` and `rows`. Only the two speaker
+roles and reviewed text may appear in rows. Return the limited view to an
+authorized reader and render text as text. Check digit runs across adjacent
+fragments from the same speaker. A reviewer must still remove sensitive
+content and indirect identifiers. Never use an internal test archive or raw captions as a
+company artifact. Do not fall back to the general reader after a denial.
+
+The signed fixture exercises the existing Development contract. No live
+carrier, identity provider, reader, archive or portal action is installed.
+Revert the paired admission and projection changes together to remove this
+path. Existing lists, reports and call handling stay independent.
+
 ### Read-only call filters (offline opt-in)
 
 `prepareFilteredCompanyCallsPage(input, trusted, evidence, policy)` uses the same

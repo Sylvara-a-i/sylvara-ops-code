@@ -1,104 +1,13 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 const test = require('node:test');
-const { createLaunchPhoneCandidate } = require('../launch-phone-admission');
 const { createLaunchCatchHandoff } = require('../launch-catch-handoff');
-const { signature, NOW } = require('../functions/revenue_desk_call_gateway/test/runtime-fixture');
 const { callLookupKey } = require('../functions/revenue_desk_call_gateway/lib/security');
-const { openLaunchStore } = require('./helpers/launch-store.cjs');
-
-const keySecret = 'synthetic-launch-phone-only-for-fixtures';
-const eventSecret = 'synthetic-call-lookup-only-for-fixtures';
-const verificationKey = 'synthetic-provider-key-only-for-fixtures';
-const intake = { issue: 'Synthetic drip', serviceAddress: '12 Fictional Lane', callbackNumber: '+12025550107' };
-const approval = {
-  binding: { environment: 'development', profile: 'launch_v1', companyId: 'fixture-company',
-    agentId: 'fixture-agent', configurationVersion: 'fixture-configuration', destinationId: 'fixture-office' },
-  purpose: 'synthetic_launch_qa', authorizationId: 'fixture-permit', journeyId: 'fixture-journey',
-  routeId: 'fixture-route', agentVersion: 7, routeModifiedAt: NOW - 20000,
-  inboundWebhookUrl: 'https://example.invalid/fixture/launch',
-  noticeVersion: 'fixture-notice', noticeDurationMs: 5000, testCaller: '+12025550101',
-  receivingLine: '+12025550102', opensAt: NOW - 15000, expiresAt: NOW + 60000,
-};
-
-function signed(payload, time = NOW) {
-  const rawBody = Buffer.from(typeof payload === 'string' ? payload : JSON.stringify(payload));
-  return { rawBody, signatureHeader: signature(rawBody, verificationKey, time) };
-}
-
-function fixture(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'synthetic-phone-'));
-  const connections = [];
-  function connect() {
-    const db = openLaunchStore(path.join(dir, 'fixture.sqlite'));
-    connections.push(db);
-    return db;
-  }
-  t.after(() => {
-    for (const db of connections) db.close();
-    fs.rmSync(dir, { force: true, recursive: true });
-  });
-  const db = connect();
-  const route = {
-    phone_number_type: 'custom', last_modification_timestamp: approval.routeModifiedAt,
-    phone_number: approval.receivingLine, inbound_webhook_url: approval.inboundWebhookUrl,
-    inbound_agents: [], outbound_agents: [], inbound_sms_agents: [], outbound_sms_agents: [],
-    inbound_sms_webhook_url: null, fallback_number: null,
-  };
-  const consent = {
-    route: structuredClone(approval), status: 'verified_active', preConsentAudio: 'discarded',
-    carrierCallRef: 'fixture-carrier', transferRef: 'a'.repeat(64), consentReceiptRef: 'fixture-receipt',
-    noticeStartedAt: NOW - 10000, noticeCompletedAt: NOW - 5000,
-    digits: [{ digit: '1', at: NOW - 2000 }], transferStartedAt: NOW - 1000,
-  };
-  const record = { consent, transfers: [] };
-  const leg = { status: 'bridged', parentCallRef: consent.carrierCallRef,
-    transferRef: consent.transferRef, legRef: 'fixture-leg', bridgedAt: NOW + 200 };
-  const inbound = { call_id: 'fixture-call', from_number: approval.testCaller,
-    to_number: approval.receivingLine, custom_sip_headers: { 'user-to-user': consent.transferRef + ';encoding=hex' } };
-  const wire = (fields = {}, time = NOW) => signed({ event: 'call_inbound', call_inbound: { ...inbound, ...fields } }, time);
-  const terminal = (metadata, fields = {}) => signed({ event: 'call_ended', call: {
-    call_id: inbound.call_id, agent_id: approval.binding.agentId, agent_version: approval.agentVersion,
-    start_timestamp: NOW + 100, end_timestamp: NOW + 5100, duration_ms: 5000,
-    direction: 'inbound', from_number: approval.testCaller, to_number: approval.receivingLine,
-    call_status: 'ended', metadata, ...fields,
-  } }, NOW + 5200);
-  const sends = [];
-  const runtime = (connection = db, overrides = {}) => createLaunchPhoneCandidate({
-    approval, keySecret, eventSecret, verificationKey, now: () => NOW + 6000,
-    readRoute: id => id === approval.routeId ? [route] : [],
-    admissions: connection.admissions, store: connection.store,
-    readCarrierEvidence: ref => ref === consent.transferRef ? [record] : [],
-    resolveEligibility: r => ({ status: 'eligible_normal_intake', operationKey: r.operationKey,
-      binding: r.binding, payloadDigest: r.payloadDigest, ruleVersion: 'verified-correction',
-      confirmedCallbackNumber: intake.callbackNumber }),
-    handoff(request) {
-      sends.push(request);
-      return { status: 'accepted', operationKey: request.operationKey, binding: request.binding,
-        payloadDigest: request.payloadDigest, receiptRef: 'fixture-provider' };
-    },
-    ...overrides,
-  });
-  const mapping = () => db.admissions.find(callLookupKey(eventSecret, inbound.call_id));
-  async function authorize(phone = runtime()) {
-    const { call_inbound: answer } = await phone.admit(wire());
-    assert.equal(answer.override_agent_id, approval.binding.agentId);
-    assert.equal(answer.override_agent_version, approval.agentVersion);
-    record.transfers = [leg];
-    return answer.metadata;
-  }
-  return { runtime, db, connect, route, consent, leg, inbound, record, wire, terminal, sends, mapping, authorize };
-}
+const { launchHistoryFixture, fixture, signed, untouched, approval, intake, keySecret, eventSecret, NOW } =
+  require('./helpers/launch-call-history');
 
 const rejected = { call_inbound: { reject: true } };
-function untouched(f) {
-  assert.equal(f.sends.length, 0);
-  assert.equal(f.db.rows().length, 0);
-}
 
 test('phone: binds one signed inbound through one office claim and an independent acknowledgment', async t => {
   const f = fixture(t);
@@ -133,12 +42,81 @@ test('phone: binds one signed inbound through one office claim and an independen
   assert.equal((await ack('fixture-provider')).handoffStatus, 'acknowledged');
   assert.equal((await f.runtime().finish(terminal, { ...intake, issue: 'changed' })).outcome, 'admission_hold');
   assert.equal(f.sends.length, 1);
+
+  const history = await launchHistoryFixture(t);
+  const sentHistory = await history.read();
+  assert.ok(Object.isFrozen(sentHistory));
+  assert.match(sentHistory.historyRevision, /^[a-f0-9]{64}$/);
+  assert.match(sentHistory.callRevision, /^[a-f0-9]{64}$/);
+  assert.notEqual(sentHistory.historyRevision, sentHistory.callRevision);
+  assert.deepEqual(sentHistory, {
+    schemaVersion: 1, environment: 'development', clientId: approval.binding.companyId,
+    configurationVersion: approval.binding.configurationVersion,
+    callKey: callLookupKey(eventSecret, history.f.inbound.call_id).slice('call_'.length),
+    startedAt: new Date(NOW + 100).toISOString(), endedAt: new Date(NOW + 5100).toISOString(),
+    observedAt: new Date(NOW + 6000).toISOString(), callRevision: sentHistory.callRevision,
+    historyRevision: sentHistory.historyRevision,
+    handoffStatus: 'sent', officeAcknowledged: false,
+  });
+  const expected = history.f.mapping();
+  for (const value of [expected.terminalKey, ...Object.values(expected.mapping), ...Object.values(intake),
+    approval.testCaller, approval.receivingLine, 'fixture-provider', 'fixture-call', 'fixture-leg']) {
+    assert.equal(JSON.stringify(sentHistory).includes(String(value)), false);
+  }
+  const later = () => NOW + 12000;
+  const unconfirmed = await history.read({ now: later, readOfficeAcknowledgment: r =>
+    ({ ...r, status: 'office_acknowledged', receiptRef: 'unrelated' }) });
+  assert.equal(unconfirmed, null);
+  const current = { now: later, readOfficeAcknowledgment: r => ({ ...r, status: 'office_acknowledged' }) };
+  const acknowledged = await history.read(current);
+  assert.match(acknowledged.historyRevision, /^[a-f0-9]{64}$/);
+  assert.notEqual(acknowledged.historyRevision, sentHistory.historyRevision);
+  assert.deepEqual(acknowledged, { ...sentHistory, observedAt: new Date(later()).toISOString(),
+    historyRevision: acknowledged.historyRevision,
+    handoffStatus: 'acknowledged', officeAcknowledged: true });
+  assert.deepEqual(await history.read(current), acknowledged);
+  history.assertUnchanged();
+});
+
+test('phone: withholds history if the office changes during carrier or receipt readback', async t => {
+  const history = await launchHistoryFixture(t);
+  assert.equal(await history.read({ readOfficeAcknowledgment: undefined }), null);
+  assert.equal(await history.read({ readOfficeAcknowledgment: () => undefined }), null);
+  for (const change of ['pause', 'withdraw', 'arrive', 'pause-at-receipt', 'reader-error']) {
+    let active = true, acknowledged = change === 'withdraw';
+    let carrierReads = 0, receiptReads = 0;
+    const view = await history.read({
+      readCarrierEvidence() {
+        if (++carrierReads === 2) {
+          if (change === 'pause') active = false;
+          if (change === 'withdraw') acknowledged = false;
+          if (change === 'arrive') acknowledged = true;
+        }
+        return [history.f.record];
+      },
+      resolveEligibility: r => active ? { status: 'eligible_normal_intake', operationKey: r.operationKey,
+        binding: r.binding, payloadDigest: r.payloadDigest, ruleVersion: 'verified-correction',
+        confirmedCallbackNumber: intake.callbackNumber } : null,
+      readOfficeAcknowledgment(query) {
+        if (++receiptReads === 2) {
+          if (change === 'pause-at-receipt') active = false;
+          if (change === 'reader-error') throw new Error('office unavailable');
+        }
+        return acknowledged ? { ...query, status: 'office_acknowledged' } : null;
+      },
+    });
+    assert.equal(view, null, change);
+    assert.equal(carrierReads, 2);
+    assert.equal(receiptReads, change === 'pause' ? 1 : 2);
+  }
+  assert.equal((await history.read()).handoffStatus, 'sent');
+  history.assertUnchanged();
 });
 
 test('phone: rejects unauthenticated ambiguous and unassigned input without a default agent', async t => {
   const f = fixture(t);
   const phone = f.runtime();
-  assert.deepEqual(Object.keys(phone).sort(), ['admit', 'finish']);
+  assert.deepEqual(Object.keys(phone).sort(), ['admit', 'finish', 'readHistory']);
   const headers = f.inbound.custom_sip_headers;
   const uui = headers['user-to-user'];
   const text = f.wire().rawBody.toString();
@@ -282,6 +260,7 @@ test('phone: holds on uncertain admission or terminal writes even across restart
   const phone = g.runtime(g.db, { admissions: { ...g.db.admissions,
     attach(...args) { g.db.admissions.attach(...args); throw new Error('lost'); } } });
   assert.equal((await phone.finish(terminal, intake)).outcome, 'admission_hold');
+  assert.equal(await g.runtime(g.connect()).readHistory(terminal, intake), null);
   assert.equal((await g.runtime(g.connect()).finish(terminal, intake)).outcome, 'storage_hold');
   untouched(g);
 });
@@ -292,6 +271,7 @@ test('phone: preserves the single send after an ambiguous provider outcome', asy
   const phone = f.runtime(f.db, { handoff(request) { f.sends.push(request); throw new Error('unknown'); } });
   assert.equal((await phone.finish(terminal, intake)).outcome, 'handoff_uncertain');
   assert.equal((await f.runtime(f.connect()).finish(terminal, intake)).outcome, 'handoff_uncertain');
+  assert.equal(await f.runtime(f.connect()).readHistory(terminal, intake), null);
   assert.equal(f.sends.length, 1);
 });
 
@@ -346,6 +326,22 @@ test('phone: keeps urgent unavailability and unconfirmed corrections out of the 
     assert.equal((await f.runtime(f.connect()).finish(terminal, intake)).outcome, 'storage_hold');
     untouched(f);
   }
+  const history = await launchHistoryFixture(t);
+  const { f, metadata, terminal, read } = history;
+  assert.equal(await read({}, terminal, { ...intake, issue: 'corrected' }), null);
+  assert.equal(await read({}, { ...terminal, signatureHeader: '' }), null);
+  for (const patch of [{ call_id: 'different' }, { start_timestamp: NOW + 101 },
+    { custom_sip_headers: { 'user-to-user': 'b'.repeat(64) + ';encoding=hex' } }]) {
+    assert.equal(await read({}, f.terminal(metadata, patch)), null);
+  }
+  for (const patch of [{ companyId: 'another-company' }, { configurationVersion: 'another-config' }]) {
+    const changed = { ...approval, binding: { ...approval.binding, ...patch } };
+    assert.equal(await read({ approval: changed, readCarrierEvidence: () => [
+      { ...f.record, consent: { ...f.consent, route: changed } },
+    ] }), null);
+  }
+  assert.equal((await read()).handoffStatus, 'sent');
+  history.assertUnchanged();
 });
 
 test('phone: rejects missing stale and default routes on both admission and completion', async t => {
@@ -369,6 +365,21 @@ test('phone: rejects missing stale and default routes on both admission and comp
   }
   assert.equal(f.mapping().terminalKey, null);
   untouched(f);
+
+  const history = await launchHistoryFixture(t);
+  let ticks = 0;
+  assert.equal(await history.read({ now: () => NOW + (ticks++ === 0 ? 5000 : 6000) }), null);
+  let time = NOW + 6000;
+  assert.equal(await history.read({ now: () => time, readOfficeAcknowledgment(request) {
+    time = approval.expiresAt;
+    return { ...request, status: 'office_acknowledged' };
+  } }), null);
+  assert.equal(await history.read({ now: () => time }), null);
+  assert.equal(await history.read({ readOfficeAcknowledgment(request) {
+    history.f.consent.status = 'revoked';
+    return { ...request, status: 'office_acknowledged' };
+  } }), null);
+  history.assertUnchanged();
 });
 
 test('phone: bounds a stalled lookup and rejects an uncertain claim readback', async t => {
@@ -398,10 +409,12 @@ test('phone: holds an old normalized receipt that lacks this admission and bridg
   const old = await legacy.process({ action: 'capture_and_handoff', logicalRequestId: approval.journeyId,
     binding: approval.binding, intake });
   assert.equal(old.handoffStatus, 'sent');
-  const result = await f.runtime().finish(f.terminal(await f.authorize()), intake);
+  const terminal = f.terminal(await f.authorize());
+  const result = await f.runtime().finish(terminal, intake);
   assert.equal(result.operationKey, old.operationKey);
   assert.equal(result.outcome, 'identity_conflict');
   assert.equal(result.handoffAcceptanceConfirmed, false);
+  assert.equal(await f.runtime(f.connect()).readHistory(terminal, intake), null);
   assert.equal(f.sends.length, 0);
   assert.equal(f.db.rows().length, 1);
 });

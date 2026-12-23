@@ -183,7 +183,7 @@ async function bounded(operation, timeoutMs) {
  */
 function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keySecret,
   resolveEligibility = async () => null, readGreetingConfig = async () => null,
-  readOfficeAcknowledgment = async () => null, handoff, now = Date.now, timeoutMs = 5000,
+  readOfficeAcknowledgment = async () => undefined, handoff, now = Date.now, timeoutMs = 5000,
   phoneEvidenceKey = null }) {
   const binding = snapshotBinding(suppliedBinding);
   const bindingJson = JSON.stringify(binding);
@@ -218,7 +218,7 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
     return `Thank you for calling ${company}. ${identity} How can I help you today?`;
   }
 
-  async function readResult(row, expected, request) {
+  async function readResult(row, expected, request, history = false) {
     if (!matches(row, expected)) return result('identity_conflict', request.operationKey);
     if (!validChronology(row) || Date.parse(row.UPDATED_AT) > clock()
       || ![1, '1', 2, '2'].includes(row.OPERATION_VERSION)) {
@@ -229,7 +229,7 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
       try { receipt = JSON.parse(row.ACCEPTANCE_JSON); } catch { /* Hold corrupt evidence. */ }
       if (null === row.SEND_TOKEN && validReceipt(receipt, request, 'accepted')
         && row.PROVIDER_RESULT_REFERENCE === receipt.receiptRef) {
-        let acknowledged = false;
+        let acknowledged = false, current = false;
         try {
           const at = clock();
           const started = performance.now();
@@ -241,18 +241,26 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
           // Expired evidence leaves the send intact for a fresh read.
           const end = clock();
           const left = timeoutMs - Math.max(end - at, Math.floor(performance.now() - started));
-          if (end >= at && left > 0 && validReceipt(office, request, 'office_acknowledged')
-            && office.receiptRef === receipt.receiptRef) {
-            // A pause can race a positive receipt. Recheck only that case
-            // within the original read budget, preserving the durable send.
+          const matched = validReceipt(office, request, 'office_acknowledged')
+            && office.receiptRef === receipt.receiptRef;
+          // A normal delivery read preserves a durable send even if the
+          // office is unavailable. History needs current permission for
+          // either status, including an explicit absence of acknowledgment.
+          if (end >= at && left > 0 && (matched || (history && office === null))) {
             const latest = await officeDecision(request, left);
             const finished = clock();
-            acknowledged = latest?.status === 'eligible_normal_intake'
+            current = latest?.status === 'eligible_normal_intake'
               && latest.ruleVersion === expected.QUALIFICATION_VERSION
               && finished >= end && finished - at < timeoutMs && performance.now() - started < timeoutMs;
+            acknowledged = matched && current;
           }
         } catch { /* Missing office evidence leaves the durable send intact. */ }
-        return result('adapter_accepted', request.operationKey, true, acknowledged);
+        const sent = result('adapter_accepted', request.operationKey, true, acknowledged);
+        if (!history) return sent;
+        if (!current) return result('eligibility_hold', request.operationKey);
+        // Bind the reviewed copy without disclosing the private receipt.
+        return Object.freeze({ ...sent, callRevision: keyedDigest(keySecret, 'launch-call-copy/1',
+          [phoneEvidenceKey, receipt.receiptRef]) });
       }
     }
     // Sending also covers a crash between claim and invocation. Zero or one
@@ -275,7 +283,7 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
     } catch { return null; }
   }
 
-  async function handle(input, readOnly) {
+  async function handle(input, mode) {
     let logicalRequestId;
     let intake;
     try {
@@ -305,10 +313,10 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
       QUALIFICATION_VERSION: eligibility.ruleVersion };
     // A repeated terminal event can reconcile an office acknowledgment but
     // cannot recreate a lost operation or start a previously interrupted send.
-    if (readOnly) {
+    if (mode !== 'process') {
       try {
         const row = await bounded(() => store.unique(table, 'OPERATION_KEY', operationKey), timeoutMs);
-        return row ? readResult(row, expected, request) : result('storage_hold', operationKey);
+        return row ? readResult(row, expected, request, mode === 'history') : result('storage_hold', operationKey);
       } catch { return result('storage_hold', operationKey); }
     }
     const started = performance.now();
@@ -378,7 +386,8 @@ function createLaunchCatchHandoff({ store, table, binding: suppliedBinding, keyS
     return settle(acceptance);
   }
 
-  return Object.freeze({ startCall, process: input => handle(input, false), read: input => handle(input, true) });
+  return Object.freeze({ startCall, process: input => handle(input, 'process'), read: input => handle(input, 'read'),
+    ...(phoneEvidenceKey === null ? {} : { readHistory: input => handle(input, 'history') }) });
 }
 
 module.exports = { createLaunchCatchHandoff, createLaunchQaMailEnvelope, CONTRACT_VERSION,

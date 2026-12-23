@@ -257,28 +257,87 @@ function phoneCandidate({ approval, admissions, readRoute, readCarrierEvidence, 
     return { payload, event, callKey, mapping, legRef, bridgedAt };
   }
 
+  async function terminalFor(request, intake, within) {
+    const input = { action: 'capture_and_handoff', binding, logicalRequestId: journeyId,
+      intake: structuredClone(intake) };
+    const { payload, event, callKey, mapping, legRef, bridgedAt } = await verifyTerminal(request, within);
+    const terminalKey = keyedDigest(keySecret, 'launch-phone-terminal/1',
+      [mapping.admissionKey, legRef, bridgedAt, JSON.stringify(payload), JSON.stringify(input.intake)]);
+    return { input, event, callKey, mapping, legRef, terminalKey };
+  }
+
+  function officeFor(terminalKey) {
+    return createLaunchCatchHandoff({ binding, keySecret, now: clock, timeoutMs,
+      store, table: 'LaunchQaHandoffs', resolveEligibility, readOfficeAcknowledgment,
+      handoff, phoneEvidenceKey: terminalKey });
+  }
+
+  async function requireAttachment({ callKey, mapping, legRef, terminalKey }, within) {
+    const saved = await within(() => admissions.find(callKey));
+    sameMapping(saved.mapping, mapping);
+    requireMatch(saved.legRef === legRef && saved.terminalKey === terminalKey);
+    clock();
+  }
+
   async function finish(request, intake) {
     try {
       const within = deadline();
-      const input = { action: 'capture_and_handoff', binding, logicalRequestId: journeyId,
-        intake: structuredClone(intake) };
-      const { payload, callKey, mapping, legRef, bridgedAt } = await verifyTerminal(request, within);
-      const terminalKey = keyedDigest(keySecret, 'launch-phone-terminal/1',
-        [mapping.admissionKey, legRef, bridgedAt, JSON.stringify(payload), JSON.stringify(input.intake)]);
-      const office = createLaunchCatchHandoff({ binding, keySecret, now: clock, timeoutMs,
-        store, table: 'LaunchQaHandoffs', resolveEligibility, readOfficeAcknowledgment, handoff,
-        phoneEvidenceKey: terminalKey });
+      const terminal = await terminalFor(request, intake, within);
+      const { input, callKey, legRef, terminalKey } = terminal;
+      const office = officeFor(terminalKey);
       const first = await within(() => admissions.attach(callKey, legRef, terminalKey));
       requireMatch(typeof first === 'boolean');
-      const saved = await within(() => admissions.find(callKey));
-      sameMapping(saved.mapping, mapping);
-      requireMatch(saved.legRef === legRef && saved.terminalKey === terminalKey);
-      clock();
-      return await (first === true ? office.process(input) : office.read(input));
+      await requireAttachment(terminal, within);
+      return await (first ? office.process(input) : office.read(input));
     } catch { return hold; }
   }
 
-  return Object.freeze(demo ? { admit, verifyTerminal } : { admit, finish });
+  // Private QA observation only. The original admission must already own this
+  // exact terminal and intake. Never attach a missing leg, settle or send here.
+  // Neither keypad assent nor a handoff permits transcript retention or access.
+  async function readHistory(request, intake) {
+    try {
+      const within = deadline();
+      const observedAt = clock();
+      const terminal = await terminalFor(request, intake, within);
+      const { input, event, callKey, terminalKey } = terminal;
+      // The earliest observation cannot predate the selected call's end even
+      // if the clock moves forward between the start and signature checks.
+      requireMatch(event.endTimestamp <= observedAt);
+      await requireAttachment(terminal, within);
+      const office = officeFor(terminalKey);
+      const result = await within(() => office.readHistory(input));
+      requireMatch(result.outcome === 'adapter_accepted' && result.operationKey === operationKey);
+
+      // A delayed office read can race withdrawal, a route change or expiry.
+      // Verify the signed terminal and current carrier evidence again within
+      // the same deadline. Re-observing unchanged facts keeps the same revision.
+      const latest = await terminalFor(request, input.intake, within);
+      requireMatch(latest.terminalKey === terminalKey);
+      await requireAttachment(latest, within);
+      // Conversely, the carrier lookup may race a pause or a new receipt.
+      // A changed observation requires a new view, never another send.
+      const current = await within(() => office.readHistory(input));
+      requireMatch(current.outcome === 'adapter_accepted' && current.operationKey === operationKey
+        && current.callRevision === result.callRevision && current.handoffStatus === result.handoffStatus);
+      const end = clock();
+      requireMatch(end >= observedAt && end - observedAt < timeoutMs);
+      return Object.freeze({
+        schemaVersion: 1, environment: binding.environment, clientId: binding.companyId,
+        configurationVersion: binding.configurationVersion, callKey: callKey.slice('call_'.length),
+        startedAt: new Date(event.startTimestamp).toISOString(), endedAt: new Date(event.endTimestamp).toISOString(),
+        observedAt: new Date(observedAt).toISOString(),
+        // A late office acknowledgment changes operational status. Retain
+        // the approved copy only while the underlying call remains identical.
+        callRevision: result.callRevision,
+        historyRevision: keyedDigest(keySecret, 'launch-call-history/1',
+          [result.callRevision, result.handoffStatus]),
+        handoffStatus: result.handoffStatus, officeAcknowledged: result.officeAcknowledged,
+      });
+    } catch { return null; }
+  }
+
+  return Object.freeze(demo ? { admit, verifyTerminal } : { admit, finish, readHistory });
 }
 
 module.exports = { createLaunchPhoneCandidate, createDemoPhoneCandidate, authenticated,
