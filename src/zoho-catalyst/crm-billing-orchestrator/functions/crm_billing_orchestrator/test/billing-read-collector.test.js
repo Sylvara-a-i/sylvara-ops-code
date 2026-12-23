@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const { performance } = require('node:perf_hooks');
 const { installOfflineGuard } = require('../../../../revenue-desk-release/test/helpers/offline-guard');
 const guard = installOfflineGuard();
 const { collectBillingReadEvidence } = require('../lib/billing-read-collector');
@@ -158,7 +159,10 @@ test('closing organization read consumes the same bounded read budget', async ()
   assert.equal(result.counts.organizations, 1);
 });
 
-test('organization preflight timeout aborts and late success cannot start relationship reads', async () => {
+test('organization preflight timeout aborts and late success cannot start relationship reads', async t => {
+  // Exercise the real timer with the reader pending. Host scheduling must
+  // not expire the separate monotonic check before the target read starts.
+  t.mock.method(performance, 'now', () => 0);
   const f = fixture(); f.input.limits = { timeoutMs: 5 }; let release, request;
   f.input.reads.readOrganization = r => { request = r; return new Promise(resolve => { release = resolve; }); };
   const result = await expectHold(f, 'read_deadline_exceeded');
@@ -334,7 +338,8 @@ test('provider failures are sanitized, are not retried, and do not return partia
   }
 });
 
-test('deadline aborts shared signal and late resolution never launches subsequent reads', async () => {
+test('deadline aborts shared signal and late resolution never launches subsequent reads', async t => {
+  t.mock.method(performance, 'now', () => 0);
   const f = fixture(); f.input.limits = { timeoutMs: 5 };
   let release; let request;
   f.input.reads.readCustomerPage = (r) => { request = r; return new Promise((resolve) => { release = resolve; }); };
@@ -361,11 +366,24 @@ test('caller mutation cannot retarget reads, change limits or replace captured m
   assert.equal(result.observation.requestedTarget.crmAccountId, 'synthetic_account');
 });
 
-test('an immediate but slow reader cannot outrun the timer through microtask scheduling', async () => {
+test('an elapsed deadline before organization preflight starts zero reads', async t => {
+  let tick = 0;
+  t.mock.method(performance, 'now', () => tick++);
+  const f = fixture(); f.input.limits = { timeoutMs: 1 };
+  const result = await collectBillingReadEvidence(f.input);
+  noncharging(result);
+  assert.ok(result.holds.includes('read_deadline_exceeded'));
+  assert.equal(result.counts.reads, 0);
+  assert.deepEqual(f.calls, []);
+});
+
+test('an immediate but slow reader cannot outrun the timer through microtask scheduling', async t => {
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
   const f = fixture(); f.input.limits = { timeoutMs: 1 };
   f.input.reads.readCustomerPage = (request) => {
-    const end = performance.now() + 5;
-    while (performance.now() < end) { /* Synthetic synchronous work; no I/O. */ }
+    // Cross the exact boundary after preflight, before the timer can run.
+    elapsed = f.input.limits.timeoutMs;
     return f.page('customers', [{ customer_id: 'synthetic_customer' }], request);
   };
   const result = await collectBillingReadEvidence(f.input);
