@@ -56,8 +56,7 @@ Confirm the backup and where an unserved caller can go without a loop.
 Keep the proposal separate from Form 1, signed scope and activation.
 Stop if any reader, form, route or report cannot support the exact choice.
 
-An accepted repeat or spam
-call consumes one connection. An event replay consumes none. Link the same
+An accepted repeat or spam call consumes one connection. An event replay consumes none. Link the same
 issue to one request after verification, preserve corrections and show the
 owner, backup, due time and next step. Keep unknown outcomes visible in the
 Results Review. A paid [appointment and linked record](../../../docs/product/free-revenue-leak-test-release-contract.md#paid-workflow)
@@ -84,6 +83,31 @@ Stop if these records change. Verify creation-time signature evidence and
 consumed proof against the same native entry. Require one successful canonical
 receipt and independent CRM comparison before inactive staging. Keep submission
 separate from any later manual transition and activation.
+
+### Reconcile the Results Review
+
+1. Keep admission closed while admitted calls finish. Compare the provider
+   history with the office record for the same location, line, signed test
+   and original start. Check every connection, including late arrivals and
+   any overrun. Preserve the original limit and explain any difference.
+2. Verify restoration independently. For the first separately authorized
+   return check after restoration, record who actually received the call and
+   whether a person or voicemail answered. Reject a forwarded leg, a staging
+   rehearsal or the result of a different call. If evidence is missing,
+   keep restoration pending and use the approved safe destination.
+3. Show two views of the same calls. First group them by coverage window,
+   then distinguish first answers, busy lines and unanswered rings. Never
+   add the two views. Only an observed miss supports a missed-call count.
+   A repeat can be a missed ring without being a second job.
+4. Ask the office to check the original request, its corrections, callback
+   status and any booking. Keep unknowns explicit. Compare the same line,
+   local hours, staffing and exceptions. A quiet or incomplete comparison
+   needs more evidence. An office booking does not establish payment.
+5. Check the signed recipient and current access separately before any
+   approved delivery. The local [traffic review](lib/pilot-traffic-review.js)
+   and [comparison](lib/pilot-results-review.js) are read-only. They cannot
+   send a report, change routing or authorize paid service. If evidence
+   changes, withhold the comparison and reconcile the original records.
 
 ## Current execution boundary
 
