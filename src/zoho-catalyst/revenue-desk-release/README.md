@@ -120,6 +120,13 @@ second configuration nor reopening the page can reset the clock.
 
 Bind [createPilotAdmission](lib/pilot-admission.js) to that review. Check
 the original destination and caller choice using fresh, restricted readers.
+Include a fresh, complete `stop` lookup in every `readState` snapshot for
+the original scope, deployment and activation. Read it before collecting
+consent, before reserving and again before releasing the pickup decision.
+The deployment row can lag a Stop. Missing or uncertain evidence closes
+admission. If a Stop arrives during the claim, keep the original receipt,
+withhold pickup and reconcile once. Confirm the next call takes the
+approved safe route before separately verifying restoration.
 The trusted host must condition the claim on the same permission, route,
 consent, Stop state, full count and exclusive expiry using its own clock.
 Reserve each consent, session and leg for that call only. Recheck at
@@ -262,6 +269,12 @@ approved before routing anything.
    current explicit choice for a rechecked slot may enter the durable claim.
 2. Enforce a unique claim per request, an atomic slot and interval capacity
    check, and a conditional CRM change against the original job version.
+   Compare the current installation, `expectedServiceRef` and
+   `expectedReviewRef` under the same guard at each receiver. Recompute
+   both references from the authorized records. A reference supplied by
+   the caller cannot establish that a service is active. Pause or cancel
+   service during a save and again during the last CRM read. Withhold
+   confirmation, preserve any partial result and reconcile without a create.
    Each write must exclude a competing handoff, ended call and changed
    selection. Enforce the exclusive `notAfterMs` deadline at the receiver.
    A timeout in the calling process cannot cancel a remote commit. Condition
