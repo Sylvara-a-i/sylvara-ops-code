@@ -61,6 +61,7 @@ VISIT_SOURCES = {
 }
 OPERATOR_SOURCES = (SOURCES - {ENTRY}) | VISIT_SOURCES | {
     OPERATOR_ENTRY, "sales-demo/development-operator.js", TABLET, STYLESHEET,
+    "sales-demo/coverage-walkthrough.js",
     "sales-demo/development-delivery-proof.js",
 }
 # The linked reader is a library, never a replacement entry for --operator.
@@ -157,6 +158,7 @@ DIRECT_COMMON = COMMON | VISIT_SOURCES | {
 }
 DIRECT_SOURCES = DIRECT_COMMON | {
     DIRECT_ENTRY, LINKED_READER, TABLET, STYLESHEET, "sales-demo/development-operator.js",
+    "sales-demo/coverage-walkthrough.js",
     "sales-demo/direct-failure-review.js", "sales-demo/direct-operator.js",
     "direct-voice/host-link.js", "direct-voice/http-body.js", "direct-voice/operator-link.js",
 }

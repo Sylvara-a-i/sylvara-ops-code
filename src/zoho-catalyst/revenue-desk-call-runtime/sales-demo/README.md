@@ -6,6 +6,35 @@ The local composition has a disabled Telnyx candidate and separate historical Re
 
 [The operator handler](development-operator.js) serves the [tablet views](development-tablet.js) separately from the local rehearsal. Keep public signup off. Each function requires Catalyst authentication on GET and POST and its own check of the confirmed, active App User. A console administrator session alone gives no operator access.
 
+### Discuss a test with the owner
+
+Open Request in the private operator view of a selected business visit.
+Expand **Plan the free test** before linking a line or after the confirmed
+request appears. Compare the five schedules and nine answering choices.
+
+- During daytime overflow the office always gets the first chance. Leave
+  closed hours alone unless the owner also selects after-hours coverage.
+- After closing, choose Sylvara first or the on-call team first. Check that
+  choice separately from daytime overflow when both windows are selected.
+- Around the clock or during custom hours, choose Sylvara first or the team
+  first. Discuss the risk of replacing staff answers and reaching the cap
+  early. For custom hours verify local time, overnight windows and holidays.
+- When staff get the first chance, choose a busy signal, a confirmed timeout
+  or either. Verify both paths if selected. Check when voicemail picks up.
+
+Confirm who owns each callback, a different backup, the deadline and whether
+to include an approved inbox for private alerts after a verified save. Check
+the separate caller fallback for a decline, an incomplete call or a request
+for a person. Never use a line or mailbox that sends callers back. The test
+cannot book a visit or make a routine transfer.
+
+Clear the choices before changing customers. Leaving the page also clears
+them. Check that Stop remains available and Clean display has no picker.
+No selection enters the Lead, request, signed scope or navigation proof.
+Use assisted setup to record the agreed values and verify each path on
+the actual line before any separate activation. If the required fields
+or checks are unavailable, leave the line unchanged.
+
 ### Rehearse an assisted visit
 
 1. **Before arrival** confirm the installed version and bookmark the [Development landing page](development-client/index.html) at `/app/index.html` in Safari. Opening Prepare directly can return a platform 401. Sign in with the invited operator account in the same browser. With the two-choice client, tap **Practice** for rehearsal or **Direct visit** for an independently approved test line. Always reopen a visit through the same choice. If that option fails, keep the line paused. Check Operations before starting a new visit and keep the iPad under operator control.
@@ -43,7 +72,11 @@ The sample checks the signed-in operator without requesting administrative
 access. It reads no visit, Lead or delivery. Verify that a signed-out
 request is denied and the signed-in sample shows four calls, two qualified
 new requests and one confirmed callback. Check portrait and landscape.
-The example must stay identical with and without an active visit.
+The example must stay identical with and without an active visit. Expand
+**What if the same homeowner calls twice?** to compare all five schedules.
+The second example has its own fictional calls. Keep them separate from
+the week above. A verified missed ring can be a repeat about the same
+issue. A first answer alone cannot prove the office missed the call.
 
 **Expiry and Stop check.** Timed screens start hidden and count page load time
 against the deadline. A missing or invalid browser clock clears the details.
