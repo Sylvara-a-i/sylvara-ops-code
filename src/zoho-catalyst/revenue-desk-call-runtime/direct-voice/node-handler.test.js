@@ -115,6 +115,9 @@ test('nonliteral targets, parsed bodies, ambiguous framing and credentials never
     '/admit#', '/a//b', '/%61dmit', '/a\\b', '/é', '/admit\n'].map(url => ({ url }));
   for (const rawHeaders of [null, ['odd'], ['Content-Type', 'a', 'content-TYPE', 'b'],
     ['X-Twilio-Signature', 'one', 'x-twilio-signature', 'two'], ['authorization', 'a,b'],
+    ['X-Twilio-Webhooks-Signature-Settings', 'key=a,algorithm=b'],
+    ['X-Twilio-Signature', 'one', 'X-Twilio-Webhooks-Signature-Settings', 'a', 'x-twilio-webhooks-signature-settings', 'b'],
+    ['X-Twilio-Signature', 'one', 'X-Twilio-Webhooks-Signature-Settings', 'a,b', 'Webhook-Id', 'other'],
     ['Webhook-Id', 'id', 'Authorization', 'other'], ['Webhook-Signature', 'a\r\nb'],
     ['Content-Length', '3', 'Transfer-Encoding', 'chunked'], ['Transfer-Encoding', 'deflate'],
     ['Content-Encoding', 'gzip'], ['Content-Transfer-Encoding', 'binary'], ['Trailer', 'authorization'],

@@ -120,14 +120,13 @@ function entry(binding, projectId, invocation) {
   exact(binding.operatorLink, ['url', 'credential']);
   const link = Object.freeze({ ...binding.link });
   const operatorLink = Object.freeze({ ...binding.operatorLink, timeoutMs });
-  const secrets = [keySecret, webhookSecret, binding.carrier.authToken, link.credential, operatorLink.credential,
-    keys.reader.secret, keys.controller.secret];
-  check(new Set(secrets).size === secrets.length);
-
   const { selector, source, selected, policy, carrier } = structuredClone({
     selector: binding.selector, source: binding.source, selected: binding.selected,
     policy: binding.policy, carrier: binding.carrier,
   });
+  const secrets = [keySecret, webhookSecret, carrier.webhookKey?.secret ?? carrier.authToken,
+    link.credential, operatorLink.credential, keys.reader.secret, keys.controller.secret];
+  check(new Set(secrets).size === secrets.length);
   const settings = { selector, source, selected, keySecret, mode: binding.mode ?? 'alias' };
   const visit = directVisit({ ...settings, policy, carrier });
   check(visit.release === release);

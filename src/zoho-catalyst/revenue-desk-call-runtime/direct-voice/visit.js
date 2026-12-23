@@ -65,16 +65,18 @@ function directVisit({ carrier: carrierInput, policy: policyInput, ...options })
     ...(witness.handset && { handsetCheck: true }) });
   const budget = parentBudget(carrier, options.mode);
   const cue = cueAsset(carrier);
-  exact(carrier, ['accountSid', 'authToken', 'project', 'notice', 'alternative', 'maxCallSeconds',
+  const shared = Object.hasOwn(carrier, 'webhookKey');
+  exact(carrier, ['accountSid', shared ? 'webhookKey' : 'authToken', 'project', 'notice', 'alternative', 'maxCallSeconds',
     ...Object.keys(budget), ...Object.keys(cue), ...Object.keys(privacy), ...Object.keys(witness)]);
   const { accountSid, project, notice, alternative, maxCallSeconds } = carrier;
+  const twilio = createTwilio({ ...carrier, ...cue, route: plan.route }, options.mode);
   const account = keyedDigest(options.keySecret, 'direct-demo-account/1', [accountSid]);
   const configurationRef = keyedDigest(options.keySecret, 'direct-demo-policy/1', [JSON.stringify({
     project, notice, alternative, ...cue, requiredMedia, session: configuration(policy),
+    ...(shared && { webhookKeyId: carrier.webhookKey.id, webhookAlgorithm: 'HMAC_SHA256' }),
   })]);
   const visit = reviewedVisit(plan, options, { account, configurationRef, maxCallSeconds, ...budget, ...privacy, ...witness,
     ...(cue.keypadCue && { keypadCueMs: cue.keypadCue.durationMs }) });
-  const twilio = createTwilio({ ...carrier, ...cue, route: visit.plan.route });
   return Object.freeze({ ...visit, accountSid, policy, twilio });
 }
 
